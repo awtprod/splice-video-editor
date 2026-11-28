@@ -145,6 +145,13 @@ window.SpliceSession = (() => {
   }
   const signal = message => { status(message); console.warn(message); };
   const rootProject = () => window.SpliceNested?.rootProject?.() || editor.get().project;
+  // A draft write starts once the edit that caused it is on screen: reading back and writing a
+  // feature-length project takes milliseconds that would otherwise delay the edit's frame.
+  // (Hidden pages get no animation frames; the timer stands in.)
+  const afterPaint = () => new Promise(resolve => {
+    const timer = setTimeout(resolve, 50);
+    requestAnimationFrame(() => setTimeout(() => { clearTimeout(timer); resolve(); }, 0));
+  });
   function persist(checkpoint = false) {
     if (suppress) return chain;
     status('Saving draft…');
@@ -162,6 +169,7 @@ window.SpliceSession = (() => {
     persisting = true;
     chain = (async () => {
       const db = await dbReady;
+      await afterPaint();
       while (pending) {
         const payload = pending;
         pending = undefined;

@@ -4,6 +4,8 @@ Splice can take dialogue from cut to a delivered mix: clip and track effects, vo
 
 ## The Audio workspace
 
+The Audio workspace works on the selected clip (a selected picture with linked sound hands over to its sound; a camera clip with its own sound stays selected), or with nothing selected, on the sound under the playhead.
+
 - Clip fades and crossfades, clip level and pan, track level, mute, solo and pan, and metering of the preview bus.
 - Per track: a **Stem** name (Dialogue, Music, Effects or your own), **Channels** (stereo or mono), its **5.1** placement (L/R, Centre, LFE, Ls/Rs), **Effects** and **Automation**.
 - **Analyze program** measures the program through the export path: integrated loudness, loudness range, maximum momentary and short-term loudness, and true peak (4× oversampled, BS.1770).

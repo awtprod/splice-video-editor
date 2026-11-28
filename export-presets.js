@@ -295,6 +295,17 @@ window.SpliceDelivery = (() => {
     }
     function apply(options) {
       // A preset never changes the range, frame rate or loudness; size changes are announced below.
+      // It does say what is delivered: a picture preset delivers the program with its picture, and
+      // a saved stems preset (codec 'stems') the stems. A preset picked after "Deliver: Stems" used
+      // to keep that choice and export WAV stems with no picture.
+      const stems = options.codec === 'stems', deliver = form.elements.audioDeliver;
+      if (deliver && deliver.value !== (stems ? 'stems' : 'program')) {
+        deliver.value = stems ? 'stems' : 'program';
+        // Not bubbling: the form's own change listener would take this for a manual change and clear the preset.
+        deliver.dispatchEvent(new Event('change'));
+      }
+      if (deliver && stems) form.elements.isoTracks.checked = !!options.isoTracks;
+      if (stems) { syncFormat(); sync(); return; }
       codec.value = options.codec || 'h264';
       fillFormat({profile: options.profile, container: options.container, encoder: options.encoder, rateControl: options.rateControl,
         speed: options.speed, crf: options.crf, audioCodec: options.audioCodec});

@@ -140,11 +140,16 @@
         onChange: fx => editor.updateTrackMix(track, {fx})});
     }
   }
-  let renderedFor = null;
+  let renderedFor = null, checkedProject = null;
   function refresh(state) {
     if (!panel?.isConnected) return;
-    if (renderedFor !== state.project) {
-      renderedFor = state.project;
+    // Drawn again only when what it shows changes: rebuilding the master EQ after every timeline
+    // edit cost several milliseconds per keypress. (Checked once per project state, not per tick.)
+    const shown = state.project === checkedProject && renderedFor !== null ? renderedFor :
+      JSON.stringify([state.project.masterFx, state.project.trackMix, audioTracks(state.project)]);
+    checkedProject = state.project;
+    if (renderedFor !== shown) {
+      renderedFor = shown;
       // Do not rebuild while the user is typing in this panel.
       if (!panel.contains(document.activeElement) || document.activeElement.tagName === 'BUTTON') {
         window.SpliceAudioFX.render(panel.querySelector('[data-master]'), state.project.masterFx,

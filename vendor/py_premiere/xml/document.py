@@ -95,6 +95,10 @@ class PremiereDocument:
         #: Highest integer ObjectID handed out so far; `next_object_id` reads
         #: it instead of rescanning the table.
         self._highest_object_id = 0
+        #: Counts top-level objects removed. Objects are otherwise only
+        #: appended, so a scan of the object list can be continued from where
+        #: it stopped while this is unchanged.
+        self.removals = 0
         for element in root:
             object_id = element.get("ObjectID")
             if object_id is not None:
@@ -252,6 +256,7 @@ class PremiereDocument:
     def remove_object(self, element: ET.Element) -> None:
         """Detach a top-level object and drop it from the indexes."""
         remove_child(self.root, element)
+        self.removals += 1
         object_id = element.get("ObjectID")
         if object_id is not None:
             self.by_object_id.pop(object_id, None)

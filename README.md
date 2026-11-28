@@ -131,6 +131,7 @@ Not yet as your only NLE. Splice can cut, grade, mix and deliver a short, docume
 - DPX is delivered as SDR: its header has no PQ or HLG code.
 - Audio: live monitoring is stereo only; stems are taken before master dynamics and may not null against a limited mix.
 - Delivery: no DCP, IMF, Dolby Vision or embedded CEA-608/708 captions. MP4 AAC can overshoot the true-peak ceiling after encoding by default (reported; opt-in protection available).
+- Speed and scale: on the test machine, edits on a 4,040-item (2 h 36 min) timeline reach the screen in about 40–140 ms and playback with a clip selected holds 45–60 fps; a 10,040-item timeline edits in about 70–160 ms ([Editing](docs/editing.md#feature-length-timelines)). The 20,000-item, 12-hour figure is the export limit, not a measured editing size. A graded 1080p export runs at about real time or slower (a graded 10-minute cut: about 12½ minutes as H.264, 10¾ as ProRes 422 HQ), with no GPU acceleration.
 - The built-in CinemaDNG developer is pure Python: about 0.6 s per 1080p frame at half debayer, 2.4 s at full.
 - Lift and extract act on every unlocked track; four-point edits always fit to fill.
 - Minimum window size is 1024 × 640.
