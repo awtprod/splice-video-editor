@@ -77,6 +77,10 @@ FCPXML, FCP 7 XML, EDL and OTIO do not carry these effects. The export report li
 - **A split whose pieces have different sound settings** (volume, effect, mode, a fade, automation, or a transition at the cut) keeps a hard cut, as any cut between two different sounds does. Pieces with the same settings play as one sound.
 - **MPEG-TS whose sound starts after its picture.** For clip In points under about 1.25 s, that sound can play early by the gap between the streams.
 - **Stabilization analyses made by earlier test builds** report "outdated: analyze the clip again".
-- **HDR (PQ, HLG) 4:2:0 or 4:2:2 sources tone-mapped to an image sequence.** A graded clip with a crop, mask or key can differ from the same clip without them by up to 20 8-bit codes at isolated pixels (mean under 1). Effects upsample chroma before the tone map, and the steep PQ and HLG curves magnify the difference. 4:4:4 sources match exactly.
+- **HDR (PQ, HLG) 4:2:0 or 4:2:2 sources tone-mapped to an image sequence** (TIFF, PNG, DPX, OpenEXR). A graded clip with a crop, mask or key can differ from the same clip without them. Effects upsample chroma before the tone map, and the steep PQ and HLG curves magnify the difference. Measured with a 5 % crop, away from the crop edge:
+  - on a smooth gradient: up to 10–23 8-bit codes at isolated pixels, mean 0.3–0.5;
+  - on saturated patches with hard edges: up to 255 codes (a full black-to-white swing) on the pixels next to an edge, mean 4.0–5.4 over the frame.
+
+  4:4:4 sources match exactly. The tone-mapped image sequence also differs from an 8-bit H.264 of the same timeline (see [Delivery](delivery.md#hdr)).
 - **16-bit RGBA stills in ProRes 422 HQ** keep 87 levels of a 4096-step ramp. This is the same on `dev` and is not caused by effects.
 - No blend modes on adjustment clips. No motion tracking: masks are positioned by hand and keyframed.

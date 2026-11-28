@@ -127,6 +127,8 @@ Not yet as your only NLE. Splice can cut, grade, mix and deliver a short, docume
 **Missing or limited**
 
 - Colour: no secondaries or qualifiers, tracking, video noise reduction or ACES; HDR is previewed tone-mapped on an SDR display; scopes read the 8-bit preview.
+- HDR to SDR: deliveries that cannot carry HDR tone-map PQ and HLG sources, but not identically. An image sequence and an 8-bit H.264 of the same HDR timeline differ by up to 26–38 8-bit codes at isolated pixels (mean 1.8–3.4); with a crop, mask or key on a 4:2:0 or 4:2:2 HDR source, an image sequence can differ from the same clip without it by up to 23 codes on smooth pictures and by a full swing next to saturated hard edges. See [Delivery](docs/delivery.md#hdr) and [Effects](docs/effects.md#known-issues).
+- DPX is delivered as SDR: its header has no PQ or HLG code.
 - Audio: live monitoring is stereo only; stems are taken before master dynamics and may not null against a limited mix.
 - Delivery: no DCP, IMF, Dolby Vision or embedded CEA-608/708 captions. MP4 AAC can overshoot the true-peak ceiling after encoding by default (reported; opt-in protection available).
 - The built-in CinemaDNG developer is pure Python: about 0.6 s per 1080p frame at half debayer, 2.4 s at full.

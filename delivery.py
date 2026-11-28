@@ -141,9 +141,17 @@ MASTERING_DISPLAYS = {
     'bt2020': dict(label='Rec. 2020 (D65)', primaries='G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)'),
 }
 LIGHT_LEVEL_MODES = ('measure', 'manual', 'source')
-AV1_CODES = dict(primaries={'bt709': 1, 'bt470bg': 5, 'smpte170m': 6, 'bt2020': 9},
-                 transfer={'bt709': 1, 'smpte170m': 6, 'bt2020-10': 14, 'smpte2084': 16, 'arib-std-b67': 18},
-                 matrix={'bt709': 1, 'bt470bg': 5, 'smpte170m': 6, 'bt2020nc': 9, 'bt2020c': 10})
+# ITU-T H.273 colour code points by ffprobe name (the names source profiles hold).
+AV1_CODES = dict(primaries={'bt709': 1, 'bt470m': 4, 'bt470bg': 5, 'smpte170m': 6, 'smpte240m': 7, 'film': 8, 'bt2020': 9,
+                            'smpte428': 10, 'smpte431': 11, 'smpte432': 12, 'jedec-p22': 22, 'ebu3213': 22},
+                 transfer={'bt709': 1, 'bt470m': 4, 'bt470bg': 5, 'smpte170m': 6, 'smpte240m': 7, 'linear': 8, 'log100': 9,
+                           'log316': 10, 'iec61966-2-4': 11, 'bt1361e': 12, 'iec61966-2-1': 13, 'bt2020-10': 14, 'bt2020-12': 15,
+                           'smpte2084': 16, 'smpte428': 17, 'arib-std-b67': 18},
+                 matrix={'gbr': 0, 'bt709': 1, 'fcc': 4, 'bt470bg': 5, 'smpte170m': 6, 'smpte240m': 7, 'ycgco': 8, 'bt2020nc': 9,
+                         'bt2020c': 10, 'smpte2085': 11, 'chroma-derived-nc': 12, 'chroma-derived-c': 13, 'ictcp': 14})
+# x265 names the code points it knows as ffprobe does; it refuses any other name.
+X265_NAMES = dict(primaries=frozenset(AV1_CODES['primaries']) - {'jedec-p22', 'ebu3213'},
+                  transfer=frozenset(AV1_CODES['transfer']), matrix=frozenset(AV1_CODES['matrix']))
 BURN_IN_POSITIONS = ('top-left', 'top-center', 'top-right', 'bottom-left', 'bottom-center', 'bottom-right')
 BURN_IN_FIELDS = ('timecode', 'sourceTimecode', 'clipName', 'frame', 'watermark')
 MAX_TEXT = 200
@@ -484,7 +492,9 @@ def encoder_args(spec, fps, profile_tags, *, light_levels=None, pass_number=None
         if spec.get('hdr') and profile_tags[1] == 'smpte2084':
             params.insert(0, 'hdr10=1')
             params.append(light_level_params(spec, light_levels or (0, 0)))
-        params += [f'colorprim={profile_tags[0]}', f'transfer={profile_tags[1]}', f'colormatrix={profile_tags[2]}', 'range=limited']
+        primaries, transfer, matrix = (value if value in X265_NAMES[kind] else 'unknown'
+                                       for value, kind in zip(profile_tags, ('primaries', 'transfer', 'matrix')))
+        params += [f'colorprim={primaries}', f'transfer={transfer}', f'colormatrix={matrix}', 'range=limited']
         if pass_number:
             stats = ffmpeg_option_value(f'{passlog}.x265')
             params += [f'pass={pass_number}', f'stats={stats}']

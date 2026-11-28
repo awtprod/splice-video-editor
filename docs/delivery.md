@@ -34,7 +34,19 @@ The "Festival / DCP source" presets make **source masters for a separate packagi
 
 - Choose **PQ** and a compatible 10-bit encoder for HDR10. Splice uses libx265 for PQ HEVC so that HDR10 static metadata (mastering display, MaxCLL/MaxFALL) is written.
 - HLG export keeps HLG source material as HLG.
+- Every delivery that cannot carry HDR tone-maps a PQ or HLG source to Rec. 709 SDR: 8-bit video, H.264 (including High 10 and High 4:2:2), and every image sequence (TIFF, PNG, DPX, OpenEXR). Before this, a 10-bit H.264 or a DPX kept the PQ or HLG code values under Rec. 709 tags (about 200 codes off).
+- The tone maps of these deliveries are not identical. Measured on PQ and HLG test pictures (4:4:4, 4:2:2 and 4:2:0 sources, plain clip):
+  - image sequence vs ProRes 4444 exported as Rec. 709: up to 3 8-bit codes, mean under 0.7;
+  - image sequence vs H.264 High 10: up to 18–26 codes at isolated pixels, mean 0.6–0.8;
+  - image sequence vs 8-bit H.264: up to 26–38 codes at isolated pixels, mean 2.8–3.4. The 8-bit, 4:2:0 delivery accounts for most of it: on another test picture, a reviewer measured 27–33 codes, mean 1.8–2.2.
 - Dolby Vision is not supported.
+
+### Colour signalling
+
+- Every video delivery carries the program's primaries, transfer and matrix in the container. ProRes repeats them in each frame header, which has codes only for Rec. 709, Rec. 601, Rec. 2020, DCI-P3 and Display P3 primaries; the Rec. 709, PQ and HLG transfers; and the Rec. 709, Rec. 601 and Rec. 2020 matrices. Rec. 601 and SDR Rec. 2020 programs say *Rec. 709* for the transfer there: it is the same curve, and it is what Apple's encoders write. Other values are left unspecified in the frame header; the container keeps the exact tags.
+- Fully tagged Rec. 601 (SMPTE 170M or BT.470 BG, as SD, DV and many broadcast transcodes are), SDR Rec. 2020 and Display P3 sources export to every encoder. Before this, ProRes refused Rec. 601's and SDR Rec. 2020's transfer, every encoder refused the BT.470 BG transfer, and image sequences refused BT.470 BG primaries.
+- DNxHR's own frames carry no colour description, and FFmpeg reads every DNxHR frame as Rec. 709. The MXF or MOV descriptor carries the program's tags. A tool that trusts the frames over the descriptor reads a Rec. 601 DNxHR with the wrong matrix.
+- **DPX:** the DPX 2.0 header (SMPTE 268M) has transfer and colorimetric codes for Rec. 709 and the two Rec. 601 systems (525 and 625 lines), *unspecified video*, and film codes (printing density, logarithmic, linear). It has no code for PQ or HLG. So Splice delivers DPX as SDR, tone-mapped like TIFF, PNG and OpenEXR, and writes the header codes for what the frames hold: 6 (Rec. 709), 7 (Rec. 601, 625-line) or 8 (Rec. 601, 525-line), or 4 (unspecified video) for other primaries or transfers. FFmpeg's DPX encoder alone writes *linear* (2) whatever the frames hold, so a DPX-aware tool such as Nuke would read Rec. 709 video as scene-linear. For an HDR master, deliver ProRes, HEVC or AV1.
 
 ### Turnover
 
@@ -67,7 +79,7 @@ The turnover package can include a rendered reference movie with sequence timeco
 - Export pictures match the monitor, including variable-frame-rate, mixed-frame-rate and reversed footage, sources with coarse time bases (phones, MKV, AVCHD/MPEG-TS), and MPEG-TS/AVCHD files with long GOPs (FFmpeg starts a seek in those at the next keyframe; Splice checks and seeks earlier).
 - Image sequences read an untagged source as Rec. 601, as the monitor and the video deliveries do.
 - Disabled clips are left out, picture and sound. Hidden video and title tracks are left out; a hidden video track's camera sound still plays.
-- SDR exports are tagged Rec. 709.
+- SDR exports keep a single tagged source's colour space (Rec. 709, Rec. 601, SDR Rec. 2020, P3) and are tagged with it. Untagged and mixed SDR sources, and the Rec. 709 colour-space choice, are delivered as tagged Rec. 709.
 - Long H.264 timelines are rendered in bounded windows. On the delivery PR's test machine a 10-minute, 150-cut 1080p24 H.264 timeline took about 150 s with about 1.3 GiB peak memory, and a 100-minute timeline about 30 minutes. These are single measurements on one shared Linux machine.
 
 ## Known limits

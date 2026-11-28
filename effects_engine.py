@@ -1790,9 +1790,13 @@ class Stabilizer:
             first, last = inside[0], inside[-1]
             before = [t for t in times if t < first]
             after = [t for t in times if t > last]
-            # Trim between frames, so the analysis and every transform read exactly these frames.
-            trim_start = (before[-1]+first)/2 if before else first-1e-3
-            trim_end = (last+after[0])/2 if after else last+1e-3
+            # Trim between frames, so the analysis and every transform read exactly these frames. trim
+            # rounds its times to the stream's time base, and keeps a frame from start up to before
+            # end. Where that time base is the frame duration (MXF: 1001/30000) a midpoint is half a
+            # tick and rounds onto a frame (the last analyzed frame was dropped), so the start sits a
+            # quarter of the gap before the first frame and the end three quarters after the last.
+            trim_start = first-(first-before[-1])/4 if before else first-1e-3
+            trim_end = last+(after[0]-last)*3/4 if after else last+1e-3
             # Where the input is seeked (from the container start, as -ss counts) so that the first
             # analyzed frame is decoded: well before it, and on a stream before the keyframe it needs.
             from render_movie import stream_seek
