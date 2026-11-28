@@ -603,11 +603,11 @@ class StabilizedFrames(Fixture):
 
 
 
-def long_source(path, seconds, codec, extra=(), timing=''):
+def long_source(path, seconds, codec, extra=(), timing='', rate=CODE_FPS):
     """Like coded_source, ``seconds`` long without sound, with any codec settings; the frame code
     counts modulo 200. ``timing``: filters that retime the frames (variable frame rate)."""
     width, height = CODE_SIZE
-    ffmpeg('-f', 'lavfi', '-i', f"color=c=black:s={width+160}x{height+96}:r={CODE_FPS},format=gbrp,"
+    ffmpeg('-f', 'lavfi', '-i', f"color=c=black:s={width+160}x{height+96}:r={rate},format=gbrp,"
            "geq=r='20+20*mod(N,10)':g='128':b='20+12*floor(mod(N,200)/10)'", '-t', str(seconds),
            '-vf', f"drawgrid=w=24:h=24:t=2:c=white@1,drawbox=x=100:y=60:w=40:h=40:c=yellow:t=fill,"
            f"crop={width}:{height}:x='80+36*(random(1)-0.5)':y='48+24*(random(2)-0.5)'{timing},"
@@ -631,6 +631,8 @@ class StabilizedTiming(Fixture):
         # x264's default GOP (250 frames, 8.3 s) and a container start of 31.38 s.
         long_source(cls.media/'long.ts', 12, ['-c:v', 'libx264', '-crf', '12', '-x264-params',
                                               'keyint=250:min-keyint=250:bframes=3:scenecut=0'], ('-f', 'mpegts', '-output_ts_offset', '30'))
+        # 29.97 fps long-GOP MPEG-2 in MXF: its time base is the frame duration (1001/30000).
+        long_source(cls.media/'long.mxf', 12, ['-c:v', 'mpeg2video', '-q:v', '2', '-g', '120', '-bf', '2'], rate='30000/1001')
 
     def analyze(self, name, low, high):
         return StabilizedFrames.analyze(self, name, low, high)
@@ -684,6 +686,21 @@ class StabilizedTiming(Fixture):
         # The plain export of the same file follows its container clock too (it showed one frame
         # held for the whole clip, or black).
         self.check('long.ts', status['analysis'], start, times, (3.1, 7.77), plain_only=(1.2, 5.0, 9.0))
+
+    def test_a_mxf_whose_time_base_is_the_frame_duration_keeps_its_last_analyzed_frame(self):
+        # Cutting midway between frames is half a tick of 1001/30000: trim rounded the end onto the
+        # last analyzed frame and dropped it (225 of 226 frames in the preview and the export's
+        # stabilized picture).
+        start, times = frame_times(self.media/'long.mxf')
+        status = self.analyze('long.mxf', 3.1, 10.6)
+        first = max(k for k, t in enumerate(times) if t <= start+3.1+1e-6)
+        last = max(k for k, t in enumerate(times) if t < start+10.6-1e-6)
+        self.assertEqual(status['frames'], last-first+1, 'every frame of the range is analyzed')
+        self.assertEqual(self.check_preview('long.mxf', status['analysis'], start, times, 3.1), status['frames'])
+        target, _ = E.stabilized_media(status['analysis'], E._transform_settings({'smoothing': 15}))
+        self.assertEqual(len(frame_codes(target)), status['frames'], "the export's stabilized picture")
+        # The end of the range: an export that needs the last analyzed frame shows it.
+        self.check('long.mxf', status['analysis'], start, times, (9.42,))
 
 
 if __name__ == '__main__':

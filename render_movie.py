@@ -709,7 +709,9 @@ def _fit_picture(width, height, color, lut, alpha_format, depth, profile=None, r
     if high_depth is None:
         high_depth = depth > 8
     if profile and profile[1] in HDR_TRANSFERS:
-        keep_hdr = bool(high_depth) and not rec709 and (depth <= 10 or hdr_profile is not None)
+        # HDR stays HDR only in an HDR program (hdr_profile); every other delivery tone-maps, whatever
+        # its depth (a 10-bit H.264 or DPX kept PQ/HLG code values under Rec. 709 tags).
+        keep_hdr = bool(high_depth) and not rec709 and hdr_profile is not None
         grade = _hdr_grade(color,lut,keep_hdr,profile,PQ if conform_pq else None,depth)
         if graded:
             grade += graded
@@ -1445,22 +1447,35 @@ def _first_decoded_frame(path, size, mtime_ns, seek):
     result = splice_platform.run(['ffmpeg', '-nostdin', '-hide_banner', '-v', 'info', '-noaccurate_seek', '-ss', f'{seek:.6f}',
                                   '-copyts', '-protocol_whitelist', 'file', '-i', path, '-map', '0:v:0', '-frames:v', '1',
                                   '-vf', 'showinfo=checksum=0', '-f', 'null', '-'], capture_output=True, text=True, timeout=60)
-    found = re.search(r'pts_time:\s*(-?[0-9.]+)', result.stderr)
+    return _showinfo_first_time(result.stderr)
+
+
+# showinfo's line for the first frame. FFmpeg also logs the input's metadata at this level, so a
+# value such as "pts_time: 0" elsewhere in the log must not count: only a line that starts with
+# the filter's own prefix does (FFmpeg indents every metadata line, continuation lines too).
+_SHOWINFO_FIRST_FRAME = re.compile(r'^\[Parsed_showinfo_\d+ @ [^\]\n]*\] n:\s*0\s+pts:\s*-?\d+\s+pts_time:\s*(-?[0-9.]+)', re.M)
+
+
+def _showinfo_first_time(log):
+    found = _SHOWINFO_FIRST_FRAME.search(log)
     return float(found.group(1)) if found else None
 
 
-def stream_seek(path, needed, margin, start):
+def stream_seek(path, needed, margin, start, cancelled=None):
     """Input -ss (seconds from the container start) from which FFmpeg decodes the video frame on
     screen at source time ``needed`` of an MPEG transport or program stream (.ts, .mts, .m2ts,
     .mpg). These seek by timestamp to a byte position, and FFmpeg 8 decodes from the first keyframe
     after it: up to a whole GOP late (x264's default GOP is 250 frames, 8-10 s). So the first frame
     decoded after the seek is checked, and the seek moves back past it, as far as the container
     start (no seek), until that frame is at or before the one needed. ``start`` is the container
-    start time; input -ss, the result and ``needed`` count from it."""
+    start time; input -ss, the result and ``needed`` count from it. A set ``cancelled`` stops it
+    before each probe (InterruptedError)."""
     path = Path(path)
     stat = path.stat()
     seek = max(0.0, needed-margin)
     for _ in range(16):
+        if cancelled is not None and cancelled.is_set():
+            raise InterruptedError('Export cancelled')
         if seek <= 0:
             return 0.0
         try:
@@ -1658,13 +1673,15 @@ def _render_window_inner(project, output_path, directory, *, options=None, cance
             else:
                 runs.append({'low': use[1], 'high': use[2], 'keys': [use[3]]})
         for run in runs:
+            # Each MPEG-TS/PS run probes the file (stream_seek): a long timeline has many.
+            if cancelled and cancelled.is_set(): raise InterruptedError('Export cancelled')
             # Seek to the keyframe before the run without dropping earlier
             # frames: a frame that starts before the in point is still on screen.
             source = media_by_id[identity]
             margin = source.get('_seekMargin', SEEK_MARGIN_SECONDS)
             point = max(0, run['low']-margin)
             if point > 0 and source.get('_streamSeek'):
-                point = stream_seek(source['_path'], run['low'], margin, float(source.get('_startTime') or 0))
+                point = stream_seek(source['_path'], run['low'], margin, float(source.get('_startTime') or 0), cancelled)
             seek_us = math.floor(point*1_000_000)
             index = len(inputs)
             seek = ['-noaccurate_seek', '-ss', f'{seek_us/1_000_000:.6f}'] if seek_us > 0 else []
@@ -1944,15 +1961,41 @@ def _render_window_inner(project, output_path, directory, *, options=None, cance
     return output.stat().st_size
 
 
+# Source profiles hold ffprobe's names. FFmpeg's -color_trc option spells two transfers its own way.
+_TRC_OPTION_NAMES = {'bt470m': 'gamma22', 'bt470bg': 'gamma28'}
+# A ProRes frame header carries few colour codes (prores_metadata takes only these). Rec. 601 and
+# SDR Rec. 2020 use the Rec. 709 transfer curve (ITU-T H.273 codes 6, 14 and 15 equal code 1), as
+# Apple's ProRes writes them; BT.470 BG's matrix equals SMPTE 170M's. Anything else stays as
+# prores_ks wrote it ('auto': unspecified). Not 'unknown': ProRes code 0 reads back in FFmpeg as a
+# reserved transfer, which FFmpeg 8 refuses to convert to RGB.
+_PRORES_PRIMARIES = frozenset({'bt709', 'bt470bg', 'smpte170m', 'bt2020', 'smpte431', 'smpte432'})
+_PRORES_TRANSFERS = {'bt709': 'bt709', 'smpte170m': 'bt709', 'bt2020-10': 'bt709', 'bt2020-12': 'bt709', 'bt1361e': 'bt709',
+                     'smpte2084': 'smpte2084', 'arib-std-b67': 'arib-std-b67'}
+_PRORES_MATRICES = {'bt709': 'bt709', 'smpte170m': 'smpte170m', 'bt470bg': 'smpte170m', 'bt2020nc': 'bt2020nc'}
+
+
+def _tag_options(profile):
+    """(primaries, transfer, matrix) as FFmpeg's -color_primaries/-color_trc/-colorspace values."""
+    return profile[0], _TRC_OPTION_NAMES.get(profile[1], profile[1]), profile[2]
+
+
+def prores_header_tags(profile):
+    """The (primaries, transfer, matrix) a ProRes frame header can say for ``profile``."""
+    return (profile[0] if profile[0] in _PRORES_PRIMARIES else 'auto', _PRORES_TRANSFERS.get(profile[1], 'auto'),
+            _PRORES_MATRICES.get(profile[2], 'auto'))
+
+
 def _color_tags(profile, spec):
     """Explicit stream color signaling: primaries, transfer, matrix and range (legal for video, full for RGB)."""
     codec = spec if isinstance(spec, str) else spec['codec']
     rgb = not isinstance(spec, str) and spec['kind'] == 'images'
-    tags = ['-color_primaries',profile[0],'-color_trc',profile[1],'-colorspace','rgb' if rgb else profile[2],
+    primaries, transfer, matrix = _tag_options(profile)
+    tags = ['-color_primaries',primaries,'-color_trc',transfer,'-colorspace','rgb' if rgb else matrix,
             '-color_range','pc' if rgb else 'tv']
     if codec == 'prores':
         # ProRes carries its color description in each frame header as well.
-        tags += ['-bsf:v',f'prores_metadata=color_primaries={profile[0]}:color_trc={profile[1]}:colorspace={profile[2]}']
+        header = prores_header_tags(profile)
+        tags += ['-bsf:v',f'prores_metadata=color_primaries={header[0]}:color_trc={header[1]}:colorspace={header[2]}']
     elif codec == 'h264' and profile == REC709:
         tags += ['-bsf:v',AVC_REC709]
     return tags
@@ -3382,7 +3425,7 @@ def _render_delivery(project, output_path, *, options, progress, cancelled, hear
     if hdr and spec['hdr_capable'] and len(profiles)!=1 and color_space=='source':
         raise ValueError(f'A {spec["label"]} HDR master needs one HDR color space. Select Rec. 2100 PQ or Rec. 709 to combine HDR and SDR sources.')
     profile = next(iter(profiles)) if len(profiles)==1 else None
-    if profile and not all(value and value not in ('unknown','unspecified') for value in profile):profile=None
+    if profile and not all(value and value not in ('unknown','unspecified','reserved') for value in profile):profile=None
     # Untagged or mixed SDR sources are delivered as explicitly tagged Rec. 709; HDR sources are
     # tone-mapped to Rec. 709 in deliveries that cannot carry HDR (8-bit, image sequences).
     if profile is None or color_space=='rec709' or hdr and not spec['hdr_capable']: profile=REC709
@@ -3518,6 +3561,8 @@ def _render_delivery(project, output_path, *, options, progress, cancelled, hear
         if report is not None and sidecars:
             report['sidecars'] = [path.name for path in sidecars]
         if spec['kind'] == 'images':
+            if spec['codec'] == 'dpx':
+                mark_dpx_colour(output, profile)
             if progress: progress(1.0)
             return sum(path.stat().st_size for path in output.iterdir())
         command=['ffmpeg','-nostdin','-hide_banner','-loglevel','error','-y',*video_input,*audio_input]
@@ -3558,6 +3603,39 @@ def _caption_text(captions, kind):
                                       for index, (start, end, text) in enumerate(captions, 1))
     return ''.join(f'{index}\n{stamp(start,",")} --> {stamp(end,",")}\n{text.replace(chr(13)," ").replace("-->","→").strip()}\n\n'
                    for index, (start, end, text) in enumerate(captions, 1))
+
+
+# SMPTE 268M (DPX 2.0) image element transfer and colorimetric codes: 4 unspecified video,
+# 6 ITU-R BT.709, 7 BT.601 625-line (B/G), 8 BT.601 525-line (M). The table has no PQ or HLG code
+# (an HDR program reaches a DPX tone-mapped to SDR, as TIFF, PNG and OpenEXR do).
+_DPX_COLORIMETRY = {'bt709': 6, 'bt470bg': 7, 'smpte170m': 8}
+_DPX_SDR_TRANSFERS = frozenset({'bt709', 'smpte170m', 'bt2020-10', 'bt2020-12', 'bt1361e'})
+_DPX_HEADER = 768+12  # the generic file header, then the image information up to image element 1
+DPX_TRANSFER_OFFSET, DPX_COLORIMETRIC_OFFSET = _DPX_HEADER+21, _DPX_HEADER+22
+
+
+def dpx_colour_codes(profile):
+    """(transfer, colorimetric) DPX codes for a program profile. The BT.601 codes name a whole
+    system (primaries and transfer); BT.470's transfers are those systems' own."""
+    colorimetric = _DPX_COLORIMETRY.get(profile[0], 4)
+    if colorimetric in (7, 8) and profile[1] in _DPX_SDR_TRANSFERS | {'bt470bg', 'bt470m'}:
+        return colorimetric, colorimetric
+    return (6 if profile[1] in _DPX_SDR_TRANSFERS else 4), colorimetric
+
+
+def mark_dpx_colour(folder, profile):
+    """FFmpeg's DPX encoder writes 'linear' (code 2) as every frame's transfer and colorimetric,
+    whatever the picture is; a reader that honours it (Nuke, a DPX-aware grading tool) would treat
+    Rec. 709 video as scene-linear. Write what the frames hold instead."""
+    codes = bytes(dpx_colour_codes(profile))
+    for path in Path(folder).iterdir():
+        if path.suffix.lower() != '.dpx':
+            continue
+        with open(path, 'r+b') as frame:
+            if frame.read(4) not in (b'SDPX', b'XPDS'):
+                continue
+            frame.seek(DPX_TRANSFER_OFFSET)
+            frame.write(codes)
 
 
 def _delivery_report(spec, profile, size, fps, seconds, width, height, timecode):
@@ -4036,7 +4114,8 @@ def _encoder_command(spec, fps, profile, size, target, *, light_levels=None, pas
     # Raw frames lose the composite's color tags in the pipe. An unspecified input matrix
     # can make FFmpeg convert already-correct YUV samples again when tagging the output.
     if spec['kind'] != 'images':
-        command += ['-color_primaries', profile[0], '-color_trc', profile[1], '-colorspace', profile[2], '-color_range', 'tv']
+        primaries, transfer, matrix = _tag_options(profile)
+        command += ['-color_primaries', primaries, '-color_trc', transfer, '-colorspace', matrix, '-color_range', 'tv']
     command += ['-i', 'pipe:0']
     if sink == 'measure':
         return command + light_level_filter_args(profile, target)
@@ -4300,7 +4379,7 @@ def _to_full_rgb(profile):
     if _has_zscale():
         name = {'bt2020nc': '2020_ncl', 'bt2020c': '2020_cl', 'smpte170m': '170m', 'bt470bg': '470bg'}.get(matrix, '709')
         # Primaries and transfer stay as they are (stated so zimg needs no guess).
-        prim = {'bt2020': '2020', 'smpte170m': '170m', 'bt470bg': '470bg'}.get(primaries, '709')
+        prim = {'bt2020': '2020', 'smpte170m': '170m', 'bt470bg': 'bt470bg'}.get(primaries, '709')
         trc = {'smpte2084': 'smpte2084', 'arib-std-b67': 'arib-std-b67', 'smpte170m': '601'}.get(transfer, '709')
         return (f'zscale=matrixin={name}:rangein=limited:range=full:primariesin={prim}:primaries={prim}:'
                 f'transferin={trc}:transfer={trc}:dither=none')

@@ -166,13 +166,23 @@ class Running(QueueCase):
         # scratch; the worker is killed on cancel, so the job itself must remove that folder.
         scratch = Path(tempfile.mkdtemp(prefix='queue-scratch-', dir=self.state))
         temporary = Path(tempfile.mkdtemp(prefix='queue-tmp-', dir=self.state))
-        before = {path.name for path in MEDIA_ROOT.iterdir() if path.name.startswith(render_movie.NESTED_PREFIX)}
+        # Only this queue's own nested folders: the media directory is shared by every Splice
+        # process of the user, and another one's nested render (a second test run, the app) has
+        # folders of its own there, which this queue's jobs neither own nor remove.
+        exports, owned = ExportJobs(), []
+        start = exports.start
+
+        def started(*arguments, **keywords):
+            identifier = start(*arguments, **keywords)
+            owned.append(f'{render_movie.NESTED_PREFIX}{identifier}-')
+            return identifier
+        exports.start = started
 
         def nested_folders():
-            return sorted(path.name for path in MEDIA_ROOT.iterdir()
-                          if path.name.startswith(render_movie.NESTED_PREFIX) and path.name not in before)
+            prefixes = tuple(owned)
+            return sorted(path.name for path in MEDIA_ROOT.iterdir() if prefixes and path.name.startswith(prefixes))
         with mock.patch.dict(os.environ, {'SPLICE_TEMP_DIR': str(scratch), 'TMPDIR': str(temporary)}):
-            queue = self.queue()
+            queue = self.queue(exports)
             child = dict(self.project, captions=[],
                          clips=[dict(type='video', mediaId='m', track=1, start=n * 2, duration=2, **{'in': 0}) for n in range(60)])
             nested = dict(self.project, captions=[], media=[dict(id='n', type='video', duration=120, nestedSequence='seq', nestedProject=child)],
