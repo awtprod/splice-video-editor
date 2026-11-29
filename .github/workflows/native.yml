@@ -139,7 +139,10 @@ jobs:
           set -euo pipefail
           out="$RUNNER_TEMP/splice-player-linux-x64"; mkdir -p "$out/lib"
           cp native/target/release/splice-player "$out/"
-          cp -a "$RUNNER_TEMP"/lgpl/lib/lib{avcodec,avformat,avutil,swresample,swscale}.so* "$out/lib/"
+          # Only the soname files the binary loads (artifacts turn symlinks into full copies).
+          find "$RUNNER_TEMP/lgpl/lib" -regextype posix-extended \
+            -regex '.*/lib(avcodec|avformat|avutil|swresample|swscale)\.so\.[0-9]+' -exec cp -L {} "$out/lib/" \;
+          ls -l "$out/lib"
           cp "$RUNNER_TEMP/lgpl/LICENSE.txt" "$out/FFMPEG-LICENSE.txt"
           printf 'FFmpeg %s, LGPL shared build from FFmpeg-Builds.\nBuild: %s/%s-linux64-lgpl-shared-8.1.tar.xz\nSource: %s\nBuild scripts: https://github.com/BtbN/FFmpeg-Builds/tree/autobuild-2026-10-31-12-59\nThe libraries in lib/ can be replaced with any compatible build.\n' \
             "$FFMPEG_BUILD" "$FFMPEG_RELEASE" "$FFMPEG_BUILD" "$FFMPEG_SOURCE" > "$out/FFMPEG-SOURCE.txt"
