@@ -83,6 +83,17 @@ Every local run's JSON is in `native/spikes/bench/results-2026-11-29/`; CI uploa
 
 Other configurations (single runs): on Wayland with lavapipe both behave like the X11 software runs (egui zoom p95 42 ms, GPUI 28 ms; GPUI viewer copy 11.6 ms). egui with vsync on (`SPLICE_PRESENT=fifo`) on the Intel GPU: zoom p95 17.9 ms, typing-while-playing p95 22.1 ms, playback 58 fps. GPUI forced to also read back the full 4K float frame (`--viewer-copy full`): copy 13.5 ms p50 on the Intel GPU and 20.3 ms on lavapipe, playback 21 and 14 fps.
 
+### Windows (CI, software)
+
+The workflow's first run on `windows-latest` (no GPU: Direct3D's WARP, "Microsoft Basic Render Driver"; 1024×640; 10,000 clips; one run each) shows that both spikes build and run on Windows, GPUI through its Direct3D 11 renderer and egui through `wgpu` on Direct3D 12. Clean release builds took 210 s (egui) and 478 s (GPUI) on the runner.
+
+| Windows, WARP | Zoom p50 / p95 | Drag p50 / p95 | Rubber-band p50 / p95 | Typing while playing p50 / p95 | Idle CPU | Startup |
+|---|---|---|---|---|---|---|
+| egui | 19.0 / 34.5 | 21.8 / 29.3 | 33.3 / 50.3 | 81.2 / 85.2 | 0.0% | 220 ms |
+| GPUI | 15.9 / 31.1 | 15.9 / 31.3 | 15.9 / 29.8 | 61.0 / 62.8 | 0.0% | 300 ms |
+
+On WARP, GPUI's Direct3D 11 renderer is faster than egui's Direct3D 12 path for timeline frames. That is a software-rasteriser result and says little about a real GPU; the executables are in the run's artifacts for exactly that test, and it is listed below as something that could change the recommendation.
+
 ### Scaling with clip count (Intel UHD 630, Wayland, single runs)
 
 | Clips | egui zoom p95 | GPUI zoom p95 | egui scroll p95 | GPUI scroll p95 | egui zoom CPU/frame p50 / p95 | GPUI zoom CPU/frame p50 / p95 | egui RSS | GPUI RSS |
