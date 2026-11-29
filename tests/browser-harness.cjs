@@ -58,6 +58,9 @@ async function openPage(splice, viewport = {width: 1440, height: 900}) {
   page.setDefaultTimeout(15000);
   // Exercise the download path used by browsers without native file pickers.
   await page.addInitScript(() => { window.showSaveFilePicker = undefined; window.showOpenFilePicker = undefined; });
+  // The editor freezes every clip and media object its checks trust (engine.js trustMedia), so a
+  // write to a committed object anywhere in the app shows up as a failing suite.
+  await page.addInitScript(() => { window.SPLICE_FREEZE_COMMITTED = true; });
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   page.on('dialog', dialog => dialog.accept());

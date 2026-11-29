@@ -964,11 +964,20 @@
       group.clear();
       selectedPoolMedia.clear();
     }
-    // A source can change without an edit (a nested sequence's preview arriving), and with it
-    // the thumbnail a drawn clip shows: redraw those clips too.
+    // A source can change without an edit (a nested sequence's preview arriving puts a new media
+    // object in place of the old one, Editor.replaceMedia), and with it the thumbnail a drawn clip
+    // shows: redraw those clips too.
     let thumbsChanged = false;
-    if (!projectChanged) for (const record of drawnClips.values())
-      if (thumbOf(record.inputs[1]) !== record.inputs[8]) { thumbsChanged = true; lastMedia = ""; break; }
+    if (!projectChanged) {
+      let byId;
+      for (const record of drawnClips.values()) {
+        const clip = record.inputs[0], drawnMedia = record.inputs[1];
+        byId ||= new Map(state.project.media.map(item => [item.id, item]));
+        if ((clip.mediaId != null && byId.get(clip.mediaId) !== drawnMedia) || thumbOf(drawnMedia) !== record.inputs[8]) {
+          thumbsChanged = true; lastMedia = ""; break;
+        }
+      }
+    }
     if ((projectChanged || thumbsChanged) && !gesture) {
       renderTimeline(state);
       lastProject = signature;
@@ -1250,8 +1259,9 @@
   $("add-marker").onclick=()=>editMarker();
   // The playhead on the frame grid: during playback it sits between frames.
   const playheadFrameTime=()=>{const state=editor.get(), fps=state.project.fps;return Math.round(state.time*fps)/fps;};
-  // "Marker N" with N one past the highest number in use, so a deleted marker's name is not
-  // handed to a new one while the later markers still carry theirs.
+  // "Marker N", N being the next number after the highest existing one: a new marker never takes
+  // the name of one still in the list. Numbers come from the current list only, so deleting the
+  // highest marker frees its number for the next one.
   function nextMarkerName(markers){
     let highest=0;
     for(const marker of markers){const match=/^Marker (\d+)$/.exec(marker.name||"");if(match)highest=Math.max(highest,Number(match[1]));}

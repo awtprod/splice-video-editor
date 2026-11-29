@@ -139,9 +139,10 @@ async function markerKey(page) {
   console.log('M adds a marker without a dialog; M on a marker renames it.');
 }
 
-// A new marker's number is one past the highest in use, so a name is never handed out twice
-// (it was the marker count plus one: "Marker 3" again after a removal). M during playback puts
-// the marker on the frame the playhead is in, not between frames.
+// A new marker's number is the next after the highest existing one, so it never repeats the
+// name of a marker in the list (it was the marker count plus one: "Marker 3" again after Marker 2
+// was removed). Deleting the highest marker frees its number. M during playback puts the marker
+// on the frame the playhead is in, not between frames.
 async function markerNames(page) {
   await load(page, {clips: [shot('v1', 'video', 1, 0, 6)]});
   const names = () => state(page, () => (Editor.get().project.markers || []).map(marker => marker.name));
@@ -154,6 +155,10 @@ async function markerNames(page) {
   const listed = await names(page);
   assert.deepEqual(listed, ['Marker 1', 'Marker 3', 'Marker 4', 'Marker 5']);
   assert.equal(new Set(listed).size, listed.length);
+  // The numbers come from the list as it is: with the highest marker deleted, its number is next.
+  await state(page, () => Editor.editProject(project => { project.markers = project.markers.filter(marker => marker.name !== 'Marker 5'); }));
+  await markAt(5);
+  assert.deepEqual(await names(page), listed);
   // During playback.
   await page.evaluate(() => { Editor.seek(.2); Editor.togglePlay(); });
   await page.waitForFunction(() => Editor.get().time > .45 && Editor.get().time < .95, null, {polling: 'raf', timeout: 5000});
@@ -162,7 +167,8 @@ async function markerNames(page) {
   const played = await state(page, () => Editor.get().project.markers.find(marker => marker.name === 'Marker 6'));
   assert.ok(played, 'a marker was added during playback');
   assert.ok(Math.abs(played.time * 25 - Math.round(played.time * 25)) < 1e-9, 'on the frame grid: ' + played.time);
-  console.log('Markers: numbers are never reused (' + listed.join(', ') + '); M during playback lands on frame ' + Math.round(played.time * 25) + '.');
+  console.log('Markers: each new number is the next after the highest existing (' + listed.join(', ') +
+    '; Marker 5 again once Marker 5 is deleted); M during playback lands on frame ' + Math.round(played.time * 25) + '.');
 }
 
 const only = process.env.SPLICE_ONLY?.split(',');

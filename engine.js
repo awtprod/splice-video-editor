@@ -1718,18 +1718,31 @@
   }
   // LUT tables are immutable once validated; skip re-checking 100k samples on every edit.
   const validatedLuts = new WeakSet();
-  // Committed clips and media are never written to again (an edit works on copies, and undo
-  // states share the unchanged objects), so an item that passed is not checked again on the
-  // next edit. A clip is trusted only beside the very media object it was checked with; the
-  // checks that relate items to each other (ids, references, subclip and multicam chains) run
-  // every time.
+  // An item that passed is not checked again on the next edit. That holds only while nothing
+  // writes to a clip or media object once it is part of a project: edits work on copies, undo
+  // states share the unchanged objects, and every other change (relinking, importing over an
+  // offline item, filling in a nested preview) puts a new object in its place (replaceMedia).
+  // A clip is trusted only beside the very media object it was checked with, so a replaced media
+  // item has its clips checked again; the checks that relate items to each other (ids,
+  // references, subclip and multicam chains) run every time.
   const validatedMedia = new WeakSet(), validatedClips = new WeakMap();
+  // Test runs (the browser harness sets this flag) freeze each item that passes, so a write to
+  // one anywhere in the app fails a test instead of slipping past the checks above.
+  const freezeTrusted = window.SPLICE_FREEZE_COMMITTED === true;
+  function trustMedia(item) {
+    validatedMedia.add(item);
+    if (freezeTrusted) Object.freeze(item);
+  }
+  function trustClip(clip, item) {
+    validatedClips.set(clip, item);
+    if (freezeTrusted) Object.freeze(clip);
+  }
   // A clip that only moved (a ripple shifts every clip after the edit) is as valid as before
   // wherever its new start is a valid timeline position.
   function trustMoved(delta) {
     for (const [clip, prior] of delta.clips.moved)
       if (validatedClips.has(prior) && Number.isFinite(clip.start) && clip.start >= 0 && clip.start + clip.duration <= 24 * 3600)
-        validatedClips.set(clip, validatedClips.get(prior));
+        trustClip(clip, validatedClips.get(prior));
   }
   function nestedAncestors(item, seen) {
     const id = item.nestedSequence;
@@ -1860,7 +1873,7 @@
       }
       mediaIds.add(item.id);
       mediaById.set(item.id, item);
-      validatedMedia.add(item);
+      trustMedia(item);
     }
     for (const item of value.media) {
       if (item.parentMediaId) {
@@ -1946,7 +1959,7 @@
         }
       }
       clipIds.add(clip.id);
-      validatedClips.set(clip, mediaById.get(clip.mediaId));
+      trustClip(clip, mediaById.get(clip.mediaId));
     }
   }
   // Older projects could give a title lane its own lock or visibility. Premiere has one video
@@ -2430,6 +2443,25 @@
     framePlan,
     monitor,
     refreshMedia() { syncMedia(true);notify(); },
+    // Fill in fields of a media item that are not an edit (a nested sequence's rendered preview):
+    // a new object takes its place in every state that holds it (the project, undo and redo
+    // states, an open gesture's start), as writing to the shared object did, but without
+    // writing to an object the edit checks already trust. Undefined values remove a field.
+    // No undo step and no redraw; callers refresh (refreshMedia) once they are done. Returns the
+    // object now in place of `item`.
+    replaceMedia(item, patch) {
+      let changed = false;
+      for (const key in patch) if (patch[key] !== item[key] || (patch[key] === undefined && key in item)) changed = true;
+      if (!changed) return item;
+      const next = {...item};
+      for (const key in patch) if (patch[key] === undefined) delete next[key]; else next[key] = patch[key];
+      const states = [project, ...history, ...future, gestureBefore, transactionBase, ...(window.SpliceNested?.heldStates?.() || [])];
+      for (const state of states) {
+        const index = state?.media ? state.media.indexOf(item) : -1;
+        if (index >= 0) state.media[index] = next;
+      }
+      return next;
+    },
     editProject(fn) {
       const next = cloneState(project);
       fn(next);
@@ -2648,9 +2680,10 @@
       await SpliceMedia.rememberMany(rows);
       if(project!==sequence) throw Error('The active sequence changed during import. Import again in the intended sequence.');
       snapshot();
+      // A new object replaces the offline item: committed media is never written to (see trustMedia).
       for(const row of rows){
-        const existing=project.media.find(m=>m.id===row.id);
-        if(existing) Object.assign(existing,row); else project.media.push(row);
+        const index=project.media.findIndex(m=>m.id===row.id);
+        if(index>=0) project.media[index]={...project.media[index],...row}; else project.media.push(row);
       }
       activeVideoId=null;syncMedia(true);notify();
     },
@@ -2663,7 +2696,8 @@
       await SpliceMedia.remember(item);
       if(!project.media.includes(original)) throw Error('The active media changed during relink.');
       snapshot();
-      Object.assign(project.media.find(m=>m.id===itemId),item);
+      const index=project.media.findIndex(m=>m.id===itemId);
+      project.media[index]={...project.media[index],...item};
       activeVideoId=null;syncMedia(true);notify();
     },
     async relinkFolder(files) {
@@ -2686,7 +2720,10 @@
       if(sequence!==project)throw Error('The sequence changed during relinking. Choose the folder again.');
       await SpliceMedia.rememberMany(rows.map(row=>row.updated));
       snapshot();
-      for(const row of rows) Object.assign(project.media.find(m=>m.id===row.item.id),row.updated);
+      for(const row of rows){
+        const index=project.media.findIndex(m=>m.id===row.item.id);
+        project.media[index]={...project.media[index],...row.updated};
+      }
       activeVideoId=null;syncMedia(true);notify();
     },
     async relinkMedia(files) {
@@ -3409,6 +3446,9 @@
       normalizeTimecodeSettings(imported);
       validateProject(imported);
       mergeTitleTrackStates(imported);
+      // Restoring writes each item's playable source and probed metadata: do it on fresh copies,
+      // not on the objects that just passed (the next edit checks the copies in full).
+      imported = cloneState(imported);
       if (window.SpliceMedia) await window.SpliceMedia.restore(imported);
       window.SpliceNested?.reset?.();
       history=[];future=[];gesture=false;gestureBefore=null;revision++;opened++;

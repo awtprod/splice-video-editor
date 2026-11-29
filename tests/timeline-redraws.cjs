@@ -121,8 +121,8 @@ async function deleteGroup(page) {
   console.log('Shift+Delete of a multi-selection: refused keeps it, done leaves no highlight.');
 }
 
-// A nested sequence's preview arrives by setting its media item's source in place and asking the
-// editor to refresh its media (media-store.js prepareNested): no edit. The clip's thumbnail must
+// A nested sequence's preview arrives by putting a copy of its media item with the new source in
+// its place and asking the editor to refresh its media (media-store.js prepareNested): no edit. The clip's thumbnail must
 // follow without one, both when it has to be made and when one for that source exists already.
 async function sourceArrives(page) {
   const late = {id: 'late', name: 'Late', src: '', type: 'video', duration: 9, audioChannels: 0};
@@ -131,11 +131,11 @@ async function sourceArrives(page) {
   const image = id => state(page, id => !!document.querySelector(`.timeline-clip[data-clip="${id}"] img.clip-image`), id);
   assert.equal(await image('v1'), false);
   const revision = await state(page, () => Editor.get().revision);
-  await state(page, () => { Editor.get().project.media.find(item => item.id === 'late').src = 'assets/lake.mp4'; Editor.refreshMedia(); });
+  await state(page, () => { Editor.replaceMedia(Editor.get().project.media.find(item => item.id === 'late'), {src: 'assets/lake.mp4'}); Editor.refreshMedia(); });
   await page.waitForFunction(() => !!document.querySelector('.timeline-clip[data-clip="v1"] img.clip-image'), null, {timeout: 15000})
     .catch(() => assert.fail('the new source got no thumbnail on the timeline without an edit'));
   // The same source for another item: its thumbnail exists, so the clip shows it at once.
-  await state(page, () => { Editor.get().project.media.find(item => item.id === 'twin').src = 'assets/lake.mp4'; Editor.refreshMedia(); });
+  await state(page, () => { Editor.replaceMedia(Editor.get().project.media.find(item => item.id === 'twin'), {src: 'assets/lake.mp4'}); Editor.refreshMedia(); });
   assert.equal(await image('v2'), true, 'an existing thumbnail is drawn at once');
   assert.equal(await state(page, () => Editor.get().revision), revision, 'no edit was made');
   console.log('A source set without an edit (a nested preview arriving) gets its timeline thumbnail.');
