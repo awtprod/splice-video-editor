@@ -294,6 +294,13 @@ window.SpliceMulticam = (() => {
     return candidates[0] || null;
   }
 
+  // What an angle tile plays: the angle's src, or nothing while that is an original that must not
+  // play yet (ingest.js: an HDR original or an undecodable picture whose proxy is building).
+  function angleSource(item) {
+    const src = item?.src || '';
+    return src && window.SpliceIngest?.blocks?.(src) ? '' : src;
+  }
+
   function cleanupTileVideos() {
     for (const entry of tileVideos) {
       if (entry.video) {
@@ -356,8 +363,11 @@ window.SpliceMulticam = (() => {
         vid.muted = true;
         vid.playsInline = true;
         vid.preload = 'auto';
-        const src = resolved.item?.src || '';
+        // An angle whose original must not play yet (its proxy is building) shows nothing until
+        // the proxy lands; the sync below points it then.
+        const src = angleSource(resolved.item);
         if (src) vid.src = src;
+        tile.classList.toggle('proxy-waiting', !src && !!resolved.item?.src);
         const badge = document.createElement('span');
         badge.className = 'multicam-badge';
         badge.textContent = `${idx + 1} · ${angle.name || angleMedia?.name || 'Camera ' + (idx + 1)}`;
@@ -396,6 +406,15 @@ window.SpliceMulticam = (() => {
       entry.tile.classList.toggle('out-of-range', !inRange);
       const targetTime = Math.max(0, mcTime - offset + angIn + entry.inShift);
       const vid = entry.video;
+      const current = state.project.media.find(m => m.id === entry.angle.mediaId);
+      const item = current ? window.Editor.resolveClipMedia({ mediaId: current.id, type: current.type }, state.project).item : null;
+      const wanted = angleSource(item);
+      if (wanted !== entry.src) {
+        // A proxy landed (or an original became unplayable): re-point the tile.
+        entry.src = wanted; entry.resolvedItem = item;
+        if (wanted) vid.src = wanted; else { vid.pause(); vid.removeAttribute('src'); vid.load(); }
+        entry.tile.classList.toggle('proxy-waiting', !wanted && !!item?.src);
+      }
       if (!entry.src || !inRange) {
         if (!vid.paused) vid.pause();
         continue;

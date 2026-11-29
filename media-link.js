@@ -112,16 +112,31 @@ window.SpliceLink = (() => {
       const offline = window.Editor?.get().project.media.some(item => item.offline);
       relinkSelected.hidden = relinkFolder.hidden = !offline;
     }
+    // Linking reads metadata only, so it is quick; proxies are built afterwards in the background
+    // (the Media panel shows their progress). Cancel stays available and stops the linking.
+    let running = null;
     async function run(label, action) {
       message.textContent = label;
-      dialog.querySelectorAll('footer button').forEach(b => { b.disabled = true; });
+      dialog.querySelectorAll('footer button').forEach(b => { b.disabled = b !== cancel; });
+      running = new AbortController();
+      const signal = running.signal;
       try {
-        const result = await action();
-        if (result !== false) { dialog.close(); status('Media linked in place'); }
-      } catch (error) { message.textContent = error.message; refresh(); cancel.disabled = false; }
+        const result = await action(signal);
+        if (signal.aborted) return;
+        if (result !== false) {
+          dialog.close();
+          const building = window.SpliceIngest?.pendingCount?.() || 0;
+          status(building ? `Media linked in place · ${building} ${building === 1 ? 'proxy' : 'proxies'} building in the background` : 'Media linked in place');
+        }
+      } catch (error) {
+        if (signal.aborted) return;
+        message.textContent = error.message; refresh();
+      } finally { running = null; }
     }
-    async function linkFolder() {
-      const {files, notice} = await post('/api/media/link', {folder: state.current}, 600000);
+    async function linkFolder(signal) {
+      const {files, notice} = await api('/api/media/link', {method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({folder: state.current, describe: true}),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(600000)])});
       if (notice) window.alert(notice);
       const failed = files.filter(file => file.error);
       const linked = files.filter(file => !file.error);
@@ -129,11 +144,11 @@ window.SpliceLink = (() => {
       if (failed.length) window.alert(failed.length + ' file(s) were skipped:\n' + failed.slice(0, 8).map(f => f.name + ': ' + f.error).join('\n'));
       return linked.map(entry => asFile(entry, true));
     }
-    cancel.onclick = () => dialog.close();
-    importSelected.onclick = () => run('Linking…', () => Editor.addMedia(selected().map(entry => asFile(entry))));
+    cancel.onclick = () => { running?.abort(); dialog.close(); };
+    importSelected.onclick = () => run('Linking…', signal => Editor.addMedia(selected().map(entry => asFile(entry)), {signal}));
     relinkSelected.onclick = () => run('Relinking…', () => Editor.relinkMedia(selected().map(entry => asFile(entry))));
-    importFolder.onclick = () => run('Linking folder…', async () => Editor.addMedia(await linkFolder()));
-    relinkFolder.onclick = () => run('Relinking from folder…', async () => Editor.relinkFolder(await linkFolder()));
+    importFolder.onclick = () => run('Linking folder…', async signal => Editor.addMedia(await linkFolder(signal), {signal}));
+    relinkFolder.onclick = () => run('Relinking from folder…', async signal => Editor.relinkFolder(await linkFolder(signal)));
     dialog.showModal();
     browser.show(null);
     return dialog;

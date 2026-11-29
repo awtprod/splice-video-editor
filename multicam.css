@@ -533,3 +533,9 @@
 .inspector-editorial-actions button:hover {
   background: #303a30;
 }
+/* An angle whose proxy is still building (its original must not play): no picture yet. */
+.multicam-tile.proxy-waiting::after {
+  content: 'Building proxy…';
+  position: absolute; inset: 0; display: grid; place-items: center;
+  color: rgba(255, 255, 255, 0.72); font-size: 12px; pointer-events: none;
+}

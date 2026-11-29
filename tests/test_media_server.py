@@ -56,14 +56,19 @@ def _limit_memory():
     resource.setrlimit(resource.RLIMIT_AS, (4 * 1024 ** 3, 4 * 1024 ** 3))
 
 
+def launch_secret(page):
+    """The page secret from the launch link's response (the only response that carries it)."""
+    return json.loads(re.search(rb'var d=(\{.*?\});', page).group(1))['token']
+
+
 class ServerProcess:
     """``python3 server.py`` with its own data directory, driven like the app."""
 
-    def __init__(self, data):
+    def __init__(self, data, env=None):
         self.data = Path(data)
         self.log = tempfile.TemporaryFile()
         self.process = subprocess.Popen([sys.executable, '-u', 'server.py', '--port', '0'], cwd=ROOT,
-                                        env={**os.environ, 'SPLICE_DATA_DIR': str(self.data)},
+                                        env={**os.environ, 'SPLICE_DATA_DIR': str(self.data), **(env or {})},
                                         stdout=subprocess.PIPE, stderr=self.log,
                                         preexec_fn=_limit_memory if os.name == 'posix' else None)
         line = self.process.stdout.readline().decode().strip()
@@ -73,17 +78,20 @@ class ServerProcess:
             raise RuntimeError('Server did not start: ' + line)
         self.port = int(match.group(1))
         navigate = {'Sec-Fetch-Site': 'none', 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document'}
-        status, headers, _ = self.request('GET', '/?launch=' + match.group(2), auth=False, headers=navigate)
-        assert status == 303, status
-        self.cookie = headers['set-cookie'].split(';', 1)[0]
-        status, headers, page = self.request('GET', '/', token=False, headers=navigate)
+        status, headers, page = self.request('GET', '/?launch=' + match.group(2), auth=False, headers=navigate)
         assert status == 200, status
-        self.token = re.search(rb'name="splice-token" content="([^"]+)"', page).group(1).decode()
+        self.cookie = headers['set-cookie'].split(';', 1)[0]
+        self.token = launch_secret(page)
+        self.launch_headers, self.launch_body = headers, page
 
-    def request(self, method, path, body=None, headers=None, auth=True, token=True, timeout=60):
+    def request(self, method, path, body=None, headers=None, auth=True, token=True, timeout=60, element=False):
+        """``element``: as a <video> or download link does, with no header but a signed URL."""
         connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=timeout)
         try:
             sent = {'Host': f'127.0.0.1:{self.port}'}
+            if element:
+                from server import sign_media_url
+                path, token = sign_media_url(self.token, path), False
             if auth:
                 sent['Cookie'] = self.cookie
                 if token:
@@ -200,14 +208,19 @@ class RequestProof(ServerTestCase):
         self.assertEqual(status, 200)
         self.assertAlmostEqual(info['duration'], 32, delta=1)
 
-    def test_media_elements_read_with_the_cookie_alone(self):
+    def test_media_elements_read_signed_urls(self):
+        # <video> cannot send the header: its URL carries a signature instead. The cookie alone,
+        # which browsers also send to other servers on 127.0.0.1, reads nothing.
+        from server import sign_media_url
         clip = self.outside / 'element.mp4'
         shutil.copy(ROOT / 'assets' / 'ridge.mp4', clip)
         entry = self.link(clip)
         element = {'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-Dest': 'video', 'Range': 'bytes=0-99'}
-        status, _, data = self.server.request('GET', entry['src'], token=False, headers=element)
+        signed = sign_media_url(self.server.token, entry['src'])
+        status, _, data = self.server.request('GET', signed, token=False, headers=element)
         self.assertEqual((status, data), (206, clip.read_bytes()[:100]))
-        self.assertEqual(self.server.request('GET', entry['src'], auth=False, headers=element)[0], 403)
+        self.assertEqual(self.server.request('GET', entry['src'], token=False, headers=element)[0], 403)
+        self.assertEqual(self.server.request('GET', signed, auth=False, headers=element)[0], 403)
 
     def test_legacy_render_route_cannot_bypass_the_export_lock(self):
         project = dict(name='Legacy', width=160, height=90, fps=25, clips=[],
@@ -220,8 +233,9 @@ class RequestProof(ServerTestCase):
             navigate = {'Sec-Fetch-Site': 'none', 'Sec-Fetch-Mode': 'navigate'}
             self.assertEqual(server.get('/', navigate)[:2], (403, None))
             self.assertEqual(server.get('/?launch=wrong', navigate)[:2], (403, None))
-            status, cookie, _ = server.get('/?launch=launch-secret', navigate)
-            self.assertEqual(status, 303)
+            status, cookie, page = server.get('/?launch=launch-secret', navigate)
+            self.assertEqual(status, 200)
+            self.assertEqual(launch_secret(page), server.server.page_token)
             self.assertIn('HttpOnly', cookie)
             self.assertIn('SameSite=Strict', cookie)
             self.assertEqual(server.get('/?launch=launch-secret', navigate)[:2], (403, None))
@@ -238,16 +252,17 @@ class RequestProof(ServerTestCase):
                 status, cookie, page = server.get('/', headers)
                 self.assertEqual((status, cookie), (403, None), headers)
                 self.assertIn(b'launch', page)
-                self.assertNotIn(b'splice-token', page)
+                self.assertNotIn(server.server.page_token.encode(), page)
 
     def test_launch_works_without_sec_fetch_headers(self):
         # Safari < 16.4 and Firefox < 90 send no Sec-Fetch headers.
         with InProcessServer('old-browser') as server:
-            status, cookie, _ = server.get('/?launch=old-browser', {})
-            self.assertEqual(status, 303)
+            status, cookie, page = server.get('/?launch=old-browser', {})
+            self.assertEqual(status, 200)
+            self.assertEqual(launch_secret(page), server.server.page_token)
             status, _, page = server.get('/', {'Cookie': cookie.split(';')[0]})
             self.assertEqual(status, 200)
-            self.assertIn(b'splice-token', page)
+            self.assertNotIn(server.server.page_token.encode(), page)  # the static shell only
 
     def test_cross_site_launch_continues_as_a_same_origin_navigation(self):
         # The desktop launcher opens a local file that forwards to the link.
@@ -256,7 +271,7 @@ class RequestProof(ServerTestCase):
             self.assertEqual(status, 200)
             self.assertIn('SameSite=Strict', cookie)
             self.assertIn(b'location.replace("/")', page)
-            self.assertNotIn(b'splice-token', page)
+            self.assertEqual(launch_secret(page), server.server.page_token)
 
     def test_desktop_launcher_keeps_the_link_off_the_command_line(self):
         from splice_app import write_launcher
@@ -324,7 +339,7 @@ class RequestProof(ServerTestCase):
             (managed / name).write_bytes(b'<html><script>alert(1)</script>')
         for name, expected in (('page.html', 'application/octet-stream'), ('image.svg', 'application/octet-stream'),
                                ('notes.txt', 'application/octet-stream'), ('clip.mp4', 'video/mp4')):
-            status, headers, _ = self.server.request('GET', f'/media/{"d" * 32}/{name}', token=False)
+            status, headers, _ = self.server.request('GET', f'/media/{"d" * 32}/{name}', element=True)
             self.assertEqual((status, headers['content-type']), (200, expected), name)
             self.assertEqual(headers['x-content-type-options'], 'nosniff')
 
@@ -333,7 +348,10 @@ class RequestProof(ServerTestCase):
         for path in (f'/api/files/api/exports/{fake}/file?path=%2F', f'/api/media/cache/api/exports/{fake}/preview',
                      f'/api/exports/{fake}/file/x'):
             self.assertEqual(self.server.request('GET', path, token=False)[0], 403, path)
-        self.assertEqual(self.server.request('GET', f'/api/exports/{fake}/file', token=False)[0], 404)
+            self.assertEqual(self.server.request('GET', path, element=True)[0], 403, path)
+        # The element routes need the signature (or the header): the cookie alone reads nothing.
+        self.assertEqual(self.server.request('GET', f'/api/exports/{fake}/file', token=False)[0], 403)
+        self.assertEqual(self.server.request('GET', f'/api/exports/{fake}/file', element=True)[0], 404)
 
 
 class Relaunch(unittest.TestCase):
@@ -358,7 +376,7 @@ class Relaunch(unittest.TestCase):
             status, _, page = server.get('/', {**self.navigate, 'Sec-Fetch-Site': 'same-origin',
                                                'Cookie': cookie.split(';')[0]})
             self.assertEqual(status, 200)
-            self.assertIn(b'splice-token', page)
+            self.assertIn(b'splice-auth.js', page)
             self.assertEqual(server.get('/?launch=held-open', self.navigate)[:2], (403, None))
         self.assertEqual(calls, [1])
         self.assertEqual(captured.getvalue().count('launch callback failed'), 1)
@@ -489,19 +507,19 @@ class Relaunch(unittest.TestCase):
         os.close(terminal)
         first = self.line(process)
         status, cookie = self.launch(first)
-        self.assertEqual(status, 303)
+        self.assertEqual(status, 200)
         # The browser restarted: its session cookie is gone and the printed link is spent.
         self.assertEqual(self.launch(first)[0], 403)
         os.write(controller, b'\n')  # Enter on the server's terminal.
         second = self.line(process)
         self.assertNotEqual(second, first)
-        self.assertEqual(self.launch(second)[0], 303)
+        self.assertEqual(self.launch(second)[0], 200)
         self.assertEqual(self.launch(second)[0], 403, 'the new link works once too')
         process.send_signal(signal.SIGUSR1)
         third = self.line(process)
         self.assertEqual(self.launch(first)[0], 403)
         status, again = self.launch(third)
-        self.assertEqual(status, 303)
+        self.assertEqual(status, 200)
         self.assertEqual(again.split(';')[0], cookie.split(';')[0], 'windows already open keep their session')
         self.assertEqual(process.poll(), None)
 
@@ -512,7 +530,7 @@ class Relaunch(unittest.TestCase):
         process.stdin.write(b'\n' * 50)
         process.stdin.flush()
         self.assertIsNone(self.line(process, timeout=1.5), 'a pipe on stdin printed a new link')
-        self.assertEqual(self.launch(first)[0], 303)
+        self.assertEqual(self.launch(first)[0], 200)
         process.stdin.close()
 
     @unittest.skipUnless(sys.platform.startswith('linux'), 'job control on a pseudo-terminal; process state from /proc')
@@ -601,14 +619,14 @@ for command in commands:
         os.write(controller, b'\n')  # Enter typed while the server runs in the background
         self.assertIsNone(line(2), 'a background job does not read the terminal')
         self.assertNotEqual(state()[0], 'T', 'the kernel stopped the background server')
-        self.assertEqual(self.launch(first)[0], 303, 'the background server answers')
+        self.assertEqual(self.launch(first)[0], 200, 'the background server answers')
         command('fg')
         second = line(5)  # the Enter queued while in the background is read once in front
         self.assertIsNotNone(second, 'fg brought the console back')
         self.assertNotEqual(second, first)
         os.write(controller, b'\n')
         third = line(5)
-        self.assertEqual(self.launch(third)[0], 303, 'Enter in the foreground mints a link')
+        self.assertEqual(self.launch(third)[0], 200, 'Enter in the foreground mints a link')
         self.assertEqual(self.launch(second)[0], 403)
         command('stop')  # Ctrl-Z
         self.assertEqual(state()[0], 'T')
@@ -622,7 +640,7 @@ for command in commands:
         self.assertLess(later - ticks, 50, 'the background reader must not spin')
         os.kill(server_pid, signal.SIGUSR1)
         fourth = line(5)
-        self.assertEqual(self.launch(fourth)[0], 303, 'USR1 still works in the background')
+        self.assertEqual(self.launch(fourth)[0], 200, 'USR1 still works in the background')
         self.assertIsNone(wrapper.poll())
 
     def test_no_request_can_produce_a_fresh_link(self):
@@ -630,7 +648,7 @@ for command in commands:
         import server as server_module
         process = self.start(subprocess.DEVNULL)
         first = self.line(process)
-        self.assertEqual(self.launch(first)[0], 303)
+        self.assertEqual(self.launch(first)[0], 200)
         port = int(first.split(':')[2].split('/')[0])
         probes = [('GET', '/?launch='), ('GET', '/?launch=new'), ('GET', '/?relaunch=1'), ('GET', '/api/launch'),
                   ('POST', '/api/launch'), ('POST', '/api/relaunch'), ('POST', '/'), ('GET', '/index.html?launch=1')]
@@ -668,7 +686,7 @@ class LinkInPlace(ServerTestCase):
         self.assertEqual(entry['sourcePath'], str(clip.resolve()))
         self.assertRegex(entry['src'], r'^/media/linked/[a-f0-9]{32}/A001%20take%201\.mov$')
         self.assertEqual(self.media_bytes(), before, 'linking must not copy the original')
-        status, _, data = self.server.request('GET', entry['src'], token=False)
+        status, _, data = self.server.request('GET', entry['src'], element=True)
         self.assertEqual((status, data), (200, clip.read_bytes()))
         status, info = self.server.json('GET', '/api/media/info?src=' + quote(entry['src']))
         self.assertEqual(status, 200, info)
@@ -695,7 +713,7 @@ class LinkInPlace(ServerTestCase):
                 break
             time.sleep(.25)
         self.assertEqual(state['state'], 'complete', state)
-        status, _, movie = self.server.request('GET', f'/api/exports/{job["id"]}/file', token=False)
+        status, _, movie = self.server.request('GET', f'/api/exports/{job["id"]}/file', element=True)
         self.assertEqual(status, 200)
         self.assertGreater(len(movie), 1000)
         self.assertEqual(self.media_bytes(), before, 'exporting a linked source must not copy it either')
@@ -704,17 +722,17 @@ class LinkInPlace(ServerTestCase):
         clip = self.outside / 'moving.wav'
         ffmpeg('-f', 'lavfi', '-i', 'sine=440:sample_rate=48000:d=1', clip)
         entry = self.link(clip)
-        self.assertEqual(self.server.request('HEAD', entry['src'], token=False)[0], 200)
+        self.assertEqual(self.server.request('HEAD', entry['src'], element=True)[0], 200)
         moved = self.outside / 'archive'
         moved.mkdir()
         clip.rename(moved / clip.name)
-        self.assertEqual(self.server.request('HEAD', entry['src'], token=False)[0], 404)
+        self.assertEqual(self.server.request('HEAD', entry['src'], element=True)[0], 404)
         status, info = self.server.json('GET', '/api/media/info?src=' + quote(entry['src']))
         self.assertEqual(status, 422)
         self.assertIn('offline', info['error'])
         relinked = self.link(moved / clip.name)
         self.assertEqual(relinked['fingerprint'], entry['fingerprint'])
-        self.assertEqual(self.server.request('HEAD', relinked['src'], token=False)[0], 200)
+        self.assertEqual(self.server.request('HEAD', relinked['src'], element=True)[0], 200)
         # A changed file is offline too until the user confirms it.
         with (moved / clip.name).open('ab') as sink:
             sink.write(b'\0' * 4096)
@@ -757,7 +775,7 @@ class LinkInPlace(ServerTestCase):
         self.assertEqual(status, 200, data)
         status, info = self.server.json('GET', '/api/media/info?src=' + quote(data['src']))
         self.assertEqual((status, info['type'], info['proxyRecommended']), (200, 'video', True))
-        self.assertEqual(self.server.request('HEAD', data['src'], token=False)[0], 200)
+        self.assertEqual(self.server.request('HEAD', data['src'], element=True)[0], 200)
         status, data = self.server.json('POST', '/api/media/upload?name=A001.braw', b'\0' * 1024)
         self.assertEqual(status, 400)
         self.assertIn('camera RAW', data['error'])
@@ -1471,12 +1489,12 @@ class CacheRoutes(ServerTestCase):
         status, result = self.server.json('POST', '/api/media/cache/prune', {'referenced': []})
         self.assertEqual(status, 200)
         self.assertNotIn(identifier, result['deleted'])
-        self.assertEqual(self.server.request('HEAD', data['src'], token=False)[0], 200)
+        self.assertEqual(self.server.request('HEAD', data['src'], element=True)[0], 200)
         status, _ = self.server.json('POST', '/api/media/cache/delete', {'ids': [identifier]})
         self.assertEqual(status, 400)
         status, result = self.server.json('POST', '/api/media/cache/delete', {'ids': [identifier], 'confirm': True})
         self.assertEqual((status, result['deleted']), (200, [identifier]))
-        self.assertEqual(self.server.request('HEAD', data['src'], token=False)[0], 404)
+        self.assertEqual(self.server.request('HEAD', data['src'], element=True)[0], 404)
 
     def test_links_can_be_forgotten(self):
         clip = self.outside / 'forget-me.wav'
@@ -1487,7 +1505,7 @@ class CacheRoutes(ServerTestCase):
         self.assertIn(identifier, [link['id'] for link in report['links']])
         status, result = self.server.json('POST', '/api/media/links/forget', {'ids': [identifier]})
         self.assertEqual((status, result['forgotten']), (200, 1))
-        self.assertEqual(self.server.request('HEAD', entry['src'], token=False)[0], 404)
+        self.assertEqual(self.server.request('HEAD', entry['src'], element=True)[0], 404)
         self.assertTrue(clip.exists())
 
 

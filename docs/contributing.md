@@ -25,6 +25,7 @@ Start Splice in one of two ways:
 | `SPLICE_TEMP_DIR` | Render scratch folder. Default: `render-work` in the data folder. |
 | `SPLICE_EXPORT_DIR` | Default render-queue output folder. Default: `Exports` in the data folder. |
 | `SPLICE_EXPORT_STALL_SECONDS` | Stop an export when FFmpeg makes no progress for this long (1–86400; default 300). |
+| `SPLICE_MEDIA_URL_TTL` | Seconds a signed media URL stays valid (5–604800; default 43200). The page re-signs URLs as they age, and reloads an element whose URL expired. |
 | `SPLICE_BROWSER` | Browser for `./splice` / `splice_app.py`. |
 | `SPLICE_BRAW_SDK`, `SPLICE_REDLINE`, `SPLICE_ARRI_CMD`, `SPLICE_LIBRAW`, `SPLICE_CRM_CMD`, `SPLICE_NRAW_CMD`, `SPLICE_XOCN_CMD`, `SPLICE_RAW_DECODERS` | Camera RAW decoders; see [Camera RAW](camera-raw.md#setting-up-vendor-decoders). |
 | `SPLICE_CHROME` | Chrome or Chromium for the browser tests, if it is not in a standard location. |

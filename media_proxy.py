@@ -257,6 +257,32 @@ def _color(value):
     return value if isinstance(value, str) and value not in ('unknown', 'unspecified', 'reserved') else None
 
 
+# What Chromium (Chrome, Edge, the desktop window) decodes from a file as it is, measured with
+# two-second test clips (docs/editing.md, "Proxies"): H.264 8-bit 4:2:0, VP8, VP9 and AV1 in
+# MP4, QuickTime MOV and WebM, with AAC, MP3, Opus, Vorbis, FLAC or linear PCM sound. MOV is the
+# camera container (Canon, Sony, Panasonic, iPhone, DJI); its PCM is big- or little-endian.
+# Not decoded: MXF, MPEG-TS/AVCHD (.mts), AVI, ProRes and DNxHD (silent black picture), ALAC, and
+# HEVC except where the platform has a hardware decoder (the editor checks that itself). H.264
+# 10-bit and 4:2:2 decode in current Chrome only, so they get a proxy.
+BROWSER_CONTAINERS = frozenset({'.mp4', '.m4v', '.m4a', '.mov', '.webm', '.wav', '.mp3', '.ogg', '.oga', '.opus',
+                                '.flac', '.aac'})
+BROWSER_VIDEO = frozenset({'h264', 'vp8', 'vp9', 'av1'})
+BROWSER_H264_PIXELS = frozenset({'yuv420p', 'yuvj420p'})
+BROWSER_AUDIO = frozenset({'aac', 'mp3', 'opus', 'vorbis', 'flac', 'pcm_s16le', 'pcm_s24le', 'pcm_s16be', 'pcm_s24be',
+                           'pcm_f32le', 'pcm_u8'})
+
+
+def browser_playback(suffix, vcodec, pixel_format, acodec, still=False):
+    """``{'picture': bool, 'sound': bool}``: whether Chromium decodes each part of an original in a
+    <video> element. A file with no picture (or no sound) has nothing of that part to decode."""
+    container = str(suffix).lower() in BROWSER_CONTAINERS
+    # A still is played as a short looping video proxy, never as the image file itself.
+    picture = not still and (vcodec is None or (container and vcodec in BROWSER_VIDEO and
+                                                (vcodec != 'h264' or pixel_format in BROWSER_H264_PIXELS)))
+    sound = acodec is None or (container and acodec in BROWSER_AUDIO)
+    return {'picture': bool(picture), 'sound': bool(sound)}
+
+
 @lru_cache(maxsize=512)
 def _describe_file(path, size, modified):
     path = Path(path)
@@ -306,9 +332,7 @@ def _describe_file(path, size, modified):
             break
     vcodec, acodec = video.get('codec_name'), audio.get('codec_name')
     width, height = video.get('width'), video.get('height')
-    native_video = not video or vcodec in ('h264','vp8','vp9','av1')
-    native_audio = not audio or acodec in ('aac','mp3','opus','vorbis','flac','pcm_s16le','pcm_s24le','pcm_f32le')
-    native_container = path.suffix.lower() in ('.mp4','.m4v','.m4a','.webm','.wav','.mp3','.ogg','.flac','.aac')
+    playable = browser_playback(path.suffix, vcodec, video.get('pix_fmt'), acodec, still)
     hdr = video.get('color_transfer') in HDR_TRANSFERS
     uhd_long_gop = vcodec in LONG_GOP and isinstance(width, int) and isinstance(height, int) and max(width, height) >= 3840
     return dict(type='video' if video else 'audio', duration=duration, width=width, height=height, hdr=hdr,
@@ -328,15 +352,18 @@ def _describe_file(path, size, modified):
                 pixelFormat=video.get('pix_fmt'), colorPrimaries=_color(video.get('color_primaries')),
                 colorTransfer=_color(video.get('color_transfer')), colorSpace=_color(video.get('color_space')),
                 colorRange=_color(video.get('color_range')), rotation=_rotation(video) if video else 0,
+                # Whether Chromium plays the original as it is (picture and sound), and its sound alone.
+                # Until a proxy exists the editor plays the original when it can.
+                browserPlayable=playable['picture'] and playable['sound'], browserAudio=playable['sound'],
                 proxyRecommended=hdr or vfr or uhd_long_gop or len(audio_streams)>1 or
-                not (native_video and native_audio and native_container))
+                not (playable['picture'] and playable['sound']))
 
 
 def describe_path(path):
     path = Path(path)
     raw_format = raw_decode.detect_raw_format(path)
     if raw_format and raw_format != 'prores_raw':
-        return {**raw_decode.probe_raw(path), 'sourcePath': str(path)}
+        return {**raw_decode.probe_raw(path), 'browserPlayable': False, 'browserAudio': False, 'sourcePath': str(path)}
     stat = path.stat()
     described = _describe_file(str(path), stat.st_size, stat.st_mtime_ns)
     if raw_format == 'prores_raw':
@@ -397,7 +424,10 @@ def _source_audio_map(channels, selection, duration):
     return ['-map',f'0:a:{chosen[0]}' if chosen else '0:a:0?']
 
 
-def proxy(src, seek_optimized=False, audio_stream=None, grading_data=False, raw_settings=None):
+def proxy_plan(src, seek_optimized=False, audio_stream=None, grading_data=False, raw_settings=None, threads=2):
+    """Where a source's proxy goes and how to make it, without making it. ``command(out)`` is the
+    FFmpeg command writing the proxy to ``out`` (None for camera RAW, decoded by raw_decode).
+    Shared by proxy() (on request) and proxy_jobs (the background ingest queue)."""
     original = _media_path(src)
     info = describe(src)
     if grading_data and not info['hdr']:
@@ -426,6 +456,57 @@ def proxy(src, seek_optimized=False, audio_stream=None, grading_data=False, raw_
     directory = MEDIA_ROOT / key[:32]
     video = info['type']=='video'
     target = directory / ('edit.webm' if alpha else 'grade.mp4' if grading_data else 'seek.mp4' if seek_optimized else 'edit.mp4' if video else 'edit.m4a')
+    threads = str(max(1, int(threads)))
+
+    def command(out, progress=False):
+        cmd = ['ffmpeg','-nostdin','-v','error','-y','-threads',threads,'-filter_threads','1','-filter_complex_threads',threads,'-protocol_whitelist','file']
+        if progress:
+            cmd += ['-progress','pipe:1','-nostats']
+        if info['still']:
+            cmd += ['-f','image2','-loop','1','-framerate','25']
+        cmd += ['-i',str(original)]
+        if video:
+            width,height = (960,540) if seek_optimized else (1280,720)
+            fit = f"scale=w='min({width},iw)':h='min({height},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"
+            picture = fit
+            if grading_data:
+                picture += ','+HDR_GRADE_DATA
+            elif info['hdr']:
+                picture = HDR_TO_REC709+','+fit
+            cmd += ['-map','0:V:0','-vf',picture]
+            if alpha:
+                cmd += ['-c:v','libvpx-vp9','-threads',threads,'-deadline','realtime','-cpu-used','5',
+                        '-b:v','0','-crf','18','-auto-alt-ref','0','-pix_fmt','yuva420p']
+            elif grading_data:
+                cmd += ['-c:v','libx264rgb','-threads',threads,'-preset','veryfast','-crf','10','-maxrate','4M','-bufsize','8M',
+                        '-g','1' if seek_optimized else '24','-pix_fmt','rgb24',
+                        '-colorspace','rgb','-color_range','pc','-color_primaries','bt709','-color_trc','bt709']
+            else:
+                cmd += ['-c:v','libx264','-threads',threads,'-preset','veryfast',
+                        '-crf','22' if seek_optimized else '19','-maxrate','4M','-bufsize','8M',
+                        '-g','1' if seek_optimized else '24','-pix_fmt','yuv420p']
+            if info['hdr'] and not grading_data:
+                cmd += ['-bsf:v',AVC_REC709,'-color_primaries','bt709','-color_trc','bt709','-colorspace','bt709']
+        else:
+            cmd += ['-vn']
+        cmd += ['-t',str(info['duration'])]
+        if alpha:
+            cmd += ['-an']
+        else:
+            cmd += audio_map + ['-c:a','aac','-b:a','160k','-ac',str(min(2,max(1,info['audioChannels']))),'-movflags','+faststart']
+        cmd.append(str(out))
+        return cmd
+
+    return dict(original=original, info=info, key=key, directory=directory, target=target, video=video,
+                raw=raw_effective if is_raw else None, command=None if is_raw else command,
+                free_needed=512 * 1024**2 + info['duration'] * (525000 if video else 24000),
+                timeout=min(3600,max(60,info['duration']*3)), seek_optimized=seek_optimized,
+                audio_stream=audio_stream)
+
+
+def proxy(src, seek_optimized=False, audio_stream=None, grading_data=False, raw_settings=None):
+    plan = proxy_plan(src, seek_optimized, audio_stream, grading_data, raw_settings)
+    original, info, key, directory, target = (plan[k] for k in ('original', 'info', 'key', 'directory', 'target'))
     if target.is_file():
         return _playback_url(target)
     if not _encoders.acquire(timeout=5):
@@ -436,50 +517,16 @@ def proxy(src, seek_optimized=False, audio_stream=None, grading_data=False, raw_
                 return _playback_url(target)
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
             mark(directory, 'derived')
-            if shutil.disk_usage(directory).free < 512 * 1024**2 + info['duration'] * (525000 if video else 24000):
+            if shutil.disk_usage(directory).free < plan['free_needed']:
                 raise ValueError('Insufficient free space for an edit proxy')
             with tempfile.TemporaryDirectory(dir=directory,prefix='.proxy-') as staging:
                 out = Path(staging) / target.name
-                if is_raw:
-                    raw_decode.decode_to_proxy(original, out, raw_effective, info=info,
+                if plan['raw'] is not None:
+                    raw_decode.decode_to_proxy(original, out, plan['raw'], info=info,
                                                seek_optimized=seek_optimized, audio_stream=audio_stream)
                     os.link(out, target)
                     return _playback_url(target)
-                cmd = ['ffmpeg','-nostdin','-v','error','-y','-threads','2','-filter_threads','1','-filter_complex_threads','2','-protocol_whitelist','file']
-                if info['still']:
-                    cmd += ['-f','image2','-loop','1','-framerate','25']
-                cmd += ['-i',str(original)]
-                if video:
-                    width,height = (960,540) if seek_optimized else (1280,720)
-                    fit = f"scale=w='min({width},iw)':h='min({height},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"
-                    picture = fit
-                    if grading_data:
-                        picture += ','+HDR_GRADE_DATA
-                    elif info['hdr']:
-                        picture = HDR_TO_REC709+','+fit
-                    cmd += ['-map','0:V:0','-vf',picture]
-                    if alpha:
-                        cmd += ['-c:v','libvpx-vp9','-threads','2','-deadline','realtime','-cpu-used','5',
-                                '-b:v','0','-crf','18','-auto-alt-ref','0','-pix_fmt','yuva420p']
-                    elif grading_data:
-                        cmd += ['-c:v','libx264rgb','-threads','2','-preset','veryfast','-crf','10','-maxrate','4M','-bufsize','8M',
-                                '-g','1' if seek_optimized else '24','-pix_fmt','rgb24',
-                                '-colorspace','rgb','-color_range','pc','-color_primaries','bt709','-color_trc','bt709']
-                    else:
-                        cmd += ['-c:v','libx264','-threads','2','-preset','veryfast',
-                                '-crf','22' if seek_optimized else '19','-maxrate','4M','-bufsize','8M',
-                                '-g','1' if seek_optimized else '24','-pix_fmt','yuv420p']
-                    if info['hdr'] and not grading_data:
-                        cmd += ['-bsf:v',AVC_REC709,'-color_primaries','bt709','-color_trc','bt709','-colorspace','bt709']
-                else:
-                    cmd += ['-vn']
-                cmd += ['-t',str(info['duration'])]
-                if alpha:
-                    cmd += ['-an']
-                else:
-                    cmd += audio_map + ['-c:a','aac','-b:a','160k','-ac',str(min(2,max(1,info['audioChannels']))),'-movflags','+faststart']
-                cmd.append(str(out))
-                completed = run_bounded(cmd,timeout=min(3600,max(60,info['duration']*3)),max_output=SCAN_LIMIT)
+                completed = run_bounded(plan['command'](out),timeout=plan['timeout'],max_output=SCAN_LIMIT)
                 if completed.returncode:
                     raise ValueError('Proxy creation failed for '+original.name+': '+completed.stderr.decode(errors='replace')[-400:])
                 os.link(out,target)

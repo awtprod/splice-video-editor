@@ -95,16 +95,6 @@ window.SpliceMedia = (() => {
   // A picked original stays where it is. Picker entries look like Files to
   // the editor (name, webkitRelativePath) and carry the absolute path.
   let noticeShown = false;
-  async function link(file) {
-    if (file.spliceLinked) return file.spliceLinked;
-    const response = await fetch('/api/media/link', {method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({paths:[file.splicePath]}),signal:AbortSignal.timeout(120000)});
-    const result = await response.json();
-    const entry = result.files?.[0];
-    if (result.notice && !noticeShown) { noticeShown = true; window.alert(result.notice); }
-    if (!response.ok || !entry || entry.error || !localMedia(entry.src)) throw Error(entry?.error || result.error || 'Could not link '+file.name+'.');
-    return entry;
-  }
   async function exists(src) {
     if (!localMedia(src) && !bundled(src)) return false;
     return (await fetch(src,{method:'HEAD',cache:'no-store',signal:AbortSignal.timeout(15000)})).ok;
@@ -190,13 +180,52 @@ window.SpliceMedia = (() => {
     });
     return job;
   }
+  // Metadata only: a linked original is usable at once. When it needs an edit proxy, the item
+  // keeps the original as its source with proxyPending set; the background ingest queue builds the
+  // proxy (ingest.js) and swaps it in. Camera RAW still decodes its proxy here.
+  function mediaItem(info, originalSrc, file, linked) {
+    const base={...info,src:originalSrc,originalSrc,name:file.name,path:linked?linked.sourcePath:file.name,linked:!!linked,
+                sourceFingerprint:linked?.fingerprint,offline:false,seekOptimized:false,audioStream:null};
+    if (info.proxyRecommended && !info.raw) base.proxyPending=true;
+    return window.SpliceIngest?.prepare?.(base) ?? base;
+  }
+  async function finish(entry) {
+    if (!entry.raw || !entry.proxyRecommended) return entry;
+    return {...entry, src: await makeProxy(entry.originalSrc)};
+  }
+  // Every picked original in one request (linked and probed in parallel on the server); files
+  // handed over as bytes are uploaded one at a time. Resolves in the order given, or throws the
+  // first file's error.
+  async function importMany(files, signal) {
+    files=Array.from(files);
+    const pick=files.filter(file=>typeof file.splicePath==='string' && !file.spliceLinked?.info);
+    const linked=new Map();
+    for (let start=0; start<pick.length; start+=500) {
+      const batch=pick.slice(start,start+500);
+      const response=await fetch('/api/media/link',{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({paths:batch.map(file=>file.splicePath),describe:true}),
+        signal:signal?AbortSignal.any([signal,AbortSignal.timeout(600000)]):AbortSignal.timeout(600000)});
+      const result=await response.json();
+      if (result.notice && !noticeShown) { noticeShown = true; window.alert(result.notice); }
+      if (!response.ok) throw Error(result.error || 'Could not link the selected files.');
+      batch.forEach((file,index)=>linked.set(file,result.files?.[index]));
+    }
+    const out=[];
+    for (const file of files) {
+      let entry=file.spliceLinked?.info ? file.spliceLinked : linked.get(file);
+      if (typeof file.splicePath==='string') {
+        if (!entry && file.spliceLinked) entry={...file.spliceLinked, info: await probe(file.spliceLinked.src)};
+        if (!entry || entry.error || !localMedia(entry.src) || !entry.info) throw Error(entry?.error || 'Could not link '+file.name+'.');
+        out.push(await finish(mediaItem(entry.info,entry.src,file,entry)));
+      } else {
+        const originalSrc=await upload(file);
+        out.push(await finish(mediaItem(await probe(originalSrc),originalSrc,file,null)));
+      }
+    }
+    return out;
+  }
   async function importFile(file) {
-    const linked=typeof file.splicePath==='string'?await link(file):null;
-    const originalSrc=linked?linked.src:await upload(file);
-    const info=await probe(originalSrc);
-    const src=info.proxyRecommended?await makeProxy(originalSrc):originalSrc;
-    return {...info,src,originalSrc,name:file.name,path:linked?linked.sourcePath:file.name,linked:!!linked,
-            sourceFingerprint:linked?.fingerprint,offline:false,seekOptimized:false,audioStream:null};
+    return (await importMany([file]))[0];
   }
   const isNestedItem = (item) =>
     Boolean(item?.nestedProject) || Number.isInteger(item?.nestedSequence) ||
@@ -237,8 +266,13 @@ window.SpliceMedia = (() => {
   }
   async function restoreSource(item, original) {
     const metadata=await probe(original);
-    const src=metadata.proxyRecommended||item.seekOptimized?await makeProxy(original,item.seekOptimized===true,item.audioStream??null):original;
+    // A missing edit proxy is rebuilt by the background queue (the original plays meanwhile);
+    // seek proxies and camera RAW decodes are made here, as before.
+    const now=item.seekOptimized || (metadata.raw && metadata.proxyRecommended);
+    const src=now?await makeProxy(original,item.seekOptimized===true,item.audioStream??null):original;
     Object.assign(item,metadata,{src,originalSrc:original});
+    if (!now && metadata.proxyRecommended) { item.proxyPending=true; window.SpliceIngest?.prepare?.(item); }
+    else delete item.proxyPending;
   }
   function needsSourceProbe(item) {
     return !Number.isInteger(item.audioStreams) || !Array.isArray(item.audioStreamDetails) || (item.audioStreams>1 && !Array.isArray(item.audioStreamChannels)) ||
@@ -380,5 +414,5 @@ window.SpliceMedia = (() => {
     }
     return copy;
   }
-  return { importFile, remember, rememberMany, makeProxy, makeRawProxy, prepareNested, invalidateNested, preparePreview, prepareRawPreview, hdrPreviewStatus, rawPreviewStatus, restore, matches, matchFolder, forPremiere };
+  return { importFile, importMany, localMedia, remember, rememberMany, makeProxy, makeRawProxy, prepareNested, invalidateNested, preparePreview, prepareRawPreview, hdrPreviewStatus, rawPreviewStatus, restore, matches, matchFolder, forPremiere };
 })();

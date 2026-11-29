@@ -129,6 +129,7 @@
   const thumbOf = (media) => media?.thumb || generatedThumbs.get(media?.src) || "";
   function makeThumb(media) {
     if (thumbOf(media) || !media.src || media.type !== "video" || thumbPending.has(media.id) || thumbPending.size>=3) return;
+    if (window.SpliceIngest?.blocks?.(media.src)) return;  // an original that must not play: its proxy's picture comes later
     thumbPending.add(media.id);
     const video = document.createElement("video");
     video.muted = true;

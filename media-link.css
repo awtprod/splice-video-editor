@@ -17,3 +17,28 @@
 .splice-cache table{width:100%;border-collapse:collapse;font-size:12px;margin-top:12px}
 .splice-cache td{padding:4px 8px;border-top:1px solid #353f35}
 .splice-cache td:last-child{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+
+/* Background ingest (ingest.js): proxy badges on media cards, the monitor notice, the queue. */
+.proxy-bar{display:block;height:3px;border-radius:2px;background:linear-gradient(90deg,#9fd36a var(--progress,0%),#3a4439 var(--progress,0%))}
+.proxy-badge{position:absolute;left:4px;right:4px;bottom:4px;display:grid;grid-template-columns:1fr auto;align-items:center;gap:2px 6px;
+  padding:3px 6px;border-radius:4px;background:rgba(16,17,18,.86);color:#e8efe2;font-size:11px;line-height:1.2;z-index:2}
+.media-row .proxy-badge{position:static;display:inline-grid;margin-left:8px;min-width:120px}
+.proxy-badge .proxy-bar{grid-column:1/-1}
+.proxy-badge[data-state=failed]{background:rgba(92,28,24,.92)}
+.proxy-badge[data-state=cancelled]{background:rgba(60,60,60,.9)}
+.proxy-action{cursor:pointer;padding:0 4px;border-radius:3px;font-weight:600}
+.proxy-action:hover,.proxy-action:focus-visible{background:#435142;outline:none}
+.proxy-placeholder{position:absolute;inset:0;display:grid;place-content:center;gap:8px;padding:24px;text-align:center;
+  background:#141615;color:#e8efe2;z-index:3}
+.proxy-placeholder[hidden]{display:none}
+.proxy-placeholder .proxy-bar{width:min(320px,60vw);justify-self:center;height:4px}
+.proxy-placeholder small{color:#9aa898;max-width:46ch}
+#proxy-queue.proxy-failed{color:#ffb4a8}
+#proxy-queue[hidden]{display:none}
+.splice-proxies{width:min(720px,94vw)}
+.proxy-list{list-style:none;margin:10px 0;padding:0;max-height:52vh;overflow:auto}
+.proxy-row{display:grid;grid-template-columns:minmax(0,1fr) 120px minmax(90px,auto) auto;gap:10px;align-items:center;padding:5px 4px;border-top:1px solid #353f35;font-size:12px}
+.proxy-row .proxy-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.proxy-row[data-state=failed] .proxy-state{color:#ffb4a8}
+.proxy-setting{display:flex;gap:8px;align-items:center;font-size:12px}
+.proxy-setting input{width:64px}

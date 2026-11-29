@@ -59,12 +59,29 @@ def _orphan_guard():
     def watch():
         from multiprocessing.connection import wait
         wait([parent.sentinel])
+        _kill_own_tree()
+    threading.Thread(target=watch, daemon=True, name='splice-orphan-guard').start()
+
+
+def _kill_own_tree():
+    """Kill this worker and everything it started (its process group; on Windows its tree)."""
+    try:
         if os.name == 'nt':
             taskkill = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'taskkill.exe'
             splice_platform.run([str(taskkill), '/PID', str(os.getpid()), '/T', '/F'], capture_output=True, timeout=10)
         else:
             os.killpg(0, signal.SIGKILL)
-    threading.Thread(target=watch, daemon=True, name='splice-orphan-guard').start()
+    finally:
+        os._exit(1)
+
+
+def _tell(connection, message):
+    """Send to the server. The pipe fails only once the server is gone (killed, crashed): then end
+    everything this worker started at once, rather than racing the orphan guard to the exit."""
+    try:
+        connection.send(message)
+    except (OSError, EOFError):
+        _kill_own_tree()
 
 
 def _worker(project, options, output, progress, beat, cancelled, connection, nested_prefix=None):
@@ -75,7 +92,7 @@ def _worker(project, options, output, progress, beat, cancelled, connection, nes
     if os.name != 'nt':
         os.setsid()
     _orphan_guard()
-    connection.send(('ready', os.name != 'nt'))
+    _tell(connection, ('ready', os.name != 'nt'))
     try:
         from render_movie import NESTED_PREFIX, render_to_file
 
@@ -94,9 +111,9 @@ def _worker(project, options, output, progress, beat, cancelled, connection, nes
             # this process.
             render_to_file(project, output, options=options, progress=advance, cancelled=cancelled, heartbeat=alive,
                            work_directory=Path(output).parent, report=report, nested_prefix=nested_prefix or NESTED_PREFIX)
-        connection.send(('done', {'warnings': list(dict.fromkeys(str(note.message) for note in notices)), 'report': report}))
+        _tell(connection, ('done', {'warnings': list(dict.fromkeys(str(note.message) for note in notices)), 'report': report}))
     except Exception as error:
-        connection.send(('error', str(error)))
+        _tell(connection, ('error', str(error)))
     finally:
         connection.close()
 

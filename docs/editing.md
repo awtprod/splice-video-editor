@@ -14,7 +14,15 @@ This page covers the timeline: placing media, trimming, ripple, linked picture a
 
 - **Import media** copies files into Splice's data folder. Use it when the browser runs on a different machine from the Splice server.
 - **File → Link media in place…** browses the computer the server runs on and links files, or a whole card or folder, without copying them. Keep the drive connected. If a linked file is moved or changed, the clip goes offline; relink it from the same dialog (**Relink offline from folder** matches by folder and file name). Linking in place works in the desktop app and with `python3 server.py` on the same machine.
-- Splice probes media with FFmpeg and builds local proxies for formats the browser cannot play directly, such as ProRes MOV. Choose **Build seek proxy** in the source monitor for faster scrubbing and reverse playback of long-GOP footage. Export always reads the original media, never a proxy.
+- **Linking reads metadata only**, in parallel, so a card or folder is in the bin in about a second (50 ProRes files link in about half a second) and its clips are editable at once. **Cancel** stays available while it links.
+- **Proxies build in the background.** Splice plays the original wherever the browser decodes it, and builds a 720p H.264 edit proxy only for what it cannot play well:
+  - Played as they are, no proxy: H.264 (8-bit 4:2:0), VP8, VP9 and AV1 in MP4, MOV or WebM, with AAC, MP3, Opus, Vorbis, FLAC or PCM sound. That covers most Canon, Sony, Panasonic, iPhone and DJI MOVs.
+  - Proxied: ProRes, DNxHD/HR, MXF, MPEG-TS and AVCHD (`.mts`), AVI, ALAC sound, 10-bit or 4:2:2 H.264, HEVC, HDR (a tone-mapped preview), variable frame rate, UHD long-GOP, more than one audio stream, and still images. HEVC plays as it is meanwhile where the computer has a hardware decoder.
+  - Until its proxy is ready, a clip whose picture the browser cannot decode shows **Building proxy** with its progress in the monitor; its sound plays when the browser decodes it. The proxy then swaps in by itself: clips, marks, the selection, the playhead and undo are not touched.
+  - Each source in the Media panel shows its proxy's state and percentage, with **×** to cancel and **↻** to retry. **Proxies** above the bin lists the whole queue, with **Cancel all**, **Retry failed** and **Ingest concurrency** (how many proxies build at once; the default is a quarter of the CPU count, at most 4, and each uses its share of the cores).
+  - Proxy encoders run at low priority (nice 10, or below-normal on Windows), so editing, playback and exports keep the CPU. A cancelled or stopped proxy leaves no FFmpeg process and no partial file. Proxies still queued or building when Splice stops resume when it starts again.
+  - Exports always read the original media, never a proxy, and never wait for proxies.
+  - Camera RAW still decodes its proxy while it links ([Camera RAW](camera-raw.md)). Choose **Build seek proxy** in the source monitor for faster scrubbing and reverse playback of long-GOP footage.
 - Any format the installed FFmpeg can decode is accepted. Text files are refused. Camera RAW has its own page: [Camera RAW](camera-raw.md).
 - **File → Media cache…** shows the disk used by imported copies and proxies:
   - *Delete unused proxies* frees proxies that no project in this browser uses. They are rebuilt on demand.

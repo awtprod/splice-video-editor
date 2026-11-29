@@ -5,6 +5,11 @@
   let unsubscribe = null, committedMarks = '{}', frameRequest = 0;
   let isSubclip = false, sourceOffset = 0;
   let angleWindow = null, gapTime = null, gapSince = 0;
+  // While the source's picture must not play yet (its proxy is building: an HDR original, a
+  // picture the browser cannot decode), the player loads nothing and the stage says so; follow()
+  // points it at the proxy when it lands. ingest.js decides (SpliceIngest.blocks).
+  let waitingFor = null;
+  const blockedSrc = src => !!window.SpliceIngest?.blocks?.(src, media?.type === 'audio');
   const markIn = () => Number.isFinite(marks.in) ? marks.in : 0;
   const markOut = () => Number.isFinite(marks.out) ? marks.out : media.duration;
   // The last frame the range includes, for display.
@@ -111,14 +116,42 @@
     player.pause();player.removeAttribute('src');player.load();
     document.removeEventListener('keydown',onKey,true);
     dialog.close();dialog.remove();dialog=null;player=null;media=null;
-    isSubclip = false; sourceOffset = 0; angleWindow = null; gapTime = null;
+    isSubclip = false; sourceOffset = 0; angleWindow = null; gapTime = null; waitingFor = null;
     document.querySelector('.workspace')?.classList.remove('source-open');
   }
   // Follow the project: undo can change the saved marks, and a new project can drop the source.
+  // What the player plays for the source with this id: the angle's for a multicam clip, else its own.
+  function playSource(item, project) {
+    const resolved = Editor.resolveClipMedia ? Editor.resolveClipMedia({ mediaId: item.id, type: item.type, multicamAngle: Editor.defaultPictureAngle(item, project) }, project) : { item, inShift: 0 };
+    return {resolved, src: (item.multicam ? resolved.item?.src : item.src || resolved.item?.src) || ''};
+  }
+  // Load `src` into the player, unless it is an original that must not play yet: then load nothing
+  // and show the waiting picture until follow() sees the proxy.
+  function point(src, position=null) {
+    const stage = dialog.querySelector('.source-stage');
+    if (blockedSrc(src)) {
+      waitingFor = src;
+      player.pause(); player.removeAttribute('src'); player.load();
+      stage.classList.add('waiting');
+      return false;
+    }
+    const wasWaiting = waitingFor !== null;
+    waitingFor = null;
+    stage.classList.remove('waiting');
+    if (position !== null) player.addEventListener('loadedmetadata', () => { if (dialog?.open) seekLocal(position); }, {once: true});
+    player.src = src;
+    if (wasWaiting) show('Proxy ready.', false);
+    return true;
+  }
   function follow(state) {
     if (!dialog || !media) return;
     const item=state.project.media.find(entry=>entry.id===media.id);
     if (!item) { close(); return; }
+    if (waitingFor !== null) {
+      const next = playSource(item, state.project).src;
+      if (next && !blockedSrc(next)) { media.src = next; point(next, current()); }
+      else { const notice = window.SpliceIngest?.sourceNotice?.(item); if (notice) show(notice, false); }
+    }
     media.subclipLimits = item.subclipLimits;
     const limBtn = dialog.querySelector('[data-action="toggle-subclip-limits"]');
     if (limBtn) limBtn.textContent = item.subclipLimits === false ? 'Restore subclip limits' : 'Remove subclip limits';
@@ -133,6 +166,7 @@
     if(player)player.pause();
   }
   function shuttle(direction) {
+    if (waitingFor !== null) { show(window.SpliceIngest?.sourceNotice?.(media) || 'The proxy is building.', false); return; }
     const rate=Math.sign(shuttleRate)===direction?Math.min(4,Math.abs(shuttleRate)*2):1;
     stopShuttle();shuttleRate=direction*rate;
     if(direction>0){
@@ -217,8 +251,7 @@
     const state=Editor.get().project;
     const item=state.media.find(entry=>entry.id===id);
     if(!item){window.alert('Media is unavailable.');return;}
-    const resolved = Editor.resolveClipMedia ? Editor.resolveClipMedia({ mediaId: item.id, type: item.type, multicamAngle: Editor.defaultPictureAngle(item, state) }, state) : { item, inShift: 0 };
-    const playSrc = (item.multicam ? resolved.item?.src : item.src || resolved.item?.src) || '';
+    const {resolved, src: playSrc} = playSource(item, state);
     if(!playSrc || item.offline){window.alert('Relink '+item.name+' before opening it.');return;}
     isSubclip = !!item.parentMediaId;
     angleWindow = resolved.angle ? resolved : null;
@@ -257,7 +290,8 @@
     // Head, picture, settings (they scroll when the window is short) and a footer whose transport,
     // mark and edit buttons are always in view.
     dialog.innerHTML=`<div class="source-head"><div><small>SOURCE</small><strong>${esc(media.name)}</strong></div><button class="source-close" aria-label="Close source monitor">×</button></div>`+
-      `<div class="source-stage"><${tag} ${angleWindow ? '' : 'controls'} playsinline preload="auto"></${tag}></div>`+
+      `<div class="source-stage"><${tag} ${angleWindow ? '' : 'controls'} playsinline preload="auto"></${tag}>`+
+      `<div class="source-waiting" role="status"><strong>Building the proxy</strong><span>The picture appears when it is ready. Marks and edits work now.</span></div></div>`+
       `<div class="source-controls"><input class="source-scrub" type="range" min="0" max="${media.duration}" step="${1/fps}" value="0" aria-label="Source playhead">`+
       `<div class="source-readout"><span class="source-time"></span><span class="source-range"></span></div>`+
       `<small class="source-shortcuts">I · O mark (both frames included) · J K L shuttle · , insert · . overwrite · Ctrl+U subclip</small>`+
@@ -281,7 +315,7 @@
       event.dataTransfer.setData('application/x-splice-source',media.id);
       event.dataTransfer.effectAllowed='copy';
     });
-    player=dialog.querySelector('video,audio');player.src=media.src;player.onerror=()=>show('The source file could not be decoded.');player.onended=()=>{
+    player=dialog.querySelector('video,audio');point(media.src);{const notice=window.SpliceIngest?.sourceNotice?.(item);if(notice)show(notice,false);}player.onerror=()=>show('The source file could not be decoded.');player.onended=()=>{
       if (angleWindow && angleWindow.maxTime < media.duration && shuttleRate > 0) seekLocal(angleWindow.maxTime);
       else stopShuttle();
     };
@@ -316,9 +350,8 @@
           src=job.src;
         }
         media={...media,...item,src,audioStream:stream};
-        player.addEventListener('loadedmetadata',()=>{if(dialog===active)seekLocal(position);},{once:true});
-        player.src=src;
-        show('Playback proxy updated.',false);
+        if (point(src, position)) show('Playback proxy updated.',false);
+        else show(window.SpliceIngest?.sourceNotice?.(item) || 'The proxy is building.',false);
         return true;
       } finally {
         delete active.dataset.preparing;

@@ -858,6 +858,10 @@
   function programSource(clip) {
     const item=clip && resolveClipMedia(clip).item;
     if (!item?.src) return;
+    // A source whose edit proxy is still being built plays its original only where the browser
+    // decodes it; otherwise the monitor shows ingest.js's "building proxy" notice.
+    if (item.proxyPending && window.SpliceIngest && !SpliceIngest.playsOriginal(item, clip.type==='audio')) return;
+    if (window.SpliceIngest?.blocks?.(item.src, clip.type==='audio')) return;  // a copy of such an original's URL
     const stabilized=stabilizedPreview(clip);
     if (stabilized) return stabilized.src;
     const stream=clipAudioStream(clip,item);
@@ -1181,6 +1185,7 @@
       for (const layer of layers.values()) {
         const item=resolveClipMedia(layer).item;
         if (preloading.has(layer.id) || trackHidden('video',layer.track) || !item?.hdr || !hasHdrGrade(layer)) continue;
+        if (window.SpliceIngest?.blocks?.(item.src)) continue;  // the untone-mapped original must not play
         const main=videoFor(layer), gradingSource=window.SpliceMedia?.hdrPreviewStatus(item,clipAudioStream(layer,item))?.src;
         if (!gradingSource || main?.getAttribute('src')!==gradingSource) continue;
         const fresh=comparisonVideos.get(layer.id)?.getAttribute('src')!==item.src;
@@ -2484,7 +2489,7 @@
       Editor.editProject(next=>Object.assign(next.media.find(item=>item.id===id),update));
       return update;
     },
-    async addMedia(files) {
+    async addMedia(files, options) {
       const imports=Array.from(files);
       if (!imports.length) return;
       const sequence=project;
@@ -2497,13 +2502,12 @@
         if (offline) mapped.add(offline.id);
         return {file,offline};
       });
-      const rows=[];
-      for (const {file,offline} of choices) {
-        const decoded=await fileToMedia(file);
-        if(offline) checkReplacement(offline,decoded);
-        const item=offline ? {...offline,...decoded,id:offline.id,path:offline.path} : decoded;
-        rows.push(item);
-      }
+      // Linked and probed together (metadata only); proxies follow in the background (ingest.js).
+      const decoded=(await SpliceMedia.importMany(choices.map(choice=>choice.file),options?.signal)).map(entry=>({id:uid(),...entry}));
+      const rows=choices.map(({offline},index)=>{
+        if(offline) checkReplacement(offline,decoded[index]);
+        return offline ? {...offline,...decoded[index],id:offline.id,path:offline.path} : decoded[index];
+      });
       if(project!==sequence) throw Error('The active sequence changed during import. Import again in the intended sequence.');
       await SpliceMedia.rememberMany(rows);
       if(project!==sequence) throw Error('The active sequence changed during import. Import again in the intended sequence.');
@@ -2538,11 +2542,11 @@
         const reason=unverified.every(match=>match.matched===1)?'Only the filenames match':'The selected folders do not identify the original camera or path';
         if(!window.confirm(`Review these relinks. ${reason}:\n\n${examples.join('\n')}\n\nUse these files?`))return false;
       }
-      const rows=[];
-      for(const {item,file} of matches){
-        const decoded=await fileToMedia(file);checkReplacement(item,decoded);
-        rows.push({item,updated:{...item,...decoded,id:item.id,path:item.path||file.name}});
-      }
+      const decodedAll=await SpliceMedia.importMany(matches.map(match=>match.file));
+      const rows=matches.map(({item,file},index)=>{
+        const decoded={id:uid(),...decodedAll[index]};checkReplacement(item,decoded);
+        return {item,updated:{...item,...decoded,id:item.id,path:item.path||file.name}};
+      });
       if(sequence!==project)throw Error('The sequence changed during relinking. Choose the folder again.');
       await SpliceMedia.rememberMany(rows.map(row=>row.updated));
       snapshot();
@@ -3356,14 +3360,16 @@
           if (job.state === "complete") {
             const safe = (project.name || "Untitled").replace(/[^a-z0-9_-]+/gi, "-").replace(/^-+|-+$/g, "") || "Untitled";
             const extension = ["mp4","mov","mxf","wav","zip","json"].includes(job.extension) ? job.extension : "mp4";
-            const downloadURL = endpoint + "/file?name=" + encodeURIComponent(safe + "." + extension);
+            // Signed (splice-auth.js): a link or a download outside this page carries no header.
+            const signed = url => window.SpliceAuth?.sign?.(url) ?? url;
+            const downloadURL = signed(endpoint + "/file?name=" + encodeURIComponent(safe + "." + extension));
             if (download) {
               const anchor = document.createElement("a");
               anchor.href = downloadURL;
               anchor.download = safe + "." + extension;
               anchor.click();
             }
-            return { id, url: job.previewable === false ? null : endpoint + "/preview", downloadURL,
+            return { id, url: job.previewable === false ? null : signed(endpoint + "/preview"), downloadURL,
               extension, mime: job.mime, previewable: job.previewable !== false };
           }
         }
