@@ -1,0 +1,5 @@
+# Test-only tools for tests/test_aaf_export.py: independent readers of the AAF files Splice writes.
+# Never shipped and never imported by Splice. Install into a throwaway venv:
+#   python3 -m venv /tmp/aaf-venv && /tmp/aaf-venv/bin/pip install --require-hashes -r tests/aaf-test-requirements.txt
+pyaaf2==1.7.1 --hash=sha256:67870dcce5239f463767f7acedcfab50f0a1e193525e3b6fa0889ebbeb0c55e6
+olefile==0.47 --hash=sha256:543c7da2a7adadf21214938bb79c83ea12b473a4b6ee4ad4bf854e7715e13d1f

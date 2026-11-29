@@ -640,27 +640,54 @@ window.SpliceDelivery = (() => {
     return panel;
   }
   /* A turnover package (timeline files + report) whose reference movie the queue renders, with
-   * timecode and clip-name burn-ins, over the exported timeline's range and start timecode. */
+   * timecode and clip-name burn-ins, over the exported timeline's range and start timecode; with
+   * an AAF for sound post (consolidated Broadcast WAVs with handles, or linked to the originals). */
   function turnoverDialog(done) {
-    const node = modal('Turnover package with reference movie', 'turnover');
+    const node = modal('Turnover package', 'turnover');
     const form = el('form', {method: 'dialog'});
     const project = Editor.get().project;
+    const fps = Number(project.fps) || 25;
     const boxes = [['fcpxml', 'FCPXML (Resolve, Final Cut Pro)', true], ['xmeml', 'Final Cut Pro 7 XML (Premiere, Avid)', false],
       ['edl', 'CMX3600 EDL', true], ['otio', 'OpenTimelineIO', false]].map(([value, text, checked]) =>
       field(text, el('input', {type: 'checkbox', value, checked}), {className: 'export-check'}));
-    const movie = select('movie', [['h264', 'H.264 review movie (MP4)'], ['prores', 'ProRes 422 Proxy (MOV)']]);
+    const movie = select('movie', [['h264', 'H.264 review movie (MP4)'], ['prores', 'ProRes 422 Proxy (MOV)'], ['none', 'None (AAF only)']]);
     const marks = project.marks || {};
     const range = select('range', [['all', 'Entire sequence'], ...(Number.isFinite(marks.in) || Number.isFinite(marks.out) ? [['marks', 'In to Out marks']] : [])]);
     const name = el('input', {name: 'name', type: 'text', maxLength: 120, value: (project.name || 'Untitled').replace(/[^A-Za-z0-9_-]+/g, '-')});
     const status = el('p', {role: 'status', className: 'render-state'});
+    // AAF for sound post
+    const aaf = el('input', {type: 'checkbox', name: 'aaf'});
+    const aafMode = select('aafMode', [['consolidated', 'Consolidated with handles (Broadcast WAVs)'], ['linked', 'Linked to the original files']]);
+    const handles = el('input', {type: 'number', name: 'handleFrames', min: 0, max: Math.round(60 * fps), step: 1, value: Math.round(2 * fps)});
+    const rate = select('sampleRate', [['48000', '48 kHz'], ['96000', '96 kHz']]);
+    const fades = select('fades', [['clip', 'As clip fades'], ['gain', 'In the clip-gain envelope']]);
+    const guide = el('input', {type: 'checkbox', name: 'pictureGuide', checked: true});
+    const aafOptions = el('fieldset', {className: 'turnover-aaf', hidden: true}, el('legend', {textContent: 'AAF for sound post'}),
+      field('Media', aafMode), field('Handles (frames)', handles), field('Sample rate', rate), field('Fades', fades),
+      field('Picture guide track (references the reference movie)', guide, {className: 'export-check'}),
+      el('p', {className: 'export-help', textContent: 'Mono tracks per source channel with clip gain, fades, crossfades and source timecode; the report lists what AAF cannot carry. Verified with an independent AAF reader, not yet in Pro Tools.'}));
+    const syncAaf = () => {
+      aafOptions.hidden = !aaf.checked;
+      handles.closest('label').hidden = aafMode.value !== 'consolidated';
+      guide.closest('label').hidden = movie.value === 'none';
+    };
+    aaf.onchange = aafMode.onchange = movie.onchange = syncAaf;
     form.append(el('p', {className: 'export-help', textContent: 'The timeline files and report are written now; the reference movie renders in the queue and goes into the same package, matching the timeline’s range and start timecode, with timecode and clip-name burn-ins.'}),
-      ...boxes, field('Reference movie', movie), field('Range', range), field('Package name', name), status,
+      ...boxes, field('AAF for sound post (Pro Tools, Fairlight, Nuendo)', aaf, {className: 'export-check'}), aafOptions,
+      field('Reference movie', movie), field('Range', range), field('Package name', name), status,
       el('footer', {}, el('button', {type: 'button', textContent: 'Cancel', onclick: () => node.close()}), el('button', {className: 'primary', textContent: 'Add to queue'})));
+    syncAaf();
     form.onsubmit = async event => {
       event.preventDefault();
       const formats = boxes.map(label => label.querySelector('input')).filter(box => box.checked).map(box => box.value);
-      if (!formats.length) { status.textContent = 'Choose at least one timeline format.'; return; }
+      if (!formats.length && !aaf.checked) { status.textContent = 'Choose at least one timeline format or the AAF.'; return; }
+      if (movie.value === 'none' && !aaf.checked) { status.textContent = 'A package without a reference movie needs the AAF.'; return; }
+      if (aaf.checked && aafMode.value === 'consolidated' && !(Number.isInteger(handles.valueAsNumber) && handles.valueAsNumber >= 0)) {
+        status.textContent = 'Handles are a whole number of frames, 0 or more.'; return;
+      }
       const body = {project: await Editor.prepareExport(), formats, movie: movie.value, name: name.value.trim() || undefined};
+      if (aaf.checked) body.aaf = {mode: aafMode.value, sampleRate: Number(rate.value), fades: fades.value,
+        pictureGuide: guide.checked && movie.value !== 'none', ...(aafMode.value === 'consolidated' ? {handleFrames: handles.valueAsNumber} : {})};
       if (range.value === 'marks') body.range = {start: Number.isFinite(marks.in) ? marks.in : 0, end: Number.isFinite(marks.out) ? marks.out : Editor.get().duration};
       try {
         try { await post('/api/queue/turnover', body); }

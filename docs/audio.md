@@ -48,6 +48,16 @@ Because stems are taken before master dynamics, the stems may not sum exactly to
 
 The turnover report lists audio settings that another application will have to rebuild (effects, automation, routing). Deliver it alongside the interchange files. See [Interchange](interchange.md).
 
+### AAF for the mixer
+
+For Pro Tools, Fairlight or Nuendo, add an **AAF** to the render queue's **Turnover package…** (or, linked only, tick AAF in **File → Export timeline…**). See [AAF for sound post](interchange.md#aaf-for-sound-post) for every option and what is verified.
+
+- **Consolidated with handles** (what most mixers ask for): one mono 24-bit Broadcast WAV per source channel for every used stretch of each source, with handles (default 2 s) wherever the source has them. Each WAV's `bext` TimeReference holds its original source time, so the DAW shows original timecode.
+- **Linked**: the AAF points at the original files. Pro Tools links WAV and AIFF only, so use this for double-system recorder files.
+- What travels from the mix: clip level and volume keyframes, multiplied by the track level and track volume automation into each clip's gain (AAF clip-gain breakpoints; the DAW faders stay at 0 dB); fades as clip fades, or in the gain envelope; crossfades as AAF transitions; clip and track pan on mono sources.
+- What does not travel: clip, track and master effects (EQ, compressor, gate, de-noise), stems, 5.1 routing, mute and solo, speed changes and reverse (such clips are written forward at normal speed and listed). Deliver stems for reference when the mix matters.
+- Stereo sources arrive as two mono tracks (`A1 L`, `A1 R`), 5.1 sources as six (L R C LFE Ls Rs).
+
 ## How it was verified
 
 From the audio-finishing PR (#14), on generated test media in Chromium:
@@ -62,6 +72,7 @@ These tests do not establish compliance with a broadcast delivery specification,
 
 ## Known limits
 
+- AAF export has been verified with an independent reader (pyaaf2), not yet in Pro Tools, Fairlight or Nuendo. Stereo balance on stereo sources and all audio effects are not in the AAF.
 - Live preview is stereo. 5.1 can be exported and measured, not monitored.
 - Stems are pre-master-dynamics, so they may not null against a limited mix (reported).
 - Default AAC can overshoot the ceiling after encoding (measured, reported and warned about).

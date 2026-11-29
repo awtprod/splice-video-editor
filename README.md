@@ -96,6 +96,7 @@ The existing v0.1.0 release (portable ZIPs for Windows, macOS and Linux) predate
 | CMX3600 EDL | ✅ | ✅ one per picture track, plus sound EDLs |
 | OpenTimelineIO | ✅ | ✅ |
 | DaVinci Resolve | `.drp` files and disk libraries (read-only, from a private copy) | New projects in a disk library; no `.drp` export |
+| AAF for sound post (Pro Tools, Fairlight, Nuendo) | — | ✅ linked to the originals, or consolidated as Broadcast WAVs with handles; verified with an independent reader (pyaaf2), **not yet opened in Pro Tools** |
 
 - **Nothing is dropped silently.** Every route reports, clip by clip, what it could not carry. A **turnover package** zips the exports with that report and, optionally, a burned-in reference movie.
 - Grades, LUTs, effects, nested sequences and unflattened multicam clips do not travel through FCPXML, FCP 7 XML, EDL or OTIO. Flatten and unnest first, and read the report.
@@ -120,6 +121,7 @@ Not yet as your only NLE. Splice can cut, grade, mix and deliver a short, docume
 
 - **Vendor camera RAW** (BRAW, R3D, ARRIRAW, Canon, Nikon, Sony): tested only with mock decoders and header fixtures. No real camera file and no real vendor tool (`REDline`, `art-cmd`, `dcraw_emu`, `braw-decode`) has been run. No real ProRes RAW or lossless-JPEG DNG sample either. [Camera RAW](docs/camera-raw.md)
 - **Resolve library write:** checked by Splice's reader and a row-by-row comparison with real Resolve projects; projects from the current writer had not yet been opened in Resolve when it merged.
+- **AAF:** every export is read back by pyaaf2 and olefile in the tests (mob structure, clip timing to the sample, source timecode, handles, gain and fades). No AAF from Splice has been opened in Pro Tools, Fairlight or Nuendo yet. [Interchange](docs/interchange.md#aaf-for-sound-post)
 - **Interchange in the receiving apps:** Premiere and Resolve imports were checked on earlier rounds of the interchange work; later position/scale changes, mixed-rate FCPXML in Resolve, and OTIO in Resolve have not been rechecked.
 - **Hardware encoders** (NVENC, Quick Sync, VAAPI, VideoToolbox, AMF): detected and offered, but no successful hardware encode has been verified.
 - **Audio** tests use generated media; they do not certify compliance with a broadcast delivery specification.

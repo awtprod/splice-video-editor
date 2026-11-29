@@ -135,6 +135,8 @@ class RenderQueue:
         self.exports = exports
         self.root = Path(root) if root else data_directory() / 'render-queue'
         self.root.mkdir(parents=True, exist_ok=True)
+        # AAF consolidation scratch left by a server that stopped mid-job (no job runs yet)
+        shutil.rmtree(self.root / 'aaf-work', ignore_errors=True)
         self.lock = threading.RLock()
         self.wake = threading.Event()
         self.closing = threading.Event()
@@ -261,13 +263,18 @@ class RenderQueue:
         return ids
 
     def add_turnover(self, project, *, formats=None, movie='h264', name=None, folder=None, overwrite=False, span=None,
-                     audio_edl=False):
+                     audio_edl=False, aaf=None):
         """Queue a turnover package whose reference movie the queue renders.
 
         The interchange exporter writes the timeline files, the report and REFERENCE-MOVIE-REQUEST.json
         (range, start timecode, rate); the movie is rendered from that request (timecode and clip-name
         burn-ins, the timeline's range and start timecode) and the finished package
-        ``<name>-turnover.zip`` holds all of them."""
+        ``<name>-turnover.zip`` holds all of them.
+
+        ``aaf`` adds an AAF for sound post: ``{'mode': 'consolidated' | 'linked', 'handleFrames',
+        'sampleRate', 'fades', 'pictureGuide'}``. Consolidated sound (mono BWF per channel per used
+        region, with handles) is extracted when the package is written, after the movie; with
+        ``movie='none'`` the package has no movie and is written as soon as the job runs."""
         import base64
         import io
         import zipfile
@@ -276,16 +283,27 @@ class RenderQueue:
         from interchange.timecode import timecode_frames
         if not isinstance(overwrite, bool):
             raise ValueError('Invalid overwrite setting')
-        if movie not in ('h264', 'prores'):
-            raise ValueError('The reference movie is H.264 or ProRes Proxy')
+        if movie not in ('h264', 'prores', 'none'):
+            raise ValueError('The reference movie is H.264, ProRes Proxy or none')
         if not isinstance(project, dict):
             raise ValueError('Invalid project')
-        options = {'formats': formats or ['fcpxml'], 'package': True, 'referenceMovie': True, 'audioEdl': bool(audio_edl)}
+        aaf = _aaf_settings(aaf, movie)
+        if movie == 'none' and aaf is None:
+            raise ValueError('A turnover without a reference movie needs an AAF')
+        formats = [f for f in (formats or []) if f != 'aaf']
+        if not formats and aaf is None:
+            formats = ['fcpxml']
+        options = {'formats': formats or ['edl'], 'package': True, 'referenceMovie': True, 'audioEdl': bool(audio_edl)}
         if span is not None:
             if not isinstance(span, dict):
                 raise ValueError('Invalid range')
             options['range'] = span
+        if aaf is not None:
+            from interchange.aaf import options_from
+            options_from(aaf)       # refuse bad AAF settings now, not when the job runs
         result = export_timeline(project, options)
+        if not formats:            # an AAF-only turnover keeps the report but not the placeholder EDL
+            result = _without_files(result)
         package = base64.b64decode(result['package']['base64'])
         with zipfile.ZipFile(io.BytesIO(package)) as archive:
             names = archive.namelist()
@@ -300,7 +318,7 @@ class RenderQueue:
         # gets the timeline's start label.
         rendered = dict(project, startTimecode=(start - first) % day, dropFrame=bool(request['dropFrame']))
         burn = dict(fields=['timecode', 'clipName'], position='bottom-center', clipNamePosition='top-left', size=4)
-        movie_options = dict(codec='h264', crf=23, burnIns=burn) if movie == 'h264' else dict(codec='prores', profile='proxy', burnIns=burn)
+        movie_options = dict(codec='prores', profile='proxy', burnIns=burn) if movie == 'prores' else dict(codec='h264', crf=23, burnIns=burn)
         movie_options['range'] = dict(start=float(Fraction(first) / rate), end=float(Fraction(first + frames) / rate))
         base = request_name.split('/')[0]
         name = _clean_name(name or base)
@@ -319,20 +337,24 @@ class RenderQueue:
             self.jobs.append(dict(
                 id=identifier, state='queued', name=name, preset='Turnover reference movie', options=movie_options,
                 folder=str(folder), overwrite=overwrite, targets=[str(target)], sequence=str(project.get('name') or 'Untitled')[:120],
-                summary=_summary(spec, movie_options) + ' · turnover package', created=time.time(), started=None, finished=None,
+                summary=(_summary(spec, movie_options) + ' · turnover package' if movie != 'none' else 'Turnover package')
+                + (f" · AAF {aaf['mode']}" if aaf else ''), created=time.time(), started=None, finished=None,
                 progress=0, eta=None, error='', warnings=[], report={}, outputs=[], attempts=0,
-                turnover=dict(package=result['package']['base64'], request=request_name, base=base)))
+                turnover=dict(package=result['package']['base64'], request=request_name, base=base, movie=movie != 'none',
+                              **({'aaf': aaf, 'project': project, 'options': {k: v for k, v in options.items()
+                                                                            if k in ('range',)}} if aaf else {}))))
             self._trim()
             self._save()
         self.wake.set()
         return [identifier]
 
     def _package(self, job, identifier, spec, folder):
-        """Write the turnover zip: the exporter's files, the rendered movie and the request marked done."""
+        """Write the turnover zip: the exporter's files, the rendered movie and the request marked done,
+        and the AAF (with its consolidated Broadcast WAVs) when one was asked for."""
         import base64
         import io
         import zipfile
-        output, _ = self.exports.outputs(identifier)
+        output = self.exports.outputs(identifier)[0] if identifier is not None else None
         name = _clean_name(job['name'])
         target = folder / f'{name}-turnover.zip'
         notes = []
@@ -348,26 +370,86 @@ class RenderQueue:
             else:
                 raise ValueError(f'{target.name} already exists in {folder}')
         turnover = job['turnover']
-        movie_name = f'{turnover["base"]}-reference.{spec["extension"]}'
+        has_movie = turnover.get('movie', True)
+        movie_name = f'{turnover["base"]}-reference.{spec["extension"]}' if has_movie else None
         with tempfile.NamedTemporaryFile(dir=folder, delete=False) as handle:
             temporary = Path(handle.name)
+        # AAF scratch (consolidated WAVs) lives in the queue's own folder: FFmpeg cannot write through the
+        # pinned /proc/self/fd path of the output folder, and a crash leaves nothing in the user's folder
+        stage = Path(tempfile.mkdtemp(prefix='aaf-', dir=self._aaf_work())) if turnover.get('aaf') else None
         try:
             with zipfile.ZipFile(io.BytesIO(base64.b64decode(turnover['package']))) as source, \
                     zipfile.ZipFile(temporary, 'w', zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
+                request = None
                 for entry in source.namelist():
                     data = source.read(entry)
                     if entry == turnover['request']:
                         request = json.loads(data)
+                        if not has_movie:
+                            continue
                         request.update(status='rendered by the Splice render queue', file=movie_name,
                                        burnIns=['sequence timecode', 'clip name'], codec=spec['profile_label'] or spec['label'])
                         data = (json.dumps(request, indent=2) + '\n').encode()
                     archive.writestr(entry, data)
-                # Video is already compressed: store it.
-                archive.write(output, f'{turnover["base"]}/{movie_name}', compress_type=zipfile.ZIP_STORED)
+                if has_movie:
+                    # Video is already compressed: store it.
+                    archive.write(output, f'{turnover["base"]}/{movie_name}', compress_type=zipfile.ZIP_STORED)
+                if stage is not None:
+                    notes += self._aaf_into(job, archive, stage, movie_name, request, spec)
             _publish_file(temporary, target, job['overwrite'])
         finally:
             temporary.unlink(missing_ok=True)
+            if stage is not None:
+                shutil.rmtree(stage, ignore_errors=True)
         return [str(target)], notes
+
+    def _aaf_work(self):
+        work = self.root / 'aaf-work'
+        work.mkdir(parents=True, exist_ok=True)
+        return work
+
+    def _aaf_into(self, job, archive, stage, movie_name, request, spec):
+        """Add the AAF, its report and (consolidated) its Broadcast WAVs to the turnover zip."""
+        import zipfile
+        from urllib.parse import quote
+        from interchange import aaf as aaf_export
+        from interchange.api import report_text
+        turnover = job['turnover']
+        settings, base = turnover['aaf'], turnover['base']
+        options = dict(turnover.get('options') or {}, aaf=settings)
+        media_folder = f'{base} Audio Files'
+
+        def progress(value):
+            with self.lock:
+                job['progress'] = round(.5 + value / 2 if turnover.get('movie', True) else value, 4)
+
+        def cancelled():
+            return bool(job.get('cancelRequested')) or self.closing.is_set()
+        picture = None
+        if settings.get('pictureGuide') and movie_name and request:
+            size = (spec.get('output_size') or {})
+            project = turnover['project']
+            picture = dict(name=movie_name, url=quote(movie_name), frames=int(request['range']['frames']),
+                           width=int(size.get('width') or project.get('width') or 1920),
+                           height=int(size.get('height') or project.get('height') or 1080))
+        if settings['mode'] == 'consolidated':
+            data, plan, wavs = aaf_export.consolidated(turnover['project'], options, stage, media_folder=media_folder,
+                                                       picture=picture, progress=progress, cancelled=cancelled)
+        else:
+            data, plan = aaf_export.linked(turnover['project'], options)
+            wavs = []
+        if settings.get('pictureGuide') and picture is None:
+            plan.cut.report.add('AAF', 'Picture guide track: written only with a reference movie, which this package '
+                                       'does not have.')
+        elif picture is not None:
+            plan.cut.report.add('AAF', f'Picture guide track V1 references {movie_name} (H.264 or ProRes, linked); Pro '
+                                       'Tools may show it offline: import the movie with File > Import > Video.')
+        archive.writestr(f'{base}/{base}.aaf', data)
+        for wav in wavs:
+            archive.write(wav, f'{base}/{media_folder}/{wav.name}', compress_type=zipfile.ZIP_STORED)
+        files = [(f'{base}.aaf', data), *((f'{media_folder}/{wav.name}', b'') for wav in wavs)]
+        archive.writestr(f'{base}/{base}-AAF-REPORT.txt', report_text(plan.cut, ['aaf'], files))
+        return []
 
     def _trim(self):
         finished = [job for job in self.jobs if job['state'] in FINISHED]
@@ -497,6 +579,8 @@ class RenderQueue:
                     self._save()
 
     def _render(self, job):
+        if job.get('turnover') and job['turnover'].get('movie') is False:
+            return self._package_only(job)
         project = json.loads(self._project_file(job['id']).read_text(encoding='utf-8'))
         spec = delivery.normalize(job['options'])
         with self.lock:
@@ -565,6 +649,31 @@ class RenderQueue:
                     self._save()
                 self.wake.set()
 
+    def _package_only(self, job):
+        """A turnover with no reference movie (an AAF package): written straight into the folder."""
+        spec = delivery.normalize(job['options'])
+        with self.lock:
+            if self.closing.is_set() or job['state'] != 'queued':
+                return
+            job.update(state='rendering', started=time.time(), progress=0, eta=None, attempts=job.get('attempts', 0) + 1,
+                       cancelRequested=False)
+            self._save()
+        outcome = None
+        try:
+            with _destination(job['folder']) as folder:
+                paths, notes = self._package(job, None, spec, folder)
+                outputs = [str(Path(job['folder']) / Path(path).name) for path in paths]
+            outcome = dict(state='complete', progress=1, outputs=outputs, warnings=job['warnings'] + notes)
+        except Exception as error:  # noqa: BLE001 - reported on the job
+            cancelled = bool(job.get('cancelRequested'))
+            outcome = dict(state='cancelled' if cancelled else 'failed', error='' if cancelled else (str(error) or type(error).__name__))
+        finally:
+            with self.lock:
+                job.update(outcome or dict(state='interrupted', error='Splice stopped while this job was writing.'),
+                           finished=time.time(), eta=None)
+                self._save()
+            self.wake.set()
+
     def _deliver(self, job, identifier, spec, folder):
         """Move the finished output and sidecars into the chosen folder; never replace unconfirmed."""
         output, sidecars = self.exports.outputs(identifier)
@@ -612,6 +721,37 @@ class RenderQueue:
         self.closing.set()
         self.wake.set()
         self.thread.join(timeout=10)
+
+
+def _aaf_settings(value, movie):
+    """The turnover's AAF settings, or None."""
+    if value in (None, False):
+        return None
+    if not isinstance(value, dict):
+        raise ValueError('Invalid AAF settings')
+    mode = value.get('mode', 'consolidated')
+    if mode not in ('consolidated', 'linked'):
+        raise ValueError('The AAF is consolidated (BWF media with handles) or linked to the original files')
+    settings = {'mode': mode, 'sampleRate': value.get('sampleRate', 48000), 'fades': value.get('fades', 'clip'),
+                'pictureGuide': bool(value.get('pictureGuide')) and movie != 'none'}
+    if value.get('handleFrames') is not None:
+        settings['handleFrames'] = value['handleFrames']
+    return settings
+
+
+def _without_files(result):
+    """An export result with no timeline files in its package (an AAF-only turnover, whose AAF report
+    replaces the placeholder format's report)."""
+    import base64
+    import io
+    import zipfile
+    source = zipfile.ZipFile(io.BytesIO(base64.b64decode(result['package']['base64'])))
+    buffer = io.BytesIO()
+    with source, zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
+        for entry in source.namelist():
+            if entry.endswith('/REFERENCE-MOVIE-REQUEST.json'):
+                archive.writestr(entry, source.read(entry))
+    return dict(result, files=[], package=dict(result['package'], base64=base64.b64encode(buffer.getvalue()).decode('ascii')))
 
 
 def _frame_name(name):
