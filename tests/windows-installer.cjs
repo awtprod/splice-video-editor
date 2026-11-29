@@ -165,6 +165,31 @@ async function main() {
   try {
     assert.equal(await page.evaluate(() => Editor.get().project.clips.find(clip => clip.type === 'title').title), 'Splice on Windows')
     console.log('The installed app restored its edit after restarting.')
+    // A renderer crash: the window loads the editor again by itself, through a fresh one-time
+    // launch link from the same server (main.cjs recoverWindow), with a working session and the
+    // edit restored. Checked from the main process: Playwright's page stays dead after a crash.
+    const crashed = await app.evaluate(({ BrowserWindow }) => {
+      const contents = BrowserWindow.getAllWindows()[0].webContents
+      const before = contents.getOSProcessId()
+      contents.forcefullyCrashRenderer()
+      return before
+    })
+    let recovered = null
+    for (let attempt = 0; attempt < 150 && !recovered; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 200))
+      recovered = await app.evaluate(async ({ BrowserWindow }, before) => {
+        const contents = BrowserWindow.getAllWindows()[0]?.webContents
+        if (!contents || contents.isCrashed() || contents.isLoading() || contents.getOSProcessId() === before) return null
+        return contents.executeJavaScript(`(async () => {
+          if (!window.SpliceSession || !window.SpliceAuth || SpliceAuth.ready !== true) return null
+          await SpliceSession.ready
+          return { title: Editor.get().project.clips.find(clip => clip.type === 'title')?.title ?? null,
+                   api: (await fetch('/api/ingest/settings')).status, local: localStorage.getItem('splice-session') }
+        })()`).catch(() => null)
+      }, crashed)
+    }
+    assert.deepEqual(recovered, { title: 'Splice on Windows', api: 200, local: null }, 'the window did not recover from a renderer crash')
+    console.log('The desktop window recovered from a renderer crash through a fresh launch link, with its session and edit.')
   } finally {
     await app.close()
   }

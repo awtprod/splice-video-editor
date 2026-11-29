@@ -13,9 +13,13 @@
 //   picture and switch to the proxy when it lands. They all ask blocks()/previewSrc().
 // * The Media panel shows a badge per source (queued, %, failed) with cancel and retry, and the
 //   Proxies button opens the whole queue: cancel all, retry, and the ingest concurrency setting.
+// * Camera RAW is queued the same way (its default proxy). A clip's own RAW settings get a proxy
+//   of their own through queueRaw (media-store.js prepareRawPreview); changing them again cancels
+//   the stale one. Those jobs are listed in the Proxies window too.
 // * Exports read the originals and never wait for any of this.
 window.SpliceIngest = (() => {
   const jobs = new Map();          // original src -> job, as the server last reported it
+  const previews = new Map();      // job id -> {job, listeners}: RAW proxies for a clip's own settings
   const requested = new Set();     // originals already sent to the queue by this window
   let settings = null, timer = null, polling = false, dialog = null;
   const localMedia = src => /^\/media\/(?:linked\/)?[a-f0-9]{32}\/[^/]+$/.test(src || '');
@@ -141,6 +145,7 @@ window.SpliceIngest = (() => {
       const result = await api('/api/ingest/enqueue', {sources});
       settings = result.settings || settings;
       for (const job of result.jobs || []) {
+        if (job.preview) continue;
         if (job.state === 'none') {
           // The server needs no proxy for it after all (an older project's flag): play the original.
           for (const item of pendingItems()) if (originalOf(item) === job.src) delete item.proxyPending;
@@ -156,9 +161,41 @@ window.SpliceIngest = (() => {
     schedule();
   }
 
+  // A RAW proxy with a clip's own settings: `entry` is {src, rawSettings, audioStream, replaces}.
+  // `listener(job)` hears every change of the job (queued, running with progress, ready, failed,
+  // cancelled, retried). Resolves with the job once queued.
+  async function queueRaw(entry, listener) {
+    const result = await api('/api/ingest/enqueue', {sources: [entry]});
+    settings = result.settings || settings;
+    const job = result.jobs?.[0];
+    if (!job?.id) throw Error(job?.error || 'This source needs no Camera RAW proxy');
+    const record = previews.get(job.id) || {job, listeners: new Set()};
+    record.job = job;
+    if (listener) record.listeners.add(listener);
+    previews.set(job.id, record);
+    for (const update of result.jobs.slice(1)) notePreview(update);
+    record.listeners.forEach(call => call(job));
+    update();
+    schedule(300);
+    return job;
+  }
+  function notePreview(job) {
+    const record = previews.get(job?.id);
+    if (!record) return;
+    const before = record.job;
+    record.job = job;
+    if (before.state !== job.state || before.progress !== job.progress || before.result !== job.result || before.error !== job.error)
+      record.listeners.forEach(call => call(job));
+  }
+  const allJobs = () => {
+    const out = new Map([...jobs.values()].map(job => [job.id, job]));
+    for (const {job} of previews.values()) if (!out.has(job.id)) out.set(job.id, job);
+    return [...out.values()];
+  };
+
   function schedule(delay = 1000) {
     if (timer || polling) return;
-    const active = [...jobs.values()].some(job => ['queued', 'running', 'cancelling'].includes(job.state));
+    const active = allJobs().some(job => ['queued', 'running', 'cancelling'].includes(job.state));
     if (!active) return;
     timer = setTimeout(poll, delay);
   }
@@ -167,9 +204,10 @@ window.SpliceIngest = (() => {
     try {
       const result = await api('/api/ingest/jobs');
       settings = result.settings || settings;
-      const bySrc = new Map((result.jobs || []).map(job => [job.src, job]));
+      const bySrc = new Map((result.jobs || []).filter(job => !job.preview).map(job => [job.src, job]));
       for (const src of jobs.keys()) if (bySrc.has(src)) jobs.set(src, bySrc.get(src));
       for (const [src, job] of bySrc) if (!jobs.has(src) && requested.has(src)) jobs.set(src, job);
+      for (const job of result.jobs || []) notePreview(job);
     } catch (error) {
       console.warn('Proxy queue unavailable', error);
     } finally { polling = false; }
@@ -180,7 +218,10 @@ window.SpliceIngest = (() => {
   async function act(route, body) {
     const result = await api(route, body);
     settings = result.settings || settings;
-    for (const job of result.jobs || []) if (jobs.has(job.src)) jobs.set(job.src, job);
+    for (const job of result.jobs || []) {
+      if (!job.preview && jobs.has(job.src)) jobs.set(job.src, job);
+      notePreview(job);
+    }
     update();
     schedule(300);
     return result;
@@ -240,7 +281,7 @@ window.SpliceIngest = (() => {
     }
     const button = document.getElementById('proxy-queue');
     if (button) {
-      const all = [...jobs.values()];
+      const all = allJobs();
       const building = all.filter(job => ['queued', 'running', 'cancelling'].includes(job.state)).length;
       const failed = all.filter(job => job.state === 'failed').length;
       button.hidden = !all.length;
@@ -289,13 +330,14 @@ window.SpliceIngest = (() => {
       element('footer', {}, retryFailed, cancelAll, close));
     const render = () => {
       if (!dialog?.open) return;
-      const all = [...jobs.values()];
+      const all = allJobs();
       list.replaceChildren(...all.map(job => {
         const row = element('li', {className: 'proxy-row'});
         row.dataset.state = job.state; row.dataset.id = job.id;
         const bar = element('span', {className: 'proxy-bar'});
         bar.style.setProperty('--progress', percent(job) + '%');
-        row.append(element('span', {className: 'proxy-name', textContent: job.name || job.src, title: job.src}), bar,
+        const name = (job.name || job.src) + (job.preview ? ' · clip RAW settings' : '');
+        row.append(element('span', {className: 'proxy-name', textContent: name, title: job.src}), bar,
                    element('span', {className: 'proxy-state', textContent: job.state === 'failed' ? 'Failed: ' + (job.error || '') : label(job)}));
         if (['queued', 'running'].includes(job.state))
           row.append(element('button', {type: 'button', className: 'proxy-cancel', textContent: 'Cancel', onclick: () => cancel([job.id]).catch(e => { message.textContent = e.message; })}));
@@ -318,7 +360,7 @@ window.SpliceIngest = (() => {
       } catch (error) { message.textContent = error.message; }
     };
     cancelAll.onclick = () => cancel('all').catch(error => { message.textContent = error.message; });
-    retryFailed.onclick = () => retry([...jobs.values()].filter(job => ['failed', 'cancelled'].includes(job.state)).map(job => job.id))
+    retryFailed.onclick = () => retry(allJobs().filter(job => ['failed', 'cancelled'].includes(job.state)).map(job => job.id))
       .catch(error => { message.textContent = error.message; });
     close.onclick = () => dialog.close();
     dialog.addEventListener('close', () => { dialog.remove(); dialog = null; });
@@ -367,5 +409,6 @@ window.SpliceIngest = (() => {
     }, true);
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
-  return {playsOriginal, blocks, previewSrc, prepare, pendingCount, sourceNotice, openQueue, cancel, retry, jobs, poll, enqueue};
+  return {playsOriginal, blocks, previewSrc, prepare, pendingCount, sourceNotice, openQueue, cancel, retry, jobs, poll, enqueue,
+          queueRaw, previews};
 })();

@@ -16,6 +16,13 @@ original wherever the browser decodes it. A proxy is then queued here when the s
   their job runs, so a later start removes the ones a killed server left behind.
 * Durable: the job list is kept in ``proxy-jobs.json`` beside the media directory. Jobs queued or
   running when the server stopped are queued again when it starts.
+* Camera RAW too: its proxy is decoded here, by raw_decode inside the worker (so the decoder and its
+  encoder are in the worker's process group or job object), never while linking. A RAW proxy is
+  keyed by its RAW settings and audio stream. The default proxy (the source's own settings) is
+  queued like any other; a clip whose RAW settings change asks for a *preview* job with the new
+  settings (``{"src", "rawSettings", "replaces": [ids]}``), which cancels the clip's previous,
+  now stale, preview job. Exports never use these proxies: they decode the original at full
+  resolution (render_movie, raw_decode.decode_to_intermediate).
 """
 import hashlib
 import json
@@ -205,33 +212,60 @@ class ProxyQueue:
 
     def _public(self, job):
         out = {k: job.get(k) for k in ('id', 'src', 'name', 'state', 'progress', 'error', 'result', 'duration')}
+        if job.get('kind') == 'raw':
+            out.update(raw=True, preview=bool(job.get('preview')), rawSettings=job.get('rawSettings'),
+                       audioStream=job.get('audioStream'))
         run = self.runs.get(job['id'])
         if run is not None and run.cancelled:
             out['state'] = 'cancelling'
         return out
 
+    @staticmethod
+    def _source(entry):
+        """``src`` or ``{"src", "rawSettings", "audioStream", "replaces"}`` (camera RAW options)."""
+        if isinstance(entry, str):
+            return entry, None
+        if not isinstance(entry, dict) or not isinstance(entry.get('src'), str):
+            raise ValueError('Invalid media source')
+        settings = entry.get('rawSettings')
+        stream = entry.get('audioStream')
+        replaces = entry.get('replaces', [])
+        if settings is not None and not isinstance(settings, dict):
+            raise ValueError('Invalid RAW settings')
+        if stream is not None and (isinstance(stream, bool) or not isinstance(stream, int) or not 0 <= stream < 64):
+            raise ValueError('Invalid audio stream')
+        if not isinstance(replaces, list) or len(replaces) > 50 or not all(isinstance(i, str) for i in replaces):
+            raise ValueError('Invalid list of replaced proxy jobs')
+        return entry['src'], {'rawSettings': settings, 'audioStream': stream, 'replaces': replaces,
+                              'preview': 'rawSettings' in entry}
+
     def enqueue(self, sources):
         """Queue the default edit proxy of each source (or report the one already queued or built).
         Returns one job per source, in order; a source that needs no proxy gets ``{'src', 'state':
         'none'}``. A source that cannot be read (moved, unreadable) gets a failed job like any other,
-        with an id, so Retry works: retrying it reads the source again (see retry)."""
+        with an id, so Retry works: retrying it reads the source again (see retry).
+
+        A camera RAW source may come as ``{"src", "rawSettings", "audioStream", "replaces"}``: a
+        proxy with those settings (a *preview* job, for a clip's own RAW settings), cancelling the
+        listed preview jobs of the same source that it supersedes."""
         from media_proxy import proxy_plan
         if not isinstance(sources, list) or not 0 < len(sources) <= 2000:
             raise ValueError('Choose between 1 and 2000 sources')
-        results, added = [], False
-        for src in sources:
-            if not isinstance(src, str):
-                raise ValueError('Invalid media source')
+        entries = [self._source(entry) for entry in sources]
+        results, added, stale = [], False, []
+        for src, options in entries:
             try:
-                plan = proxy_plan(src)
+                plan = proxy_plan(src, raw_settings=(options or {}).get('rawSettings'),
+                                  audio_stream=(options or {}).get('audioStream'))
             except (ValueError, OSError, subprocess.SubprocessError) as error:
                 with self.lock:
                     results.append(self._public(self._unplanned(src, str(error))))
                 continue
-            if not plan['info'].get('proxyRecommended') or plan['info'].get('raw'):
-                # Camera RAW decodes its proxy when it is linked (raw_decode), not here.
+            if not plan['info'].get('proxyRecommended'):
                 results.append({'src': src, 'state': 'none'})
                 continue
+            raw = plan['raw'] is not None
+            preview = raw and bool(options and options['preview'])
             identifier = plan['key'][:32]
             with self.lock:
                 self.jobs.pop(self._unplanned_id(src), None)  # it can be read now
@@ -241,12 +275,27 @@ class ProxyQueue:
                     job.update(state='ready', progress=1, error=None, result=_playback_url(plan['target']),
                                duration=plan['info']['duration'])
                     self.jobs[identifier] = job
-                elif job is None or (job['state'] == 'ready' and not self._ready_file(job)):
+                elif job is None or (job['state'] == 'ready' and not self._ready_file(job)) or \
+                        (preview and job['state'] == 'cancelled'):  # a setting chosen again
                     job = {'id': identifier, 'src': src, 'name': plan['original'].name, 'state': 'queued', 'progress': 0,
-                           'error': None, 'result': None, 'duration': plan['info']['duration'], 'created': time.time()}
+                           'error': None, 'result': None, 'duration': plan['info']['duration'], 'created': time.time(),
+                           **({'preview': preview} if raw else {})}
                     self.jobs[identifier] = job
                     added = True
+                if raw:
+                    # A default proxy is never a preview, even when a clip asked for the same settings first.
+                    job.update(kind='raw', rawSettings=plan['raw'], audioStream=plan['audio_stream'],
+                               preview=preview and job.get('preview', True))
+                    stale += [other for other in options['replaces'] if other != identifier] if options else []
+                    stale_src = src
                 results.append(self._public(job))
+            if raw and stale:
+                with self.lock:
+                    stale = [other for other in stale if self.jobs.get(other, {}).get('preview') and
+                             self.jobs[other]['src'] == stale_src]
+                if stale:
+                    self.cancel(stale)
+                stale = []
         with self.lock:
             self._save()
             if added:
@@ -328,7 +377,8 @@ class ProxyQueue:
         finished = [job for job in self.jobs.values() if job['state'] not in ('queued', 'running')]
         for job in sorted(finished, key=lambda j: j.get('created', 0))[:max(0, len(finished) - MAX_FINISHED)]:
             self.jobs.pop(job['id'], None)
-        keep = ('id', 'src', 'name', 'state', 'error', 'result', 'duration', 'created', 'unplanned')
+        keep = ('id', 'src', 'name', 'state', 'error', 'result', 'duration', 'created', 'unplanned',
+                'kind', 'rawSettings', 'audioStream', 'preview')
         try:
             _write_json(self.path, {'version': 1, 'jobs': [{k: job.get(k) for k in keep} for job in self.jobs.values()]})
         except OSError as error:
@@ -359,7 +409,11 @@ class ProxyQueue:
 
     def _launch(self, job):
         from media_proxy import proxy_plan
-        plan = proxy_plan(job['src'], threads=self._threads())
+        if job.get('kind') == 'raw':
+            plan = proxy_plan(job['src'], raw_settings=job.get('rawSettings'), audio_stream=job.get('audioStream'),
+                              threads=self._threads())
+        else:
+            plan = proxy_plan(job['src'], threads=self._threads())
         if plan['target'].is_file():
             job.update(state='ready', progress=1, error=None, result=_playback_url(plan['target']))
             self._save()
@@ -368,16 +422,26 @@ class ProxyQueue:
             raise ValueError('There is not enough free space for this proxy')
         staging = _Staging()
         out = staging.path / plan['target'].name
-        if plan['command'] is None:
-            staging.remove()
-            raise ValueError('Camera RAW proxies are decoded when the source is linked')
-        spec = {'kind': 'ffmpeg', 'command': plan['command'](out, progress=True)}
+        if plan['raw'] is not None:
+            # The decode's details go in a file: a source's metadata can outgrow a Windows command line.
+            details = staging.path / 'raw-job.json'
+            try:
+                details.write_text(json.dumps({'path': str(plan['original']), 'out': str(out), 'settings': plan['raw'],
+                                               'info': plan['info'], 'audioStream': plan['audio_stream']}), encoding='utf-8')
+            except BaseException:
+                staging.remove()
+                raise
+            spec = {'kind': 'raw', 'spec': str(details)}
+        else:
+            spec = {'kind': 'ffmpeg', 'command': plan['command'](out, progress=True)}
         options = dict(cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         if os.name == 'nt':
             options['creationflags'] = BELOW_NORMAL_PRIORITY_CLASS | CREATE_NEW_PROCESS_GROUP
         else:
             options['start_new_session'] = True
         try:
+            # Started by this dispatcher thread, which lives as long as the queue, so the worker's
+            # die-with-parent (splice_platform.popen) holds until shutdown() has stopped it anyway.
             process = splice_platform.popen([sys.executable, '-u', str(ROOT / 'proxy_worker.py'), str(self.server_pid),
                                              json.dumps(spec)], **options)
         except BaseException:
@@ -421,6 +485,9 @@ class ProxyQueue:
                     with self.lock:
                         run.progress_at = time.monotonic()
                         run.job['progress'] = round(min(.999, max(0, seconds / duration)), 4)
+                elif line == 'alive':
+                    with self.lock:
+                        run.progress_at = time.monotonic()
                 elif line.startswith('error '):
                     message = line[6:]
             code = run.process.wait()

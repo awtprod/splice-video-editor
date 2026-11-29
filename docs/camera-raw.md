@@ -25,6 +25,7 @@ Splice imports camera RAW as RAW: the clip keeps its original file, its real met
 
 - Link CinemaDNG sequences with **File → Link media in place…**. A sequence (`A001_000001.dng`, …) is listed once, by its first frame, and plays as one clip with its frame rate, timecode and sidecar WAV. A browser upload through **Import media** copies one frame only.
 - Other RAW files import through **Link media in place…** or **Import media** like any other media.
+- Linking reads metadata only; nothing is decoded then. The clip is in the bin and editable at once, and its proxy is decoded by the background proxy queue like any other proxy ([Editing](editing.md)): in parallel and at low priority, with its progress on the media card, **×** to cancel, **↻** to retry, and it resumes after a restart. Until it is ready every monitor shows its waiting picture.
 - If a RAW clip has no decoder, it plays a slate with its real sound, and the Inspector offers **Configure RAW Decoders…** and **Attach Proxy…**.
 
 ## Metadata Splice could not read: "estimated"
@@ -44,7 +45,7 @@ Shown automatically for RAW clips, in the Edit and Color workspaces:
 - **Preview debayer:** Full, Half or Quarter. This affects the preview only.
 - **Reset to Camera Metadata.**
 
-Every change is an ordinary clip edit: undoable, and saved with the project. When a decoder cannot apply a setting, that control is turned off for the clip, and an export lists the settings it could not apply (for example "art-cmd can't apply exposure, gamma, highlight recovery — exported with camera values"). `art-cmd`'s exposure and highlight controls and `dcraw_emu`'s Kelvin and tint are not documented by their vendors, so Splice turns those off rather than guess.
+Every change is an ordinary clip edit: undoable, and saved with the project. A change queues a proxy with the new settings (the Inspector shows its progress, and **Proxies** lists it); until it is ready the clip shows its previous picture. Changing the settings again cancels the proxy that is not needed any more, unless another clip uses those settings. When a decoder cannot apply a setting, that control is turned off for the clip, and an export lists the settings it could not apply (for example "art-cmd can't apply exposure, gamma, highlight recovery — exported with camera values"). `art-cmd`'s exposure and highlight controls and `dcraw_emu`'s Kelvin and tint are not documented by their vendors, so Splice turns those off rather than guess.
 
 ## Export
 

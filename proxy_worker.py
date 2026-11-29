@@ -2,9 +2,16 @@
 
     python proxy_worker.py <server pid> <job json>
 
-The job is ``{"kind": "ffmpeg", "command": [...]}``: the FFmpeg command of an edit proxy, writing
-``-progress pipe:1``. Progress goes to stdout as lines ``progress <seconds>``; the last line is
-``done`` or ``error <message>``.
+The job is one of
+
+* ``{"kind": "ffmpeg", "command": [...]}``: the FFmpeg command of an edit proxy, writing
+  ``-progress pipe:1``;
+* ``{"kind": "raw", "spec": "<path of a JSON file>"}``: a camera RAW proxy, decoded by
+  raw_decode.decode_to_proxy with the file's ``path``, ``out``, ``settings``, ``info`` and
+  ``audioStream``. The decoder and its encoder run in this process group like FFmpeg above.
+
+Progress goes to stdout as lines ``progress <seconds>`` (and ``alive`` while a RAW decoder works
+without a frame count); the last line is ``done`` or ``error <message>``.
 
 POSIX: the queue starts this process in a new session, so it, FFmpeg and anything FFmpeg starts
 share one process group, which the queue kills on cancel. Windows: the queue stops the process
@@ -29,6 +36,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 
 import splice_platform
 
@@ -101,8 +109,8 @@ def _say(line):
 
 
 def _run_ffmpeg(command):
-    process = splice_platform.popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    preexec_fn=splice_platform.die_with_parent())
+    # splice_platform.popen gives FFmpeg PR_SET_PDEATHSIG on Linux (it dies with this thread).
+    process = splice_platform.popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     _encoders.append(process)
     errors = bytearray()
 
@@ -130,6 +138,31 @@ def _run_ffmpeg(command):
     return 0
 
 
+def _run_raw(spec_path):
+    import raw_decode
+    raw_decode.TOOLS_IN_OWN_SESSION = False  # The queue kills this process group; the tools stay in it.
+    spec = json.loads(Path(spec_path).read_text(encoding='utf-8'))
+    info = spec['info']
+    duration = max(1e-6, float(info.get('duration') or 0))
+    said = {'progress': 0.0, 'alive': 0.0}
+
+    def progress(fraction):
+        now = time.monotonic()
+        if now - said['progress'] >= .25 or fraction >= 1:
+            said['progress'] = said['alive'] = now
+            _say(f'progress {fraction * duration:.3f}')
+
+    def heartbeat():
+        now = time.monotonic()
+        if now - said['alive'] >= 1:
+            said['alive'] = now
+            _say('alive')
+    raw_decode.decode_to_proxy(spec['path'], spec['out'], spec.get('settings'), info=info,
+                               audio_stream=spec.get('audioStream'), heartbeat=heartbeat, progress=progress)
+    _say('done')
+    return 0
+
+
 def _stop_encoders():
     for process in _encoders:
         if process.poll() is None:
@@ -148,6 +181,8 @@ def main(argv):
     try:
         if job.get('kind') == 'ffmpeg':
             return _run_ffmpeg(job['command'])
+        if job.get('kind') == 'raw':
+            return _run_raw(job['spec'])
         _say('error Unknown proxy job')
         return 2
     except Exception as error:  # noqa: BLE001 - reported to the queue, which shows it with Retry

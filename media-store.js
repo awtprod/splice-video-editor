@@ -128,35 +128,46 @@ window.SpliceMedia = (() => {
   function rawPreviewStatus(item, rawSettings, stream=item?.audioStream??null) {
     return item?.src ? previewJobs.get(rawPreviewKey(item,rawSettings,stream)) : undefined;
   }
-  // One RAW re-decode per source at a time: dragging Exposure queues decodes instead of
-  // tripping the server's encoder limit, and a setting superseded while queued is skipped.
-  const rawChains = new Map(), rawLatest = new Map();
-  function prepareRawPreview(item, rawSettings, stream=item?.audioStream??null, retry=false) {
+  // A clip's own RAW settings: a proxy decoded with them by the background queue (proxy_jobs.py,
+  // through ingest.js), with progress, cancel and retry like every proxy. Until it is ready the
+  // clip shows its source's default proxy. `replaces`: the settings the clip had before, whose
+  // proxy is cancelled when no other clip still uses them (raw-inspector.js decides).
+  function prepareRawPreview(item, rawSettings, stream=item?.audioStream??null, retry=false, replaces=undefined) {
     if (!item?.src || item.offline || !item.raw) return;
     const key=rawPreviewKey(item,rawSettings,stream), source=item.originalSrc||item.src;
     let job=previewJobs.get(key);
     if (job && !(retry && job.error)) return job;
-    job={pending:true};
+    const stale=replaces===undefined ? null : previewJobs.get(rawPreviewKey(item,replaces,stream));
+    job={pending:true,progress:0};
     previewJobs.set(key,job);
-    rawLatest.set(source,key);
     if (previewJobs.size>500) {
       const expired=[...previewJobs].find(([,entry])=>!entry.pending);
       if (expired) previewJobs.delete(expired[0]);
     }
-    const run=(rawChains.get(source)||Promise.resolve()).then(()=>{
-      if (rawLatest.get(source)!==key) { previewJobs.delete(key); return; }
-      return makeRawProxy(source,rawSettings,item.seekOptimized===true,stream).then(src=>{job.src=src;});
+    const queue=window.SpliceIngest?.queueRaw;
+    if (!queue) {  // no queue (a page without ingest.js): decode in the request, as before
+      job.done=makeRawProxy(source,rawSettings,item.seekOptimized===true,stream).then(src=>{job.src=src;})
+        .catch(error=>{job.error=error.message;}).finally(()=>{job.pending=false;window.Editor?.refreshMedia?.();});
+      return job;
+    }
+    const entry={src:source,rawSettings:rawSettings||null,audioStream:stream??null};
+    if (stale?.id && stale!==job) entry.replaces=[stale.id];
+    job.done=queue(entry,update=>{
+      if (previewJobs.get(key)!==job) return;
+      job.id=update.id;
+      job.progress=update.progress||0;
+      if (update.state==='ready') { job.src=update.result; job.pending=false; delete job.error; }
+      else if (update.state==='failed') { job.pending=false; job.error=update.error||'Could not decode Camera RAW preview'; }
+      else if (update.state==='cancelled') { previewJobs.delete(key); }  // superseded: a later draw asks again
+      else { job.pending=true; delete job.error; }  // queued, running, or retried from the Proxies window
+      window.dispatchEvent(new CustomEvent('splice-raw-preview'));
+      if (update.state!=='running' || job.src) window.Editor?.refreshMedia?.();
     }).catch(error=>{
-      job.error=error.message;
-      // The server's two encoders were busy with other sources: let the next draw ask again.
-      if (/busy/i.test(job.error)) setTimeout(()=>{ if (previewJobs.get(key)===job) previewJobs.delete(key); },1500);
-    }).finally(()=>{
-      job.pending=false;
-      if (rawChains.get(source)===run) rawChains.delete(source);
+      if (previewJobs.get(key)!==job) return;
+      job.pending=false; job.error=error.message;
+      window.dispatchEvent(new CustomEvent('splice-raw-preview'));
       window.Editor?.refreshMedia?.();
     });
-    rawChains.set(source,run);
-    job.done=run;
     return job;
   }
   function preparePreview(item, stream, grading=false, retry=false) {
@@ -180,18 +191,14 @@ window.SpliceMedia = (() => {
     });
     return job;
   }
-  // Metadata only: a linked original is usable at once. When it needs an edit proxy, the item
-  // keeps the original as its source with proxyPending set; the background ingest queue builds the
-  // proxy (ingest.js) and swaps it in. Camera RAW still decodes its proxy here.
+  // Metadata only: a linked original is usable at once. When it needs an edit proxy (camera RAW
+  // always does), the item keeps the original as its source with proxyPending set; the background
+  // ingest queue builds the proxy (ingest.js) and swaps it in. Linking never decodes RAW.
   function mediaItem(info, originalSrc, file, linked) {
     const base={...info,src:originalSrc,originalSrc,name:file.name,path:linked?linked.sourcePath:file.name,linked:!!linked,
                 sourceFingerprint:linked?.fingerprint,offline:false,seekOptimized:false,audioStream:null};
-    if (info.proxyRecommended && !info.raw) base.proxyPending=true;
+    if (info.proxyRecommended) base.proxyPending=true;
     return window.SpliceIngest?.prepare?.(base) ?? base;
-  }
-  async function finish(entry) {
-    if (!entry.raw || !entry.proxyRecommended) return entry;
-    return {...entry, src: await makeProxy(entry.originalSrc)};
   }
   // Every picked original in one request (linked and probed in parallel on the server); files
   // handed over as bytes are uploaded one at a time. Resolves in the order given, or throws the
@@ -216,10 +223,10 @@ window.SpliceMedia = (() => {
       if (typeof file.splicePath==='string') {
         if (!entry && file.spliceLinked) entry={...file.spliceLinked, info: await probe(file.spliceLinked.src)};
         if (!entry || entry.error || !localMedia(entry.src) || !entry.info) throw Error(entry?.error || 'Could not link '+file.name+'.');
-        out.push(await finish(mediaItem(entry.info,entry.src,file,entry)));
+        out.push(mediaItem(entry.info,entry.src,file,entry));
       } else {
         const originalSrc=await upload(file);
-        out.push(await finish(mediaItem(await probe(originalSrc),originalSrc,file,null)));
+        out.push(mediaItem(await probe(originalSrc),originalSrc,file,null));
       }
     }
     return out;
@@ -266,9 +273,9 @@ window.SpliceMedia = (() => {
   }
   async function restoreSource(item, original) {
     const metadata=await probe(original);
-    // A missing edit proxy is rebuilt by the background queue (the original plays meanwhile);
-    // seek proxies and camera RAW decodes are made here, as before.
-    const now=item.seekOptimized || (metadata.raw && metadata.proxyRecommended);
+    // A missing edit proxy (camera RAW's included) is rebuilt by the background queue; seek
+    // proxies are made here, as before.
+    const now=item.seekOptimized;
     const src=now?await makeProxy(original,item.seekOptimized===true,item.audioStream??null):original;
     Object.assign(item,metadata,{src,originalSrc:original});
     if (!now && metadata.proxyRecommended) { item.proxyPending=true; window.SpliceIngest?.prepare?.(item); }

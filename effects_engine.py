@@ -1745,17 +1745,17 @@ class Stabilizer:
     def _run(self, job, command, progress=None):
         """One vidstab pass, stoppable by cancel(): ``progress(line)`` reads FFmpeg's -progress lines.
 
-        FFmpeg is the server's own child here, started and waited for by this job's thread. On
-        Linux it gets PR_SET_PDEATHSIG, so a killed server does not leave it analysing (FFmpeg
-        ignores the broken -progress pipe). Windows and macOS have no such signal: there an
-        analysis outlives a killed (not stopped) server until it finishes its range."""
+        FFmpeg is the server's own child here, started and waited for by this job's thread, so
+        splice_platform.popen's die-with-parent applies: on Linux PR_SET_PDEATHSIG, on Windows the
+        server's kill-on-close job, so a killed server does not leave it analysing (FFmpeg ignores
+        the broken -progress pipe). macOS has no such mechanism: there an analysis outlives a
+        killed (not stopped) server until it finishes its range."""
         import subprocess
         with self.lock:
             if job['_cancel'].is_set():
                 raise InterruptedError('cancelled')
             process = job['_process'] = splice_platform.popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                                         stderr=subprocess.PIPE, text=True,
-                                                         preexec_fn=splice_platform.die_with_parent())
+                                                         stderr=subprocess.PIPE, text=True)
         errors = []
         import threading
         reader = threading.Thread(target=lambda: errors.append(process.stderr.read()), daemon=True)

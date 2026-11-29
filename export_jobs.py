@@ -236,6 +236,10 @@ class ExportJobs:
             process = self.context.Process(target=_worker, args=(
                 project, options, out, progress, beat, cancelled, writer, nested))
             try:
+                # multiprocessing starts the worker (not splice_platform.popen), so it has no
+                # PR_SET_PDEATHSIG: that would fire when this request's thread ends. It dies with
+                # the server through _orphan_guard and _tell instead, and on Windows through the
+                # server's kill-on-close job; its FFmpeg children die with it (splice_platform).
                 process.start()
             except BaseException:
                 reader.close()

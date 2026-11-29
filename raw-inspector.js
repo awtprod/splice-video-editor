@@ -258,7 +258,7 @@
       iso: 'ISO', kelvin: 'white balance', tint: 'tint', camera: 'camera model'};
     const guessed = [...new Set((source.rawEstimated || []).filter(key => key !== 'height').map(key => names[key]).filter(Boolean))];
     const job = window.SpliceMedia?.rawPreviewStatus?.(source, clip.rawSettings);
-    const statusText = job?.pending ? 'Decoding Camera RAW preview…' : (job?.error ? job.error : '');
+    const statusText = previewStatus(job);
     const statusClass = job?.error ? 'raw-pending raw-error' : 'raw-pending';
     const csList = COLOR_SPACES[fmt] || COLOR_SPACES.default;
     const gmList = GAMMAS[fmt] || GAMMAS.default;
@@ -320,9 +320,30 @@
     `</section>`;
   }
 
+  // The clip's RAW re-decode, queued in the background (media-store.js prepareRawPreview).
+  function previewStatus(job) {
+    if (job?.pending) return `Decoding Camera RAW preview${job.progress ? ` · ${Math.floor(100 * job.progress)}%` : '…'}`;
+    return job?.error || '';
+  }
+
   function bind(element, clip, editor, rerender) {
     const panel = element.querySelector('[data-raw-panel]');
     if (!panel) return;
+    // Follow the queued re-decode's progress here, without re-rendering the panel (which would
+    // drop a slider the user is dragging).
+    const follow = () => {
+      if (!panel.isConnected) { window.removeEventListener('splice-raw-preview', follow); return; }
+      const status = panel.querySelector('[data-raw-status]');
+      const state = editor.get(), active = state.selected;
+      if (!status || !active || active.id !== clip.id) return;
+      const source = editor.resolveClipMedia ? editor.resolveClipMedia(active, state.project).item
+        : state.project.media.find(item => item.id === active.mediaId);
+      const job = source && window.SpliceMedia?.rawPreviewStatus?.(source, active.rawSettings);
+      const text = previewStatus(job);
+      if (status.textContent !== text) status.textContent = text;
+      status.className = job?.error ? 'raw-pending raw-error' : 'raw-pending';
+    };
+    window.addEventListener('splice-raw-preview', follow);
     const locked = !!editor.isTrackLocked?.(clip.track, clip.type);
     const current = () => editor.get().selected;
     const currentSource = () => {
@@ -356,10 +377,15 @@
       const source = currentSource();
       if (!active || active.id !== clip.id || !source) return;
       if (editor.isTrackLocked?.(active.track, active.type)) return;
-      editor.updateClip(active.id, {rawSettings: nextSettings});
+      // The proxy of the settings this clip had is stale now, unless another clip still uses them.
+      const previous = active.rawSettings && typeof active.rawSettings === 'object' ? active.rawSettings : null;
+      const shared = previous && (editor.get().project?.clips || []).some(other => other.id !== active.id &&
+        other.mediaId === active.mediaId && JSON.stringify(other.rawSettings || null) === JSON.stringify(previous));
+      // Queued before the clip changes: the redraw that follows asks for the same proxy.
       if (source.rawDecoderAvailable !== false) {
-        window.SpliceMedia?.prepareRawPreview?.(source, nextSettings);
+        window.SpliceMedia?.prepareRawPreview?.(source, nextSettings, undefined, false, previous && !shared ? previous : undefined);
       }
+      editor.updateClip(active.id, {rawSettings: nextSettings});
       rerender();
     };
 

@@ -205,11 +205,16 @@ class CookieAlone(unittest.TestCase):
                     '/./index.html', '/assets/../index.html', '/assets/%2e%2e/index.html', '/%2e/index.html',
                     '/assets%2F..%2Findex.html', '/INDEX.HTML', '/Index.html', '/index.HTML', '/index.html%2F',
                     '/index.html/.', '/assets/..%2Findex.html', '/%5Cindex.html', '/assets%5C..%5Cindex.html',
-                    '/index.html%00', '/.%2Findex.html', '/index.html;', '/assets/fonts/../../index.html')
+                    '/index.html%00', '/.%2Findex.html', '/index.html;', '/assets/fonts/../../index.html',
+                    # Spellings that decode or parse to the app page's path: percent-encoded, after
+                    # '//' (a "host"), or an empty host.
+                    '///index.html', '/%69ndex.html', '/index%2Ehtml', '//x/', '//x/index.html',
+                    '//127.0.0.1/index.html', '//127.0.0.1/')
     FILE_ALIASES = ('/%2Fsplice-auth.js', '//splice-auth.js', '/splice-auth.js/', '/./splice-auth.js',
                     '/assets/../splice-auth.js', '/assets/%2E%2E/splice-auth.js', '/SPLICE-AUTH.JS', '/Splice-auth.js',
                     '/assets/fonts/../../studio.css', '/assets//ridge.mp4', '/assets/./ridge.mp4', '/assets/RIDGE.mp4',
-                    '/assets%2Fridge.mp4', '/assets%5Cridge.mp4', '/assets/ridge.mp4/', '/Assets/ridge.mp4')
+                    '/assets%2Fridge.mp4', '/assets%5Cridge.mp4', '/assets/ridge.mp4/', '/Assets/ridge.mp4',
+                    '//127.0.0.1/splice-auth.js', '///splice-auth.js', '//x/assets/ridge.mp4')
 
     def test_no_alias_of_the_app_page_or_a_static_file(self):
         app = (ROOT / 'index.html').read_bytes()
@@ -224,6 +229,14 @@ class CookieAlone(unittest.TestCase):
         for path in self.FILE_ALIASES:
             with self.subTest(path=path):
                 self.assertEqual(self.send('GET', path, self.cookie())[0], 404, path)
+        # Absolute form (what a client sends to a proxy) is refused for every path and method.
+        for host in (f'127.0.0.1:{self.server.port}', 'evil.example'):
+            for path in ('/', '/index.html', '/splice-auth.js', '/api/ingest/settings'):
+                with self.subTest(absolute=host + path):
+                    self.assertEqual(self.send('GET', f'http://{host}{path}', self.cookie(**secret))[0], 404)
+            with self.subTest(absolute_post=host):
+                self.assertEqual(self.send('POST', f'http://{host}/api/ingest/settings', self.cookie(**secret),
+                                           b'{"concurrency": 1}')[0], 404)
         # Not vacuous: the canonical spellings work.
         self.assertEqual(self.send('GET', '/index.html', self.cookie()), (200, app))
         for path in ('/splice-auth.js', '/assets/ridge.mp4', '/studio.css'):
@@ -237,6 +250,23 @@ class CookieAlone(unittest.TestCase):
             with self.subTest(post=path):
                 self.assertEqual(self.send('POST', path, self.cookie(**secret), b'{"concurrency": 1}')[0], 404, path)
         self.assertEqual(self.send('GET', '/api/ingest/settings', self.cookie(**secret))[0], 200)
+
+    def test_unparsable_request_lines_get_headers_too(self):
+        """http.server answers a request line it cannot parse before routing; that reply is a full
+        HTTP/1.0 response with the security headers, never a bare HTTP/0.9 body."""
+        import socket
+        for line in (b'GET / HTTP/2.0', b'GET / HTTP/1.1 x', b'GET / HTTP/x.y', b'GET /', b'BREW /'):
+            with self.subTest(line=line):
+                with socket.create_connection(('127.0.0.1', self.server.port), timeout=10) as connection:
+                    connection.sendall(line + b'\r\n\r\n')
+                    reply = b''
+                    while chunk := connection.recv(65536):
+                        reply += chunk
+                head = reply.split(b'\r\n\r\n', 1)[0].decode('latin-1')
+                self.assertRegex(head, r'^HTTP/1\.[01] [45]\d\d ', line)
+                self.assertIn('X-Frame-Options: DENY', head, line)
+                self.assertIn("frame-ancestors 'none'", head, line)
+                self.assertIn('X-Content-Type-Options: nosniff', head, line)
 
     def assert_protected(self, headers, what):
         self.assertEqual(headers.get('x-frame-options'), 'DENY', what)
