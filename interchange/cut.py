@@ -20,6 +20,9 @@ MAX_CLIPS = 20_000
 MAX_KEYFRAMES = 2_000
 TRANSITIONS = ('dissolve', 'wipe', 'fade')
 KEYFRAME_KEYS = ('opacity', 'x', 'y', 'scale', 'rotation', 'volume')
+#: Splice's marker colours (engine.js MARKER_COLORS)
+MARKER_COLORS = ('green', 'red', 'purple', 'orange', 'yellow', 'white', 'blue', 'cyan')
+MAX_CLIP_MARKERS = 1000
 
 
 class InterchangeError(ValueError):
@@ -58,6 +61,7 @@ class Event:
     link_group: str | None = None
     text: str = ''
     title_style: dict = field(default_factory=dict)
+    markers: list = field(default_factory=list)    # clip markers (Marker with ``source`` set)
 
     @property
     def record_out(self) -> int:
@@ -73,11 +77,17 @@ class Event:
 
 @dataclass
 class Marker:
-    frame: int
+    frame: int                  # record frame from the export's first frame
     name: str
     id: str = ''
-    duration: int = 0
-    color: str = ''
+    duration: int = 0           # frames at the sequence rate; 0 for a point marker
+    color: str = ''             # one of MARKER_COLORS, or '' (none given)
+    note: str = ''
+    source: Fraction | None = None   # a clip marker: seconds of its media file from the first sample
+
+
+def marker_color(value) -> str:
+    return value if isinstance(value, str) and value in MARKER_COLORS else ''
 
 
 @dataclass
@@ -246,7 +256,8 @@ def build_cut(project: dict, options: dict | None = None) -> Cut:
         frame = seconds_frames(_number(marker.get('time'), 0, 0), rate)
         if first <= frame < max(last, first + 1):
             cut.markers.append(Marker(frame - first, clean(marker.get('name') or 'Marker', 500), clean(marker.get('id'), 64),
-                                      seconds_frames(_number(marker.get('duration'), 0, 0), rate), str(marker.get('color') or '')))
+                                      seconds_frames(_number(marker.get('duration'), 0, 0), rate), marker_color(marker.get('color')),
+                                      clean(marker.get('note'), 4000)))
         else:
             report.note(f'Marker "{marker.get("name")}" lies outside the export range and was not exported.')
     for caption in project.get('captions') or []:
@@ -454,7 +465,36 @@ def _event(cut: Cut, clip: dict, subclips: dict | None = None) -> Event | None:
     if not event.enabled:
         report.note(f'{label}: disabled in Splice.')
     _trim_to_range(cut, event)
+    if source is not None and isinstance(clip.get('markers'), list):
+        event.markers = _clip_markers(cut, event, clip['markers'], sub_offset, label)
     return event
+
+
+def _clip_markers(cut: Cut, event: Event, raw: list, sub_offset: float, label: str) -> list:
+    """A clip's markers inside the part of its source it plays (in the export range), each with
+    its record frame and its source position (seconds of the media file). Splice keeps clip
+    markers at source times, so a marker outside that part belongs to frames the clip hides."""
+    out, rate = [], cut.rate
+    span = Fraction(event.frames) / rate * event.speed
+    for marker in raw[:MAX_CLIP_MARKERS]:
+        if not isinstance(marker, dict):
+            continue
+        name = clean(marker.get('name') or 'Marker', 500) or 'Marker'
+        at = Fraction(repr(_number(marker.get('time'), -1))) + Fraction(repr(sub_offset or 0))
+        # on the source's frame grid, as the clip's own in point is
+        grid = event.source.rate if event.source.rate and not event.source.still else rate
+        at = Fraction(math.floor(at * grid + Fraction(1, 2))) / grid
+        offset = at - event.source_in
+        if offset < 0 or offset >= span:
+            cut.report.note(f'{label}: clip marker "{name}" lies outside the part of its source the clip shows'
+                            f'{" in the export range" if cut.range_start or cut.frames else ""} and was not exported.')
+            continue
+        local = math.floor(offset / event.speed * rate)
+        frame = event.record_in + (event.frames - 1 - local if event.reverse else local)
+        out.append(Marker(max(0, min(cut.frames - 1, frame)), name, clean(marker.get('id'), 64),
+                          seconds_frames(_number(marker.get('duration'), 0, 0), rate), marker_color(marker.get('color')),
+                          clean(marker.get('note'), 4000), source=at))
+    return out
 
 
 def _trim_to_range(cut: Cut, event: Event):

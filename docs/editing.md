@@ -1,6 +1,6 @@
 # Editing
 
-This page covers the timeline: placing media, trimming, ripple, linked picture and sound, marks, clip enable, track state and timecode. The in-app **File → Keyboard and mouse** list is generated from the same keymap the editor uses, so it is always the authoritative shortcut reference. The tables below are a copy of it.
+This page covers the timeline: placing media, trimming (trim mode included), match frame, ripple, linked picture and sound, marks and markers, transitions, clip enable, track state and timecode. The in-app **File → Keyboard and mouse** list is generated from the same keymap the editor uses, so it is always the authoritative shortcut reference. The tables below are a copy of it.
 
 ## Projects and sequences
 
@@ -52,12 +52,20 @@ The source monitor opens as a panel to the left of the program monitor. On narro
 | J · K · L | Play reverse · stop · forward (repeat to speed up) |
 | ← · → | Step one frame |
 | Shift + ← · → | Step five frames |
+| ↑ · ↓ in trim mode | Select the previous · next edit point on the track |
 | ↑ · ↓ | Go to previous · next edit point |
 | I · O | Mark timeline In · Out on the frame under the playhead (both frames are included) |
 | Shift + I · O | Go to the timeline In frame · Out frame |
 | X | Mark In and Out around the selected clip |
 | Ctrl/Cmd + Shift + X | Clear timeline In and Out |
 | ; · ' | Lift · extract the In/Out range on unlocked tracks |
+| , · . in trim mode | Trim the edit point one frame earlier · later, with its edit type |
+| Shift + , · . in trim mode | Trim the edit point ten frames earlier · later |
+| Ctrl/Cmd + , · . | Trim the selected edit point one frame (ripple when Ripple is on; in trim mode, its edit type) |
+| Ctrl/Cmd + Shift + , · . | Trim the selected edit point ten frames |
+| T · Shift + T | Trim mode: an A/B view of the nearest or selected edit point (T again cycles roll, ripple and trim; Shift+T or Esc leaves) |
+| Esc in trim mode | Leave trim mode |
+| F · Shift + F | Match frame: open the clip's source on this frame, In/Out marked (steps into a nest) · reverse match frame: find the source monitor's frame in the sequence |
 | , · . | Insert · overwrite from the source monitor (three-point edit) |
 | 1–9 · Shift + 1–9 | Cut to multicam angle 1–9 · switch active clip angle without cutting |
 | Ctrl/Cmd + U | Make subclip from Source Monitor In/Out marks |
@@ -73,11 +81,13 @@ The source monitor opens as a panel to the left of the program monitor. On narro
 | A · Shift + A | Select forward · backward on the selected clip's track |
 | Delete · Backspace | Delete the selection (ripple when Ripple is on) |
 | Shift + Delete · Backspace | Ripple delete the selection |
-| Shift + E | Enable · disable the selected clips |
+| Shift + E | Enable · disable the selected clips as one (disables all if the primary clip is enabled, else enables all; linked partners too when linked selection is on) |
 | Ctrl/Cmd + L | Link · unlink clips (separates a camera clip's sound) |
 | Ctrl/Cmd + Shift + L | Toggle linked selection |
 | = · − · \\ | Zoom in · out · fit the whole timeline |
-| M · [ · ] | Add marker (M on a marker renames it) · previous · next marker |
+| M · [ · ] | Add a sequence marker (M on a marker opens it in the Markers panel) · previous · next marker |
+| Alt + M | Add a clip marker to the selected clip at the playhead |
+| Ctrl/Cmd + D · Ctrl/Cmd + Shift + D | Add the default video transition · audio crossfade at the cut nearest the playhead (Edit → Default transitions… sets their length) |
 | N · R | Toggle snapping · ripple mode |
 | Ctrl/Cmd + C · V | Copy · paste clips at the playhead |
 | Ctrl/Cmd + Z · Shift + Z | Undo · redo |
@@ -110,6 +120,41 @@ Notes:
 - A red number on a linked clip is its offset in frames from its partner. Click it to move or slip the clip back into sync; the action is all or nothing. The badge only appears when picture and sound come from the same source. Its menu closes with Escape or when you scroll.
 - After picture-only overwrites, a shot can be in several linked pieces. Trims move only the pieces at the same edge; deleting or disabling a piece affects only that piece; ripple delete keeps the sound in sync.
 
+## Match frame
+
+- **F** opens the source of the clip under the playhead in the Source monitor, on the frame the program shows, with the clip's source range marked In to Out. It acts on the selected clip when the playhead is over it, else on the picture the program shows (or the sound, where there is no picture).
+  - Through a **subclip**, the subclip opens, in its own time.
+  - Through a **multicam** clip, the active angle's own clip opens (the toast names the angle).
+  - On a **nested sequence**, F steps into the nest with the playhead on the matching frame.
+  - Speed and reverse are taken into account; so is a speed ramp.
+- **Shift+F** (in the Source monitor, or from the timeline) is reverse match frame: it finds the Source monitor's frame in the sequence, selects that clip and moves the playhead onto the frame. Any use of the same original counts: the subclip, its parent, or a multicam clip whose active angle shows it. The selected clip wins when it holds the frame; otherwise the first use in the sequence, picture before sound. The toast says how many uses there are.
+- **Edit → Match frame** and **Reverse match frame** do the same.
+
+## Trim mode and keyboard trimming
+
+**T** or **Shift+T** opens trim mode on the selected clip edge, or on the cut nearest the playhead on the selected clip's track (V1 without a selection). An A/B view replaces the program monitor: the outgoing clip's last frame (A) and the incoming clip's first frame (B), with their timecodes.
+
+| Edit type | What a trim moves |
+|---|---|
+| Roll (red) | The cut: A's Out and B's In together. Nothing else moves. |
+| Ripple out · Ripple in (yellow) | A's Out or B's In; every clip after the cut on sync-locked tracks follows. |
+| Trim out · Trim in (blue) | A's Out or B's In only, into or out of a gap. A trim cannot cover the neighbouring clip; use a roll or a ripple. |
+
+- **,** and **.** trim one frame earlier or later; **Shift+,** and **Shift+.** trim ten. The buttons under the view do the same.
+- **T** cycles the edit types the cut allows (a cut with a gap on one side has no roll). Clicking the A or B picture picks that side.
+- **↑** and **↓** move to the previous and next edit point on the track. Clicking a clip edge makes it the edit point.
+- **Esc** or **Shift+T** leaves trim mode.
+- Outside trim mode, **Ctrl/Cmd+,** and **Ctrl/Cmd+.** (Shift for ten frames) trim the clip edge you clicked: a ripple when Ripple is on, else a trim.
+- The rules are the mouse trims' rules. A clip on a locked track is never trimmed: the trim is refused and the track named. Tracks without sync lock stay put during a ripple. With linked selection on, a linked partner whose edge is at the cut moves with it; a J- or L-cut's sound cut moves by the same frames, so the lead or lag is kept. Turn linked selection off (Ctrl/Cmd+Shift+L) to roll the picture cut alone.
+- A trim that would run past the clip's source footage, or leave it shorter than a frame, does nothing and says so.
+
+## Transitions
+
+- **Ctrl/Cmd+D** adds a cross dissolve, and **Ctrl/Cmd+Shift+D** a sound crossfade, at the cut nearest the playhead. It goes on the selected clip's track (or V1/A1), or on the clip edge you clicked.
+- The transition is the default length, centred on the cut. When the clips lack the unused footage a centred transition needs, it starts or ends at the cut instead, and only then gets shorter; the toast says so. With nothing before the clip, it starts at the cut (a dissolve from what lies beneath). A clip on a locked track is refused.
+- **Edit → Default transitions…** sets the default video and audio lengths, as frames (30) or timecode (00:00:01:00). They are kept in this browser; both start at one second.
+- In the Inspector, a clip's incoming transition has a **Length**, typed as frames (12) or timecode (00:00:00:12), and an **Alignment**: centre on cut, start at cut or end at cut. Changing the length keeps the alignment.
+
 ## Clip enable / disable
 
 Park alternates the way you would in any NLE:
@@ -125,6 +170,12 @@ Park alternates the way you would in any NLE:
 - Eye buttons hide a track's pictures and titles in the monitor and in exports. **Camera sound in those clips keeps playing**, as in Premiere. A title lane and the video track with the same number share one state. Hidden tracks are saved to and read from Premiere's track mute.
 - Lock, mute and solo are on the track headers.
 
+## Waveforms
+
+- **dB** (in the timeline header) draws waveforms on a decibel scale, from −60 dBFS at the centre line to 0 dBFS at the lane's edge, so quiet dialogue has height: −29 dBFS dialogue fills about 40 % of the lane instead of 2 %.
+- The **×1–×16** menu enlarges waveforms vertically. It changes the drawing only, not the sound.
+- Both settings are kept in this browser. Switching them redraws the waveforms from the peaks already loaded; nothing is read again.
+
 ## Speed
 
 - Select a clip to change its speed or direction in the Inspector. Speed runs from 10% to 1600%. Changing speed changes the clip's timeline duration so that it keeps its source range, to the nearest timeline frame.
@@ -137,11 +188,38 @@ Park alternates the way you would in any NLE:
 - Premiere, Resolve, FCPXML, FCP 7 XML, EDL and OTIO timelines open at their own start timecode and drop-frame setting. A Resolve project that does not say opens as non-drop, Resolve's default. Importers do not support a start before 00:00:00:00 (a negative start becomes 0).
 - **Click the program timecode** to type a position. A `.` stands for `00`, and a short entry replaces the playhead's timecode from the right: `1000` → hh:mm:10:00. `+` and `−` move relative to the playhead.
 
-## Titles, captions and markers
+## Titles and captions
 
 - Titles have a typeface, position, size, fill, outline and opacity keyframes.
 - The **Captions** panel imports, edits and exports SRT. Exports can carry a subtitle stream or SRT/WebVTT sidecars; see [Delivery](delivery.md).
-- **M** adds a marker at the playhead without asking for a name (Marker 1, Marker 2, …), so marking stays one keypress. **M** again on that frame, or a double-click on the marker, names it; a blank name removes it. **[** and **]** move between markers. The ruler supports scrubbing and markers.
+
+## Markers
+
+- **M** adds a sequence marker at the playhead without asking anything (Marker 1, Marker 2, …, green), so marking stays one keypress. **Alt+M** adds a clip marker (blue) to the selected clip at the playhead.
+- **M** again on a marker's frame, or a double-click on its flag, opens the marker in the **Markers** panel (the tab beside Media) with its name ready to type. Nothing ever opens a prompt.
+- The Markers panel lists every marker in timeline order:
+  - the colour swatch (green, red, purple, orange, yellow, white, blue, cyan, as in Premiere);
+  - the name, typed in place (Enter or leaving the field keeps it; Esc puts it back; a marker cannot be left without a name);
+  - the timecode: click it to go there (a clip marker also selects its clip);
+  - **Duration**, as frames (12) or timecode (00:00:01:05): a marker with a duration is a range marker, drawn as a bar on the ruler;
+  - a **note**;
+  - **×** to delete it (undo brings it back).
+- Filter the list by colour, or show only sequence or clip markers.
+- **Clip markers** belong to a clip and sit on a frame of its source: trimming or moving the clip does not move them off that frame, and a marker the trim hides comes back when the clip is lengthened. They are drawn as ticks on the clip.
+- **[** and **]** move between sequence markers, the ends of range markers, and the selected clip's markers.
+- Markers are saved in the working project and the browser draft. A Premiere project keeps sequence markers with their colour, note and duration; it does not keep clip markers (save a working project, or use OTIO or FCP 7 XML, to keep them). What each timeline format keeps is in [Interchange](interchange.md#exporting-a-timeline).
+
+## When Splice's engine stops
+
+Splice's engine is the local server the editor talks to (the desktop app starts it; so does `python3 server.py`). The editor checks it every few seconds, and at once when a request fails.
+
+- If it stops answering (killed, crashed, or the computer stalls for long), a banner says **Splice's engine stopped — reconnecting…**. The draft as of the last edit is written to this browser's recovery store first. Until the engine is back, every edit is refused (keys, buttons, undo, the Inspector) with a message saying why, because nothing could save or export it.
+- If the same engine answers again (it was only paused), the banner goes and editing resumes.
+- If a new engine starts (Splice restarted), this window has to be let in again through the new engine's one-time launch link, as on first launch: a running page cannot let itself in. The **desktop app** restarts its engine by itself and reloads the window through the new link (at most three times in five minutes; after that it says the engine stopped). With **`python3 server.py`**, paste the link it printed into the banner (press Enter in its terminal for another) and press **Reconnect**. Only that server's own address with a launch code is accepted. The editor then reopens the draft where you left it.
+
+## Error messages
+
+When an export, a proxy, a media link, a timeline import or export, or a camera RAW decode fails, the message says what happened and what to do, for example "The export failed: the disk is full. Free some space on the drive it writes to, or choose another folder, then try again." The text FFmpeg, Python or the operating system gave is behind **Details**, for a bug report. The causes it names: a full disk, a permission problem, a missing file, too little memory, the RAW decoder, a format FFmpeg cannot handle, a damaged file, the engine not answering, a time limit, a process that stopped, and a fault inside Splice. Messages Splice already words plainly are shown as they are.
 
 ## Feature-length timelines
 
@@ -165,6 +243,8 @@ Status messages appear in the bar under the header. Click one to dismiss it.
 
 ## Known limits
 
+- A speed ramp cannot go on a clip whose linked partner starts or ends elsewhere (a J- or L-cut): one ramp cannot keep both sides in sync there. The refusal says how to get the ramp: trim both sides to a straight cut, ramp, then Alt+drag the sound edge back out; or unlink them and ramp the picture alone.
+- Trim mode's A/B view shows the source pictures without their grade or effects.
 - Four-point edits always fit to fill.
 - Lift and extract act on every unlocked track.
 - The source panel's settings area (scrub, shortcuts, seek proxy, bin path) still scrolls in short windows.

@@ -66,6 +66,10 @@
     duration: 32,
   });
   let project = starter();
+  // While Splice's engine (the local server) is stopped, edits are refused with this message
+  // (engine-status.js sets it): nothing could save them, and the draft must stay as it was.
+  let editBlock = null;
+  const assertEditable = () => { if (editBlock) throw new Error(editBlock); };
   let selectedId = "clip-0";
   let time = 0;
   let playing = false;
@@ -317,6 +321,8 @@
   const subscribers = new Set();
   const uid = () => crypto.randomUUID();
   const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  // Marker colours, as in Premiere (and named the same in OTIO).
+  const MARKER_COLORS = ["green", "red", "purple", "orange", "yellow", "white", "blue", "cyan"];
   const snap = (value) => Math.round(Number(value) * project.fps) / project.fps;
   const selected = () => project.clips.find((c) => c.id === selectedId);
   // Per-project caches for what playback asks every frame. A project object changes only
@@ -432,6 +438,7 @@
   }
   // In-place edits: retire the current state to history and continue on a copy.
   const snapshot = () => {
+    assertEditable();
     cachedFor = null;
     inPlaceEdits++;
     if (gesture) {
@@ -1808,8 +1815,7 @@
       throw new Error("This project file has an invalid start timecode.");
     if (value.dropFrame != null && typeof value.dropFrame !== "boolean")
       throw new Error("This project file has an invalid timecode setting.");
-    if (value.markers != null && (!Array.isArray(value.markers) ||
-        value.markers.some(marker => !marker || typeof marker.name !== "string" || !Number.isFinite(marker.time))))
+    if (value.markers != null && (!Array.isArray(value.markers) || value.markers.length > 10000 || value.markers.some(marker => !validMarker(marker))))
       throw new Error("This project file has invalid markers.");
     if (value.captions != null && (!Array.isArray(value.captions) ||
         value.captions.some(cue => !cue || typeof cue.text !== "string" || !Number.isFinite(cue.start) || !Number.isFinite(cue.duration))))
@@ -1923,6 +1929,7 @@
         || (clip.multicamAngle !== undefined && (!Number.isInteger(clip.multicamAngle) || clip.multicamAngle < 0 || clip.multicamAngle > 8))
         || (clip.multicamAudioAngle !== undefined && (!Number.isInteger(clip.multicamAudioAngle) || clip.multicamAudioAngle < 0 || clip.multicamAudioAngle > 8))
         || (clip.colorLabel !== undefined && typeof clip.colorLabel !== "string")
+        || (clip.markers !== undefined && (!Array.isArray(clip.markers) || clip.markers.length > 1000 || clip.markers.some(marker => !validMarker(marker))))
       )
         throw new Error("This project file has an invalid clip.");
       // Timecode runs to 24 hours; a clip placed past that (1e20 s once froze the tab) is refused.
@@ -1966,6 +1973,19 @@
       clipIds.add(clip.id);
       trustClip(clip, mediaById.get(clip.mediaId));
     }
+  }
+  // A sequence or clip marker: a name and a time (seconds: on the sequence for a sequence marker,
+  // in the clip's source for a clip marker), and optionally an id, a colour (MARKER_COLORS; another
+  // name, from an older or imported project, shows as the first of them), a
+  // note and a duration (a range marker; 0 or absent is a point). Times stay inside 24 hours.
+  function validMarker(marker) {
+    return !!marker && typeof marker === "object" && !Array.isArray(marker) &&
+      typeof marker.name === "string" && marker.name.length <= 500 &&
+      Number.isFinite(marker.time) && marker.time >= 0 && marker.time <= 24 * 3600 &&
+      (marker.id === undefined || (typeof marker.id === "string" && marker.id.length <= 128)) &&
+      (marker.color === undefined || (typeof marker.color === "string" && marker.color.length <= 32)) &&
+      (marker.note === undefined || (typeof marker.note === "string" && marker.note.length <= 4000)) &&
+      (marker.duration === undefined || (Number.isFinite(marker.duration) && marker.duration >= 0 && marker.duration <= 24 * 3600));
   }
   // Older projects could give a title lane its own lock or visibility. Premiere has one video
   // track for both, so fold 'title:N' into 'video:N': locked or hidden if either was, sync-locked
@@ -2414,6 +2434,21 @@
       return frames / project.fps;
     },
     seekTimecode(text) { Editor.seek(Editor.parseSequenceTimecode(text)); },
+    // A typed duration, in seconds on the frame grid: a whole number is frames ("12", "12f"), and
+    // anything with ':' or ';' is a duration timecode ("1:05" is one second and five frames).
+    parseDuration(text, fps = project.fps) {
+      const value = String(text ?? "").trim().toLowerCase(), nominal = Math.round(fps);
+      const plain = /^(\d{1,7})\s*(?:f|fr|frames?)?$/.exec(value);
+      let frames;
+      if (plain) frames = Number(plain[1]);
+      else {
+        if (!/[:;]/.test(value)) throw new Error("Type a duration in frames (12) or as timecode (00:00:01:05).");
+        const [hours, minutes, seconds, rest] = timecodeFields(value);
+        if (rest >= nominal || minutes > 59 || seconds > 59) throw new Error("That duration is out of range for " + Number(fps.toFixed(3)) + " fps.");
+        frames = ((hours * 60 + minutes) * 60 + seconds) * nominal + rest;
+      }
+      return frames / fps;
+    },
     isDropFrameRate,
     setTimecodeSettings({startTimecode, dropFrame}) {
       const drop = isDropFrameRate(project.fps) ? dropFrame !== false : undefined;
@@ -2468,6 +2503,7 @@
       return next;
     },
     editProject(fn) {
+      assertEditable();
       const next = cloneState(project);
       fn(next);
       window.SpliceEffects.normalizeRamps?.(next);
@@ -2489,6 +2525,10 @@
       syncMedia(true);
       notify();
     },
+    // engine-status.js: a message while the engine is stopped (every edit is refused), else null.
+    MARKER_COLORS,
+    setEditBlock(message) { editBlock = message ? String(message) : null; },
+    editBlocked() { return editBlock; },
     isTrackLocked(track, kind) { return trackLocked(kind || (track < 0 ? "audio" : "video"), track); },
     isTrackSyncLocked(track, kind) { return syncLocked(kind || (track < 0 ? "audio" : "video"), track); },
     isTrackHidden(track, kind, source) { return trackHidden(kind || (track < 0 ? "audio" : "video"), track, source); },
@@ -3358,6 +3398,60 @@
       selectedId = clip.id;
       notify();
     },
+    // Ctrl+D / Ctrl+Shift+D: the default transition (a cross dissolve, or a crossfade for sound)
+    // at the cut nearest `at` on `track`, on the clip that starts there, `length` seconds long and
+    // centred on the cut. When the clips lack the unused footage a centred transition needs, it
+    // starts or ends at the cut instead, and only then gets shorter (never under a frame). With
+    // nothing before the clip, it starts at the cut (a dissolve from what lies beneath).
+    // Returns {id, frames, align}.
+    addDefaultTransition(kind, length, {track = kind === "audio" ? -1 : 1, at = time} = {}) {
+      const type = kind === "audio" ? "audio" : "video", fps = project.fps, near = .5 / fps;
+      const name = (type === "audio" ? "A" : "V") + Math.abs(track);
+      const lane = project.clips.filter(clip => clip.type === type && clip.track === track);
+      let incoming = null;
+      for (const clip of lane) if (!incoming || Math.abs(clip.start - at) < Math.abs(incoming.start - at)) incoming = clip;
+      if (!incoming) throw new Error(`There is no ${type === "audio" ? "sound" : "picture"} clip on ${name} to add a transition to.`);
+      ensureEditable(incoming);
+      const outgoing = lane.find(clip => clip !== incoming && Math.abs(clip.start + clip.duration - incoming.start) < near) || null;
+      const mediaFor = clip => project.media.find(item => item.id === clip.mediaId);
+      const spare = (clip, head) => {
+        const item = mediaFor(clip), speed = Number(clip.speed) || 1;
+        if (!item || item.still || item.offline || !Number.isFinite(item.duration)) return Infinity;
+        const tail = (item.duration - clip.in) / speed - clip.duration;
+        return head ? Math.min(clip.start, clip.reverse ? tail : clip.in / speed) : clip.reverse ? clip.in / speed : tail;
+      };
+      const room = seconds => Number.isFinite(seconds) ? Math.max(0, Math.floor(seconds * fps + 1e-6)) : Infinity;
+      const headRoom = room(spare(incoming, true)), tailRoom = outgoing ? room(spare(outgoing, false)) : Infinity;
+      const incomingFrames = Math.max(1, Math.round(incoming.duration * fps));
+      const wanted = clamp(Math.round(length * fps), 1, 7200 * fps);
+      const modes = outgoing ? ["center", "start", "end"] : ["start"];
+      for (let frames = wanted; frames >= 1; frames--) {
+        for (const align of modes) {
+          const before = align === "center" ? Math.floor(frames / 2) : align === "end" ? frames : 0, after = frames - before;
+          if (before > headRoom || after > tailRoom || after > incomingFrames) continue;
+          Editor.updateClip(incoming.id, {transition: "dissolve", transitionDuration: frames / fps, transitionBefore: before / fps});
+          return {id: incoming.id, frames, align};
+        }
+      }
+      throw new Error(`The clips at this cut on ${name} have no unused footage for a transition. Trim them to leave handles.`);
+    },
+    // A transition's length (seconds) and alignment on its cut: "center", "start" (begins at
+    // the cut) or "end" (ends at the cut). Either may be left out to keep it.
+    setTransitionTiming(id, {duration, align} = {}) {
+      const clip = project.clips.find(c => c.id === id);
+      if (!clip || !clip.transition || clip.transition === "none") throw new Error("Select a clip with an incoming transition.");
+      const fps = project.fps, frames = Math.round((duration ?? requestedTransitionLength(clip)) * fps);
+      if (!(frames >= 1)) throw new Error("A transition is at least one frame long.");
+      const current = Editor.transitionAlign(clip);
+      const mode = align || (current === "custom" ? null : current);
+      const before = mode === "center" ? Math.floor(frames / 2) : mode === "end" ? frames : mode === "start" ? 0 :
+        Math.min(frames, Math.round(transitionBefore(clip) * fps));
+      Editor.updateClip(id, {transitionDuration: frames / fps, transitionBefore: before / fps});
+    },
+    transitionAlign(clip) {
+      const fps = project.fps, frames = Math.round(requestedTransitionLength(clip) * fps), before = Math.round(transitionBefore(clip) * fps);
+      return before === 0 ? "start" : before === frames ? "end" : before === Math.floor(frames / 2) ? "center" : "custom";
+    },
     addTransition() {
       const clip = selected();
       if (clip && clip.type === "video")
@@ -3366,6 +3460,7 @@
         });
     },
     undo() {
+      assertEditable();
       if (!history.length) return;
       future.push(project);
       project = history.pop();
@@ -3376,6 +3471,7 @@
       notify();
     },
     redo() {
+      assertEditable();
       if (!future.length) return;
       history.push(project);
       project = future.pop();
@@ -3412,6 +3508,7 @@
       const width=Number(settings.width||1920), height=Number(settings.height||1080), fps=Number(settings.fps||25);
       if (!name || !Number.isInteger(width) || !Number.isInteger(height) || width<16 || height<16 || width>3840 || height>2160 ||
           !Number.isFinite(fps) || fps<1 || fps>60) throw new Error("Invalid sequence settings.");
+      assertEditable();
       window.SpliceNested?.reset?.();
       history=[];future=[];gesture=false;gestureBefore=null;revision++;opened++;
       project = {
@@ -3434,6 +3531,7 @@
       notify();
     },
     async openProject(file) {
+      assertEditable();
       const name = file.name.toLowerCase();
       let imported;
       if (name.endsWith(".prproj")) {

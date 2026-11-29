@@ -49,6 +49,16 @@ CROSS_FADE = {True: ('Cross Fade (+3dB)', 'KGAudioTransCrossFade3dB'), False: ('
 MAX_LEVEL = 3.98109  # +12 dB, the Audio Levels maximum
 
 
+def _marker(parent, marker, at):
+    """A <marker>: name, comment (the note), in and out (-1 for a point marker), in frames."""
+    element = ET.SubElement(parent, 'marker')
+    _text(element, 'comment', marker.note)
+    _text(element, 'name', marker.name)
+    _text(element, 'in', at)
+    _text(element, 'out', at + marker.duration if marker.duration else -1)
+    return element
+
+
 def _text(parent, tag, value):
     element = ET.SubElement(parent, tag)
     element.text = str(value)
@@ -116,6 +126,7 @@ class _Writer:
         self.files = {}           # source id -> file id
         self.masters = {}
         self.items = 0
+        self.marked = set()  # events whose clip markers are written
         self.rounded = Fraction(0)
         self.report = cut.report
 
@@ -392,6 +403,12 @@ class _Writer:
             self.picture_filters(item, event, clip_in + before)
         else:
             self.levels(item, event, clip_in + before)
+        # Clip markers: frames of the clip's own timebase from the start of its media (as <in>),
+        # on the event's first clipitem only (a camera clip's sound clipitems would repeat them).
+        if event.id not in self.marked:
+            self.marked.add(event.id)
+            for marker in event.markers:
+                _marker(item, marker, round(marker.source * self.rate / event.speed))
         links.setdefault(item, [])
         return item
 
@@ -553,11 +570,10 @@ class _Writer:
         _text(timecode, 'frame', cut.tc_start)
         _text(timecode, 'displayformat', 'DF' if cut.drop else 'NDF')
         for marker in cut.markers:
-            element = ET.SubElement(sequence, 'marker')
-            _text(element, 'comment', '')
-            _text(element, 'name', marker.name)
-            _text(element, 'in', marker.frame)
-            _text(element, 'out', marker.frame + marker.duration if marker.duration else -1)
+            _marker(sequence, marker, marker.frame)
+        if cut.markers or any(e.markers for e in cut.events):
+            self.report.add(FORMAT, 'Markers keep their name, note (as the comment) and duration; clip markers stay on '
+                                    'their clips. FCP 7 XML has no marker colours, so colours are not carried.')
         self.report.add(FORMAT, 'FCP 7 XML is the XML Premiere Pro imports (File > Import); Resolve and Avid read it too.')
         return root
 
@@ -736,9 +752,9 @@ class _Reader:
             self.track(track, 'audio', audio_number)
         self.merge_sound()
         for marker in sequence.iterfind('marker'):
-            at = _int(marker, 'in', None)
-            if at is not None and at >= 0:
-                self.markers.append({'time': Fraction(at) / self.rate, 'name': (marker.findtext('name') or 'Marker').strip()})
+            found = _read_marker(marker, self.rate, Fraction(1))
+            if found:
+                self.markers.append(found)
         return self
 
     def track(self, track, kind, number):
@@ -918,6 +934,9 @@ class _Reader:
             self.picture(item, clip, clip_in, self.frame_of(definition))
         else:
             self.levels(item, clip, clip_in)
+        markers = [m for m in (_read_marker(marker, self.rate, speed) for marker in list(item.iterfind('marker'))[:1000]) if m]
+        if markers:
+            clip['markers'] = markers
         self.clips.append(clip)
         return clip
 
@@ -1156,6 +1175,22 @@ def graphic_text(value: str) -> str:
     return clean(found.replace('\r\n', '\n').replace('\r', '\n'), 2000).strip() if found else ''
 
 
+def _read_marker(marker, rate, speed):
+    """{'time', 'name', 'note', 'duration'} (seconds) from a <marker> at ``rate``; a clip marker's
+    frames count the clip's retimed frames, so ``speed`` turns them into source seconds."""
+    at = _int(marker, 'in', None)
+    if at is None or at < 0:
+        return None
+    found = {'time': float(Fraction(at) / rate * speed), 'name': (marker.findtext('name') or 'Marker').strip() or 'Marker'}
+    note = (marker.findtext('comment') or '').strip()
+    if note:
+        found['note'] = note
+    out = _int(marker, 'out', -1)
+    if out is not None and out > at:
+        found['duration'] = float(Fraction(out - at) / rate * speed)
+    return found
+
+
 def read(data: bytes, budget: Budget | None = None) -> dict:
     from .project import build_project
     root = xmlsafe.parse(data)
@@ -1168,5 +1203,5 @@ def read(data: bytes, budget: Budget | None = None) -> dict:
                 clip[key] = float(clip[key])
         clips.append(clip)
     return build_project(reader.name, reader.rate, reader.width, reader.height, list(reader.media.values()), clips,
-                         [{'time': float(m['time']), 'name': m['name']} for m in reader.markers], reader.warnings,
+                         reader.markers, reader.warnings,
                          start_frames=reader.start_frames, drop=reader.drop)

@@ -466,6 +466,7 @@ window.SpliceSession = (() => {
     });
   }
   window.addEventListener('beforeunload',e=>{if(persisting){e.preventDefault();e.returnValue='';}});
-  return {ready,open,openFile,save,saveAs:format=>save(format,true),history,sequence,prune,mediaReferences,lutKey:contentKey,
+  // flush: the open project written to the local draft now (engine-status.js, before it reloads).
+  return {ready,open,openFile,save,saveAs:format=>save(format,true),history,sequence,prune,mediaReferences,lutKey:contentKey,flush:leave,
           newProject:settings=>start(()=>editor.newProject(settings),null,null)};
 })();

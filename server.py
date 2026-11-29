@@ -199,6 +199,14 @@ def _json_body(body):
     return payload
 
 
+@get('/api/ping')
+def ping(handler, query):
+    """The page's check that its engine is still the one it opened from (engine-status.js). Any
+    answer here means yes: a stopped server does not answer, and a restarted one refuses the old
+    page secret (403) before this runs."""
+    handler._json(200, {'ok': True})
+
+
 @get('/api/media/info')
 def media_info(handler, query):
     handler._json(200, describe(query.get('src', [''])[0]))

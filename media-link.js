@@ -77,7 +77,7 @@ window.SpliceLink = (() => {
         message.textContent = data.path ? (data.truncated ? 'Showing the first 5,000 items.' : '') : 'Choose a place or type a folder path.';
         onChange();
         return true;
-      } catch (error) { if (request === shown) message.textContent = error.message; }
+      } catch (error) { if (request === shown) SpliceErrors.show(message, error, 'link'); }
       onChange();
       return false;
     }
@@ -130,7 +130,7 @@ window.SpliceLink = (() => {
         }
       } catch (error) {
         if (signal.aborted) return;
-        message.textContent = error.message; refresh();
+        SpliceErrors.show(message, error, 'link'); refresh();
       } finally { running = null; }
     }
     async function linkFolder(signal) {
@@ -141,7 +141,8 @@ window.SpliceLink = (() => {
       const failed = files.filter(file => file.error);
       const linked = files.filter(file => !file.error);
       if (!linked.length) throw Error(failed[0]?.error || 'The folder contains no media files.');
-      if (failed.length) window.alert(failed.length + ' file(s) were skipped:\n' + failed.slice(0, 8).map(f => f.name + ': ' + f.error).join('\n'));
+      if (failed.length) window.alert(failed.length + ' file(s) were skipped:\n' + failed.slice(0, 8).map(f => f.name + ': ' + SpliceErrors.text(f.error, 'link') +
+        (SpliceErrors.explain(f.error, 'link').detail ? ' (' + f.error + ')' : '')).join('\n'));
       return linked.map(entry => asFile(entry, true));
     }
     cancel.onclick = () => { running?.abort(); dialog.close(); };

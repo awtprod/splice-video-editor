@@ -9,6 +9,8 @@
   // picture the browser cannot decode), the player loads nothing and the stage says so; follow()
   // points it at the proxy when it lands. ingest.js decides (SpliceIngest.blocks).
   let waitingFor = null;
+  // Where the source playhead opens (match frame), in the source's own seconds; null: its start.
+  let startAt = null;
   const blockedSrc = src => !!window.SpliceIngest?.blocks?.(src, media?.type === 'audio');
   const markIn = () => Number.isFinite(marks.in) ? marks.in : 0;
   const markOut = () => Number.isFinite(marks.out) ? marks.out : media.duration;
@@ -116,7 +118,7 @@
     player.pause();player.removeAttribute('src');player.load();
     document.removeEventListener('keydown',onKey,true);
     dialog.close();dialog.remove();dialog=null;player=null;media=null;
-    isSubclip = false; sourceOffset = 0; angleWindow = null; gapTime = null; waitingFor = null;
+    isSubclip = false; sourceOffset = 0; angleWindow = null; gapTime = null; waitingFor = null; startAt = null;
     document.querySelector('.workspace')?.classList.remove('source-open');
   }
   // Follow the project: undo can change the saved marks, and a new project can drop the source.
@@ -236,6 +238,9 @@
     }
     if (window.SpliceKeys?.keyBelongsToControl(document.activeElement,event)) return;
     if(key==='escape'){event.preventDefault();close();}
+    // Shift+F: reverse match frame, this frame's use in the sequence (match-frame.js).
+    if(key==='f'&&event.shiftKey&&!event.ctrlKey&&!event.metaKey&&!event.altKey){
+      event.preventDefault();window.SpliceMatchFrame?.reverse(message=>window.SpliceWorkspace?.notify?.(message));return;}
     if(key==='i'||key==='o'){event.preventDefault();mark(key==='i'?'in':'out');}
     if(key===' '){event.preventDefault();shuttleRate?stopShuttle():shuttle(1);}
     if(key==='j'){event.preventDefault();shuttle(-1);}
@@ -246,8 +251,10 @@
     if(key==='enter'||key===','){event.preventDefault();place('insert');}
     if(key==='.'){event.preventDefault();place('overwrite');}
   }
-  function open(id) {
+  // `at`: open with the source playhead on this time (match frame), in the source's own seconds.
+  function open(id, {at = null} = {}) {
     close();
+    startAt = Number.isFinite(at) && at >= 0 ? at : null;
     const state=Editor.get().project;
     const item=state.media.find(entry=>entry.id===id);
     if(!item){window.alert('Media is unavailable.');return;}
@@ -322,10 +329,11 @@
     player.onloadedmetadata=()=>{
       if(!dialog?.open)return;
       if (isSubclip || angleWindow) {
-        seekLocal(0);
+        seekLocal(startAt ?? 0);
       } else if (!media.multicam && Number.isFinite(player.duration) && player.duration>0) {
         media.duration=player.duration;
         if(Number.isFinite(marks.out) && marks.out>media.duration) delete marks.out;
+        if (startAt !== null) seekLocal(startAt);
       }
     };
     dialog.querySelector('.source-close').onclick=close;
@@ -457,5 +465,10 @@
     if (!dialog || !media) return '';
     return targetsText(drop);
   }
-  window.SpliceSource={open,place,makeSubclip,describeDrop,isOpen:()=>!!dialog?.open,mediaId:()=>media?.id??null,mediaType:()=>media?.type??null};
+  // The source playhead, in the source's own seconds (a subclip's from its In), on its frame
+  // grid; the parked time while the picture is still loading. Null with no source open.
+  const time = () => !dialog?.open || !media ? null :
+    (!player || player.readyState < 1) && startAt !== null ? startAt : snap(current());
+  window.SpliceSource={open,place,makeSubclip,describeDrop,isOpen:()=>!!dialog?.open,mediaId:()=>media?.id??null,mediaType:()=>media?.type??null,
+    time,seek:value=>{stopShuttle();seekLocal(value);},fps:()=>fps};
 })();

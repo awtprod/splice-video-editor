@@ -1,5 +1,8 @@
 /* The desktop window recovers from a renderer crash (desktop/windows/main.cjs), in real Electron.
 
+   First the editor server itself is killed (by its PID): Electron starts a new one on the same
+   port and loads the window through its launch link, and the editor reopens its draft.
+
    Runs the app's own main.cjs in a Linux build of the Electron that the installer bundles, under
    Xvfb, with a resources folder laid out like the installed one (app/, splice/ = this checkout,
    python/, ffmpeg/). The editor's renderer is crashed through the DevTools protocol (Page.crash).
@@ -165,8 +168,25 @@ async function main() {
     let {page} = await editorPage(cdp, origin);
     const before = await session(page);
     assert.deepEqual(before, {ready: true, files: 200, local: null, stored: true});
-    const server = serverOf(electron.pid);
-    assert.ok(server, 'no editor server under Electron');
+    const first = serverOf(electron.pid);
+    assert.ok(first, 'no editor server under Electron');
+
+    // The editor server dies (killed by its PID): Electron starts it again on the same port and
+    // loads the window through its new launch link; the editor reopens the draft.
+    await page.evaluate(() => { Editor.select(Editor.get().project.clips[0].id); Editor.seek(2); Editor.split(); });
+    const clips = await page.evaluate(() => Editor.get().project.clips.length);
+    await page.waitForFunction(() => /Draft saved locally/.test(document.getElementById('session-status')?.textContent || ''), null, {timeout: 10000});
+    process.kill(first, 'SIGKILL');
+    const killed = Date.now();
+    await page.waitForSelector('.engine-banner', {timeout: 10000}).catch(() => {});  // the page may already be reloading
+    let server;
+    for (let i = 0; i < 150 && !server; i++) { await sleep(200); server = serverOf(electron.pid); if (server === first) server = undefined; }
+    assert.ok(server && !alive(first), 'Electron did not start a new editor server');
+    ({page} = await editorPage(cdp, origin));
+    await page.waitForFunction(count => window.SpliceSession && Editor.get().project.clips.length === count, clips, {timeout: 20000});
+    const restartedMs = Date.now() - killed;
+    assert.deepEqual(await session(page), {ready: true, files: 200, local: null, stored: true}, 'no session after the engine restart');
+    assert.equal(await page.evaluate(() => Editor.editBlocked()), null);
 
     // Crash the renderer.
     await crash(page);
@@ -203,7 +223,8 @@ async function main() {
     for (let i = 0; i < 100 && tree.some(alive); i++) await sleep(100);
     const left = tree.filter(alive);
     assert.deepEqual(left, [], 'processes outlived the app: ' + left.map(pid => processes().get(pid)?.command).join(' | '));
-    console.log(`Electron: the window recovered from a renderer crash in ${recoveredMs} ms through a fresh launch link, ` +
+    console.log(`Electron: a killed editor server was restarted and the window reconnected with its draft in ${restartedMs} ms; ` +
+      `the window recovered from a renderer crash in ${recoveredMs} ms through a fresh launch link, ` +
       'with the same editor server and a working session; the fourth crash in a minute showed the prompt instead, ' +
       'and its Quit left no process.');
   } finally {

@@ -145,11 +145,37 @@ function startBackend() {
       if (!ready) {
         reject(new Error(stderr.trim() || `The editor server exited (${code ?? signal}).`))
       } else if (!shuttingDown) {
-        dialog.showErrorBox('Splice stopped', stderr.trim() || 'The editor server closed unexpectedly.')
-        app.quit()
+        restartBackend(stderr.trim() || `The editor server closed unexpectedly (${code ?? signal}).`)
       }
     })
   })
+}
+
+// The editor server stopped while the window was open (killed, crashed). The window says
+// "Splice's engine stopped" and refuses edits meanwhile (engine-status.js), and its draft is in the
+// page's recovery store. Start the server again on the same port (the drafts belong to that
+// origin) and load the editor through its new one-time launch link; the editor reopens the draft.
+// At most three restarts in five minutes, then say so and quit as before.
+const backendRestarts = []
+async function restartBackend(reason) {
+  const now = Date.now()
+  backendRestarts.push(now)
+  while (backendRestarts.length && now - backendRestarts[0] > 300000) backendRestarts.shift()
+  if (backendRestarts.length > 3) {
+    dialog.showErrorBox('Splice stopped', reason)
+    app.quit()
+    return
+  }
+  console.error(`Splice: the editor server stopped (${reason.split('\n').slice(-1)[0]}); starting it again.`)
+  try {
+    const link = await startBackend()
+    if (shuttingDown) return
+    if (editor && !editor.isDestroyed()) await editor.loadURL(link)
+  } catch (error) {
+    if (shuttingDown) return
+    dialog.showErrorBox('Splice could not restart its engine', error.message)
+    app.quit()
+  }
 }
 
 // A fresh one-time launch link from the running server (its "relaunch" request on the pipe that

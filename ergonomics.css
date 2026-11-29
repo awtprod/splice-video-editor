@@ -1,0 +1,125 @@
+/* Trim mode, markers, the engine-stopped banner and friendly error details. */
+
+/* Markers on the ruler: the colour is the marker's; a range marker spans its duration. */
+.edit-marker{background:var(--marker-color,#ffcf64)}
+.edit-marker.is-range{transform:none;clip-path:none;height:7px;border-radius:0 0 2px 2px;opacity:.85;
+  border-left:2px solid var(--marker-color,#ffcf64);background:color-mix(in srgb,var(--marker-color,#ffcf64) 55%,transparent)}
+/* Clip markers: a small tick (or bar, for a range) on the clip's top edge. */
+.clip-marker{position:absolute;top:0;z-index:3;width:6px;height:7px;margin-left:-3px;background:var(--marker-color,#539bf5);
+  clip-path:polygon(0 0,100% 0,50% 100%);pointer-events:auto}
+.clip-marker.is-range{margin-left:0;height:4px;clip-path:none;opacity:.9}
+
+/* The edge trim mode trims, coloured by edit type (roll red, ripple yellow, trim blue). */
+.timeline-clip.trim-roll.edit-start .trim-left,.timeline-clip.trim-roll.edit-end .trim-right{background:#ff6b5e}
+.timeline-clip[class*="trim-ripple"].edit-start .trim-left,.timeline-clip[class*="trim-ripple"].edit-end .trim-right{background:#ffcf64}
+.timeline-clip[class*="trim-trim"].edit-start .trim-left,.timeline-clip[class*="trim-trim"].edit-end .trim-right{background:#6cb6ff}
+.timeline-clip[class*=" trim-"] .trim-handle{width:5px}
+
+/* Trim mode's A/B view, over the program monitor. */
+.monitor-area{position:relative}
+.trim-view{position:absolute;inset:0;z-index:6;display:grid;grid-template-rows:auto minmax(0,1fr) auto auto;gap:6px;padding:8px 10px;
+  background:#121512;border-top:2px solid #ff6b5e}
+.trim-view[data-type^="ripple"]{border-top-color:#ffcf64}
+.trim-view[data-type^="trim"]{border-top-color:#6cb6ff}
+.trim-head{display:flex;align-items:center;gap:10px;min-width:0;font-size:12px}
+.trim-type{padding:2px 7px;border-radius:3px;background:#ff6b5e;color:#1b0d0b;font-weight:700}
+.trim-view[data-type^="ripple"] .trim-type{background:#ffcf64}
+.trim-view[data-type^="trim"] .trim-type{background:#6cb6ff}
+.trim-where{color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-variant-numeric:tabular-nums}
+.trim-close{margin-left:auto;width:24px;height:24px;border-radius:4px;color:#e7e9e1;background:#262c24}
+.trim-sides{display:grid;grid-template-columns:1fr 1fr;gap:8px;min-height:0}
+.trim-side{margin:0;display:grid;grid-template-rows:minmax(0,1fr) auto;gap:4px;min-height:0;min-width:0;cursor:pointer;
+  border:2px solid transparent;border-radius:4px;padding:2px}
+.trim-side.is-trimmed{border-color:#ff6b5e}
+.trim-view[data-type^="ripple"] .trim-side.is-trimmed{border-color:#ffcf64}
+.trim-view[data-type^="trim"] .trim-side.is-trimmed{border-color:#6cb6ff}
+.trim-picture{position:relative;min-height:0;background:#000;display:grid;place-items:center;overflow:hidden}
+.trim-picture video{width:100%;height:100%;object-fit:contain;display:block}
+.trim-picture video[hidden]{display:none}
+.trim-placeholder{position:absolute;color:#8d978a;font-size:12px}
+.trim-side figcaption{display:flex;gap:8px;font-size:11px;min-width:0;white-space:nowrap}
+.trim-side figcaption b{color:#cfd6c8}
+.trim-name{overflow:hidden;text-overflow:ellipsis;min-width:0;color:var(--muted)}
+.trim-tc{margin-left:auto;font-variant-numeric:tabular-nums}
+.trim-bar{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:center}
+.trim-bar button{padding:4px 8px;border-radius:3px;background:#262c24;color:#e7e9e1;border:1px solid #3d4539;font-size:11px}
+.trim-bar button:disabled{opacity:.4}
+.trim-types,.trim-steps,.trim-nav{display:flex;gap:3px}
+.trim-types button[aria-checked="true"]{background:#3a2421;border-color:#ff6b5e}
+.trim-view[data-type^="ripple"] .trim-types button[aria-checked="true"]{background:#3a3220;border-color:#ffcf64}
+.trim-view[data-type^="trim"] .trim-types button[aria-checked="true"]{background:#1f2c3a;border-color:#6cb6ff}
+.trim-hint{margin:0;font-size:11px;color:var(--muted)}
+@media (max-height:700px){.trim-hint{display:none}.trim-view{gap:4px;padding:5px 8px}}
+
+/* The Markers panel. */
+.marker-panel{display:grid;gap:8px}
+.marker-tools{display:flex;gap:5px;flex-wrap:wrap}
+.marker-tools button,.marker-tools select,.marker-colors button{color:inherit;background:#262c24;border:1px solid #46503f;border-radius:3px;padding:4px 7px;font-size:11px}
+.marker-colors{display:flex;gap:4px;flex-wrap:wrap;align-items:center}
+.marker-colors .marker-chip{width:18px;height:18px;padding:0;background:var(--marker-color)}
+.marker-colors button[aria-pressed="true"]{outline:2px solid #c0ef70;outline-offset:1px}
+.marker-list{list-style:none;margin:0;padding:0;display:grid;gap:6px}
+.marker-row{display:grid;grid-template-columns:24px minmax(0,1fr) auto;gap:4px 6px;align-items:center;padding:6px 6px 6px 8px;
+  border-left:4px solid var(--marker-color);background:#1d221c;border-radius:3px}
+.marker-row input,.marker-row select,.marker-row textarea{min-width:0;color:inherit;background:#141814;border:1px solid #3a4238;border-radius:3px;padding:3px 5px;font-size:12px}
+/* The colour picker is a swatch of the marker's colour; its menu names the colours. */
+.marker-row .marker-color{width:24px;height:24px;padding:0;appearance:none;-webkit-appearance:none;cursor:pointer;
+  background:var(--marker-color);border:1px solid #0006;color:transparent;font-size:0}
+.marker-row .marker-color option{color:#e7e9e1;background:#1d221c;font-size:12px}
+.marker-time{font-variant-numeric:tabular-nums;font-size:11px;color:#cfe8a8;background:none;padding:2px 3px;border-radius:3px}
+.marker-time:hover{background:#2a3127}
+.marker-kind{grid-column:1/3;font-size:10px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.marker-duration{grid-column:1/3;display:flex;gap:5px;align-items:center;font-size:10px;color:var(--muted)}
+.marker-duration input{width:100px}
+.marker-delete{grid-row:1;grid-column:3;justify-self:end}
+.marker-row .marker-time{grid-row:2;grid-column:3}
+.marker-row .marker-kind{grid-row:2}
+.marker-row .marker-duration{grid-row:3}
+.marker-delete{width:22px;height:22px;border-radius:3px;background:#2a2020;color:#f0b3ad}
+.marker-note{grid-column:1/-1;resize:vertical;min-height:24px;font-family:inherit}
+.marker-empty{color:var(--muted);font-size:12px}
+
+/* Splice's engine (the local server) stopped or restarted. */
+.engine-banner{position:fixed;z-index:9000;top:0;left:50%;transform:translateX(-50%);max-width:min(760px,calc(100vw - 24px));
+  display:grid;gap:6px;padding:10px 14px;border-radius:0 0 6px 6px;background:#3a1f1c;border:1px solid #c4544a;border-top:0;
+  color:#fbe7e4;box-shadow:0 8px 28px #0009;font-size:13px}
+.engine-banner.is-back{background:#2f2a16;border-color:#d8b04a;color:#f8efd2}
+.engine-banner strong{font-size:14px}
+.engine-banner p{margin:0;line-height:1.4}
+.engine-banner form{display:flex;gap:6px;flex-wrap:wrap}
+.engine-banner input{flex:1 1 260px;min-width:0;padding:5px 7px;border-radius:3px;border:1px solid #6b5a3a;background:#171512;color:inherit}
+.engine-banner button{padding:5px 10px;border-radius:3px;background:#f0d27a;color:#231d0c;font-weight:700}
+.engine-banner .engine-status{font-size:12px;opacity:.85}
+.engine-banner .spinner{display:inline-block;width:10px;height:10px;margin-right:6px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;
+  animation:engine-spin .9s linear infinite;vertical-align:-1px}
+@keyframes engine-spin{to{transform:rotate(360deg)}}
+body.engine-stopped .timeline,body.engine-stopped .inspector-content{filter:saturate(.4);opacity:.75}
+
+/* Friendly errors: the plain message, and the technical text behind Details. */
+.friendly-error{display:grid;gap:3px}
+.friendly-error .friendly-advice{opacity:.9}
+.friendly-error details{font-size:11px;opacity:.85}
+.friendly-error details summary{cursor:pointer;width:max-content}
+.friendly-error details pre{margin:4px 0 0;max-height:160px;overflow:auto;white-space:pre-wrap;word-break:break-word;
+  font:11px/1.35 ui-monospace,monospace;background:#0006;padding:6px;border-radius:3px}
+.toast .friendly-error{text-align:left}
+
+/* Waveform view controls in the timeline header; default transitions dialog. */
+#wave-zoom{height:26px;padding:0 4px;border-radius:4px;background:#1d221c;color:inherit;border:1px solid #30372f;font-size:11px}
+.studio-dialog .form-hint{font-size:12px;color:var(--muted);max-width:440px;margin:4px 0}
+.transition-frames{margin:-4px 0 2px}
+
+/* Five library tabs (Markers added) fit the media column at every width. */
+@media(min-width:1101px){.library-tabs{justify-content:space-between;gap:6px;padding:0 12px}}
+/* The timeline header's controls stay on one line in narrow windows. */
+.timeline-tools button{white-space:nowrap}
+@media(max-width:1100px){.timeline-tools{gap:6px}.timeline-title{gap:8px;min-width:0}.timeline-project{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}}
+/* A failed proxy's explanation takes the whole row under the file name. */
+.proxy-row .proxy-state.is-failed{grid-column:1/-1;grid-row:2;color:#ffb4a8}
+/* In the narrowest columns (the source monitor open in a small window) the tabs shrink rather
+   than run out of the panel; each keeps its full name as a tooltip. */
+.library-tabs button{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+@media(max-width:1300px){
+  .workspace.source-open .library-tabs{flex-wrap:wrap;height:auto;min-height:44px;justify-content:flex-start;column-gap:10px;row-gap:0;padding:3px 8px}
+  .workspace.source-open .library-tabs button{height:20px;font-size:11px}
+}

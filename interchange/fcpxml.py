@@ -190,6 +190,11 @@ class _Writer:
             attrs['srcEnable'] = 'video'
             self.note(event, 'picture only (srcEnable="video"); Resolve ignores srcEnable and may import its sound too.')
         element = ET.SubElement(parent, 'asset-clip', attrs)
+        # Clip markers, at their source time (the asset-clip's own time), as FCP keeps them; a
+        # linked sound written inside this clip brings its own (the same file, so the same times).
+        for marker in [*event.markers, *(partner.markers if event.kind == 'video' and partner is not None else [])]:
+            _marker(element, fcpxml_time(source.start + marker.source, source.rate or self.rate),
+                    self.t(self.frames(max(1, marker.duration))), marker)
         if event.speed != 1 or event.reverse:
             span = event.source_span
             time_map = ET.SubElement(element, 'timeMap')
@@ -372,9 +377,13 @@ class _Writer:
         for video_id, audio in self.merged.items():
             self.report.add(FORMAT, f'{self.cut.label(audio)}: linked to its picture, so it is written inside that A/V clip '
                                     '(a J/L cut via audioStart); the receiving app shows it with the picture, not on its own track.')
-        if cut.markers:
-            self.report.add(FORMAT, 'Markers are written on the clips and gaps under them; Final Cut Pro shows them, '
-                                    'Resolve imports few or none of them from FCPXML (the EDL carries them as locators).')
+        clip_markers = any(e.markers for e in cut.events)
+        if cut.markers or clip_markers:
+            self.report.add(FORMAT, 'Markers keep their name, note and duration. FCPXML has no marker colours, so colours are '
+                                    'not carried, and no sequence markers: sequence markers are written on the clips and gaps '
+                                    'under them, clip markers on their own clip (Splice reopens both as sequence markers). '
+                                    'Final Cut Pro shows them; Resolve imports few or none of them from FCPXML '
+                                    '(the EDL carries them as locators, the OTIO file keeps them all).')
         return root
 
     def _spine(self, spine):
@@ -449,8 +458,14 @@ class _Writer:
     def _markers(self, items):
         for marker in self.cut.markers:
             parent = self._parent(items, marker.frame)
-            ET.SubElement(parent[3], 'marker', start=self._local(parent, marker.frame),
-                          duration=self.t(self.frames(max(1, marker.duration))), value=marker.name)
+            _marker(parent[3], self._local(parent, marker.frame), self.t(self.frames(max(1, marker.duration))), marker)
+
+
+def _marker(parent, start, duration, marker):
+    attrs = {'start': start, 'duration': duration, 'value': marker.name}
+    if marker.note:
+        attrs['note'] = marker.note
+    ET.SubElement(parent, 'marker', attrs)
 
 
 def _number(value, default):
@@ -656,7 +671,14 @@ class _Reader:
                 elif sub.tag in ('marker', 'chapter-marker'):
                     at = record + self.time(sub, 'start', local_start) - local_start
                     if window[0] <= at < window[1]:
-                        self.markers.append({'time': at, 'name': sub.get('value') or 'Marker'})
+                        found = {'time': at, 'name': sub.get('value') or 'Marker'}
+                        if sub.get('note'):
+                            found['note'] = sub.get('note')
+                        length = self.time(sub, 'duration', Fraction(0))
+                        # FCP gives a point marker one frame; longer is a range
+                        if length > Fraction(1) / self.rate + Fraction(1, 100000):
+                            found['duration'] = length
+                        self.markers.append(found)
 
     def local_start(self, element):
         if element.tag in ('asset-clip', 'video', 'audio') and element.get('start') is None:
@@ -977,5 +999,5 @@ def read(data: bytes, budget: Budget | None = None) -> dict:
         record.pop('start', None)
         media.append(record)
     return build_project(reader.name, reader.rate, reader.width, reader.height, media, clips,
-                         [{'time': float(m['time']), 'name': m['name']} for m in reader.markers], reader.warnings,
+                         reader.markers, reader.warnings,
                          start_frames=reader.start_frames, drop=reader.drop)

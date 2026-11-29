@@ -43,6 +43,15 @@ _EVENT = re.compile(rf'^(\d{{1,6}})\s+(\S+)\s+(\S+)\s+(C|D|W\d{{3}}|K\s*[BO]?|KB
 _M2 = re.compile(rf'^M2\s+(\S+)\s+(-?\d+(?:\.\d+)?)\s+({_TC})\s*$')
 _LOC = re.compile(rf'^\*\s*LOC:\s*({_TC})\s+(\S+)\s*(.*)$')
 COLORS = ('RED', 'GREEN', 'BLUE', 'CYAN', 'MAGENTA', 'YELLOW', 'WHITE', 'BLACK')
+#: Splice marker colour -> Avid locator colour (the nearest of its eight), and back
+TO_LOCATOR = {'green': 'GREEN', 'red': 'RED', 'purple': 'MAGENTA', 'orange': 'YELLOW', 'yellow': 'YELLOW',
+              'white': 'WHITE', 'blue': 'BLUE', 'cyan': 'CYAN'}
+FROM_LOCATOR = {'RED': 'red', 'GREEN': 'green', 'BLUE': 'blue', 'CYAN': 'cyan', 'MAGENTA': 'purple', 'YELLOW': 'yellow',
+                'WHITE': 'white', 'BLACK': 'white', 'PINK': 'red', 'ORANGE': 'orange', 'PURPLE': 'purple'}
+
+
+def _locator(marker) -> str:
+    return TO_LOCATOR.get(marker.color, 'RED')
 
 
 def reel_names(cut: Cut) -> tuple[dict, dict]:
@@ -111,7 +120,8 @@ class _Writer:
             if event.enabled and event.transition is not None and event.transition.before and event.record_in in by_end:
                 trims[by_end[event.record_in].id] = min(event.transition.before, by_end[event.record_in].frames - 1)
         number = 0
-        locators = sorted(cut.markers, key=lambda m: m.frame) if markers else []
+        # Sequence markers, and clip markers at their record frame (an EDL has no clip markers).
+        locators = sorted([*cut.markers, *(m for e in cut.events for m in e.markers)], key=lambda m: m.frame) if markers else []
 
         def frame_mode(drop):
             nonlocal mode
@@ -186,11 +196,10 @@ class _Writer:
                 lines.append(f'* SOURCE FILE: {source.path}')
             while locators and locators[0].frame < visible_end:
                 marker = locators.pop(0)
-                color = marker.color.upper() if marker.color.upper() in COLORS else 'RED'
-                lines.append(f'* LOC: {self.rec(marker.frame)} {color:<7} {marker.name.replace(chr(10), " ")[:60]}')
+                lines.append(f'* LOC: {self.rec(marker.frame)} {_locator(marker):<7} {marker.name.replace(chr(10), " ")[:60]}')
             self._report_effects(event, sound, start_seconds)
         for marker in locators:
-            lines.append(f'* LOC: {self.rec(marker.frame)} RED     {marker.name.replace(chr(10), " ")[:60]}')
+            lines.append(f'* LOC: {self.rec(marker.frame)} {_locator(marker):<7} {marker.name.replace(chr(10), " ")[:60]}')
         if number > 999:
             cut.report.add(FORMAT, f'{title}: {number} events exceed CMX3600\'s 999; event numbers use four digits.')
         return '\n'.join(lines) + '\n'
@@ -258,9 +267,15 @@ def write(cut: Cut, *, audio: bool = False) -> list:
             cut.report.add(FORMAT, f'{cut.label(event)}: titles are generated in Splice and have no source reel; '
                                    'not in the EDL.')
     first_picture = pictures[0] if pictures else None
+    clip_markers = any(e.markers for e in cut.events)
+    if cut.markers or clip_markers:
+        cut.report.add(FORMAT, 'Markers are Avid locators in the first picture EDL: their position, name (60 characters) and '
+                               'colour (the nearest of the eight locator colours: purple is MAGENTA, orange is YELLOW). '
+                               'Notes and durations are not carried'
+                               + (', and clip markers become locators at their timeline position.' if clip_markers else '.'))
     for track in pictures:
         events = [e for e in cut.events if e.kind == 'video' and e.track == track]
-        if not any(e.enabled for e in events) and not (track == first_picture and cut.markers):
+        if not any(e.enabled for e in events) and not (track == first_picture and (cut.markers or clip_markers)):
             for event in events:
                 writer.note(event, 'disabled; CMX3600 has no disabled events, so it was left out of the EDL.')
             cut.report.add(FORMAT, f'V{track} holds only disabled clips, so no EDL was written for it.')
@@ -368,7 +383,12 @@ def read(data: bytes, options: dict | None = None, budget=None) -> dict:
             continue
         loc = _LOC.match(line)
         if loc:
-            markers.append((loc.group(1), (loc.group(3).strip() or loc.group(2))[:500]))
+            color = loc.group(2).upper()
+            if color in FROM_LOCATOR:
+                name = loc.group(3).strip() or loc.group(2)
+            else:  # no colour word: the whole rest is the name
+                name, color = f'{loc.group(2)} {loc.group(3).strip()}'.strip(), None
+            markers.append((loc.group(1), name[:500], FROM_LOCATOR.get(color)))
             continue
         if line.startswith('*'):
             body = line[1:].strip()
@@ -486,9 +506,10 @@ def read(data: bytes, options: dict | None = None, budget=None) -> dict:
             clip['in'] = 0.0
         out.append(clip)
     marker_list = []
-    for label, name in markers:
+    for label, name, color in markers:
         try:
-            marker_list.append({'time': float(Fraction(frames(label, record_drop) - tc_start) / rate), 'name': name})
+            marker_list.append({'time': float(Fraction(frames(label, record_drop) - tc_start) / rate), 'name': name,
+                                **({'color': color} if color else {})})
         except ValueError:
             warnings.append(f'Locator "{name}" has malformed timecode and was skipped.')
     media_list = []

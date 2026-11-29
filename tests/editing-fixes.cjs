@@ -129,14 +129,18 @@ async function markerKey(page) {
   assert.deepEqual(dialogs, []);
   let markers = await state(page, () => Editor.get().project.markers.map(marker => [marker.name, marker.time]));
   assert.deepEqual(markers, [['Marker 1', 1], ['Marker 2', 2]]);
-  // M on a marker's frame opens its name (the harness answers prompts with nothing, which removes it).
+  // M on a marker's frame opens it in the Markers panel, its name ready to type: still no dialog.
   await page.keyboard.press('m');
   await settle(page);
-  assert.deepEqual(dialogs, ['prompt']);
+  assert.deepEqual(dialogs, []);
+  const focused = await state(page, () => ({field: document.activeElement?.dataset?.field, value: document.activeElement?.value,
+    tab: document.querySelector('[data-library="markers"]')?.classList.contains('active')}));
+  assert.deepEqual(focused, {field: 'name', value: 'Marker 2', tab: true});
   markers = await state(page, () => Editor.get().project.markers.map(marker => [marker.name, marker.time]));
-  assert.deepEqual(markers, [['Marker 1', 1]]);
+  assert.deepEqual(markers, [['Marker 1', 1], ['Marker 2', 2]]);
+  await page.evaluate(() => document.querySelector('[data-library="media"]').click());
   page.off('dialog', listener);
-  console.log('M adds a marker without a dialog; M on a marker renames it.');
+  console.log('M adds a marker without a dialog; M on a marker opens it in the Markers panel to rename.');
 }
 
 // A new marker's number is the next after the highest existing one, so it never repeats the

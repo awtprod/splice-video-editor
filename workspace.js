@@ -41,6 +41,19 @@
     }
     return waveformCache.get(key);
   }
+  // How timeline waveforms are drawn: a vertical zoom (x1 to x16 gain on the drawing only) and a
+  // decibel scale, on which quiet dialogue (-29 dBFS is 3.5% of full scale) still has height.
+  // Kept in this browser. The peaks are the same cached ones either way; only the drawing changes.
+  const WAVE_VIEW="splice.waveView", WAVE_FLOOR_DB=-60;
+  let waveView={zoom:1,log:false};
+  try{const saved=JSON.parse(localStorage.getItem(WAVE_VIEW)||"{}");
+    waveView={zoom:[1,2,4,8,16].includes(saved?.zoom)?saved.zoom:1,log:saved?.log===true};}catch{}
+  // Bar height as a share of the lane, from a peak (0..1).
+  const waveHeight=peak=>{
+    const value=Math.abs(peak)*waveView.zoom;
+    if(!waveView.log)return Math.min(1,value);
+    return value<=0?0:Math.min(1,Math.max(0,1-20*Math.log10(value)/WAVE_FLOOR_DB));
+  };
   // `width` is the clip's on-screen width, known from the zoom; measuring the canvas here would
   // force a layout for every audio clip after each re-render.
   async function paintWave(canvas, media, clip, width) {
@@ -81,7 +94,7 @@
         i += Math.max(1, Math.floor((last - first) / 20))
       )
         peak = Math.max(peak, Math.abs(samples[i]));
-      const h = Math.max(2, peak * canvas.height * 0.82);
+      const h = Math.max(2, waveHeight(peak) * canvas.height * 0.82);
       bars.rect(x, (canvas.height - h) / 2, 2, h);
     }
     ctx.fill(bars);
@@ -282,6 +295,7 @@
     const body = $("library-body");
     document.querySelector('.pool-tools').hidden=tab!=='media';
     if(tab==='captions'){SpliceCaptions.render(body,state,notify);return;}
+    if(tab==='markers'){SpliceMarkers.render(body,state,notify);return;}
     if (tab === "media") {
       const previousBin=$('bin-filter').value;
       const allBinPaths = window.SpliceBins ? window.SpliceBins.allBins(project) : [...new Set(project.media.map(m=>m.bin).filter(Boolean))].sort();
@@ -434,6 +448,14 @@
   }
   let viewStart=0, viewEnd=Infinity, renderedWidth=0;
   let selectedEdit=null;
+  // While trim mode is on (trim-mode.js): its edit type, and for a roll the incoming clip's edge.
+  let trimShown=null;
+  const editMarkOf=clip=>{
+    const edges=[];
+    if(selectedEdit?.id===clip.id)edges.push(selectedEdit.edge);
+    if(trimShown?.partner?.id===clip.id)edges.push(trimShown.partner.edge);
+    return edges.length?edges.map(edge=>"edit-"+edge).join(" ")+(trimShown?" trim-"+trimShown.type:""):"";
+  };
   // Timeline viewport size and scroll, cached from observers and scroll events so a re-render
   // after every edit never has to force a synchronous layout to read them.
   const viewport={width:0,height:0,left:0,top:0};
@@ -587,7 +609,7 @@
     const offset=clip.linkGroup?editor.syncOffset(clip,links?.get(clip.linkGroup)):null;
     const embedded=editor.hasEmbeddedAudio(clip);
     const inputs=[clip,media,offset,embedded,lane.kind,clip.id===selectedId,group.has(clip.id),
-      selectedEdit?.id===clip.id?selectedEdit.edge:"",thumbOf(media),scene];
+      editMarkOf(clip),thumbOf(media),scene];
     const previous=drawnClips.get(clip.id);
     // A clip that only moved (a ripple shifts every clip after the edit) keeps its node.
     if(previous&&inputs.every((value,index)=>value===previous.inputs[index]||index===0&&sameButStart(value,previous.inputs[0]))){
@@ -609,7 +631,7 @@
     node.className="timeline-clip "+lane.kind+(disabled?" disabled":"")+(clip.id===selectedId?" selected":"")+(group.has(clip.id)?" group-selected":"")+
       (clip.linkGroup?" linked":"")+(offset?" out-of-sync":"")+(embedded?" has-audio":"")+
       (isNativeNest?" is-nested":"")+(isMulticam?" is-multicam":"")+(isSubclip?" is-subclip":"")+
-      (selectedEdit?.id===clip.id?" edit-"+selectedEdit.edge:"");
+      (inputs[7]?" "+inputs[7]:"");
     if (labelColor) node.dataset.labelColor=labelColor;
     node.style.left=px(clip.start)+"px";node.style.width=Math.max(tinyClipWidth,px(clip.duration)-1)+"px";
     node.dataset.clip=clip.id;
@@ -624,7 +646,9 @@
     node.innerHTML='<span class="clip-overlay"></span>'+(lane.kind==="audio"?'<canvas class="clip-wave"></canvas>':embedded?'<canvas class="clip-wave camera-wave"></canvas>':"")+
       '<span class="clip-name">'+(disabled&&offTagFits(clip,name,offset)?'<span class="clip-off" aria-label="Disabled">OFF</span>':"")+(clip.linkGroup?linkIcon:"")+kindTag+esc(name)+'</span>'+
       (offset?`<span class="sync-badge" role="button" tabindex="-1" data-sync="${esc(clip.id)}" title="Out of sync by ${Math.abs(offset)} frames. Click to move or slip into sync.">${offset>0?"+":"−"}${Math.abs(offset)}</span>`:"")+
-      '<span class="trim-handle trim-left" title="Trim in · Alt+drag trims only this side of a linked clip"></span><span class="trim-handle trim-right" title="Trim out · Alt+drag trims only this side of a linked clip"></span>';
+      '<span class="trim-handle trim-left" title="Trim in · Alt+drag trims only this side of a linked clip"></span><span class="trim-handle trim-right" title="Trim out · Alt+drag trims only this side of a linked clip"></span>'+
+      SpliceMarkers.clipMarkersShown(clip).map(({marker,local,length})=>
+        `<span class="clip-marker${length?" is-range":""}" style="left:${px(local)}px;${length?"width:"+Math.max(2,px(length))+"px;":""}--marker-color:${SpliceMarkers.hex(marker)}" title="${esc(marker.name+(marker.note?" · "+marker.note:""))}"></span>`).join("");
     if (thumbOf(media)) {
       // Set the thumbnail as a property: generated thumbnails are long data URLs, costly to escape and parse as markup.
       const image=document.createElement("img");
@@ -779,10 +803,14 @@
       ruler.append(tick);
     }
     for(const marker of project.markers||[]){
-      if(!visible(marker.time,marker.time))continue;
-      const flag=document.createElement('button');flag.className='edit-marker';flag.style.left=px(marker.time)+'px';
-      flag.title=marker.name+' · '+tc(marker.time);flag.setAttribute('aria-label',flag.title);
-      flag.onpointerdown=e=>{e.stopPropagation();editor.seek(marker.time);};flag.ondblclick=()=>editMarker(marker);ruler.append(flag);
+      const length=marker.duration||0;
+      if(!visible(marker.time,marker.time+length))continue;
+      const flag=document.createElement('button');flag.className='edit-marker'+(length?' is-range':'');flag.style.left=px(marker.time)+'px';
+      flag.style.setProperty('--marker-color',SpliceMarkers.hex(marker));
+      if(length)flag.style.width=Math.max(10,px(length))+'px';
+      flag.title=marker.name+' · '+tc(marker.time)+(length?' – '+tc(marker.time+length):'')+(marker.note?'\n'+marker.note:'')+'\nDouble-click to edit';
+      flag.setAttribute('aria-label',marker.name+' · '+tc(marker.time));
+      flag.onpointerdown=e=>{e.stopPropagation();editor.seek(marker.time);};flag.ondblclick=()=>SpliceMarkers.reveal(marker.id);ruler.append(flag);
     }
     renderMarks(project,height);
     // One pass indexes the visible clips by lane and every clip by link group, so drawing a
@@ -803,7 +831,7 @@
     // changed is added, moved or removed, so an edit restyles and lays out only those nodes.
     const lanes=$("track-lanes"), surfaces=new Map();
     // What every clip node depends on beyond its own clip and media: the zoom and the timecode.
-    const scene=pps+"|"+tc(0)+"|"+tc(3600);
+    const scene=pps+"|"+tc(0)+"|"+tc(3600)+"|"+waveView.zoom+(waveView.log?"dB":"");
     const drawn=new Map();
     visibleLanes.forEach((lane,index)=>{
       const head=document.createElement("div");head.className="track-head";
@@ -964,6 +992,10 @@
       lastOpenedGroup = state.opened;
       group.clear();
       selectedPoolMedia.clear();
+      // A clicked edge (and trim mode on it) belongs to the project it was made in too.
+      selectedEdit = null;
+      if (window.SpliceTrim?.active()) window.SpliceTrim.leave();
+      trimShown = null;
     }
     // A source can change without an edit (a nested sequence's preview arriving puts a new media
     // object in place of the old one, Editor.replaceMedia), and with it the thumbnail a drawn clip
@@ -1257,38 +1289,12 @@
   document.addEventListener("pointerdown",e=>{
     for(const menu of menus)if(menu.open&&!menu.contains(e.target))menu.open=false;
   },true);
-  $("add-marker").onclick=()=>editMarker();
-  // The playhead on the frame grid: during playback it sits between frames.
-  const playheadFrameTime=()=>{const state=editor.get(), fps=state.project.fps;return Math.round(state.time*fps)/fps;};
-  // "Marker N", N being the next number after the highest existing one: a new marker never takes
-  // the name of one still in the list. Numbers come from the current list only, so deleting the
-  // highest marker frees its number for the next one.
-  function nextMarkerName(markers){
-    let highest=0;
-    for(const marker of markers){const match=/^Marker (\d+)$/.exec(marker.name||"");if(match)highest=Math.max(highest,Number(match[1]));}
-    return 'Marker '+(highest+1);
-  }
-  // M drops a marker at the playhead without stopping to ask for a name, so marking stays a
-  // single keypress (as in other editors); M again on that frame names it, as does a double-click.
-  function addMarker(){
-    const state=editor.get(), frame=Math.round(state.time*state.project.fps);
-    const markers=state.project.markers||[];
-    const here=markers.find(m=>Math.round(m.time*state.project.fps)===frame);
-    if(here)return editMarker(here);
-    safeEdit(()=>editor.editProject(p=>{
-      p.markers ||= [];
-      p.markers.push({id:crypto.randomUUID(),name:nextMarkerName(markers),time:frame/state.project.fps});
-    }));
-  }
-  function editMarker(existing){
-    const name=prompt('Marker name (leave blank to remove)',existing?.name||'Marker');
-    if(name===null)return;
-    editor.editProject(p=>{
-      p.markers ||= [];
-      if(existing) p.markers = p.markers.filter(m=>m.id!==existing.id);
-      if(name.trim())p.markers.push({...existing,id:existing?.id||crypto.randomUUID(),name:name.trim(),time:existing?.time??playheadFrameTime()});
-    });
-  }
+  $("add-marker").onclick=()=>addMarker();
+  // M drops a marker at the playhead without asking anything, so marking stays a single keypress
+  // (as in other editors); M again on that frame, or a double-click on it, opens it in the Markers
+  // panel to name it (markers.js).
+  const addMarker=()=>safeEdit(()=>SpliceMarkers.addSequence());
+  const addClipMarker=()=>safeEdit(()=>SpliceMarkers.addClip());
   $("project-name").onclick = () => {
     const name = prompt("Project name", editor.get().project.name);
     if (name?.trim()) {
@@ -1304,8 +1310,8 @@
     editor.seek(editor.get().time + 1 / editor.get().project.fps);
   $("split").onclick = () => safeEdit(() => editor.split());
   $("delete-selected").onclick = () => safeEdit(() => editor.deleteSelected({ripple:rippleEnabled}));
-  $("undo").onclick = () => editor.undo();
-  $("redo").onclick = () => editor.redo();
+  $("undo").onclick = () => safeEdit(() => editor.undo());
+  $("redo").onclick = () => safeEdit(() => editor.redo());
   $("reset-clip").onclick = () => {
     const c = editor.get().selected;
     if (c) safeEdit(() => editor.resetClip(c.id));
@@ -1321,6 +1327,18 @@
     setZoom(pps*Math.exp(-e.deltaY/300),{time:(scroll.scrollLeft+x)/pps,x});
   },{passive:false});
   $("linked-toggle").onclick = () => editor.setLinkedSelection(!editor.get().linkedSelection);
+  function setWaveView(patch) {
+    waveView={...waveView,...patch};
+    try{localStorage.setItem(WAVE_VIEW,JSON.stringify(waveView));}catch{}
+    $("wave-log").classList.toggle("active",waveView.log);$("wave-log").setAttribute("aria-pressed",String(waveView.log));
+    $("wave-zoom").value=String(waveView.zoom);
+    // Every waveform is drawn again from the cached peaks.
+    lastProject="";dropDrawnClips();refresh(editor.get());
+  }
+  $("wave-log").onclick=()=>setWaveView({log:!waveView.log});
+  $("wave-zoom").onchange=e=>setWaveView({zoom:Number(e.target.value)});
+  $("wave-log").classList.toggle("active",waveView.log);$("wave-log").setAttribute("aria-pressed",String(waveView.log));
+  $("wave-zoom").value=String(waveView.zoom);
   $("media-view").onclick = () => {
     mediaView = mediaView === "grid" ? "list" : "grid";
     $("media-view").textContent = mediaView === "grid" ? "List" : "Grid";
@@ -1566,6 +1584,9 @@
       notify('Unlock the track before editing.'); return;
     }
     selectedEdit=edge?{id:clip.id,edge:edge.classList.contains("trim-left")?"start":"end"}:null;
+    // In trim mode a clicked edge becomes the edit point (after this handler: redrawing the
+    // timeline now would replace the node the drag is about to capture).
+    if(edge&&window.SpliceTrim?.active())setTimeout(()=>SpliceTrim.retarget());
     if (!keepGroup) group.clear();
     const mode=edge?(edge.classList.contains("trim-left")?"left":"right"):e.altKey&&e.shiftKey?"slide":e.altKey?"slip":"move";
     gesture={id:clip.id,originals,original:structuredClone(clip),x:e.clientX,mode,track:clip.track,
@@ -1709,7 +1730,7 @@
   for (const button of document.querySelectorAll(".edit-menu [data-command]"))
     button.onclick = () => {
       document.querySelector(".edit-menu").open = false;
-      commands[button.dataset.command]?.();
+      safeEdit(() => commands[button.dataset.command]?.());
     };
   // Click the program timecode to type a position: 01:00:10:00, 1001000, or +15 / -1:00 to move relative.
   $("viewer-time").onclick = () => {
@@ -1732,6 +1753,53 @@
     };
     field.onblur=()=>finish(false);
   };
+  // Default transition lengths (Ctrl/Cmd+D, Ctrl/Cmd+Shift+D), in seconds, kept in this browser.
+  const TRANSITION_DEFAULTS="splice.transitionDefaults";
+  function transitionDefaults() {
+    let saved={};
+    try{saved=JSON.parse(localStorage.getItem(TRANSITION_DEFAULTS)||"{}")||{};}catch{}
+    const valid=value=>Number.isFinite(value)&&value>0&&value<=600;
+    return {video:valid(saved.video)?saved.video:1,audio:valid(saved.audio)?saved.audio:1};
+  }
+  function transitionDefaultsDialog() {
+    const fps=editor.get().project.fps, now=transitionDefaults();
+    const node=document.createElement("dialog");node.className="studio-dialog";
+    node.innerHTML='<h2>Default transitions</h2><form><label>Video transition length<input name="video" autocomplete="off" spellcheck="false" required></label>'+
+      '<label>Audio crossfade length<input name="audio" autocomplete="off" spellcheck="false" required></label>'+
+      '<p class="form-hint">Frames (30) or timecode (00:00:01:00). Ctrl/Cmd+D adds a cross dissolve and Ctrl/Cmd+Shift+D a crossfade at the cut nearest the playhead, centred on it.</p>'+
+      '<p class="form-status" role="status"></p><footer><button type="button" data-close>Cancel</button><button class="primary">Save</button></footer></form>';
+    const form=node.querySelector("form");
+    form.elements.video.value=editor.formatTimecode(now.video,fps,false);
+    form.elements.audio.value=editor.formatTimecode(now.audio,fps,false);
+    node.querySelector("[data-close]").onclick=()=>node.close();
+    node.addEventListener("close",()=>node.remove(),{once:true});
+    form.onsubmit=e=>{
+      e.preventDefault();
+      try {
+        const video=editor.parseDuration(form.elements.video.value), audio=editor.parseDuration(form.elements.audio.value);
+        if(!(video>0&&audio>0)||video>600||audio>600)throw Error("Choose lengths from one frame to ten minutes.");
+        localStorage.setItem(TRANSITION_DEFAULTS,JSON.stringify({video,audio}));
+        node.close();
+        notify("Default transitions: video "+editor.formatTimecode(video,fps,false)+", audio "+editor.formatTimecode(audio,fps,false));
+      } catch(error) { node.querySelector(".form-status").textContent=error.message; }
+    };
+    document.body.append(node);node.showModal();form.elements.video.select();
+  }
+  // The track a default transition goes on: the selected clip's when it is of that kind, else
+  // the selected edit point's, else V1 or A1; at the selected edit point, else the playhead.
+  function addDefaultTransition(kind) {
+    const state=editor.get(), defaults=transitionDefaults();
+    const edgeClip=selectedEdit&&state.project.clips.find(c=>c.id===selectedEdit.id);
+    const pick=[state.selected,edgeClip].find(clip=>clip&&clip.type===(kind==="audio"?"audio":"video"));
+    const track=pick?pick.track:kind==="audio"?-1:1;
+    const at=edgeClip&&edgeClip.type===(kind==="audio"?"audio":"video")?(selectedEdit.edge==="start"?edgeClip.start:edgeClip.start+edgeClip.duration):state.time;
+    const result=safeEdit(()=>editor.addDefaultTransition(kind,defaults[kind],{track,at}));
+    if(!result)return;
+    editor.select(result.id);
+    const fps=state.project.fps, length=editor.formatTimecode(result.frames/fps,fps,false);
+    notify((kind==="audio"?"Crossfade":"Cross dissolve")+" "+length+", "+{center:"centred on",start:"starting at",end:"ending at"}[result.align]+" the cut"+
+      (Math.abs(result.frames-Math.round(defaults[kind]*fps))>0?" (shortened: not enough unused footage)":""));
+  }
   function sequenceSettings() {
     const project=editor.get().project;
     const node=document.createElement("dialog");node.className="studio-dialog";
@@ -1896,6 +1964,10 @@
       if(produced)notify(`Flattened multicam into ${produced.length} clip${produced.length===1?"":"s"}`);
     },
     syncSound:()=>window.SpliceSync?.open(),
+    transitionDefaults:()=>transitionDefaultsDialog(),
+    matchFrame:()=>busy(()=>SpliceMatchFrame.match(notify)),
+    reverseMatchFrame:()=>SpliceMatchFrame.reverse(notify),
+    trimMode:()=>SpliceTrim.toggle(),
   };
   const mod=e=>e.ctrlKey||e.metaKey;
   // A binding matches e.code or the (lower-cased) key, with exactly these modifiers held.
@@ -1905,6 +1977,7 @@
   const forward=e=>e.key==="ArrowRight"||e.key==="ArrowDown"||e.code==="Period"||e.code==="BracketRight";
   const step=frames=>editor.seek(editor.get().time+frames/editor.get().project.fps);
   const arrows=["ArrowLeft","ArrowRight"];
+  const trimOn=()=>!!window.SpliceTrim?.active();
   // The single keymap: the keyboard handler and the Keyboard and mouse reference both read it.
   const keymap=[
     {keys:"Space",action:"Play / pause",test:press("Space"),run:()=>editor.togglePlay()},
@@ -1912,6 +1985,7 @@
       run:e=>e.key.toLowerCase()==="k"?editor.setRate(0):editor.shuttle(e.key.toLowerCase()==="l"?1:-1)},
     {keys:"← · →",action:"Step one frame",test:press(arrows),run:e=>step(forward(e)?1:-1)},
     {keys:"Shift + ← · →",action:"Step five frames",test:press(arrows,{shift:true}),run:e=>step(forward(e)?5:-5)},
+    {keys:"↑ · ↓ in trim mode",action:"Select the previous · next edit point on the track",test:e=>trimOn()&&press(["ArrowUp","ArrowDown"])(e),run:e=>SpliceTrim.step(forward(e)?1:-1)},
     {keys:"↑ · ↓",action:"Go to previous · next edit point",test:press(["ArrowUp","ArrowDown"]),run:e=>editPoint(forward(e)?1:-1)},
     {keys:"I · O",action:"Mark timeline In · Out on the frame under the playhead (both frames are included)",test:press(["i","o"]),run:e=>safeEdit(()=>editor.setMark(e.key.toLowerCase()==="i"?"in":"out"))},
     {keys:"Shift + I · O",action:"Go to the timeline In frame · Out frame",test:press(["i","o"],{shift:true}),run:e=>{
@@ -1922,6 +1996,19 @@
     {keys:"Ctrl/Cmd + Shift + X",action:"Clear timeline In and Out",test:press("x",{ctrl:true,shift:true}),run:commands.clearMarks},
     {keys:"; · '",action:"Lift · extract the In/Out range on unlocked tracks",test:press(["Semicolon","Quote"]),
       run:e=>e.code==="Quote"?commands.extract():commands.lift()},
+    {keys:", · . in trim mode",action:"Trim the edit point one frame earlier · later, with its edit type",test:e=>trimOn()&&press(["Comma","Period"])(e),
+      run:e=>SpliceTrim.trim(e.code==="Period"?1:-1)},
+    {keys:"Shift + , · . in trim mode",action:"Trim the edit point ten frames earlier · later",test:e=>trimOn()&&press(["Comma","Period"],{shift:true})(e),
+      run:e=>SpliceTrim.trim(e.code==="Period"?10:-10)},
+    {keys:"Ctrl/Cmd + , · .",action:"Trim the selected edit point one frame (ripple when Ripple is on; in trim mode, its edit type)",test:press(["Comma","Period"],{ctrl:true}),
+      run:e=>SpliceTrim.trim(e.code==="Period"?1:-1)},
+    {keys:"Ctrl/Cmd + Shift + , · .",action:"Trim the selected edit point ten frames",test:press(["Comma","Period"],{ctrl:true,shift:true}),
+      run:e=>SpliceTrim.trim(e.code==="Period"?10:-10)},
+    {keys:"T · Shift + T",action:"Trim mode: an A/B view of the nearest or selected edit point (T again cycles roll, ripple and trim; Shift+T or Esc leaves)",
+      test:e=>press("t")(e)||press("t",{shift:true})(e),run:e=>!trimOn()?SpliceTrim.enter():e.shiftKey?SpliceTrim.leave():SpliceTrim.cycle()},
+    {keys:"Esc in trim mode",action:"Leave trim mode",test:e=>trimOn()&&e.key==="Escape"&&!mod(e)&&!e.altKey,run:()=>SpliceTrim.leave()},
+    {keys:"F · Shift + F",action:"Match frame: open the clip's source on this frame, In/Out marked (steps into a nest) · reverse match frame: find the source monitor's frame in the sequence",
+      test:e=>press("f")(e)||press("f",{shift:true})(e),run:e=>e.shiftKey?SpliceMatchFrame.reverse(notify):busy(()=>SpliceMatchFrame.match(notify))},
     {keys:", · .",action:"Insert · overwrite from the source monitor (three-point edit)",test:press(["Comma","Period"]),
       run:e=>fromSource(e.code==="Period"?"overwrite":"insert")},
     {keys:"1–9 · Shift + 1–9",action:"Cut to multicam angle 1–9 · switch active clip angle without cutting",
@@ -1953,11 +2040,14 @@
     {keys:"Ctrl/Cmd + Shift + L",action:"Toggle linked selection",test:press("l",{ctrl:true,shift:true}),run:()=>$("linked-toggle").click()},
     {keys:"= · − · \\",action:"Zoom in · out · fit the whole timeline",test:press(["Equal","Minus","Backslash","NumpadAdd","NumpadSubtract"]),
       run:e=>e.code==="Backslash"?zoomToFit():setZoom(/Equal|Add/.test(e.code)?pps*1.5:pps/1.5)},
-    {keys:"M · [ · ]",action:"Add marker (M on a marker renames it) · previous · next marker",test:press(["m","BracketLeft","BracketRight"]),run:e=>{
+    {keys:"M · [ · ]",action:"Add a sequence marker (M on a marker opens it in the Markers panel) · previous · next marker",test:press(["m","BracketLeft","BracketRight"]),run:e=>{
       if(e.key.toLowerCase()==="m")return addMarker();
-      const s=editor.get(), times=(s.project.markers||[]).map(m=>m.time);
+      const s=editor.get(), times=SpliceMarkers.times(s);
       editor.seek(forward(e)?Math.min(s.duration,...times.filter(x=>x>s.time+.001)):Math.max(0,...times.filter(x=>x<s.time-.001)));
     }},
+    {keys:"Alt + M",action:"Add a clip marker to the selected clip at the playhead",test:press("m",{alt:true}),run:addClipMarker},
+    {keys:"Ctrl/Cmd + D · Ctrl/Cmd + Shift + D",action:"Add the default video transition · audio crossfade at the cut nearest the playhead (Edit → Default transitions… sets their length)",
+      test:e=>press("d",{ctrl:true})(e)||press("d",{ctrl:true,shift:true})(e),run:e=>addDefaultTransition(e.shiftKey?"audio":"video")},
     {keys:"N · R",action:"Toggle snapping · ripple mode",test:press(["n","r"]),run:e=>e.key.toLowerCase()==="n"?toggleSnap():toggleRipple()},
     {keys:"Ctrl/Cmd + C · V",action:"Copy · paste clips at the playhead",test:e=>press(["c","v"],{ctrl:true})(e),run:e=>{
       if(e.key.toLowerCase()==="c")clipboard=structuredClone(withLinked(selection()));
@@ -1995,13 +2085,22 @@
   window.SpliceKeys={keyBelongsToControl};
   // thumbnailsPending: read by tests/timeline-fuzz.cjs, which waits for thumbnails to arrive.
   window.SpliceWorkspace={refresh:()=>renderTimeline(editor.get()),selection:()=>selection().map(clip=>clip.id),ripple:()=>rippleEnabled,
-    thumbnailsPending:()=>thumbPending.size};
+    thumbnailsPending:()=>thumbPending.size,notify,waveView:()=>({...waveView}),setWaveView,
+    // The clip edge selected for trimming ({id, edge: "start" | "end"} or null); trim mode also
+    // passes its edit type, and for a roll the incoming clip's edge to show with it.
+    selectedEdit:()=>selectedEdit&&{...selectedEdit},
+    setSelectedEdit:(edge,type=null,partner=null)=>{
+      selectedEdit=edge&&{id:edge.id,edge:edge.edge};trimShown=type?{type,partner}:null;
+      lastProject="";refresh(editor.get());
+    },
+    showLibrary:name=>document.querySelector(`[data-library="${name}"]`)?.click()};
   document.addEventListener("keydown", (e) => {
     if (document.querySelector("dialog:modal") || e.target?.closest?.(".source-dialog, .sync-menu")) return;
     const typing=keyBelongsToControl(document.activeElement,e);
     const binding=keymap.find(row=>row.test&&(row.anywhere||!typing)&&row.test(e));
     if(!binding)return;
     e.preventDefault();
-    binding.run(e);
+    // A refused edit (a locked track, the engine stopped) says why instead of failing silently.
+    safeEdit(() => binding.run(e));
   });
 })();

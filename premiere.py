@@ -529,7 +529,25 @@ def open_project(data, index=0, _seen=()):
                 'duration': max((c['start'] + c['duration'] for c in clips), default=0),
                 'premiereOriginal': base64.b64encode(data).decode('ascii'), 'premiereManaged': managed,
                 'trackMix': track_mix,
-                'markers': [{'id': marker.guid, 'name': marker.name, 'time': marker.start.seconds} for marker in sequence.markers]}
+                'markers': [_marker_data(marker) for marker in sequence.markers]}
+
+
+#: Splice marker colours in Premiere's palette order (index 2, Premiere's magenta, is Splice's purple).
+MARKER_COLORS = ('green', 'red', 'purple', 'orange', 'yellow', 'white', 'blue', 'cyan')
+
+
+def _marker_data(marker):
+    """A sequence marker as Splice keeps it: name and time, and its note, duration and colour."""
+    data = {'id': marker.guid, 'name': marker.name, 'time': marker.start.seconds}
+    if marker.comments:
+        data['note'] = marker.comments[:4000]
+    length = marker.end.seconds - marker.start.seconds
+    if length > 1e-6:
+        data['duration'] = length
+    index = marker.color_index
+    if isinstance(index, int) and 0 <= index < len(MARKER_COLORS):
+        data['color'] = MARKER_COLORS[index]
+    return data
 
 
 def _merged_track_states(states):
@@ -825,11 +843,23 @@ def save_project(data):
             marker = existing_markers.get(identity)
             name = str(marker_data.get('name', 'Marker'))
             when = py_premiere.Time.from_seconds(float(marker_data.get('time', 0)))
+            note = str(marker_data.get('note') or '')[:4000]
+            length = float(marker_data.get('duration') or 0)
+            end = py_premiere.Time.from_seconds(float(marker_data.get('time', 0)) + length) if length > 0 else when
             if marker is None:
-                marker = sequence.add_marker(name, when)
-            elif marker.name != name or marker.start != when:
-                marker.name = name
-                marker.start = when
+                marker = sequence.add_marker(name, when, comments=note)
+            else:
+                if marker.name != name:
+                    marker.name = name
+                if marker.start != when:
+                    marker.start = when
+                if marker.comments != note:
+                    marker.comments = note
+            if marker.end != end:
+                marker.end = end
+            color = marker_data.get('color')
+            if color in MARKER_COLORS and marker.color_index != MARKER_COLORS.index(color):
+                marker.color_index = MARKER_COLORS.index(color)
             retained_markers.add(marker.guid)
         for identity, marker in existing_markers.items():
             if identity not in retained_markers:

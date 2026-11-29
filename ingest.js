@@ -295,7 +295,7 @@ window.SpliceIngest = (() => {
     const badge = element('span', {className: 'proxy-badge'});
     badge.dataset.state = job?.state || 'queued';
     badge.dataset.key = (job?.state || 'queued') + ':' + percent(job) + ':' + (job?.error || '');
-    badge.title = job?.error ? 'Proxy failed: ' + job.error : playsOriginal(item) ?
+    badge.title = job?.state === 'failed' ? SpliceErrors.text(job.error, 'proxy') + (job.error ? '\nDetails: ' + job.error : '') : playsOriginal(item) ?
       'Building an edit proxy; the original plays until it is ready' : 'Building an edit proxy; the picture appears when it is ready';
     const bar = element('span', {className: 'proxy-bar'});
     bar.style.setProperty('--progress', percent(job) + '%');
@@ -337,7 +337,7 @@ window.SpliceIngest = (() => {
     node.hidden = !waiting;
     if (!waiting) return;
     const job = jobs.get(originalOf(item));
-    const text = job?.state === 'failed' ? `The proxy for ${item.name} failed: ${job.error || 'unknown error'}. Retry it from the Media panel.` :
+    const text = job?.state === 'failed' ? `${item.name}: ${SpliceErrors.text(job.error, 'proxy')} Retry it from the Media panel (Details: Proxies above the bin).` :
       job?.state === 'cancelled' ? `The proxy for ${item.name} was cancelled. Retry it from the Media panel to see this picture.` :
       job?.state === 'running' ? `Building proxy for ${item.name} · ${percent(job)}%` : `Proxy for ${item.name} is queued`;
     const message = node.querySelector('.proxy-placeholder-text');
@@ -377,7 +377,8 @@ window.SpliceIngest = (() => {
         bar.style.setProperty('--progress', percent(job) + '%');
         const name = (job.name || job.src) + (job.preview ? ' · clip RAW settings' : '');
         row.append(element('span', {className: 'proxy-name', textContent: name, title: job.src}), bar,
-                   element('span', {className: 'proxy-state', textContent: job.state === 'failed' ? 'Failed: ' + (job.error || '') : label(job)}));
+                   job.state === 'failed' ? element('span', {className: 'proxy-state is-failed'}, SpliceErrors.node(job.error, 'proxy')) :
+                     element('span', {className: 'proxy-state', textContent: label(job)}));
         if (['queued', 'running'].includes(job.state))
           row.append(element('button', {type: 'button', className: 'proxy-cancel', textContent: 'Cancel', onclick: () => cancel([job.id]).catch(e => { message.textContent = e.message; })}));
         if (['failed', 'cancelled'].includes(job.state))

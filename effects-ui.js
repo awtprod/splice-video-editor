@@ -206,6 +206,17 @@
     const members = [clip, ...state.project.clips.filter(other => other.id !== clip.id && clip.linkGroup && other.linkGroup === clip.linkGroup)];
     const ids = new Set(members.map(member => member.id)), oldEnd = clip.start + clip.duration;
     const ripple = !!window.SpliceWorkspace?.ripple?.();
+    // A J- or L-cut: a linked partner starts or ends elsewhere. One ramp cannot keep both in sync
+    // there (the partner's extra head or tail would have to keep the old speed, which a ramp's
+    // keys cannot jump to), so say why and how to get the ramp instead of failing an alignment check.
+    const split = keys && members.find(member => member.id !== clip.id &&
+      (Math.abs(member.start - clip.start) > .5/fps || Math.abs(member.duration - clip.duration) > .5/fps));
+    if (split) {
+      notify(`Speed ramps cannot go on a J- or L-cut yet: this clip's ${split.type === 'audio' ? 'sound' : 'picture'} starts or ends at a different time, ` +
+        'and one ramp cannot keep both sides in sync. Either trim both sides to the same edges (a straight cut), ramp, then Alt+drag the sound edge ' +
+        'back out; or unlink them (Ctrl/Cmd+L) to ramp the picture alone.');
+      return false;
+    }
     try {
       editor.editProject(next => {
         for (const member of members) {

@@ -32,7 +32,7 @@ window.SpliceDialogs = (() => {
     if(activeExport?.isConnected&&activeExport.open){activeExport.showModal();return;}
     const node=dialog('Export video');activeExport=node;node.dataset.dialog='export';
     const state=Editor.get(), form=document.createElement('form');
-    form.innerHTML='<p class="export-spec"></p><label>Format<select name="codec"><option value="h264">H.264 / AAC · MP4</option><option value="prores">ProRes 422 HQ / PCM · MOV</option><option value="wav">Audio mix · WAV</option></select></label><label>Range<select name="rangeMode"><option value="all">Entire sequence</option><option value="custom">In to out (seconds)</option></select></label><label hidden>In (seconds)<input name="rangeStart" type="number" min="0" step="any"></label><label hidden>Out (seconds)<input name="rangeEnd" type="number" min="0" step="any"></label><label>Quality<select name="quality"><option value="16">Master · CRF 16</option><option value="20" selected>Delivery · CRF 20</option><option value="26">Review copy · CRF 26</option></select></label><fieldset class="export-audio"><legend>Audio</legend><label>Audio bitrate<select name="bitrate"><option>128</option><option selected>192</option><option>320</option></select></label><label>Limiter<input name="limiter" type="checkbox" checked></label><label>Ceiling (dBTP)<input name="limiterCeiling" type="number" min="-24" max="0" step="any" value="-1" aria-describedby="export-ceiling-help"></label><p class="export-help" id="export-ceiling-help">−24 to 0 dBTP. The limiter holds the mix at or below it before encoding.</p><label class="export-check">Keep decoded AAC under the ceiling (may lower the whole mix)<input name="aacPeakSafe" type="checkbox" aria-describedby="export-peak-safe-help"></label><p class="export-help" id="export-peak-safe-help">Lowers program level in 0.5 dB steps and reports the gain it applied.</p><label>Subtitle language<select name="subtitleLanguage" aria-describedby="export-language-help"></select></label><label hidden>Language code<input name="subtitleLanguageCode" type="text" maxlength="3" autocomplete="off" spellcheck="false" placeholder="e.g. nld" aria-describedby="export-language-help"></label><p class="export-help" id="export-language-help">ISO 639-2 code written into the subtitle track.</p></fieldset><progress max="1" value="0" hidden></progress><p role="status" class="render-state"></p><div class="export-report" hidden></div><footer><button type="button" data-cancel>Close</button><button type="submit" class="primary">Render MP4</button></footer>';
+    form.innerHTML='<p class="export-spec"></p><label>Format<select name="codec"><option value="h264">H.264 / AAC · MP4</option><option value="prores">ProRes 422 HQ / PCM · MOV</option><option value="wav">Audio mix · WAV</option></select></label><label>Range<select name="rangeMode"><option value="all">Entire sequence</option><option value="custom">In to Out</option></select></label><label hidden>In<input name="rangeInTc" type="text" autocomplete="off" spellcheck="false" aria-describedby="export-range-help"></label><label hidden>Out (last frame)<input name="rangeOutTc" type="text" autocomplete="off" spellcheck="false" aria-describedby="export-range-help"></label><p class="export-help export-range-help" id="export-range-help" hidden></p><button type="button" class="export-use-marks" hidden>Use timeline In/Out</button><label class="export-range-seconds" hidden>In (seconds)<input name="rangeStart" type="number" min="0" step="any"></label><label class="export-range-seconds" hidden>Out (seconds)<input name="rangeEnd" type="number" min="0" step="any"></label><label>Quality<select name="quality"><option value="16">Master · CRF 16</option><option value="20" selected>Delivery · CRF 20</option><option value="26">Review copy · CRF 26</option></select></label><fieldset class="export-audio"><legend>Audio</legend><label>Audio bitrate<select name="bitrate"><option>128</option><option selected>192</option><option>320</option></select></label><label>Limiter<input name="limiter" type="checkbox" checked></label><label>Ceiling (dBTP)<input name="limiterCeiling" type="number" min="-24" max="0" step="any" value="-1" aria-describedby="export-ceiling-help"></label><p class="export-help" id="export-ceiling-help">−24 to 0 dBTP. The limiter holds the mix at or below it before encoding.</p><label class="export-check">Keep decoded AAC under the ceiling (may lower the whole mix)<input name="aacPeakSafe" type="checkbox" aria-describedby="export-peak-safe-help"></label><p class="export-help" id="export-peak-safe-help">Lowers program level in 0.5 dB steps and reports the gain it applied.</p><label>Subtitle language<select name="subtitleLanguage" aria-describedby="export-language-help"></select></label><label hidden>Language code<input name="subtitleLanguageCode" type="text" maxlength="3" autocomplete="off" spellcheck="false" placeholder="e.g. nld" aria-describedby="export-language-help"></label><p class="export-help" id="export-language-help">ISO 639-2 code written into the subtitle track.</p></fieldset><progress max="1" value="0" hidden></progress><p role="status" class="render-state"></p><div class="export-report" hidden></div><footer><button type="button" data-cancel>Close</button><button type="submit" class="primary">Render MP4</button></footer>';
     const rangeFields=[form.elements.rangeStart,form.elements.rangeEnd];
     // Audio: the renderer's limiter, MP4 peak-safe gain and subtitle language options.
     const limiter=form.elements.limiter, ceiling=form.elements.limiterCeiling, peakSafe=form.elements.aacPeakSafe;
@@ -57,24 +57,65 @@ window.SpliceDialogs = (() => {
       '<label hidden>Color space<select name="colorSpace"><option value="source">Preserve source color space</option><option value="rec709">Rec. 709 SDR</option><option value="pq">Rec. 2100 PQ HDR</option></select></label>');
     rangeFields[0].value=String(Math.min(state.time,Math.max(0,state.duration-1/state.project.fps)).toFixed(6));
     rangeFields[1].value=String((Math.ceil((state.duration-1e-9)*state.project.fps)/state.project.fps).toFixed(6));
+    // The range is typed as sequence timecode, In and Out both on included frames (as the
+    // timeline marks are); the seconds fields behind them hold [start, end) for the render.
+    const tcFields=[form.elements.rangeInTc,form.elements.rangeOutTc], fps=state.project.fps;
+    const rangeHelp=form.querySelector('.export-range-help'), useMarks=form.querySelector('.export-use-marks');
+    const showRangeTc=()=>{
+      tcFields[0].value=Editor.sequenceTimecode(rangeFields[0].valueAsNumber||0);
+      tcFields[1].value=Editor.sequenceTimecode(Math.max(rangeFields[0].valueAsNumber||0,(rangeFields[1].valueAsNumber||0)-1/fps));
+      const frames=Math.round(((rangeFields[1].valueAsNumber||0)-(rangeFields[0].valueAsNumber||0))*fps);
+      rangeHelp.textContent='Duration '+Editor.formatTimecode(frames/fps,fps)+' ('+frames+' frame'+(frames===1?'':'s')+'). Type timecode such as 01:00:10:00: a short entry replaces digits from the right (1000 is mm:10:00), and + or − moves from the value.';
+    };
+    const takeRangeTc=field=>{
+      const edge=tcFields.indexOf(field), sequenceEnd=Math.ceil((state.duration-1e-9)*fps)/fps;
+      try {
+        const base=edge?Math.max(0,rangeFields[1].valueAsNumber-1/fps):rangeFields[0].valueAsNumber;
+        const at=Editor.parseSequenceTimecode(field.value,Number.isFinite(base)?base:0);
+        const start=edge?rangeFields[0].valueAsNumber:at, end=edge?at+1/fps:rangeFields[1].valueAsNumber;
+        if(at>sequenceEnd-1/fps+1e-9)throw Error('That timecode is after the end of the sequence ('+Editor.sequenceTimecode(sequenceEnd-1/fps)+').');
+        if(!(end>start+1e-9))throw Error(edge?'Out must be on or after In.':'In must be on or before Out.');
+        rangeFields[edge].value=(edge?end:start).toFixed(6);
+        field.setCustomValidity('');
+        rangeFields[edge].dispatchEvent(new Event('input',{bubbles:true}));
+        showRangeTc();
+      } catch(error) { field.setCustomValidity(error.message); field.reportValidity(); }
+    };
+    for(const field of tcFields){
+      field.addEventListener('change',()=>takeRangeTc(field));
+      field.addEventListener('input',()=>field.setCustomValidity(''));
+      field.addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();takeRangeTc(field);}});
+    }
     form.elements.rangeMode.onchange=()=>{
       const custom=form.elements.rangeMode.value==='custom';
-      for(const field of rangeFields){field.closest('label').hidden=!custom;field.required=custom;}
+      for(const field of rangeFields)field.required=custom;
+      for(const field of tcFields){field.closest('label').hidden=!custom;field.required=custom;}
+      rangeHelp.hidden=!custom;
+      useMarks.hidden=!custom||!(Number.isFinite(state.project.marks?.in)||Number.isFinite(state.project.marks?.out));
+      showRangeTc();
     };
     // Timeline marks become the default custom export range: In to Out, a lone In runs to the
     // end of the sequence and a lone Out from its start.
     const marks=state.project.marks||{};
     const hasIn=Number.isFinite(marks.in), hasOut=Number.isFinite(marks.out);
     const sequenceEnd=Math.ceil((state.duration-1e-9)*state.project.fps)/state.project.fps;
-    if(hasIn||hasOut){
+    const fromMarks=()=>{
       const start=hasIn?marks.in:0;
       const end=hasOut?Math.min(marks.out,state.duration):sequenceEnd;
-      if(end>start){
-        rangeFields[0].value=start.toFixed(6);
-        rangeFields[1].value=end.toFixed(6);
-        form.elements.rangeMode.value='custom';
-        form.elements.rangeMode.onchange();
-      }
+      if(!(end>start))return false;
+      rangeFields[0].value=start.toFixed(6);
+      rangeFields[1].value=end.toFixed(6);
+      return true;
+    };
+    useMarks.onclick=()=>{
+      if(!fromMarks())return;
+      for(const field of [...tcFields,...rangeFields])field.setCustomValidity?.('');
+      rangeFields[0].dispatchEvent(new Event('input',{bubbles:true}));
+      showRangeTc();
+    };
+    if((hasIn||hasOut)&&fromMarks()){
+      form.elements.rangeMode.value='custom';
+      form.elements.rangeMode.onchange();
     }
     form.querySelector('.export-spec').textContent=state.project.name+' · '+state.project.width+' × '+state.project.height+' · '+Number(state.project.fps.toFixed(3))+' fps';
     const nativeBlocks=state.project.clips.filter(c=>c.transition==='native'||c.nativeTimeRemap||c.nativeUnsupported);
@@ -184,7 +225,7 @@ window.SpliceDialogs = (() => {
       syncAudio();
       if(!form.checkValidity()){form.reportValidity();return;}
       controller=new AbortController();renderWarnings=[];renderReport={};showReport(null,[]);render.disabled=true;cancel.textContent='Cancel render';progress.hidden=false;
-      const settings=[form.elements.codec,form.elements.colorSpace,form.elements.quality,form.elements.rangeMode,...rangeFields,audioGroup,
+      const settings=[form.elements.codec,form.elements.colorSpace,form.elements.quality,form.elements.rangeMode,...rangeFields,...tcFields,useMarks,audioGroup,
         ...form.querySelectorAll('.export-format,.export-group,.export-preset-row,.export-queue-row')];
       for(const field of settings)field.disabled=true;
       status.textContent='Preparing media…';
@@ -210,7 +251,8 @@ window.SpliceDialogs = (() => {
           movie.src=result.url;
         }
       } catch(err) {
-        status.textContent=controller.signal.aborted?'Render cancelled.':err.message;
+        if(controller.signal.aborted)status.textContent='Render cancelled.';
+        else SpliceErrors.show(status,err,'export');
       } finally {
         controller=null;cancel.disabled=false;render.disabled=false;cancel.textContent='Close';
         for(const field of settings)field.disabled=false;

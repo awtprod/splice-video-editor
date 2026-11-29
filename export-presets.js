@@ -587,7 +587,7 @@ window.SpliceDelivery = (() => {
         if (job.state === 'rendering') {
           row.append(el('progress', {max: 1, value: job.progress || 0}), el('div', {className: 'queue-eta', textContent: Math.round(100 * (job.progress || 0)) + '%' + (job.eta != null ? ' · about ' + duration(job.eta) + ' left' : '')}));
         }
-        if (job.error) row.append(el('p', {className: 'queue-error', textContent: job.error}));
+        if (job.error || job.state === 'failed') row.append(el('div', {className: 'queue-error'}, SpliceErrors.node(job.error, 'export')));
         if (job.state === 'complete') {
           const audio = job.report?.audio;
           const lines = [job.outputs?.[0] && 'Saved to ' + job.outputs[0], job.finished && job.started && 'Rendered in ' + duration(job.finished - job.started)];
