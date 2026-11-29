@@ -200,13 +200,6 @@ async function rendererState(app, pid) {
     }
   })
   state.running = running(pid)
-  if (process.env.SPLICE_HANDLE_EXE) {  // TEMPORARY diagnostic
-    try {
-      const out = execFileSync(process.env.SPLICE_HANDLE_EXE, ['-accepteula', '-nobanner', 'mojo'], { encoding: 'utf8', timeout: 60000 })
-      console.log(`handles naming mojo (${out.split('\n').length} lines):\n` + out.split('\n').filter(line => line.trim()).slice(0, 400).join('\n'))
-    } catch (error) { console.log(`handle64 failed: ${error.message} ${error.stdout || ''}`) }
-    try { console.log(execFileSync('tasklist', ['/FO', 'CSV', '/NH'], { encoding: 'utf8', timeout: 10000 }).split('\n').filter(line => /python|ffmpeg|ffprobe|Splice/i.test(line)).join('\n')) } catch {}
-  }
   if (windows) {
     try {
       state.tasklist = execFileSync('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], { encoding: 'utf8', timeout: 10000 }).trim()
@@ -296,6 +289,24 @@ async function crashAndRecover(app) {
       break
     }
     console.log(`${way} did not end the renderer within 10 s:`, JSON.stringify(await rendererState(app, before)))
+  }
+  if (!gone.length && process.env.SPLICE_HANDLE_EXE) {  // TEMPORARY diagnostic: does the server hold the pipe?
+    const server = execFileSync('tasklist', ['/FO', 'CSV', '/NH', '/FI', 'IMAGENAME eq python.exe'], { encoding: 'utf8' })
+      .split('\n').map(line => line.split('","')[1]).filter(Boolean)
+    for (const pid of [...server, String(app.process().pid)]) {
+      try {
+        const out = execFileSync(process.env.SPLICE_HANDLE_EXE, ['-accepteula', '-nobanner', '-a', '-p', pid], { encoding: 'utf8', timeout: 60000 })
+        const lines = out.split('\n').filter(line => /: (File|Process|Section|Event) /.test(line) || /pid:/.test(line))
+        console.log(`handles of ${pid}: ${lines.length} shown of ${out.split('\n').length}\n` + lines.slice(0, 150).join('\n'))
+      } catch (error) { console.log(`handle64 -p ${pid} failed: ${error.message.slice(0, 300)}`) }
+    }
+    for (const pid of server) { try { execFileSync('taskkill', ['/PID', pid, '/F'], { encoding: 'utf8' }) } catch {} }
+    for (let i = 0; i < 30 && !gone.length; i++) {
+      await sleep(100)
+      gone = await app.evaluate(() => globalThis.spliceTestGone).catch(() => [])
+    }
+    console.log(`After killing the server ${server}: render-process-gone ${gone.length ? JSON.stringify(gone) : 'still not fired'}`)
+    gone = []
   }
   assert.ok(gone.length, 'no way of crashing ended the renderer: the window never had render-process-gone')
   assert.notEqual(gone[0].reason, 'clean-exit')
