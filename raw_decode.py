@@ -1530,7 +1530,7 @@ def _ffmpeg_pipe_encode(frames_iter, width: int, height: int, fps: Fraction, out
         message = errors.read()[-600:].decode('utf-8', 'replace').strip()
         errors.close()
     if proc.returncode:
-        raise RawError('Encoding the decoded RAW frames failed: ' + (message or f'FFmpeg exit {proc.returncode}'))
+        raise RawError(splice_platform.failure_message('Encoding the decoded RAW frames', proc.returncode, message, 600))
 
 
 def _ffmpeg_bayer_plane(path: Path, meta: dict):
@@ -1722,7 +1722,7 @@ def _finish(proc, label: str, allow_running: bool = False):
     if proc.returncode:
         proc.splice_errors.seek(0)
         detail = proc.splice_errors.read()[-400:].decode('utf-8', 'replace').strip()
-        raise RawError(f'{label} failed (exit {proc.returncode}): {detail}')
+        raise RawError(splice_platform.failure_message(label, proc.returncode, detail, 400))
 
 
 def _reap(proc):
@@ -1897,7 +1897,7 @@ def _run_tool(argv: list[str], job: _Job, label: str, timeout: float):
         detail = errors.read()[-400:].decode('utf-8', 'replace').strip()
         errors.close()
     if proc.returncode:
-        raise RawError(f'{label} failed (exit {proc.returncode}): {detail}')
+        raise RawError(splice_platform.failure_message(label, proc.returncode, detail, 400))
 
 
 def _decode_via_cli(path: Path, out_path: Path, settings: dict, *, backend: dict, info: dict, is_intermediate: bool,
@@ -2092,7 +2092,7 @@ def _encode_decoded_stills(staging: Path, files: list[Path], out_path: Path, fps
         _run_tool(cmd, job, 'FFmpeg', 3600)
     except RawError as error:
         if 'FFmpeg failed' in str(error):
-            raise RawError('Encoding the decoded RAW frames failed: ' + str(error).split(': ', 1)[-1]) from None
+            raise RawError('Encoding the decoded RAW frames failed' + str(error).split('FFmpeg failed', 1)[-1]) from None
         raise
 
 

@@ -67,6 +67,39 @@ def _command(command):
     return command
 
 
+# Why a child ended, in words: FFmpeg killed by a signal (or by the file-size limit) leaves nothing
+# on stderr, so a failure message must say this itself rather than end in an empty tail.
+_SIGNAL_REASONS = {'SIGXFSZ': 'the file size limit was exceeded', 'SIGKILL': 'it was killed',
+                   'SIGTERM': 'it was stopped', 'SIGSEGV': 'it crashed', 'SIGABRT': 'it aborted',
+                   'SIGBUS': 'it crashed', 'SIGPIPE': 'its output closed', 'SIGINT': 'it was interrupted'}
+
+
+def exit_reason(returncode):
+    """'stopped by signal 9 (SIGKILL: it was killed)', 'exit code 1', or '' for success."""
+    if not returncode:
+        return ''
+    if returncode < 0:
+        import signal
+        number = -returncode
+        try:
+            name = signal.Signals(number).name
+        except ValueError:
+            return f'stopped by signal {number}'
+        reason = _SIGNAL_REASONS.get(name)
+        return f'stopped by signal {number} ({name}: {reason})' if reason else f'stopped by signal {number} ({name})'
+    if returncode > 0x7fffffff or (os.name == 'nt' and returncode >= 0xC0000000):
+        return f'exit code 0x{returncode & 0xffffffff:08X}'
+    return f'exit code {returncode}'
+
+
+def failure_message(what, returncode, errors, limit=1500):
+    """'<what> failed (<exit reason>): <stderr tail>'; the reason is never left out, and the
+    message never ends in an empty tail."""
+    tail = (''.join(errors) if not isinstance(errors, str) else errors)[-limit:].strip()
+    reason = exit_reason(returncode) or 'no exit status'
+    return f'{what} failed ({reason})' + (f': {tail}' if tail else '.')
+
+
 def run(command, *, outlive_parent=False, **options):
     """subprocess.run without a console window. The child dies with this process (see
     die_with_parent) unless ``outlive_parent``."""

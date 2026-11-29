@@ -126,7 +126,7 @@
     fetch('/api/media/audition?'+query,{
       signal:AbortSignal.any([controller.signal,AbortSignal.timeout(10000)]),
     }).then(async response=>{
-      if (!response.ok) throw Error(await response.text());
+      if (!response.ok) throw await window.SpliceErrors.responseError(response, 'The audio preview failed');
       entry.buffer=await audioContext.decodeAudioData(await response.arrayBuffer());
     }).catch(error=>{
       if (!controller.signal.aborted) {
@@ -3542,7 +3542,7 @@
           body: form,
           signal: AbortSignal.timeout(120000),
         });
-        if (!response.ok) throw new Error(await response.text());
+        if (!response.ok) throw await window.SpliceErrors.responseError(response, 'Splice could not open the Premiere project');
         imported = (await response.json()).project;
       } else imported = JSON.parse(await file.text());
       normalizeTimecodeSettings(imported);
@@ -3577,7 +3577,7 @@
           body: JSON.stringify({ project: prepared }),
           signal: AbortSignal.timeout(120000),
         });
-        if (!response.ok) throw new Error(await response.text());
+        if (!response.ok) throw await window.SpliceErrors.responseError(response, 'Splice could not save the Premiere project');
         download(await response.blob(), `${safe}.prproj`);
       } else
         download(
@@ -3609,7 +3609,7 @@
         body: JSON.stringify({ project: prepared, options }),
         signal: AbortSignal.timeout(120000),
       });
-      if (!response.ok) throw new Error(await response.text());
+      if (!response.ok) throw await window.SpliceErrors.responseError(response, 'The export could not start');
       const { id } = await response.json();
       if (typeof id !== "string" || !id) throw new Error("Export server did not return a job ID.");
       const endpoint = "/api/exports/" + encodeURIComponent(id);
@@ -3618,7 +3618,7 @@
         if (cancelSent) return;
         cancelSent = true;
         const cancelled = await fetch(endpoint + "/cancel", { method: "POST", signal: AbortSignal.timeout(120000) });
-        if (!cancelled.ok) throw new Error(await cancelled.text());
+        if (!cancelled.ok) throw await window.SpliceErrors.responseError(cancelled, 'The export could not be cancelled');
       };
       try {
         if (signal?.aborted) { await cancelJob(); throw signal.reason || new DOMException("Export cancelled", "AbortError"); }
@@ -3630,7 +3630,7 @@
             signal?.addEventListener("abort", onAbort, { once: true });
           });
           const status = await fetch(endpoint, { signal });
-          if (!status.ok) throw new Error(await status.text());
+          if (!status.ok) throw await window.SpliceErrors.responseError(status, 'Splice lost track of the export');
           const job = await status.json();
           onProgress(job);
           if (job.state === "failed") throw new Error(job.error || "Export failed.");

@@ -13,9 +13,12 @@ window.SpliceErrors = (() => {
   // In order: the first class whose pattern matches the text names the cause. (-1145393733 is
   // FFmpeg's AVERROR_INVALIDDATA, all that is left of a damaged file's error in a stderr tail.)
   const CLASSES = [
-    {kind: 'disk-full', test: /no space left|disk (?:is )?full|file too large|errno 2[78]\b|\bENOSPC\b|\bEFBIG\b|quota exceeded|not enough (?:disk )?space|QuotaExceededError/i,
+    {kind: 'disk-full', test: /no space left|disk (?:is )?full|errno 28\b|\bENOSPC\b|quota exceeded|not enough (?:disk )?space|QuotaExceededError|winerror 112\b/i,
       what: 'the disk is full', advice: 'Free some space on the drive it writes to, or choose another folder, then try again.'},
-    {kind: 'permission', test: /permission denied|errno 13\b|\bEACCES\b|\bEPERM\b|access is denied|operation not permitted|read-only file system|\bEROFS\b|winerror 5\b/i,
+    // EFBIG / SIGXFSZ: the file reached the largest size the drive (FAT32: 4 GB) or the account allows.
+    {kind: 'file-too-large', test: /file too large|errno 27\b|\bEFBIG\b|\bSIGXFSZ\b|file size limit/i,
+      what: 'the file grew larger than that drive or account allows', advice: 'Export to a drive formatted for large files (not FAT32), or choose a smaller format or a shorter range, then try again.'},
+    {kind: 'permission', test: /permission denied|errno 13\b|\bEACCES\b|\bEPERM\b|access is denied|operation not permitted|read-only file system|\bEROFS\b|winerror 5\b|not writable|cannot write to|is read-only/i,
       what: 'Splice is not allowed to use a file or folder there', advice: 'Choose a folder you can write to, or check the file’s permissions, then try again.'},
     {kind: 'missing', test: /no such file|errno 2\b|\bENOENT\b|cannot find the (?:file|path)|winerror [23]\b|file not found/i,
       what: 'a file it needs is missing', advice: 'Reconnect the drive or relink the media, then try again.'},
@@ -47,9 +50,37 @@ window.SpliceErrors = (() => {
       const stopped = CLASSES.find(entry => entry.kind === 'stopped');
       return {kind: 'stopped', message: `${lead}: ${stopped.what}.`, advice: stopped.advice, detail: '(no message: the process ended without saying why)'};
     }
-    const found = CLASSES.find(entry => entry.test.test(raw));
-    if (!found) return {kind: '', message: raw, advice: '', detail: ''};
+    // "FFmpeg render failed:" with nothing after it: the tool ended without a word (killed).
+    const found = CLASSES.find(entry => entry.test.test(raw)) || (/(?:failed|stopped|error)\s*:?\s*$/i.test(raw) ? STOPPED : null);
+    if (!found) {
+      // Splice's own words, shown as they are, except that no folder path is spelled out in the
+      // plain message: only the last name of each, the full text behind Details.
+      const plain = withoutPaths(raw);
+      return {kind: '', message: plain, advice: '', detail: plain === raw ? '' : raw};
+    }
     return {kind: found.kind, message: `${lead}: ${found.what}.`, advice: found.advice, detail: raw};
+  }
+  const STOPPED = CLASSES.find(entry => entry.kind === 'stopped');
+  // "/var/tmp/x/scratch" -> "“scratch”", "C:\\Users\\me\\a.mov" -> "“a.mov”" (URLs are left alone).
+  const PATH = /(^|[\s"'(\[=])((?:[A-Za-z]:[\\/]|\\\\|~?\/)(?:[^\s"'<>|\\/]+[\\/])+[^\s"'<>|\\/]*)/g;
+  function withoutPaths(text) {
+    return text.replace(PATH, (whole, before, found) => {
+      const trimmed = found.replace(/[.,;:)\]]+$/, ''), rest = found.slice(trimmed.length);
+      const name = trimmed.split(/[\\/]/).filter(Boolean).pop() || trimmed;
+      return before + '“' + name + '”' + rest;
+    });
+  }
+  // The error to throw for a failed API reply: the server's own {"error": "..."} text (never the raw
+  // JSON body, an HTML error page or an empty string), else `fallback` with the HTTP status.
+  async function responseError(response, fallback = 'Splice’s engine refused the request') {
+    let text = '';
+    try { text = await response.text(); } catch { /* an aborted or reset reply */ }
+    let message = '';
+    try { const body = JSON.parse(text); message = typeof body?.error === 'string' ? body.error : typeof body?.message === 'string' ? body.message : ''; }
+    catch { if (text && text.length < 400 && !/^\s*</.test(text)) message = text.trim(); }
+    const error = new Error(message || `${fallback} (HTTP ${response.status}).`);
+    error.status = response.status;
+    return error;
   }
   // One line, for a toast, a tooltip or a short status.
   const text = (error, area) => { const e = explain(error, area); return e.advice ? e.message + ' ' + e.advice : e.message; };
@@ -83,5 +114,5 @@ window.SpliceErrors = (() => {
     if (!target) return;
     target.replaceChildren(node(error, area));
   }
-  return {explain, text, node, show, AREAS, kinds: CLASSES.map(entry => entry.kind)};
+  return {explain, text, node, show, responseError, withoutPaths, AREAS, kinds: CLASSES.map(entry => entry.kind)};
 })();

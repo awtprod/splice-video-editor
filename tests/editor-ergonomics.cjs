@@ -477,12 +477,14 @@ async function rampOnJCut(page) {
 // 9. Friendly errors: each kind of raw text, and real failures in each area.
 async function friendlyErrors(page, temp) {
   const kinds = await state(page, () => Object.fromEntries([
-    ['disk-full', "[Errno 28] No space left on device: '/scratch/x.mp4'"], ['disk-full', 'av_interleaved_write_frame(): File too large'],
+    ['disk-full', "[Errno 28] No space left on device: '/scratch/x.mp4'"], ['file-too-large', 'av_interleaved_write_frame(): File too large'],
     ['permission', "[Errno 13] Permission denied: '/Volumes/A'"], ['missing', 'ffmpeg: /media/a.mov: No such file or directory'],
     ['memory', 'MemoryError'], ['raw-decoder', 'braw-decode exited with code 1'], ['codec', "Unknown encoder 'libx265'"],
     ['unreadable', 'moov atom not found'], ['unreadable', 'not well-formed (invalid token): line 1, column 0'],
     ['engine', 'Failed to fetch'], ['timeout', 'The operation timed out.'], ['stopped', 'ffmpeg was killed by signal 9'],
-    ['stopped', ''], ['internal', "KeyError: 'clips'"],
+    ['stopped', ''], ['stopped', 'FFmpeg render failed:'], ['stopped', 'FFmpeg render failed (stopped by signal 9 (SIGKILL: it was killed)).'],
+    ['file-too-large', 'FFmpeg render failed (stopped by signal 25 (SIGXFSZ: the file size limit was exceeded)).'],
+    ['permission', 'The render scratch folder /var/tmp/x/scratch is not writable.'], ['internal', "KeyError: 'clips'"],
   ].map(([kind, raw], index) => [index, [kind, SpliceErrors.explain(raw, 'export').kind, SpliceErrors.explain(raw, 'export').message]])));
   for (const [expected, got, message] of Object.values(kinds)) {
     assert.equal(got, expected, message);
@@ -490,6 +492,14 @@ async function friendlyErrors(page, temp) {
   }
   // Splice's own messages pass through as they are.
   assert.equal(await state(page, () => SpliceErrors.explain('Choose at least one format.', 'export').message), 'Choose at least one format.');
+  // ... but no folder path in the plain message: only its last name, the full text behind Details.
+  const own = await state(page, () => SpliceErrors.explain('Could not open /Volumes/CARD_A/clips/A001.mov for reading.', 'export'));
+  assert.deepEqual([own.message, own.detail], ['Could not open “A001.mov” for reading.', 'Could not open /Volumes/CARD_A/clips/A001.mov for reading.']);
+  // An API error reply: its "error" text, never the JSON body or an HTML page.
+  const replies = await state(page, async () => Promise.all([
+    new Response(JSON.stringify({error: 'No such sequence.'}), {status: 400}), new Response('<html>Bad gateway</html>', {status: 502}),
+    new Response('', {status: 500})].map(async reply => (await SpliceErrors.responseError(reply, 'It failed')).message)));
+  assert.deepEqual(replies, ['No such sequence.', 'It failed (HTTP 502).', 'It failed (HTTP 500).']);
 
   // Interchange: a broken FCPXML through the Import timeline dialog.
   const broken = path.join(temp, 'broken.fcpxml');

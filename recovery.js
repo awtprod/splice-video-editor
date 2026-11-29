@@ -354,7 +354,7 @@ window.SpliceSession = (() => {
       const prepared = await SpliceMedia.forPremiere(project);
       const response = await fetch('/api/premiere/save',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({project:prepared}),signal:AbortSignal.timeout(120000)});
-      if (!response.ok) throw Error((await response.json()).error || 'Premiere save failed');
+      if (!response.ok) throw await SpliceErrors.responseError(response, 'Splice could not save the Premiere project');
       blob = await response.blob();
     } else {
       blob = new Blob([JSON.stringify(project)],{type:'application/json'});
@@ -459,7 +459,7 @@ window.SpliceSession = (() => {
     await switchProject('Opening sequence…',async()=>{
       const response=await fetch('/api/premiere/sequence',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({project:await SpliceMedia.forPremiere(p),index}),signal:AbortSignal.timeout(120000)});
-      if(!response.ok) throw Error((await response.json()).error);
+      if(!response.ok) throw await SpliceErrors.responseError(response, 'Splice could not open that sequence');
       const {project}=await response.json();
       await activate(()=>editor.openProject(new File([JSON.stringify(project)],'sequence.splice.json')));
       touched=true; await persist(true);

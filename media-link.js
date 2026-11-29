@@ -141,8 +141,7 @@ window.SpliceLink = (() => {
       const failed = files.filter(file => file.error);
       const linked = files.filter(file => !file.error);
       if (!linked.length) throw Error(failed[0]?.error || 'The folder contains no media files.');
-      if (failed.length) window.alert(failed.length + ' file(s) were skipped:\n' + failed.slice(0, 8).map(f => f.name + ': ' + SpliceErrors.text(f.error, 'link') +
-        (SpliceErrors.explain(f.error, 'link').detail ? ' (' + f.error + ')' : '')).join('\n'));
+      if (failed.length) window.alert(failed.length + ' file(s) were skipped:\n' + failed.slice(0, 8).map(f => f.name + ': ' + SpliceErrors.text(f.error, 'link')).join('\n'));
       return linked.map(entry => asFile(entry, true));
     }
     cancel.onclick = () => { running?.abort(); dialog.close(); };

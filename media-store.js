@@ -88,7 +88,7 @@ window.SpliceMedia = (() => {
     const response = await fetch('/api/media/upload?name='+encodeURIComponent(file.name), {
       method:'POST',body:file,signal:AbortSignal.timeout(60 * 60 * 1000)
     });
-    const result = await response.json();
+    const result = await response.json().catch(() => ({}));
     if (!response.ok || !localMedia(result.src)) throw Error(result.error || 'Import failed.');
     return result.src;
   }
@@ -101,21 +101,21 @@ window.SpliceMedia = (() => {
   }
   async function probe(src) {
     const response=await fetch('/api/media/info?src='+encodeURIComponent(src),{signal:AbortSignal.timeout(30000)});
-    const data=await response.json();
+    const data=await response.json().catch(()=>({}));
     if(!response.ok) throw Error(data.error||'Could not inspect the original source');
     return data;
   }
   async function makeProxy(src, seekOptimized=false, audioStream=null, gradingData=false, rawSettings=null) {
     const response=await fetch('/api/media/proxy',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({src,seekOptimized,audioStream,gradingData,rawSettings}),signal:AbortSignal.timeout(3650000)});
-    const data=await response.json();
+    const data=await response.json().catch(()=>({}));
     if(!response.ok || !localMedia(data.src)) throw Error(data.error||'Could not create edit proxy');
     return data.src;
   }
   async function makeRawProxy(src, rawSettings=null, seekOptimized=false, audioStream=null) {
     const response=await fetch('/api/raw/preview',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({src,rawSettings,seekOptimized,audioStream}),signal:AbortSignal.timeout(3650000)});
-    const data=await response.json();
+    const data=await response.json().catch(()=>({}));
     if(!response.ok || !localMedia(data.src)) throw Error(data.error||'Could not decode Camera RAW preview');
     return data.src;
   }
@@ -219,7 +219,7 @@ window.SpliceMedia = (() => {
       const response=await fetch('/api/media/link',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({paths:batch.map(file=>file.splicePath),describe:true}),
         signal:signal?AbortSignal.any([signal,AbortSignal.timeout(600000)]):AbortSignal.timeout(600000)});
-      const result=await response.json();
+      const result=await response.json().catch(()=>({}));
       if (result.notice && !noticeShown) { noticeShown = true; window.alert(result.notice); }
       if (!response.ok) throw Error(result.error || 'Could not link the selected files.');
       batch.forEach((file,index)=>linked.set(file,result.files?.[index]));
@@ -275,7 +275,7 @@ window.SpliceMedia = (() => {
         const minimumDuration = typeof preparing.nestedSequence === 'string' ? preparing.duration : 0;
         const response=await fetch('/api/media/nested-preview',{method:'POST',headers:{'Content-Type':'application/json'},
                                  body:JSON.stringify({project,minimumDuration}),signal:AbortSignal.timeout(3600000)});
-        const body=await response.json();
+        const body=await response.json().catch(()=>({}));
         if(!response.ok||!localMedia(body.src))throw Error(body.error||'Nested preview failed');
         result={src:body.src,colorSpace:'bt709',proxyState:'ready',offline:false};
       }catch(e){result={proxyState:'unavailable',proxyError:e.message};}
@@ -422,7 +422,7 @@ window.SpliceMedia = (() => {
             signal: AbortSignal.timeout(300000),
           },
         );
-        const result = await response.json();
+        const result = await response.json().catch(() => ({}));
         if (!response.ok || !localMedia(result.src))
           throw new Error(result.error || "Could not store " + item.name);
         record.serverSrc = result.src;
