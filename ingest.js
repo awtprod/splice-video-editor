@@ -264,6 +264,8 @@ window.SpliceIngest = (() => {
     return result;
   }
   const cancel = ids => act('/api/ingest/cancel', ids === 'all' ? {all: true} : {ids});
+  // Cancel clip-settings proxies that newer settings replaced (never a source's default proxy).
+  const supersede = ids => act('/api/ingest/cancel', {ids, superseded: true});
   const retry = ids => act('/api/ingest/retry', {ids});
 
   // -- views ----------------------------------------------------------------------------------
@@ -447,5 +449,5 @@ window.SpliceIngest = (() => {
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
   return {playsOriginal, blocks, previewSrc, prepare, pendingCount, sourceNotice, openQueue, cancel, retry, jobs, poll, enqueue,
-          queueRaw, previews};
+          queueRaw, supersede, previews};
 })();

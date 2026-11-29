@@ -347,11 +347,15 @@ def ingest_jobs(handler, query):
 
 @post('/api/ingest/cancel', limit=MAX_SMALL_BODY)
 def ingest_cancel(handler, body):
-    """Cancel the listed jobs, or every job with ``{"all": true}``. Returns once the cancelled
-    encoders' processes are gone and their partial files removed."""
+    """Cancel the listed jobs, or every job with ``{"all": true}``; with ``{"superseded": true}``
+    only those that are proxies for a clip's own RAW settings (newer settings replaced them).
+    Returns once the cancelled encoders' processes are gone and their partial files removed."""
     payload = _json_body(body)
     queue = _ingest(handler)
-    handler._json(200, queue.cancel(None) if payload.get('all') is True else queue.cancel(queue.ids(payload.get('ids'))))
+    if payload.get('all') is True:
+        handler._json(200, queue.cancel(None))
+    else:
+        handler._json(200, queue.cancel(queue.ids(payload.get('ids')), previews_only=payload.get('superseded') is True))
 
 
 @post('/api/ingest/retry', limit=MAX_SMALL_BODY)

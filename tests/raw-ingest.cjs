@@ -7,7 +7,11 @@
    2. Changing the clip's RAW settings in the Inspector queues a proxy with the new settings and
       shows its progress; changing them again before it is ready cancels the stale one. The
       monitor then plays the proxy of the latest settings.
-   3. Nothing asks the server to decode RAW in a request (/api/raw/preview, /api/media/proxy).
+   3. Ten changes in one task (each before the queue has answered the one before) leave exactly
+      one live job, for the latest settings.
+   4. Undo back onto settings whose proxy was cancelled (superseded while it decoded) decodes them
+      again, and the monitor plays them.
+   5. Nothing asks the server to decode RAW in a request (/api/raw/preview, /api/media/proxy).
 
    The RAW decoder is a stand-in speaking Splice's decoder contract, slowed to a fixed time per
    frame so each decode stays in progress long enough to watch. */
@@ -173,12 +177,71 @@ async function main() {
     await page.locator('#proxy-queue').click();
     const rows = await page.locator('#proxy-list .proxy-row .proxy-name').allInnerTexts();
     assert.ok(rows.some(text => /clip RAW settings/.test(text)), rows.join(' | '));
+    await page.locator('dialog.splice-proxies button.primary').click();
 
-    // 3. No request decoded RAW.
+    const previews = async () => (await jobs()).filter(job => job.preview);
+    const live = list => list.filter(job => ['queued', 'running', 'cancelling'].includes(job.state));
+    const clipExposure = () => page.evaluate(() => Editor.get().project.clips[0].rawSettings?.exposure);
+
+    // 3. Ten changes in one task: every stale job is cancelled, even those whose id had not come
+    //    back when the next change was made, so only the latest settings' job is left.
+    delay(0.2);
+    await page.evaluate(() => {
+      const field = document.querySelector('[data-raw-field="exposure"]');
+      for (let step = 1; step <= 10; step++) {
+        field.value = (3 + step / 10).toFixed(1);
+        field.dispatchEvent(new Event('change'));
+      }
+    });
+    assert.equal(await clipExposure(), 4);
+    const burstEnd = Date.now() + 20000;
+    let burst = live(await previews());
+    while (Date.now() < burstEnd && !(burst.length === 1 && burst[0].state !== 'cancelling')) {
+      await page.waitForTimeout(200);
+      burst = live(await previews());
+    }
+    await page.waitForTimeout(1500);  // and it stays that way: no stale job is queued late
+    burst = live(await previews());
+    assert.deepEqual(burst.map(job => job.rawSettings.exposure), [4],
+      `live jobs after a burst of changes: ${JSON.stringify(burst.map(job => [job.state, job.rawSettings.exposure]))}`);
+
+    // 4. Undo onto cancelled settings: 2.5 decodes, 2.6 replaces it mid-decode (2.5 cancelled), undo.
+    await page.locator('[data-raw-panel]').waitFor();
+    await setExposure(2.5);
+    await page.waitForFunction(() => {
+      const state = Editor.get(), clip = state.project.clips[0];
+      const job = SpliceMedia.rawPreviewStatus(state.project.media.find(m => m.id === clip.mediaId), clip.rawSettings);
+      return clip.rawSettings?.exposure === 2.5 && job?.id && job.progress > 0;
+    }, null, {timeout: 30000});
+    await setExposure(2.6);
+    const cancelledEnd = Date.now() + 30000;
+    while (Date.now() < cancelledEnd && !(await previews()).some(job => job.rawSettings.exposure === 2.5 && job.state === 'cancelled'))
+      await page.waitForTimeout(200);
+    // The page has heard of the cancel (its job for 2.5 is gone) before the undo.
+    await page.waitForFunction(() => {
+      const state = Editor.get(), media = state.project.media.find(m => m.id === state.project.clips[0].mediaId);
+      return !SpliceMedia.rawPreviewStatus(media, {...state.project.clips[0].rawSettings, exposure: 2.5});
+    }, null, {timeout: 15000});
+    delay(0);
+    await page.evaluate(() => Editor.undo());
+    assert.equal(await clipExposure(), 2.5);
+    const undone = await page.waitForFunction(() => {
+      const state = Editor.get(), clip = state.project.clips[0];
+      const job = SpliceMedia.rawPreviewStatus(state.project.media.find(m => m.id === clip.mediaId), clip.rawSettings);
+      return job?.src || false;
+    }, null, {timeout: 60000}).then(h => h.jsonValue());
+    const redone = (await previews()).find(job => job.result === undone);
+    assert.equal(redone?.rawSettings.exposure, 2.5, JSON.stringify(redone));
+    await page.evaluate(() => Editor.seek(2.5));
+    await page.waitForFunction(src => [...document.querySelectorAll('video')].some(v => v.getAttribute('src') === src), undone,
+      {timeout: 30000});
+
+    // 5. No request decoded RAW.
     assert.deepEqual(decodesInRequests, []);
     assert.deepEqual(errors, []);
     console.log(`Camera RAW: linked in ${linkedMs} ms with no decode; the queue decoded its proxy (${badge.trim()} seen on the card) ` +
-      'while every monitor waited and nothing loaded the original; new RAW settings queued a fresh proxy and cancelled the stale one.');
+      'while every monitor waited and nothing loaded the original; new RAW settings queued a fresh proxy and cancelled the stale one; ' +
+      'ten changes in one task left one live job (the latest); undo onto cancelled settings decoded and showed them again.');
   } finally {
     await browser?.close();
     await splice.stop();

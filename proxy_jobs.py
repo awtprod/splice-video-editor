@@ -344,15 +344,16 @@ class ProxyQueue:
             self.enqueue(again)
         return self.list()
 
-    def cancel(self, ids=None):
-        """Cancel queued and running jobs (all when ``ids`` is None). Returns once every cancelled
-        encode's processes are gone and its staging folder is removed (or GROUP_EXIT_SECONDS)."""
+    def cancel(self, ids=None, previews_only=False):
+        """Cancel queued and running jobs (all when ``ids`` is None; only preview jobs, those for a
+        clip's own RAW settings, with ``previews_only``). Returns once every cancelled encode's
+        processes are gone and its staging folder is removed (or GROUP_EXIT_SECONDS)."""
         waiting = []
         with self.lock:
             chosen = list(self.jobs) if ids is None else self.ids(ids)
             for identifier in chosen:
                 job = self.jobs.get(identifier)
-                if not job:
+                if not job or (previews_only and not job.get('preview')):
                     continue
                 if job['state'] == 'queued':
                     job.update(state='cancelled', progress=0)

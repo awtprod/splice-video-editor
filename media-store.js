@@ -131,12 +131,14 @@ window.SpliceMedia = (() => {
   // A clip's own RAW settings: a proxy decoded with them by the background queue (proxy_jobs.py,
   // through ingest.js), with progress, cancel and retry like every proxy. Until it is ready the
   // clip shows its source's default proxy. `replaces`: the settings the clip had before, whose
-  // proxy is cancelled when no other clip still uses them (raw-inspector.js decides).
+  // proxy is cancelled when no other clip still uses them (raw-inspector.js decides). A stale job
+  // whose id has not come back yet (settings changed again before the queue answered) is marked
+  // superseded and cancelled as soon as its id arrives, unless something asks for it again first.
   function prepareRawPreview(item, rawSettings, stream=item?.audioStream??null, retry=false, replaces=undefined) {
     if (!item?.src || item.offline || !item.raw) return;
     const key=rawPreviewKey(item,rawSettings,stream), source=item.originalSrc||item.src;
     let job=previewJobs.get(key);
-    if (job && !(retry && job.error)) return job;
+    if (job && !(retry && job.error)) { delete job.superseded; return job; }
     const stale=replaces===undefined ? null : previewJobs.get(rawPreviewKey(item,replaces,stream));
     job={pending:true,progress:0};
     previewJobs.set(key,job);
@@ -152,9 +154,14 @@ window.SpliceMedia = (() => {
     }
     const entry={src:source,rawSettings:rawSettings||null,audioStream:stream??null};
     if (stale?.id && stale!==job) entry.replaces=[stale.id];
+    else if (stale && stale!==job && stale.pending) stale.superseded=true;
     job.done=queue(entry,update=>{
       if (previewJobs.get(key)!==job) return;
       job.id=update.id;
+      if (job.superseded && ['queued','running'].includes(update.state)) {
+        delete job.superseded;
+        window.SpliceIngest?.supersede?.([job.id]).catch(()=>{});
+      }
       job.progress=update.progress||0;
       if (update.state==='ready') { job.src=update.result; job.pending=false; delete job.error; }
       else if (update.state==='failed') { job.pending=false; job.error=update.error||'Could not decode Camera RAW preview'; }
