@@ -4,12 +4,15 @@
    Xvfb, with a resources folder laid out like the installed one (app/, splice/ = this checkout,
    python/, ffmpeg/). The editor's renderer is crashed through the DevTools protocol (Page.crash).
    The window must load the editor again by itself, through a fresh one-time launch link from the
-   same, still running server (no restart: same process, the session works, the API answers), and
-   no leftover process may remain after the app quits.
+   same, still running server (no restart: same process, the session works, the API answers).
+   A page that keeps dying is not reloaded for ever: the second and third crash within a minute
+   reload it too, the fourth shows the "The Splice window stopped working" prompt instead (a native
+   window, found with xwininfo), and its Quit (Escape) ends the app with no leftover process.
 
    Needs SPLICE_ELECTRON_DIST: the folder of an unpacked Linux Electron (the version in
    desktop/windows/build.py), e.g. from electron-v45.5.0-linux-x64.zip. Without it the suite says
-   SKIPPED and passes. Xvfb is used when there is no DISPLAY. */
+   SKIPPED and passes. With it, it needs xwininfo and libXtst (the key press goes through XTest);
+   Xvfb is used when there is no DISPLAY. */
 const assert = require('node:assert/strict');
 const {spawn, execFileSync} = require('node:child_process');
 const fs = require('node:fs');
@@ -108,6 +111,34 @@ async function editorPage(cdp, origin) {
   throw Error('the editor window never became ready');
 }
 
+// The X windows on a display, one "0x... "title": ..." line each.
+function xwindows(display) {
+  const out = execFileSync('xwininfo', ['-root', '-tree', '-display', display], {encoding: 'utf8'});
+  return out.split('\n').filter(line => /^\s+0x[0-9a-f]+ /.test(line)).map(line => line.trim());
+}
+// Focus an X window and press a key in it, through XTest (ctypes: no xdotool needed).
+const XKEY = `import ctypes, sys, time
+display, window, keysym = sys.argv[1], int(sys.argv[2], 16), sys.argv[3]
+x11, xtest = ctypes.CDLL('libX11.so.6'), ctypes.CDLL('libXtst.so.6')
+x11.XOpenDisplay.restype = ctypes.c_void_p; x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+x11.XSetInputFocus.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+x11.XRaiseWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+x11.XStringToKeysym.restype = ctypes.c_ulong; x11.XStringToKeysym.argtypes = [ctypes.c_char_p]
+x11.XKeysymToKeycode.restype = ctypes.c_ubyte; x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+xtest.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+d = x11.XOpenDisplay(display.encode())
+assert d, 'no display'
+x11.XRaiseWindow(d, window); x11.XSetInputFocus(d, window, 1, 0); x11.XSync(d, 0); time.sleep(.3)
+code = x11.XKeysymToKeycode(d, x11.XStringToKeysym(keysym.encode()))
+xtest.XTestFakeKeyEvent(d, code, 1, 0); xtest.XTestFakeKeyEvent(d, code, 0, 0); x11.XSync(d, 0)
+`;
+const pressKey = (display, window, key) => execFileSync('python3', ['-c', XKEY, display, window, key], {timeout: 10000});
+async function crash(page) {
+  const devtools = await page.context().newCDPSession(page);
+  await Promise.race([devtools.send('Page.crash').catch(() => {}), sleep(3000)]);
+}
+
 const session = page => page.evaluate(async () => ({ready: SpliceAuth.ready, files: (await fetch('/api/files?path=' + encodeURIComponent('/tmp'))).status,
   local: localStorage.getItem('splice-session'), stored: !!sessionStorage.getItem('splice-session')}));
 
@@ -138,8 +169,7 @@ async function main() {
     assert.ok(server, 'no editor server under Electron');
 
     // Crash the renderer.
-    const devtools = await page.context().newCDPSession(page);
-    await Promise.race([devtools.send('Page.crash').catch(() => {}), sleep(3000)]);
+    await crash(page);
     const crashed = Date.now();
     ({page} = await editorPage(cdp, origin));
     const recoveredMs = Date.now() - crashed;
@@ -148,14 +178,34 @@ async function main() {
     assert.equal(serverOf(electron.pid), server, 'the server was restarted instead of kept');
     assert.ok(alive(server));
 
-    // Quit: Electron closes the server's pipe and the server exits; nothing is left behind.
+    // A crash loop: the second and third crash within a minute reload the window too ...
+    for (const count of [2, 3]) {
+      await crash(page);
+      ({page} = await editorPage(cdp, origin));
+      assert.equal(serverOf(electron.pid), server, `crash ${count}: the server was restarted`);
+    }
+    // ... the fourth shows the prompt instead of reloading again.
+    const windowsBefore = xwindows(x.display);
+    await crash(page);
+    let prompt;
+    for (let i = 0; i < 75 && !prompt; i++) {
+      await sleep(200);
+      prompt = xwindows(x.display).find(line => !windowsBefore.includes(line) && /"Splice"/.test(line));
+    }
+    assert.ok(prompt, `crash 4 within a minute showed no prompt; new windows: ${JSON.stringify(
+      xwindows(x.display).filter(line => !windowsBefore.includes(line)))}`);
+    assert.ok(alive(server), 'the server stopped with the window');
+
+    // Quit (Escape: the prompt's cancel button): Electron closes the server's pipe and the server
+    // exits; nothing is left behind.
     const tree = [electron.pid, ...descendants(electron.pid)];
-    electron.kill('SIGTERM');
+    pressKey(x.display, prompt.split(' ')[0], 'Escape');
     for (let i = 0; i < 100 && tree.some(alive); i++) await sleep(100);
     const left = tree.filter(alive);
     assert.deepEqual(left, [], 'processes outlived the app: ' + left.map(pid => processes().get(pid)?.command).join(' | '));
     console.log(`Electron: the window recovered from a renderer crash in ${recoveredMs} ms through a fresh launch link, ` +
-      'with the same editor server and a working session; quitting left no process.');
+      'with the same editor server and a working session; the fourth crash in a minute showed the prompt instead, ' +
+      'and its Quit left no process.');
   } finally {
     for (const pid of [...(electron ? descendants(electron.pid) : []), ...started.reverse()]) {
       try { process.kill(pid, 'SIGKILL'); } catch {}
