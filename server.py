@@ -541,7 +541,7 @@ def queue_turnover(handler, body):
         ids = _render_queue(handler).add_turnover(payload['project'], formats=payload.get('formats'), movie=payload.get('movie', 'h264'),
                                                   name=payload.get('name'), folder=payload.get('folder'),
                                                   overwrite=payload.get('overwrite', False), span=payload.get('range'),
-                                                  audio_edl=payload.get('audioEdl', False))
+                                                  audio_edl=payload.get('audioEdl', False), aaf=payload.get('aaf'))
     except ConflictError as error:
         handler._json(409, {'error': str(error), 'conflict': True})
         return
