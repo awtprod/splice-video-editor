@@ -186,6 +186,8 @@ async function recoverWindow(win, details) {
   while (crashes.length && now - crashes[0] > 60000) crashes.shift()
   const link = crashes.length <= 3 ? await freshLaunchLink() : null
   if (win.isDestroyed()) return
+  console.error(`Splice: the window's page ended (${details.reason}, exit code ${details.exitCode}); ` +
+    (link ? 'loading the editor again through a fresh launch link.' : `not reloading it (crash ${crashes.length} in a minute, or no link).`))
   if (link) {
     try {
       await win.loadURL(link)
