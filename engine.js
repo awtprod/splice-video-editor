@@ -349,41 +349,80 @@
   // Undo states share large immutable payloads instead of copying them per edit:
   // LUT tables are replaced, never mutated, and strings (the embedded Premiere
   // original) are immutable. Everything else is copied so drafts never alias.
+  // for...in rather than Object.keys: project data is plain objects, and the editor clones and
+  // compares the whole project on every edit, so not allocating key lists matters at scale.
   function cloneState(value, key) {
     if (value === null || typeof value !== "object") return value;
     if (key === "lut" || key === "inputLut") return value;
-    if (Array.isArray(value)) return value.map((item) => cloneState(item));
+    if (Array.isArray(value)) {
+      // Pushed, not preallocated: a preallocated array is "holey", and the draft store writes
+      // holey arrays out element by element as sparse ones.
+      const copy = [];
+      for (let index = 0; index < value.length; index++) copy.push(cloneState(value[index]));
+      return copy;
+    }
     const copy = {};
-    for (const name of Object.keys(value)) copy[name] = cloneState(value[name], name);
+    for (const name in value) copy[name] = cloneState(value[name], name);
     return copy;
   }
   function sameValue(left, right) {
     if (left === right) return true;
     if (!left || !right || typeof left !== "object" || typeof right !== "object")
       return Number.isNaN(left) && Number.isNaN(right);
-    if (Array.isArray(left) !== Array.isArray(right)) return false;
-    if (Array.isArray(left))
-      return left.length === right.length && left.every((item, index) => sameValue(item, right[index]));
+    const array = Array.isArray(left);
+    if (array !== Array.isArray(right)) return false;
+    if (array) {
+      if (left.length !== right.length) return false;
+      for (let index = 0; index < left.length; index++) if (!sameValue(left[index], right[index])) return false;
+      return true;
+    }
     let present = 0;
-    for (const key of Object.keys(left)) {
-      if (left[key] === undefined) continue;
-      if (!sameValue(left[key], right[key])) return false;
+    for (const key in left) {
+      const value = left[key];
+      if (value === undefined) continue;
+      if (value !== right[key] && !sameValue(value, right[key])) return false;
       present++;
     }
-    for (const key of Object.keys(right)) if (right[key] !== undefined) present--;
+    for (const key in right) if (right[key] !== undefined) present--;
+    return present === 0;
+  }
+  // sameValue for two objects, ignoring one key.
+  function sameExcept(left, right, skip) {
+    let present = 0;
+    for (const key in left) {
+      const value = left[key];
+      if (value === undefined) continue;
+      if (key !== skip && value !== right[key] && !sameValue(value, right[key])) return false;
+      present++;
+    }
+    for (const key in right) if (right[key] !== undefined) present--;
     return present === 0;
   }
   // After an edit, point unchanged clips and media back at the previous state's
   // objects so fifty undo steps of a 2,000-clip timeline hold one copy of each.
+  // Returns what the edit changed, so the checks that follow look only at that:
+  // per field, the items that are new or differ (`changed`), the previous items no longer
+  // present (`removed`), and the previous items by id (`prior`).
   function shareUnchanged(before, after) {
+    const delta = {};
     for (const field of ["clips", "media"]) {
-      const previous = new Map((before[field] || []).map((item) => [item.id, item]));
-      const items = after[field] || [];
+      const previous = new Map();
+      for (const item of before[field] || []) previous.set(item?.id, item);
+      const items = after[field] || [], changed = [], moved = [], present = new Set();
       for (let index = 0; index < items.length; index++) {
-        const prior = previous.get(items[index]?.id);
-        if (prior && sameValue(prior, items[index])) items[index] = prior;
+        const item = items[index], id = item?.id, prior = previous.get(id);
+        present.add(id);
+        if (!prior || !item || typeof item !== "object" || !sameExcept(prior, item, "start")) changed.push(item);
+        else if (prior.start === item.start || Number.isNaN(prior.start) && Number.isNaN(item.start)) items[index] = prior;
+        else { changed.push(item); moved.push([item, prior]); }
       }
+      const removed = [];
+      if (present.size !== previous.size || changed.length)
+        for (const [id, item] of previous) if (!present.has(id)) removed.push(item);
+      // `moved`: [item, prior] pairs that differ in their start time only (a ripple's followers).
+      delta[field] = {changed, removed, moved, prior: previous};
     }
+    return delta;
   }
   function remember(previous) {
     history.push(previous);
@@ -586,18 +625,40 @@
     ensureEditable(clip);
     for (const other of linkedClips(clip)) ensureEditable(other);
   };
-  const assertLinksStayAligned = (before, after) => {
-    const current = new Map(after.clips.map((clip) => [clip.id, clip]));
+  // `delta` (from shareUnchanged) limits the check to the link groups the edit touched: a group
+  // whose members are all the previous state's own objects cannot have drifted.
+  const assertLinksStayAligned = (before, after, delta) => {
+    let touched = null;
+    if (delta) {
+      touched = new Set();
+      for (const clip of delta.clips.changed) {
+        if (clip.linkGroup) touched.add(clip.linkGroup);
+        const prior = delta.clips.prior.get(clip.id);
+        if (prior?.linkGroup) touched.add(prior.linkGroup);
+      }
+      for (const clip of delta.clips.removed) if (clip.linkGroup) touched.add(clip.linkGroup);
+      if (!touched.size) return;
+      // An edit across most of the timeline (a ripple): the plain pass below is cheaper.
+      if (touched.size > 64) touched = null;
+    }
     // One pass over each side groups the clips by link: the check stays linear in timeline size.
     const byGroup = (clips) => {
       const groups = new Map();
-      for (const clip of clips) if (clip.linkGroup) {
+      for (const clip of clips) if (clip.linkGroup && (!touched || touched.has(clip.linkGroup))) {
         if (!groups.has(clip.linkGroup)) groups.set(clip.linkGroup, []);
         groups.get(clip.linkGroup).push(clip);
       }
       return groups;
     };
     const groups = byGroup(before.clips), afterGroups = byGroup(after.clips);
+    // The current state of every clip that was in a checked group (it may have left the group).
+    let current;
+    if (touched) {
+      const members = new Set();
+      for (const list of groups.values()) for (const clip of list) members.add(clip.id);
+      current = new Map();
+      for (const clip of after.clips) if (members.has(clip.id)) current.set(clip.id, clip);
+    } else current = new Map(after.clips.map((clip) => [clip.id, clip]));
     for (const [key, members] of groups) {
       // Unchanged groups (the same clip objects, shared with the previous state) cannot have drifted.
       const afterMembers = afterGroups.get(key) || [];
@@ -631,13 +692,46 @@
   };
   const sameLaneOverlap = (left, right) => (left.type === 'audio') === (right.type === 'audio') && left.track === right.track &&
     left.start < right.start + right.duration - .001 && right.start < left.start + left.duration - .001;
-  const assertNoNewOverlaps = (before, after) => {
-    const original = new Map(before.clips.map(clip => [clip.id, clip]));
+  // With `delta`, only the lanes holding a changed or added clip are swept: removing clips
+  // cannot make an overlap, and lanes the edit left alone were checked when they were made.
+  const assertNoNewOverlaps = (before, after, delta) => {
+    const laneKey = clip => (clip.type === 'audio' ? 'a' : 'v') + clip.track;
+    let touched = null;
+    if (delta) {
+      touched = new Set(delta.clips.changed.map(laneKey));
+      if (!touched.size) return;
+    }
+    const original = delta ? delta.clips.prior : new Map(before.clips.map(clip => [clip.id, clip]));
     const unchanged = (clip, prior) => prior && prior.start === clip.start && prior.duration === clip.duration &&
       prior.track === clip.track && prior.type === clip.type;
+    // The same rule for a pair, `later` being the one the sweep below reaches second.
+    const check = (later, earlier) => {
+      const prior = original.get(later.id), oldOther = original.get(earlier.id);
+      if (unchanged(later, prior) && unchanged(earlier, oldOther)) return;
+      if (!prior || !oldOther || !sameLaneOverlap(prior, oldOther)) {
+        const moved = unchanged(later, prior) ? earlier : later;
+        throw new Error(`Move blocked: ${moved.type} track ${Math.abs(moved.track)} already has a clip there.`);
+      }
+    };
+    // A few changed clips: compare each with the clips on its lane, rather than sorting lanes.
+    if (delta && delta.clips.changed.length <= 16) {
+      const changed = delta.clips.changed;
+      let order;
+      const position = clip => (order ||= new Map(after.clips.map((item, index) => [item, index]))).get(clip);
+      for (const other of after.clips) {
+        if (!touched.has(laneKey(other))) continue;
+        for (const clip of changed) {
+          if (clip === other || !sameLaneOverlap(clip, other)) continue;
+          const clipFirst = clip.start < other.start || (clip.start === other.start && position(clip) < position(other));
+          if (clipFirst) check(other, clip); else check(clip, other);
+        }
+      }
+      return;
+    }
     const lanes = new Map();
     for (const clip of after.clips) {
-      const key = (clip.type === 'audio' ? 'a' : 'v') + clip.track;
+      const key = laneKey(clip);
+      if (touched && !touched.has(key)) continue;
       if (!lanes.has(key)) lanes.set(key, []);
       lanes.get(key).push(clip);
     }
@@ -647,20 +741,23 @@
       let running = [];
       for (const clip of clips) {
         running = running.filter(other => other.start + other.duration - .001 > clip.start);
-        for (const other of running) {
-          if (!sameLaneOverlap(clip, other)) continue;
-          const prior = original.get(clip.id), oldOther = original.get(other.id);
-          if (unchanged(clip, prior) && unchanged(other, oldOther)) continue;
-          if (!prior || !oldOther || !sameLaneOverlap(prior, oldOther)) {
-            const moved = unchanged(clip, prior) ? other : clip;
-            throw new Error(`Move blocked: ${moved.type} track ${Math.abs(moved.track)} already has a clip there.`);
-          }
-        }
+        for (const other of running) if (sameLaneOverlap(clip, other)) check(clip, other);
         running.push(clip);
       }
     }
   };
-  const assertLockedTracksUnchanged = (before, after) => {
+  const assertLockedTracksUnchanged = (before, after, delta) => {
+    if (delta) {
+      // Equivalent to the full check below: clips shared with the previous state are unchanged.
+      const refuse = clip => { throw new Error(`Unlock ${clip.type} track ${Math.abs(clip.track)} before editing.`); };
+      for (const clip of delta.clips.changed) {
+        const prior = delta.clips.prior.get(clip.id);
+        if (prior && trackLocked(prior.type, prior.track, before)) refuse(prior);
+        if (trackLocked(clip.type, clip.track, after)) refuse(clip);
+      }
+      for (const clip of delta.clips.removed) if (trackLocked(clip.type, clip.track, before)) refuse(clip);
+      return;
+    }
     const oldClips = new Map(before.clips.map((clip) => [clip.id, clip]));
     const newClips = new Map(after.clips.map((clip) => [clip.id, clip]));
     for (const clip of before.clips)
@@ -761,6 +858,8 @@
     indexedFor=project;
     const cuts=new Map();transitionFollowers=new Map();videoDipFollowers=new Map();
     const pictures=new Map(), soundCuts=new Map();soundIn=new Map();soundOut=new Map();
+    // Most cuts have no transition at all: then every index below stays empty.
+    if (!project.clips.some(clip=>SOUND_KINDS[clip.transition] || clip.audioTransition==='crossfade' || clip.audioTransition==='dip')) return;
     for(const clip of project.clips) if(clip.type==='video' && clip.linkGroup) pictures.set(clip.linkGroup+':'+Math.round(clip.start*project.fps),clip);
     for(const clip of project.clips) if(clip.type!=='title') {
       const sound=soundTransitionOf(clip,pictures);
@@ -1004,6 +1103,10 @@
       const fps=resolved?.fps||project.fps;
       if (Math.floor(element.currentTime*fps+1e-6)===Math.floor(target*fps+1e-6)) return;
     } else if (!forceSeek && Math.abs(element.currentTime-target)<=(framewise?.5/project.fps:seekTolerance(clip))) return;
+    // An edit resyncs every element (forceSeek); one already at that time (the browser keeps it to
+    // the microsecond) is not sent there again, which would decode the same frame and redraw the
+    // monitor for nothing.
+    if (forceSeek && !element.seeking && element.readyState >= 2 && Math.abs(element.currentTime - Math.max(0,target)) < 1e-5) return;
     try { element.currentTime = Math.max(0,target); }
     catch (error) {
       if (error.name!=='InvalidStateError') throw error;
@@ -1025,15 +1128,23 @@
     ensureElements();
     for(const state of auditions.values()) state.active=false;
     indexTransitions();
-    if (window.SpliceMedia?.prepareNested) for (const clip of project.clips) {
+    // One pass over the timeline keeps the clips that can matter now: those running at the
+    // playhead or starting (transition lead-in included) within the next 1.5 s. Every picture
+    // lookup below reads this short list instead of scanning all the clips again.
+    const near = [];
+    for (const c of project.clips)
+      if (c.start+c.duration>=time && c.start-Math.max(0,Number(c.transitionBefore)||0)<=time+1.5) near.push(c);
+    if (window.SpliceMedia?.prepareNested) for (const clip of near) {
       if (clip.type==='title' || !isEnabled(clip) || clip.start-transitionBefore(clip)>time+1.5 || clip.start+clip.duration<time) continue;
       const item=resolveClipMedia(clip).item;
       if (item?.nestedProject && !item.src) window.SpliceMedia.prepareNested(item);
     }
-    const clip = at("video", time);
+    // As at("video", time), over the clips near the playhead.
+    const clip = near.filter((c) => c.type === "video" && isEnabled(c) && c.start <= time && time < c.start + c.duration &&
+      !trackHidden("video", c.track)).sort((a, b) => b.track - a.track)[0];
     // The clip before a disabled clip's transition keeps playing out through that transition.
     const standInTails = new Map();
-    for (const c of project.clips) {
+    for (const c of near) {
       if (!standIn(c) || trackHidden("video", c.track)) continue;
       const tail = transitionTail(c, time);
       if (tail) standInTails.set(tail.id, tail);
@@ -1047,7 +1158,7 @@
       if(prepared){
         const outgoing=video, outgoingId=activeVideoId;
         const staysVisible=standInTails.has(outgoingId) ||
-          project.clips.some(c=>c.id===outgoingId && isEnabled(c) && c.start<=time && time<c.start+c.duration);
+          near.some(c=>c.id===outgoingId && isEnabled(c) && c.start<=time && time<c.start+c.duration);
         video=prepared;
         activeVideoId=clip.id;
         if(preparedLayer)layerVideos.delete(clip.id);
@@ -1106,7 +1217,7 @@
       syncClipPlayback(transitionVideo,previous,target,forceSeek);
     } else transitionVideo.pause();
     if (playing && playbackRate > 0 && clip && !previous) {
-      const upcoming = project.clips
+      const upcoming = near
         .filter(c=>c.type==='video' && isEnabled(c) && c.start>=time && c.start<=time+1.5 &&
           (c.track>clip.track || c.start>=clip.start+clip.duration-1e-6))
         .sort((a,b)=>a.start-b.start || b.track-a.track)
@@ -1133,7 +1244,7 @@
         syncClipPlayback(transitionVideo,upcoming,target,forceSeek,transitionBefore(upcoming)>0);
       }
     }
-    const visible = project.clips.filter(c=>c.type==='video' && isEnabled(c) && c.start-transitionBefore(c)<=time && time<c.start+c.duration);
+    const visible = near.filter(c=>c.type==='video' && isEnabled(c) && c.start-transitionBefore(c)<=time && time<c.start+c.duration);
     const layers = new Map(visible.map(layer=>[layer.id,layer]));
     for (const layer of visible) {
       const tail = transitionTail(layer,time);
@@ -1143,7 +1254,7 @@
     const preloading = new Set();
     if (playing && playbackRate>0) {
       const waiting = new Map();
-      for (const next of project.clips) {
+      for (const next of near) {
         if (next.type!=='video' || !isEnabled(next) || next.id===preloadClipId || layers.has(next.id)) continue;
         const first = next.start-transitionBefore(next);
         if (first<=time || first>time+.75 || !preceding(next)) continue;
@@ -1235,7 +1346,7 @@
       if (!audio) audio = element;
       if (element.getAttribute("src") !== source) element.src = source;
       const target = sourceTime(audioClip,time);
-      if (forceSeek || Math.abs(element.currentTime - target) > seekTolerance(audioClip))
+      if ((forceSeek && (element.seeking || Math.abs(element.currentTime - target) >= 1e-5)) || Math.abs(element.currentTime - target) > seekTolerance(audioClip))
         try {
           element.currentTime = target;
         } catch (_) {
@@ -1607,6 +1718,19 @@
   }
   // LUT tables are immutable once validated; skip re-checking 100k samples on every edit.
   const validatedLuts = new WeakSet();
+  // Committed clips and media are never written to again (an edit works on copies, and undo
+  // states share the unchanged objects), so an item that passed is not checked again on the
+  // next edit. A clip is trusted only beside the very media object it was checked with; the
+  // checks that relate items to each other (ids, references, subclip and multicam chains) run
+  // every time.
+  const validatedMedia = new WeakSet(), validatedClips = new WeakMap();
+  // A clip that only moved (a ripple shifts every clip after the edit) is as valid as before
+  // wherever its new start is a valid timeline position.
+  function trustMoved(delta) {
+    for (const [clip, prior] of delta.clips.moved)
+      if (validatedClips.has(prior) && Number.isFinite(clip.start) && clip.start >= 0 && clip.start + clip.duration <= 24 * 3600)
+        validatedClips.set(clip, validatedClips.get(prior));
+  }
   function nestedAncestors(item, seen) {
     const id = item.nestedSequence;
     const named = Number.isInteger(id) || (typeof id === 'string' && id.length > 0);
@@ -1682,6 +1806,12 @@
     const mediaIds = new Set();
     const mediaById = new Map();
     for (const item of value.media) {
+      if (validatedMedia.has(item)) {
+        if (mediaIds.has(item.id)) throw new Error("This project file has invalid media.");
+        mediaIds.add(item.id);
+        mediaById.set(item.id, item);
+        continue;
+      }
       if (
         !item ||
         typeof item.id !== "string" ||
@@ -1730,6 +1860,7 @@
       }
       mediaIds.add(item.id);
       mediaById.set(item.id, item);
+      validatedMedia.add(item);
     }
     for (const item of value.media) {
       if (item.parentMediaId) {
@@ -1752,6 +1883,11 @@
     }
     const clipIds = new Set();
     for (const clip of value.clips) {
+      if (clip && validatedClips.has(clip) && validatedClips.get(clip) === mediaById.get(clip.mediaId)) {
+        if (clipIds.has(clip.id)) throw new Error("This project file has an invalid clip.");
+        clipIds.add(clip.id);
+        continue;
+      }
       if (
         !clip ||
         typeof clip.id !== "string" ||
@@ -1810,6 +1946,7 @@
         }
       }
       clipIds.add(clip.id);
+      validatedClips.set(clip, mediaById.get(clip.mediaId));
     }
   }
   // Older projects could give a title lane its own lock or visibility. Premiere has one video
@@ -2298,11 +2435,14 @@
       fn(next);
       window.SpliceEffects.normalizeRamps?.(next);
       if (!linkingActive()) dropLoneLinks(next);
-      shareUnchanged(project, next);
+      // One pass finds what the edit changed; the checks then look at that rather than each
+      // walking the whole project again (validateProject skips items it has already passed).
+      const delta = shareUnchanged(project, next);
+      trustMoved(delta);
       validateProject(next);
-      assertLockedTracksUnchanged(project, next);
-      if (linkingActive()) assertLinksStayAligned(project, next);
-      assertNoNewOverlaps(project, next);
+      assertLockedTracksUnchanged(project, next, delta);
+      if (linkingActive()) assertLinksStayAligned(project, next, delta);
+      assertNoNewOverlaps(project, next, delta);
       assertTransitionHandles(project, next);
       if (sameValue(project, next)) return;
       if (!gesture) remember(project);

@@ -16,12 +16,7 @@ async function startSplice(prefix) {
     const executablePath = [process.env.SPLICE_CHROME, '/opt/google/chrome/chrome', '/usr/bin/chromium',
       '/usr/bin/google-chrome', chromium.executablePath()].find(file => file && fs.existsSync(file));
     if (!executablePath) throw Error('Install Chromium or set SPLICE_CHROME');
-    // Chrome's own temporary files go in this run's folder, which stop() removes; in the shared
-    // TMPDIR they outlived the run. Its singleton socket path has to stay short (about 100 bytes).
-    const chromeTemp = path.join(temp, 'chrome-tmp');
-    fs.mkdirSync(chromeTemp);
-    const env = chromeTemp.length <= 64 ? {...process.env, TMPDIR: chromeTemp} : process.env;
-    browser = await chromium.launch({executablePath, env,
+    browser = await launchChromium(temp, {executablePath,
       args: ['--no-sandbox', '--autoplay-policy=no-user-gesture-required', '--js-flags=--expose-gc']});
   } catch (error) {
     // Never leave the server.py this call started running: stop exactly that child (by PID).
@@ -35,6 +30,16 @@ async function startSplice(prefix) {
     fs.rmSync(temp, {recursive: true, force: true});
   }
   return {url: server.url, server, browser, temp, stop};
+}
+
+// Chromium with its own temporary files in `temp` (a suite's private folder, removed when the
+// suite ends); in the shared TMPDIR they outlived the run. Suites that start Splice themselves
+// launch through this too. Chrome's singleton socket path has to stay short (about 100 bytes).
+async function launchChromium(temp, options) {
+  const chromeTemp = path.join(temp, 'chrome-tmp');
+  fs.mkdirSync(chromeTemp, {recursive: true});
+  const env = chromeTemp.length <= 64 ? {...process.env, TMPDIR: chromeTemp} : process.env;
+  return chromium.launch({...options, env});
 }
 
 async function stopServer(server) {
@@ -99,4 +104,4 @@ function toneAt(pcm, seconds, rate = 48000) {
   return crossings / 2 / ((to - from) / rate);
 }
 
-module.exports = {root, startSplice, openPage, ffmpeg, makeCamera, nearestSegment, colorAt, readPcm, toneAt, segmentTone};
+module.exports = {root, startSplice, launchChromium, openPage, ffmpeg, makeCamera, nearestSegment, colorAt, readPcm, toneAt, segmentTone};

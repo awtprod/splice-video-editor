@@ -16,6 +16,10 @@
   const state = {kind:'parade', height:200, luma:true};
   const layouts = new WeakMap(), signatures = new WeakMap(), samples = new WeakMap();
   let lastPaint = -Infinity, lastCost = 0, work, workContext, trace;
+  // Counts the program monitor's repaints (the workspace reports each one), so a scope whose
+  // picture has not been redrawn since its last paint skips reading the frame back at all.
+  let picture = 0;
+  const painted = new WeakMap();
 
   const clamp = (value, low, high) => Math.min(high, Math.max(low, value));
   const chroma = (r, g, b) => {
@@ -337,6 +341,8 @@
     const u = clamp(window.devicePixelRatio || 1, 1, 2);
     const width = clamp(Math.round(box.width*u), 160, 1600), height = clamp(Math.round(box.height*u), 80, 1200);
     const resized = canvas.width !== width || canvas.height !== height;
+    const seen = painted.get(canvas);
+    if (!force && !resized && seen?.picture === picture && seen.view === `${state.kind}|${state.luma}`) { lastCost = performance.now()-started; return; }
     if (resized) { canvas.width = width; canvas.height = height; }
     const ctx = canvas.getContext('2d');
     let frame;
@@ -346,10 +352,13 @@
     }
     if (!frame) { clear(canvas, ctx, 'No picture'); layouts.delete(canvas); return; }
     const signature = `${state.kind}|${state.luma}|${width}x${height}|${frame.hash}`;
-    if (!force && !resized && signatures.get(canvas) === signature) { lastCost = performance.now()-started; return; }
+    if (!force && !resized && signatures.get(canvas) === signature) {
+      painted.set(canvas, {picture, view:`${state.kind}|${state.luma}`}); lastCost = performance.now()-started; return;
+    }
     clear(canvas, ctx);
     const layout = render(ctx, state.kind, width, height, width/Math.max(1, box.width), frame);
     layouts.set(canvas, layout); signatures.set(canvas, signature); samples.set(canvas, {width:frame.width, height:frame.height});
+    painted.set(canvas, {picture, view:`${state.kind}|${state.luma}`});
     lastCost = performance.now()-started;
   }
 
@@ -378,6 +387,6 @@
       paint(canvas, true);
     });
   }
-  window.SpliceScopes = {analyze, render, paint, markup, bind, sampleSize, lumaCode, layoutOf:canvas => layouts.get(canvas),
+  window.SpliceScopes = {analyze, render, paint, pictureChanged:() => { picture++; }, markup, bind, sampleSize, lumaCode, layoutOf:canvas => layouts.get(canvas),
     sampleOf:canvas => samples.get(canvas), kinds:KINDS.map(item => item[0]), range:VECTOR_RANGE};
 })();

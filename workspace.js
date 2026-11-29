@@ -21,7 +21,7 @@
   let pps = 33;
   let lastProject = "";
   let lastSelection = null;
-  let lastMedia = "";
+  let lastMedia = "", lastSources = [];
   let toastTimer, lastOpenedReport=-1, lastOpenedGroup=-1, openReport='';
   const px = (seconds) => seconds * pps;
   const waveformCache = new Map();
@@ -557,6 +557,30 @@
     return keys.every(key=>key==="start"||key in before&&sameData(clip[key],before[key]));
   }
   const dropDrawnClips=()=>{drawnClips=new Map();drawnLanes=new Map();laneOrder="";};
+  // Put a lane's clip nodes in time order (the Tab order, and which neighbour paints over a
+  // selected clip's outline) while moving as few as possible: the nodes already on the lane
+  // that are in order relative to each other (a longest increasing run) stay where they are.
+  function placeInOrder(surface, nodes) {
+    const index=new Map(nodes.map((node,position)=>[node,position]));
+    const current=[];
+    for(const child of surface.children)if(index.has(child))current.push(index.get(child));
+    // Longest increasing subsequence of the current positions, by patience sorting.
+    const tails=[], previous=new Array(current.length);
+    for(let i=0;i<current.length;i++){
+      let low=0, high=tails.length;
+      while(low<high){const middle=(low+high)>>1;if(current[tails[middle]]<current[i])low=middle+1;else high=middle;}
+      previous[i]=low?tails[low-1]:-1;
+      tails[low]=i;
+    }
+    const stay=new Set();
+    for(let i=tails.length?tails[tails.length-1]:-1;i>=0;i=previous[i])stay.add(nodes[current[i]]);
+    let next=null;
+    for(let position=nodes.length-1;position>=0;position--){
+      const node=nodes[position];
+      if(!stay.has(node))surface.insertBefore(node,next);
+      next=node;
+    }
+  }
   function clipNode(clip, lane, project, selectedId, group, links, scene, drawn) {
     const media=mediaFor(project,clip);
     const offset=clip.linkGroup?editor.syncOffset(clip,links?.get(clip.linkGroup)):null;
@@ -800,7 +824,8 @@
       surface.classList.toggle("is-compact",compact);
       surface.classList.toggle('is-locked', editor.isTrackLocked(lane.track,lane.kind));
       surface.classList.toggle('is-hidden', lane.kind!=="audio" && editor.isTrackHidden(lane.track,lane.kind));
-      const clips=byLane.get(lane.kind+":"+lane.track)||[];
+      // In time order (the timeline's clip list need not be): equal starts keep their list order.
+      const clips=(byLane.get(lane.kind+":"+lane.track)||[]).sort((a,b)=>a.start-b.start);
       const tiny=[], nodes=[];
       for(const clip of clips){
         if(px(clip.duration)<tinyClipWidth && clip.id!==selectedId){tiny.push(clip);continue;}
@@ -810,7 +835,7 @@
       // density strip and automation, which are drawn fresh below).
       const keep=new Set(nodes);
       for(const child of [...surface.children])if(!keep.has(child))child.remove();
-      for(const node of nodes)if(node.parentNode!==surface)surface.append(node);
+      placeInOrder(surface,nodes);
       paintDensity(surface,tiny,lane.kind);
       surface.classList.remove("has-automation");
       if(lane.kind==="audio")window.SpliceAutomation?.renderLane(surface,lane,project,editor,{px,seconds:duration});
@@ -818,6 +843,8 @@
     const order=[...surfaces.keys()].join(",");
     if(order!==laneOrder||lanes.children.length!==surfaces.size){lanes.replaceChildren(...surfaces.values());laneOrder=order;}
     drawnClips=drawn;drawnLanes=surfaces;
+    // Nodes drawn without an edit (scrolled into view) still need their speed-ramp ticks.
+    document.dispatchEvent(new Event("splice-timeline-drawn"));
     // Rebuilt headers can lose their scroll offset; level them with the lanes at the next frame
     // rather than forcing a synchronous layout of the rebuilt timeline here. A newly opened
     // project centres V1/A1; an edit brings the tracks it changed into view.
@@ -842,23 +869,62 @@
     // the end of the sequence, show black, as the program monitor in other editors does.
     $("preview-empty").style.display = project.clips.length ? "none" : "flex";
   }
-  let lastPaint = "", lastScope = -Infinity, monitorState;
+  let lastPaint = "", lastScope = -Infinity, monitorState, lastPicture = null;
+  // Forget the painted frame: the next animation frame draws the monitor again.
+  const repaintMonitor = () => { lastPaint = ""; lastPicture = null; };
+  // A picture source's new frame (sound elements' events say nothing about the picture).
   for (const event of ['loadeddata','seeked','canplay','emptied'])
-    document.addEventListener(event,()=>{lastPaint="";},true);
+    document.addEventListener(event,e=>{if(e.target instanceof HTMLVideoElement)repaintMonitor();},true);
   // A decoded frame's exact planes arrive after the paint that asked for them: paint again.
-  window.SplicePicture?.onReady(()=>{lastPaint="";});
+  window.SplicePicture?.onReady(repaintMonitor);
+  // Everything the program monitor's picture at `time` is drawn from, as object references:
+  // the picture clips over the playhead (a transition's lead-in included), the clips that meet
+  // them (a dissolve's outgoing clip, a dip's follower), every media item, the track controls
+  // and the project's own settings. Undo states share unchanged clips and media, so an edit
+  // elsewhere on the timeline (a ripple far from the playhead) leaves this list as it was.
+  function pictureInputs(project, time) {
+    const fps = project.fps || 25, frame = t => Math.round(t * fps), shown = [], edges = new Set();
+    for (const clip of project.clips) {
+      if (clip.type === "audio") continue;
+      if (clip.start - Math.max(0, Number(clip.transitionBefore) || 0) <= time && time < clip.start + clip.duration) {
+        shown.push(clip); edges.add(frame(clip.start)); edges.add(frame(clip.start + clip.duration));
+      }
+    }
+    const inputs = [];
+    if (shown.length) for (const clip of project.clips)
+      if (clip.type !== "audio" && (shown.includes(clip) || edges.has(frame(clip.start)) || edges.has(frame(clip.start + clip.duration)))) inputs.push(clip);
+    inputs.push(JSON.stringify(project.trackState || {}), ...project.media);
+    // (Not its length: a ripple changes that, and the clips over the playhead say what shows.)
+    for (const key in project) if (key !== "duration" && (project[key] === null || typeof project[key] !== "object")) inputs.push(key + "=" + project[key]);
+    return inputs;
+  }
+  const sameInputs = (left, right) => left.length === right.length && left.every((value, index) => value === right[index]);
   function paintPreview(now) {
     const canvas = $("preview-canvas"), state = monitorState;
     if (!state) { requestAnimationFrame(paintPreview); return; }
     const video = state.video;
     const frame=Math.floor(state.time*state.project.fps);
-    const paintKey = [state.revision, frame, state.selectedId, video?.currentSrc,video?.readyState,
+    const rest = [frame, state.selectedId, video?.currentSrc,video?.readyState,
       state.playing?'rolling':video?.currentTime, video?.seeking,canvas.width,canvas.height,JSON.stringify(editor.monitor)].join(':');
+    const paintKey = state.revision + ':' + rest;
     if (paintKey !== lastPaint) {
-      editor.drawFrame(canvas);
+      // An edit that leaves this frame's inputs as they were keeps the picture already shown.
+      let unchanged = false;
+      if (lastPicture && lastPicture.rest === rest && lastPicture.project !== state.project) {
+        lastPicture.inputs ||= pictureInputs(lastPicture.project, lastPicture.time);
+        const inputs = pictureInputs(state.project, state.time);
+        unchanged = sameInputs(lastPicture.inputs, inputs);
+        if (unchanged) lastPicture = {project: state.project, time: state.time, rest, inputs};
+      }
+      if (!unchanged) {
+        editor.drawFrame(canvas);
+        lastPicture = {project: state.project, time: state.time, rest};
+        // The scopes read this canvas: tell them it holds a new picture.
+        window.SpliceScopes?.pictureChanged?.();
+        if (window.SpliceMonitor?.measure(window.SplicePicture?.stats.frameMs||0,state.project.fps||25,state.playing))
+          sizePreviewCanvas(state.project);
+      }
       lastPaint = paintKey;
-      if (window.SpliceMonitor?.measure(window.SplicePicture?.stats.frameMs||0,state.project.fps||25,state.playing))
-        sizePreviewCanvas(state.project);
     }
     if (now-lastScope >= 100) {
       window.SpliceInspector?.paintScope?.();
@@ -898,11 +964,23 @@
       group.clear();
       selectedPoolMedia.clear();
     }
-    if (projectChanged && !gesture) {
+    // A source can change without an edit (a nested sequence's preview arriving), and with it
+    // the thumbnail a drawn clip shows: redraw those clips too.
+    let thumbsChanged = false;
+    if (!projectChanged) for (const record of drawnClips.values())
+      if (thumbOf(record.inputs[1]) !== record.inputs[8]) { thumbsChanged = true; lastMedia = ""; break; }
+    if ((projectChanged || thumbsChanged) && !gesture) {
       renderTimeline(state);
       lastProject = signature;
     }
     window.SpliceAudioPanel?.refresh(state);
+    // Sources set without an edit (a nested sequence's preview, a proxy) need the media pool
+    // drawn again: that is where their thumbnails are made.
+    const media = state.project.media;
+    if (media.length !== lastSources.length || media.some((item, index) => item.src !== lastSources[index])) {
+      lastSources = media.map(item => item.src);
+      lastMedia = "";
+    }
     const mediaSignature = [state.revision, tab, $("bin-filter").value, $("media-search").value, $("media-filter").value,
       mediaView, mediaSort.key, mediaSort.direction].join("|");
     if (mediaSignature !== lastMedia) {
@@ -989,9 +1067,9 @@
     const canvas=$('preview-canvas');
     const display=Math.round(monitorWidth*(window.devicePixelRatio||1));
     const size=window.SpliceMonitor?.size(project,display) || {width:960,height:Math.min(2048,Math.max(1,Math.round(960*project.height/project.width)))};
-    if(canvas.width!==size.width || canvas.height!==size.height){canvas.width=size.width; canvas.height=size.height; lastPaint='';}
+    if(canvas.width!==size.width || canvas.height!==size.height){canvas.width=size.width; canvas.height=size.height; repaintMonitor();}
   }
-  document.addEventListener('splice-monitor-change',()=>{sizePreviewCanvas(editor.get().project);lastPaint='';});
+  document.addEventListener('splice-monitor-change',()=>{sizePreviewCanvas(editor.get().project);repaintMonitor();});
   function sizeMonitor() {
     const area = document.querySelector(".monitor-area");
     const frame = $("monitor-frame");
@@ -1061,10 +1139,10 @@
           button.dataset.workspace === "audio"
         ) {
           const kind = button.dataset.workspace === "audio" ? "audio" : "video";
-          const target = finishingTarget(kind);
+          const target = finishingTarget(kind), article = kind === "audio" ? "an" : "a";
           if (target) { if (target.id !== editor.get().selectedId) editor.select(target.id); }
-          else if (!editor.get().project.clips.some((c) => typeOf(c) === kind)) notify(`Add a ${kind} clip to adjust it.`);
-          else notify(`Select a ${kind} clip, or move the playhead over one, to adjust it.`);
+          else if (!editor.get().project.clips.some((c) => typeOf(c) === kind)) notify(`Add ${article} ${kind} clip to adjust it.`);
+          else notify(`Select ${article} ${kind} clip, or move the playhead over one, to adjust it.`);
         }
       }),
   );
@@ -1170,6 +1248,15 @@
     for(const menu of menus)if(menu.open&&!menu.contains(e.target))menu.open=false;
   },true);
   $("add-marker").onclick=()=>editMarker();
+  // The playhead on the frame grid: during playback it sits between frames.
+  const playheadFrameTime=()=>{const state=editor.get(), fps=state.project.fps;return Math.round(state.time*fps)/fps;};
+  // "Marker N" with N one past the highest number in use, so a deleted marker's name is not
+  // handed to a new one while the later markers still carry theirs.
+  function nextMarkerName(markers){
+    let highest=0;
+    for(const marker of markers){const match=/^Marker (\d+)$/.exec(marker.name||"");if(match)highest=Math.max(highest,Number(match[1]));}
+    return 'Marker '+(highest+1);
+  }
   // M drops a marker at the playhead without stopping to ask for a name, so marking stays a
   // single keypress (as in other editors); M again on that frame names it, as does a double-click.
   function addMarker(){
@@ -1179,7 +1266,7 @@
     if(here)return editMarker(here);
     safeEdit(()=>editor.editProject(p=>{
       p.markers ||= [];
-      p.markers.push({id:crypto.randomUUID(),name:'Marker '+(markers.length+1),time:state.time});
+      p.markers.push({id:crypto.randomUUID(),name:nextMarkerName(markers),time:frame/state.project.fps});
     }));
   }
   function editMarker(existing){
@@ -1188,7 +1275,7 @@
     editor.editProject(p=>{
       p.markers ||= [];
       if(existing) p.markers = p.markers.filter(m=>m.id!==existing.id);
-      if(name.trim())p.markers.push({...existing,id:existing?.id||crypto.randomUUID(),name:name.trim(),time:existing?.time??editor.get().time});
+      if(name.trim())p.markers.push({...existing,id:existing?.id||crypto.randomUUID(),name:name.trim(),time:existing?.time??playheadFrameTime()});
     });
   }
   $("project-name").onclick = () => {
@@ -1459,13 +1546,16 @@
     } else {
       lastClipTap = { id: null, time: 0 };
     }
-    selectedEdit=edge?{id:clip.id,edge:edge.classList.contains("trim-left")?"start":"end"}:null;
-    if (!group.has(clip.id) || edge || e.altKey) group.clear();
-    const originals=withLinked(editor.get().project.clips.filter(c=>group.has(c.id)||c.id===clip.id))
+    // A press on a locked track changes nothing (no edge or selection change), so the timeline
+    // has nothing to redraw; the selection and edge only change once the gesture can start.
+    const keepGroup=group.has(clip.id) && !edge && !e.altKey;
+    const originals=withLinked(editor.get().project.clips.filter(c=>(keepGroup&&group.has(c.id))||c.id===clip.id))
       .map(c=>({id:c.id,start:c.start,track:c.track,type:c.type}));
     if ([clip,...originals].some(item=>editor.isTrackLocked(item.track,item.type))) {
       notify('Unlock the track before editing.'); return;
     }
+    selectedEdit=edge?{id:clip.id,edge:edge.classList.contains("trim-left")?"start":"end"}:null;
+    if (!keepGroup) group.clear();
     const mode=edge?(edge.classList.contains("trim-left")?"left":"right"):e.altKey&&e.shiftKey?"slide":e.altKey?"slip":"move";
     gesture={id:clip.id,originals,original:structuredClone(clip),x:e.clientX,mode,track:clip.track,
       // Alt on an edge trims only this side of a linked pair: a J- or L-cut.
@@ -1701,7 +1791,18 @@
     notify(chosen.length+" clip"+(chosen.length===1?"":"s")+" selected "+(forward?"forward":"backward")+" on "+(anchor.type==="audio"?"Audio ":"Video ")+Math.abs(anchor.track));
   }
   function deleteSelection(ripple) {
-    if(group.size){safeEdit(()=>editor.deleteClips([...group],{ripple}));group.clear();return;}
+    if(group.size){
+      // Cleared before the edit repaints the timeline, so no deleted or surviving clip keeps the
+      // multi-selection highlight; restored if the delete is refused (it then changes nothing).
+      const ids=[...group], revision=editor.get().revision;
+      group.clear();
+      let deleted=false;
+      safeEdit(()=>{editor.deleteClips(ids,{ripple});deleted=true;});
+      if(!deleted)for(const id of ids)group.add(id);
+      // A delete that changed nothing did not repaint: drop the highlight here.
+      else if(editor.get().revision===revision){lastProject="";refresh(editor.get());}
+      return;
+    }
     safeEdit(()=>editor.deleteSelected({ripple}));
   }
   function toggleLink() {
@@ -1881,7 +1982,9 @@
     return e.key===" " || e.key==="Enter";
   }
   window.SpliceKeys={keyBelongsToControl};
-  window.SpliceWorkspace={refresh:()=>renderTimeline(editor.get()),selection:()=>selection().map(clip=>clip.id),ripple:()=>rippleEnabled};
+  // thumbnailsPending: read by tests/timeline-fuzz.cjs, which waits for thumbnails to arrive.
+  window.SpliceWorkspace={refresh:()=>renderTimeline(editor.get()),selection:()=>selection().map(clip=>clip.id),ripple:()=>rippleEnabled,
+    thumbnailsPending:()=>thumbPending.size};
   document.addEventListener("keydown", (e) => {
     if (document.querySelector("dialog:modal") || e.target?.closest?.(".source-dialog, .sync-menu")) return;
     const typing=keyBelongsToControl(document.activeElement,e);
