@@ -821,5 +821,10 @@ class SmallSpecPoints(AAFCase):
         self.assertEqual(_url('sub\\dir\\é.wav'), 'sub/dir/%C3%A9.wav')
 
 
+
+class DeliberateFailure(unittest.TestCase):
+    def test_the_ci_gate_goes_red(self):
+        self.assertEqual(1, 2, 'deliberate failure: proves the AAF CI step fails when a test fails (reverted next commit)')
+
 if __name__ == '__main__':
     unittest.main()
