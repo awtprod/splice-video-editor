@@ -61,12 +61,14 @@ No Rust toolkit is as mature as the web for a dense professional interface. The 
 | Toolkit | For | Against |
 |---|---|---|
 | **egui** 0.37 | On `wgpu` 30 now; custom GPU views are routine; docking crates exist; two Rust editors use it | Immediate mode: text editing, input methods and accessibility are weaker; polish takes work |
-| **GPUI** (Zed's) | Fast, retained, proven in a large shipping app; now renders through `wgpu` | No stable API or release cadence outside Zed; thin documentation |
+| **GPUI** (Zed's) | Fast, retained, proven in a large shipping app; renders through `wgpu` on Linux (its own Direct3D 11 renderer on Windows) | No stable API or release cadence outside Zed; thin documentation; cannot show an external GPU texture on Windows or Linux |
 | Qt through `cxx-qt` | The most complete desktop toolkit: docking, text, accessibility | C++ build chain; LGPL obligations; the interface is not really Rust |
-| Slint | Designed for desktop | GPL or a royalty-free licence with conditions |
-| iced | Clean architecture | Three `wgpu` versions behind; no release in 11 months |
+| Slint | Designed for desktop; imports `wgpu` textures; AccessKit | Own markup language; no docking widget. Licence: GPL, royalty-free with attribution, or commercial |
+| iced | Clean architecture | Last release (0.14, December 2025) is on `wgpu` 27; main is on `wgpu` 30 but unreleased |
 
 The spike builds the same thing in **egui and GPUI**: a timeline of 10,000 clips with scroll, zoom, drag and selection, a video viewer showing a decoded frame without a CPU copy, a text field, and docked panels, on Windows, X11 and Wayland. Measured frame time, input latency and the amount of code decide it.
+
+Result (2026-11-29): [ui-toolkit-spike.md](ui-toolkit-spike.md) recommends **egui**. GPUI forces a CPU copy of every viewer frame, which more than halved the viewer's frame rate on an integrated GPU; on everything else egui measured equal or better.
 
 ## FFmpeg and licensing (*open*)
 
