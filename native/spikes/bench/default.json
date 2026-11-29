@@ -1,0 +1,15 @@
+{
+  "clips": 10000,
+  "seed": 42,
+  "steps": [
+    { "op": "warmup", "frames": 90 },
+    { "op": "idle", "seconds": 3.0 },
+    { "op": "zoom_sweep", "frames": 240 },
+    { "op": "fast_scroll", "frames": 240 },
+    { "op": "drag_clip", "frames": 180 },
+    { "op": "rubber_band", "frames": 240, "target": 500 },
+    { "op": "type_while_playing", "frames": 240, "text": "jkl Note: kept J, K, L and space out of the transport. " },
+    { "op": "playback", "seconds": 4.0 },
+    { "op": "idle", "seconds": 3.0 }
+  ]
+}
