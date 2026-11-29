@@ -89,6 +89,9 @@ impl Gpu {
             trace: wgpu::Trace::Off,
         }))
         .map_err(|e| Error::Device(e.to_string()))?;
+        // wgpu's default handler panics on any error outside an error scope. Log instead: the
+        // converter and presenter wrap their work in scopes and report errors as `Err`.
+        device.on_uncaptured_error(std::sync::Arc::new(|e: wgpu::Error| log::error!("wgpu: {e}")));
         let summary = AdapterSummary {
             name: info.name.clone(),
             backend: format!("{:?}", info.backend),

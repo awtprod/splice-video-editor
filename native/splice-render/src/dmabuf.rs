@@ -5,22 +5,64 @@
 //! `R16` + `GR1616` for P010). wgpu-hal 30 imports single-plane DMA-BUFs, so each layer becomes
 //! its own texture, which the converter reads exactly like uploaded planes.
 //!
-//! Known gaps (see the README): the imported image's initial layout is declared as already
-//! readable rather than acquired from the foreign queue family, and the decoder's surface is
-//! kept alive only by holding the mapping until the conversion has been waited for.
+//! **Lifetime.** [`import`] takes the mapped frame and returns an [`ImportedFrame`] that owns
+//! both the textures and the mapping (which holds a reference to the decoder's surface). The
+//! converter records the submission that reads the textures, and dropping the
+//! `ImportedFrame` waits for that submission before the textures and then the mapping are
+//! released, so the decoder cannot reuse a surface the GPU is still reading.
+//!
+//! **Not sound yet, hence the off-by-default `zero-copy` feature:** the imported image is
+//! declared to be in a readable layout already, instead of being acquired from
+//! `VK_QUEUE_FAMILY_FOREIGN_EXT` with a queue-family ownership transfer and an implicit-sync
+//! wait on the DMA-BUF's fences. wgpu-hal 30 offers no hook for that acquire barrier. It works
+//! on Mesa's ANV (bit-identical to the copy path in the bench), but the Vulkan specification
+//! does not promise it. Ship builds leave the feature off and use the copying path.
 
 use splice_media::DmabufFrame;
 use wgpu::hal;
 
 use crate::{Error, Gpu, Result};
 
+/// A mapped hardware frame imported as textures. Owns the mapping; see the module docs.
+pub struct ImportedFrame {
+    // Field order is drop order: textures before the mapping that backs them.
+    textures: Vec<wgpu::Texture>,
+    device: wgpu::Device,
+    last_use: Option<wgpu::SubmissionIndex>,
+    frame: DmabufFrame,
+}
+
+impl ImportedFrame {
+    pub fn textures(&self) -> Vec<&wgpu::Texture> {
+        self.textures.iter().collect()
+    }
+
+    pub fn frame(&self) -> &DmabufFrame {
+        &self.frame
+    }
+
+    /// Records a submission that reads the textures; dropping waits for it.
+    pub fn used_by(&mut self, submission: wgpu::SubmissionIndex) {
+        self.last_use = Some(submission);
+    }
+}
+
+impl Drop for ImportedFrame {
+    fn drop(&mut self) {
+        if let Some(index) = self.last_use.take() {
+            let _ = self.device.poll(wgpu::PollType::Wait { submission_index: Some(index), timeout: None });
+        }
+    }
+}
+
 const fn fourcc(s: &[u8; 4]) -> u32 {
     (s[0] as u32) | (s[1] as u32) << 8 | (s[2] as u32) << 16 | (s[3] as u32) << 24
 }
 
 /// Imports every layer of a mapped frame as a texture: plane 0 full size, the rest at the
-/// frame's chroma resolution (4:2:0).
-pub fn import(gpu: &Gpu, frame: &DmabufFrame) -> Result<Vec<wgpu::Texture>> {
+/// frame's chroma resolution (4:2:0). The returned frame owns the mapping.
+pub fn import(gpu: &Gpu, frame: DmabufFrame) -> Result<ImportedFrame> {
+    crate::convert::check_size(gpu, frame.width, frame.height)?;
     if !gpu.summary.dmabuf_import {
         return Err(Error::Unsupported("the device has no DMA-BUF import (VK_EXT_external_memory_dma_buf)".into()));
     }
@@ -81,5 +123,5 @@ pub fn import(gpu: &Gpu, frame: &DmabufFrame) -> Result<Vec<wgpu::Texture>> {
         };
         textures.push(texture);
     }
-    Ok(textures)
+    Ok(ImportedFrame { textures, device: gpu.device.clone(), last_use: None, frame })
 }

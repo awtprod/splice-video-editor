@@ -85,12 +85,118 @@ pub(crate) struct RawFrameProps {
     pub color_trc: i32,
     pub chroma_location: i32,
     pub has_hw_frames: bool,
+    pub interlaced: bool,
+    pub top_field_first: bool,
+    pub sample_aspect_ratio: (i32, i32),
+    /// In the stream time base; 0 if unknown.
+    pub duration: i64,
+    /// `AVFrame.alpha_mode` (FFmpeg ≥ 8.1): 0 unspecified, 1 premultiplied, 2 straight.
+    pub alpha_mode: i32,
+    pub display_matrix: Option<[i32; 9]>,
+    pub mastering: Option<crate::frame::MasteringDisplay>,
+    pub content_light: Option<crate::frame::ContentLight>,
+}
+
+/// `AVMasteringDisplayMetadata` (libavutil/mastering_display_metadata.h, not in the bindings).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawMastering {
+    display_primaries: [[sys::AVRational; 2]; 3],
+    white_point: [sys::AVRational; 2],
+    min_luminance: sys::AVRational,
+    max_luminance: sys::AVRational,
+    has_primaries: c_int,
+    has_luminance: c_int,
+}
+
+/// `AVContentLightMetadata`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RawContentLight {
+    max_cll: std::os::raw::c_uint,
+    max_fall: std::os::raw::c_uint,
+}
+
+fn rational(r: sys::AVRational) -> Option<crate::Rational> {
+    crate::Rational::new(r.num as i64, r.den as i64)
+}
+
+/// Decodes side data bytes: `data` must point to `size` readable bytes.
+unsafe fn parse_mastering(data: *const u8, size: usize) -> Option<crate::frame::MasteringDisplay> {
+    if data.is_null() || size < std::mem::size_of::<RawMastering>() {
+        return None;
+    }
+    // SAFETY: the caller guarantees `size` readable bytes, checked to hold the struct; FFmpeg
+    // allocates side data with av_malloc (suitably aligned), but read unaligned regardless.
+    let m = unsafe { std::ptr::read_unaligned(data as *const RawMastering) };
+    let primaries = (m.has_primaries != 0)
+        .then(|| {
+            let p = |c: usize, i: usize| rational(m.display_primaries[c][i]);
+            Some([[p(0, 0)?, p(0, 1)?], [p(1, 0)?, p(1, 1)?], [p(2, 0)?, p(2, 1)?]])
+        })
+        .flatten();
+    let white_point =
+        (m.has_primaries != 0).then(|| Some([rational(m.white_point[0])?, rational(m.white_point[1])?])).flatten();
+    let (min_luminance, max_luminance) =
+        if m.has_luminance != 0 { (rational(m.min_luminance), rational(m.max_luminance)) } else { (None, None) };
+    if primaries.is_none() && max_luminance.is_none() {
+        return None;
+    }
+    Some(crate::frame::MasteringDisplay { primaries, white_point, min_luminance, max_luminance })
+}
+
+unsafe fn parse_content_light(data: *const u8, size: usize) -> Option<crate::frame::ContentLight> {
+    if data.is_null() || size < std::mem::size_of::<RawContentLight>() {
+        return None;
+    }
+    // SAFETY: as for parse_mastering.
+    let c = unsafe { std::ptr::read_unaligned(data as *const RawContentLight) };
+    Some(crate::frame::ContentLight { max_cll: c.max_cll, max_fall: c.max_fall })
+}
+
+unsafe fn parse_display_matrix(data: *const u8, size: usize) -> Option<[i32; 9]> {
+    if data.is_null() || size < 36 {
+        return None;
+    }
+    // SAFETY: 36 readable bytes (checked) hold the nine 32-bit matrix entries.
+    Some(unsafe { std::ptr::read_unaligned(data as *const [i32; 9]) })
+}
+
+fn frame_side_data(frame: &ff::frame::Video, kind: sys::AVFrameSideDataType) -> Option<(*const u8, usize)> {
+    // SAFETY: `frame` owns a valid AVFrame; av_frame_get_side_data returns null or a pointer to
+    // side data owned by the frame, valid while the borrow lasts (the caller copies it out).
+    let sd = unsafe { sys::av_frame_get_side_data(frame.as_ptr(), kind).as_ref() }?;
+    Some((sd.data as *const u8, sd.size))
+}
+
+#[cfg(splice_ffmpeg_alpha_mode)]
+fn frame_alpha_mode(f: &sys::AVFrame) -> i32 {
+    f.alpha_mode as i32
+}
+
+#[cfg(not(splice_ffmpeg_alpha_mode))]
+fn frame_alpha_mode(_: &sys::AVFrame) -> i32 {
+    0
 }
 
 pub(crate) fn frame_props(frame: &ff::frame::Video) -> RawFrameProps {
+    use sys::AVFrameSideDataType as T;
     // SAFETY: `frame` owns a valid, initialised AVFrame for as long as the borrow lasts; these
     // are plain integer fields and a pointer that is only compared with null.
     let f = unsafe { &*frame.as_ptr() };
+    let side = |t| frame_side_data(frame, t);
+    let display_matrix = side(T::AV_FRAME_DATA_DISPLAYMATRIX).and_then(|(d, n)| {
+        // SAFETY: the pointer and size describe the frame's own side data, alive while borrowed.
+        unsafe { parse_display_matrix(d, n) }
+    });
+    let mastering = side(T::AV_FRAME_DATA_MASTERING_DISPLAY_METADATA).and_then(|(d, n)| {
+        // SAFETY: as above.
+        unsafe { parse_mastering(d, n) }
+    });
+    let content_light = side(T::AV_FRAME_DATA_CONTENT_LIGHT_LEVEL).and_then(|(d, n)| {
+        // SAFETY: as above.
+        unsafe { parse_content_light(d, n) }
+    });
     RawFrameProps {
         color_space: f.colorspace as i32,
         color_range: f.color_range as i32,
@@ -98,7 +204,64 @@ pub(crate) fn frame_props(frame: &ff::frame::Video) -> RawFrameProps {
         color_trc: f.color_trc as i32,
         chroma_location: f.chroma_location as i32,
         has_hw_frames: !f.hw_frames_ctx.is_null(),
+        interlaced: f.flags & sys::AV_FRAME_FLAG_INTERLACED != 0,
+        top_field_first: f.flags & sys::AV_FRAME_FLAG_TOP_FIELD_FIRST != 0,
+        sample_aspect_ratio: (f.sample_aspect_ratio.num, f.sample_aspect_ratio.den),
+        duration: f.duration,
+        alpha_mode: frame_alpha_mode(f),
+        display_matrix,
+        mastering,
+        content_light,
     }
+}
+
+/// Stream-level properties from the codec parameters and the container.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RawStreamProps {
+    pub display_matrix: Option<[i32; 9]>,
+    pub mastering: Option<crate::frame::MasteringDisplay>,
+    pub content_light: Option<crate::frame::ContentLight>,
+    /// `AVFieldOrder`: 0 unknown, 1 progressive, 2 TT, 3 BB, 4 TB, 5 BT.
+    pub field_order: i32,
+    pub sample_aspect_ratio: (i32, i32),
+}
+
+pub(crate) fn stream_props(input: &ff::format::context::Input, stream: usize) -> RawStreamProps {
+    use sys::AVPacketSideDataType as T;
+    // SAFETY: `input` owns an open AVFormatContext and `stream` indexes its stream array (checked
+    // against nb_streams). codecpar is owned by the stream; its coded side data array holds
+    // nb_coded_side_data entries, each pointing at `size` bytes, alive while `input` is borrowed.
+    unsafe {
+        let ctx = input.as_ptr();
+        if stream >= (*ctx).nb_streams as usize {
+            return RawStreamProps::default();
+        }
+        let st = *(*ctx).streams.add(stream);
+        let par = &*(*st).codecpar;
+        let get = |t| {
+            let sd = sys::av_packet_side_data_get(par.coded_side_data, par.nb_coded_side_data, t).as_ref()?;
+            Some((sd.data as *const u8, sd.size))
+        };
+        let sar = if (*st).sample_aspect_ratio.num > 0 { (*st).sample_aspect_ratio } else { par.sample_aspect_ratio };
+        RawStreamProps {
+            display_matrix: get(T::AV_PKT_DATA_DISPLAYMATRIX).and_then(|(d, n)| parse_display_matrix(d, n)),
+            mastering: get(T::AV_PKT_DATA_MASTERING_DISPLAY_METADATA).and_then(|(d, n)| parse_mastering(d, n)),
+            content_light: get(T::AV_PKT_DATA_CONTENT_LIGHT_LEVEL).and_then(|(d, n)| parse_content_light(d, n)),
+            field_order: par.field_order as i32,
+            sample_aspect_ratio: (sar.num, sar.den),
+        }
+    }
+}
+
+/// Rotation (counter-clockwise degrees) and horizontal flip of a display matrix.
+pub(crate) fn orientation(matrix: &[i32; 9]) -> crate::frame::Orientation {
+    // SAFETY: av_display_rotation_get reads the nine entries of the array it is given.
+    let rotation = unsafe { sys::av_display_rotation_get(matrix.as_ptr()) };
+    // The 2×2 part (16.16 fixed point) mirrors when its determinant is negative.
+    let det = matrix[0] as i64 * matrix[4] as i64 - matrix[1] as i64 * matrix[3] as i64;
+    let rotation = if rotation.is_finite() { rotation } else { 0.0 };
+    // A mirrored matrix's rotation is reported for the flipped picture; normalise -0 to 0.
+    crate::frame::Orientation { rotation_ccw: rotation + 0.0, hflip: det < 0 }
 }
 
 /// `AV_PKT_FLAG_DISCARD`: the demuxer marks packets that exist only to prime the decoder (an
@@ -351,8 +514,11 @@ pub(crate) fn map_dmabuf(src: &ff::frame::Video) -> Result<DmabufFrame, ff::Erro
         let desc = &*((*mapped.as_ptr()).data[0] as *const sys::AVDRMFrameDescriptor);
         let mut planes = Vec::new();
         for layer in &desc.layers[..desc.nb_layers.clamp(0, 4) as usize] {
-            if layer.nb_planes < 1 {
-                continue;
+            // FFmpeg's VAAPI mapping exports one layer per plane (separate layers). A driver that
+            // exports composed layers (one NV12 layer with two planes) would need a multi-planar
+            // import; refuse it so the caller uses the copying path rather than read luma only.
+            if layer.nb_planes != 1 {
+                return Err(ff::Error::from(sys::AVERROR(sys::ENOSYS)));
             }
             let plane = &layer.planes[0];
             let object = &desc.objects[plane.object_index.clamp(0, 3) as usize];
@@ -442,40 +608,196 @@ unsafe impl Send for Scaler {}
 
 // ---------------------------------------------------------------- library information
 
-/// Licence, version and configuration of the FFmpeg libraries this process loaded.
+/// Licence, version and configuration of one FFmpeg library this process loaded.
 #[derive(Clone, Debug, serde::Serialize)]
-pub struct LibraryInfo {
-    pub avcodec_license: String,
-    pub avcodec_version: String,
+pub struct LibraryLicence {
+    pub name: &'static str,
+    pub license: String,
+    pub version: String,
     pub configuration: String,
 }
 
-pub fn library_info() -> LibraryInfo {
-    // SAFETY: these functions return static NUL-terminated strings or a plain integer.
-    unsafe {
-        let license = CStr::from_ptr(sys::avcodec_license()).to_string_lossy().into_owned();
-        let configuration = CStr::from_ptr(sys::avcodec_configuration()).to_string_lossy().into_owned();
-        let v = sys::avcodec_version();
-        LibraryInfo {
-            avcodec_license: license,
-            avcodec_version: format!("{}.{}.{}", v >> 16, (v >> 8) & 0xff, v & 0xff),
-            configuration,
+impl LibraryLicence {
+    /// Why this library is not an LGPL build without GPL or non-free parts, if it is not.
+    pub fn gpl_reason(&self) -> Option<String> {
+        if !self.license.contains("LGPL") {
+            return Some(format!("{} is licensed {:?}", self.name, self.license));
         }
+        for flag in ["--enable-gpl", "--enable-nonfree"] {
+            if self.configuration.split_whitespace().any(|w| w == flag) {
+                return Some(format!("{} was configured with {flag}", self.name));
+            }
+        }
+        None
     }
 }
 
-/// Converts an integer pixel format read from an AVFrame into the safe enum.
-pub(crate) fn pixel_from_raw(format: c_int) -> ff::format::Pixel {
-    if format < 0 {
-        return ff::format::Pixel::None;
+/// Licence, version and configuration of every FFmpeg library this process loaded
+/// (libavcodec, libavformat, libavutil, libswscale, libswresample; libavfilter is not used).
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct LibraryInfo {
+    pub libraries: Vec<LibraryLicence>,
+}
+
+impl LibraryInfo {
+    /// Every reason the loaded set is not one LGPL build: a GPL or non-free library, or
+    /// libraries from different builds (a mixed set, e.g. LGPL libavcodec beside a system GPL
+    /// libavformat). Empty when the set is clean.
+    pub fn lgpl_violations(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.libraries.iter().filter_map(|l| l.gpl_reason()).collect();
+        if let Some(first) = self.libraries.first() {
+            for l in &self.libraries[1..] {
+                if l.configuration != first.configuration {
+                    out.push(format!(
+                        "{} and {} come from different builds (configurations differ)",
+                        first.name, l.name
+                    ));
+                }
+            }
+        }
+        out
     }
-    // SAFETY: FFmpeg only stores valid AVPixelFormat values in AVFrame.format (or -1, handled
-    // above), so the integer is a valid discriminant of the bindgen enum.
+
+    pub fn get(&self, name: &str) -> Option<&LibraryLicence> {
+        self.libraries.iter().find(|l| l.name == name)
+    }
+}
+
+pub fn library_info() -> LibraryInfo {
+    type Text = unsafe extern "C" fn() -> *const std::os::raw::c_char;
+    type Version = unsafe extern "C" fn() -> std::os::raw::c_uint;
+    let libs: [(&'static str, Text, Text, Version); 5] = [
+        ("libavcodec", sys::avcodec_license, sys::avcodec_configuration, sys::avcodec_version),
+        ("libavformat", sys::avformat_license, sys::avformat_configuration, sys::avformat_version),
+        ("libavutil", sys::avutil_license, sys::avutil_configuration, sys::avutil_version),
+        ("libswscale", sys::swscale_license, sys::swscale_configuration, sys::swscale_version),
+        ("libswresample", sys::swresample_license, sys::swresample_configuration, sys::swresample_version),
+    ];
+    let libraries = libs
+        .into_iter()
+        .map(|(name, license, configuration, version)| {
+            // SAFETY: each library's *_license / *_configuration returns a static NUL-terminated
+            // string and *_version a plain integer.
+            unsafe {
+                let v = version();
+                LibraryLicence {
+                    name,
+                    license: CStr::from_ptr(license()).to_string_lossy().into_owned(),
+                    version: format!("{}.{}.{}", v >> 16, (v >> 8) & 0xff, v & 0xff),
+                    configuration: CStr::from_ptr(configuration()).to_string_lossy().into_owned(),
+                }
+            }
+        })
+        .collect();
+    LibraryInfo { libraries }
+}
+
+/// Converts an integer pixel format read from an AVFrame into the safe enum, or `None` if this
+/// build does not know it.
+///
+/// The FFmpeg loaded at run time can be newer than the headers this crate was built against
+/// (the LGPL libraries are replaceable), and a newer libavutil can return pixel formats past the
+/// compiled enum's last value. Only values the compiled enum has are converted: `AVPixelFormat`
+/// is numbered contiguously from `AV_PIX_FMT_NONE` (−1) to `AV_PIX_FMT_NB` with no explicit
+/// values in between (checked by the `pixel_formats_are_contiguous` test), so the known values
+/// are exactly `-1..AV_PIX_FMT_NB`.
+pub(crate) fn pixel_from_raw(format: c_int) -> Option<ff::format::Pixel> {
+    const NB: c_int = sys::AVPixelFormat::AV_PIX_FMT_NB as c_int;
+    if format == -1 {
+        return Some(ff::format::Pixel::None);
+    }
+    if !(0..NB).contains(&format) {
+        return None;
+    }
+    // SAFETY: `format` is in 0..AV_PIX_FMT_NB, and every integer in that range is a declared
+    // discriminant of the (contiguous, `repr(i32)`) bindgen enum.
     let raw: sys::AVPixelFormat = unsafe { std::mem::transmute::<c_int, sys::AVPixelFormat>(format) };
-    raw.into()
+    Some(raw.into())
 }
 
 pub(crate) fn frame_format_raw(frame: &ff::frame::Video) -> c_int {
     // SAFETY: `frame` owns a valid AVFrame; `format` is a plain integer field.
     unsafe { (*frame.as_ptr()).format }
+}
+
+/// Copies `rows` rows of `row_bytes` bytes from plane `plane` of a software frame into a tightly
+/// packed vector. Handles negative line sizes (bottom-up images), which the safe wrapper's
+/// `data()` slice cannot describe.
+pub(crate) fn copy_plane_rows(frame: &ff::frame::Video, plane: usize, row_bytes: usize, rows: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(row_bytes * rows);
+    if plane >= 8 {
+        return out;
+    }
+    // SAFETY: `frame` owns a decoded software frame whose plane `plane` holds at least `rows`
+    // rows (the caller derives `rows` from the frame's height and the format's subsampling) of
+    // at least `row_bytes` bytes (derived from the width and the format's sample layout), each
+    // starting at data[plane] + y * linesize[plane]; FFmpeg guarantees that much is allocated
+    // and initialised for a frame it returns. The frame is not modified while borrowed.
+    unsafe {
+        let f = &*frame.as_ptr();
+        let base = f.data[plane];
+        if base.is_null() {
+            return out;
+        }
+        let stride = f.linesize[plane] as isize;
+        if (stride.unsigned_abs()) < row_bytes {
+            return out;
+        }
+        for y in 0..rows as isize {
+            let row = std::slice::from_raw_parts(base.offset(y * stride), row_bytes);
+            out.extend_from_slice(row);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `pixel_from_raw` relies on `AVPixelFormat` being numbered contiguously: every value from
+    /// 0 to AV_PIX_FMT_NB must be a format the linked libavutil has a descriptor for, with a
+    /// name that maps back to the same value.
+    #[test]
+    fn pixel_formats_are_contiguous() {
+        const NB: c_int = sys::AVPixelFormat::AV_PIX_FMT_NB as c_int;
+        for v in 0..NB {
+            let p = pixel_from_raw(v).expect("known value");
+            let desc = pix_fmt_desc(p).unwrap_or_else(|| panic!("pixel format {v} has no descriptor"));
+            let name = CString::new(desc.name.clone()).unwrap();
+            // SAFETY: `name` is a NUL-terminated string that outlives the call.
+            let back = unsafe { sys::av_get_pix_fmt(name.as_ptr()) };
+            assert_eq!(back as c_int, v, "{}", desc.name);
+        }
+        assert!(pixel_from_raw(NB).is_none());
+        assert!(pixel_from_raw(NB + 1000).is_none());
+        assert!(pixel_from_raw(-2).is_none());
+        assert_eq!(pixel_from_raw(-1), Some(ff::format::Pixel::None));
+    }
+
+    #[test]
+    fn a_mixed_library_set_is_refused() {
+        let lgpl = |name| LibraryLicence {
+            name,
+            license: "LGPL version 3 or later".into(),
+            version: "1.0.0".into(),
+            configuration: "--enable-shared --enable-version3".into(),
+        };
+        let clean = LibraryInfo { libraries: vec![lgpl("libavcodec"), lgpl("libavformat"), lgpl("libavutil")] };
+        assert!(clean.lgpl_violations().is_empty());
+        let mut mixed = clean.clone();
+        mixed.libraries[1].license = "GPL version 2 or later".into();
+        mixed.libraries[1].configuration = "--enable-gpl --enable-shared".into();
+        let v = mixed.lgpl_violations();
+        assert!(v.iter().any(|m| m.contains("libavformat is licensed")), "{v:?}");
+        assert!(v.iter().any(|m| m.contains("different builds")), "{v:?}");
+        // A GPL configuration is caught even when the licence string says LGPL.
+        let mut gpl_config = clean.clone();
+        gpl_config.libraries[0].configuration = "--enable-gpl --enable-shared --enable-version3".into();
+        let v = gpl_config.lgpl_violations();
+        assert!(v.iter().any(|m| m.contains("configured with --enable-gpl")), "{v:?}");
+        let mut nonfree = clean.clone();
+        nonfree.libraries[2].configuration.push_str(" --enable-nonfree");
+        assert!(!nonfree.lgpl_violations().is_empty());
+    }
 }

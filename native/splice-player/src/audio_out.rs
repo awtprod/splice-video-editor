@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use splice_media::AudioDecoder;
+use splice_media::{AudioDecoder, Timestamp};
 
 struct Shared {
     queue: Mutex<VecDeque<f32>>,
@@ -37,8 +37,8 @@ pub struct AudioOut {
 
 impl AudioOut {
     /// Opens the default output device and an audio decoder for `file`. `origin` is the
-    /// timeline origin in container seconds (the first video frame).
-    pub fn open(file: PathBuf, origin: f64) -> Result<AudioOut, String> {
+    /// timeline origin (the first video frame).
+    pub fn open(file: PathBuf, origin: Timestamp) -> Result<AudioOut, String> {
         let probe = AudioDecoder::open(&file, Some(origin)).map_err(|e| format!("no audio: {e}"))?;
         let src_rate = probe.info().rate;
         drop(probe);
@@ -141,7 +141,7 @@ fn fill<T: Copy + Default>(shared: &Shared, out: &mut [T], channels: usize, conv
 
 /// Decodes ahead of the device, resampling linearly to the device rate and mapping channels
 /// (a proof-of-concept resampler; the plan's `rubato` replaces it).
-fn feed(file: PathBuf, origin: f64, src_rate: u32, rate: u32, channels: u16, shared: Arc<Shared>) {
+fn feed(file: PathBuf, origin: Timestamp, src_rate: u32, rate: u32, channels: u16, shared: Arc<Shared>) {
     let Ok(mut dec) = AudioDecoder::open(&file, Some(origin)) else { return };
     let ratio = src_rate as f64 / rate as f64;
     let ch = channels as usize;
@@ -168,6 +168,8 @@ fn feed(file: PathBuf, origin: f64, src_rate: u32, rate: u32, channels: u16, sha
         }
         let block = match dec.next_block() {
             Ok(Some(b)) => b,
+            // One bad packet: skip it.
+            Err(e) if !e.is_fatal() => continue,
             _ => {
                 std::thread::sleep(Duration::from_millis(20));
                 continue;

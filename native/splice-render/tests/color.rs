@@ -269,18 +269,7 @@ fn semi_planar_matches_planar() {
             false,
             H,
         );
-        let mk = |layout: PixelLayout, planes: Vec<Plane>| VideoFrame {
-            width: W,
-            height: H,
-            layout,
-            planes,
-            color,
-            pts: 0,
-            time: 0.0,
-            frame_number: 0,
-            decoder: splice_media::DecoderKind::Software,
-            decoded_format: String::new(),
-        };
+        let mk = |layout: PixelLayout, planes: Vec<Plane>| VideoFrame::from_planes(W, H, layout, planes, color);
         let plane = |data: Vec<u8>, w: u32, h: u32, ch: u32| Plane {
             row_bytes: (w * ch * bps) as usize,
             data,

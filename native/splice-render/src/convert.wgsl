@@ -124,6 +124,12 @@ fn hlg_inverse_oetf(e: f32) -> f32 {
 
 fn sgn(x: f32) -> f32 { return select(1.0, -1.0, x < 0.0); }
 
+// H.273 9 and 10: logarithmic curves, V = 1 + log10(L) / k (k = 2 or 2.5), 0 below the range.
+fn log_inverse(e: f32, k: f32) -> f32 {
+    if (e <= 0.0) { return 0.0; }
+    return pow(10.0, (e - 1.0) * k);
+}
+
 fn linearize(e: f32) -> f32 {
     let s = sgn(e);
     let a = abs(e);
@@ -144,7 +150,11 @@ fn linearize(e: f32) -> f32 {
         // PQ is display-referred by definition: 1.0 = ref_white cd/m^2 in both modes.
         case 6u: { return pq_eotf(e) / p.ref_white; }
         // HLG scene light; the OOTF is applied per pixel below in display mode.
-        default: { return hlg_inverse_oetf(max(e, 0.0)); }
+        case 7u: { return hlg_inverse_oetf(max(e, 0.0)); }
+        case 8u: { return log_inverse(e, 2.0); }
+        case 9u: { return log_inverse(e, 2.5); }
+        // SMPTE ST 428-1: L = 52.37 / 48 × E'^2.6 (1.0 = 48 cd/m^2 scaled to the DCDM white).
+        default: { return s * (52.37 / 48.0) * pow(a, 2.6); }
     }
 }
 

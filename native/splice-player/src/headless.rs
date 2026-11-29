@@ -21,7 +21,10 @@ struct FrameRecord {
     frame: u64,
     shown_frame: u64,
     pts: i64,
-    time: f64,
+    time_base: splice_media::Rational,
+    /// Exact seconds from the first frame, as a fraction.
+    time: splice_media::Rational,
+    duration: i64,
     seek_ms: f64,
     seek_attempts: u32,
     frames_decoded_for_seek: u32,
@@ -31,6 +34,8 @@ struct FrameRecord {
     decoder: String,
     decoded_format: String,
     color: splice_media::ColorInfo,
+    scan: splice_media::ScanType,
+    alpha: splice_media::AlphaMode,
     png: String,
     raw: String,
 }
@@ -48,10 +53,26 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         conv.settings.linearize = Linearize::Display;
     }
     let mut records = Vec::new();
+    let mut failed = Vec::new();
     for &n in &list {
-        let frame = dec.seek_frame(n)?;
+        // One frame that cannot be decoded or rendered is reported, not fatal.
+        let frame = match dec.seek_frame(n) {
+            Ok(f) => f,
+            Err(e) => {
+                eprintln!("frame {n}: {e}");
+                failed.push(serde_json::json!({ "frame": n, "error": e.to_string() }));
+                continue;
+            }
+        };
         let seek = dec.last_seek;
-        let t = conv.convert(&gpu, &frame, true)?;
+        let t = match splice_render::catch_panic(|| conv.convert(&gpu, &frame, true)) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("frame {n}: {e}");
+                failed.push(serde_json::json!({ "frame": n, "error": e.to_string() }));
+                continue;
+            }
+        };
         let read = Instant::now();
         let (w, h, signal) = conv.read_back(&gpu, Output::Signal)?;
         let (_, _, linear) = conv.read_back(&gpu, Output::Linear)?;
@@ -68,8 +89,10 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             frame: n,
             shown_frame: frame.frame_number,
             pts: frame.pts,
+            time_base: frame.time_base,
             time: frame.time,
-            seek_ms: seek.seconds * 1e3,
+            duration: frame.duration,
+            seek_ms: seek.elapsed.as_secs_f64() * 1e3,
             seek_attempts: seek.attempts,
             frames_decoded_for_seek: seek.frames_decoded,
             upload_ms: t.upload_ms,
@@ -78,6 +101,8 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
             decoder: frame.decoder.to_string(),
             decoded_format: frame.decoded_format.clone(),
             color: frame.color,
+            scan: frame.scan,
+            alpha: frame.alpha,
             png: png_name,
             raw: raw_name,
         });
@@ -88,13 +113,17 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         "hardware": dec.hw_status(),
         "gpu": gpu.summary,
         "open_ms": open_ms,
-        "index_seconds": dec.index().build_seconds,
+        "index_seconds": dec.index().build_time.as_secs_f64(),
         "linearize": conv.settings.linearize,
         "frames": records,
+        "failed": failed,
         "peak_rss_mib": crate::stats::peak_rss_mib(),
     });
     std::fs::write(out.join("timings.json"), serde_json::to_string_pretty(&json)?)?;
-    eprintln!("wrote {} frames to {}", list.len(), out.display());
+    eprintln!("wrote {} of {} frames to {}", records.len(), list.len(), out.display());
+    if records.is_empty() && !list.is_empty() {
+        return Err("no frame could be rendered".into());
+    }
     Ok(())
 }
 

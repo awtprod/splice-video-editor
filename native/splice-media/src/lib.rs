@@ -8,22 +8,42 @@
 //! * [`VideoFrame`] carries planes of 8/16-bit samples with their [`PixelLayout`] and
 //!   [`ColorInfo`] so the renderer can convert them without guessing.
 //! * [`AudioDecoder`] decodes to interleaved f32, placed on the same timeline by sample index.
+//! * Time is exact: [`Timestamp`]s in the stream time base and [`Rational`] seconds, never `f64`.
+//! * Inputs are local regular files read through the `file` protocol only, with a deadline on
+//!   every blocking FFmpeg call ([`InputOptions`]).
+//!
+//! # Error model
+//!
+//! * **Fatal** ([`Error::is_fatal`] is true): the input could not be opened, a seek could not
+//!   reach its frame, the I/O deadline expired, or too many frames in a row failed. The
+//!   decoder's position is unknown afterwards; seek again or reopen.
+//! * **Per frame** ([`Error::Decode`], [`Error::UnsupportedPixelFormat`]): one packet or picture
+//!   could not be decoded or converted. [`VideoDecoder::next_frame`] returns the error once and
+//!   the next call continues with the following frame (frame numbers stay correct: they come
+//!   from the index, not from a counter). Players log it and keep going.
 
 pub mod audio;
 pub mod color;
 mod ffi;
 pub mod frame;
 pub mod index;
+mod input;
+pub mod time;
 pub mod video;
 
 pub use audio::{AudioDecoder, AudioInfo};
-pub use color::{ChromaLocation, ColorInfo, Matrix, Primaries, Range, Transfer};
+pub use color::{ChromaLocation, ColorInfo, ColorOverride, Matrix, Primaries, Range, Transfer};
 #[cfg(target_os = "linux")]
 pub use ffi::{DmabufFrame, DmabufPlane};
-pub use ffi::{HwApi, LibraryInfo, library_info};
-pub use frame::{AudioBlock, Component, DecoderKind, Family, PixelLayout, Plane, PlaneLayout, VideoFrame};
+pub use ffi::{HwApi, LibraryInfo, LibraryLicence, library_info};
+pub use frame::{
+    AlphaMode, AudioBlock, Component, ContentLight, DecoderKind, Family, FieldOrder, MasteringDisplay, Orientation,
+    PixelLayout, Plane, PlaneLayout, ScanType, VideoFrame,
+};
 pub use index::{FrameIndex, IndexSource, Keyframe, Numbering};
-pub use video::{HwPreference, HwStatus, SeekStats, VideoDecoder, VideoInfo, VideoOptions};
+pub use input::InputOptions;
+pub use time::{Rational, Timestamp};
+pub use video::{HwPreference, HwStatus, SeekStats, Timecode, VideoDecoder, VideoInfo, VideoOptions};
 
 /// FFmpeg's pixel-format enum, for building frames by hand (tests, tools).
 pub use ffmpeg_next::format::Pixel;
@@ -31,25 +51,54 @@ pub use ffmpeg_next::format::Pixel;
 use std::sync::Once;
 
 /// Errors from opening or decoding media.
+/// See the crate documentation for which errors are fatal.
 #[derive(Debug)]
 pub enum Error {
+    /// FFmpeg failed opening, demuxing or seeking.
     Ffmpeg(ffmpeg_next::Error),
+    /// The file could not be read (missing, no permission, ...).
+    Io(std::path::PathBuf, std::io::ErrorKind),
+    /// The path is not a regular file (a FIFO, device or directory).
+    NotAFile(std::path::PathBuf),
+    /// A blocking FFmpeg call ran past [`InputOptions::io_timeout`].
+    TimedOut,
     NoVideo,
     NoAudio,
     Unsupported(String),
+    /// A decoded frame has a pixel format this build of the crate does not know (a newer
+    /// FFmpeg at run time than the headers it was built against). Per frame.
+    UnsupportedPixelFormat(i32),
     OutOfRange(u64),
     SeekFailed(u64),
+    /// One packet or frame could not be decoded. Per frame: the next call continues.
+    Decode(ffmpeg_next::Error),
+    /// Decoding gave up after this many consecutive per-frame errors.
+    TooManyErrors(u32),
+}
+
+impl Error {
+    /// Whether the decoder's state is unknown after this error (see the crate docs). A
+    /// per-frame error only loses that frame.
+    pub fn is_fatal(&self) -> bool {
+        !matches!(self, Error::Decode(_) | Error::UnsupportedPixelFormat(_))
+    }
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Ffmpeg(e) => write!(f, "FFmpeg: {e}"),
+            Error::Io(p, e) => write!(f, "{}: {e}", p.display()),
+            Error::NotAFile(p) => write!(f, "{}: not a regular file", p.display()),
+            Error::TimedOut => write!(f, "I/O deadline expired"),
             Error::NoVideo => write!(f, "no video stream"),
             Error::NoAudio => write!(f, "no audio stream"),
             Error::Unsupported(s) => write!(f, "unsupported: {s}"),
+            Error::UnsupportedPixelFormat(v) => write!(f, "unsupported pixel format {v}"),
             Error::OutOfRange(n) => write!(f, "frame {n} is past the end"),
             Error::SeekFailed(n) => write!(f, "could not decode frame {n} from any keyframe"),
+            Error::Decode(e) => write!(f, "decode: {e}"),
+            Error::TooManyErrors(n) => write!(f, "{n} frames in a row failed to decode"),
         }
     }
 }
@@ -58,7 +107,7 @@ impl std::error::Error for Error {}
 
 impl From<ffmpeg_next::Error> for Error {
     fn from(e: ffmpeg_next::Error) -> Self {
-        Error::Ffmpeg(e)
+        input::map_err(e)
     }
 }
 

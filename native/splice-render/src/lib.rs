@@ -6,13 +6,15 @@
 //! two- and four-channel forms), converted in 32-bit float, and stored as `Rgba16Float`.
 
 mod convert;
-#[cfg(target_os = "linux")]
+/// Zero-copy DMA-BUF import (Linux, Vulkan). Behind the off-by-default `zero-copy` feature:
+/// see the module documentation for what is not sound yet.
+#[cfg(all(target_os = "linux", feature = "zero-copy"))]
 pub mod dmabuf;
 mod gpu;
 mod present;
 pub mod text;
 
-pub use convert::{ConvertTimings, Converter, Linearize, Output};
+pub use convert::{ConvertSettings, ConvertTimings, Converter, Linearize, MAX_PIXELS, Output};
 pub use gpu::{AdapterSummary, Gpu, GpuOptions};
 pub use present::{PresentStats, Presenter};
 
@@ -24,7 +26,27 @@ pub enum Error {
     Device(String),
     Surface(String),
     Unsupported(String),
+    /// The frame is larger than the device or [`MAX_PIXELS`] allows.
+    TooLarge(String),
     Map(String),
+    /// A panic inside wgpu or the driver, caught at the render boundary.
+    Panic(String),
+}
+
+/// Runs `f`, turning a panic inside it (wgpu validation in code paths without an error scope,
+/// a driver bug) into [`Error::Panic`] so one bad frame cannot take the process down.
+pub fn catch_panic<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(p) => {
+            let msg = p
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_else(|| "unknown panic".into());
+            Err(Error::Panic(msg))
+        }
+    }
 }
 
 impl std::fmt::Display for Error {
@@ -34,7 +56,9 @@ impl std::fmt::Display for Error {
             Error::Device(s) => write!(f, "GPU device: {s}"),
             Error::Surface(s) => write!(f, "surface: {s}"),
             Error::Unsupported(s) => write!(f, "unsupported: {s}"),
+            Error::TooLarge(s) => write!(f, "frame too large: {s}"),
             Error::Map(s) => write!(f, "readback: {s}"),
+            Error::Panic(s) => write!(f, "GPU code panicked: {s}"),
         }
     }
 }

@@ -5,6 +5,7 @@ use serde::Serialize;
 
 use crate::color::ColorInfo;
 use crate::ffi::{self, RawPixDesc, pixflag};
+use crate::time::{Rational, Timestamp};
 
 /// What the samples mean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -161,7 +162,74 @@ pub struct Plane {
     pub row_bytes: usize,
 }
 
+/// Which field of an interlaced picture comes first in time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum FieldOrder {
+    TopFirst,
+    BottomFirst,
+}
+
+/// How a decoded picture samples time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum ScanType {
+    /// One instant per picture.
+    Progressive,
+    /// Both fields woven into this picture, taken half a frame period apart (H.264 MBAFF or
+    /// PAFF field pairs, interlaced ProRes/DNx/MPEG-2). Deinterlacing or field-dominance
+    /// handling is downstream's job.
+    Interlaced(FieldOrder),
+    /// This picture is a single field: half the frame height, shown at twice the frame rate
+    /// (field-coded HEVC, which FFmpeg outputs one field per picture). `top` says which field.
+    /// The index numbers fields, so frame N is field N.
+    Field { top: bool },
+}
+
+/// How to show the picture upright, from the container or stream display matrix.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct Orientation {
+    /// Degrees to rotate the decoded picture counter-clockwise for display (FFmpeg's
+    /// `av_display_rotation_get`; a phone's portrait clip is typically −90). 0 when there is no
+    /// display matrix.
+    pub rotation_ccw: f64,
+    /// The matrix also mirrors the picture horizontally (applied before the rotation).
+    pub hflip: bool,
+}
+
+/// What the alpha channel means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum AlphaMode {
+    /// The format has no alpha: the picture is opaque.
+    None,
+    /// Colour is not multiplied by alpha. FFmpeg's convention for decoded alpha unless a decoder
+    /// says otherwise, and what ProRes 4444, DNxHR 444 with alpha, PNG and QuickTime Animation
+    /// carry.
+    Straight,
+    /// Colour has been multiplied by alpha (the decoder said so; FFmpeg ≥ 8.1 `alpha_mode`).
+    Premultiplied,
+}
+
+/// SMPTE ST 2086 mastering display colour volume (HDR10 static metadata).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct MasteringDisplay {
+    /// CIE 1931 xy of the red, green and blue primaries, if present.
+    pub primaries: Option<[[Rational; 2]; 3]>,
+    pub white_point: Option<[Rational; 2]>,
+    /// cd/m², if present.
+    pub min_luminance: Option<Rational>,
+    pub max_luminance: Option<Rational>,
+}
+
+/// CTA-861.3 content light level (HDR10 static metadata), cd/m².
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ContentLight {
+    pub max_cll: u32,
+    pub max_fall: u32,
+}
+
 /// A decoded picture in system memory.
+///
+/// Each frame carries its own format (size, layout, colour): a stream may change resolution
+/// or pixel format mid-way, and [`crate::VideoInfo`] follows the last frame decoded.
 #[derive(Clone, Debug)]
 pub struct VideoFrame {
     pub width: u32,
@@ -169,15 +237,28 @@ pub struct VideoFrame {
     pub layout: PixelLayout,
     pub planes: Vec<Plane>,
     pub color: ColorInfo,
-    /// Presentation timestamp in the stream time base.
+    /// Presentation timestamp in `time_base` units.
     pub pts: i64,
-    /// Seconds from the start of the stream's first frame.
-    pub time: f64,
+    /// The stream time base.
+    pub time_base: Rational,
+    /// Exact seconds from the first shown frame (`(pts - first pts) × time_base`).
+    pub time: Rational,
+    /// How long the frame is shown, in `time_base` units: up to the next frame's pts, else
+    /// the decoder's duration, else one frame at the stream's frame rate.
+    pub duration: i64,
     /// Position in presentation order, counted from the first shown frame.
     pub frame_number: u64,
     pub decoder: DecoderKind,
     /// The FFmpeg format the decoder produced, before any conversion to `layout`.
     pub decoded_format: String,
+    /// Pixel aspect ratio (width / height of one sample); `None` if the stream does not say
+    /// (treat as square).
+    pub sample_aspect_ratio: Option<Rational>,
+    pub orientation: Orientation,
+    pub scan: ScanType,
+    pub alpha: AlphaMode,
+    pub mastering_display: Option<MasteringDisplay>,
+    pub content_light: Option<ContentLight>,
 }
 
 impl VideoFrame {
@@ -201,6 +282,48 @@ impl VideoFrame {
     pub fn byte_size(&self) -> usize {
         self.planes.iter().map(|p| p.data.len()).sum()
     }
+
+    /// A frame built by hand (tests, tools): pts 0 in a 1/1 time base, one tick long,
+    /// progressive, square pixels, straight alpha if the layout has alpha.
+    pub fn from_planes(
+        width: u32,
+        height: u32,
+        layout: PixelLayout,
+        planes: Vec<Plane>,
+        color: ColorInfo,
+    ) -> VideoFrame {
+        let alpha = if layout.has_alpha { AlphaMode::Straight } else { AlphaMode::None };
+        VideoFrame {
+            width,
+            height,
+            layout,
+            planes,
+            color,
+            pts: 0,
+            time_base: Rational::ONE,
+            time: Rational::ZERO,
+            duration: 1,
+            frame_number: 0,
+            decoder: DecoderKind::Software,
+            decoded_format: String::new(),
+            sample_aspect_ratio: None,
+            orientation: Orientation::default(),
+            scan: ScanType::Progressive,
+            alpha,
+            mastering_display: None,
+            content_light: None,
+        }
+    }
+
+    /// The presentation timestamp with its time base.
+    pub fn timestamp(&self) -> Timestamp {
+        Timestamp::new(self.pts, self.time_base)
+    }
+
+    /// The display duration in seconds, exactly.
+    pub fn duration_time(&self) -> Rational {
+        Rational::from_int(self.duration) * self.time_base
+    }
 }
 
 /// Decoded audio as interleaved 32-bit float samples.
@@ -209,8 +332,9 @@ pub struct AudioBlock {
     pub samples: Vec<f32>,
     pub channels: u16,
     pub rate: u32,
-    /// Index of the first sample, counted from the audio stream's first sample at time zero of
-    /// the media (see [`crate::MediaInfo::start`]). Negative if audio starts before video.
+    /// Index of the first sample on the timeline: sample 0 is the timeline origin passed to
+    /// [`crate::AudioDecoder::open`] (normally the first video frame). Negative if the audio
+    /// starts before it.
     pub first_sample: i64,
 }
 

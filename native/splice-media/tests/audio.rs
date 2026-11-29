@@ -140,7 +140,7 @@ fn audio_is_placed_against_the_picture() {
             &out.to_string_lossy(),
         ]);
         let v = VideoDecoder::open(&out, &VideoOptions::default()).unwrap();
-        let origin = v.info().start_seconds;
+        let origin = v.info().start;
         let mut a = AudioDecoder::open(&out, Some(origin)).unwrap();
         let (first, got) = decode_all(&mut a);
         let peak = got.chunks(2).position(|s| s[0] != 0.0).expect("click") as i64 + first;

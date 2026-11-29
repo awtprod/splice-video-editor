@@ -88,6 +88,8 @@ fn decode_thread(mut dec: VideoDecoder, cmds: Receiver<Cmd>, out: SyncSender<Msg
                 }
             }
             Ok(None) => direction = 0,
+            // One bad frame: log it and keep playing.
+            Err(e) if !e.is_fatal() => log::warn!("decode: {e}"),
             Err(e) => {
                 log::error!("decode: {e}");
                 direction = 0;
@@ -188,7 +190,7 @@ impl App {
         let (audio, audio_status) = if self.args.no_audio {
             (None, "off (--no-audio): wall clock".to_string())
         } else {
-            match AudioOut::open(self.args.file.clone(), info.start_seconds) {
+            match AudioOut::open(self.args.file.clone(), info.start) {
                 Ok(a) => {
                     let s = format!("{} Hz {} ch on {}", a.rate, a.channels, a.device);
                     (Some(a), s)
@@ -201,8 +203,7 @@ impl App {
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
         let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel(6);
         let worker = std::thread::spawn(move || decode_thread(dec, cmd_rx, frame_tx));
-        let (num, den) = info.frame_rate;
-        let frame_period = if num > 0 { den as f64 / num as f64 } else { 1.0 / 24.0 };
+        let frame_period = info.frame_rate.and_then(|r| r.recip()).map_or(1.0 / 24.0, |p| p.to_f64());
         let mut running = Running {
             window,
             gpu,
@@ -327,7 +328,8 @@ impl Running {
         let now = self.clock();
         let mut pick = None;
         while let Some(front) = self.queue.front() {
-            let due = if self.rate > 0.0 { front.frame.time <= now + 1e-4 } else { front.frame.time >= now - 1e-4 };
+            let t = front.frame.time.to_f64();
+            let due = if self.rate > 0.0 { t <= now + 1e-4 } else { t >= now - 1e-4 };
             if !due {
                 break;
             }
@@ -340,8 +342,8 @@ impl Running {
     }
 
     fn show(&mut self, msg: Msg) -> Result<(), splice_render::Error> {
-        let t = self.conv.convert(&self.gpu, &msg.frame, true)?;
-        self.shown = Some((msg.frame.frame_number, msg.frame.time));
+        let t = splice_render::catch_panic(|| self.conv.convert(&self.gpu, &msg.frame, true))?;
+        self.shown = Some((msg.frame.frame_number, msg.frame.time.to_f64()));
         self.stats.decode_ms.push(msg.decode_ms);
         self.stats.upload_ms.push(t.upload_ms);
         self.stats.gpu_ms.push(t.gpu_ms);
@@ -360,7 +362,8 @@ impl Running {
         }
         let Some(picture) = self.conv.linear() else { return Ok(()) };
         let picture = picture.clone();
-        let p = self.presenter.present(&self.gpu, &picture, self.show_overlay, 2)?;
+        let (presenter, gpu, overlay) = (&mut self.presenter, &self.gpu, self.show_overlay);
+        let p = splice_render::catch_panic(|| presenter.present(gpu, &picture, overlay, 2))?;
         self.stats.present_ms.push(p.present_ms);
         self.stats.presented += 1;
         self.needs_present = false;

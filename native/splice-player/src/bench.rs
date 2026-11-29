@@ -37,8 +37,18 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut decoded = 0u64;
     let mut decoder_kind = String::new();
     let mut bytes = 0usize;
+    let mut decode_errors = 0u64;
     while decoded < n && !args.playback_only {
-        let Some(f) = dec.next_frame()? else { break };
+        let f = match dec.next_frame() {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) if !e.is_fatal() => {
+                decode_errors += 1;
+                decoded += 1;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
         decoder_kind = f.decoder.to_string();
         bytes = f.byte_size();
         decoded += 1;
@@ -56,7 +66,12 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     let first = dec.seek_frame(0)?;
     conv.convert(&gpu, &first, true)?; // warm-up: pipeline and texture creation
     for _ in 0..if args.playback_only { 0 } else { n.min(120) } {
-        let Some(f) = dec.next_frame()? else { break };
+        let f = match dec.next_frame() {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) if !e.is_fatal() => continue,
+            Err(e) => return Err(e.into()),
+        };
         let t = conv.convert(&gpu, &f, true)?;
         upload.push(t.upload_ms);
         gpu_ms.push(t.gpu_ms);
@@ -64,8 +79,7 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     let both: Vec<f64> = upload.iter().zip(&gpu_ms).map(|(a, b)| a + b).collect();
 
     // Real-time playback, off-screen.
-    let (num, den) = info.frame_rate;
-    let fps = args.fps.unwrap_or(if num > 0 && den > 0 { num as f64 / den as f64 } else { 24.0 });
+    let fps = args.fps.unwrap_or(info.frame_rate.map_or(24.0, |r| r.to_f64()));
     let play_frames = n.min((fps * 10.0).ceil() as u64).max(1);
     let playback = playback(&dec, &options, &gpu, &mut conv, fps, play_frames)?;
 
@@ -95,8 +109,10 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         "frame_rate": fps,
         "frames": total,
         "open_ms": open_ms,
-        "index_seconds": dec.index().build_seconds,
+        "index_seconds": dec.index().build_time.as_secs_f64(),
         "decoder": decoder_kind,
+        "decode_errors": decode_errors,
+        "threads": info.threads,
         "hardware": dec.hw_status(),
         "gpu": gpu.summary,
         "decode": { "frames": decoded, "seconds": decode_s, "fps": decode_fps, "frame_bytes": bytes },
@@ -142,6 +158,7 @@ fn playback(
                         break;
                     }
                 }
+                Err(e) if !e.is_fatal() => continue,
                 _ => break,
             }
         }
@@ -222,8 +239,9 @@ fn playback(
 }
 
 /// `--bench --zero-copy`: VAAPI frames imported into wgpu as DMA-BUF textures (no download, no
-/// upload), timed per frame, and checked against the copying path on the first frame.
-#[cfg(target_os = "linux")]
+/// upload), timed per frame, and checked against the copying path on the first frame. Needs
+/// the off-by-default `zero-copy` feature.
+#[cfg(all(target_os = "linux", feature = "zero-copy"))]
 fn zero_copy(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     use splice_media::{HwApi, HwPreference, Pixel, frame::layout_of};
     use splice_render::Output;
@@ -252,23 +270,26 @@ fn zero_copy(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         }
         .ok_or("layout")?;
         let t = Instant::now();
-        let planes = match splice_render::dmabuf::import(&gpu, &frame) {
+        let described = format!("{:?}", frame.planes);
+        let (width, height) = (frame.width, frame.height);
+        let mut imported = match splice_render::dmabuf::import(&gpu, frame) {
             Ok(p) => p,
             Err(e) => {
-                error = Some(format!("{e} (planes {:?})", frame.planes));
+                error = Some(format!("{e} (planes {described})"));
                 break;
             }
         };
         import_ms.push(t.elapsed().as_secs_f64() * 1e3);
-        let refs: Vec<&splice_render::wgpu::Texture> = planes.iter().collect();
         let t = Instant::now();
-        conv.convert_textures(&gpu, &refs, &layout, &color, frame.width, frame.height)?;
+        let submission = conv.convert_textures(&gpu, &imported.textures(), &layout, &color, width, height)?;
+        imported.used_by(submission);
         gpu.wait();
         convert_ms.push(t.elapsed().as_secs_f64() * 1e3);
         if i == 0 {
             first_signal = Some((number, conv.read_back(&gpu, Output::Signal)?.2));
         }
-        drop(frame);
+        // Dropping waits for the conversion, then releases the textures and the mapping.
+        drop(imported);
     }
     // The copying path on the same frame, for comparison.
     let mut diff = None;
@@ -297,7 +318,7 @@ fn zero_copy(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", feature = "zero-copy")))]
 fn zero_copy(_args: &Args) -> Result<(), Box<dyn std::error::Error>> {
-    Err("--zero-copy imports VAAPI DMA-BUFs and is Linux only".into())
+    Err("--zero-copy imports VAAPI DMA-BUFs: Linux only, built with --features zero-copy".into())
 }

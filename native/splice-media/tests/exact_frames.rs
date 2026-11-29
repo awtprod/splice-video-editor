@@ -52,7 +52,7 @@ fn check(path: &Path, options: &VideoOptions, seeks: usize) -> Report {
         assert_eq!(shown_number(&f), i as u64, "{}: picture of frame {i}", path.display());
         // ffprobe guesses display times for streams whose timestamps carry no reordering.
         assert!(
-            dec.index().numbering == Numbering::OutputOrder || (f.time - probe_time).abs() < 2e-6,
+            dec.index().numbering == Numbering::OutputOrder || (f.time.to_f64() - probe_time).abs() < 2e-6,
             "{}: frame {i} time {} vs ffprobe {}",
             path.display(),
             f.time,
@@ -323,7 +323,8 @@ fn container_start_not_on_the_picture_time_base() {
     eprintln!("PASS off-start: {r:?}");
     let dec = VideoDecoder::open(&source, &VideoOptions::default()).unwrap();
     // The picture starts about 0.238 s after the container (which starts with the audio).
-    assert!((dec.info().start_offset - 0.238).abs() < 0.002, "start offset {}", dec.info().start_offset);
+    let offset = dec.info().start_offset.to_f64();
+    assert!((offset - 0.238).abs() < 0.002, "start offset {offset}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

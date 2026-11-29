@@ -1960,6 +1960,7 @@ name = "splice-media"
 version = "0.1.0"
 dependencies = [
  "ffmpeg-next",
+ "ffmpeg-sys-next",
  "libc",
  "log",
  "serde",

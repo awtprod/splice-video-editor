@@ -4,11 +4,22 @@
 //! they number frames (edit lists, B-frame reordering, variable frame rate, transport streams
 //! that start at an arbitrary clock), so the index is taken from the packets themselves: one
 //! demux pass, no decoding.
+//!
+//! Only frames that can be decoded are numbered. A stream cut in the middle of a GOP (a
+//! transport stream recorded from a broadcast, a file split at a byte offset) starts with
+//! packets that reference pictures that are not in the file; they are dropped from the index
+//! up to the first keyframe, and [`crate::VideoDecoder::open`] then decodes the first picture
+//! to drop any leading pictures the decoder will not output either (open-GOP pictures that
+//! reference the previous GOP). Frame 0 is the first picture the decoder produces.
+
+use std::time::Duration;
 
 use ffmpeg_next as ff;
 use serde::Serialize;
 
 use crate::ffi;
+use crate::input::{InputOptions, MediaInput};
+use crate::time::{Rational, Timestamp};
 
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Keyframe {
@@ -48,30 +59,46 @@ pub struct FrameIndex {
     pub pts: Vec<i64>,
     /// Keyframes, ascending by presentation timestamp.
     pub keyframes: Vec<Keyframe>,
-    /// Stream time base (numerator, denominator).
-    pub time_base: (i32, i32),
+    /// Stream time base.
+    pub time_base: Rational,
     /// Packets without a timestamp (the index is approximate if this is not zero).
     pub missing_timestamps: u64,
+    /// Leading packets that cannot be decoded (before the first keyframe, or pictures the
+    /// decoder does not output) and are not numbered.
+    pub leading_dropped: usize,
     pub numbering: Numbering,
     pub source: IndexSource,
-    /// Seconds the demux pass took.
-    pub build_seconds: f64,
+    /// How long building the index took.
+    pub build_time: Duration,
 }
 
 impl FrameIndex {
     /// The container's index when it can be trusted (intra-only codec, so pts = dts and every
     /// sample is a keyframe; not a transport stream), else a packet scan.
-    pub(crate) fn build(path: &std::path::Path, stream: usize, intra_only: bool) -> Result<FrameIndex, ff::Error> {
-        if intra_only && let Some(index) = Self::from_container(path, stream)? {
+    pub(crate) fn build(
+        path: &std::path::Path,
+        stream: usize,
+        intra_only: bool,
+        options: &InputOptions,
+    ) -> crate::Result<FrameIndex> {
+        if intra_only && let Some(index) = Self::from_container_with(path, stream, options)? {
             return Ok(index);
         }
-        Self::scan(path, stream, intra_only)
+        Self::scan_with(path, stream, intra_only, options)
     }
 
     /// The index from the container's sample table, if it has a complete one.
-    pub fn from_container(path: &std::path::Path, stream: usize) -> Result<Option<FrameIndex>, ff::Error> {
+    pub fn from_container(path: &std::path::Path, stream: usize) -> crate::Result<Option<FrameIndex>> {
+        Self::from_container_with(path, stream, &InputOptions::default())
+    }
+
+    fn from_container_with(
+        path: &std::path::Path,
+        stream: usize,
+        options: &InputOptions,
+    ) -> crate::Result<Option<FrameIndex>> {
         let started = std::time::Instant::now();
-        let mut input = ff::format::input(path)?;
+        let mut input = crate::input::open(path, options)?;
         if ffi::input_is_stream_format(&input) {
             return Ok(None);
         }
@@ -92,26 +119,51 @@ impl FrameIndex {
         Ok(Some(FrameIndex {
             pts,
             keyframes,
-            time_base: (time_base.numerator(), time_base.denominator()),
+            time_base: Rational::from_ff(time_base).ok_or(crate::Error::Unsupported("zero time base".into()))?,
             missing_timestamps: 0,
+            leading_dropped: 0,
             numbering: Numbering::Timestamps,
             source: IndexSource::Container,
-            build_seconds: started.elapsed().as_secs_f64(),
+            build_time: started.elapsed(),
         }))
     }
 
     /// The index from one demux pass over the stream's packets.
-    pub fn scan(path: &std::path::Path, stream: usize, intra_only: bool) -> Result<FrameIndex, ff::Error> {
+    pub fn scan(path: &std::path::Path, stream: usize, intra_only: bool) -> crate::Result<FrameIndex> {
+        Self::scan_with(path, stream, intra_only, &InputOptions::default())
+    }
+
+    fn scan_with(
+        path: &std::path::Path,
+        stream: usize,
+        intra_only: bool,
+        options: &InputOptions,
+    ) -> crate::Result<FrameIndex> {
+        struct Entry {
+            pts: i64,
+            dts: i64,
+            pos: i64,
+            key: bool,
+        }
         let started = std::time::Instant::now();
-        let mut input = ff::format::input(path)?;
+        let mut input: MediaInput = crate::input::open(path, options)?;
         let time_base = input.stream(stream).ok_or(ff::Error::StreamNotFound)?.time_base();
-        let mut pts = Vec::new();
-        let mut keyframes = Vec::new();
+        let mut entries = Vec::new();
         let mut missing = 0u64;
         let mut last_dts: Option<i64> = None;
         let mut all_pts_equal_dts = true;
-        for (s, packet) in input.packets() {
-            if s.index() != stream || ffi::packet_is_discard(&packet) {
+        loop {
+            input.arm();
+            // A fresh packet per read: av_read_frame does not unref the packet it fills.
+            let mut packet = ff::Packet::empty();
+            match packet.read(&mut input) {
+                Ok(()) => {}
+                Err(ff::Error::Eof) => break,
+                // A damaged chunk of the container: skip it like the decoder will.
+                Err(ff::Error::InvalidData) => continue,
+                Err(e) => return Err(crate::input::map_err(e)),
+            }
+            if packet.stream() != stream || ffi::packet_is_discard(&packet) {
                 continue;
             }
             let dts = packet.dts();
@@ -130,15 +182,18 @@ impl FrameIndex {
             if packet.pts().is_some() && packet.pts() != dts {
                 all_pts_equal_dts = false;
             }
-            if packet.is_key() {
-                keyframes.push(Keyframe {
-                    pts: p,
-                    dts: dts.unwrap_or(p),
-                    pos: packet.position() as i64,
-                    decode_index: pts.len(),
-                });
+            entries.push(Entry { pts: p, dts: dts.unwrap_or(p), pos: packet.position() as i64, key: packet.is_key() });
+        }
+        // Nothing before the first keyframe (in decode order) can be decoded. If the demuxer
+        // flags no keyframe at all, keep everything and let the decode probe decide.
+        let leading = entries.iter().position(|e| e.key).unwrap_or(0);
+        let mut pts = Vec::with_capacity(entries.len() - leading);
+        let mut keyframes = Vec::new();
+        for e in &entries[leading..] {
+            if e.key {
+                keyframes.push(Keyframe { pts: e.pts, dts: e.dts, pos: e.pos, decode_index: pts.len() });
             }
-            pts.push(p);
+            pts.push(e.pts);
         }
         let numbering = if all_pts_equal_dts && !intra_only && pts.len() > 1 {
             Numbering::OutputOrder
@@ -151,12 +206,26 @@ impl FrameIndex {
         Ok(FrameIndex {
             pts,
             keyframes,
-            time_base: (time_base.numerator(), time_base.denominator()),
+            time_base: Rational::from_ff(time_base).ok_or(crate::Error::Unsupported("zero time base".into()))?,
             missing_timestamps: missing,
+            leading_dropped: leading,
             numbering,
             source: IndexSource::PacketScan,
-            build_seconds: started.elapsed().as_secs_f64(),
+            build_time: started.elapsed(),
         })
+    }
+
+    /// Drops frames presented before `pts` (pictures the decoder never outputs).
+    pub(crate) fn drop_before(&mut self, pts: i64) {
+        let cut = self.pts.partition_point(|&p| p < pts);
+        if cut == 0 {
+            return;
+        }
+        self.pts.drain(..cut);
+        // Keyframes before the first output picture stay: decoding from one of them is how the
+        // decoder reaches frame 0. Their decode_index is only used for output-order numbering,
+        // which this is never applied to.
+        self.leading_dropped += cut;
     }
 
     pub fn len(&self) -> usize {
@@ -199,8 +268,20 @@ impl FrameIndex {
         }
     }
 
-    pub fn seconds(&self, pts: i64) -> f64 {
-        let (n, d) = self.time_base;
-        (pts - self.pts.first().copied().unwrap_or(0)) as f64 * n as f64 / d as f64
+    /// The timestamp of frame `n`.
+    pub fn timestamp(&self, n: usize) -> Option<Timestamp> {
+        self.pts.get(n).map(|&p| Timestamp::new(p, self.time_base))
+    }
+
+    /// Exact seconds from the first frame to `pts`.
+    pub fn time_of(&self, pts: i64) -> Rational {
+        Rational::from_int(pts - self.pts.first().copied().unwrap_or(0)) * self.time_base
+    }
+
+    /// The frame shown at `time` seconds from the first frame.
+    pub fn frame_at(&self, time: Rational) -> usize {
+        let first = self.pts.first().copied().unwrap_or(0);
+        let ticks = time.checked_div(self.time_base).map(|t| t.mul_int_floor(1)).unwrap_or(0);
+        self.shown_at(first.saturating_add(ticks))
     }
 }

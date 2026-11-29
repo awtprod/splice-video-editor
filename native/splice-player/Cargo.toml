@@ -20,5 +20,9 @@ env_logger.workspace = true
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 cpal = "0.18"
 
+[features]
+# `--bench --zero-copy`: VAAPI frames imported as DMA-BUF textures (see splice-render).
+zero-copy = ["splice-render/zero-copy"]
+
 [lints]
 workspace = true

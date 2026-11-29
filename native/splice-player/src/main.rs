@@ -156,14 +156,16 @@ fn info(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         &args.file,
         &splice_media::VideoOptions { hw: args.hw.clone(), ..Default::default() },
     )?;
-    let audio = splice_media::AudioDecoder::open(&args.file, Some(dec.info().start_seconds)).ok();
+    let audio = splice_media::AudioDecoder::open(&args.file, Some(dec.info().start)).ok();
+    let ffmpeg = splice_media::library_info();
     let json = serde_json::json!({
         "video": dec.info(),
         "hardware": dec.hw_status(),
         "audio": audio.as_ref().map(|a| a.info()),
-        "index_seconds": dec.index().build_seconds,
+        "index_seconds": dec.index().build_time.as_secs_f64(),
         "numbering": dec.index().numbering,
-        "ffmpeg": splice_media::library_info(),
+        "ffmpeg": ffmpeg,
+        "ffmpeg_lgpl_violations": ffmpeg.lgpl_violations(),
     });
     println!("{}", serde_json::to_string_pretty(&json)?);
     Ok(())

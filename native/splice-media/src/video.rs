@@ -2,14 +2,20 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ffmpeg_next as ff;
 use serde::Serialize;
 
-use crate::color::{ColorInfo, RawColor};
-use crate::ffi::{self, HwApi, HwDevice};
-use crate::frame::{DecoderKind, Family, PixelLayout, Plane, VideoFrame, layout_of};
+use crate::color::{ColorInfo, ColorOverride, RawColor};
+use crate::ffi::{self, HwApi, HwDevice, RawStreamProps};
+use crate::frame::{
+    AlphaMode, ContentLight, DecoderKind, Family, FieldOrder, MasteringDisplay, Orientation, PixelLayout, Plane,
+    ScanType, VideoFrame, layout_of,
+};
 use crate::index::{FrameIndex, Numbering};
+use crate::input::{InputOptions, MediaInput};
+use crate::time::{Rational, Timestamp, rescale};
 use crate::{Error, Result};
 
 /// Which decoder to use.
@@ -45,39 +51,117 @@ impl HwPreference {
     }
 }
 
+/// Most frame threads one decoder gets by default.
+pub const DEFAULT_MAX_THREADS: usize = 8;
+
 /// Options for opening a video decoder.
 #[derive(Clone, Debug, Default)]
 pub struct VideoOptions {
     pub hw: HwPreference,
-    /// Decoder threads (0: FFmpeg picks).
-    pub threads: usize,
-    /// Keep hardware frames on the GPU side for DMA-BUF export instead of downloading them.
-    pub keep_hw_frames: bool,
+    /// Software decoder frame threads. `None` uses [`VideoOptions::default_threads`]. Hardware
+    /// decoders always run one thread.
+    ///
+    /// **Budget.** Each frame thread holds its own decode state and reference pictures, so
+    /// memory grows with threads × decoders: 24 decoders of 720p H.264 peaked at 1.97 GB with
+    /// FFmpeg's automatic count (one thread per core each) and 0.55 GB with 2 threads each. A
+    /// timeline that runs several decoders at once should split the machine between them with
+    /// [`VideoOptions::threads_for`] (cores ÷ decoders, at least 1, at most
+    /// [`DEFAULT_MAX_THREADS`]) until a shared decode pool exists.
+    pub threads: Option<usize>,
+    /// Per-source colour override (see [`ColorOverride`]).
+    pub color: ColorOverride,
+    /// How the file is opened (protocols, I/O deadline).
+    pub input: InputOptions,
 }
 
-/// Static facts about the video stream.
+impl VideoOptions {
+    /// Threads for one decoder on its own: the core count, at most [`DEFAULT_MAX_THREADS`].
+    pub fn default_threads() -> usize {
+        Self::threads_for(1)
+    }
+
+    /// Threads per decoder when `decoders` decoders share the machine.
+    pub fn threads_for(decoders: usize) -> usize {
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+        (cores / decoders.max(1)).clamp(1, DEFAULT_MAX_THREADS)
+    }
+
+    fn thread_count(&self) -> usize {
+        self.threads.unwrap_or_else(Self::default_threads).max(1)
+    }
+}
+
+/// A start timecode from the stream or container.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Timecode {
+    /// As stored, e.g. "01:00:00:00" (";" before the frames for drop-frame).
+    pub text: String,
+    pub hours: u32,
+    pub minutes: u32,
+    pub seconds: u32,
+    pub frames: u32,
+    pub drop_frame: bool,
+    /// Where it came from: "stream" (the video stream's metadata, which MOV fills from its
+    /// tmcd track), "tmcd" (a separate timecode track), or "container" (MXF and others).
+    pub source: &'static str,
+}
+
+impl Timecode {
+    pub fn parse(text: &str, source: &'static str) -> Option<Timecode> {
+        let drop_frame = text.contains(';') || text.matches('.').count() == 1;
+        let parts: Vec<u32> = text.split([':', ';', '.']).map(|p| p.trim().parse().ok()).collect::<Option<_>>()?;
+        let [hours, minutes, seconds, frames] = parts[..] else { return None };
+        (minutes < 60 && seconds < 60).then(|| Timecode {
+            text: text.to_string(),
+            hours,
+            minutes,
+            seconds,
+            frames,
+            drop_frame,
+            source,
+        })
+    }
+}
+
+/// Facts about the video stream.
 #[derive(Clone, Debug, Serialize)]
 pub struct VideoInfo {
     pub stream_index: usize,
     pub codec: String,
     pub profile: String,
+    /// Size of the last decoded frame (the stream's declared size until one is decoded). A
+    /// stream may change size or format mid-way; [`VideoInfo::format_changes`] counts it.
     pub width: u32,
     pub height: u32,
-    /// Average frame rate (numerator, denominator).
-    pub frame_rate: (i32, i32),
-    pub time_base: (i32, i32),
-    /// First shown frame's pts.
-    pub start_pts: i64,
+    /// FFmpeg pixel format of the last decoded frame (the declared one until one is decoded).
+    pub pix_fmt: String,
+    /// How often a decoded frame's size or pixel format differed from the previous one.
+    pub format_changes: u32,
+    /// Average frame rate, if the container knows it.
+    pub frame_rate: Option<Rational>,
+    pub time_base: Rational,
+    /// The first shown frame's timestamp: the timeline origin to pass to
+    /// [`crate::AudioDecoder::open`].
+    pub start: Timestamp,
     /// Seconds from the container's start time to the first shown frame.
-    pub start_offset: f64,
-    /// The first shown frame's time on the container clock (seconds): the timeline origin
-    /// to pass to [`crate::AudioDecoder::open`].
-    pub start_seconds: f64,
+    pub start_offset: Rational,
     pub frame_count: usize,
     pub keyframe_count: usize,
-    /// FFmpeg pixel format the software decoder reports.
-    pub pix_fmt: String,
     pub intra_only: bool,
+    /// Pixel aspect ratio the stream declares (frames carry their own).
+    pub sample_aspect_ratio: Option<Rational>,
+    pub orientation: Orientation,
+    /// Field order the stream declares, `None` if progressive or unknown (frames carry their
+    /// own [`ScanType`]).
+    pub field_order: Option<FieldOrder>,
+    /// The decoder outputs single fields (field-coded HEVC): every "frame" is one field at half
+    /// height, and `frame_count`/`frame_rate` count fields.
+    pub field_coded: bool,
+    pub mastering_display: Option<MasteringDisplay>,
+    pub content_light: Option<ContentLight>,
+    pub timecode: Option<Timecode>,
+    /// Software decoder threads in use (1 for hardware).
+    pub threads: usize,
 }
 
 /// Why a decoder fell back to software.
@@ -85,25 +169,38 @@ pub struct VideoInfo {
 pub struct HwStatus {
     pub active: Option<HwApi>,
     pub attempts: Vec<String>,
+    /// Seeks the hardware decoder failed and software completed.
+    pub software_seeks: u32,
 }
+
+/// Consecutive per-frame errors after which decoding gives up.
+const MAX_CONSECUTIVE_ERRORS: u32 = 64;
 
 pub struct VideoDecoder {
     path: PathBuf,
-    input: ff::format::context::Input,
+    input: MediaInput,
+    input_options: InputOptions,
     stream: usize,
     decoder: ff::decoder::Video,
+    /// The hardware decoder, parked while a software decoder completes a seek it failed.
+    parked_hw: Option<ff::decoder::Video>,
     index: Arc<FrameIndex>,
     info: VideoInfo,
+    stream_props: RawStreamProps,
+    color_override: ColorOverride,
+    threads: usize,
     hw: Option<HwDevice>,
     hw_status: HwStatus,
-    keep_hw: bool,
     stream_format: bool,
     eof_sent: bool,
     finished: bool,
-    queued: std::collections::VecDeque<ff::frame::Video>,
+    consecutive_errors: u32,
     scaler: Option<(ff::format::Pixel, u32, u32, ffi::Scaler)>,
     /// Output-order numbering: the number of the next frame the decoder outputs.
     next_output: u64,
+    last_format: Option<(u32, u32, String)>,
+    /// Test hook: fail this many upcoming hardware decodes as the driver would.
+    inject_hw_errors: u32,
     /// Statistics of the last seek.
     pub last_seek: SeekStats,
 }
@@ -112,7 +209,11 @@ pub struct VideoDecoder {
 pub struct SeekStats {
     pub attempts: u32,
     pub frames_decoded: u32,
-    pub seconds: f64,
+    /// Per-frame decode errors met (and decoded past) during the seek.
+    pub errors: u32,
+    pub elapsed: Duration,
+    /// The hardware decoder failed and software completed this seek.
+    pub software_fallback: bool,
 }
 
 fn open_decoder(
@@ -133,7 +234,7 @@ fn open_decoder(
     // back surfaces whose decode was abandoned ("Failed to sync surface" on Intel VAAPI).
     ctx.set_threading(ff::codec::threading::Config {
         kind: ff::codec::threading::Type::Frame,
-        count: if hw.is_some() { 1 } else { threads },
+        count: if hw.is_some() { 1 } else { threads.max(1) },
     });
     // Packet timestamps are in the stream time base. FFmpeg 8.1 decoders drop frame timestamps
     // unless pkt_timebase says what they are in.
@@ -143,39 +244,121 @@ fn open_decoder(
     Ok(decoder.video()?)
 }
 
+/// What the first picture the decoder outputs looks like.
+struct Probe {
+    pts: Option<i64>,
+    interlaced: bool,
+}
+
+/// Decodes from the start until the first picture comes out (software, one thread), to find
+/// which leading packets the decoder drops. Gives up after `MAX_PACKETS`.
+fn probe_first_picture(path: &Path, stream: usize, options: &InputOptions) -> Result<Option<Probe>> {
+    const MAX_PACKETS: usize = 2048;
+    let mut input = crate::input::open(path, options)?;
+    let mut decoder = open_decoder(&input, stream, None, 1)?;
+    let mut sent = 0;
+    let mut eof = false;
+    loop {
+        let mut frame = ff::frame::Video::empty();
+        match decoder.receive_frame(&mut frame) {
+            Ok(()) => {
+                let props = ffi::frame_props(&frame);
+                return Ok(Some(Probe { pts: frame.timestamp().or(frame.pts()), interlaced: props.interlaced }));
+            }
+            Err(ff::Error::Eof) => return Ok(None),
+            Err(ff::Error::Other { errno }) if errno == ff::ffi::EAGAIN => {}
+            Err(_) => {}
+        }
+        if eof || sent >= MAX_PACKETS {
+            return Ok(None);
+        }
+        input.arm();
+        let mut packet = ff::Packet::empty();
+        match packet.read(&mut input) {
+            Ok(()) if packet.stream() == stream => {
+                sent += 1;
+                let _ = decoder.send_packet(&packet);
+            }
+            Ok(()) | Err(ff::Error::InvalidData) => {}
+            Err(ff::Error::Eof) => {
+                let _ = decoder.send_eof();
+                eof = true;
+            }
+            Err(e) => return Err(crate::input::map_err(e)),
+        }
+    }
+}
+
+fn timecode_of(input: &ff::format::context::Input, stream: usize) -> Option<Timecode> {
+    let tag = |m: ff::DictionaryRef<'_>| m.get("timecode").map(str::to_string);
+    if let Some(t) = input.stream(stream).and_then(|s| tag(s.metadata())) {
+        return Timecode::parse(&t, "stream");
+    }
+    for s in input.streams() {
+        if s.parameters().medium() == ff::media::Type::Data
+            && let Some(t) = tag(s.metadata())
+        {
+            return Timecode::parse(&t, "tmcd");
+        }
+    }
+    tag(input.metadata()).and_then(|t| Timecode::parse(&t, "container"))
+}
+
+fn is_field_codec(id: ff::codec::Id) -> bool {
+    // FFmpeg's HEVC and VVC decoders output one picture per field for field-coded streams.
+    matches!(id, ff::codec::Id::HEVC | ff::codec::Id::VVC)
+}
+
 impl VideoDecoder {
     pub fn open(path: impl AsRef<Path>, options: &VideoOptions) -> Result<VideoDecoder> {
         crate::init();
         let path = path.as_ref().to_path_buf();
-        let input = ff::format::input(&path)?;
+        let input = crate::input::open(&path, &options.input)?;
         let st = input.streams().best(ff::media::Type::Video).ok_or(Error::NoVideo)?;
         let stream = st.index();
-        let intra_only = ffi::codec_intra_only(st.parameters().id());
-        let index = Arc::new(FrameIndex::build(&path, stream, intra_only)?);
+        let codec_id = st.parameters().id();
+        let intra_only = ffi::codec_intra_only(codec_id);
+        let mut index = FrameIndex::build(&path, stream, intra_only, &options.input)?;
+        let mut field_coded = false;
+        if !intra_only && index.numbering == Numbering::Timestamps {
+            // Frame 0 is the first picture the decoder outputs: drop leading pictures it skips
+            // (a stream cut mid-GOP, open-GOP pictures referencing a GOP that is not there).
+            if let Some(probe) = probe_first_picture(&path, stream, &options.input)? {
+                if let Some(pts) = probe.pts {
+                    index.drop_before(pts);
+                }
+                field_coded = probe.interlaced && is_field_codec(codec_id);
+            }
+        }
         if index.is_empty() {
             return Err(Error::NoVideo);
         }
-        Self::open_with_index(path, input, stream, index, options)
+        let mut dec = Self::open_with_index(path, input, stream, Arc::new(index), options)?;
+        dec.info.field_coded = field_coded;
+        Ok(dec)
     }
 
     /// Opens another decoder on the same file reusing an index (no demux pass).
     pub fn reopen(&self, options: &VideoOptions) -> Result<VideoDecoder> {
-        let input = ff::format::input(&self.path)?;
-        Self::open_with_index(self.path.clone(), input, self.stream, self.index.clone(), options)
+        let input = crate::input::open(&self.path, &options.input)?;
+        let mut dec = Self::open_with_index(self.path.clone(), input, self.stream, self.index.clone(), options)?;
+        dec.info.field_coded = self.info.field_coded;
+        Ok(dec)
     }
 
     fn open_with_index(
         path: PathBuf,
-        input: ff::format::context::Input,
+        input: MediaInput,
         stream: usize,
         index: Arc<FrameIndex>,
         options: &VideoOptions,
     ) -> Result<VideoDecoder> {
+        let threads = options.thread_count();
         let mut attempts = Vec::new();
         let mut chosen = None;
         for (api, device) in options.hw.candidates() {
             match HwDevice::open(api, device.as_deref()) {
-                Ok(dev) => match open_decoder(&input, stream, Some(&dev), options.threads) {
+                Ok(dev) => match open_decoder(&input, stream, Some(&dev), threads) {
                     Ok(d) => {
                         attempts.push(format!("{api:?}: opened"));
                         chosen = Some((d, dev));
@@ -188,51 +371,73 @@ impl VideoDecoder {
         }
         let (decoder, hw) = match chosen {
             Some((d, dev)) => (d, Some(dev)),
-            None => (open_decoder(&input, stream, None, options.threads)?, None),
+            None => (open_decoder(&input, stream, None, threads)?, None),
         };
         let st = input.stream(stream).ok_or(Error::NoVideo)?;
-        let tb = st.time_base();
+        let tb = index.time_base;
         let codec_name = decoder.codec().map(|c| c.name().to_string()).unwrap_or_default();
         let intra_only = ffi::codec_intra_only(decoder.id());
-        let rate = st.avg_frame_rate();
-        let container_start = ffi::input_start_time(&input);
-        let start_pts = index.pts[0];
-        let start_secs = start_pts as f64 * tb.numerator() as f64 / tb.denominator() as f64;
-        let container_secs = container_start.map_or(0.0, |t| t as f64 / ff::ffi::AV_TIME_BASE as f64);
+        let frame_rate = Rational::from_ff(st.avg_frame_rate()).filter(|r| r.num > 0);
+        let start = Timestamp::new(index.pts[0], tb);
+        let container_start = ffi::input_start_time(&input)
+            .map(|t| Timestamp::new(t, Rational { num: 1, den: ff::ffi::AV_TIME_BASE as i64 }));
+        let start_offset = container_start.map_or(start.time(), |c| start.since(c));
+        let props = ffi::stream_props(&input, stream);
+        let field_order = match props.field_order {
+            2 | 4 => Some(FieldOrder::TopFirst),
+            3 | 5 => Some(FieldOrder::BottomFirst),
+            _ => None,
+        };
+        let sar =
+            Rational::new(props.sample_aspect_ratio.0 as i64, props.sample_aspect_ratio.1 as i64).filter(|r| r.num > 0);
         let info = VideoInfo {
             stream_index: stream,
             codec: codec_name,
             profile: format!("{:?}", decoder.profile()),
             width: decoder.width(),
             height: decoder.height(),
-            frame_rate: (rate.numerator(), rate.denominator()),
-            time_base: (tb.numerator(), tb.denominator()),
-            start_pts,
-            start_offset: start_secs - container_secs,
-            start_seconds: start_secs,
+            pix_fmt: format!("{:?}", decoder.format()),
+            format_changes: 0,
+            frame_rate,
+            time_base: tb,
+            start,
+            start_offset,
             frame_count: index.len(),
             keyframe_count: index.keyframes.len(),
-            pix_fmt: format!("{:?}", decoder.format()),
             intra_only,
+            sample_aspect_ratio: sar,
+            orientation: props.display_matrix.as_ref().map(ffi::orientation).unwrap_or_default(),
+            field_order,
+            field_coded: false,
+            mastering_display: props.mastering,
+            content_light: props.content_light,
+            timecode: timecode_of(&input, stream),
+            threads: if hw.is_some() { 1 } else { threads },
         };
-        let hw_status = HwStatus { active: hw.as_ref().map(|h| h.api), attempts };
+        let hw_status = HwStatus { active: hw.as_ref().map(|h| h.api), attempts, software_seeks: 0 };
         let stream_format = ffi::input_is_stream_format(&input);
         Ok(VideoDecoder {
             path,
             input,
+            input_options: options.input.clone(),
             stream,
             decoder,
+            parked_hw: None,
             index,
             info,
+            stream_props: props,
+            color_override: options.color,
+            threads,
             hw,
             hw_status,
-            keep_hw: options.keep_hw_frames,
             stream_format,
             eof_sent: false,
             finished: false,
-            queued: Default::default(),
+            consecutive_errors: 0,
             scaler: None,
             next_output: 0,
+            last_format: None,
+            inject_hw_errors: 0,
             last_seek: SeekStats::default(),
         })
     }
@@ -253,34 +458,54 @@ impl VideoDecoder {
         &self.path
     }
 
-    /// Decodes the next FFmpeg frame in presentation order, or `None` at the end.
+    /// Test hook: make the next `n` hardware decode results fail with `EIO`, as Intel's VAAPI
+    /// driver does after "Failed to sync surface". No effect on a software decoder.
+    #[doc(hidden)]
+    pub fn inject_hardware_errors(&mut self, n: u32) {
+        self.inject_hw_errors = n;
+    }
+
+    fn hardware_active(&self) -> bool {
+        self.hw.is_some() && self.parked_hw.is_none()
+    }
+
+    /// Decodes the next FFmpeg frame in presentation order, or `None` at the end. Per-frame
+    /// failures come back as [`Error::Decode`]; the next call continues after them.
     fn next_raw(&mut self) -> Result<Option<ff::frame::Video>> {
-        if let Some(f) = self.queued.pop_front() {
-            return Ok(Some(f));
-        }
         loop {
             let mut frame = ff::frame::Video::empty();
             match self.decoder.receive_frame(&mut frame) {
-                Ok(()) => return Ok(Some(frame)),
+                Ok(()) => {
+                    if self.inject_hw_errors > 0 && self.hardware_active() {
+                        self.inject_hw_errors -= 1;
+                        return Err(Error::Decode(ff::Error::from(ff::ffi::AVERROR(ff::ffi::EIO))));
+                    }
+                    return Ok(Some(frame));
+                }
                 Err(ff::Error::Eof) => {
                     self.finished = true;
                     return Ok(None);
                 }
                 Err(ff::Error::Other { errno }) if errno == ff::ffi::EAGAIN => {}
-                Err(e) => return Err(e.into()),
+                Err(e) => return Err(Error::Decode(e)),
             }
             if self.eof_sent {
                 self.finished = true;
                 return Ok(None);
             }
-            // Feed one packet of our stream.
-            let mut packet = ff::Packet::empty();
+            // Feed one packet of our stream. A fresh packet per read: av_read_frame does not
+            // unref the packet it fills, so reusing one would leak every skipped packet.
             loop {
+                self.input.arm();
+                let mut packet = ff::Packet::empty();
                 match packet.read(&mut self.input) {
                     Ok(()) => {
                         if packet.stream() == self.stream {
-                            self.decoder.send_packet(&packet)?;
-                            break;
+                            match self.decoder.send_packet(&packet) {
+                                Ok(()) => break,
+                                Err(ff::Error::Eof) => break,
+                                Err(e) => return Err(Error::Decode(e)),
+                            }
                         }
                     }
                     Err(ff::Error::Eof) => {
@@ -288,7 +513,9 @@ impl VideoDecoder {
                         self.eof_sent = true;
                         break;
                     }
-                    Err(e) => return Err(e.into()),
+                    // A damaged chunk of the container; the demuxer resyncs on the next read.
+                    Err(ff::Error::InvalidData) => return Err(Error::Decode(ff::Error::InvalidData)),
+                    Err(e) => return Err(crate::input::map_err(e)),
                 }
             }
         }
@@ -303,6 +530,10 @@ impl VideoDecoder {
         match self.index.numbering {
             Numbering::Timestamps => {
                 let pts = Self::frame_pts(frame)?;
+                if pts < self.index.pts[0] {
+                    // A leading picture before frame 0 (not numbered).
+                    return None;
+                }
                 Some((self.index.shown_at(pts) as u64, pts))
             }
             Numbering::OutputOrder => {
@@ -314,12 +545,34 @@ impl VideoDecoder {
         }
     }
 
-    /// The next frame in presentation order.
+    fn count_error(&mut self, e: Error) -> Error {
+        if e.is_fatal() {
+            return e;
+        }
+        self.consecutive_errors += 1;
+        if self.consecutive_errors > MAX_CONSECUTIVE_ERRORS {
+            return Error::TooManyErrors(self.consecutive_errors);
+        }
+        e
+    }
+
+    /// The next frame in presentation order, `None` at the end. A per-frame error
+    /// (`!e.is_fatal()`) loses only that frame: call again to continue.
     pub fn next_frame(&mut self) -> Result<Option<VideoFrame>> {
         loop {
-            let Some(f) = self.next_raw()? else { return Ok(None) };
+            let f = match self.next_raw() {
+                Ok(Some(f)) => f,
+                Ok(None) => return Ok(None),
+                Err(e) => return Err(self.count_error(e)),
+            };
             if let Some((n, pts)) = self.number_frame(&f) {
-                return Ok(Some(self.convert(f, n, pts)?));
+                return match self.convert(f, n, pts) {
+                    Ok(frame) => {
+                        self.consecutive_errors = 0;
+                        Ok(Some(frame))
+                    }
+                    Err(e) => Err(self.count_error(e)),
+                };
             }
         }
     }
@@ -346,7 +599,8 @@ impl VideoDecoder {
                     false,
                     false,
                     f.height(),
-                );
+                )
+                .with_override(&self.color_override);
                 Ok(Some((ffi::map_dmabuf(&f)?, n, color)))
             }
             None => Ok(None),
@@ -355,14 +609,15 @@ impl VideoDecoder {
 
     fn reset_decoder(&mut self) {
         self.decoder.flush();
-        self.queued.clear();
         self.eof_sent = false;
         self.finished = false;
+        self.consecutive_errors = 0;
     }
 
     fn seek_to_keyframe(&mut self, k: usize) -> Result<()> {
         let kf = self.index.keyframes[k];
         self.next_output = kf.decode_index as u64;
+        self.input.arm();
         if self.stream_format && kf.pos >= 0 {
             // MPEG-TS/PS seek by timestamp lands on the keyframe after the byte position the
             // timestamp maps to (up to a whole GOP late), so seek by byte position instead.
@@ -375,37 +630,98 @@ impl VideoDecoder {
     }
 
     fn rewind(&mut self) -> Result<()> {
+        self.input.arm();
         if ffi::seek_stream(&mut self.input, self.stream, i64::MIN / 2, ffi::SEEK_BACKWARD).is_err() {
-            self.input = ff::format::input(&self.path)?;
+            self.input = crate::input::open(&self.path, &self.input_options)?;
         }
         self.reset_decoder();
         self.next_output = 0;
         Ok(())
     }
 
+    /// Puts the hardware decoder back after a software-completed seek.
+    fn restore_hardware(&mut self) {
+        if let Some(hw) = self.parked_hw.take() {
+            self.decoder = hw;
+        }
+    }
+
+    /// Swaps in a software decoder until the next seek.
+    fn use_software(&mut self) -> Result<()> {
+        if self.parked_hw.is_some() {
+            return Ok(());
+        }
+        let sw = open_decoder(&self.input, self.stream, None, self.threads)?;
+        self.parked_hw = Some(std::mem::replace(&mut self.decoder, sw));
+        Ok(())
+    }
+
     /// Positions the decoder so that the next frame returned is exactly frame `n`, and
     /// returns it.
+    ///
+    /// With a hardware decoder, a decode error during the seek (Intel VAAPI's "Failed to sync
+    /// surface" on long-GOP HEVC, say) is retried from an earlier keyframe, and if that fails
+    /// too the seek is completed by a software decoder, which then serves the frames after it
+    /// until the next seek. A seek never fails because of the hardware path.
     pub fn seek_frame(&mut self, n: u64) -> Result<VideoFrame> {
-        let started = std::time::Instant::now();
+        let started = Instant::now();
+        self.restore_hardware();
+        let mut stats = SeekStats::default();
+        let result = match self.seek_exact(n, 0, &mut stats) {
+            Err(e) if self.hw.is_some() && !matches!(e, Error::OutOfRange(_) | Error::TimedOut) => {
+                log::warn!("hardware decode failed seeking to frame {n} ({e}); retrying from an earlier keyframe");
+                match self.seek_exact(n, 2, &mut stats) {
+                    Err(e) => {
+                        log::warn!("hardware decode failed again ({e}); completing the seek in software");
+                        self.use_software()?;
+                        stats.software_fallback = true;
+                        self.hw_status.software_seeks += 1;
+                        self.seek_exact(n, 0, &mut stats)
+                    }
+                    ok => ok,
+                }
+            }
+            other => other,
+        };
+        stats.elapsed = started.elapsed();
+        self.last_seek = stats;
+        result
+    }
+
+    /// One seek strategy: from the keyframe before `n` (stepped back `extra` keyframes more),
+    /// backing off further while the decoder lands after the target. With an active hardware
+    /// decoder any decode error fails the attempt; in software, frames that fail to decode
+    /// before the target are decoded past.
+    fn seek_exact(&mut self, n: u64, extra: usize, stats: &mut SeekStats) -> Result<VideoFrame> {
         let target = *self.index.pts.get(n as usize).ok_or(Error::OutOfRange(n))?;
         let mut k = match self.index.numbering {
             Numbering::Timestamps => self.index.keyframe_before(target),
             Numbering::OutputOrder => self.index.keyframe_before_number(n as usize),
-        };
-        let mut stats = SeekStats::default();
+        }
+        .map(|k| k.saturating_sub(extra));
+        let mut attempts = 0u32;
         loop {
+            attempts += 1;
             stats.attempts += 1;
             match k {
                 Some(i) => self.seek_to_keyframe(i)?,
                 None => self.rewind()?,
             }
+            let mut errors = 0;
             loop {
-                let Some(frame) = self.next_raw()? else { break };
+                let frame = match self.next_raw() {
+                    Ok(Some(f)) => f,
+                    Ok(None) => break,
+                    Err(e) if !e.is_fatal() && !self.hardware_active() && errors < MAX_CONSECUTIVE_ERRORS => {
+                        errors += 1;
+                        stats.errors += 1;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
                 stats.frames_decoded += 1;
                 let Some((number, pts)) = self.number_frame(&frame) else { continue };
                 if number == n && pts == target {
-                    stats.seconds = started.elapsed().as_secs_f64();
-                    self.last_seek = stats;
                     return self.convert(frame, number, pts);
                 }
                 if pts > target {
@@ -416,33 +732,43 @@ impl VideoDecoder {
             }
             k = match k {
                 // Step back twice as far each time (by keyframes).
-                Some(i) if i > 0 && stats.attempts < 12 => {
-                    Some(i.saturating_sub(1usize << (stats.attempts - 1).min(10)))
-                }
+                Some(i) if i > 0 && attempts < 12 => Some(i.saturating_sub(1usize << (attempts - 1).min(10))),
                 Some(_) => None,
                 None => return Err(Error::SeekFailed(n)),
             };
         }
     }
 
-    /// Seeks to the frame shown at `seconds` from the first frame.
-    pub fn seek_seconds(&mut self, seconds: f64) -> Result<VideoFrame> {
-        let (num, den) = self.index.time_base;
-        let pts = self.index.pts[0] + (seconds * den as f64 / num as f64).round() as i64;
-        let n = self.index.shown_at(pts);
+    /// Seeks to the frame shown at `time` seconds from the first frame.
+    pub fn seek_time(&mut self, time: Rational) -> Result<VideoFrame> {
+        let n = self.index.frame_at(time);
         self.seek_frame(n as u64)
+    }
+
+    /// Display duration of frame `n` with pts `pts`, in time-base units.
+    fn duration_of(&self, n: u64, pts: i64, decoder_duration: i64) -> i64 {
+        if let Some(next) = self.index.pts.get(n as usize + 1) {
+            return next - pts;
+        }
+        if decoder_duration > 0 {
+            return decoder_duration;
+        }
+        match self.info.frame_rate.and_then(|r| r.recip()) {
+            Some(period) => rescale(1, period, self.index.time_base).max(1),
+            None => 1,
+        }
     }
 
     fn convert(&mut self, frame: ff::frame::Video, frame_number: u64, pts: i64) -> Result<VideoFrame> {
         let props = ffi::frame_props(&frame);
         let (frame, decoder) = if props.has_hw_frames {
             let api = self.hw.as_ref().map(|h| h.api).unwrap_or(HwApi::Vaapi);
-            (ffi::download_hw_frame(&frame)?, DecoderKind::Hardware(api))
+            (ffi::download_hw_frame(&frame).map_err(Error::Decode)?, DecoderKind::Hardware(api))
         } else {
             (frame, DecoderKind::Software)
         };
-        let _ = self.keep_hw;
-        let format = ffi::pixel_from_raw(ffi::frame_format_raw(&frame));
+        let raw_format = ffi::frame_format_raw(&frame);
+        let format = ffi::pixel_from_raw(raw_format).ok_or(Error::UnsupportedPixelFormat(raw_format))?;
         let decoded_format = ffi::pix_fmt_desc(format).map(|d| d.name).unwrap_or_default();
         let jpeg = decoded_format.starts_with("yuvj");
         let (frame, layout) = match layout_of(format) {
@@ -460,19 +786,56 @@ impl VideoDecoder {
             layout.family == Family::Rgb,
             jpeg,
             frame.height(),
-        );
+        )
+        .with_override(&self.color_override);
         let planes = copy_planes(&frame, &layout);
+        let (width, height) = (frame.width(), frame.height());
+        // Track the stream's current format: a mid-stream change shows in `info()`.
+        let this = (width, height, decoded_format.clone());
+        if self.last_format.as_ref().is_some_and(|last| *last != this) {
+            self.info.format_changes += 1;
+        }
+        self.info.width = width;
+        self.info.height = height;
+        self.info.pix_fmt = decoded_format.clone();
+        self.last_format = Some(this);
+        let sample_aspect_ratio = Rational::new(props.sample_aspect_ratio.0 as i64, props.sample_aspect_ratio.1 as i64)
+            .filter(|r| r.num > 0)
+            .or(self.info.sample_aspect_ratio);
+        let orientation = props.display_matrix.as_ref().map(ffi::orientation).unwrap_or(self.info.orientation);
+        let scan = if !props.interlaced {
+            ScanType::Progressive
+        } else if is_field_codec(self.decoder.id()) {
+            ScanType::Field { top: props.top_field_first }
+        } else if props.top_field_first {
+            ScanType::Interlaced(FieldOrder::TopFirst)
+        } else {
+            ScanType::Interlaced(FieldOrder::BottomFirst)
+        };
+        let alpha = match (layout.has_alpha, props.alpha_mode) {
+            (false, _) => AlphaMode::None,
+            (true, 1) => AlphaMode::Premultiplied,
+            (true, _) => AlphaMode::Straight,
+        };
         Ok(VideoFrame {
-            width: frame.width(),
-            height: frame.height(),
+            width,
+            height,
             layout,
             planes,
             color,
             pts,
-            time: self.index.seconds(pts),
+            time_base: self.index.time_base,
+            time: self.index.time_of(pts),
+            duration: self.duration_of(frame_number, pts, props.duration),
             frame_number,
             decoder,
             decoded_format,
+            sample_aspect_ratio,
+            orientation,
+            scan,
+            alpha,
+            mastering_display: props.mastering.or(self.stream_props.mastering),
+            content_light: props.content_light.or(self.stream_props.content_light),
         })
     }
 
@@ -512,7 +875,7 @@ impl VideoDecoder {
         }
         let mut out = ff::frame::Video::empty();
         if let Some((_, _, _, ctx)) = self.scaler.as_mut() {
-            ctx.0.run(&frame, &mut out)?;
+            ctx.0.run(&frame, &mut out).map_err(Error::Decode)?;
         }
         out.set_color_space(frame.color_space());
         out.set_color_range(frame.color_range());
@@ -533,13 +896,29 @@ fn copy_planes(frame: &ff::frame::Video, layout: &PixelLayout) -> Vec<Plane> {
             let pw = w.div_ceil(1 << pl.log2_w);
             let ph = h.div_ceil(1 << pl.log2_h);
             let row_bytes = pw as usize * pl.channels as usize * pl.bytes_per_sample as usize;
-            let stride = frame.stride(i);
-            let src = frame.data(i);
-            let mut data = Vec::with_capacity(row_bytes * ph as usize);
-            for y in 0..ph as usize {
-                data.extend_from_slice(&src[y * stride..y * stride + row_bytes]);
-            }
+            let data = ffi::copy_plane_rows(frame, i, row_bytes, ph as usize);
             Plane { data, width: pw, height: ph, row_bytes }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timecodes_parse() {
+        let t = Timecode::parse("01:02:03:04", "stream").unwrap();
+        assert_eq!((t.hours, t.minutes, t.seconds, t.frames, t.drop_frame), (1, 2, 3, 4, false));
+        assert!(Timecode::parse("00:59:59;29", "container").unwrap().drop_frame);
+        assert!(Timecode::parse("garbage", "stream").is_none());
+        assert!(Timecode::parse("00:61:00:00", "stream").is_none());
+    }
+
+    #[test]
+    fn thread_budget() {
+        assert!(VideoOptions::default_threads() >= 1 && VideoOptions::default_threads() <= DEFAULT_MAX_THREADS);
+        assert_eq!(VideoOptions::threads_for(10_000), 1);
+        assert_eq!(VideoOptions { threads: Some(0), ..Default::default() }.thread_count(), 1);
+    }
 }
