@@ -88,6 +88,7 @@ async function main() {
     await page.evaluate(() => SpliceSession.ready)
     assert.equal(await page.evaluate(() => SpliceAuth.ready), true, 'a reload of the desktop window lost the session')
     assert.equal(await page.evaluate(() => fetch('/api/ingest/settings').then(response => response.status)), 200)
+    await page.evaluate(() => { window.showSaveFilePicker = undefined })  // the reload dropped it (saves download)
     console.log('The desktop window keeps its session across a reload, from sessionStorage only.')
   } catch (error) {
     await app.close()
