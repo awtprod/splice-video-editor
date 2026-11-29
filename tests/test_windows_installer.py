@@ -724,8 +724,9 @@ class ProxyQueueProcesses(unittest.TestCase):
         with mock.patch.object(proxy_jobs, 'os', _windows_os(self.ROOT_DIR)), \
              mock.patch('media_proxy.proxy_plan', return_value=plan), \
              mock.patch.object(proxy_jobs, '_Staging', return_value=staging), \
+             mock.patch.object(proxy_jobs.shutil, 'disk_usage', return_value=types.SimpleNamespace(free=1 << 60)), \
              mock.patch.object(proxy_jobs.splice_platform, 'popen', side_effect=popen):
-            with self.assertRaises(OSError):
+            with self.assertRaisesRegex(OSError, 'stop here'):
                 queue._launch({'id': 'x', 'src': '/media/x/a.mov'})
         command, options = started[0]
         self.assertEqual(command[2:4], [str(ROOT / 'proxy_worker.py'), '99'])
