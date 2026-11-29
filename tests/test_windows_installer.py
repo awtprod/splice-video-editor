@@ -687,9 +687,11 @@ class TaskkillBranches(unittest.TestCase):
         fake.name = 'posix'
         fake.killpg = killpg = mock.Mock()
         fake._exit = exited = mock.Mock()
-        with mock.patch.object(export_jobs, 'os', fake):
+        # The POSIX branch, also on Windows CI (whose signal module has no SIGKILL).
+        with mock.patch.object(export_jobs, 'os', fake), \
+             mock.patch.object(export_jobs, 'signal', types.SimpleNamespace(SIGKILL=9)):
             export_jobs._tell(connection, ('done', {}))
-        killpg.assert_called_once_with(0, export_jobs.signal.SIGKILL)
+        killpg.assert_called_once_with(0, 9)
         exited.assert_called_once_with(1)
 
     def test_export_cancel_path_keeps_the_windows_tree_kill(self):
