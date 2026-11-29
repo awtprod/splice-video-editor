@@ -1,0 +1,27 @@
+[package]
+name = "splice-player"
+description = "Proof-of-concept player: professional formats decoded in-process into a wgpu window, with sound."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+splice-media.workspace = true
+splice-render.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+png.workspace = true
+half.workspace = true
+log.workspace = true
+env_logger.workspace = true
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
+cpal = "0.18"
+
+[dev-dependencies]
+splice-testmedia.workspace = true
+
+[lints]
+workspace = true
