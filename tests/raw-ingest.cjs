@@ -208,20 +208,14 @@ async function main() {
     // 4. Undo onto cancelled settings: 2.5 decodes, 2.6 replaces it mid-decode (2.5 cancelled), undo.
     await page.locator('[data-raw-panel]').waitFor();
     await setExposure(2.5);
-    await page.waitForFunction(() => {
+    const decoding = await page.waitForFunction(() => {
       const state = Editor.get(), clip = state.project.clips[0];
       const job = SpliceMedia.rawPreviewStatus(state.project.media.find(m => m.id === clip.mediaId), clip.rawSettings);
-      return clip.rawSettings?.exposure === 2.5 && job?.id && job.progress > 0;
-    }, null, {timeout: 30000});
+      return clip.rawSettings?.exposure === 2.5 && job?.id && job.progress > 0 ? job.id : false;
+    }, null, {timeout: 30000}).then(h => h.jsonValue());
     await setExposure(2.6);
-    const cancelledEnd = Date.now() + 30000;
-    while (Date.now() < cancelledEnd && !(await previews()).some(job => job.rawSettings.exposure === 2.5 && job.state === 'cancelled'))
-      await page.waitForTimeout(200);
-    // The page has heard of the cancel (its job for 2.5 is gone) before the undo.
-    await page.waitForFunction(() => {
-      const state = Editor.get(), media = state.project.media.find(m => m.id === state.project.clips[0].mediaId);
-      return !SpliceMedia.rawPreviewStatus(media, {...state.project.clips[0].rawSettings, exposure: 2.5});
-    }, null, {timeout: 15000});
+    // The page has heard that 2.5's job was cancelled before the undo.
+    await page.waitForFunction(id => SpliceIngest.previews.get(id)?.job.state === 'cancelled', decoding, {timeout: 30000});
     delay(0);
     await page.evaluate(() => Editor.undo());
     assert.equal(await clipExposure(), 2.5);
