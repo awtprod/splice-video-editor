@@ -1,0 +1,28 @@
+//! # splice-model
+//!
+//! Splice's project model, the first crate of the native rewrite (`docs/native/architecture.md`,
+//! phase 1): a typed, versioned project format with exact time, the reference application's
+//! validation, its edit operations and undo.
+//!
+//! - [`time`]: exact time in ticks (1/70,560,000 s) and rational frame rates.
+//! - [`timecode`]: SMPTE timecode, drop-frame and non-drop.
+//! - [`validate`]: `validateProject` and the feature validators, over reference project JSON.
+//! - [`schema`]: the typed project, with unknown fields kept.
+//! - [`migrate`]: open a reference `.splice.json` (float seconds), snap it to exact time with a
+//!   report of anything off-grid, save the versioned format, export the reference shape again.
+//! - [`edit`]: edit operations as pure functions, the checks every edit passes, and undo.
+//!
+//! This crate is pure data and logic: no media I/O, no interface, no `unsafe`.
+
+pub mod edit;
+pub mod error;
+pub mod js;
+pub mod migrate;
+pub mod schema;
+pub mod time;
+pub mod timecode;
+pub mod validate;
+
+pub use error::{Code, ModelError, Result};
+pub use schema::Project;
+pub use time::{FrameRate, Time};

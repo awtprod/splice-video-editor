@@ -1,0 +1,488 @@
+//! Keyframe curves and speed ramps (`effects.js`): segment easing, the window of keys a cut or
+//! trim keeps (`windowPoints`), and the source time a ramp plays (`sourceDelta`).
+//!
+//! Curve maths is float maths by nature (bezier solves, ramp integrals); it runs in `f64` seconds
+//! in the reference's order of operations, and the times it produces round to the nearest tick
+//! (or to the frame grid when within float noise of it).
+
+use crate::schema::{Clip, Keyframe, Keyframes};
+use crate::time::{FrameRate, Time};
+
+const SOLVE_STEPS: usize = 40;
+const HANDLE_Y: (f64, f64) = (-2.0, 3.0);
+
+/// A keyframe in float seconds, for curve maths.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Point {
+    /// Clip-local seconds.
+    pub time: f64,
+    /// Value.
+    pub value: f64,
+    /// Interpolation to the next point.
+    pub interp: Option<String>,
+    /// Bezier handle in.
+    pub in_handle: Option<[f64; 2]>,
+    /// Bezier handle out.
+    pub out_handle: Option<[f64; 2]>,
+    /// Older smoothstep easing.
+    pub ease: Option<bool>,
+    /// The original key's unknown fields.
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Point {
+    fn bare(time: f64, value: f64) -> Point {
+        Point { time, value, interp: None, in_handle: None, out_handle: None, ease: None, extra: Default::default() }
+    }
+    /// From a typed key.
+    pub fn of(k: &Keyframe) -> Point {
+        Point {
+            time: k.time.as_secs_f64(),
+            value: k.value,
+            interp: k.interp.clone(),
+            in_handle: k.in_handle,
+            out_handle: k.out_handle,
+            ease: k.ease,
+            extra: k.extra.clone(),
+        }
+    }
+    /// To a typed key (times on the frame grid when within float noise of it, else ticks).
+    pub fn to_key(&self, rate: FrameRate, fps: f64) -> Keyframe {
+        Keyframe {
+            time: float_time(self.time, rate, fps),
+            value: self.value,
+            interp: self.interp.clone(),
+            in_handle: self.in_handle,
+            out_handle: self.out_handle,
+            ease: self.ease,
+            extra: self.extra.clone(),
+        }
+    }
+}
+
+/// A float time as an exact time: the frame grid when within 1e-6 frames of it, else ticks.
+pub fn float_time(seconds: f64, rate: FrameRate, fps: f64) -> Time {
+    let frames = seconds * fps;
+    let k = crate::time::round_half_up(frames);
+    if (frames - k).abs() <= 1e-6 * k.abs().max(1.0) {
+        rate.frames(k as i64)
+    } else {
+        Time::from_secs_f64(seconds).unwrap_or(Time::ZERO)
+    }
+}
+
+/// Segment shape: `(name, x1, y1, x2, y2)`.
+type Kind = (&'static str, f64, f64, f64, f64);
+
+fn segment_kind(a: &Point, b: &Point) -> Kind {
+    match a.interp.as_deref() {
+        Some("hold") => ("hold", 0.0, 0.0, 1.0, 1.0),
+        Some("easeIn") => ("bezier", 0.42, 0.0, 1.0, 1.0),
+        Some("easeOut") => ("bezier", 0.0, 0.0, 0.58, 1.0),
+        Some("easeInOut") => ("bezier", 0.42, 0.0, 0.58, 1.0),
+        Some("bezier") => {
+            let [x1, y1] = a.out_handle.unwrap_or([1.0 / 3.0, 1.0 / 3.0]);
+            let [x2, y2] = b.in_handle.unwrap_or([2.0 / 3.0, 2.0 / 3.0]);
+            ("bezier", x1, y1, x2, y2)
+        }
+        None if a.ease == Some(true) => ("smooth", 0.0, 0.0, 1.0, 1.0),
+        _ => ("linear", 0.0, 0.0, 1.0, 1.0),
+    }
+}
+
+fn coefficients(p1: f64, p2: f64) -> (f64, f64, f64) {
+    let c = 3.0 * p1;
+    let b = 3.0 * (p2 - p1) - c;
+    (1.0 - c - b, b, c)
+}
+fn bezier_component(p1: f64, p2: f64, s: f64) -> f64 {
+    let (a, b, c) = coefficients(p1, p2);
+    ((a * s + b) * s + c) * s
+}
+fn bezier_solve(x1: f64, x2: f64, u: f64) -> f64 {
+    if u <= 0.0 {
+        return 0.0;
+    }
+    if u >= 1.0 {
+        return 1.0;
+    }
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..SOLVE_STEPS {
+        let middle = (low + high) / 2.0;
+        if bezier_component(x1, x2, middle) < u {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    (low + high) / 2.0
+}
+fn segment_fraction(kind: Kind, u: f64) -> f64 {
+    match kind.0 {
+        "hold" => {
+            if u >= 1.0 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        "smooth" => u * u * (3.0 - 2.0 * u),
+        "bezier" => bezier_component(kind.2, kind.4, bezier_solve(kind.1, kind.3, u)),
+        _ => u,
+    }
+}
+
+/// Points with finite times and values, in time order (a stable sort, as `Array.sort`).
+pub fn ordered(points: &[Point]) -> Vec<Point> {
+    let mut out: Vec<Point> = points.iter().filter(|p| p.time.is_finite() && p.value.is_finite()).cloned().collect();
+    out.sort_by(|a, b| a.time.partial_cmp(&b.time).expect("finite"));
+    out
+}
+
+/// The curve's value at a clip-local time (`curveValue`); `base` when there are no points.
+pub fn curve_value(points: &[Point], local: f64, base: f64) -> f64 {
+    let o = ordered(points);
+    if o.is_empty() {
+        return base;
+    }
+    if local <= o[0].time {
+        return o[0].value;
+    }
+    for i in 1..o.len() {
+        if local <= o[i].time {
+            let (a, b) = (&o[i - 1], &o[i]);
+            if local >= b.time && a.interp.as_deref() == Some("hold") {
+                return b.value;
+            }
+            let u = (local - a.time) / (b.time - a.time);
+            return a.value + (b.value - a.value) * segment_fraction(segment_kind(a, b), u);
+        }
+    }
+    o[o.len() - 1].value
+}
+
+type P2 = [f64; 2];
+
+fn control_points(a: &Point, b: &Point, kind: Kind) -> [P2; 4] {
+    let (x1, y1, x2, y2) =
+        if kind.0 == "smooth" { (1.0 / 3.0, 0.0, 2.0 / 3.0, 1.0) } else { (kind.1, kind.2, kind.3, kind.4) };
+    let dt = b.time - a.time;
+    let dv = b.value - a.value;
+    [[a.time, a.value], [a.time + x1 * dt, a.value + y1 * dv], [a.time + x2 * dt, a.value + y2 * dv], [b.time, b.value]]
+}
+fn casteljau(p: &[P2; 4], s: f64) -> ([P2; 4], [P2; 4]) {
+    let lerp = |p: P2, q: P2| [p[0] + (q[0] - p[0]) * s, p[1] + (q[1] - p[1]) * s];
+    let a = lerp(p[0], p[1]);
+    let b = lerp(p[1], p[2]);
+    let c = lerp(p[2], p[3]);
+    let d = lerp(a, b);
+    let e = lerp(b, c);
+    let m = lerp(d, e);
+    ([p[0], a, d, m], [m, e, c, p[3]])
+}
+fn curve_param(p: &[P2; 4], time: f64) -> f64 {
+    let dt = p[3][0] - p[0][0];
+    if dt <= 0.0 {
+        return 0.0;
+    }
+    bezier_solve((p[1][0] - p[0][0]) / dt, (p[2][0] - p[0][0]) / dt, (time - p[0][0]) / dt)
+}
+fn clampf(v: f64, lo: f64, hi: f64) -> f64 {
+    hi.min(v.max(lo))
+}
+fn handles_of(p: &[P2; 4]) -> Option<[f64; 4]> {
+    let dt = p[3][0] - p[0][0];
+    let dv = p[3][1] - p[0][1];
+    let spread = p.iter().map(|q| (q[1] - p[0][1]).abs()).fold(f64::NEG_INFINITY, f64::max);
+    let x1 = clampf((p[1][0] - p[0][0]) / dt, 0.0, 1.0);
+    let x2 = clampf((p[2][0] - p[0][0]) / dt, 0.0, 1.0);
+    if dv.abs() <= 1e-12 {
+        return (spread <= 1e-9).then_some([x1, 1.0 / 3.0, x2, 2.0 / 3.0]);
+    }
+    let y1 = (p[1][1] - p[0][1]) / dv;
+    let y2 = (p[2][1] - p[0][1]) / dv;
+    let ok = |y: f64| y >= HANDLE_Y.0 && y <= HANDLE_Y.1;
+    (ok(y1) && ok(y2)).then_some([x1, y1, x2, y2])
+}
+fn value_extremum(p: &[P2; 4]) -> f64 {
+    let p1 = p[1][1] - p[0][1];
+    let p2 = p[2][1] - p[0][1];
+    let p3 = p[3][1] - p[0][1];
+    let a = p3 - 3.0 * p2 + 3.0 * p1;
+    let b = 3.0 * p2 - 6.0 * p1;
+    let c = 3.0 * p1;
+    let mut roots = Vec::new();
+    if a.abs() < 1e-12 {
+        if b.abs() > 1e-12 {
+            roots.push(-c / (2.0 * b));
+        }
+    } else {
+        let disc = 4.0 * b * b - 12.0 * a * c;
+        if disc >= 0.0 {
+            roots.push((-2.0 * b - disc.sqrt()) / (6.0 * a));
+            roots.push((-2.0 * b + disc.sqrt()) / (6.0 * a));
+        }
+    }
+    let mut inside: Vec<f64> = roots.into_iter().filter(|r| *r > 1e-6 && *r < 1.0 - 1e-6).collect();
+    inside.sort_by(|x, y| x.partial_cmp(y).expect("finite"));
+    inside.first().copied().unwrap_or(0.5)
+}
+fn pieces(p: [P2; 4], depth: usize, out: &mut Vec<([P2; 4], [f64; 4])>) {
+    let handles = handles_of(&p);
+    if handles.is_some() || depth >= 4 {
+        out.push((p, handles.unwrap_or([1.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0])));
+        return;
+    }
+    let (l, r) = casteljau(&p, value_extremum(&p));
+    pieces(l, depth + 1, out);
+    pieces(r, depth + 1, out);
+}
+
+struct WPoint {
+    p: Point,
+    end: bool,
+}
+
+/// The keys that shape `from..to`, re-based to start at 0 (`windowPoints`). A segment cut by
+/// the window keeps its exact shape: eased segments become bezier segments.
+pub fn window_points(points: &[Point], from: f64, to: f64) -> Vec<Point> {
+    let o = ordered(points);
+    if o.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<WPoint> = Vec::new();
+    fn push(out: &mut Vec<WPoint>, point: Point) {
+        if let Some(last) = out.last_mut()
+            && (last.p.time - point.time).abs() < 1e-9
+        {
+            let keep_in = last.p.in_handle.or(point.in_handle);
+            // Object.assign(last, {...point, inHandle}): fields present on `point` overwrite.
+            last.p.time = point.time;
+            last.p.value = point.value;
+            if point.interp.is_some() {
+                last.p.interp = point.interp;
+            }
+            if point.out_handle.is_some() {
+                last.p.out_handle = point.out_handle;
+            }
+            if point.ease.is_some() {
+                last.p.ease = point.ease;
+            }
+            for (k, v) in point.extra {
+                last.p.extra.insert(k, v);
+            }
+            last.p.in_handle = keep_in;
+            return;
+        }
+        out.push(WPoint { p: point, end: false });
+    }
+    let rebased = |a: &Point| Point { time: a.time - from, ..a.clone() };
+    let curved = |k: Kind| k.0 == "bezier" || k.0 == "smooth";
+    if from < o[0].time {
+        push(&mut out, Point::bare(0.0, o[0].value));
+    }
+    for i in 0..o.len() {
+        let a = &o[i];
+        let Some(b) = o.get(i + 1) else {
+            if a.time >= from - 1e-9 && a.time <= to + 1e-9 {
+                push(&mut out, rebased(a));
+            }
+            break;
+        };
+        if b.time <= from || a.time >= to {
+            continue;
+        }
+        let kind = segment_kind(a, b);
+        let lo = from.max(a.time);
+        let hi = to.min(b.time);
+        if !curved(kind) {
+            let mut start = Point::bare(lo - from, curve_value(&o, lo, 0.0));
+            if lo == a.time {
+                start = rebased(a);
+            } else if kind.0 == "hold" {
+                start.interp = Some("hold".into());
+            }
+            push(&mut out, start);
+            continue;
+        }
+        let mut p = control_points(a, b, kind);
+        if hi < b.time {
+            p = casteljau(&p, curve_param(&p, hi)).0;
+        }
+        if lo > a.time {
+            p = casteljau(&p, curve_param(&p, lo)).1;
+        }
+        let mut list = Vec::new();
+        pieces(p, 0, &mut list);
+        for (q, [x1, y1, x2, y2]) in list {
+            let mut head = Point::bare(q[0][0] - from, q[0][1]);
+            head.interp = Some("bezier".into());
+            head.out_handle = Some([x1, y1]);
+            if q[0][0] == a.time && a.in_handle.is_some() {
+                head.in_handle = a.in_handle;
+            }
+            push(&mut out, head);
+            let mut tail = Point::bare(q[3][0] - from, q[3][1]);
+            tail.in_handle = Some([x2, y2]);
+            out.push(WPoint { p: tail, end: true });
+        }
+        if out.last().is_some_and(|w| w.end) && hi < to {
+            let mut end = out.pop().expect("last");
+            end.end = false;
+            out.push(end);
+        }
+    }
+    let span = to - from;
+    if out.last().is_none_or(|l| l.p.time < span - 1e-9) {
+        push(&mut out, Point::bare(span, curve_value(&o, to, 0.0)));
+    }
+    let mut result: Vec<Point> = out.into_iter().map(|w| w.p).collect();
+    if result[0].time > 1e-9 {
+        result.insert(0, Point::bare(0.0, curve_value(&o, from, 0.0)));
+    }
+    for point in &mut result {
+        if point.time.abs() < 1e-9 {
+            point.time = 0.0;
+        }
+        if (point.time - span).abs() < 1e-9 {
+            point.time = span;
+        }
+    }
+    result
+}
+
+/// The grade controls, whose keys keep their endpoints when a clip is cut (the monitor blends
+/// graded pictures).
+pub const PRIMARY_COLOR_KEYS: [&str; 6] = ["brightness", "contrast", "saturation", "exposure", "temperature", "tint"];
+
+/// `clipKeyframeWindow(keys, from, to)`: every property's keys for the window, re-based.
+pub fn clip_keyframe_window(keys: &Keyframes, from: Time, to: Time, rate: FrameRate, fps: f64) -> Keyframes {
+    let mut out = Keyframes::new();
+    for (key, points) in keys {
+        if points.is_empty() {
+            continue;
+        }
+        let mut list: Vec<Point> = points.iter().map(Point::of).collect();
+        list.sort_by(|a, b| a.time.partial_cmp(&b.time).expect("finite"));
+        if PRIMARY_COLOR_KEYS.contains(&key.as_str()) {
+            out.insert(
+                key.clone(),
+                points
+                    .iter()
+                    .map(|k| Keyframe { time: k.time - from, ..k.clone() })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .collect(),
+            );
+            let entry = out.get_mut(key).expect("inserted");
+            entry.sort_by_key(|k| k.time);
+            continue;
+        }
+        let window = window_points(&list, from.as_secs_f64(), to.as_secs_f64());
+        out.insert(key.clone(), window.iter().map(|p| p.to_key(rate, fps)).collect());
+    }
+    out
+}
+
+// ------------------------------------------------------------------ speed ramps
+
+fn segment_integral(kind: Kind, v0: f64, dv: f64, u: f64) -> f64 {
+    let (name, x1, y1, x2, y2) = kind;
+    match name {
+        "hold" => v0 * u,
+        "linear" => v0 * u + dv * u * u / 2.0,
+        "smooth" => v0 * u + dv * (u.powi(3) - u.powi(4) / 2.0),
+        _ => {
+            let s = bezier_solve(x1, x2, u);
+            let (ax, bx, cx) = coefficients(x1, x2);
+            let (ay, by, cy) = coefficients(y1, y2);
+            let p5 = 3.0 * ax * ay;
+            let p4 = 3.0 * ax * by + 2.0 * bx * ay;
+            let p3 = 3.0 * ax * cy + 2.0 * bx * by + cx * ay;
+            let p2 = 2.0 * bx * cy + cx * by;
+            let p1 = cx * cy;
+            let j = ((((p5 / 6.0 * s + p4 / 5.0) * s + p3 / 4.0) * s + p2 / 3.0) * s + p1 / 2.0) * s * s;
+            v0 * u + dv * j
+        }
+    }
+}
+
+fn offset_at(points: &[Point], local: f64) -> f64 {
+    let first = &points[0];
+    if local <= first.time {
+        return first.value / 100.0 * (local - first.time);
+    }
+    let mut total = 0.0;
+    for i in 1..points.len() {
+        let (a, b) = (&points[i - 1], &points[i]);
+        let span = b.time - a.time;
+        let kind = segment_kind(a, b);
+        if local <= b.time {
+            return total
+                + span * segment_integral(kind, a.value / 100.0, (b.value - a.value) / 100.0, (local - a.time) / span);
+        }
+        total += span * segment_integral(kind, a.value / 100.0, (b.value - a.value) / 100.0, 1.0);
+    }
+    let last = &points[points.len() - 1];
+    total + last.value / 100.0 * (local - last.time)
+}
+
+/// Source seconds a ramp plays from clip-local 0 to `local`.
+pub fn ramp_source(points: &[Point], local: f64) -> f64 {
+    offset_at(points, local) - offset_at(points, 0.0)
+}
+
+/// A clip's ramp keys, ordered, when it has a ramp.
+pub fn ramp_points(clip: &Clip) -> Option<Vec<Point>> {
+    clip.ramp().map(|keys| ordered(&keys.iter().map(Point::of).collect::<Vec<_>>()))
+}
+
+/// Source time between clip-local times `a` and `b` (`sourceDelta`): the ramp's integral, or
+/// `(b - a) × speed`.
+pub fn source_delta(clip: &Clip, a: Time, b: Time) -> Time {
+    match ramp_points(clip) {
+        Some(points) => {
+            let seconds = ramp_source(&points, b.as_secs_f64()) - ramp_source(&points, a.as_secs_f64());
+            Time::from_secs_f64(seconds).unwrap_or(Time::ZERO)
+        }
+        None => (b - a).mul_f64(clip.speed()),
+    }
+}
+
+/// `normalizeRamps`: a ramped clip's nominal speed is its average, to six decimals, 0.1-16.
+pub fn normalize_ramps(project: &mut crate::schema::Project) {
+    for clip in &mut project.clips {
+        let Some(points) = ramp_points(clip) else { continue };
+        if clip.duration <= Time::ZERO {
+            continue;
+        }
+        let d = clip.duration.as_secs_f64();
+        let average = ((ramp_source(&points, d) / d * 1e6).round() / 1e6).clamp(0.1, 16.0);
+        if clip.speed != Some(average) {
+            std::sync::Arc::make_mut(clip).speed = Some(average);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn linear(points: &[(f64, f64)]) -> Vec<Point> {
+        points.iter().map(|&(t, v)| Point::bare(t, v)).collect()
+    }
+
+    #[test]
+    fn linear_window_rebases_and_interpolates() {
+        let keys = linear(&[(0.0, 0.0), (2.0, 100.0)]);
+        let w = window_points(&keys, 0.5, 1.5);
+        assert_eq!(w.iter().map(|p| (p.time, p.value)).collect::<Vec<_>>(), vec![(0.0, 25.0), (1.0, 75.0)]);
+    }
+
+    #[test]
+    fn ramp_integral_constant_speed() {
+        let keys = linear(&[(0.0, 200.0), (1.0, 200.0)]);
+        assert!((ramp_source(&keys, 1.0) - 2.0).abs() < 1e-12);
+        assert!((ramp_source(&keys, 3.0) - 6.0).abs() < 1e-12);
+    }
+}

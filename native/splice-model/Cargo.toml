@@ -1,0 +1,36 @@
+[package]
+name = "splice-model"
+description = "Splice's project model: typed, versioned project format, exact time, validation, edit operations and undo"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/awtprod/splice-video-editor"
+publish = false
+
+# Standalone until the native workspace (native/Cargo.toml) lands; then this table goes and the
+# crate joins that workspace's members.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "splice"
+path = "src/bin/splice.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
+serde_with = { version = "3", default-features = false, features = ["macros"] }
+
+[dev-dependencies]
+flate2 = "1"
+proptest = { version = "1", default-features = false, features = ["std"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[profile.dev.package."*"]
+opt-level = 2

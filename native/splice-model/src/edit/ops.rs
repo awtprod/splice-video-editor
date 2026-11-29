@@ -1,0 +1,1907 @@
+//! The edit operations, ported from `engine.js` (`Editor.*`) and `workspace.js` (nudge,
+//! markers). Each is a pure function of a project and its arguments: `Ok(Some(next))`,
+//! `Ok(None)` for no change, or a typed refusal with the reference's message.
+//!
+//! Tolerances the reference writes in seconds (`1e-6`, `1e-5`, `.001`) are ticks here; every
+//! timeline position is on the frame grid, so they decide exactly as the reference does.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+use serde_json::Value;
+
+use super::curves::{self, clip_keyframe_window, source_delta};
+use super::{
+    Edge, Ids, clip_at, commit, following_transition, is_blend, is_still, linked_clips, media_duration_of,
+    partners_at_edge, partners_within, requested_transition_length, resolve, transition_before, transition_length,
+};
+use crate::error::{Code, Result, fail};
+use crate::schema::*;
+use crate::time::Time;
+
+const E7: Time = Time::from_ticks(7);
+const E6: Time = Time::from_ticks(71);
+const E5: Time = Time::from_ticks(706);
+const MS: Time = Time::from_ticks(70_560);
+const CENTISECOND: Time = Time::from_ticks(705_600);
+const FIFTY_MS: Time = Time::from_ticks(3_528_000);
+
+/// The editor state an operation reads besides the project.
+#[derive(Debug, Clone, Copy)]
+pub struct Ctx<'a> {
+    /// The playhead.
+    pub time: Time,
+    /// The selected clip.
+    pub selected: Option<&'a str>,
+    /// Linked selection on (and not suspended).
+    pub linking: bool,
+}
+
+/// An operation's result: the next project, or `None` for no change.
+pub type Outcome = Result<Option<Project>>;
+
+fn snap(p: &Project, t: Time) -> Time {
+    p.frame_rate.snap(t)
+}
+fn frame(p: &Project) -> Time {
+    p.frame_rate.frame()
+}
+fn locked_message(kind: &ClipKind, track: i32) -> String {
+    format!("Unlock {} track {} before editing.", kind.as_str(), track.abs())
+}
+/// `ensureEditable(clip, destination)`.
+fn ensure_editable(p: &Project, clip: &Clip, destination: i32) -> Result<()> {
+    if p.track_locked(&clip.kind, clip.track) || p.track_locked(&clip.kind, destination) {
+        return fail(Code::TrackLocked, locked_message(&clip.kind, clip.track));
+    }
+    Ok(())
+}
+fn ensure_linked_editable(p: &Project, clip: &Clip, linking: bool) -> Result<()> {
+    ensure_editable(p, clip, clip.track)?;
+    for other in linked_clips(p, clip, linking) {
+        ensure_editable(p, other, other.track)?;
+    }
+    Ok(())
+}
+fn find<'a>(p: &'a Project, id: &str) -> Option<&'a Arc<Clip>> {
+    p.clip(id)
+}
+fn clip_mut<'a>(p: &'a mut Project, id: &str) -> Option<&'a mut Clip> {
+    p.clips.iter_mut().find(|c| c.id == id).map(Arc::make_mut)
+}
+fn fresh_color() -> ClipColor {
+    ClipColor { brightness: Some(100.0), contrast: Some(100.0), saturation: Some(100.0), ..Default::default() }
+}
+
+// ------------------------------------------------------------------ cutting
+
+/// `shiftFadeClocks`: a piece's picture-dip and fade clocks continue where the original's were.
+fn shift_fade_clocks(clip: &mut Clip, original: &Clip, shift: Time) {
+    if let Some(c) = &original.picture_dip {
+        clip.picture_dip = Some(Clock { origin: c.origin + shift.mul_f64(c.rate), ..c.clone() });
+    }
+    if let Some(c) = &original.fade_clock {
+        clip.fade_clock = Some(Clock { origin: c.origin + shift.mul_f64(c.rate), ..c.clone() });
+    }
+}
+
+/// `resizeKeyframes`: keys for a clip whose head moved by `shift` and whose length changed.
+fn resize_keyframes(p: &Project, clip: &mut Clip, original: &Clip, shift: Time) {
+    shift_fade_clocks(clip, original, shift);
+    let Some(keys) = &original.keyframes else { return };
+    clip.keyframes = Some(if shift.abs() < E6 && (original.duration - clip.duration).abs() < E6 {
+        keys.clone()
+    } else {
+        clip_keyframe_window(keys, shift, shift + clip.duration, p.frame_rate, p.fps)
+    });
+}
+
+/// `splitClipAt`: cut `clip` at `cut`. `clip` becomes the left piece; the right piece (a new
+/// id) is returned, or `None` when the cut is at an edge. `base` is the project before the edit
+/// (the reference's transition index), `source` the project being edited.
+pub fn split_clip_at(
+    base: &Project,
+    clip: &mut Clip,
+    cut: Time,
+    source: &Project,
+    ids: &mut Ids,
+) -> Result<Option<Clip>> {
+    let offset = cut - clip.start;
+    let duration = clip.duration;
+    if offset <= E6 || offset >= duration - E6 {
+        return Ok(None);
+    }
+    let kind = clip.transition_kind();
+    if is_blend(&kind) && offset < transition_length(base, clip) - transition_before(base, clip) - E6 {
+        return fail(Code::CutInsideTransition, "Move the cut outside the transition before splitting this clip.");
+    }
+    if kind == Transition::Native {
+        return fail(Code::CutInsideTransition, "Replace the imported transition before splitting this clip.");
+    }
+    let following = following_transition(base, &clip.id).and_then(|f| {
+        source
+            .clips
+            .iter()
+            .find(|o| o.id == f.id && matches!(o.transition_kind(), Transition::Dissolve | Transition::Wipe))
+    });
+    if let Some(f) = following
+        && cut > f.start - transition_before(base, f) + E6
+    {
+        return fail(Code::CutInsideTransition, "Move the cut outside the start of the following transition.");
+    }
+    let speed = clip.speed();
+    let mut right = clip.clone();
+    right.id = ids.fresh();
+    right.start = cut;
+    right.duration = duration - offset;
+    right.source_in =
+        if clip.is_reverse() { clip.source_in } else { clip.source_in + source_delta(clip, Time::ZERO, offset) };
+    right.transition = Some(Transition::None);
+    right.premiere_track = None;
+    right.premiere_index = None;
+    right.transition_before = None;
+    right.transition_duration = None;
+    right.transition_match_name = None;
+    right.transition_clock = None;
+    for key in [
+        "premiereTrack",
+        "premiereIndex",
+        "transitionBefore",
+        "transitionDuration",
+        "transitionMatchName",
+        "transitionClock",
+    ] {
+        right.extra.shift_remove(key);
+    }
+    shift_fade_clocks(&mut right, clip, offset);
+    if clip.picture_dip.is_some() && clip.transition_match_name.is_some() {
+        right.transition_match_name = clip.transition_match_name.clone();
+    }
+    let mut keys = clip.keyframes.clone().unwrap_or_default();
+    let fade_in = clip.fade_in.unwrap_or(Time::ZERO).clamp_to(Time::ZERO, duration);
+    let fade_out = clip.fade_out.unwrap_or(Time::ZERO).clamp_to(Time::ZERO, duration);
+    if clip.fade_clock.is_none() && (offset < fade_in || offset > duration - fade_out) {
+        if keys.get("volume").is_some_and(|v| !v.is_empty()) {
+            return fail(Code::CutInsideTransition, "Move the cut outside the combined fade and gain automation.");
+        }
+        let gain = clip.volume.unwrap_or(100.0);
+        let mut times = vec![Time::ZERO, duration, fade_in.min(duration), (duration - fade_out).max(Time::ZERO)];
+        let (fi, fo, d) = (fade_in.as_secs_f64(), fade_out.as_secs_f64(), duration.as_secs_f64());
+        if fade_in > Time::ZERO && fade_out > Time::ZERO && fade_in + fade_out > duration {
+            times.push(Time::from_secs_f64(d * fi / (fi + fo)).expect("finite"));
+        }
+        times.sort();
+        times.dedup();
+        let points = times
+            .into_iter()
+            .map(|t| {
+                let ts = t.as_secs_f64();
+                let a = if fi > 0.0 { ts / fi } else { 1.0 };
+                let b = if fo > 0.0 { (d - ts) / fo } else { 1.0 };
+                Keyframe {
+                    time: t,
+                    value: gain * 1f64.min(a).min(b),
+                    interp: None,
+                    in_handle: None,
+                    out_handle: None,
+                    ease: None,
+                    extra: Default::default(),
+                }
+            })
+            .collect();
+        keys.insert("volume".into(), points);
+        clip.fade_in = Some(Time::ZERO);
+        right.fade_out = Some(Time::ZERO);
+    }
+    if clip.fade_clock.is_none() {
+        clip.fade_out = Some(Time::ZERO);
+        right.fade_in = Some(Time::ZERO);
+    }
+    if keys.values().any(|v| !v.is_empty()) {
+        clip.keyframes = Some(clip_keyframe_window(&keys, Time::ZERO, offset, source.frame_rate, source.fps));
+        right.keyframes = Some(clip_keyframe_window(&keys, offset, duration, source.frame_rate, source.fps));
+    }
+    clip.duration = offset;
+    if clip.is_reverse() {
+        clip.source_in += (duration - offset).mul_f64(speed);
+    }
+    Ok(Some(right))
+}
+
+/// `splitClips`: cut the chosen clips at a frame; members of a cut link group wholly after the
+/// cut join the right-hand group.
+fn split_clips(base: &Project, source: &mut Project, chosen: &HashSet<String>, cut: Time, ids: &mut Ids) -> Result<()> {
+    let crossing: HashSet<String> = source
+        .clips
+        .iter()
+        .filter(|c| chosen.contains(&c.id) && c.start < cut - E6 && c.end() > cut + E6)
+        .map(|c| c.id.clone())
+        .collect();
+    let mut groups: HashMap<String, String> = HashMap::new();
+    for c in &source.clips {
+        if let Some(g) = &c.link_group
+            && crossing.contains(&c.id)
+            && !groups.contains_key(g)
+        {
+            groups.insert(g.clone(), ids.fresh());
+        }
+    }
+    let mut rights = Vec::new();
+    for i in 0..source.clips.len() {
+        let id = source.clips[i].id.clone();
+        if crossing.contains(&id) {
+            let mut c = (*source.clips[i]).clone();
+            let right = split_clip_at(base, &mut c, cut, source, ids)?;
+            source.clips[i] = Arc::new(c);
+            let Some(mut right) = right else { continue };
+            if let Some(g) = &source.clips[i].link_group {
+                right.link_group = groups.get(g).cloned();
+            }
+            rights.push(Arc::new(right));
+        } else if let Some(g) = source.clips[i].link_group.clone()
+            && groups.contains_key(&g)
+            && source.clips[i].start >= cut - E6
+        {
+            Arc::make_mut(&mut source.clips[i]).link_group = groups.get(&g).cloned();
+        }
+    }
+    source.clips.extend(rights);
+    super::drop_lone_links(source);
+    Ok(())
+}
+
+/// `Editor.split()`: cut the selected clip (or the top picture at the playhead) and its linked
+/// partners at the playhead.
+pub fn split(p: &Project, ctx: Ctx, ids: &mut Ids) -> Outcome {
+    let clip = ctx.selected.and_then(|id| find(p, id)).or_else(|| clip_at(p, &ClipKind::Video, ctx.time));
+    let cut = snap(p, ctx.time);
+    let Some(clip) = clip else { return Ok(None) };
+    if cut <= clip.start || cut >= clip.end() {
+        return Ok(None);
+    }
+    ensure_linked_editable(p, clip, ctx.linking)?;
+    let mut chosen: HashSet<String> = HashSet::from([clip.id.clone()]);
+    chosen.extend(linked_clips(p, clip, ctx.linking).iter().map(|c| c.id.clone()));
+    let mut next = p.clone();
+    split_clips(p, &mut next, &chosen, cut, ids)?;
+    commit(p, next, false)
+}
+
+/// `Editor.addEditAll()`: cut every clip on an unlocked track at the playhead.
+pub fn add_edit_all(p: &Project, ctx: Ctx, ids: &mut Ids) -> Outcome {
+    let cut = snap(p, ctx.time);
+    let chosen: HashSet<String> = p
+        .clips
+        .iter()
+        .filter(|c| !p.track_locked(&c.kind, c.track) && c.start < cut - E6 && c.end() > cut + E6)
+        .map(|c| c.id.clone())
+        .collect();
+    if chosen.is_empty() {
+        return Ok(None);
+    }
+    let mut next = p.clone();
+    split_clips(p, &mut next, &chosen, cut, ids)?;
+    commit(p, next, false)
+}
+
+/// Clip indices by sync-anchor shift.
+type Buckets = Vec<(i64, Vec<usize>)>;
+
+/// Link bookkeeping for edits that cut link groups apart (`linkSides`).
+struct LinkSides {
+    anchors: HashMap<String, f64>,
+    origins: HashMap<String, String>,
+    sides: BTreeMap<String, String>,
+}
+
+impl LinkSides {
+    fn new(source: &Project, groups: &HashSet<String>) -> LinkSides {
+        let mut anchors = HashMap::new();
+        let mut origins = HashMap::new();
+        for c in &source.clips {
+            if let Some(g) = c.link_group.as_ref().filter(|g| groups.contains(*g)) {
+                anchors.insert(c.id.clone(), super::checks::sync_anchor(c));
+                origins.insert(c.id.clone(), g.clone());
+            }
+        }
+        LinkSides { anchors, origins, sides: BTreeMap::new() }
+    }
+    fn assign(&mut self, piece: &mut Clip, original_id: &str, side: &str, ids: &mut Ids) {
+        let Some(origin) = self.origins.get(original_id).cloned() else { return };
+        let key = format!("{origin}:{side}");
+        let group = self.sides.entry(key).or_insert_with(|| ids.fresh()).clone();
+        let anchor = self.anchors[original_id];
+        self.anchors.insert(piece.id.clone(), anchor);
+        self.origins.insert(piece.id.clone(), origin);
+        piece.link_group = Some(group);
+    }
+    fn settle(&self, source: &mut Project) {
+        let owned: HashSet<&String> = self.sides.values().collect();
+        let fps = source.fps;
+        let mut buckets: Vec<(String, Buckets)> = Vec::new();
+        for (i, c) in source.clips.iter().enumerate() {
+            let (Some(anchor), Some(g)) = (self.anchors.get(&c.id), c.link_group.as_ref()) else { continue };
+            if !owned.contains(g) {
+                continue;
+            }
+            let moved = crate::time::round_half_up((super::checks::sync_anchor(c) - anchor) * fps * 100.0) as i64;
+            let entry = match buckets.iter().position(|(k, _)| k == g) {
+                Some(n) => &mut buckets[n].1,
+                None => {
+                    buckets.push((g.clone(), Vec::new()));
+                    &mut buckets.last_mut().expect("pushed").1
+                }
+            };
+            match entry.iter_mut().find(|(m, _)| *m == moved) {
+                Some((_, list)) => list.push(i),
+                None => entry.push((moved, vec![i])),
+            }
+        }
+        for (_, by_shift) in buckets {
+            let mut sets: Vec<&Vec<usize>> = by_shift.iter().map(|(_, l)| l).collect();
+            sets.sort_by_key(|s| std::cmp::Reverse(s.len()));
+            let keep = if sets[0].len() >= 2 { Some(sets[0]) } else { None };
+            for set in &sets {
+                if keep.is_some_and(|k| std::ptr::eq(k, *set)) {
+                    continue;
+                }
+                for &i in *set {
+                    Arc::make_mut(&mut source.clips[i]).link_group = None;
+                }
+            }
+        }
+    }
+}
+
+fn lane_in(lanes: &HashSet<Lane>, c: &Clip) -> bool {
+    lanes.contains(&c.lane())
+}
+
+/// `clearRange`: remove material between two times on the given lanes, cutting clips that
+/// cross the range. Call `settle` on the result once the edit has moved what it moves.
+fn clear_range(
+    base: &Project,
+    source: &mut Project,
+    lanes: &HashSet<Lane>,
+    from: Time,
+    to: Time,
+    lift: bool,
+    ids: &mut Ids,
+) -> Result<LinkSides> {
+    let crossing = |c: &Clip| lane_in(lanes, c) && c.start < to - E6 && c.end() > from + E6;
+    for i in 0..source.clips.len() {
+        let c = &source.clips[i];
+        let t = c.transition_kind();
+        if !lane_in(lanes, c) || !(is_blend(&t) || t == Transition::Native) {
+            continue;
+        }
+        let head = c.start - transition_before(source, c);
+        let tail = head + requested_transition_length(source, c);
+        let cut_in_range = c.start >= from - E6 && if lift { c.start <= to + E6 } else { c.start < to - E6 };
+        if cut_in_range || (head < to - E6 && tail > from + E6) {
+            let c = Arc::make_mut(&mut source.clips[i]);
+            c.transition = Some(Transition::None);
+            c.transition_before = None;
+            c.transition_duration = None;
+            c.transition_clock = None;
+            c.transition_match_name = None;
+        }
+    }
+    let touched: HashSet<String> =
+        source.clips.iter().filter(|c| crossing(c)).filter_map(|c| c.link_group.clone()).collect();
+    let spanning: HashSet<String> = source
+        .clips
+        .iter()
+        .filter(|c| {
+            c.link_group.as_ref().is_some_and(|g| touched.contains(g))
+                && !crossing(c)
+                && c.start < from - E6
+                && c.end() > to + E6
+        })
+        .filter_map(|c| c.link_group.clone())
+        .collect();
+    let mut links = LinkSides::new(source, &touched);
+    let mut kept: Vec<Arc<Clip>> = Vec::new();
+    let snapshot = source.clone();
+    for original in &snapshot.clips {
+        let spans = original.link_group.as_ref().is_some_and(|g| spanning.contains(g));
+        let side = |s: &'static str| if spans { "spanning" } else { s };
+        let mut clip = (**original).clone();
+        if !crossing(original) {
+            let s = side(if original.start >= to - E6 { "after" } else { "before" });
+            links.assign(&mut clip, &original.id, s, ids);
+            kept.push(Arc::new(clip));
+            continue;
+        }
+        let head = original.start < from - E6;
+        let tail = original.end() > to + E6;
+        if head && tail {
+            let mut middle = split_clip_at(base, &mut clip, from, &snapshot, ids)?.expect("inside");
+            let mut right = split_clip_at(base, &mut middle, to, &snapshot, ids)?.expect("inside");
+            links.assign(&mut clip, &original.id, side("before"), ids);
+            links.assign(&mut right, &original.id, side("after"), ids);
+            kept.push(Arc::new(clip));
+            kept.push(Arc::new(right));
+        } else if head {
+            split_clip_at(base, &mut clip, from, &snapshot, ids)?;
+            links.assign(&mut clip, &original.id, side("before"), ids);
+            kept.push(Arc::new(clip));
+        } else if tail {
+            let Some(mut right) = split_clip_at(base, &mut clip, to, &snapshot, ids)? else { continue };
+            right.premiere_index = original.premiere_index.clone();
+            right.premiere_track = original.premiere_track.clone();
+            right.id = original.id.clone();
+            links.assign(&mut right, &original.id, side("after"), ids);
+            kept.push(Arc::new(right));
+        }
+    }
+    source.clips = kept;
+    Ok(links)
+}
+
+/// `insertSpace`: open a gap on the target lanes and every sync-locked track.
+fn insert_space(
+    base: &Project,
+    source: &mut Project,
+    lanes: &HashSet<Lane>,
+    at: Time,
+    length: Time,
+    ids: &mut Ids,
+) -> Result<()> {
+    let moves = |p: &Project, c: &Clip| {
+        !p.track_locked(&c.kind, c.track) && (lane_in(lanes, c) || p.sync_locked(&c.kind, c.track))
+    };
+    let touched: HashSet<String> = source
+        .clips
+        .iter()
+        .filter(|c| moves(source, c) && c.start < at - E5 && c.end() > at + E5)
+        .filter_map(|c| c.link_group.clone())
+        .collect();
+    let mut links = LinkSides::new(source, &touched);
+    let mut additions = Vec::new();
+    for i in 0..source.clips.len() {
+        let mut clip = (*source.clips[i]).clone();
+        let id = clip.id.clone();
+        if !moves(source, &clip) {
+            let side = if clip.start >= at - E5 { "after" } else { "before" };
+            links.assign(&mut clip, &id, side, ids);
+        } else if clip.start >= at - E5 {
+            clip.start += length;
+            links.assign(&mut clip, &id, "after", ids);
+        } else if clip.end() > at + E5 {
+            let right = split_clip_at(base, &mut clip, at, source, ids)?;
+            links.assign(&mut clip, &id, "before", ids);
+            if let Some(mut right) = right {
+                right.start += length;
+                links.assign(&mut right, &id, "after", ids);
+                additions.push(Arc::new(right));
+            }
+        } else {
+            links.assign(&mut clip, &id, "before", ids);
+        }
+        if *source.clips[i] != clip {
+            source.clips[i] = Arc::new(clip);
+        }
+    }
+    source.clips.extend(additions);
+    links.settle(source);
+    Ok(())
+}
+
+// ------------------------------------------------------------------ delete, lift, extract
+
+/// `Editor.deleteClips(ids, {ripple})`: delete (lift) or ripple delete clips and the linked
+/// partners within them.
+pub fn delete_clips(p: &Project, chosen: &[String], ripple: bool, ctx: Ctx, ids: &mut Ids) -> Outcome {
+    let mut selected: HashSet<String> = chosen.iter().cloned().collect();
+    let members: Vec<&Arc<Clip>> = p.clips.iter().filter(|c| selected.contains(&c.id)).collect();
+    for clip in &members {
+        for linked in partners_within(p, clip, ctx.linking) {
+            selected.insert(linked.id.clone());
+        }
+    }
+    let mut removing: Vec<&Arc<Clip>> = p.clips.iter().filter(|c| selected.contains(&c.id)).collect();
+    if removing.is_empty() {
+        return Ok(None);
+    }
+    for clip in &removing {
+        ensure_editable(p, clip, clip.track)?;
+    }
+    removing.sort_by_key(|c| c.start);
+    let mut spans: Vec<(Time, Time)> = Vec::new();
+    for clip in removing {
+        match spans.last_mut() {
+            Some(last) if clip.start <= last.1 + MS => last.1 = last.1.max(clip.end()),
+            _ => spans.push((clip.start, clip.end())),
+        }
+    }
+    let moves = |c: &Clip| !p.track_locked(&c.kind, c.track) && p.sync_locked(&c.kind, c.track);
+    let mut next = p.clone();
+    next.clips.retain(|c| !selected.contains(&c.id));
+    if ripple {
+        let mut settles = Vec::new();
+        if ctx.linking {
+            for &(begin, end) in &spans {
+                let spanning: HashSet<Lane> = next
+                    .clips
+                    .iter()
+                    .filter(|c| {
+                        c.link_group.is_some()
+                            && moves(c)
+                            && c.start < begin - E6
+                            && c.end() > end + E6
+                            && next.clips.iter().any(|o| {
+                                o.link_group == c.link_group && o.id != c.id && moves(o) && o.start >= end - MS
+                            })
+                    })
+                    .map(|c| c.lane())
+                    .collect();
+                if !spanning.is_empty() {
+                    settles.push(clear_range(p, &mut next, &spanning, begin, end, false, ids)?);
+                }
+            }
+        }
+        for c in &mut next.clips {
+            if !moves(c) {
+                continue;
+            }
+            let shift =
+                spans.iter().filter(|(_, end)| *end <= c.start + MS).fold(Time::ZERO, |sum, (b, e)| sum + (*e - *b));
+            if shift != Time::ZERO {
+                let start = snap(p, c.start - shift).max(Time::ZERO);
+                Arc::make_mut(c).start = start;
+            }
+        }
+        for links in &settles {
+            links.settle(&mut next);
+        }
+    }
+    super::drop_lone_links(&mut next);
+    commit(p, next, ctx.linking)
+}
+
+/// `Editor.liftRange({extract})`: remove the timeline In-Out range on every unlocked track,
+/// leaving a gap (lift) or closing it (extract).
+pub fn lift_range(p: &Project, extract: bool, ctx: Ctx, ids: &mut Ids) -> Outcome {
+    let marks = p.marks.clone().unwrap_or_default();
+    let (Some(from), Some(to)) = (marks.mark_in, marks.mark_out) else {
+        return fail(Code::InvalidArgument, "Mark a timeline In and Out first (I and O).");
+    };
+    let lanes: HashSet<Lane> = p.clips.iter().filter(|c| !p.track_locked(&c.kind, c.track)).map(|c| c.lane()).collect();
+    let mut next = p.clone();
+    let links = clear_range(p, &mut next, &lanes, from, to, true, ids)?;
+    if extract {
+        for c in &mut next.clips {
+            if lanes.contains(&c.lane()) && c.start >= to - E6 {
+                let start = snap(p, c.start - (to - from));
+                Arc::make_mut(c).start = start;
+            }
+        }
+        next.marks = None;
+    }
+    links.settle(&mut next);
+    commit(p, next, ctx.linking)
+}
+
+// ------------------------------------------------------------------ placing source
+
+/// Whether a media item carries sound (`hasSound`).
+pub fn has_sound(p: &Project, item: &Media) -> bool {
+    let sounds = |m: &Media| m.still != Some(true) && m.audio_channels.unwrap_or(0) > 0;
+    if let Some(mc) = item.multicam.as_ref().filter(|m| !m.angles.is_empty()) {
+        return mc.angles.iter().any(|a| {
+            let (target, _) = super::resolve_subclip(p, p.media_by_id(&a.media_id).map(|m| m.as_ref()));
+            target.is_some_and(|t| t.kind == MediaKind::Audio || sounds(t))
+        });
+    }
+    if item.parent_media_id.is_some() {
+        let (parent, _) = super::resolve_subclip(p, Some(item));
+        return parent.is_some_and(|t| t.kind == MediaKind::Video && sounds(t));
+    }
+    item.kind == MediaKind::Video && sounds(item)
+}
+
+/// A source range for a new edit (`sourceSelection`).
+#[derive(Debug, Clone)]
+pub struct Selection {
+    /// Source In.
+    pub source_in: Time,
+    /// Timeline length.
+    pub duration: Time,
+    /// The audio stream, when the source has several.
+    pub audio_stream: Option<Value>,
+}
+
+/// `sourceSelection(item, marks, stream)`.
+pub fn source_selection(p: &Project, item: &Media, marks: &SourceMarks, stream: Option<&Value>) -> Result<Selection> {
+    let used = p.clips.iter().find(|c| c.media_id.as_deref() == Some(&item.id)).map(|c| c.duration);
+    let available = if item.duration != Time::ZERO { item.duration } else { used.unwrap_or(Time::from_secs(5)) };
+    let rate = p.frame_rate;
+    let whole = rate.frame_floor(available + Time::TICK);
+    let mut selection = Selection {
+        source_in: Time::ZERO,
+        duration: if whole >= 1 { rate.frames(whole) } else { available },
+        audio_stream: None,
+    };
+    if marks.mark_in.is_some() || marks.mark_out.is_some() {
+        let from = marks.mark_in.map_or(Time::ZERO, |i| i.clamp_to(Time::ZERO, available));
+        let to = marks.mark_out.map_or(available, |o| o.clamp_to(from, available));
+        let frames = rate.frame_round(to - from).min(rate.frame_floor(available - from + Time::TICK));
+        if frames < 1 {
+            return fail(Code::InvalidArgument, "Mark a range at least one sequence frame long.");
+        }
+        selection = Selection { source_in: from, duration: rate.frames(frames), audio_stream: None };
+    }
+    if item.audio_streams.unwrap_or(0) > 1 {
+        let streams = item.audio_streams.unwrap_or(0) as f64;
+        let valid = match stream {
+            Some(Value::Null) => true,
+            Some(v) => v.as_f64().is_some_and(|n| n.fract() == 0.0 && n >= 0.0 && n < streams),
+            None => false,
+        };
+        selection.audio_stream = Some(if valid {
+            stream.cloned().expect("valid")
+        } else {
+            item.audio_stream.clone().unwrap_or(Value::Null)
+        });
+    }
+    Ok(selection)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn base_clip(
+    id: String,
+    kind: ClipKind,
+    track: i32,
+    item: &Media,
+    p: &Project,
+    sel: &Selection,
+    start: Time,
+    speed: Option<f64>,
+) -> Clip {
+    let mut extra = Extra::new();
+    if let Some(s) = &sel.audio_stream {
+        extra.insert("audioStream".into(), s.clone());
+    }
+    let multicam_angle = item.multicam.as_ref().map(|mc| {
+        mc.angles
+            .iter()
+            .position(|a| p.media_by_id(&a.media_id).is_some_and(|m| m.kind == MediaKind::Video))
+            .unwrap_or(0) as u8
+    });
+    Clip {
+        id,
+        media_id: Some(item.id.clone()),
+        kind,
+        track,
+        start,
+        duration: sel.duration,
+        source_in: sel.source_in,
+        title: Some(String::new()),
+        title_style: None,
+        color: None,
+        volume: Some(100.0),
+        pan: None,
+        opacity: None,
+        transform: None,
+        transition: Some(Transition::None),
+        transition_duration: None,
+        transition_before: None,
+        transition_match_name: None,
+        transition_clock: None,
+        picture_dip: None,
+        fade_clock: None,
+        fade_in: None,
+        fade_out: None,
+        audio_transition: None,
+        link_group: None,
+        enabled: None,
+        embedded_audio: None,
+        speed,
+        reverse: None,
+        multicam_angle,
+        multicam_audio_angle: None,
+        color_label: None,
+        keyframes: None,
+        effects: None,
+        raw_settings: None,
+        audio_fx: None,
+        channel_map: None,
+        audio_stream: sel.audio_stream.clone().filter(|v| !v.is_null()),
+        nested_sequence: item.nested_sequence.clone().filter(|v| !v.is_null()),
+        premiere_track: None,
+        premiere_index: None,
+        native_time_remap: None,
+        extra: if sel.audio_stream.as_ref().is_some_and(Value::is_null) { extra } else { Extra::new() },
+    }
+}
+
+/// `sourceClips`: the clips a new edit places (a linked picture and sound pair for camera media
+/// with sound).
+#[allow(clippy::too_many_arguments)]
+fn source_clips(
+    p: &Project,
+    item: &Media,
+    sel: &Selection,
+    speed: Option<f64>,
+    start: Time,
+    video_track: Option<i32>,
+    audio_track: Option<i32>,
+    ids: &mut Ids,
+) -> Vec<Clip> {
+    if item.kind == MediaKind::Audio || video_track.is_none() {
+        let track = audio_track.unwrap_or(-1);
+        return vec![base_clip(ids.fresh(), ClipKind::Audio, track, item, p, sel, start, speed)];
+    }
+    let mut picture =
+        base_clip(ids.fresh(), ClipKind::Video, video_track.expect("checked"), item, p, sel, start, speed);
+    picture.color = Some(fresh_color());
+    let Some(audio_track) = audio_track.filter(|_| has_sound(p, item)) else { return vec![picture] };
+    let group = ids.fresh();
+    picture.embedded_audio = Some(false);
+    picture.link_group = Some(group.clone());
+    let mut sound = base_clip(ids.fresh(), ClipKind::Audio, audio_track, item, p, sel, start, speed);
+    sound.link_group = Some(group);
+    vec![picture, sound]
+}
+
+/// How a source is placed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaceMode {
+    /// Push later material right.
+    Insert,
+    /// Replace what is there.
+    Overwrite,
+    /// After the last clip on the target lanes.
+    Append,
+}
+
+/// Arguments of [`place_source`].
+#[derive(Debug, Clone)]
+pub struct Placement {
+    /// Insert, overwrite or append.
+    pub mode: PlaceMode,
+    /// The picture's video track (or, for a sound file, its audio track).
+    pub track: Option<i64>,
+    /// Where a camera clip's sound goes (`None`: picture only).
+    pub audio_track: Option<i64>,
+    /// Source marks to use instead of the item's own.
+    pub marks: Option<SourceMarks>,
+    /// A drop position (a drag), instead of the playhead and timeline marks.
+    pub at: Option<Time>,
+}
+
+/// `Editor.placeSource`: three- and four-point editing from a source into the timeline.
+pub fn place_source(p: &Project, id: &str, how: &Placement, ctx: Ctx, ids: &mut Ids) -> Outcome {
+    let Some(item) = p.media_by_id(id) else { return fail(Code::InvalidArgument, "Media is unavailable.") };
+    let picture_track = if item.kind == MediaKind::Video { how.track } else { None };
+    let sound_track = if item.kind == MediaKind::Audio {
+        how.track
+    } else if has_sound(p, item) {
+        how.audio_track
+    } else {
+        None
+    };
+    if picture_track.is_none() && sound_track.is_none() {
+        if item.kind == MediaKind::Video && !has_sound(p, item) {
+            return fail(Code::InvalidArgument, format!("{} has no sound to place on an audio track.", item.name));
+        }
+        return fail(Code::InvalidArgument, "Choose a timeline track.");
+    }
+    let mut lanes: Vec<(ClipKind, i64)> = Vec::new();
+    if let Some(t) = picture_track {
+        lanes.push((ClipKind::Video, t));
+    }
+    if let Some(t) = sound_track {
+        lanes.push((ClipKind::Audio, t));
+    }
+    for (kind, n) in &lanes {
+        if *n == 0 || n.abs() > 64 || (*kind == ClipKind::Audio) != (*n < 0) {
+            return fail(Code::InvalidArgument, "Choose a valid timeline track.");
+        }
+        if p.track_locked(kind, *n as i32) {
+            return fail(Code::TrackLocked, locked_message(kind, *n as i32));
+        }
+    }
+    let lane_set: HashSet<Lane> =
+        lanes.iter().map(|(k, n)| Lane { audio: *k == ClipKind::Audio, track: *n as i32 }).collect();
+    let marks = how.marks.clone().or_else(|| item.source_marks.clone()).unwrap_or_default();
+    let has_in = marks.mark_in.is_some();
+    let has_out = marks.mark_out.is_some();
+    let range = source_selection(p, item, &marks, item.source_audio_stream.as_ref())?;
+    let timeline = p.marks.clone().unwrap_or_default();
+    let rate = p.frame_rate;
+    let (mut length, mut source_in, mut speed) = (range.duration, range.source_in, 1.0);
+    let mut dragged = false;
+    let mut start;
+    if let Some(at) = how.at {
+        start = at.max(Time::ZERO);
+        dragged = true;
+    } else if how.mode == PlaceMode::Append {
+        start = p
+            .clips
+            .iter()
+            .filter(|c| lane_set.contains(&c.lane()))
+            .map(|c| c.end())
+            .max()
+            .unwrap_or(Time::ZERO)
+            .max(Time::ZERO);
+    } else if let (Some(tin), Some(tout)) = (timeline.mark_in, timeline.mark_out) {
+        start = tin;
+        length = rate.frames(rate.frame_round(tout - tin));
+        if has_in && has_out && rate.frame_round(range.duration) != rate.frame_round(length) {
+            speed = range.duration.ticks() as f64 / length.ticks() as f64;
+            if !(0.1..=16.0).contains(&speed) {
+                return fail(
+                    Code::InvalidSpeed,
+                    "Fitting this source range to the timeline range needs a speed outside 10% to 1600%.",
+                );
+            }
+        } else if !has_in && has_out {
+            source_in = marks.mark_out.expect("has out") - length;
+        }
+    } else if let Some(tin) = timeline.mark_in {
+        start = tin;
+    } else if let Some(tout) = timeline.mark_out {
+        start = tout - length;
+    } else {
+        start = ctx.time;
+    }
+    start = snap(p, start);
+    if start < Time::ZERO {
+        return fail(Code::InvalidArgument, "The edit would start before the beginning of the sequence.");
+    }
+    if source_in < -E6 {
+        return fail(Code::BeyondSource, "The source has too little media before its Out mark for this range.");
+    }
+    if item.still != Some(true)
+        && item.duration != Time::ZERO
+        && source_in + length.mul_f64(speed) > item.duration + CENTISECOND
+    {
+        return fail(
+            Code::BeyondSource,
+            "The source has too little media after its In mark to fill the timeline range.",
+        );
+    }
+    let selection =
+        Selection { source_in: source_in.max(Time::ZERO), duration: length, audio_stream: range.audio_stream };
+    let used_marks =
+        !dragged && how.mode != PlaceMode::Append && (timeline.mark_in.is_some() || timeline.mark_out.is_some());
+    let mut next = p.clone();
+    if how.mode == PlaceMode::Insert {
+        insert_space(p, &mut next, &lane_set, start, length, ids)?;
+    } else {
+        clear_range(p, &mut next, &lane_set, start, start + length, false, ids)?.settle(&mut next);
+    }
+    let clips = source_clips(
+        p,
+        item,
+        &selection,
+        (speed != 1.0).then_some(speed),
+        start,
+        picture_track.map(|t| t as i32),
+        sound_track.map(|t| t as i32),
+        ids,
+    );
+    next.clips.extend(clips.into_iter().map(Arc::new));
+    if used_marks {
+        next.marks = None;
+    }
+    commit(p, next, ctx.linking)
+}
+
+/// `Editor.addToTimeline(id)`: append a source after the last picture (sound files at the
+/// playhead), on V1/A1.
+pub fn add_to_timeline(p: &Project, id: &str, ctx: Ctx, ids: &mut Ids) -> Outcome {
+    let Some(item) = p.media_by_id(id) else { return Ok(None) };
+    let start = if item.kind == MediaKind::Audio {
+        ctx.time
+    } else {
+        p.clips
+            .iter()
+            .filter(|c| c.kind == ClipKind::Video)
+            .map(|c| c.end())
+            .max()
+            .unwrap_or(Time::ZERO)
+            .max(Time::ZERO)
+    };
+    let selection =
+        source_selection(p, item, &item.source_marks.clone().unwrap_or_default(), item.source_audio_stream.as_ref())?;
+    let track = if item.kind == MediaKind::Audio { -1 } else { 1 };
+    let sound = if item.kind == MediaKind::Audio {
+        Some(track)
+    } else if has_sound(p, item) {
+        free_audio_track(p, start, start + selection.duration, -1, None)
+    } else {
+        None
+    };
+    let clips = source_clips(p, item, &selection, None, start, Some(track), sound, ids);
+    let mut next = p.clone();
+    next.clips.extend(clips.into_iter().map(Arc::new));
+    commit(p, next, ctx.linking)
+}
+
+/// `freeAudioTrack`: the first unlocked audio track free between two times.
+fn free_audio_track(p: &Project, from: Time, to: Time, preferred: i32, ignore: Option<&str>) -> Option<i32> {
+    let mut candidates = vec![preferred];
+    for i in 1..=64 {
+        if i != -preferred {
+            candidates.push(-i);
+        }
+    }
+    candidates.into_iter().find(|&track| {
+        !p.track_locked(&ClipKind::Audio, track)
+            && !p.clips.iter().any(|c| {
+                Some(c.id.as_str()) != ignore
+                    && c.kind == ClipKind::Audio
+                    && c.track == track
+                    && c.start < to - E6
+                    && c.end() > from + E6
+            })
+    })
+}
+
+// ------------------------------------------------------------------ moving and patching
+
+/// A change to a clip's fields (`Editor.updateClip(id, patch)`): `Some` fields are set.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ClipPatch {
+    /// New start.
+    pub start: Option<Time>,
+    /// New length.
+    pub duration: Option<Time>,
+    /// New source In.
+    pub source_in: Option<Time>,
+    /// New track.
+    pub track: Option<i64>,
+    /// New speed.
+    pub speed: Option<f64>,
+    /// Reverse on or off.
+    pub reverse: Option<bool>,
+    /// New transition.
+    pub transition: Option<Transition>,
+    /// New transition length.
+    pub transition_duration: Option<Time>,
+    /// New colour label.
+    pub color_label: Option<String>,
+    /// New volume.
+    pub volume: Option<f64>,
+}
+
+/// `Editor.updateClip(id, patch)`.
+pub fn update_clip(p: &Project, id: &str, patch: &ClipPatch, ctx: Ctx) -> Outcome {
+    let Some(clip) = find(p, id) else { return Ok(None) };
+    if let Some(t) = patch.track
+        && (t.abs() > 64 || (if clip.kind == ClipKind::Audio { t >= 0 } else { t <= 0 }))
+    {
+        return fail(Code::InvalidArgument, "Choose a valid timeline track.");
+    }
+    ensure_editable(p, clip, patch.track.map_or(clip.track, |t| t as i32))?;
+    let clear_dip = (clip.picture_dip.is_some() || clip.transition_clock.is_some())
+        && (patch.transition.is_some() || patch.transition_duration.is_some());
+    let all_same = patch.start.is_none_or(|v| v == clip.start)
+        && patch.duration.is_none_or(|v| v == clip.duration)
+        && patch.source_in.is_none_or(|v| v == clip.source_in)
+        && patch.track.is_none_or(|v| v == clip.track as i64)
+        && patch.speed.is_none_or(|v| Some(v) == clip.speed)
+        && patch.reverse.is_none_or(|v| Some(v) == clip.reverse)
+        && patch.transition.as_ref().is_none_or(|v| Some(v) == clip.transition.as_ref())
+        && patch.transition_duration.is_none_or(|v| Some(v) == clip.transition_duration)
+        && patch.color_label.as_ref().is_none_or(|v| Some(v) == clip.color_label.as_ref())
+        && patch.volume.is_none_or(|v| Some(v) == clip.volume);
+    if !clear_dip && all_same {
+        return Ok(None);
+    }
+    let linked_field = patch.start.is_some()
+        || patch.duration.is_some()
+        || patch.source_in.is_some()
+        || patch.speed.is_some()
+        || patch.reverse.is_some();
+    let trimmed = patch.duration.is_some_and(|d| d != clip.duration);
+    let edge = if trimmed && patch.start.is_some_and(|s| s != clip.start) { Edge::Start } else { Edge::End };
+    let partners: Vec<&Arc<Clip>> = if !linked_field {
+        Vec::new()
+    } else if trimmed {
+        partners_at_edge(p, clip, edge, ctx.linking)
+    } else {
+        linked_clips(p, clip, ctx.linking)
+    };
+    let mut changes: Vec<(String, ClipPatch)> = vec![(id.to_owned(), patch.clone())];
+    for partner in partners {
+        ensure_editable(p, partner, partner.track)?;
+        let linked = ClipPatch {
+            start: patch.start.map(|s| partner.start + s - clip.start),
+            duration: patch.duration.map(|d| partner.duration + d - clip.duration),
+            source_in: patch.source_in.map(|i| partner.source_in + i - clip.source_in),
+            speed: patch.speed,
+            reverse: patch.reverse,
+            ..Default::default()
+        };
+        changes.push((partner.id.clone(), linked));
+    }
+    for (cid, change) in &changes {
+        let target = find(p, cid).expect("present");
+        let start = change.start.unwrap_or(target.start);
+        let source_in = change.source_in.unwrap_or(target.source_in);
+        let duration = change.duration.unwrap_or(target.duration);
+        let speed = change.speed.or(target.speed).unwrap_or(1.0);
+        let max = media_duration_of(p, target);
+        let beyond = !is_still(p, target) && max.is_some_and(|m| source_in + duration.mul_f64(speed) > m + CENTISECOND);
+        if start < Time::ZERO
+            || source_in < Time::ZERO
+            || duration <= Time::ZERO
+            || !(0.1..=16.0).contains(&speed)
+            || beyond
+        {
+            return fail(Code::BeyondSource, "Clip extends beyond available source footage.");
+        }
+    }
+    let mut next = p.clone();
+    for (cid, change) in &changes {
+        let original = (**find(p, cid).expect("present")).clone();
+        let target = clip_mut(&mut next, cid).expect("present");
+        if let Some(v) = change.start {
+            target.start = snap(p, v);
+        }
+        if let Some(v) = change.duration {
+            target.duration = snap(p, v);
+        }
+        if let Some(v) = change.source_in {
+            target.source_in = v;
+        }
+        if let Some(v) = change.track {
+            target.track = v as i32;
+        }
+        if let Some(v) = change.speed {
+            target.speed = Some(v);
+        }
+        if let Some(v) = change.reverse {
+            target.reverse = Some(v);
+        }
+        if let Some(v) = &change.transition {
+            target.transition = Some(v.clone());
+        }
+        if let Some(v) = change.transition_duration {
+            target.transition_duration = Some(v);
+        }
+        if let Some(v) = &change.color_label {
+            target.color_label = Some(v.clone());
+        }
+        if let Some(v) = change.volume {
+            target.volume = Some(v);
+        }
+        if target.id == id && clear_dip {
+            target.picture_dip = None;
+            target.transition_clock = None;
+        }
+        if change.transition == Some(Transition::None) {
+            target.transition_before = None;
+            target.transition_match_name = None;
+        }
+        if change.duration.is_some() {
+            if change.speed.is_some()
+                && let Some(keys) = original.keyframes.as_ref()
+            {
+                let ratio = target.duration.ticks() as f64 / original.duration.ticks() as f64;
+                target.keyframes = Some(
+                    keys.iter()
+                        .map(|(k, points)| {
+                            let scaled = points
+                                .iter()
+                                .map(|pt| Keyframe {
+                                    time: curves::float_time(pt.time.as_secs_f64() * ratio, p.frame_rate, p.fps),
+                                    ..pt.clone()
+                                })
+                                .collect();
+                            (k.clone(), scaled)
+                        })
+                        .collect(),
+                );
+            } else {
+                let shift = if edge == Edge::Start { target.start - original.start } else { Time::ZERO };
+                resize_keyframes(p, target, &original, shift);
+            }
+        }
+    }
+    commit(p, next, ctx.linking)
+}
+
+/// One clip's new place in [`move_clips`].
+#[derive(Debug, Clone)]
+pub struct Move {
+    /// The clip.
+    pub id: String,
+    /// New start (snapped to the frame grid).
+    pub start: Time,
+    /// New track.
+    pub track: i32,
+}
+
+/// `Editor.moveClips(placements)`: move clips, keeping their track spacing.
+pub fn move_clips(p: &Project, moves: &[Move], ctx: Ctx) -> Outcome {
+    let by_id: HashMap<&str, &Move> = moves.iter().map(|m| (m.id.as_str(), m)).collect();
+    let mut next = p.clone();
+    for c in &mut next.clips {
+        let Some(m) = by_id.get(c.id.as_str()) else { continue };
+        if if c.kind == ClipKind::Audio { m.track >= 0 } else { m.track < 1 } {
+            return fail(Code::InvalidArgument, "There is no room to move the selection and keep its track spacing.");
+        }
+        let start = snap(p, m.start);
+        let c = Arc::make_mut(c);
+        c.start = start;
+        c.track = m.track;
+    }
+    commit(p, next, ctx.linking)
+}
+
+/// `workspace.js` nudge: move the chosen clips (and, with linked selection, their whole link
+/// groups) by whole frames.
+pub fn nudge(p: &Project, chosen: &[String], frames: i64, ctx: Ctx) -> Outcome {
+    let mut ids: HashSet<&str> = chosen.iter().map(String::as_str).collect();
+    if ctx.linking {
+        for c in p.clips.iter().filter(|c| chosen.contains(&c.id)) {
+            if let Some(g) = &c.link_group {
+                ids.extend(p.clips.iter().filter(|o| o.link_group.as_ref() == Some(g)).map(|o| o.id.as_str()));
+            }
+        }
+    }
+    let picked: Vec<&Arc<Clip>> = p.clips.iter().filter(|c| ids.contains(c.id.as_str())).collect();
+    if picked.is_empty() {
+        return Ok(None);
+    }
+    let step = p.frame_rate.frames(frames);
+    if picked.iter().any(|c| c.start + step < -E6) {
+        return fail(Code::Refused, "The selection is already at the start of the sequence.");
+    }
+    let moves: Vec<Move> =
+        picked.iter().map(|c| Move { id: c.id.clone(), start: c.start + step, track: c.track }).collect();
+    move_clips(p, &moves, ctx)
+}
+
+// ------------------------------------------------------------------ trimming
+
+fn bound_inf(t: Option<Time>) -> Time {
+    t.unwrap_or(Time::MAX)
+}
+
+/// `Editor.trimEdge(id, edge, at, {ripple})`.
+pub fn trim_edge(p: &Project, id: &str, edge: Edge, at: Time, ripple: bool, ctx: Ctx) -> Outcome {
+    let Some(clip) = find(p, id) else { return Ok(None) };
+    let partners = partners_at_edge(p, clip, edge, ctx.linking);
+    for member in std::iter::once(clip).chain(partners.iter().copied()) {
+        ensure_editable(p, member, member.track)?;
+    }
+    let (old_start, old_end) = (clip.start, clip.end());
+    let boundary = snap(p, at);
+    let speed = clip.speed();
+    let still = is_still(p, clip);
+    let source_end = media_duration_of(p, clip);
+    let (earliest, latest) = if still {
+        (Time::ZERO, Time::MAX)
+    } else {
+        let earliest = match (clip.is_reverse(), source_end) {
+            (true, Some(e)) => old_start - (e - clip.source_in - clip.duration.mul_f64(speed)).div_f64(speed),
+            (true, None) => Time::MIN,
+            (false, _) => old_start - clip.source_in.div_f64(speed),
+        };
+        let latest = match (clip.is_reverse(), source_end) {
+            (true, _) => old_end + clip.source_in.div_f64(speed),
+            (false, Some(e)) => old_start + (e - clip.source_in).div_f64(speed),
+            (false, None) => Time::MAX,
+        };
+        (earliest, latest)
+    };
+    let f = frame(p);
+    let new_start =
+        if edge == Edge::Start { boundary.clamp_to(earliest.max(Time::ZERO), old_end - f) } else { old_start };
+    let new_end = if edge == Edge::End { boundary.clamp_to(old_start + f, latest) } else { old_end };
+    let shift = if edge == Edge::Start { new_start - old_start } else { new_end - old_end };
+    if shift == Time::ZERO {
+        return Ok(None);
+    }
+    let member_ids: HashSet<&str> =
+        std::iter::once(clip.id.as_str()).chain(partners.iter().map(|c| c.id.as_str())).collect();
+    let ripple_shift = if edge == Edge::Start { -shift } else { shift };
+    for member in p.clips.iter().filter(|c| member_ids.contains(c.id.as_str())) {
+        let mspeed = member.speed();
+        let next_in = member.source_in
+            + if edge == Edge::Start && !member.is_reverse() {
+                source_delta(member, Time::ZERO, shift)
+            } else if edge == Edge::End && member.is_reverse() {
+                -shift.mul_f64(mspeed)
+            } else {
+                Time::ZERO
+            };
+        let next_duration = member.duration + if edge == Edge::Start { -shift } else { shift };
+        let max = media_duration_of(p, member);
+        let used_end = if member.ramp().is_some() {
+            member.source_in
+                + source_delta(member, Time::ZERO, if edge == Edge::Start { shift } else { Time::ZERO } + next_duration)
+        } else {
+            next_in + next_duration.mul_f64(mspeed)
+        };
+        if next_duration < f - MS
+            || (!is_still(p, member) && (next_in < -MS || max.is_some_and(|m| used_end > m + CENTISECOND)))
+        {
+            return fail(Code::BeyondSource, "Linked clip cannot be trimmed beyond its source.");
+        }
+    }
+    let mut next = p.clone();
+    for i in 0..next.clips.len() {
+        if !member_ids.contains(next.clips[i].id.as_str()) {
+            continue;
+        }
+        let original = (**find(p, &next.clips[i].id).expect("present")).clone();
+        let member = Arc::make_mut(&mut next.clips[i]);
+        let mspeed = member.speed();
+        if edge == Edge::Start {
+            if !ripple {
+                member.start = snap(p, member.start + shift);
+            }
+            if !member.is_reverse() {
+                member.source_in = (member.source_in + source_delta(member, Time::ZERO, shift)).max(Time::ZERO);
+            }
+            member.duration = snap(p, member.duration - shift);
+        } else {
+            member.duration = snap(p, member.duration + shift);
+            if member.is_reverse() {
+                member.source_in = (member.source_in - shift.mul_f64(mspeed)).max(Time::ZERO);
+            }
+        }
+        let head_shift = if ripple { original.duration - member.duration } else { member.start - original.start };
+        resize_keyframes(p, member, &original, if edge == Edge::Start { head_shift } else { Time::ZERO });
+    }
+    if ripple {
+        for c in &mut next.clips {
+            if !member_ids.contains(c.id.as_str())
+                && c.start >= old_end - MS
+                && !p.track_locked(&c.kind, c.track)
+                && p.sync_locked(&c.kind, c.track)
+            {
+                let start = snap(p, c.start + ripple_shift).max(Time::ZERO);
+                Arc::make_mut(c).start = start;
+            }
+        }
+    }
+    commit(p, next, ctx.linking)
+}
+
+fn head_room(p: &Project, c: &Clip) -> Time {
+    if is_still(p, c) { Time::MAX } else { c.source_in.div_f64(c.speed()) }
+}
+fn tail_room(p: &Project, c: &Clip) -> Time {
+    if is_still(p, c) {
+        return Time::MAX;
+    }
+    match media_duration_of(p, c) {
+        Some(m) => (m - c.source_in).div_f64(c.speed()) - c.duration,
+        None => Time::MAX,
+    }
+}
+
+/// `Editor.rollEdit(leftId, rightId, boundary)`: move a cut, trimming both sides.
+pub fn roll_edit(p: &Project, left_id: &str, right_id: &str, boundary: Time, ctx: Ctx) -> Outcome {
+    let (Some(left), Some(right)) = (find(p, left_id), find(p, right_id)) else { return Ok(None) };
+    if left.kind != right.kind || left.track != right.track || (left.end() - right.start).abs() > FIFTY_MS {
+        return Ok(None);
+    }
+    let outgoing: Vec<&Arc<Clip>> =
+        std::iter::once(left).chain(partners_at_edge(p, left, Edge::End, ctx.linking)).collect();
+    let incoming: Vec<&Arc<Clip>> =
+        std::iter::once(right).chain(partners_at_edge(p, right, Edge::Start, ctx.linking)).collect();
+    let left_ids: HashSet<&str> = outgoing.iter().map(|c| c.id.as_str()).collect();
+    let right_ids: HashSet<&str> = incoming.iter().map(|c| c.id.as_str()).collect();
+    if incoming.iter().any(|c| left_ids.contains(c.id.as_str())) {
+        return Ok(None);
+    }
+    for c in outgoing.iter().chain(&incoming) {
+        ensure_editable(p, c, c.track)?;
+    }
+    let f = frame(p);
+    let neg = |t: Time| if t == Time::MAX { Time::MIN } else { -t };
+    let earliest = outgoing
+        .iter()
+        .map(|c| f - c.duration)
+        .chain(
+            incoming
+                .iter()
+                .map(|c| (-c.start).max(neg(if c.is_reverse() { tail_room(p, c) } else { head_room(p, c) }))),
+        )
+        .max()
+        .expect("clips");
+    let latest = outgoing
+        .iter()
+        .map(|c| if c.is_reverse() { head_room(p, c) } else { tail_room(p, c) })
+        .chain(incoming.iter().map(|c| c.duration - f))
+        .min()
+        .expect("clips");
+    let rate = p.frame_rate;
+    let lower = rate.frames(rate.frame_ceil(earliest - E7));
+    let upper = rate.frames(rate.frame_floor(latest + E7));
+    if lower > upper {
+        return Ok(None);
+    }
+    let shift = snap(p, boundary - right.start).clamp_to(lower, upper);
+    if shift.abs() < E7 {
+        return Ok(None);
+    }
+    let mut next = p.clone();
+    for i in 0..next.clips.len() {
+        let cid = next.clips[i].id.clone();
+        let is_left = left_ids.contains(cid.as_str());
+        if !is_left && !right_ids.contains(cid.as_str()) {
+            continue;
+        }
+        let original = (**find(p, &cid).expect("present")).clone();
+        let c = Arc::make_mut(&mut next.clips[i]);
+        let speed = c.speed();
+        if is_left {
+            c.duration += shift;
+            if c.is_reverse() {
+                c.source_in = (c.source_in - shift.mul_f64(speed)).max(Time::ZERO);
+            }
+            resize_keyframes(p, c, &original, Time::ZERO);
+        } else {
+            c.start += shift;
+            c.duration -= shift;
+            if !c.is_reverse() {
+                c.source_in = (c.source_in + source_delta(c, Time::ZERO, shift)).max(Time::ZERO);
+            }
+            let head = c.start - original.start;
+            resize_keyframes(p, c, &original, head);
+        }
+    }
+    commit(p, next, ctx.linking)
+}
+
+/// `Editor.slipClip(id, delta)`: move the source under a clip, keeping its place.
+pub fn slip_clip(p: &Project, id: &str, delta: Time, ctx: Ctx) -> Outcome {
+    let Some(clip) = find(p, id) else { return Ok(None) };
+    if media_duration_of(p, clip).is_none() || is_still(p, clip) {
+        return Ok(None);
+    }
+    ensure_linked_editable(p, clip, ctx.linking)?;
+    let members: Vec<&Arc<Clip>> = std::iter::once(clip).chain(linked_clips(p, clip, ctx.linking)).collect();
+    let (mut lower, mut upper) = (Time::MIN, Time::MAX);
+    for m in &members {
+        if is_still(p, m) {
+            continue;
+        }
+        let before = transition_before(p, m);
+        let after = following_transition(p, &m.id)
+            .map_or(Time::ZERO, |f| requested_transition_length(p, f) - transition_before(p, f));
+        let speed = m.speed();
+        let head = (if m.is_reverse() { after } else { before }).mul_f64(speed);
+        let tail = (m.duration + if m.is_reverse() { before } else { after }).mul_f64(speed);
+        lower = lower.max(head - m.source_in);
+        upper = upper.min(bound_inf(media_duration_of(p, m)) - m.source_in - tail);
+    }
+    if lower > upper {
+        return fail(Code::BeyondSource, "Not enough source footage to slip the clip and keep its transitions.");
+    }
+    let shift = snap(p, delta).clamp_to(lower, upper);
+    if shift == Time::ZERO {
+        return Ok(None);
+    }
+    let ids: HashSet<&str> = members.iter().map(|m| m.id.as_str()).collect();
+    let mut next = p.clone();
+    for c in &mut next.clips {
+        if ids.contains(c.id.as_str()) {
+            let v = (c.source_in + shift).max(Time::ZERO);
+            Arc::make_mut(c).source_in = v;
+        }
+    }
+    commit(p, next, ctx.linking)
+}
+
+fn ramp_ends(c: &Clip) -> Option<(f64, f64)> {
+    let points = curves::ramp_points(c)?;
+    Some(((points[0].value / 100.0).max(0.1), (points[points.len() - 1].value / 100.0).max(0.1)))
+}
+fn source_head(p: &Project, c: &Clip) -> Time {
+    if is_still(p, c) {
+        return Time::MAX;
+    }
+    c.source_in.div_f64(ramp_ends(c).map_or(c.speed(), |r| r.0))
+}
+fn source_tail(p: &Project, c: &Clip) -> Time {
+    if is_still(p, c) {
+        return Time::MAX;
+    }
+    let Some(m) = media_duration_of(p, c) else { return Time::MAX };
+    match ramp_ends(c) {
+        Some((_, end)) => (m - c.source_in - source_delta(c, Time::ZERO, c.duration)).div_f64(end),
+        None => (m - c.source_in).div_f64(c.speed()) - c.duration,
+    }
+}
+fn room_before(p: &Project, c: &Clip) -> Time {
+    if c.is_reverse() { source_tail(p, c) } else { source_head(p, c) }
+}
+fn room_after(p: &Project, c: &Clip) -> Time {
+    if c.is_reverse() { source_head(p, c) } else { source_tail(p, c) }
+}
+
+/// `Editor.slideClip(id, delta)`: move a clip between its neighbours, which give and take the
+/// frames.
+pub fn slide_clip(p: &Project, id: &str, delta: Time, ctx: Ctx) -> Outcome {
+    let Some(clip) = find(p, id) else { return Ok(None) };
+    let f = frame(p);
+    let near = f.ticks() / 2;
+    let close = |a: Time, b: Time| (a - b).abs().ticks() < near;
+    struct Part<'a> {
+        member: &'a Arc<Clip>,
+        before: Option<&'a Arc<Clip>>,
+        after: Option<&'a Arc<Clip>>,
+        lane: Vec<&'a Arc<Clip>>,
+    }
+    let parts: Vec<Part> = std::iter::once(clip)
+        .chain(partners_within(p, clip, ctx.linking))
+        .map(|member| {
+            let lane: Vec<&Arc<Clip>> =
+                p.clips.iter().filter(|o| o.id != member.id && o.lane() == member.lane()).collect();
+            let before = lane.iter().copied().find(|o| close(o.end(), member.start));
+            let after = lane.iter().copied().find(|o| close(o.start, member.end()));
+            Part { member, before, after, lane }
+        })
+        .collect();
+    let (mut lower, mut upper) = (Time::MIN, Time::MAX);
+    for part in &parts {
+        for item in [Some(part.member), part.before, part.after].into_iter().flatten() {
+            ensure_editable(p, item, item.track)?;
+        }
+        let m = part.member;
+        let end = m.end();
+        match part.before {
+            Some(b) => {
+                lower = lower.max(f - b.duration);
+                upper = upper.min(room_after(p, b));
+            }
+            None => {
+                let prior = part.lane.iter().filter(|o| o.start < m.start).map(|o| o.end()).max().unwrap_or(Time::ZERO);
+                lower = lower.max(prior.max(Time::ZERO) - m.start);
+            }
+        }
+        match part.after {
+            Some(a) => {
+                upper = upper.min(a.duration - f);
+                let room = room_before(p, a);
+                lower = lower.max(if room == Time::MAX { Time::MIN } else { -room });
+            }
+            None => {
+                let later = part.lane.iter().filter(|o| o.start >= end - Time::from_ticks(near)).map(|o| o.start).min();
+                if let Some(l) = later {
+                    upper = upper.min(l - end);
+                }
+            }
+        }
+    }
+    let rate = p.frame_rate;
+    let lo = if lower == Time::MIN { Time::MIN } else { rate.frames(rate.frame_ceil(lower - E7)) };
+    let hi = if upper == Time::MAX { Time::MAX } else { rate.frames(rate.frame_floor(upper + E7)) };
+    let shift = snap(p, delta).clamp_to(lo, hi);
+    if shift.abs() < E7 {
+        return Ok(None);
+    }
+    let mut next = p.clone();
+    for part in &parts {
+        let m = clip_mut(&mut next, &part.member.id).expect("present");
+        m.start = snap(p, m.start + shift);
+        if let Some(b) = part.before {
+            let original = (**b).clone();
+            let left = clip_mut(&mut next, &b.id).expect("present");
+            let speed = left.speed();
+            left.duration = snap(p, left.duration + shift);
+            if left.is_reverse() {
+                left.source_in = (left.source_in - shift.mul_f64(speed)).max(Time::ZERO);
+            }
+            resize_keyframes(p, left, &original, Time::ZERO);
+        }
+        if let Some(a) = part.after {
+            let original = (**a).clone();
+            let right = clip_mut(&mut next, &a.id).expect("present");
+            right.start = snap(p, right.start + shift);
+            right.duration = snap(p, right.duration - shift);
+            if !right.is_reverse() {
+                right.source_in = (right.source_in + source_delta(right, Time::ZERO, shift)).max(Time::ZERO);
+            }
+            resize_keyframes(p, right, &original, shift);
+        }
+    }
+    commit(p, next, ctx.linking)
+}
+
+// ------------------------------------------------------------------ enable, link
+
+/// `Editor.toggleEnabled(ids, lead)`: disable every chosen clip when the lead is enabled,
+/// otherwise enable them all; linked partners within each clip come along.
+pub fn toggle_enabled(p: &Project, chosen: &[String], lead: Option<&str>, ctx: Ctx) -> Outcome {
+    let mut wanted: HashSet<String> = chosen.iter().cloned().collect();
+    let mut picked: Vec<&Arc<Clip>> = p.clips.iter().filter(|c| wanted.contains(&c.id)).collect();
+    for clip in picked.clone() {
+        for partner in partners_within(p, clip, ctx.linking) {
+            if wanted.insert(partner.id.clone()) {
+                picked.push(partner);
+            }
+        }
+    }
+    if picked.is_empty() {
+        return Ok(None);
+    }
+    let lead = lead.or(chosen.first().map(String::as_str));
+    let lead_clip = picked.iter().find(|c| Some(c.id.as_str()) == lead).unwrap_or(&picked[0]);
+    let disable = lead_clip.is_enabled();
+    let changing: Vec<&&Arc<Clip>> =
+        picked.iter().filter(|c| c.is_enabled() == disable || (!disable && c.enabled.is_some())).collect();
+    for c in &changing {
+        ensure_editable(p, c, c.track)?;
+    }
+    if changing.is_empty() {
+        return Ok(None);
+    }
+    let mut next = p.clone();
+    for c in &mut next.clips {
+        if wanted.contains(&c.id) {
+            let target = if disable { Some(false) } else { None };
+            if c.enabled != target {
+                Arc::make_mut(c).enabled = target;
+            }
+        }
+    }
+    commit(p, next, ctx.linking)
+}
+
+fn has_embedded_audio(p: &Project, clip: &Clip) -> bool {
+    if clip.kind != ClipKind::Video || clip.embedded_audio == Some(false) {
+        return false;
+    }
+    resolve(p, clip).item.is_some_and(|i| i.still != Some(true) && i.audio_channels.unwrap_or(0) > 0)
+}
+
+/// `detachAudio(source, clip)`: give a picture clip's embedded sound its own linked clip.
+fn detach_audio(source: &mut Project, index: usize, ids: &mut Ids) -> Result<String> {
+    let clip = source.clips[index].clone();
+    let Some(track) = free_audio_track(source, clip.start - transition_before(source, &clip), clip.end(), -1, None)
+    else {
+        return fail(Code::Refused, "There is no free, unlocked audio track for this clip's sound.");
+    };
+    let group = clip.link_group.clone().unwrap_or_else(|| ids.fresh());
+    let mut sound = Clip {
+        id: ids.fresh(),
+        kind: ClipKind::Audio,
+        track,
+        title: Some(String::new()),
+        volume: Some(clip.volume.unwrap_or(100.0)),
+        transition: Some(Transition::None),
+        link_group: Some(group.clone()),
+        color: None,
+        transition_duration: None,
+        transition_before: None,
+        transition_match_name: None,
+        transition_clock: None,
+        picture_dip: None,
+        keyframes: None,
+        effects: None,
+        raw_settings: None,
+        enabled: None,
+        embedded_audio: None,
+        color_label: None,
+        opacity: None,
+        transform: None,
+        title_style: None,
+        audio_transition: None,
+        channel_map: None,
+        audio_fx: None,
+        nested_sequence: None,
+        premiere_track: None,
+        premiere_index: None,
+        native_time_remap: None,
+        extra: Extra::new(),
+        ..(*clip).clone()
+    };
+    if clip.picture_dip.is_some() {
+        sound.picture_dip = clip.picture_dip.clone();
+        if clip.transition_match_name.is_some() {
+            sound.transition_match_name = clip.transition_match_name.clone();
+        }
+    }
+    let mut picture = (*clip).clone();
+    if let Some(volume) = picture.keyframes.as_mut().and_then(|k| k.remove("volume")) {
+        let mut keys = Keyframes::new();
+        keys.insert("volume".into(), volume);
+        sound.keyframes = Some(keys);
+    }
+    sound.audio_transition = clip.audio_transition.clone();
+    sound.channel_map = clip.channel_map.clone();
+    sound.audio_fx = clip.audio_fx.clone();
+    picture.embedded_audio = Some(false);
+    picture.link_group = Some(group);
+    picture.pan = None;
+    picture.fade_in = None;
+    picture.fade_out = None;
+    picture.fade_clock = None;
+    let sound_id = sound.id.clone();
+    source.clips[index] = Arc::new(picture);
+    source.clips.push(Arc::new(sound));
+    Ok(sound_id)
+}
+
+/// What [`toggle_link`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkResult {
+    /// Linked clips were unlinked.
+    Unlinked,
+    /// A camera clip's sound was separated.
+    Separated,
+    /// The chosen clips were linked.
+    Linked,
+}
+
+/// `Editor.toggleLink(ids)` (Ctrl/Cmd+L): unlink linked clips, separate a camera clip's
+/// embedded sound, or link the chosen picture and sound.
+pub fn toggle_link(p: &Project, chosen: &[String], ctx: Ctx, ids: &mut Ids) -> Result<Option<(Project, LinkResult)>> {
+    let picked: Vec<&Arc<Clip>> = p.clips.iter().filter(|c| chosen.contains(&c.id)).collect();
+    if picked.is_empty() {
+        return Ok(None);
+    }
+    let groups: HashSet<&String> = picked.iter().filter_map(|c| c.link_group.as_ref()).collect();
+    if !groups.is_empty() {
+        for c in p.clips.iter().filter(|c| c.link_group.as_ref().is_some_and(|g| groups.contains(g))) {
+            ensure_editable(p, c, c.track)?;
+        }
+        let mut next = p.clone();
+        let pictures: HashMap<(String, i64), Arc<Clip>> = p
+            .clips
+            .iter()
+            .filter(|c| c.kind == ClipKind::Video && c.link_group.as_ref().is_some_and(|g| groups.contains(g)))
+            .map(|c| ((c.link_group.clone().expect("grouped"), p.frame_rate.frame_round(c.start)), c.clone()))
+            .collect();
+        let sound_kind = |t: &Transition| matches!(t, Transition::Dissolve | Transition::Wipe | Transition::Fade);
+        for c in &mut next.clips {
+            if c.kind != ClipKind::Audio || sound_kind(&c.transition_kind()) {
+                continue;
+            }
+            let Some(g) = &c.link_group else { continue };
+            let Some(picture) = pictures.get(&(g.clone(), p.frame_rate.frame_round(c.start))) else { continue };
+            let pt = picture.transition_kind();
+            if sound_kind(&pt) {
+                let c = Arc::make_mut(c);
+                c.transition = Some(if pt == Transition::Fade { Transition::Fade } else { Transition::Dissolve });
+                if picture.transition_duration.is_some() {
+                    c.transition_duration = picture.transition_duration;
+                }
+                if picture.transition_before.is_some() {
+                    c.transition_before = picture.transition_before;
+                }
+            }
+        }
+        for c in &mut next.clips {
+            if c.link_group.as_ref().is_some_and(|g| groups.contains(g)) {
+                Arc::make_mut(c).link_group = None;
+            }
+        }
+        return Ok(commit(p, next, ctx.linking)?.map(|n| (n, LinkResult::Unlinked)));
+    }
+    if picked.len() == 1 {
+        let clip = picked[0];
+        if !has_embedded_audio(p, clip) {
+            return fail(Code::Refused, "Select a picture clip and a sound clip to link them.");
+        }
+        ensure_editable(p, clip, clip.track)?;
+        let mut next = p.clone();
+        let index = next.clip_index(&clip.id).expect("present");
+        let sound_id = detach_audio(&mut next, index, ids)?;
+        Arc::make_mut(&mut next.clips[index]).link_group = None;
+        clip_mut(&mut next, &sound_id).expect("pushed").link_group = None;
+        return Ok(commit(p, next, ctx.linking)?.map(|n| (n, LinkResult::Separated)));
+    }
+    if picked.iter().any(|c| c.kind == ClipKind::Title) {
+        return fail(Code::Refused, "Titles cannot be linked.");
+    }
+    for c in &picked {
+        ensure_editable(p, c, c.track)?;
+    }
+    let group = ids.fresh();
+    let mut next = p.clone();
+    for c in &mut next.clips {
+        if chosen.contains(&c.id) {
+            Arc::make_mut(c).link_group = Some(group.clone());
+        }
+    }
+    Ok(commit(p, next, ctx.linking)?.map(|n| (n, LinkResult::Linked)))
+}
+
+// ------------------------------------------------------------------ tracks, marks, markers
+
+/// A change to a track's controls.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TrackPatch {
+    /// Lock.
+    pub locked: Option<bool>,
+    /// Sync lock.
+    pub sync_locked: Option<bool>,
+    /// Hide (picture tracks only).
+    pub hidden: Option<bool>,
+}
+
+/// `Editor.setTrackState(track, kind, patch)`. Not an edit through the checks (the reference
+/// writes it directly); a title lane's state is stored under its video track.
+pub fn set_track_state(p: &Project, track: i32, kind: &ClipKind, patch: TrackPatch) -> Outcome {
+    let key_kind = if *kind == ClipKind::Title { "video" } else { kind.as_str() };
+    let key = format!("{key_kind}:{track}");
+    let mut current = p.track_state_of(kind, track);
+    current.locked = Some(current.locked.unwrap_or(false));
+    current.sync_locked = Some(current.sync_locked.unwrap_or(true));
+    let mut next_state = current.clone();
+    if let Some(v) = patch.locked {
+        next_state.locked = Some(v);
+    }
+    if let Some(v) = patch.sync_locked {
+        next_state.sync_locked = Some(v);
+    }
+    if let Some(v) = patch.hidden {
+        next_state.hidden = Some(v);
+    }
+    if next_state.locked == current.locked
+        && next_state.sync_locked == current.sync_locked
+        && (next_state.hidden == Some(true)) == (current.hidden == Some(true))
+    {
+        return Ok(None);
+    }
+    if next_state.hidden == Some(true) && *kind == ClipKind::Audio {
+        return fail(Code::InvalidArgument, "Mute audio tracks instead of hiding them.");
+    }
+    if next_state.hidden != Some(true) {
+        next_state.hidden = None;
+    }
+    let mut next = p.clone();
+    let states = next.track_state.get_or_insert_with(BTreeMap::new);
+    states.insert(key, next_state);
+    states.remove(&format!("title:{track}"));
+    Ok(Some(next))
+}
+
+/// `Editor.setMark(edge, at)`: a timeline In or Out on the frame `at` is in (Out includes it);
+/// `None` clears it.
+pub fn set_mark(p: &Project, edge: Edge, at: Option<Time>) -> Outcome {
+    let mut marks = p.marks.clone().unwrap_or_default();
+    match at {
+        None => match edge {
+            Edge::Start => marks.mark_in = None,
+            Edge::End => marks.mark_out = None,
+        },
+        Some(t) => {
+            let rate = p.frame_rate;
+            let mut frame = rate.frame_round(t).max(0);
+            let end_frame = rate.frame_ceil(p.timeline_end() - E6.min(Time::TICK));
+            if edge == Edge::End && end_frame > 0 && frame == end_frame {
+                frame = end_frame - 1;
+            }
+            let value = rate.frames(if edge == Edge::End { frame + 1 } else { frame });
+            match edge {
+                Edge::Start => marks.mark_in = Some(value),
+                Edge::End => marks.mark_out = Some(value),
+            }
+            if let (Some(i), Some(o)) = (marks.mark_in, marks.mark_out)
+                && o <= i
+            {
+                match edge {
+                    Edge::Start => marks.mark_out = None,
+                    Edge::End => marks.mark_in = None,
+                }
+            }
+        }
+    }
+    let current = p.marks.clone().unwrap_or_default();
+    if marks == current {
+        return Ok(None);
+    }
+    let mut next = p.clone();
+    next.marks = Some(marks);
+    Ok(Some(next))
+}
+
+/// `Editor.clearMarks()`.
+pub fn clear_marks(p: &Project) -> Outcome {
+    match &p.marks {
+        Some(m) if m.mark_in.is_some() || m.mark_out.is_some() || !m.extra.is_empty() => {
+            let mut next = p.clone();
+            next.marks = None;
+            Ok(Some(next))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// `Editor.markClip(id)`: mark a clip's range.
+pub fn mark_clip(p: &Project, ctx: Ctx) -> Outcome {
+    let clip = ctx.selected.and_then(|id| find(p, id)).or_else(|| clip_at(p, &ClipKind::Video, ctx.time));
+    let Some(clip) = clip else { return fail(Code::InvalidArgument, "Select a clip to mark its range.") };
+    let mut next = p.clone();
+    next.marks = Some(Marks { mark_in: Some(clip.start), mark_out: Some(snap(p, clip.end())), extra: Extra::new() });
+    Ok(Some(next))
+}
+
+/// `workspace.js` addMarker: a marker on the playhead's frame named "Marker N" (no change when
+/// one is there already; the reference then asks for a name).
+pub fn add_marker(p: &Project, ctx: Ctx, ids: &mut Ids) -> Outcome {
+    let rate = p.frame_rate;
+    let frame = rate.frame_round(ctx.time);
+    let markers = p.markers.clone().unwrap_or_default();
+    if markers.iter().any(|m| rate.frame_round(m.time) == frame) {
+        return Ok(None);
+    }
+    let highest = markers
+        .iter()
+        .filter_map(|m| {
+            m.name
+                .strip_prefix("Marker ")
+                .and_then(|n| n.parse::<u64>().ok().filter(|_| n.bytes().all(|b| b.is_ascii_digit())))
+        })
+        .max()
+        .unwrap_or(0);
+    let mut next = p.clone();
+    let list = next.markers.get_or_insert_with(Vec::new);
+    list.push(Marker {
+        id: Some(ids.fresh()),
+        name: format!("Marker {}", highest + 1),
+        time: rate.frames(frame),
+        extra: Extra::new(),
+    });
+    commit(p, next, ctx.linking)
+}
+
+/// `workspace.js` editMarker with a blank name: remove a marker.
+pub fn remove_marker(p: &Project, id: &str, ctx: Ctx) -> Outcome {
+    let mut next = p.clone();
+    let Some(list) = next.markers.as_mut() else { return Ok(None) };
+    list.retain(|m| m.id.as_deref() != Some(id));
+    commit(p, next, ctx.linking)
+}
+
+// ------------------------------------------------------------------ transitions, speed
+
+/// `Editor.addTransition()`: toggle a dissolve on the selected picture clip.
+pub fn add_transition(p: &Project, ctx: Ctx) -> Outcome {
+    let Some(clip) = ctx.selected.and_then(|id| find(p, id)) else { return Ok(None) };
+    if clip.kind != ClipKind::Video {
+        return Ok(None);
+    }
+    let to = if clip.transition == Some(Transition::Dissolve) { Transition::None } else { Transition::Dissolve };
+    update_clip(p, &clip.id, &ClipPatch { transition: Some(to), ..Default::default() }, ctx)
+}
+
+/// `Editor.setClipSpeed(id, speed)`: a constant speed, keeping the source span (to the nearest
+/// timeline frame that the source can supply).
+pub fn set_clip_speed(p: &Project, id: &str, speed: f64, ctx: Ctx) -> Outcome {
+    let Some(clip) = find(p, id) else { return Ok(None) };
+    if clip.native_time_remap.is_some() {
+        return fail(Code::InvalidSpeed, "Edit this Premiere speed curve in Premiere.");
+    }
+    if clip.ramp().is_some() {
+        return fail(Code::InvalidSpeed, "Remove the speed ramp to set a constant speed.");
+    }
+    if !speed.is_finite() || !(0.1..=16.0).contains(&speed) {
+        return fail(Code::InvalidSpeed, "Choose a clip speed between 10% and 1600%.");
+    }
+    let old = clip.speed();
+    if (speed - old).abs() < 1e-6 {
+        return Ok(None);
+    }
+    let fps = p.fps;
+    // Source frames the clip plays, counted exactly (the reference counts a float, whose
+    // noise decides exact halves; see the conformance test's half-frame ties).
+    let source_frames = p.frame_rate.frame_round(clip.duration) as f64 * old;
+    let available = match media_duration_of(p, clip) {
+        Some(m) if !is_still(p, clip) => (m - clip.source_in).as_secs_f64(),
+        _ => f64::INFINITY,
+    };
+    let mut frames = crate::time::round_half_up(source_frames / speed);
+    if frames * speed / fps > available + 0.01 {
+        frames = (source_frames / speed + 1e-6).floor();
+    }
+    if frames < 1.0 {
+        return fail(Code::InvalidSpeed, "This speed would make the clip shorter than a timeline frame.");
+    }
+    let duration = p.frame_rate.frames(frames as i64);
+    update_clip(p, id, &ClipPatch { speed: Some(speed), duration: Some(duration), ..Default::default() }, ctx)
+}

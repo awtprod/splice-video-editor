@@ -1,0 +1,75 @@
+name: Native model
+
+# splice-model (native/splice-model, docs/native/architecture.md phase 1): the project model of the
+# Rust rewrite. Pure data and logic, so no FFmpeg or GPU: format, lint, licence check and tests on
+# Linux and Windows, including the replay of the reference editor's traces
+# (native/conformance/traces). Joins native.yml once the native workspace lands.
+
+on:
+  pull_request:
+    paths:
+      - 'native/splice-model/**'
+      - 'native/conformance/**'
+      - '.github/workflows/native-model.yml'
+  push:
+    branches: [dev, main]
+    paths:
+      - 'native/splice-model/**'
+      - 'native/conformance/**'
+      - '.github/workflows/native-model.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-model-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  RUST_BACKTRACE: '1'
+  CARGO_DENY_URL: https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.2/cargo-deny-0.22.2-x86_64-unknown-linux-musl.tar.gz
+  CARGO_DENY_SHA256: 9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  model:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal -c rustfmt,clippy
+          rustup default stable
+          rustc --version
+      - name: Format
+        working-directory: native/splice-model
+        run: cargo fmt --check
+      - name: Licences, bans, sources (cargo-deny)
+        if: runner.os == 'Linux'
+        working-directory: native/splice-model
+        run: |
+          set -euo pipefail
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/cargo-deny.tgz" "$CARGO_DENY_URL"
+          echo "$CARGO_DENY_SHA256  $RUNNER_TEMP/cargo-deny.tgz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/cargo-deny.tgz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP"/cargo-deny-*/cargo-deny check licenses bans sources
+      - name: Clippy
+        working-directory: native/splice-model
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        working-directory: native/splice-model
+        run: cargo test --locked -- --nocapture

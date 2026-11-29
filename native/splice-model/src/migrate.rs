@@ -1,0 +1,1023 @@
+//! Open reference projects, migrate them to exact time, save the versioned format, and export
+//! the reference shape again.
+//!
+//! # The reference format
+//!
+//! The Electron app saves a *working project* as `<name>.splice.json` (`engine.js`
+//! `saveProject`, `recovery.js` `save`): `JSON.stringify` of the root project, float seconds, no
+//! version field. Opening runs `normalizeTimecodeSettings`, then `validateProject`, then
+//! `mergeTitleTrackStates`; [`import_reference`] does the same, in that order.
+//!
+//! # Migration to exact time
+//!
+//! Each float time becomes a [`Time`]:
+//!
+//! - **Timeline positions** (clip start and length, marks, markers) snap to the sequence frame
+//!   grid. The frame number is the reference's own, `round(seconds × fps)` with the stored float
+//!   `fps`, so frame `k` of a 23.976 project (stored as `k / 23.976`) becomes exactly
+//!   `k × 1001/24000` s. A value more than [`TOLERANCE_FRAMES`] off its grid is still snapped,
+//!   and reported in [`MigrationReport::off_grid`]; nothing moves silently.
+//! - **Sound clips** may sit between frames (synced sound): one off the frame grid snaps to the
+//!   48 kHz sample grid instead, reported when it was more than [`TOLERANCE_SAMPLES`] off that.
+//! - **Source and effect times** (`in`, media and subclip ranges, multicam angles, keyframe
+//!   times, transition and fade lengths, clocks, captions): the frame grid when within the
+//!   tolerance of it, otherwise the nearest tick (14 ns, below the reference's own float error).
+//!
+//! [`export_reference`] writes frame positions back as `k / fps` with the stored `fps`, the value
+//! the reference's own `snap` produces, so the reference opens the export with the same frames.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Number, Value};
+
+use crate::error::{Code, ModelError, Result, fail};
+use crate::schema::*;
+use crate::time::{FrameRate, Time, round_half_up};
+use crate::timecode;
+
+/// How far from a frame boundary (in frames) a float may be and still count as on it.
+pub const TOLERANCE_FRAMES: f64 = 1e-6;
+/// How far from a sample boundary (in samples) a sound clip's float may be before it is reported.
+pub const TOLERANCE_SAMPLES: f64 = 1e-3;
+/// The sample grid sound clips between frames snap to.
+pub const AUDIO_RATE: u32 = 48_000;
+
+/// A value that was more than the tolerance off its grid, and where it went.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OffGrid {
+    /// Where the value was: `clips[w3].start`, `media[nest].nestedProject.markers[2].time`.
+    pub path: String,
+    /// The float seconds the reference stored.
+    pub seconds: f64,
+    /// The exact time it became.
+    pub snapped: Time,
+    /// `frame` or `sample`.
+    pub grid: &'static str,
+    /// How far off the grid it was, in frames or samples.
+    pub off: f64,
+}
+
+/// What a migration changed beyond float noise, and what it noted.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MigrationReport {
+    /// Values snapped by more than the tolerance.
+    pub off_grid: Vec<OffGrid>,
+    /// Other notes (a rate that is not a whole number of ticks, a rounded frame size).
+    pub notes: Vec<String>,
+}
+
+impl MigrationReport {
+    /// Nothing was changed beyond float noise.
+    pub fn is_clean(&self) -> bool {
+        self.off_grid.is_empty() && self.notes.is_empty()
+    }
+}
+
+/// A migrated project and its report.
+#[derive(Debug, Clone)]
+pub struct Imported {
+    /// The project.
+    pub project: Project,
+    /// What migration changed.
+    pub report: MigrationReport,
+}
+
+/// Options for [`import_reference`].
+#[derive(Debug, Clone, Copy)]
+pub struct ImportOptions {
+    /// Run `validateProject` first (the reference always does).
+    pub validate: bool,
+}
+impl Default for ImportOptions {
+    fn default() -> ImportOptions {
+        ImportOptions { validate: true }
+    }
+}
+
+// ------------------------------------------------------------------ reading
+
+struct Ctx<'r> {
+    fps: f64,
+    rate: FrameRate,
+    report: &'r mut MigrationReport,
+}
+
+impl Ctx<'_> {
+    /// A timeline position: the frame grid, reported when off it.
+    fn timeline(&mut self, seconds: f64, path: &str, audio: bool) -> Time {
+        let frames = seconds * self.fps;
+        let k = round_half_up(frames);
+        if (frames - k).abs() <= TOLERANCE_FRAMES * k.abs().max(1.0) {
+            return self.rate.frames(k as i64);
+        }
+        if audio {
+            let samples = seconds * AUDIO_RATE as f64;
+            let index = round_half_up(samples);
+            let snapped = Time::from_samples(index as i64, AUDIO_RATE);
+            let off = samples - index;
+            if off.abs() > TOLERANCE_SAMPLES {
+                self.report.off_grid.push(OffGrid { path: path.to_owned(), seconds, snapped, grid: "sample", off });
+            }
+            return snapped;
+        }
+        let snapped = self.rate.frames(k as i64);
+        self.report.off_grid.push(OffGrid { path: path.to_owned(), seconds, snapped, grid: "frame", off: frames - k });
+        snapped
+    }
+    /// A source or effect time: the frame grid when on it, else the nearest tick.
+    fn source(&self, seconds: f64) -> Time {
+        let frames = seconds * self.fps;
+        let k = round_half_up(frames);
+        if (frames - k).abs() <= TOLERANCE_FRAMES * k.abs().max(1.0) {
+            return self.rate.frames(k as i64);
+        }
+        Time::from_secs_f64(seconds).unwrap_or(Time::ZERO)
+    }
+}
+
+/// The fields of one JSON object, taken one by one; what is left is the struct's `extra`.
+struct Fields {
+    map: Map<String, Value>,
+    path: String,
+    tried: Vec<String>,
+}
+
+/// Prefix under which a known field whose value was not the expected type is kept in `extra`,
+/// so the native format can hold it beside the typed field of the same name.
+pub const KEPT_PREFIX: &str = "$reference.";
+
+impl Fields {
+    fn new(value: Value, path: impl Into<String>) -> Fields {
+        let map = match value {
+            Value::Object(map) => map,
+            _ => Map::new(),
+        };
+        Fields { map, path: path.into(), tried: Vec::new() }
+    }
+    fn at(&self, key: &str) -> String {
+        format!("{}.{key}", self.path)
+    }
+    fn take_if(&mut self, key: &str, ok: impl Fn(&Value) -> bool) -> Option<Value> {
+        self.tried.push(key.to_owned());
+        if self.map.get(key).is_some_and(ok) { self.map.shift_remove(key) } else { None }
+    }
+    fn string(&mut self, key: &str) -> Option<String> {
+        self.take_if(key, Value::is_string).and_then(|v| v.as_str().map(str::to_owned))
+    }
+    fn f64(&mut self, key: &str) -> Option<f64> {
+        self.take_if(key, Value::is_number).and_then(|v| v.as_f64())
+    }
+    fn bool(&mut self, key: &str) -> Option<bool> {
+        self.take_if(key, Value::is_boolean).and_then(|v| v.as_bool())
+    }
+    fn int<T: TryFrom<i64>>(&mut self, key: &str) -> Option<T> {
+        let fits =
+            |v: &Value| v.as_f64().is_some_and(|n| n.fract() == 0.0 && n.abs() < 9e15 && T::try_from(n as i64).is_ok());
+        self.take_if(key, fits).and_then(|v| v.as_f64()).and_then(|n| T::try_from(n as i64).ok())
+    }
+    /// Any value but `null` (kept in `extra` so it round-trips).
+    fn raw(&mut self, key: &str) -> Option<Value> {
+        self.take_if(key, |v| !v.is_null())
+    }
+    fn typed<T: DeserializeOwned>(&mut self, key: &str) -> Option<T> {
+        self.tried.push(key.to_owned());
+        let parsed = self.map.get(key).filter(|v| !v.is_null()).and_then(|v| serde_json::from_value(v.clone()).ok());
+        if parsed.is_some() {
+            self.map.shift_remove(key);
+        }
+        parsed
+    }
+    fn source_time(&mut self, key: &str, ctx: &Ctx) -> Option<Time> {
+        self.f64(key).map(|s| ctx.source(s))
+    }
+    fn timeline_time(&mut self, key: &str, ctx: &mut Ctx, audio: bool) -> Option<Time> {
+        let path = self.at(key);
+        self.f64(key).map(|s| ctx.timeline(s, &path, audio))
+    }
+    fn object(&mut self, key: &str) -> Option<Fields> {
+        let path = self.at(key);
+        self.take_if(key, Value::is_object).map(|v| Fields::new(v, path))
+    }
+    fn array(&mut self, key: &str) -> Option<Vec<Value>> {
+        self.take_if(key, Value::is_array).and_then(|v| match v {
+            Value::Array(a) => Some(a),
+            _ => None,
+        })
+    }
+    fn strings(&mut self, key: &str) -> Option<Vec<String>> {
+        self.typed(key)
+    }
+    /// What is left: unknown fields as they are, known fields that were not the expected type
+    /// under [`KEPT_PREFIX`].
+    fn extra(self) -> Extra {
+        self.map
+            .into_iter()
+            .map(|(k, v)| if self.tried.contains(&k) { (format!("{KEPT_PREFIX}{k}"), v) } else { (k, v) })
+            .collect()
+    }
+}
+
+/// A retiming clock, taken only when it has its three numbers (otherwise it stays as it was).
+fn clock(fields: &mut Fields, key: &str, ctx: &Ctx) -> Option<Clock> {
+    let value = fields.map.get(key)?;
+    let number = |name: &str| value.get(name).and_then(Value::as_f64);
+    let (origin, rate, duration) = (number("origin")?, number("rate")?, number("duration")?);
+    let mut f = fields.object(key)?;
+    for name in ["origin", "rate", "duration"] {
+        f.map.shift_remove(name);
+    }
+    Some(Clock { origin: ctx.source(origin), rate, duration: ctx.source(duration), extra: f.extra() })
+}
+
+fn keyframe(value: Value, ctx: &Ctx, path: String) -> std::result::Result<Keyframe, Value> {
+    let mut f = Fields::new(value.clone(), path);
+    let (Some(time), Some(v)) = (f.f64("time"), f.f64("value")) else { return Err(value) };
+    let interp = f.string("interp");
+    let in_handle = f.typed("inHandle");
+    let out_handle = f.typed("outHandle");
+    let ease = f.bool("ease");
+    Ok(Keyframe { time: ctx.source(time), value: v, interp, in_handle, out_handle, ease, extra: f.extra() })
+}
+
+fn keyframes(fields: &mut Fields, ctx: &Ctx) -> Option<Keyframes> {
+    let path = fields.at("keyframes");
+    fields.tried.push("keyframes".into());
+    let raw = fields.map.get("keyframes")?.as_object()?.clone();
+    let mut out = Keyframes::new();
+    for (key, points) in raw {
+        let list = points.as_array()?;
+        let mut keys = Vec::with_capacity(list.len());
+        for (i, point) in list.iter().enumerate() {
+            keys.push(keyframe(point.clone(), ctx, format!("{path}.{key}[{i}]")).ok()?);
+        }
+        out.insert(key, keys);
+    }
+    fields.map.shift_remove("keyframes");
+    Some(out)
+}
+
+fn automation(list: Option<Vec<Value>>, ctx: &Ctx) -> Option<Vec<AutomationPoint>> {
+    list?
+        .into_iter()
+        .map(|point| {
+            let mut f = Fields::new(point, "");
+            Some(AutomationPoint {
+                time: ctx.source(f.f64("time")?),
+                value: f.f64("value")?,
+                ease: f.bool("ease"),
+                extra: f.extra(),
+            })
+        })
+        .collect()
+}
+
+fn track_mix(value: Value, ctx: &Ctx) -> TrackMix {
+    let mut f = Fields::new(value, "trackMix");
+    let keyframes = f.object("keyframes").map(|mut k| {
+        let volume = k.array("volume");
+        let pan = k.array("pan");
+        let (v, p) = (automation(volume.clone(), ctx), automation(pan.clone(), ctx));
+        let mut extra = k.extra();
+        if v.is_none()
+            && let Some(raw) = volume
+        {
+            extra.insert("volume".into(), Value::Array(raw));
+        }
+        if p.is_none()
+            && let Some(raw) = pan
+        {
+            extra.insert("pan".into(), Value::Array(raw));
+        }
+        TrackAutomation { volume: v, pan: p, extra }
+    });
+    TrackMix {
+        gain: f.f64("gain"),
+        pan: f.f64("pan"),
+        mute: f.bool("mute"),
+        solo: f.bool("solo"),
+        output_stages: f.typed("outputStages"),
+        fx: f.typed("fx"),
+        keyframes,
+        route: f.string("route"),
+        channels: f.string("channels"),
+        stem: f.string("stem"),
+        extra: f.extra(),
+    }
+}
+
+fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip> {
+    let id_hint = value.get("id").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| index.to_string());
+    let mut f = Fields::new(value, format!("{prefix}clips[{id_hint}]"));
+    let bad = || ModelError::new(Code::InvalidClip, "This project file has an invalid clip.");
+    let id = f.string("id").ok_or_else(bad)?;
+    let kind = ClipKind::parse(&f.string("type").ok_or_else(bad)?);
+    let audio = kind == ClipKind::Audio;
+    let track_value = f.map.get("track").and_then(Value::as_f64).ok_or_else(bad)?;
+    if track_value.fract() != 0.0 || track_value.abs() > 1e6 {
+        return fail(Code::InvalidClip, format!("Clip {id} is on track {track_value}, which is not a whole track."));
+    }
+    f.map.shift_remove("track");
+    let start = f.timeline_time("start", ctx, audio).ok_or_else(bad)?;
+    let duration = f.timeline_time("duration", ctx, audio).ok_or_else(bad)?;
+    let source_in = f.source_time("in", ctx).ok_or_else(bad)?;
+    let keyframes = keyframes(&mut f, ctx);
+    let color = f.object("color").map(|mut c| ClipColor {
+        brightness: c.f64("brightness"),
+        contrast: c.f64("contrast"),
+        saturation: c.f64("saturation"),
+        exposure: c.f64("exposure"),
+        temperature: c.f64("temperature"),
+        tint: c.f64("tint"),
+        grade: c.typed("grade"),
+        lut: c.typed::<Lut>("lut").map(Arc::new),
+        lut_intensity: c.f64("lutIntensity"),
+        extra: c.extra(),
+    });
+    let transition_clock = clock(&mut f, "transitionClock", ctx);
+    let picture_dip = clock(&mut f, "pictureDip", ctx);
+    let fade_clock = clock(&mut f, "fadeClock", ctx);
+    Ok(Clip {
+        media_id: f.string("mediaId"),
+        title: f.string("title"),
+        title_style: f.raw("titleStyle"),
+        color,
+        volume: f.f64("volume"),
+        pan: f.f64("pan"),
+        opacity: f.f64("opacity"),
+        transform: f.typed("transform"),
+        transition: f.string("transition").map(|t| Transition::parse(&t)),
+        transition_duration: f.source_time("transitionDuration", ctx),
+        transition_before: f.source_time("transitionBefore", ctx),
+        transition_match_name: f.string("transitionMatchName"),
+        transition_clock,
+        picture_dip,
+        fade_clock,
+        fade_in: f.source_time("fadeIn", ctx),
+        fade_out: f.source_time("fadeOut", ctx),
+        audio_transition: f.string("audioTransition").map(|t| AudioTransition::parse(&t)),
+        link_group: f.string("linkGroup"),
+        enabled: f.bool("enabled"),
+        embedded_audio: f.bool("embeddedAudio"),
+        speed: f.f64("speed"),
+        reverse: f.bool("reverse"),
+        multicam_angle: f.int("multicamAngle"),
+        multicam_audio_angle: f.int("multicamAudioAngle"),
+        color_label: f.string("colorLabel"),
+        keyframes,
+        effects: f.typed("effects"),
+        raw_settings: f.typed("rawSettings"),
+        audio_fx: f.typed("audioFx"),
+        channel_map: f.string("channelMap").map(|c| ChannelMap::parse(&c)),
+        audio_stream: f.raw("audioStream"),
+        nested_sequence: f.raw("nestedSequence"),
+        premiere_track: f.raw("premiereTrack"),
+        premiere_index: f.raw("premiereIndex"),
+        native_time_remap: f.raw("nativeTimeRemap"),
+        id,
+        kind,
+        track: track_value as i32,
+        start,
+        duration,
+        source_in,
+        extra: f.extra(),
+    })
+}
+
+fn media(value: Value, ctx: &mut Ctx, report_depth: usize, prefix: &str) -> Result<Media> {
+    let id_hint = value.get("id").and_then(Value::as_str).unwrap_or("?").to_owned();
+    let mut f = Fields::new(value, format!("{prefix}media[{id_hint}]"));
+    let bad = || ModelError::new(Code::InvalidMedia, "This project file has invalid media.");
+    let id = f.string("id").ok_or_else(bad)?;
+    let name = f.string("name").ok_or_else(bad)?;
+    let src = f.string("src").ok_or_else(bad)?;
+    let kind = MediaKind::parse(&f.string("type").ok_or_else(bad)?);
+    let duration = f.source_time("duration", ctx).ok_or_else(bad)?;
+    let nested_project = match f.object("nestedProject") {
+        Some(inner) => {
+            let path = inner.path.clone();
+            let value = Value::Object(inner.extra());
+            Some(Box::new(project_value(value, ctx.report, &path, report_depth + 1)?))
+        }
+        None => None,
+    };
+    let multicam = f.object("multicam").and_then(|mut m| {
+        let angles = m.array("angles")?;
+        let mut list = Vec::with_capacity(angles.len());
+        for angle in angles {
+            let mut a = Fields::new(angle, "");
+            list.push(Angle {
+                media_id: a.string("mediaId")?,
+                offset: a.source_time("offset", ctx),
+                source_in: a.source_time("in", ctx),
+                duration: a.source_time("duration", ctx),
+                extra: a.extra(),
+            });
+        }
+        Some(Multicam {
+            angles: list,
+            audio_mode: m.string("audioMode").map(|a| AudioMode::parse(&a)),
+            audio_angle: m.int("audioAngle"),
+            extra: m.extra(),
+        })
+    });
+    let source_marks = f.object("sourceMarks").map(|mut s| SourceMarks {
+        mark_in: s.source_time("in", ctx),
+        mark_out: s.source_time("out", ctx),
+        extra: s.extra(),
+    });
+    Ok(Media {
+        id,
+        name,
+        src,
+        kind,
+        duration,
+        still: f.bool("still"),
+        offline: f.bool("offline"),
+        audio_channels: f.int("audioChannels"),
+        audio_streams: f.int("audioStreams"),
+        audio_stream: f.raw("audioStream"),
+        fps: f.f64("fps"),
+        raw: f.bool("raw"),
+        multicam,
+        parent_media_id: f.string("parentMediaId"),
+        subclip_in: f.source_time("subclipIn", ctx),
+        subclip_out: f.source_time("subclipOut", ctx),
+        subclip_limits: f.bool("subclipLimits"),
+        nested_project,
+        nested_sequence: f.raw("nestedSequence"),
+        source_marks,
+        source_audio_stream: f.raw("sourceAudioStream"),
+        color_matrix: f.string("colorMatrix"),
+        adjustment: f.bool("adjustment"),
+        input_lut: f.typed::<Lut>("inputLut").map(Arc::new),
+        native_generator: f.int("nativeGenerator"),
+        bin: f.string("bin"),
+        color_label: f.string("colorLabel"),
+        path: f.string("path"),
+        thumb: f.string("thumb"),
+        original_src: f.string("originalSrc"),
+        extra: f.extra(),
+    })
+}
+
+fn project_value(value: Value, report: &mut MigrationReport, path: &str, depth: usize) -> Result<Project> {
+    let mut f = Fields::new(value, path);
+    let bad = || ModelError::new(Code::InvalidSettings, "This project file has invalid settings or timeline data.");
+    let fps = f.f64("fps").filter(|n| *n > 0.0).ok_or_else(bad)?;
+    let rate = FrameRate::from_fps(fps).ok_or_else(bad)?;
+    if !rate.is_tick_exact() {
+        report.notes.push(format!("{path}: {fps} fps is not a whole number of ticks; frame times round to 14 ns."));
+    }
+    let mut dims = |key: &str, f: &mut Fields| -> Result<u32> {
+        let n = f.f64(key).filter(|n| *n > 0.0 && *n < 1e6).ok_or_else(bad)?;
+        if n.fract() != 0.0 {
+            report.notes.push(format!("{path}: {key} {n} was rounded to {}.", n.round()));
+        }
+        Ok(n.round() as u32)
+    };
+    let width = dims("width", &mut f)?;
+    let height = dims("height", &mut f)?;
+    let mut ctx = Ctx { fps, rate, report };
+    let prefix = if path.is_empty() { String::new() } else { format!("{path}.") };
+    let name = f.string("name").ok_or_else(bad)?;
+    let media_values = f.array("media").ok_or_else(bad)?;
+    let clip_values = f.array("clips").ok_or_else(bad)?;
+    let mut media_list = Vec::with_capacity(media_values.len());
+    for item in media_values {
+        media_list.push(Arc::new(media(item, &mut ctx, depth, &prefix)?));
+    }
+    let mut clips = Vec::with_capacity(clip_values.len());
+    for (i, item) in clip_values.into_iter().enumerate() {
+        clips.push(Arc::new(clip(item, &mut ctx, i, &prefix)?));
+    }
+    let track_state: Option<BTreeMap<String, TrackState>> = f.typed("trackState");
+    let track_mix = f
+        .object("trackMix")
+        .map(|m| m.extra().into_iter().map(|(k, v)| (k, track_mix(v, &ctx))).collect::<BTreeMap<_, _>>());
+    let marks = f.object("marks").map(|mut m| Marks {
+        mark_in: m.timeline_time("in", &mut ctx, false),
+        mark_out: m.timeline_time("out", &mut ctx, false),
+        extra: m.extra(),
+    });
+    let markers = f.array("markers").map(|list| {
+        list.into_iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let mut m = Fields::new(m, format!("{prefix}markers[{i}]"));
+                let time = m.timeline_time("time", &mut ctx, false).unwrap_or(Time::ZERO);
+                Marker { id: m.string("id"), name: m.string("name").unwrap_or_default(), time, extra: m.extra() }
+            })
+            .collect()
+    });
+    let captions = f.array("captions").map(|list| {
+        list.into_iter()
+            .map(|c| {
+                let mut c = Fields::new(c, "");
+                Caption {
+                    id: c.string("id"),
+                    text: c.string("text").unwrap_or_default(),
+                    start: c.f64("start").and_then(Time::from_secs_f64).unwrap_or(Time::ZERO),
+                    duration: c.f64("duration").and_then(Time::from_secs_f64).unwrap_or(Time::ZERO),
+                    extra: c.extra(),
+                }
+            })
+            .collect()
+    });
+    let mut project = Project {
+        schema_version: SCHEMA_VERSION,
+        name,
+        width,
+        height,
+        frame_rate: rate,
+        fps,
+        start_timecode: f.int("startTimecode"),
+        drop_frame: f.bool("dropFrame"),
+        track_counts: f.typed("trackCounts"),
+        track_state,
+        track_mix,
+        master_fx: f.typed("masterFx"),
+        marks,
+        markers,
+        captions,
+        bins: f.strings("bins"),
+        premiere_sequences: f.strings("premiereSequences"),
+        compatibility_warnings: f.strings("compatibilityWarnings"),
+        media: media_list,
+        clips,
+        duration: None,
+        extra: Map::new(),
+    };
+    project.duration = f.f64("duration").map(|d| ctx.source(d));
+    f.map.shift_remove("schemaVersion");
+    project.extra = f.extra();
+    merge_title_track_states(&mut project);
+    Ok(project)
+}
+
+/// `normalizeTimecodeSettings`: a start timecode stored as text (older builds) becomes a frame
+/// count; a fractional count rounds; a count past 24 hours wraps. The reference converts
+/// rather than refuses, adding a compatibility warning when the text was not a timecode.
+pub fn normalize_timecode_settings(value: &mut Value, depth: usize) {
+    let Some(object) = value.as_object_mut() else { return };
+    if depth > 8 {
+        return;
+    }
+    let fps = object.get("fps").and_then(Value::as_f64).unwrap_or(f64::NAN);
+    let rate = FrameRate::from_fps(fps);
+    let drop_rate = rate.is_some_and(|r| r.is_drop_frame_rate())
+        && (fps - 30000.0 / 1001.0).abs().min((fps - 60000.0 / 1001.0).abs()) < 0.001;
+    if let Some(label) = object.get("startTimecode").and_then(Value::as_str).map(|s| s.trim().to_owned()) {
+        let drop = if drop_rate {
+            Some(object.get("dropFrame").and_then(Value::as_bool).unwrap_or_else(|| label.contains(';')))
+        } else {
+            None
+        };
+        let frames = match (label.is_empty(), rate) {
+            (true, _) => Ok(0),
+            (false, Some(r)) => timecode::parse(&label, r, drop == Some(true)),
+            (false, None) => Err(timecode::TimecodeError("That timecode is out of range.".into())),
+        };
+        let frames = match frames {
+            Ok(n) => n,
+            Err(error) => {
+                let start_frame =
+                    object.get("startFrame").and_then(Value::as_f64).filter(|n| n.fract() == 0.0 && *n >= 0.0);
+                let n = start_frame.unwrap_or(0.0) as i64;
+                let shown = if fps.is_finite() && fps > 0.0 { fps } else { 30.0 };
+                let shown_rate = FrameRate::from_fps(shown).unwrap_or(FrameRate::whole(30).expect("30"));
+                let now = timecode::format(n, shown_rate, drop == Some(true));
+                let label40: String = label.chars().take(40).collect();
+                let fixed = format!("{shown:.3}");
+                let rate_text = fixed.trim_end_matches('0').trim_end_matches('.');
+                let note = format!(
+                    "The stored start timecode \"{label40}\" is not a valid timecode at {rate_text} fps ({}). The sequence starts at {now}; change it in Sequence settings.",
+                    error.0.trim_end_matches('.')
+                );
+                let warnings = object.entry("compatibilityWarnings").or_insert_with(|| Value::Array(Vec::new()));
+                if !warnings.is_array() {
+                    *warnings = Value::Array(Vec::new());
+                }
+                warnings.as_array_mut().expect("array").push(Value::String(note));
+                n
+            }
+        };
+        object.insert("startTimecode".into(), Value::from(frames));
+        if let Some(drop) = drop {
+            object.entry("dropFrame").or_insert(Value::Bool(drop));
+        }
+    } else if let Some(n) = object.get("startTimecode").and_then(Value::as_f64)
+        && n.fract() != 0.0
+    {
+        object.insert("startTimecode".into(), Value::from(round_half_up(n).max(0.0) as i64));
+    }
+    if fps.is_finite() && fps > 0.0 {
+        let day = 24 * 3600 * fps.ceil() as i64;
+        if let Some(n) = object.get("startTimecode").and_then(Value::as_i64).filter(|n| *n >= day) {
+            object.insert("startTimecode".into(), Value::from(n % day));
+        }
+    }
+    if object.get("startTimecode").is_some_and(Value::is_null) {
+        object.shift_remove("startTimecode");
+    }
+    if let Some(Value::Array(media)) = object.get_mut("media") {
+        for item in media {
+            if let Some(nested) = item.get_mut("nestedProject") {
+                normalize_timecode_settings(nested, depth + 1);
+            }
+        }
+    }
+}
+
+/// `mergeTitleTrackStates`: older projects gave a title lane its own lock or visibility; fold
+/// `title:N` into `video:N` (locked or hidden if either was, sync-locked only if both were).
+pub fn merge_title_track_states(project: &mut Project) {
+    let Some(states) = project.track_state.as_mut() else { return };
+    let titles: Vec<String> = states.keys().filter(|k| k.starts_with("title:")).cloned().collect();
+    for key in titles {
+        let video_key = format!("video:{}", &key[6..]);
+        let title = states.remove(&key).expect("present");
+        let existing = states.get(&video_key).cloned();
+        let video = existing.clone().unwrap_or_default();
+        let locked = title.locked == Some(true) || video.locked == Some(true);
+        let sync = title.sync_locked != Some(false) && video.sync_locked != Some(false);
+        let hidden = title.hidden == Some(true) || video.hidden == Some(true);
+        let merged = TrackState {
+            locked: Some(locked),
+            sync_locked: Some(sync),
+            hidden: hidden.then_some(true),
+            extra: Map::new(),
+        };
+        if locked || !sync || hidden || existing.is_some() {
+            states.insert(video_key, merged);
+        }
+    }
+}
+
+/// Open a reference project (the parsed `.splice.json`): normalize its timecode settings,
+/// validate it as the reference does, and migrate it to exact time.
+pub fn import_reference(value: &Value, options: ImportOptions) -> Result<Imported> {
+    let mut value = value.clone();
+    normalize_timecode_settings(&mut value, 0);
+    if options.validate {
+        crate::validate::project(&value)?;
+    }
+    let mut report = MigrationReport::default();
+    let project = project_value(value, &mut report, "", 0)?;
+    Ok(Imported { project, report })
+}
+
+// ------------------------------------------------------------------ writing
+
+fn num(n: f64) -> Value {
+    if n.fract() == 0.0 && n.abs() < 9e15 {
+        Value::from(n as i64)
+    } else {
+        Number::from_f64(n).map(Value::Number).unwrap_or(Value::Null)
+    }
+}
+
+struct Out<'a> {
+    map: Map<String, Value>,
+    fps: f64,
+    rate: FrameRate,
+    extra: &'a Extra,
+}
+
+impl<'a> Out<'a> {
+    fn new(project: &Project, extra: &'a Extra) -> Out<'a> {
+        Out { map: Map::new(), fps: project.fps, rate: project.frame_rate, extra }
+    }
+    fn with(fps: f64, rate: FrameRate, extra: &'a Extra) -> Out<'a> {
+        Out { map: Map::new(), fps, rate, extra }
+    }
+    fn put(&mut self, key: &str, value: Value) {
+        self.map.insert(key.to_owned(), value);
+    }
+    fn opt<T: serde::Serialize>(&mut self, key: &str, value: &Option<T>) {
+        if let Some(v) = value {
+            self.put(key, serde_json::to_value(v).expect("serializable"));
+        }
+    }
+    fn f64(&mut self, key: &str, value: Option<f64>) {
+        if let Some(v) = value {
+            self.put(key, num(v));
+        }
+    }
+    /// A frame position as the reference stores it, `k / fps`.
+    fn frame_value(&self, t: Time) -> Value {
+        let k = self.rate.frame_round(t);
+        if self.rate.frames(k) == t { num(k as f64 / self.fps) } else { num(t.as_secs_f64()) }
+    }
+    fn timeline(&mut self, key: &str, value: Option<Time>) {
+        if let Some(t) = value {
+            let v = self.frame_value(t);
+            self.put(key, v);
+        }
+    }
+    fn source(&mut self, key: &str, value: Option<Time>) {
+        if let Some(t) = value {
+            let v = self.frame_value(t);
+            self.put(key, v);
+        }
+    }
+    fn finish(mut self) -> Value {
+        for (key, value) in self.extra {
+            let key = key.strip_prefix(KEPT_PREFIX).unwrap_or(key);
+            if !self.map.contains_key(key) {
+                self.map.insert(key.to_owned(), value.clone());
+            }
+        }
+        Value::Object(self.map)
+    }
+}
+
+fn clock_value(c: &Clock, fps: f64, rate: FrameRate) -> Value {
+    let mut o = Out::with(fps, rate, &c.extra);
+    o.source("origin", Some(c.origin));
+    o.put("rate", num(c.rate));
+    o.source("duration", Some(c.duration));
+    o.finish()
+}
+
+fn keyframes_value(k: &Keyframes, fps: f64, rate: FrameRate) -> Value {
+    let mut map = Map::new();
+    for (key, points) in k {
+        let list = points
+            .iter()
+            .map(|p| {
+                let mut o = Out::with(fps, rate, &p.extra);
+                o.source("time", Some(p.time));
+                o.put("value", num(p.value));
+                o.opt("interp", &p.interp);
+                o.opt("inHandle", &p.in_handle);
+                o.opt("outHandle", &p.out_handle);
+                o.opt("ease", &p.ease);
+                o.finish()
+            })
+            .collect();
+        map.insert(key.clone(), Value::Array(list));
+    }
+    Value::Object(map)
+}
+
+fn clip_value(c: &Clip, project: &Project) -> Value {
+    let mut o = Out::new(project, &c.extra);
+    o.put("id", Value::String(c.id.clone()));
+    o.opt("mediaId", &c.media_id);
+    o.put("type", Value::String(c.kind.as_str().to_owned()));
+    o.put("track", Value::from(c.track));
+    o.timeline("start", Some(c.start));
+    o.timeline("duration", Some(c.duration));
+    o.source("in", Some(c.source_in));
+    o.opt("title", &c.title);
+    o.opt("titleStyle", &c.title_style);
+    if let Some(color) = &c.color {
+        let mut co = Out::new(project, &color.extra);
+        co.f64("brightness", color.brightness);
+        co.f64("contrast", color.contrast);
+        co.f64("saturation", color.saturation);
+        co.f64("exposure", color.exposure);
+        co.f64("temperature", color.temperature);
+        co.f64("tint", color.tint);
+        co.opt("grade", &color.grade);
+        co.opt("lut", &color.lut);
+        co.f64("lutIntensity", color.lut_intensity);
+        o.put("color", co.finish());
+    }
+    o.f64("volume", c.volume);
+    o.f64("pan", c.pan);
+    o.f64("opacity", c.opacity);
+    o.opt("transform", &c.transform);
+    o.opt("transition", &c.transition);
+    o.source("transitionDuration", c.transition_duration);
+    o.source("transitionBefore", c.transition_before);
+    o.opt("transitionMatchName", &c.transition_match_name);
+    for (key, clock) in
+        [("transitionClock", &c.transition_clock), ("pictureDip", &c.picture_dip), ("fadeClock", &c.fade_clock)]
+    {
+        if let Some(clock) = clock {
+            o.put(key, clock_value(clock, project.fps, project.frame_rate));
+        }
+    }
+    o.source("fadeIn", c.fade_in);
+    o.source("fadeOut", c.fade_out);
+    o.opt("audioTransition", &c.audio_transition);
+    o.opt("linkGroup", &c.link_group);
+    o.opt("enabled", &c.enabled);
+    o.opt("embeddedAudio", &c.embedded_audio);
+    o.f64("speed", c.speed);
+    o.opt("reverse", &c.reverse);
+    o.opt("multicamAngle", &c.multicam_angle);
+    o.opt("multicamAudioAngle", &c.multicam_audio_angle);
+    o.opt("colorLabel", &c.color_label);
+    if let Some(k) = &c.keyframes {
+        o.put("keyframes", keyframes_value(k, project.fps, project.frame_rate));
+    }
+    o.opt("effects", &c.effects);
+    o.opt("rawSettings", &c.raw_settings);
+    o.opt("audioFx", &c.audio_fx);
+    o.opt("channelMap", &c.channel_map);
+    o.opt("audioStream", &c.audio_stream);
+    o.opt("nestedSequence", &c.nested_sequence);
+    o.opt("premiereTrack", &c.premiere_track);
+    o.opt("premiereIndex", &c.premiere_index);
+    o.opt("nativeTimeRemap", &c.native_time_remap);
+    o.finish()
+}
+
+fn media_value(m: &Media, project: &Project) -> Value {
+    let mut o = Out::new(project, &m.extra);
+    o.put("id", Value::String(m.id.clone()));
+    o.put("name", Value::String(m.name.clone()));
+    o.put("src", Value::String(m.src.clone()));
+    o.put("type", Value::String(m.kind.as_str().to_owned()));
+    o.source("duration", Some(m.duration));
+    o.opt("still", &m.still);
+    o.opt("offline", &m.offline);
+    o.opt("audioChannels", &m.audio_channels);
+    o.opt("audioStreams", &m.audio_streams);
+    o.opt("audioStream", &m.audio_stream);
+    o.f64("fps", m.fps);
+    o.opt("raw", &m.raw);
+    if let Some(mc) = &m.multicam {
+        let mut mo = Out::new(project, &mc.extra);
+        let angles = mc
+            .angles
+            .iter()
+            .map(|a| {
+                let mut ao = Out::new(project, &a.extra);
+                ao.put("mediaId", Value::String(a.media_id.clone()));
+                ao.source("offset", a.offset);
+                ao.source("in", a.source_in);
+                ao.source("duration", a.duration);
+                ao.finish()
+            })
+            .collect();
+        mo.put("angles", Value::Array(angles));
+        mo.opt("audioMode", &mc.audio_mode);
+        mo.opt("audioAngle", &mc.audio_angle);
+        o.put("multicam", mo.finish());
+    }
+    o.opt("parentMediaId", &m.parent_media_id);
+    o.source("subclipIn", m.subclip_in);
+    o.source("subclipOut", m.subclip_out);
+    o.opt("subclipLimits", &m.subclip_limits);
+    if let Some(nested) = &m.nested_project {
+        o.put("nestedProject", export_reference(nested));
+    }
+    o.opt("nestedSequence", &m.nested_sequence);
+    if let Some(marks) = &m.source_marks {
+        let mut so = Out::new(project, &marks.extra);
+        so.source("in", marks.mark_in);
+        so.source("out", marks.mark_out);
+        o.put("sourceMarks", so.finish());
+    }
+    o.opt("sourceAudioStream", &m.source_audio_stream);
+    o.opt("colorMatrix", &m.color_matrix);
+    o.opt("adjustment", &m.adjustment);
+    o.opt("inputLut", &m.input_lut);
+    o.opt("nativeGenerator", &m.native_generator);
+    o.opt("bin", &m.bin);
+    o.opt("colorLabel", &m.color_label);
+    o.opt("path", &m.path);
+    o.opt("thumb", &m.thumb);
+    o.opt("originalSrc", &m.original_src);
+    o.finish()
+}
+
+fn automation_value(points: &[AutomationPoint]) -> Value {
+    Value::Array(
+        points
+            .iter()
+            .map(|p| {
+                let mut map = Map::new();
+                map.insert("time".into(), num(p.time.as_secs_f64()));
+                map.insert("value".into(), num(p.value));
+                if let Some(e) = p.ease {
+                    map.insert("ease".into(), Value::Bool(e));
+                }
+                for (k, v) in &p.extra {
+                    map.entry(k.strip_prefix(KEPT_PREFIX).unwrap_or(k).to_owned()).or_insert_with(|| v.clone());
+                }
+                Value::Object(map)
+            })
+            .collect(),
+    )
+}
+
+/// The project in the reference's JSON shape (float seconds, no version), for the reference
+/// application to open.
+pub fn export_reference(project: &Project) -> Value {
+    let mut o = Out::new(project, &project.extra);
+    o.put("name", Value::String(project.name.clone()));
+    o.put("width", Value::from(project.width));
+    o.put("height", Value::from(project.height));
+    o.put("fps", num(project.fps));
+    o.opt("startTimecode", &project.start_timecode);
+    o.opt("dropFrame", &project.drop_frame);
+    o.opt("trackCounts", &project.track_counts);
+    o.opt("trackState", &project.track_state);
+    if let Some(mixes) = &project.track_mix {
+        let mut map = Map::new();
+        for (key, mix) in mixes {
+            let mut mo = Out::new(project, &mix.extra);
+            mo.f64("gain", mix.gain);
+            mo.f64("pan", mix.pan);
+            mo.opt("mute", &mix.mute);
+            mo.opt("solo", &mix.solo);
+            mo.opt("outputStages", &mix.output_stages);
+            mo.opt("fx", &mix.fx);
+            if let Some(k) = &mix.keyframes {
+                let mut ko = Out::new(project, &k.extra);
+                if let Some(v) = &k.volume {
+                    ko.put("volume", automation_value(v));
+                }
+                if let Some(p) = &k.pan {
+                    ko.put("pan", automation_value(p));
+                }
+                mo.put("keyframes", ko.finish());
+            }
+            mo.opt("route", &mix.route);
+            mo.opt("channels", &mix.channels);
+            mo.opt("stem", &mix.stem);
+            map.insert(key.clone(), mo.finish());
+        }
+        o.put("trackMix", Value::Object(map));
+    }
+    o.opt("masterFx", &project.master_fx);
+    if let Some(marks) = &project.marks {
+        let mut mo = Out::new(project, &marks.extra);
+        mo.timeline("in", marks.mark_in);
+        mo.timeline("out", marks.mark_out);
+        o.put("marks", mo.finish());
+    }
+    if let Some(markers) = &project.markers {
+        let list = markers
+            .iter()
+            .map(|m| {
+                let mut mo = Out::new(project, &m.extra);
+                mo.opt("id", &m.id);
+                mo.put("name", Value::String(m.name.clone()));
+                mo.timeline("time", Some(m.time));
+                mo.finish()
+            })
+            .collect();
+        o.put("markers", Value::Array(list));
+    }
+    if let Some(captions) = &project.captions {
+        let list = captions
+            .iter()
+            .map(|c| {
+                let mut co = Out::new(project, &c.extra);
+                co.opt("id", &c.id);
+                co.put("text", Value::String(c.text.clone()));
+                co.put("start", num(c.start.as_secs_f64()));
+                co.put("duration", num(c.duration.as_secs_f64()));
+                co.finish()
+            })
+            .collect();
+        o.put("captions", Value::Array(list));
+    }
+    o.opt("bins", &project.bins);
+    o.opt("premiereSequences", &project.premiere_sequences);
+    o.opt("compatibilityWarnings", &project.compatibility_warnings);
+    o.put("media", Value::Array(project.media.iter().map(|m| media_value(m, project)).collect()));
+    o.put("clips", Value::Array(project.clips.iter().map(|c| clip_value(c, project)).collect()));
+    if let Some(d) = project.duration {
+        let v = o.frame_value(d);
+        o.put("duration", v);
+    }
+    o.finish()
+}
+
+/// The project in the native versioned format, pretty-printed.
+pub fn save_native(project: &Project) -> String {
+    let mut p = project.clone();
+    p.schema_version = SCHEMA_VERSION;
+    serde_json::to_string_pretty(&p).expect("serializable")
+}
+
+/// Open a project in the native format.
+pub fn open_native(text: &str) -> Result<Project> {
+    let value: Value = serde_json::from_str(text).map_err(|e| ModelError::new(Code::Unreadable, e.to_string()))?;
+    let version = value.get("schemaVersion").and_then(Value::as_u64);
+    match version {
+        Some(v) if v as u32 <= SCHEMA_VERSION => {
+            serde_json::from_value(value).map_err(|e| ModelError::new(Code::Unreadable, e.to_string()))
+        }
+        Some(v) => fail(Code::Unreadable, format!("This project was saved by a newer Splice (format {v}).")),
+        None => fail(Code::Unreadable, "Not a native Splice project (no schemaVersion)."),
+    }
+}
+
+/// Open either format: a native project (with `schemaVersion`) as is, a reference project by
+/// migrating it.
+pub fn open_any(text: &str) -> Result<Imported> {
+    let value: Value = serde_json::from_str(text).map_err(|e| ModelError::new(Code::Unreadable, e.to_string()))?;
+    if value.get("schemaVersion").is_some() {
+        return Ok(Imported { project: open_native(text)?, report: MigrationReport::default() });
+    }
+    import_reference(&value, ImportOptions::default())
+}
