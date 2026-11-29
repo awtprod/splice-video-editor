@@ -118,6 +118,27 @@ async function matchFrame(page) {
   at = await state(page, () => ({time: Math.round(Editor.get().time * 25), selected: Editor.get().selectedId}));
   assert.deepEqual(at, {time: frames(32), selected: 'c-mc'}, 'reverse match into a multicam clip');
   await closeSource(page);
+  // The same with a sync offset and an In on the active angle: angle 2 starts 1.2 s (30 frames)
+  // into the multicam and its first 0.48 s (12 frames) are trimmed off, so multicam time t shows
+  // the angle's own frame at t - 1.2 + 0.48. (Clip c-mc plays the multicam from 2 s.)
+  await state(page, id => Editor.editProject(p => {
+    const item = p.media.find(entry => entry.id === id);
+    item.multicam = {...item.multicam, angles: item.multicam.angles.map((angle, index) => index === 1 ?
+      {...angle, offset: 1.2, in: .48, ...(Number.isFinite(angle.duration) ? {duration: angle.duration - .48} : {})} : angle)};
+  }), mc);
+  await state(page, () => { Editor.select('c-mc'); Editor.seek(31); });
+  await blur(page);
+  await page.keyboard.press('f');
+  shown = await sourceAt(page);
+  // multicam 3 s -> forest 3 - 1.2 + 0.48 = 2.28 s (frame 57); marks: multicam 2..5 s -> 1.28..4.28 s
+  assert.deepEqual({...shown, marks: {in: frames(shown.marks.in), out: frames(shown.marks.out)}}, {id: 'forest', time: 57, marks: {in: 32, out: 107}},
+    'match frame through an angle with an offset and an In');
+  await state(page, () => SpliceSource.seek(2.28 + 7 / 25));
+  await page.waitForFunction(() => !document.querySelector('.source-stage video').seeking);
+  await page.keyboard.press('Shift+F');
+  at = await state(page, () => ({time: Math.round(Editor.get().time * 25), selected: Editor.get().selectedId}));
+  assert.deepEqual(at, {time: frames(31) + 7, selected: 'c-mc'}, 'reverse match through the angle offset and In');
+  await closeSource(page);
 
   // A nest: F steps into it, on the matching frame.
   await state(page, () => SpliceNested.nestSelection(['v1'], {name: 'Nest A'}));
