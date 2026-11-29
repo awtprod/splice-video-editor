@@ -3,7 +3,8 @@
 // The page checks /api/ping every few seconds, and at once when any request to the server fails
 // to connect. Three states:
 //   running    the server that opened this page answers;
-//   stopped    nothing answers (killed, crashed, or the computer is busy for a long time): a banner
+//   stopped    nothing answers (killed, crashed, or the computer is busy for a long time), or
+//              something that cannot prove it is this launch's engine does ('foreign'): a banner
 //              says the engine stopped and is reconnecting, and every edit is refused
 //              (Editor.setEditBlock), since nothing could save or export it. The draft as of the
 //              last edit is written to this browser's recovery store first;
@@ -21,11 +22,17 @@ window.SpliceEngine = (() => {
 
   // One check: 'running', 'stopped' or 'restarted'. A slow answer counts as stopped only the
   // second time in a row (an export can keep the machine busy).
+  // Running means proven: the answer must carry this launch's engine proof (splice-auth.js), so a
+  // different program that took the port (any status, any body) counts as stopped, not back.
   async function probe() {
     try {
-      const response = await nativeFetch('/api/ping', {cache: 'no-store', signal: AbortSignal.timeout(TIMEOUT)});
+      const nonce = Array.from(crypto.getRandomValues(new Uint8Array(18)), byte => byte.toString(16).padStart(2, '0')).join('');
+      const response = await nativeFetch('/api/ping?nonce=' + nonce, {cache: 'no-store', signal: AbortSignal.timeout(TIMEOUT)});
       slow = 0;
       if (response.status === 403) return 'restarted';
+      if (!response.ok) return 'foreign';
+      const body = await response.json().catch(() => null);
+      if (body?.ok !== true || !await window.SpliceAuth?.provesEngine?.(nonce, body.proof)) return 'foreign';
       return 'running';
     } catch (error) {
       if (error?.name === 'TimeoutError' && ++slow < 2) return state;
@@ -54,6 +61,7 @@ window.SpliceEngine = (() => {
     }
     window.Editor.setEditBlock(next === 'restarted' ?
       "Splice's engine restarted. Reconnect from its launch link (see the banner) to keep editing; your draft is safe." : BLOCK);
+    // 'foreign' (something else answers on the port) and 'stopped' look the same to the editor.
     // The last edits are in this browser's recovery store before anything else happens.
     window.SpliceSession?.flush?.().catch(() => {});
     document.querySelector('.toast')?.remove();
@@ -65,10 +73,22 @@ window.SpliceEngine = (() => {
     banner = document.createElement('div');
     banner.className = 'engine-banner' + (kind === 'restarted' ? ' is-back' : '');
     banner.setAttribute('role', 'alert');
-    if (kind === 'stopped') {
+    if (kind === 'stopped' || kind === 'foreign') {
+      // The draft lives in this browser for this address (127.0.0.1:port): a Splice started again
+      // on another port opens without it, so the banner says so and offers a copy that needs no engine.
       banner.innerHTML = '<strong><span class="spinner" aria-hidden="true"></span>Splice’s engine stopped — reconnecting…</strong>' +
-        '<p>Your draft is saved in this browser up to your last edit. Editing, saving and exports are paused until the engine is back. ' +
-        'If it does not come back, start Splice again: the editor reopens this draft.</p>';
+        (kind === 'foreign' ? '<p class="engine-foreign">Another program is answering on port ' + esc(location.port) + ', not Splice’s engine.</p>' : '') +
+        '<p>Your draft is saved in this browser up to your last edit. Editing, exports and Premiere saves are paused until the engine is back. ' +
+        'If it does not come back, start Splice again on this address (port ' + esc(location.port) + ') and the editor reopens this draft here. ' +
+        'Splice started on another port opens without it, so save a copy now and open that copy there.</p>' +
+        '<p class="engine-actions"><button type="button" class="engine-save-copy">Save a copy (.splice.json)…</button></p>' +
+        '<p class="engine-status" role="status"></p>';
+      banner.querySelector('.engine-save-copy').onclick = () => {
+        const status = banner.querySelector('.engine-status');
+        Promise.resolve(window.SpliceSession?.saveAs?.('splice')).then(result => {
+          if (result !== false) status.textContent = 'Copy saved. Open it with Open project in any Splice window.';
+        }, error => { status.textContent = 'Could not save the copy: ' + (error?.message || error); });
+      };
     } else {
       banner.innerHTML = '<strong>Splice’s engine restarted</strong>' +
         '<p>For your security this window has to be let in again through the engine’s new one-time launch link. ' +
@@ -85,6 +105,8 @@ window.SpliceEngine = (() => {
     }
     document.body.append(banner);
   }
+
+  const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
 
   // Open a new launch link in this window, after writing the draft. Only this server's own
   // address with a launch code is accepted.

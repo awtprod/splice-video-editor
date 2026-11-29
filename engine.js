@@ -3486,6 +3486,8 @@
       return resolveClipMedia(clip, source);
     },
     swapSequence(nextProject, opts = {}) {
+      // Stepping into or out of a nested sequence writes the child's edits into its parent.
+      assertEditable();
       const candidate = cloneState(nextProject);
       validateProject(candidate);
       const previous = { project, history, future, time, selectedId, revision };
