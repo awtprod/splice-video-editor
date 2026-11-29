@@ -281,7 +281,7 @@
       event.dataTransfer.setData('application/x-splice-source',media.id);
       event.dataTransfer.effectAllowed='copy';
     });
-    player=dialog.querySelector('video,audio');player.src=media.src;player.onerror=()=>show('The source file could not be decoded.');player.onended=()=>{
+    player=dialog.querySelector('video,audio');player.src=media.src;{const notice=window.SpliceIngest?.sourceNotice?.(item);if(notice)show(notice,false);}player.onerror=()=>show('The source file could not be decoded.');player.onended=()=>{
       if (angleWindow && angleWindow.maxTime < media.duration && shuttleRate > 0) seekLocal(angleWindow.maxTime);
       else stopShuttle();
     };

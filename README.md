@@ -114,7 +114,7 @@ Not yet as your only NLE. Splice can cut, grade, mix and deliver a short, docume
 
 - No published release contains these features. The Windows installer and `Splice.exe` are unsigned, so SmartScreen warns.
 - Windows is verified only by the GitHub `windows-latest` CI job. macOS has no CI and the current features are untested there. Day-to-day development and the test suites run on Linux.
-- Splice is single-user and local: the UI is a Chromium page talking to a server on `127.0.0.1`. The session cookie is also sent to other servers on `127.0.0.1` (browsers do not separate cookies by port); with random link ids and a token header, the cookie alone reads only media whose URL is already known.
+- Splice is single-user and local: the UI is a Chromium page talking to a server on `127.0.0.1`. Browsers send a cookie for `127.0.0.1` to every server on that address, whatever its port, so another local web server the same browser visits receives Splice's session cookie. That cookie alone gets only the static app page: every API request, reads included, also needs the per-launch page secret in an `X-Splice-Token` header, and media files and export downloads need a URL signed with that secret (an HMAC of the path with an expiry). Only the one-time launch link's response hands the secret out, into that window's own storage; no request the cookie can make returns it. The server also checks `Host`, `Origin` and `Sec-Fetch-Site`, and serves only the app's own static files. Anyone who can read your browser profile or attach a debugger to it as you can still act as you.
 
 **Verified only partly**
 

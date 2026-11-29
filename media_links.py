@@ -391,22 +391,28 @@ def _source(identifier, entry):
                 size=entry['size'], fingerprint=entry['fingerprint'])
 
 
-def link_many(values, validate=None):
+def link_many(values, validate=None, workers=1):
     """Register user-picked files with one registry write. Returns, per
     value, a source description or ``{'error': message}``.
 
-    ``validate(path, name)`` may reject a file before it is registered.
+    ``validate(path, name)`` may reject a file before it is registered; with ``workers`` > 1 the
+    files are validated (probed) that many at a time.
     Link ids are random and kept in the registry, so a path alone does not
     reveal its URL; linking a path again reuses its id."""
-    prepared = []
-    for value in values:
+    def prepare(value):
         try:
-            prepared.append(_prepare(value, validate))
+            return _prepare(value, validate)
         except (ValueError, OSError) as error:
-            prepared.append(error)
+            return error
         except Exception as error:  # One unreadable file must not fail the rest of the batch.
             name = Path(str(value)).name if isinstance(value, (str, os.PathLike)) else 'This file'
-            prepared.append(ValueError(f'{name} could not be read ({type(error).__name__})'))
+            return ValueError(f'{name} could not be read ({type(error).__name__})')
+    if workers > 1 and len(values) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(min(workers, len(values))) as pool:
+            prepared = list(pool.map(prepare, values))
+    else:
+        prepared = [prepare(value) for value in values]
 
     def change(links):
         by_path = {entry['path']: key for key, entry in links.items()}

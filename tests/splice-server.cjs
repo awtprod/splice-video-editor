@@ -1,7 +1,9 @@
 /* Start `python3 server.py` and open Splice the way a user does.
  *
  * The server prints a one-time launch link as its first stdout line; only
- * that link hands a browser the session cookie. Use:
+ * that link hands a browser the session cookie and, in the window's
+ * localStorage, the page secret (server.py explains why both are needed).
+ * Other contexts get both copied in. Use:
  *
  *   const {startSplice} = require('./splice-server.cjs');
  *   const splice = await startSplice({root, env: {HOME: temp}});
@@ -38,22 +40,39 @@ async function startSplice({root = path.resolve(__dirname, '..'), env = {}, port
     throw error;
   }
   const url = new URL(launchUrl).origin;
-  let session;
+  let session, secret;
+  const granted = new WeakSet();
+  async function grant(context) {
+    if (granted.has(context)) return;
+    await context.addCookies(session);
+    // Copied in before the page's scripts run. A secret the launch link itself stored there (a
+    // newer server on the same port, say) is never replaced by an older copy.
+    await context.addInitScript(([origin, value]) => {
+      if (location.origin !== origin) return;
+      try {
+        const current = JSON.parse(localStorage.getItem('splice-session') || 'null');
+        if (!current || current.copied) localStorage.setItem('splice-session', JSON.stringify({...JSON.parse(value), copied: true}));
+      } catch {}
+    }, [url, secret]);
+    granted.add(context);
+  }
   return {
     process: child, url, launchUrl, logs: () => logs,
     async open(page) {
-      if (session) await page.context().addCookies(session);
+      if (session) await grant(page.context());
       await page.goto(session ? url : launchUrl);
       if (!session) {
         await page.waitForURL(url + '/');
         session = (await page.context().cookies(url)).filter(cookie => cookie.name.startsWith('splice_session_'));
+        secret = await page.evaluate(() => localStorage.getItem('splice-session'));
+        granted.add(page.context());
       }
       await page.evaluate(() => SpliceSession.ready);
       return page;
     },
     async share(context) {
       if (!session) throw Error('Open Splice once before sharing its session');
-      await context.addCookies(session);
+      await grant(context);
       return context;
     },
     async stop() {

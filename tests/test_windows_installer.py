@@ -31,6 +31,7 @@ sys.path.insert(0, str(ROOT / 'tests'))
 import delivery  # noqa: E402
 import export_jobs  # noqa: E402
 import media_exec  # noqa: E402
+import proxy_jobs  # noqa: E402
 import raw_decode  # noqa: E402
 import render_movie  # noqa: E402
 import render_queue  # noqa: E402
@@ -689,6 +690,98 @@ class TaskkillBranches(unittest.TestCase):
                 media_exec.run_bounded(['ffprobe'], timeout=1, max_output=10)
         self.assertEqual(popen.call_args.kwargs['creationflags'], splice_platform.HIDE_CONSOLE)
 
+
+
+class ProxyQueueProcesses(unittest.TestCase):
+    """Background proxy encoders (proxy_jobs.py, proxy_worker.py): low priority, their own process
+    group or tree, and never outliving the server, on Windows as on POSIX."""
+    ROOT_DIR = '/fake/Windows'
+
+    def test_windows_cancel_stops_the_worker_tree_with_taskkill(self):
+        process = mock.Mock(pid=4321)
+        process.poll.return_value = None
+        fake = _windows_os(self.ROOT_DIR)
+        fake.killpg = killpg = mock.Mock()
+        with mock.patch.object(proxy_jobs, 'os', fake), mock.patch.object(splice_platform.subprocess, 'run') as run:
+            proxy_jobs.ProxyQueue._kill(None, types.SimpleNamespace(process=process))
+        self.assertEqual(run.call_args.args[0], [str(Path(self.ROOT_DIR) / 'System32' / 'taskkill.exe'), '/PID', '4321', '/T', '/F'])
+        self.assertEqual(run.call_args.kwargs['creationflags'], splice_platform.HIDE_CONSOLE)
+        process.kill.assert_called_once_with()
+        killpg.assert_not_called()
+
+    def test_windows_encoders_start_below_normal_in_their_own_process_group(self):
+        folder = Path(tempfile.mkdtemp(prefix='splice-proxy-queue-'))
+        self.addCleanup(shutil.rmtree, folder, True)
+        staging = types.SimpleNamespace(path=folder, remove=mock.Mock(return_value=True))
+        plan = dict(target=folder / 'edit.mp4', free_needed=0, command=lambda out, progress: ['ffmpeg', str(out)], info={'duration': 1})
+        started = []
+
+        def popen(command, **options):
+            started.append((command, options))
+            raise OSError('stop here')
+        queue = proxy_jobs.ProxyQueue.__new__(proxy_jobs.ProxyQueue)
+        queue.concurrency, queue.server_pid, queue.runs = 1, 99, {}
+        with mock.patch.object(proxy_jobs, 'os', _windows_os(self.ROOT_DIR)), \
+             mock.patch('media_proxy.proxy_plan', return_value=plan), \
+             mock.patch.object(proxy_jobs, '_Staging', return_value=staging), \
+             mock.patch.object(proxy_jobs.splice_platform, 'popen', side_effect=popen):
+            with self.assertRaises(OSError):
+                queue._launch({'id': 'x', 'src': '/media/x/a.mov'})
+        command, options = started[0]
+        self.assertEqual(command[2:4], [str(ROOT / 'proxy_worker.py'), '99'])
+        self.assertEqual(options['creationflags'], proxy_jobs.BELOW_NORMAL_PRIORITY_CLASS | proxy_jobs.CREATE_NEW_PROCESS_GROUP)
+        self.assertNotIn('start_new_session', options)
+        staging.remove.assert_called_once_with()  # nothing is left behind when the start fails
+
+    def test_an_encoder_never_outlives_the_server(self):
+        """A stand-in server starts a real proxy worker (with a long-running stand-in encoder) and
+        exits: the worker must end itself and its encoder (POSIX: the process group; Windows: the
+        tree, through the server handle it waits on)."""
+        job = json.dumps({'kind': 'ffmpeg', 'command': [sys.executable, '-c', 'import time; time.sleep(120)']})
+        server = subprocess.Popen([sys.executable, '-c', (
+            'import json, os, subprocess, sys, time\n'
+            'options = dict(creationflags=0x4200) if os.name == "nt" else dict(start_new_session=True)\n'
+            'worker = subprocess.Popen([sys.executable, "-u", "proxy_worker.py", str(os.getpid()), sys.argv[1]], '
+            'stdout=subprocess.DEVNULL, **options)\n'
+            'print(worker.pid, flush=True)\n'
+            'time.sleep(2)\n'), job], cwd=ROOT, stdout=subprocess.PIPE, text=True)
+        with server.stdout:
+            worker = int(server.stdout.readline())
+        self.assertEqual(server.wait(30), 0)
+        end = time.monotonic() + 20
+        while _alive(worker) and time.monotonic() < end:
+            time.sleep(.1)
+        self.assertFalse(_alive(worker), 'the proxy worker outlived its server')
+        if POSIX:
+            end = time.monotonic() + 10
+            while export_jobs._group_running(worker) and time.monotonic() < end:
+                time.sleep(.1)
+            self.assertFalse(export_jobs._group_running(worker), 'the encoder outlived its server')
+
+
+def _alive(pid):
+    if os.name == 'nt':
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        code = ctypes.c_ulong()
+        kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code))
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+        return code.value == 259
+    try:
+        fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+        return fields[0] not in ('Z', 'X')
+    except OSError:
+        if Path('/proc').is_dir():
+            return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
 
 def _zip(path, members):
     with zipfile.ZipFile(path, 'w') as archive:

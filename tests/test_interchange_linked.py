@@ -306,7 +306,7 @@ class LinkedMediaInterchange(unittest.TestCase):
                 self.assertIs(linked['offline'], False)
                 self.assertRegex(linked['src'], r'^/media/linked/[a-f0-9]{32}/B001_C001\.mov$')
                 self.assertEqual(linked['originalSrc'], linked['src'])
-                status, headers, body = self.server.request('GET', linked['src'], token=False)
+                status, headers, body = self.server.request('GET', linked['src'])
                 self.assertEqual((status, len(body)), (200, size), 'the linked original is served by its URL')
                 self.assertEqual(len(self.managed_files()), before, 'no copy is made')
                 self.assertFalse([p for p in self.managed_files() if p.stat().st_size == size])

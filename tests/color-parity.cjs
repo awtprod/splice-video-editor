@@ -79,7 +79,8 @@ async function main() {
     page.setDefaultTimeout(60000);
     await page.evaluate(({W, H, FPS}) => SpliceSession.newProject({name:'Parity', width:W, height:H, fps:FPS}), {W, H, FPS});
     await page.locator('#media-input').setInputFiles(Object.values(files));
-    await page.waitForFunction(count => Editor.get().project.media.length === count && Editor.get().project.media.every(item => item.src), Object.keys(files).length);
+    // HDR sources get their tone-mapped preview proxy from the background ingest queue.
+    await page.waitForFunction(count => Editor.get().project.media.length === count && Editor.get().project.media.every(item => item.src && !item.proxyPending), Object.keys(files).length);
     await page.evaluate(() => SpliceMonitor.setQuality('full'));
     const extendedDomain = '\nDOMAIN_MIN -1 0.25 0\nDOMAIN_MAX 1 0.75 2';
     const luts = await page.evaluate(texts => Object.fromEntries(Object.entries(texts).map(([name, text]) => [name, SpliceLUT.parseCube(text, name)])), {
@@ -230,7 +231,7 @@ async function main() {
           const ready = !source?.src || (video.readyState >= 2 && !video.seeking && video.currentSrc === video.src);
           if (gradingProxy) {
             const src = SpliceMedia.hdrPreviewStatus(source)?.src;
-            if (!src || video.currentSrc !== new URL(src, location.href).href) return false;
+            if (!src || SpliceAuth.unsign(video.currentSrc) !== new URL(src, location.href).href) return false;  // media URLs are signed
           }
           const canvas = document.querySelector('#preview-canvas');
           const videos = Editor.framePlan(canvas).ops.flatMap(op => [op, op.outgoing, op.incoming])
