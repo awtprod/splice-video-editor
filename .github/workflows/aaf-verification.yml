@@ -26,7 +26,19 @@ jobs:
           python -m venv "$RUNNER_TEMP/aaf-venv"
           "$RUNNER_TEMP/aaf-venv/bin/pip" install --require-hashes -r tests/aaf-test-requirements.txt
       - name: AAF round trip through independent readers
+        # bash with pipefail: the step fails when unittest fails, not only when tee does
+        shell: bash
         run: |
+          set -euo pipefail
           "$RUNNER_TEMP/aaf-venv/bin/python" -m unittest -v tests.test_aaf_container tests.test_aaf_export 2>&1 | tee aaf-tests.log
           # the pyaaf2 tests must have run, not been skipped
           if grep -q "skipped 'pyaaf2" aaf-tests.log; then echo "pyaaf2 tests were skipped"; exit 1; fi
+      - name: FFmpeg names the code uses are in the startup check
+        # The Windows job skips this (its runner has no FFmpeg of its own): it runs here, against
+        # this runner's FFmpeg, over every shipped and untracked source file.
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m unittest -v tests.test_windows_installer.FFmpegFeatureListsMatchTheCode \
+            tests.test_windows_installer.ShippedSourcesScan 2>&1 | tee ffmpeg-lists.log
+          if grep -q "skipped" ffmpeg-lists.log; then echo "the FFmpeg list tests were skipped"; exit 1; fi

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import shutil
 import struct
 import sys
@@ -30,11 +31,31 @@ from aaf_fixtures import PERIOD, clip, decode, media_item, project, write_camera
 from interchange import aaf  # noqa: E402
 from interchange.api import export_timeline  # noqa: E402
 from interchange.cut import InterchangeError  # noqa: E402
-from interchange.timecode import timecode_frames  # noqa: E402
 
 HAVE_READERS = aaf_reader.available()
 RATES = {'23.976': Fraction(24000, 1001), '24': Fraction(24), '25': Fraction(25), '29.97DF': Fraction(30000, 1001),
          '59.94': Fraction(60000, 1001)}
+
+
+def label_frames(label: str, fps, drop: bool) -> int:
+    """Frames from midnight of a SMPTE 12M timecode label, computed here, not by interchange.timecode:
+    drop frame skips frame numbers 0 and 1 (0-3 at 59.94) of every minute but each tenth."""
+    hours, minutes, seconds, frames = (int(part) for part in re.split('[:;.]', label))
+    nominal = round(Fraction(fps))
+    count = ((hours * 60 + minutes) * 60 + seconds) * nominal + frames
+    if drop:
+        total_minutes = hours * 60 + minutes
+        count -= (nominal // 15) * (total_minutes - total_minutes // 10)
+    return count
+
+
+def check_mob_ids(case, read):
+    """Every MobID is a basic SMPTE 330M UMID: the 12-byte label, length 13h, then instance and material."""
+    case.assertTrue(read['mob_ids'])
+    for mob_id in read['mob_ids']:
+        case.assertEqual(mob_id[:12], bytes.fromhex('060a2b340101010101010f00'))
+        case.assertEqual(mob_id[12], 0x13, 'UMID length byte')
+    case.assertEqual(len(set(read['mob_ids'])), len(read['mob_ids']))
 
 
 def sample(frame, rate, fps) -> int:
@@ -164,11 +185,13 @@ class ConsolidatedTiming(AAFCase):
                 self.assertEqual(read['operational_pattern'], '0d011201-0100-0000-060e-2b3404010105')
                 self.assertEqual(read['usage'], 'Usage_TopLevel')   # pyaaf2 names the extendible enumeration value
                 start, fps_value, dropped, tc_rate, length = read['timecode']
-                self.assertEqual((start, fps_value, dropped, tc_rate), (timecode_frames('01:00:00;00' if drop else '01:00:00:00', fps, drop),
+                self.assertEqual((start, fps_value, dropped, tc_rate), (label_frames('01:00:00;00' if drop else '01:00:00:00', fps, drop),
                                                                          round(fps), drop, fps))
+                check_mob_ids(self, read)
                 names = [t['name'] for t in read['tracks']]
                 self.assertEqual(names, ['A1', 'A2 L', 'A2 R', 'A2 C', 'A2 LFE', 'A2 Ls', 'A2 Rs', 'V1 sound L', 'V1 sound R'])
-                self.assertEqual([t['number'] for t in read['tracks']], list(range(1, 10)))
+                # AS-01 7.8: six-channel sound is numbered 1-6 (SMPTE 320M Assignment B), other tracks run on
+                self.assertEqual([t['number'] for t in read['tracks']], [1, 1, 2, 3, 4, 5, 6, 8, 9])
                 total = sample(length, rate, fps)
                 for track in read['tracks']:
                     self.assertEqual(track['rate'], rate)
@@ -210,7 +233,7 @@ class ConsolidatedTiming(AAFCase):
                             # TimeReference 3600 s after midnight, counted in the sequence's frames
                             self.assertEqual(item['source_timecode'], (math.floor(Fraction(3600) * fps), round(fps), False, fps))
                         elif key == 'cam':
-                            frames = timecode_frames(tc, fps, drop)
+                            frames = label_frames(tc, fps, drop)
                             self.assertEqual(item['source_timecode'], (frames, round(fps), drop, fps))
                             self.assertEqual(bext_reference(path), math.floor(Fraction(frames) / fps * rate + Fraction(1, 2))
                                              + item['physical_start'])
@@ -218,6 +241,10 @@ class ConsolidatedTiming(AAFCase):
                             self.assertEqual(bext_reference(path), item['physical_start'])
                         self.assertEqual(item['descriptor'], 'WAVEDescriptor')
                         self.assertEqual(item['container'], 'External')
+                        # the 44-byte Summary of the file itself: RIFF header, fmt, data chunk header
+                        head = path.read_bytes()[:4096]
+                        fmt, body = head.index(b'fmt '), head.index(b'data')
+                        self.assertEqual(item['summary'], head[:12] + head[fmt:fmt + 24] + head[body:body + 8])
                         self.assertEqual(item['physical_descriptor'], 'ImportDescriptor')
                         self.assertEqual(item['master_comments'].get('Original file'), {'rec': 'recorder.wav', 'sur': 'surround.wav',
                                                                                       'cam': Path(tracks and timeline['media'][0]['sourcePath']).name}[key])
@@ -226,7 +253,10 @@ class ConsolidatedTiming(AAFCase):
                 self.assertEqual(first['gain'], ('constant', Fraction(1, 2)))
                 self.assertEqual(first['fade_in'], sample(round(Fraction(1, 2) * fps), rate, fps))
                 self.assertEqual(first['fade_out'], sample(2 * f, rate, fps) - sample(2 * f - round(Fraction(1, 4) * fps), rate, fps))
-                self.assertEqual(first['fade_in_type'], 'FadeLinearAmp')
+                # fades are dissolves against Filler, never SourceClip fade properties
+                fades = [(t['kind'], t['cut'] == 0, t['cut'] == t['length']) for t in tracks['A1']['transitions']]
+                self.assertEqual(fades, [('fade_in', True, False), ('fade_out', False, True)])
+                self.assertEqual((first['fade_in_property'], first['fade_out_property']), (None, None))
                 kind, points, interpolation = second['gain']
                 self.assertEqual((kind, interpolation), ('varying', '5b6c85a4-0ede-11d3-80a9-006008143e6f'))   # InterpolationDef_Linear
                 key_at = sample(3 * f + round(Fraction(1, 2) * fps), rate, fps) - sample(3 * f, rate, fps)
@@ -254,8 +284,17 @@ class Linked(AAFCase):
         self.assertEqual(left['descriptor'], 'WAVEDescriptor')
         with open(recorder, 'rb') as handle:
             head = handle.read(4096)
-        fmt = head.index(b'fmt ')
-        self.assertEqual(left['summary'], head[:12] + head[fmt:fmt + 24])
+        fmt, body = head.index(b'fmt '), head.index(b'data')
+        self.assertEqual(left['summary'], head[:12] + head[fmt:fmt + 24] + head[body:body + 8])
+        # AS-01 6.8: one file mob per channel of the stereo WAV (as Resolve writes a 5.1 WAV), each
+        # one slot on its channel's track of the physical source, both describing the whole file
+        right = tracks['A1 R']['clips'][0]
+        self.assertNotEqual(left['file_mob_id'], right['file_mob_id'])
+        self.assertEqual((left['file_slots'], right['file_slots']), (1, 1))
+        self.assertEqual((left['file_physical_track'], right['file_physical_track']), (1, 2))
+        self.assertEqual((left['physical_slot'], right['physical_slot']), (1, 2))
+        self.assertEqual(right['locators'], [recorder.as_uri()])
+        check_mob_ids(self, read)
         self.assertEqual((left['record'], left['length'], left['start']),
                          (sample(10, 48000, fps), sample(58, 48000, fps) - sample(10, 48000, fps), 60000))
         self.assertEqual(left['physical_locators'], [recorder.as_uri()])
@@ -263,7 +302,7 @@ class Linked(AAFCase):
         camera_clip = tracks['V1 sound L']['clips'][0]
         self.assertEqual(camera_clip['descriptor'], 'SoundDescriptor')   # a MOV is not a WAV: linked as a sound file
         self.assertEqual(camera_clip['locators'], [camera.as_uri()])
-        self.assertEqual(camera_clip['source_timecode'][0], timecode_frames('10:00:00:00', fps))
+        self.assertEqual(camera_clip['source_timecode'][0], label_frames('10:00:00:00', fps, False))
         self.assertIn('AAF for sound post', result['report'])
         self.assertIn('A001.mov is not a readable WAV', result['report'])
         self.assertIn('Not yet opened in Pro Tools', result['report'])
@@ -372,7 +411,7 @@ class Edges(AAFCase):
     def test_bad_options_are_refused(self):
         timeline = project('x', 25, [], [])
         for options, message in (({'aaf': {'sampleRate': 44100}}, '48000 or 96000'), ({'aaf': {'handleFrames': -1}}, 'whole number'),
-                                 ({'aaf': {'fades': 'shape'}}, 'clip')):
+                                 ({'aaf': {'fades': 'shape'}}, 'transition')):
             with self.subTest(options=options), self.assertRaisesRegex(InterchangeError, message):
                 aaf.linked(timeline, options)
 
@@ -484,10 +523,32 @@ class QueueTurnover(AAFCase):
         self.assertEqual((picture['kind'], picture['length'], picture['rate']), ('Picture', 50, 25))
         guide, = picture['clips']
         self.assertEqual(guide['locators'], ['Queue-AAF-reference.mp4'])
+        self.assertEqual(read['picture_containers'], ['External'])      # AS-01 6.9: the file mob names its container
         self.assertEqual(guide['source_timecode'][0], 10 * 3600 * 25)
         # default handles: 2 s
         item = {t['name']: t for t in read['tracks']}['A1 L']['clips'][0]
         self.assertEqual(item['start'], source_sample(0.2, 48000))        # only 0.2 s of source before the clip
+
+    def test_aaf_only_turnover_of_a_sound_only_timeline(self):
+        # no picture clip and no timeline format: no placeholder EDL, which refuses a sound-only timeline
+        recorder = write_wav(self.media / 'rec.wav', 4, 48000, 1, time_reference=48000 * 3600)
+        from premiere import MEDIA_ROOT as root
+        timeline = project('Sound only', 25, [dict(media_item('rec', recorder, 'audio', 4, audioStreamDetails=[{'index': 0, 'channels': 1}],
+                                                                audioSampleRate=48000, timeReference=48000 * 3600),
+                                                     src='/media/' + str(recorder.relative_to(root)))],
+                           [clip('a', 'rec', 0, 50, 0.5, 25, track=-1, fadeIn=0.2)])
+        ids = self.queue.add_turnover(timeline, formats=[], movie='none', folder=str(self.out),
+                                      aaf={'mode': 'consolidated', 'handleFrames': 0})
+        job = self.wait(ids)[ids[0]]
+        self.assertEqual(job['state'], 'complete', job['error'])
+        names, target = self.unpack(self.out / 'Sound-only-turnover.zip')
+        self.assertEqual(names, ['Sound-only/Sound-only Audio Files/rec.wav', 'Sound-only/Sound-only-AAF-REPORT.txt',
+                                 'Sound-only/Sound-only.aaf'])
+        read = aaf_reader.read(target / 'Sound-only' / 'Sound-only.aaf')
+        item, = read['tracks'][0]['clips']
+        self.check_samples(item, target / 'Sound-only', source_sample(0.5, 48000), 0)
+        self.assertEqual(item['fade_in'], 9600)
+        self.assertEqual([t['kind'] for t in read['tracks'][0]['transitions']], ['fade_in'])
 
     def test_bad_settings_are_refused_when_queued(self):
         for aaf_settings, message in (({'mode': 'embedded'}, 'consolidated'), ({'handleFrames': -2}, 'whole number'),
@@ -496,6 +557,268 @@ class QueueTurnover(AAFCase):
                 self.queue.add_turnover(self.timeline, movie='none', folder=str(self.out), aaf=aaf_settings)
         with self.assertRaisesRegex(ValueError, 'needs an AAF'):
             self.queue.add_turnover(self.timeline, movie='none', folder=str(self.out))
+
+
+MONO = dict(audioStreamDetails=[{'index': 0, 'channels': 1}], audioSampleRate=48000, timeReference=None)
+SOUND = '01030202-0200-0000-060e-2b3404010101'
+# How Media Composer 23.12 writes a fade (MC_Fades.aaf of LibAAF's test files, read with pyaaf2): a
+# Mono Audio Dissolve Transition against a Filler at least as long, CutPoint 0 for a fade-in and the
+# transition's length for a fade-out, DataDef_Sound, its OperationGroup as long with no input
+# segments (see aaf_reader.transition_signatures). Premiere 23.5 (PR_Fades.aaf) writes the same with
+# the legacy sound data definition. Splice's must be among these.
+MEDIA_COMPOSER_FADES = {
+    ('fade_in', 'zero', aaf_reader.OPERATION_DISSOLVE, SOUND, True, 0, True),
+    ('fade_out', 'length', aaf_reader.OPERATION_DISSOLVE, SOUND, True, 0, True),
+}
+
+
+def gain_at(item, at):
+    """The clip-gain envelope's level ``at`` samples into the clip (linear between points)."""
+    if item['gain'] is None:
+        return Fraction(1)
+    if item['gain'][0] == 'constant':
+        return item['gain'][1]
+    x = Fraction(at, item['length'])
+    points = item['gain'][1]
+    for (t0, v0), (t1, v1) in zip(points, points[1:]):
+        if x <= t1:
+            return v1 if t1 == t0 else v0 + (v1 - v0) * (x - t0) / (t1 - t0)
+    return points[-1][1]
+
+
+def levels_from_aaf(track, length):
+    """What a DAW plays on ``track`` at every session sample, for a source of constant level 1: the
+    clip gain times the fade transitions (Mono Audio Dissolve against Filler: linear, AS-01 12.19.1).
+    Samples under a crossfade are None (not a fade)."""
+    out = [0.0] * length
+    for item in track['clips']:
+        for at in range(item['length']):
+            out[item['record'] + at] = float(gain_at(item, at))
+    for transition in track['transitions']:
+        first, size = transition['at'], transition['length']
+        for x in range(size):
+            if transition['kind'] == 'fade_in':
+                out[first + x] *= x / size
+            elif transition['kind'] == 'fade_out':
+                out[first + x] *= 1 - x / size
+            else:
+                out[first + x] = None
+    return out
+
+
+class NestedSound(AAFCase):
+    """A nested clip that shows part of its sequence keeps the level the child plays at the edges of
+    that window; multicam clips inside a nested sequence bring their angle media along."""
+
+    def nest(self, identity, name, child, seconds):
+        return {'id': identity, 'name': name, 'type': 'audio', 'duration': seconds, 'nestedProject': child}
+
+    def test_a_trimmed_nested_ramp_keeps_its_edge_levels(self):
+        fps = Fraction(25)
+        inner = write_wav(self.dir / 'inner.wav', 6, 48000, 1)
+        # the child ramps 100 % -> 0 % over 0-2 s; the parent shows child time 1-3 s: 50 % -> 0 % in 1 s, then 0
+        child = project('Child', fps, [media_item('in', inner, 'audio', 6, **MONO)],
+                        [clip('ci', 'in', 0, 75, 0.0, fps, keyframes={'volume': [{'time': 0, 'value': 100}, {'time': 2, 'value': 0}]})])
+        timeline = project('Parent', fps, [media_item('in', inner, 'audio', 6, **MONO), self.nest('nest', 'Nested', child, 3)],
+                           [clip('n', 'nest', 0, 50, 1.0, fps, track=-1)])
+        item, = aaf_reader.read(self.write(aaf.linked(timeline, {})[0]))['tracks'][0]['clips']
+        self.assertEqual((item['record'], item['length'], item['start']), (0, 96000, 48000))
+        self.assertEqual(item['gain'][:2], ('varying', [(Fraction(0), Fraction(1, 2)), (Fraction(1, 2), Fraction(0)),
+                                                         (Fraction(1), Fraction(0))]))
+
+    def test_nested_within_nested(self):
+        fps = Fraction(25)
+        inner = write_wav(self.dir / 'deep.wav', 8, 48000, 1)
+        # grandchild: 100 % -> 0 % over 0-4 s; the child shows it from 1 s for 2 s; the parent shows the
+        # child from 0.5 s for 1 s: grandchild time 1.5-2.5 s, 62.5 % -> 37.5 %
+        grandchild = project('Grandchild', fps, [media_item('d', inner, 'audio', 8, **MONO)],
+                             [clip('g', 'd', 0, 100, 0.0, fps, keyframes={'volume': [{'time': 0, 'value': 100}, {'time': 4, 'value': 0}]})])
+        child = project('Child', fps, [media_item('d', inner, 'audio', 8, **MONO), self.nest('gn', 'Grand', grandchild, 4)],
+                        [clip('c', 'gn', 0, 50, 1.0, fps, track=-1)])
+        timeline = project('Parent', fps, [self.nest('cn', 'Child', child, 2)], [clip('p', 'cn', 25, 25, 0.5, fps, track=-1)])
+        item, = aaf_reader.read(self.write(aaf.linked(timeline, {})[0]))['tracks'][0]['clips']
+        self.assertEqual((item['record'], item['length'], item['start']), (48000, 48000, 72000))
+        self.assertEqual(item['gain'][:2], ('varying', [(Fraction(0), Fraction(5, 8)), (Fraction(1), Fraction(3, 8))]))
+
+    def test_multicam_inside_a_nested_sequence_is_sample_exact(self):
+        fps = Fraction(25)
+        a = write_wav(self.dir / 'angle_a.wav', 8, 48000, 1)
+        b = write_wav(self.dir / 'angle_b.wav', 8, 48000, 1)
+        # the angle media are only in the child's bin
+        child = project('Child', fps, [media_item('a', a, 'audio', 8, **MONO), media_item('b', b, 'audio', 8, **MONO),
+                                       {'id': 'mc', 'name': 'MC', 'type': 'video', 'duration': 8,
+                                        'multicam': {'angles': [{'mediaId': 'a', 'offset': 0}, {'mediaId': 'b', 'offset': 0.5}],
+                                                     'audioMode': 'fixed', 'audioAngle': 1}}],
+                        [clip('cmc', 'mc', 0, 75, 1.0, fps, track=-1)])
+        timeline = project('Parent', fps, [self.nest('nest', 'Nested MC', child, 3)], [clip('n', 'nest', 25, 50, 0.5, fps, track=-1)])
+        read, folder, plan, _wavs = self.consolidated(timeline, {'aaf': {'handleFrames': 0}})
+        item, = [c for track in read['tracks'] for c in track['clips']]
+        # parent 1 s.. 3 s shows child 0.5 s on: multicam time 1.5 s, angle b (offset 0.5 s) source 1.0 s
+        self.assertEqual((item['record'], item['length'], item['master']), (48000, 96000, 'angle_b'))
+        path, data = self.check_samples(item, folder, 48000, 0)
+        first = item['start']
+        got = [decode(data[(first + n) * 3:(first + n) * 3 + 3]) for n in range(item['length'])]
+        self.assertEqual(got, [((48000 + n) % PERIOD, 0) for n in range(item['length'])])
+        report = '\n'.join(plan.cut.report.by_format['AAF'])
+        self.assertIn('nested sequence flattened to 1 source clip', report)
+        self.assertIn('multicam clip flattened', report)
+
+
+class Fades(AAFCase):
+    """Fades are dissolves to silence, laid out as Media Composer and Premiere write them; a fade that
+    cannot be one goes into the clip gain; both match Splice's own mix to within 0.2 dB."""
+
+    def timeline(self, source):
+        fps = Fraction(25)
+        media = [media_item('dc', source, 'audio', 20, **MONO)]
+        clips = [clip('c1', 'dc', 0, 75, 1.0, fps, fadeIn=0.48, fadeOut=1.0,      # fade-in over a ramp of keys
+                      keyframes={'volume': [{'time': 0.2, 'value': 100}, {'time': 2.6, 'value': 40}]}),
+                 clip('c2', 'dc', 75, 50, 5.0, fps, fadeIn=0.4),                  # butts c1's fade-out
+                 clip('c3', 'dc', 150, 25, 8.0, fps, fadeIn=0.8, fadeOut=0.6),    # fades overlap: into the gain
+                 clip('c4', 'dc', 200, 50, 10.0, fps, fadeOut=0.48),              # ends under c5's crossfade
+                 clip('c5', 'dc', 250, 50, 14.0, fps, fadeIn=0.32, transition='dissolve', transitionDuration=0.4,
+                      transitionBefore=0.2),
+                 clip('c6', 'dc', 325, 25, 2.0, fps, fadeIn=0.2, fadeOut=0.2, volume=70)]
+        return project('Fades', fps, media, clips, trackMix={'-1': {'gain': 80}})
+
+    def test_fade_transitions_have_the_reference_structure(self):
+        source = write_wav(self.dir / 'dc.wav', 20, 48000, 1)
+        timeline = self.timeline(source)
+        path = self.write(aaf.linked(timeline, {})[0])
+        read = aaf_reader.read(path)
+        track, = read['tracks']
+        self.assertLessEqual(aaf_reader.transition_signatures(path), MEDIA_COMPOSER_FADES)
+        kinds = [(t['kind'], t['at'], t['length'], t['cut']) for t in track['transitions']]
+        s = 48000
+        self.assertEqual(kinds, [('fade_in', 0, 23040, 0), ('fade_out', 2 * s, s, s), ('fade_in', 3 * s, 19200, 0),
+                                 ('crossfade', 10 * s - 9600, 19200, 9600),
+                                 ('fade_in', 13 * s, 9600, 0), ('fade_out', 14 * s - 9600, 9600, 9600)])
+        for transition in track['transitions']:
+            self.assertEqual((transition['operation_auid'], transition['data_definition'], transition['group_data_definition'],
+                              transition['group_length'], transition['inputs'], transition['parameters']),
+                             (aaf_reader.OPERATION_DISSOLVE, SOUND, SOUND, transition['length'], 0, []))
+        by_record = {c['record']: c for c in track['clips']}
+        self.assertTrue(all(c['fade_in_property'] is None and c['fade_out_property'] is None for c in track['clips']))
+        # c3's fades overlap and c4 ends (c5 starts) under a crossfade: those fades are in the clip gain
+        c3 = by_record[6 * s]
+        self.assertEqual((c3['fade_in'], c3['fade_out'], c3['gain'][0]), (0, 0, 'varying'))
+        self.assertEqual(c3['gain'][1][0], (Fraction(0), Fraction(0)))
+        self.assertEqual(c3['gain'][1][-1], (Fraction(1), Fraction(0)))
+        report = aaf.linked(timeline, {})[1].cut.report.by_format['AAF']
+        self.assertIn('fade-in and fade-out overlap, so the fade is written into the clip gain', '\n'.join(report))
+        self.assertIn('fade-out ends under a crossfade', '\n'.join(report))
+        self.assertIn('fade-in starts under a crossfade', '\n'.join(report))
+        # the dictionary: Mono Audio Dissolve with two inputs and Level defined, as AS-01 12.19 defines it
+        name, inputs, defined = read['operation_defs'][aaf_reader.OPERATION_DISSOLVE]
+        self.assertEqual((inputs, defined), (2, [aaf_reader.PARAMETER_LEVEL]))
+        self.assertEqual(read['operation_defs'][aaf_reader.OPERATION_GAIN][1:], (1, [aaf_reader.PARAMETER_AMPLITUDE]))
+        self.assertEqual(read['parameter_defs'][aaf_reader.PARAMETER_AMPLITUDE], 'Amplitude')
+
+    def test_gain_and_legacy_clip_modes(self):
+        source = write_wav(self.dir / 'dc.wav', 20, 48000, 1)
+        timeline = self.timeline(source)
+        read = aaf_reader.read(self.write(aaf.linked(timeline, {'aaf': {'fades': 'gain'}})[0], 'gain.aaf'))
+        self.assertEqual([t['kind'] for t in read['tracks'][0]['transitions']], ['crossfade'])
+        first = read['tracks'][0]['clips'][0]
+        self.assertEqual(first['gain'][1][0], (Fraction(0), Fraction(0)))
+        # 'clip' is kept (hidden) for files that relied on it: SourceClip fade properties, no fade transitions
+        read = aaf_reader.read(self.write(aaf.linked(timeline, {'aaf': {'fades': 'clip'}})[0], 'clip.aaf'))
+        first = read['tracks'][0]['clips'][0]
+        self.assertEqual((first['fade_in_property'], first['fade_in_type']), (23040, 'FadeLinearAmp'))
+        self.assertEqual([t['kind'] for t in read['tracks'][0]['transitions']], ['crossfade'])
+
+    def test_fade_shapes_match_splices_own_mix(self):
+        """Splice renders the timeline (render_movie, its own mixer); the level a DAW plays from the
+        AAF (clip gain x fade transitions) follows it to within 0.2 dB wherever it is above -40 dB."""
+        from array import array
+        import subprocess
+        import render_movie
+        from premiere import MEDIA_ROOT
+        MEDIA_ROOT.mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(prefix='aaf-fades-', dir=MEDIA_ROOT))
+        self.addCleanup(shutil.rmtree, work, True)
+        source = work / 'dc.wav'
+        subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-f', 'lavfi', '-i', "aevalsrc='0.25':s=48000:d=20", '-c:a',
+                        'pcm_f32le', str(source)], check=True, timeout=120)
+        timeline = self.timeline(source)
+        timeline['media'][0]['src'] = '/media/' + str(source.relative_to(MEDIA_ROOT))
+        mix = work / 'mix.wav'
+        render_movie.render_to_file(dict(timeline, width=32, height=18), mix, options={'codec': 'wav', 'limiter': False})
+        rendered = array('f', subprocess.check_output(['ffmpeg', '-nostdin', '-v', 'error', '-i', str(mix), '-ac', '2', '-f', 'f32le',
+                                                       '-c:a', 'pcm_f32le', 'pipe:1'], timeout=120))[0::2]
+        for mode in ('transition', 'gain'):
+            with self.subTest(fades=mode):
+                read = aaf_reader.read(self.write(aaf.linked(timeline, {'aaf': {'fades': mode}})[0], f'{mode}.aaf'))
+                track, = read['tracks']
+                predicted = levels_from_aaf(track, track['length'])
+                pairs = [(want, rendered[n], n) for n, want in enumerate(predicted[:len(rendered)]) if want and want > 0.01]
+                scale = sorted(got / want for want, got, _n in pairs)[len(pairs) // 2]     # the mixer's own level for 100 %
+                worst = max(abs(20 * math.log10(got / (want * scale))) for want, got, _n in pairs)
+                self.assertLess(worst, 0.2, f'{mode}: {worst:.3f} dB from Splice\'s mix')
+                self.assertGreater(len(pairs), 10 * 48000)       # every fade and the clips between
+                # and silence where the AAF has silence
+                quiet = [abs(rendered[n]) for n, want in enumerate(predicted[:len(rendered)]) if want == 0.0]
+                self.assertLess(max(quiet), 1e-4)
+
+
+class Pan(AAFCase):
+    def test_constant_track_pan_is_on_the_track_and_moving_pan_on_the_clips(self):
+        fps = Fraction(25)
+        source = write_wav(self.dir / 'm.wav', 10, 48000, 1)
+        clips = [clip('l1', 'm', 0, 25, 1.0, fps, track=-1, pan=-50), clip('l2', 'm', 50, 25, 3.0, fps, track=-1, pan=-50),
+                 clip('r1', 'm', 0, 25, 1.0, fps, track=-2, pan=-50), clip('r2', 'm', 50, 25, 3.0, fps, track=-2, pan=100),
+                 clip('c', 'm', 0, 25, 5.0, fps, track=-3)]
+        data, plan = aaf.linked(project('Pan', fps, [media_item('m', source, 'audio', 10, **MONO)], clips), {})
+        tracks = {t['name']: t for t in aaf_reader.read(self.write(data))['tracks']}
+        # A1: every clip 25 % right of hard left (Splice pan -50): the track's pan, the clips have none
+        self.assertEqual(tracks['A1']['pan'], ('constant', Fraction(1, 4)))
+        self.assertEqual([c['pan'] for c in tracks['A1']['clips']], [None, None])
+        # A2: the pan differs from clip to clip, so it stays on each clip, and the report says so
+        self.assertIsNone(tracks['A2']['pan'])
+        self.assertEqual([c['pan'] for c in tracks['A2']['clips']], [('constant', Fraction(1, 4)), ('constant', Fraction(1))])
+        self.assertIn('Track A2: its pan moves or differs from clip to clip', '\n'.join(plan.cut.report.by_format['AAF']))
+        # A3: centred, no pan at all
+        self.assertIsNone(tracks['A3']['pan'])
+        self.assertEqual(tracks['A3']['clips'][0]['pan'], None)
+
+    def test_track_pan_automation_moves_on_the_clips(self):
+        fps = Fraction(25)
+        source = write_wav(self.dir / 'm.wav', 10, 48000, 1)
+        timeline = project('Pan auto', fps, [media_item('m', source, 'audio', 10, **MONO)], [clip('a', 'm', 0, 50, 1.0, fps)],
+                           trackMix={'-1': {'keyframes': {'pan': [{'time': 0, 'value': -100}, {'time': 2, 'value': 100}]}}})
+        item, = aaf_reader.read(self.write(aaf.linked(timeline, {})[0]))['tracks'][0]['clips']
+        self.assertEqual(item['pan'][:2], ('varying', [(Fraction(0), Fraction(0)), (Fraction(1), Fraction(1))]))
+
+
+class Cleanup(AAFCase):
+    def test_a_failure_part_way_leaves_no_wavs(self):
+        from unittest import mock
+        from interchange.aaf import consolidate
+        fps = Fraction(25)
+        media, clips = [], []
+        for n in range(6):
+            source = write_wav(self.dir / f'src{n}.wav', 10, 48000, 1)
+            media.append(media_item(f'm{n}', source, 'audio', 10, **MONO))
+            clips.append(clip(f'c{n}', f'm{n}', n * 60, 50, 1.0, fps))
+        real, calls = consolidate._decode, []
+
+        def failing(*args, **kwargs):
+            calls.append(args)
+            if len(calls) == 4:
+                raise InterchangeError('simulated FFmpeg failure on region 4')
+            return real(*args, **kwargs)
+        package = self.dir / 'pkg'
+        package.mkdir()
+        with mock.patch.object(consolidate, '_decode', failing), self.assertRaisesRegex(InterchangeError, 'region 4'):
+            aaf.consolidated(project('Mid', fps, media, clips), {}, package, media_folder='Audio Files')
+        self.assertEqual(sorted(package.rglob('*')), [], 'nothing of the failed run is left')
+
+
+class SmallSpecPoints(AAFCase):
+    def test_relative_urls_are_percent_encoded(self):
+        from interchange.aaf.writer import _url
+        self.assertEqual(_url('relative/name with space #1%.wav'), 'relative/name%20with%20space%20%231%25.wav')
+        self.assertEqual(_url('sub\\dir\\é.wav'), 'sub/dir/%C3%A9.wav')
 
 
 if __name__ == '__main__':

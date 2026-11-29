@@ -1,8 +1,9 @@
 /* AAF in the browser: the render queue's Turnover package dialog shows the AAF options only when
  * AAF is ticked (handles only when consolidating, the picture guide only with a reference movie),
- * queues an AAF-only consolidated package that the queue writes (AAF + Broadcast WAVs + report),
- * and File > Export timeline offers a linked AAF that downloads as a binary file.
- * SPLICE_EVIDENCE_DIR saves screenshots. */
+ * fades default to transitions, the choices survive Cancel and reopening, "Add to queue" is in view
+ * without scrolling at 1440x900, 1180x780 and 1024x640; it queues an AAF-only consolidated package
+ * that the queue writes (AAF + Broadcast WAVs + report), and File > Export timeline offers a linked
+ * AAF that downloads as a binary file. SPLICE_EVIDENCE_DIR saves screenshots. */
 const assert = require('node:assert/strict');
 const {execFileSync} = require('node:child_process');
 const fs = require('node:fs');
@@ -69,7 +70,51 @@ async function main() {
     assert.deepEqual(await visible(), {options: false, handles: false, guide: false, handleValue: '50'});
     await page.locator(`${turnover} [name=aaf]`).check();
     assert.deepEqual(await visible(), {options: true, handles: true, guide: true, handleValue: '50'}, '2 s of handles at 25 fps');
+    assert.equal(await page.locator(`${turnover} [name=fades]`).inputValue(), 'transition', 'fades are transitions by default');
+    assert.deepEqual(await page.locator(`${turnover} [name=fades] option`).evaluateAll(options => options.map(o => o.value)),
+      ['transition', 'gain'], 'the legacy SourceClip fade mode is not offered');
     await shot(page, 'aaf-turnover-dialog');
+    // The choices survive Cancel and reopening the dialog.
+    const settings = () => page.evaluate(selector => {
+      const node = document.querySelector(selector);
+      const value = name => { const control = node.querySelector(`[name=${name}]`); return control.type === 'checkbox' ? control.checked : control.value; };
+      return {aaf: value('aaf'), mode: value('aafMode'), handles: value('handleFrames'), rate: value('sampleRate'), fades: value('fades'),
+              guide: value('pictureGuide'), movie: value('movie')};
+    }, turnover);
+    await page.locator(`${turnover} [name=sampleRate]`).selectOption('96000');
+    await page.locator(`${turnover} [name=fades]`).selectOption('gain');
+    await page.locator(`${turnover} [name=handleFrames]`).fill('30');
+    await page.locator(`${turnover} [name=pictureGuide]`).uncheck();
+    await page.locator(`${turnover} [name=movie]`).selectOption('prores');
+    const chosen = await settings();
+    await page.locator(`${turnover} footer button`, {hasText: 'Cancel'}).click();
+    await page.locator(turnover).waitFor({state: 'detached'});
+    await page.locator(`${queueDialog} .queue-turnover`).click();
+    await page.locator(turnover).waitFor();
+    assert.deepEqual(await settings(), chosen, 'the AAF options come back after Cancel');
+    assert.deepEqual(chosen, {aaf: true, mode: 'consolidated', handles: '30', rate: '96000', fades: 'gain', guide: false, movie: 'prores'});
+    await page.locator(`${turnover} [name=sampleRate]`).selectOption('48000');
+    await page.locator(`${turnover} [name=fades]`).selectOption('transition');
+    await page.locator(`${turnover} [name=pictureGuide]`).check();
+    await page.locator(`${turnover} [name=movie]`).selectOption('h264');
+    // "Add to queue" is in view without scrolling the dialog, at every window size.
+    for (const [width, height] of [[1440, 900], [1180, 780], [1024, 640]]) {
+      await page.setViewportSize({width, height});
+      const place = await page.evaluate(selector => {
+        const node = document.querySelector(selector);
+        node.scrollTop = 0;
+        const button = node.querySelector('footer .primary').getBoundingClientRect();
+        const box = node.getBoundingClientRect();
+        return {buttonTop: button.top, buttonBottom: button.bottom, dialogBottom: box.bottom, scrollTop: node.scrollTop,
+                scrolls: node.scrollHeight > node.clientHeight};
+      }, turnover);
+      assert.ok(place.buttonBottom <= height && place.buttonBottom <= place.dialogBottom + 1 && place.buttonTop >= 0,
+        `Add to queue in view at ${width}x${height}: ${JSON.stringify(place)}`);
+      await shot(page, `aaf-turnover-${width}x${height}`);
+      console.log(`${width}x${height}: Add to queue at ${Math.round(place.buttonTop)}-${Math.round(place.buttonBottom)} px` +
+                  (place.scrolls ? ' (the options scroll above the footer)' : ''));
+    }
+    await page.setViewportSize({width: 1440, height: 900});
     await page.locator(`${turnover} [name=aafMode]`).selectOption('linked');
     assert.equal((await visible()).handles, false, 'a linked AAF has no handles');
     await page.locator(`${turnover} [name=aafMode]`).selectOption('consolidated');

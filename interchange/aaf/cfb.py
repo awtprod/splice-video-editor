@@ -16,9 +16,8 @@ MINI_SECTOR = 64
 MINI_CUTOFF = 4096
 ENTRIES_PER_SECTOR = SECTOR // 128
 FAT_PER_SECTOR = SECTOR // 4
+#: FAT sectors the header lists; DIFAT sectors list the rest (files over about 450 MB)
 HEADER_DIFAT_SLOTS = 109
-#: FAT sectors the header lists before DIFAT sectors take over (109; tests lower it to reach DIFAT)
-DIFAT_IN_HEADER = HEADER_DIFAT_SLOTS
 
 FREESECT = 0xFFFFFFFF
 ENDOFCHAIN = 0xFFFFFFFE
@@ -79,7 +78,8 @@ class _Entry:
         self.name, self.kind, self.clsid, self.data = name, kind, clsid, data
         self.left = self.right = self.child = NOSTREAM
         self.color = BLACK
-        self.start, self.size = ENDOFCHAIN, 0
+        # MS-CFB 2.6.3: a storage's starting sector is all zeroes (streams and the root set their own)
+        self.start, self.size = (0 if kind == TYPE_STORAGE else ENDOFCHAIN), 0
 
     def pack(self) -> bytes:
         encoded = self.name.encode('utf-16-le') + b'\0\0'
@@ -160,7 +160,7 @@ def write(root: Storage, header_clsid: bytes = bytes(16)) -> bytes:
     fat_sectors, difat_sectors = 1, 0
     while True:
         need = -(-(data_sectors + fat_sectors + difat_sectors) // FAT_PER_SECTOR)
-        need_difat = max(0, -(-(need - DIFAT_IN_HEADER) // (FAT_PER_SECTOR - 1)))
+        need_difat = max(0, -(-(need - HEADER_DIFAT_SLOTS) // (FAT_PER_SECTOR - 1)))
         if (need, need_difat) == (fat_sectors, difat_sectors):
             break
         fat_sectors, difat_sectors = need, need_difat
@@ -194,9 +194,9 @@ def write(root: Storage, header_clsid: bytes = bytes(16)) -> bytes:
         position += count
     assert position == total
     # header DIFAT and DIFAT sectors list every FAT sector in order
-    head = fat_ids[:DIFAT_IN_HEADER]
+    head = fat_ids[:HEADER_DIFAT_SLOTS]
     difat_head = head + [FREESECT] * (HEADER_DIFAT_SLOTS - len(head))
-    rest = fat_ids[DIFAT_IN_HEADER:]
+    rest = fat_ids[HEADER_DIFAT_SLOTS:]
     out = bytearray()
     out += b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1' + header_clsid
     out += struct.pack('<HHHHH6sIIIIIIIII', 0x3E, 4, 0xFFFE, 12, 6, bytes(6), dir_sectors, fat_sectors, dir_start, 0,

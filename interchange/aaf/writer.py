@@ -14,8 +14,14 @@ The mob chain for every sound, as Pro Tools and Media Composer expect it:
   timecode, so the DAW can show original source timecode for every clip.
 
 Clip gain is the Mono Audio Gain operation's Amplitude (a ConstantValue, or a VaryingValue with
-linear control points), pan is Mono Audio Pan (0 left, 1/2 centre, 1 right), fades are the
-SourceClip fade lengths (linear amplitude), crossfades are Mono Audio Dissolve transitions.
+linear control points), pan is Mono Audio Pan (0 left, 1/2 centre, 1 right) on the track, or on the
+clip where it differs from clip to clip; crossfades are Mono Audio Dissolve transitions, and so are
+fades: a dissolve to Filler, laid out as Media Composer and Premiere write them::
+
+    Filler(n)  Transition(n, CutPoint 0)  <clip>  Transition(m, CutPoint m)  Filler(m)  Filler(gap)...
+
+with no Level parameter (AS-01 12.19.1: linear 0 to 1, Splice's own fade shape). Premiere also writes
+a Level VaryingValue, 0 to 0 with log interpolation; that is not copied.
 """
 from __future__ import annotations
 
@@ -159,6 +165,15 @@ class _Builder:
         group = Obj('OperationGroup', DataDefinition=self.data(SOUND), Length=length, Operation=DISSOLVE)
         return Obj('Transition', DataDefinition=self.data(SOUND), Length=length, CutPoint=cut_point, OperationGroup=group)
 
+    def filler(self, length):
+        return Obj('Filler', DataDefinition=self.data(SOUND), Length=length)
+
+    def track_pan(self, value, segment, length):
+        self.used['operation'].add(PAN)
+        self.used['parameter'].add(PAN_VALUE)
+        return Obj('OperationGroup', DataDefinition=self.data(SOUND), Length=length, Operation=PAN, InputSegments=[segment],
+                   Parameters=[Obj('ConstantValue', Definition=PAN_VALUE, Value=('Rational', _ratio(value)))])
+
     def dictionary(self):
         names = {kind: {auid: name for name, auid in DEFINITIONS[kind].items()} for kind in DEFINITIONS}
 
@@ -193,11 +208,12 @@ class _Builder:
 
 
 def _url(path: str) -> str:
+    from urllib.parse import quote
     from ..media import file_url
     try:
         return file_url(path)
-    except ValueError:
-        return path.replace('\\', '/')
+    except ValueError:      # a relative path: a relative URI reference, percent-encoded (RFC 3986)
+        return quote(path.replace('\\', '/'), safe='/')
 
 
 def write(plan, *, sources, picture=None, seed=None, when=None, product_version='1.0') -> bytes:
@@ -219,30 +235,38 @@ def write(plan, *, sources, picture=None, seed=None, when=None, product_version=
         slots.append(builder.slot(len(slots) + 1, Obj('Sequence', DataDefinition=builder.data(PICTURE), Length=picture['frames'],
                                                       Components=[_picture_clip(builder, cut, picture)]),
                                   cut.rate, name='V1', track=1))
+    transitions = plan.fade_mode != 'clip'
     for track in plan.tracks:
         components, cursor = [], 0
         for clip in track.clips:
             master, master_slot, offset = resolve(clip)
+            fade_in = clip.fade_in if transitions and not clip.crossfade else 0
             if clip.crossfade and components and cursor - clip.crossfade[0] == clip.record:
                 components.append(builder.transition(*clip.crossfade))
                 cursor -= clip.crossfade[0]
-            elif clip.record > cursor:
-                components.append(Obj('Filler', DataDefinition=builder.data(SOUND), Length=clip.record - cursor))
-                cursor = clip.record
             elif clip.record < cursor:
                 raise ValueError(f'AAF track {track.name}: clips overlap at sample {clip.record}')
+            else:
+                if clip.record > cursor:
+                    components.append(builder.filler(clip.record - cursor))
+                    cursor = clip.record
+                if fade_in:     # a fade-in: a dissolve from silence, over a Filler of its own length
+                    components += [builder.filler(fade_in), builder.transition(fade_in, 0)]
             segment = builder.source_clip(SOUND, clip.length, master, master_slot, clip.source - offset)
-            if clip.fade_in:
+            if not transitions and clip.fade_in:
                 segment['FadeInLength'], segment['FadeInType'] = clip.fade_in, 'FadeLinearAmp'
-            if clip.fade_out:
+            if not transitions and clip.fade_out:
                 segment['FadeOutLength'], segment['FadeOutType'] = clip.fade_out, 'FadeLinearAmp'
             components.append(builder.pan(clip, builder.gain(clip, segment)))
             cursor += clip.length
+            if transitions and clip.fade_out:   # a fade-out: a dissolve to silence
+                components += [builder.transition(clip.fade_out, clip.fade_out), builder.filler(clip.fade_out)]
         if cursor < plan.length:
-            components.append(Obj('Filler', DataDefinition=builder.data(SOUND), Length=plan.length - cursor))
+            components.append(builder.filler(plan.length - cursor))
             cursor = plan.length
         sequence = Obj('Sequence', DataDefinition=builder.data(SOUND), Length=cursor, Components=components)
-        slots.append(builder.slot(len(slots) + 1, sequence, plan.rate, name=track.name, track=track.number))
+        segment = builder.track_pan(track.pan, sequence, cursor) if track.pan is not None else sequence
+        slots.append(builder.slot(len(slots) + 1, segment, plan.rate, name=track.name, track=track.number))
     composition = Obj('CompositionMob', MobID=builder.mob_id('composition', cut.name), Name=cut.name, Slots=slots,
                       LastModified=when, CreationTime=when, UsageCode='0d010102-0101-0700-060e-2b3404010101')
     mobs = [composition] + builder.mobs
@@ -264,10 +288,11 @@ def _picture_clip(builder, cut, picture):
                             FPS=nominal(cut.rate), Drop=bool(cut.drop)), cut.rate, track=1)],
         builder.mob_id('picture-physical', picture['name']),
         EssenceDescription=Obj('ImportDescriptor', Locator=[builder.locator(picture['url'])]))
+    builder.used['container'].add(EXTERNAL)       # AS-01 6.9: a file SourceMob names its container
     descriptor = Obj('CDCIDescriptor', SampleRate=cut.rate, Length=frames, StoredWidth=picture['width'],
                      StoredHeight=picture['height'], FrameLayout='FullFrame', VideoLineMap=[0, 0],
                      ImageAspectRatio=Fraction(picture['width'], picture['height']), ComponentWidth=8,
-                     HorizontalSubsampling=2, Locator=[builder.locator(picture['url'])])
+                     HorizontalSubsampling=2, ContainerFormat=EXTERNAL, Locator=[builder.locator(picture['url'])])
     file_mob = builder.file_mob(picture['name'], descriptor, [
         builder.slot(1, builder.source_clip(PICTURE, frames, physical['MobID'], 1, 0), cut.rate, track=1)],
         builder.mob_id('picture-file', picture['name']))
@@ -285,15 +310,18 @@ def link_sources(plan, headers):
     """Linked AAF: masters and file mobs that point at the original files.
 
     ``headers[media.key]`` is :func:`bwf.read_header` of a readable WAV original (else None: the
-    file mob gets a SoundDescriptor naming the file)."""
+    file mob gets a SoundDescriptor naming the file). A file with several channels gets one file
+    mob per channel, each describing the whole file with its one slot on that channel's track (as
+    Resolve writes a 5.1 WAV): AS-01 6.8 lets a master reference only one essence track of a file
+    source at a time."""
     def bind(builder):
         masters = {}
         files = {}
         rate = plan.rate
 
-        def file_mob(media):
-            if media.key in files:
-                return files[media.key]
+        def file_mob(media, channel):
+            if (media.key, channel) in files:
+                return files[media.key, channel]
             source = media.source
             header = headers.get(media.key)
             file_rate = header['rate'] if header else media.rate
@@ -309,20 +337,22 @@ def link_sources(plan, headers):
                                  QuantizationBits=(header or {}).get('bits') or 24, ContainerFormat=EXTERNAL)
                 if url:
                     descriptor['Locator'] = [builder.locator(url)]
-            slots = [builder.slot(n + 1, builder.source_clip(SOUND, length, physical['MobID'], n + 1, 0), file_rate, track=n + 1)
-                     for n in range(media.channels)]
+            slots = [builder.slot(1, builder.source_clip(SOUND, length, physical['MobID'], channel + 1, 0), file_rate,
+                                  track=channel + 1)]
             mob = builder.file_mob(base_name(source.path or '') or media.name, descriptor, slots,
-                                   builder.mob_id('file', *media.key))
-            files[media.key] = (mob, file_rate, length)
-            return files[media.key]
+                                   builder.mob_id('file', *media.key, channel))
+            files[media.key, channel] = (mob, file_rate, length)
+            return files[media.key, channel]
 
         def resolve(clip):
             key = (clip.media.key, clip.name)
             if key not in masters:
-                mob, file_rate, length = file_mob(clip.media)
-                session_length = int(Fraction(length) * rate / file_rate)
-                slots = [builder.slot(n + 1, builder.source_clip(SOUND, session_length, mob['MobID'], n + 1, 0), rate, track=n + 1)
-                         for n in range(clip.media.channels)]
+                slots = []
+                for n in range(clip.media.channels):
+                    mob, file_rate, length = file_mob(clip.media, n)
+                    session_length = int(Fraction(length) * rate / file_rate)
+                    slots.append(builder.slot(n + 1, builder.source_clip(SOUND, session_length, mob['MobID'], 1, 0), rate,
+                                              track=n + 1))
                 source = clip.media.source
                 master = builder.mob('MasterMob', clip.name, slots, builder.mob_id('master', *key),
                                      UserComments=builder.comments([('Original file', base_name(source.path or '')),

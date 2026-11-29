@@ -54,7 +54,7 @@ For Pro Tools, Fairlight or Nuendo, add an **AAF** to the render queue's **Turno
 
 - **Consolidated with handles** (what most mixers ask for): one mono 24-bit Broadcast WAV per source channel for every used stretch of each source, with handles (default 2 s) wherever the source has them. Each WAV's `bext` TimeReference holds its original source time, so the DAW shows original timecode.
 - **Linked**: the AAF points at the original files. Pro Tools links WAV and AIFF only, so use this for double-system recorder files.
-- What travels from the mix: clip level and volume keyframes, multiplied by the track level and track volume automation into each clip's gain (AAF clip-gain breakpoints; the DAW faders stay at 0 dB); fades as clip fades, or in the gain envelope; crossfades as AAF transitions; clip and track pan on mono sources.
+- What travels from the mix: clip level and volume keyframes, multiplied by the track level and track volume automation into each clip's gain (AAF clip-gain breakpoints; the DAW faders stay at 0 dB); fades as fade transitions (a dissolve to silence, as Media Composer and Premiere write them), or in the gain envelope; crossfades as AAF transitions; clip and track pan on mono sources (on the track when the whole track shares one pan).
 - What does not travel: clip, track and master effects (EQ, compressor, gate, de-noise), stems, 5.1 routing, mute and solo, speed changes and reverse (such clips are written forward at normal speed and listed). Deliver stems for reference when the mix matters.
 - Stereo sources arrive as two mono tracks (`A1 L`, `A1 R`), 5.1 sources as six (L R C LFE Ls Rs).
 

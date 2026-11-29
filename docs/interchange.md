@@ -79,18 +79,19 @@ An AAF is how sound post (Pro Tools, Fairlight, Nuendo) receives the cut. Splice
 | Media: **Linked to the original files** | The AAF points at the camera and recorder files themselves (after path mapping). Pro Tools links WAV and AIFF only: camera files are listed in the report. |
 | Handles | Frames each side, default 2 s. At the start or end of a source the handle stops there. |
 | Sample rate | 48 kHz or 96 kHz session rate. Consolidated sound is resampled to it when the source differs. |
-| Fades | As clip fades (SourceClip fade lengths, linear), or folded into the clip-gain envelope. |
+| Fades | **As fade transitions** (default): a Mono Audio Dissolve to silence against Filler, laid out the way Media Composer and Premiere write fades (and AS-01 describes one); or **in the clip-gain envelope**. Both follow Splice's own linear fade to within 0.2 dB (tested against Splice's render). A fade that cannot be a transition, because it meets a crossfade or the clip's two fades overlap, goes into the clip gain and is listed. |
 | Reference movie | H.264 or ProRes Proxy with burnt-in timecode and clip names, in the same package; or none. |
 | Picture guide track | A picture track in the AAF that references the reference movie (only with a movie). Pro Tools may show it offline; import the movie with **File → Import → Video**. |
 
 What is in the file, per clip:
 
-- **Tracks:** one mono AAF track per source channel: `A1` for a mono source, `A1 L`/`A1 R` for stereo, `A1 L R C LFE Ls Rs` for 5.1 (SMPTE order), `V1 sound L/R` for a picture clip's own sound, `MC sound` for multicam angles that play together. A track's stem name is added to its name.
+- **Tracks:** one mono AAF track per source channel: `A1` for a mono source, `A1 L`/`A1 R` for stereo, `A1 L R C LFE Ls Rs` for 5.1 (SMPTE order, numbered 1–6 as AS-01 asks), `V1 sound L/R` for a picture clip's own sound, `MC sound` for multicam angles that play together. A track's stem name is added to its name.
 - **Timing:** clips are placed in samples at the session rate. A sequence frame edge `f` is sample `round(f × rate / fps)`, so clips stay butted at 29.97 and 59.94, where a frame is not a whole number of samples. The source offset is the clip's exact In point in samples (not snapped to a picture frame).
 - **Names and timecode:** clip names (master clip names), original file names (master clip comments), the sequence start timecode (with drop-frame) and every source's start timecode (on its physical source), and in consolidated WAVs the original source time in the `bext` TimeReference.
-- **Level:** clip volume, clip volume keyframes, track level and track volume automation, multiplied into one clip-gain envelope (Mono Audio Gain: a constant, or linear breakpoints). The DAW's faders stay at 0 dB. **Pan:** clip and track pan on mono sources (Mono Audio Pan).
+- **Level:** clip volume, clip volume keyframes, track level and track volume automation, multiplied into one clip-gain envelope (Mono Audio Gain: a constant, or linear breakpoints). The DAW's faders stay at 0 dB. **Pan:** clip and track pan on mono sources (Mono Audio Pan): on the track when every clip of the track shares one constant pan (AS-01 asks for track pan), otherwise on each clip (listed).
 - **Crossfades** between butted clips are Mono Audio Dissolve transitions with their cut point; one that follows silence becomes a fade-in.
-- **Disabled clips** are left out. **Nested sequences** and **multicam clips** are flattened to the source clips they play (a nested sequence played at another speed is listed instead). **Double-system sound** travels as its own clips; links between picture and sound are not an AAF notion.
+- **Linked multichannel files:** one file source per channel, each describing the whole file (as Resolve writes a 5.1 WAV).
+- **Disabled clips** are left out. **Nested sequences** and **multicam clips** are flattened to the source clips they play, keeping the level the nested sequence plays at the edges of the part shown, and taking a nested multicam clip's angle media along (a nested sequence played at another speed is listed instead). **Double-system sound** travels as its own clips; links between picture and sound are not an AAF notion.
 
 What AAF does not carry, listed in the AAF report clip by clip: clip, track and master effects (EQ, compressor, gate, de-noise) and their settings; speed changes, reverse and speed ramps (written forward at normal speed from the In point; render such clips to WAV if they must play as edited); stereo balance on stereo sources; stems, 5.1 routing, mute and solo; markers.
 
@@ -98,7 +99,9 @@ What AAF does not carry, listed in the AAF report clip by clip: clip, track and 
 
 - Every test export is read back by **pyaaf2 1.7.1** (an independent AAF reader) and its container by **olefile 0.47**, both test-only and pinned (`tests/aaf-test-requirements.txt`), never shipped and never imported by Splice. A strict MS-CFB reader in `tests/test_aaf_container.py` also walks every FAT, DIFAT and mini-FAT chain and every directory tree.
 - The test media are counter signals, so every consolidated WAV sample names the source sample and channel it came from. The tests check clip placement to the sample, the source offset, handles, `bext` TimeReference, source and sequence timecode, gain, fades, crossfades and pan, at 23.976, 24, 25, 29.97 drop-frame and 59.94 fps, at 48 kHz and 96 kHz, for mono, stereo and 5.1 sources, 220 clips, Unicode names, clips running past the end of their source, zero-length, overlapping and disabled clips, multicam and nested sequences.
-- Injected bugs (a wrong sample offset, no handles, a wrong timecode, a broken FAT chain) each make the tests fail.
+- The fade layout is compared with the transitions in Media Composer and Premiere AAF files, and the operation and parameter identifiers with Pro Tools, Media Composer, Premiere and Resolve files. The level a DAW plays from the AAF (clip gain times fade transitions) is compared, sample by sample, with Splice's own render of the timeline: within 0.2 dB above −40 dB, in both fade modes.
+- Drop-frame timecode in the tests is computed by the tests themselves, not by Splice's timecode code.
+- Injected bugs (a wrong sample offset, no handles, a wrong timecode, wrong drop-frame arithmetic, an invalid UMID length, gain under the wrong parameter, inverted pan, a broken FAT chain) each make the tests fail.
 - **Not yet opened in Pro Tools, Fairlight or Nuendo.** A sample package was prepared for that check. Until it is reported, treat AAF as verified by an independent reader, not by a DAW.
 
 Run the AAF tests with the pinned tools: `python3 -m venv /tmp/aaf-venv && /tmp/aaf-venv/bin/pip install --require-hashes -r tests/aaf-test-requirements.txt && /tmp/aaf-venv/bin/python -m unittest tests.test_aaf_export`. Without them, those tests are skipped; `tests.test_aaf_container` needs nothing extra.

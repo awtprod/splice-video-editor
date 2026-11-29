@@ -34,8 +34,9 @@ REQUIRED_DECODERS = ('h264', 'hevc', 'prores', 'dnxhd', 'png', 'tiff', 'exr', 'a
 # Bitstream filters that rewrite the colour description of H.264 proxies and ProRes masters.
 REQUIRED_BITSTREAM_FILTERS = ('h264_metadata', 'prores_metadata')
 # 'webm' is the alpha edit proxy and 'ipod' the audio-only .m4a proxy.
+# 's24le' is the raw PCM that AAF consolidation wraps into Broadcast WAVs (interchange/aaf).
 REQUIRED_MUXERS = ('mp4', 'mov', 'mxf', 'wav', 'webm', 'ipod', 'image2', 'null', 'rawvideo', 'f32le',
-                   's16le')
+                   's16le', 's24le')
 # 'lavfi' generates swatches and test sources; 'concat' joins rendered segments.
 REQUIRED_DEMUXERS = ('concat', 'lavfi', 'image2', 'rawvideo', 'f32le')
 

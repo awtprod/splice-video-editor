@@ -94,9 +94,25 @@ def extract(plan, regions, folder: Path, *, url_for=None, progress=None, cancell
     """Write every region's mono BWF files into ``folder``; fills ``region.files``. Returns the
     paths written. ``url_for(path)`` names each file in the AAF (default: its file: URL)."""
     from ..media import file_url
+    created = not folder.exists()
     folder.mkdir(parents=True, exist_ok=True)
-    when = when or datetime.now()
-    written = []
+    written, scratch = [], []
+    try:
+        _extract(plan, regions, folder, written, scratch, url_for or (lambda path: file_url(str(path))), progress, cancelled,
+                 when or datetime.now())
+    except BaseException:
+        # a failure part way (FFmpeg, cancel, a full disk) leaves none of this run's files behind
+        clean_up(written + scratch)
+        if created:
+            try:
+                folder.rmdir()
+            except OSError:
+                pass
+        raise
+    return written
+
+
+def _extract(plan, regions, folder, written, scratch, url_for, progress, cancelled, when):
     total = sum(len(r.channels) for r in regions) or 1
     done = 0
     for region in regions:
@@ -113,6 +129,7 @@ def extract(plan, regions, folder: Path, *, url_for=None, progress=None, cancell
             name = file_name(region, channel)
             target = folder / name
             raw = folder / (name + '.pcm')
+            scratch.append(raw)
             _decode(source.local, media.rate, plan.rate, stream, index, region.first, region.length, raw)
             got = raw.stat().st_size // 3
             if got != region.length:
@@ -122,6 +139,7 @@ def extract(plan, regions, folder: Path, *, url_for=None, progress=None, cancell
             head = bwf.header(1, plan.rate, BITS, region.length,
                               bwf.bext_chunk(description, 'Splice', name[:32], reference, when,
                                              f'A=PCM,F={plan.rate},W={BITS},M=mono,T=Splice consolidate\r\n'))
+            written.append(target)
             with open(target, 'wb') as out, open(raw, 'rb') as data:
                 out.write(head)
                 while chunk := data.read(1 << 20):
@@ -129,13 +147,10 @@ def extract(plan, regions, folder: Path, *, url_for=None, progress=None, cancell
                 if region.length * 3 % 2:
                     out.write(b'\0')
             raw.unlink(missing_ok=True)
-            url = url_for(target) if url_for else file_url(str(target))
-            region.files[channel] = (url, bwf.summary(head), name)
-            written.append(target)
+            region.files[channel] = (url_for(target), bwf.summary(head), name)
             done += 1
             if progress:
                 progress(done / total)
-    return written
 
 
 def _decode(path, source_rate, rate, stream, channel, first, length, output: Path):

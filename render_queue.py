@@ -293,7 +293,10 @@ class RenderQueue:
         formats = [f for f in (formats or []) if f != 'aaf']
         if not formats and aaf is None:
             formats = ['fcpxml']
-        options = {'formats': formats or ['edl'], 'package': True, 'referenceMovie': True, 'audioEdl': bool(audio_edl)}
+        # An AAF-only turnover exports no timeline format: the package starts as the movie request alone
+        # (a placeholder format could refuse the timeline, as an EDL refuses one with sound only).
+        options = {'formats': formats, 'package': True, 'referenceMovie': True, 'audioEdl': bool(audio_edl),
+                   **({} if formats else {'referenceRequestOnly': True})}
         if span is not None:
             if not isinstance(span, dict):
                 raise ValueError('Invalid range')
@@ -302,8 +305,6 @@ class RenderQueue:
             from interchange.aaf import options_from
             options_from(aaf)       # refuse bad AAF settings now, not when the job runs
         result = export_timeline(project, options)
-        if not formats:            # an AAF-only turnover keeps the report but not the placeholder EDL
-            result = _without_files(result)
         package = base64.b64decode(result['package']['base64'])
         with zipfile.ZipFile(io.BytesIO(package)) as archive:
             names = archive.namelist()
@@ -732,26 +733,11 @@ def _aaf_settings(value, movie):
     mode = value.get('mode', 'consolidated')
     if mode not in ('consolidated', 'linked'):
         raise ValueError('The AAF is consolidated (BWF media with handles) or linked to the original files')
-    settings = {'mode': mode, 'sampleRate': value.get('sampleRate', 48000), 'fades': value.get('fades', 'clip'),
+    settings = {'mode': mode, 'sampleRate': value.get('sampleRate', 48000), 'fades': value.get('fades', 'transition'),
                 'pictureGuide': bool(value.get('pictureGuide')) and movie != 'none'}
     if value.get('handleFrames') is not None:
         settings['handleFrames'] = value['handleFrames']
     return settings
-
-
-def _without_files(result):
-    """An export result with no timeline files in its package (an AAF-only turnover, whose AAF report
-    replaces the placeholder format's report)."""
-    import base64
-    import io
-    import zipfile
-    source = zipfile.ZipFile(io.BytesIO(base64.b64decode(result['package']['base64'])))
-    buffer = io.BytesIO()
-    with source, zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
-        for entry in source.namelist():
-            if entry.endswith('/REFERENCE-MOVIE-REQUEST.json'):
-                archive.writestr(entry, source.read(entry))
-    return dict(result, files=[], package=dict(result['package'], base64=base64.b64encode(buffer.getvalue()).decode('ascii')))
 
 
 def _frame_name(name):

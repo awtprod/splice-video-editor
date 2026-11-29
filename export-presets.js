@@ -642,26 +642,50 @@ window.SpliceDelivery = (() => {
   /* A turnover package (timeline files + report) whose reference movie the queue renders, with
    * timecode and clip-name burn-ins, over the exported timeline's range and start timecode; with
    * an AAF for sound post (consolidated Broadcast WAVs with handles, or linked to the originals). */
+  /* The turnover dialog's choices, kept across Cancel and between sessions (handles as seconds, so
+   * they stay the same length in a sequence at another frame rate). */
+  const TURNOVER_KEY = 'splice-turnover-settings';
+  function turnoverSettings() {
+    try { const saved = JSON.parse(localStorage.getItem(TURNOVER_KEY) || '{}'); return saved && typeof saved === 'object' ? saved : {}; }
+    catch { return {}; }
+  }
   function turnoverDialog(done) {
     const node = modal('Turnover package', 'turnover');
     const form = el('form', {method: 'dialog'});
     const project = Editor.get().project;
     const fps = Number(project.fps) || 25;
+    const saved = turnoverSettings();
+    const pick = (value, allowed, fallback) => allowed.includes(value) ? value : fallback;
+    const savedFormats = Array.isArray(saved.formats) ? saved.formats : null;
     const boxes = [['fcpxml', 'FCPXML (Resolve, Final Cut Pro)', true], ['xmeml', 'Final Cut Pro 7 XML (Premiere, Avid)', false],
       ['edl', 'CMX3600 EDL', true], ['otio', 'OpenTimelineIO', false]].map(([value, text, checked]) =>
-      field(text, el('input', {type: 'checkbox', value, checked}), {className: 'export-check'}));
+      field(text, el('input', {type: 'checkbox', value, checked: savedFormats ? savedFormats.includes(value) : checked}), {className: 'export-check'}));
     const movie = select('movie', [['h264', 'H.264 review movie (MP4)'], ['prores', 'ProRes 422 Proxy (MOV)'], ['none', 'None (AAF only)']]);
     const marks = project.marks || {};
     const range = select('range', [['all', 'Entire sequence'], ...(Number.isFinite(marks.in) || Number.isFinite(marks.out) ? [['marks', 'In to Out marks']] : [])]);
     const name = el('input', {name: 'name', type: 'text', maxLength: 120, value: (project.name || 'Untitled').replace(/[^A-Za-z0-9_-]+/g, '-')});
     const status = el('p', {role: 'status', className: 'render-state'});
     // AAF for sound post
-    const aaf = el('input', {type: 'checkbox', name: 'aaf'});
+    const aaf = el('input', {type: 'checkbox', name: 'aaf', checked: saved.aaf === true});
     const aafMode = select('aafMode', [['consolidated', 'Consolidated with handles (Broadcast WAVs)'], ['linked', 'Linked to the original files']]);
-    const handles = el('input', {type: 'number', name: 'handleFrames', min: 0, max: Math.round(60 * fps), step: 1, value: Math.round(2 * fps)});
+    const handleSeconds = Number.isFinite(saved.handleSeconds) && saved.handleSeconds >= 0 && saved.handleSeconds <= 60 ? saved.handleSeconds : 2;
+    const handles = el('input', {type: 'number', name: 'handleFrames', min: 0, max: Math.round(60 * fps), step: 1, value: Math.round(handleSeconds * fps)});
     const rate = select('sampleRate', [['48000', '48 kHz'], ['96000', '96 kHz']]);
-    const fades = select('fades', [['clip', 'As clip fades'], ['gain', 'In the clip-gain envelope']]);
-    const guide = el('input', {type: 'checkbox', name: 'pictureGuide', checked: true});
+    const fades = select('fades', [['transition', 'As fade transitions (dissolve to silence)'], ['gain', 'In the clip-gain envelope']]);
+    const guide = el('input', {type: 'checkbox', name: 'pictureGuide', checked: saved.pictureGuide !== false});
+    movie.value = pick(saved.movie, ['h264', 'prores', 'none'], 'h264');
+    aafMode.value = pick(saved.aafMode, ['consolidated', 'linked'], 'consolidated');
+    rate.value = pick(String(saved.sampleRate), ['48000', '96000'], '48000');
+    fades.value = pick(saved.fades, ['transition', 'gain'], 'transition');
+    const remember = () => {
+      const frames = handles.valueAsNumber;
+      try {
+        localStorage.setItem(TURNOVER_KEY, JSON.stringify({
+          formats: boxes.map(label => label.querySelector('input')).filter(box => box.checked).map(box => box.value),
+          aaf: aaf.checked, aafMode: aafMode.value, sampleRate: Number(rate.value), fades: fades.value, pictureGuide: guide.checked,
+          movie: movie.value, handleSeconds: Number.isInteger(frames) && frames >= 0 ? frames / fps : handleSeconds}));
+      } catch { /* storage full or off: the dialog still works, it just forgets */ }
+    };
     const aafOptions = el('fieldset', {className: 'turnover-aaf', hidden: true}, el('legend', {textContent: 'AAF for sound post'}),
       field('Media', aafMode), field('Handles (frames)', handles), field('Sample rate', rate), field('Fades', fades),
       field('Picture guide track (references the reference movie)', guide, {className: 'export-check'}),
@@ -672,6 +696,8 @@ window.SpliceDelivery = (() => {
       guide.closest('label').hidden = movie.value === 'none';
     };
     aaf.onchange = aafMode.onchange = movie.onchange = syncAaf;
+    form.addEventListener('change', remember);
+    form.addEventListener('input', remember);
     form.append(el('p', {className: 'export-help', textContent: 'The timeline files and report are written now; the reference movie renders in the queue and goes into the same package, matching the timeline’s range and start timecode, with timecode and clip-name burn-ins.'}),
       ...boxes, field('AAF for sound post (Pro Tools, Fairlight, Nuendo)', aaf, {className: 'export-check'}), aafOptions,
       field('Reference movie', movie), field('Range', range), field('Package name', name), status,

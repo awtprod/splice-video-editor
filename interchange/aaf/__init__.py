@@ -35,14 +35,17 @@ GENERAL_LOSSES = (
 
 
 def options_from(raw) -> dict:
-    """Validated AAF options: ``sampleRate`` (48000/96000), ``handleFrames``, ``aafFades`` ('clip'/'gain')."""
+    """Validated AAF options: ``sampleRate`` (48000/96000), ``handleFrames``, ``aafFades``:
+    'transition' (default: a dissolve to silence, as Media Composer and Premiere write fades) or
+    'gain' (in the clip-gain envelope). 'clip' (SourceClip fade properties) is a hidden legacy mode:
+    no other application was seen to write or read them."""
     raw = raw if isinstance(raw, dict) else {}
     rate = raw.get('sampleRate', 48000)
     if rate not in _plan.SAMPLE_RATES:
         raise InterchangeError('The AAF sample rate is 48000 or 96000 Hz')
-    fades = raw.get('fades', 'clip')
-    if fades not in ('clip', 'gain'):
-        raise InterchangeError('AAF fades are "clip" (clip fades) or "gain" (in the clip-gain envelope)')
+    fades = raw.get('fades', 'transition')
+    if fades not in _plan.FADE_MODES:
+        raise InterchangeError('AAF fades are "transition" (a dissolve to silence) or "gain" (in the clip-gain envelope)')
     handles = raw.get('handleFrames')
     if handles is not None and (type(handles) is not int or handles < 0):
         raise InterchangeError('AAF handles are a whole number of frames, 0 or more')

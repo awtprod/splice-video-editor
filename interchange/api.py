@@ -19,6 +19,8 @@ stopped with ``handle('cancel', {'jobId': ...})`` using the ``options['jobId']``
 ``REFERENCE_MOVIE_OPTION``: the turnover hook for a reference movie with burnt-in timecode. This
 module does not render; when the option is set the package carries
 ``REFERENCE-MOVIE-REQUEST.json`` (range, start timecode, frame rate) for the renderer to fulfil.
+``REQUEST_ONLY_OPTION`` (with both of those set and no formats): the package holds only that
+request, for a turnover whose only file is an AAF the render queue writes itself.
 """
 from __future__ import annotations
 
@@ -41,6 +43,7 @@ HEADINGS = {'fcpxml': 'FCPXML 1.10 (DaVinci Resolve, Final Cut Pro)', 'edl': 'CM
             'otio': 'OpenTimelineIO', 'xmeml': 'Final Cut Pro 7 XML (Premiere Pro, Resolve, Avid)',
             'aaf': 'AAF for sound post (Pro Tools, Fairlight, Nuendo)'}
 REFERENCE_MOVIE_OPTION = 'referenceMovie'
+REQUEST_ONLY_OPTION = 'referenceRequestOnly'
 #: what each format did in the real applications it was tested with, stated no wider than the test
 TESTED_IN = {
     'xmeml': ['Adobe Premiere Pro 27 imported Splice\'s Final Cut 7 XML for three test timelines with zero cut '
@@ -146,11 +149,16 @@ def _options(options) -> dict:
 
 def export_timeline(project: dict, options: dict | None = None) -> dict:
     options = _options(options)
-    requested = options.get('formats') or ['fcpxml']
+    request_only = bool(options.get(REQUEST_ONLY_OPTION))
+    if request_only and not (options.get('package') and options.get(REFERENCE_MOVIE_OPTION)):
+        raise InterchangeError('A reference movie request alone is only written into a turnover package')
+    requested = options.get('formats') or ([] if request_only else ['fcpxml'])
     if not isinstance(requested, list):
         raise InterchangeError('Choose the timeline formats as a list')
     formats = [f for f in FORMATS if f in requested]
-    if not formats:
+    if request_only and formats:
+        raise InterchangeError('A reference movie request alone has no timeline formats')
+    if not formats and not request_only:
         raise InterchangeError('Choose at least one timeline format')
     cut = build_cut(project, options)
     if not cut.events and not cut.markers:
@@ -182,7 +190,8 @@ def export_timeline(project: dict, options: dict | None = None) -> dict:
         with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
             for name, text in files:
                 archive.writestr(f'{base}/{name}', text)
-            archive.writestr(f'{base}/{base}-REPORT.txt', report)
+            if not request_only:      # the render queue writes the AAF's own report instead
+                archive.writestr(f'{base}/{base}-REPORT.txt', report)
             if options.get(REFERENCE_MOVIE_OPTION):
                 request = {'render': 'reference movie with burnt-in timecode', 'status': 'not rendered by the timeline exporter',
                            'range': {'startFrame': cut.range_start, 'frames': cut.frames},

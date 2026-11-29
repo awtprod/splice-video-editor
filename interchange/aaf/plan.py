@@ -7,9 +7,13 @@ export's first frame: a frame edge ``f`` is sample ``round(f * rate / fps)``, so
 butted at 29.97 too, where a frame is not a whole number of samples.
 
 Clip level, clip keyframes, track level and track volume automation multiply into one clip-gain
-envelope (track automation can only travel as clip-gain breakpoints); fades are clip fades, or
-part of the envelope when asked. Splice crossfades between butted clips become AAF transitions.
-Whatever an AAF cannot carry is listed in the report, clip by clip.
+envelope (track automation can only travel as clip-gain breakpoints). Fades are dissolves to
+silence (a Mono Audio Dissolve Transition against Filler, as Media Composer and Premiere write them
+and AS-01 7.10.1 describes a fade), or part of the envelope when asked; a fade that cannot be a
+transition (it meets a crossfade, or the clip's two fades overlap) goes into the envelope. Splice
+crossfades between butted clips become AAF transitions. Pan that is the same for a whole track is
+the track's pan (AS-01 12.18.3); pan that changes from clip to clip stays on the clips. Whatever an
+AAF cannot carry is listed in the report, clip by clip.
 """
 from __future__ import annotations
 
@@ -26,6 +30,14 @@ SAMPLE_RATES = (48000, 96000)
 MAX_NESTING = 4
 LAYOUT_LABELS = {1: ('',), 2: ('L', 'R'), 6: ('L', 'R', 'C', 'LFE', 'Ls', 'Rs')}
 MAX_LEVEL = 4.0     # +12 dB; Splice itself stops at 200 % (+6 dB) per stage
+#: how fades travel: 'transition' (default), 'gain' (the clip-gain envelope) or 'clip' (legacy, hidden:
+#: SourceClip FadeInLength/FadeOutLength, which no other application was seen to write or read)
+FADE_MODES = ('transition', 'gain', 'clip')
+#: the clip-gain envelope follows Splice's own level to within this (dB), where it is above -60 dB
+ENVELOPE_TOLERANCE_DB = 0.02
+MAX_ENVELOPE_POINTS = 2000
+#: SMPTE 320M Assignment B: six-channel sound is numbered 1-6 (L R C LFE Ls Rs), AS-01 7.8
+SURROUND_TRACK_NUMBERS = (1, 2, 3, 4, 5, 6)
 
 
 @dataclass
@@ -69,7 +81,7 @@ class Clip:
     length: int
     source: int                    # session samples from the source file's first sample
     name: str
-    fade_in: int = 0
+    fade_in: int = 0               # samples; a Transition, or SourceClip fade properties ('clip' mode)
     fade_out: int = 0
     envelope: list = field(default_factory=list)   # [(sample offset in the clip, linear level)]
     pan: list = field(default_factory=list)        # [(sample offset, 0 left .. 1 right)] mono sources only
@@ -81,6 +93,7 @@ class Track:
     number: int                    # 1-based, the AAF physical track number
     name: str
     clips: list
+    pan: float | None = None       # the track's constant pan (0 left .. 1 right) when every clip shares it
 
 
 @dataclass
@@ -90,7 +103,11 @@ class Plan:
     tracks: list
     media: list
     length: int                    # session samples of the exported range
-    fades_as_gain: bool = False
+    fade_mode: str = 'transition'
+
+    @property
+    def fades_as_gain(self) -> bool:
+        return self.fade_mode == 'gain'
 
     def sample(self, frame) -> int:
         """Session sample at sequence frame ``frame`` (a whole or fractional frame count)."""
@@ -187,18 +204,11 @@ def _flatten_nested_once(project, notes) -> bool:
             if hi < i_start + i_dur - 1e-9:
                 out.pop('fadeOut', None)
             if (lo > i_start + 1e-9 or hi < i_start + i_dur - 1e-9) and (out.get('keyframes') or {}).get('volume'):
-                points = [p for p in out['keyframes']['volume'] if isinstance(p, dict)]
-                shift = lo - i_start
-                out['keyframes'] = {'volume': [{'time': float(p.get('time') or 0) - shift, 'value': p.get('value')}
-                                               for p in points if 0 <= float(p.get('time') or 0) - shift <= hi - lo]}
-            source_media = child_media.get(inner.get('mediaId'))
-            if source_media is None:
+                # the window keeps the level the child plays at its edges: points are interpolated there
+                out['keyframes'] = _window_volume(out['keyframes']['volume'], lo - i_start, hi - lo, label)
+            new_id = _copy_child_media(project, item.get('id'), child_media, inner.get('mediaId'))
+            if new_id is None:
                 continue
-            new_id = f"{item.get('id')}/{source_media.get('id')}"
-            if not any(m.get('id') == new_id for m in project['media']):
-                copied = copy.deepcopy(source_media)
-                copied['id'] = new_id
-                project['media'].append(copied)
             out['mediaId'] = new_id
             kept.append(out)
             count += 1
@@ -211,6 +221,42 @@ def _flatten_nested_once(project, notes) -> bool:
     used = {c.get('mediaId') for c in kept}
     project['media'] = [m for m in project['media'] if not (isinstance(m, dict) and m.get('id') in nested and m.get('id') not in used)]
     return True
+
+
+def _window_volume(points, offset, length, label):
+    """Volume keyframes of the child clip seen through the window ``offset .. offset + length``
+    (clip seconds), with points at both window edges carrying the level played there."""
+    from render_movie import _slice_keyframes
+    try:
+        sliced = _slice_keyframes({'volume': [p for p in points if isinstance(p, dict)]}, offset, length)
+    except ValueError as error:
+        raise InterchangeError(f'{label}: the volume keyframes of a clip in the nested sequence are invalid ({error})') from None
+    return {'volume': sliced.get('volume') or []}
+
+
+def _copy_child_media(project, nest_id, child_media, media_id, seen=None):
+    """Copy a child sequence's media item into ``project`` as ``<nest>/<id>``, with the media it
+    references (multicam angles, the parent of a subclip) copied and remapped the same way.
+    Returns the new id, or None when the child has no such item."""
+    source = child_media.get(media_id)
+    if source is None:
+        return None
+    new_id = f'{nest_id}/{media_id}'
+    seen = set() if seen is None else seen
+    if new_id in seen or any(isinstance(m, dict) and m.get('id') == new_id for m in project['media']):
+        return new_id
+    seen.add(new_id)
+    copied = copy.deepcopy(source)
+    copied['id'] = new_id
+    project['media'].append(copied)
+    multicam = copied.get('multicam')
+    if isinstance(multicam, dict) and isinstance(multicam.get('angles'), list):
+        for angle in multicam['angles']:
+            if isinstance(angle, dict) and angle.get('mediaId') in child_media:
+                angle['mediaId'] = _copy_child_media(project, nest_id, child_media, angle['mediaId'], seen)
+    if copied.get('parentMediaId') in child_media:
+        copied['parentMediaId'] = _copy_child_media(project, nest_id, child_media, copied['parentMediaId'], seen)
+    return new_id
 
 
 # -- the plan -----------------------------------------------------------------------------------
@@ -291,8 +337,10 @@ def build(project: dict, options: dict | None = None, cut: Cut | None = None) ->
         cut = build_cut(flatten(project, notes), options)
     for note in notes:
         _note(cut, note)
-    fades_as_gain = options.get('aafFades') == 'gain'
-    plan = Plan(cut=cut, rate=rate, tracks=[], media=[], length=0, fades_as_gain=fades_as_gain)
+    fade_mode = options.get('aafFades') or 'transition'
+    if fade_mode not in FADE_MODES:
+        raise InterchangeError('AAF fades are "transition" (a dissolve to silence) or "gain" (in the clip-gain envelope)')
+    plan = Plan(cut=cut, rate=rate, tracks=[], media=[], length=0, fade_mode=fade_mode)
     plan.length = plan.sample(cut.frames)
     origin = Fraction(cut.range_start) / cut.rate
     media_cache = {}
@@ -361,12 +409,16 @@ def build(project: dict, options: dict | None = None, cut: Cut | None = None) ->
                       else str(lane + 1) for _e, _m, ch, _mx in entries if lane < len(ch)}
             if width > 1:
                 channel_label = labels.pop() if len(labels) == 1 else str(lane + 1)
-            numbered.append((f'{base} {channel_label}'.strip(), sorted(clips, key=lambda c: c.record), kind, number))
-    for index, (name, clips, kind, number) in enumerate(numbered, 1):
-        track = Track(number=index, name=name, clips=clips)
+            surround = width == 6 and all(len(ch) == 6 for _e, _m, ch, _mx in entries)
+            numbered.append((f'{base} {channel_label}'.strip(), sorted(clips, key=lambda c: c.record), kind, number,
+                             SURROUND_TRACK_NUMBERS[lane] if surround else None))
+    for index, (name, clips, kind, number, surround) in enumerate(numbered, 1):
+        track = Track(number=surround or index, name=name, clips=clips)
         _crossfades(plan, track)
-        for clip in clips:
-            _levels(plan, clip, origin)
+        for position, clip in enumerate(clips):
+            following = clips[position + 1] if position + 1 < len(clips) else None
+            _levels(plan, clip, origin, tail_crossfade=following is not None and following.crossfade is not None)
+        _track_pan(plan, track)
         plan.tracks.append(track)
     plan.media = list(media_cache.values())
     _track_notes(plan)
@@ -404,7 +456,34 @@ def _crossfades(plan: Plan, track: Track):
         previous = clip
 
 
-def _levels(plan: Plan, clip: Clip, origin: Fraction):
+def _refined(level, marks, limit=MAX_ENVELOPE_POINTS):
+    """``[(at, level(at))]`` at ``marks`` and wherever else a straight line between two points would
+    stray more than ENVELOPE_TOLERANCE_DB from ``level`` (products of ramps, a fade over keys)."""
+    points = sorted(marks)
+    out = [(points[0], level(points[0]))]
+
+    def close(line, true):
+        if abs(line - true) <= 1e-4:
+            return True
+        return line > 0 and true > 0 and abs(20 * math.log10(line / true)) <= ENVELOPE_TOLERANCE_DB
+
+    def fill(a, va, b, vb, depth):
+        if b - a >= 4 and depth < 16 and len(out) < limit:
+            probes = [a + (b - a) * k // 4 for k in (1, 2, 3)]
+            if not all(close(va + (vb - va) * (t - a) / (b - a), level(t)) for t in probes):
+                mid = probes[1]
+                vm = level(mid)
+                fill(a, va, mid, vm, depth + 1)
+                fill(mid, vm, b, vb, depth + 1)
+                return
+        out.append((b, vb))
+
+    for a, b in zip(points, points[1:]):
+        fill(a, out[-1][1], b, level(b), 0)
+    return out
+
+
+def _levels(plan: Plan, clip: Clip, origin: Fraction, tail_crossfade=False):
     """The clip-gain envelope (clip level and keys x track level and automation), fades and pan."""
     cut, event, rate = plan.cut, clip.event, plan.rate
     fade_in = plan.sample(event.record_in + event.fade_in) - plan.sample(event.record_in) if event.fade_in else 0
@@ -420,23 +499,56 @@ def _levels(plan: Plan, clip: Clip, origin: Fraction):
         track_gain = min(200.0, max(0.0, float(mix.get('gain', 100)))) / 100
     except (TypeError, ValueError):
         track_gain = 1.0
-    marks = {0, clip.length}
-    marks.update(t for t, _v in clip_keys if 0 < t < clip.length)
-    marks.update(t for t, _v in track_points if 0 < t < clip.length)
-    if plan.fades_as_gain:
-        marks.update(t for t in (clip.fade_in, clip.length - clip.fade_out) if 0 < t < clip.length)
-    envelope = []
-    for at in sorted(marks):
-        level = _interp(clip_keys, at, event.volume / 100) * _interp(track_points, at, track_gain)
-        if plan.fades_as_gain:
-            if clip.fade_in and at < clip.fade_in:
-                level *= at / clip.fade_in
-            if clip.fade_out and at > clip.length - clip.fade_out:
-                level *= (clip.length - at) / clip.fade_out
-        envelope.append((at, min(MAX_LEVEL, max(0.0, level))))
-    if plan.fades_as_gain:
-        clip.fade_in = clip.fade_out = 0
-    clip.envelope = envelope
+    # fades the envelope carries: all of them in 'gain' mode; in 'transition' mode those that cannot
+    # be a dissolve to silence (the edge is a crossfade, or the two fades overlap)
+    gain_in = gain_out = 0
+    if plan.fade_mode == 'gain':
+        gain_in, gain_out = clip.fade_in, clip.fade_out
+    elif plan.fade_mode == 'transition':
+        reasons = []
+        if clip.fade_in and clip.crossfade is not None:
+            gain_in = clip.fade_in
+            reasons.append('its fade-in starts under a crossfade')
+        if clip.fade_out and tail_crossfade:
+            gain_out = clip.fade_out
+            reasons.append('its fade-out ends under a crossfade')
+        if (clip.fade_in - gain_in) + (clip.fade_out - gain_out) > clip.length:
+            gain_in, gain_out = clip.fade_in, clip.fade_out
+            reasons.append('its fade-in and fade-out overlap')
+        if reasons:
+            _note(cut, f'{cut.label(event)}: {" and ".join(reasons)}, so the fade is written into the clip gain '
+                       '(breakpoints) instead of as a transition.')
+    length = clip.length
+    # Splice fades from the clip's own cut: under a crossfade the clip reaches past it (the lead-in
+    # of an incoming clip, the tail of an outgoing one), silent there once it has a fade on that edge
+    first = plan.sample(event.record_in) - clip.record
+    last = plan.sample(event.record_out) - clip.record
+
+    def level(at):
+        value = _interp(clip_keys, at, event.volume / 100) * _interp(track_points, at, track_gain)
+        # Splice's fade: the lower of the fade-in and fade-out ramps (linear amplitude)
+        ramp = 1.0
+        if gain_in and at < first + gain_in:
+            ramp = min(ramp, max(0, at - first) / gain_in)
+        if gain_out and at > last - gain_out:
+            ramp = min(ramp, max(0, last - at) / gain_out)
+        return min(MAX_LEVEL, max(0.0, value * ramp))
+
+    marks = {0, length}
+    marks.update(t for t, _v in clip_keys if 0 < t < length)
+    marks.update(t for t, _v in track_points if 0 < t < length)
+    if gain_in:
+        marks.update(t for t in (first, first + gain_in) if 0 < t < length)
+    if gain_out:
+        marks.update(t for t in (last - gain_out, last) if 0 < t < length)
+    if gain_in and gain_out and gain_in + gain_out > last - first:
+        crossing = first + gain_in * (last - first) // (gain_in + gain_out)
+        marks.update(t for t in (crossing, crossing + 1) if 0 < t < length)
+    clip.envelope = _refined(level, marks)
+    if gain_in:
+        clip.fade_in = 0
+    if gain_out:
+        clip.fade_out = 0
     # pan: mono sources only (a stereo or 5.1 source arrives as hard-assigned mono tracks)
     if clip.media.channels == 1 or event.channel_map in ('left', 'right'):
         try:
@@ -452,6 +564,24 @@ def _levels(plan: Plan, clip: Clip, origin: Fraction):
             clip.pan = values
             if event.pan and (track_pan or pan_keys):
                 _note(cut, f'{cut.label(event)}: clip pan and track pan are added into one AAF pan.')
+
+
+def _track_pan(plan: Plan, track: Track):
+    """A pan shared by every clip of the track (constant, the same value) becomes the track's pan,
+    as AS-01 12.18.3 asks; a pan that moves or differs from clip to clip stays on the clips."""
+    values = set()
+    for clip in track.clips:
+        pans = {round(value, 9) for _at, value in clip.pan} if clip.pan else {0.5}
+        values.add(next(iter(pans)) if len(pans) == 1 else None)
+    if not any(clip.pan for clip in track.clips):
+        return
+    if len(values) == 1 and None not in values:
+        track.pan = float(next(iter(track.clips[0].pan))[1])
+        for clip in track.clips:
+            clip.pan = []
+        return
+    _note(plan.cut, f'Track {track.name}: its pan moves or differs from clip to clip, so it is written on each clip (AS-01 '
+                    'asks for track pan; a DAW that reads only track pan centres these clips).')
 
 
 def _track_notes(plan: Plan):

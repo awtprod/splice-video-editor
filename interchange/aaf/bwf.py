@@ -48,15 +48,21 @@ def header(channels: int, rate: int, bits: int, samples: int, bext: bytes) -> by
 
 
 def summary(head: bytes) -> bytes:
-    """The AAF WAVEDescriptor Summary: the RIFF header and the ``fmt `` chunk of the file."""
-    out = head[:12]
+    """The AAF WAVEDescriptor Summary: the RIFF header, the ``fmt `` chunk and the ``data`` chunk
+    header of the file (the 44-byte form Premiere and Resolve write for 16-byte PCM ``fmt``)."""
+    fmt = data = None
     offset = 12
     while offset + 8 <= len(head):
         kind, size = head[offset:offset + 4], struct.unpack('<I', head[offset + 4:offset + 8])[0]
-        if kind == b'fmt ':
-            return out + head[offset:offset + 8 + size]
+        if kind == b'fmt ' and fmt is None:
+            fmt = head[offset:offset + 8 + size]
+        elif kind == b'data':
+            data = head[offset:offset + 8]
+            break
         offset += 8 + size + (size & 1)
-    raise ValueError('The WAV header has no fmt chunk')
+    if fmt is None or data is None:
+        raise ValueError('The WAV header has no fmt or data chunk')
+    return head[:12] + fmt + data
 
 
 def read_header(path) -> dict:
@@ -77,6 +83,7 @@ def read_header(path) -> dict:
             kind, size = top[:4], struct.unpack('<I', top[4:])[0]
             if kind == b'data':
                 data_size = size
+                chunks += top
                 break
             body = handle.read(size + (size & 1))
             if kind == b'fmt ':

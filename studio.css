@@ -1690,6 +1690,9 @@ body{min-width:1024px}
 .studio-dialog .turnover-aaf>label.export-check,.turnover-aaf>.export-help{grid-column:1/-1}
 .studio-dialog .turnover-aaf>label.export-check{grid-template-columns:auto 1fr;font-size:13px;color:inherit}
 .turnover-aaf>.export-help{margin:2px 0 0}
+/* Add to queue stays in view on a small window: the footer sticks to the bottom of the scrolling dialog */
+.studio-dialog[data-dialog=turnover]{scroll-padding-bottom:84px}
+.studio-dialog[data-dialog=turnover] form>footer{position:sticky;bottom:-22px;margin:20px -22px -22px;padding:12px 22px 22px;background:#1c211d;border-top:1px solid #2e372e}
 .queue-toolbar{display:flex;gap:16px;align-items:center;flex-wrap:wrap}
 .queue-toolbar label{margin:0}
 .queue-list{list-style:none;margin:12px 0;padding:0;display:grid;gap:8px}

@@ -18,7 +18,6 @@ import tempfile
 import unittest
 import wave
 from pathlib import Path
-from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).parent))
 from aaf_fixtures import clip, media_item, project, write_wav  # noqa: E402
@@ -150,6 +149,8 @@ def read_cfb(data: bytes) -> dict:
                 need(side == 0xFFFFFFFF or entries[side]['colour'] == 1, f'{path}: red {entry["name"]} has a red child')
         here = path + (entry['name'],)
         if entry['kind'] == 1:
+            # MS-CFB 2.6.3: a storage's starting sector location and stream size MUST be zero
+            need(entry['start'] == 0 and entry['size'] == 0, f'{here}: storage start sector {entry["start"]:#x}')
             storages[here] = entry['clsid']
             members(entry['child'], here)
         elif entry['kind'] == 2:
@@ -193,15 +194,34 @@ class Container(unittest.TestCase):
                 self.assertEqual(parsed['storages'][()], bytes(range(16)))
                 self.assertEqual(parsed['header_clsid'], b'\x02' * 16)
 
-    def test_difat_sectors_when_the_fat_outgrows_the_header(self):
+    @unittest.skipUnless(os.environ.get('SPLICE_SLOW_TESTS') == '1', 'about 470 MB and 2 GB of memory: set SPLICE_SLOW_TESTS=1')
+    def test_difat_sectors_in_a_file_past_109_fat_sectors(self):
+        """A real file whose FAT outgrows the header's 109 slots (over about 456 MB): its DIFAT
+        sector lists FAT sectors 110 on, read back by the strict reader and by olefile."""
         root = cfb.Storage()
-        big = os.urandom(5 * 1024 * 4096)            # > 5 FAT sectors' worth of sectors
+        big = bytes(range(256)) * (470 * 1024 * 1024 // 256)
         root.stream('big', big)
-        with mock.patch.object(cfb, 'DIFAT_IN_HEADER', 2):
-            data = cfb.write(root)
-        self.assertGreater(struct.unpack('<I', data[72:76])[0], 0, 'DIFAT sectors are used')
+        inner = root.storage('child')
+        small = {f's{n}': bytes([n]) * (100 + n * 97) for n in range(50)}        # mini streams as well
+        for name, data in small.items():
+            inner.stream(name, data)
+        data = cfb.write(root)
+        fat_sectors, difat_start, difat_sectors = struct.unpack('<I', data[44:48])[0], *struct.unpack('<II', data[68:76])
+        self.assertGreaterEqual(fat_sectors, 110)
+        self.assertEqual(difat_sectors, 1)
+        self.assertNotEqual(difat_start, END)
+        self.assertNotIn(FREE, struct.unpack('<109I', data[76:512]), 'the header lists 109 FAT sectors before the DIFAT')
         parsed = read_cfb(data)
         self.assertEqual(parsed['streams'][('big',)], big)
+        self.assertEqual({path[-1]: value for path, value in parsed['streams'].items() if path[0] == 'child'}, small)
+        del parsed
+        try:
+            import olefile
+        except ImportError:
+            return
+        with olefile.OleFileIO(data) as ole:
+            self.assertEqual(ole.openstream('big').read(), big)
+            self.assertEqual(ole.openstream('child/s49').read(), small['s49'])
 
     def test_the_reader_catches_a_broken_fat_chain(self):
         root = cfb.Storage()
@@ -295,8 +315,11 @@ class StoredFormat(unittest.TestCase):
         body = head[20:20 + 602]
         self.assertEqual(body[320:338], b'2026-11-2912:30:05')
         self.assertEqual(struct.unpack('<IIH', body[338:348]), (5, 2, 1))
-        self.assertEqual(bwf.summary(head)[:4], b'RIFF')
-        self.assertIn(b'fmt ', bwf.summary(head))
+        # the WAVEDescriptor Summary: RIFF header, fmt and the data chunk header, as Premiere and Resolve write it
+        summary = bwf.summary(head)
+        self.assertEqual(len(summary), 44)
+        self.assertEqual((summary[:4], summary[8:16], summary[36:40]), (b'RIFF', b'WAVEfmt ', b'data'))
+        self.assertEqual(struct.unpack('<I', summary[40:44])[0], 30)
         with self.assertRaises(ValueError):
             bwf.bext_chunk('d', 'o', 'r', -1, when)
 
