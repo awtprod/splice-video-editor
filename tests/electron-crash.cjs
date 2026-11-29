@@ -14,7 +14,9 @@
 
    Needs SPLICE_ELECTRON_DIST: the folder of an unpacked Linux Electron (the version in
    desktop/windows/build.py), e.g. from electron-v45.5.0-linux-x64.zip. Without it the suite says
-   SKIPPED and passes. With it, it needs xwininfo and libXtst (the key press goes through XTest);
+   SKIPPED and passes. Last, a second app is started and its engine killed four times in a row:
+   three restarts, then the "Splice stopped" box with a plain reason (not the HTTP access log).
+   With it, it needs xwininfo and libXtst (the key press goes through XTest);
    Xvfb is used when there is no DISPLAY. */
 const assert = require('node:assert/strict');
 const {spawn, execFileSync} = require('node:child_process');
@@ -227,6 +229,63 @@ async function main() {
       `the window recovered from a renderer crash in ${recoveredMs} ms through a fresh launch link, ` +
       'with the same editor server and a working session; the fourth crash in a minute showed the prompt instead, ' +
       'and its Quit left no process.');
+
+    // The engine restart limit: at most three restarts in five minutes. Kill the server four
+    // times in a row: the first three come back with the draft, the fourth shows "Splice stopped"
+    // with a plain reason (no HTTP access log) and, once dismissed, the app quits leaving nothing.
+    const [port2, cdp2] = [await freePort(), await freePort()];
+    const origin2 = `http://127.0.0.1:${port2}`;
+    const log2 = path.join(temp, 'electron2.err');
+    electron = spawn(binary, ['--no-sandbox', '--disable-gpu', `--remote-debugging-port=${cdp2}`], {
+      env: {...process.env, DISPLAY: x.display, SPLICE_PORT: String(port2), SPLICE_DATA_DIR: path.join(temp, 'data2'), HOME: temp},
+      stdio: ['ignore', fs.openSync(path.join(temp, 'electron2.log'), 'w'), fs.openSync(log2, 'w')]});
+    started.push(electron.pid);
+    ({page} = await editorPage(cdp2, origin2));
+    let tree2 = [];
+    for (let kill = 1; kill <= 4; kill++) {
+      await page.evaluate(() => SpliceSession.ready);
+      await page.evaluate(() => { const clip = Editor.get().project.clips.find(c => c.type === 'video' && c.duration > .5);
+        Editor.select(clip.id); Editor.seek(clip.start + clip.duration / 2); Editor.split(); });
+      const count = await page.evaluate(() => Editor.get().project.clips.length);
+      await page.waitForFunction(() => /Draft saved locally/.test(document.getElementById('session-status')?.textContent || ''), null, {timeout: 30000});
+      const engine = serverOf(electron.pid);
+      tree2 = [...new Set([...tree2, electron.pid, ...descendants(electron.pid)])];
+      await page.evaluate(() => { window.__beforeKill = true; });
+      const windowsBefore = xwindows(x.display);
+      process.kill(engine, 'SIGKILL');
+      let next;
+      for (let i = 0; i < 50 && !next; i++) { await sleep(200); next = serverOf(electron.pid); if (next === engine) next = undefined; }
+      if (kill <= 3) {
+        assert.ok(next, `restart ${kill}: no new editor server`);
+        let fresh = false;
+        for (let i = 0; i < 100 && !fresh; i++) {
+          ({page} = await editorPage(cdp2, origin2));
+          fresh = await page.evaluate(() => !window.__beforeKill && !!window.SpliceSession).catch(() => false);
+          if (!fresh) await sleep(300);
+        }
+        await page.waitForFunction(clips => window.SpliceSession && Editor.get().project.clips.length === clips, count, {timeout: 30000});
+        assert.equal(await page.evaluate(() => Editor.editBlocked()), null, `restart ${kill}: editing works`);
+        continue;
+      }
+      assert.ok(!next, 'the fourth stop within five minutes is not restarted');
+      let box;
+      for (let i = 0; i < 75 && !box; i++) {
+        await sleep(200);
+        // Linux shows the error box titled "Error" (Windows: "Splice stopped").
+        box = xwindows(x.display).find(line => !windowsBefore.includes(line) && /"Splice stopped"|"Error"/.test(line));
+      }
+      assert.ok(box, `no "Splice stopped" box; new windows: ${JSON.stringify(xwindows(x.display).filter(line => !windowsBefore.includes(line)))}`);
+      const said = fs.readFileSync(log2, 'utf8');
+      assert.match(said, /Splice: Splice’s engine stopped 4 times within five minutes, so Splice is closing instead of starting it again\. Your draft is saved/);
+      assert.match(said, /The editor server stopped: it was stopped \(SIGKILL\)\./);
+      const boxLine = said.split('\n').find(line => /stopped 4 times/.test(line));
+      assert.doesNotMatch(boxLine, / - - \[|HTTP\/1\.1"/, 'the reason is not the HTTP access log');
+      pressKey(x.display, box.split(' ')[0], 'Return');
+      for (let i = 0; i < 100 && tree2.some(alive); i++) await sleep(100);
+      assert.deepEqual(tree2.filter(alive), [], 'processes outlived the app after the restart limit');
+    }
+    console.log('Electron: three engine stops in a row were each restarted with the draft; the fourth within five minutes ' +
+      'showed "Splice stopped" with a plain reason and quit with no process left.');
   } finally {
     for (const pid of [...(electron ? descendants(electron.pid) : []), ...started.reverse()]) {
       try { process.kill(pid, 'SIGKILL'); } catch {}

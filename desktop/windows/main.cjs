@@ -78,6 +78,20 @@ function serverEnvironment(root) {
   return env
 }
 
+// Why the editor server ended, for a person: how it ended (exit code or signal) and the lines of
+// its error output that say why (a Python exception's last line, a startup message), never its
+// HTTP access log ('127.0.0.1 - - [date] "GET /media/... HTTP/1.1" 200 -'), which is most of what
+// a server that ran for a while wrote last.
+const ACCESS_LOG = /^\S+ - - \[[^\]]*\] "/
+function engineReason(lead, stderr, code, signal) {
+  const how = signal ? `${lead}: it was stopped (${signal}).` : code != null ? `${lead}: it exited with code ${code}.` : `${lead}.`
+  const lines = String(stderr || '').split(/\r?\n/).map(line => line.trimEnd()).filter(line => line.trim() && !ACCESS_LOG.test(line))
+  // A traceback: its last line names the error; the frames above it are for a bug report.
+  const traceback = lines.findLastIndex(line => line.startsWith('Traceback ('))
+  const said = (traceback >= 0 ? lines.slice(-1) : lines.slice(-4)).map(line => line.length > 300 ? line.slice(0, 297) + '…' : line)
+  return said.length ? `${how}\n\n${said.join('\n')}` : how
+}
+
 function startBackend() {
   const root = process.resourcesPath
   const source = join(root, 'splice')
@@ -143,9 +157,9 @@ function startBackend() {
       clearTimeout(timeout)
       while (launchWaiters.length) launchWaiters.shift()(null)
       if (!ready) {
-        reject(new Error(stderr.trim() || `The editor server exited (${code ?? signal}).`))
+        reject(new Error(engineReason('The editor server could not start', stderr, code, signal)))
       } else if (!shuttingDown) {
-        restartBackend(stderr.trim() || `The editor server closed unexpectedly (${code ?? signal}).`)
+        restartBackend(engineReason('The editor server stopped', stderr, code, signal))
       }
     })
   })
@@ -162,11 +176,14 @@ async function restartBackend(reason) {
   backendRestarts.push(now)
   while (backendRestarts.length && now - backendRestarts[0] > 300000) backendRestarts.shift()
   if (backendRestarts.length > 3) {
-    dialog.showErrorBox('Splice stopped', reason)
+    const message = `Splice’s engine stopped ${backendRestarts.length} times within five minutes, so Splice is closing ` +
+      `instead of starting it again. Your draft is saved and reopens the next time you start Splice.\n\n${reason}`
+    console.error(`Splice: ${message.replace(/\n+/g, ' ')}`)
+    dialog.showErrorBox('Splice stopped', message)
     app.quit()
     return
   }
-  console.error(`Splice: the editor server stopped (${reason.split('\n').slice(-1)[0]}); starting it again.`)
+  console.error(`Splice: ${reason.replace(/\n+/g, ' ')} Starting it again.`)
   try {
     const link = await startBackend()
     if (shuttingDown) return
