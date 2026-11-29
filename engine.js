@@ -861,6 +861,7 @@
     // A source whose edit proxy is still being built plays its original only where the browser
     // decodes it; otherwise the monitor shows ingest.js's "building proxy" notice.
     if (item.proxyPending && window.SpliceIngest && !SpliceIngest.playsOriginal(item, clip.type==='audio')) return;
+    if (window.SpliceIngest?.blocks?.(item.src, clip.type==='audio')) return;  // a copy of such an original's URL
     const stabilized=stabilizedPreview(clip);
     if (stabilized) return stabilized.src;
     const stream=clipAudioStream(clip,item);
@@ -1184,6 +1185,7 @@
       for (const layer of layers.values()) {
         const item=resolveClipMedia(layer).item;
         if (preloading.has(layer.id) || trackHidden('video',layer.track) || !item?.hdr || !hasHdrGrade(layer)) continue;
+        if (window.SpliceIngest?.blocks?.(item.src)) continue;  // the untone-mapped original must not play
         const main=videoFor(layer), gradingSource=window.SpliceMedia?.hdrPreviewStatus(item,clipAudioStream(layer,item))?.src;
         if (!gradingSource || main?.getAttribute('src')!==gradingSource) continue;
         const fresh=comparisonVideos.get(layer.id)?.getAttribute('src')!==item.src;

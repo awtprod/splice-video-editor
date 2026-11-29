@@ -11,17 +11,26 @@ visits receives it. Every request for user data therefore needs all of:
   get it is the one-time launch link ``/?launch=<token>``: the desktop launcher opens it, and
   ``python3 server.py`` prints it.
 * The per-launch page secret, which only the launch link's response hands out. That response
-  stores it in the window's own storage (localStorage, which belongs to this exact origin, port
-  included, and is never sent anywhere), so no request a cookie holder can make returns it: the
-  app page at ``/`` is the plain static shell. The page sends it as the ``X-Splice-Token`` header on
-  every /api/ request (reads and writes) and on its own fetches of /media/.
+  stores it in the tab's sessionStorage, so no request a cookie holder can make returns it: the
+  app page at ``/`` is the plain static shell. sessionStorage, unlike localStorage, belongs to one
+  tab: a reload keeps it, but another tab, window or frame of the same origin starts without it
+  (a page on another 127.0.0.1 port that frames the app gets an app with no secret). The page
+  sends it as the ``X-Splice-Token`` header on every /api/ request (reads and writes) and on its
+  own fetches of /media/.
 * <video>, <audio>, <img> and download links cannot send a header. Their /media/ URLs (and the
   export file and preview routes) carry ``splice-exp`` and ``splice-sig`` instead: an HMAC-SHA256,
   keyed by the page secret, of the URL path and an expiry at most MEDIA_URL_TTL seconds away
   (splice-auth.js signs them in the page).
 
 A cookie alone gets the static app shell and nothing else. Static files are only the app's own:
-the files beside server.py and the assets/ folder.
+the files beside server.py and the assets/ folder, never an HTML page (the app page is served only
+at ``/`` and ``/index.html``). Request paths must be canonical: no encoded slash or backslash, no
+empty, ``.`` or ``..`` segment (so no trailing slash) and, for static files, the exact case of the
+file's name; anything else is a 404, so no alias of a page or file exists.
+
+Every response, including errors, says it must not be framed (``X-Frame-Options: DENY`` and
+``Content-Security-Policy: frame-ancestors 'none'``), sends no referrer and must not be
+content-sniffed. The Content-Security-Policy also limits the app to its own scripts.
 
 Routes live in GET_ROUTES and POST_ROUTES; add a route by decorating a
 function with @get(path) or @post(path).
@@ -64,7 +73,8 @@ MAX_NATIVE_PROJECT = 50 * 1024 * 1024
 MAX_PROJECT = 112 * 1024 * 1024
 MAX_MEDIA = 256 * 1024 ** 3
 MAX_SMALL_BODY = 64 * 1024 * 1024
-STATIC_EXTENSIONS = {'.html', '.css', '.js', '.svg', '.png', '.jpg', '.jpeg', '.webp', '.mp4', '.mov', '.webm', '.wav', '.mp3', '.m4a', '.mkv', '.aac', '.ogg', '.flac', '.avi', '.mxf', '.aiff', '.m4v', '.bmp', '.woff', '.woff2', '.ttf'}
+# Never '.html': the only page is the app's, served by _serve_app.
+STATIC_EXTENSIONS = {'.css', '.js', '.svg', '.png', '.jpg', '.jpeg', '.webp', '.mp4', '.mov', '.webm', '.wav', '.mp3', '.m4a', '.mkv', '.aac', '.ogg', '.flac', '.avi', '.mxf', '.aiff', '.m4v', '.bmp', '.woff', '.woff2', '.ttf'}
 TOKEN_HEADER = 'X-Splice-Token'
 # Read by <video> elements and download links, which cannot send a header: a signed URL instead.
 ELEMENT_ROUTES = re.compile(r'/api/exports/[a-f0-9]{32}/(?:file|preview)')
@@ -84,6 +94,16 @@ FORBIDDEN_PAGE = (b'<!doctype html><meta charset="utf-8"><title>Splice</title>'
                   b'the USR1 signal (<code>kill -USR1</code> and its process id), and it prints a new one-time link. Only someone who '
                   b'can reach that terminal or signal that process can get one. You can also stop the server and start '
                   b'it again.</p>')
+# Sent on every response (Handler.end_headers).
+SECURITY_HEADERS = (('X-Frame-Options', 'DENY'), ('Referrer-Policy', 'no-referrer'), ('X-Content-Type-Options', 'nosniff'))
+# The app's own scripts only (no inline script, no eval). Inline styles are allowed: the editor
+# sets style attributes in markup it builds. Media and pictures can also be blob: and data: URLs
+# (files restored from the browser's storage, generated thumbnails). Nothing may frame it.
+CONTENT_SECURITY_POLICY = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                           "img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self' data: blob:; "
+                           "font-src 'self' data:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; "
+                           "form-action 'self'; frame-ancestors 'none'")
+ENCODED_SLASH = re.compile(r'%2f', re.I)
 LAUNCH_PARAMETER = re.compile(r'(launch=)[^&\s"]*')
 SIGNATURE_PARAMETER = re.compile(r'(splice-sig=)[A-Za-z0-9_-]*')
 
@@ -102,14 +122,43 @@ def sign_media_url(secret, url, ttl=None, now=None):
     return f"{url}{'&' if '?' in url else '?'}splice-exp={expires}&splice-sig={media_signature(secret, path, expires)}"
 
 
-def launch_page(secret):
-    """The launch link's response: it stores the page secret in this origin's storage and opens
-    the app. No other response contains the secret."""
+def launch_page(secret, nonce):
+    """The launch link's response: it stores the page secret in this tab's sessionStorage and
+    opens the app. No other response contains the secret. Its one inline script runs by ``nonce``
+    (its Content-Security-Policy allows no other script)."""
     data = json.dumps({'token': secret, 'mediaTtl': MEDIA_URL_TTL}).replace('<', '\\u003c')
     return ('<!doctype html><meta charset="utf-8"><title>Splice</title>'
-            '<script>(function(){var d=' + data + ';try{localStorage.setItem("splice-session",JSON.stringify(d))}catch(e){}'
+            '<script nonce="' + nonce + '">(function(){var d=' + data + ';'
             'try{sessionStorage.setItem("splice-session",JSON.stringify(d))}catch(e){}location.replace("/")})()</script>'
             '<noscript>Splice needs JavaScript.</noscript>').encode()
+
+
+def launch_policy(nonce):
+    """The launch page's Content-Security-Policy: its own inline script, nothing else."""
+    return (f"default-src 'none'; script-src 'nonce-{nonce}'; base-uri 'none'; form-action 'none'; "
+            "frame-ancestors 'none'")
+
+
+def canonical_path(raw):
+    """The decoded path of a request whose path is canonical, else None: no encoded slash, no
+    NUL, and no empty, '.' or '..' segment (so no '//' and no trailing slash), whether written
+    plainly or percent-encoded. No backslash either, plain or encoded (Windows reads it as a
+    separator), except under /media/ on POSIX, where it can be part of a file's name; media_links
+    resolves those paths and keeps them inside their folders."""
+    if not raw.startswith('/') or ENCODED_SLASH.search(raw):
+        return None
+    try:
+        path = unquote(raw, errors='strict') if '%' in raw else raw
+    except UnicodeDecodeError:
+        return None
+    if path == '/':
+        return path
+    if '\x00' in path or ('\\' in path and (os.name == 'nt' or not raw.startswith('/media/'))):
+        return None
+    if any(part in ('', '.', '..') for part in path[1:].split('/')):
+        return None
+    return path
+
 
 GET_ROUTES = {}
 POST_ROUTES = {}
@@ -598,6 +647,16 @@ def resolve_library_save(handler, body):
 
 
 class Handler(BaseHTTPRequestHandler):
+    _policy = None  # A Content-Security-Policy for the next response only (the launch page's).
+
+    def end_headers(self):
+        """Every response, errors included, carries the anti-framing and no-sniff headers."""
+        for name, value in SECURITY_HEADERS:
+            self.send_header(name, value)
+        self.send_header('Content-Security-Policy', self._policy or CONTENT_SECURITY_POLICY)
+        self._policy = None
+        super().end_headers()
+
     def _reply(self, status, data, content_type, headers=()):
         self.send_response(status)
         self.send_header('Content-Type', content_type)
@@ -618,6 +677,12 @@ class Handler(BaseHTTPRequestHandler):
             status, data = 500, json.dumps({'error': 'Splice computed a number that is not finite (infinite or '
                                                      'undefined) for this reply, so it sent none.'})
         self._reply(status, data.encode(), 'application/json')
+
+    def _target(self):
+        """The request target as the client sent it. http.server rewrites a leading '//' in
+        self.path to '/', which would turn //index.html into a second spelling of the app page."""
+        words = self.requestline.split()
+        return words[1] if len(words) >= 2 else self.path
 
     def _local_request(self):
         host = self.headers.get('Host', '')
@@ -686,8 +751,11 @@ class Handler(BaseHTTPRequestHandler):
         if not self._local_request():
             self.send_error(403)
             return
-        parts = urlsplit(self.path)
-        path = unquote(parts.path)
+        parts = urlsplit(self._target())
+        path = canonical_path(parts.path)
+        if path is None:
+            self.send_error(404)
+            return
         query = parse_qs(parts.query)
         if path in ('/', '/index.html'):
             self._serve_app(query)
@@ -729,8 +797,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(404)
                 return
         else:
-            target = (ROOT / path.lstrip('/')).resolve()
-            if not target.is_relative_to(ROOT) or not self._static(target.relative_to(ROOT)):
+            target = self._static(path)
+            if target is None:
                 self.send_error(404)
                 return
             source = target.open('rb')
@@ -741,25 +809,38 @@ class Handler(BaseHTTPRequestHandler):
             self._serve_file(source, mime)
 
     @staticmethod
-    def _static(relative):
-        """Only the app's own files: those directly beside server.py and under STATIC_FOLDERS. Never
-        a development checkout's node_modules, tests, docs or packaging folders, whose pages would
-        run as this origin and could read the page secret."""
-        target = ROOT / relative
-        parts = relative.parts
-        if not parts or not target.is_file() or target.suffix.lower() not in STATIC_EXTENSIONS:
-            return False
-        if any(part.startswith('.') for part in parts):
-            return False
-        return len(parts) == 1 or parts[0] in STATIC_FOLDERS
+    def _static(path):
+        """The app's own file at the canonical request ``path``, or None. Only files directly beside
+        server.py and under STATIC_FOLDERS, never a development checkout's node_modules, tests, docs
+        or packaging folders (their pages and scripts would run as this origin), never an HTML page,
+        and only by the exact name: on a case-insensitive file system /INDEX.HTML or /Studio.CSS
+        would otherwise reach a file under a second name."""
+        parts = path.lstrip('/').split('/')
+        if not parts or not all(parts) or any(part.startswith('.') for part in parts):
+            return None
+        if not (len(parts) == 1 or parts[0] in STATIC_FOLDERS):
+            return None
+        if Path(parts[-1]).suffix.lower() not in STATIC_EXTENSIONS:
+            return None
+        folder = ROOT
+        for part in parts:
+            try:
+                if part not in os.listdir(folder):
+                    return None
+            except OSError:
+                return None
+            folder = folder / part
+        target = folder.resolve()
+        if not target.is_relative_to(ROOT) or not target.is_file() or target.suffix.lower() not in STATIC_EXTENSIONS:
+            return None
+        return target
 
     def _serve_app(self, query):
         """The only responses that hand out the session cookie (the one-time
         launch link) and the page token (the app page, to that cookie)."""
         server = self.server
         launch = query.get('launch', [''])[0]
-        page_headers = [('X-Frame-Options', 'DENY'), ('Referrer-Policy', 'no-referrer'),
-                        ('X-Content-Type-Options', 'nosniff')]
+        page_headers = []  # end_headers adds the anti-framing and referrer headers to every response.
         if launch:
             if server.claim_launch(launch):
                 # The token is the proof, so a browser that sends no
@@ -767,7 +848,9 @@ class Handler(BaseHTTPRequestHandler):
                 # page secret and continues to / as a same-origin navigation, which also carries the
                 # SameSite=Strict cookie after a cross-site launch (the desktop launcher's file).
                 cookie = [('Set-Cookie', server.cookie())]
-                self._reply(200, launch_page(server.page_token), 'text/html; charset=utf-8', cookie + page_headers)
+                nonce = secrets.token_urlsafe(18)
+                self._policy = launch_policy(nonce)
+                self._reply(200, launch_page(server.page_token, nonce), 'text/html; charset=utf-8', cookie + page_headers)
             elif self._session() and self._same_site_fetch():
                 # The printed link opened again in the browser that used it.
                 self._reply(303, b'', 'text/plain', [('Location', '/')] + page_headers)
@@ -777,8 +860,8 @@ class Handler(BaseHTTPRequestHandler):
         if not (self._session() and self._same_site_fetch()):
             self._reply(403, FORBIDDEN_PAGE, 'text/html; charset=utf-8', page_headers)
             return
-        # The static shell only: the page secret is already in this window's storage (the launch
-        # link put it there), and a request carrying just the cookie must not learn it.
+        # The static shell only: the page secret is already in this tab's sessionStorage (the
+        # launch link put it there), and a request carrying just the cookie must not learn it.
         self._reply(200, (ROOT / 'index.html').read_bytes(), 'text/html; charset=utf-8', page_headers)
 
     def _serve_file(self, source, mime, disposition=None):
@@ -803,7 +886,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(206 if header else 200)
         self.send_header('Content-Type', mime)
         self.send_header('Accept-Ranges', 'bytes')
-        self.send_header('X-Content-Type-Options', 'nosniff')
         if disposition:
             self.send_header('Content-Disposition', disposition)
         if header:
@@ -829,8 +911,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(403)
             return
         self.connection.settimeout(15)
-        parts = urlsplit(self.path)
+        parts = urlsplit(self._target())
         route = parts.path
+        if canonical_path(route) != route:
+            self.send_error(404)
+            return
         if not self._authorized(route):
             self._refuse(route)
             return

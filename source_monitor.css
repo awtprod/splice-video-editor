@@ -29,6 +29,11 @@ body:has(.workspace.source-open) .timeline{height:clamp(245px,36vh,510px)}
 @media (min-height:780px){.source-stage{min-height:max(160px,40%)}}
 .source-stage video{width:100%;height:100%;min-width:0;min-height:0;object-fit:contain}
 .source-stage audio{width:min(540px,90%)}
+.source-stage{position:relative}
+.source-waiting{display:none;position:absolute;inset:0;place-content:center;gap:6px;padding:16px;text-align:center;color:#c9d2c7;font-size:13px}
+.source-waiting strong{font-size:14px;color:#eef3ec}
+.source-stage.waiting .source-waiting{display:grid}
+.source-stage.waiting video{visibility:hidden}
 .source-controls{flex:0 1 auto;min-height:0;max-height:30%;overflow-y:auto;display:grid;gap:6px;padding:8px 10px;align-content:start}
 .source-scrub{width:100%;margin:0;accent-color:#c6f178}
 .source-readout{display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 12px}

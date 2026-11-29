@@ -82,6 +82,7 @@ class ServerProcess:
         assert status == 200, status
         self.cookie = headers['set-cookie'].split(';', 1)[0]
         self.token = launch_secret(page)
+        self.launch_headers, self.launch_body = headers, page
 
     def request(self, method, path, body=None, headers=None, auth=True, token=True, timeout=60, element=False):
         """``element``: as a <video> or download link does, with no header but a signed URL."""

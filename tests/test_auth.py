@@ -174,8 +174,164 @@ class CookieAlone(unittest.TestCase):
             self.assertEqual(self.send('GET', path)[0], 200, path)
         for path in ('/node_modules/playwright-core/package.json', '/tests/splice-server.cjs', '/docs/editing.md',
                      '/desktop/windows/main.cjs', '/vendor/py_premiere/__init__.py', '/server.py', '/.git/config',
-                     '/tests/fixtures/x.html', '/interchange/api.py', '/artifacts/x.html'):
+                     '/interchange/api.py'):
             self.assertEqual(self.send('GET', path)[0], 404, path)
+        # Files that do exist, with names the extension filter allows, in folders outside the app's
+        # own: a page or script there would run as this origin. Planted for the test, so the
+        # folder allowlist (not a missing file or the extension) is what refuses them.
+        planted = []
+        for folder in (ROOT / 'node_modules' / f'splice-test-{os.getpid()}', ROOT / 'docs' / f'splice-test-{os.getpid()}',
+                       ROOT / 'tests' / f'splice-test-{os.getpid()}'):
+            folder.mkdir(parents=True, exist_ok=True)
+            self.addCleanup(shutil.rmtree, folder, True)
+            for name in ('evil.html', 'evil.js', 'evil.svg', 'evil.css'):
+                (folder / name).write_text('<script>parent.postMessage(sessionStorage.getItem("splice-session"),"*")</script>')
+                planted.append('/' + (folder / name).relative_to(ROOT).as_posix())
+        for path in planted:
+            with self.subTest(path):
+                self.assertEqual(self.send('GET', path, self.cookie())[0], 404, path)
+                self.assertEqual(self.send('GET', path, self.cookie(**{server.TOKEN_HEADER: self.server.token}))[0], 404, path)
+        # Never an HTML page from the static branch, even in the app's own folders: the only page
+        # is the app's (served at / and /index.html, with its checks).
+        for page in (ROOT / f'splice-test-{os.getpid()}.html', ROOT / 'assets' / f'splice-test-{os.getpid()}.html'):
+            page.write_text('<script>parent.postMessage(sessionStorage.getItem("splice-session"),"*")</script>')
+            self.addCleanup(page.unlink, True)
+            with self.subTest(page.name):
+                self.assertEqual(self.send('GET', '/' + page.relative_to(ROOT).as_posix(), self.cookie())[0], 404)
+
+    # Spellings of the app page and of a static file that are not their canonical path. Each must be
+    # refused (404) or, for the app page, never answer with the app page outside _serve_app.
+    PAGE_ALIASES = ('/%2Findex.html', '/%2F%2Findex.html', '/%2findex.html', '//index.html', '/index.html/',
+                    '/./index.html', '/assets/../index.html', '/assets/%2e%2e/index.html', '/%2e/index.html',
+                    '/assets%2F..%2Findex.html', '/INDEX.HTML', '/Index.html', '/index.HTML', '/index.html%2F',
+                    '/index.html/.', '/assets/..%2Findex.html', '/%5Cindex.html', '/assets%5C..%5Cindex.html',
+                    '/index.html%00', '/.%2Findex.html', '/index.html;', '/assets/fonts/../../index.html')
+    FILE_ALIASES = ('/%2Fsplice-auth.js', '//splice-auth.js', '/splice-auth.js/', '/./splice-auth.js',
+                    '/assets/../splice-auth.js', '/assets/%2E%2E/splice-auth.js', '/SPLICE-AUTH.JS', '/Splice-auth.js',
+                    '/assets/fonts/../../studio.css', '/assets//ridge.mp4', '/assets/./ridge.mp4', '/assets/RIDGE.mp4',
+                    '/assets%2Fridge.mp4', '/assets%5Cridge.mp4', '/assets/ridge.mp4/', '/Assets/ridge.mp4')
+
+    def test_no_alias_of_the_app_page_or_a_static_file(self):
+        app = (ROOT / 'index.html').read_bytes()
+        secret = {server.TOKEN_HEADER: self.server.token}
+        for path in self.PAGE_ALIASES:
+            for label, headers in (('cookie', self.cookie()), ('cookie and secret', self.cookie(**secret)), ('nothing', {})):
+                with self.subTest(path=path, request=label):
+                    status, body = self.send('GET', path, headers)
+                    self.assertEqual(status, 404, (path, body[:120]))
+                    self.assertNotIn(b'splice-auth.js', body)
+                    self.assertNotEqual(body, app)
+        for path in self.FILE_ALIASES:
+            with self.subTest(path=path):
+                self.assertEqual(self.send('GET', path, self.cookie())[0], 404, path)
+        # Not vacuous: the canonical spellings work.
+        self.assertEqual(self.send('GET', '/index.html', self.cookie()), (200, app))
+        for path in ('/splice-auth.js', '/assets/ridge.mp4', '/studio.css'):
+            self.assertEqual(self.send('GET', path, self.cookie())[0], 200, path)
+        # API and media paths are canonical too, and a non-canonical one is refused before any route.
+        for path in ('/api//ingest/settings', '/api/ingest/settings/', '/api/./ingest/settings', '/api%2Fingest/settings',
+                     self.src + '/', self.src.replace('/media/', '/media//'), self.src.replace('/linked/', '/linked/./')):
+            with self.subTest(path=path):
+                self.assertEqual(self.send('GET', path, self.cookie(**secret))[0], 404, path)
+        for path in ('/api//ingest/settings', '/api/ingest/settings/', '/api/./ingest/settings', '/api%2Fingest/settings'):
+            with self.subTest(post=path):
+                self.assertEqual(self.send('POST', path, self.cookie(**secret), b'{"concurrency": 1}')[0], 404, path)
+        self.assertEqual(self.send('GET', '/api/ingest/settings', self.cookie(**secret))[0], 200)
+
+    def assert_protected(self, headers, what):
+        self.assertEqual(headers.get('x-frame-options'), 'DENY', what)
+        policy = headers.get('content-security-policy', '')
+        self.assertIn("frame-ancestors 'none'", policy, what)
+        self.assertEqual(headers.get('referrer-policy'), 'no-referrer', what)
+        self.assertEqual(headers.get('x-content-type-options'), 'nosniff', what)
+        return policy
+
+    def test_every_response_refuses_framing(self):
+        secret = {server.TOKEN_HEADER: self.server.token}
+        requests = [
+            ('GET', '/', self.cookie()), ('GET', '/index.html', self.cookie()), ('HEAD', '/', self.cookie()),
+            ('GET', '/', {}),  # 403 page
+            ('GET', '/?launch=' + 'z' * 43, {'Sec-Fetch-Site': 'none'}),
+            ('GET', '/splice-auth.js', {}), ('GET', '/studio.css', {}), ('GET', '/assets/ridge.mp4', {}),
+            ('GET', '/assets/icon.svg', {}), ('GET', '/assets/ridge.mp4', {'Range': 'bytes=0-9'}),
+            ('GET', '/assets/ridge.mp4', {'Range': 'bytes=99999999-'}),  # 416
+            ('GET', '/missing.js', {}), ('GET', '/%2Findex.html', self.cookie()), ('GET', '/index.html/', self.cookie()),
+            ('GET', '/api/ingest/settings', self.cookie(**secret)), ('GET', '/api/ingest/settings', self.cookie()),
+            ('GET', '/api/nothing-here', self.cookie(**secret)),
+            ('GET', self.src, self.cookie(**secret)), ('HEAD', self.src, self.cookie(**secret)), ('GET', self.src, self.cookie()),
+            ('GET', f'/api/exports/{JOB}', self.cookie(**secret)),
+            ('POST', '/api/ingest/settings', self.cookie(**secret)), ('POST', '/api/ingest/settings', self.cookie()),
+            ('POST', '/api/no-such-route', self.cookie(**secret)),
+            ('PUT', '/', self.cookie()), ('DELETE', '/api/ingest/settings', self.cookie(**secret)), ('OPTIONS', '/', {}),
+            ('GET', '/', {'Host': 'attacker.example'}),
+        ]
+        for method, path, headers in requests:
+            with self.subTest(method=method, path=path, headers=sorted(headers)):
+                connection = http.client.HTTPConnection('127.0.0.1', self.server.port, timeout=30)
+                try:
+                    sent = {'Host': f'127.0.0.1:{self.server.port}', **headers}
+                    connection.request(method, path, body=b'{}' if method == 'POST' else None, headers=sent)
+                    response = connection.getresponse()
+                    response.read()
+                    got = {k.lower(): v for k, v in response.getheaders()}
+                finally:
+                    connection.close()
+                policy = self.assert_protected(got, (method, path, response.status))
+                self.assertEqual(len(response.headers.get_all('X-Frame-Options')), 1, 'one header, not duplicates')
+                self.assertIn("default-src 'self'", policy)
+                self.assertIn("script-src 'self'", policy)
+                self.assertNotIn('unsafe-eval', policy)
+                self.assertNotIn("script-src 'self' 'unsafe-inline'", policy)
+
+    def test_the_launch_page_keeps_the_secret_in_session_storage_only(self):
+        launch = server.launch_page('S' * 43, 'n0nce')
+        self.assertIn(b'sessionStorage.setItem', launch)
+        self.assertNotIn(b'localStorage', launch)
+        self.assertIn(b'<script nonce="n0nce">', launch)
+        policy = server.launch_policy('n0nce')
+        self.assertIn("script-src 'nonce-n0nce'", policy)
+        self.assertIn("frame-ancestors 'none'", policy)
+        auth = (ROOT / 'splice-auth.js').read_text(encoding='utf-8')
+        self.assertNotIn("localStorage.getItem", auth)
+        self.assertIn("sessionStorage.getItem(KEY)", auth)
+
+
+class LaunchPage(unittest.TestCase):
+    def test_a_fresh_launch_link_answers_with_its_own_script_policy(self):
+        temp = tempfile.TemporaryDirectory(prefix='splice-auth-launch-')
+        self.addCleanup(temp.cleanup)
+        process = ServerProcess(Path(temp.name) / 'data')
+        self.addCleanup(process.close)
+        self.assertTrue(process.launch_headers['content-security-policy'].startswith("default-src 'none'; script-src 'nonce-"))
+        nonce = re.search(r"'nonce-([^']+)'", process.launch_headers['content-security-policy']).group(1)
+        self.assertIn(f'<script nonce="{nonce}">'.encode(), process.launch_body)
+        self.assertEqual(process.launch_headers['x-frame-options'], 'DENY')
+        self.assertNotIn(b'localStorage', process.launch_body)
+
+
+class ConstantTimeCompares(unittest.TestCase):
+    """Every comparison of a secret (page secret, media signature, session cookie, launch token) is
+    hmac.compare_digest. A timing difference cannot be seen by a functional test, so read the code."""
+    # function -> the names in it that hold a secret or a value compared with one
+    CHECKED = {'_page_secret': {'token', 'page_token'}, '_signed': {'signature', 'expected'},
+               '_session': {'value', 'expected', 'session'}, 'claim_launch': {'token', 'launch_token'}}
+
+    def test_every_secret_is_compared_in_constant_time(self):
+        import ast
+        tree = ast.parse((ROOT / 'server.py').read_text(encoding='utf-8'))
+        functions = {node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+        for name, secrets in self.CHECKED.items():
+            with self.subTest(name):
+                function = functions[name]
+                calls = [node for node in ast.walk(function) if isinstance(node, ast.Call)
+                         and ast.unparse(node.func) == 'hmac.compare_digest']
+                self.assertTrue(calls, f'{name} compares its secret without hmac.compare_digest')
+                for node in ast.walk(function):
+                    if isinstance(node, ast.Compare) and any(isinstance(op, (ast.Eq, ast.NotEq, ast.In, ast.NotIn, ast.Is))
+                                                             for op in node.ops):
+                        names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)} | \
+                                {n.attr for n in ast.walk(node) if isinstance(n, ast.Attribute)}
+                        self.assertFalse(names & secrets, f'{name}: a secret compared with ==/in: {ast.unparse(node)}')
 
 
 class Signature(unittest.TestCase):

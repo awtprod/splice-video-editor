@@ -78,6 +78,21 @@ async function waitForFile(file) {
 async function main() {
   mkdirSync(proof, { recursive: true })
   let { app, page } = await windowForEditor()
+  // The page secret is in this window's sessionStorage only (never localStorage), and a reload of
+  // the desktop window keeps it.
+  try {
+    const stored = await page.evaluate(() => ({ session: !!sessionStorage.getItem('splice-session'), local: localStorage.getItem('splice-session') }))
+    assert.deepEqual(stored, { session: true, local: null })
+    await page.reload()
+    await page.waitForFunction(() => !!window.SpliceSession)
+    await page.evaluate(() => SpliceSession.ready)
+    assert.equal(await page.evaluate(() => SpliceAuth.ready), true, 'a reload of the desktop window lost the session')
+    assert.equal(await page.evaluate(() => fetch('/api/ingest/settings').then(response => response.status)), 200)
+    console.log('The desktop window keeps its session across a reload, from sessionStorage only.')
+  } catch (error) {
+    await app.close()
+    throw error
+  }
   try {
     await page.evaluate(() => SpliceSession.newProject({ name: 'Windows Installer', width: 640, height: 360, fps: 25 }))
     await page.locator('#media-input').setInputFiles(['assets/ridge.mp4', 'assets/score.wav'])

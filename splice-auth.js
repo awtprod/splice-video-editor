@@ -1,8 +1,10 @@
 // The page secret and signed media URLs (see server.py's docstring for the whole model).
 //
-// The launch link's response stored this launch's page secret in this origin's storage. The
-// session cookie alone is not enough for the server: browsers send it to every server on
-// 127.0.0.1, whatever the port. So:
+// The launch link's response stored this launch's page secret in this tab's sessionStorage: a
+// reload keeps it, but another tab, window or frame starts without it (a page on another port
+// that frames the app gets an app with no secret), and nothing writes it to localStorage, which
+// every document of this origin shares. The session cookie alone is not enough for the server:
+// browsers send it to every server on 127.0.0.1, whatever the port. So:
 // * same-origin fetches carry the secret as the X-Splice-Token header;
 // * <video>, <audio>, <img>, <source> and download links cannot send a header, so their /media/
 //   and export-file URLs get `splice-exp` and `splice-sig` query parameters: an HMAC-SHA256 of the
@@ -13,12 +15,12 @@
 window.SpliceAuth = (() => {
   const KEY = 'splice-session';
   let session = null;
-  for (const store of ['localStorage', 'sessionStorage']) {
-    try {
-      const value = JSON.parse(window[store].getItem(KEY) || 'null');
-      if (value && typeof value.token === 'string' && value.token) { session = value; break; }
-    } catch {}
-  }
+  // Earlier versions also kept the secret in localStorage: remove that copy.
+  try { localStorage.removeItem(KEY); } catch {}
+  try {
+    const value = JSON.parse(sessionStorage.getItem(KEY) || 'null');
+    if (value && typeof value.token === 'string' && value.token) session = value;
+  } catch {}
   const token = session?.token || '';
   const ttl = Number.isFinite(session?.mediaTtl) && session.mediaTtl >= 5 ? session.mediaTtl : 12 * 3600;
 
@@ -143,8 +145,8 @@ window.SpliceAuth = (() => {
       element.src = original;
     }, true);
   } else {
-    // No page secret in this window (it was not opened by the launch link, or its storage was
-    // cleared): say how to get in instead of failing every request.
+    // No page secret in this tab (it was not opened by the launch link: a new tab, a frame, or
+    // storage cleared): say how to get in instead of failing every request.
     const show = () => {
       if (document.getElementById('splice-auth-missing')) return;
       const notice = document.createElement('div');
@@ -153,7 +155,8 @@ window.SpliceAuth = (() => {
       notice.style.cssText = 'position:fixed;inset:0;z-index:99999;display:grid;place-content:center;gap:12px;padding:32px;' +
         'background:#101112;color:#eee;font:15px/1.5 system-ui,sans-serif;text-align:center';
       notice.innerHTML = '<h1 style="font-size:22px;margin:0">Open Splice from its launch link</h1>' +
-        '<p style="max-width:560px;margin:0">This window does not have this Splice session\'s key. Use the desktop ' +
+        '<p style="max-width:560px;margin:0">This tab does not have this Splice session\'s key: only the tab that ' +
+        'opened the launch link does (reloading it keeps the key). Use the desktop ' +
         'launcher, or open the full one-time link that <code>python3 server.py</code> printed in its terminal ' +
         '(press Enter there for a new one).</p>';
       document.body.append(notice);

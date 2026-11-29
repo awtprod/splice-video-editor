@@ -17,6 +17,7 @@ original wherever the browser decodes it. A proxy is then queued here when the s
 * Durable: the job list is kept in ``proxy-jobs.json`` beside the media directory. Jobs queued or
   running when the server stopped are queued again when it starts.
 """
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -211,8 +212,9 @@ class ProxyQueue:
 
     def enqueue(self, sources):
         """Queue the default edit proxy of each source (or report the one already queued or built).
-        Returns one job per source, in order; a source that needs no proxy or cannot be read gets
-        ``{'src', 'state': 'none'}`` or ``{'src', 'state': 'failed', 'error'}``."""
+        Returns one job per source, in order; a source that needs no proxy gets ``{'src', 'state':
+        'none'}``. A source that cannot be read (moved, unreadable) gets a failed job like any other,
+        with an id, so Retry works: retrying it reads the source again (see retry)."""
         from media_proxy import proxy_plan
         if not isinstance(sources, list) or not 0 < len(sources) <= 2000:
             raise ValueError('Choose between 1 and 2000 sources')
@@ -223,7 +225,8 @@ class ProxyQueue:
             try:
                 plan = proxy_plan(src)
             except (ValueError, OSError, subprocess.SubprocessError) as error:
-                results.append({'src': src, 'state': 'failed', 'error': str(error)})
+                with self.lock:
+                    results.append(self._public(self._unplanned(src, str(error))))
                 continue
             if not plan['info'].get('proxyRecommended') or plan['info'].get('raw'):
                 # Camera RAW decodes its proxy when it is linked (raw_decode), not here.
@@ -231,6 +234,7 @@ class ProxyQueue:
                 continue
             identifier = plan['key'][:32]
             with self.lock:
+                self.jobs.pop(self._unplanned_id(src), None)  # it can be read now
                 job = self.jobs.get(identifier)
                 if plan['target'].is_file():
                     job = job or {'id': identifier, 'src': src, 'name': plan['original'].name, 'created': time.time()}
@@ -250,6 +254,20 @@ class ProxyQueue:
                 self.lock.notify_all()
         return results
 
+    @staticmethod
+    def _unplanned_id(src):
+        return 'u' + hashlib.sha256(src.encode('utf-8', 'surrogateescape')).hexdigest()[:31]
+
+    def _unplanned(self, src, error):
+        """The failed job of a source that could not even be planned (its proxy's id comes from the
+        file, which could not be read): an id of its own, from the source URL."""
+        identifier = self._unplanned_id(src)
+        job = self.jobs.get(identifier) or {'id': identifier, 'src': src, 'name': unquote(src.rsplit('/', 1)[-1]),
+                                            'created': time.time()}
+        job.update(state='failed', progress=0, error=error, result=None, duration=None, unplanned=True)
+        self.jobs[identifier] = job
+        return job
+
     def list(self, ids=None):
         with self.lock:
             jobs = [self._public(job) for job in self.jobs.values() if ids is None or job['id'] in ids]
@@ -257,14 +275,24 @@ class ProxyQueue:
                     'active': sum(job['state'] in ('queued', 'running') for job in self.jobs.values())}
 
     def retry(self, ids):
+        """Queue failed and cancelled jobs again. A job whose source could not be read when it was
+        queued is planned again from its source, as if it were queued for the first time."""
+        again = []
         with self.lock:
             for identifier in self.ids(ids):
                 job = self.jobs.get(identifier)
-                if job and job['state'] in ('failed', 'cancelled'):
+                if not job or job['state'] not in ('failed', 'cancelled'):
+                    continue
+                if job.get('unplanned'):
+                    del self.jobs[identifier]
+                    again.append(job['src'])
+                else:
                     job.update(state='queued', progress=0, error=None)
             self._save()
             self._start()
             self.lock.notify_all()
+        if again:
+            self.enqueue(again)
         return self.list()
 
     def cancel(self, ids=None):
@@ -300,7 +328,7 @@ class ProxyQueue:
         finished = [job for job in self.jobs.values() if job['state'] not in ('queued', 'running')]
         for job in sorted(finished, key=lambda j: j.get('created', 0))[:max(0, len(finished) - MAX_FINISHED)]:
             self.jobs.pop(job['id'], None)
-        keep = ('id', 'src', 'name', 'state', 'error', 'result', 'duration', 'created')
+        keep = ('id', 'src', 'name', 'state', 'error', 'result', 'duration', 'created', 'unplanned')
         try:
             _write_json(self.path, {'version': 1, 'jobs': [{k: job.get(k) for k in keep} for job in self.jobs.values()]})
         except OSError as error:

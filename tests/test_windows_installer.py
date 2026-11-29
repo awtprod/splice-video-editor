@@ -663,6 +663,7 @@ class TaskkillBranches(unittest.TestCase):
 
         fake = _windows_os(self.ROOT_DIR)
         fake.killpg = killpg = mock.Mock()  # the POSIX branch would end this test run's process group
+        fake._exit = exited = mock.Mock()  # and the guard's final exit this test run
         with mock.patch.object(export_jobs, 'os', fake), \
              mock.patch.object(export_jobs.multiprocessing, 'parent_process', return_value=types.SimpleNamespace(sentinel=read)), \
              mock.patch.object(export_jobs.subprocess, 'run', side_effect=run):
@@ -672,6 +673,24 @@ class TaskkillBranches(unittest.TestCase):
         self.assertEqual(command, [str(Path(self.ROOT_DIR) / 'System32' / 'taskkill.exe'), '/PID', str(os.getpid()), '/T', '/F'])
         self.assertEqual(options['creationflags'], splice_platform.HIDE_CONSOLE)
         killpg.assert_not_called()
+        end = time.monotonic() + 10
+        while not exited.called and time.monotonic() < end:
+            time.sleep(.01)
+        exited.assert_called_once_with(1)
+
+    def test_an_export_worker_whose_server_pipe_breaks_kills_its_tree(self):
+        # A send to a server that is gone ends the worker's whole tree at once, instead of the
+        # worker exiting first and leaving the orphan guard a race to win.
+        connection = mock.Mock()
+        connection.send.side_effect = BrokenPipeError(32, 'Broken pipe')
+        fake = _windows_os(self.ROOT_DIR)
+        fake.name = 'posix'
+        fake.killpg = killpg = mock.Mock()
+        fake._exit = exited = mock.Mock()
+        with mock.patch.object(export_jobs, 'os', fake):
+            export_jobs._tell(connection, ('done', {}))
+        killpg.assert_called_once_with(0, export_jobs.signal.SIGKILL)
+        exited.assert_called_once_with(1)
 
     def test_export_cancel_path_keeps_the_windows_tree_kill(self):
         # The job loop's Windows branch (taskkill /T on the worker, then kill) and the POSIX
@@ -758,6 +777,109 @@ class ProxyQueueProcesses(unittest.TestCase):
             while export_jobs._group_running(worker) and time.monotonic() < end:
                 time.sleep(.1)
             self.assertFalse(export_jobs._group_running(worker), 'the encoder outlived its server')
+
+    # A stand-in encoder that reports progress as fast as it can and records its process id.
+    CHATTY = ('import os, sys, time\n'
+              'open(sys.argv[1], "w").write(str(os.getpid()))\n'
+              'while True:\n'
+              '    print("out_time_us=1000", flush=True)\n'
+              '    time.sleep(.002)\n')
+
+    def _encoder_pid(self, record):
+        end = time.monotonic() + 20
+        while time.monotonic() < end:
+            if record.is_file() and record.read_text().strip():
+                return int(record.read_text())
+            time.sleep(.05)
+        self.fail('the stand-in encoder did not start')
+
+    def _wait_gone(self, pid, what, seconds=10):
+        end = time.monotonic() + seconds
+        while _alive(pid) and time.monotonic() < end:
+            time.sleep(.05)
+        if _alive(pid):
+            _kill_pid(pid)
+            self.fail(what)
+
+    def test_a_broken_progress_pipe_kills_the_encoder_at_once(self):
+        """The server is killed while the encoder is reporting progress: the worker's next write
+        fails, and that failure (not a crash of the worker's error handling) ends the encoder."""
+        folder = Path(tempfile.mkdtemp(prefix='splice-proxy-pipe-'))
+        self.addCleanup(shutil.rmtree, folder, True)
+        record = folder / 'encoder.pid'
+        job = json.dumps({'kind': 'ffmpeg', 'command': [sys.executable, '-c', self.CHATTY, str(record)]})
+        server = subprocess.Popen([sys.executable, '-c', (
+            'import os, subprocess, sys, time\n'
+            'options = dict(creationflags=0x4200) if os.name == "nt" else dict(start_new_session=True)\n'
+            'worker = subprocess.Popen([sys.executable, "-u", "proxy_worker.py", str(os.getpid()), sys.argv[1]], '
+            'stdout=subprocess.PIPE, stderr=open(sys.argv[2], "wb"), **options)\n'
+            'print(worker.pid, flush=True)\n'
+            'for line in worker.stdout:\n'
+            '    if line.startswith(b"progress"):\n'
+            '        break\n'
+            'print("reading", flush=True)\n'
+            'time.sleep(60)\n'), job, str(folder / 'worker.err')], cwd=ROOT, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: server.poll() is None and server.kill())
+        worker = int(server.stdout.readline())
+        self.assertEqual(server.stdout.readline().strip(), 'reading')
+        encoder = self._encoder_pid(record)
+        self.assertTrue(_alive(encoder))
+        server.kill()  # SIGKILL / TerminateProcess: the stand-in server dies without a word
+        server.wait(10)
+        server.stdout.close()
+        self._wait_gone(encoder, 'the encoder outlived a killed server', 5)
+        self._wait_gone(worker, 'the worker outlived a killed server', 5)
+        errors = (folder / 'worker.err').read_text(errors='replace')
+        self.assertNotIn('Traceback', errors, 'the worker crashed instead of stopping its encoder')
+
+    @unittest.skipUnless(os.name == 'nt' or sys.platform.startswith('linux'), 'no parent-death signal on this platform')
+    def test_the_encoder_dies_with_a_killed_worker(self):
+        """Linux: PR_SET_PDEATHSIG; Windows: the worker's job object (kill on close)."""
+        folder = Path(tempfile.mkdtemp(prefix='splice-proxy-worker-kill-'))
+        self.addCleanup(shutil.rmtree, folder, True)
+        record = folder / 'encoder.pid'
+        job = json.dumps({'kind': 'ffmpeg', 'command': [sys.executable, '-c', self.CHATTY, str(record)]})
+        # This test process stands in for the server and keeps reading, so only the worker dies.
+        options = dict(creationflags=0x4200) if os.name == 'nt' else dict(start_new_session=True)
+        worker = subprocess.Popen([sys.executable, '-u', 'proxy_worker.py', str(os.getpid()), job], cwd=ROOT,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **options)
+        self.addCleanup(lambda: worker.poll() is None and worker.kill())
+        drain = threading.Thread(target=lambda: worker.stdout.read(), daemon=True)
+        drain.start()
+        encoder = self._encoder_pid(record)
+        self.assertTrue(_alive(encoder))
+        worker.kill()  # the worker alone, not its group or tree
+        worker.wait(10)
+        drain.join(10)
+        worker.stdout.close()
+        self._wait_gone(encoder, 'the encoder outlived its killed worker', 10)
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows job objects')
+    def test_kill_tree_on_exit_puts_the_process_in_a_kill_on_close_job(self):
+        script = ('import splice_platform, subprocess, sys, time\n'
+                  'print(splice_platform.kill_tree_on_exit(), flush=True)\n'
+                  'child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])\n'
+                  'print(child.pid, flush=True)\n'
+                  'time.sleep(120)\n')
+        parent = subprocess.Popen([sys.executable, '-c', script], cwd=ROOT, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: parent.poll() is None and parent.kill())
+        self.assertEqual(parent.stdout.readline().strip(), 'True')
+        child = int(parent.stdout.readline())
+        self.assertTrue(_alive(child))
+        parent.kill()
+        parent.wait(10)
+        parent.stdout.close()
+        self._wait_gone(child, 'a child outlived the process whose job kills on close', 10)
+
+
+def _kill_pid(pid):
+    try:
+        if os.name == 'nt':
+            splice_platform.run(['taskkill', '/PID', str(pid), '/F'], capture_output=True, timeout=10)
+        else:
+            os.kill(pid, 9)
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def _alive(pid):

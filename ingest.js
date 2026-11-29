@@ -6,8 +6,11 @@
 //   proxy in when it is ready: only the media item's `src` changes, in place, so clips, marks,
 //   selection, the playhead and undo history are untouched (an undo that brings back the
 //   pending item is swapped again).
-// * Until then the monitor plays the original where the browser decodes it (engine.js asks
-//   playsOriginal), and otherwise shows a "building proxy" notice with the job's progress.
+// * Until then every preview plays the original only where the browser decodes it and it may be
+//   shown as it is (playsOriginal: never an HDR original, whose PQ/HLG picture untone-mapped would
+//   mislead). Otherwise no <video> loads it: the program monitor shows a "building proxy" notice
+//   with the job's progress, the Source monitor and the multicam angle viewers show a waiting
+//   picture and switch to the proxy when it lands. They all ask blocks()/previewSrc().
 // * The Media panel shows a badge per source (queued, %, failed) with cancel and retry, and the
 //   Proxies button opens the whole queue: cancel all, retry, and the ingest concurrency setting.
 // * Exports read the originals and never wait for any of this.
@@ -54,6 +57,35 @@ window.SpliceIngest = (() => {
     return item.videoCodec === 'hevc' && canHevc && item.browserAudio !== false;
   }
 
+  // The originals that no preview may load now: those of pending sources whose original must not
+  // play (an HDR original, an undecodable picture). Keyed by URL, so copies of a source's URL
+  // (subclips, multicam clips, a Source monitor's own copy) are covered too. Rebuilt on every
+  // project change and every swap.
+  let blockedCache = null;
+  function blocked() {
+    if (blockedCache) return blockedCache;
+    const picture = new Set(), sound = new Set();
+    if (!window.Editor?.get()?.project) return {picture, sound};  // not cached: no project yet
+    for (const item of pendingItems()) {
+      const src = originalOf(item);
+      if (!playsOriginal(item)) picture.add(src);
+      if (!playsOriginal(item, true)) sound.add(src);
+    }
+    return blockedCache = {picture, sound};
+  }
+  // Whether `src` is an original that must not be loaded by a preview element (soundOnly: an
+  // <audio> element, which decodes no picture).
+  function blocks(src, soundOnly = false) {
+    if (!src) return false;
+    return blocked()[soundOnly ? 'sound' : 'picture'].has(src);
+  }
+  // What a preview of `item` may load: its src, or '' while that is an original that must not play.
+  function previewSrc(item, soundOnly = false) {
+    const src = item?.src || '';
+    if (!src || (item.proxyPending && !item.offline && !playsOriginal(item, soundOnly))) return '';
+    return blocks(src, soundOnly) ? '' : src;
+  }
+
   function mediaLists(project) {
     const lists = [], seen = new Set();
     const visit = sequence => {
@@ -96,6 +128,7 @@ window.SpliceIngest = (() => {
       }
     }
     if (!changed.length) return;
+    blockedCache = null;
     window.SpliceMedia?.rememberMany?.(changed).catch(() => {});
     window.Editor.refreshMedia();
   }
@@ -306,6 +339,7 @@ window.SpliceIngest = (() => {
   // Watch the project for sources that need a proxy (new imports, relinks, reopened projects).
   let seenProject = null, seenRevision = -1, seenLength = -1;
   function watch(state) {
+    blockedCache = null;
     placeholder(state);
     const project = state.project;
     if (project === seenProject && state.revision === seenRevision && project.media.length === seenLength) return;
@@ -329,9 +363,9 @@ window.SpliceIngest = (() => {
       if (!(video instanceof HTMLVideoElement) || video.videoWidth) return;
       const src = video.getAttribute('src');
       const item = pendingItems().find(entry => originalOf(entry) === src && entry.type === 'video');
-      if (item && !noPicture.has(src)) { noPicture.add(src); window.Editor.refreshMedia(); }
+      if (item && !noPicture.has(src)) { noPicture.add(src); blockedCache = null; window.Editor.refreshMedia(); }
     }, true);
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start); else start();
-  return {playsOriginal, prepare, pendingCount, sourceNotice, openQueue, cancel, retry, jobs, poll, enqueue};
+  return {playsOriginal, blocks, previewSrc, prepare, pendingCount, sourceNotice, openQueue, cancel, retry, jobs, poll, enqueue};
 })();

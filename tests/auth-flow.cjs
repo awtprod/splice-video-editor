@@ -58,16 +58,32 @@ async function main() {
     page.setDefaultTimeout(20000);
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
-    await splice.open(page);
+    // Opened as a user does: no copy of the secret for other tabs (splice-server.cjs).
+    await splice.open(page, {copy: false});
     const cookie = (await context.cookies(splice.url)).find(c => c.name === `splice_session_${port}`);
     assert.ok(cookie, 'the session cookie is named for the port');
     assert.equal(cookie.httpOnly, true);
     assert.equal(cookie.sameSite, 'Strict');
     report.cookie = {name: cookie.name, httpOnly: cookie.httpOnly, sameSite: cookie.sameSite};
-    const secret = JSON.parse(await page.evaluate(() => localStorage.getItem('splice-session'))).token;
+    const secret = JSON.parse(await page.evaluate(() => sessionStorage.getItem('splice-session'))).token;
     assert.match(secret, /^[A-Za-z0-9_-]{40,}$/);
-    assert.equal(await page.evaluate(() => document.documentElement.outerHTML.includes(JSON.parse(localStorage.getItem('splice-session')).token)), false,
+    assert.equal(await page.evaluate(() => document.documentElement.outerHTML.includes(JSON.parse(sessionStorage.getItem('splice-session')).token)), false,
       'the app page itself does not contain the secret');
+    // Only this tab holds it: never localStorage, which every document of the origin shares.
+    assert.equal(await page.evaluate(() => localStorage.getItem('splice-session')), null, 'the secret is not in localStorage');
+    // A reload of the tab keeps the session.
+    await page.reload();
+    await page.evaluate(() => SpliceSession.ready);
+    assert.equal(await page.evaluate(() => SpliceAuth.ready), true, 'a reload keeps the secret');
+    assert.equal(await page.evaluate(async () => (await fetch('/api/ingest/settings')).status), 200);
+    // A new tab of the same browser does not have it: it needs the launch link.
+    const newTab = await context.newPage();
+    await newTab.goto(splice.url + '/');
+    await newTab.locator('#splice-auth-missing').waitFor();
+    assert.equal(await newTab.evaluate(() => SpliceAuth.ready), false, 'a new tab must use the launch link');
+    assert.equal(await newTab.evaluate(async () => (await fetch('/api/files?path=%2F')).status), 403);
+    await newTab.close();
+    report.sessionStorageOnly = {reloadKeepsIt: true, newTabNeedsLaunchLink: true};
 
     // The victim links a private file; Splice's own window plays it through a signed URL.
     const linked = await page.evaluate(async file => {
