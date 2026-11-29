@@ -168,10 +168,11 @@ async function main() {
     // A renderer crash: the window loads the editor again by itself, through a fresh one-time
     // launch link from the same server (main.cjs recoverWindow), with a working session and the
     // edit restored. Checked from the main process: Playwright's page stays dead after a crash.
+    // The renderer is killed by its exact pid (webContents.forcefullyCrashRenderer() left it
+    // running on Windows).
     const crashed = await app.evaluate(({ BrowserWindow }) => {
-      const contents = BrowserWindow.getAllWindows()[0].webContents
-      const before = contents.getOSProcessId()
-      contents.forcefullyCrashRenderer()
+      const before = BrowserWindow.getAllWindows()[0].webContents.getOSProcessId()
+      process.kill(before, 'SIGKILL')
       return before
     })
     let recovered = null, seen = null
@@ -201,7 +202,7 @@ async function main() {
     assert.deepEqual(recovered, { title: 'Splice on Windows', api: 200, local: null }, 'the window did not recover from a renderer crash')
     console.log('The desktop window recovered from a renderer crash through a fresh launch link, with its session and edit.')
   } finally {
-    await app.close()
+    await Promise.race([app.close().catch(() => {}), new Promise(resolve => setTimeout(resolve, 20000))])
   }
 }
 
