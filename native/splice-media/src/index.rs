@@ -32,6 +32,16 @@ pub enum Numbering {
     OutputOrder,
 }
 
+/// Where the index came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub enum IndexSource {
+    /// The container's own index (intra-only codecs in MOV/MP4): no packet is read, so opening
+    /// costs the same for a 10-second clip and a 10-hour one.
+    Container,
+    /// A demux pass over every packet of the stream (reads the file).
+    PacketScan,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct FrameIndex {
     /// Presentation timestamps of the shown frames, ascending. Frame N is `pts[N]`.
@@ -43,12 +53,55 @@ pub struct FrameIndex {
     /// Packets without a timestamp (the index is approximate if this is not zero).
     pub missing_timestamps: u64,
     pub numbering: Numbering,
+    pub source: IndexSource,
     /// Seconds the demux pass took.
     pub build_seconds: f64,
 }
 
 impl FrameIndex {
+    /// The container's index when it can be trusted (intra-only codec, so pts = dts and every
+    /// sample is a keyframe; not a transport stream), else a packet scan.
     pub(crate) fn build(path: &std::path::Path, stream: usize, intra_only: bool) -> Result<FrameIndex, ff::Error> {
+        if intra_only && let Some(index) = Self::from_container(path, stream)? {
+            return Ok(index);
+        }
+        Self::scan(path, stream, intra_only)
+    }
+
+    /// The index from the container's sample table, if it has a complete one.
+    pub fn from_container(path: &std::path::Path, stream: usize) -> Result<Option<FrameIndex>, ff::Error> {
+        let started = std::time::Instant::now();
+        let mut input = ff::format::input(path)?;
+        if ffi::input_is_stream_format(&input) {
+            return Ok(None);
+        }
+        let time_base = input.stream(stream).ok_or(ff::Error::StreamNotFound)?.time_base();
+        let entries = ffi::stream_index_entries(&mut input, stream);
+        if entries.is_empty() || entries.iter().any(|e| !e.discard && !e.keyframe) {
+            return Ok(None);
+        }
+        let mut pts = Vec::with_capacity(entries.len());
+        let mut keyframes = Vec::with_capacity(entries.len());
+        for e in entries.iter().filter(|e| !e.discard) {
+            keyframes.push(Keyframe { pts: e.timestamp, dts: e.timestamp, pos: e.pos, decode_index: pts.len() });
+            pts.push(e.timestamp);
+        }
+        pts.sort_unstable();
+        pts.dedup();
+        keyframes.sort_by_key(|k| k.pts);
+        Ok(Some(FrameIndex {
+            pts,
+            keyframes,
+            time_base: (time_base.numerator(), time_base.denominator()),
+            missing_timestamps: 0,
+            numbering: Numbering::Timestamps,
+            source: IndexSource::Container,
+            build_seconds: started.elapsed().as_secs_f64(),
+        }))
+    }
+
+    /// The index from one demux pass over the stream's packets.
+    pub fn scan(path: &std::path::Path, stream: usize, intra_only: bool) -> Result<FrameIndex, ff::Error> {
         let started = std::time::Instant::now();
         let mut input = ff::format::input(path)?;
         let time_base = input.stream(stream).ok_or(ff::Error::StreamNotFound)?.time_base();
@@ -101,6 +154,7 @@ impl FrameIndex {
             time_base: (time_base.numerator(), time_base.denominator()),
             missing_timestamps: missing,
             numbering,
+            source: IndexSource::PacketScan,
             build_seconds: started.elapsed().as_secs_f64(),
         })
     }

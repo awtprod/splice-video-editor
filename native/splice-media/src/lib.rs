@@ -22,7 +22,7 @@ pub use color::{ChromaLocation, ColorInfo, Matrix, Primaries, Range, Transfer};
 pub use ffi::{DmabufFrame, DmabufPlane};
 pub use ffi::{HwApi, LibraryInfo, library_info};
 pub use frame::{AudioBlock, Component, DecoderKind, Family, PixelLayout, Plane, PlaneLayout, VideoFrame};
-pub use index::{FrameIndex, Keyframe, Numbering};
+pub use index::{FrameIndex, IndexSource, Keyframe, Numbering};
 pub use video::{HwPreference, HwStatus, SeekStats, VideoDecoder, VideoInfo, VideoOptions};
 
 /// FFmpeg's pixel-format enum, for building frames by hand (tests, tools).

@@ -377,6 +377,45 @@ pub(crate) fn map_dmabuf(src: &ff::frame::Video) -> Result<DmabufFrame, ff::Erro
     }
 }
 
+/// One entry of a stream's container index (`AVIndexEntry`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct IndexEntry {
+    pub timestamp: i64,
+    pub pos: i64,
+    pub keyframe: bool,
+    pub discard: bool,
+}
+
+/// The container's own index of a stream (MOV/MP4 sample tables; empty for formats without
+/// one), read without touching any packet data.
+pub(crate) fn stream_index_entries(input: &mut ff::format::context::Input, stream: usize) -> Vec<IndexEntry> {
+    const KEYFRAME: c_int = 0x0001; // AVINDEX_KEYFRAME
+    const DISCARD: c_int = 0x0002; // AVINDEX_DISCARD_FRAME
+    // SAFETY: `input` owns an open AVFormatContext and `stream` indexes its stream array (the
+    // caller took it from that context). Each entry pointer is read immediately, before any other
+    // call on the context, as avformat_index_get_entry requires.
+    unsafe {
+        let ctx = input.as_mut_ptr();
+        if stream >= (*ctx).nb_streams as usize {
+            return Vec::new();
+        }
+        let st = *(*ctx).streams.add(stream);
+        let count = sys::avformat_index_get_entries_count(st);
+        let mut out = Vec::with_capacity(count.max(0) as usize);
+        for i in 0..count {
+            let Some(e) = sys::avformat_index_get_entry(st, i).as_ref() else { break };
+            let flags = e.flags();
+            out.push(IndexEntry {
+                timestamp: e.timestamp,
+                pos: e.pos,
+                keyframe: flags & KEYFRAME != 0,
+                discard: flags & DISCARD != 0,
+            });
+        }
+        out
+    }
+}
+
 /// Whether the codec is intra-only (every frame a keyframe: ProRes, DNxHR, ...).
 pub(crate) fn codec_intra_only(id: ff::codec::Id) -> bool {
     const PROP_INTRA_ONLY: c_int = 1 << 0; // AV_CODEC_PROP_INTRA_ONLY

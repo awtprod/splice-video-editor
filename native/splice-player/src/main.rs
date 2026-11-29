@@ -36,6 +36,7 @@ pub struct Args {
     pub seeks: usize,
     pub display_referred: bool,
     pub zero_copy: bool,
+    pub playback_only: bool,
 }
 
 const USAGE: &str = "usage: splice-player <file> [--hw auto|vaapi|d3d11va|d3d12va|none] [--gpu software|hardware]
@@ -63,6 +64,7 @@ fn parse() -> Result<Args, String> {
         seeks: 50,
         display_referred: false,
         zero_copy: false,
+        playback_only: false,
     };
     let mut it = std::env::args_os().skip(1);
     let mut file = None;
@@ -96,6 +98,7 @@ fn parse() -> Result<Args, String> {
             "--seeks" => args.seeks = value("--seeks")?.parse().map_err(|e| format!("{e}"))?,
             "--display-referred" => args.display_referred = true,
             "--zero-copy" => args.zero_copy = true,
+            "--playback-only" => args.playback_only = true,
             "-h" | "--help" => return Err(USAGE.into()),
             _ if s.starts_with("--") => return Err(format!("unknown option {s}\n{USAGE}")),
             _ => file = Some(PathBuf::from(a)),

@@ -23,7 +23,9 @@ struct Params {
     mode: u32,               // 0 scene-referred, 1 display-referred
     hlg_lw: f32,             // HLG nominal peak, cd/m^2 (display-referred)
     ref_white: f32,          // cd/m^2 that maps to 1.0 (display-referred HDR)
-    _pad: vec2<f32>,
+    write_signal: u32,       // 1: also store the R'G'B'A signal (tests, headless output)
+    _pad: f32,
+    plane_size: array<vec4<i32>, 4>, // per plane: width, height, -, -
 }
 
 @group(0) @binding(0) var<uniform> p: Params;
@@ -43,19 +45,11 @@ fn load_plane(plane: u32, xy: vec2<i32>) -> vec4<u32> {
     }
 }
 
-fn plane_dims(plane: u32) -> vec2<i32> {
-    switch plane {
-        case 0u: { return vec2<i32>(textureDimensions(plane0)); }
-        case 1u: { return vec2<i32>(textureDimensions(plane1)); }
-        case 2u: { return vec2<i32>(textureDimensions(plane2)); }
-        default: { return vec2<i32>(textureDimensions(plane3)); }
-    }
-}
 
 // One component's sample at integer plane coordinates, normalised.
 fn sample_at(c: u32, xy: vec2<i32>) -> f32 {
     let plane = p.comp_plane[c];
-    let dims = plane_dims(plane);
+    let dims = p.plane_size[plane].xy;
     let q = clamp(xy, vec2<i32>(0), dims - vec2<i32>(1));
     let texel = load_plane(plane, q);
     let raw = (texel[p.comp_channel[c]] >> p.comp_shift[c]) & p.comp_mask[c];
@@ -77,6 +71,13 @@ fn component(c: u32, pix: vec2<i32>) -> f32 {
     let base = floor(u);
     let t = u - base;
     let i = vec2<i32>(base);
+    // Only interpolate along subsampled axes (4:2:2 needs two taps, 4:2:0 four).
+    if (lh == 0u) {
+        return mix(sample_at(c, i), sample_at(c, i + vec2<i32>(1, 0)), t.x);
+    }
+    if (lw == 0u) {
+        return mix(sample_at(c, i), sample_at(c, i + vec2<i32>(0, 1)), t.y);
+    }
     let a = sample_at(c, i);
     let b = sample_at(c, i + vec2<i32>(1, 0));
     let cc = sample_at(c, i + vec2<i32>(0, 1));
@@ -128,10 +129,16 @@ fn linearize(e: f32) -> f32 {
     let a = abs(e);
     switch p.transfer {
         // 0 BT.709/601/2020 camera curve: scene light (inverse OETF), or BT.1886 display light.
-        case 0u: { return s * select(bt709_inverse_oetf(a), pow(a, 2.4), p.mode == 1u); }
+        case 0u: {
+            if (p.mode == 1u) { return s * pow(a, 2.4); }
+            return s * bt709_inverse_oetf(a);
+        }
         case 1u: { return s * pow(a, 2.2); }
         case 2u: { return s * pow(a, 2.8); }
-        case 3u: { return s * select(smpte240_inverse_oetf(a), pow(a, 2.4), p.mode == 1u); }
+        case 3u: {
+            if (p.mode == 1u) { return s * pow(a, 2.4); }
+            return s * smpte240_inverse_oetf(a);
+        }
         case 4u: { return e; }
         case 5u: { return s * srgb_eotf(a); }
         // PQ is display-referred by definition: 1.0 = ref_white cd/m^2 in both modes.
@@ -159,7 +166,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (p.has_alpha != 0u) {
         alpha = component(3u, pix);
     }
-    textureStore(out_signal, pix, vec4<f32>(rgb, alpha));
+    if (p.write_signal != 0u) {
+        textureStore(out_signal, pix, vec4<f32>(rgb, alpha));
+    }
 
     var lin = vec3<f32>(linearize(rgb.r), linearize(rgb.g), linearize(rgb.b));
     if (p.transfer == 7u && p.mode == 1u) {

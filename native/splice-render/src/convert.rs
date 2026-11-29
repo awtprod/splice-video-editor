@@ -60,7 +60,9 @@ struct Params {
     mode: u32,
     hlg_lw: f32,
     ref_white: f32,
-    _pad: [f32; 2],
+    write_signal: u32,
+    _pad: f32,
+    plane_size: [[i32; 4]; 4],
 }
 
 /// Conversion settings beyond what the frame says about itself.
@@ -71,11 +73,13 @@ pub struct ConvertSettings {
     pub ref_white: f32,
     /// HLG display peak for the OOTF, cd/m².
     pub hlg_peak: f32,
+    /// Also store the R'G'B'A signal image (for [`Output::Signal`] read-back). Off for playback.
+    pub write_signal: bool,
 }
 
 impl Default for ConvertSettings {
     fn default() -> Self {
-        ConvertSettings { linearize: Linearize::Scene, ref_white: 100.0, hlg_peak: 1000.0 }
+        ConvertSettings { linearize: Linearize::Scene, ref_white: 100.0, hlg_peak: 1000.0, write_signal: true }
     }
 }
 
@@ -115,7 +119,9 @@ fn params(layout: &PixelLayout, color: &ColorInfo, w: u32, h: u32, settings: &Co
     for (i, pl) in layout.planes.iter().enumerate() {
         p.plane_log2_w[i] = pl.log2_w as u32;
         p.plane_log2_h[i] = pl.log2_h as u32;
+        p.plane_size[i] = [w.div_ceil(1 << pl.log2_w) as i32, h.div_ceil(1 << pl.log2_h) as i32, 0, 0];
     }
+    p.write_signal = settings.write_signal as u32;
     // Gray+alpha formats put alpha second; move it to the alpha slot.
     let mut comps = layout.components.clone();
     if layout.family == Family::Gray && layout.has_alpha && comps.len() == 2 {

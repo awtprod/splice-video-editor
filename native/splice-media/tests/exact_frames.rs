@@ -4,7 +4,9 @@
 
 use std::path::{Path, PathBuf};
 
-use splice_media::{DecoderKind, HwApi, HwPreference, Numbering, VideoDecoder, VideoFrame, VideoOptions};
+use splice_media::{
+    DecoderKind, FrameIndex, HwApi, HwPreference, IndexSource, Numbering, VideoDecoder, VideoFrame, VideoOptions,
+};
 use splice_testmedia as tm;
 
 fn shown_number(frame: &VideoFrame) -> u64 {
@@ -23,11 +25,19 @@ struct Report {
     worst_seek_attempts: u32,
     decoder: DecoderKind,
     numbering: Numbering,
+    index: IndexSource,
 }
 
 fn check(path: &Path, options: &VideoOptions, seeks: usize) -> Report {
     let mut dec = VideoDecoder::open(path, options).unwrap_or_else(|e| panic!("open {}: {e}", path.display()));
     let info = dec.info().clone();
+    // An index read from the container must be the one a packet scan finds.
+    if dec.index().source == IndexSource::Container {
+        let scanned = FrameIndex::scan(path, info.stream_index, info.intra_only).unwrap();
+        assert_eq!(dec.index().pts, scanned.pts, "{}: container index pts", path.display());
+        let k = |i: &FrameIndex| i.keyframes.iter().map(|k| (k.pts, k.decode_index)).collect::<Vec<_>>();
+        assert_eq!(k(dec.index()), k(&scanned), "{}: container index keyframes", path.display());
+    }
     let probe_times = tm::ffprobe_frame_times(path);
     assert_eq!(info.frame_count, probe_times.len(), "{}: frame count vs ffprobe", path.display());
 
@@ -82,6 +92,7 @@ fn check(path: &Path, options: &VideoOptions, seeks: usize) -> Report {
         worst_seek_attempts: worst,
         decoder,
         numbering: dec.index().numbering,
+        index: dec.index().source,
     }
 }
 
@@ -366,6 +377,55 @@ fn missing_hardware_falls_back_to_software() {
         let f = dec.seek_frame(7).unwrap();
         assert_eq!(f.decoder, DecoderKind::Software);
         assert_eq!(shown_number(&f), 7);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An intra-only MOV whose picture track starts late (an empty edit) and whose container
+/// starts with the audio: the container index must agree with the packets, and seeks stay exact.
+#[test]
+fn intra_only_mov_with_an_edit_list() {
+    if !tm::has_encoder("prores_ks") {
+        return;
+    }
+    let dir = tm::scratch("edit-list");
+    let plain = tm::numbered(
+        &dir.join("p.mov"),
+        &tm::Numbered {
+            rate: "25",
+            seconds: 4.0,
+            codec: &["-c:v", "prores_ks", "-profile:v", "1"],
+            ..Default::default()
+        },
+    );
+    for (video, audio) in [("0.25", "0.011995"), ("1.5", "0")] {
+        let source = dir.join(format!("edit-{video}.mov"));
+        tm::ffmpeg(&[
+            "-itsoffset",
+            video,
+            "-i",
+            &plain.to_string_lossy(),
+            "-itsoffset",
+            audio,
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=r=48000:d=5",
+            "-map",
+            "0:v",
+            "-map",
+            "1:a",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "pcm_s16le",
+            "-video_track_timescale",
+            "600",
+            &source.to_string_lossy(),
+        ]);
+        let r = check(&source, &VideoOptions::default(), 40);
+        eprintln!("PASS edit list +{video}s: {r:?}");
+        assert_eq!(r.index, IndexSource::Container);
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

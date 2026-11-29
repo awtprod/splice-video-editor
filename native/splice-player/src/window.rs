@@ -170,6 +170,7 @@ impl App {
         let mut conv = Converter::new(&gpu);
         // The monitor shows display light (BT.1886 for SDR), encoded for the surface.
         conv.settings.linearize = Linearize::Display;
+        conv.settings.write_signal = false;
         let dec =
             VideoDecoder::open(&self.args.file, &VideoOptions { hw: self.args.hw.clone(), ..Default::default() })?;
         let info = dec.info().clone();

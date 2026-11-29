@@ -37,7 +37,7 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut decoded = 0u64;
     let mut decoder_kind = String::new();
     let mut bytes = 0usize;
-    while decoded < n {
+    while decoded < n && !args.playback_only {
         let Some(f) = dec.next_frame()? else { break };
         decoder_kind = f.decoder.to_string();
         bytes = f.byte_size();
@@ -49,11 +49,13 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     // Upload + convert.
     let gpu = Gpu::new(&GpuOptions { software: args.software_gpu, ..Default::default() })?;
     let mut conv = Converter::new(&gpu);
+    // Playback only needs the linear image.
+    conv.settings.write_signal = false;
     let mut upload = Vec::new();
     let mut gpu_ms = Vec::new();
     let first = dec.seek_frame(0)?;
     conv.convert(&gpu, &first, true)?; // warm-up: pipeline and texture creation
-    for _ in 0..n.min(120) {
+    for _ in 0..if args.playback_only { 0 } else { n.min(120) } {
         let Some(f) = dec.next_frame()? else { break };
         let t = conv.convert(&gpu, &f, true)?;
         upload.push(t.upload_ms);
@@ -71,7 +73,7 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     let mut rng = 0x9E37_79B9_7F4A_7C15u64;
     let mut seek_ms = Vec::new();
     let mut seek_wrong = 0;
-    for _ in 0..args.seeks {
+    for _ in 0..if args.playback_only { 0 } else { args.seeks } {
         rng ^= rng << 13;
         rng ^= rng >> 7;
         rng ^= rng << 17;
@@ -147,30 +149,43 @@ fn playback(
     });
     // Let the queue fill as a player would before starting.
     std::thread::sleep(Duration::from_millis(300));
-    let period = Duration::from_secs_f64(1.0 / fps);
+    // The wall clock decides which frame is due (slot = elapsed × fps). A frame that is not
+    // ready, uploaded and converted within its slot is dropped; the clock never waits.
     let start = Instant::now();
+    let slot_time = |slot: u64| start + Duration::from_secs_f64(slot as f64 / fps);
     let mut shown = 0u64;
-    let mut dropped = 0u64;
+    let mut late_arrivals = 0u64;
     let mut late_ms = Vec::new();
     let mut pending: Option<splice_media::VideoFrame> = None;
-    for slot in 0..frames {
-        let deadline = start + period * slot as u32;
-        let now = Instant::now();
-        if now < deadline {
-            std::thread::sleep(deadline - now);
+    let mut next_slot = 0u64;
+    loop {
+        let slot = ((start.elapsed().as_secs_f64() * fps) as u64).max(next_slot);
+        if slot >= frames {
+            break;
         }
-        // The frame for this slot, if it is ready; anything older is late and dropped.
+        let due = slot_time(slot);
+        if Instant::now() < due {
+            std::thread::sleep(due - Instant::now());
+        }
+        // Wait for the frame of this slot until the next slot begins.
+        let deadline = slot_time(slot + 1);
         let mut got = None;
         loop {
             let f = match pending.take() {
                 Some(f) => f,
-                None => match rx.try_recv() {
-                    Ok(f) => f,
-                    Err(_) => break,
-                },
+                None => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    match rx.recv_timeout(deadline - now) {
+                        Ok(f) => f,
+                        Err(_) => break,
+                    }
+                }
             };
             if f.frame_number < slot {
-                dropped += 1;
+                late_arrivals += 1;
                 continue;
             }
             if f.frame_number > slot {
@@ -180,18 +195,15 @@ fn playback(
             got = Some(f);
             break;
         }
-        match got {
-            Some(f) => {
-                conv.convert(gpu, &f, true)?;
-                late_ms.push((Instant::now() - deadline).as_secs_f64() * 1e3);
+        if let Some(f) = got {
+            conv.convert(gpu, &f, true)?;
+            let done = Instant::now();
+            if done <= deadline {
                 shown += 1;
             }
-            None => {
-                if pending.is_none() {
-                    dropped += 1;
-                }
-            }
+            late_ms.push((done - due).as_secs_f64() * 1e3);
         }
+        next_slot = slot + 1;
     }
     let elapsed = start.elapsed().as_secs_f64();
     stop.store(true, Ordering::Relaxed);
@@ -202,7 +214,7 @@ fn playback(
         "slots": frames,
         "shown": shown,
         "dropped": frames - shown,
-        "late_arrivals": dropped,
+        "late_arrivals": late_arrivals,
         "achieved_fps": shown as f64 / elapsed,
         "slot_to_ready_ms": summarize(&late_ms),
         "decode_thread_ms": summarize(&decode_ms),
