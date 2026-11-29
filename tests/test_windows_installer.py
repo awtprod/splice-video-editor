@@ -524,6 +524,20 @@ class NoConsoleWindows(unittest.TestCase):
                 self.assertEqual(preexec is not None, sys.platform.startswith('linux'))
                 self.assertEqual(call.call_args_list[1].kwargs['creationflags'], self.CREATE_NO_WINDOW | 0x200)
 
+    def test_a_caller_cannot_replace_the_parent_death_signal(self):
+        # A preexec_fn of the caller's would silently replace die_with_parent's (or hide one from
+        # it), however it is passed: as a keyword or in an options dict.
+        options = {'preexec_fn': os.getpid}
+        for name, target in (('run', 'run'), ('popen', 'Popen'), ('check_output', 'check_output')):
+            with self.subTest(name), mock.patch.object(splice_platform.subprocess, target) as call:
+                with self.assertRaisesRegex(TypeError, 'preexec_fn'):
+                    getattr(splice_platform, name)(['ffmpeg'], **options)
+                with self.assertRaisesRegex(TypeError, 'preexec_fn'):
+                    getattr(splice_platform, name)(['ffmpeg'], outlive_parent=True, preexec_fn=None)
+                with self.assertRaisesRegex(TypeError, 'outlive_parent'):
+                    getattr(splice_platform, name)(['ffmpeg'], outlive_parent=1)
+                call.assert_not_called()
+
     def test_posix_gets_no_flags(self):
         self.assertEqual(splice_platform.HIDE_CONSOLE, getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         if POSIX:
@@ -556,12 +570,13 @@ class ChildrenDieWithTheServer(unittest.TestCase):
     on Linux, the kill-on-close job object on Windows) unless its call site opts out, with a reason."""
 
     def test_only_marked_children_may_outlive_their_parent(self):
-        marked, overridden = [], []
+        marked, overridden, hidden = [], [], []
         for relative in _shipped_python():
             if relative == Path('splice_platform.py'):
                 continue
             lines = (ROOT / relative).read_text(encoding='utf-8').splitlines()
             tree = ast.parse('\n'.join(lines))
+            vetted = set()  # the outlive_parent keywords of splice_platform calls, given as a literal
             for node in ast.walk(tree):
                 if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and
                         node.func.attr in ('run', 'popen', 'check_output') and isinstance(node.func.value, ast.Name) and
@@ -571,10 +586,23 @@ class ChildrenDieWithTheServer(unittest.TestCase):
                 if 'preexec_fn' in keywords:
                     overridden.append(f'{relative}:{node.lineno}')
                 outlive = keywords.get('outlive_parent')
-                if isinstance(outlive, ast.Constant) and outlive.value is True:
-                    above = lines[max(0, node.lineno - 4):node.lineno - 1]
-                    marked.append((str(relative.as_posix()), any(line.strip().startswith('#') for line in above)))
+                if isinstance(outlive, ast.Constant) and outlive.value in (True, False) and type(outlive.value) is bool:
+                    vetted.add(id(outlive))
+                    if outlive.value:
+                        above = lines[max(0, node.lineno - 4):node.lineno - 1]
+                        marked.append((str(relative.as_posix()), any(line.strip().startswith('#') for line in above)))
+            # Any other way of saying outlive_parent (a variable or an expression as its value, a
+            # keyword of another call, a key of an options dict passed with **) would let a child
+            # outlive Splice without a reviewed, commented call site.
+            for node in ast.walk(tree):
+                if isinstance(node, ast.keyword) and node.arg == 'outlive_parent' and id(node.value) not in vetted:
+                    hidden.append(f'{relative}:{node.value.lineno} outlive_parent={ast.unparse(node.value)}')
+                elif isinstance(node, ast.Constant) and node.value in ('outlive_parent', 'preexec_fn'):
+                    hidden.append(f'{relative}:{node.lineno} {node.value!r}')
+                elif isinstance(node, ast.Name) and node.id == 'outlive_parent':
+                    hidden.append(f'{relative}:{node.lineno} {node.id}')
         self.assertEqual(overridden, [], 'a preexec_fn replaces the die-with-parent one; do not pass it')
+        self.assertEqual(hidden, [], 'pass outlive_parent to splice_platform only as a literal True or False keyword')
         self.assertEqual(sorted(name for name, _ in marked), ['render_queue.py', 'splice_app.py'],
                          'a new child that outlives Splice: say why in a comment and list it here')
         self.assertEqual([name for name, commented in marked if not commented], [], 'explain why it may outlive Splice')
@@ -881,8 +909,9 @@ class ProxyQueueProcesses(unittest.TestCase):
         job = json.dumps({'kind': 'ffmpeg', 'command': [sys.executable, '-c', 'import time; time.sleep(120)']})
         server = subprocess.Popen([sys.executable, '-c', (
             'import json, os, subprocess, sys, time\n'
+            'import splice_platform\n'
             'options = dict(creationflags=0x4200) if os.name == "nt" else dict(start_new_session=True)\n'
-            'worker = subprocess.Popen([sys.executable, "-u", "proxy_worker.py", str(os.getpid()), sys.argv[1]], '
+            'worker = splice_platform.popen([sys.executable, "-u", "proxy_worker.py", str(os.getpid()), sys.argv[1]], '
             'stdout=subprocess.DEVNULL, **options)\n'
             'print(worker.pid, flush=True)\n'
             'time.sleep(2)\n'), job], cwd=ROOT, stdout=subprocess.PIPE, text=True)
@@ -944,10 +973,14 @@ class ProxyQueueProcesses(unittest.TestCase):
         self.addCleanup(shutil.rmtree, folder, True)
         record = folder / 'encoder.pid'
         job = json.dumps({'kind': 'ffmpeg', 'command': [sys.executable, '-c', self.CHATTY, str(record)]})
+        # The stand-in server starts the worker as the queue does (proxy_jobs.ProxyQueue._launch):
+        # through splice_platform.popen, so on Linux with its parent-death signal, and from a
+        # thread that lives as long as the server.
         server = subprocess.Popen([sys.executable, '-c', (
             'import os, subprocess, sys, time\n'
+            'import splice_platform\n'
             'options = dict(creationflags=0x4200) if os.name == "nt" else dict(start_new_session=True)\n'
-            'worker = subprocess.Popen([sys.executable, "-u", "proxy_worker.py", str(os.getpid()), sys.argv[1]], '
+            'worker = splice_platform.popen([sys.executable, "-u", "proxy_worker.py", str(os.getpid()), sys.argv[1]], '
             'stdout=subprocess.PIPE, stderr=open(sys.argv[2], "wb"), **options)\n'
             'print(worker.pid, flush=True)\n'
             'for line in worker.stdout:\n'

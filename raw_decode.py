@@ -1449,9 +1449,11 @@ class _Job:
 
 
 # Whether each decoder or encoder _run_tool starts gets a session (process group) of its own, which
-# it kills on cancel along with anything the tool started. proxy_worker.py turns this off: there
-# the whole worker is one process group, which the background queue kills on cancel, so the tools
-# must stay in it (a tool in a session of its own would escape that kill).
+# it kills on cancel along with anything the tool started. proxy_worker.py and the export worker
+# (export_jobs.py) turn this off: there the whole worker is one process group, which is killed on
+# cancel and when the server dies, so the tools must stay in it (a tool in a session of its own
+# would escape that kill). In the server itself (a request) a tool's own children outlive a killed
+# server: see splice_platform.die_with_parent.
 TOOLS_IN_OWN_SESSION = True
 
 

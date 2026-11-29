@@ -484,7 +484,8 @@ def processes_mentioning(text):
         except OSError:
             continue
         if needle in command and fields[0] not in 'ZX':
-            found[int(entry.name)] = (command.replace(b'\0', b' ')[:160].decode(errors='replace'), int(fields[16]))
+            # The whole command line: callers look for arguments that a long TMPDIR pushes far along it.
+            found[int(entry.name)] = (command.replace(b'\0', b' ').decode(errors='replace'), int(fields[16]))
     return found
 
 

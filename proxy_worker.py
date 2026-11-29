@@ -16,7 +16,7 @@ without a frame count); the last line is ``done`` or ``error <message>``.
 POSIX: the queue starts this process in a new session, so it, FFmpeg and anything FFmpeg starts
 share one process group, which the queue kills on cancel. Windows: the queue stops the process
 tree with taskkill /T. Either way this process lowers its own priority first (children inherit
-it). An encode never outlives the Splice that asked for it, by four independent means:
+it). An encode never outlives the Splice that asked for it, by five independent means:
 
 * The server is the only reader of this process's stdout. Once it is gone (killed, crashed) the
   next write fails (a broken pipe), and that failure kills everything this process started, at
@@ -24,6 +24,8 @@ it). An encode never outlives the Splice that asked for it, by four independent 
 * A watch thread notices the server's exit within half a second even while FFmpeg is silent
   (POSIX: this process is re-parented; Windows: the server's process handle is signalled).
 * Every way out of main(), an exception included, stops FFmpeg if it still runs.
+* Linux: the server's death sends this process SIGTERM (PR_SET_PDEATHSIG, re-armed from the
+  SIGKILL splice_platform.popen gives it), whose handler kills the group at once.
 * If this process itself is killed: on Linux FFmpeg has PR_SET_PDEATHSIG and gets SIGKILL with
   it; on Windows this process is in a job object that kills FFmpeg when this process ends. On
   macOS nothing kills FFmpeg in that case (no such mechanism); the server never kills a worker
@@ -178,6 +180,12 @@ def main(argv):
     _lower_priority()
     splice_platform.kill_tree_on_exit()  # Windows: FFmpeg dies with this process, however it ends.
     _watch_server(server_pid)
+    # Linux: the queue starts this process through splice_platform.popen, whose parent-death
+    # signal is SIGKILL: on a killed server the kernel would end this process before it could kill
+    # its group, and a tool's own children (a vendor decoder's helper, a wrapper that does not
+    # exec), which no parent-death signal reaches, would outlive Splice. Make it SIGTERM, handled
+    # by the group kill.
+    splice_platform.on_parent_death(_kill_everything, server_pid)
     try:
         if job.get('kind') == 'ffmpeg':
             return _run_ffmpeg(job['command'])

@@ -91,6 +91,11 @@ def _worker(project, options, output, progress, beat, cancelled, connection, nes
     # A cancelled render must stop its FFmpeg children as well as Python.
     if os.name != 'nt':
         os.setsid()
+        # A vendor RAW tool (REDline, ...) stays in this group too, so the group kill (cancel, the
+        # orphan guard) also ends what the tool started; in its own session only the tool would
+        # die with this process (splice_platform), not its children.
+        import raw_decode
+        raw_decode.TOOLS_IN_OWN_SESSION = False
     _orphan_guard()
     _tell(connection, ('ready', os.name != 'nt'))
     try:
@@ -237,8 +242,11 @@ class ExportJobs:
                 project, options, out, progress, beat, cancelled, writer, nested))
             try:
                 # multiprocessing starts the worker (not splice_platform.popen), so it has no
-                # PR_SET_PDEATHSIG: that would fire when this request's thread ends. It dies with
-                # the server through _orphan_guard and _tell instead, and on Windows through the
+                # PR_SET_PDEATHSIG: that would fire when this request's thread ends (a proxy
+                # worker, started by the queue's long-lived dispatcher, re-arms it to a catchable
+                # SIGTERM instead: splice_platform.on_parent_death). It dies with the server through
+                # _orphan_guard (the server's end of a pipe closing, which needs no signal) and _tell,
+                # both of which kill its whole process group first, and on Windows through the
                 # server's kill-on-close job; its FFmpeg children die with it (splice_platform).
                 process.start()
             except BaseException:
