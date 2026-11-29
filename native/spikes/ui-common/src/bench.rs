@@ -516,6 +516,8 @@ pub struct Args {
     pub screenshot: Option<String>,
     pub state_dir: Option<String>,
     pub viewer_copy: Option<String>,
+    /// Open the detached viewer window at start.
+    pub detach_viewer: bool,
 }
 
 impl Args {
@@ -537,6 +539,7 @@ impl Args {
                 "--screenshot" => a.screenshot = Some(v()),
                 "--state-dir" => a.state_dir = Some(v()),
                 "--viewer-copy" => a.viewer_copy = Some(v()),
+                "--detach-viewer" => a.detach_viewer = true,
                 other => eprintln!("ignoring argument {other}"),
             }
         }

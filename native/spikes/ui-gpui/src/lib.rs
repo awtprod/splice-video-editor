@@ -787,6 +787,10 @@ impl Workspace {
         }
     }
 
+    pub fn toggle_detached_viewer(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        toggle_detached(&self.viewer, &self.detached, cx);
+    }
+
     pub fn save_keymap(&self, cx: &App) {
         if self.driver.borrow().is_none() {
             let _ = std::fs::write(

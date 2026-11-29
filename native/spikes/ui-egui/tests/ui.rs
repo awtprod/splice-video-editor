@@ -177,3 +177,94 @@ fn renders_headless_to_an_image() {
         Err(e) => eprintln!("no wgpu adapter, skipped: {e}"),
     }
 }
+
+#[test]
+fn clipboard_and_ime_composition_in_the_note() {
+    // egui's bundled fonts have no CJK glyphs: the app shows boxes ("tofu") for them, and
+    // kittest panics on missing glyphs unless told to allow them. A real build ships CJK fonts.
+    let mut h = Harness::builder()
+        .with_size([1440.0, 900.0])
+        .with_accessibility_check(false)
+        .allow_missing_glyphs()
+        .build_ui_state(|ui, app: &mut SpikeApp| app.frame(ui), app());
+    h.run();
+    h.state_mut().focus_note();
+    h.run();
+    // Paste arrives as an event; the field inserts it.
+    h.event(Event::Paste("pasted ".into()));
+    h.run();
+    assert_eq!(h.state().note, "pasted ");
+    // Composition: preedit text is shown but not committed, then the commit replaces it.
+    h.event(Event::Ime(egui::ImeEvent::Preedit {
+        text: "にほ".into(),
+        active_range_chars: None,
+    }));
+    h.run();
+    h.event(Event::Ime(egui::ImeEvent::Commit("日本".into())));
+    h.run();
+    assert_eq!(h.state().note, "pasted 日本");
+    assert!(!h.state().ed.playing);
+    // Select all and copy: egui asks the platform to put the text on the clipboard.
+    h.event(Event::Key {
+        key: Key::A,
+        physical_key: Some(Key::A),
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    });
+    h.event(Event::Copy);
+    h.step();
+    let copied: Vec<String> = h
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .filter_map(|c| {
+            if let egui::OutputCommand::CopyText(t) = c {
+                Some(t.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(copied, vec!["pasted 日本".to_string()]);
+}
+
+#[test]
+fn the_layout_is_saved_and_restored() {
+    let dir = std::env::temp_dir().join(format!("splice-egui-layout-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let args = Args {
+        clips: Some(2000),
+        state_dir: Some(dir.to_string_lossy().into()),
+        ..Default::default()
+    };
+    let mut a = SpikeApp::new(args.clone(), Instant::now(), None);
+    // Rearrange: move the Bin tab into the Timeline's tab group.
+    let bin = a.dock.find_tab_from(|t| *t == ui_egui::Tab::Bin).unwrap();
+    let removed = a.dock.remove_tab(bin).unwrap();
+    let tl = a
+        .dock
+        .find_tab_from(|t| *t == ui_egui::Tab::Timeline)
+        .unwrap();
+    a.dock[tl.surface][tl.node].append_tab(removed);
+    let tabs = |a: &SpikeApp| {
+        a.dock
+            .iter_all_tabs()
+            .map(|(path, t)| (path.node.0, *t))
+            .collect::<Vec<_>>()
+    };
+    let before = tabs(&a);
+    a.save_state();
+    let b = SpikeApp::new(args, Instant::now(), None);
+    assert_eq!(tabs(&b), before);
+    let default: Vec<_> = ui_egui::default_layout()
+        .iter_all_tabs()
+        .map(|(p, t)| (p.node.0, *t))
+        .collect();
+    assert_ne!(
+        tabs(&b),
+        default,
+        "the restored layout is the rearranged one, not the default"
+    );
+}

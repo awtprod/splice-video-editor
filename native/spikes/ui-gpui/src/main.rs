@@ -10,6 +10,7 @@ fn main() {
         gpui_component::init(cx);
         gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
         let bench = args.bench.is_some();
+        let detach = args.detach_viewer;
         let opts = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(gpui::Bounds::centered(
                 None,
@@ -35,6 +36,16 @@ fn main() {
             })
             .expect("open window");
         let _ = window.update(cx, |_, window, _| window.activate_window());
+        if detach {
+            let _ = window.update(cx, |root, window, cx| {
+                let ws = root
+                    .view()
+                    .clone()
+                    .downcast::<Workspace>()
+                    .expect("workspace root");
+                ws.update(cx, |ws, cx| ws.toggle_detached_viewer(window, cx));
+            });
+        }
         cx.on_app_quit(|_| async {}).detach();
     });
 }

@@ -113,6 +113,7 @@ pub struct SpikeApp {
     viewer_frames: u64,
     pub state_dir: PathBuf,
     focus_note_next: u8,
+    saved_layout: Option<String>,
 }
 
 const NOTE_ID: &str = "note-field";
@@ -140,9 +141,9 @@ impl SpikeApp {
         // Restore the layout and keymap unless benchmarking (a benchmark always uses the default).
         let restore = driver.is_none();
         let dock = restore
-            .then(|| std::fs::read_to_string(state_dir.join("egui-layout.json")).ok())
+            .then(|| std::fs::read_to_string(state_dir.join("egui-layout.ron")).ok())
             .flatten()
-            .and_then(|t| serde_json::from_str(&t).ok())
+            .and_then(|t| ron::from_str(&t).ok())
             .unwrap_or_else(default_layout);
         let keymap_text = restore
             .then(|| std::fs::read_to_string(state_dir.join("keymap.txt")).ok())
@@ -165,7 +166,7 @@ impl SpikeApp {
             rename: String::new(),
             note: String::new(),
             viewer: render_state.map(Viewer::new),
-            detached_open: Arc::new(AtomicBool::new(false)),
+            detached_open: Arc::new(AtomicBool::new(args.detach_viewer)),
             driver,
             args,
             started,
@@ -174,6 +175,7 @@ impl SpikeApp {
             viewer_frames: 0,
             state_dir,
             focus_note_next: 0,
+            saved_layout: None,
         }
     }
 
@@ -189,12 +191,15 @@ impl SpikeApp {
         self.focus_note_next = 2;
     }
 
-    pub fn save_state(&self) {
+    pub fn save_state(&mut self) {
         if self.driver.is_some() {
             return;
         }
-        if let Ok(t) = serde_json::to_string_pretty(&self.dock) {
-            let _ = std::fs::write(self.state_dir.join("egui-layout.json"), t);
+        if let Ok(t) = ron::to_string(&self.dock)
+            && self.saved_layout.as_deref() != Some(t.as_str())
+        {
+            let _ = std::fs::write(self.state_dir.join("egui-layout.ron"), &t);
+            self.saved_layout = Some(t);
         }
         let _ = std::fs::write(self.state_dir.join("keymap.txt"), self.keymap.to_text());
     }
@@ -450,6 +455,10 @@ impl SpikeApp {
             .show_inside(ui, &mut Tabs { app: self });
         self.dock = dock;
 
+        // Dock edits end with a pointer release: save the layout then (and on exit).
+        if ctx.input(|i| i.pointer.any_released()) {
+            self.save_state();
+        }
         self.detached_viewer(&ctx);
         self.schedule_bench_redraw(&ctx);
     }
