@@ -365,6 +365,36 @@ class LauncherServerMode(unittest.TestCase):
             process.stdout.close()
             process.stderr.close()
 
+    def test_a_relaunch_request_on_the_pipe_prints_a_new_link_and_keeps_serving(self):
+        """The desktop window recovers from a renderer crash with a new one-time link from the same
+        server (desktop/windows/main.cjs): "relaunch" on the launcher pipe prints it on stdout."""
+        port = _free_port()
+        process = subprocess.Popen([sys.executable, '-B', str(ROOT / 'server.py'), '--port', str(port), '--exit-with-stdin'],
+                                   cwd=ROOT, env=self.env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, text=True)
+        try:
+            link = rf'^http://127\.0\.0\.1:{port}/\?launch=[A-Za-z0-9_-]{{20,}}$'
+            first = process.stdout.readline().strip()
+            self.assertRegex(first, link)
+            for _ in range(2):
+                process.stdin.write('relaunch\n')
+                process.stdin.flush()
+                again = process.stdout.readline().strip()
+                self.assertRegex(again, link)
+                self.assertNotEqual(again, first)
+                first = again
+            self.assertIsNone(process.poll(), 'the server stopped on a relaunch request')
+            process.stdin.write('anything else\n')
+            process.stdin.flush()
+            process.stdin.close()
+            self.assertEqual(process.wait(timeout=20), 0)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+            process.stdout.close()
+            process.stderr.close()
+
     def test_port_in_use_is_a_message(self):
         # Also when the program on the port set SO_REUSEADDR, which on Windows would let a
         # second SO_REUSEADDR socket (Splice's, before SO_EXCLUSIVEADDRUSE) bind beside it.
@@ -487,8 +517,26 @@ class NoConsoleWindows(unittest.TestCase):
                 getattr(splice_platform, name)(['ffmpeg', '-version'], timeout=3)
                 getattr(splice_platform, name)(['ffmpeg'], creationflags=0x200)
                 self.assertEqual(call.call_args_list[0].args, (['ffmpeg', '-version'],))
-                self.assertEqual(call.call_args_list[0].kwargs, {'timeout': 3, 'creationflags': self.CREATE_NO_WINDOW})
+                options = dict(call.call_args_list[0].kwargs)
+                preexec = options.pop('preexec_fn', None)
+                self.assertEqual(options, {'timeout': 3, 'creationflags': self.CREATE_NO_WINDOW})
+                # Linux: the child dies with its parent (PR_SET_PDEATHSIG); nowhere else a preexec_fn.
+                self.assertEqual(preexec is not None, sys.platform.startswith('linux'))
                 self.assertEqual(call.call_args_list[1].kwargs['creationflags'], self.CREATE_NO_WINDOW | 0x200)
+
+    def test_a_caller_cannot_replace_the_parent_death_signal(self):
+        # A preexec_fn of the caller's would silently replace die_with_parent's (or hide one from
+        # it), however it is passed: as a keyword or in an options dict.
+        options = {'preexec_fn': os.getpid}
+        for name, target in (('run', 'run'), ('popen', 'Popen'), ('check_output', 'check_output')):
+            with self.subTest(name), mock.patch.object(splice_platform.subprocess, target) as call:
+                with self.assertRaisesRegex(TypeError, 'preexec_fn'):
+                    getattr(splice_platform, name)(['ffmpeg'], **options)
+                with self.assertRaisesRegex(TypeError, 'preexec_fn'):
+                    getattr(splice_platform, name)(['ffmpeg'], outlive_parent=True, preexec_fn=None)
+                with self.assertRaisesRegex(TypeError, 'outlive_parent'):
+                    getattr(splice_platform, name)(['ffmpeg'], outlive_parent=1)
+                call.assert_not_called()
 
     def test_posix_gets_no_flags(self):
         self.assertEqual(splice_platform.HIDE_CONSOLE, getattr(subprocess, 'CREATE_NO_WINDOW', 0))
@@ -515,6 +563,104 @@ class NoConsoleWindows(unittest.TestCase):
         for module in ('render_movie.py', 'raw_decode.py', 'delivery.py', 'audio_loudness.py', 'resolve/media.py',
                        'interchange/media.py', 'media_exec.py', 'runtime_check.py'):
             self.assertRegex((ROOT / module).read_text(encoding='utf-8'), r'splice_platform\.(run|popen|check_output)\(')
+
+
+class ChildrenDieWithTheServer(unittest.TestCase):
+    """Every child process dies with the process that started it (splice_platform: PR_SET_PDEATHSIG
+    on Linux, the kill-on-close job object on Windows) unless its call site opts out, with a reason."""
+
+    def test_only_marked_children_may_outlive_their_parent(self):
+        marked, overridden, hidden = [], [], []
+        for relative in _shipped_python():
+            if relative == Path('splice_platform.py'):
+                continue
+            lines = (ROOT / relative).read_text(encoding='utf-8').splitlines()
+            tree = ast.parse('\n'.join(lines))
+            vetted = set()  # the outlive_parent keywords of splice_platform calls, given as a literal
+            for node in ast.walk(tree):
+                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and
+                        node.func.attr in ('run', 'popen', 'check_output') and isinstance(node.func.value, ast.Name) and
+                        node.func.value.id == 'splice_platform'):
+                    continue
+                keywords = {keyword.arg: keyword.value for keyword in node.keywords}
+                if 'preexec_fn' in keywords:
+                    overridden.append(f'{relative}:{node.lineno}')
+                outlive = keywords.get('outlive_parent')
+                if isinstance(outlive, ast.Constant) and outlive.value in (True, False) and type(outlive.value) is bool:
+                    vetted.add(id(outlive))
+                    if outlive.value:
+                        above = lines[max(0, node.lineno - 4):node.lineno - 1]
+                        marked.append((str(relative.as_posix()), any(line.strip().startswith('#') for line in above)))
+            # Any other way of saying outlive_parent (a variable or an expression as its value, a
+            # keyword of another call, a key of an options dict passed with **) would let a child
+            # outlive Splice without a reviewed, commented call site.
+            for node in ast.walk(tree):
+                if isinstance(node, ast.keyword) and node.arg == 'outlive_parent' and id(node.value) not in vetted:
+                    hidden.append(f'{relative}:{node.value.lineno} outlive_parent={ast.unparse(node.value)}')
+                elif isinstance(node, ast.Constant) and node.value in ('outlive_parent', 'preexec_fn'):
+                    hidden.append(f'{relative}:{node.lineno} {node.value!r}')
+                elif isinstance(node, ast.Name) and node.id == 'outlive_parent':
+                    hidden.append(f'{relative}:{node.lineno} {node.id}')
+        self.assertEqual(overridden, [], 'a preexec_fn replaces the die-with-parent one; do not pass it')
+        self.assertEqual(hidden, [], 'pass outlive_parent to splice_platform only as a literal True or False keyword')
+        self.assertEqual(sorted(name for name, _ in marked), ['render_queue.py', 'splice_app.py'],
+                         'a new child that outlives Splice: say why in a comment and list it here')
+        self.assertEqual([name for name, commented in marked if not commented], [], 'explain why it may outlive Splice')
+
+    def test_the_server_and_its_launcher_put_themselves_in_a_kill_on_close_job(self):
+        for module in ('server.py', 'splice_app.py', 'proxy_worker.py'):
+            self.assertIn('splice_platform.kill_tree_on_exit()', (ROOT / module).read_text(encoding='utf-8'), module)
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'PR_SET_PDEATHSIG')
+    def test_a_child_dies_with_a_killed_parent_on_linux(self):
+        script = ('import splice_platform, subprocess, sys, time\n'
+                  'child = splice_platform.popen([sys.executable, "-c", "import time; time.sleep(120)"])\n'
+                  'free = splice_platform.popen([sys.executable, "-c", "import time; time.sleep(120)"], outlive_parent=True)\n'
+                  'print(child.pid, free.pid, flush=True)\n'
+                  'time.sleep(120)\n')
+        parent = subprocess.Popen([sys.executable, '-c', script], cwd=ROOT, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: parent.poll() is None and parent.kill())
+        child, free = map(int, parent.stdout.readline().split())
+        self.addCleanup(_kill_pid, free)
+        self.addCleanup(_kill_pid, child)
+        parent.kill()
+        parent.wait(10)
+        parent.stdout.close()
+        end = time.monotonic() + 5
+        while _alive(child) and time.monotonic() < end:
+            time.sleep(.05)
+        self.assertFalse(_alive(child), 'a child outlived its killed parent')
+        self.assertTrue(_alive(free), 'an outlive_parent child was killed with its parent')
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows job objects')
+    def test_a_child_dies_with_a_killed_parent_on_windows_unless_it_may_outlive_it(self):
+        # "broke" says whether the outlive_parent child left the job: an outer job this test runs in
+        # (a CI runner's) may forbid breaking away, and then Splice's helper keeps it in (popen).
+        script = ('import ctypes, splice_platform, subprocess, sys, time\n'
+                  'print(splice_platform.kill_tree_on_exit(), flush=True)\n'
+                  'child = splice_platform.popen([sys.executable, "-c", "import time; time.sleep(120)"])\n'
+                  'free = splice_platform.popen([sys.executable, "-c", "import time; time.sleep(120)"], outlive_parent=True)\n'
+                  'inside = ctypes.c_int()\n'
+                  'ctypes.windll.kernel32.IsProcessInJob(ctypes.c_void_p(int(free._handle)), '
+                  'ctypes.c_void_p(splice_platform._job), ctypes.byref(inside))\n'
+                  'print(child.pid, free.pid, int(not inside.value), flush=True)\n'
+                  'time.sleep(120)\n')
+        parent = subprocess.Popen([sys.executable, '-c', script], cwd=ROOT, stdout=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: parent.poll() is None and parent.kill())
+        self.assertEqual(parent.stdout.readline().strip(), 'True')
+        child, free, broke = map(int, parent.stdout.readline().split())
+        self.addCleanup(_kill_pid, free)
+        self.addCleanup(_kill_pid, child)
+        parent.kill()  # TerminateProcess
+        parent.wait(10)
+        parent.stdout.close()
+        end = time.monotonic() + 10
+        while _alive(child) and time.monotonic() < end:
+            time.sleep(.05)
+        self.assertFalse(_alive(child), 'a child outlived its killed parent')
+        if not broke:
+            self.skipTest('an outer job forbids breaking away here; the outlive_parent child stayed in the job')
+        self.assertTrue(_alive(free), 'an outlive_parent child (a file manager, the browser) was killed with Splice')
 
 
 class BundledFFmpegOnly(unittest.TestCase):
@@ -734,7 +880,8 @@ class ProxyQueueProcesses(unittest.TestCase):
         folder = Path(tempfile.mkdtemp(prefix='splice-proxy-queue-'))
         self.addCleanup(shutil.rmtree, folder, True)
         staging = types.SimpleNamespace(path=folder, remove=mock.Mock(return_value=True))
-        plan = dict(target=folder / 'edit.mp4', free_needed=0, command=lambda out, progress: ['ffmpeg', str(out)], info={'duration': 1})
+        plan = dict(target=folder / 'edit.mp4', free_needed=0, command=lambda out, progress: ['ffmpeg', str(out)], info={'duration': 1},
+                    raw=None)
         started = []
 
         def popen(command, **options):
@@ -762,8 +909,9 @@ class ProxyQueueProcesses(unittest.TestCase):
         job = json.dumps({'kind': 'ffmpeg', 'command': [sys.executable, '-c', 'import time; time.sleep(120)']})
         server = subprocess.Popen([sys.executable, '-c', (
             'import json, os, subprocess, sys, time\n'
+            'import splice_platform\n'
             'options = dict(creationflags=0x4200) if os.name == "nt" else dict(start_new_session=True)\n'
-            'worker = subprocess.Popen([sys.executable, "-u", "proxy_worker.py", str(os.getpid()), sys.argv[1]], '
+            'worker = splice_platform.popen([sys.executable, "-u", "proxy_worker.py", str(os.getpid()), sys.argv[1]], '
             'stdout=subprocess.DEVNULL, **options)\n'
             'print(worker.pid, flush=True)\n'
             'time.sleep(2)\n'), job], cwd=ROOT, stdout=subprocess.PIPE, text=True)
@@ -780,18 +928,33 @@ class ProxyQueueProcesses(unittest.TestCase):
                 time.sleep(.1)
             self.assertFalse(export_jobs._group_running(worker), 'the encoder outlived its server')
 
-    # A stand-in encoder that reports progress as fast as it can and records its process id.
-    CHATTY = ('import os, sys, time\n'
-              'open(sys.argv[1], "w").write(str(os.getpid()))\n'
+    # A stand-in encoder that reports progress as fast as it can and, like real FFmpeg, does not
+    # stop when that pipe breaks: it ignores SIGPIPE and write errors and keeps encoding, so only
+    # a kill ends it. It also starts a helper process (in its process group, without a parent-death
+    # signal), so a test can tell the worker's group kill from the encoder's own PR_SET_PDEATHSIG:
+    # only the group kill ends the helper too. It records "<its pid> <helper pid>".
+    CHATTY = ('import os, signal, subprocess, sys, time\n'
+              'if hasattr(signal, "SIGPIPE"):\n'
+              '    signal.signal(signal.SIGPIPE, signal.SIG_IGN)\n'
+              'helper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])\n'
+              'open(sys.argv[1], "w").write(f"{os.getpid()} {helper.pid}")\n'
               'while True:\n'
-              '    print("out_time_us=1000", flush=True)\n'
+              '    try:\n'
+              '        print("out_time_us=1000", flush=True)\n'
+              '    except (OSError, ValueError):\n'
+              '        pass\n'
               '    time.sleep(.002)\n')
 
     def _encoder_pid(self, record):
+        """The stand-in encoder's pid and its helper's (killed by exact pid when the test ends)."""
         end = time.monotonic() + 20
         while time.monotonic() < end:
-            if record.is_file() and record.read_text().strip():
-                return int(record.read_text())
+            text = record.read_text().split() if record.is_file() else []
+            if len(text) == 2:
+                encoder, helper = map(int, text)
+                self.addCleanup(_kill_pid, helper)
+                self.addCleanup(_kill_pid, encoder)
+                return encoder, helper
             time.sleep(.05)
         self.fail('the stand-in encoder did not start')
 
@@ -810,10 +973,14 @@ class ProxyQueueProcesses(unittest.TestCase):
         self.addCleanup(shutil.rmtree, folder, True)
         record = folder / 'encoder.pid'
         job = json.dumps({'kind': 'ffmpeg', 'command': [sys.executable, '-c', self.CHATTY, str(record)]})
+        # The stand-in server starts the worker as the queue does (proxy_jobs.ProxyQueue._launch):
+        # through splice_platform.popen, so on Linux with its parent-death signal, and from a
+        # thread that lives as long as the server.
         server = subprocess.Popen([sys.executable, '-c', (
             'import os, subprocess, sys, time\n'
+            'import splice_platform\n'
             'options = dict(creationflags=0x4200) if os.name == "nt" else dict(start_new_session=True)\n'
-            'worker = subprocess.Popen([sys.executable, "-u", "proxy_worker.py", str(os.getpid()), sys.argv[1]], '
+            'worker = splice_platform.popen([sys.executable, "-u", "proxy_worker.py", str(os.getpid()), sys.argv[1]], '
             'stdout=subprocess.PIPE, stderr=open(sys.argv[2], "wb"), **options)\n'
             'print(worker.pid, flush=True)\n'
             'for line in worker.stdout:\n'
@@ -824,13 +991,16 @@ class ProxyQueueProcesses(unittest.TestCase):
         self.addCleanup(lambda: server.poll() is None and server.kill())
         worker = int(server.stdout.readline())
         self.assertEqual(server.stdout.readline().strip(), 'reading')
-        encoder = self._encoder_pid(record)
+        encoder, helper = self._encoder_pid(record)
         self.assertTrue(_alive(encoder))
         server.kill()  # SIGKILL / TerminateProcess: the stand-in server dies without a word
         server.wait(10)
         server.stdout.close()
         self._wait_gone(encoder, 'the encoder outlived a killed server', 5)
         self._wait_gone(worker, 'the worker outlived a killed server', 5)
+        # The worker killed everything it started (its group), not only died: the encoder's helper,
+        # which no parent-death signal reaches, is gone too.
+        self._wait_gone(helper, 'the worker died without killing what it started', 5)
         errors = (folder / 'worker.err').read_text(errors='replace')
         self.assertNotIn('Traceback', errors, 'the worker crashed instead of stopping its encoder')
 
@@ -848,7 +1018,7 @@ class ProxyQueueProcesses(unittest.TestCase):
         self.addCleanup(lambda: worker.poll() is None and worker.kill())
         drain = threading.Thread(target=lambda: worker.stdout.read(), daemon=True)
         drain.start()
-        encoder = self._encoder_pid(record)
+        encoder, _ = self._encoder_pid(record)
         self.assertTrue(_alive(encoder))
         worker.kill()  # the worker alone, not its group or tree
         worker.wait(10)

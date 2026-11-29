@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 
 from media_proxy import browser_playback  # noqa: E402
+import raw_fixtures  # noqa: E402
 from test_media_server import ServerProcess  # noqa: E402
 
 POSIX = os.name == 'posix' and Path('/proc').is_dir()
@@ -438,6 +439,286 @@ class IngestQueue(unittest.TestCase):
         self.assertEqual(self.jobs(server)[entry['src']]['state'], 'running', 'the proxy was still building')
         server.json('POST', '/api/ingest/cancel', {'all': True})
 
+
+
+# A camera RAW decoder speaking Splice's CLI contract (raw_fixtures.write_mock_raw_cli), slowed to
+# `delay` seconds a frame. Like a vendor decoder it ignores SIGPIPE and write errors and keeps
+# going, so only a kill stops it. It logs its settings and records its pid.
+SLOW_DECODER = r"""#!{python}
+import argparse, json, os, signal, struct, sys, time
+signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+parser = argparse.ArgumentParser()
+for name in ('--input', '--pix-fmt', '--decode-using', '--colorspace', '--gamma', '--quality', '--output'):
+    parser.add_argument(name)
+for name in ('--width', '--height', '--start-frame', '--frames', '--iso', '--kelvin', '--highlight-recovery'):
+    parser.add_argument(name, type=int, default=0)
+for name in ('--exposure', '--tint'):
+    parser.add_argument(name, type=float, default=0.0)
+args = parser.parse_args()
+folder = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(folder, 'decoder-%d.json' % os.getpid()), 'w') as log:
+    json.dump(vars(args), log)
+delay = float(open(os.path.join(folder, 'delay')).read())
+level = max(0, min(65535, int(16384 * 2 ** args.exposure)))
+frame = struct.pack('<HHH', level, level, level) * (args.width * args.height)
+for index in range(args.frames):
+    try:
+        sys.stdout.buffer.write(frame)
+        sys.stdout.buffer.flush()
+    except OSError:
+        pass
+    time.sleep(delay)
+"""
+
+
+def processes_mentioning(text):
+    """Live processes whose command line mentions ``text``: pid -> (command, nice)."""
+    needle = os.fsencode(str(text))
+    found = {}
+    for entry in Path('/proc').iterdir():
+        if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            continue
+        try:
+            command = (entry / 'cmdline').read_bytes()
+            fields = (entry / 'stat').read_text().rsplit(')', 1)[1].split()
+        except OSError:
+            continue
+        if needle in command and fields[0] not in 'ZX':
+            # The whole command line: callers look for arguments that a long TMPDIR pushes far along it.
+            found[int(entry.name)] = (command.replace(b'\0', b' ').decode(errors='replace'), int(fields[16]))
+    return found
+
+
+@unittest.skipUnless(FFMPEG and FFPROBE and POSIX, 'FFmpeg, ffprobe, process groups and /proc')
+class RawIngestQueue(unittest.TestCase):
+    """Camera RAW proxies are decoded by the background queue, never while linking: in parallel at
+    low priority, with progress, cancel, retry, resume after a restart, and a fresh proxy (the
+    stale one cancelled) when a clip's RAW settings change."""
+
+    def setUp(self):
+        self.temp = Path(tempfile.mkdtemp(prefix='splice-raw-ingest-'))
+        self.addCleanup(shutil.rmtree, self.temp, True)
+        self.data = self.temp / 'data'
+        self.card = self.temp / 'card'
+        self.card.mkdir()
+        self.tools = self.temp / 'decoder'
+        self.tools.mkdir()
+        self.decoder = self.tools / 'splice-braw-decode'
+        self.decoder.write_text(SLOW_DECODER.replace('{python}', sys.executable))
+        self.decoder.chmod(0o755)
+        self.delay(0)
+        self.servers = []
+
+    def tearDown(self):
+        for server in self.servers:
+            server.close()
+        left = processes_mentioning(self.temp)
+        for pid in left:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        self.assertEqual(left, {}, 'a RAW decoder or encoder outlived its test')
+
+    def delay(self, seconds):
+        (self.tools / 'delay').write_text(str(seconds))
+
+    def start(self):
+        server = ServerProcess(self.data)
+        self.servers.append(server)
+        status, data = server.json('POST', '/api/raw/settings', {'paths': {'braw': str(self.decoder)}})
+        self.assertEqual(status, 200, data)
+        return server
+
+    def braw(self, name, seconds=0.5):
+        return raw_fixtures.write_synthetic_braw(self.card / name, width=64, height=36, fps=24, duration=seconds,
+                                                 with_audio=False, with_sidecar=False)
+
+    def link(self, server, paths):
+        status, data = server.json('POST', '/api/media/link', {'paths': [str(p) for p in paths], 'describe': True})
+        self.assertEqual(status, 200, data)
+        for entry in data['files']:
+            self.assertNotIn('error', entry)
+        return data['files']
+
+    def enqueue(self, server, sources):
+        status, data = server.json('POST', '/api/ingest/enqueue', {'sources': sources})
+        self.assertEqual(status, 200, data)
+        return data['jobs']
+
+    def job(self, server, identifier):
+        status, data = server.json('GET', '/api/ingest/jobs')
+        self.assertEqual(status, 200, data)
+        return next((job for job in data['jobs'] if job['id'] == identifier), None)
+
+    def wait(self, server, identifier, predicate, timeout=60, message='the job did not get there'):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            job = self.job(server, identifier)
+            if job and predicate(job):
+                return job
+            time.sleep(.1)
+        self.fail(f'{message}: {job}')
+
+    def decoders(self):
+        return {pid: entry for pid, entry in processes_mentioning(self.decoder).items() if '--input' in entry[0]}
+
+    def encoders(self):
+        return {pid: entry for pid, entry in processes_mentioning(self.data / 'media').items()
+                if 'ffmpeg' in entry[0].split(' ', 1)[0]}
+
+    def logged_exposures(self):
+        return sorted(json.loads(path.read_text())['exposure'] for path in self.tools.glob('decoder-*.json'))
+
+    def test_linking_raw_is_metadata_only_and_the_queue_decodes_in_parallel_at_low_priority(self):
+        first = self.braw('A001_C001.braw', 4)
+        paths = [first] + [self.card / f'A001_C{n:03}.braw' for n in range(2, 31)]
+        for path in paths[1:]:
+            shutil.copy(first, path)
+        server = self.start()
+        started = time.monotonic()
+        files = self.link(server, paths)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 2.0, f'linking 30 RAW clips took {elapsed:.2f} s')
+        for entry in files:
+            self.assertTrue(entry['info']['raw'])
+            self.assertTrue(entry['info']['proxyRecommended'])
+        self.assertEqual(list(self.tools.glob('decoder-*.json')), [], 'linking ran the RAW decoder')
+        media = self.data / 'media'
+        self.assertEqual([p.name for p in media.iterdir() if p.is_dir()] if media.is_dir() else [], [],
+                         'linking built a proxy')
+        print(f'\nlinked and probed 30 RAW clips in {elapsed:.2f} s', file=sys.stderr)
+        # The queue decodes them: three at once, at low priority, with progress.
+        self.delay(0.05)
+        server.json('POST', '/api/ingest/settings', {'concurrency': 3})
+        jobs = self.enqueue(server, [entry['src'] for entry in files[:4]])
+        self.assertEqual({job['state'] for job in jobs}, {'queued'})
+        self.assertTrue(all(job['raw'] and not job['preview'] for job in jobs), jobs)
+        end = time.monotonic() + 20
+        while len(self.decoders()) < 3 and time.monotonic() < end:
+            time.sleep(.05)
+        decoders = self.decoders()
+        self.assertEqual(len(decoders), 3, decoders)
+        self.assertTrue(all(nice >= 10 for _, nice in decoders.values()), f'decoders must run at low priority: {decoders}')
+        self.wait(server, jobs[0]['id'], lambda job: job['state'] == 'running' and 0 < job['progress'] < 1, 30,
+                  'progress is reported')
+        for job in jobs:
+            done = self.wait(server, job['id'], lambda job: job['state'] == 'ready', 60)
+            self.assertRegex(done['result'], r'^/media/[a-f0-9]{32}/edit\.mp4$')
+            status, _, _ = server.request('HEAD', done['result'], element=True)
+            self.assertEqual(status, 200)
+        self.assertEqual(self.encoders(), {})
+        self.assertFalse(any(media.glob('.ingest-*')))
+
+    def test_cancel_stops_the_decoder_and_its_encoder_and_retry_builds_it(self):
+        path = self.braw('B001_C001.braw', 20)
+        server = self.start()
+        src = self.link(server, [path])[0]['src']
+        self.delay(0.05)
+        job, = self.enqueue(server, [src])
+        self.wait(server, job['id'], lambda job: job['state'] == 'running' and job['progress'] > 0.01, 30)
+        self.assertTrue(self.decoders())
+        self.assertTrue(self.encoders())
+        status, data = server.json('POST', '/api/ingest/cancel', {'ids': [job['id']]})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(next(j for j in data['jobs'] if j['id'] == job['id'])['state'], 'cancelled')
+        # The reply comes once the decoder, its encoder and the staging folder are gone.
+        self.assertEqual(self.decoders(), {})
+        self.assertEqual(self.encoders(), {})
+        self.assertFalse(any((self.data / 'media').glob('.ingest-*')))
+        self.delay(0)
+        server.json('POST', '/api/ingest/retry', {'ids': [job['id']]})
+        self.wait(server, job['id'], lambda job: job['state'] == 'ready', 60)
+
+    def test_cancel_stops_a_vendor_tool_and_everything_it_started(self):
+        """REDline-style tools write frames to files and are run to completion (raw_decode._run_tool).
+        In the queue they stay in the worker's process group, so cancel kills what they started too
+        (here a helper process of the tool), not only the tool."""
+        clip = raw_fixtures.write_synthetic_r3d(self.card / 'E001_C001.r3d', width=64, height=36, frames=240)
+        tool = self.tools / 'REDline'
+        tool.write_text(f"""#!{sys.executable}
+import os, subprocess, sys, time
+helper = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)', {str(self.tools)!r}])
+open({str(self.tools / 'helper.pid')!r}, 'w').write(str(helper.pid))
+time.sleep(300)
+""")
+        tool.chmod(0o755)
+        server = self.start()
+        status, data = server.json('POST', '/api/raw/settings', {'paths': {'r3d': str(tool)}})
+        self.assertEqual(status, 200, data)
+        src = self.link(server, [clip])[0]['src']
+        job, = self.enqueue(server, [src])
+        record = self.tools / 'helper.pid'
+        end = time.monotonic() + 30
+        while not (record.is_file() and record.read_text()) and time.monotonic() < end:
+            time.sleep(.05)
+        helper = int(record.read_text())
+        self.assertIn(helper, processes_mentioning(self.tools))
+        status, data = server.json('POST', '/api/ingest/cancel', {'ids': [job['id']]})
+        self.assertEqual(next(j for j in data['jobs'] if j['id'] == job['id'])['state'], 'cancelled')
+        end = time.monotonic() + 5
+        while processes_mentioning(self.tools) and time.monotonic() < end:
+            time.sleep(.05)
+        self.assertEqual(processes_mentioning(self.tools), {}, 'the tool or its helper outlived the cancel')
+
+    def test_a_settings_change_queues_a_fresh_proxy_and_cancels_the_stale_one(self):
+        path = self.braw('C001_C001.braw', 20)
+        server = self.start()
+        src = self.link(server, [path])[0]['src']
+        self.delay(0.05)
+        first, = self.enqueue(server, [{'src': src, 'rawSettings': {'exposure': 1}}])
+        self.assertTrue(first['preview'])
+        self.assertEqual(first['rawSettings']['exposure'], 1)
+        self.wait(server, first['id'], lambda job: job['state'] == 'running' and job['progress'] > 0.01, 30)
+        stale = set(self.decoders())
+        self.assertEqual(len(stale), 1)
+        self.delay(0)
+        second, = self.enqueue(server, [{'src': src, 'rawSettings': {'exposure': 2}, 'replaces': [first['id']]}])
+        self.assertNotEqual(second['id'], first['id'])
+        # The stale decode is cancelled before the reply, its processes gone.
+        self.assertEqual(self.job(server, first['id'])['state'], 'cancelled')
+        self.assertFalse(stale & set(self.decoders()), 'the stale RAW decoder is still running')
+        done = self.wait(server, second['id'], lambda job: job['state'] == 'ready', 60)
+        self.assertEqual(self.logged_exposures(), [1.0, 2.0])
+        # A replaced id that is not a preview of this source (the default proxy, another source)
+        # is never cancelled.
+        self.delay(0.05)
+        default, = self.enqueue(server, [src])
+        self.assertFalse(default['preview'])
+        third, = self.enqueue(server, [{'src': src, 'rawSettings': {'exposure': 3}, 'replaces': [default['id'], 'f' * 32]}])
+        self.assertIn(self.job(server, default['id'])['state'], ('queued', 'running'))
+        # The editor cancels a settings job that newer settings replaced before its id came back
+        # (media-store.js) the same way: only clip-settings jobs, never the default proxy.
+        status, data = server.json('POST', '/api/ingest/cancel', {'ids': [default['id'], third['id']], 'superseded': True})
+        self.assertEqual(status, 200, data)
+        self.assertIn(self.job(server, default['id'])['state'], ('queued', 'running'))
+        self.assertEqual(self.job(server, third['id'])['state'], 'cancelled')
+        status, data = server.json('POST', '/api/ingest/cancel', {'all': True})
+        self.assertEqual(status, 200, data)
+        self.assertNotEqual(done['result'], None)
+
+    def test_a_raw_job_resumes_with_its_settings_after_the_server_is_killed(self):
+        path = self.braw('D001_C001.braw', 20)
+        server = self.start()
+        src = self.link(server, [path])[0]['src']
+        self.delay(0.05)
+        job, = self.enqueue(server, [{'src': src, 'rawSettings': {'exposure': 1.5}}])
+        self.wait(server, job['id'], lambda job: job['state'] == 'running' and job['progress'] > 0.01, 30)
+        server.process.send_signal(signal.SIGKILL)
+        server.process.wait(10)
+        end = time.monotonic() + 5
+        while (self.decoders() or self.encoders()) and time.monotonic() < end:
+            time.sleep(.05)
+        self.assertEqual(self.decoders(), {}, 'the RAW decoder outlived the killed server')
+        self.assertEqual(self.encoders(), {}, 'the RAW encoder outlived the killed server')
+        self.delay(0)
+        for old in self.tools.glob('decoder-*.json'):
+            old.unlink()
+        second = self.start()
+        done = self.wait(second, job['id'], lambda job: job['state'] == 'ready', 60)
+        self.assertEqual(done['rawSettings']['exposure'], 1.5)
+        self.assertEqual(self.logged_exposures(), [1.5])
+        self.assertFalse(any((self.data / 'media').glob('.ingest-*')))
 
 if __name__ == '__main__':
     unittest.main()

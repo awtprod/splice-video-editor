@@ -1429,17 +1429,32 @@ INTERMEDIATE_PICTURE = ('scale=out_color_matrix=bt709:out_range=tv,'
 
 
 class _Job:
-    """Cancellation and liveness hooks for a long decode (export or proxy)."""
+    """Cancellation, liveness and progress hooks for a long decode (export or proxy).
+    ``progress(fraction)`` hears how much of the output is written, where that is known."""
 
-    def __init__(self, cancelled=None, heartbeat=None):
+    def __init__(self, cancelled=None, heartbeat=None, progress=None):
         self.cancelled = cancelled
         self.heartbeat = heartbeat
+        self.progress = progress
 
     def tick(self):
         if self.cancelled is not None and self.cancelled.is_set():
             raise InterruptedError('Export cancelled')
         if self.heartbeat is not None:
             self.heartbeat()
+
+    def report(self, done: int, total: int):
+        if self.progress is not None and total > 0:
+            self.progress(min(1.0, max(0.0, done / total)))
+
+
+# Whether each decoder or encoder _run_tool starts gets a session (process group) of its own, which
+# it kills on cancel along with anything the tool started. proxy_worker.py and the export worker
+# (export_jobs.py) turn this off: there the whole worker is one process group, which is killed on
+# cancel and when the server dies, so the tools must stay in it (a tool in a session of its own
+# would escape that kill). In the server itself (a request) a tool's own children outlive a killed
+# server: see splice_platform.die_with_parent.
+TOOLS_IN_OWN_SESSION = True
 
 
 def _timescale(fps: Fraction) -> str:
@@ -1495,6 +1510,7 @@ def _ffmpeg_pipe_encode(frames_iter, width: int, height: int, fps: Fraction, out
             job.tick()
             proc.stdin.write(frame)
             written += 1
+            job.report(written, frame_total)
         proc.stdin.close()
         if written != frame_total:
             raise RawError(f'The RAW decoder delivered {written} of {frame_total} frames')
@@ -1843,11 +1859,14 @@ def _kill_tree(proc):
 
 def _run_tool(argv: list[str], job: _Job, label: str, timeout: float):
     """Run a decoder or encoder to completion while polling ``job``: a cancelled export kills the
-    tool and everything it started within about 0.1 s, and leaves no process behind."""
+    tool and everything it started within about 0.1 s, and leaves no process behind. The tool dies
+    with this thread (splice_platform), and its own children with its session (TOOLS_IN_OWN_SESSION)
+    or with the proxy worker's process group."""
+    own_session = os.name != 'nt' and TOOLS_IN_OWN_SESSION
     errors = tempfile.TemporaryFile()
     try:
         proc = splice_platform.popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=errors,
-                                     start_new_session=os.name != 'nt')
+                                     start_new_session=own_session)
     except OSError as error:
         errors.close()
         raise RawError(f'Could not start {label}: {error.strerror or error}') from None
@@ -1864,12 +1883,12 @@ def _run_tool(argv: list[str], job: _Job, label: str, timeout: float):
                 raise RawError(f'{label} did not finish within {int(timeout)} s')
     finally:
         if proc.poll() is None:
-            _kill_tree(proc)
+            _kill_tree(proc) if own_session else proc.kill()
         try:
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             pass
-        if os.name != 'nt':  # Anything the tool left running in its session goes too.
+        if own_session:  # Anything the tool left running in its session goes too.
             try:
                 os.killpg(proc.pid, 9)
             except (ProcessLookupError, PermissionError, OSError):
@@ -2121,8 +2140,10 @@ def _decoder_for(fmt: str):
 
 
 def decode_to_proxy(path, out_path, raw_settings: dict | None = None, *, info: dict | None = None,
-                    seek_optimized: bool = False, audio_stream: int | None = None):
-    """Decode a camera RAW source with ``raw_settings`` into a playable Rec.709 H.264 proxy."""
+                    seek_optimized: bool = False, audio_stream: int | None = None, heartbeat=None, progress=None):
+    """Decode a camera RAW source with ``raw_settings`` into a playable Rec.709 H.264 proxy.
+    ``heartbeat()`` is called while the decode makes progress and ``progress(fraction)`` with the
+    share of frames written (proxy_worker.py reports both to the background queue)."""
     path, out_path = Path(path), Path(out_path)
     info = info or probe_raw(path)
     settings = normalize_raw_settings(raw_settings, fmt=info['rawFormat'], defaults=info.get('rawDefaults'))
@@ -2130,7 +2151,7 @@ def decode_to_proxy(path, out_path, raw_settings: dict | None = None, *, info: d
     if decoder is None:
         return _generate_missing_decoder_proxy(path, out_path, info, audio_stream=audio_stream)
     decoder(path, out_path, settings, info, is_intermediate=False, seek_optimized=seek_optimized,
-            audio_stream=audio_stream)
+            audio_stream=audio_stream, job=_Job(None, heartbeat, progress))
 
 
 def decode_to_intermediate(path, out_path, raw_settings: dict | None = None, *, info: dict | None = None,

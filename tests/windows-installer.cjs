@@ -165,9 +165,148 @@ async function main() {
   try {
     assert.equal(await page.evaluate(() => Editor.get().project.clips.find(clip => clip.type === 'title').title), 'Splice on Windows')
     console.log('The installed app restored its edit after restarting.')
+    await crashAndRecover(app)
+  } catch (error) {
+    killTree(app)  // a recovery prompt or a stuck window would keep app.close() waiting
+    throw error
   } finally {
-    await app.close()
+    await Promise.race([app.close().catch(() => {}), new Promise(resolve => setTimeout(resolve, 20000))])
   }
+}
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+// Whether a process still runs. Signal 0 only checks (Windows: the process is open and has no exit
+// code yet), so a dead renderer whose handle Chromium still holds counts as gone.
+const running = pid => { try { process.kill(pid, 0); return true } catch { return false } }
+
+function killTree(app) {
+  const pid = app.process().pid
+  try {
+    if (windows) execFileSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', timeout: 10000 })
+    else app.process().kill('SIGKILL')
+  } catch {}
+}
+
+// The renderer's state as the main process sees it, and (Windows) as the OS does.
+async function rendererState(app, pid) {
+  const state = await app.evaluate(({ app: electronApp, BrowserWindow }) => {
+    const contents = BrowserWindow.getAllWindows()[0]?.webContents
+    return {
+      windows: BrowserWindow.getAllWindows().length,
+      url: contents?.getURL(), crashed: contents?.isCrashed(), loading: contents?.isLoading(),
+      pid: contents?.getOSProcessId(), frame: contents?.mainFrame?.osProcessId,
+      metrics: electronApp.getAppMetrics().map(({ pid, type, name }) => ({ pid, type, name })),
+      gone: globalThis.spliceTestGone || []
+    }
+  })
+  state.running = running(pid)
+  if (windows) {
+    try {
+      state.tasklist = execFileSync('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], { encoding: 'utf8', timeout: 10000 }).trim()
+    } catch (error) { state.tasklist = error.message }
+  }
+  return state
+}
+
+// A renderer crash: the window loads the editor again by itself, through a fresh one-time launch
+// link from the same server (main.cjs recoverWindow), with a working session and the edit
+// restored. Checked from the main process (Playwright's page stays dead after a crash).
+//
+// The crash must really happen before recovery is checked: the old renderer has exited, the window
+// had render-process-gone, and a new launch request reached the server.
+async function crashAndRecover(app) {
+  // The server's request log (main.cjs prints it under SPLICE_TEST_TRACE): launch requests after
+  // the crash come from recoverWindow, since the test never opens one.
+  let launchRequests = 0, counting = false, partial = ''
+  app.process().stderr.on('data', chunk => {
+    partial += chunk
+    const lines = partial.split('\n')
+    partial = lines.pop()
+    for (const line of lines) if (counting && line.includes('"GET /?launch=')) launchRequests++
+  })
+  // Wait for the page to settle: crashing mid-load says nothing about recovery, and a renderer
+  // that is being swapped for another is not the one the window ends up with.
+  let before, stableSince = 0
+  for (const deadline = Date.now() + 20000; Date.now() < deadline;) {
+    const now = await app.evaluate(({ BrowserWindow }) => {
+      const contents = BrowserWindow.getAllWindows()[0].webContents
+      return contents.isLoading() || contents.isCrashed() ? null : contents.getOSProcessId()
+    })
+    if (now && now === before) {
+      if (Date.now() - stableSince >= 1500) break
+    } else { before = now; stableSince = Date.now() }
+    await sleep(250)
+  }
+  assert.ok(before, 'the editor window never finished loading before the crash')
+  // Recorded in the main process when it happens: the reason, and when the old renderer stopped
+  // running (checked every 20 ms from that moment; a new renderer starts only after recoverWindow
+  // fetched its link, so a reused pid cannot be taken for the old one).
+  await app.evaluate(({ BrowserWindow }, pid) => {
+    globalThis.spliceTestGone = []
+    BrowserWindow.getAllWindows()[0].webContents.on('render-process-gone', (event, details) => {
+      const running = () => { try { process.kill(pid, 0); return true } catch { return false } }
+      const record = { reason: details.reason, exitCode: details.exitCode, oldPidRunning: running(), oldPidExitedAfterMs: null }
+      globalThis.spliceTestGone.push(record)
+      const start = Date.now()
+      const timer = setInterval(() => {
+        if (!running()) record.oldPidExitedAfterMs = Date.now() - start
+        if (record.oldPidExitedAfterMs !== null || Date.now() - start > 5000) clearInterval(timer)
+      }, 20)
+    })
+  }, before)
+  console.log('Before the crash:', JSON.stringify(await rendererState(app, before)))
+  counting = true
+
+  // The DevTools protocol's Page.crash, sent from the main process (the page cannot reach it): the
+  // renderer crashes itself, as a real crash does. (On Windows a kill by pid, taskkill and
+  // forcefullyCrashRenderer() end it just as surely; what used to fail was Chromium noticing.)
+  await app.evaluate(({ BrowserWindow }) => {
+    const { debugger: devtools } = BrowserWindow.getAllWindows()[0].webContents
+    if (!devtools.isAttached()) devtools.attach('1.3')
+    devtools.sendCommand('Page.crash').catch(() => {})
+  })
+  let gone = []
+  for (const deadline = Date.now() + 15000; !gone.length && Date.now() < deadline;) {
+    await sleep(100)
+    gone = await app.evaluate(() => globalThis.spliceTestGone)
+  }
+  if (!gone.length) {
+    const state = await rendererState(app, before)
+    console.error('15 s after Page.crash:', JSON.stringify(state))
+    assert.ok(state.running, `the renderer (pid ${before}) exited, but the window never had render-process-gone: ` +
+      'something still holds its end of the IPC pipe (an inherited handle in a process the launcher started?)')
+  }
+  assert.ok(gone.length, `Page.crash did not end the renderer (pid ${before})`)
+  assert.notEqual(gone[0].reason, 'clean-exit')
+  for (let i = 0; i < 60 && gone[0].oldPidExitedAfterMs === null; i++) {
+    await sleep(100)
+    gone = await app.evaluate(() => globalThis.spliceTestGone)
+  }
+  assert.notEqual(gone[0].oldPidExitedAfterMs, null, `the old renderer (pid ${before}) still ran 5 s after render-process-gone`)
+  let recovered = null, seen = null
+  for (const deadline = Date.now() + 45000; !recovered && Date.now() < deadline;) {
+    await sleep(250)
+    // Each probe is bounded: a script sent to a page that then navigates (the launch page goes on
+    // to /) never settles.
+    ;({ recovered, seen } = await app.evaluate(async ({ BrowserWindow }) => {
+      const contents = BrowserWindow.getAllWindows()[0]?.webContents
+      const seen = contents ? { url: contents.getURL(), crashed: contents.isCrashed(), loading: contents.isLoading(),
+                                pid: contents.getOSProcessId() } : null
+      if (!contents || seen.crashed || seen.loading || seen.url.includes('launch=')) return { recovered: null, seen }
+      const probe = contents.executeJavaScript(`(async () => {
+        if (!window.SpliceSession || !window.SpliceAuth || SpliceAuth.ready !== true) return null
+        await SpliceSession.ready
+        return { title: Editor.get().project.clips.find(clip => clip.type === 'title')?.title ?? null,
+                 api: (await fetch('/api/ingest/settings')).status, local: localStorage.getItem('splice-session') }
+      })()`).catch(() => null)
+      return { recovered: await Promise.race([probe, new Promise(resolve => setTimeout(() => resolve(null), 3000))]), seen }
+    }))
+  }
+  if (!recovered) console.error('The window after the renderer crash:', JSON.stringify(await rendererState(app, before)))
+  assert.deepEqual(recovered, { title: 'Splice on Windows', api: 200, local: null }, 'the window did not recover from a renderer crash')
+  assert.ok(launchRequests >= 1, 'no new launch request reached the server after the crash')
+  console.log(`${JSON.stringify(gone[0])}. The desktop window recovered from a renderer crash (old renderer ${before} gone, ` +
+    `now ${seen.pid}) through ${launchRequests} fresh launch link, with its session and edit.`)
 }
 
 // A decoder the user put on PATH is found, as GET /api/raw/decoders reports it, while every
@@ -208,3 +347,5 @@ async function decodersOnUserPath() {
 
 ;(process.argv[2] === '--user-path' ? decodersOnUserPath : main)()
   .catch(error => { console.error(error); process.exitCode = 1 })
+  // Nothing left open (a pipe of a killed app) may keep the step waiting for its timeout.
+  .finally(() => setTimeout(() => process.exit(), 2000).unref())

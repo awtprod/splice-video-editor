@@ -10,6 +10,8 @@ const windows = process.platform === 'win32'
 let editor
 let backend
 let shuttingDown = false
+// Lines the server prints after its first (the launch link): answers to "relaunch" requests.
+const launchWaiters = []
 
 // What the editor's own pages may use; everything else (camera, microphone, screen
 // capture, clipboard, geolocation, MIDI, HID, USB, ...) is refused, and nothing is
@@ -103,8 +105,18 @@ function startBackend() {
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => reject(new Error('The editor server did not start within 40 seconds.')), 40000)
     let startup = ''
+    let later = ''
     child.stdout.on('data', chunk => {
-      if (ready) return
+      if (ready) {
+        later += chunk
+        let end
+        while ((end = later.indexOf('\n')) >= 0) {
+          const line = later.slice(0, end).trim()
+          later = later.slice(end + 1)
+          launchWaiters.shift()?.(line)
+        }
+        return
+      }
       startup += chunk
       if (!startup.includes('\n')) return
       clearTimeout(timeout)
@@ -129,6 +141,7 @@ function startBackend() {
     child.once('exit', (code, signal) => {
       backend = null
       clearTimeout(timeout)
+      while (launchWaiters.length) launchWaiters.shift()(null)
       if (!ready) {
         reject(new Error(stderr.trim() || `The editor server exited (${code ?? signal}).`))
       } else if (!shuttingDown) {
@@ -139,9 +152,77 @@ function startBackend() {
   })
 }
 
+// A fresh one-time launch link from the running server (its "relaunch" request on the pipe that
+// also tells it to stop when this process ends). Null if the server is gone or does not answer.
+function freshLaunchLink() {
+  const child = backend
+  if (!child || !child.stdin.writable) return Promise.resolve(null)
+  return new Promise(resolve => {
+    const timer = setTimeout(() => finish(null), 10000)
+    function finish(line) {
+      clearTimeout(timer)
+      const index = launchWaiters.indexOf(finish)
+      if (index >= 0) launchWaiters.splice(index, 1)
+      let link
+      try { link = line && new URL(line) } catch { link = null }
+      resolve(link && link.origin === origin && link.pathname === '/' && link.searchParams.get('launch') ? link.href : null)
+    }
+    launchWaiters.push(finish)
+    child.stdin.write('relaunch\n')
+  })
+}
+
+// The window's page died (a renderer crash, the renderer killed, out of memory). The editor
+// server is still running, with the user's media, queue and exports: load the editor again in
+// the same window through a new one-time launch link (the page secret lived in the dead page's
+// sessionStorage). The editor restores the open project from its local recovery copy. If that
+// cannot be done, or the page keeps dying, say so and offer to restart Splice instead of
+// leaving a blank window with no menu.
+const crashes = []
+async function recoverWindow(win, details) {
+  if (shuttingDown || win.isDestroyed()) return
+  const now = Date.now()
+  crashes.push(now)
+  while (crashes.length && now - crashes[0] > 60000) crashes.shift()
+  const link = crashes.length <= 3 ? await freshLaunchLink() : null
+  if (win.isDestroyed()) return
+  console.error(`Splice: the window's page ended (${details.reason}, exit code ${details.exitCode}); ` +
+    (link ? 'loading the editor again through a fresh launch link.' : `not reloading it (crash ${crashes.length} in a minute, or no link).`))
+  if (link) {
+    try {
+      await win.loadURL(link)
+      return
+    } catch (error) {
+      console.error(`Splice could not reload its window: ${error.message}`)
+    }
+  }
+  const { response } = await dialog.showMessageBox(win, {
+    type: 'error',
+    title: 'Splice',
+    message: 'The Splice window stopped working.',
+    detail: `Its page ended (${details.reason}). Your media, proxies and exports are safe; the editor restores ` +
+      'your open project from its recovery copy when it opens again.',
+    buttons: ['Restart Splice', 'Quit'],
+    defaultId: 0,
+    cancelId: 1,
+    noLink: true
+  })
+  if (response === 0) app.relaunch()
+  app.quit()
+}
+
 if (!app.requestSingleInstanceLock()) {
   app.quit()
 } else {
+  // The server starts now, while this script first runs and before Electron is ready: Chromium has
+  // not started any child process yet. On Windows, Node starts a child with every inheritable
+  // handle of this process, and while Chromium starts its GPU, network, utility and renderer
+  // processes, the child's end of each one's IPC pipe is briefly inheritable. Started during
+  // that (as from app.whenReady), the server kept such a pipe end open for good, so when that
+  // process died its pipe never broke and Chromium never saw it go: a crashed window was never
+  // reported (no render-process-gone) and stayed blank.
+  const backendStarting = startBackend()
+  backendStarting.catch(() => {})  // reported below, once dialogs can be shown
   app.on('second-instance', () => {
     if (!editor) return
     if (editor.isMinimized()) editor.restore()
@@ -166,7 +247,7 @@ if (!app.requestSingleInstanceLock()) {
   })
   app.whenReady().then(async () => {
     guardPermissions(session.defaultSession)
-    const launch = await startBackend()
+    const launch = await backendStarting
     editor = new BrowserWindow({
       width: 1480,
       height: 960,
@@ -175,6 +256,10 @@ if (!app.requestSingleInstanceLock()) {
       webPreferences: { nodeIntegration: false, contextIsolation: true, sandbox: true }
     })
     editor.on('closed', () => { editor = null })
+    const win = editor
+    win.webContents.on('render-process-gone', (event, details) => {
+      if (details.reason !== 'clean-exit') recoverWindow(win, details)
+    })
     editor.removeMenu()
     editor.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
     for (const event of ['will-navigate', 'will-redirect']) {

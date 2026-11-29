@@ -29,6 +29,7 @@ def main():
         sys.exit("Splice needs a graphical Linux session. Run python3 server.py for browser access.")
     profile = data_directory(browser=True) / "browser"
     profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+    splice_platform.kill_tree_on_exit()  # Windows: what the in-process server starts ends with it.
     try:
         server = create_server(args.port)
     except OSError as error:
@@ -41,11 +42,13 @@ def main():
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
+            # The user's browser window: closing it is the user's, and Chromium may hand the window to
+            # a browser that is already running, which must not be killed with this launcher.
             return splice_platform.run([
                 browser, f"--app={launcher.as_uri()}",
                 f"--user-data-dir={profile}", "--no-first-run", "--disable-sync",
                 "--window-size=1480,960", *flags,
-            ], check=False).returncode
+            ], check=False, outlive_parent=True).returncode
         finally:
             launcher.unlink(missing_ok=True)
             server.shutdown()

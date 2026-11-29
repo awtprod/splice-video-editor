@@ -14,7 +14,8 @@ class OutputLimitError(ValueError):
 def run_bounded(cmd, *, timeout, max_output, check=False):
     """Like subprocess.run(capture_output=True) but never buffers more than
     ``max_output`` bytes of stdout (the child is killed instead) and keeps
-    only the last MAX_STDERR bytes of stderr."""
+    only the last MAX_STDERR bytes of stderr. The child dies with the calling thread, which waits
+    for it here (splice_platform.popen: a killed server leaves no FFmpeg behind)."""
     process = splice_platform.popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     output, errors = bytearray(), bytearray()
     expired = threading.Event()

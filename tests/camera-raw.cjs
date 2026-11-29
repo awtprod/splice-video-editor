@@ -256,6 +256,9 @@ async function main() {
     // the "Not in the file" line; a decoder that cannot take a setting has that control off.
     await linkInPlace(page, media.bareCard, 'B002_C001.braw');
     const bare = await page.waitForFunction(() => Editor.get().project.media.find(m => m.reel === 'B002')).then(h => h.jsonValue());
+    // The background queue builds its default proxy; swapping that in (ingest.js apply) redraws the
+    // Inspector, so the layout below is measured once it has.
+    await page.waitForFunction(id => !Editor.get().project.media.find(m => m.id === id)?.proxyPending, bare.id, {timeout: 60000});
     assert.deepEqual(bare.rawEstimated.filter(key => ['iso', 'kelvin', 'tint'].includes(key)), ['iso', 'kelvin', 'tint']);
     await page.evaluate(id => {
       Editor.editProject(project => project.clips.push({id: 'bare-1', mediaId: id, type: 'video', track: 1, start: 2,

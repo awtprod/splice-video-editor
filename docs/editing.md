@@ -22,7 +22,8 @@ This page covers the timeline: placing media, trimming, ripple, linked picture a
   - Each source in the Media panel shows its proxy's state and percentage, with **×** to cancel and **↻** to retry. **Proxies** above the bin lists the whole queue, with **Cancel all**, **Retry failed** and **Ingest concurrency** (how many proxies build at once; the default is a quarter of the CPU count, at most 4, and each uses its share of the cores).
   - Proxy encoders run at low priority (nice 10, or below-normal on Windows), so editing, playback and exports keep the CPU. A cancelled or stopped proxy leaves no FFmpeg process and no partial file. Proxies still queued or building when Splice stops resume when it starts again.
   - Exports always read the original media, never a proxy, and never wait for proxies.
-  - Camera RAW still decodes its proxy while it links ([Camera RAW](camera-raw.md)). Choose **Build seek proxy** in the source monitor for faster scrubbing and reverse playback of long-GOP footage.
+  - Camera RAW is proxied the same way: linking reads its metadata only, and the queue decodes its proxy ([Camera RAW](camera-raw.md)). Choose **Build seek proxy** in the source monitor for faster scrubbing and reverse playback of long-GOP footage.
+  - Nothing Splice starts outlives it: if the server is killed or crashes, every FFmpeg, decoder and worker it started ends with it (Linux and Windows; on macOS a proxy or export stops within a second, while a synchronous job such as a seek proxy or a stabilizer analysis finishes its run first).
 - Any format the installed FFmpeg can decode is accepted. Text files are refused. Camera RAW has its own page: [Camera RAW](camera-raw.md).
 - **File → Media cache…** shows the disk used by imported copies and proxies:
   - *Delete unused proxies* frees proxies that no project in this browser uses. They are rebuilt on demand.

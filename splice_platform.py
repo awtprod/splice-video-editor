@@ -11,12 +11,27 @@ import sys
 HIDE_CONSOLE = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
-# Every child process Splice starts (FFmpeg, ffprobe, taskkill, ...) goes through
-# these, so none opens a console window on Windows however the server itself was
-# started. tests/test_windows_installer.py fails if a shipped module calls
-# subprocess directly.
-def _no_console(options):
+# Every child process Splice starts (FFmpeg, ffprobe, RAW decoders, taskkill, ...) goes through
+# run/popen/check_output below, so none opens a console window on Windows however the server itself
+# was started, and none outlives the process that started it (see die_with_parent).
+# tests/test_windows_installer.py fails if a shipped module calls subprocess directly.
+CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+
+
+def _options(options, outlive_parent):
+    if "preexec_fn" in options:
+        # It would replace die_with_parent's (or run before an exec this module does not see).
+        raise TypeError("splice_platform sets preexec_fn itself; do not pass one")
+    if outlive_parent is not True and outlive_parent is not False:
+        raise TypeError("outlive_parent must be True or False")
     options["creationflags"] = options.get("creationflags", 0) | HIDE_CONSOLE
+    if outlive_parent:
+        if _job is not None:  # Windows: leave this process's kill-on-close job (kill_tree_on_exit).
+            options["creationflags"] |= CREATE_BREAKAWAY_FROM_JOB
+    else:
+        preexec = die_with_parent()
+        if preexec is not None:
+            options["preexec_fn"] = preexec
     return options
 
 
@@ -52,14 +67,27 @@ def _command(command):
     return command
 
 
-def run(command, **options):
-    """subprocess.run without a console window."""
-    return subprocess.run(_command(command), **_no_console(options))
+def run(command, *, outlive_parent=False, **options):
+    """subprocess.run without a console window. The child dies with this process (see
+    die_with_parent) unless ``outlive_parent``."""
+    return subprocess.run(_command(command), **_options(options, outlive_parent))
 
 
-def popen(command, **options):
-    """subprocess.Popen without a console window."""
-    return subprocess.Popen(_command(command), **_no_console(options))
+def popen(command, *, outlive_parent=False, **options):
+    """subprocess.Popen without a console window. The child dies with this process, and on Linux
+    with the thread that starts it, which must therefore be the one that waits for it (or live at
+    least as long as the child should). ``outlive_parent=True`` is for the few children that must
+    not: a file manager revealing an export, the user's browser."""
+    options = _options(options, outlive_parent)
+    try:
+        return subprocess.Popen(_command(command), **options)
+    except PermissionError:
+        # Windows refuses CREATE_BREAKAWAY_FROM_JOB when an outer job (one this process was started
+        # in) forbids it; such a child then stays in the jobs, as it would without this flag.
+        if not options.get("creationflags", 0) & CREATE_BREAKAWAY_FROM_JOB:
+            raise
+        options["creationflags"] &= ~CREATE_BREAKAWAY_FROM_JOB
+        return subprocess.Popen(_command(command), **options)
 
 
 def die_with_parent():
@@ -67,18 +95,46 @@ def die_with_parent():
     elsewhere). PR_SET_PDEATHSIG sends the child SIGKILL when its parent thread exits, however it
     exits (SIGKILL included), so a child that ignores SIGPIPE, like FFmpeg, cannot outlive it. The
     thread that starts the child must be the one that waits for it. If the parent is already gone
-    when the child runs, the child exits at once instead."""
+    when the child runs, the child exits at once instead.
+
+    run/popen/check_output apply it to every child unless told ``outlive_parent=True``.
+
+    It reaches only the child itself: the signal is not inherited by the child's own children (a
+    tool's helper, a wrapper script that does not exec). FFmpeg and ffprobe start none, but a
+    vendor tool may. So where Splice runs such tools it runs them in a worker that owns a process
+    group and kills that group when the server dies: the background proxy worker
+    (proxy_worker.py, which turns its own SIGKILL into a catchable signal, on_parent_death) and the
+    export worker (export_jobs.py). A tool the server runs itself, in a request (a synchronous
+    proxy, a RAW decode for a preview, a waveform, the stabilizer's analysis), dies with a killed
+    server, but a child of that tool's own outlives it. Closing that gap would take a separate
+    process that outlives the server to kill the tools' groups (nothing of a SIGKILLed server
+    runs), and a process group id it held could be reused by an unrelated one by the time it acts.
+
+    Why ``preexec_fn``, which CPython documents as unsafe in a process with threads: PDEATHSIG can
+    only be set by the child itself, between fork and exec, and ``preexec_fn`` is the only way the
+    standard library runs anything there. ``process_group`` and ``start_new_session`` (used where
+    a whole tree must be killed on cancel) only group processes: they do nothing when the server is
+    SIGKILLed, because then no code of the server runs at all. The documented hazard is a lock held
+    by another thread at fork time that the child's Python code then needs (an import, logging, an
+    allocator lock), which deadlocks the child before exec. This callable needs none: no import, no
+    logging, no I/O; it makes one call through a ctypes function prepared here, in the parent, and
+    one os.getppid(). CPython re-initialises the GIL and its own runtime locks in the child, and
+    glibc's malloc is fork-safe.
+
+    The cost: with a ``preexec_fn`` subprocess must fork (copying the server's page tables) instead
+    of using vfork or posix_spawn, and it holds the GIL while it does, so the whole server waits.
+    Measured per spawn: about 1.5 ms at the server's usual 50 MB, about 12 ms at 200 MB and 150 ms
+    at 2 GB, against under 1 ms without one; roughly 10 ms per GB of server memory. The
+    alternative, posix_spawn of a small Python shim that sets the signal and execs the tool, costs
+    about 9 ms per spawn whatever the server's size (Python's start-up), so it is slower until the
+    server holds about half a gigabyte; posix_spawn itself cannot set the signal, and a compiled
+    shim (or util-linux's setpriv) is not something every install has."""
     if not sys.platform.startswith("linux"):
         return None
-    import ctypes
-    import signal
-    try:
-        prctl = ctypes.CDLL(None, use_errno=True).prctl
-    except (OSError, AttributeError):
+    prctl = _prctl()
+    if prctl is None:
         return None
-    prctl.argtypes = (ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong)
-    prctl.restype = ctypes.c_int
-    parent, kill = os.getpid(), int(signal.SIGKILL)
+    parent, kill = os.getpid(), _SIGKILL
 
     def preexec():
         prctl(1, kill, 0, 0, 0)  # PR_SET_PDEATHSIG
@@ -87,14 +143,57 @@ def die_with_parent():
     return preexec
 
 
+def on_parent_death(callback, parent):
+    """Linux: run ``callback`` (in the main thread, as a SIGTERM handler) when the thread that
+    started this process ends, instead of being SIGKILLed then; returns whether it is armed. For a
+    long-lived worker started through popen (whose die_with_parent sends SIGKILL, before the
+    worker's own code can run) that owns a process group: the callback kills the group, which
+    holds what no parent-death signal reaches (a tool's own children). ``parent`` is the pid the
+    worker was started by; if it is already gone, ``callback`` runs at once. Call it from the main
+    thread, before starting anything."""
+    if not sys.platform.startswith("linux"):
+        return False
+    prctl = _prctl()
+    if prctl is None:
+        return False
+    import signal
+    signal.signal(signal.SIGTERM, lambda number, frame: callback())
+    if prctl(1, signal.SIGTERM, 0, 0, 0) != 0:  # PR_SET_PDEATHSIG
+        return False
+    if os.getppid() != parent:  # the parent died before the signal was re-armed
+        callback()
+    return True
+
+
+_prctl_function = False
+_SIGKILL = 9
+
+
+def _prctl():
+    global _prctl_function
+    if _prctl_function is False:
+        import ctypes
+        try:
+            function = ctypes.CDLL(None, use_errno=True).prctl
+            function.argtypes = (ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong)
+            function.restype = ctypes.c_int
+        except (OSError, AttributeError):
+            function = None
+        _prctl_function = function
+    return _prctl_function
+
+
 _job = None
 
 
 def kill_tree_on_exit():
     """Windows: put this process in a new job object that the system closes when this process
     ends, however it ends (TerminateProcess included), and that kills every process still in it
-    then. Children started afterwards are in the job too. Returns whether it worked (it can fail
-    where the process is already in a job that allows no nested job); POSIX returns False."""
+    then. Children started afterwards are in the job too, except those started with
+    ``outlive_parent=True`` (the job allows them to break away). server.py calls this at start, so
+    nothing it starts outlives it; proxy_worker.py too, for its encoder. Returns whether it worked
+    (it can fail where the process is already in a job that allows no nested job); POSIX returns
+    False."""
     global _job
     if os.name != "nt":
         return False
@@ -129,7 +228,8 @@ def kill_tree_on_exit():
     if not job:
         return False
     limits = ExtendedLimits()
-    limits.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK (for outlive_parent children)
+    limits.BasicLimitInformation.LimitFlags = 0x00002000 | 0x00000800
     extended_limit_information = 9
     if not (kernel32.SetInformationJobObject(job, extended_limit_information, ctypes.byref(limits), ctypes.sizeof(limits))
             and kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess())):
@@ -139,9 +239,9 @@ def kill_tree_on_exit():
     return True
 
 
-def check_output(command, **options):
-    """subprocess.check_output without a console window."""
-    return subprocess.check_output(_command(command), **_no_console(options))
+def check_output(command, *, outlive_parent=False, **options):
+    """subprocess.check_output without a console window, dying with this process (as run)."""
+    return subprocess.check_output(_command(command), **_options(options, outlive_parent))
 
 
 def data_directory(*, browser=False):

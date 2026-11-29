@@ -23,10 +23,14 @@ visits receives it. Every request for user data therefore needs all of:
   (splice-auth.js signs them in the page).
 
 A cookie alone gets the static app shell and nothing else. Static files are only the app's own:
-the files beside server.py and the assets/ folder, never an HTML page (the app page is served only
-at ``/`` and ``/index.html``). Request paths must be canonical: no encoded slash or backslash, no
-empty, ``.`` or ``..`` segment (so no trailing slash) and, for static files, the exact case of the
-file's name; anything else is a 404, so no alias of a page or file exists.
+the files beside server.py and the assets/ folder, never an HTML page. The app page has exactly
+two spellings, ``/`` and ``/index.html``, written just so: not percent-encoded (``/%69ndex.html``),
+not after ``//`` and not in absolute form (``http://host/index.html``). Request targets must be in
+origin form (``/path``, never ``//...`` or ``http://...``) and paths canonical: no encoded slash or
+backslash, no empty, ``.`` or ``..`` segment (so no trailing slash) and, for static files, the
+exact case of the file's name; anything else is a 404. A static file or API path may still be
+percent-encoded (``/%73plice-auth.js`` is ``/splice-auth.js``): the same resource, with the same
+headers and the same checks.
 
 Every response, including errors, says it must not be framed (``X-Frame-Options: DENY`` and
 ``Content-Security-Policy: frame-ancestors 'none'``), sends no referrer and must not be
@@ -343,11 +347,15 @@ def ingest_jobs(handler, query):
 
 @post('/api/ingest/cancel', limit=MAX_SMALL_BODY)
 def ingest_cancel(handler, body):
-    """Cancel the listed jobs, or every job with ``{"all": true}``. Returns once the cancelled
-    encoders' processes are gone and their partial files removed."""
+    """Cancel the listed jobs, or every job with ``{"all": true}``; with ``{"superseded": true}``
+    only those that are proxies for a clip's own RAW settings (newer settings replaced them).
+    Returns once the cancelled encoders' processes are gone and their partial files removed."""
     payload = _json_body(body)
     queue = _ingest(handler)
-    handler._json(200, queue.cancel(None) if payload.get('all') is True else queue.cancel(queue.ids(payload.get('ids'))))
+    if payload.get('all') is True:
+        handler._json(200, queue.cancel(None))
+    else:
+        handler._json(200, queue.cancel(queue.ids(payload.get('ids')), previews_only=payload.get('superseded') is True))
 
 
 @post('/api/ingest/retry', limit=MAX_SMALL_BODY)
@@ -648,6 +656,9 @@ def resolve_library_save(handler, body):
 
 class Handler(BaseHTTPRequestHandler):
     _policy = None  # A Content-Security-Policy for the next response only (the launch page's).
+    # A request line http.server cannot parse (no or a bad HTTP version) gets an HTTP/1.0 error
+    # reply with headers, the security headers included, instead of a bare HTTP/0.9 body.
+    default_request_version = 'HTTP/1.0'
 
     def end_headers(self):
         """Every response, errors included, carries the anti-framing and no-sniff headers."""
@@ -683,6 +694,13 @@ class Handler(BaseHTTPRequestHandler):
         self.path to '/', which would turn //index.html into a second spelling of the app page."""
         words = self.requestline.split()
         return words[1] if len(words) >= 2 else self.path
+
+    def _origin_form(self):
+        """The request target if it is in origin form (``/path?query``), else None. http.server
+        also takes ``//host/path`` and absolute form (``http://host/path``), other spellings of
+        every path, which browsers never send to a server that is not their proxy."""
+        target = self._target()
+        return target if target.startswith('/') and not target.startswith('//') else None
 
     def _local_request(self):
         host = self.headers.get('Host', '')
@@ -751,13 +769,17 @@ class Handler(BaseHTTPRequestHandler):
         if not self._local_request():
             self.send_error(403)
             return
-        parts = urlsplit(self._target())
-        path = canonical_path(parts.path)
+        target = self._origin_form()
+        parts = urlsplit(target or '')
+        path = canonical_path(parts.path) if target else None
         if path is None:
             self.send_error(404)
             return
         query = parse_qs(parts.query)
         if path in ('/', '/index.html'):
+            if parts.path != path:  # /%69ndex.html: no second spelling of the app page
+                self.send_error(404)
+                return
             self._serve_app(query)
             return
         protected = path.startswith('/api/') or path.startswith('/media/')
@@ -911,9 +933,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(403)
             return
         self.connection.settimeout(15)
-        parts = urlsplit(self._target())
+        target = self._origin_form()
+        parts = urlsplit(target or '')
         route = parts.path
-        if canonical_path(route) != route:
+        if not target or canonical_path(route) != route:
             self.send_error(404)
             return
         if not self._authorized(route):
@@ -1131,10 +1154,17 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--port', type=int, default=8765)
     parser.add_argument('--exit-with-stdin', action='store_true',
-                        help='Stop the server when the desktop launcher closes its input pipe.')
+                        help='Stop the server when the desktop launcher closes its input pipe. A line '
+                             '"relaunch" on that pipe prints a new one-time launch link on stdout.')
     parser.add_argument('--require-ffmpeg-features', action='store_true',
                         help='Refuse to start, with a message, if FFmpeg lacks a filter or codec Splice needs.')
     args = parser.parse_args()
+    # Nothing this server starts outlives it, however it ends (kill -9 and TerminateProcess
+    # included): splice_platform's helpers give each child PR_SET_PDEATHSIG on Linux, and on
+    # Windows this job object kills every process still in it when the server's last handle closes.
+    # macOS has neither; there the workers' own watch threads and broken pipes stop them.
+    import splice_platform
+    splice_platform.kill_tree_on_exit()
     if args.require_ffmpeg_features:
         import runtime_check
         problem = runtime_check.startup_problem()
@@ -1163,8 +1193,12 @@ if __name__ == '__main__':
                 ctypes.windll.kernel32.SetStdHandle(-10, ctypes.c_void_p(msvcrt.get_osfhandle(sys.stdin.fileno())))
 
             def stop_on_parent_exit():
-                with os.fdopen(parent_pipe, "rb", buffering=0) as pipe:
-                    pipe.read(1)
+                # Only the launcher holds this pipe. "relaunch": its window lost its page (a
+                # renderer crash), so it needs a new one-time link; the server keeps running.
+                with os.fdopen(parent_pipe, "rb") as pipe:
+                    for line in pipe:
+                        if line.strip() == b"relaunch":
+                            print(server.new_launch_url(), flush=True)
                 server.shutdown()
 
             threading.Thread(target=stop_on_parent_exit, daemon=True).start()
