@@ -428,7 +428,10 @@ class Report(AAFCase):
         timeline = project('Losses', fps, media, clips, trackMix={'-1': {'gain': 50, 'mute': True, 'keyframes': {'volume': [
             {'time': 0, 'value': 100}, {'time': 2, 'value': 50}]}, 'fx': {'gate': {'threshold': -50}}}},
             masterFx={'comp': {'threshold': -18}})
+        timeline['markers'] = [{'id': 'm1', 'name': 'Music in', 'time': .5}, {'id': 'm2', 'name': 'Door', 'time': 1.5, 'duration': .4}]
+        timeline['clips'][0]['markers'] = [{'id': 'c1', 'name': 'Breath', 'time': .2}]
         report = export_timeline(timeline, {'formats': ['aaf']})['report']
+        self.assertIn('Markers: 2 sequence markers and 1 clip marker ("Music in", "Door", "Breath") are not in the AAF.', report)
         for phrase in ('its audio EQ, compressor are not carried', 'speed 2x is not carried by AAF sound', 'reverse is not carried',
                        'Clip and track effects (EQ, compressor, gate, de-noise)', 'Master bus compressor not carried',
                        "level and volume automation are written into each clip's gain", 'is muted in Splice',
