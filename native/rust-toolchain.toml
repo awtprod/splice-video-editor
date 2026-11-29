@@ -1,0 +1,6 @@
+# The Rust toolchain for the native workspace, pinned so CI and developers build with the same
+# compiler. CI installs exactly this; bump it deliberately (and check clippy) in its own change.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

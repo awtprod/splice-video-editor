@@ -77,6 +77,58 @@ Linking FFmpeg changes the licence question that is already open for Splice.
 
 Option A's obligations: ship the FFmpeg libraries as replaceable files, their source and build configuration, and credit FFmpeg in the application.
 
+Option A is now the decision for the build Splice releases with; see "Decisions and deliberate divergences from the reference" below for the exact FFmpeg build.
+
+## Decisions and deliberate divergences from the reference
+
+Recorded so that a test that differs from the reference app is read as intended, not as a bug.
+
+### Untagged colour: industry convention, not the reference's BT.601 (decided 2026-11-29)
+
+- **Native engine:** a source without a matrix tag is BT.709 from 720 lines up and BT.601 below (mpv, Resolve, most players and NLEs), limited range for Y'CbCr, the BT.709 curve. Every guessed value is marked as a guess on the frame (`ColorInfo::guessed`).
+- **Reference app:** every untagged source is BT.601 unless `media.colorMatrix` overrides it (`color_grade.py:316` `source_matrix`, `color-grade.js:322`), whatever its size. It also maps sources tagged SMPTE 240M or FCC to BT.601; the native engine uses those matrices' own H.273 coefficients (240M: Kr 0.212, Kb 0.087; FCC: Kr 0.30, Kb 0.11).
+- **Size of the difference:** up to 232 10-bit codes on saturated patches of untagged HD material (validation of PR #32).
+- **Mechanism:** `VideoOptions::color` (`ColorOverride`) overrides matrix, range, primaries and transfer per source, replacing tag and guess alike (`ColorInfo::overridden` records it).
+- **Importing a reference-app project must keep its look:** for every source with no matrix tag and no `media.colorMatrix`, set the override to `Matrix::Bt601`; for every source with a `media.colorMatrix`, set that matrix; for sources tagged 240M or FCC, set `Matrix::Bt601`. New projects use the engine's defaults.
+- **Tests:** `splice-media` `color::tests` (the height rule at 576/719/720/1080 lines, tags beat guesses, the override, 240M/FCC coefficients), `tests/robustness.rs` `untagged_colour_follows_the_height_rule_and_the_override` (decoded FFV1 at 720×576, 1280×536, 1280×720), `splice-render/tests/siting_and_limits.rs` (240M and FCC converted on the GPU with their coefficients).
+
+### FFmpeg for releases: Splice's own minimal LGPL v2.1 build (decided 2026-11-29)
+
+- The proof of concept and its CI artifacts use FFmpeg-Builds' LGPL **v3** shared libraries (opencore-amr and aribb24 force `--enable-version3`). The artifacts carry the LGPLv3 and GPLv3 texts, a notice listing the third-party libraries compiled into the DLLs, and the exact source and build-script references (`native/README.md`, "Licences").
+- The release build is Splice's own: FFmpeg configured **without** `--enable-version3`, `--enable-gpl` or `--enable-nonfree` (LGPL-2.1-or-later), with only the decoders, demuxers, encoders, muxers and protocols Splice uses, no network protocols and no autodetection, built in CI with its source archived per release. Proposed configure line: `native/ffmpeg/README.md`. Building it is a separate job.
+
+### Sanitizers on the pinned stable compiler
+
+CI's leak check uses `-Zsanitizer=address` on the pinned stable toolchain via `RUSTC_BOOTSTRAP=1` rather than a pinned nightly: the same compiler as the shipped build, no second toolchain to keep in step. If a future stable drops the flag, switch the one CI step to a nightly pinned by date.
+
+## Next steps after the proof of concept: performance
+
+Deliberately not in PR #32's fixes. The validation measured on the Intel UHD 630 (iGPU, shared DRAM; load average 6–12 on 20 threads), UHD ProRes 422 HQ unless noted:
+
+| Per UHD frame | ms |
+|---|---|
+| FFmpeg decode + `copy_planes` (the copy alone: 2.7) | 13.0 |
+| `write_texture`, CPU side | 3.1 |
+| Upload only (write_texture + GPU copy, waited) | 7.9 (HEVC Main10 7.4) |
+| **Conversion shader only** | **19.6–20.3** (HEVC Main10 25.8; 1080p 5–6.6) |
+
+Shader variants on the same frames: as shipped 19.6; without the transfer function 17.7; nearest-neighbour chroma 13.8; both 11.6; luma load + store 5.75; **store only (writing the full-resolution `Rgba16Float` intermediate) 4.3**. So of the ~20 ms: about 6 ms chroma bilinear, about 2 ms transfer function, about 6 ms generic per-component indirection (dynamic plane/channel/shift lookups and the switch), and a **4.3 ms floor just to write the 66 MB float intermediate**. Every frame is copied three times (AVFrame → `Vec` → wgpu staging → texture), and the float intermediate doubles memory traffic and a frame cache's size against keeping Y'CbCr planes. Result: UHD 59.94 ProRes shows 0 of 90 frames in real time on this iGPU; 1080p 59.94 and UHD 23.976 play.
+
+Discrete GPUs: the validation's report text with its view on discrete GPUs was not in the evidence copy this summary was written from (`val-32/findings.log` and the perf logs), so it is not restated here. What the numbers themselves say: the store-only floor is 66 MB in 4.3 ms, about 15 GB/s effective on shared DDR4; a discrete card's memory bandwidth is an order of magnitude higher and would shrink the bandwidth-bound part (the intermediate and the upload over PCIe aside), but the per-component indirection and the three CPU-side copies do not go away on faster hardware. Measuring on a discrete GPU is listed under the README's next steps.
+
+Planned, in order of expected gain:
+
+1. **One frame type for hardware and CPU frames**, so the player and compositor do not branch on where pixels live.
+2. **Pooled, reference-counted frame buffers with no CPU plane copy**: upload straight from FFmpeg's buffers (or map them), removing `copy_planes` and one staging copy.
+3. **Convert at composite time, with per-layout shaders**: keep decoded Y'CbCr planes as the cached form, generate one shader per pixel layout (no dynamic plane/channel/shift lookups), and convert only the pixels a composite reads, at the output resolution. Removes the 4.3 ms intermediate floor and halves frame-cache memory.
+4. **A decoder pool with an index cache**: shared decode threads under one budget (today each decoder gets up to 8 threads; see `VideoOptions::threads_for`), indexes cached on disk keyed by file identity.
+5. **D3D11 zero-copy** on Windows (shared textures from D3D11VA), and the DMA-BUF path made sound (queue-family acquire, implicit-sync fences) so the `zero-copy` feature can default on.
+6. **Decode-ahead threads** that fill the pool in playback direction.
+
+### Where `splice-media` time meets `splice-model`
+
+`splice-media::time::{Rational, Timestamp}` is a deliberately small local type (reduced `i64` fraction, `i128` intermediates, nearest-rounding rescale). When `splice-model`'s exact `Time` lands, `Rational` should become that type (or convert losslessly into it) and `Timestamp` should be `(pts, time_base)` over it; the conversion points are `VideoFrame::{time, timestamp(), duration_time()}`, `VideoInfo::{start, start_offset, frame_rate}`, `FrameIndex::{time_of, frame_at}`, `VideoDecoder::seek_time` and `AudioDecoder::{open, seek_sample}`.
+
 ## Conformance: how we know it is right
 
 1. **Engine tests reuse the reference suite.** The render tests are changed to call "the renderer under test". Set to the Python renderer they run as today; set to `splice-cli` they test the native engine against the same expectations.

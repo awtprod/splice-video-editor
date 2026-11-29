@@ -144,6 +144,8 @@ impl FrameIndex {
             dts: i64,
             pos: i64,
             key: bool,
+            /// A keyframe (possibly a discarded one) came at or before this packet.
+            decodable: bool,
         }
         let started = std::time::Instant::now();
         let mut input: MediaInput = crate::input::open(path, options)?;
@@ -152,6 +154,7 @@ impl FrameIndex {
         let mut missing = 0u64;
         let mut last_dts: Option<i64> = None;
         let mut all_pts_equal_dts = true;
+        let mut seen_key = false;
         loop {
             input.arm();
             // A fresh packet per read: av_read_frame does not unref the packet it fills.
@@ -163,7 +166,13 @@ impl FrameIndex {
                 Err(ff::Error::InvalidData) => continue,
                 Err(e) => return Err(crate::input::map_err(e)),
             }
-            if packet.stream() != stream || ffi::packet_is_discard(&packet) {
+            if packet.stream() != stream {
+                continue;
+            }
+            seen_key |= packet.is_key();
+            // Discarded packets (an edit list starting after a keyframe) only prime the
+            // decoder; their keyframe still makes what follows decodable.
+            if ffi::packet_is_discard(&packet) {
                 continue;
             }
             let dts = packet.dts();
@@ -182,11 +191,17 @@ impl FrameIndex {
             if packet.pts().is_some() && packet.pts() != dts {
                 all_pts_equal_dts = false;
             }
-            entries.push(Entry { pts: p, dts: dts.unwrap_or(p), pos: packet.position() as i64, key: packet.is_key() });
+            entries.push(Entry {
+                pts: p,
+                dts: dts.unwrap_or(p),
+                pos: packet.position() as i64,
+                key: packet.is_key(),
+                decodable: seen_key,
+            });
         }
         // Nothing before the first keyframe (in decode order) can be decoded. If the demuxer
         // flags no keyframe at all, keep everything and let the decode probe decide.
-        let leading = entries.iter().position(|e| e.key).unwrap_or(0);
+        let leading = entries.iter().position(|e| e.decodable).unwrap_or(0);
         let mut pts = Vec::with_capacity(entries.len() - leading);
         let mut keyframes = Vec::new();
         for e in &entries[leading..] {

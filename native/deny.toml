@@ -3,7 +3,7 @@
 # crate: CI checks separately that the linked libraries are an LGPL build.
 
 [graph]
-all-features = false
+all-features = true
 
 [licenses]
 confidence-threshold = 0.9
