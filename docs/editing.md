@@ -250,3 +250,5 @@ Status messages appear in the bar under the header. Click one to dismiss it.
 - The source panel's settings area (scrub, shortcuts, seek proxy, bin path) still scrolls in short windows.
 - Empty lanes between tracks in use are made short, not hidden.
 - Playback at "fit" zoom on a 5,000-clip timeline can show a few long frames (up to about 56 ms), depending on machine load. The cause has not been found.
+
+Known problems not fixed in this version (a ripple-trim sync-lock case, a nested preview one frame early) are in [known issues](known-issues.md).

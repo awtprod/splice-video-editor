@@ -23,6 +23,7 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -207,6 +208,10 @@ class ExportJobs:
             reap_stale_work()
         except OSError as error:
             warnings.warn(f'Could not clean up old export files: {error}', stacklevel=2)
+        except ValueError as error:
+            # The scratch folder cannot be used (SPLICE_TEMP_DIR read-only or missing): Splice
+            # still starts, says so plainly, and each export says it again until it is fixed.
+            print(f'Splice: {error} Exports will fail until then.', file=sys.stderr, flush=True)
 
     def start(self, project, options, *, folder_name='frames'):
         """Start a render; ``folder_name`` names an image sequence's folder and files."""
