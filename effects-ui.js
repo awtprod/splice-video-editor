@@ -665,6 +665,7 @@
     if (!window.Editor) return;
     window.Editor.subscribe(schedule);
     window.addEventListener('resize', schedule);
+    document.addEventListener('splice-timeline-drawn', schedule);
     schedule();
   }
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init, {once:true});

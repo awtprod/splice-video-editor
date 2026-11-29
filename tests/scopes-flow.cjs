@@ -2,6 +2,7 @@
 const assert = require('node:assert/strict');
 const {execFileSync} = require('node:child_process');
 const {startSplice} = require('./splice-server.cjs');
+const {launchChromium} = require('./browser-harness.cjs');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -174,7 +175,7 @@ async function main() {
   try {
     const executablePath = [process.env.SPLICE_CHROME,'/opt/google/chrome/chrome','/usr/bin/chromium','/usr/bin/google-chrome',chromium.executablePath()].find(file => file && fs.existsSync(file));
     assert.ok(executablePath, 'Install Chromium or set SPLICE_CHROME');
-    browser = await chromium.launch({executablePath, args:['--no-sandbox','--autoplay-policy=no-user-gesture-required']});
+    browser = await launchChromium(temp, {executablePath, args:['--no-sandbox','--autoplay-policy=no-user-gesture-required']});
     const page = await browser.newPage({viewport:{width:1440,height:960}});
     page.setDefaultTimeout(12000);
     const errors = [];

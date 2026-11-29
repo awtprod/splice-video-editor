@@ -1,6 +1,7 @@
 /* Browser regression for track locks, sync-lock and linked timeline edits. */
 const assert = require('node:assert/strict');
 const {startSplice} = require('./splice-server.cjs');
+const {launchChromium} = require('./browser-harness.cjs');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -14,7 +15,7 @@ async function main() {
   try {
     const executablePath = [process.env.SPLICE_CHROME, '/opt/google/chrome/chrome',
       '/usr/bin/chromium', chromium.executablePath()].find(file => file && fs.existsSync(file));
-    browser = await chromium.launch({executablePath, args: ['--no-sandbox']});
+    browser = await launchChromium(temp, {executablePath, args: ['--no-sandbox']});
     const page = await browser.newPage({viewport: {width: 1440, height: 900}});
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));

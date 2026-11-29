@@ -15,6 +15,7 @@ const os = require('node:os');
 const path = require('node:path');
 const {chromium} = require('playwright-core');
 const {startSplice} = require('./splice-server.cjs');
+const {launchChromium} = require('./browser-harness.cjs');
 
 const root = path.resolve(__dirname, '..');
 const TARGETS = ['/', '/index.html', '/%2Findex.html', '/%2F%2Findex.html', '//index.html', '/index.html/', '/./index.html',
@@ -63,10 +64,17 @@ async function victim(context, splice, options) {
   return page;
 }
 
+// Chrome's temporary files inside the profile folder, which the suite removes (Chrome's singleton
+// socket path has to stay short, as in browser-harness.launchChromium).
+function chromeEnv(profile) {
+  const chromeTemp = path.join(profile, 'tmp');
+  fs.mkdirSync(chromeTemp, {recursive: true});
+  return chromeTemp.length <= 64 ? {...process.env, TMPDIR: chromeTemp} : process.env;
+}
 async function plainChrome(executablePath, profile) {
   const file = path.join(profile, 'DevToolsActivePort');
   const chrome = spawn(executablePath, ['--headless=new', '--no-sandbox', '--no-first-run', '--disable-sync',
-    '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], {stdio: 'ignore'});
+    '--remote-debugging-port=0', '--user-data-dir=' + profile, 'about:blank'], {stdio: 'ignore', env: chromeEnv(profile)});
   for (let i = 0; i < 100 && !fs.existsSync(file); i++) await delay(100);
   assert.ok(fs.existsSync(file), 'Chrome did not open its DevTools port');
   const [port] = fs.readFileSync(file, 'utf8').split('\n');
@@ -97,7 +105,8 @@ async function main() {
     let splice = await startSplice({root, env: {HOME: temp, XDG_DATA_HOME: temp, SPLICE_DATA_DIR: path.join(temp, 'data-a')}});
     splices.push(splice);
     splicePort = new URL(splice.url).port;
-    browser = await chromium.launch({executablePath, args: ['--no-sandbox']});
+    // Chrome's temporary files go in the suite's own folder, removed when it ends (browser-harness.cjs).
+    browser = await launchChromium(temp, {executablePath, args: ['--no-sandbox']});
     const context = await browser.newContext();
     const errors = [];
     const page = await victim(context, splice, {copy: false});

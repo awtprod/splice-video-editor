@@ -13,6 +13,7 @@ const os = require('node:os');
 const path = require('node:path');
 const {chromium} = require('playwright-core');
 const {startSplice} = require('./splice-server.cjs');
+const {launchChromium} = require('./browser-harness.cjs');
 
 const root = path.resolve(__dirname, '..');
 const request = (port, method, target, headers = {}, body) => new Promise((resolve, reject) => {
@@ -52,7 +53,7 @@ async function main() {
     const executablePath = [process.env.SPLICE_CHROME, '/opt/google/chrome/chrome', '/usr/bin/chromium', '/usr/bin/google-chrome',
       chromium.executablePath()].find(p => p && fs.existsSync(p));
     assert.ok(executablePath, 'Install Chromium or set SPLICE_CHROME');
-    browser = await chromium.launch({executablePath, args: ['--no-sandbox', '--autoplay-policy=no-user-gesture-required']});
+    browser = await launchChromium(temp, {executablePath, args: ['--no-sandbox', '--autoplay-policy=no-user-gesture-required']});
     const context = await browser.newContext();
     const page = await context.newPage();
     page.setDefaultTimeout(20000);

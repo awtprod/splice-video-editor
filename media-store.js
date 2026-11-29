@@ -237,33 +237,48 @@ window.SpliceMedia = (() => {
   const isNestedItem = (item) =>
     Boolean(item?.nestedProject) || Number.isInteger(item?.nestedSequence) ||
     (typeof item?.nestedSequence === 'string' && item.nestedSequence.length > 0);
-  const nestedRequests=new WeakMap();
+  // A nested sequence's preview is rendered on the server and then filled in on its media item.
+  // The item is never written to: it is part of the project, shared with undo states and trusted
+  // by the editor's checks, so Editor.replaceMedia puts an updated copy in its place.
+  // Requests and finished previews are kept per nested project object, the sequence contents
+  // the preview shows: an undo state's copy of the item picks up a finished preview here.
+  const nestedRequests=new WeakMap(), nestedResults=new WeakMap();
+  const replaceItem=(item,patch)=>window.Editor?.replaceMedia ? window.Editor.replaceMedia(item,patch) : item;
+  // Forget the preview of `item`'s sequence; returns the item now in its place.
   function invalidateNested(item) {
-    if (!item) return;
-    nestedRequests.delete(item);
-    item.src = '';
-    delete item.proxyState;
-    delete item.proxyError;
+    if (!item) return item;
+    if (item.nestedProject) { nestedRequests.delete(item.nestedProject); nestedResults.delete(item.nestedProject); }
+    return replaceItem(item,{src:'',proxyState:undefined,proxyError:undefined});
   }
   function prepareNested(item,retry=false) {
     if(!item?.nestedProject) return;
-    if(retry) invalidateNested(item);
+    if(retry) item=invalidateNested(item);
     if(item.src) return;
-    if(nestedRequests.has(item) && !retry)return nestedRequests.get(item);
+    const contents=item.nestedProject;
+    if(nestedRequests.has(contents) && !retry) {
+      const result=nestedResults.get(contents);
+      if(result && replaceItem(item,result)!==item) queueMicrotask(()=>window.Editor?.refreshMedia?.());
+      return nestedRequests.get(contents);
+    }
+    const preparing=replaceItem(item,{proxyState:'preparing',proxyError:undefined});
     const task=(async()=>{
+      let result;
       try {
-        item.proxyState='preparing';
-        const project=await forPremiere(item.nestedProject);
-        const minimumDuration = typeof item.nestedSequence === 'string' ? item.duration : 0;
+        const project=await forPremiere(contents);
+        const minimumDuration = typeof preparing.nestedSequence === 'string' ? preparing.duration : 0;
         const response=await fetch('/api/media/nested-preview',{method:'POST',headers:{'Content-Type':'application/json'},
                                  body:JSON.stringify({project,minimumDuration}),signal:AbortSignal.timeout(3600000)});
         const body=await response.json();
         if(!response.ok||!localMedia(body.src))throw Error(body.error||'Nested preview failed');
-        item.src=body.src;item.colorSpace='bt709';item.proxyState='ready';item.offline=false;
-      }catch(e){item.proxyState='unavailable';item.proxyError=e.message;}
+        result={src:body.src,colorSpace:'bt709',proxyState:'ready',offline:false};
+      }catch(e){result={proxyState:'unavailable',proxyError:e.message};}
+      // A retry (or an edit to the sequence) since this request started has superseded it.
+      if(nestedRequests.get(contents)!==task) return;
+      nestedResults.set(contents,result);
+      replaceItem(preparing,result);
       window.Editor?.refreshMedia?.();
     })();
-    nestedRequests.set(item,task);return task;
+    nestedRequests.set(contents,task);return task;
   }
   async function remember(item) {
     return rememberMany([item]);

@@ -6,6 +6,7 @@
 const assert = require('node:assert/strict');
 const {execFileSync} = require('node:child_process');
 const {startSplice} = require('./splice-server.cjs');
+const {launchChromium} = require('./browser-harness.cjs');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -86,7 +87,7 @@ async function main() {
     const executablePath = [process.env.SPLICE_CHROME, '/opt/google/chrome/chrome', '/usr/bin/chromium', '/usr/bin/google-chrome',
       chromium.executablePath()].find(p => p && fs.existsSync(p));
     assert.ok(executablePath, 'Install Chromium or set SPLICE_CHROME');
-    browser = await chromium.launch({executablePath, args:['--no-sandbox', '--autoplay-policy=no-user-gesture-required']});
+    browser = await launchChromium(temp, {executablePath, args:['--no-sandbox', '--autoplay-policy=no-user-gesture-required']});
     const context = await browser.newContext({viewport:{width:1440, height:960}, acceptDownloads:true});
     // The download path for saving the working project (no native file dialogs here).
     await context.addInitScript(() => { window.showSaveFilePicker = undefined; window.showOpenFilePicker = undefined; });
