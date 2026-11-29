@@ -18,6 +18,7 @@ const os = require('node:os');
 const path = require('node:path');
 const {chromium} = require('playwright-core');
 const {startSplice} = require('./splice-server.cjs');
+const {launchChromium} = require('./browser-harness.cjs');
 
 const root = path.resolve(__dirname, '..');
 const DECODER = `#!${execFileSync('sh', ['-c', 'command -v python3'], {encoding: 'utf8'}).trim()}
@@ -86,7 +87,8 @@ async function main() {
     const executablePath = [process.env.SPLICE_CHROME, '/opt/google/chrome/chrome', '/usr/bin/chromium', '/usr/bin/google-chrome',
       chromium.executablePath()].find(p => p && fs.existsSync(p));
     assert.ok(executablePath, 'Install Chromium or set SPLICE_CHROME');
-    browser = await chromium.launch({executablePath, args: ['--no-sandbox', '--autoplay-policy=no-user-gesture-required']});
+    // The harness's launch freezes committed clips and media, so an in-place write throws here.
+    browser = await launchChromium(temp, {executablePath, args: ['--no-sandbox', '--autoplay-policy=no-user-gesture-required']});
     const context = await browser.newContext({viewport: {width: 1440, height: 960}});
     await context.addInitScript(probe);
     const page = await context.newPage();
@@ -98,6 +100,7 @@ async function main() {
       if (/\/api\/(raw\/preview|media\/proxy)\b/.test(request.url())) decodesInRequests.push(request.url());
     });
     await splice.open(page);
+    assert.equal(await page.evaluate(() => window.SPLICE_FREEZE_COMMITTED), true, 'committed objects are frozen');
     const configured = await page.evaluate(async file => (await fetch('/api/raw/settings', {method: 'POST',
       headers: {'Content-Type': 'application/json'}, body: JSON.stringify({paths: {braw: file}})})).status, decoder);
     assert.equal(configured, 200);
