@@ -176,15 +176,18 @@ async function playback(page) {
     }
   }
   clips.push({id: 'last', mediaId: 'ridge', type: 'video', track: 1, start: 3 * 3600, duration: 1, in: 0, volume: 100, transition: 'none', color: {}});
-  await page.evaluate(async text => {
+  const open = (stacked, count) => page.evaluate(async ({text, count}) => {
     await SpliceSession.newProject({name: 'Scratch', width: 1920, height: 1080, fps: 24});
     await Editor.openProject(new File([text], 'stacked.splice.json'));
-  }, JSON.stringify({name: 'Stacked', width: 1920, height: 1080, fps: 24, startTimecode: 86400, trackCounts: {video: 6, audio: 6},
+    await new Promise(resolve => { const check = () => Editor.get().project.clips.length === count ? resolve() : setTimeout(check, 20); check(); });
+    document.getElementById('zoom-fit').click();
+  }, {text: JSON.stringify({name: stacked ? 'Stacked' : 'Single', width: 1920, height: 1080, fps: 24, startTimecode: 86400, trackCounts: {video: 6, audio: 6},
     media: [{id: 'ridge', name: 'Ridge', src: 'assets/ridge.mp4', type: 'video', duration: 9},
-      {id: 'score', name: 'Score', src: 'assets/score.wav', type: 'audio', duration: 32}], clips}));
-  await page.waitForFunction(() => Editor.get().project.clips.length === 5001);
-  await page.locator('#zoom-fit').click();
-  const played = await page.evaluate(async () => {
+      {id: 'score', name: 'Score', src: 'assets/score.wav', type: 'audio', duration: 32}], clips: stacked ? clips :
+      [{id: 'v', mediaId: 'ridge', type: 'video', track: 1, start: 98, duration: 8, in: 0, volume: 100, transition: 'none', color: {}},
+        {id: 'a', mediaId: 'score', type: 'audio', track: -1, start: 98, duration: 8, in: 0, volume: 100, transition: 'none'}]}), count});
+  // Three seconds of playback from 100 s: long tasks, lane mutations and frames drawn.
+  const play = () => page.evaluate(async () => {
     const tasks = [], changes = [];
     const observer = new PerformanceObserver(list => list.getEntries().forEach(entry => tasks.push(entry.duration)));
     observer.observe({type: 'longtask'});
@@ -204,10 +207,20 @@ async function playback(page) {
     return {laneMutations: changes.reduce((sum, value) => sum + value, 0), longTasks: tasks.length,
       longestMs: Math.round(Math.max(0, ...tasks)), longTaskMs: Math.round(tasks.reduce((sum, value) => sum + value, 0)), fps: +(frames / 3).toFixed(1)};
   });
+  // Calibration: the same playback of one picture and one sound clip (under the playhead from 98 s
+  // to 106 s), just before. Starting
+  // playback alone costs a few long tasks (about 260 ms in 3 s on a quiet machine, more when the
+  // machine is busy); what the stacked tracks and the 5,000 clips add on top is what is judged.
+  await open(false, 2);
+  const single = await play();
+  await open(true, 5001);
+  const played = await play();
+  played.calibrationLongTaskMs = single.longTaskMs;
   // Only the playhead moves: the lanes are not touched while the sequence plays.
   assert.equal(played.laneMutations, 0, JSON.stringify(played));
-  // Before this round the program monitor drew every stacked layer each frame: 0.9-2.7 s of long tasks in 3 s.
-  assert.ok(played.longTaskMs < 400, JSON.stringify(played));
+  // Before this round the program monitor drew every stacked layer each frame: 0.9-2.7 s of long
+  // tasks in 3 s on top of the calibration.
+  assert.ok(played.longTaskMs - single.longTaskMs < 400, JSON.stringify(played));
   const zoom = await page.evaluate(async () => {
     document.getElementById('zoom-fit').click();
     const started = performance.now(), steps = [];

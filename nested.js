@@ -433,10 +433,7 @@ window.SpliceNested = (() => {
         item.src = '';
       });
       const updated = editor.get().project.media.find(m => m.id === frame.mediaId);
-      if (updated) {
-        window.SpliceMedia?.invalidateNested?.(updated);
-        window.SpliceMedia?.prepareNested?.(updated, true);
-      }
+      if (updated) window.SpliceMedia?.prepareNested?.(updated, true);
       if (stack.length) stack[stack.length - 1].dirty = true;
     }
     renderBreadcrumb();
@@ -818,6 +815,8 @@ window.SpliceNested = (() => {
     reset,
     isNested: () => stack.length > 0,
     depth: () => stack.length,
+    // The outer sequences' states held while a nested one is open (Editor.replaceMedia).
+    heldStates: () => stack.flatMap(f => [f.parentProject, ...(f.history || []), ...(f.future || [])]),
     breadcrumbs: () => [
       ...stack.map((f, i) => ({ name: f.parentProject.name, depth: i })),
       ...(stack.length ? [{ name: window.Editor?.get?.().project?.name || '', depth: stack.length }] : []),

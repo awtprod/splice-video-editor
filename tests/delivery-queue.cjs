@@ -10,6 +10,7 @@ const os = require('node:os');
 const path = require('node:path');
 const {chromium} = require('playwright-core');
 const {startSplice} = require('./splice-server.cjs');
+const {launchChromium} = require('./browser-harness.cjs');
 
 const root = path.resolve(__dirname, '..');
 const evidence = process.env.SPLICE_EVIDENCE_DIR;
@@ -26,11 +27,11 @@ async function shot(page, name) {
   await page.screenshot({path: path.join(evidence, `${name}-${width}x${height}.png`)});
 }
 
-async function browserFor(splice) {
+async function browserFor(splice, temp) {
   const executablePath = [process.env.SPLICE_CHROME, '/opt/google/chrome/chrome', '/usr/bin/chromium', '/usr/bin/google-chrome',
     chromium.executablePath()].find(file => file && fs.existsSync(file));
   assert.ok(executablePath, 'Install Chromium or set SPLICE_CHROME');
-  return chromium.launch({executablePath, args: ['--no-sandbox']});
+  return launchChromium(temp, {executablePath, args: ['--no-sandbox']});
 }
 
 async function newPage(browser, splice, viewport, answers) {
@@ -103,7 +104,7 @@ async function main() {
   let splice = await startSplice({root, env});
   let browser;
   try {
-    browser = await browserFor(splice);
+    browser = await browserFor(splice, temp);
     const clip = path.join(temp, 'clip.mp4');
     ffmpeg(['-f', 'lavfi', '-i', 'testsrc2=s=640x360:r=25:d=4', '-f', 'lavfi', '-i', 'sine=f=440:d=4', '-shortest', '-c:v', 'libx264',
       '-pix_fmt', 'yuv420p', '-c:a', 'aac', clip]);

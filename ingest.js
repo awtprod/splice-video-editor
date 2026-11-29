@@ -3,9 +3,10 @@
 //
 // * A linked source that needs a proxy keeps its original as `src`, with `proxyPending` set
 //   (media-store.js). This queues it, polls the queue while anything builds, and swaps the
-//   proxy in when it is ready: only the media item's `src` changes, in place, so clips, marks,
-//   selection, the playhead and undo history are untouched (an undo that brings back the
-//   pending item is swapped again).
+//   proxy in when it is ready: only the media item's `src` changes, so clips, marks, selection,
+//   the playhead and undo history are untouched (an undo that brings back the pending item is
+//   swapped again). The item is not written to: a copy with the new `src` takes its place in
+//   every state that holds it (patchMedia), because the editor's checks trust committed items.
 // * Until then every preview plays the original only where the browser decodes it and it may be
 //   shown as it is (playsOriginal: never an HDR original, whose PQ/HLG picture untone-mapped would
 //   mislead). Otherwise no <video> loads it: the program monitor shows a "building proxy" notice
@@ -103,11 +104,48 @@ window.SpliceIngest = (() => {
   }
   const pendingCount = () => new Set(pendingItems().map(originalOf)).size;
 
+  // Apply `patches` (media item -> fields; undefined removes a field) to the current project.
+  // Items are never written to: a top-level item is replaced through Editor.replaceMedia (in every
+  // undo state that shares it too), and an item inside a nested sequence by replacing the nesting
+  // item with a copy whose nested project holds the new item. Returns the new objects by old item.
+  function patchMedia(patches) {
+    const made = new Map();
+    const project = window.Editor?.get().project;
+    if (!patches.size || !project) return made;
+    const copy = (item, patch) => {
+      const next = {...item};
+      for (const key in patch) if (patch[key] === undefined) delete next[key]; else next[key] = patch[key];
+      made.set(item, next);
+      return next;
+    };
+    // The fields to change on `item`, its nested sequence's items included (null: none).
+    const seen = new Set();
+    const patchFor = item => {
+      let patch = patches.get(item) || null;
+      const inner = item?.nestedProject;
+      if (inner && !seen.has(inner) && Array.isArray(inner.media)) {
+        seen.add(inner);
+        let media = null;
+        inner.media.forEach((child, index) => {
+          const change = patchFor(child);
+          if (change) (media ||= [...inner.media])[index] = copy(child, change);
+        });
+        if (media) patch = {...patch, nestedProject: {...inner, media}};
+      }
+      return patch;
+    };
+    for (const item of [...project.media]) {
+      const patch = patchFor(item);
+      if (patch) made.set(item, window.Editor.replaceMedia(item, patch));
+    }
+    return made;
+  }
+
   // Swap every ready proxy into the items still playing their original.
   function apply() {
     const project = window.Editor?.get().project;
     if (!project) return;
-    const changed = [];
+    const patches = new Map(), swapped = [];
     for (const media of mediaLists(project)) {
       const byId = new Map(media.map(item => [item.id, item]));
       for (const item of media) {
@@ -115,21 +153,20 @@ window.SpliceIngest = (() => {
         const job = jobs.get(originalOf(item));
         if (job?.state !== 'ready' || !localMedia(job.result)) continue;
         const original = originalOf(item);
-        item.originalSrc = original;
-        item.src = job.result;
-        delete item.proxyPending;
-        if (item.thumbWaiting) { delete item.thumb; delete item.thumbWaiting; }
-        changed.push(item);
+        patches.set(item, {originalSrc: original, src: job.result, proxyPending: undefined,
+          ...(item.thumbWaiting ? {thumb: undefined, thumbWaiting: undefined} : {})});
+        swapped.push(item);
         // Subclips and multicam clips carry a copy of their source's playback URL.
         for (const other of media) {
           if (other !== item && other.src === original && (other.parentMediaId || other.multicam) &&
-              (!other.parentMediaId || byId.has(other.parentMediaId))) other.src = job.result;
+              (!other.parentMediaId || byId.has(other.parentMediaId))) patches.set(other, {...patches.get(other), src: job.result});
         }
       }
     }
-    if (!changed.length) return;
+    if (!swapped.length) return;
+    const made = patchMedia(patches);
     blockedCache = null;
-    window.SpliceMedia?.rememberMany?.(changed).catch(() => {});
+    window.SpliceMedia?.rememberMany?.(swapped.map(item => made.get(item) || item)).catch(() => {});
     window.Editor.refreshMedia();
   }
 
@@ -143,7 +180,7 @@ window.SpliceIngest = (() => {
       for (const job of result.jobs || []) {
         if (job.state === 'none') {
           // The server needs no proxy for it after all (an older project's flag): play the original.
-          for (const item of pendingItems()) if (originalOf(item) === job.src) delete item.proxyPending;
+          patchMedia(new Map(pendingItems().filter(item => originalOf(item) === job.src).map(item => [item, {proxyPending: undefined}])));
           continue;
         }
         jobs.set(job.src, job);

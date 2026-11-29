@@ -1,6 +1,7 @@
-/* Fixes from the Opus 5.5 re-review (§5): a speed ramp on a clip with clips after it; whole clips
- * added on the frame grid; a picture preset after "Deliver: Stems"; a clip placed absurdly far
- * out; M adding a marker without a dialog. SPLICE_ONLY=<name>[,<name>] runs chosen scenarios. */
+/* Fixes from the Opus 5.5 re-review (§5): a speed ramp on a clip with clips after it (and a locked
+ * track among them); whole clips added on the frame grid; a picture preset after "Deliver: Stems";
+ * a clip placed absurdly far out; M adding a marker without a dialog, named with a number not in
+ * use and on the frame grid during playback. SPLICE_ONLY=<name>[,<name>] runs chosen scenarios. */
 const assert = require('node:assert/strict');
 const {startSplice, openPage} = require('./browser-harness.cjs');
 
@@ -43,6 +44,28 @@ async function rampWithClipsAfter(page) {
   assert.equal(after.t.start, 1);
   await page.locator('#ripple-toggle').click();
   console.log('Speed ramp with clips after it: refused with Ripple off, ripples them with Ripple on (+' + change.toFixed(3) + ' s).');
+}
+
+// With Ripple on, a ramp moves the clips after it on unlocked tracks only: a follower on a locked
+// track stays where it is, and the ramp is applied (not refused for moving a locked clip).
+async function rampSkipsLockedTracks(page) {
+  await load(page, {clips: [shot('v1', 'video', 1, 0, 2, {linkGroup: 'g1'}), shot('a1', 'audio', -1, 0, 2, {linkGroup: 'g1'}),
+    shot('v2', 'video', 1, 2, 2, {linkGroup: 'g2'}), shot('a2', 'audio', -1, 2, 2, {linkGroup: 'g2'}), shot('w', 'video', 2, 3, 1)],
+    trackState: {'video:2': {locked: true, syncLocked: true}}});
+  await state(page, () => { Editor.select('v1'); Editor.seek(.5); document.querySelectorAll('.toast').forEach(node => node.remove()); });
+  await settle(page);
+  if (!(await state(page, () => SpliceWorkspace.ripple()))) await page.locator('#ripple-toggle').click();
+  const group = page.locator('[data-fx-group="speed"]');
+  if (await group.locator('.fx-body').evaluate(node => node.hidden)) await group.locator('[data-fx-summary]').click();
+  await page.locator('[data-fx-preset="smoothSlowMo"]').click();
+  await page.waitForFunction(() => Editor.get().project.clips.find(c => c.id === 'v1').keyframes?.speed?.length === 4, null, {timeout: 5000})
+    .catch(async () => assert.fail('the ramp was not applied: ' + await toast(page)));
+  const after = await clips(page), change = after.v1.duration - 2;
+  assert.ok(change > .5, JSON.stringify(after.v1));
+  for (const id of ['v2', 'a2']) assert.ok(Math.abs(after[id].start - (2 + change)) < 1e-6, id + ' ' + after[id].start);
+  assert.equal(after.w.start, 3, 'the clip on the locked track stays');
+  await page.locator('#ripple-toggle').click();
+  console.log('Speed ramp with Ripple on: the clips after it move (+' + change.toFixed(3) + ' s) except on the locked V2.');
 }
 
 // Bug 7: a whole clip (no marks) took the container's length, 599.45 frames for 25.002 s at
@@ -116,13 +139,46 @@ async function markerKey(page) {
   console.log('M adds a marker without a dialog; M on a marker renames it.');
 }
 
+// A new marker's number is the next after the highest existing one, so it never repeats the
+// name of a marker in the list (it was the marker count plus one: "Marker 3" again after Marker 2
+// was removed). Deleting the highest marker frees its number. M during playback puts the marker
+// on the frame the playhead is in, not between frames.
+async function markerNames(page) {
+  await load(page, {clips: [shot('v1', 'video', 1, 0, 6)]});
+  const names = () => state(page, () => (Editor.get().project.markers || []).map(marker => marker.name));
+  const markAt = async time => { await page.evaluate(time => { document.activeElement?.blur?.(); Editor.seek(time); }, time); await page.keyboard.press('m'); };
+  for (const time of [1, 2, 3]) await markAt(time);
+  assert.deepEqual(await names(page), ['Marker 1', 'Marker 2', 'Marker 3']);
+  await state(page, () => Editor.editProject(project => { project.markers = project.markers.filter(marker => marker.name !== 'Marker 2'); }));
+  await markAt(4);
+  await markAt(5);
+  const listed = await names(page);
+  assert.deepEqual(listed, ['Marker 1', 'Marker 3', 'Marker 4', 'Marker 5']);
+  assert.equal(new Set(listed).size, listed.length);
+  // The numbers come from the list as it is: with the highest marker deleted, its number is next.
+  await state(page, () => Editor.editProject(project => { project.markers = project.markers.filter(marker => marker.name !== 'Marker 5'); }));
+  await markAt(5);
+  assert.deepEqual(await names(page), listed);
+  // During playback.
+  await page.evaluate(() => { Editor.seek(.2); Editor.togglePlay(); });
+  await page.waitForFunction(() => Editor.get().time > .45 && Editor.get().time < .95, null, {polling: 'raf', timeout: 5000});
+  await page.keyboard.press('m');
+  await page.evaluate(() => { if (Editor.get().playing) Editor.togglePlay(); });
+  const played = await state(page, () => Editor.get().project.markers.find(marker => marker.name === 'Marker 6'));
+  assert.ok(played, 'a marker was added during playback');
+  assert.ok(Math.abs(played.time * 25 - Math.round(played.time * 25)) < 1e-9, 'on the frame grid: ' + played.time);
+  console.log('Markers: each new number is the next after the highest existing (' + listed.join(', ') +
+    '; Marker 5 again once Marker 5 is deleted); M during playback lands on frame ' + Math.round(played.time * 25) + '.');
+}
+
 const only = process.env.SPLICE_ONLY?.split(',');
 async function main() {
   const splice = await startSplice('splice-fixes-');
   try {
     const {page, errors} = await openPage(splice, {width: 1440, height: 900});
-    for (const [name, run] of [['rampWithClipsAfter', rampWithClipsAfter], ['wholeClipsOnTheGrid', wholeClipsOnTheGrid],
-      ['presetDelivers', presetDelivers], ['farClip', farClip], ['markerKey', markerKey]]) {
+    for (const [name, run] of [['rampWithClipsAfter', rampWithClipsAfter], ['rampSkipsLockedTracks', rampSkipsLockedTracks],
+      ['wholeClipsOnTheGrid', wholeClipsOnTheGrid], ['presetDelivers', presetDelivers], ['farClip', farClip], ['markerKey', markerKey],
+      ['markerNames', markerNames]]) {
       if (only && !only.includes(name)) continue;
       await run(page);
     }
