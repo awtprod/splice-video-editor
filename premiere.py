@@ -655,6 +655,19 @@ class _TrackSpans:
         return True
 
 
+# A Premiere project has no clip markers, so a save drops them; the browser asks first and says
+# how many (recovery.js), and the sequence switch reports the count it dropped.
+def clip_marker_count(data, _depth=0) -> int:
+    """Clip markers in a Splice project and the nested sequences it holds (none is kept in a .prproj)."""
+    if not isinstance(data, dict) or _depth > 4:
+        return 0
+    count = sum(len(clip.get('markers') or []) for clip in data.get('clips') or [] if isinstance(clip, dict))
+    for item in data.get('media') or []:
+        if isinstance(item, dict) and isinstance(item.get('nestedProject'), dict):
+            count += clip_marker_count(item['nestedProject'], _depth + 1)
+    return count
+
+
 def save_project(data):
     if not isinstance(data, dict):
         raise ValueError('Invalid project')

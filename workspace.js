@@ -170,7 +170,8 @@
     try {
       const result = await action();
       $("save-status").textContent = "Ready"; $("save-status").hidden=true;
-      if (done && result !== false) notify(typeof done === "function" ? done() : done);
+      const message = done && result !== false ? (typeof done === "function" ? done(result) : done) : "";
+      if (message) notify(message);
     } catch (error) {
       $("save-status").textContent = "Error";
       notify(error.message || String(error));
@@ -1215,8 +1216,10 @@
       () => openReport ? "Project opened with " + openReport + "." : "Project opened");
     e.target.value = "";
   };
+  // A save that could not keep everything says so in its message (clip markers in a .prproj).
+  const savedMessage = (label, result) => result?.note ? label + ". " + result.note : label;
   $("save-project").onclick = () =>
-    busy(() => window.SpliceSession?.save?.("prproj") ?? editor.saveProject("prproj"), "Project saved");
+    busy(() => window.SpliceSession?.save?.("prproj") ?? editor.saveProject("prproj"), result => savedMessage("Project saved", result));
   $("export-video").onclick=()=>SpliceDialogs.exportVideo();
   $("render-queue").onclick=()=>SpliceDelivery.queuePanel();
   // A large scope docked beside the program monitor, for grading. It takes the media pool's
@@ -1710,7 +1713,7 @@
   $("compatibility").onclick=()=>SpliceDialogs.projectReport();
   $("compat-badge").onclick=()=>SpliceDialogs.projectReport();
   $("versions").onclick=()=>busy(()=>SpliceSession.history());
-  $("save-as").onclick=()=>busy(()=>SpliceSession.saveAs("prproj"));
+  $("save-as").onclick=()=>busy(()=>SpliceSession.saveAs("prproj"),result=>result?.note?savedMessage("Project saved",result):"");
   $("sequence-settings").onclick=()=>sequenceSettings();
   $("sequence-select").onchange=e=>{
     const project=editor.get().project;

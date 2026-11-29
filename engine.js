@@ -3544,6 +3544,10 @@
         });
         if (!response.ok) throw await window.SpliceErrors.responseError(response, 'Splice could not open the Premiere project');
         imported = (await response.json()).project;
+        // A .prproj Splice saved without some clip markers says so when it is opened again.
+        const lost = await window.SpliceSession?.clipMarkerLossNote?.(file).catch(() => '');
+        if (lost && imported && typeof imported === "object")
+          imported.compatibilityWarnings = [...(Array.isArray(imported.compatibilityWarnings) ? imported.compatibilityWarnings : []), lost];
       } else imported = JSON.parse(await file.text());
       normalizeTimecodeSettings(imported);
       validateProject(imported);

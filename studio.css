@@ -1714,3 +1714,4 @@ body{min-width:1024px}
 .studio-dialog[data-dialog=export] fieldset{min-inline-size:0}
 .studio-dialog[data-dialog=export] .export-format label{grid-template-columns:minmax(0,1fr) minmax(0,1.4fr)}
 .studio-dialog[data-dialog=export] label>select,.studio-dialog[data-dialog=export] label>input:not([type=checkbox]){width:100%;min-width:0;box-sizing:border-box}
+.splice-marker-loss{width:min(520px,90vw)}.splice-marker-loss p{line-height:1.45;margin:0 0 14px}.splice-marker-loss button.primary{background:#c0ef70;color:#192010}

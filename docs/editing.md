@@ -207,7 +207,7 @@ Park alternates the way you would in any NLE:
 - Filter the list by colour, or show only sequence or clip markers.
 - **Clip markers** belong to a clip and sit on a frame of its source: trimming or moving the clip does not move them off that frame, and a marker the trim hides comes back when the clip is lengthened. They are drawn as ticks on the clip.
 - **[** and **]** move between sequence markers, the ends of range markers, and the selected clip's markers.
-- Markers are saved in the working project and the browser draft. A Premiere project keeps sequence markers with their colour, note and duration; it does not keep clip markers (save a working project, or use OTIO or FCP 7 XML, to keep them). What each timeline format keeps is in [Interchange](interchange.md#exporting-a-timeline).
+- Markers are saved in the working project and the browser draft. A Premiere project keeps sequence markers with their colour, note and duration; it does not keep clip markers. Saving one when the project has clip markers asks first, saying how many: **Convert to sequence markers** (at the frames where they show; one undo step), **Save anyway**, or **Save working project…**, which keeps everything (so do OTIO and FCP 7 XML). The "saved" message says how many were not kept, and opening that .prproj again in Splice lists the loss among the compatibility notes. Switching Premiere sequences saves the current one into the project, so it asks the same way. What each timeline format keeps is in [Interchange](interchange.md#exporting-a-timeline).
 
 ## When Splice's engine stops
 

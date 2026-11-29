@@ -59,7 +59,7 @@ Markers in detail (the report of each export says the same):
 - **EDL** locators (`* LOC:`) in the first picture EDL keep the position, the name (60 characters) and the colour as the nearest of Avid's eight: purple is written as MAGENTA and orange as YELLOW. Notes and durations are lost, and clip markers become locators at their timeline position. Locators read back with their colour.
 - **OTIO** keeps everything: name, colour, note (the comment), duration, and clip markers on their clips.
 - A clip marker outside the part of its source the clip shows (in the export range) is not exported; the report names it.
-- A **Premiere project** keeps sequence markers with their colour, note and duration; clip markers are not saved there.
+- A **Premiere project** keeps sequence markers with their colour, note and duration; clip markers are not saved there. The save asks first and offers to convert them to sequence markers (see [editing](editing.md)).
 
 Before exporting:
 

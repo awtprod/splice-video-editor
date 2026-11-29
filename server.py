@@ -62,7 +62,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit, parse_qs, quote
 
-from premiere import open_project, save_project
+from premiere import clip_marker_count, open_project, save_project
 
 ROOT = Path(__file__).resolve().parent
 from premiere import MEDIA_ROOT
@@ -584,14 +584,18 @@ def queue_reveal(handler, body):
 def premiere_sequence(handler, body):
     payload = _json_body(body)
     original = save_project(payload['project'])
-    handler._json(200, {'project': open_project(original, payload['index'])})
+    handler._json(200, {'project': open_project(original, payload['index']),
+                        'lostClipMarkers': clip_marker_count(payload['project'])})
 
 
 @post('/api/premiere/save')
 def premiere_save(handler, body):
-    data = save_project(_json_body(body)['project'])
+    project = _json_body(body)['project']
+    data = save_project(project)
     handler.send_response(200)
     handler.send_header('Content-Type', 'application/octet-stream')
+    # A Premiere project has no clip markers: how many this save dropped.
+    handler.send_header('X-Splice-Lost-Clip-Markers', str(clip_marker_count(project)))
     handler.send_header('Content-Disposition', 'attachment; filename="project.prproj"')
     handler.send_header('Content-Length', str(len(data)))
     handler.send_header('Cache-Control', 'no-store')

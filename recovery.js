@@ -313,6 +313,98 @@ window.SpliceSession = (() => {
       document.body.append(dlg); dlg.showModal();
     });
   }
+  // A Premiere project has no clip markers: before a .prproj save that would drop some, say how
+  // many and offer to turn them into sequence markers (one undo step), to save anyway, or to save
+  // a working project, which keeps everything. Resolves 'convert', 'anyway', 'working' or undefined.
+  let lossAccepted = null;
+  function clipMarkerCount(project, depth=0) {
+    if (!project || depth > 4) return 0;
+    let count = 0;
+    for (const clip of project.clips || []) count += clip.markers?.length || 0;
+    for (const item of project.media || []) if (item?.nestedProject) count += clipMarkerCount(item.nestedProject, depth + 1);
+    return count;
+  }
+  function askClipMarkerLoss(count, convertible, switching=false) {
+    const dlg = document.createElement('dialog');
+    dlg.className = 'splice-session-dialog splice-marker-loss';
+    const heading = document.createElement('h2');
+    heading.textContent = count === 1 ? '1 clip marker will not be kept' : count + ' clip markers will not be kept';
+    const text = document.createElement('p');
+    const them = count === 1 ? 'it' : 'them';
+    text.textContent = (switching ? 'Switching sequences saves this one into the Premiere project, which has no clip markers, so it drops ' + them + '. '
+                                  : 'A Premiere project has no clip markers, so this save drops ' + them + '. ') +
+      (convertible ? 'Convert ' + (convertible === count ? them : convertible + ' of them') + ' to sequence markers at the frames where they show' +
+                     (switching ? ', or switch anyway.' : ', save anyway, or save a working project, which keeps everything.')
+                   : switching ? 'Switch anyway, or cancel and save a working project first.' : 'Save anyway, or save a working project, which keeps everything.') +
+      (convertible < count ? ' Clip markers inside nested sequences or outside the part of a clip that plays cannot be converted.' : '');
+    dlg.append(heading, text);
+    return new Promise(resolve => {
+      let value;
+      const rows = [...(convertible ? [['convert', convertible === count ? 'Convert to sequence markers' : `Convert ${convertible} to sequence markers`]] : []),
+        ['anyway', switching ? 'Switch anyway' : 'Save anyway'], ...(switching ? [] : [['working', 'Save working project…']]), [undefined, 'Cancel']];
+      const bar = document.createElement('div'); bar.className = 'dialog-actions';
+      for (const [choice, label] of rows) {
+        const button = document.createElement('button');
+        button.type = 'button'; button.textContent = label; if (choice) button.dataset.choice = choice;
+        if (choice === 'convert' || (!convertible && choice === 'anyway')) button.className = 'primary';
+        button.onclick = () => { value = choice; dlg.close(); };
+        bar.append(button);
+      }
+      dlg.append(bar);
+      dlg.onclose = () => { dlg.remove(); resolve(value); };
+      document.body.append(dlg); dlg.showModal();
+    });
+  }
+  const convertibleClipMarkers = project => project.clips.reduce((sum, clip) => sum + (window.SpliceMarkers?.clipMarkersShown(clip).length || 0), 0);
+  // A .prproj Splice saved without some clip markers, by its SHA-256: opening that file again lists
+  // the loss among its compatibility notes (the file itself has nowhere Premiere would keep it).
+  const LOSS_KEY = 'splice-clip-marker-losses';
+  async function fileDigest(blob) {
+    const hash = await crypto.subtle.digest('SHA-256', await blob.arrayBuffer());
+    return Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, '0')).join('');
+  }
+  function lossRecords() { try { return JSON.parse(localStorage.getItem(LOSS_KEY) || '{}') || {}; } catch { return {}; } }
+  async function recordClipMarkerLoss(blob, count) {
+    const records = lossRecords();
+    records[await fileDigest(blob)] = {count, at: Date.now()};
+    const kept = Object.entries(records).sort((a, b) => b[1].at - a[1].at).slice(0, 200);
+    try { localStorage.setItem(LOSS_KEY, JSON.stringify(Object.fromEntries(kept))); } catch { /* storage full: the save message said it */ }
+  }
+  async function clipMarkerLossNote(file) {
+    const records = lossRecords();
+    if (!Object.keys(records).length || !crypto.subtle) return '';
+    const found = records[await fileDigest(file)];
+    const count = Number.isInteger(found?.count) && found.count > 0 ? found.count : 0;
+    return count ? `When Splice saved this Premiere project, ${count} clip marker${count === 1 ? ' was' : 's were'} not kept: ` +
+      'a Premiere project has no clip markers. A Splice working project keeps them.' : '';
+  }
+  // The root sequence's clip markers that show on the timeline become sequence markers there.
+  function convertClipMarkers() {
+    const shown = window.SpliceMarkers?.clipMarkersShown;
+    if (!shown) return 0;
+    let moved = 0;
+    editor.editProject(p => {
+      const added = [];
+      p.clips = p.clips.map(clip => {
+        const visible = shown(clip);
+        if (!visible.length) return clip;
+        const ids = new Set(visible.map(entry => entry.marker.id));
+        for (const {marker, local, length} of visible) {
+          const time = Math.round((clip.start + local) * p.fps) / p.fps;
+          const sequenceMarker = {...marker, time};
+          if (length > 0) sequenceMarker.duration = Math.max(1, Math.round(length * p.fps)) / p.fps; else delete sequenceMarker.duration;
+          added.push(sequenceMarker);
+        }
+        moved += visible.length;
+        const rest = clip.markers.filter(marker => !ids.has(marker.id));
+        const next = {...clip};
+        if (rest.length) next.markers = rest; else delete next.markers;
+        return next;
+      });
+      p.markers = [...(p.markers || []), ...added].sort((a, b) => a.time - b.time);
+    });
+    return moved;
+  }
   async function openFile(file,handle=null) {
     await ready;
     await switchProject('Opening project…',()=>start(()=>editor.openProject(file),handle,
@@ -333,6 +425,18 @@ window.SpliceSession = (() => {
     } catch (e) { if(e.name!=='AbortError') throw e; }
   }
   async function save(format='prproj', forceAs=false) {
+    let lost = format==='prproj' ? clipMarkerCount(rootProject()) : 0, converted = 0;
+    // Asked once per file: Ctrl+S again on the same .prproj, with no more clip markers than the
+    // user chose to drop, saves without asking (the "saved" message still says what was dropped).
+    const accepted = !forceAs && lossAccepted && lossAccepted.handle === fileHandle && savedFormat === format && lost <= lossAccepted.count;
+    if (lost && !accepted) {
+      const atRoot = rootProject() === editor.get().project;
+      const convertible = atRoot ? convertibleClipMarkers(editor.get().project) : 0;
+      const choice = await askClipMarkerLoss(lost, convertible);
+      if (choice === undefined) return false;
+      if (choice === 'working') return save('splice', true);
+      if (choice === 'convert') { converted = convertClipMarkers(); lost = clipMarkerCount(rootProject()); }
+    }
     // Invoke the native picker in the click's activation window.
     let handle = !forceAs && savedFormat===format ? fileHandle : null;
     const reusing=!!handle;
@@ -356,6 +460,7 @@ window.SpliceSession = (() => {
         body:JSON.stringify({project:prepared}),signal:AbortSignal.timeout(120000)});
       if (!response.ok) throw await SpliceErrors.responseError(response, 'Splice could not save the Premiere project');
       blob = await response.blob();
+      if (lost) await recordClipMarkerLoss(blob, lost);
     } else {
       blob = new Blob([JSON.stringify(project)],{type:'application/json'});
     }
@@ -372,8 +477,14 @@ window.SpliceSession = (() => {
       setTimeout(()=>URL.revokeObjectURL(url),60000);
     }
     fileHandle=handle; savedFormat=format;
+    lossAccepted = lost && handle ? {handle, count: Math.max(lost, accepted ? lossAccepted.count : 0)} : null;
     touched = savedRevision!==editor.get().revision;
     await persist(true);
+    // What the save could not keep, for its "saved" message.
+    const notes = [];
+    if (converted) notes.push(`${converted} clip marker${converted === 1 ? ' was' : 's were'} converted to sequence markers.`);
+    if (lost) notes.push(`${lost} clip marker${lost === 1 ? ' was' : 's were'} not kept: a Premiere project has no clip markers (a working project keeps them).`);
+    return {format, converted, lostClipMarkers: lost, note: notes.join(' ')};
   }
   // While "Recent projects & recovery" is open in any tab, nothing listed
   // there may disappear: the dialog holds a shared lock and pruning runs only
@@ -456,17 +567,28 @@ window.SpliceSession = (() => {
     const p=editor.get().project;
     const index=requestedIndex??await choose('Edit sequence',(p.premiereSequences || []).map((label,value)=>({label,value})));
     if(index===undefined || index===p.premiereSequence) return;
+    // Switching saves this sequence into the .prproj, which has no clip markers: ask first.
+    if (clipMarkerCount(p)) {
+      const atRoot = rootProject() === p;
+      const choice = await askClipMarkerLoss(clipMarkerCount(p), atRoot ? convertibleClipMarkers(p) : 0, true);
+      if (choice === undefined) return;
+      if (choice === 'convert') convertClipMarkers();
+    }
+    const from = editor.get().project;
     await switchProject('Opening sequence…',async()=>{
       const response=await fetch('/api/premiere/sequence',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({project:await SpliceMedia.forPremiere(p),index}),signal:AbortSignal.timeout(120000)});
       if(!response.ok) throw await SpliceErrors.responseError(response, 'Splice could not open that sequence');
-      const {project}=await response.json();
+      const {project,lostClipMarkers}=await response.json();
+      if (Number.isInteger(lostClipMarkers) && lostClipMarkers > 0)
+        project.compatibilityWarnings = [...(project.compatibilityWarnings || []), `${lostClipMarkers} clip marker${lostClipMarkers === 1 ? '' : 's'} ` +
+          `in sequence "${String(from.name || '').slice(0, 80)}" ${lostClipMarkers === 1 ? 'was' : 'were'} not kept when Splice switched sequences: a Premiere project has no clip markers.`];
       await activate(()=>editor.openProject(new File([JSON.stringify(project)],'sequence.splice.json')));
       touched=true; await persist(true);
     });
   }
   window.addEventListener('beforeunload',e=>{if(persisting){e.preventDefault();e.returnValue='';}});
   // flush: the open project written to the local draft now (engine-status.js, before it reloads).
-  return {ready,open,openFile,save,saveAs:format=>save(format,true),history,sequence,prune,mediaReferences,lutKey:contentKey,flush:leave,
+  return {ready,open,openFile,save,clipMarkerLossNote,saveAs:format=>save(format,true),history,sequence,prune,mediaReferences,lutKey:contentKey,flush:leave,
           newProject:settings=>start(()=>editor.newProject(settings),null,null)};
 })();
