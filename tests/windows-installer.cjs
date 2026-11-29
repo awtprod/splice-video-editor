@@ -174,19 +174,29 @@ async function main() {
       contents.forcefullyCrashRenderer()
       return before
     })
-    let recovered = null
-    for (let attempt = 0; attempt < 150 && !recovered; attempt++) {
-      await new Promise(resolve => setTimeout(resolve, 200))
-      recovered = await app.evaluate(async ({ BrowserWindow }, before) => {
+    let recovered = null, seen = null
+    const deadline = Date.now() + 45000
+    while (!recovered && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 250))
+      // Each probe is bounded: a script sent to a page that then navigates (the launch page goes
+      // on to /) never settles.
+      ;({ recovered, seen } = await app.evaluate(async ({ BrowserWindow }, before) => {
         const contents = BrowserWindow.getAllWindows()[0]?.webContents
-        if (!contents || contents.isCrashed() || contents.isLoading() || contents.getOSProcessId() === before) return null
-        return contents.executeJavaScript(`(async () => {
+        const seen = contents ? { url: contents.getURL(), crashed: contents.isCrashed(), loading: contents.isLoading(),
+                                  pid: contents.getOSProcessId(), before } : null
+        if (!contents || seen.crashed || seen.loading || seen.pid === before || seen.url.includes('launch=')) return { recovered: null, seen }
+        const probe = contents.executeJavaScript(`(async () => {
           if (!window.SpliceSession || !window.SpliceAuth || SpliceAuth.ready !== true) return null
           await SpliceSession.ready
           return { title: Editor.get().project.clips.find(clip => clip.type === 'title')?.title ?? null,
                    api: (await fetch('/api/ingest/settings')).status, local: localStorage.getItem('splice-session') }
         })()`).catch(() => null)
-      }, crashed)
+        return { recovered: await Promise.race([probe, new Promise(resolve => setTimeout(() => resolve(null), 3000))]), seen }
+      }, crashed))
+    }
+    if (!recovered) {
+      console.error('The window after the renderer crash:', JSON.stringify(seen))
+      app.process().kill()  // a recovery prompt left open would keep app.close() waiting
     }
     assert.deepEqual(recovered, { title: 'Splice on Windows', api: 200, local: null }, 'the window did not recover from a renderer crash')
     console.log('The desktop window recovered from a renderer crash through a fresh launch link, with its session and edit.')
