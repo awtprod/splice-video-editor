@@ -23,7 +23,7 @@ import xml.etree.ElementTree as ET
 from decimal import Decimal
 from fractions import Fraction
 
-from .cut import Cut, Event
+from .cut import Cut, Event, clip_marker_span
 from .media import file_url, path_from_url, base_name
 from .timecode import fcpxml_time, frames_timecode, parse_fcpxml_time, rate_text, snap_rate
 from . import xmlsafe
@@ -190,11 +190,15 @@ class _Writer:
             attrs['srcEnable'] = 'video'
             self.note(event, 'picture only (srcEnable="video"); Resolve ignores srcEnable and may import its sound too.')
         element = ET.SubElement(parent, 'asset-clip', attrs)
-        # Clip markers, at their source time (the asset-clip's own time), as FCP keeps them; a
-        # linked sound written inside this clip brings its own (the same file, so the same times).
-        for marker in [*event.markers, *(partner.markers if event.kind == 'video' and partner is not None else [])]:
-            _marker(element, fcpxml_time(source.start + marker.source, source.rate or self.rate),
-                    self.t(self.frames(max(1, marker.duration))), marker)
+        # Clip markers, in the asset-clip's local time: under a timeMap (speed or reverse) that is
+        # the clip's own playing time from ``start``, not its media time, so each marker goes on
+        # the frame where the clip shows it. A linked sound written inside this clip brings its own.
+        owned = [(event, m) for m in event.markers]
+        if event.kind == 'video' and partner is not None:
+            owned += [(partner, m) for m in partner.markers]
+        for owner, marker in owned:
+            first, length = clip_marker_span(self.cut, owner, marker)
+            _marker(element, self.t_any(start + self.frames(first - event.record_in)), self.t(self.frames(max(1, length))), marker)
         if event.speed != 1 or event.reverse:
             span = event.source_span
             time_map = ET.SubElement(element, 'timeMap')

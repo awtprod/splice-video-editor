@@ -49,13 +49,16 @@ CROSS_FADE = {True: ('Cross Fade (+3dB)', 'KGAudioTransCrossFade3dB'), False: ('
 MAX_LEVEL = 3.98109  # +12 dB, the Audio Levels maximum
 
 
-def _marker(parent, marker, at):
-    """A <marker>: name, comment (the note), in and out (-1 for a point marker), in frames."""
+def _marker(parent, marker, at, out=None):
+    """A <marker>: name, comment (the note), in and out (-1 for a point marker), in frames. ``out``
+    defaults to ``at`` plus the marker's duration (a sequence marker's frames)."""
     element = ET.SubElement(parent, 'marker')
     _text(element, 'comment', marker.note)
     _text(element, 'name', marker.name)
     _text(element, 'in', at)
-    _text(element, 'out', at + marker.duration if marker.duration else -1)
+    if out is None:
+        out = at + marker.duration if marker.duration else -1
+    _text(element, 'out', out)
     return element
 
 
@@ -408,7 +411,12 @@ class _Writer:
         if event.id not in self.marked:
             self.marked.add(event.id)
             for marker in event.markers:
-                _marker(item, marker, round(marker.source * self.rate / event.speed))
+                # in and out both count retimed frames: the duration is source time, so it is
+                # divided by the speed as the position is (the reader multiplies both back). Floor,
+                # as the clip shows a source frame on the retimed frame that starts at or before it.
+                at = math.floor(marker.source * self.rate / Fraction(event.speed))
+                out = math.floor((marker.source + Fraction(marker.duration) / self.rate) * self.rate / Fraction(event.speed))
+                _marker(item, marker, at, max(at + 1, out) if marker.duration else -1)
         links.setdefault(item, [])
         return item
 

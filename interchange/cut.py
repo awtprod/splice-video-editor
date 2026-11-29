@@ -505,6 +505,23 @@ def _clip_markers(cut: Cut, event: Event, raw: list, sub_offset: float, label: s
     return out
 
 
+def clip_marker_span(cut: Cut, event: Event, marker: Marker) -> tuple[int, int]:
+    """(first record frame, length in record frames) of a clip marker on ``event``: where its
+    clip shows it, so a point marker lands on ``marker.frame`` and a range marker covers the
+    frames that play its source range (its source length divided by the speed; a reversed clip
+    plays the range backwards, so it ends on ``marker.frame``). Length is 0 for a point marker."""
+    if not marker.duration:
+        return marker.frame, 0
+    rate = cut.rate
+    offset = marker.source - event.source_in
+    head = math.floor(offset / event.speed * rate)
+    tail = math.floor((offset + Fraction(marker.duration) / rate) / event.speed * rate)
+    length = max(1, tail - head)
+    first = marker.frame - length + 1 if event.reverse else marker.frame
+    first = max(event.record_in, first)
+    return first, max(1, min(length, event.record_out - first))
+
+
 def _trim_to_range(cut: Cut, event: Event):
     first, last = cut.range_start, cut.range_start + cut.frames
     head = max(0, first - event.record_in)

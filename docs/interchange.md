@@ -54,8 +54,8 @@ What each format carries:
 
 Markers in detail (the report of each export says the same):
 
-- **FCPXML** has no marker colours and no sequence markers. Sequence markers are written on the clip or gap under them, clip markers on their own clip at their source frame, with name, note and duration. Final Cut Pro shows them; Resolve imports few or none from FCPXML. Splice reopens all of them as sequence markers.
-- **FCP 7 XML** keeps name, note (the comment) and duration, with clip markers on their clips. It has no marker colours.
+- **FCPXML** has no marker colours and no sequence markers. Sequence markers are written on the clip or gap under them, clip markers on their own clip on the frame where the clip shows them (a sped-up, slowed or reversed clip included), with name, note and duration. Final Cut Pro shows them; Resolve imports few or none from FCPXML. Splice reopens all of them as sequence markers.
+- **FCP 7 XML** keeps name, note (the comment) and duration, with clip markers on their clips. It has no marker colours. On a retimed clip FCP 7 XML counts a clip marker in the clip's retimed frames, so on a sped-up clip (200 %) a marker on an odd source frame reopens on the source frame before it, which plays on the same timeline frame.
 - **EDL** locators (`* LOC:`) in the first picture EDL keep the position, the name (60 characters) and the colour as the nearest of Avid's eight: purple is written as MAGENTA and orange as YELLOW. Notes and durations are lost, and clip markers become locators at their timeline position. Locators read back with their colour.
 - **OTIO** keeps everything: name, colour, note (the comment), duration, and clip markers on their clips.
 - A clip marker outside the part of its source the clip shows (in the export range) is not exported; the report names it.
