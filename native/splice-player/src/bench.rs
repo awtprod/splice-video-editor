@@ -21,6 +21,9 @@ use crate::Args;
 use crate::stats::{peak_rss_mib, summarize};
 
 pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
+    if args.zero_copy {
+        return zero_copy(args);
+    }
     let options = VideoOptions { hw: args.hw.clone(), ..Default::default() };
     let opened = Instant::now();
     let mut dec = VideoDecoder::open(&args.file, &options)?;
@@ -204,4 +207,85 @@ fn playback(
         "slot_to_ready_ms": summarize(&late_ms),
         "decode_thread_ms": summarize(&decode_ms),
     }))
+}
+
+/// `--bench --zero-copy`: VAAPI frames imported into wgpu as DMA-BUF textures (no download, no
+/// upload), timed per frame, and checked against the copying path on the first frame.
+#[cfg(target_os = "linux")]
+fn zero_copy(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
+    use splice_media::{HwApi, HwPreference, Pixel, frame::layout_of};
+    use splice_render::Output;
+    let device = std::env::var("SPLICE_VAAPI_DEVICE").ok();
+    let options = VideoOptions { hw: HwPreference::Api(HwApi::Vaapi, device), ..Default::default() };
+    let mut dec = VideoDecoder::open(&args.file, &options)?;
+    if dec.hw_status().active.is_none() {
+        return Err(format!("VAAPI not available: {:?}", dec.hw_status()).into());
+    }
+    let gpu = Gpu::new(&GpuOptions { software: args.software_gpu, want_dmabuf: true })?;
+    let mut conv = Converter::new(&gpu);
+    let n = args.frames.as_deref().map(|s| s.parse::<u64>()).transpose()?.unwrap_or(120);
+    let mut import_ms = Vec::new();
+    let mut convert_ms = Vec::new();
+    let mut decode_ms = Vec::new();
+    let mut first_signal = None;
+    let mut error = None;
+    for i in 0..n {
+        let t = Instant::now();
+        let Some((frame, number, color)) = dec.next_dmabuf()? else { break };
+        decode_ms.push(t.elapsed().as_secs_f64() * 1e3);
+        let layout = match frame.sw_format {
+            Pixel::NV12 => layout_of(Pixel::NV12),
+            Pixel::P010LE => layout_of(Pixel::P010LE),
+            other => return Err(format!("surface format {other:?}").into()),
+        }
+        .ok_or("layout")?;
+        let t = Instant::now();
+        let planes = match splice_render::dmabuf::import(&gpu, &frame) {
+            Ok(p) => p,
+            Err(e) => {
+                error = Some(format!("{e} (planes {:?})", frame.planes));
+                break;
+            }
+        };
+        import_ms.push(t.elapsed().as_secs_f64() * 1e3);
+        let refs: Vec<&splice_render::wgpu::Texture> = planes.iter().collect();
+        let t = Instant::now();
+        conv.convert_textures(&gpu, &refs, &layout, &color, frame.width, frame.height)?;
+        gpu.wait();
+        convert_ms.push(t.elapsed().as_secs_f64() * 1e3);
+        if i == 0 {
+            first_signal = Some((number, conv.read_back(&gpu, Output::Signal)?.2));
+        }
+        drop(frame);
+    }
+    // The copying path on the same frame, for comparison.
+    let mut diff = None;
+    if let Some((number, zero)) = &first_signal {
+        let mut copy_dec = VideoDecoder::open(&args.file, &options)?;
+        let f = copy_dec.seek_frame(*number)?;
+        conv.convert(&gpu, &f, true)?;
+        let copied = conv.read_back(&gpu, Output::Signal)?.2;
+        diff = Some(zero.iter().zip(&copied).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max));
+    }
+    let json = serde_json::json!({
+        "file": args.file.file_name().map(|f| f.to_string_lossy().into_owned()),
+        "gpu": gpu.summary,
+        "frames": import_ms.len(),
+        "error": error,
+        "decode_map_ms": summarize(&decode_ms),
+        "import_ms": summarize(&import_ms),
+        "convert_ms": summarize(&convert_ms),
+        "max_difference_vs_copy_path": diff,
+    });
+    let text = serde_json::to_string_pretty(&json)?;
+    if let Some(path) = &args.stats_json {
+        std::fs::write(path, &text)?;
+    }
+    println!("{text}");
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn zero_copy(_args: &Args) -> Result<(), Box<dyn std::error::Error>> {
+    Err("--zero-copy imports VAAPI DMA-BUFs and is Linux only".into())
 }

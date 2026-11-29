@@ -327,14 +327,27 @@ impl VideoDecoder {
     /// The next frame without converting it (a hardware frame stays on the GPU). Used for
     /// DMA-BUF export.
     #[cfg(target_os = "linux")]
-    pub fn next_dmabuf(&mut self) -> Result<Option<(ffi::DmabufFrame, u64)>> {
+    pub fn next_dmabuf(&mut self) -> Result<Option<(ffi::DmabufFrame, u64, ColorInfo)>> {
         match self.next_raw()? {
             Some(f) => {
-                if !ffi::frame_props(&f).has_hw_frames {
+                let props = ffi::frame_props(&f);
+                if !props.has_hw_frames {
                     return Err(Error::Unsupported("not a hardware frame".into()));
                 }
                 let n = self.number_frame(&f).map(|(n, _)| n).unwrap_or(0);
-                Ok(Some((ffi::map_dmabuf(&f)?, n)))
+                let color = ColorInfo::from_raw(
+                    RawColor {
+                        space: props.color_space,
+                        range: props.color_range,
+                        primaries: props.color_primaries,
+                        trc: props.color_trc,
+                        chroma_location: props.chroma_location,
+                    },
+                    false,
+                    false,
+                    f.height(),
+                );
+                Ok(Some((ffi::map_dmabuf(&f)?, n, color)))
             }
             None => Ok(None),
         }

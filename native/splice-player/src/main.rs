@@ -35,12 +35,13 @@ pub struct Args {
     pub fps: Option<f64>,
     pub seeks: usize,
     pub display_referred: bool,
+    pub zero_copy: bool,
 }
 
 const USAGE: &str = "usage: splice-player <file> [--hw auto|vaapi|d3d11va|d3d12va|none] [--gpu software|hardware]
                      [--exit-after FRAMES] [--stats-json PATH] [--no-audio] [--start FRAME]
        splice-player --headless --frames 0,10,20-25 --out DIR <file>
-       splice-player --bench <file> [--frames N] [--seeks N] [--fps 23.976]
+       splice-player --bench <file> [--frames N] [--seeks N] [--fps 23.976] [--zero-copy]
        splice-player --info <file>
 keys: space play/pause, left/right step a frame, J/K/L shuttle, home/end, click to seek, S stats";
 
@@ -61,6 +62,7 @@ fn parse() -> Result<Args, String> {
         fps: None,
         seeks: 50,
         display_referred: false,
+        zero_copy: false,
     };
     let mut it = std::env::args_os().skip(1);
     let mut file = None;
@@ -93,6 +95,7 @@ fn parse() -> Result<Args, String> {
             "--fps" => args.fps = Some(value("--fps")?.parse().map_err(|e| format!("{e}"))?),
             "--seeks" => args.seeks = value("--seeks")?.parse().map_err(|e| format!("{e}"))?,
             "--display-referred" => args.display_referred = true,
+            "--zero-copy" => args.zero_copy = true,
             "-h" | "--help" => return Err(USAGE.into()),
             _ if s.starts_with("--") => return Err(format!("unknown option {s}\n{USAGE}")),
             _ => file = Some(PathBuf::from(a)),

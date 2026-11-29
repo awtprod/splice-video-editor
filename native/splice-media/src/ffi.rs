@@ -316,6 +316,8 @@ pub struct DmabufFrame {
     pub planes: Vec<DmabufPlane>,
     pub width: u32,
     pub height: u32,
+    /// The software format the surface holds (NV12, P010, ...).
+    pub sw_format: ff::format::Pixel,
 }
 
 #[cfg(target_os = "linux")]
@@ -367,7 +369,11 @@ pub(crate) fn map_dmabuf(src: &ff::frame::Video) -> Result<DmabufFrame, ff::Erro
         }
         let width = (*src.as_ptr()).width as u32;
         let height = (*src.as_ptr()).height as u32;
-        Ok(DmabufFrame { mapped, planes, width, height })
+        // The source is a hardware frame, so hw_frames_ctx is set and its data is the
+        // AVHWFramesContext FFmpeg allocated for the decoder.
+        let frames = (*(*src.as_ptr()).hw_frames_ctx).data as *const sys::AVHWFramesContext;
+        let sw_format: ff::format::Pixel = (*frames).sw_format.into();
+        Ok(DmabufFrame { mapped, planes, width, height, sw_format })
     }
 }
 
