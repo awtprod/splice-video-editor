@@ -167,6 +167,7 @@ DM Sans and IBM Plex Mono are distributed under the SIL Open Font License; their
 - [Windows: install and troubleshooting](docs/windows.md)
 - [Can it replace Premiere, Resolve or Final Cut Pro?](docs/can-it-replace-commercial-nles.md)
 - [Contributing: running from source and testing](docs/contributing.md)
+- [Native rewrite: architecture plan](docs/native/architecture.md) (proposed; Rust, Windows and Linux)
 
 ## Contributing and tests
 
