@@ -137,10 +137,11 @@ window.SpliceMarkers = (() => {
     body.innerHTML = '<div class="marker-panel">' +
       '<div class="marker-tools"><button type="button" data-marker-add="sequence" title="Add a sequence marker at the playhead (M)">+ Marker</button>' +
       '<button type="button" data-marker-add="clip" title="Add a clip marker on the selected clip at the playhead (Alt+M)">+ Clip marker</button>' +
-      `<select class="marker-scope" aria-label="Show markers"><option value="all">All markers</option><option value="sequence">Sequence</option><option value="clip">Clip</option></select></div>` +
-      '<div class="marker-colors" role="group" aria-label="Filter by colour"><button type="button" data-filter-color="" aria-pressed="' + !filter.color + '">All</button>' +
-      COLORS.map(color => `<button type="button" class="marker-chip" data-filter-color="${color}" aria-pressed="${filter.color === color}" title="Only ${color} markers" aria-label="Only ${color} markers" style="--marker-color:${HEX[color]}"></button>`).join('') + '</div>' +
-      `<div class="library-section">${shown.length} of ${all.length} marker${all.length === 1 ? '' : 's'}</div>` +
+      `<select class="marker-scope" aria-label="Show markers" title="Show all markers, sequence markers or clip markers"><option value="all">All</option><option value="sequence">Sequence</option><option value="clip">Clip</option></select></div>` +
+      '<div class="marker-colors" role="group" aria-label="Filter by colour"><button type="button" data-filter-color="" aria-pressed="' + !filter.color + '" title="Markers of any colour">Any</button>' +
+      COLORS.map(color => `<button type="button" class="marker-chip" data-filter-color="${color}" aria-pressed="${filter.color === color}" title="Only ${color} markers" aria-label="Only ${color} markers" style="--marker-color:${HEX[color]}"></button>`).join('') +
+      // The count shares the colour row: in a short window every line above the list is one less row of markers.
+      `<span class="marker-count" title="${shown.length} of ${all.length} marker${all.length === 1 ? '' : 's'} shown">${shown.length} of ${all.length}</span></div>` +
       (shown.length ? '<ol class="marker-list">' + shown.map(({marker, kind, clip, time}) =>
         `<li class="marker-row" data-marker="${esc(marker.id)}" style="--marker-color:${hex(marker)}">` +
         `<select class="marker-color" data-field="color" aria-label="Colour of ${esc(marker.name)}">${COLORS.map(color => `<option value="${color}"${color === colorOf(marker) ? ' selected' : ''}>${color[0].toUpperCase() + color.slice(1)}</option>`).join('')}</select>` +

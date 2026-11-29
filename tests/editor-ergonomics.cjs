@@ -299,7 +299,34 @@ async function markers(page) {
   await page.locator('.marker-scope').selectOption('sequence');
   assert.equal(await page.locator('.marker-row').count(), 1);
   await page.locator('.marker-scope').selectOption('all');
-  for (const size of SIZES) { await page.setViewportSize(size); await settle(page); await capture(page, 'marker-panel'); }
+  for (const size of SIZES) {
+    await page.setViewportSize(size); await settle(page); await capture(page, 'marker-panel');
+    // At every size: two whole markers show under the tools, every library tab shows its whole
+    // name, and a toast covers none of the program monitor's header buttons.
+    const fit = await state(page, () => {
+      const body = document.querySelector('.library-body').getBoundingClientRect();
+      const whole = [...document.querySelectorAll('.marker-row')].filter(row => {
+        const box = row.getBoundingClientRect(); return box.top >= body.top - 1 && box.bottom <= body.bottom + 1;
+      }).length;
+      const panel = document.querySelector('.marker-panel'), holder = panel.parentElement.getBoundingClientRect();
+      const inside = {left: holder.left, right: holder.left + panel.parentElement.clientWidth};
+      const spill = [...panel.querySelectorAll('button, select, input, textarea, .marker-count')].filter(node => {
+        const box = node.getBoundingClientRect(); return box.width && (box.right > inside.right + 1 || box.left < inside.left - 1);
+      }).map(node => node.className || node.tagName);
+      const cut = [...document.querySelectorAll('.library-tabs button')].filter(tab => tab.scrollWidth > tab.clientWidth + 1).map(tab => tab.textContent);
+      const toast = document.querySelector('.toast')?.getBoundingClientRect();
+      const covered = toast ? [...document.querySelectorAll('.viewer-head button, .viewer-head select')]
+        .filter(control => { const box = control.getBoundingClientRect(); return box.width && box.left < toast.right && box.right > toast.left &&
+          box.top < toast.bottom && box.bottom > toast.top; }).map(control => control.textContent.trim() || control.className) : [];
+      const rect = node => node ? Math.round(node.getBoundingClientRect().top) + '+' + Math.round(node.getBoundingClientRect().height) : null;
+      return {whole, cut, covered, spill, toast: !!toast, body: rect(document.querySelector('.library-body')), panel: rect(document.querySelector('.marker-panel')),
+        rows: [...document.querySelectorAll('.marker-row')].map(rect), parent: document.querySelector('.marker-panel')?.parentElement.className};
+    });
+    assert.ok(fit.whole >= 2, `${size.width}x${size.height}: ${fit.whole} whole marker rows ${JSON.stringify(fit)}`);
+    assert.deepEqual(fit.cut, [], `${size.width}x${size.height}: truncated library tabs`);
+    assert.deepEqual(fit.spill, [], `${size.width}x${size.height}: marker panel controls run past its edge`);
+    assert.deepEqual(fit.covered, [], `${size.width}x${size.height}: the toast covers monitor controls`);
+  }
   await page.setViewportSize(SIZES[0]);
   // Jump to the clip marker.
   await state(page, () => { Editor.seek(9); Editor.select('v2'); });

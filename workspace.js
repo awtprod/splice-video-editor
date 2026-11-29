@@ -131,6 +131,15 @@
     node.onpointerenter = () => clearTimeout(toastTimer);
     node.onpointerleave = () => { clearTimeout(toastTimer); toastTimer = setTimeout(() => node.remove(), 2000); };
   };
+  // A window resized under a toast: place it again for the new layout (a toast placed in the
+  // utility bar of a wider window would otherwise hang over the monitor's header buttons).
+  window.addEventListener("resize", () => {
+    const node = document.querySelector(".toast");
+    if (!node) return;
+    node.classList.remove("in-bar");
+    for (const key of ["left", "right", "top", "width", "maxWidth"]) node.style[key] = "";
+    placeToast(node);
+  });
   window.SpliceNotify = notify;
   const safeEdit = action => { try { return action(); } catch (error) { notify(error.message); return null; } };
   let pending = false;
