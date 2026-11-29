@@ -16,7 +16,12 @@ async function startSplice(prefix) {
     const executablePath = [process.env.SPLICE_CHROME, '/opt/google/chrome/chrome', '/usr/bin/chromium',
       '/usr/bin/google-chrome', chromium.executablePath()].find(file => file && fs.existsSync(file));
     if (!executablePath) throw Error('Install Chromium or set SPLICE_CHROME');
-    browser = await chromium.launch({executablePath,
+    // Chrome's own temporary files go in this run's folder, which stop() removes; in the shared
+    // TMPDIR they outlived the run. Its singleton socket path has to stay short (about 100 bytes).
+    const chromeTemp = path.join(temp, 'chrome-tmp');
+    fs.mkdirSync(chromeTemp);
+    const env = chromeTemp.length <= 64 ? {...process.env, TMPDIR: chromeTemp} : process.env;
+    browser = await chromium.launch({executablePath, env,
       args: ['--no-sandbox', '--autoplay-policy=no-user-gesture-required', '--js-flags=--expose-gc']});
   } catch (error) {
     // Never leave the server.py this call started running: stop exactly that child (by PID).

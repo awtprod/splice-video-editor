@@ -1,6 +1,6 @@
 # Delivery and the render queue
 
-Export renders from the original media (never from proxies), with the grade, audio processing and (once merged) effects applied the same way as in the monitor.
+Export renders from the original media (never from proxies), with the grade, audio processing and effects applied the same way as in the monitor.
 
 ## Export video
 
@@ -69,7 +69,7 @@ The turnover package can include a rendered reference movie with sequence timeco
 
 ## Limits and scratch space
 
-- Up to 20,000 timeline items, 5,000 distinct media files used by the timeline, 12-hour timelines, and frame sizes up to 8192 × 4320 (even width and height). Each limit has an error that names it.
+- Up to 20,000 timeline items, 5,000 distinct media files used by the timeline, 12-hour timelines, and frame sizes up to 8192 × 4320 (even width and height). Each limit has an error that names it. These are export limits; for what has been measured in the editor, see [Editing](editing.md#feature-length-timelines).
 - Range exports read only the media inside the range.
 - **Exports have no time limit.** An export stops only when you cancel it, or when FFmpeg makes no progress for 5 minutes. Change that with `SPLICE_EXPORT_STALL_SECONDS` (1 to 86400).
 - Scratch files go to `SPLICE_TEMP_DIR`, or by default to a `render-work` folder in Splice's data folder. Allow about the size of the finished file, plus 384 KB per second of program for the audio mix (twice that if a speed-changed clip runs the whole program). Splice checks free space before it starts.

@@ -110,6 +110,7 @@ def path_from_pathurl(value: str) -> str:
 
 class _Writer:
     def __init__(self, cut: Cut):
+        self._uses, self._file_frames = None, {}
         self.cut = cut
         self.rate = cut.rate
         self.files = {}           # source id -> file id
@@ -121,18 +122,29 @@ class _Writer:
     def note(self, event, message):
         self.report.add(FORMAT, f'{self.cut.label(event)}: {message}')
 
+    def uses(self, source) -> list:
+        """Where each event using ``source`` ends in it. Grouped once per write: scanning every
+        event for every file reference made writing a long timeline quadratic."""
+        if self._uses is None:
+            self._uses = {}
+            for e in self.cut.events:
+                self._uses.setdefault(id(e.source), []).append(e.source_in + e.source_span)
+        return self._uses.get(id(source), [])
+
     def media_seconds(self, source) -> Fraction:
-        uses = [e.source_in + e.source_span for e in self.cut.events if e.source is source]
-        return max([source.duration or Fraction(0), *uses])
+        return max([source.duration or Fraction(0), *self.uses(source)])
 
     def file_rate(self, source) -> Fraction:
         return source.rate if source.rate and not source.still else self.rate
 
     def file_frames(self, source) -> int:
         """The file's ``<duration>``: whole frames at its own rate, never shorter than a use."""
-        rate = self.file_rate(source)
-        uses = [e.source_in + e.source_span for e in self.cut.events if e.source is source]
-        return max(1, math.floor((source.duration or 0) * rate), *[math.ceil(u * rate) for u in uses])
+        key = id(source)
+        if key not in self._file_frames:
+            rate = self.file_rate(source)
+            self._file_frames[key] = max(1, math.floor((source.duration or 0) * rate),
+                                         *[math.ceil(u * rate) for u in self.uses(source)])
+        return self._file_frames[key]
 
     def file_seconds(self, source) -> Fraction:
         """The media length a reader mirrors a reversed clip in: the file's ``<duration>``."""
@@ -642,12 +654,16 @@ def _int(element, tag, default=None):
     return number
 
 
+#: The highest frame rate a timebase can name (high-frame-rate capture tops out well below this).
+MAX_TIMEBASE = 300
+
+
 def _rate_of(element, default: Fraction) -> Fraction:
     rate = element.find('rate') if element is not None else None
     if rate is None:
         return default
     base = _int(rate, 'timebase', 0) or 0
-    if not 1 <= base <= 1000:
+    if not 1 <= base <= MAX_TIMEBASE:
         return default
     ntsc = (rate.findtext('ntsc') or '').strip().upper() == 'TRUE'
     value = Fraction(base * 1000, 1001) if ntsc else Fraction(base)
@@ -698,6 +714,10 @@ class _Reader:
         self.rate = _rate_of(sequence, Fraction(25))
         if sequence.find('rate') is None:
             self.warnings.append('The sequence frame rate is missing; 25 fps was used.')
+        elif not 1 <= (_int(sequence.find('rate'), 'timebase', 0) or 0) <= MAX_TIMEBASE:
+            # As the FCPXML reader does: a timebase of 0, -5 or 1000 used to become 25 or 999 fps silently.
+            self.warnings.append(f'The sequence timebase {(sequence.findtext("rate/timebase") or "").strip()[:12]!r} '
+                                 'is not a frame rate; 25 fps was used.')
         self.start_frames = _int(sequence.find('timecode'), 'frame', None) if sequence.find('timecode') is not None else None
         self.drop = (sequence.findtext('timecode/displayformat') or '').strip().upper() == 'DF'
         chars = sequence.find('media/video/format/samplecharacteristics')

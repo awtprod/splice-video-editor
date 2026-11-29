@@ -353,7 +353,7 @@ class Sequence:
         """The sequence's persistent identifier. Read-only."""
         return self._element.get("ObjectUID")
 
-    def _grow_source_duration(self) -> None:
+    def _grow_source_duration(self, item: TrackItem | None = None) -> None:
         """Raise the length this sequence reports when USED as a source.
 
         A sequence that anything can play from - nested in another
@@ -366,23 +366,64 @@ class Sequence:
         file yet still reports 5228 s, and `Visualizer_Logo` reports
         4265 s over 2561 s of content. So this raises the value to cover
         the content and never lowers it.
+
+        `item` is the clip whose end was just written (every write of a
+        clip's end is followed by this call). With it the call costs O(1)
+        instead of a pass over every clip and every document object, which
+        made placing N clips O(N^2): `_content_bound` is an upper bound on
+        every clip's end (removing or shortening a clip leaves it a bound),
+        so an end at or past it IS the content, and an earlier end can only
+        matter to a source still reporting less than the bound, which is
+        then measured exactly. The result is the same as measuring the
+        content on every call.
         """
-        tracks = self._video_tracks + self._audio_tracks
-        content = max(
-            [clip.end.ticks for track in tracks for clip in track.clips] or [0]
-        )
+        sources = self._source_durations()
+        bound = getattr(self, "_content_bound", None)
+        end = item.end.ticks if item is not None else None
+        if end is not None and bound is not None and end >= bound:
+            content = end
+        elif end is not None and bound is not None and all(
+            int(duration.text or 0) >= bound for duration in sources
+        ):
+            return
+        else:
+            tracks = self._video_tracks + self._audio_tracks
+            content = max(
+                [clip.end.ticks for track in tracks for clip in track.clips] or [0]
+            )
+        self._content_bound = content
         if not content:
             return
+        for duration in sources:
+            if int(duration.text or 0) < content:
+                duration.text = str(content)
+
+    def _source_durations(self) -> list[ET.Element]:
+        # The `OriginalDuration` of every `*SequenceSource` that plays this
+        # sequence. Objects are only ever appended to the document, so the
+        # `*SequenceSource` objects are collected from the new tail of the
+        # object list; a removal starts the collection again. Which of them
+        # play this sequence is checked on every call, as before.
+        document = self.project._document
+        root = document.root
+        removals, scanned, sources = getattr(self, "_sources_cache", (None, 0, []))
+        if removals != document.removals or scanned > len(root):
+            scanned, sources = 0, []
+        sources = sources + [
+            element for element in root[scanned:]
+            if element.tag.endswith("SequenceSource")
+        ]
+        self._sources_cache = (document.removals, len(root), sources)
         uid = self.sequence_id
-        for element in self.project._document.root:
-            if not element.tag.endswith("SequenceSource"):
-                continue
+        found = []
+        for element in sources:
             reference = element.find("SequenceSource/Sequence")
             if reference is None or reference.get("ObjectURef") != uid:
                 continue
             duration = element.find("OriginalDuration")
-            if duration is not None and int(duration.text or 0) < content:
-                duration.text = str(content)
+            if duration is not None:
+                found.append(duration)
+        return found
 
     @property
     def project_item(self) -> ProjectItem | None:

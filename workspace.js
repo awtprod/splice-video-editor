@@ -413,15 +413,19 @@
     $("ripple-toggle").classList.toggle("active",rippleEnabled);
     $("delete-selected").title=rippleEnabled?"Ripple delete selected clip":"Delete selected clip";
   }
+  // Clip edges to snap to, kept while the project and the dragged clip stay the same: a drag
+  // asks on every pointer move, and listing every edge of a feature each time was slow.
+  let snapEdges={project:null,ignoredId:null,edges:[]};
   function snapTime(value, ignoredId) {
     const time = Math.max(0, value);
     if (!snapEnabled) return time;
     const state = editor.get();
-    const edges = [0, state.time, ...state.project.clips.filter(c=>c.id!==ignoredId).flatMap(c=>[c.start,c.start+c.duration])];
+    if(snapEdges.project!==state.project||snapEdges.ignoredId!==ignoredId)
+      snapEdges={project:state.project,ignoredId,edges:state.project.clips.filter(c=>c.id!==ignoredId).flatMap(c=>[c.start,c.start+c.duration])};
     let nearest=time, distance=8/pps;
-    for (const edge of edges) {
-      if (Math.abs(edge-time) < distance) {distance=Math.abs(edge-time);nearest=edge;}
-    }
+    const consider=edge=>{if (Math.abs(edge-time) < distance) {distance=Math.abs(edge-time);nearest=edge;}};
+    consider(0);consider(state.time);
+    for (const edge of snapEdges.edges) consider(edge);
     return nearest;
   }
   function positionTime(event, element) {
@@ -533,10 +537,45 @@
     return nameWidths.get(name)+33<=room;
   }
   const linkIcon='<svg class="link-mark" viewBox="0 0 16 16" aria-hidden="true"><path d="M6.5 9.5l3-3M5 7.5L3.6 8.9a2.5 2.5 0 0 0 3.5 3.5L8.5 11M11 8.5l1.4-1.4a2.5 2.5 0 0 0-3.5-3.5L7.5 5"/></svg>';
-  function clipNode(clip, lane, project, selectedId, group) {
-    const media=mediaFor(project,clip),node=document.createElement("button");
-    const offset=clip.linkGroup?editor.syncOffset(clip):null;
+  // Clip nodes from the last repaint, by clip id, with everything they were drawn from. Undo
+  // states share unchanged clip and media objects, so after an edit most nodes are reused as
+  // they are and only the clips the edit changed are drawn again.
+  let drawnClips=new Map(), drawnLanes=new Map(), laneOrder="";
+  // Equal clip settings apart from the start time (both are plain project data).
+  function sameData(left,right){
+    if(left===right)return true;
+    if(!left||!right||typeof left!=="object"||typeof right!=="object")return false;
+    if(Array.isArray(left)!==Array.isArray(right))return false;
+    const keys=Object.keys(left);
+    if(keys.length!==Object.keys(right).length)return false;
+    return keys.every(key=>key in right&&sameData(left[key],right[key]));
+  }
+  function sameButStart(clip,before){
+    if(!clip||!before||clip.id!==before.id)return false;
+    const keys=Object.keys(clip);
+    if(keys.length!==Object.keys(before).length)return false;
+    return keys.every(key=>key==="start"||key in before&&sameData(clip[key],before[key]));
+  }
+  const dropDrawnClips=()=>{drawnClips=new Map();drawnLanes=new Map();laneOrder="";};
+  function clipNode(clip, lane, project, selectedId, group, links, scene, drawn) {
+    const media=mediaFor(project,clip);
+    const offset=clip.linkGroup?editor.syncOffset(clip,links?.get(clip.linkGroup)):null;
     const embedded=editor.hasEmbeddedAudio(clip);
+    const inputs=[clip,media,offset,embedded,lane.kind,clip.id===selectedId,group.has(clip.id),
+      selectedEdit?.id===clip.id?selectedEdit.edge:"",thumbOf(media),scene];
+    const previous=drawnClips.get(clip.id);
+    // A clip that only moved (a ripple shifts every clip after the edit) keeps its node.
+    if(previous&&inputs.every((value,index)=>value===previous.inputs[index]||index===0&&sameButStart(value,previous.inputs[0]))){
+      if(previous.inputs[0]!==clip){
+        previous.node.style.left=px(clip.start)+"px";
+        previous.node.title=previous.head+tc(clip.start)+previous.tail;
+        previous.inputs=inputs;
+      }
+      drawn.set(clip.id,previous);
+      return previous.node;
+    }
+    const node=document.createElement("button"), record={node,inputs};
+    drawn.set(clip.id,record);
     const disabled=clip.enabled===false;
     const isNativeNest=!!window.SpliceNested?.isNativeNested?.(media);
     const isMulticam=!!window.SpliceMulticam?.isMulticamItem?.(media);
@@ -554,7 +593,9 @@
     const name=clip.title||media?.name||"Title";
     const kindTag=isNativeNest?'<span class="clip-kind-tag nest">NEST</span>':isMulticam?`<span class="clip-kind-tag mc">MC${angleIdx+1}</span>`:isSubclip?'<span class="clip-kind-tag sub">SUB</span>':"";
     const state=[disabled?"disabled: no picture or sound (Shift+E enables)":"",isNativeNest?"nested sequence":"",isMulticam?`multicam Angle ${angleIdx+1} (${angleName})`:"",isSubclip?"subclip":"",clip.linkGroup?"linked":"",embedded?"with camera sound":"",offset?`${Math.abs(offset)} frames ${offset>0?"late":"early"} against its linked partner`:""].filter(Boolean).join(", ");
-    node.title=name+" · "+tc(clip.start)+(state?" · "+state:"");
+    record.head=name+" · ";
+    record.tail=(state?" · "+state:"")+(isNativeNest||Number.isInteger(clip.nestedSequence)?" · Double-click to open nested sequence":"");
+    node.title=record.head+tc(clip.start)+record.tail;
     node.innerHTML='<span class="clip-overlay"></span>'+(lane.kind==="audio"?'<canvas class="clip-wave"></canvas>':embedded?'<canvas class="clip-wave camera-wave"></canvas>':"")+
       '<span class="clip-name">'+(disabled&&offTagFits(clip,name,offset)?'<span class="clip-off" aria-label="Disabled">OFF</span>':"")+(clip.linkGroup?linkIcon:"")+kindTag+esc(name)+'</span>'+
       (offset?`<span class="sync-badge" role="button" tabindex="-1" data-sync="${esc(clip.id)}" title="Out of sync by ${Math.abs(offset)} frames. Click to move or slip into sync.">${offset>0?"+":"−"}${Math.abs(offset)}</span>`:"")+
@@ -564,9 +605,6 @@
       const image=document.createElement("img");
       image.className="clip-image";image.alt="";image.src=thumbOf(media);
       node.prepend(image);
-    }
-    if (isNativeNest || Number.isInteger(clip.nestedSequence)) {
-      node.title += ' · Double-click to open nested sequence';
     }
     const waveWidth=Math.max(tinyClipWidth,px(clip.duration)-1)-6;
     if((lane.kind==="audio"||embedded)&&waveWidth>=waveformMinWidth)
@@ -694,7 +732,9 @@
     pps=clamp(pps,min,max);
     const width=surfaceWidth(duration,screen);
     renderedWidth=width;
-    viewStart=Math.max(0,viewport.left-screen);viewEnd=Math.min(width,viewport.left+2*screen);
+    // Clips are drawn half a screen either side of the view: enough to scroll into without a
+    // blank edge, and few enough nodes that each edit's frame stays cheap.
+    viewStart=Math.max(0,viewport.left-screen/2);viewEnd=Math.min(width,viewport.left+1.5*screen);
     const visible=(start,end)=>px(start)<=viewEnd && px(end)>=viewStart;
     $("timeline-surface").style.width=width+"px";
     $("playhead").style.left=px(state.time)+"px";
@@ -720,15 +760,26 @@
       flag.onpointerdown=e=>{e.stopPropagation();editor.seek(marker.time);};flag.ondblclick=()=>editMarker(marker);ruler.append(flag);
     }
     renderMarks(project,height);
-    const byLane=new Map();
+    // One pass indexes the visible clips by lane and every clip by link group, so drawing a
+    // clip never scans the whole timeline.
+    const byLane=new Map(), links=new Map();
     for(const clip of project.clips){
+      if(clip.linkGroup){
+        if(!links.has(clip.linkGroup))links.set(clip.linkGroup,[]);
+        links.get(clip.linkGroup).push(clip);
+      }
       if(!visible(clip.start,clip.start+clip.duration))continue;
       const key=(clip.type==="title"?"title":clip.type)+":"+clip.track;
       if(!byLane.has(key))byLane.set(key,[]);
       byLane.get(key).push(clip);
     }
     $("track-heads").querySelectorAll(".track-head").forEach(node=>node.remove());
-    const lanes=$("track-lanes");lanes.replaceChildren();
+    // Lane surfaces and the clip nodes on them stay in the document between repaints; only what
+    // changed is added, moved or removed, so an edit restyles and lays out only those nodes.
+    const lanes=$("track-lanes"), surfaces=new Map();
+    // What every clip node depends on beyond its own clip and media: the zoom and the timecode.
+    const scene=pps+"|"+tc(0)+"|"+tc(3600);
+    const drawn=new Map();
     visibleLanes.forEach((lane,index)=>{
       const head=document.createElement("div");head.className="track-head";
       const laneHeight=heights[index]+"px";
@@ -737,22 +788,36 @@
       head.classList.toggle("is-compact",compact);
       window.SpliceTracks.renderHeader(head,lane,project,editor);
       $("track-heads").append(head);
-      const surface=document.createElement("div");surface.className="track-lane "+lane.kind+"-lane";
+      const key=laneKey(lane);
+      let surface=drawnLanes.get(key);
+      if(!surface){
+        surface=document.createElement("div");surface.className="track-lane "+lane.kind+"-lane";
+        surface.dataset.track=lane.track;surface.dataset.kind=lane.kind;
+        lanes.append(surface);
+      }
+      surfaces.set(key,surface);
       surface.style.height=laneHeight;
       surface.classList.toggle("is-compact",compact);
-      surface.dataset.track=lane.track;surface.dataset.kind=lane.kind;
       surface.classList.toggle('is-locked', editor.isTrackLocked(lane.track,lane.kind));
       surface.classList.toggle('is-hidden', lane.kind!=="audio" && editor.isTrackHidden(lane.track,lane.kind));
-      lanes.append(surface);
       const clips=byLane.get(lane.kind+":"+lane.track)||[];
-      const tiny=[];
+      const tiny=[], nodes=[];
       for(const clip of clips){
         if(px(clip.duration)<tinyClipWidth && clip.id!==selectedId){tiny.push(clip);continue;}
-        surface.append(clipNode(clip,lane,project,selectedId,group));
+        nodes.push(clipNode(clip,lane,project,selectedId,group,links,scene,drawn));
       }
+      // Keep the nodes already on this lane; drop everything else (old nodes, the painted
+      // density strip and automation, which are drawn fresh below).
+      const keep=new Set(nodes);
+      for(const child of [...surface.children])if(!keep.has(child))child.remove();
+      for(const node of nodes)if(node.parentNode!==surface)surface.append(node);
       paintDensity(surface,tiny,lane.kind);
+      surface.classList.remove("has-automation");
       if(lane.kind==="audio")window.SpliceAutomation?.renderLane(surface,lane,project,editor,{px,seconds:duration});
     });
+    const order=[...surfaces.keys()].join(",");
+    if(order!==laneOrder||lanes.children.length!==surfaces.size){lanes.replaceChildren(...surfaces.values());laneOrder=order;}
+    drawnClips=drawn;drawnLanes=surfaces;
     // Rebuilt headers can lose their scroll offset; level them with the lanes at the next frame
     // rather than forcing a synchronous layout of the rebuilt timeline here. A newly opened
     // project centres V1/A1; an edit brings the tracks it changed into view.
@@ -967,6 +1032,22 @@
         renderLibrary(editor.get());
       }),
   );
+  // The clip the Color or Audio workspace opens on. Never an arbitrary clip: the selection when
+  // it is of that kind (a camera clip with its own sound counts for Audio); else its linked
+  // partner of that kind; else the clip of that kind under the playhead that the program shows
+  // (for Audio, the sound it plays).
+  function finishingTarget(kind) {
+    const state=editor.get(), {project,time}=state, selected=state.selected;
+    const under=clip=>clip.start<=time&&time<clip.start+clip.duration;
+    if(selected){
+      if(typeOf(selected)===kind||(kind==="audio"&&editor.hasEmbeddedAudio(selected)))return selected;
+      const partners=selected.linkGroup?project.clips.filter(c=>c.linkGroup===selected.linkGroup&&typeOf(c)===kind):[];
+      const overlap=c=>Math.min(c.start+c.duration,selected.start+selected.duration)-Math.max(c.start,selected.start);
+      const partner=partners.find(under)||partners.filter(c=>overlap(c)>0).sort((a,b)=>overlap(b)-overlap(a))[0];
+      if(partner)return partner;
+    }
+    return (kind==="audio"?state.activeAudio:state.activeClip)||null;
+  }
   document.querySelectorAll("[data-workspace]").forEach(
     (button) =>
       (button.onclick = () => {
@@ -980,11 +1061,10 @@
           button.dataset.workspace === "audio"
         ) {
           const kind = button.dataset.workspace === "audio" ? "audio" : "video";
-          const target = editor
-            .get()
-            .project.clips.find((c) => typeOf(c) === kind);
-          if (target) editor.select(target.id);
-          else notify(`Add a ${kind} clip to adjust it.`);
+          const target = finishingTarget(kind);
+          if (target) { if (target.id !== editor.get().selectedId) editor.select(target.id); }
+          else if (!editor.get().project.clips.some((c) => typeOf(c) === kind)) notify(`Add a ${kind} clip to adjust it.`);
+          else notify(`Select a ${kind} clip, or move the playhead over one, to adjust it.`);
         }
       }),
   );
@@ -1090,6 +1170,18 @@
     for(const menu of menus)if(menu.open&&!menu.contains(e.target))menu.open=false;
   },true);
   $("add-marker").onclick=()=>editMarker();
+  // M drops a marker at the playhead without stopping to ask for a name, so marking stays a
+  // single keypress (as in other editors); M again on that frame names it, as does a double-click.
+  function addMarker(){
+    const state=editor.get(), frame=Math.round(state.time*state.project.fps);
+    const markers=state.project.markers||[];
+    const here=markers.find(m=>Math.round(m.time*state.project.fps)===frame);
+    if(here)return editMarker(here);
+    safeEdit(()=>editor.editProject(p=>{
+      p.markers ||= [];
+      p.markers.push({id:crypto.randomUUID(),name:'Marker '+(markers.length+1),time:state.time});
+    }));
+  }
   function editMarker(existing){
     const name=prompt('Marker name (leave blank to remove)',existing?.name||'Marker');
     if(name===null)return;
@@ -1439,9 +1531,10 @@
   window.addEventListener("pointerup",()=>{
     if(!gesture)return;
     if(gesture.placements)safeEdit(()=>editor.moveClips(gesture.placements));
-    editor.endGesture?.();gesture=null;lastProject="";refresh(editor.get());
+    editor.endGesture?.();gesture=null;lastProject="";dropDrawnClips();refresh(editor.get());
   });
-  window.addEventListener("pointercancel",()=>{editor.endGesture?.();gesture=null;lastProject="";refresh(editor.get());});
+  // A drag moves and resizes clip nodes directly, so they are drawn again afterwards.
+  window.addEventListener("pointercancel",()=>{editor.endGesture?.();gesture=null;lastProject="";dropDrawnClips();refresh(editor.get());});
   lanes.addEventListener("click",e=>{if(e.target.classList.contains("track-lane")){selectedEdit=null;editor.seek(positionTime(e,e.target));}});
   // Dragging from the source monitor: say where picture and sound will land before the drop.
   let dropHint=null;
@@ -1748,8 +1841,8 @@
     {keys:"Ctrl/Cmd + Shift + L",action:"Toggle linked selection",test:press("l",{ctrl:true,shift:true}),run:()=>$("linked-toggle").click()},
     {keys:"= · − · \\",action:"Zoom in · out · fit the whole timeline",test:press(["Equal","Minus","Backslash","NumpadAdd","NumpadSubtract"]),
       run:e=>e.code==="Backslash"?zoomToFit():setZoom(/Equal|Add/.test(e.code)?pps*1.5:pps/1.5)},
-    {keys:"M · [ · ]",action:"Add marker · previous · next marker",test:press(["m","BracketLeft","BracketRight"]),run:e=>{
-      if(e.key.toLowerCase()==="m")return editMarker();
+    {keys:"M · [ · ]",action:"Add marker (M on a marker renames it) · previous · next marker",test:press(["m","BracketLeft","BracketRight"]),run:e=>{
+      if(e.key.toLowerCase()==="m")return addMarker();
       const s=editor.get(), times=(s.project.markers||[]).map(m=>m.time);
       editor.seek(forward(e)?Math.min(s.duration,...times.filter(x=>x>s.time+.001)):Math.max(0,...times.filter(x=>x<s.time-.001)));
     }},
@@ -1788,7 +1881,7 @@
     return e.key===" " || e.key==="Enter";
   }
   window.SpliceKeys={keyBelongsToControl};
-  window.SpliceWorkspace={refresh:()=>renderTimeline(editor.get()),selection:()=>selection().map(clip=>clip.id)};
+  window.SpliceWorkspace={refresh:()=>renderTimeline(editor.get()),selection:()=>selection().map(clip=>clip.id),ripple:()=>rippleEnabled};
   document.addEventListener("keydown", (e) => {
     if (document.querySelector("dialog:modal") || e.target?.closest?.(".source-dialog, .sync-menu")) return;
     const typing=keyBelongsToControl(document.activeElement,e);

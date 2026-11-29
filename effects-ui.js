@@ -199,9 +199,13 @@
     return update(editor, clip, {effects});
   }
   function rampChange(editor, clip, keys, state) {
-    // Keep the clip's source span: the duration follows the curve (whole frames).
+    // Keep the clip's source span: the duration follows the curve (whole frames). With Ripple on,
+    // the clips after it move by the change in length, as a ripple trim moves them (sync-locked,
+    // unlocked tracks); with it off, a ramp that needs more room than the gap after the clip is refused.
     const fps = state.project.fps || 25, span = E.sourceDelta(clip, 0, clip.duration);
     const members = [clip, ...state.project.clips.filter(other => other.id !== clip.id && clip.linkGroup && other.linkGroup === clip.linkGroup)];
+    const ids = new Set(members.map(member => member.id)), oldEnd = clip.start + clip.duration;
+    const ripple = !!window.SpliceWorkspace?.ripple?.();
     try {
       editor.editProject(next => {
         for (const member of members) {
@@ -219,6 +223,16 @@
           target.keyframes = {...(target.keyframes || {}), speed:keys.map(point => ({...point}))};
           target.duration = Math.max(1/fps, Math.round(length*fps)/fps);
         }
+        const change = next.clips.find(other => other.id === clip.id).duration - clip.duration;
+        if (Math.abs(change) < 1e-9) return;
+        const lanes = new Set(members.map(member => (member.type === 'audio' ? 'a' : 'v') + member.track));
+        const following = next.clips.filter(other => !ids.has(other.id) && other.start >= oldEnd - .001);
+        if (ripple) {
+          for (const other of following)
+            if (!editor.isTrackLocked(other.track, other.type) && editor.isTrackSyncLocked(other.track, other.type))
+              other.start = Math.max(0, Math.round((other.start + change)*fps)/fps);
+        } else if (change > 0 && following.some(other => lanes.has((other.type === 'audio' ? 'a' : 'v') + other.track) && other.start < oldEnd + change - .001))
+          throw new Error('This ramp makes the clip longer than the gap after it. Turn on Ripple (R) to move the following clips along.');
       });
       return true;
     } catch (error) { notify(error.message); return false; }
@@ -624,8 +638,13 @@
   function paintKnots() {
     const state = window.Editor?.get();
     if (!state) return;
-    for (const node of document.querySelectorAll('.timeline-clip[data-clip]')) {
-      const clip = state.project.clips.find(c => c.id === node.dataset.clip), ramp = clip && E.rampPoints(clip);
+    // One id index per paint when many clips are drawn: looking each drawn clip up in the whole
+    // project was quadratic. (Zoomed out to fit, a handful are drawn; a scan is cheaper then.)
+    const nodes = document.querySelectorAll('.timeline-clip[data-clip]');
+    const byId = nodes.length > 8 ? new Map(state.project.clips.map(c => [c.id, c])) : null;
+    const lookup = id => byId ? byId.get(id) : state.project.clips.find(c => c.id === id);
+    for (const node of nodes) {
+      const clip = lookup(node.dataset.clip), ramp = clip && E.rampPoints(clip);
       let strip = node.querySelector('.fx-knot-strip');
       if (!ramp) { strip?.remove(); continue; }
       const key = JSON.stringify([ramp, clip.duration]);
