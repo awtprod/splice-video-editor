@@ -220,5 +220,5 @@ fn oversize_frames_are_refused_without_panicking() {
     let (w, h, s) = conv.read_back(&gpu, Output::Signal).unwrap();
     assert_eq!((w, h), (64, 48));
     assert!((s[0] - (128.0 - 16.0) / 219.0).abs() < 1e-3);
-    assert!(splice_render::MAX_PIXELS < 16384 * 16384);
+    const { assert!(splice_render::MAX_PIXELS < 16384 * 16384) };
 }
