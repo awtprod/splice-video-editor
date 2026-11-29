@@ -1,0 +1,29 @@
+[package]
+name = "ui-egui"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Interface spike: the Splice editor shell in egui"
+
+[[bin]]
+name = "splice-ui-egui"
+path = "src/main.rs"
+
+[dependencies]
+ui-common = { path = "../ui-common", features = ["gpu"] }
+eframe = { version = "=0.37.0", default-features = false, features = ["wgpu", "wayland", "x11", "accesskit", "default_fonts"] }
+egui = "=0.37.0"
+egui-wgpu = "=0.37.0"
+egui_dock = { version = "=0.22.0", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+egui_kittest = { version = "=0.37.0", features = ["wgpu", "snapshot"] }
+
+[profile.release]
+debug = 0
+strip = "debuginfo"
+
+[workspace]

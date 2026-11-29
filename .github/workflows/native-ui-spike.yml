@@ -1,0 +1,139 @@
+name: Native UI spike
+
+# Builds the egui and GPUI interface spikes (docs/native/ui-toolkit-spike.md) on Windows and
+# Linux, runs their tests, and replays the benchmark script on a software adapter: WARP on
+# Windows, lavapipe under Xvfb on Linux. The results and, for pushes and same-repository pull
+# requests, both executables are uploaded so they can be run on a real GPU.
+
+on:
+  push:
+    paths:
+      - 'native/spikes/**'
+      - '.github/workflows/native-ui-spike.yml'
+  pull_request:
+    paths:
+      - 'native/spikes/**'
+      - '.github/workflows/native-ui-spike.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  spike:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        # bash with -eo pipefail (GitHub's bash default), on Windows too.
+        shell: bash
+    env:
+      CARGO_TERM_COLOR: never
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+          cargo --version
+      - name: Linux build packages and a software Vulkan driver
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libx11-dev libxcb1-dev libfontconfig-dev libvulkan1 mesa-vulkan-drivers xvfb
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            native/spikes/ui-common/target
+            native/spikes/ui-egui/target
+            native/spikes/ui-gpui/target
+          key: ui-spike-${{ runner.os }}-${{ hashFiles('native/spikes/*/Cargo.lock') }}
+          restore-keys: ui-spike-${{ runner.os }}-
+      - name: Build both spikes
+        run: |
+          mkdir -p artifacts/ui-spike
+          for s in ui-egui ui-gpui; do
+            start=$(date +%s)
+            cargo build --release --locked --manifest-path native/spikes/$s/Cargo.toml
+            echo "$s release build: $(( $(date +%s) - start )) s (cache: ${{ runner.os }})" | tee -a artifacts/ui-spike/build-times.txt
+          done
+      - name: Tests (model, keymap, editing; egui_kittest; GPUI test platform)
+        run: |
+          cargo test --release --locked --manifest-path native/spikes/ui-common/Cargo.toml
+          cargo test --release --locked --manifest-path native/spikes/ui-egui/Cargo.toml
+          # GPUI's test-support feature rebuilds its stack; once is enough.
+          if [ "$RUNNER_OS" = Linux ]; then
+            cargo test --release --locked --manifest-path native/spikes/ui-gpui/Cargo.toml
+          fi
+      - name: Benchmark on a software adapter
+        timeout-minutes: 30
+        run: |
+          out=artifacts/ui-spike
+          script=native/spikes/bench/default.json
+          # Hosted runners have a 1024x768 desktop, so the window is 1024x640 here.
+          args=(--bench "$script" --clips 10000 --size 1024x640 --state-dir "$RUNNER_TEMP/spike-state")
+          if [ "$RUNNER_OS" = Linux ]; then
+            export VK_ICD_FILENAMES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)
+            run() { xvfb-run -a -s "-screen 0 1280x800x24" "$@"; }
+            exe=
+          else
+            # No GPU on the runner: Direct3D enumerates only WARP (Microsoft Basic Render Driver).
+            export WGPU_BACKEND=dx12
+            run() { "$@"; }
+            exe=.exe
+          fi
+          export ZED_MEASUREMENTS=1
+          for tk in egui gpui; do
+            bin=native/spikes/ui-$tk/target/release/splice-ui-$tk$exe
+            set +e
+            run "$bin" "${args[@]}" --out "$out/$tk-${RUNNER_OS}-software-10000.json" > "$out/$tk-${RUNNER_OS}.out" 2> "$out/$tk-${RUNNER_OS}.err"
+            rc=$?
+            set -e
+            echo "$tk exited with $rc"
+            if [ ! -s "$out/$tk-${RUNNER_OS}-software-10000.json" ]; then
+              echo "::error::$tk wrote no results"; tail -n 40 "$out/$tk-${RUNNER_OS}.err"; exit 1
+            fi
+          done
+          python native/spikes/bench/merge.py "$out/gpui-${RUNNER_OS}-software-10000.json" "$out/gpui-${RUNNER_OS}.err"
+          python - "$out" <<'EOF'
+          import glob, json, sys
+          for f in sorted(glob.glob(sys.argv[1] + "/*.json")):
+              d = json.load(open(f))
+              print(f, d.get("adapter"), "startup", round(d["startup_ms"]), "ms")
+              for s in d["steps"]:
+                  print("  %-20s frame p50 %7.2f p95 %7.2f p99 %7.2f  cpu %6.1f%%" % (s["op"], s["frame_ms"]["p50"], s["frame_ms"]["p95"], s["frame_ms"]["p99"], s["cpu_percent"]))
+          EOF
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: ui-spike-results-${{ runner.os }}
+          path: artifacts/ui-spike
+          if-no-files-found: ignore
+      - name: Collect the executables
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        run: |
+          mkdir -p artifacts/ui-spike-bin
+          for tk in egui gpui; do cp native/spikes/ui-$tk/target/release/splice-ui-$tk$( [ "$RUNNER_OS" = Windows ] && echo .exe ) artifacts/ui-spike-bin/; done
+          cp native/spikes/bench/default.json native/spikes/bench/merge.py artifacts/ui-spike-bin/
+      # Pushes and same-repository pull requests only: a fork's PR controls what gets built, and
+      # anyone signed in can download a public repository's artifacts.
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        with:
+          name: ui-spike-executables-${{ runner.os }}
+          path: artifacts/ui-spike-bin
+          if-no-files-found: error

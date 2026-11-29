@@ -1,0 +1,32 @@
+[package]
+name = "ui-gpui"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Interface spike: the Splice editor shell in GPUI with gpui-component"
+
+[[bin]]
+name = "splice-ui-gpui"
+path = "src/main.rs"
+
+[dependencies]
+ui-common = { path = "../ui-common", features = ["gpu"] }
+# GPUI is Zed's, taken as the `gpui-pre` weekly snapshot (zed@f126950) that gpui-component
+# 0.11 is built against. See docs/native/ui-toolkit-spike.md for why not crates.io `gpui` 0.2.2.
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-features = false, features = ["font-kit", "wayland", "x11"] }
+gpui-component = { version = "=0.11.0" }
+image = { version = "0.25", default-features = false }
+smallvec = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.14", features = ["test-support"] }
+
+[profile.release]
+debug = 0
+strip = "debuginfo"
+
+[workspace]

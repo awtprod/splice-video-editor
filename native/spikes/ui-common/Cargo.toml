@@ -1,0 +1,28 @@
+[package]
+name = "ui-common"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Toolkit-neutral pieces of the interface spike: timeline model, editing, keymap, benchmark driver, test pattern"
+
+[features]
+default = []
+# The wgpu test-pattern renderer. egui shares its device with it; GPUI cannot (see the spike doc).
+gpu = ["dep:wgpu", "dep:bytemuck", "dep:pollster"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+wgpu = { version = "30", optional = true }
+bytemuck = { version = "1", features = ["derive"], optional = true }
+pollster = { version = "0.4", optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading", "Win32_System_ProcessStatus"] }
+
+# Standalone: not a member of any enclosing workspace.
+[workspace]
