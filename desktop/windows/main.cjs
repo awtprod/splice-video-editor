@@ -214,6 +214,15 @@ async function recoverWindow(win, details) {
 if (!app.requestSingleInstanceLock()) {
   app.quit()
 } else {
+  // The server starts now, while this script first runs and before Electron is ready: Chromium has
+  // not started any child process yet. On Windows, Node starts a child with every inheritable
+  // handle of this process, and while Chromium starts its GPU, network, utility and renderer
+  // processes, the child's end of each one's IPC pipe is briefly inheritable. Started during
+  // that (as from app.whenReady), the server kept such a pipe end open for good, so when that
+  // process died its pipe never broke and Chromium never saw it go: a crashed window was never
+  // reported (no render-process-gone) and stayed blank.
+  const backendStarting = startBackend()
+  backendStarting.catch(() => {})  // reported below, once dialogs can be shown
   app.on('second-instance', () => {
     if (!editor) return
     if (editor.isMinimized()) editor.restore()
@@ -238,7 +247,7 @@ if (!app.requestSingleInstanceLock()) {
   })
   app.whenReady().then(async () => {
     guardPermissions(session.defaultSession)
-    const launch = await startBackend()
+    const launch = await backendStarting
     editor = new BrowserWindow({
       width: 1480,
       height: 960,

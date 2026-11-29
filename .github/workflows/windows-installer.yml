@@ -86,8 +86,6 @@ jobs:
             node desktop/windows/fuses.mjs test-copy $copy
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
             $env:SPLICE_EXECUTABLE = $copy
-            # TEMPORARY diagnostic: which processes hold the renderer's mojo pipe.
-            try { Invoke-WebRequest https://live.sysinternals.com/handle64.exe -OutFile "$env:RUNNER_TEMP\handle64.exe"; $env:SPLICE_HANDLE_EXE = "$env:RUNNER_TEMP\handle64.exe" } catch { Write-Host "no handle64: $_" }
             node tests/windows-installer.cjs
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           } finally {

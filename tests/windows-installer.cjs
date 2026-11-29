@@ -257,58 +257,26 @@ async function crashAndRecover(app) {
   console.log('Before the crash:', JSON.stringify(await rendererState(app, before)))
   counting = true
 
-  // The renderer is crashed from outside the page (the page cannot reach any of these). Each way is
-  // tried only if the previous one did not end the renderer within 10 seconds, and the log says
-  // which one did; any of them is a real renderer death for recoverWindow.
-  const ways = {
-    // The DevTools protocol's Page.crash: the renderer crashes itself, as a real crash does.
-    'Page.crash': () => app.evaluate(async ({ BrowserWindow }) => {
-      const { debugger: devtools } = BrowserWindow.getAllWindows()[0].webContents
-      if (!devtools.isAttached()) devtools.attach('1.3')
-      devtools.sendCommand('Page.crash').catch(() => {})
-    }),
-    // Terminate it by its exact pid, outside Electron.
-    taskkill: async () => {
-      if (!windows) return process.kill(before, 'SIGKILL')
-      try {
-        console.log(execFileSync('taskkill', ['/PID', String(before), '/F'], { encoding: 'utf8', timeout: 10000 }).trim())
-      } catch (error) { console.log(`taskkill failed: ${error.message} ${error.stdout || ''}`) }
-    },
-    forcefullyCrashRenderer: () => app.evaluate(({ BrowserWindow }) =>
-      BrowserWindow.getAllWindows()[0].webContents.forcefullyCrashRenderer())
-  }
+  // The DevTools protocol's Page.crash, sent from the main process (the page cannot reach it): the
+  // renderer crashes itself, as a real crash does. (On Windows a kill by pid, taskkill and
+  // forcefullyCrashRenderer() end it just as surely; what used to fail was Chromium noticing.)
+  await app.evaluate(({ BrowserWindow }) => {
+    const { debugger: devtools } = BrowserWindow.getAllWindows()[0].webContents
+    if (!devtools.isAttached()) devtools.attach('1.3')
+    devtools.sendCommand('Page.crash').catch(() => {})
+  })
   let gone = []
-  for (const [way, crash] of Object.entries(ways)) {
-    try { await crash() } catch (error) { console.log(`${way} failed: ${error.message}`) }
-    for (const deadline = Date.now() + 10000; !gone.length && Date.now() < deadline;) {
-      await sleep(100)
-      gone = await app.evaluate(() => globalThis.spliceTestGone)
-    }
-    if (gone.length) {
-      console.log(`${way} ended the renderer (pid ${before}): ${JSON.stringify(gone[0])}`)
-      break
-    }
-    console.log(`${way} did not end the renderer within 10 s:`, JSON.stringify(await rendererState(app, before)))
+  for (const deadline = Date.now() + 15000; !gone.length && Date.now() < deadline;) {
+    await sleep(100)
+    gone = await app.evaluate(() => globalThis.spliceTestGone)
   }
-  if (!gone.length && process.env.SPLICE_HANDLE_EXE) {  // TEMPORARY diagnostic: does the server hold the pipe?
-    const server = execFileSync('tasklist', ['/FO', 'CSV', '/NH', '/FI', 'IMAGENAME eq python.exe'], { encoding: 'utf8' })
-      .split('\n').map(line => line.split('","')[1]).filter(Boolean)
-    for (const pid of [...server, String(app.process().pid)]) {
-      try {
-        const out = execFileSync(process.env.SPLICE_HANDLE_EXE, ['-accepteula', '-nobanner', '-a', '-p', pid], { encoding: 'utf8', timeout: 60000 })
-        const lines = out.split('\n').filter(line => /: (File|Process|Section|Event) /.test(line) || /pid:/.test(line))
-        console.log(`handles of ${pid}: ${lines.length} shown of ${out.split('\n').length}\n` + lines.slice(0, 150).join('\n'))
-      } catch (error) { console.log(`handle64 -p ${pid} failed: ${error.message.slice(0, 300)}`) }
-    }
-    for (const pid of server) { try { execFileSync('taskkill', ['/PID', pid, '/F'], { encoding: 'utf8' }) } catch {} }
-    for (let i = 0; i < 30 && !gone.length; i++) {
-      await sleep(100)
-      gone = await app.evaluate(() => globalThis.spliceTestGone).catch(() => [])
-    }
-    console.log(`After killing the server ${server}: render-process-gone ${gone.length ? JSON.stringify(gone) : 'still not fired'}`)
-    gone = []
+  if (!gone.length) {
+    const state = await rendererState(app, before)
+    console.error('15 s after Page.crash:', JSON.stringify(state))
+    assert.ok(state.running, `the renderer (pid ${before}) exited, but the window never had render-process-gone: ` +
+      'something still holds its end of the IPC pipe (an inherited handle in a process the launcher started?)')
   }
-  assert.ok(gone.length, 'no way of crashing ended the renderer: the window never had render-process-gone')
+  assert.ok(gone.length, `Page.crash did not end the renderer (pid ${before})`)
   assert.notEqual(gone[0].reason, 'clean-exit')
   for (let i = 0; i < 60 && gone[0].oldPidExitedAfterMs === null; i++) {
     await sleep(100)
@@ -337,7 +305,7 @@ async function crashAndRecover(app) {
   if (!recovered) console.error('The window after the renderer crash:', JSON.stringify(await rendererState(app, before)))
   assert.deepEqual(recovered, { title: 'Splice on Windows', api: 200, local: null }, 'the window did not recover from a renderer crash')
   assert.ok(launchRequests >= 1, 'no new launch request reached the server after the crash')
-  console.log(`The desktop window recovered from a renderer crash (${gone[0].reason}, old renderer ${before} gone, ` +
+  console.log(`${JSON.stringify(gone[0])}. The desktop window recovered from a renderer crash (old renderer ${before} gone, ` +
     `now ${seen.pid}) through ${launchRequests} fresh launch link, with its session and edit.`)
 }
 
