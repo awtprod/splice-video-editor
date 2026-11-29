@@ -446,8 +446,8 @@ fn reference_traces_replay_identically() {
     let mut total = Tally::default();
     for (op, t) in &tally {
         println!(
-            "| `{op}` | {} | {} | {} | {} | {} | {} |",
-            t.records, t.accepted, t.refused, t.unchanged, t.passed, t.divergent
+            "| `{op}` | {} | {} | {} | {} | {} | {} | {} |",
+            t.records, t.accepted, t.refused, t.unchanged, t.passed, t.noise, t.divergent
         );
         total.records += t.records;
         total.passed += t.passed;
