@@ -200,6 +200,13 @@ async function rendererState(app, pid) {
     }
   })
   state.running = running(pid)
+  if (process.env.SPLICE_HANDLE_EXE) {  // TEMPORARY diagnostic
+    try {
+      const out = execFileSync(process.env.SPLICE_HANDLE_EXE, ['-accepteula', '-nobanner', 'mojo'], { encoding: 'utf8', timeout: 60000 })
+      console.log(`handles naming mojo (${out.split('\n').length} lines):\n` + out.split('\n').filter(line => line.trim()).slice(0, 400).join('\n'))
+    } catch (error) { console.log(`handle64 failed: ${error.message} ${error.stdout || ''}`) }
+    try { console.log(execFileSync('tasklist', ['/FO', 'CSV', '/NH'], { encoding: 'utf8', timeout: 10000 }).split('\n').filter(line => /python|ffmpeg|ffprobe|Splice/i.test(line)).join('\n')) } catch {}
+  }
   if (windows) {
     try {
       state.tasklist = execFileSync('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], { encoding: 'utf8', timeout: 10000 }).trim()
