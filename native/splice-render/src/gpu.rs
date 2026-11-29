@@ -55,13 +55,24 @@ impl Gpu {
         surface: Option<&wgpu::Surface<'_>>,
     ) -> Result<Gpu> {
         let software = options.software || std::env::var("SPLICE_GPU").map(|v| v == "software").unwrap_or(false);
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            force_fallback_adapter: software,
-            compatible_surface: surface,
-            apply_limit_buckets: false,
-        }))
-        .map_err(|e| Error::NoAdapter(format!("{e} (software adapter requested: {software})")))?;
+        // SPLICE_GPU_ADAPTER picks an adapter by (part of) its name, e.g. "Intel" or "llvmpipe".
+        let wanted = std::env::var("SPLICE_GPU_ADAPTER").ok().filter(|w| !w.is_empty() && !software);
+        let adapter = match wanted {
+            Some(w) => pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()))
+                .into_iter()
+                .find(|a| {
+                    a.get_info().name.to_lowercase().contains(&w.to_lowercase())
+                        && surface.is_none_or(|s| a.is_surface_supported(s))
+                })
+                .ok_or_else(|| Error::NoAdapter(format!("no adapter named like {w:?}")))?,
+            None => pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: software,
+                compatible_surface: surface,
+                apply_limit_buckets: false,
+            }))
+            .map_err(|e| Error::NoAdapter(format!("{e} (software adapter requested: {software})")))?,
+        };
         let info = adapter.get_info();
         let mut features = wgpu::Features::empty();
         let dmabuf = adapter.features().contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);

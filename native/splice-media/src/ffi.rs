@@ -165,7 +165,11 @@ unsafe impl Send for HwDevice {}
 impl HwDevice {
     /// Opens a device of `api`. `device` is the API's device string (a DRM render node for VAAPI,
     /// an adapter index for D3D11VA), or `None` for the default.
-    pub fn open(api: HwApi, device: Option<&str>) -> Result<HwDevice, ff::Error> {
+    pub fn open(api: HwApi, device: Option<&str>) -> Result<HwDevice, String> {
+        #[cfg(target_os = "linux")]
+        if api == HwApi::Vaapi && !vaapi_libraries_present() {
+            return Err("libva is not installed".into());
+        }
         let mut buf: *mut sys::AVBufferRef = ptr::null_mut();
         let device = device.map(|d| CString::new(d).unwrap_or_default());
         let device_ptr = device.as_ref().map_or(ptr::null(), |d| d.as_ptr());
@@ -173,10 +177,30 @@ impl HwDevice {
         // that outlives the call; no options dictionary is passed.
         let ret = unsafe { sys::av_hwdevice_ctx_create(&mut buf, api.device_type(), device_ptr, ptr::null_mut(), 0) };
         if ret < 0 || buf.is_null() {
-            return Err(ff::Error::from(ret.min(-1)));
+            return Err(ff::Error::from(ret.min(-1)).to_string());
         }
         Ok(HwDevice { buf, api })
     }
+}
+
+/// Whether libva can be loaded. Some FFmpeg builds (FFmpeg-Builds' LGPL shared libraries among
+/// them) load libva lazily through generated stubs that abort the whole process when it is
+/// missing, so this must be checked before asking FFmpeg for a VAAPI device.
+#[cfg(target_os = "linux")]
+fn vaapi_libraries_present() -> bool {
+    [c"libva.so.2", c"libva-drm.so.2"].iter().all(|name| {
+        // SAFETY: `name` is a NUL-terminated static string. dlopen with RTLD_LAZY | RTLD_LOCAL
+        // only maps the library (running its initialisers, as FFmpeg itself would); the handle
+        // is closed again at once and no symbol from it is used.
+        unsafe {
+            let handle = libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
+            if handle.is_null() {
+                return false;
+            }
+            libc::dlclose(handle);
+            true
+        }
+    })
 }
 
 impl Drop for HwDevice {
