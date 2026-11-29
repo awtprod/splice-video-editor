@@ -39,9 +39,11 @@ async function load(page, project) {
 const clipsOf = page => state(page, () => Editor.get().project.clips);
 const byId = (clips, id) => clips.find(c => c.id === id);
 const frames = seconds => Math.round(seconds * 25);
-const attempt = (page, fn, arg) => page.evaluate(([source, value]) => {
-  try { return {ok: (0, eval)(source)(value)}; } catch (error) { return {error: error.message}; }
-}, [String(fn), arg]);
+// The function's source is the expression Playwright evaluates: the app's Content-Security-Policy
+// forbids eval inside the page.
+const attempt = (page, fn, arg) => page.evaluate(`(() => {
+  try { return {ok: (${String(fn)})(${JSON.stringify(arg)})}; } catch (error) { return {error: error.message}; }
+})()`);
 
 // 1. Hidden picture tracks: preview and export agree, and the hidden track's camera sound plays in both.
 async function hiddenExport(splice, page) {

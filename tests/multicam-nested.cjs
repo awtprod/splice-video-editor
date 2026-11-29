@@ -1103,11 +1103,12 @@ async function testNestAudioFinishing(page, files) {
       Editor.editProject(p => { p.trackMix = {}; });
       return SpliceNested.nestSelection([Editor.get().project.clips[0].id]).clipIds[0];
     });
-    await page.evaluate(({outer, source}) => Editor.editProject(p => {
-      const clip = p.clips.find(c => c.id === outer);
+    // The patch's source is part of the expression Playwright evaluates (the app's CSP forbids eval).
+    await page.evaluate(`Editor.editProject(p => {
+      const clip = p.clips.find(c => c.id === ${JSON.stringify(outer)});
       p.trackMix ||= {};
-      (0, eval)(source)(clip, p);
-    }), {outer, source:patch.toString()});
+      (${patch.toString()})(clip, p);
+    })`);
     const before = await page.evaluate(() => JSON.stringify(Editor.get().project));
     await assert.rejects(page.evaluate(id => SpliceNested.unnestClip(id), outer), new RegExp('unnest losslessly: outer ' + label), label);
     assert.equal(await page.evaluate(() => JSON.stringify(Editor.get().project)), before, label + ': refusal leaves the project unchanged');

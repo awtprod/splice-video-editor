@@ -17,10 +17,12 @@ async function capture(page, name) {
   fs.mkdirSync(evidence, {recursive: true});
   await page.screenshot({path: path.join(evidence, name)});
 }
-const db = (page, fn, arg) => page.evaluate(async ([source, value]) => {
+// `fn` runs in the page with the open database. Its source is sent as the expression Playwright
+// evaluates (the app's Content-Security-Policy forbids eval inside the page).
+const db = (page, fn, arg) => page.evaluate(`(async () => {
   const handle = await new Promise((ok, fail) => { const r = indexedDB.open('splice-sessions'); r.onsuccess = () => ok(r.result); r.onerror = () => fail(r.error); });
-  try { return await (0, eval)(source)(handle, value); } finally { handle.close(); }
-}, [String(fn), arg]);
+  try { return await (${String(fn)})(handle, ${JSON.stringify(arg)}); } finally { handle.close(); }
+})()`);
 const all = (handle, store) => new Promise(ok => { const r = handle.transaction(store).objectStore(store).getAll(); r.onsuccess = () => ok(r.result); });
 const keys = (handle, store) => new Promise(ok => { const r = handle.transaction(store).objectStore(store).getAllKeys(); r.onsuccess = () => ok(r.result); });
 

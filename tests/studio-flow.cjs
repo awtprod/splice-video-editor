@@ -83,6 +83,8 @@ async function main() {
       await page.locator('#media-input').setInputFiles(pass===1?path.join(root,'assets/ridge.mp4'):cameraOriginal);
       await waitState(()=>Editor.get().project.media.length===1);
       if(pass===2) {
+        // The ProRes original is linked at once; its edit proxy is built in the background and swapped in.
+        await waitState(()=>!Editor.get().project.media[0].proxyPending);
         const imported=await page.evaluate(()=>Editor.get().project.media[0]);
         assert.equal(imported.videoCodec,'prores');assert.ok(imported.src.endsWith('.mp4'));assert.ok(imported.originalSrc.endsWith('.mov'));
       }

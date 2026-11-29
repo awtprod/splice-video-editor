@@ -1,23 +1,42 @@
 """Loopback server for the Splice editing workspace.
 
-Every /api/ route and every request for user media needs proof that it comes
-from the Splice page this server handed out:
+Who may use it. Browsers send a cookie for 127.0.0.1 to every server on 127.0.0.1, whatever its
+port, so the session cookie alone must never be enough: another local web server the same browser
+visits receives it. Every request for user data therefore needs all of:
 
-* ``Sec-Fetch-Site``, when the browser sends it, must be ``same-origin`` or
-  ``none``. Pages on other sites, including other localhost ports, are
-  refused even for <img>/<audio> GETs that carry no Origin header.
-* A per-launch session cookie (HttpOnly, SameSite=Strict). The only way to
-  get it is the one-time launch link ``/?launch=<token>``: the desktop
-  launcher opens it, and ``python3 server.py`` prints it. Media elements and
-  downloads carry the cookie.
-* An ``X-Splice-Token`` header, carrying a per-launch token embedded in the
-  app page, on every /api/ request except the two routes that <video> and
-  download links read directly.
+* ``Host: 127.0.0.1:<port>`` and, when present, ``Origin: http://127.0.0.1:<port>`` (refuses DNS
+  rebinding and pages on other origins). ``Sec-Fetch-Site``, when the browser sends it, must be
+  ``same-origin`` or ``none``.
+* The per-launch session cookie (HttpOnly, SameSite=Strict, named for the port). The only way to
+  get it is the one-time launch link ``/?launch=<token>``: the desktop launcher opens it, and
+  ``python3 server.py`` prints it.
+* The per-launch page secret, which only the launch link's response hands out. That response
+  stores it in the tab's sessionStorage, so no request a cookie holder can make returns it: the
+  app page at ``/`` is the plain static shell. sessionStorage, unlike localStorage, belongs to one
+  tab: a reload keeps it, but another tab, window or frame of the same origin starts without it
+  (a page on another 127.0.0.1 port that frames the app gets an app with no secret). The page
+  sends it as the ``X-Splice-Token`` header on every /api/ request (reads and writes) and on its
+  own fetches of /media/.
+* <video>, <audio>, <img> and download links cannot send a header. Their /media/ URLs (and the
+  export file and preview routes) carry ``splice-exp`` and ``splice-sig`` instead: an HMAC-SHA256,
+  keyed by the page secret, of the URL path and an expiry at most MEDIA_URL_TTL seconds away
+  (splice-auth.js signs them in the page).
+
+A cookie alone gets the static app shell and nothing else. Static files are only the app's own:
+the files beside server.py and the assets/ folder, never an HTML page (the app page is served only
+at ``/`` and ``/index.html``). Request paths must be canonical: no encoded slash or backslash, no
+empty, ``.`` or ``..`` segment (so no trailing slash) and, for static files, the exact case of the
+file's name; anything else is a 404, so no alias of a page or file exists.
+
+Every response, including errors, says it must not be framed (``X-Frame-Options: DENY`` and
+``Content-Security-Policy: frame-ancestors 'none'``), sends no referrer and must not be
+content-sniffed. The Content-Security-Policy also limits the app to its own scripts.
 
 Routes live in GET_ROUTES and POST_ROUTES; add a route by decorating a
 function with @get(path) or @post(path).
 """
 import argparse
+import base64
 import hmac
 import os
 import re
@@ -32,7 +51,9 @@ import hashlib
 import mimetypes
 import tempfile
 import threading
+import time
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit, parse_qs, quote
@@ -42,7 +63,7 @@ from premiere import open_project, save_project
 ROOT = Path(__file__).resolve().parent
 from premiere import MEDIA_ROOT
 import media_links
-from media_proxy import audition_audio, decodable, describe, nested_preview, proxy
+from media_proxy import audition_audio, decodable, describe, describe_path, nested_preview, proxy
 from media_peaks import waveform
 from resolve import http as resolve_http
 import effects_engine
@@ -52,10 +73,17 @@ MAX_NATIVE_PROJECT = 50 * 1024 * 1024
 MAX_PROJECT = 112 * 1024 * 1024
 MAX_MEDIA = 256 * 1024 ** 3
 MAX_SMALL_BODY = 64 * 1024 * 1024
-STATIC_EXTENSIONS = {'.html', '.css', '.js', '.svg', '.png', '.jpg', '.jpeg', '.webp', '.mp4', '.mov', '.webm', '.wav', '.mp3', '.m4a', '.mkv', '.aac', '.ogg', '.flac', '.avi', '.mxf', '.aiff', '.m4v', '.bmp', '.woff', '.woff2', '.ttf'}
+# Never '.html': the only page is the app's, served by _serve_app.
+STATIC_EXTENSIONS = {'.css', '.js', '.svg', '.png', '.jpg', '.jpeg', '.webp', '.mp4', '.mov', '.webm', '.wav', '.mp3', '.m4a', '.mkv', '.aac', '.ogg', '.flac', '.avi', '.mxf', '.aiff', '.m4v', '.bmp', '.woff', '.woff2', '.ttf'}
 TOKEN_HEADER = 'X-Splice-Token'
-# Read by <video> elements and download links, which cannot send a header.
+# Read by <video> elements and download links, which cannot send a header: a signed URL instead.
 ELEMENT_ROUTES = re.compile(r'/api/exports/[a-f0-9]{32}/(?:file|preview)')
+# How long a signed media URL works. The page signs each URL for this long and re-signs it when
+# half of that has passed; a media element still holding an expired one is reloaded by the page.
+MEDIA_URL_TTL = max(5, min(7 * 86400, int(os.environ.get('SPLICE_MEDIA_URL_TTL') or 12 * 3600)))
+SIGNATURE_PARAMETERS = ('splice-exp', 'splice-sig')
+# The app's own static files: these folders beside server.py, plus the files directly in it.
+STATIC_FOLDERS = frozenset({'assets'})
 FORBIDDEN_PAGE = (b'<!doctype html><meta charset="utf-8"><title>Splice</title>'
                   b'<h1>Open Splice from its launch link</h1>'
                   b'<p>For your security this address only works in the browser that opened Splice\'s one-time '
@@ -66,14 +94,71 @@ FORBIDDEN_PAGE = (b'<!doctype html><meta charset="utf-8"><title>Splice</title>'
                   b'the USR1 signal (<code>kill -USR1</code> and its process id), and it prints a new one-time link. Only someone who '
                   b'can reach that terminal or signal that process can get one. You can also stop the server and start '
                   b'it again.</p>')
-# A launch from a page on another origin (the desktop launcher's local
-# redirect file) arrives cross-site, and a SameSite=Strict cookie is not sent
-# on the rest of that redirect chain. This page continues as a same-origin
-# navigation instead.
-CONTINUE_PAGE = (b'<!doctype html><meta charset="utf-8"><title>Splice</title>'
-                 b'<meta http-equiv="refresh" content="0;url=/"><script>location.replace("/")</script>'
-                 b'<p><a href="/">Open Splice</a></p>')
+# Sent on every response (Handler.end_headers).
+SECURITY_HEADERS = (('X-Frame-Options', 'DENY'), ('Referrer-Policy', 'no-referrer'), ('X-Content-Type-Options', 'nosniff'))
+# The app's own scripts only (no inline script, no eval). Inline styles are allowed: the editor
+# sets style attributes in markup it builds. Media and pictures can also be blob: and data: URLs
+# (files restored from the browser's storage, generated thumbnails). Nothing may frame it.
+CONTENT_SECURITY_POLICY = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+                           "img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self' data: blob:; "
+                           "font-src 'self' data:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; "
+                           "form-action 'self'; frame-ancestors 'none'")
+ENCODED_SLASH = re.compile(r'%2f', re.I)
 LAUNCH_PARAMETER = re.compile(r'(launch=)[^&\s"]*')
+SIGNATURE_PARAMETER = re.compile(r'(splice-sig=)[A-Za-z0-9_-]*')
+
+
+def media_signature(secret, path, expires):
+    """The signature a media URL carries: HMAC-SHA256 of its path and expiry, keyed by the page
+    secret, base64url without padding (splice-auth.js computes the same in the page)."""
+    digest = hmac.new(secret.encode(), f'{path}\n{int(expires)}'.encode(), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b'=').decode()
+
+
+def sign_media_url(secret, url, ttl=None, now=None):
+    """``url`` (a /media/ or export URL path, optionally with a query) with a signature appended."""
+    expires = int((now or time.time()) + (MEDIA_URL_TTL if ttl is None else ttl))
+    path = urlsplit(url).path
+    return f"{url}{'&' if '?' in url else '?'}splice-exp={expires}&splice-sig={media_signature(secret, path, expires)}"
+
+
+def launch_page(secret, nonce):
+    """The launch link's response: it stores the page secret in this tab's sessionStorage and
+    opens the app. No other response contains the secret. Its one inline script runs by ``nonce``
+    (its Content-Security-Policy allows no other script)."""
+    data = json.dumps({'token': secret, 'mediaTtl': MEDIA_URL_TTL}).replace('<', '\\u003c')
+    return ('<!doctype html><meta charset="utf-8"><title>Splice</title>'
+            '<script nonce="' + nonce + '">(function(){var d=' + data + ';'
+            'try{sessionStorage.setItem("splice-session",JSON.stringify(d))}catch(e){}location.replace("/")})()</script>'
+            '<noscript>Splice needs JavaScript.</noscript>').encode()
+
+
+def launch_policy(nonce):
+    """The launch page's Content-Security-Policy: its own inline script, nothing else."""
+    return (f"default-src 'none'; script-src 'nonce-{nonce}'; base-uri 'none'; form-action 'none'; "
+            "frame-ancestors 'none'")
+
+
+def canonical_path(raw):
+    """The decoded path of a request whose path is canonical, else None: no encoded slash, no
+    NUL, and no empty, '.' or '..' segment (so no '//' and no trailing slash), whether written
+    plainly or percent-encoded. No backslash either, plain or encoded (Windows reads it as a
+    separator), except under /media/ on POSIX, where it can be part of a file's name; media_links
+    resolves those paths and keeps them inside their folders."""
+    if not raw.startswith('/') or ENCODED_SLASH.search(raw):
+        return None
+    try:
+        path = unquote(raw, errors='strict') if '%' in raw else raw
+    except UnicodeDecodeError:
+        return None
+    if path == '/':
+        return path
+    if '\x00' in path or ('\\' in path and (os.name == 'nt' or not raw.startswith('/media/'))):
+        return None
+    if any(part in ('', '.', '..') for part in path[1:].split('/')):
+        return None
+    return path
+
 
 GET_ROUTES = {}
 POST_ROUTES = {}
@@ -218,10 +303,66 @@ def link_media(handler, body):
         if not isinstance(paths, list) or not 0 < len(paths) <= media_links.MAX_LINK_BATCH:
             raise ValueError(f'Choose between 1 and {media_links.MAX_LINK_BATCH} files')
         chosen = [(path, None) for path in paths]
-    results = media_links.link_many([path for path, _ in chosen], validate=decodable)
+    results = media_links.link_many([path for path, _ in chosen], validate=decodable, workers=PROBE_WORKERS)
     linked = [{**result, 'name': Path(result['sourcePath']).name if 'sourcePath' in result else Path(str(path)).name,
                'relativePath': relative} for result, (path, relative) in zip(results, chosen)]
+    if payload.get('describe') is True:
+        # Metadata only, read in parallel: the editor adds the clips at once and proxies are built
+        # afterwards by the background ingest queue (/api/ingest/...).
+        def info(entry):
+            if 'error' in entry:
+                return entry
+            try:
+                return {**entry, 'info': describe_path(entry['sourcePath'])}
+            except (ValueError, OSError, subprocess.SubprocessError) as error:
+                return {**entry, 'error': str(error)}
+        with ThreadPoolExecutor(PROBE_WORKERS) as pool:
+            linked = list(pool.map(info, linked))
     handler._json(200, {'files': linked, 'notice': media_links.recovery_notice()})
+
+
+# Files probed at once while linking (ffprobe is mostly waiting on the disk).
+PROBE_WORKERS = max(4, min(16, os.cpu_count() or 4))
+
+
+def _ingest(handler):
+    return handler.server.proxies
+
+
+@post('/api/ingest/enqueue', limit=MAX_SMALL_BODY)
+def ingest_enqueue(handler, body):
+    """Queue background edit proxies for linked sources; returns one job (or 'none') per source."""
+    handler._json(200, {'jobs': _ingest(handler).enqueue(_json_body(body).get('sources')),
+                        'settings': _ingest(handler).settings()})
+
+
+@get('/api/ingest/jobs')
+def ingest_jobs(handler, query):
+    handler._json(200, _ingest(handler).list())
+
+
+@post('/api/ingest/cancel', limit=MAX_SMALL_BODY)
+def ingest_cancel(handler, body):
+    """Cancel the listed jobs, or every job with ``{"all": true}``. Returns once the cancelled
+    encoders' processes are gone and their partial files removed."""
+    payload = _json_body(body)
+    queue = _ingest(handler)
+    handler._json(200, queue.cancel(None) if payload.get('all') is True else queue.cancel(queue.ids(payload.get('ids'))))
+
+
+@post('/api/ingest/retry', limit=MAX_SMALL_BODY)
+def ingest_retry(handler, body):
+    handler._json(200, _ingest(handler).retry(_json_body(body).get('ids')))
+
+
+@get('/api/ingest/settings')
+def ingest_settings(handler, query):
+    handler._json(200, _ingest(handler).settings())
+
+
+@post('/api/ingest/settings', limit=MAX_SMALL_BODY)
+def ingest_settings_save(handler, body):
+    handler._json(200, _ingest(handler).set_settings(_json_body(body)))
 
 
 @post('/api/media/upload', limit=MAX_MEDIA, stream=True)
@@ -506,6 +647,16 @@ def resolve_library_save(handler, body):
 
 
 class Handler(BaseHTTPRequestHandler):
+    _policy = None  # A Content-Security-Policy for the next response only (the launch page's).
+
+    def end_headers(self):
+        """Every response, errors included, carries the anti-framing and no-sniff headers."""
+        for name, value in SECURITY_HEADERS:
+            self.send_header(name, value)
+        self.send_header('Content-Security-Policy', self._policy or CONTENT_SECURITY_POLICY)
+        self._policy = None
+        super().end_headers()
+
     def _reply(self, status, data, content_type, headers=()):
         self.send_response(status)
         self.send_header('Content-Type', content_type)
@@ -526,6 +677,12 @@ class Handler(BaseHTTPRequestHandler):
             status, data = 500, json.dumps({'error': 'Splice computed a number that is not finite (infinite or '
                                                      'undefined) for this reply, so it sent none.'})
         self._reply(status, data.encode(), 'application/json')
+
+    def _target(self):
+        """The request target as the client sent it. http.server rewrites a leading '//' in
+        self.path to '/', which would turn //index.html into a second spelling of the app page."""
+        words = self.requestline.split()
+        return words[1] if len(words) >= 2 else self.path
 
     def _local_request(self):
         host = self.headers.get('Host', '')
@@ -553,15 +710,33 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, format, *args):
         # Launch links are secrets until used: never write them to the log.
-        super().log_message('%s', LAUNCH_PARAMETER.sub(r'\1…', format % args))
+        super().log_message('%s', SIGNATURE_PARAMETER.sub(r'\1…', LAUNCH_PARAMETER.sub(r'\1…', format % args)))
 
-    def _authorized(self, path):
+    def _page_secret(self):
+        token = self.headers.get(TOKEN_HEADER, '')
+        return hmac.compare_digest(token.encode('utf-8', 'replace'), self.server.page_token.encode())
+
+    def _signed(self, raw_path, query):
+        """A media element's URL: a signature of this path, by this launch's page secret, unexpired."""
+        expires, signature = (query.get(name, [''])[0] for name in SIGNATURE_PARAMETERS)
+        if not re.fullmatch(r'\d{1,12}', expires) or not re.fullmatch(r'[A-Za-z0-9_-]{43}', signature):
+            return False
+        now = time.time()
+        if not now <= int(expires) <= now + MEDIA_URL_TTL + 300:
+            return False
+        expected = media_signature(self.server.page_token, raw_path, int(expires))
+        return hmac.compare_digest(signature.encode(), expected.encode())
+
+    def _authorized(self, path, raw_path=None, query=None):
+        """Every /api/ route and every /media/ file: this origin, the session cookie, and the page
+        secret (the header, or for media elements and download links a signed URL)."""
         if not (self._local_request() and self._same_site_fetch() and self._session()):
             return False
-        if path.startswith('/api/') and not ELEMENT_ROUTES.fullmatch(path):
-            token = self.headers.get(TOKEN_HEADER, '')
-            return hmac.compare_digest(token.encode(), self.server.page_token.encode())
-        return True
+        if self._page_secret():
+            return True
+        if path.startswith('/media/') or ELEMENT_ROUTES.fullmatch(path):
+            return self._signed(raw_path or path, query or {})
+        return False
 
     def _refuse(self, path):
         if path.startswith('/api/'):
@@ -576,14 +751,17 @@ class Handler(BaseHTTPRequestHandler):
         if not self._local_request():
             self.send_error(403)
             return
-        parts = urlsplit(self.path)
-        path = unquote(parts.path)
+        parts = urlsplit(self._target())
+        path = canonical_path(parts.path)
+        if path is None:
+            self.send_error(404)
+            return
         query = parse_qs(parts.query)
         if path in ('/', '/index.html'):
             self._serve_app(query)
             return
         protected = path.startswith('/api/') or path.startswith('/media/')
-        if protected and not self._authorized(path):
+        if protected and not self._authorized(path, parts.path, query):
             self._refuse(path)
             return
         route = GET_ROUTES.get(path)
@@ -619,9 +797,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error(404)
                 return
         else:
-            target = (ROOT / path.lstrip('/')).resolve()
-            if (not target.is_relative_to(ROOT) or not target.is_file() or target.suffix.lower() not in STATIC_EXTENSIONS
-                    or '.git' in target.parts or 'vendor' in target.parts):
+            target = self._static(path)
+            if target is None:
                 self.send_error(404)
                 return
             source = target.open('rb')
@@ -631,22 +808,49 @@ class Handler(BaseHTTPRequestHandler):
                 mime = 'application/octet-stream'  # User files never render as pages on this origin.
             self._serve_file(source, mime)
 
+    @staticmethod
+    def _static(path):
+        """The app's own file at the canonical request ``path``, or None. Only files directly beside
+        server.py and under STATIC_FOLDERS, never a development checkout's node_modules, tests, docs
+        or packaging folders (their pages and scripts would run as this origin), never an HTML page,
+        and only by the exact name: on a case-insensitive file system /INDEX.HTML or /Studio.CSS
+        would otherwise reach a file under a second name."""
+        parts = path.lstrip('/').split('/')
+        if not parts or not all(parts) or any(part.startswith('.') for part in parts):
+            return None
+        if not (len(parts) == 1 or parts[0] in STATIC_FOLDERS):
+            return None
+        if Path(parts[-1]).suffix.lower() not in STATIC_EXTENSIONS:
+            return None
+        folder = ROOT
+        for part in parts:
+            try:
+                if part not in os.listdir(folder):
+                    return None
+            except OSError:
+                return None
+            folder = folder / part
+        target = folder.resolve()
+        if not target.is_relative_to(ROOT) or not target.is_file() or target.suffix.lower() not in STATIC_EXTENSIONS:
+            return None
+        return target
+
     def _serve_app(self, query):
         """The only responses that hand out the session cookie (the one-time
         launch link) and the page token (the app page, to that cookie)."""
         server = self.server
         launch = query.get('launch', [''])[0]
-        page_headers = [('X-Frame-Options', 'DENY'), ('Referrer-Policy', 'no-referrer'),
-                        ('X-Content-Type-Options', 'nosniff')]
+        page_headers = []  # end_headers adds the anti-framing and referrer headers to every response.
         if launch:
             if server.claim_launch(launch):
                 # The token is the proof, so a browser that sends no
-                # Sec-Fetch headers (Safari < 16.4, Firefox < 90) can launch.
+                # Sec-Fetch headers (Safari < 16.4, Firefox < 90) can launch. The page stores the
+                # page secret and continues to / as a same-origin navigation, which also carries the
+                # SameSite=Strict cookie after a cross-site launch (the desktop launcher's file).
                 cookie = [('Set-Cookie', server.cookie())]
-                if self._same_site_fetch():
-                    self._reply(303, b'', 'text/plain', cookie + [('Location', '/')] + page_headers)
-                else:
-                    self._reply(200, CONTINUE_PAGE, 'text/html; charset=utf-8', cookie + page_headers)
+                nonce = secrets.token_urlsafe(18)
+                self._policy = launch_policy(nonce)
+                self._reply(200, launch_page(server.page_token, nonce), 'text/html; charset=utf-8', cookie + page_headers)
             elif self._session() and self._same_site_fetch():
                 # The printed link opened again in the browser that used it.
                 self._reply(303, b'', 'text/plain', [('Location', '/')] + page_headers)
@@ -656,9 +860,9 @@ class Handler(BaseHTTPRequestHandler):
         if not (self._session() and self._same_site_fetch()):
             self._reply(403, FORBIDDEN_PAGE, 'text/html; charset=utf-8', page_headers)
             return
-        page = (ROOT / 'index.html').read_bytes().replace(
-            b'<head>', b'<head>\n    <meta name="splice-token" content="' + server.page_token.encode() + b'" />', 1)
-        self._reply(200, page, 'text/html; charset=utf-8', page_headers)
+        # The static shell only: the page secret is already in this tab's sessionStorage (the
+        # launch link put it there), and a request carrying just the cookie must not learn it.
+        self._reply(200, (ROOT / 'index.html').read_bytes(), 'text/html; charset=utf-8', page_headers)
 
     def _serve_file(self, source, mime, disposition=None):
         size = os.fstat(source.fileno()).st_size
@@ -682,7 +886,6 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(206 if header else 200)
         self.send_header('Content-Type', mime)
         self.send_header('Accept-Ranges', 'bytes')
-        self.send_header('X-Content-Type-Options', 'nosniff')
         if disposition:
             self.send_header('Content-Disposition', disposition)
         if header:
@@ -708,8 +911,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(403)
             return
         self.connection.settimeout(15)
-        parts = urlsplit(self.path)
+        parts = urlsplit(self._target())
         route = parts.path
+        if canonical_path(route) != route:
+            self.send_error(404)
+            return
         if not self._authorized(route):
             self._refuse(route)
             return
@@ -761,6 +967,8 @@ class StudioServer(ThreadingHTTPServer):
 
     def __init__(self, *args, launch_token):
         self.jobs = ExportJobs()
+        self._proxies = None
+        self._proxies_lock = threading.Lock()
         self.closing = False
         # Per-launch secrets. The cookie proves a request comes from a page
         # this server served; the page token proves a fetch was made by it.
@@ -773,6 +981,23 @@ class StudioServer(ThreadingHTTPServer):
         self.on_launch = None
         super().__init__(*args)
         self.cookie_name = f'splice_session_{self.server_port}'
+
+    @property
+    def proxies(self):
+        """The background ingest queue (proxy_jobs.py), made on first use."""
+        with self._proxies_lock:
+            if self._proxies is None:
+                if self.closing:
+                    raise ValueError('The server is shutting down')
+                from proxy_jobs import ProxyQueue
+                self._proxies = ProxyQueue()
+            return self._proxies
+
+    def resume_ingest(self):
+        """At start: continue proxy jobs a previous run left queued or running."""
+        from proxy_jobs import pending_jobs
+        if pending_jobs():
+            self.proxies
 
     def cookie(self):
         return f'{self.cookie_name}={self.session}; Path=/; HttpOnly; SameSite=Strict'
@@ -815,6 +1040,10 @@ class StudioServer(ThreadingHTTPServer):
             queue = getattr(self, 'render_queue', None)
         if queue is not None:
             queue.shutdown()
+        with self._proxies_lock:
+            proxies = self._proxies
+        if proxies is not None:
+            proxies.shutdown()
         self.jobs.shutdown()
         super().server_close()
 
@@ -919,6 +1148,7 @@ if __name__ == '__main__':
               'Close the program using that port, or the other Splice window, and try again.', file=sys.stderr, flush=True)
         sys.exit(4)
     resolve_http.clean_staging_at_start()
+    server.resume_ingest()
     with server:
         signal.signal(signal.SIGTERM,_exit_on_terminate)
         if args.exit_with_stdin:

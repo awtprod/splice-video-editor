@@ -36,6 +36,8 @@ async function stop(child){if(child.exitCode!==null||child.signalCode)return;con
    const browser=await chromium.connectOverCDP('http://127.0.0.1:'+port,{timeout:8000});
    const context=browser.contexts()[0];
    const page=context.pages()[0]||await context.newPage();
+   // The launch link's page stores the page secret and continues to / by itself.
+   await page.waitForURL(new URL(u).origin+'/',{timeout:8000}).catch(()=>{});
    if(page.url()!==new URL(u).origin+'/')await page.goto(u);
    await page.waitForFunction(()=>window.SpliceSession);
    await page.evaluate(()=>SpliceSession.ready);
