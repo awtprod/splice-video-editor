@@ -35,11 +35,20 @@ async function startSplice(prefix) {
 // Chromium with its own temporary files in `temp` (a suite's private folder, removed when the
 // suite ends); in the shared TMPDIR they outlived the run. Suites that start Splice themselves
 // launch through this too. Chrome's singleton socket path has to stay short (about 100 bytes).
+//
+// Every page it opens runs with SPLICE_FREEZE_COMMITTED: the editor freezes each clip and media
+// object its checks trust (engine.js trustMedia), so a write to a committed object anywhere in
+// the app shows up as a failing suite.
+const freezeCommitted = () => { window.SPLICE_FREEZE_COMMITTED = true; };
 async function launchChromium(temp, options) {
   const chromeTemp = path.join(temp, 'chrome-tmp');
   fs.mkdirSync(chromeTemp, {recursive: true});
   const env = chromeTemp.length <= 64 ? {...process.env, TMPDIR: chromeTemp} : process.env;
-  return chromium.launch({...options, env});
+  const browser = await chromium.launch({...options, env});
+  const newContext = browser.newContext.bind(browser), newPage = browser.newPage.bind(browser);
+  browser.newContext = async (...args) => { const context = await newContext(...args); await context.addInitScript(freezeCommitted); return context; };
+  browser.newPage = async (...args) => { const page = await newPage(...args); await page.addInitScript(freezeCommitted); return page; };
+  return browser;
 }
 
 async function stopServer(server) {
@@ -58,9 +67,6 @@ async function openPage(splice, viewport = {width: 1440, height: 900}) {
   page.setDefaultTimeout(15000);
   // Exercise the download path used by browsers without native file pickers.
   await page.addInitScript(() => { window.showSaveFilePicker = undefined; window.showOpenFilePicker = undefined; });
-  // The editor freezes every clip and media object its checks trust (engine.js trustMedia), so a
-  // write to a committed object anywhere in the app shows up as a failing suite.
-  await page.addInitScript(() => { window.SPLICE_FREEZE_COMMITTED = true; });
   const errors = [];
   page.on('pageerror', error => errors.push(error.message));
   page.on('dialog', dialog => dialog.accept());
