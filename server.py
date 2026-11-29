@@ -210,7 +210,7 @@ def engine_proof(key, nonce):
 def ping(handler, query):
     """The page's check that its engine is still the one it opened from (engine-status.js). Only
     this server passes: it answers the page's nonce with an HMAC by the engine key it gave that
-    page at launch, which the page never sends, so another program on the port cannot forge it.
+    page when it opened, which the page never sends, so another program on the port cannot forge it.
     A stopped server does not answer, and a restarted one refuses the old page secret (403)."""
     nonce = query.get('nonce', [''])[0]
     if not re.fullmatch(r'[A-Za-z0-9_-]{16,64}', nonce):

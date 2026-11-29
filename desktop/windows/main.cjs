@@ -78,18 +78,19 @@ function serverEnvironment(root) {
   return env
 }
 
-// Why the editor server ended, for a person: how it ended (exit code or signal) and the lines of
+// Why the editor server ended, for a person: how it ended (exit code or signal, after `lead`; no
+// lead gives the lines alone) and the lines of
 // its error output that say why (a Python exception's last line, a startup message), never its
 // HTTP access log ('127.0.0.1 - - [date] "GET /media/... HTTP/1.1" 200 -'), which is most of what
 // a server that ran for a while wrote last.
 const ACCESS_LOG = /^\S+ - - \[[^\]]*\] "/
 function engineReason(lead, stderr, code, signal) {
-  const how = signal ? `${lead}: it was stopped (${signal}).` : code != null ? `${lead}: it exited with code ${code}.` : `${lead}.`
+  const how = !lead ? '' : signal ? `${lead}: it was stopped (${signal}).` : code != null ? `${lead}: it exited with code ${code}.` : `${lead}.`
   const lines = String(stderr || '').split(/\r?\n/).map(line => line.trimEnd()).filter(line => line.trim() && !ACCESS_LOG.test(line))
   // A traceback: its last line names the error; the frames above it are for a bug report.
   const traceback = lines.findLastIndex(line => line.startsWith('Traceback ('))
   const said = (traceback >= 0 ? lines.slice(-1) : lines.slice(-4)).map(line => line.length > 300 ? line.slice(0, 297) + '…' : line)
-  return said.length ? `${how}\n\n${said.join('\n')}` : how
+  return [how, said.join('\n')].filter(Boolean).join('\n\n')
 }
 
 function startBackend() {
@@ -157,7 +158,8 @@ function startBackend() {
       clearTimeout(timeout)
       while (launchWaiters.length) launchWaiters.shift()(null)
       if (!ready) {
-        reject(new Error(engineReason('The editor server could not start', stderr, code, signal)))
+        // At start the server's own last words are the reason ("Splice cannot start: ...").
+        reject(new Error(engineReason('', stderr, code, signal) || `The editor server exited (${code ?? signal}).`))
       } else if (!shuttingDown) {
         restartBackend(engineReason('The editor server stopped', stderr, code, signal))
       }
