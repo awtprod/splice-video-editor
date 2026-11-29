@@ -1980,7 +1980,6 @@ dependencies = [
  "serde_json",
  "splice-media",
  "splice-render",
- "splice-testmedia",
  "winit",
 ]
 
