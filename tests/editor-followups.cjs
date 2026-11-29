@@ -296,13 +296,61 @@ async function trackHeights(page) {
   console.log('Tracks: used and V1/A1 tracks full height, empty ones compact; an edit scrolls its track into view.');
 }
 
+// Switching to the Color or Audio workspace keeps working on the clip the editor chose (review
+// B3: it used to select the first clip of that kind in the project's list, so a grade or a mix
+// change landed on the wrong shot). Shots are listed out of timeline order on purpose.
+async function finishingTarget(page) {
+  const shots = [4, 1, 3, 2].flatMap(n => [picture('v' + n, 1, f(50 * (n - 1)), f(50), {linkGroup: 'g' + n}),
+    sound('s' + n, -1, f(50 * (n - 1)), f(50), {linkGroup: 'g' + n})]);
+  await load(page, {clips: shots});
+  const box = async id => { const node = page.locator(`.timeline-clip[data-clip="${id}"]`); await node.waitFor(); return node.boundingBox(); };
+  const click = async id => { const b = await box(id); await page.mouse.click(b.x + b.width / 2, b.y + b.height / 2); await settle(page); };
+  const selected = () => state(page, () => Editor.get().selectedId);
+  // Clip 3's picture, with the playhead parked over clip 1: the selection, not the playhead, decides.
+  await state(page, () => Editor.seek(.5));
+  await click('v3');
+  assert.equal(await selected(), 'v3');
+  await page.locator('[data-workspace="color"]').click();
+  assert.equal(await selected(), 'v3');
+  const gain = page.locator('[data-wheel-number="gain"][data-channel="0"]');
+  await gain.fill('1.3');
+  await gain.press('Tab');
+  const graded = await state(page, () => Object.fromEntries(Editor.get().project.clips.filter(c => c.type === 'video').map(c => [c.id, c.color?.grade?.gain?.[0] ?? null])));
+  assert.deepEqual(graded, {v4: null, v1: null, v3: 1.3, v2: null});
+  // Clip 3's sound, then Audio: the mix change lands on clip 3's sound.
+  await page.locator('[data-workspace="edit"]').click();
+  await click('s3');
+  await page.locator('[data-workspace="audio"]').click();
+  assert.equal(await selected(), 's3');
+  const volume = page.locator('#inspector-content input[data-field="volume"]');
+  await volume.fill('40');
+  await volume.dispatchEvent('change');
+  await settle(page);
+  const levels = await state(page, () => Object.fromEntries(Editor.get().project.clips.filter(c => c.type === 'audio').map(c => [c.id, c.volume])));
+  assert.deepEqual(levels, {s4: 100, s1: 100, s3: 40, s2: 100});
+  // A selected sound opens Color on its own picture; Audio from a selected picture opens its sound.
+  await page.locator('[data-workspace="edit"]').click();
+  await click('s2');
+  await page.locator('[data-workspace="color"]').click();
+  assert.equal(await selected(), 'v2');
+  await page.locator('[data-workspace="audio"]').click();
+  assert.equal(await selected(), 's2');
+  // With nothing selected, the clip under the playhead.
+  await page.locator('[data-workspace="edit"]').click();
+  await state(page, () => { Editor.select(null); Editor.seek(6.5); });
+  await page.locator('[data-workspace="color"]').click();
+  assert.equal(await selected(), 'v4');
+  await page.locator('[data-workspace="edit"]').click();
+  console.log('Color and Audio workspaces open on the selected clip (or its partner, or the clip under the playhead).');
+}
+
 const only = process.env.SPLICE_ONLY?.split(',');
 async function main() {
   const splice = await startSplice('splice-followups-');
   try {
     const sections = [
       ['farTracks', farTracks, {small: true}], ['links', links, {once: true}], ['pieces', pieces, {once: true}], ['sourceTargets', sourceTargets],
-      ['trackHeights', trackHeights, {small: true}],
+      ['trackHeights', trackHeights, {small: true}], ['finishingTarget', finishingTarget, {once: true}],
     ];
     let pass = 1;
     for (const viewport of [{width: 1440, height: 900}, {width: 1180, height: 780}, {width: 1024, height: 640}]) {

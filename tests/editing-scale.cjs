@@ -1,4 +1,12 @@
-/* Feature-length timelines: zoom range, virtualized rendering, per-edit cost and undo memory. */
+/* Feature-length timelines: zoom range, virtualized rendering, the latency of real edits and drags
+ * (keypress or pointer move to the next painted frame) at a working zoom, playback with a clip
+ * selected, per-edit engine cost and undo memory.
+ *
+ * Latency is measured as a user sees it: from the trusted keydown (or pointer move) to the end of
+ * the next frame the browser paints (`paint`), and, as the re-review measured it, to two animation
+ * frames later (`frames`). The zoom shows about six minutes, where hundreds of clips are drawn;
+ * at "fit" almost none are, which is how the old per-edit check missed quadratic repaints.
+ * SPLICE_ONLY=zoom,cost,latency,huge,playback runs chosen measurements. */
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -103,8 +111,9 @@ async function editCost(page) {
     await cdp.send('HeapProfiler.collectGarbage');
     return (await cdp.send('Runtime.getHeapUsage')).usedSize / 1048576;
   };
-  // Simple edits through the public editor, each timed with every subscriber, recovery's draft
-  // checkpoint included. The database write that follows runs after the edit returns; its main-thread
+  // The engine side of an edit: Editor.updateClip with every subscriber, recovery's draft
+  // checkpoint included, at fit zoom. This is not what a user waits for (see latency(), which
+  // measures keypress to paint at a working zoom); it bounds the synchronous cost and memory. The database write that follows runs after the edit returns; its main-thread
   // time shows up as long tasks, which are reported.
   const run = (count, offset) => page.evaluate(async ([total, first]) => {
     const times = [], tasks = [];
@@ -219,16 +228,175 @@ async function playback(page) {
   console.log('5,000 clips, 12 tracks, 3 h: playback at fit ' + JSON.stringify(played) + '; 40 zoom steps ' + JSON.stringify(zoom));
 }
 
+// Linked picture and sound shots on V1/A1 (2 items each), 40 titles on V2 and 300 markers, as a
+// cut is built: shots of 2.5-6.6 s at 23.976 fps.
+function cut(shots) {
+  let seed = 7, frames = 0;
+  const random = () => (seed = seed * 16807 % 2147483647) / 2147483647, fps = 24000 / 1001, clips = [];
+  for (let index = 0; index < shots; index++) {
+    const length = 60 + Math.floor(random() * 100);
+    const base = {mediaId: 'ridge', start: frames / fps, duration: length / fps, in: Math.floor(random() * 24) / fps,
+      title: '', volume: 100, transition: 'none', linkGroup: 'g' + index};
+    clips.push({...base, id: 'v' + index, type: 'video', track: 1, color: {brightness: 100, contrast: 100, saturation: 100}, embeddedAudio: false},
+      {...base, id: 'a' + index, type: 'audio', track: -1});
+    frames += length;
+  }
+  for (let index = 0; index < 40; index++) clips.push({id: 't' + index, mediaId: null, type: 'title', track: 2, start: index * 240,
+    duration: 4, in: 0, title: 'Lower third ' + index, color: {brightness: 100, contrast: 100, saturation: 100}, volume: 100, transition: 'none'});
+  return {name: 'Cut', width: 1920, height: 1080, fps, startTimecode: 86400,
+    media: [{id: 'ridge', name: 'Ridge', src: 'assets/ridge.mp4', type: 'video', duration: 9}],
+    markers: Array.from({length: 300}, (_, index) => ({id: 'm' + index, name: 'Note ' + index, time: index * 31})), clips};
+}
+async function openCut(page, shots) {
+  await page.evaluate(async text => {
+    await SpliceSession.newProject({name: 'Scratch', width: 1920, height: 1080, fps: 24});
+    await Editor.openProject(new File([text], 'cut.splice.json'));
+  }, JSON.stringify(cut(shots)));
+  await page.waitForFunction(count => Editor.get().project.clips.length === count, shots * 2 + 40, {timeout: 60000});
+  await page.evaluate(() => {
+    // Latency probes: `paint` ends after the first frame painted after the input (a task posted
+    // from that frame's animation callback runs once the frame is rendered); `frames` two frames on.
+    window.__latency = {};
+    const begin = () => {
+      const started = performance.now(), probe = window.__latency = {started};
+      requestAnimationFrame(() => {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = () => { probe.paint = performance.now() - started; };
+        channel.port2.postMessage(0);
+        requestAnimationFrame(() => { probe.frames = performance.now() - started; });
+      });
+    };
+    addEventListener('keydown', event => { if (!['Control', 'Alt', 'Shift', 'Meta'].includes(event.key)) begin(); }, true);
+    addEventListener('pointermove', begin, true);
+  });
+  await page.locator('#zoom-fit').click();
+  // A working zoom: about six minutes across the timeline, with hundreds of clips drawn.
+  for (let step = 0; step < 40; step++) {
+    const label = await page.evaluate(() => document.getElementById('zoom-label').textContent);
+    if (/^\d+ min$/.test(label) && parseInt(label) <= 6) break;
+    await page.keyboard.press('Equal');
+  }
+  await page.evaluate(() => Editor.seek(Editor.get().duration * .55));
+  await page.keyboard.press('Equal');
+  await page.keyboard.press('Minus');
+  await settle(page);
+}
+const settle = page => page.evaluate(() => new Promise(resolve => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(resolve)), 50)));
+// The clip node nearest the middle of the view on V1, for clicking and dragging.
+const middleClip = page => page.evaluate(() => {
+  const nodes = [...document.querySelectorAll('.timeline-clip[data-clip^="v"]')].map(node => ({id: node.dataset.clip, box: node.getBoundingClientRect()}))
+    .filter(entry => entry.box.width > 12 && entry.box.left > 300 && entry.box.right < innerWidth - 40);
+  const {id, box} = nodes[Math.floor(nodes.length / 2)];
+  return {id, x: box.left + box.width / 2, y: box.top + box.height / 2};
+});
+async function measured(page, action) {
+  await page.evaluate(() => { window.__latency = {}; });
+  await action();
+  await page.waitForFunction(() => window.__latency.frames !== undefined && window.__latency.paint !== undefined, null, {timeout: 30000});
+  return page.evaluate(() => ({paint: Math.round(window.__latency.paint), frames: Math.round(window.__latency.frames)}));
+}
+const median = values => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
+// Each keyboard edit five times on the clip in the middle of the view (undone in between), with
+// the playhead inside it. Returns the median paint and two-frame latencies per edit.
+async function keyEdits(page, edits) {
+  const target = await middleClip(page);
+  await page.mouse.click(target.x, target.y);
+  await page.evaluate(() => { const clip = Editor.get().selected; Editor.seek(clip.start + clip.duration / 2); });
+  await settle(page);
+  const result = {};
+  for (const [name, key] of edits) {
+    const runs = [];
+    for (let run = 0; run < 5; run++) {
+      runs.push(await measured(page, () => page.keyboard.press(key)));
+      await page.keyboard.press('Control+z');
+      await settle(page);
+    }
+    result[name] = {paint: median(runs.map(run => run.paint)), frames: median(runs.map(run => run.frames))};
+  }
+  return result;
+}
+// Drag a clip 150 px along V1 in 30 pointer moves; the median and slowest move to its painted frame.
+async function dragMoves(page) {
+  const target = await middleClip(page);
+  await page.mouse.move(target.x, target.y);
+  await page.mouse.down();
+  const moves = [];
+  for (let step = 1; step <= 30; step++) moves.push(await measured(page, () => page.mouse.move(target.x + step * 5, target.y)));
+  await page.mouse.up();
+  await settle(page);
+  await page.keyboard.press('Control+z');
+  await settle(page);
+  return {paint: median(moves.map(move => move.paint)), frames: median(moves.map(move => move.frames)), slowest: Math.max(...moves.map(move => move.paint))};
+}
+
+// Play 3 s with the clip in the middle of the view selected: frames painted per second, and the
+// slowest frame. Every playback tick repaints the selection's overlays on the drawn clips.
+async function playSelected(page) {
+  const target = await middleClip(page);
+  await page.mouse.click(target.x, target.y);
+  await settle(page);
+  return page.evaluate(async () => {
+    let frames = 0, rolling = true, last = performance.now(), slowest = 0;
+    const count = now => { frames++; slowest = Math.max(slowest, now - last); last = now; if (rolling) requestAnimationFrame(count); };
+    requestAnimationFrame(count);
+    Editor.togglePlay();
+    await new Promise(resolve => setTimeout(resolve, 3000));
+    Editor.togglePlay();
+    rolling = false;
+    return {fps: Math.round(frames / 3), slowestFrameMs: Math.round(slowest), selected: Editor.get().selectedId};
+  });
+}
+
+// 2,000 linked shots (4,040 items): ripple trims, nudge, slip, slide, ripple delete, undo, a drag,
+// and playback with a clip selected. Before the re-review fixes each edit took 240-340 ms to
+// paint (every repaint compared each drawn clip with the whole project) and playback with a clip
+// selected ran at 13-15 fps on real media.
+async function latency(page) {
+  await openCut(page, 2000);
+  const nodes = await page.evaluate(() => document.querySelectorAll('.timeline-clip').length);
+  const zoom = await page.evaluate(() => document.getElementById('zoom-label').textContent);
+  const edits = await keyEdits(page, [['ripple trim end (W)', 'w'], ['ripple trim start (Q)', 'q'], ['nudge (Alt+Right)', 'Alt+ArrowRight'],
+    ['slip (Ctrl+Alt+Right)', 'Control+Alt+ArrowRight'], ['slide (Alt+.)', 'Alt+Period'], ['ripple delete (Shift+Delete)', 'Shift+Delete']]);
+  const drag = await dragMoves(page);
+  const played = await playSelected(page);
+  const report = {items: 4040, zoom, nodes, edits, drag, playbackWithSelection: played};
+  console.log('4,040 items at ' + zoom + ' (' + nodes + ' clip nodes): ' + JSON.stringify(report));
+  if (evidence) fs.writeFileSync(path.join(evidence, 'editing-latency-4040.json'), JSON.stringify(report, null, 1));
+  assert.ok(nodes >= 150, 'the working zoom draws hundreds of clips: ' + nodes);
+  // Bounds with headroom for a loaded machine; the measured values are reported above.
+  for (const [name, value] of Object.entries(edits)) assert.ok(value.paint <= 120, name + ' took ' + JSON.stringify(value));
+  assert.ok(drag.paint <= 60, 'drag move ' + JSON.stringify(drag));
+  assert.ok(played.fps >= 24, 'playback with a clip selected ' + JSON.stringify(played));
+}
+
+// 5,000 linked shots (10,040 items, about 6 h 20 min): a ripple trim and a drag. Before the fixes a
+// trim took 0.7-1.1 s and each drag move about 470 ms on real media.
+async function huge(page) {
+  await openCut(page, 5000);
+  const edits = await keyEdits(page, [['ripple trim end (W)', 'w'], ['ripple delete (Shift+Delete)', 'Shift+Delete']]);
+  const drag = await dragMoves(page);
+  const played = await playSelected(page);
+  const report = {items: 10040, edits, drag, playbackWithSelection: played};
+  console.log('10,040 items: ' + JSON.stringify(report));
+  if (evidence) fs.writeFileSync(path.join(evidence, 'editing-latency-10040.json'), JSON.stringify(report, null, 1));
+  for (const [name, value] of Object.entries(edits)) assert.ok(value.paint <= 150, name + ' took ' + JSON.stringify(value));
+  assert.ok(drag.paint <= 50, 'drag move ' + JSON.stringify(drag));
+  assert.ok(played.fps >= 24, 'playback with a clip selected ' + JSON.stringify(played));
+}
+
 async function main() {
   const splice = await startSplice('splice-scale-');
   try {
     if (evidence) fs.mkdirSync(evidence, {recursive: true});
     const {page, errors} = await openPage(splice, {width: 1440, height: 900});
-    // SPLICE_ONLY=zoom, cost or playback runs one measurement.
+    // SPLICE_ONLY=zoom,cost,latency,huge,playback runs chosen measurements.
     const only = process.env.SPLICE_ONLY;
-    if (!only || only === 'zoom') await zoomRange(page);
-    if (!only || only === 'cost') await editCost(page);
-    if (!only || only === 'playback') await playback(page);
+    const chosen = only?.split(',');
+    if (!chosen || chosen.includes('zoom')) await zoomRange(page);
+    if (!chosen || chosen.includes('cost')) await editCost(page);
+    if (!chosen || chosen.includes('latency')) await latency(page);
+    if (!chosen || chosen.includes('huge')) await huge(page);
+    if (!chosen || chosen.includes('playback')) await playback(page);
     assert.deepEqual(errors, []);
   } finally {
     await splice.stop();

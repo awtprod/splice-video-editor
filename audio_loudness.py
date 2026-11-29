@@ -114,7 +114,11 @@ def measure_full(input_args, cancelled=None, heartbeat=None, *, channels=2, dire
 
 
 def _escape(path):
-    return str(path).replace('\\', '/').replace(':', r'\:').replace("'", r"\'")
+    # A filter option value is unescaped twice, by the filter-graph parser and then by the option
+    # parser, so it is escaped for both (as render_movie._filter_path is): a scratch path with an
+    # apostrophe or a comma (C:\Users\O'Brien\...) otherwise ended the option or the filter.
+    option = ''.join('\\' + char if char in "\\':" else char for char in str(path).replace('\\', '/'))
+    return ''.join('\\' + char if char in "\\'[],;" else char for char in option)
 
 
 def public(measurement):

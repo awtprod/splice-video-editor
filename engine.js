@@ -333,6 +333,18 @@
     return cachedDuration;
   };
   let indexedFor = null;
+  // Editor.get() runs many times a frame (once per subscriber, and from event handlers). The
+  // clips it looks up are kept until the project, the time, the selection or an in-place edit
+  // (snapshot) changes, so each frame scans the timeline once rather than once per call.
+  let inPlaceEdits = 0, lookupKey = [], lookupValue = null;
+  const lookups = () => {
+    const key = [project, time, selectedId, inPlaceEdits];
+    if (key.some((value, index) => value !== lookupKey[index])) {
+      lookupKey = key;
+      lookupValue = {selected: selected(), video: at("video", time), title: at("title", time), audio: at("audio", time)};
+    }
+    return lookupValue;
+  };
   const notify = () => subscribers.forEach((fn) => fn(Editor.get()));
   // Undo states share large immutable payloads instead of copying them per edit:
   // LUT tables are replaced, never mutated, and strings (the embedded Premiere
@@ -382,6 +394,7 @@
   // In-place edits: retire the current state to history and continue on a copy.
   const snapshot = () => {
     cachedFor = null;
+    inPlaceEdits++;
     if (gesture) {
       if (project === gestureBefore || project === transactionBase) project = cloneState(project);
       return;
@@ -477,7 +490,10 @@
   function sourceSelection(item, marks=item.sourceMarks, stream=item.sourceAudioStream) {
     const usedLength=project.clips.find(c=>c.mediaId===item.id)?.duration;
     const available=item.duration||usedLength||5;
-    const selection={in:0,duration:available};
+    // Whole sequence frames, never past the end of the source: a container length such as
+    // 25.002 s is 599.45 frames at 23.976, and the clips after it would start off the frame grid.
+    const whole=Math.floor(available*project.fps+1e-6);
+    const selection={in:0,duration:whole>=1?whole/project.fps:available};
     // Either mark may be missing: an In alone runs to the end, an Out alone from the start.
     if(Number.isFinite(marks?.in) || Number.isFinite(marks?.out)) {
       const from=Number.isFinite(marks.in) ? clamp(marks.in,0,available) : 0;
@@ -557,8 +573,9 @@
   const roomBefore = (clip) => clip.reverse ? sourceTail(clip) : sourceHead(clip);
   const roomAfter = (clip) => clip.reverse ? sourceHead(clip) : sourceTail(clip);
   // Frames by which a linked clip's picture or sound has drifted from its partner.
-  function syncOffset(clip, source = project) {
-    const partner = groupMembers(clip, source).find((other) => other.mediaId === clip.mediaId && other.type !== clip.type);
+  // `members`, when given, is the clip's link group (the timeline passes one index per repaint).
+  function syncOffset(clip, source = project, members = groupMembers(clip, source)) {
+    const partner = members.find((other) => other.id !== clip.id && other.mediaId === clip.mediaId && other.type !== clip.type);
     if (!partner || clip.reverse || partner.reverse) return null;
     const speed = Number(clip.speed) || 1, partnerSpeed = Number(partner.speed) || 1;
     if (Math.abs(speed - partnerSpeed) > 1e-6) return null;
@@ -571,20 +588,28 @@
   };
   const assertLinksStayAligned = (before, after) => {
     const current = new Map(after.clips.map((clip) => [clip.id, clip]));
-    const groups = new Map();
-    for (const clip of before.clips) if (clip.linkGroup) {
-      if (!groups.has(clip.linkGroup)) groups.set(clip.linkGroup, []);
-      groups.get(clip.linkGroup).push(clip);
-    }
+    // One pass over each side groups the clips by link: the check stays linear in timeline size.
+    const byGroup = (clips) => {
+      const groups = new Map();
+      for (const clip of clips) if (clip.linkGroup) {
+        if (!groups.has(clip.linkGroup)) groups.set(clip.linkGroup, []);
+        groups.get(clip.linkGroup).push(clip);
+      }
+      return groups;
+    };
+    const groups = byGroup(before.clips), afterGroups = byGroup(after.clips);
     for (const [key, members] of groups) {
-      const afterMembers = after.clips.filter((clip) => clip.linkGroup === key);
+      // Unchanged groups (the same clip objects, shared with the previous state) cannot have drifted.
+      const afterMembers = afterGroups.get(key) || [];
+      if (afterMembers.length === members.length && afterMembers.every((clip, index) => clip === members[index])) continue;
       if (afterMembers.length && piecesGroup(members)) {
         // Pieces of a shot: a member may be deleted or edited alone, but every member still in the
         // group keeps its picture and sound in sync with the others (equal sync-anchor shifts).
         if (members.some((clip) => current.has(clip.id) && current.get(clip.id).linkGroup !== key))
           throw new Error("Linked audio and video must be edited together.");
+        const priors = new Map(members.map((member) => [member.id, member]));
         const shifts = afterMembers.flatMap((clip) => {
-          const prior = members.find((member) => member.id === clip.id);
+          const prior = priors.get(clip.id);
           return prior ? [syncAnchor(clip) - syncAnchor(prior)] : [];
         });
         if (shifts.some((shift) => Math.abs(shift - shifts[0]) > .001))
@@ -1749,6 +1774,9 @@
         || (clip.colorLabel !== undefined && typeof clip.colorLabel !== "string")
       )
         throw new Error("This project file has an invalid clip.");
+      // Timecode runs to 24 hours; a clip placed past that (1e20 s once froze the tab) is refused.
+      if (clip.start + clip.duration > 24 * 3600)
+        throw new Error("This project file has a clip placed past 24 hours on the timeline.");
       if (clip.type === "title" && clip.title != null && typeof clip.title !== "string")
         throw new Error("A title in this project has invalid text.");
       if (clip.transitionClock && clip.transitionClock.rate !== 1)
@@ -2250,7 +2278,7 @@
       // Counts projects opened or created, so views can reset their layout for a new project.
       opened,
       selectedId,
-      selected: selected(),
+      selected: lookups().selected,
       time,
       playing,
       playbackRate,
@@ -2259,9 +2287,9 @@
       duration: duration(),
       video,
       audio,
-      activeClip: at("video", time),
-      activeTitle: at("title", time),
-      activeAudio: at("audio", time),
+      activeClip: lookups().video,
+      activeTitle: lookups().title,
+      activeAudio: lookups().audio,
       linkedSelection,
     }),
     drawFrame,
@@ -3034,7 +3062,7 @@
       return sound.id;
     },
     hasEmbeddedAudio: (clip) => hasEmbeddedAudio(clip),
-    syncOffset: (clip) => syncOffset(clip)?.frames ?? null,
+    syncOffset: (clip, members) => syncOffset(clip, project, members)?.frames ?? null,
     // Put a drifted linked clip back in sync by moving it or by slipping its source.
     bringIntoSync(id, how = "move") {
       const clip = project.clips.find((c) => c.id === id);

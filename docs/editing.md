@@ -58,6 +58,8 @@ The source monitor opens as a panel to the left of the program monitor. On narro
 | Ctrl/Cmd + Shift + X | Clear timeline In and Out |
 | ; · ' | Lift · extract the In/Out range on unlocked tracks |
 | , · . | Insert · overwrite from the source monitor (three-point edit) |
+| 1–9 · Shift + 1–9 | Cut to multicam angle 1–9 · switch active clip angle without cutting |
+| Ctrl/Cmd + U | Make subclip from Source Monitor In/Out marks |
 | S · Ctrl/Cmd + K | Add edit to the selected clip at the playhead |
 | Ctrl/Cmd + Shift + K | Add edit on all unlocked tracks |
 | Q · W | Ripple trim clip start · end to the playhead |
@@ -74,10 +76,12 @@ The source monitor opens as a panel to the left of the program monitor. On narro
 | Ctrl/Cmd + L | Link · unlink clips (separates a camera clip's sound) |
 | Ctrl/Cmd + Shift + L | Toggle linked selection |
 | = · − · \\ | Zoom in · out · fit the whole timeline |
-| M · [ · ] | Add marker · previous · next marker |
+| M · [ · ] | Add marker (M on a marker renames it) · previous · next marker |
 | N · R | Toggle snapping · ripple mode |
 | Ctrl/Cmd + C · V | Copy · paste clips at the playhead |
 | Ctrl/Cmd + Z · Shift + Z | Undo · redo |
+| Ctrl/Cmd + S · Shift + S | Save Premiere project · save working project |
+| Ctrl/Cmd + O | Open project |
 
 | Mouse | Action |
 |---|---|
@@ -136,7 +140,23 @@ Park alternates the way you would in any NLE:
 
 - Titles have a typeface, position, size, fill, outline and opacity keyframes.
 - The **Captions** panel imports, edits and exports SRT. Exports can carry a subtitle stream or SRT/WebVTT sidecars; see [Delivery](delivery.md).
-- **M** adds a marker; **[** and **]** move between markers. The ruler supports scrubbing and markers.
+- **M** adds a marker at the playhead without asking for a name (Marker 1, Marker 2, …), so marking stays one keypress. **M** again on that frame, or a double-click on the marker, names it; a blank name removes it. **[** and **]** move between markers. The ruler supports scrubbing and markers.
+
+## Feature-length timelines
+
+Splice draws only the clips near the view and keeps the clip nodes it has already drawn, so the cost of an edit depends on how many clips are on screen, not on how long the timeline is. Measured on a shared 20-core Linux machine in headless Chromium with software rendering, at a zoom showing about six minutes (about 240 clips drawn), from the keypress or pointer move to the next painted frame:
+
+| Timeline | Ripple trim | Slip · slide | Ripple delete | Nudge · split | Drag, per pointer move | Playback, clip selected |
+|---|---|---|---|---|---|---|
+| 80 items | 30–35 ms | 30–55 ms | 55 ms | 45–55 ms | about 30 ms | 60 fps |
+| 4,040 items (2,000 linked shots, 2 h 36 min) | 60–110 ms | 40–140 ms | 60–120 ms | 20–70 ms | 15–45 ms | 45–60 fps |
+| 10,040 items (5,000 linked shots, 6 h 20 min) | 70–140 ms | 90–140 ms | 90–160 ms | 30–100 ms | about 25 ms | 44–55 fps |
+
+The ranges cover runs of the re-review's real-media script (four 1080p camera files linked in place, with thumbnails and waveforms) and the medians in `tests/editing-scale.cjs`, at load averages from 2 to 12 on that machine. Heavier load makes everything slower: one run at a load of 15 measured 240 ms for a ripple trim at 10,040 items and one at a load of 9 measured 24 fps playback at 4,040. The re-review's target of 50 ms per edit at 4,040 items is met for nudges and splits but not yet for ripple trims, slips, slides and deletes, which spend most of that time drawing the frame (layout, paint and the program monitor), much as an 80-item timeline does. Before this round the same edits took 240–340 ms at 4,040 items and 0.7–1.1 s at 10,040, a drag about 100 ms per move at 4,040 items and 470 ms at 10,040, and playback with a clip selected ran at 13–15 fps: every repaint compared each drawn clip with the whole project.
+
+Saving to Premiere (**▣ Save**, Ctrl/Cmd+S) takes about 0.3 s at 1,010 items, 1.6 s at 4,040 and 3.5 s at 10,040 on the server, and about 4.3 s from the keypress to the file at either size (before: 2.35 s at 1,000 items, 37 s at 4,000, and no file after 300 s at 10,040). Exporting the timeline as FCPXML, FCP 7 XML, EDL and OTIO together takes about 1.6 s at 4,040 items (16.6 s before) and 8 s at 10,040 (nothing after 60 s before). Opening a 10,040-item Premiere project takes about 3.3 s.
+
+The export limits (20,000 items, 12 hours; [Delivery](delivery.md#limits-and-scratch-space)) are larger than anything measured here.
 
 ## Status messages
 

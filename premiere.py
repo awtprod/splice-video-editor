@@ -1,5 +1,6 @@
 """Premiere project bridge, backed by py-premiere's Premiere object graph writer."""
 import base64
+import bisect
 import hashlib
 import math
 import uuid
@@ -609,6 +610,33 @@ def _native_fade_keys(item, clips, fps, has_sound):
     return {**item, 'keyframes': keys, 'fadeIn': 0, 'fadeOut': 0}
 
 
+class _TrackSpans:
+    """The time spans already used on one audio track, sorted by start, for finding a free track
+    for camera sound. A span [a, b) overlaps [begin, end) when a < end and b > begin. Only spans
+    starting before `end` can overlap; walking back from there stops once even the longest span
+    on the track, starting that early, would end before `begin`. So a lookup costs a few spans,
+    not the whole track (checking every span made saving a long cut quadratic)."""
+
+    def __init__(self):
+        self.spans = []
+        self.longest = 0.0
+
+    def add(self, begin, end):
+        bisect.insort(self.spans, (begin, end))
+        self.longest = max(self.longest, end - begin)
+
+    def free(self, begin, end):
+        index = bisect.bisect_left(self.spans, (end,))
+        while index:
+            index -= 1
+            start, stop = self.spans[index]
+            if stop > begin:
+                return False
+            if start + self.longest + 1e-6 < begin:
+                break
+        return True
+
+
 def save_project(data):
     if not isinstance(data, dict):
         raise ValueError('Invalid project')
@@ -817,6 +845,10 @@ def save_project(data):
         incoming_by_key = {(('audio' if item.get('type') == 'audio' else 'video'),
                             item.get('premiereTrack'), item.get('premiereIndex')): item
                            for item in data.get('clips', []) if 'premiereIndex' in item}
+        clips_by_group = {}
+        for item in data.get('clips', []):
+            if item.get('linkGroup'):
+                clips_by_group.setdefault(item['linkGroup'], []).append(item)
         links = sequence._element.find('PersistentGroupContainer/LinkContainer/Links')
         for link_ref in list(links) if links is not None else []:
             link = project._document.resolve(link_ref)
@@ -826,7 +858,7 @@ def save_project(data):
                 continue
             present = [incoming_by_key.get(key) for key in keys]
             group = present[0].get('linkGroup') if all(present) else None
-            members = [item for item in data.get('clips', []) if group and item.get('linkGroup') == group]
+            members = clips_by_group.get(group, []) if group else []
             # Keep the native link only while Splice still links exactly these clips. Linked clips may
             # drift out of sync (J- and L-cuts), as they can in Premiere; an unlink or a partial delete
             # removes the link, and any regrouped clips are linked again after placement.
@@ -925,13 +957,13 @@ def save_project(data):
             linked_pairs[group] = (video, audio)
     linked_placements = {}
     # Put linked camera sound on a free audio track alongside the explicit mix.
-    audio_regions = [[] for _ in sequence.audio_tracks]
+    audio_regions = [_TrackSpans() for _ in sequence.audio_tracks]
     for region in data.get('clips', []):
         if region['type'] == 'audio':
             track = -int(region.get('track', -1)) - 1
             if not 0 <= track < len(audio_regions):
                 raise ValueError('Unsupported audio track')
-            audio_regions[track].append((region['start'], region['start'] + region['duration']))
+            audio_regions[track].add(region['start'], region['start'] + region['duration'])
     pending_transitions = []
     camera_audio = {}
     items = data.get('clips', [])
@@ -1004,13 +1036,13 @@ def save_project(data):
                     previous = video_ends.get((ui_track, round(begin * requested_fps)))
                     paired = camera_audio.get(id(previous)) if item.get('transition') in ('dissolve', 'wipe') else None
                     candidates = [paired[1]] if paired else range(len(audio_regions))
-                    free = next((i for i in candidates if all(a >= end or b <= begin for a, b in audio_regions[i])), None)
+                    free = next((i for i in candidates if audio_regions[i].free(begin, end)), None)
                     if free is None:
                         if paired:
                             raise ValueError('Linked camera sound needs one free audio track across the crossfade')
                         raise ValueError('No free audio track for linked camera sound')
                     clip, companion = place_linked(item, placement, index, free)
-                    audio_regions[free].append((begin, end))
+                    audio_regions[free].add(begin, end)
                     camera_audio[id(item)] = (companion, free)
                     if paired or (previous is None and item.get('transition') in ('dissolve','wipe','fade')):
                         pending_transitions.append((companion, item, AUDIO_CROSSFADE, AUDIO_CROSSFADE))

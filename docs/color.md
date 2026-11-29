@@ -1,10 +1,10 @@
 # Colour finishing
 
-Splice grades in the **Color** workspace. The program monitor and the export share the same grade maths, and the test suite measures them against each other (see [How close the monitor is to the export](#how-close-the-monitor-is-to-the-export)). This is a primary-correction toolset. There are no secondaries or qualifiers, no tracking, no video noise reduction and no ACES. Power windows exist only as masks on an adjustment clip, which is part of the unmerged effects work ([Effects](effects.md)).
+Splice grades in the **Color** workspace. The program monitor and the export share the same grade maths, and the test suite measures them against each other (see [How close the monitor is to the export](#how-close-the-monitor-is-to-the-export)). This is a primary-correction toolset. There are no secondaries or qualifiers, no tracking, no video noise reduction and no ACES. Power windows exist only as masks on an adjustment clip ([Effects](effects.md)).
 
 ## Grading a clip
 
-Select a clip and open **Color**. The controls apply in this order:
+Select a clip and open **Color**. Color works on the selected clip; a selected sound clip hands over to its linked picture, and with nothing selected Color takes the picture under the playhead. The controls apply in this order:
 
 1. **Input LUT** (technical, set per source under **Source**): a `.cube` such as camera log to Rec. 709. It applies to every clip of that source, before the grade.
 2. **Primaries:** exposure, temperature, tint, brightness, contrast (around an adjustable **Contrast pivot**) and saturation.

@@ -106,20 +106,26 @@
     };
   }
   // The EQ's magnitude response from the same coefficients the preview and the export use.
+  // The curve colours are fixed in audio-finishing.css; read once, since reading computed style
+  // forces a style pass over the whole page each time the Inspector is drawn.
+  let curveColors = null;
   function drawCurve(canvas, eq) {
     if (!canvas) return;
     const g = canvas.getContext('2d'), {width, height} = canvas;
     g.clearRect(0, 0, width, height);
-    const style = getComputedStyle(canvas);
-    g.strokeStyle = style.getPropertyValue('--fx-grid') || 'rgba(255,255,255,.12)';
-    g.fillStyle = style.getPropertyValue('--fx-label') || 'rgba(255,255,255,.55)';
+    if (!curveColors && canvas.isConnected) {
+      const style = getComputedStyle(canvas);
+      curveColors = {grid:style.getPropertyValue('--fx-grid'), label:style.getPropertyValue('--fx-label'), curve:style.getPropertyValue('--fx-curve')};
+    }
+    g.strokeStyle = curveColors?.grid || 'rgba(255,255,255,.12)';
+    g.fillStyle = curveColors?.label || 'rgba(255,255,255,.55)';
     g.font = '9px DM Sans, sans-serif';
     const x = f => Math.log10(f/20)/3*width, y = db => height/2 - db/24*(height/2-4);
     for (const f of [50,100,200,500,1000,2000,5000,10000]) { g.beginPath(); g.moveTo(x(f),0); g.lineTo(x(f),height); g.stroke(); }
     for (const db of [-12,0,12]) { g.beginPath(); g.moveTo(0,y(db)); g.lineTo(width,y(db)); g.stroke(); g.fillText(`${db>0?'+':''}${db}`,2,y(db)-2); }
     for (const [f,label] of [[100,'100'],[1000,'1k'],[10000,'10k']]) g.fillText(label, x(f)+2, height-3);
     const sections = eq && eq.enabled !== false ? dsp.eqSections(eq, 48000) : [];
-    g.strokeStyle = style.getPropertyValue('--fx-curve') || '#7dd3a7'; g.lineWidth = 2; g.beginPath();
+    g.strokeStyle = curveColors?.curve || '#7dd3a7'; g.lineWidth = 2; g.beginPath();
     for (let px = 0; px <= width; px++) {
       const f = 20*10**(3*px/width), db = Math.max(-24, Math.min(24, dsp.magnitudeDb(sections, f, 48000)));
       px ? g.lineTo(px, y(db)) : g.moveTo(px, y(db));
