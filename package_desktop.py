@@ -9,8 +9,12 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 ROOT = Path(__file__).resolve().parent
 
 
-def source_files():
-    tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT).decode("utf-8").split("\0")
+def source_files(include_untracked=False):
+    """The checkout's shipped files (git's tracked files). ``include_untracked`` adds files not
+    yet added to git that would ship once committed (tests scan those too, so a new source file
+    cannot hide from them on a work tree)."""
+    command = ["git", "ls-files", "-z"] + (["--cached", "--others", "--exclude-standard"] if include_untracked else [])
+    tracked = subprocess.check_output(command, cwd=ROOT).decode("utf-8").split("\0")
     return sorted({
         Path(name) for name in tracked if name and (
             name.startswith(("assets/", "vendor/", "interchange/")) or name == "README.md" or

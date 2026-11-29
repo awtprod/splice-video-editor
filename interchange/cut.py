@@ -62,6 +62,10 @@ class Event:
     text: str = ''
     title_style: dict = field(default_factory=dict)
     markers: list = field(default_factory=list)    # clip markers (Marker with ``source`` set)
+    audio_stream: int | None = None   # the source audio stream the clip plays (None: all of them)
+    channel_map: str = 'stereo'       # Splice's source channel mapping ('stereo', 'left', 'right', 'mono', 'swap')
+    pan: float = 0.0                  # clip pan, -100 (left) to 100 (right)
+    sound_in: Fraction | None = None  # the exact source in point (seconds), not snapped to frames, for sound
 
     @property
     def record_out(self) -> int:
@@ -339,6 +343,7 @@ def _event(cut: Cut, clip: dict, subclips: dict | None = None) -> Event | None:
     event.link_group = clip.get('linkGroup') if isinstance(clip.get('linkGroup'), str) else None
     if source is not None:
         grid = source.rate if source.rate and not source.still else rate
+        event.sound_in = Fraction(repr(_number(clip.get('in'), 0, 0))) + Fraction(repr(sub_offset))
         exact = Fraction(repr(_number(clip.get('in'), 0, 0) + sub_offset)) * grid
         frame = math.floor(exact + Fraction(1, 2))
         event.source_in = Fraction(0) if source.still else Fraction(frame) / grid
@@ -347,6 +352,9 @@ def _event(cut: Cut, clip: dict, subclips: dict | None = None) -> Event | None:
                         f'exported at frame {frame} ({float(frame / grid):.4f} s).')
         event.embedded_audio = kind == 'video' and clip.get('embeddedAudio') is not False and source.has_audio and not source.still
     event.volume = _number(clip.get('volume'), 100, 0, 200)
+    event.audio_stream = clip.get('audioStream') if type(clip.get('audioStream')) is int else None
+    event.channel_map = clip.get('channelMap') if clip.get('channelMap') in ('left', 'right', 'mono', 'swap') else 'stereo'
+    event.pan = _number(clip.get('pan'), 0, -100, 100)
     event.fade_in = seconds_frames(_number(clip.get('fadeIn'), 0, 0), rate)
     event.fade_out = seconds_frames(_number(clip.get('fadeOut'), 0, 0), rate)
     transform = clip.get('transform') if isinstance(clip.get('transform'), dict) else {}
@@ -512,6 +520,8 @@ def _trim_to_range(cut: Cut, event: Event):
             event.source_in += tail * step
         else:
             event.source_in += head * step
+        if event.sound_in is not None:
+            event.sound_in += (tail if event.reverse else head) * step
         if event.source is not None and not event.source.still:
             grid = event.source.rate or cut.rate  # a retimed clip can be cut between source frames
             event.source_in = Fraction(math.floor(event.source_in * grid + Fraction(1, 2))) / grid

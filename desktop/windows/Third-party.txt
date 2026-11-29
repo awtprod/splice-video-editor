@@ -71,3 +71,32 @@ Fonts bundled with the editor (resources\splice\assets\fonts)
 -------------------------------------------------------------
 DM Sans and IBM Plex Mono, SIL Open Font License 1.1 (license files beside
 the fonts). py-premiere: see resources\splice\vendor\py-premiere-LICENSE.
+
+
+AAF object model tables (resources\splice\interchange\aaf\baseline.py)
+---------------------------------------------------------------------
+The AAF v1.1 baseline classes, properties, types and definitions that
+Splice's AAF writer declares are derived from the tables in pyaaf2 1.7.1
+(https://github.com/markreid/pyaaf2, aaf2/model), MIT License. pyaaf2 itself
+is not included. Its notice, also at the top of baseline.py:
+
+    The MIT License (MIT)
+
+    Copyright (c) 2017 Mark Reid
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy of
+    this software and associated documentation files (the "Software"), to deal in
+    the Software without restriction, including without limitation the rights to
+    use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+    the Software, and to permit persons to whom the Software is furnished to do so,
+    subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+    FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+    COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+    IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+    CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.

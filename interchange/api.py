@@ -5,6 +5,10 @@ OpenTimelineIO, Final Cut Pro 7 XML), a plain-text report of what each format co
 with ``options['package']`` a turnover zip of both. The report lists every clip-level loss; nothing
 is dropped without a line in it.
 
+With ``'aaf'`` among the formats, a linked AAF for sound post (see :mod:`.aaf`) is written as well;
+binary files come back as ``{'name', 'base64'}`` instead of ``{'name', 'content'}``. Consolidated AAF
+(BWF media with handles) is a render-queue turnover (``render_queue.RenderQueue.add_turnover``).
+
 ``import_timeline(filename, text, options)`` reads FCPXML, FCP 7 XML, a CMX3600 EDL or OTIO into a
 new Splice project whose ``compatibilityWarnings`` list everything that was not imported. With
 ``options['linkMedia']`` (always set by :func:`handle`, the server's entry) sources that exist on
@@ -15,6 +19,8 @@ stopped with ``handle('cancel', {'jobId': ...})`` using the ``options['jobId']``
 ``REFERENCE_MOVIE_OPTION``: the turnover hook for a reference movie with burnt-in timecode. This
 module does not render; when the option is set the package carries
 ``REFERENCE-MOVIE-REQUEST.json`` (range, start timecode, frame rate) for the renderer to fulfil.
+``REQUEST_ONLY_OPTION`` (with both of those set and no formats): the package holds only that
+request, for a turnover whose only file is an AAF the render queue writes itself.
 """
 from __future__ import annotations
 
@@ -31,11 +37,13 @@ from .cut import InterchangeError, build_cut
 from .project import link_local_media
 from .timecode import frames_timecode, rate_text
 
-FORMATS = ('fcpxml', 'edl', 'otio', 'xmeml')
-TITLES = {'fcpxml': 'FCPXML', 'edl': 'EDL', 'otio': 'OTIO', 'xmeml': 'XML'}
+FORMATS = ('fcpxml', 'edl', 'otio', 'xmeml', 'aaf')
+TITLES = {'fcpxml': 'FCPXML', 'edl': 'EDL', 'otio': 'OTIO', 'xmeml': 'XML', 'aaf': 'AAF'}
 HEADINGS = {'fcpxml': 'FCPXML 1.10 (DaVinci Resolve, Final Cut Pro)', 'edl': 'CMX3600 EDL',
-            'otio': 'OpenTimelineIO', 'xmeml': 'Final Cut Pro 7 XML (Premiere Pro, Resolve, Avid)'}
+            'otio': 'OpenTimelineIO', 'xmeml': 'Final Cut Pro 7 XML (Premiere Pro, Resolve, Avid)',
+            'aaf': 'AAF for sound post (Pro Tools, Fairlight, Nuendo)'}
 REFERENCE_MOVIE_OPTION = 'referenceMovie'
+REQUEST_ONLY_OPTION = 'referenceRequestOnly'
 #: what each format did in the real applications it was tested with, stated no wider than the test
 TESTED_IN = {
     'xmeml': ['Adobe Premiere Pro 27 imported Splice\'s Final Cut 7 XML for three test timelines with zero cut '
@@ -47,6 +55,9 @@ TESTED_IN = {
     'edl': ['DaVinci Resolve 21.1 conforms EDLs by timecode only and refuses audio-only EDLs.'],
     'otio': ['DaVinci Resolve 21.1 cancelled an OTIO import in the one attempt made (unverified since the OTIO writer '
              'was changed to match OpenTimelineIO 0.18).'],
+    'aaf': ['Verified with pyaaf2 1.7.1 and olefile 0.47 (independent readers, test suite only): mob structure, clip '
+            'timing to the sample, source timecode, handles, gain and fades. Not yet opened in Pro Tools, Fairlight '
+            'or Nuendo.'],
 }
 MAX_IMPORT_BYTES = 30 * 1024 * 1024
 #: seconds an import may spend checking local media before linking it in place
@@ -138,11 +149,16 @@ def _options(options) -> dict:
 
 def export_timeline(project: dict, options: dict | None = None) -> dict:
     options = _options(options)
-    requested = options.get('formats') or ['fcpxml']
+    request_only = bool(options.get(REQUEST_ONLY_OPTION))
+    if request_only and not (options.get('package') and options.get(REFERENCE_MOVIE_OPTION)):
+        raise InterchangeError('A reference movie request alone is only written into a turnover package')
+    requested = options.get('formats') or ([] if request_only else ['fcpxml'])
     if not isinstance(requested, list):
         raise InterchangeError('Choose the timeline formats as a list')
     formats = [f for f in FORMATS if f in requested]
-    if not formats:
+    if request_only and formats:
+        raise InterchangeError('A reference movie request alone has no timeline formats')
+    if not formats and not request_only:
         raise InterchangeError('Choose at least one timeline format')
     cut = build_cut(project, options)
     if not cut.events and not cut.markers:
@@ -158,15 +174,24 @@ def export_timeline(project: dict, options: dict | None = None) -> dict:
         files.append((f'{base}.otio', otio.write(cut)))
     if 'xmeml' in formats:
         files.append((f'{base}.xml', xmeml.write(cut)))
+    if 'aaf' in formats:
+        from . import aaf
+        data, plan = aaf.linked(project, options, cut=cut)
+        if plan.cut is not cut:   # nested or multicam sound was flattened into a cut of its own
+            for line in plan.cut.report.by_format.get('AAF', []):
+                cut.report.add('AAF', line)
+        files.append((f'{base}.aaf', data))
     report = report_text(cut, formats, files)
-    result = {'files': [{'name': name, 'content': text} for name, text in files], 'report': report,
+    result = {'files': [{'name': name, 'base64': base64.b64encode(text).decode('ascii')} if isinstance(text, bytes)
+                        else {'name': name, 'content': text} for name, text in files], 'report': report,
               'issues': len(cut.report.general) + sum(len(v) for v in cut.report.by_format.values())}
     if options.get('package'):
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as archive:
             for name, text in files:
                 archive.writestr(f'{base}/{name}', text)
-            archive.writestr(f'{base}/{base}-REPORT.txt', report)
+            if not request_only:      # the render queue writes the AAF's own report instead
+                archive.writestr(f'{base}/{base}-REPORT.txt', report)
             if options.get(REFERENCE_MOVIE_OPTION):
                 request = {'render': 'reference movie with burnt-in timecode', 'status': 'not rendered by the timeline exporter',
                            'range': {'startFrame': cut.range_start, 'frames': cut.frames},

@@ -194,8 +194,11 @@ class FFmpegFeatureGate(unittest.TestCase):
 
 
 def _shipped_python():
+    # Untracked sources count too: a new file's FFmpeg names must not hide from the scan just
+    # because it has not been added to git yet (PR #29 ran green on such a tree).
     import build
-    return sorted(path for path in build.source_files() if path.suffix == '.py' and path.parts[0] != 'vendor')
+    return sorted(path for path in build.source_files(include_untracked=True)
+                  if path.suffix == '.py' and path.parts[0] != 'vendor' and (ROOT / path).is_file())
 
 
 def _text_pieces(tree):
@@ -338,6 +341,30 @@ class FFmpegFeatureListsMatchTheCode(unittest.TestCase):
         self.assertEqual(set(self.used['bitstream filters']), {'h264_metadata', 'prores_metadata'})
         self.assertLessEqual({'concat', 'lavfi', 'webm', 'ipod', 'mov', 'mxf'}, set(self.used['formats']))
         self.assertLessEqual({'libx264', 'libvpx-vp9', 'prores_ks', 'libsvtav1', 'aac'}, set(self.used['encoders']))
+
+
+class ShippedSourcesScan(unittest.TestCase):
+    """The FFmpeg list scan sees a source file that is not in git yet (else a new module's FFmpeg
+    names stay hidden until it is committed, and a work tree's run passes that CI then fails)."""
+
+    def test_untracked_sources_are_scanned(self):
+        import package_desktop
+        with tempfile.TemporaryDirectory(prefix='splice-scan-') as directory:
+            root = Path(directory)
+            git = ['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid']
+            subprocess.run(git + ['init', '-q', str(root)], check=True, timeout=30)
+            (root / 'interchange').mkdir()
+            (root / 'tracked.py').write_text('NAME = "x"\n')
+            subprocess.run(git + ['-C', str(root), 'add', 'tracked.py'], check=True, timeout=30)
+            (root / 'interchange' / 'new_module.py').write_text("COMMAND = ['-f', 's24le']\n")
+            (root / 'scratch.txt').write_text('not a source\n')
+            with mock.patch.object(package_desktop, 'ROOT', root):
+                self.assertEqual(package_desktop.source_files(), [Path('tracked.py')])
+                self.assertEqual(package_desktop.source_files(include_untracked=True),
+                                 [Path('interchange/new_module.py'), Path('tracked.py')])
+                with mock.patch.object(sys.modules[__name__], 'ROOT', root), \
+                        mock.patch('build.source_files', package_desktop.source_files):
+                    self.assertEqual(_shipped_python(), [Path('interchange/new_module.py'), Path('tracked.py')])
 
 
 class LauncherServerMode(unittest.TestCase):
@@ -1246,6 +1273,17 @@ class InstallerStaging(unittest.TestCase):
         package = json.loads((ROOT / 'desktop' / 'windows' / 'package.json').read_text(encoding='utf-8'))
         self.assertIn('!ifndef VERSION', (ROOT / 'desktop' / 'windows' / 'installer.nsi').read_text(encoding='utf-8'))
         self.assertRegex(package['version'], r'^\d+\.\d+\.\d+')
+
+    def test_the_aaf_tables_notice_ships(self):
+        # interchange/aaf/baseline.py is derived from pyaaf2's MIT tables: its notice is in Third-party.txt too
+        def words(text):
+            return ' '.join(text.split())
+        source = (ROOT / 'interchange' / 'aaf' / 'baseline.py').read_text(encoding='utf-8')
+        notice = source[source.index('The MIT License (MIT)'):source.index('Tables:')]
+        notices = (ROOT / 'desktop' / 'windows' / 'Third-party.txt').read_text(encoding='utf-8')
+        self.assertIn('Copyright (c) 2017 Mark Reid', notice)
+        self.assertIn(words(notice), words(notices))
+        self.assertIn('pyaaf2 1.7.1', notices)
 
     @unittest.skipUnless(shutil.which('node'), 'Node is not installed')
     def test_launcher_scripts_parse(self):

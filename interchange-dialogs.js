@@ -1,4 +1,5 @@
-// File > Export timeline… and File > Import timeline…: FCPXML, CMX3600 EDL, OpenTimelineIO and Final Cut Pro 7 XML.
+// File > Export timeline… and File > Import timeline…: FCPXML, CMX3600 EDL, OpenTimelineIO and Final Cut Pro 7 XML
+// (and a linked AAF for sound post, export only).
 window.SpliceInterchange = (() => {
   const RATES = ['24000/1001', '24', '25', '30000/1001', '30', '50', '60000/1001', '60'];
   const DROP_RATES = [30000 / 1001, 60000 / 1001];
@@ -57,6 +58,9 @@ window.SpliceInterchange = (() => {
         <label class="interchange-sub"><input type="checkbox" name="audioEdl"> Sound EDLs as well</label>
         <p class="interchange-note" data-edl-note hidden>Resolve links EDL events by source timecode only, so sources without embedded timecode can link to the wrong file; the report names them. Resolve refuses sound-only EDLs, and Premiere asks about every EDL in its own dialogs.</p>
         <label><input type="checkbox" name="otio"> OpenTimelineIO (.otio)</label>
+        <label><input type="checkbox" name="aaf"> AAF linked to the original files · Pro Tools, Fairlight, Nuendo</label>
+        <label class="interchange-sub" hidden>AAF sample rate<select name="aafRate"><option value="48000">48 kHz</option><option value="96000">96 kHz</option></select></label>
+        <p class="interchange-note" data-aaf-note hidden>Mono tracks per source channel with clip gain, fades, crossfades and source timecode. Pro Tools links WAV and AIFF only: for camera files, or the usual mixer delivery (Broadcast WAVs with handles), use the render queue's <b>Turnover package…</b> with a consolidated AAF.</p>
       </fieldset>
       <label>Range<select name="rangeMode"><option value="all">Entire sequence</option><option value="custom">In to out (seconds)</option></select></label>
       <label hidden>In (seconds)<input name="rangeStart" type="number" min="0" step="any"></label>
@@ -96,12 +100,14 @@ window.SpliceInterchange = (() => {
       form.querySelector('[data-edl-note]').hidden = !fields.edl.checked;
     };
     fields.edl.onchange = syncSound; syncSound();
+    const syncAaf = () => { fields.aafRate.closest('label').hidden = !fields.aaf.checked; form.querySelector('[data-aaf-note]').hidden = !fields.aaf.checked; };
+    fields.aaf.onchange = syncAaf; syncAaf();
     form.querySelector('[data-close]').onclick = () => node.close();
     let report = '';
     form.querySelector('[data-report]').onclick = () => save(new Blob([report], { type: 'text/plain' }), 'timeline-report.txt');
     form.onsubmit = async event => {
       event.preventDefault();
-      const formats = ['fcpxml', 'xmeml', 'edl', 'otio'].filter(name => fields[name].checked);
+      const formats = ['fcpxml', 'xmeml', 'edl', 'otio', 'aaf'].filter(name => fields[name].checked);
       if (!formats.length) { status.textContent = 'Choose at least one format.'; return; }
       const submit = form.querySelector('[type=submit]'); submit.disabled = true;
       status.textContent = 'Reading source timecode…';
@@ -113,6 +119,7 @@ window.SpliceInterchange = (() => {
           startTimecode: fields.startTimecode.value.trim(), dropFrame: drop && fields.dropFrame.value === '1',
           unknownTimecode: fields.unknownTimecode.value,
         };
+        if (fields.aaf.checked) options.aaf = { sampleRate: Number(fields.aafRate.value) };
         options.pathMap = parsePathMap(fields.pathMap.value);
         if (fields.rangeMode.value === 'custom') options.range = { start: range[0].valueAsNumber, end: range[1].valueAsNumber };
         const result = await post('export', { project: prepared, options });
@@ -121,7 +128,10 @@ window.SpliceInterchange = (() => {
           const bytes = Uint8Array.from(atob(result.package.base64), c => c.charCodeAt(0));
           save(new Blob([bytes], { type: 'application/zip' }), result.package.name);
         } else {
-          for (const file of result.files) save(new Blob([file.content], { type: 'text/plain' }), file.name);
+          for (const file of result.files) {
+            if (file.base64 !== undefined) save(new Blob([Uint8Array.from(atob(file.base64), c => c.charCodeAt(0))], { type: 'application/octet-stream' }), file.name);
+            else save(new Blob([file.content], { type: 'text/plain' }), file.name);
+          }
         }
         const details = form.querySelector('.interchange-report');
         details.hidden = false; details.querySelector('pre').textContent = report;
