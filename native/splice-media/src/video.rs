@@ -228,6 +228,8 @@ pub struct VideoDecoder {
     scaler: Option<(ff::format::Pixel, u32, u32, ffi::Scaler)>,
     /// Output-order numbering: the number of the next frame the decoder outputs.
     next_output: u64,
+    /// Packet numbering: the tag of the next packet of the stream read.
+    next_packet: u64,
     last_format: Option<(u32, u32, String)>,
     /// Test hook: fail this many upcoming hardware decodes as the driver would.
     inject_hw_errors: u32,
@@ -253,9 +255,14 @@ fn open_decoder(
     threads: usize,
     kind: ThreadKind,
     extra_surfaces: u32,
+    tag_packets: bool,
 ) -> Result<ff::decoder::Video> {
     let st = input.stream(stream).ok_or(Error::NoVideo)?;
     let mut ctx = ff::codec::Context::from_parameters(st.parameters())?;
+    if tag_packets {
+        // Numbering by packet: pictures carry the tag of the packet they come from.
+        ffi::set_copy_opaque(&mut ctx);
+    }
     if let Some(device) = hw {
         let codec = ff::decoder::find(ctx.id()).ok_or(Error::Unsupported("no decoder".into()))?;
         let fmt = ffi::hw_pix_fmt(&codec, device.api)
@@ -305,7 +312,7 @@ struct Probe {
 fn probe_first_picture(path: &Path, stream: usize, options: &InputOptions) -> Result<Option<Probe>> {
     const MAX_PACKETS: usize = 2048;
     let mut input = crate::input::open(path, options)?;
-    let mut decoder = open_decoder(&input, stream, None, 1, ThreadKind::Frame, 0)?;
+    let mut decoder = open_decoder(&input, stream, None, 1, ThreadKind::Frame, 0, false)?;
     let mut sent = 0;
     let mut eof = false;
     loop {
@@ -493,26 +500,28 @@ impl VideoDecoder {
         options: &VideoOptions,
     ) -> Result<VideoDecoder> {
         let threads = options.thread_count();
+        let tags = index.numbering == Numbering::Packets;
         let extra_surfaces = if options.hardware_frames { options.surfaces_in_flight.unwrap_or(8) } else { 0 };
         let mut attempts = Vec::new();
         let mut chosen = None;
         for (api, device) in options.hw.candidates() {
             match HwDevice::open(api, device.as_deref()) {
-                Ok(dev) => match open_decoder(&input, stream, Some(&dev), threads, options.thread_kind, extra_surfaces)
-                {
-                    Ok(d) => {
-                        attempts.push(format!("{api:?}: opened"));
-                        chosen = Some((d, dev));
-                        break;
+                Ok(dev) => {
+                    match open_decoder(&input, stream, Some(&dev), threads, options.thread_kind, extra_surfaces, tags) {
+                        Ok(d) => {
+                            attempts.push(format!("{api:?}: opened"));
+                            chosen = Some((d, dev));
+                            break;
+                        }
+                        Err(e) => attempts.push(format!("{api:?}: {e}")),
                     }
-                    Err(e) => attempts.push(format!("{api:?}: {e}")),
-                },
+                }
                 Err(e) => attempts.push(format!("{api:?}: device: {e}")),
             }
         }
         let (decoder, hw) = match chosen {
             Some((d, dev)) => (d, Some(dev)),
-            None => (open_decoder(&input, stream, None, threads, options.thread_kind, 0)?, None),
+            None => (open_decoder(&input, stream, None, threads, options.thread_kind, 0, tags)?, None),
         };
         let st = input.stream(stream).ok_or(Error::NoVideo)?;
         let tb = index.time_base;
@@ -582,6 +591,7 @@ impl VideoDecoder {
             consecutive_errors: 0,
             scaler: None,
             next_output: 0,
+            next_packet: 0,
             last_format: None,
             inject_hw_errors: 0,
             last_seek: SeekStats::default(),
@@ -657,6 +667,16 @@ impl VideoDecoder {
                 match packet.read(&mut self.input) {
                     Ok(()) => {
                         if packet.stream() == self.stream {
+                            if self.index.numbering == Numbering::Packets {
+                                // Recognise the packet by its DTS where the index has it; count
+                                // on from the last one where it has none.
+                                let tag = packet
+                                    .dts()
+                                    .and_then(|d| self.index.packet_with_dts(d))
+                                    .unwrap_or(self.next_packet);
+                                ffi::set_packet_tag(&mut packet, tag);
+                                self.next_packet = tag + 1;
+                            }
                             match self.decoder.send_packet(&packet) {
                                 Ok(()) => break,
                                 Err(ff::Error::Eof) => break,
@@ -697,6 +717,12 @@ impl VideoDecoder {
                 self.next_output += 1;
                 let pts = *self.index.pts.get(n as usize)?;
                 Some((n, pts))
+            }
+            Numbering::Packets => {
+                // The picture the tagged packet produces, whatever the decoder's output order.
+                let n = *self.index.packet_pictures.get(ffi::frame_tag(frame) as usize)?;
+                let n = u64::try_from(n).ok()?;
+                Some((n, *self.index.pts.get(n as usize)?))
             }
         }
     }
@@ -778,20 +804,20 @@ impl VideoDecoder {
             // MPEG-TS/PS seek by timestamp lands on the keyframe after the byte position the
             // timestamp maps to (up to a whole GOP late), so seek by byte position instead.
             ffi::seek_stream(&mut self.input, self.stream, kf.pos, ffi::SEEK_BYTE)?;
-            if self.index.numbering == Numbering::OutputOrder {
+            if matches!(self.index.numbering, Numbering::OutputOrder | Numbering::Packets) {
                 // Output-order numbering counts pictures from this keyframe, so decoding must
                 // start exactly at its packet: a byte seek into a program stream can resume at
                 // a packet of a neighbouring GOP. Read up to the keyframe's own packet (by
                 // position) and hand that to the decoder; if the seek went past it, start over
                 // from the beginning of the file.
                 self.reset_decoder();
-                if !self.read_to_packet(kf.pos)? {
+                if !self.read_to_packet(kf.pos, kf.decode_index as u64)? {
                     self.input.arm();
                     if ffi::seek_stream(&mut self.input, self.stream, i64::MIN / 2, ffi::SEEK_BACKWARD).is_err() {
                         self.input = crate::input::open_with(&self.path, &self.input_options, &self.interrupt)?;
                     }
                     self.reset_decoder();
-                    if !self.read_to_packet(kf.pos)? {
+                    if !self.read_to_packet(kf.pos, kf.decode_index as u64)? {
                         return Err(Error::SeekFailed(kf.decode_index as u64));
                     }
                 }
@@ -811,7 +837,8 @@ impl VideoDecoder {
 
     /// Reads packets until this stream's packet at byte `pos`, and sends it to the decoder.
     /// `false` if a later packet of the stream came first (the read went past `pos`).
-    fn read_to_packet(&mut self, pos: i64) -> Result<bool> {
+    /// With packet numbering, the keyframe packet gets tag `tag` and the ones after it follow.
+    fn read_to_packet(&mut self, pos: i64, tag: u64) -> Result<bool> {
         loop {
             self.input.arm();
             let mut packet = ff::Packet::empty();
@@ -819,6 +846,10 @@ impl VideoDecoder {
                 Ok(()) if packet.stream() == self.stream => {
                     let at = packet.position() as i64;
                     if at == pos {
+                        if self.index.numbering == Numbering::Packets {
+                            ffi::set_packet_tag(&mut packet, tag);
+                            self.next_packet = tag + 1;
+                        }
                         match self.decoder.send_packet(&packet) {
                             Ok(()) | Err(ff::Error::Eof) => return Ok(true),
                             Err(e) => return Err(Error::Decode(e)),
@@ -842,6 +873,7 @@ impl VideoDecoder {
         }
         self.reset_decoder();
         self.next_output = 0;
+        self.next_packet = 0;
         Ok(())
     }
 
@@ -857,7 +889,8 @@ impl VideoDecoder {
         if self.parked_hw.is_some() {
             return Ok(());
         }
-        let sw = open_decoder(&self.input, self.stream, None, self.threads, self.thread_kind, 0)?;
+        let tags = self.index.numbering == Numbering::Packets;
+        let sw = open_decoder(&self.input, self.stream, None, self.threads, self.thread_kind, 0, tags)?;
         self.parked_hw = Some(std::mem::replace(&mut self.decoder, sw));
         Ok(())
     }
@@ -905,6 +938,11 @@ impl VideoDecoder {
         let target = *self.index.pts.get(n as usize).ok_or(Error::OutOfRange(n))?;
         let mut k = match self.index.numbering {
             Numbering::Timestamps => self.index.keyframe_before(target),
+            // Packet numbering starts one keyframe earlier than the target's: right after a
+            // seek, a decoder that drops the GOP's open leading pictures (MPEG-2) hands the
+            // next pictures back with a neighbouring packet's tag, so the target's GOP must be
+            // decoded in the same steady state as the index pass was.
+            Numbering::Packets => self.index.keyframe_before(target).and_then(|k| k.checked_sub(1)),
             Numbering::OutputOrder => self.index.keyframe_before_number(n as usize),
         }
         .map(|k| k.saturating_sub(extra));
@@ -912,7 +950,7 @@ impl VideoDecoder {
         // needs to start exactly at a keyframe's packet: a keyframe whose packet has no known
         // position (packets sharing a pack) cannot be sought to, so start from the nearest
         // earlier one that can, or from the beginning.
-        if self.stream_format && self.index.numbering == Numbering::OutputOrder {
+        if self.stream_format && matches!(self.index.numbering, Numbering::OutputOrder | Numbering::Packets) {
             while let Some(i) = k {
                 if self.index.keyframes[i].pos >= 0 {
                     break;

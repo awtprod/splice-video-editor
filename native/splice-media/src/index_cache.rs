@@ -21,7 +21,7 @@ use crate::index::{FrameIndex, IndexSource, Keyframe, Numbering};
 use crate::time::Rational;
 
 const MAGIC: &[u8; 8] = b"SPLIDX01";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const BLOCK: u64 = 64 * 1024;
 /// Refuse entries claiming more frames than this (about 46 days at 60 fps).
 const MAX_FRAMES: u64 = 1 << 28;
@@ -332,11 +332,13 @@ fn encode(stream: usize, field_coded: bool, ix: &FrameIndex, id: &FileIdentity) 
     w.u8(match ix.numbering {
         Numbering::Timestamps => 0,
         Numbering::OutputOrder => 1,
+        Numbering::Packets => 2,
     });
     w.u8(match ix.source {
         IndexSource::Container => 0,
         IndexSource::PacketScan => 1,
         IndexSource::MxfIndexTable => 2,
+        IndexSource::DecodePass => 3,
     });
     w.i64(ix.time_base.num);
     w.i64(ix.time_base.den);
@@ -352,6 +354,13 @@ fn encode(stream: usize, field_coded: bool, ix: &FrameIndex, id: &FileIdentity) 
         w.i64(k.dts);
         w.i64(k.pos);
         w.u64(k.decode_index as u64);
+    }
+    w.u64(ix.packet_pictures.len() as u64);
+    for p in &ix.packet_pictures {
+        w.u32(*p as u32);
+    }
+    for (i, _) in ix.packet_pictures.iter().enumerate() {
+        w.i64(ix.packet_dts.get(i).copied().unwrap_or(i64::MIN));
     }
     let sum = fnv(FNV_OFFSET, &w.0);
     w.u64(sum);
@@ -383,12 +392,14 @@ fn decode(bytes: &[u8], id: &FileIdentity) -> Option<CachedIndex> {
     let numbering = match r.u8()? {
         0 => Numbering::Timestamps,
         1 => Numbering::OutputOrder,
+        2 => Numbering::Packets,
         _ => return None,
     };
     let source = match r.u8()? {
         0 => IndexSource::Container,
         1 => IndexSource::PacketScan,
         2 => IndexSource::MxfIndexTable,
+        3 => IndexSource::DecodePass,
         _ => return None,
     };
     let time_base = Rational::new(r.i64()?, r.i64()?)?;
@@ -410,7 +421,29 @@ fn decode(bytes: &[u8], id: &FileIdentity) -> Option<CachedIndex> {
     for _ in 0..k {
         keyframes.push(Keyframe { pts: r.i64()?, dts: r.i64()?, pos: r.i64()?, decode_index: r.u64()? as usize });
     }
+    let np = r.u64()?;
+    if np > 4 * MAX_FRAMES || np as usize > r.0.len() / 12 {
+        return None;
+    }
+    let mut packet_pictures = Vec::with_capacity(np as usize);
+    for _ in 0..np {
+        let v = r.u32()? as i32;
+        if v >= n as i32 || v < -1 {
+            return None;
+        }
+        packet_pictures.push(v);
+    }
+    if np as usize > r.0.len() / 8 {
+        return None;
+    }
+    let mut packet_dts = Vec::with_capacity(np as usize);
+    for _ in 0..np {
+        packet_dts.push(r.i64()?);
+    }
     if !r.0.is_empty() || !pts.is_sorted() || !keyframes.is_sorted_by_key(|k| k.pts) {
+        return None;
+    }
+    if (numbering == Numbering::Packets) == packet_pictures.is_empty() {
         return None;
     }
     Some(CachedIndex {
@@ -426,6 +459,8 @@ fn decode(bytes: &[u8], id: &FileIdentity) -> Option<CachedIndex> {
             source,
             build_time: Duration::ZERO,
             cached: false,
+            packet_pictures,
+            packet_dts,
         },
     })
 }
@@ -455,6 +490,8 @@ mod tests {
                 source: IndexSource::PacketScan,
                 build_time: Duration::from_millis(1),
                 cached: false,
+                packet_pictures: Vec::new(),
+                packet_dts: Vec::new(),
             },
         }
     }
@@ -527,7 +564,7 @@ mod tests {
         assert!(decode(&[], &id).is_none());
         // A forged count with a valid checksum is refused, not allocated.
         let mut forged = bytes[..bytes.len() - 8].to_vec();
-        let at = forged.len() - (8 * 1000 + 8 + 10 * 32 + 8);
+        let at = forged.len() - (8 * 1000 + 8 + 10 * 32 + 8 + 8);
         forged[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
         let sum = fnv(FNV_OFFSET, &forged);
         forged.extend_from_slice(&sum.to_le_bytes());

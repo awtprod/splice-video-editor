@@ -342,7 +342,9 @@ fn take_locked(
 /// The frame number of the keyframe a decode must start from to reach frame `n`.
 fn gop_start(index: &FrameIndex, n: u64) -> u64 {
     match index.numbering {
-        Numbering::Timestamps => {
+        // Keyframe timestamps are their pictures' (Packets indexes number by packet, but keep
+        // pictures and keyframes in timestamp order).
+        Numbering::Timestamps | Numbering::Packets => {
             let Some(&pts) = index.pts.get(n as usize) else { return 0 };
             match index.keyframe_before(pts) {
                 Some(k) => index

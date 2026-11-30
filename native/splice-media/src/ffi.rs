@@ -7,6 +7,7 @@ use std::os::raw::c_int;
 use std::ptr;
 
 use ff::ffi as sys;
+use ff::packet::Mut as _;
 use ff::packet::Ref as _;
 use ffmpeg_next as ff;
 
@@ -270,6 +271,27 @@ pub(crate) fn packet_is_discard(packet: &ff::Packet) -> bool {
     // SAFETY: `packet` owns a valid AVPacket; `flags` is a plain integer field.
     let flags = unsafe { (*packet.as_ptr()).flags };
     flags & sys::AV_PKT_FLAG_DISCARD as c_int != 0
+}
+
+/// Makes an unopened decoder copy each packet's `opaque` value to the frames it produces
+/// (`AV_CODEC_FLAG_COPY_OPAQUE`), so a picture can be traced to its packet.
+pub(crate) fn set_copy_opaque(ctx: &mut ff::codec::Context) {
+    // SAFETY: `ctx` owns an AVCodecContext that is not open yet, so its flags may be set.
+    unsafe { (*ctx.as_mut_ptr()).flags |= sys::AV_CODEC_FLAG_COPY_OPAQUE as c_int };
+}
+
+/// Tags a packet with a plain integer (its ordinal), carried to its frames.
+pub(crate) fn set_packet_tag(packet: &mut ff::Packet, tag: u64) {
+    // SAFETY: `packet` owns a valid AVPacket; `opaque` is a plain user field FFmpeg never
+    // dereferences (it is only copied to frames); an integer stored in it is never used as a
+    // pointer.
+    unsafe { (*packet.as_mut_ptr()).opaque = tag as usize as *mut std::ffi::c_void };
+}
+
+/// The integer a frame inherited from its packet with [`set_packet_tag`].
+pub(crate) fn frame_tag(frame: &ff::frame::Video) -> u64 {
+    // SAFETY: `frame` owns a valid AVFrame; `opaque` is read as a plain value, not dereferenced.
+    unsafe { (*frame.as_ptr()).opaque as usize as u64 }
 }
 
 pub(crate) const SEEK_BACKWARD: c_int = 1;
