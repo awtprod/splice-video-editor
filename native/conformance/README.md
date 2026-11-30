@@ -72,27 +72,62 @@ Each file is written whole. If Chrome refuses to start with "Socket path too lon
 cd native && cargo test -p splice-model --test conformance -- --nocapture
 ```
 
-Each record starts from the reference's own before-state, migrated and validated in full. A
-refusal must have the same message (and each message one `Code` across the corpus); an accepted
-edit must give the reference's after-state, compared field by field in the reference shape
-(top-level `duration` included) within one tick, absolutely, after renaming only the ids the
-operation created and the link group names. Migrating the reference's after-state must report no
-snap, and every frame position splice-model writes must be bit-for-bit the float the reference's
-`snap` writes.
+Each record starts from the reference's own before-state, migrated and validated in full. Then:
 
-A record that differs passes only for a listed divergence (`splice-model/README.md`), reproduced
-narrowly: re-running the operation with the reference's rounding, or at the literal float rate,
-must give exactly the reference's outcome. The test prints the table of traces and outcomes per
-operation and the number of records each reason excused:
+- **Refusals** must have the same message, and splice-model's `Code` must be the one listed for
+  that message (`EXPECTED_CODES`).
+- **Accepted edits** must give the reference's after-state, compared field by field in the
+  reference shape (top-level `duration` included). Every number must agree within one tick,
+  absolutely, with no allowance for keyframe values or markers. The only normalisation is
+  renaming the ids the operation created and the link group names.
+- **Migration** of the reference's after-state must report no snap, except the listed
+  `edit-checks` fixtures, which are named by clip, field and displacement.
+- **Frame positions** splice-model writes must be bit-for-bit the floats the reference's `snap`
+  writes.
+
+A record that differs passes only for a listed divergence (`splice-model/README.md`). Each is a
+predicate that names:
+
+- the operation;
+- the fields that may differ, and by how much;
+- where the reference's outcome comes from its own rounding, that re-running the operation with
+  that rounding (`ops::with_reference_rounding`) reproduces the reference's whole outcome.
+
+Everything outside those fields must still match exactly.
+
+**The gate's self-test.** It runs in the same test, in CI. Each passing record is corrupted and
+judged again, and every corruption must fail:
+
+- every accepted state is renamed (on every Add Marker, and on everything else);
+- every refusal gets a wrong code;
+- a picture is moved off the frame grid in the reference's state, on every excused record and
+  every 25th other;
+- each excused record gets a corruption next to its reason. For example, a frame added beside a
+  rounded edge, a timeline coordinate moved at a literal rate, or a fade's length changed by a
+  microsecond on float noise.
+
+The test prints three tables:
+
+- traces and outcomes per operation;
+- the records each reason excused, by operation;
+- the injected corruptions, caught and tried.
 
 | Reason | Records |
 |---|---:|
-| rounding past the source (trims and speed changes stopped by the source) | 83 |
-| literal rate (`23.976lit`, `29.97lit`) | 199 |
+| literal rate (source coordinates 1 ppm apart, timeline exact) | 901 |
+| rounding past the source (trims the source limit stopped) | 68 |
+| source allowance (the reference's 10 ms past the source) | 22 |
 | float noise | 14 |
-| off-grid test data (`edit-checks`' own off-grid clips) | 8 |
+| minimum length | 4 |
+| listed record (three records, each listed with the exact outcome it allows) | 3 |
 | float tie at an exact boundary | 2 |
 | half-frame speed tie | 2 |
-| nullClip (`edit-checks`' null clip crashes the reference) | 1 |
+| nullClip | 1 |
 
-Everything else (22,002 records) matches exactly.
+Environment variables:
+
+| Variable | Effect |
+|---|---|
+| `SPLICE_TRACES_DIR=<dir>` | replay another corpus recorded with the same tool |
+| `SPLICE_CONFORMANCE_OUT=<file>` | write every failure and every escaped corruption to a file |
+| `SPLICE_DEBUG_FAIL=1` | print the clips a failing record touched: before, splice-model, the reference, the re-run |

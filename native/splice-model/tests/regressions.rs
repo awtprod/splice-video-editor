@@ -278,7 +278,13 @@ fn destination_context() {
 
 #[test]
 fn last_track_is_usable() {
-    for n in [-64, 64] {
-        assert_eq!(splice_model::schema::TrackRef::from_signed(n).unwrap().signed() as i64, n);
+    // The last track of each kind exists (and round-trips), one more does not.
+    use splice_model::schema::{MAX_TRACKS_PER_KIND, TrackRef};
+    let last = i64::from(MAX_TRACKS_PER_KIND);
+    for n in [-last, last, -64, 64, -1, 1] {
+        assert_eq!(TrackRef::from_signed(n).unwrap().signed() as i64, n);
+    }
+    for n in [0, last + 1, -last - 1] {
+        assert!(TrackRef::from_signed(n).is_none(), "{n}");
     }
 }

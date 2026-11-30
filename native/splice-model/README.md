@@ -62,10 +62,14 @@ A project has one rate, `Project.frame_rate` (a rational); there is no float cop
 The reference stores float seconds and a float `fps`. Reading one (`import_reference`):
 
 - The rate: a standard rate (within 0.1 %) becomes its exact rational, so `23.976`, `23.976023…`
-  and `24000/1001` are all 24000/1001. A project that stores the literal float `23.976` or `29.97`
-  (1 ppm slower than the rate it means, which the reference then uses as is) is read as the
-  standard rate, and the report says so (`MigrationReport::reference_fps` and a note); see the
-  listed divergences.
+  and `24000/1001` are all 24000/1001. A project that stores the literal float `23.976`, `29.97`
+  or `59.94` (1 ppm slower than the rate it means, which the reference then uses as is) is read
+  at the standard rate by one uniform rescale of its timeline: every timeline coordinate (clip
+  starts and lengths, sequence markers, marks, captions, transitions, fades, keyframe and
+  automation times) keeps its position in frames, so a linked pair's offset is kept to within a
+  tick even at 20 hours. Source coordinates (In points, media and source lengths, clip markers)
+  are the files' real seconds and are not rescaled. The report gives the scale (0.999999) and the
+  largest shift (`MigrationReport::rescale`).
 - Picture and title positions (start, length) are frames: a value within 10⁻⁶ frame of the
   reference's own frame `k` (`k / fps` with its float rate) is frame `k` exactly. The tolerance is
   absolute, so a 20-hour timeline snaps no more than a 1-minute one. A value further off the grid is
@@ -74,30 +78,39 @@ The reference stores float seconds and a float `fps`. Reading one (`import_refer
 - Sound clips keep exact sub-frame starts and ends (`duration = end − start`), as do source
   times, markers, marks and caption cues: a frame position if within the tolerance, else the
   nearest tick.
+- A picture the reference places within 24 hours (on its unsnapped floats) stays within them: when
+  rounding would carry it past the limit it is snapped down instead, and the report says so.
 - Refused, with a message naming what and where: a rate above 1,000 fps, a frame side above
-  100,000 pixels, a track outside 1 to 64 (pictures, titles) or −1 to −64 (sound) or not a whole
-  number (see the listed divergences).
+  100,000 pixels, a clip track that is not a whole number or beyond ±1,000
+  (`MAX_TRACKS_PER_KIND`; the reference opens any finite track, and its own moves can make track
+  65), and, on opening for editing (`ValidProject::check`, `open_native`), clips that overlap on a
+  track (the message names both and the track). Splice does not repair such files; repairing them
+  on import is future work.
 
 The native format carries `schemaVersion` (now 2). `open_native` refuses a missing, zero, negative,
 fractional or newer version with a clear message, upgrades older ones step by step
 (`upgrade_step`: 1→2 dropped the float `fps`), and then validates the project in full; it never
-trusts a file. Unknown fields at every level survive both formats.
+trusts a file. Nested sequences carry their own version and are checked and upgraded the same way.
+`splice migrate` writes only a project that opens again (it exits 1 and writes nothing otherwise). Unknown fields at every level survive both formats.
 
 ## Types
 
 - `ClipId`, `MediaId`, `LinkGroupId`, `MarkerId`: distinct `Arc<str>` newtypes. They read as
   `&str` and serialize as plain strings; cloning a clip shares its id text.
-- `TrackRef { kind, index }`: `TrackKind::Video` or `Audio` and a number 1 to 64. Files keep the
-  reference's signed number; in memory only the 128 tracks that exist can be named.
+- `TrackRef { kind, index }`: `TrackKind::Video` or `Audio` and a number 1 to
+  `MAX_TRACKS_PER_KIND` (1,000). Files keep the reference's signed number.
 - `Clips`: the clips in chunks of 64 behind `Arc`s, each chunk with a compact summary (id and group
   hashes, lane, start, end) that scans read instead of the clips. A new state shares every chunk it
   did not change. Lookups by id or link group go through a hash index, built once and shared by the
   states derived from it while clips keep their positions, ids and groups.
 - `ValidProject`: reads as a `Project` but cannot be changed in place; only
   `ValidProject::check` (the full validation) and `edit::commit` make one. Every operation and the
-  `Editor` take and give it, so the edit checks, which validate only what an edit changed, always
-  start from a valid state. Debug builds also run the full validator after every edit and require
-  the same answer.
+  `Editor` take and give it, so the edit checks, which validate only what an edit changed
+  (`validateProject`'s rules and the native ones: tracks that exist, pictures on the frame grid, no
+  overlaps), always start from a valid state. Edits that change only marks or track states run the
+  header's validation. Debug builds also run the full validation after every edit and require the
+  same answer; no check rests on a debug assertion. A clip list's summaries and id index are
+  computed inside `Clips` only.
 - `ModelError { code, message, context }`: `Code` is `#[non_exhaustive]`, one code per cause
   (`clip.id`, `clip.duplicate-id`, `clip.start`, `clip.track`, `clip.track-range`, ...), and the
   context names the clip, the media item and the field path.
@@ -108,16 +121,16 @@ trusts a file. Unknown fields at every level survive both formats.
 
 Edits check only what they changed (the clips in chunks the new state does not share, the header
 if it changed, everything if the media pool changed) instead of validating the whole project.
-Median of 21 runs, release build, 64 tracks of linked picture and sound (`tests/perf.rs`):
+Median of 21 runs, release build, 64 tracks of linked picture and sound (`tests/perf.rs`; "move"
+is `move_clips` on a linked picture and its sound):
 
 | Clips | move | trim | split | slip | roll | add marker |
 |---:|---:|---:|---:|---:|---:|---:|
 | 1,000 | 0.09 ms | 0.09 ms | 0.12 ms | 0.10 ms | 0.10 ms | 0.01 ms |
-| 10,000 | 0.27 ms | 0.27 ms | 0.49 ms | 0.33 ms | 0.28 ms | 0.06 ms |
-| 20,000 | 0.55 ms | 0.52 ms | 0.97 ms | 0.65 ms | 0.54 ms | 0.11 ms |
+| 10,000 | 0.27 ms | 0.26 ms | 0.50 ms | 0.32 ms | 0.28 ms | 0.06 ms |
+| 20,000 | 0.47 ms | 0.49 ms | 0.96 ms | 0.61 ms | 0.54 ms | 0.12 ms |
 
-The CI test fails any edit slower than `SPLICE_PERF_BOUND_MS` (default 10 ms) per 10,000 clips, a
-bound a whole-project check (70 to 200 ms at that size) cannot meet on any machine.
+The CI test fails when a median exceeds 2 ms at 1,000 or 10,000 clips or 4 ms at 20,000.
 
 ## Operations
 
@@ -132,6 +145,11 @@ and aligning a transition, the default transition (Ctrl+D) with its fallbacks, t
 ripple and trim by ±1 and ±10 frames, constant speed and reverse with their refusals, undo/redo,
 and the refusal of every edit while the engine is stopped. Match frame is read-only
 (`ops::source_at` gives a clip's source time).
+
+Every edit keeps one source rule: no clip it touches, linked partners included, reads past its
+source if it was inside it, or further past than before if it already read past (the reference
+allows 10 ms, and checks a speed change's own clip only). Trims never move an edge against the
+drag: where the one-frame minimum would, the trim is refused (`edit.minimum-length`).
 
 Not ported (the project model reads, validates and writes everything these produce):
 
@@ -148,6 +166,7 @@ Not ported (the project model reads, validates and writes everything these produ
   `editProject` paths); speed-ramp editing (ramps are validated, normalized and honoured by every
   operation above).
 - The audio mixer and master effects operations; bins; gestures (several edits as one undo step).
+- Read helpers: `audioGains`, `editPoints`, `syncOffset`, `rulerTicks`.
 
 ## Listed divergences
 
@@ -156,14 +175,18 @@ excuses a record only for one of these, each reproduced narrowly (see `native/co
 
 | Case | Reference | splice-model |
 |---|---|---|
-| A trim stopped by the end of a source that is not a whole number of frames | rounds the length up, reading up to half a frame past the source | rounds inward, only when the source limit is what stopped the trim, never against the drag |
-| `setClipSpeed` near the end of the source | allows 10 ms past it | never reads past it |
-| A literal `23.976` / `29.97` float rate | uses the float (1 ppm slow) | the standard rational, with a report line |
-| A value 10⁻¹⁶ s either side of an exact boundary (float noise, a float tie, a half-frame speed result) | float noise decides | the exact value decides |
+| A trim stopped by the end of a source that is not a whole number of frames | rounds the length up, reading up to half a frame past the source (and may ripple the following clips a frame further than it trimmed) | rounds inward, only when the source limit is what stopped the trim, never against the drag |
+| An edit leaving a clip (or a linked partner) up to 10 ms past its source | allows it (checks a speed change's own clip only) | refuses (`edit.beyond-source`), or keeps it inside |
+| A clip that already reads up to 10 ms past its source | refuses edits to it | allows edits that leave it no further past |
+| A trim the one-frame minimum would turn against the drag (a 10 ms sound clip dragged inward, a partner left under a frame) | lengthens the clip, or calls it "beyond its source" | refuses: `edit.minimum-length` |
+| A literal `23.976` / `29.97` / `59.94` float rate | uses the float (1 ppm slow) | the standard rational, the timeline rescaled uniformly (frames kept); source distances it derives from frames differ by 1 ppm |
+| A value exactly on a boundary (a half-frame speed result, a cut exactly at a fade's end, a playhead exactly on a clip's edge) | float noise decides | the exact value decides |
 | `edit-checks`' null clip | crashes (`Cannot read properties of null`) | refuses: invalid clip |
 | A non-number `volume` (`{}`, NaN, `"3"`, `true`) | accepts it, then fails in Web Audio | refuses: invalid clip volume |
-| A rate above 1,000 fps, a frame side above 100,000 px, a track outside ±1 to ±64 or fractional | opens it | refuses with a message saying which and where |
-| Moving a clip past track 64 | allows it | refuses: no room to move |
+| A rate above 1,000 fps, a frame side above 100,000 px, a fractional track or one beyond ±1,000 | opens it | refuses with a message saying which and where |
+| Clips that overlap on a track | opens the file | refuses to open it, naming both clips and the track |
+| A picture within 24 hours whose snapped start would end past them | (keeps floats) | snaps it down and reports it |
+| Drop-frame start timecodes near the 24-hour wrap | wraps at `24·3600·ceil(fps)` frames | wraps at the exact drop-frame day |
 
 ## Unifying with `splice-media`'s time
 

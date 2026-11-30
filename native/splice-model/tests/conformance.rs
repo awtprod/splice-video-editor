@@ -20,34 +20,42 @@
 //! `MigrationReport` must be clean), and every frame position splice-model writes must be exactly
 //! the float the reference's `snap` writes (`k / fps`).
 //!
-//! Each refusal message must map to one `Code` across the corpus; the test prints the table.
+//! Each refusal's `Code` must be the one listed for the reference's message (`EXPECTED_CODES`).
 //!
 //! Undo and redo replay on a splice-model `Editor` session whose undo steps are made by
 //! splice-model's own operations, so they check which operations make an undo step.
 //!
 //! # Listed divergences
 //!
-//! A record that differs passes only when one of these reasons holds, each checked narrowly, and
-//! the test prints how many each excused:
+//! A record that differs passes only when one of these holds (`excused`): each is a predicate on
+//! the operation, the fields that may differ and by how much, with everything else matching
+//! exactly; where it relies on the reference's own rounding, the re-run with that rounding must
+//! reproduce the reference's whole outcome. The test prints how many each excused, by operation.
 //!
 //! - **nullClip**: `edit-checks`' null clip, which crashes the reference before its check runs.
-//! - **float noise**: the reference "changed" a value by float noise only (13.559999999999999 s
-//!   to 13.56 s): migrating its after-state gives exactly the before-state, and splice-model made
-//!   no change.
-//! - **rounding past the source**: re-running the operation with the reference's own rounding
-//!   (`ops::with_reference_rounding`) reproduces the reference's outcome exactly. Where a trim
-//!   stops at the source's limit, or a speed change, the reference can round up to half a frame
-//!   past the source; splice-model keeps every frame inside it.
-//! - **float tie at an exact boundary**: the same re-run reproduces the reference for another
-//!   operation, where a value lands exactly on a boundary and the reference's float noise decides.
+//! - **float noise**: the reference rewrote a time it did not change by float noise only (its raw
+//!   numbers within 1e-9 s, its migrated state exactly the before-state); splice-model made no
+//!   change.
+//! - **rounding past the source**: a trim the source's limit stopped; the reference rounds the edge
+//!   up to a frame past the source (or clamps a start trim's In at 0, or ripples the following
+//!   clips a frame further than it trimmed); splice-model rounds inward.
+//! - **minimum length**: a trim the one-frame minimum would turn against the drag; splice-model
+//!   refuses with `edit.minimum-length`.
+//! - **source allowance**: the reference lets an edit leave a clip up to 10 ms past its source,
+//!   and refuses edits to a clip that already is; splice-model the reverse.
 //! - **half-frame speed tie**: `setClipSpeed` whose exact new length is a whole number of frames
-//!   and a half; the reference's float noise picks the frame (see `half_frame_tie`).
-//! - **literal rate**: the project stores a literal `23.976` or `29.97`, which the reference uses
-//!   as is (1 ppm slower than the 24000/1001 or 30000/1001 the project means) and splice-model
-//!   reads as the standard rational. Re-running at exactly the literal rate reproduces the
-//!   reference's outcome (within two ticks, the literal rate's frames not being whole ticks).
-//! - **off-grid test data**: `edit-checks`' timeline itself places clips at random floats off the
-//!   frame grid (`tests/edit-checks.cjs`); those clips' snapped positions are the only report.
+//!   and a half; splice-model rounds it up, the reference's float came out a frame lower.
+//! - **literal rate**: a project storing a literal `23.976` / `29.97` / `59.94`. Migration
+//!   rescales its timeline exactly, so timeline coordinates match exactly; source coordinates the
+//!   reference derives from its float frame may differ by the rates' 1 ppm of the distances
+//!   involved.
+//! - **float tie at an exact boundary**: a cut exactly at a fade's end (the reference bakes the
+//!   same fade into keyframes), a playhead exactly on a clip's edge (each puts a clip marker on a
+//!   different clip).
+//! - **listed record**: `LISTED_RECORDS`, each with the exact outcome it allows.
+//!
+//! The gate tests itself: every passing record is corrupted (renamed, a wrong code, an unlisted
+//! snap, a corruption next to its reason) and judged again, and every corruption must fail.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader};
