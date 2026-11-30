@@ -138,8 +138,7 @@ fn validate_delta(before: &Project, after: &Project, delta: &Delta) -> Result<()
         return crate::validate::project(&crate::migrate::export_reference(after));
     }
     if !header_eq(before, after) {
-        let header = Project { clips: crate::clips::Clips::new(), media: Vec::new(), ..after.clone() };
-        crate::validate::project(&crate::migrate::export_reference(&header))?;
+        validate_header(after)?;
     }
     let many = delta.changed.len() > 32;
     let mut counts: HashMap<&str, u32, Fast> = HashMap::default();
@@ -155,8 +154,16 @@ fn validate_delta(before: &Project, after: &Project, delta: &Delta) -> Result<()
         let taken = if many { counts[clip.id.as_str()] > 1 } else { after.clips.count_id(&clip.id) > 1 };
         let value = crate::migrate::clip_json(clip, after);
         crate::validate::check_clip(&value, taken, &has_media, &media_value)?;
+        crate::migrate::check_native_clip(after.frame_rate, clip)?;
     }
     Ok(())
+}
+
+/// The full check of an edit that changed only the sequence's header (marks, track states): the
+/// header's validation, as [`commit`] runs it for a changed header.
+pub(crate) fn validate_header(after: &Project) -> Result<()> {
+    let header = Project { clips: crate::clips::Clips::new(), media: Vec::new(), ..after.clone() };
+    crate::validate::project(&crate::migrate::export_reference(&header))
 }
 
 /// Check and finish an edit: `Ok(Some(next))` when it lands, `Ok(None)` when it changes nothing.
@@ -175,11 +182,14 @@ pub fn commit(before: &ValidProject, mut after: Project, ctx: super::ops::Ctx) -
     let validated = validate_delta(before, &after, &delta);
     #[cfg(debug_assertions)]
     {
-        let full = crate::validate::project(&crate::migrate::export_reference(&after));
+        // The full native validation (`validateProject` and the native rules), less the lane
+        // overlaps, which `no_new_overlaps` below checks with the edit's own messages.
+        let full = crate::validate::project(&crate::migrate::export_reference(&after))
+            .and_then(|()| after.clips.iter().try_for_each(|c| crate::migrate::check_native_clip(after.frame_rate, c)));
         assert_eq!(
             validated.as_ref().err().map(|e| &e.message),
             full.as_ref().err().map(|e| &e.message),
-            "the incremental validation disagrees with validateProject"
+            "the incremental validation disagrees with the full native validation"
         );
     }
     validated?;

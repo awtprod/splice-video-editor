@@ -289,3 +289,59 @@ fn keyframes_keep_their_key_order() {
     let native = open_native(&save_native(&imported)).expect("opens");
     assert_eq!(order(&export_reference(&native)["clips"][0]["keyframes"]), wanted);
 }
+
+/// A project stored at a literal float rate is rescaled uniformly: every timeline coordinate keeps
+/// its position in frames, so a linked pair's offset (here 7 samples) is kept to within a tick at
+/// 1, 5 and 20 hours, at all three literal rates and both sample rates; source coordinates (the
+/// In point) stay in the file's seconds; the report gives the scale and the largest shift.
+/// (Before, sound positions were kept in seconds while pictures kept their frame: at 20 h a
+/// 7-sample offset became 3,463 samples.)
+#[test]
+fn literal_rates_rescale_the_timeline_uniformly() {
+    for fps in [23.976f64, 29.97, 59.94] {
+        for hz in [44_100.0f64, 48_000.0] {
+            for hours in [1.0f64, 5.0, 20.0] {
+                let frame = (hours * 3600.0 * fps).round();
+                let picture = frame / fps;
+                let sound = picture + 7.0 / hz;
+                let v = json!({"name": "L", "width": 1920, "height": 1080, "fps": fps,
+                    "media": [{"id": "m", "name": "m", "src": "m.mp4", "type": "video", "duration": 7200, "audioChannels": 2}],
+                    "clips": [
+                        {"id": "v", "mediaId": "m", "type": "video", "track": 1, "linkGroup": "g", "start": picture,
+                         "duration": 48.0 / fps, "in": 1234.5, "fadeIn": 12.0 / fps},
+                        {"id": "a", "mediaId": "m", "type": "audio", "track": -1, "linkGroup": "g", "start": sound,
+                         "duration": 48.0 / fps, "in": 1234.5 + 7.0 / hz,
+                         "keyframes": {"volume": [{"time": 0, "value": 100}, {"time": 24.0 / fps, "value": 50}]}}
+                    ],
+                    "markers": [{"id": "k", "name": "K", "time": picture + 3.0 / fps}]});
+                let label = format!("{fps} fps, {hz} Hz, {hours} h");
+                let imported = import_reference(&v, ImportOptions::default()).expect("valid");
+                let rescale = imported.report.rescale.clone().expect("a rescale report");
+                assert!((rescale.scale - 0.999999).abs() < 1e-12, "{label}: scale {}", rescale.scale);
+                assert!(
+                    (rescale.largest_shift.as_secs_f64() - (sound + 48.0 / fps) * 1e-6).abs() < 1e-6,
+                    "{label}: largest shift {} at {}",
+                    rescale.largest_shift,
+                    rescale.at
+                );
+                let p = imported.valid().expect("valid");
+                let rate = p.frame_rate;
+                let (pic, snd) = (p.clip("v").expect("v"), p.clip("a").expect("a"));
+                // Frames are kept: the picture at frame k, 48 frames long, the fade 12 frames.
+                assert_eq!(pic.start, rate.frames(frame as i64), "{label}");
+                assert_eq!(pic.duration, rate.frames(48), "{label}");
+                assert_eq!(pic.fade_in, Some(rate.frames(12)), "{label}");
+                assert_eq!(p.markers.as_ref().expect("markers")[0].time, rate.frames(frame as i64 + 3), "{label}");
+                assert_eq!(snd.keyframes.as_ref().expect("keys")["volume"][1].time, rate.frames(24), "{label}");
+                // The linked offset: 7 samples, times the scale, to within a tick.
+                let offset = (snd.start - pic.start).ticks() as f64;
+                let wanted = 7.0 / hz * 0.999999 * splice_model::time::TICKS_PER_SECOND as f64;
+                assert!((offset - wanted).abs() <= 1.0, "{label}: offset {offset} ticks, wanted {wanted}");
+                // The sound ends where its picture does, 48 frames on, to within a tick.
+                assert!((snd.end() - (pic.end() + (snd.start - pic.start))).abs() <= Time::TICK, "{label}");
+                // Source coordinates are the file's seconds, not rescaled.
+                assert!((pic.source_in.as_secs_f64() - 1234.5).abs() < 1e-8, "{label}: in {}", pic.source_in);
+            }
+        }
+    }
+}

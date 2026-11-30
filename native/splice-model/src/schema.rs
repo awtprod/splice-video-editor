@@ -958,8 +958,9 @@ impl Clip {
     }
 }
 
-/// The highest track number of each kind.
-pub const MAX_TRACK: u8 = 64;
+/// The highest track number of each kind, for clips (the reference opens a clip on any finite
+/// track number; its mixer and track counts stop at 64, which the validator keeps).
+pub const MAX_TRACKS_PER_KIND: u16 = 1000;
 
 /// Which kind of track: picture (shared by titles) or sound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -977,31 +978,37 @@ impl TrackKind {
     }
 }
 
-/// A track: its kind and its number, 1-64. The reference writes it as one signed number (video
-/// and title tracks 1 to 64, audio -1 to -64), and so do the file formats here; in memory a track
+/// A track: its kind and its number, 1 to [`MAX_TRACKS_PER_KIND`]. The reference writes it as one
+/// signed number (video and title tracks positive, audio negative), and so do the file formats
+/// here; in memory a track
 /// can only be one of the 128 that exist.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TrackRef {
     kind: TrackKind,
-    index: u8,
+    index: u16,
 }
 
 impl TrackRef {
-    /// A track of a kind, when `index` is 1-64.
+    /// A track of a kind, when `index` is 1 to [`MAX_TRACKS_PER_KIND`].
     pub fn new(kind: TrackKind, index: i64) -> Option<TrackRef> {
-        (1..=MAX_TRACK as i64).contains(&index).then_some(TrackRef { kind, index: index as u8 })
+        (1..=MAX_TRACKS_PER_KIND as i64).contains(&index).then_some(TrackRef { kind, index: index as u16 })
     }
-    /// Video track `index` (1-64).
+    /// Video track `index`.
     pub fn video(index: i64) -> Option<TrackRef> {
         TrackRef::new(TrackKind::Video, index)
     }
-    /// Audio track `index` (1-64).
+    /// Audio track `index`.
     pub fn audio(index: i64) -> Option<TrackRef> {
         TrackRef::new(TrackKind::Audio, index)
     }
-    /// The track the reference numbers `n` (1 to 64: video, -1 to -64: audio).
+    /// The track the reference numbers `n` (positive: video, negative: audio).
     pub fn from_signed(n: i64) -> Option<TrackRef> {
-        if n < 0 { TrackRef::audio(-n) } else { TrackRef::video(n) }
+        if n < 0 {
+            // `unsigned_abs` cannot overflow for `i64::MIN`; anything above 64 is refused.
+            i64::try_from(n.unsigned_abs()).ok().and_then(TrackRef::audio)
+        } else {
+            TrackRef::video(n)
+        }
     }
     /// The reference's number for it (audio tracks negative).
     pub fn signed(self) -> i32 {
@@ -1014,8 +1021,8 @@ impl TrackRef {
     pub fn kind(self) -> TrackKind {
         self.kind
     }
-    /// The number, 1-64.
-    pub fn index(self) -> u8 {
+    /// The number, 1 to [`MAX_TRACKS_PER_KIND`].
+    pub fn index(self) -> u16 {
         self.index
     }
     /// A sound track.
@@ -1059,7 +1066,7 @@ impl<'de> Deserialize<'de> for TrackRef {
         let n = i64::deserialize(deserializer)?;
         TrackRef::from_signed(n).ok_or_else(|| {
             serde::de::Error::custom(format!(
-                "track {n} does not exist: tracks are 1 to 64 (video) or -1 to -64 (audio)"
+                "track {n} does not exist: tracks are 1 to {MAX_TRACKS_PER_KIND} (video) or -1 to -{MAX_TRACKS_PER_KIND} (audio)"
             ))
         })
     }

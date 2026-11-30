@@ -93,6 +93,17 @@ struct IdIndex {
 }
 
 /// A sequence's clips, in the reference's order.
+///
+/// Summaries are always computed here, never taken from a caller (a forged one would let the id
+/// index disagree with the clips):
+///
+/// ```compile_fail
+/// # use splice_model::clips::Clips;
+/// fn forge(clips: &mut Clips, other: &Clips) {
+///     let clip = other[0].clone();
+///     clips.push_summarized(clip, *other.summary(1));
+/// }
+/// ```
 #[derive(Default)]
 pub struct Clips {
     chunks: Vec<Arc<Chunk>>,
@@ -271,7 +282,7 @@ impl Clips {
     }
     /// Add a clip at the end, with its summary already known (the clip unchanged from another
     /// list).
-    pub fn push_summarized(&mut self, clip: Arc<Clip>, summary: Summary) {
+    pub(crate) fn push_summarized(&mut self, clip: Arc<Clip>, summary: Summary) {
         debug_assert_eq!(summary, Summary::of(&clip));
         match self.chunks.last_mut() {
             Some(last) if last.items.len() < CHUNK => {

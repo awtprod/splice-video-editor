@@ -16,7 +16,7 @@ use super::{
     partners_at_edge, partners_within, requested_transition_length, resolve, scale, transition_before,
     transition_length, unscale,
 };
-use crate::error::{Code, Result, fail};
+use crate::error::{Code, ModelError, Result, fail};
 use crate::ids::{ClipId, LinkGroupId};
 use crate::schema::*;
 use crate::time::Time;
@@ -41,10 +41,14 @@ thread_local! {
 /// else; never for editing.
 #[doc(hidden)]
 pub fn with_reference_rounding<R>(f: impl FnOnce() -> R) -> R {
-    REFERENCE_ROUNDING.with(|r| r.set(true));
-    let out = f();
-    REFERENCE_ROUNDING.with(|r| r.set(false));
-    out
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REFERENCE_ROUNDING.with(|r| r.set(self.0));
+        }
+    }
+    let _restore = Restore(REFERENCE_ROUNDING.with(|r| r.replace(true)));
+    f()
 }
 
 fn reference_rounding() -> bool {
@@ -127,13 +131,11 @@ fn clip_mut<'a>(p: &'a mut Project, id: &str) -> Option<crate::clips::ClipMut<'a
     let i = p.clips.position(id)?;
     Some(p.clips.make_mut(i))
 }
-/// The result of an edit that changes only the sequence's marks or track states, to values
-/// valid by construction, so needs none of [`commit`]'s checks (the reference makes these
-/// without validating either). Debug builds check it in full.
-fn header_only(next: Project) -> ValidProject {
-    #[cfg(debug_assertions)]
-    crate::migrate::validate_native(&next).expect("a header-only edit keeps the project valid");
-    ValidProject::checked_edit(next)
+/// The result of an edit that changes only the sequence's marks or track states: its clips and
+/// media are the valid before-state's own, so the header's validation is the whole check.
+fn header_only(next: Project) -> Result<ValidProject> {
+    super::checks::validate_header(&next)?;
+    Ok(ValidProject::checked_edit(next))
 }
 fn fresh_color() -> ClipColor {
     ClipColor { brightness: Some(100.0), contrast: Some(100.0), saturation: Some(100.0), ..Default::default() }
@@ -1030,7 +1032,11 @@ pub fn add_to_timeline(p: &ValidProject, id: &str, ctx: Ctx, ids: &mut Ids) -> O
 /// `freeAudioTrack`: the first unlocked audio track free between two times.
 fn free_audio_track(p: &Project, from: Time, to: Time, preferred: TrackRef, ignore: Option<&str>) -> Option<TrackRef> {
     let mut candidates = vec![preferred];
-    candidates.extend((1..=i64::from(MAX_TRACK)).filter_map(TrackRef::audio).filter(|t| *t != preferred));
+    candidates.extend(
+        (1..=64) /* the reference's freeAudioTrack looks at A1-A64 */
+            .filter_map(TrackRef::audio)
+            .filter(|t| *t != preferred),
+    );
     candidates.into_iter().find(|&track| {
         !p.track_locked(&ClipKind::Audio, track)
             && !p.clips.iter().any(|c| {
@@ -1076,12 +1082,12 @@ pub struct ClipPatch {
 pub fn update_clip(p: &ValidProject, id: &str, patch: &ClipPatch, ctx: Ctx) -> Outcome {
     let Some(clip) = find(p, id) else { return Ok(None) };
     if let Some(t) = patch.track
-        && (t.abs() > 64 || (if clip.kind == ClipKind::Audio { t >= 0 } else { t <= 0 }))
+        && (t.abs() > 64 /* the reference's own updateClip limit */ || (if clip.kind == ClipKind::Audio { t >= 0 } else { t <= 0 }))
     {
         return fail(Code::InvalidArgument, "Choose a valid timeline track.");
     }
     let destination =
-        patch.track.map_or(clip.track, |t| TrackRef::from_signed(t).expect("a track 1-64: checked above"));
+        patch.track.map_or(clip.track, |t| TrackRef::from_signed(t).expect("a track that exists: checked above"));
     ensure_editable(p, clip, destination)?;
     let clear_dip = (clip.picture_dip.is_some() || clip.transition_clock.is_some())
         && (patch.transition.is_some() || patch.transition_duration.is_some());
@@ -1132,8 +1138,10 @@ pub fn update_clip(p: &ValidProject, id: &str, patch: &ClipPatch, ctx: Ctx) -> O
         let source_in = change.source_in.unwrap_or(target.source_in);
         let duration = change.duration.unwrap_or(target.duration);
         let speed = change.speed.or(target.speed).unwrap_or(1.0);
-        let max = media_duration_of(p, target);
-        let beyond = !is_still(p, target) && max.is_some_and(|m| source_in + scale(duration, speed) > m + CENTISECOND);
+        // The requested length (the reference checks it) and, in splice-model's own rounding,
+        // also the snapped length it writes.
+        let written = if reference_rounding() { duration } else { snap(p, duration).max(duration) };
+        let beyond = source_limit(p, target).is_some_and(|l| source_in + scale(written, speed) > l);
         if start < Time::ZERO
             || source_in < Time::ZERO
             || duration <= Time::ZERO
@@ -1158,7 +1166,7 @@ pub fn update_clip(p: &ValidProject, id: &str, patch: &ClipPatch, ctx: Ctx) -> O
             target.source_in = v;
         }
         if let Some(v) = change.track {
-            target.track = TrackRef::from_signed(v).expect("a track 1-64: the patch was checked above");
+            target.track = TrackRef::from_signed(v).expect("a track that exists: the patch was checked above");
         }
         if let Some(v) = change.speed {
             target.speed = Some(v);
@@ -1238,7 +1246,12 @@ pub fn move_clips(p: &ValidProject, moves: &[Move], ctx: Ctx) -> Outcome {
         let Some(track) =
             TrackRef::from_signed(i64::from(m.track)).filter(|t| t.is_audio() == (c.kind == ClipKind::Audio))
         else {
-            return fail(Code::InvalidArgument, "There is no room to move the selection and keep its track spacing.");
+            return Err(ModelError::new(
+                Code::InvalidArgument,
+                "There is no room to move the selection and keep its track spacing.",
+            )
+            .at_clip(&c.id)
+            .at_path(format!("moves[{}].track={}", c.id, m.track)));
         };
         let start = snap(p, m.start);
         let c = c.to_mut();
@@ -1311,37 +1324,28 @@ pub fn trim_edge(p: &ValidProject, id: &str, edge: Edge, at: Time, ripple: bool,
         if edge == Edge::Start { boundary.clamp_to(earliest.max(Time::ZERO), old_end - f) } else { old_start };
     let new_end = if edge == Edge::End { boundary.clamp_to(old_start + f, latest) } else { old_end };
     let mut shift = if edge == Edge::Start { new_start - old_start } else { new_end - old_end };
-    // A trim the source's first or last moment stopped keeps whole frames inside the source.
-    // The reference snaps the new start and length to the nearest frame after clamping, which,
-    // when that moment is between frames, can put the clip up to half a frame past its source
-    // (KNOWN_DIVERGENCES in tests/conformance.rs). Only that case changes: the bound that clamped
-    // is the source's, and rounding would cross it. The edge never moves against the drag.
-    let rate = p.frame_rate;
-    if !reference_rounding() && edge == Edge::End && latest < boundary && new_end == latest {
-        let rounded = rate.snap(clip.duration + shift);
-        if old_start + rounded > latest {
-            let inside = rate.frames(rate.frame_floor(latest - old_start)) - clip.duration;
-            shift = match boundary.cmp(&old_end) {
-                std::cmp::Ordering::Greater => inside.max(Time::ZERO),
-                std::cmp::Ordering::Equal => Time::ZERO,
-                std::cmp::Ordering::Less => inside.min(Time::ZERO),
-            };
+    // splice-model's own rounding (the reference's is kept for the conformance re-runs): the
+    // edge moves with the drag or not at all, and no clip the trim touches reads past its source
+    // (or further past it than before); see `trim_fit`.
+    if !reference_rounding() {
+        let old_edge = if edge == Edge::Start { old_start } else { old_end };
+        let drag = boundary.cmp(&old_edge);
+        if drag == std::cmp::Ordering::Equal {
+            return Ok(None);
         }
-    }
-    let lower = earliest.max(Time::ZERO);
-    if !reference_rounding()
-        && edge == Edge::Start
-        && boundary < lower
-        && new_start == lower
-        && earliest > Time::ZERO
-        && rate.snap(old_start + shift) < earliest
-    {
-        let inside = rate.frames(rate.frame_ceil(earliest)) - old_start;
-        shift = match boundary.cmp(&old_start) {
-            std::cmp::Ordering::Less => inside.min(Time::ZERO),
-            std::cmp::Ordering::Equal => Time::ZERO,
-            std::cmp::Ordering::Greater => inside.max(Time::ZERO),
-        };
+        let with_drag = |s: Time| s.cmp(&Time::ZERO) == drag;
+        if shift != Time::ZERO && !with_drag(shift) {
+            // The one-frame minimum moved the edge against the drag (a clip shorter than a frame
+            // dragged inward): the reference lengthens it; splice-model refuses. A source the
+            // clip already reads past does the same: no change.
+            let by_minimum = if edge == Edge::End { new_end == old_start + f } else { new_start == old_end - f };
+            if by_minimum {
+                return fail(Code::MinimumLength, MINIMUM_LENGTH);
+            }
+            return Ok(None);
+        }
+        let members: Vec<&Arc<Clip>> = std::iter::once(clip).chain(partners.iter().copied()).collect();
+        shift = trim_fit(p, &members, edge, shift, ripple)?;
     }
     if shift == Time::ZERO {
         return Ok(None);
@@ -1369,6 +1373,9 @@ pub fn trim_edge(p: &ValidProject, id: &str, edge: Edge, at: Time, ripple: bool,
         } else {
             next_in + scale(next_duration, mspeed)
         };
+        if next_duration < f - MS && !reference_rounding() {
+            return fail(Code::MinimumLength, MINIMUM_LENGTH);
+        }
         if next_duration < f - MS
             || (!is_still(p, member) && (next_in < -MS || max.is_some_and(|m| used_end > m + CENTISECOND)))
         {
@@ -1411,6 +1418,111 @@ pub fn trim_edge(p: &ValidProject, id: &str, edge: Edge, at: Time, ripple: bool,
         });
     }
     commit(p, next, ctx)
+}
+
+/// The message of [`Code::MinimumLength`].
+pub const MINIMUM_LENGTH: &str =
+    "A clip is at least one timeline frame long: this trim would lengthen it against the drag.";
+
+/// The furthest into its source a clip may read after an edit: the source's end, or where it
+/// reads now when it already reads past it (an edit may not make that worse). `None`: a still or
+/// a clip without a source length. With the reference's rounding, its 10 ms allowance.
+pub fn source_limit(p: &Project, c: &Clip) -> Option<Time> {
+    if is_still(p, c) {
+        return None;
+    }
+    let m = media_duration_of(p, c)?;
+    if reference_rounding() {
+        return Some(m + CENTISECOND);
+    }
+    Some(m.max(source_end_used(c, c.source_in, c.duration, Time::ZERO)))
+}
+
+/// Where in its source a clip with this In and length stops reading (`head`: how much of the
+/// timeline before its first frame a start trim moved, for ramps).
+fn source_end_used(c: &Clip, source_in: Time, duration: Time, head: Time) -> Time {
+    if c.ramp().is_some() {
+        c.source_in + source_delta(c, Time::ZERO, head + duration)
+    } else {
+        source_in + scale(duration, c.speed())
+    }
+}
+
+/// A trimmed member's new start, In and length for a shift, as the trim writes them.
+fn trimmed(p: &Project, member: &Clip, edge: Edge, shift: Time, ripple: bool) -> (Time, Time, Time) {
+    match edge {
+        Edge::Start => {
+            let start = if ripple { member.start } else { snap(p, member.start + shift) };
+            let source_in = if member.is_reverse() {
+                member.source_in
+            } else {
+                member.source_in + source_delta(member, Time::ZERO, shift)
+            };
+            (start, source_in, snap(p, member.duration - shift))
+        }
+        Edge::End => {
+            let source_in =
+                if member.is_reverse() { member.source_in - scale(shift, member.speed()) } else { member.source_in };
+            (member.start, source_in, snap(p, member.duration + shift))
+        }
+    }
+}
+
+/// The trim's shift once every member's snapped length is kept with the drag, at least a frame
+/// long and inside its source. A shift that is not whole frames (the source's off-grid limit
+/// clamped it) is rounding the members' snapped lengths may overshoot, so the whole-frame shifts
+/// just inside it (and one frame less) are tried too; a whole-frame shift is tried as asked.
+/// `Ok(ZERO)`: the trimmed clip itself fits at none (no change). A linked partner that is shorter
+/// than a frame, or reads past its source, at every shift tried refuses, as the reference does,
+/// with the cause's own code.
+fn trim_fit(p: &Project, members: &[&Arc<Clip>], edge: Edge, shift: Time, ripple: bool) -> Result<Time> {
+    let f = frame(p);
+    let sign = if shift < Time::ZERO { -1 } else { 1 };
+    let whole = Time::from_ticks(shift.ticks() / f.ticks() * f.ticks());
+    let mut candidates = vec![shift];
+    if whole != shift {
+        for c in [whole, whole - Time::from_ticks(f.ticks() * sign)] {
+            if c != Time::ZERO && (c < Time::ZERO) == (shift < Time::ZERO) {
+                candidates.push(c);
+            }
+        }
+    }
+    let (mut partner_short, mut partner_past) = (false, false);
+    for candidate in candidates {
+        let (mut fits, mut short, mut past, mut any_moved) = (true, false, false, false);
+        for (n, member) in members.iter().enumerate() {
+            let (_, source_in, duration) = trimmed(p, member, edge, candidate, ripple);
+            let moved = match edge {
+                Edge::End => duration - member.duration,
+                Edge::Start => member.duration - duration,
+            };
+            let with_drag = moved == Time::ZERO || (moved < Time::ZERO) == (shift < Time::ZERO);
+            any_moved |= moved != Time::ZERO;
+            let head = if edge == Edge::Start { candidate } else { Time::ZERO };
+            let inside = is_still(p, member)
+                || (source_in >= Time::ZERO.min(member.source_in)
+                    && source_limit(p, member).is_none_or(|l| source_end_used(member, source_in, duration, head) <= l));
+            let long = duration >= f;
+            if n > 0 {
+                short |= !long;
+                past |= !inside;
+            }
+            fits &= with_drag && inside && long;
+        }
+        // A shift no member's snapped length follows moves no edge: no change (a ripple by it
+        // would only snap later sound clips onto the frame grid, away from their pictures).
+        if fits {
+            return Ok(if any_moved { candidate } else { Time::ZERO });
+        }
+        (partner_short, partner_past) = (short, past);
+    }
+    if partner_short {
+        return fail(Code::MinimumLength, MINIMUM_LENGTH);
+    }
+    if partner_past {
+        return fail(Code::BeyondSource, "Linked clip cannot be trimmed beyond its source.");
+    }
+    Ok(Time::ZERO)
 }
 
 fn head_room(p: &Project, c: &Clip) -> Time {
@@ -1886,6 +1998,11 @@ pub struct TrackPatch {
 /// `Editor.setTrackState(track, kind, patch)`. Not an edit through the checks (the reference
 /// writes it directly); a title lane's state is stored under its video track.
 pub fn set_track_state(p: &ValidProject, track: TrackRef, kind: &ClipKind, patch: TrackPatch, ctx: Ctx) -> Outcome {
+    // The kind names the track's kind (titles share video tracks): a sound kind on a video
+    // track, or the reverse, names no track.
+    if crate::schema::TrackKind::of(kind) != track.kind() {
+        return fail(Code::InvalidArgument, "Choose a valid timeline track.");
+    }
     let key_kind = if *kind == ClipKind::Title { "video" } else { kind.as_str() };
     let key = format!("{key_kind}:{}", track.signed());
     let mut current = p.track_state_of(kind, track);
@@ -1918,7 +2035,7 @@ pub fn set_track_state(p: &ValidProject, track: TrackRef, kind: &ClipKind, patch
     let states = next.track_state.get_or_insert_with(BTreeMap::new);
     states.insert(key, next_state);
     states.remove(&format!("title:{}", track.signed()));
-    Ok(Some(header_only(next)))
+    Ok(Some(header_only(next)?))
 }
 
 /// `Editor.setMark(edge, at)`: a timeline In or Out on the frame `at` is in (Out includes it);
@@ -1959,7 +2076,7 @@ pub fn set_mark(p: &ValidProject, edge: Edge, at: Option<Time>, ctx: Ctx) -> Out
     ensure_unblocked(&ctx)?;
     let mut next = p.to_project();
     next.marks = Some(marks);
-    Ok(Some(header_only(next)))
+    Ok(Some(header_only(next)?))
 }
 
 /// `Editor.clearMarks()`.
@@ -1969,7 +2086,7 @@ pub fn clear_marks(p: &ValidProject, ctx: Ctx) -> Outcome {
             ensure_unblocked(&ctx)?;
             let mut next = p.to_project();
             next.marks = None;
-            Ok(Some(header_only(next)))
+            Ok(Some(header_only(next)?))
         }
         _ => Ok(None),
     }
@@ -1982,7 +2099,7 @@ pub fn mark_clip(p: &ValidProject, ctx: Ctx) -> Outcome {
     ensure_unblocked(&ctx)?;
     let mut next = p.to_project();
     next.marks = Some(Marks { mark_in: Some(clip.start), mark_out: Some(snap(p, clip.end())), extra: Extra::new() });
-    Ok(Some(header_only(next)))
+    Ok(Some(header_only(next)?))
 }
 
 /// "Marker N", N one more than the highest such number among every sequence and clip marker
@@ -2296,14 +2413,13 @@ pub fn set_clip_speed(p: &ValidProject, id: &str, speed: f64, ctx: Ctx) -> Outco
         return Ok(None);
     }
     let fps = p.frame_rate.as_f64();
-    // Source frames the clip plays, counted exactly (the reference counts a float, whose
-    // noise decides exact halves; see the conformance test's half-frame ties).
-    // Source frames the clip plays, counted exactly (the reference counts a float, whose
-    // noise decides exact halves; see the conformance test's divergences).
+    // Source frames the clip plays, from its exact length (a sound clip's need not be whole
+    // frames: 16 ms at 25 fps is 0.4 frame); the reference counts a float, whose noise decides
+    // exact halves (see the conformance test's half-frame ties).
     let source_frames = if reference_rounding() {
         crate::migrate::reference_float(clip.duration, p.frame_rate) * old * fps
     } else {
-        p.frame_rate.frame_round(clip.duration) as f64 * old
+        clip.duration.ticks() as f64 / p.frame_rate.frame_ticks_f64() * old
     };
     let available = match media_duration_of(p, clip) {
         Some(m) if !is_still(p, clip) => Some(m - clip.source_in),
@@ -2319,15 +2435,20 @@ pub fn set_clip_speed(p: &ValidProject, id: &str, speed: f64, ctx: Ctx) -> Outco
             a.as_secs_f64()
         }
     };
-    if available.is_some_and(|a| frames * speed / fps > available_f(a) + 0.01) {
+    // The reference floors when rounding reads more than 10 ms past the source; splice-model
+    // when it reads past it at all.
+    let slack = if reference_rounding() { 0.01 } else { 0.0 };
+    if available.is_some_and(|a| frames * speed / fps > available_f(a) + slack) {
         frames = (source_frames / speed + 1e-6).floor();
     }
-    // The reference lets a new speed read up to 10 ms past the source; splice-model keeps every
-    // frame inside it, as for trims (KNOWN_DIVERGENCES in tests/conformance.rs).
-    if let Some(available) = available.filter(|_| !reference_rounding()) {
-        while frames >= 1.0 && reads(frames) > available {
+    // The reference lets a new speed read up to 10 ms past the source; splice-model keeps this
+    // clip inside it (or no further past than before). Linked partners the change reaches are
+    // checked by `update_clip`, which refuses one that would read past its source.
+    if let Some(limit) = source_limit(p, clip).filter(|_| !reference_rounding()) {
+        while frames >= 1.0 && clip.source_in + reads(frames) > limit {
             frames -= 1.0;
         }
+        let _ = available;
     }
     if frames < 1.0 {
         return fail(Code::InvalidSpeed, "This speed would make the clip shorter than a timeline frame.");

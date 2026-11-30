@@ -74,6 +74,25 @@ pub struct MigrationReport {
     /// The float rate the reference stored, when it was not exactly the rational it was read as
     /// (a literal `23.976` read as 24000/1001). Import metadata only: the model has one rate.
     pub reference_fps: Option<f64>,
+    /// When [`MigrationReport::reference_fps`] is set: how the timeline was rescaled.
+    pub rescale: Option<Rescale>,
+}
+
+/// The timeline rescale of a project stored at a literal float rate (`23.976`, `29.97`,
+/// `59.94`): every timeline coordinate (clip starts and lengths, sequence markers, marks,
+/// captions, transitions and fades, keyframe and automation times) keeps its position in frames,
+/// frame `x` (a float, between frames for synced sound) of the stored rate becoming exactly frame
+/// `x` of the rational, so every distance measured in frames, a linked pair's offset included,
+/// is kept to within a tick. Source coordinates (clip In points, media and source lengths,
+/// clip markers) are real seconds of the files and are not rescaled.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Rescale {
+    /// Timeline seconds after per timeline second before (`23.976 × 1001 / 24000`, 0.999999).
+    pub scale: f64,
+    /// The largest distance any timeline coordinate moved.
+    pub largest_shift: Time,
+    /// Where that was.
+    pub at: String,
 }
 
 impl MigrationReport {
@@ -108,8 +127,30 @@ pub fn exact_from_reference(seconds: f64, reference_fps: f64, rate: FrameRate) -
     let k = round_half_up(frames);
     if (frames - k).abs() <= TOLERANCE_FRAMES {
         rate.frames(k as i64)
+    } else if is_literal(reference_fps, rate) {
+        rescaled(seconds, reference_fps, rate)
     } else {
         float_side_ticks(seconds, reference_fps, rate)
+    }
+}
+
+/// Whether a stored float rate is not exactly the rational it is read as (a literal `23.976`).
+fn is_literal(reference_fps: f64, rate: FrameRate) -> bool {
+    reference_fps != rate.as_f64()
+}
+
+/// Timeline seconds at the stored float rate as the same position in frames at the rational
+/// rate: frame `seconds × reference_fps` (a float) of `rate`, to the nearest tick, kept on the
+/// float's side of a half-frame (see [`float_side_ticks`]).
+fn rescaled(seconds: f64, reference_fps: f64, rate: FrameRate) -> Time {
+    let frames = seconds * reference_fps;
+    let ticks = (frames * rate.frame_ticks_f64()).round();
+    let t = Time::checked_from_ticks(ticks as i64).filter(|_| ticks.is_finite()).unwrap_or(Time::ZERO);
+    let wanted = round_half_up(frames) as i64;
+    match rate.frame_round(t).cmp(&wanted) {
+        std::cmp::Ordering::Greater => t - Time::TICK,
+        std::cmp::Ordering::Less => t + Time::TICK,
+        std::cmp::Ordering::Equal => t,
     }
 }
 
@@ -155,6 +196,8 @@ struct Ctx<'r> {
     fps: f64,
     rate: FrameRate,
     report: &'r mut MigrationReport,
+    /// The stored rate is a literal float: timeline coordinates are rescaled ([`Rescale`]).
+    literal: bool,
 }
 
 impl Ctx<'_> {
@@ -168,7 +211,9 @@ impl Ctx<'_> {
     /// A timeline position: the frame grid, reported when more than the tolerance off it.
     fn timeline(&mut self, seconds: f64, path: &str) -> Time {
         if let Some(k) = self.frame_of(seconds) {
-            return self.rate.frames(k);
+            let t = self.rate.frames(k);
+            self.shifted(seconds, t, path);
+            return t;
         }
         let frames = seconds * self.fps;
         let k = round_half_up(frames);
@@ -176,17 +221,49 @@ impl Ctx<'_> {
         self.report.off_grid.push(OffGrid { path: path.to_owned(), seconds, snapped, grid: "frame", off: frames - k });
         snapped
     }
-    /// An exact position: the frame grid when within float noise of it, else the nearest tick
-    /// (half a tick, 1.8 ns, is the representation's resolution, below the reference's float
-    /// error at a day's length). Source times, sound clip positions, markers.
-    fn exact(&self, seconds: f64) -> Time {
-        match self.frame_of(seconds) {
+    /// An exact timeline coordinate (synced sound positions, sequence markers, marks, fades,
+    /// keyframe times): the frame grid when within float noise of it, else the nearest tick (half
+    /// a tick, 1.8 ns, is the representation's resolution, below the reference's float error at
+    /// a day's length); at a literal rate, the same position in frames ([`Rescale`]).
+    fn timeline_exact(&mut self, seconds: f64, path: &str) -> Time {
+        let t = match self.frame_of(seconds) {
             Some(k) => self.rate.frames(k),
+            None if self.literal => rescaled(seconds, self.fps, self.rate),
             None => float_side_ticks(seconds, self.fps, self.rate),
+        };
+        self.shifted(seconds, t, path);
+        t
+    }
+    /// A source coordinate (an In point, a media or source length, a clip marker): real seconds
+    /// of the file, never rescaled. On the frame grid when within float noise of it, except at a
+    /// literal rate, whose frames are not the file's.
+    fn source(&self, seconds: f64) -> Time {
+        match self.frame_of(seconds) {
+            Some(k) if !self.literal => self.rate.frames(k),
+            _ => float_side_ticks(seconds, self.fps, self.rate),
         }
     }
-    fn source(&self, seconds: f64) -> Time {
-        self.exact(seconds)
+    /// A caption cue time (SRT cues are on a millisecond grid, not the frame grid); rescaled at a
+    /// literal rate like every timeline coordinate.
+    fn caption(&self, seconds: f64) -> Option<Time> {
+        if self.literal { Some(rescaled(seconds, self.fps, self.rate)) } else { Time::from_secs_f64(seconds) }
+    }
+    /// Keep the largest timeline shift of a rescale.
+    fn shifted(&mut self, seconds: f64, t: Time, path: &str) {
+        if !self.literal {
+            return;
+        }
+        let shift = (t.as_secs_f64() - seconds).abs();
+        let rescale = self.report.rescale.get_or_insert_with(|| Rescale {
+            scale: self.fps * self.rate.frame().as_secs_f64(),
+            largest_shift: Time::ZERO,
+            at: String::new(),
+        });
+        let shift = Time::from_secs_f64(shift).unwrap_or(Time::MAX);
+        if shift > rescale.largest_shift {
+            rescale.largest_shift = shift;
+            rescale.at = path.to_owned();
+        }
     }
 }
 
@@ -249,6 +326,11 @@ impl Fields {
         let path = self.at(key);
         self.f64(key).map(|s| ctx.timeline(s, &path))
     }
+    /// An exact timeline coordinate ([`Ctx::timeline_exact`]).
+    fn timeline_exact(&mut self, key: &str, ctx: &mut Ctx) -> Option<Time> {
+        let path = self.at(key);
+        self.f64(key).map(|s| ctx.timeline_exact(s, &path))
+    }
     fn object(&mut self, key: &str) -> Option<Fields> {
         let path = self.at(key);
         self.take_if(key, Value::is_object).map(|v| Fields::new(v, path))
@@ -273,7 +355,7 @@ impl Fields {
 }
 
 /// A retiming clock, taken only when it has its three numbers (otherwise it stays as it was).
-fn clock(fields: &mut Fields, key: &str, ctx: &Ctx) -> Option<Clock> {
+fn clock(fields: &mut Fields, key: &str, ctx: &mut Ctx) -> Option<Clock> {
     let value = fields.map.get(key)?;
     let number = |name: &str| value.get(name).and_then(Value::as_f64);
     let (origin, rate, duration) = (number("origin")?, number("rate")?, number("duration")?);
@@ -281,20 +363,26 @@ fn clock(fields: &mut Fields, key: &str, ctx: &Ctx) -> Option<Clock> {
     for name in ["origin", "rate", "duration"] {
         f.map.shift_remove(name);
     }
-    Some(Clock { origin: ctx.source(origin), rate, duration: ctx.source(duration), extra: f.extra() })
+    let path = f.path.clone();
+    let (origin, duration) = (
+        ctx.timeline_exact(origin, &format!("{path}.origin")),
+        ctx.timeline_exact(duration, &format!("{path}.duration")),
+    );
+    Some(Clock { origin, rate, duration, extra: f.extra() })
 }
 
-fn keyframe(value: Value, ctx: &Ctx, path: String) -> std::result::Result<Keyframe, Value> {
+fn keyframe(value: Value, ctx: &mut Ctx, path: String) -> std::result::Result<Keyframe, Value> {
     let mut f = Fields::new(value.clone(), path);
     let (Some(time), Some(v)) = (f.f64("time"), f.f64("value")) else { return Err(value) };
     let interp = f.string("interp");
     let in_handle = f.typed("inHandle");
     let out_handle = f.typed("outHandle");
     let ease = f.bool("ease");
-    Ok(Keyframe { time: ctx.source(time), value: v, interp, in_handle, out_handle, ease, extra: f.extra() })
+    let time = ctx.timeline_exact(time, &f.at("time"));
+    Ok(Keyframe { time, value: v, interp, in_handle, out_handle, ease, extra: f.extra() })
 }
 
-fn keyframes(fields: &mut Fields, ctx: &Ctx) -> Option<Keyframes> {
+fn keyframes(fields: &mut Fields, ctx: &mut Ctx) -> Option<Keyframes> {
     let path = fields.at("keyframes");
     fields.tried.push("keyframes".into());
     let raw = fields.map.get("keyframes")?.as_object()?.clone();
@@ -311,13 +399,13 @@ fn keyframes(fields: &mut Fields, ctx: &Ctx) -> Option<Keyframes> {
     Some(out)
 }
 
-fn automation(list: Option<Vec<Value>>, ctx: &Ctx) -> Option<Vec<AutomationPoint>> {
+fn automation(list: Option<Vec<Value>>, ctx: &mut Ctx) -> Option<Vec<AutomationPoint>> {
     list?
         .into_iter()
         .map(|point| {
             let mut f = Fields::new(point, "");
             Some(AutomationPoint {
-                time: ctx.source(f.f64("time")?),
+                time: ctx.timeline_exact(f.f64("time")?, "trackMix"),
                 value: f.f64("value")?,
                 ease: f.bool("ease"),
                 extra: f.extra(),
@@ -326,7 +414,7 @@ fn automation(list: Option<Vec<Value>>, ctx: &Ctx) -> Option<Vec<AutomationPoint
         .collect()
 }
 
-fn track_mix(value: Value, ctx: &Ctx) -> TrackMix {
+fn track_mix(value: Value, ctx: &mut Ctx) -> TrackMix {
     let mut f = Fields::new(value, "trackMix");
     let keyframes = f.object("keyframes").map(|mut k| {
         let volume = k.array("volume");
@@ -369,15 +457,14 @@ fn markers(list: Vec<Value>, ctx: &mut Ctx, path: &str, timeline: bool) -> Vec<M
             let mut m = Fields::new(m, format!("{path}[{i}]"));
             // Sequence markers are labels, not edit points: on the frame grid when the reference put
             // them there, otherwise kept exact (Premiere markers at whole seconds at 29.97).
-            let _ = timeline;
-            let time = m.source_time("time", ctx);
+            let time = if timeline { m.timeline_exact("time", ctx) } else { m.source_time("time", ctx) };
             Marker {
                 id: m.string("id").map(Into::into),
                 name: m.string("name").unwrap_or_default(),
                 time: time.unwrap_or(Time::ZERO),
                 color: m.string("color"),
                 note: m.string("note"),
-                duration: m.source_time("duration", ctx),
+                duration: if timeline { m.timeline_exact("duration", ctx) } else { m.source_time("duration", ctx) },
                 extra: m.extra(),
             }
         })
@@ -409,9 +496,9 @@ fn markers_value(markers: &[Marker], out: &Out, timeline: bool) -> Value {
 /// Tracks are whole numbers: 1 to 64 for picture and titles, -1 to -64 for sound. The reference
 /// only checks that a track is a finite number (a listed divergence: Splice refuses the rest).
 fn check_track(id: &str, kind: &ClipKind, track: f64) -> Result<()> {
+    const MAX: u16 = crate::schema::MAX_TRACKS_PER_KIND;
     let audio = *kind == ClipKind::Audio;
-    let ok =
-        track.fract() == 0.0 && if audio { (-64.0..=-1.0).contains(&track) } else { (1.0..=64.0).contains(&track) };
+    let ok = track.fract() == 0.0 && (1.0..=MAX as f64).contains(&if audio { -track } else { track });
     if ok {
         return Ok(());
     }
@@ -421,7 +508,7 @@ fn check_track(id: &str, kind: &ClipKind, track: f64) -> Result<()> {
         format!(
             "Clip {id} is on track {shown}; {} tracks are whole numbers from {}.",
             if audio { "sound" } else { "picture and title" },
-            if audio { "-1 to -64" } else { "1 to 64" }
+            if audio { format!("-1 to -{MAX}") } else { format!("1 to {MAX}") }
         ),
     )
     .at_clip(id)
@@ -444,8 +531,8 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
     let (start, duration) = if audio {
         let start_s = f.f64("start").ok_or_else(bad)?;
         let length_s = f.f64("duration").ok_or_else(bad)?;
-        let start = ctx.exact(start_s);
-        let end = ctx.exact(start_s + length_s);
+        let start = ctx.timeline_exact(start_s, &f.at("start"));
+        let end = ctx.timeline_exact(start_s + length_s, &f.at("duration"));
         (start, end - start)
     } else {
         (f.timeline_time("start", ctx).ok_or_else(bad)?, f.timeline_time("duration", ctx).ok_or_else(bad)?)
@@ -479,14 +566,14 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
         opacity: f.f64("opacity"),
         transform: f.typed("transform"),
         transition: f.string("transition").map(|t| Transition::parse(&t)),
-        transition_duration: f.source_time("transitionDuration", ctx),
-        transition_before: f.source_time("transitionBefore", ctx),
+        transition_duration: f.timeline_exact("transitionDuration", ctx),
+        transition_before: f.timeline_exact("transitionBefore", ctx),
         transition_match_name: f.string("transitionMatchName"),
         transition_clock,
         picture_dip,
         fade_clock,
-        fade_in: f.source_time("fadeIn", ctx),
-        fade_out: f.source_time("fadeOut", ctx),
+        fade_in: f.timeline_exact("fadeIn", ctx),
+        fade_out: f.timeline_exact("fadeOut", ctx),
         audio_transition: f.string("audioTransition").map(|t| AudioTransition::parse(&t)),
         link_group: f.string("linkGroup").map(Into::into),
         enabled: f.bool("enabled"),
@@ -510,7 +597,7 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
         id: id.into(),
         kind,
         // `check_track` above refused anything outside 1..64 (picture) or -1..-64 (sound).
-        track: TrackRef::from_signed(track_value as i64).expect("a track 1-64: checked above"),
+        track: TrackRef::from_signed(track_value as i64).expect("a track that exists: checked above"),
         start,
         duration,
         source_in,
@@ -643,7 +730,8 @@ fn project_value(
     };
     let width = dims("width", &mut f)?;
     let height = dims("height", &mut f)?;
-    let mut ctx = Ctx { fps, rate, report };
+    let literal = rate_override.is_none() && is_literal(fps, rate);
+    let mut ctx = Ctx { fps, rate, report, literal };
     let prefix = if path.is_empty() { String::new() } else { format!("{path}.") };
     let name = f.string("name").ok_or_else(bad)?;
     let media_values = f.array("media").ok_or_else(bad)?;
@@ -659,12 +747,12 @@ fn project_value(
     let track_state: Option<BTreeMap<String, TrackState>> = f.typed("trackState");
     let track_mix = f
         .object("trackMix")
-        .map(|m| m.extra().into_iter().map(|(k, v)| (k, track_mix(v, &ctx))).collect::<BTreeMap<_, _>>());
+        .map(|m| m.extra().into_iter().map(|(k, v)| (k, track_mix(v, &mut ctx))).collect::<BTreeMap<_, _>>());
     let marks = f.object("marks").map(|mut m| Marks {
         // Marks are on the frame grid except a mark set from a sound clip between frames
         // (`markClip` takes the clip's start as it is): kept exact.
-        mark_in: m.source_time("in", &ctx),
-        mark_out: m.source_time("out", &ctx),
+        mark_in: m.timeline_exact("in", &mut ctx),
+        mark_out: m.timeline_exact("out", &mut ctx),
         extra: m.extra(),
     });
     let markers = f.array("markers").map(|list| markers(list, &mut ctx, &format!("{prefix}markers"), true));
@@ -675,8 +763,8 @@ fn project_value(
                 Caption {
                     id: c.string("id"),
                     text: c.string("text").unwrap_or_default(),
-                    start: c.f64("start").and_then(Time::from_secs_f64).unwrap_or(Time::ZERO),
-                    duration: c.f64("duration").and_then(Time::from_secs_f64).unwrap_or(Time::ZERO),
+                    start: c.f64("start").and_then(|t| ctx.caption(t)).unwrap_or(Time::ZERO),
+                    duration: c.f64("duration").and_then(|t| ctx.caption(t)).unwrap_or(Time::ZERO),
                     extra: c.extra(),
                 }
             })
@@ -705,7 +793,7 @@ fn project_value(
         duration: None,
         extra: Map::new(),
     };
-    project.duration = f.f64("duration").map(|d| ctx.source(d));
+    project.duration = f.f64("duration").map(|d| ctx.timeline_exact(d, "duration"));
     if let Some(version) = f.map.shift_remove("schemaVersion") {
         ctx.report.notes.push(format!(
             "{path}schemaVersion {version} was ignored: this file has the reference shape, so it was read as a reference project."
@@ -1171,21 +1259,12 @@ fn upgrade_step(value: &mut Value, from: u32) -> Result<()> {
     match from {
         // v1 → v2: the tick grew from 1/70,560,000 s to 1/282,240,000 s (times are stored as
         // exact rationals, so none changes), and the model keeps one rate: the float `fps` beside
-        // `frameRate` goes, in nested sequences too.
+        // `frameRate` goes.
         1 => {
-            fn drop_fps(v: &mut Value) {
-                if let Some(o) = v.as_object_mut() {
-                    o.shift_remove("fps");
-                    if let Some(Value::Array(media)) = o.get_mut("media") {
-                        for item in media {
-                            if let Some(nested) = item.get_mut("nestedProject") {
-                                drop_fps(nested);
-                            }
-                        }
-                    }
-                }
+            // This level only: each nested sequence is upgraded from its own version.
+            if let Some(o) = value.as_object_mut() {
+                o.shift_remove("fps");
             }
-            drop_fps(value);
             Ok(())
         }
         other => fail(Code::Unreadable, format!("There is no upgrade from project format {other}.")),
@@ -1200,14 +1279,7 @@ pub fn validate_native(project: &Project) -> Result<()> {
     crate::validate::project(&export_reference(project))?;
     let rate = project.frame_rate;
     for clip in &project.clips {
-        check_track(&clip.id, &clip.kind, f64::from(clip.track.signed()))?;
-        if clip.kind != ClipKind::Audio && !(rate.is_on_grid(clip.start) && rate.is_on_grid(clip.duration)) {
-            return Err(ModelError::new(
-                Code::OffGrid,
-                format!("Clip {} is not on the {rate} fps frame grid ({} + {} s).", clip.id, clip.start, clip.duration),
-            )
-            .at_clip(&clip.id));
-        }
+        check_native_clip(rate, clip)?;
     }
     let mut lanes: std::collections::HashMap<Lane, Vec<&Clip>> = std::collections::HashMap::new();
     for clip in &project.clips {
@@ -1239,24 +1311,54 @@ pub fn validate_native(project: &Project) -> Result<()> {
     Ok(())
 }
 
+/// The rules a native project adds to `validateProject` for one clip: its track exists and
+/// suits its kind, and pictures and titles sit on the frame grid. The edit gate checks every
+/// clip an edit changed with it; [`validate_native`] every clip.
+pub(crate) fn check_native_clip(rate: FrameRate, clip: &Clip) -> Result<()> {
+    check_track(&clip.id, &clip.kind, f64::from(clip.track.signed()))?;
+    if clip.kind != ClipKind::Audio && !(rate.is_on_grid(clip.start) && rate.is_on_grid(clip.duration)) {
+        return Err(ModelError::new(
+            Code::OffGrid,
+            format!("Clip {} is not on the {rate} fps frame grid ({} + {} s).", clip.id, clip.start, clip.duration),
+        )
+        .at_clip(&clip.id));
+    }
+    Ok(())
+}
+
 /// Open a project in the native format: check its version, upgrade it through the migration
 /// chain, read it, and validate it ([`validate_native`]).
 pub fn open_native(text: &str) -> Result<Project> {
     let mut value: Value = serde_json::from_str(text).map_err(|e| ModelError::new(Code::Unreadable, e.to_string()))?;
-    let version = match value.get("schemaVersion") {
-        None => return fail(Code::Unreadable, "Not a native Splice project (no schemaVersion)."),
-        Some(v) => v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| {
-            ModelError::new(Code::Unreadable, format!("schemaVersion {v} is not a project format number."))
+    if value.get("schemaVersion").is_none() {
+        return fail(Code::Unreadable, "Not a native Splice project (no schemaVersion).");
+    }
+    upgrade_project(&mut value, "", None)?;
+    let project: Project =
+        serde_json::from_value(value).map_err(|e| ModelError::new(Code::Unreadable, e.to_string()))?;
+    validate_native(&project)?;
+    Ok(project)
+}
+
+/// Check one project's format version (the root's, or a nested sequence's: each carries its
+/// own; a nested one without inherits its parent's), upgrade it through the chain, then its
+/// nested sequences, and name a clip whose track does not exist.
+fn upgrade_project(value: &mut Value, path: &str, inherited: Option<u32>) -> Result<()> {
+    let version = match (value.get("schemaVersion"), inherited) {
+        (None, Some(v)) => v,
+        (None, None) => return fail(Code::Unreadable, "Not a native Splice project (no schemaVersion)."),
+        (Some(v), _) => v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| {
+            ModelError::new(Code::Unreadable, format!("{path}schemaVersion {v} is not a project format number."))
         })?,
     };
     if version == 0 {
-        return fail(Code::Unreadable, "schemaVersion 0 is not a project format (formats start at 1).");
+        return fail(Code::Unreadable, format!("{path}schemaVersion 0 is not a project format (formats start at 1)."));
     }
     if version > SCHEMA_VERSION {
-        return fail(Code::Unreadable, format!("This project was saved by a newer Splice (format {version})."));
+        return fail(Code::Unreadable, format!("{path}This project was saved by a newer Splice (format {version})."));
     }
     for from in version..SCHEMA_VERSION {
-        upgrade_step(&mut value, from)?;
+        upgrade_step(value, from)?;
     }
     value["schemaVersion"] = Value::from(SCHEMA_VERSION);
     // A track that does not exist cannot be read into a `TrackRef`; say which clip has it.
@@ -1270,10 +1372,15 @@ pub fn open_native(text: &str) -> Result<Project> {
         let id = c.get("id").and_then(Value::as_str).map_or_else(|| i.to_string(), str::to_owned);
         check_track(&id, &kind, track)?;
     }
-    let project: Project =
-        serde_json::from_value(value).map_err(|e| ModelError::new(Code::Unreadable, e.to_string()))?;
-    validate_native(&project)?;
-    Ok(project)
+    if let Some(Value::Array(media)) = value.get_mut("media") {
+        for (i, item) in media.iter_mut().enumerate() {
+            let id = item.get("id").and_then(Value::as_str).map_or_else(|| i.to_string(), str::to_owned);
+            if let Some(nested) = item.get_mut("nestedProject").filter(|n| n.is_object()) {
+                upgrade_project(nested, &format!("{path}media[{id}].nestedProject: "), Some(version))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Open either format: a native project (with `schemaVersion`) as is, a reference project by

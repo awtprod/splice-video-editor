@@ -114,7 +114,9 @@ pub fn to_fixed(x: f64, digits: u32) -> String {
     };
     let whole = n / scale;
     let rest = n % scale;
-    let sign = if negative && n != 0 { "-" } else { "" };
+    // JavaScript keeps the sign of a negative number that rounds to zero: (-0.001).toFixed(2) is
+    // "-0.00". Negative zero is not `< 0`, so (-0).toFixed(2) is "0.00".
+    let sign = if negative { "-" } else { "" };
     if digits == 0 {
         format!("{sign}{whole}")
     } else {
@@ -151,10 +153,16 @@ mod tests {
             (20.0 * 8f64.log10(), "18.06"),
             (7200.0, "7200.00"),
             (-0.125, "-0.13"),
+            (-0.001, "-0.00"),
+            (-0.004, "-0.00"),
+            (-0.005, "-0.01"),
+            (-0.0, "0.00"),
             (0.0, "0.00"),
             (12_345_678_901_234_567.0, "12345678901234568.00"),
         ] {
             assert_eq!(to_fixed(x, 2), text, "{x}");
         }
+        assert_eq!(fixed2_text(-0.001), "0");
+        assert_eq!(fixed2_text(-0.125), "-0.13");
     }
 }

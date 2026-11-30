@@ -94,6 +94,23 @@ fn in_range(ticks: i128) -> Option<Time> {
     (-(LIMIT as i128)..=LIMIT as i128).contains(&ticks).then_some(Time(ticks as i64))
 }
 
+/// A whole-valued tick count as a time, when within `MIN..=MAX` exactly. `LIMIT as f64` rounds up
+/// to 2^61, which is the f64 nearest `MAX` (and `MIN`): it maps to `MAX` (`MIN`); anything
+/// beyond it, NaN and infinities are `None`. Every other accepted value is below 2^61 in
+/// magnitude, so it converts exactly and cannot exceed `LIMIT`.
+fn rounded_to_time(ticks: f64) -> Option<Time> {
+    let edge = LIMIT as f64;
+    if !ticks.is_finite() || ticks.abs() > edge {
+        None
+    } else if ticks == edge {
+        Some(Time(LIMIT))
+    } else if ticks == -edge {
+        Some(Time(-LIMIT))
+    } else {
+        Some(Time(ticks as i64))
+    }
+}
+
 impl Time {
     /// Zero seconds.
     pub const ZERO: Time = Time(0);
@@ -130,7 +147,15 @@ impl Time {
     }
     /// About `n` microseconds: `n × 282.24` ticks rounded down (for tolerances).
     pub const fn from_micros_approx(n: i64) -> Time {
-        Time::from_ticks(n * (TICKS_PER_SECOND / 1_000) / 1_000)
+        // Multiply in i128 (an i64 product can overflow), then saturate.
+        let ticks = n as i128 * (TICKS_PER_SECOND / 1_000) as i128 / 1_000;
+        if ticks > LIMIT as i128 {
+            Time(LIMIT)
+        } else if ticks < -(LIMIT as i128) {
+            Time(-LIMIT)
+        } else {
+            Time(ticks as i64)
+        }
     }
     /// `num/den` seconds when that is a whole number of ticks in range, else `None`.
     pub fn from_ratio(num: i64, den: i64) -> Option<Time> {
@@ -157,11 +182,7 @@ impl Time {
         if !seconds.is_finite() {
             return None;
         }
-        let ticks = (seconds * TICKS_PER_SECOND as f64).round();
-        if ticks.abs() > LIMIT as f64 {
-            return None;
-        }
-        Some(Time(ticks as i64))
+        rounded_to_time((seconds * TICKS_PER_SECOND as f64).round())
     }
     /// The time as float seconds (exact to about 1e-15 relative).
     pub fn as_secs_f64(self) -> f64 {
@@ -177,11 +198,7 @@ impl Time {
     /// The time scaled by a float factor (a clip speed), rounded to the nearest tick. NaN or
     /// infinite factors, and results out of range, are errors.
     pub fn mul_f64(self, factor: f64) -> Result<Time, TimeError> {
-        let ticks = (self.0 as f64 * factor).round();
-        if !ticks.is_finite() || ticks.abs() > LIMIT as f64 {
-            return Err(TimeError);
-        }
-        Ok(Time(ticks as i64))
+        rounded_to_time((self.0 as f64 * factor).round()).ok_or(TimeError)
     }
     /// The time divided by a float factor (a clip speed), rounded to the nearest tick. Zero, NaN
     /// or infinite factors, and results out of range, are errors.
@@ -189,8 +206,7 @@ impl Time {
         if factor == 0.0 || !factor.is_finite() {
             return Err(TimeError);
         }
-        let ticks = (self.0 as f64 / factor).round();
-        if !ticks.is_finite() || ticks.abs() > LIMIT as f64 { Err(TimeError) } else { Ok(Time(ticks as i64)) }
+        rounded_to_time((self.0 as f64 / factor).round()).ok_or(TimeError)
     }
     /// Multiply by an integer (saturated).
     pub const fn mul_int(self, factor: i64) -> Time {
@@ -417,6 +433,10 @@ impl FrameRate {
     pub fn is_tick_exact(self) -> bool {
         (TICKS_PER_SECOND as i128 * self.den as i128) % self.num as i128 == 0
     }
+    /// Ticks per frame, as a float (exact for every standard rate).
+    pub fn frame_ticks_f64(self) -> f64 {
+        TICKS_PER_SECOND as f64 * self.den as f64 / self.num as f64
+    }
     /// The duration of one frame.
     pub fn frame(self) -> Time {
         self.frames(1)
@@ -559,6 +579,30 @@ mod tests {
             0,
             "-0.5 frame rounds up, as Math.round"
         );
+    }
+
+    #[test]
+    fn float_results_stay_within_bounds() {
+        assert_eq!(Time::MAX.mul_f64(1.0), Ok(Time::MAX));
+        assert_eq!(Time::MIN.mul_f64(1.0), Ok(Time::MIN));
+        assert_eq!(Time::MAX.div_f64(1.0), Ok(Time::MAX));
+        assert_eq!(Time::MAX.mul_f64(1.0 + f64::EPSILON), Err(TimeError));
+        assert_eq!(Time::MIN.mul_f64(1.0 + f64::EPSILON), Err(TimeError));
+        assert_eq!(Time::MAX.div_f64(1.0 - f64::EPSILON), Err(TimeError));
+        assert_eq!(Time::from_secs_f64(Time::MAX.as_secs_f64()), Some(Time::MAX));
+        assert_eq!(Time::from_secs_f64(Time::MAX.as_secs_f64() * (1.0 + f64::EPSILON)), None);
+        for t in [Time::MAX.mul_f64(0.999_999_999), Time::MIN.mul_f64(0.999_999_999)] {
+            let t = t.unwrap();
+            assert!(Time::MIN <= t && t <= Time::MAX);
+        }
+    }
+
+    #[test]
+    fn micros_saturate() {
+        assert_eq!(Time::from_micros_approx(i64::MAX), Time::MAX);
+        assert_eq!(Time::from_micros_approx(i64::MIN), Time::MIN);
+        assert_eq!(Time::from_micros_approx(1_000_000), Time::from_secs(1));
+        assert_eq!(Time::from_micros_approx(-1_000_000), Time::from_secs(-1));
     }
 
     #[test]

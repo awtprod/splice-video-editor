@@ -126,6 +126,9 @@ codes! {
     TransitionHandles = "edit.transition-handles",
     /// The source cannot supply the requested range.
     BeyondSource = "edit.beyond-source",
+    /// An edit would make a clip shorter than one timeline frame, or lengthen a clip that is
+    /// already shorter against the drag (the reference lengthens it).
+    MinimumLength = "edit.minimum-length",
     /// The arguments of an edit are invalid (a track, a mode, a time).
     InvalidArgument = "edit.argument",
     /// The edit cannot be made as asked (and the reference says why).
