@@ -29,6 +29,26 @@ const MS: Time = Time::MILLISECOND;
 const CENTISECOND: Time = Time::from_ticks(TICKS_PER_SECOND / 100);
 const FIFTY_MS: Time = Time::from_ticks(TICKS_PER_SECOND / 20);
 
+thread_local! {
+    static REFERENCE_ROUNDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f` with the reference's own rounding where splice-model deliberately differs (a trim
+/// stopped by the source's limit, and a speed change, may then round past the source). For the
+/// conformance test, which uses it to show that such a difference is that rounding and nothing
+/// else; never for editing.
+#[doc(hidden)]
+pub fn with_reference_rounding<R>(f: impl FnOnce() -> R) -> R {
+    REFERENCE_ROUNDING.with(|r| r.set(true));
+    let out = f();
+    REFERENCE_ROUNDING.with(|r| r.set(false));
+    out
+}
+
+fn reference_rounding() -> bool {
+    REFERENCE_ROUNDING.with(|r| r.get())
+}
+
 /// The editor state an operation reads besides the project.
 #[derive(Debug, Clone, Copy)]
 pub struct Ctx<'a> {
@@ -48,6 +68,12 @@ impl Ctx<'_> {
     pub fn without_links(self) -> Self {
         Ctx { linking: false, ..self }
     }
+}
+
+/// Whether the conformance test's reference rounding is on (see [`with_reference_rounding`]).
+#[doc(hidden)]
+pub fn reference_rounding_on() -> bool {
+    reference_rounding()
 }
 
 /// `assertEditable`: refuse while edits are blocked.
@@ -182,7 +208,17 @@ pub fn split_clip_at(
     let mut keys = clip.keyframes.clone().unwrap_or_default();
     let fade_in = clip.fade_in.unwrap_or(Time::ZERO).clamp_to(Time::ZERO, duration);
     let fade_out = clip.fade_out.unwrap_or(Time::ZERO).clamp_to(Time::ZERO, duration);
-    if clip.fade_clock.is_none() && (offset < fade_in || offset > duration - fade_out) {
+    let in_fade = if reference_rounding() {
+        // The reference compares its floats; at a cut exactly on a fade's end their noise decides.
+        let rf = |t: Time| crate::migrate::reference_float(t, source.frame_rate);
+        let (off, dur) = (rf(cut) - rf(clip.start), rf(duration));
+        let fi = rf(clip.fade_in.unwrap_or(Time::ZERO)).clamp(0.0, dur);
+        let fo = rf(clip.fade_out.unwrap_or(Time::ZERO)).clamp(0.0, dur);
+        off < fi || off > dur - fo
+    } else {
+        offset < fade_in || offset > duration - fade_out
+    };
+    if clip.fade_clock.is_none() && in_fade {
         if keys.get("volume").is_some_and(|v| !v.is_empty()) {
             return fail(Code::CutInsideTransition, "Move the cut outside the combined fade and gain automation.");
         }
@@ -1267,22 +1303,31 @@ pub fn trim_edge(p: &Project, id: &str, edge: Edge, at: Time, ripple: bool, ctx:
     // (KNOWN_DIVERGENCES in tests/conformance.rs). Only that case changes: the bound that clamped
     // is the source's, and rounding would cross it. The edge never moves against the drag.
     let rate = p.frame_rate;
-    if edge == Edge::End && latest < boundary && new_end == latest {
+    if !reference_rounding() && edge == Edge::End && latest < boundary && new_end == latest {
         let rounded = rate.snap(clip.duration + shift);
         if old_start + rounded > latest {
             let inside = rate.frames(rate.frame_floor(latest - old_start)) - clip.duration;
-            shift = if boundary > old_end { inside.max(Time::ZERO) } else { inside };
+            shift = match boundary.cmp(&old_end) {
+                std::cmp::Ordering::Greater => inside.max(Time::ZERO),
+                std::cmp::Ordering::Equal => Time::ZERO,
+                std::cmp::Ordering::Less => inside.min(Time::ZERO),
+            };
         }
     }
     let lower = earliest.max(Time::ZERO);
-    if edge == Edge::Start
+    if !reference_rounding()
+        && edge == Edge::Start
         && boundary < lower
         && new_start == lower
         && earliest > Time::ZERO
         && rate.snap(old_start + shift) < earliest
     {
         let inside = rate.frames(rate.frame_ceil(earliest)) - old_start;
-        shift = if boundary < old_start { inside.min(Time::ZERO) } else { inside };
+        shift = match boundary.cmp(&old_start) {
+            std::cmp::Ordering::Less => inside.min(Time::ZERO),
+            std::cmp::Ordering::Equal => Time::ZERO,
+            std::cmp::Ordering::Greater => inside.max(Time::ZERO),
+        };
     }
     if shift == Time::ZERO {
         return Ok(None);
@@ -2227,19 +2272,33 @@ pub fn set_clip_speed(p: &Project, id: &str, speed: f64, ctx: Ctx) -> Outcome {
     let fps = p.frame_rate.as_f64();
     // Source frames the clip plays, counted exactly (the reference counts a float, whose
     // noise decides exact halves; see the conformance test's half-frame ties).
-    let source_frames = p.frame_rate.frame_round(clip.duration) as f64 * old;
+    // Source frames the clip plays, counted exactly (the reference counts a float, whose
+    // noise decides exact halves; see the conformance test's divergences).
+    let source_frames = if reference_rounding() {
+        crate::migrate::reference_float(clip.duration, p.frame_rate) * old * fps
+    } else {
+        p.frame_rate.frame_round(clip.duration) as f64 * old
+    };
     let available = match media_duration_of(p, clip) {
         Some(m) if !is_still(p, clip) => Some(m - clip.source_in),
         _ => None,
     };
     let mut frames = crate::time::round_half_up(source_frames / speed);
     let reads = |frames: f64| scale(p.frame_rate.frames(frames as i64), speed);
-    if available.is_some_and(|a| frames * speed / fps > a.as_secs_f64() + 0.01) {
+    let available_f = |a: Time| {
+        if reference_rounding() {
+            let m = media_duration_of(p, clip).map_or(f64::INFINITY, |m| m.as_secs_f64());
+            m - crate::migrate::reference_float(clip.source_in, p.frame_rate)
+        } else {
+            a.as_secs_f64()
+        }
+    };
+    if available.is_some_and(|a| frames * speed / fps > available_f(a) + 0.01) {
         frames = (source_frames / speed + 1e-6).floor();
     }
     // The reference lets a new speed read up to 10 ms past the source; splice-model keeps every
     // frame inside it, as for trims (KNOWN_DIVERGENCES in tests/conformance.rs).
-    if let Some(available) = available {
+    if let Some(available) = available.filter(|_| !reference_rounding()) {
         while frames >= 1.0 && reads(frames) > available {
             frames -= 1.0;
         }

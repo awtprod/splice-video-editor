@@ -48,11 +48,16 @@ const CAMERAS = [['ridge', 'The Ridge'], ['valley', 'Into the Valley'], ['forest
 // A timeline on the frame grid: linked camera picture/sound pairs on V1/A1 (some with J/L
 // offsets), loose shots on V2 (some with embedded sound, some disabled), titles on V3, music on
 // A2, markers, transitions with handles, track locks, and at 25 fps a multicam clip.
+// The profile being recorded: 'base', or 'edge' (an edge-weighted generator and operation mix
+// added in review: clips ending on their source's last whole frame, off-grid media lengths,
+// sub-frame synced sound, more locks, J/L cuts and markers, trims to the source's limits).
+let EDGE = false;
+
 function generate(seed, fps) {
   const r = rng(seed * 7919 + 17);
   const f = n => n / fps;
   const media = CAMERAS.map(([id, name]) => ({id, name, src: `assets/${id}.mp4`, thumb: `assets/${id}.jpg`, type: 'video',
-    duration: 20, audioChannels: 2, fps}));
+    duration: EDGE && r.chance(.5) ? Math.round((15 + r() * 7) * 1000) / 1000 : 20, audioChannels: 2, fps}));
   media.push({id: 'score', name: 'Ambient score', src: 'assets/score.wav', type: 'audio', duration: 32, audioChannels: 2});
   media.push({id: 'still', name: 'Card', src: 'assets/ridge.jpg', type: 'video', duration: 0, still: true});
   media.push({id: 'sub', name: 'Ridge subclip', src: 'assets/ridge.mp4', type: 'video', duration: 6, audioChannels: 2,
@@ -62,16 +67,21 @@ function generate(seed, fps) {
   let t = 0;
   const shots = r.int(5, 9);
   for (let i = 0; i < shots; i++) {
-    const m = media[i % 4], length = r.int(Math.round(fps), Math.round(4 * fps)), first = r.int(Math.round(fps), Math.round(10 * fps));
+    const m = media[i % 4], length = r.int(Math.round(fps), Math.round(4 * fps));
+    let first = r.int(Math.round(fps), Math.round((EDGE ? 6 : 10) * fps));
+    // EDGE: a third of the shots end exactly at the last whole frame of their source, some start at 0.
+    if (EDGE && r.chance(.33)) first = Math.floor(m.duration * fps + 1e-9) - length;
+    else if (EDGE && r.chance(.2)) first = 0;
     const base = {mediaId: m.id, start: f(t), duration: f(length), in: f(first), title: '', volume: 100, transition: 'none', linkGroup: 'g' + i};
     const picture = {...base, id: 'v' + i, type: 'video', track: 1, color: color(), embeddedAudio: false};
-    if (i && r.chance(.3)) Object.assign(picture, {transition: r.pick(['dissolve', 'wipe']), transitionDuration: f(r.int(4, 12)),
+    if (i && r.chance(EDGE ? .45 : .3)) Object.assign(picture, {transition: r.pick(['dissolve', 'wipe']), transitionDuration: f(r.int(4, 12)),
       transitionBefore: f(r.int(0, 3))});
     if (r.chance(.15)) picture.colorLabel = r.pick(['blue', 'green']);
     if (r.chance(.15)) picture.keyframes = {opacity: [{time: 0, value: 100}, {time: f(Math.max(1, length - 1)), value: r.int(0, 100)}]};
     clips.push(picture);
     const sound = {...base, id: 'a' + i, type: 'audio', track: -1};
-    if (r.chance(.2)) { const j = r.int(1, Math.min(6, length - 1)); sound.start = f(t + j); sound.duration = f(length - j); sound.in = f(first + j); }
+    if (r.chance(EDGE ? .4 : .2)) { const j = r.int(1, Math.min(6, length - 1)); sound.start = f(t + j); sound.duration = f(length - j); sound.in = f(first + j); }
+    else if (EDGE && r.chance(.25)) { const j = r.int(1, Math.min(6, length - 1)); sound.duration = f(length - j); }
     if (r.chance(.2)) { sound.fadeIn = f(r.int(2, 8)); }
     clips.push(sound);
     t += length + (r.chance(.25) ? r.int(1, Math.round(fps)) : 0);
@@ -96,20 +106,24 @@ function generate(seed, fps) {
   for (let i = 0; i < r.int(1, 3); i++) clips.push({id: 's' + i, mediaId: 'score', type: 'audio', track: -2, start: f(i * Math.round(9 * fps)),
     duration: f(Math.round(6 * fps)), in: f(r.int(0, Math.round(10 * fps))), volume: 80, transition: 'none'});
   const COLORS = ['green', 'red', 'purple', 'orange', 'yellow', 'white', 'blue', 'cyan'];
-  const markers = Array.from({length: r.int(0, 4)}, (_, i) => {
+  // EDGE: synced sound between frames (sample offsets) on A3.
+  if (EDGE) for (let i = 0; i < r.int(0, 2); i++) clips.push({id: 'x' + i, mediaId: 'score', type: 'audio', track: -3,
+    start: f(i * Math.round(7 * fps) + 3) + r.int(1, 700) / 48000, duration: f(Math.round(3 * fps)), in: r.int(0, 48000 * 5) / 48000, volume: 90, transition: 'none'});
+  const markers = Array.from({length: EDGE ? r.int(1, 7) : r.int(0, 4)}, (_, i) => {
     const marker = {id: 'm' + i, name: 'Marker ' + (i + 1), time: f(r.int(0, t))};
     if (r.chance(.6)) marker.color = r.pick(COLORS);
     if (r.chance(.3)) marker.note = 'Note ' + i;
     if (r.chance(.3)) marker.duration = f(r.int(1, 48));
     return marker;
   });
-  for (const clip of clips) if (clip.type !== 'title' && r.chance(.15))
+  for (const clip of clips) if (clip.type !== 'title' && r.chance(EDGE ? .3 : .15))
     clip.markers = [{id: 'c' + clip.id, name: 'Beat', time: clip.in + f(r.int(0, 10)), color: 'blue', ...(r.chance(.3) ? {duration: f(r.int(1, 12))} : {})}];
   const project = {name: 'Trace ' + seed, width: 1920, height: 1080, fps, media, clips, markers, trackCounts: {video: 4, audio: 3}};
   if (Math.abs(fps - 30000 / 1001) < .001) { project.dropFrame = true; project.startTimecode = 107892; }
+  else if (Math.abs(fps - 60000 / 1001) < .001) { project.dropFrame = r.chance(.8); project.startTimecode = project.dropFrame ? 215784 : 216000; }
   else project.startTimecode = Math.round(fps) * 3600;
-  if (r.chance(.25)) project.trackState = {[r.pick(['video:2', 'audio:-2', 'video:3'])]: {locked: true, syncLocked: true}};
-  if (r.chance(.25)) project.trackState = {...(project.trackState || {}), 'audio:-2': {locked: false, syncLocked: false}};
+  if (r.chance(EDGE ? .45 : .25)) project.trackState = {[r.pick(EDGE ? ['video:2', 'audio:-2', 'video:3', 'audio:-1', 'video:1'] : ['video:2', 'audio:-2', 'video:3'])]: {locked: true, syncLocked: true}};
+  if (r.chance(EDGE ? .45 : .25)) project.trackState = {...(project.trackState || {}), [EDGE ? r.pick(['audio:-2', 'audio:-3', 'video:2']) : 'audio:-2']: {locked: false, syncLocked: false}};
   return project;
 }
 
@@ -264,12 +278,16 @@ const OPS = ['split', 'addEditAll', 'deleteClips', 'rippleDelete', 'liftRange', 
   'addMarker', 'removeMarker', 'addTransition', 'setClipSpeed', 'reverse', 'transitionLength', 'undo', 'redo', 'invalid',
   'addClipMarker', 'updateMarker', 'defaultTransition', 'transitionTiming', 'trimMode', 'blocked'];
 
+const WEIGHTED = [...OPS, 'trimMode', 'trimMode', 'trimMode', 'trimMode', 'trimEnd', 'trimEnd', 'trimStart', 'jlTrim', 'jlTrim', 'rippleTrim',
+  'slipClip', 'slipClip', 'rollEdit', 'rollEdit', 'setClipSpeed', 'defaultTransition', 'defaultTransition', 'transitionTiming', 'lock', 'syncLock',
+  'addMarker', 'updateMarker', 'addClipMarker', 'split', 'splitEnd', 'splitEnd', 'trimToSource', 'trimToSource', 'trimToSource', 'reverse', 'moveTrack', 'nudge'];
+
 function randomOp(r, p) {
   const fps = p.fps, frame = 1 / fps, clips = p.clips;
   const any = () => r.pick(clips);
   const end = Math.max(0, ...clips.map(c => c.start + c.duration));
   const time = Math.round(r() * (end + 1) * fps) / fps;
-  const kind = r.pick(OPS);
+  const kind = r.pick(EDGE ? WEIGHTED : OPS);
   const state = {time, selected: clips.length && r.chance(.8) ? any().id : null, linked: r.chance(.85)};
   const id = () => (clips.length ? any().id : 'missing');
   const nextTo = a => clips.find(b => b.id !== a.id && b.type === a.type && b.track === a.track && Math.abs(a.start + a.duration - b.start) < .02);
@@ -360,7 +378,15 @@ function randomOp(r, p) {
       return {op: 'trimEdge', args: {id: c.id, edge: out ? 'end' : 'start', at: (out ? c.start + c.duration : c.start) + step, ripple: r.chance(.5)}, state};
     }
     case 'blocked': return {...randomOp(r, p), state: {...state, block: 'Splice\'s engine has stopped. Restart Splice to keep editing.'}};
-    case 'setClipSpeed': return {op: 'setClipSpeed', args: {id: id(), speed: r.pick([.5, 2, 1, 3, .25, 20])}, state};
+    case 'setClipSpeed': return {op: 'setClipSpeed', args: {id: id(), speed: r.pick(EDGE ? [.5, 2, 1, 3, .25, 20, 1.5, .75, 1.001, .999, 0.37, 16, .1] : [.5, 2, 1, 3, .25, 20])}, state};
+    case 'splitEnd': { const c = any(); if (!c) return null; return {op: 'split', state: {...state, selected: c.id, time: c.start + c.duration - r.int(1, 2) / fps}}; }
+    case 'trimToSource': {
+      const c = any(); if (!c) return null; const m = p.media.find(x => x.id === c.mediaId); const sp = c.speed || 1;
+      const lim = m && m.duration ? (c.reverse ? c.start + c.duration + c.in / sp : c.start + (m.duration - c.in) / sp) : c.start + c.duration + 1;
+      const edge = r.chance(.75) ? 'end' : 'start';
+      const at = edge === 'end' ? lim + r.pick([0, 1e-3, .5 / fps, 1 / fps, 3 / fps]) : c.start - c.in / sp - r.pick([0, .5 / fps, 1 / fps]);
+      return {op: 'trimEdge', args: {id: c.id, edge, at, ripple: r.chance(.3)}, state: r.chance(.3) ? {...state, linked: false} : state};
+    }
     case 'reverse': { const c = any(); return c ? {op: 'updateClip', args: {id: c.id, patch: {reverse: !c.reverse}}, state} : null; }
     case 'transitionLength': { const c = any(); return c ? {op: 'updateClip', args: {id: c.id, patch: {transition: r.pick(['dissolve', 'none']), transitionDuration: frames(2, 20)}}, state} : null; }
     case 'invalid': {
@@ -619,25 +645,37 @@ async function main() {
     const only = process.env.SPLICE_TRACE_ONLY?.split(',');
     const want = name => !only || only.includes(name);
     if (want('edit-checks')) summary.push(await recordEditChecks(page));
-    // SPLICE_TRACE_RATES=25,23.976,29.97df records some rates only.
+    // SPLICE_TRACE_RATES=25,23.976,29.97df,59.94,23.976lit,29.97lit,24,50 records some rates only.
     const rates = process.env.SPLICE_TRACE_RATES?.split(',');
-    for (const fps of [25, 24000 / 1001, 30000 / 1001]) {
-      const label = fps === 25 ? '25' : fps < 24 ? '23.976' : '29.97df';
-      if (rates && !rates.includes(label)) continue;
-      if (want('scripted')) {
-        const scripts = new Writer('scripted-' + label);
-        for (const {name, project, steps} of scripted(fps)) await sequence(page, scripts, name, project, steps);
-        summary.push(scripts.close());
+    // Two profiles: 'base' (25, 23.976 and 29.97 DF as the editor stores them) and 'edge' (59.94,
+    // literal 23.976 and 29.97 floats, 24, 29.97 DF and 50, with the edge-weighted generator).
+    // SPLICE_TRACE_PROFILES=base,edge chooses.
+    const profiles = process.env.SPLICE_TRACE_PROFILES?.split(',') || ['base', 'edge'];
+    const PROFILES = {
+      base: {rates: [[25, '25'], [24000 / 1001, '23.976'], [30000 / 1001, '29.97df']], prefix: '', seed: (seed, fps) => seed * 104729 + Math.round(fps * 1000), project: seed => seed},
+      edge: {rates: [[60000 / 1001, '59.94'], [23.976, '23.976lit'], [29.97, '29.97lit'], [24, '24'], [30000 / 1001, '29.97df'], [50, '50']], prefix: 'edge-',
+        seed: (seed, fps) => seed * 7727 + 991 + Math.round(fps * 1000), project: seed => seed + 5000},
+    };
+    for (const name of profiles) {
+      const profile = PROFILES[name];
+      EDGE = name === 'edge';
+      for (const [fps, label] of profile.rates) {
+        if (rates && !rates.includes(label)) continue;
+        if (want('scripted')) {
+          const scripts = new Writer(profile.prefix + 'scripted-' + label);
+          for (const {name, project, steps} of scripted(fps)) await sequence(page, scripts, name, project, steps);
+          summary.push(scripts.close());
+        }
+        if (!want('fuzz')) continue;
+        const fuzz = new Writer(profile.prefix + 'fuzz-' + label);
+        const seeds = Number(process.env.SPLICE_TRACE_SEEDS || 40), length = Number(process.env.SPLICE_TRACE_OPS || 60);
+        for (let seed = 1; seed <= seeds; seed++) {
+          const r = rng(profile.seed(seed, fps));
+          const steps = Array.from({length}, () => current => randomOp(r, current));
+          await sequence(page, fuzz, `${profile.prefix}fuzz ${label} seed ${seed}`, generate(profile.project(seed), fps), steps);
+        }
+        summary.push(fuzz.close());
       }
-      if (!want('fuzz')) continue;
-      const fuzz = new Writer('fuzz-' + label);
-      const seeds = Number(process.env.SPLICE_TRACE_SEEDS || 40), length = Number(process.env.SPLICE_TRACE_OPS || 60);
-      for (let seed = 1; seed <= seeds; seed++) {
-        const r = rng(seed * 104729 + Math.round(fps * 1000));
-        const steps = Array.from({length}, () => current => randomOp(r, current));
-        await sequence(page, fuzz, `fuzz ${label} seed ${seed}`, generate(seed, fps), steps);
-      }
-      summary.push(fuzz.close());
     }
     assert.deepEqual(errors, [], 'the page raised no errors');
   } finally {

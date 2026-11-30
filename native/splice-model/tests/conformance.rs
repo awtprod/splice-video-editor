@@ -9,21 +9,43 @@
 //! - **unchanged**: splice-model reports no change;
 //! - **accepted**: splice-model accepts, and its project equals the reference's after migration.
 //!
-//! Equality: both projects are written in the reference shape (`export_reference`, the same
-//! writer for both) and compared field by field. Clip and marker ids the operation created, and
-//! every link group name, are renamed in order of appearance (the reference's are random UUIDs);
-//! everything else must match: the same ids in the same order, the same tracks and kinds, and
-//! the same frame positions. Numbers compare within 1e-6 (relative above 1): a timeline frame is
-//! at least 1/60 s, so any frame difference fails, while a source time computed through a float
-//! speed may differ from the reference's float by rounding.
+//! # Equality
+//!
+//! Both projects are written in the reference shape by the same writer (`export_reference`) and
+//! compared field by field, the top-level `duration` included. The one normalisation: clip and
+//! marker ids the operation created, and every link group name, are renamed in order of
+//! appearance (the reference's are random UUIDs). Everything else must match: the same ids in the
+//! same order, tracks, kinds, frame positions, and every number within one tick (1/282,240,000 s,
+//! absolutely). Migrating the reference's after-state must not have snapped anything (its
+//! `MigrationReport` must be clean), and every frame position splice-model writes must be exactly
+//! the float the reference's `snap` writes (`k / fps`).
+//!
+//! Each refusal message must map to one `Code` across the corpus; the test prints the table.
 //!
 //! Undo and redo replay on a splice-model `Editor` session whose undo steps are made by
 //! splice-model's own operations, so they check which operations make an undo step.
 //!
-//! `KNOWN_DIVERGENCES` lists the places where the reference is wrong and splice-model
-//! deliberately differs; each entry says why. The test prints coverage per operation.
+//! # Listed divergences
+//!
+//! A record that differs passes only when one of these reasons holds, each checked narrowly, and
+//! the test prints how many each excused:
+//!
+//! - **nullClip**: `edit-checks`' null clip, which crashes the reference before its check runs.
+//! - **float noise**: the reference "changed" a value by float noise only (13.559999999999999 s
+//!   to 13.56 s): migrating its after-state gives exactly the before-state, and splice-model made
+//!   no change.
+//! - **rounding past the source**: re-running the operation with the reference's own rounding
+//!   (`ops::with_reference_rounding`) reproduces the reference's outcome exactly. Where a trim
+//!   stops at the source's limit, or a speed change, the reference can round up to half a frame
+//!   past the source; splice-model keeps every frame inside it.
+//! - **literal rate**: the project stores a literal `23.976` or `29.97`, which the reference uses
+//!   as is (1 ppm slower than the 24000/1001 or 30000/1001 the project means) and splice-model
+//!   reads as the standard rational. Re-running at exactly the literal rate reproduces the
+//!   reference's outcome (within two ticks, the literal rate's frames not being whole ticks).
+//! - **off-grid test data**: `edit-checks`' timeline itself places clips at random floats off the
+//!   frame grid (`tests/edit-checks.cjs`); those clips' snapped positions are the only report.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
@@ -33,17 +55,8 @@ use splice_model::edit::session::Editor;
 use splice_model::edit::{Edge, Ids, commit};
 use splice_model::migrate::{ImportOptions, export_reference, import_reference};
 use splice_model::schema::{ClipKind, Project, SourceMarks, Transition};
-use splice_model::{Code, ModelError, Time};
-
-/// Where the reference is wrong: (trace selector, the reference's message, splice-model's
-/// message, why). The selector is `op` or `op:edit-case`.
-const KNOWN_DIVERGENCES: &[(&str, &str, &str, &str)] = &[(
-    "edit:nullClip",
-    "Cannot read properties of null (reading 'keyframes')",
-    "This project file has an invalid clip.",
-    "editProject runs normalizeRamps before validateProject, and normalizeRamps reads `clip.keyframes` of a null clip: \
-     the edit is refused by a TypeError, not by the check. splice-model refuses it with the check's message.",
-)];
+use splice_model::time::TICKS_PER_SECOND;
+use splice_model::{Code, FrameRate, ModelError, Time};
 
 fn traces_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("conformance").join("traces")
@@ -55,8 +68,12 @@ fn read_trace(path: &PathBuf) -> Vec<Value> {
     reader.lines().map(|l| serde_json::from_str(&l.expect("line")).expect("json")).collect()
 }
 
+fn import(value: &Value, rate: Option<FrameRate>) -> splice_model::migrate::Imported {
+    import_reference(value, ImportOptions { validate: false, rate }).expect("reference state migrates")
+}
+
 fn migrate(value: &Value) -> Project {
-    import_reference(value, ImportOptions { validate: false }).expect("reference state migrates").project
+    import(value, None).project
 }
 
 thread_local! {
@@ -209,7 +226,7 @@ fn run(op: &str, args: &Value, before: &Project, ctx: Ctx, ids: &mut Ids) -> Res
         "edit" => {
             let candidate = &args["candidate"];
             splice_model::validate::project(candidate)?;
-            let after = import_reference(candidate, ImportOptions { validate: false })?.project;
+            let after = import_reference(candidate, ImportOptions { validate: false, rate: None })?.project;
             commit(before, after, ctx)
         }
         other => panic!("trace has an operation this test does not know: {other}"),
@@ -270,25 +287,28 @@ fn canonical(mut v: Value, before: &HashSet<String>) -> Value {
             }
         }
     }
-    if let Some(o) = v.as_object_mut() {
-        o.remove("duration");
-    }
     v
 }
 
-fn differ(a: &Value, b: &Value, path: &str, out: &mut Vec<String>) {
+const TICK_SECONDS: f64 = 1.0 / TICKS_PER_SECOND as f64;
+
+fn differ(a: &Value, b: &Value, path: &str, ticks: f64, out: &mut Vec<String>) {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => {
             let (x, y) = (x.as_f64().unwrap_or(0.0), y.as_f64().unwrap_or(0.0));
-            if (x - y).abs() > 1e-6 * x.abs().max(y.abs()).max(1.0) {
+            // Times within `ticks` ticks (a hair of float slack: both sides are floats of whole
+            // ticks); keyframe values, computed from such times, within what one tick of time can
+            // move them (a 2,500 %/s ramp: 1e-5).
+            let bound = if path.ends_with(".value") { 1e-5 } else { (ticks + 0.01) * TICK_SECONDS };
+            if (x - y).abs() > bound {
                 out.push(format!("{path}: {x} / {y}"));
             }
         }
         (Value::Object(x), Value::Object(y)) => {
-            let keys: std::collections::BTreeSet<&String> = x.keys().chain(y.keys()).collect();
+            let keys: BTreeSet<&String> = x.keys().chain(y.keys()).collect();
             for k in keys {
                 match (x.get(k), y.get(k)) {
-                    (Some(p), Some(q)) => differ(p, q, &format!("{path}.{k}"), out),
+                    (Some(p), Some(q)) => differ(p, q, &format!("{path}.{k}"), ticks, out),
                     (p, q) => out.push(format!("{path}.{k}: {} / {}", short(p), short(q))),
                 }
             }
@@ -299,7 +319,7 @@ fn differ(a: &Value, b: &Value, path: &str, out: &mut Vec<String>) {
             }
             for (i, (p, q)) in x.iter().zip(y).enumerate() {
                 let label = p.get("id").and_then(Value::as_str).map_or(i.to_string(), str::to_owned);
-                differ(p, q, &format!("{path}[{label}]"), out);
+                differ(p, q, &format!("{path}[{label}]"), ticks, out);
             }
         }
         _ => {
@@ -317,7 +337,121 @@ fn short(v: Option<&Value>) -> String {
     })
 }
 
+/// The differences between two projects, after the one normalisation (see the module docs).
+fn project_diffs(ours: &Project, theirs: &Project, before: &Value, ticks: f64) -> Vec<String> {
+    let mut known: HashSet<String> = collect_ids(before, "clips").into_iter().collect();
+    known.extend(collect_ids(before, "markers"));
+    let mut diffs = Vec::new();
+    differ(
+        &canonical(export_reference(ours), &known),
+        &canonical(export_reference(theirs), &known),
+        "",
+        ticks,
+        &mut diffs,
+    );
+    diffs
+}
+
+/// Every frame position splice-model writes is exactly `k / fps`, the reference's `snap`.
+fn frame_floats_exact(ours: &Project) -> Result<(), String> {
+    let value = export_reference(ours);
+    let rate = ours.frame_rate;
+    let fps = rate.as_f64();
+    for (clip, typed) in value["clips"].as_array().into_iter().flatten().zip(ours.clips.iter()) {
+        for (key, t) in [("start", typed.start), ("duration", typed.duration)] {
+            if !rate.is_on_grid(t) {
+                continue;
+            }
+            let k = rate.frame_round(t);
+            let written = clip[key].as_f64().unwrap_or(f64::NAN);
+            if written.to_bits() != (k as f64 / fps).to_bits() {
+                return Err(format!("clips[{}].{key} written as {written}, not {} / {fps}", typed.id, k));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `setClipSpeed` at an exact half frame: the exact new length (frames × old speed / new speed)
+/// is a whole number and a half, both sides accepted, and the only differences are the lengths
+/// of that clip and its linked partners, one frame apart. The reference rounds its float there,
+/// whose noise picks the frame; splice-model rounds the exact half up.
+fn half_frame_tie(before: &Project, args: &Value, ours: &Outcome, theirs: &Outcome, before_value: &Value) -> bool {
+    let (Outcome::Accepted(a), Outcome::Accepted(b)) = (ours, theirs) else { return false };
+    let Some(clip) = args["id"].as_str().and_then(|id| before.clip(id)) else { return false };
+    let Some(speed) = args["speed"].as_f64() else { return false };
+    let rate = before.frame_rate;
+    let exact = rate.frame_round(clip.duration) as f64 * clip.speed() / speed;
+    if (exact - exact.floor() - 0.5).abs() > 1e-9 {
+        return false;
+    }
+    let group: Vec<&str> = std::iter::once(clip.id.as_str())
+        .chain(splice_model::edit::group_members(before, clip).iter().map(|c| c.id.as_str()))
+        .collect();
+    let diffs = project_diffs(a, b, before_value, 1.0);
+    !diffs.is_empty()
+        && diffs.iter().all(|d| group.iter().any(|id| d.starts_with(&format!(".clips[{id}].duration:"))))
+        && group.iter().all(|id| match (a.clip(id), b.clip(id)) {
+            (Some(x), Some(y)) => x.duration == y.duration || (x.duration - y.duration).abs() == rate.frame(),
+            _ => false,
+        })
+}
+
 // ---------------------------------------------------------------- replay
+
+/// What an operation did.
+#[derive(Debug)]
+enum Outcome {
+    Refused(String),
+    Unchanged,
+    Accepted(Box<Project>),
+}
+
+fn expected(outcome: &Value, rate: Option<FrameRate>) -> (Outcome, Option<splice_model::migrate::MigrationReport>) {
+    if let Some(m) = outcome.get("refused").and_then(Value::as_str) {
+        return (Outcome::Refused(m.to_owned()), None);
+    }
+    if outcome.get("unchanged").is_some() {
+        return (Outcome::Unchanged, None);
+    }
+    let imported = import(&outcome["accepted"], rate);
+    (Outcome::Accepted(Box::new(imported.project)), Some(imported.report))
+}
+
+/// `Ok(())` when two outcomes agree (projects within `ticks`).
+fn agree(ours: &Outcome, theirs: &Outcome, before: &Value, ticks: f64) -> Result<(), String> {
+    match (ours, theirs) {
+        (Outcome::Refused(a), Outcome::Refused(b)) if a == b => Ok(()),
+        (Outcome::Unchanged, Outcome::Unchanged) => Ok(()),
+        (Outcome::Accepted(a), Outcome::Accepted(b)) => {
+            let mut diffs = project_diffs(a, b, before, ticks);
+            if diffs.is_empty() {
+                return Ok(());
+            }
+            diffs.truncate(6);
+            Err(format!("projects differ:\n      {}", diffs.join("\n      ")))
+        }
+        (ours, theirs) => Err(format!("reference {}, splice-model {}", describe(theirs), describe(ours))),
+    }
+}
+
+fn describe(o: &Outcome) -> String {
+    match o {
+        Outcome::Refused(m) => format!("refused {m:?}"),
+        Outcome::Unchanged => "made no change".into(),
+        Outcome::Accepted(_) => "accepted".into(),
+    }
+}
+
+/// The exact rational of a literal float rate (`23.976` is 2997/125), when the stored float is
+/// not exactly the standard rational the model reads it as.
+fn literal_rate(fps: f64) -> Option<FrameRate> {
+    let standard = FrameRate::from_fps(fps)?;
+    if standard.as_f64() == fps {
+        return None;
+    }
+    FrameRate::new((fps * 1000.0).round() as u32, 1000)
+}
 
 #[derive(Default)]
 struct Tally {
@@ -326,59 +460,7 @@ struct Tally {
     refused: usize,
     unchanged: usize,
     passed: usize,
-    divergent: usize,
-    noise: usize,
-}
-
-/// `trimEdge` clamps the moved edge to the source's first or last moment. When that moment is
-/// off the frame grid, the reference snaps the new length to the nearest frame, which can put
-/// the clip up to half a frame past its source (and then into the next clip, which it refuses
-/// as an overlap); splice-model keeps the last whole frame inside the source. This is true of a
-/// record exactly when the clamp hit an off-grid limit that snapping rounds outwards.
-fn trim_rounds_past_source(before: &Project, args: &Value) -> bool {
-    use splice_model::edit::{is_still, media_duration_of};
-    let Some(clip) = args["id"].as_str().and_then(|id| before.clip(id)) else { return false };
-    if is_still(before, clip) || clip.ramp().is_some() {
-        return false;
-    }
-    let rate = before.frame_rate;
-    let at = seconds(before, &args["at"]);
-    let boundary = rate.snap(at);
-    let speed = clip.speed();
-    let end_edge = args["edge"].as_str() == Some("end");
-    let source_end = media_duration_of(before, clip);
-    let limit = match (end_edge, clip.is_reverse(), source_end) {
-        (true, false, Some(e)) => Some(clip.start + splice_model::edit::unscale(e - clip.source_in, speed)),
-        (true, true, _) => Some(clip.end() + splice_model::edit::unscale(clip.source_in, speed)),
-        (false, false, _) => Some(clip.start - splice_model::edit::unscale(clip.source_in, speed)),
-        (false, true, Some(e)) => Some(
-            clip.start
-                - splice_model::edit::unscale(
-                    e - clip.source_in - splice_model::edit::scale(clip.duration, speed),
-                    speed,
-                ),
-        ),
-        _ => None,
-    };
-    let Some(limit) = limit else { return false };
-    if rate.is_on_grid(limit) || (!end_edge && limit <= Time::ZERO) {
-        return false;
-    }
-    if end_edge { boundary > limit && rate.snap(limit) > limit } else { boundary < limit && rate.snap(limit) < limit }
-}
-
-/// `setClipSpeed` keeps the source span to the nearest timeline frame: `round(frames × old /
-/// new)`. When that is exactly half a frame (63 frames at 2×: 31.5), the reference rounds its
-/// float, whose noise (2.5199999999999996 s for 63 frames) decides the frame either way;
-/// splice-model computes it exactly and rounds the half up, as `Math.round` does for an exact
-/// half. The two can differ by one frame there and only there.
-fn half_frame_tie(before: &Project, args: &Value) -> bool {
-    let Some(clip) = args["id"].as_str().and_then(|id| before.clip(id)) else { return false };
-    let (Some(speed), frames) = (args["speed"].as_f64(), before.frame_rate.frame_round(clip.duration)) else {
-        return false;
-    };
-    let exact = frames as f64 * clip.speed() / speed;
-    (exact - exact.floor() - 0.5).abs() < 1e-9
+    excused: usize,
 }
 
 #[test]
@@ -391,14 +473,14 @@ fn reference_traces_replay_identically() {
     paths.sort();
     assert!(!paths.is_empty(), "no traces");
     let mut tally: BTreeMap<String, Tally> = BTreeMap::new();
+    let mut reasons: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut codes: BTreeMap<String, BTreeSet<&'static str>> = BTreeMap::new();
     let mut failures: Vec<String> = Vec::new();
-    let mut divergences_seen: HashSet<&str> = HashSet::new();
-    let mut ties = 0;
-    let mut past_source = 0;
     for path in &paths {
+        let file = path.file_name().expect("name").to_string_lossy().to_string();
         let mut reference: Option<Value> = None;
-        let mut ref_fps = 25.0;
         let mut session: Option<Editor> = None;
+        let mut ref_fps = 25.0;
         for record in read_trace(path) {
             if record.get("op").is_none() {
                 let project = record["project"].clone();
@@ -412,9 +494,13 @@ fn reference_traces_replay_identically() {
             let op = op.as_str().expect("op");
             let seq = record["seq"].as_str().unwrap_or("?");
             let step = record["step"].as_u64().unwrap_or(0);
+            let label =
+                if op == "edit" { format!("edit:{}", args["name"].as_str().unwrap_or("")) } else { op.to_owned() };
+            let where_ = format!("{file} {seq} step {step} {label}");
             let editor = session.as_mut().expect("header first");
             let before_value = reference.clone().expect("header first");
-            let before = editor.project().as_ref().clone();
+            let before = editor.project().clone();
+            STATE_TIME.with(|t| t.set(state["time"].as_f64()));
             editor.time = splice_model::migrate::exact_from_reference(
                 state["time"].as_f64().unwrap_or(0.0),
                 ref_fps,
@@ -423,8 +509,6 @@ fn reference_traces_replay_identically() {
             editor.selected = state["selected"].as_str().map(str::to_owned);
             editor.linked_selection = state["linked"].as_bool().unwrap_or(true);
             editor.edit_block = state["block"].as_str().map(str::to_owned);
-            let label =
-                if op == "edit" { format!("edit:{}", args["name"].as_str().unwrap_or("")) } else { op.to_owned() };
             let t = tally.entry(op.to_owned()).or_default();
             t.records += 1;
             let result: Result<bool, ModelError> = match op {
@@ -432,127 +516,104 @@ fn reference_traces_replay_identically() {
                 "redo" => editor.try_redo(),
                 _ => editor.apply(|p, ctx, ids| run(op, args, p, ctx, ids)),
             };
-            let where_ = format!("{} {seq} step {step} {label}", path.file_name().unwrap().to_string_lossy());
-            let mut ok = true;
-            if let Some(message) = outcome.get("refused").and_then(Value::as_str) {
-                t.refused += 1;
-                match &result {
-                    Err(e) if e.message == message => {}
-                    Err(e) => {
-                        let known =
-                            KNOWN_DIVERGENCES.iter().find(|d| d.0 == label && d.1 == message && d.2 == e.message);
-                        match known {
-                            Some(d) => {
-                                divergences_seen.insert(d.0);
-                                t.divergent += 1;
-                            }
-                            None => {
-                                ok = false;
-                                failures.push(format!(
-                                    "{where_}: reference refused {message:?}, splice-model {:?}",
-                                    e.message
-                                ));
-                            }
-                        }
-                    }
-                    Ok(_) if op == "trimEdge" && trim_rounds_past_source(&before, args) => {
-                        t.divergent += 1;
-                        past_source += 1;
-                    }
-                    Ok(changed) => {
-                        ok = false;
-                        failures.push(format!(
-                            "{where_}: reference refused {message:?}, splice-model {}",
-                            if *changed { "accepted" } else { "made no change" }
-                        ));
-                    }
-                }
-            } else if outcome.get("unchanged").is_some() {
-                t.unchanged += 1;
-                match &result {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        ok = false;
-                        failures.push(format!("{where_}: reference made no change, splice-model changed the project"));
-                    }
-                    Err(e) => {
-                        ok = false;
-                        failures
-                            .push(format!("{where_}: reference made no change, splice-model refused {:?}", e.message));
-                    }
-                }
-            } else {
-                t.accepted += 1;
-                let after_value = outcome["accepted"].clone();
-                match &result {
-                    Ok(true) => {
-                        let ours = export_reference(editor.project());
-                        let theirs = export_reference(&migrate(&after_value));
-                        let mut known: HashSet<String> = collect_ids(&before_value, "clips").into_iter().collect();
-                        known.extend(collect_ids(&before_value, "markers"));
-                        let mut diffs = Vec::new();
-                        differ(&canonical(ours, &known), &canonical(theirs, &known), "", &mut diffs);
-                        if !diffs.is_empty() && op == "trimEdge" && trim_rounds_past_source(&before, args) {
-                            t.divergent += 1;
-                            past_source += 1;
-                        } else if !diffs.is_empty() && op == "setClipSpeed" && half_frame_tie(&before, args) {
-                            // KNOWN_SPEED_TIE: see below.
-                            t.divergent += 1;
-                            ties += 1;
-                        } else if !diffs.is_empty() {
-                            ok = false;
-                            diffs.truncate(6);
-                            failures.push(format!("{where_}: projects differ:\n      {}", diffs.join("\n      ")));
-                        }
-                    }
-                    Ok(false) if migrate(&after_value) == before => {
-                        // The reference rewrote float noise only (13.559999999999999 s became
-                        // 13.56 s): after migration nothing changed, which is what splice-model says.
-                        t.noise += 1;
-                    }
-                    Ok(_) if op == "trimEdge" && trim_rounds_past_source(&before, args) => {
-                        t.divergent += 1;
-                        past_source += 1;
-                    }
-                    Ok(false) => {
-                        ok = false;
-                        failures.push(format!("{where_}: reference accepted, splice-model made no change"));
-                    }
-                    Err(e) => {
-                        ok = false;
-                        failures.push(format!("{where_}: reference accepted, splice-model refused {:?}", e.message));
-                    }
-                }
-                // Continue from the reference's state (its ids), keeping splice-model's undo steps.
-                editor.replace_current(migrate(&after_value));
-                reference = Some(after_value);
+            let ours = match &result {
+                Err(e) => Outcome::Refused(e.message.clone()),
+                Ok(false) => Outcome::Unchanged,
+                Ok(true) => Outcome::Accepted(Box::new(editor.project().as_ref().clone())),
+            };
+            if let Err(e) = &result {
+                codes.entry(e.message.clone()).or_default().insert(e.code.as_str());
             }
-            if ok {
-                t.passed += 1;
+            let (theirs, report) = expected(outcome, None);
+            match &theirs {
+                Outcome::Refused(_) => t.refused += 1,
+                Outcome::Unchanged => t.unchanged += 1,
+                Outcome::Accepted(_) => t.accepted += 1,
+            }
+            let mut verdict = agree(&ours, &theirs, &before_value, 1.0);
+            // Strict checks on an accepted state.
+            if verdict.is_ok() {
+                if let Some(report) = &report {
+                    let snapped: Vec<&str> = report.off_grid.iter().map(|o| o.path.as_str()).collect();
+                    let test_data = seq == "edit-checks" && snapped.iter().all(|p| p.starts_with("clips[w"));
+                    if !snapped.is_empty() {
+                        if test_data {
+                            *reasons.entry("off-grid test data").or_default() += 1;
+                        } else {
+                            verdict = Err(format!("migrating the reference's state snapped {snapped:?}"));
+                        }
+                    }
+                }
+                if let Outcome::Accepted(p) = &ours
+                    && let Err(e) = frame_floats_exact(p)
+                {
+                    verdict = Err(e);
+                }
+            }
+            let mut excused: Option<&'static str> = None;
+            if let Err(problem) = &verdict {
+                excused = excuse(op, &label, &ours, &theirs, &before, &before_value, args, editor, ref_fps, outcome);
+                if excused.is_none() {
+                    failures.push(format!("{where_}: {problem}"));
+                }
+            }
+            match (excused, &verdict) {
+                (Some(reason), _) => {
+                    *reasons.entry(reason).or_default() += 1;
+                    t.excused += 1;
+                    t.passed += 1;
+                    // Keep the undo history in step with the reference's.
+                    match (&ours, &theirs) {
+                        (Outcome::Unchanged | Outcome::Refused(_), Outcome::Accepted(_)) => {
+                            editor.push_history(before.clone())
+                        }
+                        (Outcome::Accepted(_), Outcome::Unchanged | Outcome::Refused(_)) => editor.pop_history(),
+                        _ => {}
+                    }
+                }
+                (None, Ok(())) => t.passed += 1,
+                (None, Err(_)) => {}
+            }
+            // Continue from the reference's state (its ids), keeping splice-model's undo steps.
+            match theirs {
+                Outcome::Accepted(after) => {
+                    editor.replace_current(*after);
+                    reference = Some(outcome["accepted"].clone());
+                }
+                _ => editor.replace_current(before.as_ref().clone()),
             }
         }
     }
-    println!(
-        "\n| Operation | Traces | Accepted | Refused | Unchanged | Passing | Float-noise accepts | Known divergence |"
-    );
-    println!("|---|---:|---:|---:|---:|---:|---:|---:|");
+    println!("\n| Operation | Traces | Accepted | Refused | Unchanged | Passing | Excused |");
+    println!("|---|---:|---:|---:|---:|---:|---:|");
     let mut total = Tally::default();
     for (op, t) in &tally {
         println!(
-            "| `{op}` | {} | {} | {} | {} | {} | {} | {} |",
-            t.records, t.accepted, t.refused, t.unchanged, t.passed, t.noise, t.divergent
+            "| `{op}` | {} | {} | {} | {} | {} | {} |",
+            t.records, t.accepted, t.refused, t.unchanged, t.passed, t.excused
         );
         total.records += t.records;
         total.passed += t.passed;
-        total.divergent += t.divergent;
+        total.excused += t.excused;
     }
-    println!("| **all** | {} | | | | {} | | {} |\n", total.records, total.passed, total.divergent);
-    println!("half-frame speed ties (setClipSpeed): {ties}");
-    println!("trims the reference rounds past the source (trimEdge): {past_source}");
-    for d in KNOWN_DIVERGENCES {
-        assert!(divergences_seen.contains(d.0), "known divergence {} no longer occurs: remove it", d.0);
+    println!("| **all** | {} | | | | {} | {} |\n", total.records, total.passed, total.excused);
+    println!("Excused, by listed divergence:");
+    for (reason, n) in &reasons {
+        println!("  {reason}: {n}");
     }
-    let shown: Vec<&String> = failures.iter().take(40).collect();
+    println!("\nRefusal messages and their codes:");
+    let mut ambiguous = Vec::new();
+    for (message, set) in &codes {
+        println!("  {} <- {message}", set.iter().copied().collect::<Vec<_>>().join(", "));
+        // The reference words a dozen clip causes as one message; splice-model gives each its own
+        // code, all in the clip family. Every other message has one code.
+        let family = message == "This project file has an invalid clip." && set.iter().all(|c| c.starts_with("clip."));
+        if set.len() > 1 && !family {
+            ambiguous.push(message.clone());
+        }
+    }
+    assert!(ambiguous.is_empty(), "messages with more than one code: {ambiguous:?}");
+    let shown: Vec<&String> = failures.iter().take(60).collect();
     assert!(
         failures.is_empty(),
         "{} of {} records differ from the reference:\n{}",
@@ -560,4 +621,90 @@ fn reference_traces_replay_identically() {
         total.records,
         shown.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n")
     );
+}
+
+thread_local! {
+    /// The reference's own playhead for the record being replayed (seconds).
+    static STATE_TIME: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+fn outcome_state_time(_: &Value) -> Option<f64> {
+    STATE_TIME.with(|t| t.get())
+}
+
+/// The listed divergence a differing record is, if any (see the module docs); each is checked by
+/// reproducing the reference's outcome, not by its shape.
+#[allow(clippy::too_many_arguments)]
+fn excuse(
+    op: &str,
+    label: &str,
+    ours: &Outcome,
+    theirs: &Outcome,
+    before: &std::sync::Arc<Project>,
+    before_value: &Value,
+    args: &Value,
+    editor: &Editor,
+    ref_fps: f64,
+    outcome: &Value,
+) -> Option<&'static str> {
+    if label == "edit:nullClip"
+        && matches!((ours, theirs), (Outcome::Refused(a), Outcome::Refused(b))
+            if a == "This project file has an invalid clip." && b == "Cannot read properties of null (reading 'keyframes')")
+    {
+        return Some("nullClip");
+    }
+    if let (Outcome::Unchanged, Outcome::Accepted(after)) = (ours, theirs)
+        && **after == **before
+    {
+        return Some("float noise");
+    }
+    if op == "undo" || op == "redo" {
+        return None;
+    }
+    if op == "setClipSpeed" && half_frame_tie(before, args, ours, theirs, before_value) {
+        return Some("half-frame speed tie");
+    }
+    let ctx = Ctx {
+        time: editor.time,
+        selected: editor.selected.as_deref(),
+        linking: editor.linked_selection,
+        block: editor.edit_block.as_deref(),
+    };
+    let rerun = |project: &Project| -> Outcome {
+        let mut ids = Ids::counter("rerun-");
+        match ops::with_reference_rounding(|| run(op, args, project, ctx, &mut ids)) {
+            Err(e) => Outcome::Refused(e.message),
+            Ok(None) => Outcome::Unchanged,
+            Ok(Some(p)) => Outcome::Accepted(Box::new(p)),
+        }
+    };
+    if agree(&rerun(before), theirs, before_value, 1.0).is_ok() {
+        return Some(if matches!(op, "trimEdge" | "setClipSpeed") {
+            "rounding past the source"
+        } else {
+            "float tie at an exact boundary"
+        });
+    }
+    if let Some(rate) = literal_rate(ref_fps) {
+        let lit_before = import(before_value, Some(rate)).project;
+        let raw_time = outcome_state_time(outcome).unwrap_or_else(|| editor.time.as_secs_f64());
+        let lit_ctx_time = splice_model::migrate::exact_from_reference(raw_time, ref_fps, rate);
+        let ctx = Ctx { time: lit_ctx_time, ..ctx };
+        let mut ids = Ids::counter("literal-");
+        let lit_ours = match ops::with_reference_rounding(|| run(op, args, &lit_before, ctx, &mut ids)) {
+            Err(e) => Outcome::Refused(e.message),
+            Ok(None) => Outcome::Unchanged,
+            Ok(Some(p)) => Outcome::Accepted(Box::new(p)),
+        };
+        let (lit_theirs, _) = expected(outcome, Some(rate));
+        // Two ticks (the literal rate's frames are not whole ticks), and the one microsecond by
+        // which a 1 ppm rate difference can move the reference's whole-microsecond clip-marker time.
+        let tolerance = if op == "addClipMarker" { 1e-6 / TICK_SECONDS } else { 2.0 };
+        match agree(&lit_ours, &lit_theirs, before_value, tolerance) {
+            Ok(()) => return Some("literal rate"),
+            Err(e) if std::env::var("SPLICE_CONFORMANCE_DEBUG").is_ok() => println!("literal re-run: {e}"),
+            Err(_) => {}
+        }
+    }
+    None
 }

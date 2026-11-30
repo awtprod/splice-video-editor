@@ -333,10 +333,17 @@ pub fn clip_at<'a>(project: &'a Project, kind: &ClipKind, t: Time) -> Option<&'a
         .clips
         .iter()
         .filter(|c| {
+            let inside = if ops::reference_rounding_on() {
+                // The reference compares its floats; at a clip's exact edge their noise decides.
+                let rf = |x: Time| crate::migrate::reference_float(x, project.frame_rate);
+                let (s, d, at) = (rf(c.start), rf(c.duration), rf(t));
+                s <= at && at < s + d
+            } else {
+                c.start <= t && t < c.end()
+            };
             &c.kind == kind
                 && c.is_enabled()
-                && c.start <= t
-                && t < c.end()
+                && inside
                 && (*kind == ClipKind::Audio || !project.track_hidden(kind, c.track))
         })
         .collect();

@@ -102,8 +102,28 @@ pub fn exact_from_reference(seconds: f64, reference_fps: f64, rate: FrameRate) -
     if (frames - k).abs() <= TOLERANCE_FRAMES {
         rate.frames(k as i64)
     } else {
-        Time::from_secs_f64(seconds).unwrap_or(Time::ZERO)
+        float_side_ticks(seconds, reference_fps, rate)
     }
+}
+
+/// Float seconds as the nearest tick, kept on the float's side of a half-frame: a float just
+/// under a half-frame (9.53 s at 50 fps is 476.49999999999994 frames) would otherwise round to
+/// exactly the half-frame, and later snap to the other frame than the reference's float does.
+pub fn float_side_ticks(seconds: f64, reference_fps: f64, rate: FrameRate) -> Time {
+    let t = Time::from_secs_f64(seconds).unwrap_or(Time::ZERO);
+    let wanted = round_half_up(seconds * reference_fps) as i64;
+    match rate.frame_round(t).cmp(&wanted) {
+        std::cmp::Ordering::Greater => t - Time::TICK,
+        std::cmp::Ordering::Less => t + Time::TICK,
+        std::cmp::Ordering::Equal => t,
+    }
+}
+
+/// The float the reference holds for an exact time: `k / fps` on the frame grid (what its `snap`
+/// produces, and what [`export_reference`] writes), else the nearest float.
+pub fn reference_float(t: Time, rate: FrameRate) -> f64 {
+    let k = rate.frame_round(t);
+    if rate.frames(k) == t { k as f64 / rate.as_f64() } else { t.as_secs_f64() }
 }
 
 /// Options for [`import_reference`].
@@ -111,10 +131,14 @@ pub fn exact_from_reference(seconds: f64, reference_fps: f64, rate: FrameRate) -
 pub struct ImportOptions {
     /// Run `validateProject` first (the reference always does).
     pub validate: bool,
+    /// Read the project at this rate instead of the standard rate its float means (the
+    /// conformance test reads a literal `23.976` as exactly 23.976 to compare with the reference's
+    /// own arithmetic).
+    pub rate: Option<FrameRate>,
 }
 impl Default for ImportOptions {
     fn default() -> ImportOptions {
-        ImportOptions { validate: true }
+        ImportOptions { validate: true, rate: None }
     }
 }
 
@@ -151,7 +175,7 @@ impl Ctx<'_> {
     fn exact(&self, seconds: f64) -> Time {
         match self.frame_of(seconds) {
             Some(k) => self.rate.frames(k),
-            None => Time::from_secs_f64(seconds).unwrap_or(Time::ZERO),
+            None => float_side_ticks(seconds, self.fps, self.rate),
         }
     }
     fn source(&self, seconds: f64) -> Time {
@@ -499,7 +523,7 @@ fn media(value: Value, ctx: &mut Ctx, report_depth: usize, prefix: &str) -> Resu
         Some(inner) => {
             let path = inner.path.clone();
             let value = Value::Object(inner.extra());
-            Some(Box::new(project_value(value, ctx.report, &path, report_depth + 1)?))
+            Some(Box::new(project_value(value, ctx.report, &path, report_depth + 1, None)?))
         }
         None => None,
     };
@@ -563,7 +587,13 @@ fn media(value: Value, ctx: &mut Ctx, report_depth: usize, prefix: &str) -> Resu
     })
 }
 
-fn project_value(value: Value, report: &mut MigrationReport, path: &str, depth: usize) -> Result<Project> {
+fn project_value(
+    value: Value,
+    report: &mut MigrationReport,
+    path: &str,
+    depth: usize,
+    rate_override: Option<FrameRate>,
+) -> Result<Project> {
     let mut f = Fields::new(value, path);
     let bad = || ModelError::new(Code::InvalidSettings, "This project file has invalid settings or timeline data.");
     let fps = f.f64("fps").filter(|n| *n > 0.0).ok_or_else(bad)?;
@@ -573,11 +603,14 @@ fn project_value(value: Value, report: &mut MigrationReport, path: &str, depth: 
             format!("{fps} fps is not supported: Splice reads frame rates up to 1,000 fps."),
         );
     }
-    let rate = FrameRate::from_fps(fps).ok_or_else(bad)?;
-    if !rate.is_tick_exact() {
+    let rate = match rate_override {
+        Some(r) => r,
+        None => FrameRate::from_fps(fps).ok_or_else(bad)?,
+    };
+    if !rate.is_tick_exact() && rate_override.is_none() {
         report.notes.push(format!("{path}: {fps} fps is not a whole number of ticks; frame times round to 3.5 ns."));
     }
-    if rate.as_f64() != fps {
+    if rate.as_f64() != fps && rate_override.is_none() {
         report.notes.push(format!(
             "{path}fps {fps} was read as exactly {rate} ({} fps); frame k keeps its number.",
             crate::js::number_text(rate.as_f64())
@@ -620,8 +653,10 @@ fn project_value(value: Value, report: &mut MigrationReport, path: &str, depth: 
         .object("trackMix")
         .map(|m| m.extra().into_iter().map(|(k, v)| (k, track_mix(v, &ctx))).collect::<BTreeMap<_, _>>());
     let marks = f.object("marks").map(|mut m| Marks {
-        mark_in: m.timeline_time("in", &mut ctx),
-        mark_out: m.timeline_time("out", &mut ctx),
+        // Marks are on the frame grid except a mark set from a sound clip between frames
+        // (`markClip` takes the clip's start as it is): kept exact.
+        mark_in: m.source_time("in", &ctx),
+        mark_out: m.source_time("out", &ctx),
         extra: m.extra(),
     });
     let markers = f.array("markers").map(|list| markers(list, &mut ctx, &format!("{prefix}markers"), true));
@@ -781,7 +816,7 @@ pub fn import_reference(value: &Value, options: ImportOptions) -> Result<Importe
         crate::validate::project(&value)?;
     }
     let mut report = MigrationReport::default();
-    let project = project_value(value, &mut report, "", 0)?;
+    let project = project_value(value, &mut report, "", 0, options.rate)?;
     Ok(Imported { project, report })
 }
 

@@ -107,6 +107,22 @@ impl Editor {
             None => Ok(()),
         }
     }
+    /// Add an undo step for `previous` without changing the current project (to follow a
+    /// recorded trace where the reference made an undo step and splice-model, on purpose, did not).
+    #[doc(hidden)]
+    pub fn push_history(&mut self, previous: Arc<Project>) {
+        self.history.push(previous);
+        if self.history.len() > HISTORY_LIMIT {
+            self.history.remove(0);
+        }
+        self.future.clear();
+    }
+    /// Drop the latest undo step without changing the current project (the converse of
+    /// [`Editor::push_history`]).
+    #[doc(hidden)]
+    pub fn pop_history(&mut self) {
+        self.history.pop();
+    }
     /// Undo, refused while edits are blocked.
     pub fn try_undo(&mut self) -> Result<bool> {
         self.unblocked()?;
