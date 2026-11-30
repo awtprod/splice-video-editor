@@ -1533,10 +1533,10 @@ def prerender_ramp(event, u0, u1, target, directory, cancelled, heartbeat, layou
         silent = mode == 'mute' or high-low < 1/rate
         if not silent:
             filters = []
-            chain = _trim_audio(filters, 'ramp', 0, streams, read_low-offset, high-read_low+margin, False, event.get('rates'), offset)
+            chain = _trim_audio(filters, 'ramp', 0, streams, read_low-offset, high-read_low+margin, False, event.get('rates'), offset, event.get('origin', 0))
             filters.append(chain+f'aformat=sample_fmts=flt:sample_rates={rate}[aout]')
             seek = ['-ss', f'{offset:.0f}'] if offset > 0 else []
-            _run_ffmpeg(['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error', '-y', *seek,
+            _run_ffmpeg(['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error', '-y', '-copyts', *seek,
                          '-t', f'{high-offset+margin+.25:.6f}', '-protocol_whitelist', 'file', '-i', str(event['path']),
                          *_graph_args(';'.join(filters), directory, Path(target).stem+'-read'), '-map', '[aout]',
                          '-f', 'f32le', '-ac', str(channels_in), '-ar', str(rate), str(raw_source)], cancelled, heartbeat)

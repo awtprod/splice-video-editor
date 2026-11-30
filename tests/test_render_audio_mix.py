@@ -10,6 +10,19 @@ sound and for the same sound as a linked clip.
 from array import array
 import contextlib
 import math
+import json
+from fractions import Fraction
+import io
+import wave
+import xml.etree.ElementTree as ET
+
+import splice_platform
+import audio_sync
+import media_links
+import media_peaks
+import media_proxy
+from interchange.api import export_timeline
+from interchange.aaf.consolidate import _decode as consolidate_channel
 from pathlib import Path
 import subprocess
 import tempfile
@@ -94,6 +107,69 @@ class ToneCase(unittest.TestCase):
 
 def inside(*spans):
     return lambda t: 1.0 if any(a <= t < b for a, b in spans) else 0.0
+
+
+class EmbeddedClock(ToneCase):
+    def test_delayed_click_in_prores_master(self):
+        for ext, video, audio in [('ts', 'mpeg2video', 'aac'), ('mp4', 'libx264', 'aac'),
+                                  ('mov', 'libx264', 'pcm_s16le')]:
+            with self.subTest(container=ext):
+                path = self.directory / ('camera.' + ext)
+                splice_platform.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=s=32x18:r=25:d=2',
+                                     '-itsoffset', '0.6', '-f', 'lavfi', '-i',
+                                     "aevalsrc='0.8*eq(n,9600)':s=48000:d=1", '-c:v', video, '-c:a', audio,
+                                     *(['-movie_timescale', '48000'] if ext in ('mp4', 'mov') else []), str(path)],
+                                    check=True, timeout=30)
+                probe = splice_platform.run(['ffprobe', '-v', 'error', '-show_streams', '-of', 'json', str(path)],
+                                            capture_output=True, check=True, timeout=30)
+                picture, sound = json.loads(probe.stdout)['streams'][:2]
+                def start(stream):
+                    return stream['start_pts'] * Fraction(stream['time_base'])
+                # AAC priming belongs to the encoded stream. Locate the actual click in its decoded samples.
+                decoded = left_channel(path)
+                expected = round((start(sound) - start(picture)) * RATE) + max(range(len(decoded)), key=decoded.__getitem__)
+                src = '/media/' + str(path.relative_to(MEDIA_ROOT))
+                master = self.render([dict(id='c', type='video', track=1, mediaId='m', start=0, duration=2,
+                                           embeddedAudio=True)], [dict(id='m', type='video', src=src)], codec='prores')
+                actual = max(range(len(master)), key=master.__getitem__)
+                self.assertAlmostEqual(actual, expected, delta=1, msg=f'{ext}: {actual} vs {expected}')
+                self.assertAlmostEqual(expected, 38400, delta=1)
+                audition = media_proxy.audition_audio(src, 0)
+                with wave.open(io.BytesIO(audition)) as wav:
+                    preview = array('h', wav.readframes(RATE * 2))[::wav.getnchannels()]
+                    self.assertAlmostEqual(max(range(len(preview)), key=preview.__getitem__),
+                                           round(expected * wav.getframerate() / RATE), delta=1)
+                proxy = left_channel(media_links.resolve_media(media_proxy.proxy(src)))
+                self.assertAlmostEqual(max(range(len(proxy)), key=proxy.__getitem__), expected, delta=1)
+                peaks = media_peaks.waveform(src)
+                duration = media_proxy.describe(src)['duration']
+                bin_samples = max(1, round(duration * media_peaks.SAMPLE_RATE / media_peaks.peak_count(duration)))
+                self.assertAlmostEqual(peaks.index(max(peaks)), expected * media_peaks.SAMPLE_RATE / RATE / bin_samples,
+                                       delta=1)
+                sync = audio_sync.decode(path, 2)
+                self.assertAlmostEqual(max(range(len(sync)), key=lambda i: abs(sync[i])),
+                                       expected * audio_sync.DECODE_RATE / RATE, delta=2)
+                raw = self.directory / 'channel.pcm'
+                consolidate_channel(path, RATE, RATE, 0, 0, 4800, RATE, raw)
+                data = raw.read_bytes()
+                self.assertEqual(len(data), RATE * 3)
+                samples = [int.from_bytes(data[i:i + 3], 'little', signed=True) for i in range(0, len(data), 3)]
+                self.assertAlmostEqual(max(range(len(samples)), key=samples.__getitem__), expected - 4800, delta=1)
+                # Linked XML media retains the container's timing. A subframe cut must
+                # read the same asset sample as consolidation, without adding the delay twice.
+                cut_sample = 10001
+                item = dict(media_proxy.describe(src), id='m', src=src, name=path.name)
+                project = dict(width=32, height=18, fps=25, media=[item], clips=[
+                    dict(id='a', type='audio', track=-1, mediaId='m', start=0, duration=1,
+                         **{'in': cut_sample / RATE})])
+                files = export_timeline(project, {'formats': ['fcpxml', 'xmeml']})['files']
+                fcp, legacy = (ET.fromstring(file['content']) for file in files)
+                audio = fcp.find('.//asset-clip')
+                self.assertEqual(Fraction(audio.get('start')[:-1]) * RATE, cut_sample)
+                ticks = int(legacy.findtext('.//audio/track/clipitem/pproTicksIn'))
+                self.assertEqual(Fraction(ticks, 254016000000) * RATE, cut_sample)
+
+
 
 
 class SpeedChangedSound(ToneCase):

@@ -8,7 +8,7 @@ import subprocess
 import sys
 import threading
 
-from media_exec import run_bounded
+from media_exec import run_bounded, source_clock
 import splice_platform
 from media_links import resolve_media as _media_path
 
@@ -32,7 +32,7 @@ def peak_count(duration):
 @lru_cache(maxsize=256)
 def _compute(path, size, modified, stream):
     info = run_bounded(['ffprobe','-v','error','-protocol_whitelist','file','-select_streams',f'a:{stream}',
-                        '-show_entries','stream=codec_type:format=duration','-of','json',path],
+                        '-show_entries','stream=codec_type:format=duration,start_time','-of','json',path],
                        timeout=15, max_output=256 * 1024, check=True)
     data = json.loads(info.stdout)
     if not data.get('streams'):
@@ -44,8 +44,9 @@ def _compute(path, size, modified, stream):
         raise ValueError('Waveform duration is unavailable')
     # Peak bins sampled at 4 kHz. Read at most one bin per iteration.
     block = max(1, round(duration * SAMPLE_RATE / peak_count(duration))) * 2
-    cmd = ['ffmpeg','-nostdin','-loglevel','error','-threads','1','-protocol_whitelist','file',
-           '-i',path,'-map',f'0:a:{stream}','-vn','-ac','1','-ar',str(SAMPLE_RATE),'-t',str(duration),
+    clock = source_clock(data['format'].get('start_time'))
+    cmd = ['ffmpeg','-copyts','-nostdin','-loglevel','error','-threads','1','-protocol_whitelist','file',
+           '-i',path,'-map',f'0:a:{stream}','-vn','-ac','1','-af',f'{clock},aresample={SAMPLE_RATE}:first_pts=0','-ar',str(SAMPLE_RATE),'-t',str(duration),
            '-f','s16le','pipe:1']
     with splice_platform.popen(cmd,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as process:
         timer = threading.Timer(180,process.kill)

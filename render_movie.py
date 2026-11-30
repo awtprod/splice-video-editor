@@ -17,6 +17,7 @@ from pathlib import Path
 
 from premiere import MEDIA_ROOT, STILL_IMAGES, _media_path
 from media_proxy import AVC_REC709, HDR_LINEAR_REC709, HDR_TONE_MAP, HDR_TRANSFERS, REC709, tempo_filters
+from media_exec import source_clock
 import splice_platform
 from splice_platform import data_directory, font_roots, installed_font
 import audio_dsp
@@ -995,10 +996,11 @@ def _mask_alpha(expression, alpha_format, full_alpha):
     return f",format={full_alpha},geq=lum='p(X,Y)':cb='p(X,Y)':cr='p(X,Y)':a='p(X,Y)*({expression})',format={alpha_format}"
 
 
-def _trim_audio(filters, label, index, streams, start, length, reverse, rates=None, offset=0.0):
+def _trim_audio(filters, label, index, streams, start, length, reverse, rates=None, offset=0.0, origin=0):
     """Trim a source span. ``start`` is relative to the input's seek ``offset``
     (whole seconds); both ends are snapped to the stream's own sample grid, so
     the same source sample starts the slice however the input was shared."""
+    clock = source_clock(origin, offset)
     rates = rates or {}
 
     def grid(number, value):
@@ -1010,14 +1012,14 @@ def _trim_audio(filters, label, index, streams, start, length, reverse, rates=No
         for number in streams:
             first, last = grid(number, start), grid(number, start+length)
             # A stream can start later than the video's source clock. Preserve the gap.
-            sources.append(f'[{index}:a:{number}]atrim=start={first:.12f}:end={last:.12f},asetpts=PTS-({first:.12f})/TB,'
+            sources.append(f'[{index}:a:{number}]{clock},atrim=start={first:.12f}:end={last:.12f},asetpts=PTS-({first:.12f})/TB,'
                            'aresample=48000:first_pts=0')
         filters.extend(stereo_mix_filters(sources, label, list(streams.values()), length))
         result = f'[{label}]'
     else:
         number = next(iter(streams))
         first, last = grid(number, start), grid(number, start+length)
-        result = (f'[{index}:a:{number}]atrim=start={first:.12f}:end={last:.12f},asetpts=PTS-({first:.12f})/TB,'
+        result = (f'[{index}:a:{number}]{clock},atrim=start={first:.12f}:end={last:.12f},asetpts=PTS-({first:.12f})/TB,'
                   'aresample=48000:first_pts=0,')
     return result + ('areverse,' if reverse else '')
 
@@ -2403,7 +2405,7 @@ def _audio_events(clips, media_by_id, fps, probes, track_mix, solo, span, heartb
         # event is always rendered in one piece (see _audio_schedule).
         stateful = (abs(speed-1) > 1e-9 or any(rate != AUDIO_RATE for rate in stream_rates.values())
                     or bool(fx) or (bool(plan['fx']) and not plan['dynamics']) or bool(ramp))
-        events.append(dict(path=item['_path'], streams=streams, rates=stream_rates,
+        events.append(dict(path=item['_path'], streams=streams, rates=stream_rates, origin=item.get('_startTime') or 0,
                            source=source_in-after*speed if reverse else source_in+ramp.source(-before) if ramp else source_in-before*speed,
                            length=total, speed=speed, reverse=reverse, start=timeline0,
                            processing=','.join(processing), envelope=envelope, pan=pan, post=','.join(post),
@@ -2483,7 +2485,7 @@ def _render_audio_chunk(events, origin_sample, keep_from, keep_samples, target, 
     for number, (event, u0, u1, low, high) in enumerate(slices):
         index, offset = offsets[number]
         chain = _trim_audio(filters, f'mix{number}', index, event['streams'], low-offset, high-low, event['reverse'],
-                            event.get('rates'), offset)
+                            event.get('rates'), offset, event.get('origin', 0))
         chain += event['processing']
         delay = round((event['start']+u0-origin)*AUDIO_RATE)
         if abs(event['speed']-1) > 1e-9:
@@ -2503,7 +2505,7 @@ def _render_audio_chunk(events, origin_sample, keep_from, keep_samples, target, 
     filters.append(f'{mix},aformat=sample_fmts=flt:sample_rates={AUDIO_RATE}:channel_layouts={name},'
                    f'apad,atrim=start_sample={keep_from}:end_sample={total},asetpts=PTS-STARTPTS[aout]')
     command = ['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
-               *(argument for entry in arguments for argument in entry),
+               '-copyts', *(argument for entry in arguments for argument in entry),
                *_graph_args(';'.join(filters), directory, Path(target).stem), '-map', '[aout]',
                '-c:a', 'pcm_f32le', '-ar', str(AUDIO_RATE), '-ac', str(channels), str(target)]
     _run_ffmpeg(command, cancelled, heartbeat)
@@ -2536,7 +2538,7 @@ def _prerender_event(event, u0, u1, target, directory, cancelled, heartbeat, lay
     seek = ['-ss', f'{offset:.0f}'] if offset > 0 else []
     channels, name = _layout_channels(layout), _layout_name(layout)
     filters = []
-    chain = _trim_audio(filters, 'pre', 0, event['streams'], low-offset, high-low, event['reverse'], event.get('rates'), offset)
+    chain = _trim_audio(filters, 'pre', 0, event['streams'], low-offset, high-low, event['reverse'], event.get('rates'), offset, event.get('origin', 0))
     samples = math.ceil((u1-u0)*AUDIO_RATE)+2
     chain += event['processing'] + f',aformat=sample_fmts=flt:sample_rates={AUDIO_RATE},apad,atrim=end_sample={samples}'
     chain += _envelope_filter(event, f'(t+{u0:.9f})' if u0 else 't')
@@ -2544,7 +2546,7 @@ def _prerender_event(event, u0, u1, target, directory, cancelled, heartbeat, lay
         chain += ',' + event['post']
     filters.append(chain + f',aformat=sample_fmts=flt:sample_rates={AUDIO_RATE}:channel_layouts={name},asetpts=PTS-STARTPTS[aout]')
     command = ['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
-               *seek, '-t', f'{high-offset+.25:.6f}', '-protocol_whitelist', 'file', '-i', str(event['path']),
+               '-copyts', *seek, '-t', f'{high-offset+.25:.6f}', '-protocol_whitelist', 'file', '-i', str(event['path']),
                *_graph_args(';'.join(filters), directory, Path(target).stem), '-map', '[aout]',
                '-c:a', 'pcm_f32le', '-ar', str(AUDIO_RATE), '-ac', str(channels), str(target)]
     _run_ffmpeg(command, cancelled, heartbeat)
@@ -2834,7 +2836,7 @@ def _warn_unapplied_raw_settings(clip, item, info):
         warnings.warn(f"{name}: {tool} can't apply {names} — exported with camera values", stacklevel=2)
 
 
-def _materialize_raw_clips(project, directory, *, options=None, cancelled=None, heartbeat=None):
+def _materialize_raw_clips(project, directory, *, options=None, cancelled=None, heartbeat=None, report=None):
     """Develop every enabled camera RAW clip at full resolution in 16-bit RGB with its own
     rawSettings (lossless FFV1 QuickTime intermediate) before grading, LUTs and delivery. Only the source
     frames the cut reads are decoded; each clip's ``in`` is shifted to the intermediate."""
@@ -2859,6 +2861,12 @@ def _materialize_raw_clips(project, directory, *, options=None, cancelled=None, 
     for media_id, indexes in uses.items():
         item = next(m for m in prepared['media'] if isinstance(m, dict) and m.get('id') == media_id)
         info = raw_decode.probe_raw(_render_source(item))
+        missing = info.get('rawMetadata', {}).get('missingFrameRanges')
+        if missing:
+            import warnings
+            if report is not None:
+                report.setdefault('missingRawFrames', []).append({'media': item.get('name') or media_id, 'frames': missing})
+            warnings.warn(f"{item.get('name') or media_id}: missing frames {missing} (previous picture held)", stacklevel=2)
         groups = {}
         for index in indexes:
             clip = prepared['clips'][index]
@@ -3211,7 +3219,7 @@ def render_to_file(project, output_path, *, options=None, progress=None, cancell
                 clip.pop('nestedSequence', None)
             if child_codec == 'wav':
                 options.setdefault('_audioStems', set()).add(item['id'])
-        prepared = _materialize_raw_clips(prepared, directory, options=options, cancelled=cancelled, heartbeat=heartbeat)
+        prepared = _materialize_raw_clips(prepared, directory, options=options, cancelled=cancelled, heartbeat=heartbeat, report=report)
         return _render_prepared(prepared,output_path,options=options,progress=progress,cancelled=cancelled,heartbeat=heartbeat,
                                 work_directory=work_directory,report=report,minimum_duration=_minimum_duration)
 

@@ -1,10 +1,19 @@
 """Run FFmpeg tools with bounded time and bounded captured output."""
+import math
 import subprocess
 import threading
 
 import splice_platform
 
 MAX_STDERR = 16 * 1024
+
+
+def source_clock(value, seek=0):
+    """Translate a -copyts stream to seconds from the seek point on the container clock."""
+    origin = float(value or 0) + seek
+    if not math.isfinite(origin):
+        raise ValueError('Invalid source start timestamp')
+    return f'asetpts=PTS-round(({origin:.9f})/TB)'
 
 
 class OutputLimitError(ValueError):

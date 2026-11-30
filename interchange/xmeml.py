@@ -238,16 +238,17 @@ class _Writer:
             _text(audio, 'channelcount', max(1, source.channels))
 
     # timing -------------------------------------------------------------------------------------
-    def timing(self, event: Event, before: int, after: int):
+    def timing(self, event: Event, before: int, after: int, mediatype):
         """(in, out, duration, ticks in, ticks out) of a clip whose record range is widened by
         ``before`` frames at the head and ``after`` at the tail (transitions)."""
         speed = event.speed
         frames = event.frames + before + after
-        source_in = event.source_in - Fraction(before) / self.rate * speed
+        media_in = event.audio_in if mediatype == 'audio' else event.source_in
+        source_in = media_in - Fraction(before) / self.rate * speed
         span = Fraction(frames) / self.rate * speed
         media = self.file_seconds(event.source)
         if event.reverse:  # in/out count the mirrored media timeline: the record head is the source's end
-            first = media - (event.source_in + event.source_span) - Fraction(before) / self.rate * speed
+            first = media - (media_in + event.source_span) - Fraction(before) / self.rate * speed
         else:
             first = source_in
         first = max(Fraction(0), first)
@@ -375,7 +376,7 @@ class _Writer:
         _text(item, 'name', event.name)
         _text(item, 'enabled', _bool(event.enabled))
         before, after = edges.get(('in', event.id), 0), edges.get(('out', event.id), 0)
-        clip_in, clip_out, duration, ticks_in, ticks_out = self.timing(event, before, after)
+        clip_in, clip_out, duration, ticks_in, ticks_out = self.timing(event, before, after, mediatype)
         _text(item, 'duration', duration)
         _rate(item, self.rate)
         # an edge that touches a transition is -1: the transitionitem says where the clip shows

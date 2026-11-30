@@ -643,8 +643,52 @@ class TestRawDecodePipeline(_IsolatedDataDirMixin, unittest.TestCase):
         first = self._sequence(frames=6, with_wav=False)
         (first.parent / 'A003_000004.dng').unlink()
         info = raw_decode.probe_raw(first)
-        self.assertEqual(info['rawMetadata']['frameCount'], 5)
+        self.assertEqual(info['rawMetadata']['frameCount'], 6)
         self.assertEqual(info['rawMetadata']['missingFrames'], 1)
+
+        self.assertEqual(info['rawMetadata']['missingFrameRanges'], '4')
+        out = self.tmp / 'gap.mov'
+        src = media_links.link_many([str(first)], validate=media_proxy.decodable)[0]['src']
+        project = dict(width=128, height=96, fps=24, media=[dict(info, id='m', src=src, name=first.name)],
+                       clips=[dict(id='c', type='video', track=1, mediaId='m', start=0, duration=6/24)])
+        report = {}
+        with self.assertWarnsRegex(UserWarning, 'missing frames 4'):
+            render_movie.render_to_file(project, out, options={'codec': 'prores', 'limiter': False}, report=report)
+        self.assertEqual(report['missingRawFrames'], [{'media': first.name, 'frames': '4'}])
+        for slot, marker in enumerate([0, 1, 2, 2, 4, 5]):
+            width, _, rgb = _extract_rgb_frame(out, frame_index=slot)
+            self.assertEqual(_marker_frame(rgb, width), marker)
+
+    def test_matching_sidecars(self):
+        first = self._sequence(4)
+        exact = first.parent / 'A003.wav'
+        alternate = first.parent / 'A003-alt.wav'
+        shutil.copyfile(exact, alternate)
+        info = raw_decode.probe_raw(first)
+        self.assertEqual(Path(info['rawAudioPath']), exact)
+        self.assertFalse(info['rawMetadata']['audioWarning'])
+        exact.rename(first.parent / 'A003-other.wav')
+        info = raw_decode.probe_raw(first)
+        self.assertEqual(Path(info['rawAudioPath']), alternate)
+        self.assertIn(alternate.name, info['rawMetadata']['audioWarning'])
+
+    def test_repaired_frame_reaches_proxy_and_export(self):
+        first = self._sequence(4)
+        src = media_links.link_many([str(first)], validate=media_proxy.decodable)[0]['src']
+        settings = {'debayerQuality': 'full'}
+        def proxy_marker():
+            url = media_proxy.proxy(src, raw_settings=settings)
+            width, _, rgb = _extract_rgb_frame(media_links.resolve_media(url), frame_index=1)
+            return _marker_frame(rgb, width)
+        self.assertEqual(proxy_marker(), 1)
+        shutil.copyfile(first.parent / 'A003_000004.dng', first.parent / 'A003_000002.dng')
+        self.assertEqual(proxy_marker(), 3)
+        project = dict(width=128, height=96, fps=24, media=[dict(media_proxy.describe(src), id='m', src=src)],
+                       clips=[dict(id='c', type='video', track=1, mediaId='m', start=0, duration=4/24)])
+        out = self.tmp / 'master.mov'
+        render_movie.render_to_file(project, out, options={'codec': 'prores', 'limiter': False})
+        width, _, rgb = _extract_rgb_frame(out, frame_index=1)
+        self.assertEqual(_marker_frame(rgb, width), 3)
 
     def test_an_sdk_library_alone_is_reported_but_not_offered_as_a_decoder(self):
         library = self.tmp / 'libBlackmagicRawAPI.so'

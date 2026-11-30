@@ -27,6 +27,9 @@ function fixtures(directory) {
     'base = Path(sys.argv[1])',
     `first = raw_fixtures.write_cinemadng_sequence(base / 'A001_CARD', prefix='A001_', frames=12, fps=${FPS},`
       + ` bit_depth=12, width=${WIDTH}, height=${HEIGHT}, with_wav=True, reel='A001', timecode=(1, 0, 0, 0))`,
+    "(first.parent / 'A001_000009.dng').unlink()",
+    "(first.parent / 'A001.wav').rename(first.parent / 'A001-a.wav')",
+    "raw_fixtures.write_sidecar_wav(first.parent / 'A001-b.wav', duration=0.5)",
     "braw = raw_fixtures.write_synthetic_braw(base / 'B001_CARD' / 'B001_C001.braw', width=160, height=90, fps=24,"
       + " duration=0.5, reel='B001', timecode='02:00:00:00', with_audio=True, with_sidecar=True)",
     // No .sidecar: ISO and white balance are not in the file, so they are placeholders.
@@ -132,7 +135,7 @@ async function main() {
     const listed = await linkInPlace(page, media.card, 'A001_000001.dng');
     const dngRows = listed.filter(text => /\.dng/i.test(text));
     assert.equal(dngRows.length, 1, `one row for the sequence: ${listed}`);
-    assert.match(dngRows[0], /12 frames/);
+    assert.match(dngRows[0], /11 frames/);
     const item = await page.waitForFunction(() => Editor.get().project.media.find(m => m.rawFormat === 'cinemadng')).then(h => h.jsonValue());
     assert.equal(item.raw, true);
     assert.equal(item.linked, true);
@@ -156,6 +159,12 @@ async function main() {
     assert.match(await page.locator('.raw-badge-decoder').textContent(), /Built-in CinemaDNG/);
     const meta = await page.locator('.raw-camera-meta').first().textContent();
     for (const part of [/Reel A001/, /TC 01:00:00:00/, /12 frames/]) assert.match(meta, part);
+    assert.match(meta, /Missing frames 9/);
+    assert.match(meta, /Multiple matching sidecar WAVs. Using A001-a.wav/);
+    if (proofDir) {
+      await page.locator('.raw-camera-meta').first().scrollIntoViewIfNeeded();
+      await page.screenshot({path: path.join(proofDir, 'dng-source-warnings.png')});
+    }
     assert.equal(await page.locator('[data-raw-estimated]').count(), 0, 'every field came from the DNG tags');
 
     await page.locator('[data-raw-field="debayer"]').selectOption('full');

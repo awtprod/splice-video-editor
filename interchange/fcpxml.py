@@ -163,7 +163,10 @@ class _Writer:
         if event.kind == 'title':
             return self._title(parent, event, offset, lane)
         source = event.source
-        start = source.start + event.source_in
+        # The reference is the original A/V asset: its track edit lists already
+        # position sound on the shared media clock. Keep the exact audio in.
+        source_in = event.audio_in if event.kind == 'audio' else event.source_in
+        start = source.start + source_in
         attrs = {'ref': self.assets[id(source)]}
         if lane:
             attrs['lane'] = str(lane)
@@ -345,8 +348,8 @@ class _Writer:
                 continue
             if (video.speed, video.reverse) != (audio.speed, audio.reverse) or audio.transition or not video.enabled or not audio.enabled:
                 continue
-            drift = (audio.source_in - video.source_in) - self.frames(audio.record_in - video.record_in) * video.speed
-            if video.reverse or abs(drift) > self.frames(1) / 2:
+            drift = (audio.audio_in - video.source_in) - self.frames(audio.record_in - video.record_in) * video.speed
+            if video.reverse or abs(drift) > Fraction(1, 2 * (audio.source.audio_rate or 48000)):
                 continue
             self.merged[video.id] = audio
             self.absorbed.add(audio.id)

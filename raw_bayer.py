@@ -1302,8 +1302,10 @@ def detect_dng_sequence(path) -> dict:
     path = Path(path)
     parent = path.parent
     pat = sequence_pattern(path.name)
-    frames = [path]
+    frames = members = [path]
     missing = 0
+    missing_ranges = []
+    audio_warning = None
     prefix = path.stem
     if pat is not None and parent.is_dir():
         pfx, digits, ext = pat
@@ -1317,14 +1319,28 @@ def detect_dng_sequence(path) -> dict:
                     ep = sequence_pattern(entry.name)
                     if ep and ep[0] == pfx and ep[2] == ext:
                         found.append((int(ep[1]), Path(entry.path)))
-                        if len(found) >= MAX_SEQUENCE_FRAMES:
-                            break
+                        if len(found) > MAX_SEQUENCE_FRAMES:
+                            raise ValueError('Camera RAW sequence exceeds the frame limit')
         except OSError:
             found = []
         if len(found) > 1:
             found.sort(key=lambda item: (item[0], item[1].name))
-            frames = [item[1] for item in found]
+            frames = members = [item[1] for item in found]
             missing = found[-1][0] - found[0][0] + 1 - len({number for number, _ in found})
+
+            if missing and path.suffix.lower() == '.dng':
+                if found[-1][0] - found[0][0] >= MAX_SEQUENCE_FRAMES:
+                    raise ValueError('CinemaDNG frame-number span exceeds the sequence limit')
+                frames = []
+                previous = found[0][0] - 1
+                for number, frame in found:
+                    gap = number - previous - 1
+                    if gap > 0:
+                        missing_ranges.append(str(previous + 1) if gap == 1 else f'{previous + 1}–{number - 1}')
+                        frames.extend([frames[-1]] * gap)
+                    if number > previous:
+                        frames.append(frame)
+                    previous = number
 
     # Look for optional sidecar WAV audio in the same directory
     audio_path = None
@@ -1340,14 +1356,18 @@ def detect_dng_sequence(path) -> dict:
         if wavs:
             # Prefer a WAV matching the sequence prefix, otherwise the single WAV in the folder
             pfx_low = prefix.lower()
-            matching = [w for w in wavs if w.stem.lower() == pfx_low or w.stem.lower().startswith(pfx_low)]
+            exact = [w for w in wavs if w.stem.lower() == pfx_low]
+            matching = exact or [w for w in wavs if w.stem.lower().startswith(pfx_low)]
             if matching:
-                audio_path = sorted(matching)[0]
+                audio_path = min(matching, key=lambda w: (w.name.casefold(), w.name))
+                if len(matching) > 1:
+                    audio_warning = f'Multiple matching sidecar WAVs. Using {audio_path.name}.'
             elif len(wavs) == 1:
                 audio_path = wavs[0]
 
     return {
         'frames': frames,
+        'members': members,
         'isSequence': len(frames) > 1,
         'frameCount': len(frames),
         'firstFrame': frames[0],
@@ -1355,4 +1375,6 @@ def detect_dng_sequence(path) -> dict:
         'audioPath': str(audio_path) if audio_path else None,
         # Frame numbers absent between the first and last frame (dropped or deleted files).
         'missingFrames': missing,
+        'missingFrameRanges': ', '.join(missing_ranges),
+        'audioWarning': audio_warning,
     }

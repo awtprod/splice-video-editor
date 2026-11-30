@@ -10,6 +10,8 @@ The Audio workspace works on the selected clip (a selected picture with linked s
 - Per track: a **Stem** name (Dialogue, Music, Effects or your own), **Channels** (stereo or mono), its **5.1** placement (L/R, Centre, LFE, Ls/Rs), **Effects** and **Automation**.
 - **Analyze program** measures the program through the export path: integrated loudness, loudness range, maximum momentary and short-term loudness, and true peak (4× oversampled, BS.1770).
 
+Embedded audio uses the container clock. If a camera starts recording sound after picture, the corresponding interval is silent in the master, edit proxy, audition, waveform and consolidated sound. FCPXML and XMEML refer to the original A/V asset. A source offset therefore includes its leading silence. FCPXML preserves audio edits as rational times and XMEML carries their sample position in Premiere ticks.
+
 ## Effects
 
 Clip effects are set in the Inspector. Track and master effects are set in the Audio workspace. The same processing runs in the browser preview and in the export; the test suite compares them sample by sample.
@@ -77,4 +79,3 @@ These tests do not establish compliance with a broadcast delivery specification,
 - Stems are pre-master-dynamics, so they may not null against a limited mix (reported).
 - Default AAC can overshoot the ceiling after encoding (measured, reported and warned about).
 - Waveform sync refuses repetitive signals with ambiguous offsets.
-- Sound from an MPEG-TS file whose audio stream starts later than its picture can play early, by the gap between the two streams, when a clip's In point is under about 1.25 s. Not fixed yet.

@@ -1259,7 +1259,8 @@ def _probe_cinemadng(path: Path) -> dict:
         label=f"CinemaDNG {meta['bitsPerSample']}-bit", decoder=decoder, video_codec='cinemadng',
         metadata={'bitDepth': meta['bitsPerSample'], 'bayerPattern': meta['cfaName'],
                   'isSequence': seq['isSequence'], 'compressed': meta['compressed'],
-                  'missingFrames': seq['missingFrames'],
+                  'missingFrames': seq['missingFrames'], 'missingFrameRanges': seq['missingFrameRanges'],
+                  'audioWarning': seq['audioWarning'],
                   'reelSource': 'ReelName tag' if meta['reel'] else 'file name'})
 
 
@@ -2180,8 +2181,14 @@ def sequence_fingerprint(path) -> str:
     if path.suffix.lower() in ('.dng', '.ari', '.arx'):
         seq = raw_bayer.detect_dng_sequence(path)
         if seq['isSequence']:
-            first, last = seq['frames'][0].stat(), seq['frames'][-1].stat()
-            wav = Path(seq['audioPath']).stat().st_mtime_ns if seq['audioPath'] else 0
-            return f"seq:{seq['frameCount']}:{first.st_mtime_ns}:{last.st_mtime_ns}:{last.st_size}:{wav}"
+            digest = hashlib.sha256()
+            paths = seq['members']
+            if seq['audioPath']:
+                paths = [*paths, Path(seq['audioPath'])]
+            for member in paths:
+                stat = member.stat()
+                digest.update(os.fsencode(member.name) + b'\0')
+                digest.update(f'{stat.st_size}:{stat.st_mtime_ns};'.encode())
+            return digest.hexdigest()
     stat = path.stat()
     return f'file:{stat.st_size}:{stat.st_mtime_ns}'

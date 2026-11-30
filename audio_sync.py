@@ -26,7 +26,7 @@ import math
 import subprocess
 from array import array
 
-from media_exec import run_bounded
+from media_exec import run_bounded, source_clock
 
 DECODE_RATE = 8000
 ENVELOPE_RATE = 200
@@ -54,9 +54,11 @@ MAX_PAIRS = 40
 
 def decode(path, seconds, stream=0, start=0.0):
     """Mono band-limited float samples at DECODE_RATE (at most ``seconds``)."""
-    command = ['ffmpeg', '-nostdin', '-v', 'error', '-protocol_whitelist', 'file',
+    from media_proxy import describe_path
+    clock = source_clock(describe_path(path).get('containerStart'), start)
+    command = ['ffmpeg', '-copyts', '-nostdin', '-v', 'error', '-protocol_whitelist', 'file',
                *(['-ss', f'{start:.6f}'] if start > 0 else []), '-t', f'{seconds:.6f}', '-i', str(path),
-               '-map', f'0:a:{int(stream)}', '-ac', '1', '-af', 'highpass=f=200,lowpass=f=3000',
+               '-map', f'0:a:{int(stream)}', '-ac', '1', '-af', f'{clock},aresample={DECODE_RATE}:first_pts=0,highpass=f=200,lowpass=f=3000', '-t', f'{seconds:.6f}',
                '-ar', str(DECODE_RATE), '-f', 'f32le', '-c:a', 'pcm_f32le', 'pipe:1']
     limit = int(seconds*DECODE_RATE+DECODE_RATE)*4
     try:

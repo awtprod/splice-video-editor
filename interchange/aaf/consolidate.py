@@ -160,11 +160,14 @@ def _decode(path, source_rate, rate, stream, channel, first, length, output: Pat
     # seek to a whole second (exact in FFmpeg's microsecond clock), then cut by sample count
     seek_seconds = max(0, whole // source_rate - SEEK_LEAD)
     seek_samples = seek_seconds * source_rate
-    filters = [f'pan=mono|c0=c{channel}', f'atrim=start_sample={whole - seek_samples}']
+    from media_proxy import describe_path
+    from media_exec import source_clock
+    clock = source_clock(describe_path(path).get('containerStart'), seek_seconds)
+    filters = [clock, f'aresample={source_rate}:first_pts=0', f'pan=mono|c0=c{channel}', f'atrim=start_sample={whole - seek_samples}']
     if source_rate != rate:
         filters.append(f'aresample={rate}:resampler=soxr' if _has_soxr() else f'aresample={rate}')
     filters += [f'apad=whole_len={length}', f'atrim=end_sample={length}']
-    command = ['ffmpeg', '-nostdin', '-v', 'error', '-y']
+    command = ['ffmpeg', '-copyts', '-nostdin', '-v', 'error', '-y']
     if seek_samples:
         command += ['-ss', str(seek_seconds)]
     command += ['-i', str(path), '-map', f'0:a:{stream}', '-af', ','.join(filters), '-c:a', 'pcm_s24le', '-f', 's24le',

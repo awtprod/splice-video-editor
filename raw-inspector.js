@@ -253,7 +253,8 @@
     const range = rangeFacts(source, subclip);
     if (range.timecode) metaParts.push('TC ' + range.timecode);
     if (range.frames > 1) metaParts.push(`${range.frames} frames`);
-    if (meta.missingFrames > 0) metaParts.push(`${meta.missingFrames} frame numbers missing: later frames play early`);
+    if (meta.missingFrameRanges) metaParts.push(`Missing frames ${meta.missingFrameRanges} (previous picture held)`);
+    if (meta.audioWarning) metaParts.push(meta.audioWarning);
     const names = {timecode: 'timecode', fps: 'frame rate', duration: 'duration', width: 'frame size',
       iso: 'ISO', kelvin: 'white balance', tint: 'tint', camera: 'camera model'};
     const guessed = [...new Set((source.rawEstimated || []).filter(key => key !== 'height').map(key => names[key]).filter(Boolean))];

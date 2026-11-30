@@ -68,6 +68,14 @@ class Event:
     sound_in: Fraction | None = None  # the exact source in point (seconds), not snapped to frames, for sound
 
     @property
+    def audio_in(self) -> Fraction:
+        """Audio edit on the original asset clock, preserving subframe edits to a sample."""
+        rate = self.source.audio_rate or 48000
+        if self.sound_in is None or abs(self.sound_in - self.source_in) * rate <= Fraction(1, 2):
+            return self.source_in
+        return Fraction(round(self.sound_in * rate), rate)
+
+    @property
     def record_out(self) -> int:
         return self.record_in + self.frames
 

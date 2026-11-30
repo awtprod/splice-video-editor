@@ -13,7 +13,7 @@ import tempfile
 import threading
 
 from premiere import MEDIA_ROOT, STILL_IMAGES, _playback_url
-from media_exec import run_bounded
+from media_exec import run_bounded, source_clock
 from media_links import mark, resolve_media as _media_path
 import raw_decode
 
@@ -104,7 +104,7 @@ def audition_audio(src, index, rate=1, reverse=False, stream=0):
     extra = .25 * max(1, rate) if overlap else 0
     seek = max(0, start-extra) if reverse else start
     length = start+span-seek + (0 if reverse else extra)
-    filters = [f'aresample={AUDITION_RATE}:first_pts=0', f'apad=whole_dur={length:.9f}', f'atrim=duration={length:.9f}']
+    filters = [source_clock(0 if info.get('rawAudioPath') else info.get('containerStart'), seek), f'aresample={AUDITION_RATE}:first_pts=0', f'apad=whole_dur={length:.9f}', f'atrim=duration={length:.9f}']
     if reverse:
         filters.append('areverse')
     filters.extend(tempo_filters(rate))
@@ -114,7 +114,7 @@ def audition_audio(src, index, rate=1, reverse=False, stream=0):
     try:
         result = run_bounded([
             'ffmpeg', '-nostdin', '-v', 'error', '-protocol_whitelist', 'file', '-threads', '1',
-            '-ss', f'{seek:.9f}', '-i', str(path), '-map', f'0:a:{stream}',
+            '-copyts', '-ss', f'{seek:.9f}', '-i', str(path), '-map', f'0:a:{stream}',
             '-af', ','.join(filters), '-ac', '2', '-ar', str(AUDITION_RATE), '-c:a', 'pcm_s16le',
             '-t', str(AUDITION_SECONDS+overlap), '-f', 'wav', 'pipe:1',
         ], timeout=8, max_output=AUDITION_LIMIT)
@@ -336,6 +336,7 @@ def _describe_file(path, size, modified):
     hdr = video.get('color_transfer') in HDR_TRANSFERS
     uhd_long_gop = vcodec in LONG_GOP and isinstance(width, int) and isinstance(height, int) and max(width, height) >= 3840
     return dict(type='video' if video else 'audio', duration=duration, width=width, height=height, hdr=hdr,
+                containerStart=float(fmt.get('start_time') or 0),
                 hdrPreviewVersion=HDR_PREVIEW_VERSION if hdr else None,
                 fps=fps, rate=_rational(rate) if rate else None, vfr=vfr,
                 timecode=(':'.join(timecode.group(1, 2, 3)) + (';' if drop else ':') + timecode.group(5)) if timecode else None,
@@ -416,12 +417,13 @@ def _select_stream(channels, selection):
     return list(range(len(channels))) if selection is None else [selection]
 
 
-def _source_audio_map(channels, selection, duration):
+def _source_audio_map(channels, selection, duration, origin):
     chosen = _select_stream(channels,selection)
+    clock = source_clock(origin)
     if len(chosen)>1:
-        sources = [f'[0:a:{i}]aresample=48000:first_pts=0' for i in chosen]
+        sources = [f'[0:a:{i}]{clock},aresample=48000:first_pts=0' for i in chosen]
         return ['-filter_complex',';'.join(stereo_mix_filters(sources,'mixed',[channels[i] for i in chosen],duration)),'-map','[mixed]']
-    return ['-map',f'0:a:{chosen[0]}' if chosen else '0:a:0?']
+    return ['-map', f'0:a:{chosen[0]}', '-af', f'{clock},aresample=48000:first_pts=0'] if chosen else ['-an']
 
 
 def proxy_plan(src, seek_optimized=False, audio_stream=None, grading_data=False, raw_settings=None, threads=2):
@@ -436,7 +438,7 @@ def proxy_plan(src, seek_optimized=False, audio_stream=None, grading_data=False,
         raise ValueError('A seek proxy requires moving video')
     stat = original.stat()
     is_raw = bool(info.get('raw'))
-    profile = 'proxy-seek-v1' if seek_optimized else 'proxy-v3'
+    profile = 'proxy-seek-v2' if seek_optimized else 'proxy-v4'
     raw_effective = None
     if is_raw:
         raw_effective = raw_decode.normalize_raw_settings(raw_settings, fmt=info.get('rawFormat'),
@@ -449,7 +451,7 @@ def proxy_plan(src, seek_optimized=False, audio_stream=None, grading_data=False,
         profile += f':still-alpha-v{STILL_PREVIEW_VERSION}'
     if info['hdr']:
         profile += ':hdr-grading-v2' if grading_data else f':hdr-rec709-v{HDR_PREVIEW_VERSION}'
-    audio_map = _source_audio_map(info['audioStreamChannels'],audio_stream,info['duration'])
+    audio_map = _source_audio_map(info['audioStreamChannels'],audio_stream,info['duration'], info.get('containerStart'))
     if info['audioStreams']>1:
         profile += f':audio-v2:{audio_stream}'
     key = hashlib.sha256(f'{profile}:{original}:{stat.st_size}:{stat.st_mtime_ns}'.encode()).hexdigest()
@@ -464,7 +466,7 @@ def proxy_plan(src, seek_optimized=False, audio_stream=None, grading_data=False,
             cmd += ['-progress','pipe:1','-nostats']
         if info['still']:
             cmd += ['-f','image2','-loop','1','-framerate','25']
-        cmd += ['-i',str(original)]
+        cmd += ['-copyts', '-i',str(original)]
         if video:
             width,height = (960,540) if seek_optimized else (1280,720)
             fit = f"scale=w='min({width},iw)':h='min({height},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1"
@@ -473,7 +475,8 @@ def proxy_plan(src, seek_optimized=False, audio_stream=None, grading_data=False,
                 picture += ','+HDR_GRADE_DATA
             elif info['hdr']:
                 picture = HDR_TO_REC709+','+fit
-            cmd += ['-map','0:V:0','-vf',picture]
+            origin = info.get('containerStart') or 0
+            cmd += ['-map','0:V:0','-vf',f'setpts=PTS-round(({origin:.9f})/TB),'+picture]
             if alpha:
                 cmd += ['-c:v','libvpx-vp9','-threads',threads,'-deadline','realtime','-cpu-used','5',
                         '-b:v','0','-crf','18','-auto-alt-ref','0','-pix_fmt','yuva420p']
@@ -539,7 +542,7 @@ def premiere_audio(src, audio_stream=None):
     original = _media_path(src)
     info = describe(src)
     stat = original.stat()
-    key = hashlib.sha256(f'premiere-audio-v1:{original}:{stat.st_size}:{stat.st_mtime_ns}:{audio_stream}'.encode()).hexdigest()
+    key = hashlib.sha256(f'premiere-audio-v2:{original}:{stat.st_size}:{stat.st_mtime_ns}:{audio_stream}'.encode()).hexdigest()
     target = MEDIA_ROOT/key[:32]/(original.stem+'-audio.wav')
     if target.is_file():return target
     if not _encoders.acquire(timeout=5):raise ValueError('Audio encoders are busy. Retry Premiere save after the current job.')
@@ -553,14 +556,15 @@ def premiere_audio(src, audio_stream=None):
                 raise ValueError('Insufficient free space for Premiere audio media')
             chosen = _select_stream(info['audioStreamChannels'],audio_stream)
             if not chosen:raise ValueError('The camera source contains no audio streams')
-            sources = [f'[0:a:{i}]aresample=48000:first_pts=0' for i in chosen]
+            clock = source_clock(info.get('containerStart'))
+            sources = [f'[0:a:{i}]{clock},aresample=48000:first_pts=0' for i in chosen]
             filters = (stereo_mix_filters(sources,'mixed',[info['audioStreamChannels'][i] for i in chosen],duration)
                        if len(chosen)>1 else [sources[0]+'[mixed]'])
             filters.append(f'[mixed]apad=whole_dur={duration:.9f}[audio]')
             with tempfile.TemporaryDirectory(dir=target.parent,prefix='.audio-') as staging:
                 output = Path(staging) / target.name
                 cmd=['ffmpeg','-nostdin','-v','error','-y','-threads','2','-filter_complex_threads','2',
-                     '-protocol_whitelist','file','-i',str(original),'-filter_complex',';'.join(filters),
+                     '-copyts','-protocol_whitelist','file','-i',str(original),'-filter_complex',';'.join(filters),
                      '-map','[audio]','-c:a','pcm_s24le','-t',str(duration),str(output)]
                 result=run_bounded(cmd,timeout=min(3600,max(60,duration*3)),max_output=SCAN_LIMIT)
                 if result.returncode:
@@ -607,8 +611,8 @@ def nested_preview(project, minimum_duration=0):
                     raise ValueError('Circular nested sequence reference')
                 add_sources(item['nestedProject'],depth+1,seen | ({seq_id} if seq_id is not None else set()))
             elif item.get('src'):
-                path = _media_path(item['src']); stat = path.stat()
-                fingerprint.update(f'{path}:{stat.st_size}:{stat.st_mtime_ns}'.encode())
+                path = _media_path(item['src'])
+                fingerprint.update(f'{path}:{raw_decode.sequence_fingerprint(path)}'.encode())
             elif item.get('nativeGenerator') is None:
                 raise ValueError('Relink '+str(item.get('name','the offline source'))+' inside the nested sequence.')
     add_sources(project)

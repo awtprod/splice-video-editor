@@ -104,4 +104,4 @@ FCPXML, FCP 7 XML, EDL and OTIO keep the original RAW path, reel and timecode. O
 - RAW clips cannot be stabilized yet: export a copy and stabilize that.
 - The pure-Python CinemaDNG developer is slow.
 - ProRes RAW primaries stay camera-native.
-- A CinemaDNG sequence with missing frame numbers plays later frames early; the Inspector says how many are missing.
+- CinemaDNG holds the previous picture for missing frame numbers so later frames keep their source time against recorder sound. The Inspector and export report list the missing numbers. An exact take-name WAV wins over other prefix matches. If multiple candidates tie, the Inspector names the WAV selected in filename order.
