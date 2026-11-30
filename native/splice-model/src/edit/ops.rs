@@ -17,6 +17,7 @@ use super::{
     transition_length, unscale,
 };
 use crate::error::{Code, Result, fail};
+use crate::ids::{ClipId, LinkGroupId};
 use crate::schema::*;
 use crate::time::Time;
 
@@ -268,8 +269,8 @@ pub fn split_clip_at(
 
 /// `splitClips`: cut the chosen clips at a frame; members of a cut link group wholly after the
 /// cut join the right-hand group.
-fn split_clips(base: &Project, source: &mut Project, chosen: &HashSet<String>, cut: Time, ids: &mut Ids) -> Result<()> {
-    let chosen_ids: Vec<&str> = chosen.iter().map(String::as_str).collect();
+fn split_clips(base: &Project, source: &mut Project, chosen: &HashSet<ClipId>, cut: Time, ids: &mut Ids) -> Result<()> {
+    let chosen_ids: Vec<&str> = chosen.iter().map(|c| c.as_str()).collect();
     let crossing_at: Vec<usize> = source
         .clips
         .positions_of(&chosen_ids)
@@ -279,8 +280,8 @@ fn split_clips(base: &Project, source: &mut Project, chosen: &HashSet<String>, c
             c.start < cut - E6 && c.end() > cut + E6
         })
         .collect();
-    let crossing: HashSet<String> = crossing_at.iter().map(|&i| source.clips[i].id.clone()).collect();
-    let mut groups: HashMap<String, String> = HashMap::new();
+    let crossing: HashSet<ClipId> = crossing_at.iter().map(|&i| source.clips[i].id.clone()).collect();
+    let mut groups: HashMap<LinkGroupId, LinkGroupId> = HashMap::new();
     for &i in &crossing_at {
         if let Some(g) = &source.clips[i].link_group
             && !groups.contains_key(g)
@@ -330,7 +331,7 @@ pub fn split(p: &Project, ctx: Ctx, ids: &mut Ids) -> Outcome {
         return Ok(None);
     }
     ensure_linked_editable(p, clip, ctx.linking)?;
-    let mut chosen: HashSet<String> = HashSet::from([clip.id.clone()]);
+    let mut chosen: HashSet<ClipId> = HashSet::from([clip.id.clone()]);
     chosen.extend(linked_clips(p, clip, ctx.linking).iter().map(|c| c.id.clone()));
     ensure_unblocked(&ctx)?;
     let mut next = p.clone();
@@ -341,7 +342,7 @@ pub fn split(p: &Project, ctx: Ctx, ids: &mut Ids) -> Outcome {
 /// `Editor.addEditAll()`: cut every clip on an unlocked track at the playhead.
 pub fn add_edit_all(p: &Project, ctx: Ctx, ids: &mut Ids) -> Outcome {
     let cut = snap(p, ctx.time);
-    let chosen: HashSet<String> = p
+    let chosen: HashSet<ClipId> = p
         .clips
         .iter()
         .filter(|c| !p.track_locked(&c.kind, c.track) && c.start < cut - E6 && c.end() > cut + E6)
@@ -361,13 +362,13 @@ type Buckets = Vec<(i64, Vec<usize>)>;
 
 /// Link bookkeeping for edits that cut link groups apart (`linkSides`).
 struct LinkSides {
-    anchors: HashMap<String, f64>,
-    origins: HashMap<String, String>,
-    sides: BTreeMap<String, String>,
+    anchors: HashMap<ClipId, f64>,
+    origins: HashMap<ClipId, LinkGroupId>,
+    sides: BTreeMap<String, LinkGroupId>,
 }
 
 impl LinkSides {
-    fn new(source: &Project, groups: &HashSet<String>) -> LinkSides {
+    fn new(source: &Project, groups: &HashSet<LinkGroupId>) -> LinkSides {
         let mut anchors = HashMap::new();
         let mut origins = HashMap::new();
         for c in &source.clips {
@@ -392,9 +393,9 @@ impl LinkSides {
         piece.link_group = Some(group);
     }
     fn settle(&self, source: &mut Project) {
-        let owned: HashSet<&String> = self.sides.values().collect();
+        let owned: HashSet<&LinkGroupId> = self.sides.values().collect();
         let fps = source.frame_rate.as_f64();
-        let mut buckets: Vec<(String, Buckets)> = Vec::new();
+        let mut buckets: Vec<(LinkGroupId, Buckets)> = Vec::new();
         for (i, c) in source.clips.iter().enumerate() {
             let (Some(anchor), Some(g)) = (self.anchors.get(&c.id), c.link_group.as_ref()) else { continue };
             if !owned.contains(g) {
@@ -463,9 +464,9 @@ fn clear_range(
             c.transition_match_name = None;
         }
     }
-    let touched: HashSet<String> =
+    let touched: HashSet<LinkGroupId> =
         source.clips.iter().filter(|c| crossing(c)).filter_map(|c| c.link_group.clone()).collect();
-    let spanning: HashSet<String> = source
+    let spanning: HashSet<LinkGroupId> = source
         .clips
         .iter()
         .filter(|c| {
@@ -531,7 +532,7 @@ fn insert_space(
     let moves = |p: &Project, c: &Clip| {
         !p.track_locked(&c.kind, c.track) && (lane_in(lanes, c) || p.sync_locked(&c.kind, c.track))
     };
-    let touched: HashSet<String> = source
+    let touched: HashSet<LinkGroupId> = source
         .clips
         .iter()
         .filter(|c| moves(source, c) && c.start < at - E5 && c.end() > at + E5)
@@ -579,8 +580,8 @@ fn insert_space(
 
 /// `Editor.deleteClips(ids, {ripple})`: delete (lift) or ripple delete clips and the linked
 /// partners within them.
-pub fn delete_clips(p: &Project, chosen: &[String], ripple: bool, ctx: Ctx, ids: &mut Ids) -> Outcome {
-    let mut selected: HashSet<String> = chosen.iter().cloned().collect();
+pub fn delete_clips(p: &Project, chosen: &[ClipId], ripple: bool, ctx: Ctx, ids: &mut Ids) -> Outcome {
+    let mut selected: HashSet<ClipId> = chosen.iter().cloned().collect();
     let members: Vec<&Arc<Clip>> = p.clips.iter().filter(|c| selected.contains(&c.id)).collect();
     for clip in &members {
         for linked in partners_within(p, clip, ctx.linking) {
@@ -739,7 +740,7 @@ pub fn source_selection(p: &Project, item: &Media, marks: &SourceMarks, stream: 
 
 #[allow(clippy::too_many_arguments)]
 fn base_clip(
-    id: String,
+    id: ClipId,
     kind: ClipKind,
     track: i32,
     item: &Media,
@@ -827,7 +828,7 @@ fn source_clips(
         base_clip(ids.fresh(), ClipKind::Video, video_track.expect("checked"), item, p, sel, start, speed);
     picture.color = Some(fresh_color());
     let Some(audio_track) = audio_track.filter(|_| has_sound(p, item)) else { return vec![picture] };
-    let group = ids.fresh();
+    let group: LinkGroupId = ids.fresh();
     picture.embedded_audio = Some(false);
     picture.link_group = Some(group.clone());
     let mut sound = base_clip(ids.fresh(), ClipKind::Audio, audio_track, item, p, sel, start, speed);
@@ -1101,7 +1102,7 @@ pub fn update_clip(p: &Project, id: &str, patch: &ClipPatch, ctx: Ctx) -> Outcom
     } else {
         linked_clips(p, clip, ctx.linking)
     };
-    let mut changes: Vec<(String, ClipPatch)> = vec![(id.to_owned(), patch.clone())];
+    let mut changes: Vec<(ClipId, ClipPatch)> = vec![(ClipId::from(id), patch.clone())];
     for partner in partners {
         ensure_editable(p, partner, partner.track)?;
         let linked = ClipPatch {
@@ -1209,7 +1210,7 @@ pub fn update_clip(p: &Project, id: &str, patch: &ClipPatch, ctx: Ctx) -> Outcom
 #[derive(Debug, Clone)]
 pub struct Move {
     /// The clip.
-    pub id: String,
+    pub id: ClipId,
     /// New start (snapped to the frame grid).
     pub start: Time,
     /// New track.
@@ -1237,8 +1238,8 @@ pub fn move_clips(p: &Project, moves: &[Move], ctx: Ctx) -> Outcome {
 
 /// `workspace.js` nudge: move the chosen clips (and, with linked selection, their whole link
 /// groups) by whole frames.
-pub fn nudge(p: &Project, chosen: &[String], frames: i64, ctx: Ctx) -> Outcome {
-    let mut ids: HashSet<&str> = chosen.iter().map(String::as_str).collect();
+pub fn nudge(p: &Project, chosen: &[ClipId], frames: i64, ctx: Ctx) -> Outcome {
+    let mut ids: HashSet<&str> = chosen.iter().map(|c| c.as_str()).collect();
     if ctx.linking {
         for c in p.clips.iter().filter(|c| chosen.contains(&c.id)) {
             if let Some(g) = &c.link_group {
@@ -1649,8 +1650,8 @@ pub fn slide_clip(p: &Project, id: &str, delta: Time, ctx: Ctx) -> Outcome {
 
 /// `Editor.toggleEnabled(ids, lead)`: disable every chosen clip when the lead is enabled,
 /// otherwise enable them all; linked partners within each clip come along.
-pub fn toggle_enabled(p: &Project, chosen: &[String], lead: Option<&str>, ctx: Ctx) -> Outcome {
-    let mut wanted: HashSet<String> = chosen.iter().cloned().collect();
+pub fn toggle_enabled(p: &Project, chosen: &[ClipId], lead: Option<&str>, ctx: Ctx) -> Outcome {
+    let mut wanted: HashSet<ClipId> = chosen.iter().cloned().collect();
     let mut picked: Vec<&Arc<Clip>> = p.clips.iter().filter(|c| wanted.contains(&c.id)).collect();
     for clip in picked.clone() {
         for partner in partners_within(p, clip, ctx.linking) {
@@ -1662,7 +1663,7 @@ pub fn toggle_enabled(p: &Project, chosen: &[String], lead: Option<&str>, ctx: C
     if picked.is_empty() {
         return Ok(None);
     }
-    let lead = lead.or(chosen.first().map(String::as_str));
+    let lead = lead.or(chosen.first().map(|c| c.as_str()));
     let lead_clip = picked.iter().find(|c| Some(c.id.as_str()) == lead).unwrap_or(&picked[0]);
     let disable = lead_clip.is_enabled();
     let changing: Vec<&&Arc<Clip>> =
@@ -1694,7 +1695,7 @@ fn has_embedded_audio(p: &Project, clip: &Clip) -> bool {
 }
 
 /// `detachAudio(source, clip)`: give a picture clip's embedded sound its own linked clip.
-fn detach_audio(source: &mut Project, index: usize, ids: &mut Ids) -> Result<String> {
+fn detach_audio(source: &mut Project, index: usize, ids: &mut Ids) -> Result<ClipId> {
     let clip = source.clips[index].clone();
     let Some(track) = free_audio_track(source, clip.start - transition_before(source, &clip), clip.end(), -1, None)
     else {
@@ -1775,19 +1776,19 @@ pub enum LinkResult {
 
 /// `Editor.toggleLink(ids)` (Ctrl/Cmd+L): unlink linked clips, separate a camera clip's
 /// embedded sound, or link the chosen picture and sound.
-pub fn toggle_link(p: &Project, chosen: &[String], ctx: Ctx, ids: &mut Ids) -> Result<Option<(Project, LinkResult)>> {
+pub fn toggle_link(p: &Project, chosen: &[ClipId], ctx: Ctx, ids: &mut Ids) -> Result<Option<(Project, LinkResult)>> {
     let picked: Vec<&Arc<Clip>> = p.clips.iter().filter(|c| chosen.contains(&c.id)).collect();
     if picked.is_empty() {
         return Ok(None);
     }
-    let groups: HashSet<&String> = picked.iter().filter_map(|c| c.link_group.as_ref()).collect();
+    let groups: HashSet<&LinkGroupId> = picked.iter().filter_map(|c| c.link_group.as_ref()).collect();
     if !groups.is_empty() {
         for c in p.clips.iter().filter(|c| c.link_group.as_ref().is_some_and(|g| groups.contains(g))) {
             ensure_editable(p, c, c.track)?;
         }
         ensure_unblocked(&ctx)?;
         let mut next = p.clone();
-        let pictures: HashMap<(String, i64), Arc<Clip>> = p
+        let pictures: HashMap<(LinkGroupId, i64), Arc<Clip>> = p
             .clips
             .iter()
             .filter(|c| c.kind == ClipKind::Video && c.link_group.as_ref().is_some_and(|g| groups.contains(g)))
@@ -1839,7 +1840,7 @@ pub fn toggle_link(p: &Project, chosen: &[String], ctx: Ctx, ids: &mut Ids) -> R
     for c in &picked {
         ensure_editable(p, c, c.track)?;
     }
-    let group = ids.fresh();
+    let group: LinkGroupId = ids.fresh();
     ensure_unblocked(&ctx)?;
     let mut next = p.clone();
     next.clips.for_each_mut(|c| {
@@ -2111,7 +2112,7 @@ pub fn update_marker(p: &Project, id: &str, patch: Option<&MarkerPatch>, ctx: Ct
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefaultTransition {
     /// The clip that carries it.
-    pub id: String,
+    pub id: ClipId,
     /// Its length in frames.
     pub frames: i64,
     /// `center`, `start` or `end`.

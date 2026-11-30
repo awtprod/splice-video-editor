@@ -23,6 +23,7 @@ use std::sync::Arc;
 
 use super::{curves, requested_transition_length, transition_before};
 use crate::error::{Code, Result, fail};
+use crate::ids::ClipId;
 use crate::schema::{Clip, ClipKind, Lane, Project, Transition};
 use crate::time::Time;
 
@@ -442,7 +443,7 @@ const DIP_GENERATOR: i64 = 1_414_680_150;
 
 /// `transitionShortages`, for the transitions on the given lanes (a shortage depends only on a
 /// clip and the clip before it on its own lane).
-fn shortages(p: &Project, lanes: &HashSet<Lane, Fast>) -> HashMap<String, Shortage> {
+fn shortages(p: &Project, lanes: &HashSet<Lane, Fast>) -> HashMap<ClipId, Shortage> {
     let mut out = HashMap::new();
     let on_lanes: Vec<&Arc<Clip>> =
         p.clips.entries().filter(|(_, _, s)| lanes.contains(&s.lane)).map(|(_, c, _)| c).collect();

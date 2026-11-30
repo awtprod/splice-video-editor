@@ -56,7 +56,7 @@ use splice_model::edit::{Edge, Ids, commit};
 use splice_model::migrate::{ImportOptions, export_reference, import_reference};
 use splice_model::schema::{ClipKind, Project, SourceMarks, Transition};
 use splice_model::time::TICKS_PER_SECOND;
-use splice_model::{Code, FrameRate, ModelError, Time};
+use splice_model::{ClipId, Code, FrameRate, ModelError, Time};
 
 fn traces_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("conformance").join("traces")
@@ -88,8 +88,8 @@ fn seconds(p: &Project, v: &Value) -> Time {
 fn opt_seconds(p: &Project, v: Option<&Value>) -> Option<Time> {
     v.filter(|v| !v.is_null()).map(|v| seconds(p, v))
 }
-fn strings(v: &Value) -> Vec<String> {
-    v.as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_owned)).collect()).unwrap_or_default()
+fn strings(v: &Value) -> Vec<ClipId> {
+    v.as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(ClipId::from)).collect()).unwrap_or_default()
 }
 fn edge(v: &Value) -> Edge {
     if v.as_str() == Some("start") || v.as_str() == Some("in") { Edge::Start } else { Edge::End }
@@ -155,7 +155,7 @@ fn run(op: &str, args: &Value, before: &Project, ctx: Ctx, ids: &mut Ids) -> Res
                 .expect("placements")
                 .iter()
                 .map(|m| Move {
-                    id: m["id"].as_str().unwrap_or("").to_owned(),
+                    id: m["id"].as_str().unwrap_or("").into(),
                     start: seconds(p, &m["start"]),
                     track: m["track"].as_i64().unwrap_or(0) as i32,
                 })
@@ -506,7 +506,7 @@ fn reference_traces_replay_identically() {
                 ref_fps,
                 before.frame_rate,
             );
-            editor.selected = state["selected"].as_str().map(str::to_owned);
+            editor.selected = state["selected"].as_str().map(ClipId::from);
             editor.linked_selection = state["linked"].as_bool().unwrap_or(true);
             editor.edit_block = state["block"].as_str().map(str::to_owned);
             let t = tally.entry(op.to_owned()).or_default();

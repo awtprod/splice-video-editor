@@ -10,6 +10,7 @@ use std::sync::Arc;
 use super::Ids;
 use super::ops::{Ctx, Outcome};
 use crate::error::Result;
+use crate::ids::ClipId;
 use crate::schema::Project;
 use crate::time::Time;
 
@@ -25,7 +26,7 @@ pub struct Editor {
     /// The playhead.
     pub time: Time,
     /// The selected clip.
-    pub selected: Option<String>,
+    pub selected: Option<ClipId>,
     /// Linked selection (Premiere's toggle).
     pub linked_selection: bool,
     /// Where new ids come from.

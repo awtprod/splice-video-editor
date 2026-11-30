@@ -365,7 +365,7 @@ fn markers(list: Vec<Value>, ctx: &mut Ctx, path: &str, timeline: bool) -> Vec<M
             let _ = timeline;
             let time = m.source_time("time", ctx);
             Marker {
-                id: m.string("id"),
+                id: m.string("id").map(Into::into),
                 name: m.string("name").unwrap_or_default(),
                 time: time.unwrap_or(Time::ZERO),
                 color: m.string("color"),
@@ -463,7 +463,7 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
     let picture_dip = clock(&mut f, "pictureDip", ctx);
     let fade_clock = clock(&mut f, "fadeClock", ctx);
     Ok(Clip {
-        media_id: f.string("mediaId"),
+        media_id: f.string("mediaId").map(Into::into),
         title: f.string("title"),
         title_style: f.raw("titleStyle"),
         color,
@@ -481,7 +481,7 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
         fade_in: f.source_time("fadeIn", ctx),
         fade_out: f.source_time("fadeOut", ctx),
         audio_transition: f.string("audioTransition").map(|t| AudioTransition::parse(&t)),
-        link_group: f.string("linkGroup"),
+        link_group: f.string("linkGroup").map(Into::into),
         enabled: f.bool("enabled"),
         embedded_audio: f.bool("embeddedAudio"),
         speed: f.f64("speed"),
@@ -500,7 +500,7 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
         premiere_track: f.raw("premiereTrack"),
         premiere_index: f.raw("premiereIndex"),
         native_time_remap: f.raw("nativeTimeRemap"),
-        id,
+        id: id.into(),
         kind,
         track: track_value as i32,
         start,
@@ -533,7 +533,7 @@ fn media(value: Value, ctx: &mut Ctx, report_depth: usize, prefix: &str) -> Resu
         for angle in angles {
             let mut a = Fields::new(angle, "");
             list.push(Angle {
-                media_id: a.string("mediaId")?,
+                media_id: a.string("mediaId")?.into(),
                 offset: a.source_time("offset", ctx),
                 source_in: a.source_time("in", ctx),
                 duration: a.source_time("duration", ctx),
@@ -553,7 +553,7 @@ fn media(value: Value, ctx: &mut Ctx, report_depth: usize, prefix: &str) -> Resu
         extra: s.extra(),
     });
     Ok(Media {
-        id,
+        id: id.into(),
         name,
         src,
         kind,
@@ -566,7 +566,7 @@ fn media(value: Value, ctx: &mut Ctx, report_depth: usize, prefix: &str) -> Resu
         fps: f.f64("fps"),
         raw: f.bool("raw"),
         multicam,
-        parent_media_id: f.string("parentMediaId"),
+        parent_media_id: f.string("parentMediaId").map(Into::into),
         subclip_in: f.source_time("subclipIn", ctx),
         subclip_out: f.source_time("subclipOut", ctx),
         subclip_limits: f.bool("subclipLimits"),
@@ -921,7 +921,7 @@ pub fn clip_json(c: &Clip, project: &Project) -> Value {
 
 fn clip_value(c: &Clip, project: &Project) -> Value {
     let mut o = Out::new(project, &c.extra);
-    o.put("id", Value::String(c.id.clone()));
+    o.put("id", Value::String(c.id.to_string()));
     o.opt("mediaId", &c.media_id);
     o.put("type", Value::String(c.kind.as_str().to_owned()));
     o.put("track", Value::from(c.track));
@@ -995,7 +995,7 @@ pub fn media_json(m: &Media, project: &Project) -> Value {
 
 fn media_value(m: &Media, project: &Project) -> Value {
     let mut o = Out::new(project, &m.extra);
-    o.put("id", Value::String(m.id.clone()));
+    o.put("id", Value::String(m.id.to_string()));
     o.put("name", Value::String(m.name.clone()));
     o.put("src", Value::String(m.src.clone()));
     o.put("type", Value::String(m.kind.as_str().to_owned()));
@@ -1014,7 +1014,7 @@ fn media_value(m: &Media, project: &Project) -> Value {
             .iter()
             .map(|a| {
                 let mut ao = Out::new(project, &a.extra);
-                ao.put("mediaId", Value::String(a.media_id.clone()));
+                ao.put("mediaId", Value::String(a.media_id.to_string()));
                 ao.source("offset", a.offset);
                 ao.source("in", a.source_in);
                 ao.source("duration", a.duration);

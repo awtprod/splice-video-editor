@@ -51,9 +51,9 @@ impl Ids {
         Ids { prefix: prefix.to_owned(), next: 0 }
     }
     /// A fresh id.
-    pub fn fresh(&mut self) -> String {
+    pub fn fresh<T: From<String>>(&mut self) -> T {
         self.next += 1;
-        format!("{}{}", self.prefix, self.next)
+        T::from(format!("{}{}", self.prefix, self.next))
     }
 }
 

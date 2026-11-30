@@ -17,6 +17,7 @@
 pub mod clips;
 pub mod edit;
 pub mod error;
+pub mod ids;
 pub mod js;
 pub mod migrate;
 pub mod schema;
@@ -25,5 +26,6 @@ pub mod timecode;
 pub mod validate;
 
 pub use error::{Code, ModelError, Result};
+pub use ids::{ClipId, LinkGroupId, MarkerId, MediaId};
 pub use schema::Project;
 pub use time::{FrameRate, Time};

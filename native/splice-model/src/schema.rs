@@ -24,6 +24,7 @@
 //! for synced sound. Source positions (`in`, subclip and multicam ranges, media durations,
 //! keyframe times, transition and fade lengths) are exact ticks. See [`crate::migrate`].
 
+use crate::ids::{ClipId, LinkGroupId, MarkerId, MediaId};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -302,7 +303,7 @@ pub const MARKER_COLORS: [&str; 8] = ["green", "red", "purple", "orange", "yello
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Marker {
     /// Identifier, up to 128 characters.
-    pub id: Option<String>,
+    pub id: Option<MarkerId>,
     /// Name, up to 500 characters.
     pub name: String,
     /// Where it is: a timeline time on the frame grid (sequence markers) or a source time (clip
@@ -712,9 +713,9 @@ pub struct AudioFx {
 #[serde(rename_all = "camelCase")]
 pub struct Clip {
     /// Unique id in the sequence.
-    pub id: String,
+    pub id: ClipId,
     /// The media item it plays (`None` for titles, which the reference writes as `null`).
-    pub media_id: Option<String>,
+    pub media_id: Option<MediaId>,
     /// Picture, sound or title (`type`).
     #[serde(rename = "type")]
     pub kind: ClipKind,
@@ -763,7 +764,7 @@ pub struct Clip {
     /// Sound transition override.
     pub audio_transition: Option<AudioTransition>,
     /// Clips with the same group move and trim together (picture and its sound).
-    pub link_group: Option<String>,
+    pub link_group: Option<LinkGroupId>,
     /// `false` keeps the clip but plays nothing (absent or true: enabled).
     pub enabled: Option<bool>,
     /// `false` mutes a picture clip's own camera sound (absent: plays it when the source has sound).
@@ -811,7 +812,7 @@ pub struct Clip {
 #[serde(rename_all = "camelCase")]
 pub struct Angle {
     /// The angle's media.
-    pub media_id: String,
+    pub media_id: MediaId,
     /// Where the angle starts in the multicam clip's time.
     pub offset: Option<Time>,
     /// The angle's first source time (`in`).
@@ -861,7 +862,7 @@ pub struct SourceMarks {
 #[serde(rename_all = "camelCase")]
 pub struct Media {
     /// Unique id in the project.
-    pub id: String,
+    pub id: MediaId,
     /// Display name.
     pub name: String,
     /// Playable URL (empty when offline or generated).
@@ -888,7 +889,7 @@ pub struct Media {
     /// A multicam clip's angles.
     pub multicam: Option<Multicam>,
     /// A subclip's parent media.
-    pub parent_media_id: Option<String>,
+    pub parent_media_id: Option<MediaId>,
     /// A subclip's first parent time.
     pub subclip_in: Option<Time>,
     /// A subclip's end in parent time.
