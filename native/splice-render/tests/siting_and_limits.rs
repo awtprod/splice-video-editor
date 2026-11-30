@@ -9,20 +9,11 @@
 
 use splice_media::color::RawColor;
 use splice_media::{ColorInfo, Pixel, Plane, VideoFrame, frame::layout_of};
-use splice_render::{Converter, Error, Gpu, GpuOptions, Output};
+use splice_render::{Converter, Error, Output};
 use splice_testmedia as tm;
 
-fn gpu() -> Option<Gpu> {
-    let software = std::env::var("SPLICE_TEST_GPU").map(|v| v != "hardware").unwrap_or(true);
-    match Gpu::new(&GpuOptions { software, ..Default::default() }) {
-        Ok(g) => Some(g),
-        Err(e) if std::env::var_os("SPLICE_ALLOW_NO_GPU").is_some() => {
-            eprintln!("SKIP: {e}");
-            None
-        }
-        Err(e) => panic!("{e} (set SPLICE_ALLOW_NO_GPU=1 to skip GPU tests)"),
-    }
-}
+mod common;
+use common::gpu;
 
 fn plane(data: Vec<u8>, w: u32, h: u32) -> Plane {
     Plane { row_bytes: w as usize, data, width: w, height: h }

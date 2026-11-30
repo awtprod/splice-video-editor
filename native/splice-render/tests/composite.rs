@@ -9,20 +9,11 @@
 
 use splice_media::color::RawColor;
 use splice_media::{ColorInfo, Pixel, Plane, VideoFrame, frame::layout_of};
-use splice_render::{Affine, Blend, Compositor, Gpu, GpuFrame, GpuOptions, Layer, Rect, Uploader, read_texture};
+use splice_render::{Affine, Blend, Compositor, GpuFrame, Layer, Rect, Uploader, read_texture};
 use splice_testmedia as tm;
 
-fn gpu() -> Option<Gpu> {
-    let software = std::env::var("SPLICE_TEST_GPU").map(|v| v != "hardware").unwrap_or(true);
-    match Gpu::new(&GpuOptions { software, ..Default::default() }) {
-        Ok(g) => Some(g),
-        Err(e) if std::env::var_os("SPLICE_ALLOW_NO_GPU").is_some() => {
-            eprintln!("SKIP: {e}");
-            None
-        }
-        Err(e) => panic!("{e} (set SPLICE_ALLOW_NO_GPU=1 to skip GPU tests)"),
-    }
-}
+mod common;
+use common::gpu;
 
 fn color() -> ColorInfo {
     // BT.709 matrix, limited range, BT.709 primaries and transfer, chroma "left".
@@ -117,10 +108,11 @@ fn close(a: f64, b: f64) -> bool {
     (a - b).abs() <= 2e-3 + 2e-3 * b.abs()
 }
 
+/// Dropped in field order: the uploader and compositor before the device (and its lock).
 struct Ctx {
-    gpu: Gpu,
     up: Uploader,
     comp: Compositor,
+    gpu: common::TestGpu,
 }
 
 impl Ctx {

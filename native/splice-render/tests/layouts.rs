@@ -15,22 +15,11 @@ use ffmpeg_next as ff;
 use splice_media::color::RawColor;
 use splice_media::frame::{Family, direct_formats, layout_of};
 use splice_media::{ColorInfo, Plane, VideoFrame};
-use splice_render::{
-    Affine, Blend, ComposeSettings, Compositor, Gpu, GpuOptions, Layer, OutputMode, Uploader, read_texture,
-};
+use splice_render::{Affine, Blend, ComposeSettings, Compositor, Layer, OutputMode, Uploader, read_texture};
 use splice_testmedia as tm;
 
-fn gpu() -> Option<Gpu> {
-    let software = std::env::var("SPLICE_TEST_GPU").map(|v| v != "hardware").unwrap_or(true);
-    match Gpu::new(&GpuOptions { software, ..Default::default() }) {
-        Ok(g) => Some(g),
-        Err(e) if std::env::var_os("SPLICE_ALLOW_NO_GPU").is_some() => {
-            eprintln!("SKIP: {e}");
-            None
-        }
-        Err(e) => panic!("{e} (set SPLICE_ALLOW_NO_GPU=1 to skip GPU tests)"),
-    }
-}
+mod common;
+use common::gpu;
 
 const W: u32 = 20;
 const H: u32 = 12;
