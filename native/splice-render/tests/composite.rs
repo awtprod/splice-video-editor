@@ -128,6 +128,10 @@ impl Ctx {
         self.up.upload(&self.gpu, &s.frame).unwrap()
     }
 
+    fn upload_frame(&mut self, f: &VideoFrame) -> GpuFrame {
+        self.up.upload(&self.gpu, f).unwrap()
+    }
+
     fn compose(&mut self, w: u32, h: u32, layers: &[Layer<'_>]) -> Vec<f32> {
         let target = Compositor::target(&self.gpu, w, h).unwrap();
         self.comp.compose(&self.gpu, &target, layers).unwrap();
@@ -286,4 +290,87 @@ fn uploads_reuse_staging_buffers_and_textures() {
     assert!(counters.staging_buffers_created <= splice_render::upload::RING as u64, "{counters:?}");
     // Three planes per frame; at most the held frames plus the ring in flight are distinct.
     assert!(counters.textures_created <= 3 * (4 + splice_render::upload::RING as u64), "{counters:?}");
+}
+
+fn linear_rgb_color() -> ColorInfo {
+    // RGB, full range, BT.709 primaries, linear transfer: what is sampled is light.
+    ColorInfo::from_raw(RawColor { space: 0, range: 2, primaries: 1, trc: 8, chroma_location: 1 }, true, false, 1)
+}
+
+/// Scaling filters premultiplied values: opaque red beside a transparent pixel of any colour,
+/// half way between them, is red at half alpha (review: transparent black gave
+/// (0.25, 0, 0, 0.5) and transparent blue (0.25, 0, 0.25, 0.5)).
+#[test]
+fn transparent_colour_does_not_bleed_into_scaled_output() {
+    let Some(mut c) = ctx() else { return };
+    c.comp.settings.background = [0.0; 4];
+    for hidden in [[0u8, 0, 0], [0, 0, 255], [255, 255, 255]] {
+        let f = VideoFrame::from_planes(
+            2,
+            1,
+            layout_of(Pixel::RGBA).unwrap(),
+            vec![Plane {
+                width: 2,
+                height: 1,
+                row_bytes: 8,
+                data: vec![255, 0, 0, 255, hidden[0], hidden[1], hidden[2], 0],
+            }],
+            linear_rgb_color(),
+        );
+        let g = c.upload_frame(&f);
+        let out = c.compose(1, 1, &[Layer::new(&g, Affine::scale(0.5, 1.0))]);
+        for (got, want) in out.iter().zip([0.5f32, 0.0, 0.0, 0.5]) {
+            assert!((got - want).abs() < 2e-3, "RGBA, transparent {hidden:?}: {out:?}");
+        }
+    }
+    // The same through Y'CbCr 4:4:4 with alpha (ProRes 4444's layout): an opaque grey beside a
+    // transparent saturated pixel stays grey.
+    let layout = layout_of(Pixel::YUVA444P10LE).unwrap();
+    let px = |y: u16, cb: u16, cr: u16, a: u16| [y, cb, cr, a];
+    let (opaque, hidden) = (px(502, 512, 512, 1023), px(250, 960, 100, 0));
+    let plane = |i: usize| Plane {
+        width: 2,
+        height: 1,
+        row_bytes: 4,
+        data: [opaque[i], hidden[i]].iter().flat_map(|v| v.to_le_bytes()).collect(),
+    };
+    let f = VideoFrame::from_planes(2, 1, layout, (0..4).map(plane).collect(), color());
+    let g = c.upload_frame(&f);
+    let out = c.compose(1, 1, &[Layer::new(&g, Affine::scale(0.5, 1.0))]);
+    let grey = bt709_inverse_oetf((502.0 - 64.0) / 876.0);
+    for (k, want) in [grey * 0.5, grey * 0.5, grey * 0.5, 0.5].into_iter().enumerate() {
+        assert!(close(out[k] as f64, want), "Y'CbCrA channel {k}: {out:?}, want grey {grey} at half alpha");
+    }
+}
+
+/// A source whose colour is already multiplied by alpha is divided by it before the transfer
+/// function (a mutation that multiplied instead survived the review).
+#[test]
+fn premultiplied_sources_are_unpremultiplied() {
+    let Some(mut c) = ctx() else { return };
+    c.comp.settings.background = [0.0; 4];
+    // Red at half alpha, premultiplied: stored (0.5, 0, 0, 0.5); with a gamma-2.2 transfer the
+    // straight signal 1.0 must be linearised, not 0.5 (or 0.25).
+    let color =
+        ColorInfo::from_raw(RawColor { space: 0, range: 2, primaries: 1, trc: 4, chroma_location: 1 }, true, false, 1);
+    let mut f = VideoFrame::from_planes(
+        1,
+        1,
+        layout_of(Pixel::RGBA64LE).unwrap(),
+        vec![Plane {
+            width: 1,
+            height: 1,
+            row_bytes: 8,
+            data: [32768u16, 0, 0, 32768].iter().flat_map(|v| v.to_le_bytes()).collect(),
+        }],
+        color,
+    );
+    f.alpha = splice_media::AlphaMode::Premultiplied;
+    let g = c.upload_frame(&f);
+    let out = c.compose(1, 1, &[Layer::new(&g, Affine::IDENTITY)]);
+    let a = 32768.0 / 65535.0;
+    let want = [1.0f64 * a, 0.0, 0.0, a]; // straight 1.0 → linear 1.0, then premultiplied by a
+    for k in 0..4 {
+        assert!((out[k] as f64 - want[k]).abs() < 2e-3, "channel {k}: {out:?} vs {want:?}");
+    }
 }

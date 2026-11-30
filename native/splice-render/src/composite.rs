@@ -275,6 +275,9 @@ impl ShaderKey {
                 slots[0] = Some(comps[0]);
                 slots[3] = Some(comps[1]);
             }
+            (_, n) if gbr && n < 3 => {
+                return Err(Error::Unsupported(format!("{} has too few components for GBR", layout.ffmpeg_name)));
+            }
             _ if gbr => {
                 // (Y, Cb, Cr) = (G, B, R): R from Cr, G from Y, B from Cb.
                 slots[0] = Some(comps[2]);
@@ -581,6 +584,11 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             );
             let _ = writeln!(s, "    let i{pl} = floor(u{pl});");
             let _ = writeln!(s, "    let w{pl} = u{pl} - i{pl};");
+            // Bilinear weights of the 2×2 taps in canonical order: (i0,j0), (i1,j0), (i0,j1), (i1,j1).
+            let _ = writeln!(
+                s,
+                "    let W{pl} = vec4<f32>((1.0 - w{pl}.x) * (1.0 - w{pl}.y), w{pl}.x * (1.0 - w{pl}.y), (1.0 - w{pl}.x) * w{pl}.y, w{pl}.x * w{pl}.y);"
+            );
             if pack > 1 {
                 // Samples a = i and b = i + 1, clamped to the plane; a's texel and its right
                 // neighbour are gathered, and b is in one of them.
@@ -599,6 +607,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             }
         }
     }
+    // Taps per component (`t{k}`, canonical order, normalised) or the value itself (`c{k}`, 1:1).
     for (k, slot) in key.slots.iter().enumerate() {
         let Some(c) = slot else { continue };
         let mask = (1u32 << c.depth) - 1;
@@ -641,10 +650,8 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             );
             let _ = writeln!(
                 s,
-                "    let n{k} = (vec4<f32>((m{k} >> vec4<u32>({sh}u)) & vec4<u32>({mask}u)) - vec4<f32>(l.offset.{kc})) * l.scale.{kc};"
+                "    let t{k} = (vec4<f32>((m{k} >> vec4<u32>({sh}u)) & vec4<u32>({mask}u)) - vec4<f32>(l.offset.{kc})) * l.scale.{kc};"
             );
-            let _ =
-                writeln!(s, "    let c{k} = mix(mix(n{k}.x, n{k}.y, w{pl}.x), mix(n{k}.z, n{k}.w, w{pl}.x), w{pl}.y);");
         } else {
             // textureGather returns (i0,j1), (i1,j1), (i1,j0), (i0,j0) in x, y, z, w.
             let _ = writeln!(
@@ -652,8 +659,37 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
                 "    let n{k} = (vec4<f32>((textureGather({ch}, p{pl}, samp, g{pl}) >> vec4<u32>({sh}u)) & vec4<u32>({mask}u)) - vec4<f32>(l.offset.{kc})) * l.scale.{kc};",
                 ch = c.channel
             );
-            let _ =
-                writeln!(s, "    let c{k} = mix(mix(n{k}.w, n{k}.z, w{pl}.x), mix(n{k}.x, n{k}.y, w{pl}.x), w{pl}.y);");
+            let _ = writeln!(s, "    let t{k} = vec4<f32>(n{k}.w, n{k}.z, n{k}.x, n{k}.y);");
+        }
+    }
+    // Filtering with alpha is premultiplied: taps on the alpha's own sample grid are averaged
+    // weighted by their alpha, so the colour of a transparent sample never bleeds into its
+    // neighbours (opaque red beside transparent blue, half way: red at half alpha). A source
+    // that is already premultiplied is filtered as it is and divided by alpha below. Chroma
+    // subsampled below the alpha's resolution (4:2:0 with alpha) has no alpha of its own and
+    // is filtered plainly.
+    let alpha_plane = key.slots[3].map(|a| a.plane);
+    let weighted = |pl: u8| {
+        alpha_plane.is_some_and(|ap| {
+            let (a, b) = (plane(ap), plane(pl));
+            !key.premultiplied && !direct(ap) && !direct(pl) && (a.lw, a.lh) == (b.lw, b.lh)
+        })
+    };
+    if let Some(ap) = alpha_plane
+        && !direct(ap)
+    {
+        let _ = writeln!(s, "    let c3 = dot(t3, W{ap});");
+    }
+    for (k, slot) in key.slots.iter().enumerate().take(3) {
+        let Some(c) = slot else { continue };
+        let pl = c.plane;
+        if direct(pl) {
+            continue;
+        }
+        if weighted(pl) {
+            let _ = writeln!(s, "    let c{k} = select(dot(t{k}, W{pl}), dot(t{k} * t3, W{pl}) / c3, c3 > 1e-6);");
+        } else {
+            let _ = writeln!(s, "    let c{k} = dot(t{k}, W{pl});");
         }
     }
     match key.family {
