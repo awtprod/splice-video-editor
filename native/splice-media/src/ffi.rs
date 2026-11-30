@@ -346,9 +346,8 @@ impl HwDevice {
     }
 }
 
-/// Whether libva can be loaded. Some FFmpeg builds (FFmpeg-Builds' LGPL shared libraries among
-/// them) load libva lazily through generated stubs that abort the whole process when it is
-/// missing, so this must be checked before asking FFmpeg for a VAAPI device.
+/// The Splice SDK requires libva at load time. User replacements may load VAAPI
+/// lazily, so probe the runtime before creating a device with those builds.
 #[cfg(target_os = "linux")]
 fn vaapi_libraries_present() -> bool {
     [c"libva.so.2", c"libva-drm.so.2"].iter().all(|name| {
@@ -633,11 +632,11 @@ pub struct LibraryLicence {
 impl LibraryLicence {
     /// Why this library is not an LGPL build without GPL or non-free parts, if it is not.
     pub fn gpl_reason(&self) -> Option<String> {
-        if !self.license.contains("LGPL") {
+        if self.license != "LGPL version 2.1 or later" {
             return Some(format!("{} is licensed {:?}", self.name, self.license));
         }
-        for flag in ["--enable-gpl", "--enable-nonfree"] {
-            if self.configuration.split_whitespace().any(|w| w == flag) {
+        for flag in ["--enable-gpl", "--enable-nonfree", "--enable-version3"] {
+            if self.configuration.contains(flag) {
                 return Some(format!("{} was configured with {flag}", self.name));
             }
         }
@@ -976,12 +975,18 @@ mod tests {
     fn a_mixed_library_set_is_refused() {
         let lgpl = |name| LibraryLicence {
             name,
-            license: "LGPL version 3 or later".into(),
+            license: "LGPL version 2.1 or later".into(),
             version: "1.0.0".into(),
-            configuration: "--enable-shared --enable-version3".into(),
+            configuration: "--enable-shared".into(),
         };
         let clean = LibraryInfo { libraries: vec![lgpl("libavcodec"), lgpl("libavformat"), lgpl("libavutil")] };
         assert!(clean.lgpl_violations().is_empty());
+        let mut v3 = clean.clone();
+        v3.libraries[0].license = "LGPL version 3 or later".into();
+        assert!(v3.libraries[0].gpl_reason().unwrap().contains("licensed"));
+        v3.libraries[0].license = clean.libraries[0].license.clone();
+        v3.libraries[0].configuration.push_str(" --enable-version3");
+        assert!(v3.libraries[0].gpl_reason().unwrap().contains("--enable-version3"));
         let mut mixed = clean.clone();
         mixed.libraries[1].license = "GPL version 2 or later".into();
         mixed.libraries[1].configuration = "--enable-gpl --enable-shared".into();

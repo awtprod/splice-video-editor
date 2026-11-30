@@ -1,0 +1,12 @@
+--- a/configure
++++ b/configure
+@@ -6926,6 +6926,9 @@
+ check_func  mprotect
+ # Solaris has nanosleep in -lrt, OpenSolaris no longer needs that
+ check_func_headers time.h nanosleep || check_lib nanosleep time.h nanosleep -lrt
++# Splice's UCRT64 build uses the same native time fallbacks as the MSVC build.
++# MinGW provides these two functions through a separate winpthreads runtime.
++case $target_os in mingw*) disable clock_gettime nanosleep ;; esac
+ check_func_headers sys/prctl.h prctl
+ check_func  sched_getaffinity
+ check_func  setrlimit

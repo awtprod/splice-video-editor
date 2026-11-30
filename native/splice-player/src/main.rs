@@ -222,6 +222,7 @@ fn info(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         "index_seconds": dec.index().build_time.as_secs_f64(),
         "numbering": dec.index().numbering,
         "ffmpeg": ffmpeg,
+        "ffmpeg_expected_license": "LGPL version 2.1 or later",
         "ffmpeg_lgpl_violations": ffmpeg.lgpl_violations(),
     });
     println!("{}", serde_json::to_string_pretty(&json)?);
