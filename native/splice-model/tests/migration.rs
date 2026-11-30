@@ -345,3 +345,21 @@ fn literal_rates_rescale_the_timeline_uniformly() {
         }
     }
 }
+
+/// A picture the reference places to end exactly at 24:00:00 (its float start 0.41 frame off the
+/// grid) stays within the 24-hour limit: rounding would carry it past, so it is snapped down and
+/// the report says so; the migrated project opens again.
+#[test]
+fn a_clip_ending_at_24_hours_stays_within_them() {
+    let fps = 30000.0 / 1001.0;
+    let v = json!({"name": "Day", "width": 1920, "height": 1080, "fps": fps,
+        "media": [{"id": "m", "name": "m", "src": "m.mp4", "type": "video", "duration": 90000}],
+        "clips": [{"id": "c1", "mediaId": "m", "type": "video", "track": 1, "start": 86395.02836666667,
+                   "duration": 4.971633333333333, "in": 0}]});
+    let imported = import_reference(&v, ImportOptions::default()).expect("valid in the reference");
+    assert!(imported.report.notes.iter().any(|n| n.contains("within 24 hours")), "{:?}", imported.report);
+    let c = imported.project.clip("c1").expect("c1").clone();
+    assert!(c.end() <= Time::from_secs(86_400), "ends at {}", c.end());
+    let native = save_native(&imported.project);
+    open_native(&native).expect("the migrated project opens again");
+}

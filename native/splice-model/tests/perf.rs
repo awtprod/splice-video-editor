@@ -2,9 +2,9 @@
 //! 1,000, 10,000 and 20,000 clips (64 tracks of linked picture and sound, 50 sources), median of
 //! repeated runs, in a release build.
 //!
-//! The target is 1 ms at 10,000 clips and 2 ms at 20,000. CI machines vary, so the assertion uses
-//! a generous bound (`SPLICE_PERF_BOUND_MS`, default 10 ms per 10,000 clips): an edit that
-//! re-checks or re-copies the whole project again (70-200 ms before this test existed) fails it.
+//! The target is 1 ms at 10,000 clips and 2 ms at 20,000; the test fails when a median exceeds
+//! 2 ms at 1,000 or 10,000 clips or 4 ms at 20,000 (twice the target, for CI machines). "Move" is
+//! `move_clips` on a linked picture and its sound, as the timeline drags them.
 //! Debug builds also run the full validator after every edit (to prove the incremental one
 //! equivalent), so the timing assertion runs in release builds only:
 //!
@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use splice_model::ValidProject;
 use splice_model::edit::Edge;
 use splice_model::edit::Ids;
-use splice_model::edit::ops::{self, ClipPatch, Ctx};
+use splice_model::edit::ops::{self, Ctx, Move};
 use splice_model::migrate::{ImportOptions, import_reference};
 
 /// The benchmark timeline (for profiling from other tests).
@@ -96,8 +96,17 @@ fn timings(p: &ValidProject) -> Vec<(&'static str, f64)> {
         assert!(matches!(r.1, Ok(Some(_))), "{label} on {n} clips: {:?}", r.1.map(|o| o.is_some()));
         out.push((label, r.0));
     };
-    let move_patch = ClipPatch { start: Some(mid.start + f), ..Default::default() };
-    run("move", median(reps, || ops::update_clip(p, &id, &move_patch, ctx)));
+    // The linked pair: the picture and its sound move together.
+    let partner = mid
+        .link_group
+        .as_ref()
+        .and_then(|g| p.clips.iter().find(|c| c.id != mid.id && c.link_group.as_ref() == Some(g)));
+    let moves: Vec<Move> = std::iter::once(&mid)
+        .chain(partner)
+        .map(|c| Move { id: c.id.clone(), start: c.start + f, track: c.track.signed() })
+        .collect();
+    assert_eq!(moves.len(), 2, "a linked pair");
+    run("move", median(reps, || ops::move_clips(p, &moves, ctx)));
     run("trim", median(reps, || ops::trim_edge(p, &id, Edge::End, mid.end() - f, false, ctx)));
     run("split", median(reps, || ops::split(p, ctx, &mut ids)));
     run("slip", median(reps, || ops::slip_clip(p, &id, f, ctx)));
@@ -109,7 +118,6 @@ fn timings(p: &ValidProject) -> Vec<(&'static str, f64)> {
 
 #[test]
 fn local_edits_stay_fast_at_scale() {
-    let bound_per_10k: f64 = std::env::var("SPLICE_PERF_BOUND_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10.0);
     println!("\n| Clips | move | trim | split | slip | roll | add marker |");
     println!("|---:|---:|---:|---:|---:|---:|---:|");
     // Debug builds re-validate everything after each edit, so they time the small size only.
@@ -124,7 +132,7 @@ fn local_edits_stay_fast_at_scale() {
         if cfg!(debug_assertions) {
             continue;
         }
-        let bound = bound_per_10k * (n as f64 / 10_000.0).max(1.0);
+        let bound = if n > 10_000 { 4.0 } else { 2.0 };
         for (label, ms) in results {
             assert!(ms <= bound, "{label} on {n} clips took {ms:.3} ms, over the {bound} ms bound");
         }

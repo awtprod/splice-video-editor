@@ -76,6 +76,11 @@ fn run(args: &[String]) -> Result<ExitCode, ExitCode> {
         [cmd, input, output] if cmd == "migrate" => {
             let imported = open(input)?;
             report(&imported);
+            // Write only what Splice can open again: the native validation, as `open_native` runs it.
+            if let Err(e) = migrate::validate_native(&imported.project) {
+                eprintln!("not written: the migrated project would not open: {} [{}]", e.message, e.code.as_str());
+                return Err(ExitCode::from(1));
+            }
             write(output, &migrate::save_native(&imported.project))?;
             println!("wrote {output} (format {})", splice_model::schema::SCHEMA_VERSION);
             Ok(ExitCode::SUCCESS)

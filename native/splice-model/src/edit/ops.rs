@@ -1238,11 +1238,16 @@ pub struct Move {
 
 /// `Editor.moveClips(placements)`: move clips, keeping their track spacing.
 pub fn move_clips(p: &ValidProject, moves: &[Move], ctx: Ctx) -> Outcome {
+    // The last placement of an id wins (the reference builds a Map); the clips move in timeline
+    // order, found through the id index rather than by reading every clip.
     let by_id: HashMap<&str, &Move> = moves.iter().map(|m| (m.id.as_str(), m)).collect();
+    let ids: Vec<&str> = by_id.keys().copied().collect();
+    let at = p.clips.positions_of(&ids);
     ensure_unblocked(&ctx)?;
     let mut next = p.to_project();
-    next.clips.try_for_each_mut(|c| {
-        let Some(m) = by_id.get(c.id.as_str()) else { return Ok(()) };
+    for i in at {
+        let c = &p.clips[i];
+        let m = by_id[c.id.as_str()];
         let Some(track) =
             TrackRef::from_signed(i64::from(m.track)).filter(|t| t.is_audio() == (c.kind == ClipKind::Audio))
         else {
@@ -1254,11 +1259,10 @@ pub fn move_clips(p: &ValidProject, moves: &[Move], ctx: Ctx) -> Outcome {
             .at_path(format!("moves[{}].track={}", c.id, m.track)));
         };
         let start = snap(p, m.start);
-        let c = c.to_mut();
+        let mut c = next.clips.make_mut(i);
         c.start = start;
         c.track = track;
-        Ok(())
-    })?;
+    }
     commit(p, next, ctx)
 }
 

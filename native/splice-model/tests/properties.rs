@@ -30,11 +30,51 @@ fn start_projects() -> Vec<Project> {
         for line in reader.lines().take(400) {
             let v: Value = serde_json::from_str(&line.expect("line")).expect("json");
             if v.get("op").is_none() {
-                out.push(import_reference(&v["project"], ImportOptions::default()).expect("valid").project);
+                let mut p = import_reference(&v["project"], ImportOptions::default()).expect("valid").project;
+                // Every third project starts with a clip reading 5 ms past its source (the
+                // reference's 10 ms allowance lets such projects exist): no edit may make that worse.
+                if out.len() % 3 == 0 {
+                    let found = p.clips.iter().find_map(|c| {
+                        let m = c.media_id.as_deref()?;
+                        let i = p.media.iter().position(|x| x.id == *m && x.still != Some(true))?;
+                        (c.ramp().is_none() && c.kind == ClipKind::Video)
+                            .then(|| (i, c.source_in + splice_model::edit::scale(c.duration, c.speed())))
+                    });
+                    if let Some((i, used)) = found {
+                        std::sync::Arc::make_mut(&mut p.media[i]).duration = used - Time::from_micros_approx(5_000);
+                    }
+                }
+                out.push(p);
             }
         }
     }
     out
+}
+
+/// How far past its source a clip reads (negative: inside).
+fn past(p: &Project, c: &splice_model::schema::Clip) -> Option<Time> {
+    if c.ramp().is_some() || is_still(p, c) {
+        return None;
+    }
+    Some(c.source_in + splice_model::edit::scale(c.duration, c.speed()) - media_duration_of(p, c)?)
+}
+
+/// The edit rule: no clip reads past its source unless it already did, and then no further (a new
+/// piece of a clip, no further than the clips of its source did).
+fn source_rule(before: &Project, after: &Project) -> Result<(), String> {
+    for c in after.clips.iter() {
+        let Some(now) = past(after, c) else { continue };
+        let was = match before.clip(&c.id) {
+            Some(b) => past(before, b),
+            None => before.clips.iter().filter(|b| b.media_id == c.media_id).filter_map(|b| past(before, b)).max(),
+        }
+        .unwrap_or(Time::ZERO)
+        .max(Time::ZERO);
+        if now > was {
+            return Err(format!("{} reads {now} past its source (before: {was})", c.id));
+        }
+    }
+    Ok(())
 }
 
 fn check(p: &Project) -> Result<(), String> {
@@ -51,15 +91,6 @@ fn check(p: &Project) -> Result<(), String> {
         let on_samples = a.start.to_samples(48_000).is_some() && a.duration.to_samples(48_000).is_some();
         if !(on_frames || (a.kind == ClipKind::Audio && on_samples)) {
             return Err(format!("{} is off the grid: {} + {}", a.id, a.start, a.duration));
-        }
-        if a.ramp().is_none()
-            && !is_still(p, a)
-            && let Some(max) = media_duration_of(p, a)
-        {
-            let used = a.source_in + splice_model::edit::scale(a.duration, a.speed());
-            if used > max {
-                return Err(format!("{} reads past its source: {used} > {max}", a.id));
-            }
         }
     }
     let mut groups: HashMap<&str, usize> = HashMap::new();
@@ -198,11 +229,13 @@ fn run_sequence(start: usize, steps: &[Step]) -> Result<(), String> {
     check(&project).map_err(|e| format!("start: {e}"))?;
     let mut editor = Editor::new(splice_model::ValidProject::check(project).map_err(|e| format!("start: {e}"))?);
     for (n, s) in steps.iter().enumerate() {
+        let previous = editor.project().clone();
         if !apply(&mut editor, s) {
             continue;
         }
         let now = editor.project().clone();
         check(&now).map_err(|e| format!("after step {n} {s:?}: {e}"))?;
+        source_rule(&previous, &now).map_err(|e| format!("after step {n} {s:?}: {e}"))?;
         if !(editor.undo() && editor.redo() && splice_model::ValidProject::ptr_eq(editor.project(), &now)) {
             return Err(format!("after step {n} {s:?}: undo then redo did not return the identical state"));
         }

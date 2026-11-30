@@ -535,7 +535,28 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
         let end = ctx.timeline_exact(start_s + length_s, &f.at("duration"));
         (start, end - start)
     } else {
-        (f.timeline_time("start", ctx).ok_or_else(bad)?, f.timeline_time("duration", ctx).ok_or_else(bad)?)
+        let (start_s, length_s) =
+            (f.map.get("start").and_then(Value::as_f64), f.map.get("duration").and_then(Value::as_f64));
+        let path = f.at("start");
+        let start = f.timeline_time("start", ctx).ok_or_else(bad)?;
+        let duration = f.timeline_time("duration", ctx).ok_or_else(bad)?;
+        // The reference checks the 24-hour limit on its unsnapped floats: a clip within it must
+        // stay within it, so a start that rounding would carry past it is snapped down instead.
+        let day = Time::from_secs(86_400);
+        match (start_s, length_s) {
+            (Some(s), Some(l)) if start + duration > day && s + l <= crate::validate::MAX_TIMELINE_SECONDS => {
+                let down = ctx.rate.frames(ctx.rate.frame_floor(day - duration));
+                ctx.report.notes.push(format!(
+                    "{path}: snapped down to frame {} (to {down} s) to stay within 24 hours, where rounding put it past.",
+                    ctx.rate.frame_round(down)
+                ));
+                if let Some(o) = ctx.report.off_grid.iter_mut().rev().find(|o| o.path == path) {
+                    o.snapped = down;
+                }
+                (down.min(start), duration)
+            }
+            _ => (start, duration),
+        }
     };
     let source_in = f.source_time("in", ctx).ok_or_else(bad)?;
     let keyframes = keyframes(&mut f, ctx);
