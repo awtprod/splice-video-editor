@@ -445,7 +445,7 @@ fn repeated_and_reordered_audio_edits_play_both_segments() {
         let mut reader = AudioReader::open(&edited, None, 48000).unwrap();
         let mut samples = vec![0.0; 96000];
         reader.read(&mut samples).unwrap();
-        for (segment, level) in samples.chunks_exact(48000).zip(levels) {
+        for (segment, level) in samples.as_chunks::<48000>().0.iter().zip(levels) {
             // FFmpeg handles the cuts on packet boundaries. Check the body of each segment.
             assert!(segment[2048..45952].iter().all(|&s| (s - level).abs() < 0.0001));
         }
