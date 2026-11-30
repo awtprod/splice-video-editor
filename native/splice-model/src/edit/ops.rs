@@ -1083,7 +1083,7 @@ pub struct ClipPatch {
 pub fn update_clip(p: &ValidProject, id: &str, patch: &ClipPatch, ctx: Ctx) -> Outcome {
     let Some(clip) = find(p, id) else { return Ok(None) };
     if let Some(t) = patch.track
-        && (t.abs() > 64 /* the reference's own updateClip limit */ || (if clip.kind == ClipKind::Audio { t >= 0 } else { t <= 0 }))
+        && (t.unsigned_abs() > 64 /* the reference's own updateClip limit */ || (if clip.kind == ClipKind::Audio { t >= 0 } else { t <= 0 }))
     {
         return fail(Code::InvalidArgument, "Choose a valid timeline track.");
     }
@@ -1617,10 +1617,15 @@ pub fn roll_edit(p: &ValidProject, left_id: &str, right_id: &str, boundary: Time
     let rate = p.frame_rate;
     let lower = rate.frames(rate.frame_ceil(earliest - E7));
     let upper = rate.frames(rate.frame_floor(latest + E7));
-    if lower > upper {
+    let requested = boundary - right.start;
+    if requested == Time::ZERO
+        || lower > upper
+        || (requested < Time::ZERO && lower > Time::ZERO)
+        || (requested > Time::ZERO && upper < Time::ZERO)
+    {
         return Ok(None);
     }
-    let shift = snap(p, boundary - right.start).clamp_to(lower, upper);
+    let shift = snap(p, requested).clamp_to(lower, upper);
     if shift.abs() < E7 {
         return Ok(None);
     }
@@ -1776,6 +1781,13 @@ pub fn slide_clip(p: &ValidProject, id: &str, delta: Time, ctx: Ctx) -> Outcome 
     let rate = p.frame_rate;
     let lo = if lower == Time::MIN { Time::MIN } else { rate.frames(rate.frame_ceil(lower - E7)) };
     let hi = if upper == Time::MAX { Time::MAX } else { rate.frames(rate.frame_floor(upper + E7)) };
+    if delta == Time::ZERO
+        || lo > hi
+        || (delta < Time::ZERO && lo > Time::ZERO)
+        || (delta > Time::ZERO && hi < Time::ZERO)
+    {
+        return Ok(None);
+    }
     let shift = snap(p, delta).clamp_to(lo, hi);
     if shift.abs() < E7 {
         return Ok(None);
@@ -1795,6 +1807,11 @@ pub fn slide_clip(p: &ValidProject, id: &str, delta: Time, ctx: Ctx) -> Outcome 
             if left.is_reverse() {
                 left.source_in = (left.source_in - scale(shift, speed)).max(Time::ZERO);
             }
+            if source_limit(p, b)
+                .is_some_and(|limit| source_end_used(&left, left.source_in, left.duration, Time::ZERO) > limit)
+            {
+                return Ok(None);
+            }
             resize_keyframes(p, &mut left, &original, Time::ZERO);
         }
         if let Some(a) = part.after {
@@ -1804,6 +1821,11 @@ pub fn slide_clip(p: &ValidProject, id: &str, delta: Time, ctx: Ctx) -> Outcome 
             right.duration = snap(p, right.duration - shift);
             if !right.is_reverse() {
                 right.source_in = (right.source_in + source_delta(&right, Time::ZERO, shift)).max(Time::ZERO);
+            }
+            if source_limit(p, a)
+                .is_some_and(|limit| source_end_used(&right, right.source_in, right.duration, Time::ZERO) > limit)
+            {
+                return Ok(None);
             }
             resize_keyframes(p, &mut right, &original, shift);
         }

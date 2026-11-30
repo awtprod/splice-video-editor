@@ -120,3 +120,69 @@ fn volume_does_not_require_more_source() {
         ops::update_clip(&p, "a", &ops::ClipPatch { volume: Some(77.), ..Default::default() }, ctx()).unwrap().unwrap();
     assert_eq!(q.clips[0].duration, p.clips[0].duration);
 }
+
+fn short_audio_pair() -> ValidProject {
+    let mut value = base();
+    value["clips"] = json!([
+        {"id":"left","mediaId":"m","type":"audio","track":-1,"start":0,"duration":0.02,"in":1},
+        {"id":"right","mediaId":"m","type":"audio","track":-1,"start":0.02,"duration":1,"in":2}
+    ]);
+    open(&value)
+}
+
+#[test]
+fn short_audio_roll_does_not_reverse_drag() {
+    let project = short_audio_pair();
+    let cut = project.clips[1].start;
+    let drag = cut - Time::from_micros_approx(5000);
+    assert!(ops::roll_edit(&project, "left", "right", drag, ctx()).unwrap().is_none());
+}
+
+#[test]
+fn slide_cannot_extend_short_audio_past_source() {
+    let mut value = base();
+    value["clips"] = json!([
+        {"id":"left","mediaId":"m","type":"audio","track":-1,"start":0,"duration":1.021,"in":1},
+        {"id":"right","mediaId":"m","type":"audio","track":-1,"start":1.022,"duration":0.4,"in":0}
+    ]);
+    value["media"][0]["duration"] = json!(2.068);
+    let project = open(&value);
+    assert!(project.clips[0].source_in + project.clips[0].duration < project.media[0].duration);
+    assert!(ops::slide_clip(&project, "right", project.frame_rate.frame(), ctx()).unwrap().is_none());
+}
+
+#[test]
+fn short_audio_slide_does_not_reverse_drag() {
+    let project = short_audio_pair();
+    assert!(ops::slide_clip(&project, "right", -project.frame_rate.frame(), ctx()).unwrap().is_none());
+}
+
+#[test]
+fn minimum_track_input() {
+    let project = open(&base());
+    let patch = ops::ClipPatch { track: Some(i64::MIN), ..Default::default() };
+    assert!(ops::update_clip(&project, "a", &patch, ctx()).is_err());
+}
+
+#[test]
+fn zero_roll_and_slide_do_not_move_short_audio() {
+    let project = short_audio_pair();
+    assert!(ops::roll_edit(&project, "left", "right", project.clips[1].start, ctx()).unwrap().is_none());
+    assert!(ops::slide_clip(&project, "right", Time::ZERO, ctx()).unwrap().is_none());
+}
+
+#[test]
+fn legal_roll_and_slide_still_move_forward() {
+    let mut value = base();
+    value["clips"] = json!([
+        {"id":"left","mediaId":"m","type":"audio","track":-1,"start":0,"duration":1,"in":1},
+        {"id":"right","mediaId":"m","type":"audio","track":-1,"start":1,"duration":1,"in":2}
+    ]);
+    let project = open(&value);
+    let frame = project.frame_rate.frame();
+    let rolled =
+        ops::roll_edit(&project, "left", "right", project.clips[1].start + frame, ctx()).unwrap().expect("legal roll");
+    assert_eq!(rolled.clip("right").unwrap().start, project.clips[1].start + frame);
+    let slid = ops::slide_clip(&project, "right", frame, ctx()).unwrap().expect("legal slide");
+    assert_eq!(slid.clip("right").unwrap().start, project.clips[1].start + frame);
+}
