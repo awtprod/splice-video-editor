@@ -39,6 +39,48 @@ pub struct AudioDecoder {
     trim_until: Option<i64>,
     /// Next expected first_sample when a frame has no timestamp.
     next_sample: i64,
+    /// The previous block was decoded in sequence (not before a seek): `next_sample` is where
+    /// it ended.
+    continuing: bool,
+    /// MOV/MP4 edits applied here, to the sample (see [`crate::mov`]); `None`: FFmpeg's.
+    edits: Option<Vec<Segment>>,
+    /// Media time (seconds) of the next sample when a frame has no timestamp (with edits).
+    next_media: Rational,
+    /// Blocks cut from one decoded frame at edit boundaries, not yet returned.
+    pending: std::collections::VecDeque<AudioBlock>,
+}
+
+/// One non-empty edit: the media from `media_start` shown from `pres_start` for `duration`
+/// (all in seconds, exactly).
+#[derive(Clone, Copy, Debug)]
+struct Segment {
+    pres_start: Rational,
+    media_start: Rational,
+    duration: Rational,
+}
+
+/// The audio track's edits as segments, if the file is MOV/MP4 and they can be applied here
+/// (rate 1 only).
+fn edit_segments(path: &Path, stream: usize) -> Option<Vec<Segment>> {
+    let tracks = crate::mov::read_tracks(path)?;
+    let track = tracks.get(stream).filter(|t| &t.handler == b"soun" && !t.edits.is_empty())?;
+    let movie = track.movie_timescale.max(1) as i64;
+    let media = track.media_timescale.max(1) as i64;
+    let mut pres = Rational::ZERO;
+    let mut out = Vec::new();
+    for e in &track.edits {
+        let duration = Rational::new(e.duration.min(i64::MAX as u64) as i64, movie)?;
+        if e.media_time < 0 {
+            pres = pres + duration;
+            continue;
+        }
+        if e.rate != 0x10000 {
+            return None;
+        }
+        out.push(Segment { pres_start: pres, media_start: Rational::new(e.media_time, media)?, duration });
+        pres = pres + duration;
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 impl AudioDecoder {
@@ -54,9 +96,22 @@ impl AudioDecoder {
         options: &InputOptions,
     ) -> Result<AudioDecoder> {
         crate::init();
-        let input = crate::input::open(path.as_ref(), options)?;
-        let st = input.streams().best(ff::media::Type::Audio).ok_or(Error::NoAudio)?;
-        let stream = st.index();
+        let mut input = crate::input::open(path.as_ref(), options)?;
+        let mut stream = input.streams().best(ff::media::Type::Audio).ok_or(Error::NoAudio)?.index();
+        // MOV/MP4 edit lists are applied here, to the sample: FFmpeg applies them to whole
+        // packets (up to a packet early or late for audio). Reopen without FFmpeg's handling.
+        let is_mov = input.format().name().split(',').any(|n| n == "mov" || n == "mp4");
+        let edits = if is_mov { edit_segments(path.as_ref(), stream) } else { None };
+        if edits.is_some() {
+            input = crate::input::open_with_options(
+                path.as_ref(),
+                options,
+                &crate::input::Interrupter::default(),
+                &[("ignore_editlist", "1")],
+            )?;
+            stream = input.streams().best(ff::media::Type::Audio).ok_or(Error::NoAudio)?.index();
+        }
+        let st = input.stream(stream).ok_or(Error::NoAudio)?;
         let ff_tb = st.time_base();
         let time_base = Rational::from_ff(ff_tb).ok_or(Error::Unsupported("zero audio time base".into()))?;
         let mut ctx = ff::codec::Context::from_parameters(st.parameters())?;
@@ -65,8 +120,15 @@ impl AudioDecoder {
         // FFmpeg 8.1 decoders drop frame timestamps unless pkt_timebase is set.
         decoder.set_packet_time_base(ff_tb);
         let decoder = decoder.audio()?;
-        let stream_start =
-            Timestamp::new(if st.start_time() == ff::ffi::AV_NOPTS_VALUE { 0 } else { st.start_time() }, time_base);
+        let stream_start = match &edits {
+            // The presentation starts where the first segment does (after any empty edits).
+            Some(segs) => {
+                Timestamp::new(segs[0].pres_start.checked_div(time_base).map_or(0, |t| t.mul_int_round(1)), time_base)
+            }
+            None => {
+                Timestamp::new(if st.start_time() == ff::ffi::AV_NOPTS_VALUE { 0 } else { st.start_time() }, time_base)
+            }
+        };
         let origin = origin.unwrap_or(stream_start);
         let rate = decoder.rate().max(1);
         let info = AudioInfo {
@@ -79,7 +141,20 @@ impl AudioDecoder {
             origin,
             start_offset: stream_start.since(origin).mul_int_round(rate as i64),
         };
-        Ok(AudioDecoder { input, stream, decoder, time_base, info, eof_sent: false, trim_until: None, next_sample: 0 })
+        Ok(AudioDecoder {
+            input,
+            stream,
+            decoder,
+            time_base,
+            info,
+            eof_sent: false,
+            trim_until: None,
+            next_sample: 0,
+            continuing: false,
+            edits,
+            next_media: Rational::ZERO,
+            pending: Default::default(),
+        })
     }
 
     pub fn info(&self) -> &AudioInfo {
@@ -96,9 +171,16 @@ impl AudioDecoder {
     /// as [`Error::Decode`]; the next call continues after it.
     pub fn next_block(&mut self) -> Result<Option<AudioBlock>> {
         loop {
+            if let Some(b) = self.pending.pop_front() {
+                return Ok(Some(b));
+            }
             let mut frame = ff::frame::Audio::empty();
             match self.decoder.receive_frame(&mut frame) {
                 Ok(()) => {
+                    if self.edits.is_some() {
+                        self.place_with_edits(&frame);
+                        continue;
+                    }
                     if let Some(block) = self.make_block(&frame) {
                         return Ok(Some(block));
                     }
@@ -141,9 +223,18 @@ impl AudioDecoder {
     /// first sample after it that exists).
     pub fn seek_sample(&mut self, sample: i64) -> Result<()> {
         let rate = self.info.rate as i64;
+        self.pending.clear();
         // Half a second early (codec priming, packet granularity), then trim to the sample.
         let early = Rational::new(sample - rate / 2, rate).unwrap_or(Rational::ZERO);
-        let at = self.info.origin.time() + early;
+        let mut at = self.info.origin.time() + early;
+        if let Some(segs) = &self.edits {
+            // Presentation time → media time: in the segment showing it, or the next one.
+            let seg = segs.iter().rev().find(|s| s.pres_start <= at).or(segs.first()).copied();
+            if let Some(seg) = seg {
+                let into = if at > seg.pres_start { at - seg.pres_start } else { Rational::ZERO };
+                at = seg.media_start + into.min(seg.duration);
+            }
+        }
         let ts = at.checked_div(self.time_base).map(|t| t.mul_int_floor(1)).unwrap_or(i64::MIN / 2);
         self.input.arm();
         let _ = crate::ffi::seek_stream(&mut self.input, self.stream, ts, crate::ffi::SEEK_BACKWARD).or_else(|_| {
@@ -151,8 +242,59 @@ impl AudioDecoder {
         });
         self.decoder.flush();
         self.eof_sent = false;
+        self.continuing = false;
         self.trim_until = Some(sample);
         Ok(())
+    }
+
+    /// Cuts a decoded frame at the edit boundaries and queues each piece at its presentation
+    /// position, to the sample.
+    fn place_with_edits(&mut self, frame: &ff::frame::Audio) {
+        let Some(segs) = self.edits.clone() else { return };
+        let channels = frame.channels().max(1);
+        let n = frame.samples() as i64;
+        let rate = frame.rate().max(1) as i64;
+        let m0 = match frame.timestamp().or(frame.pts()) {
+            Some(p) => Rational::from_int(p) * self.time_base,
+            None => self.next_media,
+        };
+        self.next_media = m0 + Rational::new(n, rate).unwrap_or(Rational::ZERO);
+        let samples = interleave(frame, channels as usize, n as usize);
+        let ch = channels as usize;
+        let origin = self.info.origin.time();
+        for seg in segs {
+            // Frame samples [i0, i1) fall in this segment's media range.
+            let lo = Rational::from_int(rate) * (seg.media_start - m0);
+            let hi = Rational::from_int(rate) * (seg.media_start + seg.duration - m0);
+            let i0 = lo.mul_int_round(1).clamp(0, n);
+            let i1 = hi.mul_int_round(1).clamp(0, n);
+            if i1 <= i0 {
+                continue;
+            }
+            let media_i0 = m0 + Rational::new(i0, rate).unwrap_or(Rational::ZERO);
+            let pres = seg.pres_start + (media_i0 - seg.media_start);
+            let first = (pres - origin).mul_int_round(rate);
+            let mut block = AudioBlock {
+                samples: samples[i0 as usize * ch..i1 as usize * ch].to_vec(),
+                channels,
+                rate: rate as u32,
+                first_sample: first,
+            };
+            if let Some(t) = self.trim_until {
+                let end = first + (i1 - i0);
+                if end <= t {
+                    continue;
+                }
+                if first < t {
+                    block.samples.drain(..(t - first) as usize * ch);
+                    block.first_sample = t;
+                }
+            }
+            self.pending.push_back(block);
+        }
+        if !self.pending.is_empty() {
+            self.trim_until = None;
+        }
     }
 
     fn make_block(&mut self, frame: &ff::frame::Audio) -> Option<AudioBlock> {
@@ -160,9 +302,17 @@ impl AudioDecoder {
         let n = frame.samples();
         let rate = frame.rate().max(1);
         let first = match frame.timestamp().or(frame.pts()) {
-            Some(p) => self.sample_of(p, rate),
+            // A container whose timestamps are coarser than a sample (Matroska's 1 ms ticks are
+            // 48 samples at 48 kHz) rounds each packet's position: a block within one tick of
+            // where the previous one ended is contiguous with it, not a gap or an overlap.
+            Some(p) => {
+                let at = self.sample_of(p, rate);
+                let tick = (self.time_base * Rational::from_int(rate as i64)).mul_int_round(1).max(1);
+                if self.continuing && tick > 1 && (at - self.next_sample).abs() <= tick { self.next_sample } else { at }
+            }
             None => self.next_sample,
         };
+        self.continuing = true;
         self.next_sample = first + n as i64;
         let mut samples = interleave(frame, channels as usize, n);
         let mut first_sample = first;

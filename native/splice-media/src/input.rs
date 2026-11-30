@@ -121,6 +121,16 @@ pub(crate) fn open(path: &Path, options: &InputOptions) -> Result<MediaInput> {
 
 /// As [`open`], abortable through `interrupt`.
 pub(crate) fn open_with(path: &Path, options: &InputOptions, interrupt: &Interrupter) -> Result<MediaInput> {
+    open_with_options(path, options, interrupt, &[])
+}
+
+/// As [`open_with`], with extra demuxer options (e.g. `ignore_editlist`).
+pub(crate) fn open_with_options(
+    path: &Path,
+    options: &InputOptions,
+    interrupt: &Interrupter,
+    extra: &[(&str, &str)],
+) -> Result<MediaInput> {
     crate::init();
     let text = path.to_str().ok_or_else(|| Error::Unsupported(format!("non-UTF-8 path {}", path.display())))?;
     let url = if options.extra_protocols.is_empty() || !text.contains("://") {
@@ -140,6 +150,9 @@ pub(crate) fn open_with(path: &Path, options: &InputOptions, interrupt: &Interru
     }
     let mut dict = ff::Dictionary::new();
     dict.set("protocol_whitelist", &whitelist);
+    for (k, v) in extra {
+        dict.set(k, v);
+    }
     let deadline = Arc::new(Deadline { base: Instant::now(), at_ns: AtomicU64::new(0), abort: interrupt.0.clone() });
     let at = options.io_timeout.as_nanos().min(u64::MAX as u128) as u64;
     deadline.at_ns.store(at, Ordering::Relaxed);

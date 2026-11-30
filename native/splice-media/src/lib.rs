@@ -34,6 +34,7 @@ pub mod frame;
 pub mod index;
 pub mod index_cache;
 mod input;
+mod mov;
 mod mxf;
 pub mod pool;
 pub mod readahead;

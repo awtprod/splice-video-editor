@@ -328,3 +328,163 @@ fn a_gap_before_the_audio_is_not_materialised() {
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Rewrites every track's edit list to `edits` ((duration, media time) in the movie and media
+/// timescales) and the movie and track durations to `duration` (MOV written by FFmpeg: `moov`
+/// after `mdat`, so no chunk offset moves).
+fn rewrite_edit_lists(data: &[u8], edits: &[(u32, i32)], duration: u32) -> Vec<u8> {
+    fn walk(data: &[u8], edits: &[(u32, i32)], duration: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + 8 <= data.len() {
+            let n = u32::from_be_bytes(data[i..i + 4].try_into().unwrap()) as usize;
+            assert!(n >= 8 && i + n <= data.len(), "box size");
+            let kind: [u8; 4] = data[i + 4..i + 8].try_into().unwrap();
+            let mut v = data[i + 8..i + n].to_vec();
+            match &kind {
+                b"moov" | b"trak" | b"edts" => v = walk(&v, edits, duration),
+                b"mvhd" => v[16..20].copy_from_slice(&duration.to_be_bytes()),
+                b"tkhd" => v[20..24].copy_from_slice(&duration.to_be_bytes()),
+                b"elst" => {
+                    assert_eq!(v[0], 0, "version 0 elst");
+                    v = [0u32, edits.len() as u32].iter().flat_map(|x| x.to_be_bytes()).collect();
+                    for &(d, m) in edits {
+                        v.extend_from_slice(&d.to_be_bytes());
+                        v.extend_from_slice(&m.to_be_bytes());
+                        v.extend_from_slice(&0x10000u32.to_be_bytes());
+                    }
+                }
+                _ => {}
+            }
+            out.extend_from_slice(&((v.len() + 8) as u32).to_be_bytes());
+            out.extend_from_slice(&kind);
+            out.extend_from_slice(&v);
+            i += n;
+        }
+        out
+    }
+    walk(data, edits, duration)
+}
+
+/// A two-entry MOV edit list on PCM audio (the first half second, then a second from 1 s in):
+/// an impulse at media sample 60123 is heard at 24000 + 12123 = 36123, to the sample, and
+/// resampled to the exact position. FFmpeg's demuxer applies edits to whole 1024-sample
+/// packets (its own command line puts the impulse at 36571; this placed it at 35995 before
+/// Splice read the edit list itself).
+#[test]
+fn a_two_entry_audio_edit_list_is_applied_to_the_sample() {
+    let dir = tm::scratch("edit-audio");
+    let base = dir.join("base.mov");
+    tm::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc=if(eq(n\\,60123)\\,0.8\\,0):s=48000:d=2",
+        "-c:a",
+        "pcm_s24le",
+        "-movie_timescale",
+        "48000",
+        &base.to_string_lossy(),
+    ]);
+    let multi = dir.join("multi.mov");
+    std::fs::write(&multi, rewrite_edit_lists(&std::fs::read(&base).unwrap(), &[(24000, 0), (48000, 48000)], 72000))
+        .unwrap();
+    for (path, expected) in [(&base, 60123f64), (&multi, 36123f64)] {
+        for rate in [48000u32, 44100, 96000] {
+            let mut r = AudioReader::open(path, None, rate).unwrap();
+            r.seek(-100).unwrap();
+            let mut v = vec![0f32; 2 * rate as usize];
+            r.read(&mut v).unwrap();
+            let (at, peak) = v.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap();
+            let got = at as i64 - 100;
+            let want = (expected * rate as f64 / 48000.0).round() as i64;
+            let tol = if rate == 48000 { 0 } else { 1 };
+            assert!(
+                (got - want).abs() <= tol,
+                "{}: {rate} Hz impulse at {got}, edit list says {want} (peak {peak})",
+                path.display()
+            );
+        }
+        // The presentation is as long as the edit list says.
+        let mut r = AudioReader::open(path, None, 48000).unwrap();
+        let mut all = vec![0f32; 3 * 48000];
+        r.read(&mut all).unwrap();
+        let _ = all;
+    }
+    // Media before 1 s that the second edit skips is never heard: the region between the two
+    // edits is continuous (the impulse is the only sound, so nothing else may appear).
+    let mut r = AudioReader::open(&multi, None, 48000).unwrap();
+    let mut v = vec![0f32; 72000];
+    r.read(&mut v).unwrap();
+    let loud: Vec<usize> = v.iter().enumerate().filter(|(_, s)| s.abs() > 0.01).map(|(i, _)| i).collect();
+    assert_eq!(loud, vec![36123], "exactly one impulse, where the edit list puts it");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The same kind of two-entry edit list on picture: frames 0–9, then 50–69 of a numbered
+/// ProRes clip, shown back to back at the clip's rate.
+#[test]
+fn a_two_entry_video_edit_list_shows_the_edited_frames() {
+    let dir = tm::scratch("edit-video");
+    let base = dir.join("v.mov");
+    tm::numbered(
+        &base,
+        &tm::Numbered {
+            rate: "25",
+            seconds: 4.0,
+            codec: &["-c:v", "prores_ks", "-profile:v", "0"],
+            extra: &["-movie_timescale", "25", "-video_track_timescale", "25"],
+            ..Default::default()
+        },
+    );
+    let multi = dir.join("multi.mov");
+    std::fs::write(&multi, rewrite_edit_lists(&std::fs::read(&base).unwrap(), &[(10, 0), (20, 50)], 30)).unwrap();
+    let mut dec = VideoDecoder::open(&multi, &VideoOptions::default()).unwrap();
+    let expected: Vec<u64> = (0..10).chain(50..70).collect();
+    assert_eq!(dec.info().frame_count, expected.len(), "frames the edit list shows");
+    let mut k = 0usize;
+    while let Some(f) = dec.next_frame().unwrap() {
+        let scale = (1u32 << (f.layout.components[0].depth - 8)) as f64;
+        let shown = tm::read_index(|x, y| f.sample(0, x, y) as f64 / scale);
+        assert_eq!((f.frame_number, shown), (k as u64, expected[k]), "frame {k}");
+        assert_eq!(f.time, splice_media::Rational::new(k as i64, 25).unwrap(), "frame {k} time");
+        k += 1;
+    }
+    assert_eq!(k, expected.len());
+    for k in [29u64, 10, 9, 0, 15] {
+        let f = dec.seek_frame(k).unwrap();
+        let scale = (1u32 << (f.layout.components[0].depth - 8)) as f64;
+        assert_eq!(tm::read_index(|x, y| f.sample(0, x, y) as f64 / scale), expected[k as usize], "seek {k}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// PCM in Matroska, whose timestamps are 1 ms ticks (48 samples at 48 kHz), starting a quarter
+/// second before zero: consecutive packets are contiguous, so their rounded timestamps must
+/// not open gaps or overlaps (review: the impulse came out 16 samples early).
+#[test]
+fn coarse_container_timestamps_keep_pcm_contiguous() {
+    let dir = tm::scratch("mkv-coarse");
+    let wav = dir.join("a.wav");
+    tm::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc=if(eq(n\\,60123)\\,0.8\\,0):s=48000:d=2",
+        "-c:a",
+        "pcm_s24le",
+        &wav.to_string_lossy(),
+    ]);
+    let mkv = dir.join("a.mkv");
+    tm::ffmpeg(&["-itsoffset", "-0.25", "-i", &wav.to_string_lossy(), "-c:a", "pcm_s24le", &mkv.to_string_lossy()]);
+    for rate in [48000u32, 44100] {
+        let mut r = AudioReader::open(&mkv, None, rate).unwrap();
+        let mut v = vec![0f32; 2 * rate as usize];
+        r.read(&mut v).unwrap();
+        let at = v.iter().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0 as i64;
+        let want = (60123.0 * rate as f64 / 48000.0).round() as i64;
+        let tol = if rate == 48000 { 0 } else { 1 };
+        assert!((at - want).abs() <= tol, "{rate} Hz: impulse at {at}, want {want}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

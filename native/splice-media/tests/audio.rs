@@ -162,7 +162,8 @@ fn audio_is_placed_against_the_picture() {
 }
 
 /// AAC decodes to the same samples FFmpeg's own decoder gives, with the encoder priming
-/// removed (the first sample is the first sample of the source).
+/// removed (the first sample is the first sample of the source) and nothing past the end the
+/// edit list gives.
 #[test]
 fn aac_matches_the_reference_decoder_and_drops_priming() {
     let dir = tm::scratch("aac");
@@ -173,9 +174,11 @@ fn aac_matches_the_reference_decoder_and_drops_priming() {
     let reference = tm::ffmpeg_output(&["-i", &out.to_string_lossy(), "-f", "f32le", "-ac", "1", "-"]);
     let reference: Vec<f32> = reference.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
     assert_eq!(first, 0);
-    assert_eq!(got.len(), reference.len(), "sample count");
+    // Exactly the 2 s the edit list presents: Splice applies MOV/MP4 edit lists to the sample
+    // (FFmpeg's demuxer trims to whole packets and keeps a few hundred samples past the end).
+    assert_eq!(got.len(), 96000, "sample count");
+    assert!(reference.len() >= got.len());
     let worst = got.iter().zip(&reference).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
     assert!(worst < 1e-6, "differs from ffmpeg's decode by {worst}");
-    assert!((got.len() as i64 - 96000).abs() <= 1024, "{} samples for 2 s", got.len());
     let _ = std::fs::remove_dir_all(&dir);
 }
