@@ -1,0 +1,42 @@
+name: Splice FFmpeg SDK
+description: Build or restore the exact x64 SDK and extract it under runner.temp/lgpl
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      id: cache
+      with:
+        path: ${{ runner.temp }}/splice-ffmpeg.tar.gz
+        key: splice-sdk-1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/ffmpeg/**', 'native/ci/check_ffmpeg_licence.py') }}
+    - if: runner.os == 'Linux' && steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        docker run --rm -v "$GITHUB_ACTION_PATH:/recipe:ro" -v "$RUNNER_TEMP:/result" debian:bookworm-slim bash -euo pipefail -c '
+          apt-get update -q
+          apt-get install -y --no-install-recommends build-essential ca-certificates cmake curl gpg gpgv meson nasm ninja-build pkg-config xz-utils
+          mkdir /build && cd /build
+          /recipe/build.sh linux
+          tar czf /result/splice-ffmpeg.tar.gz -C sdk .'
+    - if: runner.os == 'Windows' && steps.cache.outputs.cache-hit != 'true'
+      uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
+      with:
+        msystem: UCRT64
+        install: >-
+          base-devel gnupg curl diffutils mingw-w64-ucrt-x86_64-gcc
+          mingw-w64-ucrt-x86_64-meson mingw-w64-ucrt-x86_64-cmake
+          mingw-w64-ucrt-x86_64-nasm mingw-w64-ucrt-x86_64-pkgconf
+    - if: runner.os == 'Windows' && steps.cache.outputs.cache-hit != 'true'
+      shell: msys2 {0}
+      run: |
+        set -euo pipefail
+        mkdir /tmp/splice-build && cd /tmp/splice-build
+        "$(cygpath -u "$GITHUB_ACTION_PATH")/build.sh" windows
+        tar czf "$(cygpath -u "$RUNNER_TEMP")/splice-ffmpeg.tar.gz" -C sdk .
+    - shell: bash
+      run: |
+        set -euo pipefail
+        cd "$RUNNER_TEMP"
+        mkdir lgpl
+        tar xzf splice-ffmpeg.tar.gz -C lgpl
+        python "$GITHUB_ACTION_PATH/../ci/check_ffmpeg_licence.py" lgpl

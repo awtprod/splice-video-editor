@@ -149,12 +149,7 @@ What ran where: decode, tests and benchmarks on real hardware (the CPU and the U
 
 Splice's own code has **no licence yet**: the project's licence is the owner's open decision (see the repository README), so the crates here declare none. `cargo-deny` runs on Linux and Windows CI with **advisories**, licences, bans and sources: only MIT, Apache-2.0 (with the LLVM exception), BSD-2/3, ISC, Zlib, WTFPL and Unicode-3.0, only crates.io, and no crate with a RustSec advisory or a yanked version.
 
-FFmpeg is linked as shared libraries (Option A in the plan). **The artifacts are a distribution** (the repository is public), so:
-
-- The bundled libraries are FFmpeg-Builds' `n8.1.3` LGPL shared build from the end of October 2026 (kept for two years), checked by SHA-256. They are **LGPL version 3 or later**: the builder configures with `--enable-version3`. Each artifact carries `FFMPEG-LICENSE-LGPLv3.txt` **and** `FFMPEG-LICENSE-GPLv3.txt` (the LGPLv3 incorporates the GPLv3), `FFMPEG-THIRD-PARTY-NOTICES.md` listing the roughly 60 third-party libraries compiled into those DLLs with their licences ([`ffmpeg/THIRD-PARTY-NOTICES.md`](ffmpeg/THIRD-PARTY-NOTICES.md), from the build's configure line and the builder's `scripts.d`), and `FFMPEG-SOURCE.txt` with the exact FFmpeg commit (`8dca1586f4`), the build-scripts tag, the archive URL and the configure line. The libraries stay replaceable files next to the binary.
-- Two independent guards keep GPL code out: `splice-media` checks the licence and configuration of every loaded library and that they are one build (`tests/licence.rs`, `--info`), and `ci/check_ffmpeg_licence.py` reads the library files themselves, including the ones the shipped Linux binary resolves with `ldd`.
-- CI also downloads the GPL static `ffmpeg` program of the same build, only to make test media (x264, x265, zimg). It is never linked or shipped.
-- **Release target (decided):** Splice's own minimal **LGPL v2.1** FFmpeg build, without `--enable-version3`, with only the codecs, formats and protocols Splice needs and no network protocols, built in CI with its source archived per release. Not built yet; the proposed configure line is in [`ffmpeg/README.md`](ffmpeg/README.md).
+Splice builds its own LGPL-2.1-or-later shared FFmpeg libraries for Linux and Windows. Each player artifact includes the exact source inputs, build script, notices and licence. The GPL command used to generate test media is separate. Codec patent licensing is a separate consideration for H.264, HEVC, AAC, AC-3 and ProRes, among others. See the [SDK build instructions](ffmpeg/README.md).
 
 ## Next steps
 
