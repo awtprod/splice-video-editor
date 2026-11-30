@@ -256,3 +256,54 @@ fn slide_into_a_falling_ramp_keeps_its_source_end() {
     let source_span = splice_model::edit::curves::source_delta(incoming, Time::ZERO, incoming.duration);
     assert_eq!(incoming.source_in + source_span, Time::from_secs(2));
 }
+
+#[test]
+fn slip_limits_linked_clips_by_the_imported_speed_ramp() {
+    let mut value = base();
+    value["media"][0]["duration"] = json!(2.2);
+    value["clips"] = json!([
+        {"id":"v","mediaId":"m","type":"video","track":1,"start":0,"duration":1,"in":0,"linkGroup":"g",
+         "keyframes":{"speed":[{"time":0,"value":100},{"time":1,"value":300}]}},
+        {"id":"a","mediaId":"m","type":"audio","track":-1,"start":0,"duration":1,"in":0,"linkGroup":"g"}
+    ]);
+    for nominal in [None, Some(3)] {
+        if let Some(speed) = nominal {
+            value["clips"][0]["speed"] = json!(speed);
+        }
+        let mut editor = splice_model::edit::session::Editor::new(open(&value));
+        let slip = |editor: &mut splice_model::edit::session::Editor, frames| {
+            editor.apply(|p, ctx, _| ops::slip_clip(p, "a", p.frame_rate.frames(frames), ctx)).unwrap()
+        };
+        // The ramp consumes two seconds. The linked pair can slip five frames (0.2 s).
+        assert!(slip(&mut editor, 10));
+        let p = editor.project();
+        assert_eq!(p.clips[0].source_in, Time::from_ratio(1, 5).unwrap());
+        assert_eq!(p.clips[1].source_in, p.clips[0].source_in);
+        assert_eq!(p.clips[0].source_in + Time::from_secs(2), p.media[0].duration);
+        assert!(!slip(&mut editor, 1));
+        assert!(slip(&mut editor, -1));
+    }
+}
+
+#[test]
+fn slip_reserves_source_for_both_ends_of_a_ramped_transition() {
+    let mut value = base();
+    value["media"][0]["duration"] = json!(3);
+    value["clips"] = json!([
+        {"id":"ramp","mediaId":"m","type":"video","track":1,"start":1,"duration":1,"in":0.4,
+         "transition":"fade","transitionBefore":0.08,"transitionDuration":0.16,
+         "keyframes":{"speed":[{"time":0,"value":300},{"time":1,"value":100}]}},
+        {"id":"next","mediaId":"m","type":"video","track":1,"start":2,"duration":1,"in":0,
+         "transition":"dissolve","transitionDuration":0.12}
+    ]);
+    let project = open(&value);
+    // The 0.08 s lead needs 0.24 s at 300%. The 0.12 s trail needs 0.12 s at 100%.
+    for (frames, expected_in) in [(-25, 0.24), (25, 0.88)] {
+        let next = ops::slip_clip(&project, "ramp", project.frame_rate.frames(frames), ctx()).unwrap().unwrap();
+        assert_eq!(next.clips[0].source_in, Time::from_secs_f64(expected_in).unwrap());
+        // A further frame into either handle must also be refused by the commit path.
+        let mut beyond = next.to_project();
+        beyond.clips.make_mut(0).source_in += next.frame_rate.frames(frames.signum());
+        assert_eq!(commit(&next, beyond, ctx()).unwrap_err().code, splice_model::Code::TransitionHandles);
+    }
+}

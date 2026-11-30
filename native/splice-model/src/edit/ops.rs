@@ -1655,9 +1655,11 @@ pub fn slip_clip(p: &ValidProject, id: &str, delta: Time, ctx: Ctx) -> Outcome {
         let before = transition_before(p, m);
         let after = following_transition(p, &m.id)
             .map_or(Time::ZERO, |f| requested_transition_length(p, f) - transition_before(p, f));
-        let speed = m.speed();
-        let head = scale(if m.is_reverse() { after } else { before }, speed);
-        let tail = scale(m.duration + if m.is_reverse() { before } else { after }, speed);
+        let (lead, trail) = if m.is_reverse() { (after, before) } else { (before, after) };
+        // Slipping changes only the source In, so this interval bounds the entire shifted read,
+        // including the transition handles on either side of the speed ramp.
+        let head = source_delta(m, -lead, Time::ZERO);
+        let tail = source_delta(m, Time::ZERO, m.duration + trail);
         lower = lower.max(head - m.source_in);
         upper = upper.min(bound_inf(media_duration_of(p, m)) - m.source_in - tail);
     }

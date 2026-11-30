@@ -480,6 +480,13 @@ struct Shortage {
 
 const DIP_GENERATOR: i64 = 1_414_680_150;
 
+/// Available handle length in timeline seconds, using the rate over the requested ramp segment.
+fn ramp_handle_spare(c: &Clip, from: Time, to: Time, available: Time) -> f64 {
+    let span = curves::source_delta(c, from, to);
+    let rate = if span > Time::ZERO { span.as_secs_f64() / (to - from).as_secs_f64() } else { c.speed() };
+    available.as_secs_f64() / rate
+}
+
 /// `transitionShortages`, for the transitions on the given lanes (a shortage depends only on a
 /// clip and the clip before it on its own lane).
 fn shortages(p: &Project, lanes: &HashSet<Lane, Fast>) -> HashMap<ClipId, Shortage> {
@@ -500,8 +507,10 @@ fn shortages(p: &Project, lanes: &HashSet<Lane, Fast>) -> HashMap<ClipId, Shorta
         }
     }
     for clip in transitions {
-        let before = transition_before(p, clip).as_secs_f64();
-        let after = requested_transition_length(p, clip).as_secs_f64() - before;
+        let lead = transition_before(p, clip);
+        let trail = requested_transition_length(p, clip) - lead;
+        let before = lead.as_secs_f64();
+        let after = trail.as_secs_f64();
         let prior = ends.get(&boundary(clip, clip.start)).copied();
         let prior_media = prior.and_then(|c| media_of(c));
         let current = media_of(clip);
@@ -509,6 +518,8 @@ fn shortages(p: &Project, lanes: &HashSet<Lane, Fast>) -> HashMap<ClipId, Shorta
         let (start, dur, cin) = (clip.start.as_secs_f64(), clip.duration.as_secs_f64(), clip.source_in.as_secs_f64());
         let in_spare = if clip.is_reverse() {
             current.map_or(f64::NAN, |m| (m.duration.as_secs_f64() - cin) / speed - dur)
+        } else if clip.ramp().is_some() {
+            ramp_handle_spare(clip, -lead, Time::ZERO, clip.source_in)
         } else {
             cin / speed
         };
@@ -517,6 +528,11 @@ fn shortages(p: &Project, lanes: &HashSet<Lane, Fast>) -> HashMap<ClipId, Shorta
                 let ps = pc.speed();
                 if pc.is_reverse() {
                     pc.source_in.as_secs_f64() / ps
+                } else if pc.ramp().is_some() {
+                    prior_media.map_or(f64::NAN, |m| {
+                        let used = pc.source_in + curves::source_delta(pc, Time::ZERO, pc.duration);
+                        ramp_handle_spare(pc, pc.duration, pc.duration + trail, m.duration - used)
+                    })
                 } else {
                     prior_media.map_or(f64::NAN, |m| {
                         (m.duration.as_secs_f64() - pc.source_in.as_secs_f64()) / ps - pc.duration.as_secs_f64()
