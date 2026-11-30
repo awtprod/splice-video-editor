@@ -246,7 +246,8 @@ jobs:
           curl -sSfL --retry 3 -o "$RUNNER_TEMP/cargo-deny.tgz" \
             "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/$name.tar.gz"
           echo "$CARGO_DENY_SHA256  $RUNNER_TEMP/cargo-deny.tgz" | sha256sum -c -
-          tar xzf "$RUNNER_TEMP/cargo-deny.tgz" -C "$RUNNER_TEMP"
+          # Git Bash's tar reads "D:\..." as host "D"; extract from inside the directory.
+          (cd "$RUNNER_TEMP" && tar xzf cargo-deny.tgz)
           "$RUNNER_TEMP/$name/cargo-deny.exe" check advisories licenses bans sources
       - name: FFmpeg licence guard (independent of the Rust check)
         working-directory: native

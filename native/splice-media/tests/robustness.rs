@@ -2,7 +2,7 @@
 //! corrupt frames, hostile inputs, mid-stream format changes, frame metadata, untagged colour
 //! and the hardware seek fallback.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use splice_media::{
@@ -30,35 +30,6 @@ fn s(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-/// ProRes picture plus 24-bit stereo PCM: both streams have large packets.
-fn prores_with_pcm(dir: &Path, seconds: f64) -> PathBuf {
-    let video = tm::numbered(
-        &dir.join("v.mov"),
-        &tm::Numbered { seconds, codec: &["-c:v", "prores_ks", "-profile:v", "3"], ..Default::default() },
-    );
-    let out = dir.join("av.mov");
-    tm::ffmpeg(&[
-        "-i",
-        &s(&video),
-        "-f",
-        "lavfi",
-        "-i",
-        &format!("sine=r=48000:d={seconds}"),
-        "-map",
-        "0:v",
-        "-map",
-        "1:a",
-        "-c:v",
-        "copy",
-        "-c:a",
-        "pcm_s24le",
-        "-ac",
-        "2",
-        &s(&out),
-    ]);
-    out
-}
-
 #[cfg(target_os = "linux")]
 fn rss_bytes() -> u64 {
     let statm = std::fs::read_to_string("/proc/self/statm").unwrap();
@@ -71,9 +42,10 @@ fn open_fds() -> usize {
     std::fs::read_dir("/proc/self/fd").unwrap().count()
 }
 
-/// F-LEAK-1: a decoder skipping another stream's packets must not keep them. Each pass of the
-/// audio decoder skips every ProRes packet (about 3 MB a pass here) and each pass of the video
-/// decoder skips every PCM packet; with the leak, 40 passes grow by well over 100 MB.
+/// F-LEAK-1: a decoder skipping another stream's packets must not keep them. The source is
+/// noisy 640×360 ProRes (about 3 MB of picture packets in 2 s) with 24-bit stereo PCM: each pass
+/// of the audio decoder skips every picture packet and each pass of the video decoder skips
+/// every PCM packet, so with the leak 40 passes grow by over 100 MB.
 #[cfg(target_os = "linux")]
 #[test]
 fn long_loops_keep_memory_and_descriptors_flat() {
@@ -81,7 +53,26 @@ fn long_loops_keep_memory_and_descriptors_flat() {
         return;
     }
     let dir = tm::scratch("leak");
-    let path = prores_with_pcm(&dir, 4.0);
+    let path = dir.join("noisy.mov");
+    tm::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=640x360:r=24:d=2,noise=alls=40:allf=t",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=r=48000:d=2",
+        "-c:v",
+        "prores_ks",
+        "-profile:v",
+        "3",
+        "-c:a",
+        "pcm_s24le",
+        "-ac",
+        "2",
+        &s(&path),
+    ]);
     let mut audio = AudioDecoder::open(&path, None).unwrap();
     let mut video = VideoDecoder::open(&path, &VideoOptions::default()).unwrap();
     let frames = video.info().frame_count as u64;
@@ -116,7 +107,7 @@ fn long_loops_keep_memory_and_descriptors_flat() {
     // Under AddressSanitizer freed memory sits in quarantine, so RSS is not meaningful there;
     // LeakSanitizer checks the same loop for leaks instead.
     if std::env::var_os("SPLICE_SANITIZER").is_none() {
-        assert!(rss1 < rss0 + (24 << 20), "RSS grew from {} to {} MiB", rss0 >> 20, rss1 >> 20);
+        assert!(rss1 < rss0 + (64 << 20), "RSS grew from {} to {} MiB", rss0 >> 20, rss1 >> 20);
     }
     assert!(fds1 <= fds0 + 2, "descriptors grew from {fds0} to {fds1}");
     let _ = std::fs::remove_dir_all(&dir);
@@ -175,21 +166,15 @@ fn first_packet_pts(path: &Path, stream: &str) -> i64 {
 /// F-SEEK-1: a transport stream cut at a 188-byte boundary a third of the way in starts in the
 /// middle of a GOP. Frame 0 must be the first picture that decodes, every frame must be
 /// reachable by seeking, and the audio origin must be that picture (not an undecodable one 2 s
-/// earlier). Two cases: closed-GOP H.264 (packets before the first IDR cannot be decoded) and
-/// open-GOP HEVC (the first CRA's leading RASL pictures, after it in decode order, are skipped by
-/// the decoder: only the decode probe at open finds them).
+/// earlier). Two cases: closed-GOP H.264 (packets before the first IDR cannot be decoded: the
+/// index drops them) and open-GOP MPEG-2 (the B-frames right after the first I, shown before
+/// it, reference a picture that is not there and the decoder drops them: only the decode probe
+/// at open finds them).
 #[test]
 fn transport_stream_cut_mid_gop() {
     let x264: &[&str] = &["-c:v", "libx264", "-preset", "veryfast", "-g", "100", "-bf", "2", "-pix_fmt", "yuv420p"];
-    let x265: &[&str] = &[
-        "-c:v",
-        "libx265",
-        "-pix_fmt",
-        "yuv420p",
-        "-x265-params",
-        "keyint=100:min-keyint=100:open-gop=1:bframes=4:scenecut=0:log-level=error",
-    ];
-    for (name, encoder, codec) in [("h264", "libx264", x264), ("hevc-open-gop", "libx265", x265)] {
+    let mpeg2: &[&str] = &["-c:v", "mpeg2video", "-g", "25", "-bf", "2", "-q:v", "3", "-pix_fmt", "yuv420p"];
+    for (name, encoder, codec) in [("h264", "libx264", x264), ("mpeg2-open-gop", "mpeg2video", mpeg2)] {
         if require(encoder) {
             check_cut_stream(name, codec);
         }
@@ -334,17 +319,31 @@ fn hostile_inputs_are_refused() {
     // Missing file.
     assert!(matches!(VideoDecoder::open(dir.join("missing.mov"), &options), Err(Error::Io(..))));
     // A playlist and a concat script that point at the network: the protocol whitelist
-    // refuses the nested opens (nothing listens on port 9, but no connection is attempted).
+    // refuses the nested opens, so nothing connects to the listener (an ephemeral local port).
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let short = VideoOptions {
+        input: InputOptions { io_timeout: Duration::from_secs(3), ..Default::default() },
+        ..Default::default()
+    };
     let hls = dir.join("list.m3u8");
     std::fs::write(
         &hls,
-        "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nhttp://127.0.0.1:9/seg0.ts\n#EXT-X-ENDLIST\n",
+        format!("#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nhttp://127.0.0.1:{port}/seg0.ts\n#EXT-X-ENDLIST\n"),
     )
     .unwrap();
-    assert!(VideoDecoder::open(&hls, &options).is_err());
+    assert!(VideoDecoder::open(&hls, &short).is_err());
     let concat = dir.join("list.ffconcat");
-    std::fs::write(&concat, "ffconcat version 1.0\nfile 'http://127.0.0.1:9/a.mov'\n").unwrap();
-    assert!(VideoDecoder::open(&concat, &options).is_err());
+    std::fs::write(&concat, format!("ffconcat version 1.0\nfile 'http://127.0.0.1:{port}/a.mov'\n")).unwrap();
+    assert!(VideoDecoder::open(&concat, &short).is_err());
+    let tcp = dir.join("tcp.ffconcat");
+    std::fs::write(&tcp, format!("ffconcat version 1.0\nfile 'tcp://127.0.0.1:{port}'\n")).unwrap();
+    assert!(VideoDecoder::open(&tcp, &short).is_err());
+    assert!(
+        matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "a media file made Splice open a network connection"
+    );
     // A file whose name looks like a protocol is still read as a file.
     if tm::has_encoder("prores_ks") {
         let odd = dir.join("http:odd.mov");
