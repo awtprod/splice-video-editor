@@ -11,7 +11,7 @@ jobs=${JOBS:-$(nproc)}
 export SOURCE_DATE_EPOCH=1704067200 LC_ALL=C TZ=UTC
 mkdir "$out"
 mkdir -p "$src" "$deps/lib" "$deps/include" "$out/notices"
-cp "$here"/{build.sh,sources.lock,README.md,action.yml,THIRD-PARTY-NOTICES.md} "$src/"
+cp "$here"/{build.sh,sources.lock,README.md,action.yml,THIRD-PARTY-NOTICES.md,windows-time.patch} "$src/"
 cp "$here/THIRD-PARTY-NOTICES.md" "$out/"
 while read -r target name hash url; do
     [[ $target == all || $target == "$platform" ]] || continue
@@ -38,6 +38,7 @@ linux)
     backends=(vaapi nvdec)
     ;;
 windows)
+    patch --directory=ffmpeg-8.1.3 -p1 < "$here/windows-time.patch"
     prefix=$(cygpath -m "$deps")
     tar xf "$src/amf.pkg.tar.zst"
     cp -r ucrt64/include/AMF "$deps/include/"
@@ -86,6 +87,15 @@ cp -a "$work/stage/splice/"{include,lib} "$out/"
 if [[ $platform == windows ]]; then
     cp -a "$work/stage/splice/bin" "$out/"
     mv "$out"/bin/*.lib "$out/lib/"
+    # A runner can load extra DLLs from MinGW on PATH that a player installation lacks.
+    objdump -p "$out"/bin/*.dll | awk '/DLL Name:/ {print tolower($3)}' | tr -d '\r' | sort -u > "$out/windows-imports.txt"
+    test -s "$out/windows-imports.txt"
+    while read -r dll; do
+        case "$dll" in
+            api-ms-win-*.dll|kernel32.dll|ole32.dll|user32.dll|bcrypt.dll) continue ;;
+        esac
+        [[ -f "$out/bin/$dll" ]] || { echo "Unpackaged Windows import: $dll" >&2; exit 1; }
+    done < "$out/windows-imports.txt"
     export PATH="$out/bin:$PATH"
 else
     export LD_LIBRARY_PATH="$out/lib"

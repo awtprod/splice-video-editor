@@ -22,7 +22,10 @@ pinned VA and DRM development packages. From an empty working directory run
 Use `python /path/to/native/ci/check_ffmpeg_licence.py sdk` to check it.
 To rebuild a packaged version, use the script under its `source/` directory
 in place of the checkout script. It verifies and uses the archived inputs.
-Windows links Rust/MSVC via lib/*.lib and loads bin/*.dll.
+Windows links Rust/MSVC via lib/*.lib and loads bin/*.dll. The archived
+windows-time.patch disables MinGW’s optional winpthreads clock and sleep functions,
+selecting FFmpeg’s built-in timing fallbacks. The build checks the resulting
+DLL imports against the packaged libraries and Windows system runtime.
 Linux requires the system libva, libva-drm and libdrm runtime libraries.
 
 ## Change a codec
