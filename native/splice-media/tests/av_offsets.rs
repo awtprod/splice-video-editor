@@ -423,6 +423,36 @@ fn a_two_entry_audio_edit_list_is_applied_to_the_sample() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+#[test]
+fn repeated_and_reordered_audio_edits_play_both_segments() {
+    let dir = tm::scratch("audio-edit-order");
+    let base = dir.join("base.mov");
+    tm::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc=if(lt(t\\,1)\\,0.125\\,0.5):s=48000:d=2",
+        "-c:a",
+        "pcm_s24le",
+        "-movie_timescale",
+        "48000",
+        &base.to_string_lossy(),
+    ]);
+    let source = std::fs::read(base).unwrap();
+    for (first, second, levels) in [(0, 0, [0.125, 0.125]), (48000, 0, [0.5, 0.125])] {
+        let edited = dir.join("edited.mov");
+        std::fs::write(&edited, rewrite_edit_lists(&source, &[(48000, first), (48000, second)], 96000)).unwrap();
+        let mut reader = AudioReader::open(&edited, None, 48000).unwrap();
+        let mut samples = vec![0.0; 96000];
+        reader.read(&mut samples).unwrap();
+        for (segment, level) in samples.chunks_exact(48000).zip(levels) {
+            // FFmpeg handles the cuts on packet boundaries. Check the body of each segment.
+            assert!(segment[2048..45952].iter().all(|&s| (s - level).abs() < 0.0001));
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// The same kind of two-entry edit list on picture: frames 0–9, then 50–69 of a numbered
 /// ProRes clip, shown back to back at the clip's rate.
 #[test]

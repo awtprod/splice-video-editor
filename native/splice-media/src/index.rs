@@ -64,6 +64,35 @@ pub enum IndexSource {
     DecodePass,
 }
 
+/// Packet timestamps in demux order. The reverse index is rebuilt from these same values
+/// when loading a disk cache. An ambiguous DTS cannot identify a packet after a seek.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct PacketTimestamps {
+    values: Vec<i64>,
+    #[serde(skip)]
+    ordinals: std::collections::HashMap<i64, Option<u64>>,
+}
+
+impl From<Vec<i64>> for PacketTimestamps {
+    fn from(values: Vec<i64>) -> Self {
+        let mut ordinals = std::collections::HashMap::new();
+        for (ordinal, &dts) in values.iter().enumerate() {
+            if dts != i64::MIN {
+                ordinals.entry(dts).and_modify(|slot| *slot = None).or_insert(Some(ordinal as u64));
+            }
+        }
+        Self { values, ordinals }
+    }
+}
+
+impl std::ops::Deref for PacketTimestamps {
+    type Target = [i64];
+    fn deref(&self) -> &[i64] {
+        &self.values
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct FrameIndex {
     /// Presentation timestamps of the shown frames, ascending. Frame N is `pts[N]`.
@@ -89,7 +118,7 @@ pub struct FrameIndex {
     /// With [`Numbering::Packets`]: every packet's decode timestamp (`i64::MIN` for none), so a
     /// packet read after a seek is recognised by its DTS rather than by counting (a demuxer's
     /// parser can split packets differently after a byte seek).
-    pub packet_dts: Vec<i64>,
+    pub packet_dts: PacketTimestamps,
 }
 
 impl FrameIndex {
@@ -159,7 +188,7 @@ impl FrameIndex {
             build_time: started.elapsed(),
             cached: false,
             packet_pictures: Vec::new(),
-            packet_dts: Vec::new(),
+            packet_dts: Default::default(),
         }))
     }
 
@@ -203,7 +232,7 @@ impl FrameIndex {
             build_time: started.elapsed(),
             cached: false,
             packet_pictures: Vec::new(),
-            packet_dts: Vec::new(),
+            packet_dts: Default::default(),
         }))
     }
 
@@ -351,7 +380,7 @@ impl FrameIndex {
             build_time: started.elapsed(),
             cached: false,
             packet_pictures: Vec::new(),
-            packet_dts: Vec::new(),
+            packet_dts: Default::default(),
         })
     }
 
@@ -458,7 +487,7 @@ impl FrameIndex {
             source: IndexSource::DecodePass,
             build_time: started.elapsed(),
             cached: false,
-            packet_dts: packets.iter().map(|p| p.1.unwrap_or(i64::MIN)).collect(),
+            packet_dts: packets.iter().map(|p| p.1.unwrap_or(i64::MIN)).collect::<Vec<_>>().into(),
             packet_pictures,
         })
     }
@@ -492,12 +521,7 @@ impl FrameIndex {
     /// With packet numbering: the ordinal of the packet with decode timestamp `dts`, if one
     /// (and only one) has it.
     pub fn packet_with_dts(&self, dts: i64) -> Option<u64> {
-        if dts == i64::MIN {
-            return None;
-        }
-        let first = self.packet_dts.iter().position(|&d| d == dts)?;
-        let unique = self.packet_dts[first + 1..].iter().all(|&d| d != dts);
-        unique.then_some(first as u64)
+        self.packet_dts.ordinals.get(&dts).copied().flatten()
     }
 
     /// The frame shown at `pts`: the last one starting at or before it.
@@ -560,6 +584,15 @@ impl FrameIndex {
 mod tests {
     use super::*;
 
+    #[test]
+    fn only_unique_packet_timestamps_identify_an_ordinal() {
+        let timestamps = PacketTimestamps::from(vec![7, i64::MIN, -3, 7, 12]);
+        assert_eq!(timestamps.ordinals.get(&-3), Some(&Some(2)));
+        assert_eq!(timestamps.ordinals.get(&12), Some(&Some(4)));
+        assert_eq!(timestamps.ordinals.get(&7), Some(&None));
+        assert!(!timestamps.ordinals.contains_key(&i64::MIN));
+    }
+
     /// A 25 fps grid with every fifth frame dropped (20 shown per second): one second in is
     /// frame 20, not 25 (review: the monitor used the nominal rate); 2.16 s is frame 43.
     #[test]
@@ -576,7 +609,7 @@ mod tests {
             build_time: Duration::ZERO,
             cached: false,
             packet_pictures: Vec::new(),
-            packet_dts: Vec::new(),
+            packet_dts: Default::default(),
         };
         // Frame k of the index is grid frame g with g % 5 != 0; time 0 is grid frame 1.
         assert_eq!(index.frame_due(0, 0.0, 1.0), 0);

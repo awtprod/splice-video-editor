@@ -67,6 +67,7 @@ fn edit_segments(path: &Path, stream: usize) -> Option<Vec<Segment>> {
     let movie = track.movie_timescale.max(1) as i64;
     let media = track.media_timescale.max(1) as i64;
     let mut pres = Rational::ZERO;
+    let mut media_end = Rational::ZERO;
     let mut out = Vec::new();
     for e in &track.edits {
         let duration = Rational::new(e.duration.min(i64::MAX as u64) as i64, movie)?;
@@ -77,7 +78,14 @@ fn edit_segments(path: &Path, stream: usize) -> Option<Vec<Segment>> {
         if e.rate != 0x10000 {
             return None;
         }
-        out.push(Segment { pres_start: pres, media_start: Rational::new(e.media_time, media)?, duration });
+        let media_start = Rational::new(e.media_time, media)?;
+        // The sample mapper consumes source packets once, in order. Let the demuxer
+        // perform the media seeks for overlapping, repeated or reordered segments.
+        if media_start < media_end {
+            return None;
+        }
+        media_end = media_start + duration;
+        out.push(Segment { pres_start: pres, media_start, duration });
         pres = pres + duration;
     }
     (!out.is_empty()).then_some(out)

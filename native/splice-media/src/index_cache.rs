@@ -460,7 +460,7 @@ fn decode(bytes: &[u8], id: &FileIdentity) -> Option<CachedIndex> {
             build_time: Duration::ZERO,
             cached: false,
             packet_pictures,
-            packet_dts,
+            packet_dts: packet_dts.into(),
         },
     })
 }
@@ -491,7 +491,7 @@ mod tests {
                 build_time: Duration::from_millis(1),
                 cached: false,
                 packet_pictures: Vec::new(),
-                packet_dts: Vec::new(),
+                packet_dts: Default::default(),
             },
         }
     }
