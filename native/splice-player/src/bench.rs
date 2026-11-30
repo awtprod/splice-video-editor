@@ -13,8 +13,9 @@
 //! Each runs in real time for `--seconds` (default 10) of output: per output slot the due
 //! frames are taken from the read-ahead queues, uploaded (the next slot's frames are uploaded
 //! while the GPU composites this one), composited and encoded for the surface off-screen, and
-//! the slot counts as dropped if any stream's frame was not ready or the GPU had not finished
-//! before the slot ended. Stage costs are then measured on their own, waited: upload,
+//! the slot counts as dropped if any stream's frame was not ready, or the CPU (this slot and
+//! the next slot's uploads) or the GPU (composite and present) had not finished before the slot
+//! ended; each cause is counted separately. Stage costs are then measured on their own, waited: upload,
 //! composite (of the scenario's layers) and present.
 //!
 //! Reported per scenario: decode / upload / composite / present ms per frame, frames shown
@@ -148,12 +149,17 @@ struct Report {
     slots: u64,
     shown: u64,
     dropped: u64,
-    /// Slots dropped because a stream's frame was not decoded in time, and because the GPU
-    /// finished after the slot ended; the first few dropped slots.
+    /// Why slots were dropped: a stream's frame was not decoded in time; the CPU was still
+    /// uploading the next slot's frames when the slot ended; the GPU finished the composite and
+    /// present after the slot ended; or the slot was skipped after a stall. Then the first few
+    /// dropped slots.
     dropped_not_ready: u64,
-    dropped_late: u64,
+    dropped_late_cpu: u64,
+    dropped_late_gpu: u64,
+    dropped_skipped: u64,
     dropped_slots: Vec<u64>,
-    /// The untimed preparation before playback (pipelines, textures, first upload).
+    /// The untimed preparation before playback: the queue pre-roll (400 ms), the first
+    /// upload and composite (pipelines, textures, staging buffers).
     warm_up_ms: f64,
     late_frames: u64,
     slot_ms: Summary,
@@ -201,8 +207,8 @@ fn realtime(
     // a clip is loaded: the first frames go up and are composited once, untimed, which
     // compiles the pipelines for their pixel layouts and allocates the textures and staging
     // buffers. (Without this the first two or three slots miss their deadline.)
-    std::thread::sleep(Duration::from_millis(400));
     let warm = Instant::now();
+    std::thread::sleep(Duration::from_millis(400));
     let mut warm_upload = Vec::new();
     for st in streams.iter_mut() {
         let n = st.due(0);
@@ -228,7 +234,7 @@ fn realtime(
     let start = Instant::now();
     let slot_time = |slot: u64| start + Duration::from_secs_f64(slot as f64 / fps);
     let (mut shown, mut dropped, mut late) = (0u64, 0u64, 0u64);
-    let (mut not_ready, mut late_gpu, mut dropped_slots) = (0u64, 0u64, Vec::new());
+    let (mut not_ready, mut late_cpu, mut late_gpu, mut dropped_slots) = (0u64, 0u64, 0u64, Vec::new());
     let mut slot_ms = Vec::new();
     let mut upload_ms = Vec::new();
     let mut next_slot = 0u64;
@@ -288,10 +294,13 @@ fn realtime(
                 st.prepared = e.upload(&f, &mut upload_ms);
             }
         }
-        let _ = e
-            .gpu
+        let cpu_done = Instant::now();
+        e.gpu
             .device
-            .poll(splice_render::wgpu::PollType::Wait { submission_index: Some(submission), timeout: None });
+            .poll(splice_render::wgpu::PollType::Wait { submission_index: Some(submission), timeout: None })
+            .map_err(|err| format!("waiting for slot {slot}: {err}"))?;
+        // `done` is when both the CPU (this slot and the next slot's uploads) and the GPU have
+        // finished; a late slot is the CPU's if its work alone overran the deadline.
         let done = Instant::now();
         slot_ms.push((done - due).as_secs_f64() * 1e3);
         if all_ready && done <= deadline {
@@ -300,6 +309,8 @@ fn realtime(
             dropped += 1;
             if !all_ready {
                 not_ready += 1;
+            } else if cpu_done > deadline {
+                late_cpu += 1;
             } else {
                 late_gpu += 1;
             }
@@ -329,7 +340,9 @@ fn realtime(
         shown,
         dropped,
         dropped_not_ready: not_ready,
-        dropped_late: late_gpu + skipped_slots,
+        dropped_late_cpu: late_cpu,
+        dropped_late_gpu: late_gpu,
+        dropped_skipped: skipped_slots,
         dropped_slots,
         warm_up_ms,
         late_frames: late,
@@ -544,17 +557,21 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
 fn print_row(r: &Report, header: bool) {
     if header {
         println!(
-            "| scenario | fps | shown / slots | dropped | decode ms | upload ms (cpu / waited) | composite ms | present ms | slot p95 ms | peak RSS MiB | allocs/frame (≥1 MiB) | new picture bufs | cache hit | load |"
+            "| scenario | fps | shown / slots | dropped (not ready / late CPU / late GPU / skipped) | decode ms | upload ms (cpu / waited) | composite ms | present ms | slot p95 ms | peak RSS MiB | allocs/frame (≥1 MiB) | new picture bufs | cache hit | load |"
         );
         println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|");
     }
     println!(
-        "| {} | {:.3} | {} / {} | {} | {:.2} | {:.2} / {:.2} | {:.2} | {:.2} | {:.1} | {:.0} | {:.1} ({:.2}) | {} pooled, {} staging, {} textures | {:.0}% | {} |",
+        "| {} | {:.3} | {} / {} | {} ({} / {} / {} / {}) | {:.2} | {:.2} / {:.2} | {:.2} | {:.2} | {:.1} | {:.0} | {:.1} ({:.2}) | {} pooled, {} staging, {} textures | {:.0}% | {} |",
         r.scenario,
         r.target_fps,
         r.shown,
         r.slots,
         r.dropped,
+        r.dropped_not_ready,
+        r.dropped_late_cpu,
+        r.dropped_late_gpu,
+        r.dropped_skipped,
         r.decode_ms,
         r.upload_cpu_ms.mean,
         r.upload_waited_ms.mean,
@@ -595,7 +612,8 @@ fn scrub(e: &mut Engine, args: &Args, seconds: f64) -> Result<Report, Box<dyn st
         rng ^= rng >> 7;
         rng ^= rng << 17;
         let n = rng % s.frames;
-        let requested = Instant::now();
+        // Latency counts from when the seek was due, so falling behind schedule shows.
+        let requested = at.min(Instant::now());
         let g = s.ra.seek(n);
         // A scrub position is useful until the next one arrives.
         let Some(f) = s.ra.wait(g, n, interval * 4) else {
@@ -605,10 +623,17 @@ fn scrub(e: &mut Engine, args: &Args, seconds: f64) -> Result<Report, Box<dyn st
         if f.frame_number != n {
             return Err(format!("scrub: asked for {n}, got {}", f.frame_number).into());
         }
-        let Some(gf) = e.upload(&f, &mut upload_ms) else { continue };
+        // A frame that could not be uploaded was not shown: it counts as dropped.
+        let Some(gf) = e.upload(&f, &mut upload_ms) else {
+            late += 1;
+            continue;
+        };
         e.comp.compose(&e.gpu, &e.target, &[Layer::new(&gf, fit(&s))])?;
         let sub = e.present.present_offscreen(&e.gpu, &e.target)?;
-        let _ = e.gpu.device.poll(splice_render::wgpu::PollType::Wait { submission_index: Some(sub), timeout: None });
+        e.gpu
+            .device
+            .poll(splice_render::wgpu::PollType::Wait { submission_index: Some(sub), timeout: None })
+            .map_err(|err| format!("waiting for scrub {k}: {err}"))?;
         let ms = requested.elapsed().as_secs_f64() * 1e3;
         latency.push(ms);
         if requested.elapsed() <= interval {
@@ -829,10 +854,18 @@ fn zero_copy(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         import_ms.len(),
         summarize(&import_ms).mean,
         summarize(&composite_ms).mean,
-        error.map(|e| format!(" (stopped: {e})")).unwrap_or_default()
+        error.as_ref().map(|e| format!(" (stopped: {e})")).unwrap_or_default()
     );
     if let Some(path) = &args.stats_json {
         std::fs::write(path, serde_json::to_string_pretty(&json)?)?;
+    }
+    // A run that imported nothing, stopped on an error or never checked a frame against the
+    // copying path has not measured zero-copy: fail, so scripts cannot read it as a pass.
+    if let Some(e) = error {
+        return Err(format!("zero-copy import failed: {e}").into());
+    }
+    if import_ms.is_empty() || compared == 0 {
+        return Err(format!("zero-copy measured {} frames and compared {compared}", import_ms.len()).into());
     }
     Ok(())
 }
@@ -840,11 +873,9 @@ fn zero_copy(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
 /// Windows: D3D11VA surfaces are not imported into wgpu yet (see the README, "Zero-copy").
 #[cfg(windows)]
 fn zero_copy(_args: &Args) -> Result<(), Box<dyn std::error::Error>> {
-    println!(
-        "zero-copy (D3D11VA → shared texture → DX12): not implemented in this build; frames are downloaded and \
-         uploaded (see native/README.md, \"Zero-copy\", for the plan and how to measure it on a Windows GPU)"
-    );
-    Ok(())
+    Err("zero-copy (D3D11VA → shared texture → DX12) is not implemented in this build; frames are downloaded \
+         and uploaded (see native/README.md, \"Zero-copy\")"
+        .into())
 }
 
 #[cfg(not(any(windows, all(target_os = "linux", feature = "zero-copy"))))]
