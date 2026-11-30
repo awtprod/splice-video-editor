@@ -1400,7 +1400,7 @@ pub fn trim_edge(p: &ValidProject, id: &str, edge: Edge, at: Time, ripple: bool,
     ensure_unblocked(&ctx)?;
     let mut next = p.to_project();
     for &i in &member_at {
-        let original = (*p.clips[i]).clone();
+        let original = &p.clips[i];
         let mut member = next.clips.make_mut(i);
         let mspeed = member.speed();
         if edge == Edge::Start {
@@ -1417,8 +1417,22 @@ pub fn trim_edge(p: &ValidProject, id: &str, edge: Edge, at: Time, ripple: bool,
                 member.source_in = (member.source_in - scale(shift, mspeed)).max(Time::ZERO);
             }
         }
-        let head_shift = if ripple { original.duration - member.duration } else { member.start - original.start };
-        resize_keyframes(p, &mut member, &original, if edge == Edge::Start { head_shift } else { Time::ZERO });
+        let ramped = original.ramp().is_some() && !reference_rounding();
+        let head = match edge {
+            Edge::End => Time::ZERO,
+            // The source In was moved along the original ramp by this exact shift.
+            Edge::Start if ramped => shift,
+            Edge::Start if ripple => original.duration - member.duration,
+            Edge::Start => member.start - original.start,
+        };
+        resize_keyframes(p, &mut member, original, head);
+        if ramped
+            && source_limit(p, original)
+                .is_some_and(|limit| source_end_used(&member, member.source_in, member.duration, Time::ZERO) > limit)
+        {
+            return Err(ModelError::new(Code::BeyondSource, "Linked clip cannot be trimmed beyond its source.")
+                .at_clip(&member.id));
+        }
     }
     if ripple {
         next.clips.for_each_mut(|c| {

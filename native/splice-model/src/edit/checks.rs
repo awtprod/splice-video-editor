@@ -483,7 +483,12 @@ const DIP_GENERATOR: i64 = 1_414_680_150;
 /// Available handle length in timeline seconds, using the rate over the requested ramp segment.
 fn ramp_handle_spare(c: &Clip, from: Time, to: Time, available: Time) -> f64 {
     let span = curves::source_delta(c, from, to);
-    let rate = if span > Time::ZERO { span.as_secs_f64() / (to - from).as_secs_f64() } else { c.speed() };
+    let length = (to - from).as_secs_f64();
+    if span == Time::ZERO {
+        // Holding a frame needs no extra footage. Preserve any shortage at the held frame itself.
+        return length + available.min(Time::ZERO).as_secs_f64() / c.speed();
+    }
+    let rate = span.as_secs_f64() / length;
     available.as_secs_f64() / rate
 }
 

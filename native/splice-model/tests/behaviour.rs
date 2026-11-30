@@ -307,3 +307,68 @@ fn slip_reserves_source_for_both_ends_of_a_ramped_transition() {
         assert_eq!(commit(&next, beyond, ctx()).unwrap_err().code, splice_model::Code::TransitionHandles);
     }
 }
+
+#[test]
+fn ripple_trim_uses_the_same_ramp_window_as_its_source_in() {
+    let mut value = base();
+    value["media"][0]["duration"] = json!(2.062);
+    value["clips"] = json!([{"id":"a","mediaId":"m","type":"audio","track":-1,
+        "start":0,"duration":1.021,"in":0,
+        "keyframes":{"speed":[{"time":0,"value":300},{"time":1.021,"value":100}]}}]);
+    let mut editor = splice_model::edit::session::Editor::new(open(&value));
+    assert!(
+        editor
+            .apply(|p, ctx, _| {
+                ops::trim_edge(p, "a", splice_model::edit::Edge::Start, p.frame_rate.frame(), true, ctx)
+            })
+            .unwrap()
+    );
+    let clip = &editor.project().clips[0];
+    assert_eq!(clip.start, Time::ZERO);
+    assert_eq!(clip.duration, Time::from_secs(1));
+    let end = clip.source_in + splice_model::edit::curves::source_delta(clip, Time::ZERO, clip.duration);
+    // The complete ramp consumes 2.042 s, followed by 0.019 s at its final 100% rate.
+    assert!((end - Time::from_secs_f64(2.061).unwrap()).abs() <= Time::TICK, "source end {end:?}");
+}
+
+#[test]
+fn frozen_transition_handles_still_need_room_on_the_timeline() {
+    use splice_model::schema::Transition;
+    let mut value = base();
+    value["clips"] = json!([{"id":"v","mediaId":"m","type":"video","track":1,"start":1,"duration":1,"in":0,
+        "keyframes":{"speed":[{"time":0,"value":0},{"time":1,"value":100}]}}]);
+    let patch = ops::ClipPatch {
+        transition: Some(Transition::Fade),
+        transition_before: Time::from_ratio(2, 25),
+        transition_duration: Time::from_ratio(4, 25),
+        ..Default::default()
+    };
+    assert!(ops::update_clip(&open(&value), "v", &patch, ctx()).unwrap().is_some());
+    value["clips"][0]["start"] = json!(0.04);
+    assert_eq!(
+        ops::update_clip(&open(&value), "v", &patch, ctx()).unwrap_err().code,
+        splice_model::Code::TransitionHandles
+    );
+}
+
+#[test]
+fn frozen_outgoing_handle_can_hold_at_the_source_end() {
+    let mut value = base();
+    value["media"][0]["duration"] = json!(0.5);
+    value["clips"] = json!([
+        {"id":"tail","mediaId":"m","type":"video","track":1,"start":0,"duration":1,"in":0,
+         "keyframes":{"speed":[{"time":0,"value":100},{"time":1,"value":0}]}},
+        {"id":"next","mediaId":"m","type":"video","track":1,"start":1,"duration":0.4,"in":0}
+    ]);
+    let patch = ops::ClipPatch {
+        transition: Some(splice_model::schema::Transition::Dissolve),
+        transition_duration: Time::from_ratio(2, 25),
+        ..Default::default()
+    };
+    assert!(ops::update_clip(&open(&value), "next", &patch, ctx()).unwrap().is_some());
+    value["clips"][0]["in"] = json!(0.04);
+    assert_eq!(
+        ops::update_clip(&open(&value), "next", &patch, ctx()).unwrap_err().code,
+        splice_model::Code::TransitionHandles
+    );
+}
