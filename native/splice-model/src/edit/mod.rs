@@ -22,6 +22,21 @@ use crate::time::Time;
 
 pub use checks::commit;
 
+/// `t × factor` for the edit code. Factors here are clip speeds and ramp rates, finite and
+/// non-zero by construction ([`Clip::speed`] filters anything else), so the only failure is an
+/// overflow when scaling an unbounded limit (`Time::MAX`); that saturates, keeping the limit
+/// unbounded. Anything else is a bug, caught in debug builds.
+pub fn scale(t: Time, factor: f64) -> Time {
+    debug_assert!(factor.is_finite(), "edit factors are finite");
+    t.mul_f64(factor).unwrap_or(if (t.ticks() as f64 * factor) < 0.0 { Time::MIN } else { Time::MAX })
+}
+
+/// `t / factor` for the edit code, under the same rules as [`scale`].
+pub fn unscale(t: Time, factor: f64) -> Time {
+    debug_assert!(factor.is_finite() && factor != 0.0, "edit factors are finite and non-zero");
+    t.div_f64(factor).unwrap_or(if (t.ticks() as f64 / factor) < 0.0 { Time::MIN } else { Time::MAX })
+}
+
 /// Where new ids come from. The reference uses `crypto.randomUUID()`; tests and traces use a
 /// counter so runs are reproducible.
 #[derive(Debug, Clone)]

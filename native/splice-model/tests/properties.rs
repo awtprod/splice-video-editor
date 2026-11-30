@@ -39,7 +39,7 @@ fn start_projects() -> Vec<Project> {
 
 fn check(p: &Project) -> Result<(), String> {
     validate::project(&export_reference(p)).map_err(|e| format!("validation: {e}"))?;
-    let eps = Time::from_ticks(70_560);
+    let eps = Time::MILLISECOND;
     for (i, a) in p.clips.iter().enumerate() {
         for b in &p.clips[i + 1..] {
             if a.lane() == b.lane() && a.start < b.end() - eps && b.start < a.end() - eps {
@@ -55,8 +55,8 @@ fn check(p: &Project) -> Result<(), String> {
             && !is_still(p, a)
             && let Some(max) = media_duration_of(p, a)
         {
-            let used = a.source_in + a.duration.mul_f64(a.speed());
-            if used > max + Time::from_ticks(705_600) {
+            let used = a.source_in + splice_model::edit::scale(a.duration, a.speed());
+            if used > max {
                 return Err(format!("{} reads past its source: {used} > {max}", a.id));
             }
         }

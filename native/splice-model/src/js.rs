@@ -88,9 +88,43 @@ pub fn number_text(n: f64) -> String {
     if n.fract() == 0.0 && n.abs() < 1e21 { format!("{}", n as i64) } else { format!("{n}") }
 }
 
+/// JavaScript's `x.toFixed(digits)`: the exact binary value of `x` rounded to `digits` decimals,
+/// a tie going to the larger magnitude (`(0.125).toFixed(2)` is `"0.13"`, where Rust's `{:.2}`
+/// rounds the tie to even, `"0.12"`), for |x| < 1e21.
+pub fn to_fixed(x: f64, digits: u32) -> String {
+    if !x.is_finite() || x.abs() >= 1e21 || digits > 20 {
+        return format!("{x:.*}", digits as usize);
+    }
+    let negative = x < 0.0;
+    let bits = x.abs().to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & ((1u64 << 52) - 1);
+    let (mantissa, exp2) = if exponent == 0 { (fraction, -1074) } else { (fraction | (1u64 << 52), exponent - 1075) };
+    let scale = 10u128.pow(digits);
+    // n = floor(|x| · 10^digits + 1/2), computed exactly: |x| = mantissa · 2^exp2.
+    let n: u128 = if exp2 >= 0 {
+        // An integer below 1e21 (< 2⁷⁰): exact.
+        ((mantissa as u128) << exp2 as u32) * scale
+    } else if -exp2 < 120 {
+        let shift = (-exp2) as u32;
+        let numerator = (mantissa as u128) * scale * 2 + (1u128 << shift);
+        numerator >> (shift + 1)
+    } else {
+        0
+    };
+    let whole = n / scale;
+    let rest = n % scale;
+    let sign = if negative && n != 0 { "-" } else { "" };
+    if digits == 0 {
+        format!("{sign}{whole}")
+    } else {
+        format!("{sign}{whole}.{rest:0width$}", width = digits as usize)
+    }
+}
+
 /// `+n.toFixed(2)` as text.
 pub fn fixed2_text(n: f64) -> String {
-    let rounded: f64 = format!("{n:.2}").parse().unwrap_or(n);
+    let rounded: f64 = to_fixed(n, 2).parse().unwrap_or(n);
     number_text(rounded)
 }
 
@@ -99,5 +133,28 @@ pub fn same_scalar(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
         _ => a == b,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn to_fixed_matches_javascript() {
+        for (x, text) in [
+            (0.125, "0.13"),
+            (0.625, "0.63"),
+            (0.375, "0.38"),
+            (1.005, "1.00"),
+            (0.5, "0.50"),
+            (2.0 / 3.0, "0.67"),
+            (20.0 * 8f64.log10(), "18.06"),
+            (7200.0, "7200.00"),
+            (-0.125, "-0.13"),
+            (0.0, "0.00"),
+            (12_345_678_901_234_567.0, "12345678901234568.00"),
+        ] {
+            assert_eq!(to_fixed(x, 2), text, "{x}");
+        }
     }
 }

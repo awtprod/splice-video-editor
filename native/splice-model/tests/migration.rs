@@ -23,7 +23,7 @@ fn project(fps: f64) -> Value {
              "keyframes": {"opacity": [{"time": 0, "value": 100}, {"time": f(10.0), "value": 0, "interp": "easeIn"}]},
              "newClipFeature": [1, 2, 3]},
             {"id": "a", "mediaId": "m", "type": "audio", "track": -1, "start": f(12.0), "duration": f(48.0), "in": f(3.0),
-             "linkGroup": "g", "volume": "loud"},
+             "linkGroup": "g", "opacity": "half"},
             {"id": "t", "mediaId": null, "type": "title", "track": 3, "start": 0, "duration": f(25.0), "in": 0, "title": "Hi"}
         ],
         "markers": [{"id": "k", "name": "Note", "time": f(7.0), "color": "red"}],
@@ -44,7 +44,8 @@ fn close(a: &Value, b: &Value) -> bool {
 
 #[test]
 fn reference_projects_round_trip_with_unknown_fields() {
-    for fps in [25.0, 23.976, 30000.0 / 1001.0, 59.94, 24.0, 50.0] {
+    // Rates whose stored float is exactly the rational Splice reads them as round-trip unchanged.
+    for fps in [25.0, 24000.0 / 1001.0, 30000.0 / 1001.0, 60000.0 / 1001.0, 24.0, 50.0] {
         let original = project(fps);
         let imported = import_reference(&original, ImportOptions::default()).expect("valid");
         assert!(imported.report.is_clean(), "{fps}: {:?}", imported.report);
@@ -53,21 +54,38 @@ fn reference_projects_round_trip_with_unknown_fields() {
         // Unknown fields and wrongly typed known ones survive untouched.
         assert_eq!(exported["futureProjectSetting"], json!({"from": "a newer build"}));
         assert_eq!(exported["clips"][0]["newClipFeature"], json!([1, 2, 3]));
-        assert_eq!(exported["clips"][1]["volume"], json!("loud"));
+        assert_eq!(exported["clips"][1]["opacity"], json!("half"));
         assert_eq!(exported["clips"][2]["mediaId"], Value::Null);
         assert_eq!(exported["media"][0]["probe"], json!({"codec": "h264"}));
+        // And through the native format.
+        let text = save_native(&imported.project);
+        assert_eq!(open_native(&text).unwrap(), imported.project);
+    }
+}
+
+#[test]
+fn literal_ntsc_rates_are_read_as_their_exact_rationals() {
+    for (fps, rate) in [(23.976, FrameRate::FPS_23_976), (29.97, FrameRate::FPS_29_97), (59.94, FrameRate::FPS_59_94)] {
+        let imported = import_reference(&project(fps), ImportOptions::default()).unwrap();
+        assert_eq!(imported.project.frame_rate, rate);
+        assert_eq!(imported.report.reference_fps, Some(fps));
+        assert!(imported.report.notes.iter().any(|n| n.contains(&format!("fps {fps} was read as exactly {rate}"))));
+        // Frame k keeps its number: 12 frames stored as 12 / 23.976 is exactly frame 12.
+        assert_eq!(imported.project.clip("v").unwrap().start, rate.frames(12));
+        let exported = export_reference(&imported.project);
+        assert_eq!(exported["fps"], json!(rate.as_f64()));
     }
 }
 
 #[test]
 fn ntsc_frames_become_exact() {
-    let imported = import_reference(&project(23.976), ImportOptions::default()).unwrap();
+    let imported = import_reference(&project(24000.0 / 1001.0), ImportOptions::default()).unwrap();
     let p = &imported.project;
     assert_eq!(p.frame_rate, FrameRate::FPS_23_976);
     let v = p.clip("v").unwrap();
     assert_eq!(v.start, FrameRate::FPS_23_976.frames(12));
     assert_eq!(v.start, Time::from_ratio(12 * 1001, 24000).unwrap());
-    assert_eq!(v.duration.ticks(), 48 * 2_942_940);
+    assert_eq!(v.duration.ticks(), 48 * 11_771_760);
     let df = import_reference(&project(30000.0 / 1001.0), ImportOptions::default()).unwrap().project;
     assert_eq!(df.frame_rate, FrameRate::FPS_29_97);
     assert!(df.uses_drop_frame());
@@ -77,31 +95,108 @@ fn ntsc_frames_become_exact() {
 fn off_grid_values_are_reported_not_hidden() {
     let mut p = project(25.0);
     p["clips"][0]["start"] = json!(0.4801); // 12.0025 frames
-    p["clips"][1]["start"] = json!(0.4801); // sound: allowed between frames, onto the sample grid
-    p["markers"][0]["time"] = json!(1.013);
+    p["clips"][1]["start"] = json!(0.4801); // sound may sit between frames: kept exact
+    p["markers"][0]["time"] = json!(1.013); // a marker label: kept exact
     let imported = import_reference(&p, ImportOptions::default()).unwrap();
     let paths: Vec<&str> = imported.report.off_grid.iter().map(|o| o.path.as_str()).collect();
-    assert_eq!(paths, vec!["clips[v].start", "clips[a].start", "markers[0].time"]);
-    assert_eq!(imported.report.off_grid[0].grid, "frame");
+    assert_eq!(paths, vec!["clips[v].start"]);
     assert_eq!(imported.report.off_grid[0].snapped, FrameRate::whole(25).unwrap().frames(12));
-    assert_eq!(imported.report.off_grid[1].grid, "sample");
-    assert_eq!(imported.project.clip("a").unwrap().start.to_samples(48_000), Some(23_045));
+    let a = imported.project.clip("a").unwrap();
+    assert_eq!(a.start, Time::from_secs_f64(0.4801).unwrap());
+    // The sound's end stays where it was (0.4801 + 48 frames), so its length absorbs the start.
+    assert_eq!(a.start + a.duration, Time::from_secs_f64(0.4801 + 48.0 / 25.0).unwrap());
+    assert_eq!(imported.project.markers.as_ref().unwrap()[0].time, Time::from_secs_f64(1.013).unwrap());
+}
+
+#[test]
+fn long_timelines_neither_snap_silently_nor_drift() {
+    for fps in [30000.0 / 1001.0, 60000.0 / 1001.0, 25.0] {
+        let rate = FrameRate::from_fps(fps).unwrap();
+        for hours in [1.0, 5.0, 20.0] {
+            let frame = (hours * 3600.0 * fps).round();
+            let on_frame = frame / fps;
+            let mut p = project(fps);
+            // Synced sound 7 samples after a frame: kept exactly 7 samples after it.
+            p["clips"][1]["start"] = json!(on_frame + 7.0 / 48_000.0);
+            p["clips"][1].as_object_mut().unwrap().remove("linkGroup");
+            p["clips"][0].as_object_mut().unwrap().remove("linkGroup");
+            // A picture clip 0.4 frame off its grid: reported at every length.
+            p["clips"][0]["start"] = json!(on_frame + 300.4 / fps);
+            let imported = import_reference(&p, ImportOptions::default()).unwrap();
+            let sound = imported.project.clip("a").unwrap();
+            let moved = sound.start - rate.frames(frame as i64);
+            let samples = moved.as_secs_f64() * 48_000.0;
+            assert!((samples - 7.0).abs() < 1e-3, "{fps} fps, {hours} h: the sound moved to {samples} samples");
+            let reported: Vec<&str> = imported.report.off_grid.iter().map(|o| o.path.as_str()).collect();
+            assert_eq!(reported, vec!["clips[v].start"], "{fps} fps, {hours} h: {reported:?}");
+            assert!((imported.report.off_grid[0].off - 0.4).abs() < 1e-3);
+        }
+    }
 }
 
 #[test]
 fn native_format_round_trips_exactly() {
-    let imported = import_reference(&project(23.976), ImportOptions::default()).unwrap();
+    let imported = import_reference(&project(24000.0 / 1001.0), ImportOptions::default()).unwrap();
     let text = save_native(&imported.project);
     let value: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(value["schemaVersion"], 1);
+    assert_eq!(value["schemaVersion"], 2);
     assert_eq!(value["frameRate"], "24000/1001");
+    assert!(value.get("fps").is_none(), "one source of truth for the rate");
     assert_eq!(value["clips"][0]["start"], "1001/2000");
     assert_eq!(value["clips"][0]["newClipFeature"], json!([1, 2, 3]));
     let reopened = open_native(&text).unwrap();
     assert_eq!(reopened, imported.project);
     assert_eq!(open_any(&text).unwrap().project, imported.project);
-    let newer = text.replacen("\"schemaVersion\": 1", "\"schemaVersion\": 99", 1);
-    assert_eq!(open_native(&newer).unwrap_err().code, Code::Unreadable);
+}
+
+#[test]
+fn native_versions_and_the_migration_chain() {
+    let imported = import_reference(&project(25.0), ImportOptions::default()).unwrap();
+    let mut value: Value = serde_json::from_str(&save_native(&imported.project)).unwrap();
+    let with = |v: &Value, version: Value| {
+        let mut v = v.clone();
+        v["schemaVersion"] = version;
+        v.to_string()
+    };
+    // A version 1 file (which also stored the float rate) opens under version 2.
+    value["fps"] = json!(25);
+    assert_eq!(open_native(&with(&value, json!(1))).unwrap(), imported.project);
+    for (version, message) in [
+        (json!(0), "schemaVersion 0 is not a project format (formats start at 1)."),
+        (json!(3), "This project was saved by a newer Splice (format 3)."),
+        (json!(4_294_967_297u64), "schemaVersion 4294967297 is not a project format number."),
+        (json!(1.5), "schemaVersion 1.5 is not a project format number."),
+        (json!("1"), "schemaVersion \"1\" is not a project format number."),
+    ] {
+        let error = open_native(&with(&value, version)).unwrap_err();
+        assert_eq!((error.code, error.message.as_str()), (Code::Unreadable, message));
+    }
+    // A reference-shaped file with a stray schemaVersion is read as a reference project, and says so.
+    let mut reference = project(25.0);
+    reference["schemaVersion"] = json!(7);
+    let imported = import_reference(&reference, ImportOptions::default()).unwrap();
+    assert!(imported.report.notes.iter().any(|n| n.contains("schemaVersion 7 was ignored")));
+}
+
+#[test]
+fn native_files_are_validated_on_every_open() {
+    let imported = import_reference(&project(25.0), ImportOptions::default()).unwrap();
+    let good: Value = serde_json::from_str(&save_native(&imported.project)).unwrap();
+    let broken = |edit: &dyn Fn(&mut Value)| {
+        let mut v = good.clone();
+        edit(&mut v);
+        open_native(&v.to_string()).unwrap_err()
+    };
+    assert_eq!(broken(&|v| v["clips"][0]["duration"] = json!("-5")).code, Code::InvalidClip);
+    assert_eq!(broken(&|v| v["clips"][0]["mediaId"] = json!("nope")).code, Code::InvalidClip);
+    assert_eq!(broken(&|v| v["clips"][2]["track"] = json!(0)).code, Code::UnsupportedTrack);
+    assert_eq!(broken(&|v| v["frameRate"] = json!("-3")).code, Code::Unreadable);
+    let overlap = broken(&|v| v["clips"][2]["track"] = json!(1)); // the title onto V1, over clip v
+    assert_eq!(overlap.code, Code::Overlap, "{overlap}");
+    let off_grid = broken(&|v| v["clips"][0]["start"] = json!("1/1000"));
+    assert_eq!(off_grid.code, Code::OffGrid);
+    assert_eq!(off_grid.context.clip.as_deref(), Some("v"));
+    assert!(open_any(&good.to_string()).is_ok());
 }
 
 #[test]

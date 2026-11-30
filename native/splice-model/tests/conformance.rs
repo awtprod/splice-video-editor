@@ -59,9 +59,14 @@ fn migrate(value: &Value) -> Project {
     import_reference(value, ImportOptions { validate: false }).expect("reference state migrates").project
 }
 
+thread_local! {
+    /// The float rate the current sequence's reference stored (`fps`), for reading its times.
+    static REFERENCE_FPS: std::cell::Cell<f64> = const { std::cell::Cell::new(25.0) };
+}
+
 fn seconds(p: &Project, v: &Value) -> Time {
     let s = v.as_f64().expect("number");
-    splice_model::edit::curves::float_time(s, p.frame_rate, p.fps)
+    splice_model::migrate::exact_from_reference(s, REFERENCE_FPS.with(|f| f.get()), p.frame_rate)
 }
 fn opt_seconds(p: &Project, v: Option<&Value>) -> Option<Time> {
     v.filter(|v| !v.is_null()).map(|v| seconds(p, v))
@@ -343,10 +348,16 @@ fn trim_rounds_past_source(before: &Project, args: &Value) -> bool {
     let end_edge = args["edge"].as_str() == Some("end");
     let source_end = media_duration_of(before, clip);
     let limit = match (end_edge, clip.is_reverse(), source_end) {
-        (true, false, Some(e)) => Some(clip.start + (e - clip.source_in).div_f64(speed)),
-        (true, true, _) => Some(clip.end() + clip.source_in.div_f64(speed)),
-        (false, false, _) => Some(clip.start - clip.source_in.div_f64(speed)),
-        (false, true, Some(e)) => Some(clip.start - (e - clip.source_in - clip.duration.mul_f64(speed)).div_f64(speed)),
+        (true, false, Some(e)) => Some(clip.start + splice_model::edit::unscale(e - clip.source_in, speed)),
+        (true, true, _) => Some(clip.end() + splice_model::edit::unscale(clip.source_in, speed)),
+        (false, false, _) => Some(clip.start - splice_model::edit::unscale(clip.source_in, speed)),
+        (false, true, Some(e)) => Some(
+            clip.start
+                - splice_model::edit::unscale(
+                    e - clip.source_in - splice_model::edit::scale(clip.duration, speed),
+                    speed,
+                ),
+        ),
         _ => None,
     };
     let Some(limit) = limit else { return false };
@@ -386,10 +397,13 @@ fn reference_traces_replay_identically() {
     let mut past_source = 0;
     for path in &paths {
         let mut reference: Option<Value> = None;
+        let mut ref_fps = 25.0;
         let mut session: Option<Editor> = None;
         for record in read_trace(path) {
             if record.get("op").is_none() {
                 let project = record["project"].clone();
+                ref_fps = project["fps"].as_f64().unwrap_or(25.0);
+                REFERENCE_FPS.with(|f| f.set(ref_fps));
                 session = Some(Editor::new(migrate(&project)));
                 reference = Some(project);
                 continue;
@@ -401,10 +415,10 @@ fn reference_traces_replay_identically() {
             let editor = session.as_mut().expect("header first");
             let before_value = reference.clone().expect("header first");
             let before = editor.project().as_ref().clone();
-            editor.time = splice_model::edit::curves::float_time(
+            editor.time = splice_model::migrate::exact_from_reference(
                 state["time"].as_f64().unwrap_or(0.0),
+                ref_fps,
                 before.frame_rate,
-                before.fps,
             );
             editor.selected = state["selected"].as_str().map(str::to_owned);
             editor.linked_selection = state["linked"].as_bool().unwrap_or(true);

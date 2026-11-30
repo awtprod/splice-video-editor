@@ -13,18 +13,21 @@ use serde_json::Value;
 use super::curves::{self, clip_keyframe_window, source_delta};
 use super::{
     Edge, Ids, clip_at, commit, following_transition, is_blend, is_still, linked_clips, media_duration_of,
-    partners_at_edge, partners_within, requested_transition_length, resolve, transition_before, transition_length,
+    partners_at_edge, partners_within, requested_transition_length, resolve, scale, transition_before,
+    transition_length, unscale,
 };
 use crate::error::{Code, Result, fail};
 use crate::schema::*;
 use crate::time::Time;
 
-const E7: Time = Time::from_ticks(7);
-const E6: Time = Time::from_ticks(71);
-const E5: Time = Time::from_ticks(706);
-const MS: Time = Time::from_ticks(70_560);
-const CENTISECOND: Time = Time::from_ticks(705_600);
-const FIFTY_MS: Time = Time::from_ticks(3_528_000);
+use crate::time::TICKS_PER_SECOND;
+// The reference's tolerances, in seconds: 1e-7, 1e-6, 1e-5, .001, .01, .05.
+const E7: Time = Time::from_ticks(TICKS_PER_SECOND / 10_000_000);
+const E6: Time = Time::from_ticks(TICKS_PER_SECOND / 1_000_000);
+const E5: Time = Time::from_ticks(TICKS_PER_SECOND / 100_000);
+const MS: Time = Time::MILLISECOND;
+const CENTISECOND: Time = Time::from_ticks(TICKS_PER_SECOND / 100);
+const FIFTY_MS: Time = Time::from_ticks(TICKS_PER_SECOND / 20);
 
 /// The editor state an operation reads besides the project.
 #[derive(Debug, Clone, Copy)]
@@ -96,10 +99,10 @@ fn fresh_color() -> ClipColor {
 /// `shiftFadeClocks`: a piece's picture-dip and fade clocks continue where the original's were.
 fn shift_fade_clocks(clip: &mut Clip, original: &Clip, shift: Time) {
     if let Some(c) = &original.picture_dip {
-        clip.picture_dip = Some(Clock { origin: c.origin + shift.mul_f64(c.rate), ..c.clone() });
+        clip.picture_dip = Some(Clock { origin: c.origin + scale(shift, c.rate), ..c.clone() });
     }
     if let Some(c) = &original.fade_clock {
-        clip.fade_clock = Some(Clock { origin: c.origin + shift.mul_f64(c.rate), ..c.clone() });
+        clip.fade_clock = Some(Clock { origin: c.origin + scale(shift, c.rate), ..c.clone() });
     }
 }
 
@@ -110,7 +113,7 @@ fn resize_keyframes(p: &Project, clip: &mut Clip, original: &Clip, shift: Time) 
     clip.keyframes = Some(if shift.abs() < E6 && (original.duration - clip.duration).abs() < E6 {
         keys.clone()
     } else {
-        clip_keyframe_window(keys, shift, shift + clip.duration, p.frame_rate, p.fps)
+        clip_keyframe_window(keys, shift, shift + clip.duration, p.frame_rate)
     });
 }
 
@@ -216,12 +219,12 @@ pub fn split_clip_at(
         right.fade_in = Some(Time::ZERO);
     }
     if keys.values().any(|v| !v.is_empty()) {
-        clip.keyframes = Some(clip_keyframe_window(&keys, Time::ZERO, offset, source.frame_rate, source.fps));
-        right.keyframes = Some(clip_keyframe_window(&keys, offset, duration, source.frame_rate, source.fps));
+        clip.keyframes = Some(clip_keyframe_window(&keys, Time::ZERO, offset, source.frame_rate));
+        right.keyframes = Some(clip_keyframe_window(&keys, offset, duration, source.frame_rate));
     }
     clip.duration = offset;
     if clip.is_reverse() {
-        clip.source_in += (duration - offset).mul_f64(speed);
+        clip.source_in += scale(duration - offset, speed);
     }
     Ok(Some(right))
 }
@@ -337,7 +340,7 @@ impl LinkSides {
     }
     fn settle(&self, source: &mut Project) {
         let owned: HashSet<&String> = self.sides.values().collect();
-        let fps = source.fps;
+        let fps = source.frame_rate.as_f64();
         let mut buckets: Vec<(String, Buckets)> = Vec::new();
         for (i, c) in source.clips.iter().enumerate() {
             let (Some(anchor), Some(g)) = (self.anchors.get(&c.id), c.link_group.as_ref()) else { continue };
@@ -879,7 +882,7 @@ pub fn place_source(p: &Project, id: &str, how: &Placement, ctx: Ctx, ids: &mut 
     }
     if item.still != Some(true)
         && item.duration != Time::ZERO
-        && source_in + length.mul_f64(speed) > item.duration + CENTISECOND
+        && source_in + scale(length, speed) > item.duration + CENTISECOND
     {
         return fail(
             Code::BeyondSource,
@@ -1054,7 +1057,7 @@ pub fn update_clip(p: &Project, id: &str, patch: &ClipPatch, ctx: Ctx) -> Outcom
         let duration = change.duration.unwrap_or(target.duration);
         let speed = change.speed.or(target.speed).unwrap_or(1.0);
         let max = media_duration_of(p, target);
-        let beyond = !is_still(p, target) && max.is_some_and(|m| source_in + duration.mul_f64(speed) > m + CENTISECOND);
+        let beyond = !is_still(p, target) && max.is_some_and(|m| source_in + scale(duration, speed) > m + CENTISECOND);
         if start < Time::ZERO
             || source_in < Time::ZERO
             || duration <= Time::ZERO
@@ -1121,7 +1124,7 @@ pub fn update_clip(p: &Project, id: &str, patch: &ClipPatch, ctx: Ctx) -> Outcom
                             let scaled = points
                                 .iter()
                                 .map(|pt| Keyframe {
-                                    time: curves::float_time(pt.time.as_secs_f64() * ratio, p.frame_rate, p.fps),
+                                    time: curves::float_time(pt.time.as_secs_f64() * ratio, p.frame_rate),
                                     ..pt.clone()
                                 })
                                 .collect();
@@ -1213,13 +1216,13 @@ pub fn trim_edge(p: &Project, id: &str, edge: Edge, at: Time, ripple: bool, ctx:
         (Time::ZERO, Time::MAX)
     } else {
         let earliest = match (clip.is_reverse(), source_end) {
-            (true, Some(e)) => old_start - (e - clip.source_in - clip.duration.mul_f64(speed)).div_f64(speed),
+            (true, Some(e)) => old_start - unscale(e - clip.source_in - scale(clip.duration, speed), speed),
             (true, None) => Time::MIN,
-            (false, _) => old_start - clip.source_in.div_f64(speed),
+            (false, _) => old_start - unscale(clip.source_in, speed),
         };
         let latest = match (clip.is_reverse(), source_end) {
-            (true, _) => old_end + clip.source_in.div_f64(speed),
-            (false, Some(e)) => old_start + (e - clip.source_in).div_f64(speed),
+            (true, _) => old_end + unscale(clip.source_in, speed),
+            (false, Some(e)) => old_start + unscale(e - clip.source_in, speed),
             (false, None) => Time::MAX,
         };
         (earliest, latest)
@@ -1228,13 +1231,30 @@ pub fn trim_edge(p: &Project, id: &str, edge: Edge, at: Time, ripple: bool, ctx:
     let new_start =
         if edge == Edge::Start { boundary.clamp_to(earliest.max(Time::ZERO), old_end - f) } else { old_start };
     let new_end = if edge == Edge::End { boundary.clamp_to(old_start + f, latest) } else { old_end };
-    // A trim clamped to the source's first or last moment (off the frame grid) keeps the frame
-    // inside the source. The reference snaps the new length to the nearest frame instead, which
-    // can read up to half a frame past the source (KNOWN_DIVERGENCES in tests/conformance.rs).
+    let mut shift = if edge == Edge::Start { new_start - old_start } else { new_end - old_end };
+    // A trim the source's first or last moment stopped keeps whole frames inside the source.
+    // The reference snaps the new start and length to the nearest frame after clamping, which,
+    // when that moment is between frames, can put the clip up to half a frame past its source
+    // (KNOWN_DIVERGENCES in tests/conformance.rs). Only that case changes: the bound that clamped
+    // is the source's, and rounding would cross it. The edge never moves against the drag.
     let rate = p.frame_rate;
-    let new_start = if rate.is_on_grid(new_start) { new_start } else { rate.frames(rate.frame_ceil(new_start)) };
-    let new_end = if rate.is_on_grid(new_end) { new_end } else { rate.frames(rate.frame_floor(new_end)) };
-    let shift = if edge == Edge::Start { new_start - old_start } else { new_end - old_end };
+    if edge == Edge::End && latest < boundary && new_end == latest {
+        let rounded = rate.snap(clip.duration + shift);
+        if old_start + rounded > latest {
+            let inside = rate.frames(rate.frame_floor(latest - old_start)) - clip.duration;
+            shift = if boundary > old_end { inside.max(Time::ZERO) } else { inside };
+        }
+    }
+    let lower = earliest.max(Time::ZERO);
+    if edge == Edge::Start
+        && boundary < lower
+        && new_start == lower
+        && earliest > Time::ZERO
+        && rate.snap(old_start + shift) < earliest
+    {
+        let inside = rate.frames(rate.frame_ceil(earliest)) - old_start;
+        shift = if boundary < old_start { inside.min(Time::ZERO) } else { inside };
+    }
     if shift == Time::ZERO {
         return Ok(None);
     }
@@ -1247,7 +1267,7 @@ pub fn trim_edge(p: &Project, id: &str, edge: Edge, at: Time, ripple: bool, ctx:
             + if edge == Edge::Start && !member.is_reverse() {
                 source_delta(member, Time::ZERO, shift)
             } else if edge == Edge::End && member.is_reverse() {
-                -shift.mul_f64(mspeed)
+                -scale(shift, mspeed)
             } else {
                 Time::ZERO
             };
@@ -1257,7 +1277,7 @@ pub fn trim_edge(p: &Project, id: &str, edge: Edge, at: Time, ripple: bool, ctx:
             member.source_in
                 + source_delta(member, Time::ZERO, if edge == Edge::Start { shift } else { Time::ZERO } + next_duration)
         } else {
-            next_in + next_duration.mul_f64(mspeed)
+            next_in + scale(next_duration, mspeed)
         };
         if next_duration < f - MS
             || (!is_still(p, member) && (next_in < -MS || max.is_some_and(|m| used_end > m + CENTISECOND)))
@@ -1285,7 +1305,7 @@ pub fn trim_edge(p: &Project, id: &str, edge: Edge, at: Time, ripple: bool, ctx:
         } else {
             member.duration = snap(p, member.duration + shift);
             if member.is_reverse() {
-                member.source_in = (member.source_in - shift.mul_f64(mspeed)).max(Time::ZERO);
+                member.source_in = (member.source_in - scale(shift, mspeed)).max(Time::ZERO);
             }
         }
         let head_shift = if ripple { original.duration - member.duration } else { member.start - original.start };
@@ -1307,14 +1327,14 @@ pub fn trim_edge(p: &Project, id: &str, edge: Edge, at: Time, ripple: bool, ctx:
 }
 
 fn head_room(p: &Project, c: &Clip) -> Time {
-    if is_still(p, c) { Time::MAX } else { c.source_in.div_f64(c.speed()) }
+    if is_still(p, c) { Time::MAX } else { unscale(c.source_in, c.speed()) }
 }
 fn tail_room(p: &Project, c: &Clip) -> Time {
     if is_still(p, c) {
         return Time::MAX;
     }
     match media_duration_of(p, c) {
-        Some(m) => (m - c.source_in).div_f64(c.speed()) - c.duration,
+        Some(m) => unscale(m - c.source_in, c.speed()) - c.duration,
         None => Time::MAX,
     }
 }
@@ -1379,7 +1399,7 @@ pub fn roll_edit(p: &Project, left_id: &str, right_id: &str, boundary: Time, ctx
         if is_left {
             c.duration += shift;
             if c.is_reverse() {
-                c.source_in = (c.source_in - shift.mul_f64(speed)).max(Time::ZERO);
+                c.source_in = (c.source_in - scale(shift, speed)).max(Time::ZERO);
             }
             resize_keyframes(p, c, &original, Time::ZERO);
         } else {
@@ -1412,8 +1432,8 @@ pub fn slip_clip(p: &Project, id: &str, delta: Time, ctx: Ctx) -> Outcome {
         let after = following_transition(p, &m.id)
             .map_or(Time::ZERO, |f| requested_transition_length(p, f) - transition_before(p, f));
         let speed = m.speed();
-        let head = (if m.is_reverse() { after } else { before }).mul_f64(speed);
-        let tail = (m.duration + if m.is_reverse() { before } else { after }).mul_f64(speed);
+        let head = scale(if m.is_reverse() { after } else { before }, speed);
+        let tail = scale(m.duration + if m.is_reverse() { before } else { after }, speed);
         lower = lower.max(head - m.source_in);
         upper = upper.min(bound_inf(media_duration_of(p, m)) - m.source_in - tail);
     }
@@ -1444,7 +1464,7 @@ fn source_head(p: &Project, c: &Clip) -> Time {
     if is_still(p, c) {
         return Time::MAX;
     }
-    c.source_in.div_f64(ramp_ends(c).map_or(c.speed(), |r| r.0))
+    unscale(c.source_in, ramp_ends(c).map_or(c.speed(), |r| r.0))
 }
 fn source_tail(p: &Project, c: &Clip) -> Time {
     if is_still(p, c) {
@@ -1452,8 +1472,8 @@ fn source_tail(p: &Project, c: &Clip) -> Time {
     }
     let Some(m) = media_duration_of(p, c) else { return Time::MAX };
     match ramp_ends(c) {
-        Some((_, end)) => (m - c.source_in - source_delta(c, Time::ZERO, c.duration)).div_f64(end),
-        None => (m - c.source_in).div_f64(c.speed()) - c.duration,
+        Some((_, end)) => unscale(m - c.source_in - source_delta(c, Time::ZERO, c.duration), end),
+        None => unscale(m - c.source_in, c.speed()) - c.duration,
     }
 }
 fn room_before(p: &Project, c: &Clip) -> Time {
@@ -1535,7 +1555,7 @@ pub fn slide_clip(p: &Project, id: &str, delta: Time, ctx: Ctx) -> Outcome {
             let speed = left.speed();
             left.duration = snap(p, left.duration + shift);
             if left.is_reverse() {
-                left.source_in = (left.source_in - shift.mul_f64(speed)).max(Time::ZERO);
+                left.source_in = (left.source_in - scale(shift, speed)).max(Time::ZERO);
             }
             resize_keyframes(p, left, &original, Time::ZERO);
         }
@@ -1911,7 +1931,7 @@ pub fn add_marker(p: &Project, ctx: Ctx, ids: &mut Ids) -> Outcome {
 /// `match-frame.js` sourceAt: the source time a clip shows at clip-local time `local`.
 pub fn source_at(p: &Project, clip: &Clip, local: Time) -> Time {
     if clip.is_reverse() {
-        return clip.source_in + (clip.duration - frame(p) - local).max(Time::ZERO).mul_f64(clip.speed());
+        return clip.source_in + scale((clip.duration - frame(p) - local).max(Time::ZERO), clip.speed());
     }
     clip.source_in + source_delta(clip, Time::ZERO, local)
 }
@@ -1938,7 +1958,7 @@ pub fn add_clip_marker(p: &Project, ctx: Ctx, ids: &mut Ids) -> Outcome {
     let marker = Marker {
         id: Some(ids.fresh()),
         name: next_marker_name(p),
-        time: curves::float_time(seconds, p.frame_rate, p.fps),
+        time: curves::float_time(seconds, p.frame_rate),
         color: Some("blue".into()),
         note: None,
         duration: None,
@@ -2071,7 +2091,7 @@ pub fn add_default_transition(
             tail
         })
     };
-    let fps = p.fps;
+    let fps = p.frame_rate.as_f64();
     let room = |s: Option<f64>| s.map_or(i64::MAX, |s| (s * fps + 1e-6).floor().max(0.0) as i64);
     let head_room = room(spare(incoming, true));
     let tail_room = outgoing.map_or(i64::MAX, |o| room(spare(o, false)));
@@ -2176,17 +2196,25 @@ pub fn set_clip_speed(p: &Project, id: &str, speed: f64, ctx: Ctx) -> Outcome {
     if (speed - old).abs() < 1e-6 {
         return Ok(None);
     }
-    let fps = p.fps;
+    let fps = p.frame_rate.as_f64();
     // Source frames the clip plays, counted exactly (the reference counts a float, whose
     // noise decides exact halves; see the conformance test's half-frame ties).
     let source_frames = p.frame_rate.frame_round(clip.duration) as f64 * old;
     let available = match media_duration_of(p, clip) {
-        Some(m) if !is_still(p, clip) => (m - clip.source_in).as_secs_f64(),
-        _ => f64::INFINITY,
+        Some(m) if !is_still(p, clip) => Some(m - clip.source_in),
+        _ => None,
     };
     let mut frames = crate::time::round_half_up(source_frames / speed);
-    if frames * speed / fps > available + 0.01 {
+    let reads = |frames: f64| scale(p.frame_rate.frames(frames as i64), speed);
+    if available.is_some_and(|a| frames * speed / fps > a.as_secs_f64() + 0.01) {
         frames = (source_frames / speed + 1e-6).floor();
+    }
+    // The reference lets a new speed read up to 10 ms past the source; splice-model keeps every
+    // frame inside it, as for trims (KNOWN_DIVERGENCES in tests/conformance.rs).
+    if let Some(available) = available {
+        while frames >= 1.0 && reads(frames) > available {
+            frames -= 1.0;
+        }
     }
     if frames < 1.0 {
         return fail(Code::InvalidSpeed, "This speed would make the clip shorter than a timeline frame.");

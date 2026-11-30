@@ -409,6 +409,13 @@ fn check_clip<'a>(
     if !ok {
         return fail(Code::InvalidClip, INVALID_CLIP);
     }
+    // Not a reference rule: the reference accepts any volume and then plays a NaN gain (a listed
+    // divergence). `null` is the reference's "default" (`clip.volume ?? 100`).
+    let volume = get(clip, "volume");
+    if !nullish(volume) && finite(volume).is_none() {
+        return Err(ModelError::new(Code::InvalidVolume, "This project file has an invalid clip volume.")
+            .at_clip(id.expect("checked")));
+    }
     if start.expect("checked") + duration.expect("checked") > MAX_TIMELINE_SECONDS {
         return fail(Code::ClipPast24Hours, "This project file has a clip placed past 24 hours on the timeline.");
     }

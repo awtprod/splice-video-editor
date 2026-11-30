@@ -47,9 +47,9 @@ impl Point {
         }
     }
     /// To a typed key (times on the frame grid when within float noise of it, else ticks).
-    pub fn to_key(&self, rate: FrameRate, fps: f64) -> Keyframe {
+    pub fn to_key(&self, rate: FrameRate) -> Keyframe {
         Keyframe {
-            time: float_time(self.time, rate, fps),
+            time: float_time(self.time, rate),
             value: self.value,
             interp: self.interp.clone(),
             in_handle: self.in_handle,
@@ -60,11 +60,12 @@ impl Point {
     }
 }
 
-/// A float time as an exact time: the frame grid when within 1e-6 frames of it, else ticks.
-pub fn float_time(seconds: f64, rate: FrameRate, fps: f64) -> Time {
-    let frames = seconds * fps;
+/// A float time as an exact time: the frame grid when within
+/// [`crate::migrate::TOLERANCE_FRAMES`] of it (absolutely, at any length), else ticks.
+pub fn float_time(seconds: f64, rate: FrameRate) -> Time {
+    let frames = seconds * rate.as_f64();
     let k = crate::time::round_half_up(frames);
-    if (frames - k).abs() <= 1e-6 * k.abs().max(1.0) {
+    if (frames - k).abs() <= crate::migrate::TOLERANCE_FRAMES {
         rate.frames(k as i64)
     } else {
         Time::from_secs_f64(seconds).unwrap_or(Time::ZERO)
@@ -356,7 +357,7 @@ pub fn window_points(points: &[Point], from: f64, to: f64) -> Vec<Point> {
 pub const PRIMARY_COLOR_KEYS: [&str; 6] = ["brightness", "contrast", "saturation", "exposure", "temperature", "tint"];
 
 /// `clipKeyframeWindow(keys, from, to)`: every property's keys for the window, re-based.
-pub fn clip_keyframe_window(keys: &Keyframes, from: Time, to: Time, rate: FrameRate, fps: f64) -> Keyframes {
+pub fn clip_keyframe_window(keys: &Keyframes, from: Time, to: Time, rate: FrameRate) -> Keyframes {
     let mut out = Keyframes::new();
     for (key, points) in keys {
         if points.is_empty() {
@@ -379,7 +380,7 @@ pub fn clip_keyframe_window(keys: &Keyframes, from: Time, to: Time, rate: FrameR
             continue;
         }
         let window = window_points(&list, from.as_secs_f64(), to.as_secs_f64());
-        out.insert(key.clone(), window.iter().map(|p| p.to_key(rate, fps)).collect());
+        out.insert(key.clone(), window.iter().map(|p| p.to_key(rate)).collect());
     }
     out
 }
@@ -443,9 +444,10 @@ pub fn source_delta(clip: &Clip, a: Time, b: Time) -> Time {
     match ramp_points(clip) {
         Some(points) => {
             let seconds = ramp_source(&points, b.as_secs_f64()) - ramp_source(&points, a.as_secs_f64());
-            Time::from_secs_f64(seconds).unwrap_or(Time::ZERO)
+            // A ramp's integral is finite for finite keys (validated); out of range saturates.
+            Time::from_secs_f64(seconds).unwrap_or(if seconds < 0.0 { Time::MIN } else { Time::MAX })
         }
-        None => (b - a).mul_f64(clip.speed()),
+        None => super::scale(b - a, clip.speed()),
     }
 }
 

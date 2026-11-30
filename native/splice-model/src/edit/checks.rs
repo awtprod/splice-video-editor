@@ -142,7 +142,8 @@ fn links_stay_aligned(before: &Project, after: &Project) -> Result<()> {
     Ok(())
 }
 
-const OVERLAP_EPS: Time = Time::from_ticks(70_560); // .001 s
+/// `.001` s, the reference's overlap tolerance.
+pub const OVERLAP_EPS: Time = Time::MILLISECOND;
 
 fn same_lane_overlap(a: &Clip, b: &Clip) -> bool {
     (a.kind == ClipKind::Audio) == (b.kind == ClipKind::Audio)
@@ -322,13 +323,16 @@ fn transition_handles(before: &Project, after: &Project) -> Result<()> {
         if limits.incoming > prior.map_or(0.0, |p| p.incoming) + 1e-6 {
             return fail(
                 Code::TransitionHandles,
-                format!("This transition needs {:.2} s of unused incoming footage.", limits.before),
+                format!(
+                    "This transition needs {} s of unused incoming footage.",
+                    crate::js::to_fixed(limits.before, 2)
+                ),
             );
         }
         if limits.outgoing > prior.map_or(0.0, |p| p.outgoing) + 1e-6 {
             return fail(
                 Code::TransitionHandles,
-                format!("This transition needs {:.2} s of unused outgoing footage.", limits.after),
+                format!("This transition needs {} s of unused outgoing footage.", crate::js::to_fixed(limits.after, 2)),
             );
         }
     }

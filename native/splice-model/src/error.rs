@@ -7,8 +7,10 @@ use std::fmt;
 
 macro_rules! codes {
     ($($(#[$doc:meta])* $variant:ident = $text:literal,)*) => {
-        /// The kind of refusal. The string form ([`Code::as_str`]) is stable.
+        /// The kind of refusal. The string form ([`Code::as_str`]) is stable; new codes may be
+        /// added, so matches need a fallback arm.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[non_exhaustive]
         pub enum Code { $($(#[$doc])* $variant,)* }
         impl Code {
             /// The stable code, such as `"clip.invalid"`.
@@ -116,27 +118,76 @@ codes! {
     OffGrid = "migrate.off-grid",
     /// The file is not a project this crate can read.
     Unreadable = "file.unreadable",
+    /// A frame rate Splice does not read (above 1,000 fps).
+    UnsupportedRate = "project.rate",
+    /// A frame size Splice does not read.
+    UnsupportedFrameSize = "project.frame-size",
+    /// A track number outside 1-64 (video) or -1 to -64 (audio), or not a whole number.
+    UnsupportedTrack = "clip.track-range",
+    /// A clip's volume is not a number.
+    InvalidVolume = "clip.volume",
 }
 
-/// A refusal: a stable code and the reference's message.
+/// Where a refusal is: the clip or media item, and the field, when one is known.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Context {
+    /// The clip.
+    pub clip: Option<String>,
+    /// The media item.
+    pub media: Option<String>,
+    /// The field, as a path in the reference shape (`clips[w3].start`, `markers[2].name`).
+    pub path: Option<String>,
+}
+
+/// A refusal: a stable code, the reference's message, and where it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelError {
     /// The stable code.
     pub code: Code,
     /// The human message, as the reference application words it.
     pub message: String,
+    /// Where the problem is, when known.
+    pub context: Context,
 }
 
 impl ModelError {
     /// A refusal with a code and message.
     pub fn new(code: Code, message: impl Into<String>) -> ModelError {
-        ModelError { code, message: message.into() }
+        ModelError { code, message: message.into(), context: Context::default() }
+    }
+    /// The same refusal, located at a clip.
+    pub fn at_clip(mut self, id: &str) -> ModelError {
+        self.context.clip = Some(id.to_owned());
+        self
+    }
+    /// The same refusal, located at a media item.
+    pub fn at_media(mut self, id: &str) -> ModelError {
+        self.context.media = Some(id.to_owned());
+        self
+    }
+    /// The same refusal, located at a field.
+    pub fn at_path(mut self, path: impl Into<String>) -> ModelError {
+        self.context.path = Some(path.into());
+        self
     }
 }
 
 impl fmt::Display for ModelError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} [{}]", self.message, self.code.as_str())
+        write!(f, "{} [{}", self.message, self.code.as_str())?;
+        for (label, value) in [("clip", &self.context.clip), ("media", &self.context.media), ("at", &self.context.path)]
+        {
+            if let Some(v) = value {
+                write!(f, " {label} {v}")?;
+            }
+        }
+        f.write_str("]")
+    }
+}
+
+impl From<crate::time::TimeError> for ModelError {
+    fn from(_: crate::time::TimeError) -> ModelError {
+        ModelError::new(Code::InvalidArgument, "A time is out of range or not a number.")
     }
 }
 impl std::error::Error for ModelError {}

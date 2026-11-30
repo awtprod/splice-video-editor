@@ -34,7 +34,7 @@ use serde_with::skip_serializing_none;
 use crate::time::{FrameRate, Time};
 
 /// The current version of the native format.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Unknown fields, kept and written back unchanged.
 pub type Extra = Map<String, Value>;
@@ -135,10 +135,6 @@ pub struct Project {
     pub height: u32,
     /// The exact sequence rate.
     pub frame_rate: FrameRate,
-    /// The float rate the reference stored (`fps`, e.g. `23.976`). Its frame `k` is at
-    /// `k / fps` seconds there and at `frame_rate.frames(k)` here; kept so an export gives the
-    /// reference the same frame numbers back.
-    pub fps: f64,
     /// Frames from 00:00:00:00 to the first frame (`startTimecode`), at the sequence rate.
     pub start_timecode: Option<i64>,
     /// Drop-frame labels (`dropFrame`; only meaningful at 29.97 and 59.94, where absent means true).
@@ -981,7 +977,6 @@ impl Project {
             width,
             height,
             frame_rate,
-            fps: frame_rate.as_f64(),
             start_timecode: Some(crate::timecode::default_start(frame_rate, drop)),
             drop_frame: None,
             track_counts: Some(TrackCounts { video: 4, audio: 3, extra: Extra::new() }),

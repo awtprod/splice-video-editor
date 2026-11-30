@@ -1,32 +1,39 @@
 //! Exact time.
 //!
 //! The reference application stores time as float seconds. Here every time is an exact whole
-//! number of **ticks**, `1 / 70_560_000` of a second ([`TICKS_PER_SECOND`]).
+//! number of **ticks**, `1 / 282_240_000` of a second ([`TICKS_PER_SECOND`]).
 //!
-//! Why ticks rather than a reduced `num/den` per value: 70,560,000 = 2⁸·3²·5⁴·7² is the least
-//! common multiple of every denominator Splice needs, so each of these is a whole number of ticks:
+//! 282,240,000 = 2¹⁰·3²·5⁴·7². Every grid whose step divides it is exact:
 //!
 //! | Grid | One step in ticks |
 //! |---|---|
-//! | 23.976 fps (24000/1001) | 2,942,940 |
-//! | 24 / 25 / 30 fps | 2,940,000 / 2,822,400 / 2,352,000 |
-//! | 29.97 fps (30000/1001) | 2,354,352 |
-//! | 47.952 / 48 / 50 fps | 1,471,470 / 1,470,000 / 1,411,200 |
-//! | 59.94 fps (60000/1001) | 1,177,176 |
-//! | 60 / 100 / 120 fps | 1,176,000 / 705,600 / 588,000 |
-//! | 44.1 / 48 / 96 kHz samples | 1,600 / 1,470 / 735 |
-//! | 1 ms (SRT captions) | 70,560 |
+//! | 23.976 fps (24000/1001) | 11,771,760 |
+//! | 24 / 25 / 30 fps | 11,760,000 / 11,289,600 / 9,408,000 |
+//! | 29.97 fps (30000/1001) | 9,417,408 |
+//! | 47.952 / 48 / 50 fps | 5,885,880 / 5,880,000 / 5,644,800 |
+//! | 59.94 fps (60000/1001) | 4,708,704 |
+//! | 60 / 100 / 120 fps | 4,704,000 / 2,822,400 / 2,352,000 |
+//! | 44.1 / 48 / 88.2 / 96 / 176.4 / 192 kHz samples | 6,400 / 5,880 / 3,200 / 2,940 / 1,600 / 1,470 |
+//! | MP4 / MPEG time bases 1/12,800, 1/15,360, 1/90,000, 1/600, 1/1000 | 22,050 / 18,375 / 3,136 / 470,400 / 282,240 |
 //!
-//! A single integer gives exact addition and comparison, a total order, hashing and a fixed size,
-//! and it cannot grow the way an unreduced rational does when edits combine values with
-//! different denominators (a fit-to-fill speed, then a 29.97 trim, then a 44.1 kHz sync). `i64`
-//! ticks reach about 4,100 years, far past the reference's 24-hour timeline and one-week source
-//! limits. The few values that are not exact by nature (a source position after a 37 % speed
-//! change, a speed-ramp integral) are rounded to the nearest tick, 14 ns, explicitly and in one
-//! place ([`Time::mul_f64`]).
+//! A time base is exact when its denominator's prime factors fit within 2¹⁰·3²·5⁴·7² (1/11 or
+//! 1/1,024,000 are not); [`FrameRate::is_tick_exact`] says whether a rate's frame is.
 //!
-//! Rates whose frame is not a whole number of ticks (none of the standard ones) still work:
-//! [`FrameRate::is_tick_exact`] reports them and frame positions round to the nearest tick.
+//! Why ticks rather than a reduced `num/den` per value: one integer gives exact sums and
+//! comparisons, a total order, hashing and a fixed size, and cannot grow or overflow the way a
+//! rational does when edits combine denominators (a fit-to-fill speed, then a 29.97 trim, then a
+//! 44.1 kHz sync). An `i64` of ticks spans about 1,036 years; [`Time::MAX`] is a quarter of that,
+//! so the sentinel bounds the edit code uses for "no limit" never overflow.
+//!
+//! # Arithmetic
+//!
+//! Every constructor is checked: nothing produces a value outside `Time::MIN..=Time::MAX`, and
+//! no conversion truncates silently. `+` and `-` **saturate** at `Time::MIN` and `Time::MAX`
+//! (the edit code uses those as its unbounded limits, and a saturated limit stays a limit);
+//! [`Time::checked_add`] and [`Time::checked_sub`] are there when an overflow must be an error.
+//! Values that are inexact by nature (a source position under a 37 % speed, a ramp integral)
+//! come from [`Time::mul_f64`] and [`Time::div_f64`], which round to the nearest tick (3.5 ns)
+//! and refuse NaN, infinities and results out of range.
 
 use std::fmt;
 use std::ops::{Add, AddAssign, Neg, Sub, SubAssign};
@@ -34,8 +41,8 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// Ticks in one second: the least common multiple of every frame and sample grid Splice uses.
-pub const TICKS_PER_SECOND: i64 = 70_560_000;
+/// Ticks in one second: 2¹⁰·3²·5⁴·7².
+pub const TICKS_PER_SECOND: i64 = 282_240_000;
 
 const fn gcd(mut a: i128, mut b: i128) -> i128 {
     if a < 0 {
@@ -52,8 +59,8 @@ const fn gcd(mut a: i128, mut b: i128) -> i128 {
     a
 }
 
-/// Integer division rounding half away from zero (the way `Math.round` treats positive halves;
-/// negative halves differ from JavaScript, which rounds them up, see [`round_half_up`]).
+/// `num / den` rounded to the nearest integer, halves upwards: `floor(x + 0.5)`, which is
+/// JavaScript's `Math.round` for every sign (`-2.5` rounds to `-2`).
 fn div_round(num: i128, den: i128) -> i128 {
     debug_assert!(den > 0);
     let q = num.div_euclid(den);
@@ -66,34 +73,66 @@ pub fn round_half_up(value: f64) -> f64 {
     (value + 0.5).floor()
 }
 
-/// An exact time or duration in ticks (1/70,560,000 s). Signed: clip-local keyframe times and
+/// A time arithmetic error: a NaN or infinite factor, or a result out of range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeError;
+impl fmt::Display for TimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("A time is out of range or not a number.")
+    }
+}
+impl std::error::Error for TimeError {}
+
+/// An exact time or duration in ticks (1/282,240,000 s). Signed: clip-local keyframe times and
 /// differences can be negative.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Time(i64);
+
+const LIMIT: i64 = i64::MAX / 4;
+
+fn in_range(ticks: i128) -> Option<Time> {
+    (-(LIMIT as i128)..=LIMIT as i128).contains(&ticks).then_some(Time(ticks as i64))
+}
 
 impl Time {
     /// Zero seconds.
     pub const ZERO: Time = Time(0);
     /// One tick, the smallest representable step.
     pub const TICK: Time = Time(1);
-    /// The largest time; stands in for the reference's `Infinity` in bounds.
-    pub const MAX: Time = Time(i64::MAX / 4);
-    /// The smallest time; stands in for `-Infinity` in bounds.
-    pub const MIN: Time = Time(-(i64::MAX / 4));
+    /// The largest time (about 259 years); also the edit code's "no limit".
+    pub const MAX: Time = Time(LIMIT);
+    /// The smallest time; also the edit code's "no limit" below.
+    pub const MIN: Time = Time(-LIMIT);
+    /// One millisecond.
+    pub const MILLISECOND: Time = Time(TICKS_PER_SECOND / 1_000);
 
-    /// A time from a tick count.
+    /// A time from a tick count, saturated to `MIN..=MAX`.
     pub const fn from_ticks(ticks: i64) -> Time {
-        Time(ticks)
+        Time(if ticks > LIMIT {
+            LIMIT
+        } else if ticks < -LIMIT {
+            -LIMIT
+        } else {
+            ticks
+        })
+    }
+    /// A time from a tick count, when in range.
+    pub fn checked_from_ticks(ticks: i64) -> Option<Time> {
+        in_range(ticks as i128)
     }
     /// The tick count.
     pub const fn ticks(self) -> i64 {
         self.0
     }
-    /// Whole seconds.
+    /// Whole seconds (saturated).
     pub const fn from_secs(seconds: i64) -> Time {
-        Time(seconds * TICKS_PER_SECOND)
+        Time::from_ticks(seconds.saturating_mul(TICKS_PER_SECOND))
     }
-    /// `num/den` seconds when that is a whole number of ticks, else `None`.
+    /// About `n` microseconds: `n × 282.24` ticks rounded down (for tolerances).
+    pub const fn from_micros_approx(n: i64) -> Time {
+        Time::from_ticks(n * (TICKS_PER_SECOND / 1_000) / 1_000)
+    }
+    /// `num/den` seconds when that is a whole number of ticks in range, else `None`.
     pub fn from_ratio(num: i64, den: i64) -> Option<Time> {
         if den == 0 {
             return None;
@@ -103,27 +142,29 @@ impl Time {
         if n % d != 0 {
             return None;
         }
-        i64::try_from(n / d).ok().map(Time)
+        in_range(n / d)
     }
-    /// `num/den` seconds rounded to the nearest tick.
-    pub fn from_ratio_round(num: i128, den: i128) -> Time {
-        let (num, den) = if den < 0 { (-num, -den) } else { (num, den) };
-        Time(div_round(num * TICKS_PER_SECOND as i128, den) as i64)
+    /// `num/den` seconds rounded to the nearest tick, when in range.
+    pub fn from_ratio_round(num: i128, den: i128) -> Option<Time> {
+        if den == 0 {
+            return None;
+        }
+        let (num, den) = if den < 0 { (num.checked_neg()?, den.checked_neg()?) } else { (num, den) };
+        in_range(div_round(num.checked_mul(TICKS_PER_SECOND as i128)?, den))
     }
-    /// Float seconds rounded to the nearest tick; `None` for NaN or infinities.
+    /// Float seconds rounded to the nearest tick; `None` for NaN, infinities or out of range.
     pub fn from_secs_f64(seconds: f64) -> Option<Time> {
         if !seconds.is_finite() {
             return None;
         }
         let ticks = (seconds * TICKS_PER_SECOND as f64).round();
-        if ticks.abs() > (i64::MAX / 4) as f64 {
+        if ticks.abs() > LIMIT as f64 {
             return None;
         }
         Some(Time(ticks as i64))
     }
     /// The time as float seconds (exact to about 1e-15 relative).
     pub fn as_secs_f64(self) -> f64 {
-        // Split to keep whole seconds exact before the division.
         let whole = self.0.div_euclid(TICKS_PER_SECOND);
         let rest = self.0.rem_euclid(TICKS_PER_SECOND);
         whole as f64 + rest as f64 / TICKS_PER_SECOND as f64
@@ -133,17 +174,35 @@ impl Time {
         let g = gcd(self.0 as i128, TICKS_PER_SECOND as i128).max(1);
         ((self.0 as i128 / g) as i64, (TICKS_PER_SECOND as i128 / g) as i64)
     }
-    /// The time scaled by a float factor (a clip speed), rounded to the nearest tick.
-    pub fn mul_f64(self, factor: f64) -> Time {
-        Time((self.0 as f64 * factor).round() as i64)
+    /// The time scaled by a float factor (a clip speed), rounded to the nearest tick. NaN or
+    /// infinite factors, and results out of range, are errors.
+    pub fn mul_f64(self, factor: f64) -> Result<Time, TimeError> {
+        let ticks = (self.0 as f64 * factor).round();
+        if !ticks.is_finite() || ticks.abs() > LIMIT as f64 {
+            return Err(TimeError);
+        }
+        Ok(Time(ticks as i64))
     }
-    /// The time divided by a float factor (a clip speed), rounded to the nearest tick.
-    pub fn div_f64(self, factor: f64) -> Time {
-        Time((self.0 as f64 / factor).round() as i64)
+    /// The time divided by a float factor (a clip speed), rounded to the nearest tick. Zero, NaN
+    /// or infinite factors, and results out of range, are errors.
+    pub fn div_f64(self, factor: f64) -> Result<Time, TimeError> {
+        if factor == 0.0 || !factor.is_finite() {
+            return Err(TimeError);
+        }
+        let ticks = (self.0 as f64 / factor).round();
+        if !ticks.is_finite() || ticks.abs() > LIMIT as f64 { Err(TimeError) } else { Ok(Time(ticks as i64)) }
     }
-    /// Multiply by an integer.
+    /// Multiply by an integer (saturated).
     pub const fn mul_int(self, factor: i64) -> Time {
-        Time(self.0 * factor)
+        Time::from_ticks(self.0.saturating_mul(factor))
+    }
+    /// `self + rhs`, or `None` outside `MIN..=MAX`.
+    pub fn checked_add(self, rhs: Time) -> Option<Time> {
+        in_range(self.0 as i128 + rhs.0 as i128)
+    }
+    /// `self - rhs`, or `None` outside `MIN..=MAX`.
+    pub fn checked_sub(self, rhs: Time) -> Option<Time> {
+        in_range(self.0 as i128 - rhs.0 as i128)
     }
     /// Absolute value.
     pub const fn abs(self) -> Time {
@@ -170,9 +229,9 @@ impl Time {
         let n = self.0 as i128 * rate as i128;
         (n % TICKS_PER_SECOND as i128 == 0).then(|| (n / TICKS_PER_SECOND as i128) as i64)
     }
-    /// Sample `index` at `rate` Hz (exact for 44.1, 48 and 96 kHz and every rate dividing 70.56 MHz).
+    /// Sample `index` at `rate` Hz (exact for every rate dividing 282.24 MHz), saturated.
     pub fn from_samples(index: i64, rate: u32) -> Time {
-        Time::from_ratio_round(index as i128, rate as i128)
+        Time::from_ratio_round(index as i128, rate as i128).unwrap_or(if index < 0 { Time::MIN } else { Time::MAX })
     }
     /// The nearest sample position at `rate` Hz.
     pub fn snap_to_samples(self, rate: u32) -> Time {
@@ -183,24 +242,26 @@ impl Time {
 
 impl Add for Time {
     type Output = Time;
+    /// Saturates at `Time::MIN` and `Time::MAX`.
     fn add(self, rhs: Time) -> Time {
-        Time(self.0 + rhs.0)
+        Time::from_ticks(self.0.saturating_add(rhs.0))
     }
 }
 impl Sub for Time {
     type Output = Time;
+    /// Saturates at `Time::MIN` and `Time::MAX`.
     fn sub(self, rhs: Time) -> Time {
-        Time(self.0 - rhs.0)
+        Time::from_ticks(self.0.saturating_sub(rhs.0))
     }
 }
 impl AddAssign for Time {
     fn add_assign(&mut self, rhs: Time) {
-        self.0 += rhs.0;
+        *self = *self + rhs;
     }
 }
 impl SubAssign for Time {
     fn sub_assign(&mut self, rhs: Time) {
-        self.0 -= rhs.0;
+        *self = *self - rhs;
     }
 }
 impl Neg for Time {
@@ -251,7 +312,8 @@ impl FromStr for Time {
     type Err = ParseTimeError;
     fn from_str(text: &str) -> Result<Time, ParseTimeError> {
         let (n, d) = parse_ratio(text)?;
-        Time::from_ratio(n, d).ok_or_else(|| ParseTimeError(format!("{text} s is not a whole number of ticks")))
+        Time::from_ratio(n, d)
+            .ok_or_else(|| ParseTimeError(format!("{text} s is not a whole number of ticks, or out of range")))
     }
 }
 
@@ -359,12 +421,18 @@ impl FrameRate {
     pub fn frame(self) -> Time {
         self.frames(1)
     }
-    /// The time of frame `index` (index × den / num seconds).
-    pub fn frames(self, index: i64) -> Time {
+    /// The time of frame `index` (index × den / num seconds), when in range.
+    pub fn checked_frames(self, index: i64) -> Option<Time> {
         Time::from_ratio_round(index as i128 * self.den as i128, self.num as i128)
+    }
+    /// The time of frame `index`, saturated at `Time::MIN` / `Time::MAX` (the edit code's
+    /// unbounded limits pass through here).
+    pub fn frames(self, index: i64) -> Time {
+        self.checked_frames(index).unwrap_or(if index < 0 { Time::MIN } else { Time::MAX })
     }
     /// The nearest frame index to a time (halves round up, as `Math.round`).
     pub fn frame_round(self, t: Time) -> i64 {
+        // |t| ≤ Time::MAX and num < 2³², so the quotient fits an i64.
         div_round(t.ticks() as i128 * self.num as i128, TICKS_PER_SECOND as i128 * self.den as i128) as i64
     }
     /// The frame a time falls in.
@@ -428,7 +496,7 @@ mod tests {
             let day = rate.frames(rate.frame_round(Time::from_secs(86_400)));
             assert_eq!(rate.frame_round(day), rate.frame_round(Time::from_secs(86_400)));
         }
-        for hz in [44_100, 48_000, 96_000] {
+        for hz in [44_100, 48_000, 88_200, 96_000, 176_400, 192_000] {
             assert_eq!(TICKS_PER_SECOND % hz as i64, 0);
             assert_eq!(Time::from_samples(hz as i64, hz), Time::from_secs(1));
             assert_eq!(Time::from_samples(12_345, hz).to_samples(hz), Some(12_345));
@@ -443,8 +511,11 @@ mod tests {
         assert_eq!(t.as_ratio(), (2_073_071, 24));
         assert_eq!(r.frame_round(t), 2_071_000);
         assert_eq!(r.frame(), Time::from_ratio(1001, 24000).unwrap());
-        assert_eq!(FrameRate::FPS_29_97.frame().ticks(), 2_354_352);
-        assert_eq!(FrameRate::FPS_59_94.frame().ticks(), 1_177_176);
+        assert_eq!(FrameRate::FPS_29_97.frame().ticks(), 9_417_408);
+        assert_eq!(FrameRate::FPS_59_94.frame().ticks(), 4_708_704);
+        for den in [12_800, 15_360, 90_000, 600, 1000, 30_000, 24_000] {
+            assert_eq!(TICKS_PER_SECOND % den, 0, "1/{den} is exact");
+        }
     }
 
     #[test]
@@ -466,6 +537,28 @@ mod tests {
         assert_eq!("8".parse::<Time>().unwrap(), Time::from_secs(8));
         assert!("1/11".parse::<Time>().is_err());
         assert_eq!("24000/1001".parse::<FrameRate>().unwrap(), FrameRate::FPS_23_976);
+    }
+
+    #[test]
+    fn arithmetic_is_checked() {
+        assert_eq!(Time::MAX + Time::TICK, Time::MAX, "saturates");
+        assert_eq!(Time::MIN - Time::TICK, Time::MIN);
+        assert_eq!(Time::MAX.checked_add(Time::TICK), None);
+        assert_eq!(Time::from_secs(1).mul_f64(f64::NAN), Err(TimeError));
+        assert_eq!(Time::from_secs(1).mul_f64(f64::INFINITY), Err(TimeError));
+        assert_eq!(Time::from_secs(1).div_f64(0.0), Err(TimeError));
+        assert_eq!(Time::MAX.mul_f64(2.0), Err(TimeError));
+        assert_eq!(Time::from_secs(2).mul_f64(0.5), Ok(Time::from_secs(1)));
+        assert_eq!(FrameRate::FPS_29_97.checked_frames(i64::MAX / 1000), None, "no silent truncation");
+        assert_eq!(FrameRate::FPS_29_97.frames(i64::MAX / 1000), Time::MAX);
+        assert_eq!(Time::from_ticks(i64::MAX), Time::MAX);
+        assert_eq!(Time::from_ratio_round(1, 0), None);
+        assert_eq!(Time::from_secs_f64(1e300), None);
+        assert_eq!(
+            FrameRate::whole(25).unwrap().frame_round(Time::from_ticks(-TICKS_PER_SECOND / 50)),
+            0,
+            "-0.5 frame rounds up, as Math.round"
+        );
     }
 
     #[test]
