@@ -138,7 +138,7 @@ window.SpliceInterchange = (() => {
         status.textContent = `Exported ${result.files.length} file${result.files.length === 1 ? '' : 's'}` +
           (result.issues ? ` · ${result.issues} item${result.issues === 1 ? '' : 's'} in the report could not be carried exactly.` : '.');
       } catch (error) {
-        status.textContent = error.message;
+        SpliceErrors.show(status, error, 'interchange');
       } finally { submit.disabled = false; }
     };
     node.append(form); node.showModal();
@@ -190,7 +190,7 @@ window.SpliceInterchange = (() => {
         node.close();
       } catch (error) {
         running = null;
-        if (node.open) { status.textContent = error.name === 'AbortError' ? 'Import cancelled.' : error.message; submit.disabled = false; }
+        if (node.open) { if (error.name === 'AbortError') status.textContent = 'Import cancelled.'; else SpliceErrors.show(status, error, 'interchange'); submit.disabled = false; }
       }
     };
     node.append(form); node.showModal();

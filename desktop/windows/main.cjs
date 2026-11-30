@@ -78,6 +78,21 @@ function serverEnvironment(root) {
   return env
 }
 
+// Why the editor server ended, for a person: how it ended (exit code or signal, after `lead`; no
+// lead gives the lines alone) and the lines of
+// its error output that say why (a Python exception's last line, a startup message), never its
+// HTTP access log ('127.0.0.1 - - [date] "GET /media/... HTTP/1.1" 200 -'), which is most of what
+// a server that ran for a while wrote last.
+const ACCESS_LOG = /^\S+ - - \[[^\]]*\] "/
+function engineReason(lead, stderr, code, signal) {
+  const how = !lead ? '' : signal ? `${lead}: it was stopped (${signal}).` : code != null ? `${lead}: it exited with code ${code}.` : `${lead}.`
+  const lines = String(stderr || '').split(/\r?\n/).map(line => line.trimEnd()).filter(line => line.trim() && !ACCESS_LOG.test(line))
+  // A traceback: its last line names the error; the frames above it are for a bug report.
+  const traceback = lines.findLastIndex(line => line.startsWith('Traceback ('))
+  const said = (traceback >= 0 ? lines.slice(-1) : lines.slice(-4)).map(line => line.length > 300 ? line.slice(0, 297) + '…' : line)
+  return [how, said.join('\n')].filter(Boolean).join('\n\n')
+}
+
 function startBackend() {
   const root = process.resourcesPath
   const source = join(root, 'splice')
@@ -143,13 +158,43 @@ function startBackend() {
       clearTimeout(timeout)
       while (launchWaiters.length) launchWaiters.shift()(null)
       if (!ready) {
-        reject(new Error(stderr.trim() || `The editor server exited (${code ?? signal}).`))
+        // At start the server's own last words are the reason ("Splice cannot start: ...").
+        reject(new Error(engineReason('', stderr, code, signal) || `The editor server exited (${code ?? signal}).`))
       } else if (!shuttingDown) {
-        dialog.showErrorBox('Splice stopped', stderr.trim() || 'The editor server closed unexpectedly.')
-        app.quit()
+        restartBackend(engineReason('The editor server stopped', stderr, code, signal))
       }
     })
   })
+}
+
+// The editor server stopped while the window was open (killed, crashed). The window says
+// "Splice's engine stopped" and refuses edits meanwhile (engine-status.js), and its draft is in the
+// page's recovery store. Start the server again on the same port (the drafts belong to that
+// origin) and load the editor through its new one-time launch link; the editor reopens the draft.
+// At most three restarts in five minutes, then say so and quit as before.
+const backendRestarts = []
+async function restartBackend(reason) {
+  const now = Date.now()
+  backendRestarts.push(now)
+  while (backendRestarts.length && now - backendRestarts[0] > 300000) backendRestarts.shift()
+  if (backendRestarts.length > 3) {
+    const message = `Splice’s engine stopped ${backendRestarts.length} times within five minutes, so Splice is closing ` +
+      `instead of starting it again. Your draft is saved and reopens the next time you start Splice.\n\n${reason}`
+    console.error(`Splice: ${message.replace(/\n+/g, ' ')}`)
+    dialog.showErrorBox('Splice stopped', message)
+    app.quit()
+    return
+  }
+  console.error(`Splice: ${reason.replace(/\n+/g, ' ')} Starting it again.`)
+  try {
+    const link = await startBackend()
+    if (shuttingDown) return
+    if (editor && !editor.isDestroyed()) await editor.loadURL(link)
+  } catch (error) {
+    if (shuttingDown) return
+    dialog.showErrorBox('Splice could not restart its engine', error.message)
+    app.quit()
+  }
 }
 
 // A fresh one-time launch link from the running server (its "relaunch" request on the pipe that

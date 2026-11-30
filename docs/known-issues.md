@@ -1,0 +1,41 @@
+# Known issues
+
+Problems found and confirmed but not fixed in this (Electron/Python) version of Splice. Each says
+what happens, how to see it, and what to do meanwhile.
+
+## Ripple trim of a clip's In point leaves sync-locked clips that start under it
+
+**What happens.** A ripple trim of clip B's In point (trim mode's ripple-in, or Q) moves the clips on other sync-locked tracks that start at or after B's
+*old end*, but not those that start under B. A sound or title clip that starts part-way through B
+on another sync-locked track keeps its place, so it slips out of sync with B's picture by the
+trimmed amount; the clips after B's end stay in sync.
+
+**To see it.** V1: A (0–4 s) and B (4–8 s). A2, sync lock on: a music clip from 6 s. Ripple-trim
+B's In point 10 frames later: B's picture after the trim is 10 frames earlier on the timeline,
+the music clip still starts at 6 s.
+
+**Why it is not fixed here.** Which clips should move, and what happens to a clip that starts
+inside the trimmed-away frames (move it before the cut onto the previous clip's space, trim its
+head, or refuse the edit), is a rule to settle for every ripple edit together (ripple trim in and
+out, ripple delete, trim mode), not one case. The native rewrite settles it once in the edit
+model.
+
+**Meanwhile.** After the trim, move that clip by the trimmed amount (Alt+← / Alt+→ nudge it a
+frame at a time).
+
+## A nest's preview inside another nest can show one frame early at 23.976
+
+**What happens.** With a nest inside a nest at 23.976 fps, stepping into the outer nest (one level
+deep), the program monitor can show the inner nest's frame one frame early (frame 60 where the
+playhead is on frame 61). The playhead, timecode and match frame are right: only the inner nest's
+cached *preview render* is shown one frame early in that monitor. At the top level, and at 29.97
+fps drop-frame, the frame was right in the same test.
+
+**To see it.** A frame-numbered 23.976 clip, nested twice (Nest → Nest); open the outer nest and
+step through it frame by frame, comparing the monitor's frame number with the playhead.
+
+**Why it is not fixed here.** It lies in how the inner preview's frame times are rounded against
+the outer preview's 23.976 frame grid; the native rewrite renders nests from the edit model
+rather than from cached preview files.
+
+**Meanwhile.** Step into the inner nest to check a frame exactly.

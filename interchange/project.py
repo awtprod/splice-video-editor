@@ -164,6 +164,29 @@ def counted(warnings: list, limit: int = 500) -> list:
     return [text(w, 1000) if n == 1 else text(w, 980) + f' ({n} times)' for w, n in counts.items()][:limit]
 
 
+MARKER_COLORS = ('green', 'red', 'purple', 'orange', 'yellow', 'white', 'blue', 'cyan')
+
+
+def _marker(record, identity, limit_time):
+    """A Splice marker from a reader's {'time', 'name', and optionally 'note', 'color' (a Splice
+    colour) and 'duration'} (seconds), or None when its time is not in [0, limit_time]."""
+    if not isinstance(record, dict):
+        return None
+    at = _finite(record.get('time'))
+    if at is None or not 0 <= at <= limit_time + 1e-6:
+        return None
+    marker = {'id': identity, 'name': text(record.get('name') or 'Marker', 500) or 'Marker', 'time': round(at, 9)}
+    note = text(record.get('note'), 4000) if record.get('note') else ''
+    if note.strip():
+        marker['note'] = note
+    if record.get('color') in MARKER_COLORS:
+        marker['color'] = record['color']
+    length = _finite(record.get('duration'))
+    if length and 0 < length <= 24 * 3600:
+        marker['duration'] = round(length, 9)
+    return marker
+
+
 def build_project(name: str, rate: Fraction, width: int, height: int, media: list, clips: list,
                   markers: list, warnings: list, start_frames=None, drop=None) -> dict:
     """Splice's project for an imported timeline.
@@ -254,6 +277,11 @@ def build_project(name: str, rate: Fraction, width: int, height: int, media: lis
             data['enabled'] = False
             warnings.append(f'{clip.get("name") or "A clip"} at {start:.2f} s is disabled in the source timeline; '
                             'Splice has no disabled state and plays it. Delete it if it should stay hidden.')
+        if clip['kind'] != 'title' and isinstance(clip.get('markers'), list):
+            kept = [m for m in (_marker(record, f'c{index + 1}-marker-{n + 1}', MAX_SOURCE_SECONDS)
+                                for n, record in enumerate(clip['markers'][:1000])) if m]
+            if kept:
+                data['markers'] = kept
         transition = clip.get('transition')
         if isinstance(transition, dict) and transition.get('transition') in ('dissolve', 'wipe', 'fade'):
             length, before = _finite(transition.get('transitionDuration')), _finite(transition.get('transitionBefore', 0))
@@ -274,8 +302,7 @@ def build_project(name: str, rate: Fraction, width: int, height: int, media: lis
     audio_tracks = max([3] + [-c['track'] for c in out if c['type'] == 'audio'])
     result = {'name': text(name or 'Imported timeline', 120) or 'Imported timeline', 'width': int(width), 'height': int(height),
             'fps': float(rate), 'media': items, 'clips': out, 'captions': [],
-            'markers': [{'id': f'marker-{i + 1}', 'name': text(m['name'], 500), 'time': _seconds(m['time'])}
-                        for i, m in enumerate(markers) if 0 <= m['time'] <= total + 1e-6][:5000],
+            'markers': [m for m in (_marker(record, f'marker-{i + 1}', total) for i, record in enumerate(markers[:10000])) if m][:5000],
             'trackCounts': {'video': video_tracks, 'audio': audio_tracks}, 'trackState': {},
             'duration': total, 'compatibilityWarnings': counted(warnings)}
     day = 24 * 3600 * math.ceil(float(rate))

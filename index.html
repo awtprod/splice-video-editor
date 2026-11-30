@@ -18,6 +18,7 @@
     <link rel="stylesheet" href="audio-finishing.css" />
     <link rel="stylesheet" href="effects.css" />
     <link rel="stylesheet" href="raw.css" />
+    <link rel="stylesheet" href="ergonomics.css" />
   </head>
   <body>
     <div class="app-shell">
@@ -84,6 +85,10 @@
             <button data-command="link">Link / unlink <kbd>Ctrl+L</kbd></button>
             <button data-command="syncSound">Sync picture to sound…</button>
             <button data-command="enable">Enable / disable clip <kbd>Shift+E</kbd></button>
+            <button data-command="matchFrame">Match frame <kbd>F</kbd></button>
+            <button data-command="reverseMatchFrame">Reverse match frame <kbd>Shift+F</kbd></button>
+            <button data-command="trimMode">Trim mode <kbd>T</kbd></button>
+            <button data-command="transitionDefaults">Default transitions…</button>
             <button data-command="nest">Nest…</button>
             <button data-command="unnest">Unnest / Decompose in place</button>
             <button data-command="createMulticam">Create multicam clip…</button>
@@ -119,9 +124,9 @@
             </button>
           </div>
           <div class="library-tabs">
-            <button class="active" data-library="media">Media</button
-            ><button data-library="effects">Effects</button
-            ><button data-library="titles">Titles</button><button data-library="captions">Captions</button>
+            <button class="active" data-library="media" title="Media">Media</button
+            ><button data-library="effects" title="Effects">Effects</button
+            ><button data-library="titles" title="Titles">Titles</button><button data-library="captions" title="Captions">Captions</button><button data-library="markers" title="Markers">Markers</button>
           </div>
           <div class="pool-tools"><select id="bin-filter" aria-label="Media bin"><option value="">All bins</option></select><input id="media-search" type="search" placeholder="Search media" aria-label="Search media" /><select id="media-filter" aria-label="Filter media"><option value="all">All media</option><option value="video">Video</option><option value="audio">Audio</option><option value="offline">Offline</option></select><button id="media-view" type="button" aria-pressed="false" title="Show media as a sortable list">List</button><button id="proxy-queue" type="button" title="Edit proxies building in the background" hidden>Proxies</button></div><div class="library-body" id="library-body"></div>
           <div class="library-footer">
@@ -242,6 +247,9 @@
             ><button id="ripple-toggle" title="Ripple trim (R)">Ripple</button
             ><button id="linked-toggle" class="active" aria-pressed="true" title="Linked selection: linked picture and sound select, move and trim together (Ctrl/Cmd+Shift+L)">Linked</button
             ><span class="tool-sep"></span
+            ><button id="wave-log" aria-pressed="false" title="Draw waveforms in decibels (a log scale): quiet dialogue stays visible">dB</button
+            ><select id="wave-zoom" aria-label="Waveform height" title="Waveform vertical zoom (drawing only; the sound is unchanged)"><option value="1">×1</option><option value="2">×2</option><option value="4">×4</option><option value="8">×8</option><option value="16">×16</option></select
+            ><span class="tool-sep"></span
             ><button id="zoom-out" title="Zoom out (−)">−</button
             ><span id="zoom-label">—</span
             ><button id="zoom-in" title="Zoom in (=)">+</button
@@ -295,6 +303,7 @@
     <input type="file" id="folder-relink-input" webkitdirectory multiple hidden />
     <input type="file" id="resolve-input" accept=".drp" hidden />
     <script src="splice-auth.js"></script>
+    <script src="friendly-errors.js"></script>
     <script src="media-store.js"></script>
     <script src="lut.js"></script>
     <script src="color-grade.js"></script>
@@ -314,6 +323,8 @@
     <script src="inspector.js"></script>
     <script src="effects-ui.js"></script>
     <script src="source_monitor.js"></script>
+    <script src="match-frame.js"></script>
+    <script src="markers.js"></script>
     <script src="studio-dialogs.js"></script>
     <script src="export-presets.js"></script>
     <script src="recovery.js"></script>
@@ -324,6 +335,8 @@
     <script src="audio-automation.js"></script>
     <script src="audio-sync.js"></script>
     <script src="workspace.js"></script>
+    <script src="trim-mode.js"></script>
+    <script src="engine-status.js"></script>
     <script src="media-link.js"></script>
     <script src="ingest.js"></script>
     <script src="interchange-dialogs.js"></script>

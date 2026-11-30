@@ -82,9 +82,28 @@ def _report(plan, mode, extra=()):
             cut.report.add('AAF', f'Linked AAF: {shown} {"is not a" if len(others) == 1 else "are not"} readable WAV '
                                   'file(s) on this machine; Pro Tools links WAV/AIFF sound only, so export a consolidated '
                                   'AAF for camera files.')
+    markers = _marker_loss(cut)
+    if markers:
+        cut.report.add('AAF', markers)
     for line in extra:
         cut.report.add('AAF', line)
     return headers
+
+
+def _marker_loss(cut):
+    """The markers of this cut, by count and name: Splice writes no AAF markers (DescriptiveMarker
+    in an EventMobSlot), so the report names what the mixer will not see."""
+    sequence = list(cut.markers)
+    clip = [marker for event in cut.events for marker in event.markers]
+    if not sequence and not clip:
+        return ''
+    parts = [f'{len(sequence)} sequence marker{"" if len(sequence) == 1 else "s"}'] if sequence else []
+    if clip:
+        parts.append(f'{len(clip)} clip marker{"" if len(clip) == 1 else "s"}')
+    names = [marker.name for marker in [*sequence, *clip]]
+    shown = ', '.join(f'"{name[:60]}"' for name in names[:8]) + (f' and {len(names) - 8} more' if len(names) > 8 else '')
+    return (f'Markers: {" and ".join(parts)} ({shown}) {"is" if len(names) == 1 else "are"} not in the AAF. '
+            'Send an EDL (locators) or FCP 7 XML with it to pass them on.')
 
 
 def linked(project, options, cut=None):

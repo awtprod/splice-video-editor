@@ -361,10 +361,11 @@ window.SpliceNested = (() => {
       }).join('') +
       `</nav>` +
       `<span class="nested-depth-pill">Depth ${stack.length}/${MAX_NEST_DEPTH}</span>`;
-    bar.querySelector('#nested-back-btn').onclick = () => exit();
+    const tell = action => () => { try { action(); } catch (error) { window.SpliceWorkspace?.notify?.(error.message); } };
+    bar.querySelector('#nested-back-btn').onclick = tell(() => exit());
     bar.querySelectorAll('[data-nest-depth]').forEach(btn => {
       const d = Number(btn.dataset.nestDepth);
-      if (d < stack.length) btn.onclick = () => goToDepth(d);
+      if (d < stack.length) btn.onclick = tell(() => goToDepth(d));
     });
   }
 
@@ -373,6 +374,7 @@ window.SpliceNested = (() => {
     const state = editor.get();
     const item = state.project.media.find(m => m.id === mediaId);
     if (!isNativeNested(item)) throw new Error('This media item is not an editable nested sequence.');
+    if (editor.editBlocked?.()) throw new Error(editor.editBlocked());
     if (stack.length >= MAX_NEST_DEPTH) throw new Error(`Maximum nesting depth is ${MAX_NEST_DEPTH} levels.`);
     if (stack.some(f => f.seqId === item.nestedSequence)) throw new Error('Circular nested sequence reference.');
 
@@ -399,6 +401,8 @@ window.SpliceNested = (() => {
   function exitOne() {
     if (!stack.length) return false;
     const editor = window.Editor;
+    // Leaving writes the nest back into the outer sequence: not while edits are refused.
+    if (editor.editBlocked?.()) throw new Error(editor.editBlocked());
     const frame = stack.pop();
     const childNow = structuredClone(editor.get().project);
     const wasDirty = frame.dirty || editor.get().revision !== frame.childRevision;

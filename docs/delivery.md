@@ -6,6 +6,10 @@ Export renders from the original media (never from proxies), with the grade, aud
 
 Open **↗ Export video**. Choose a preset or set the format yourself, review the frame-size and colour notices, then **Render** now or **add the job to the render queue**. Presets can be saved, imported and exported (up to 200 of your own).
 
+**Range:** the whole sequence, or **In to Out**. In to Out opens on the timeline In and Out marks when they are set. Type **In** and **Out** as sequence timecode; both frames are included, as with the timeline marks. A short entry replaces digits from the right (`1000` is mm:10:00), and `+` or `−` moves from the value. An Out before the In, or past the end of the sequence, is refused with a message, and the duration is shown under the fields. **Use timeline In/Out** puts the marks back.
+
+**When a render fails**, the message says what happened and what to do (a full disk, a missing or damaged source, a format the installed FFmpeg cannot write, …). FFmpeg's own words are behind **Details**; see [Editing](editing.md#error-messages).
+
 ### Built-in presets
 
 | Preset | Container and picture | Colour and audio |

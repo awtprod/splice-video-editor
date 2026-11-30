@@ -383,7 +383,7 @@ def _run_ffmpeg(command, cancelled=None, heartbeat=None):
         for reader in readers:
             reader.join(timeout=5)
         if process.returncode:
-            raise ValueError('FFmpeg render failed: ' + ''.join(errors)[-1500:])
+            raise ValueError(splice_platform.failure_message('FFmpeg render', process.returncode, errors))
         if heartbeat:
             heartbeat()
         return ''.join(errors)
@@ -4078,7 +4078,7 @@ class _Window:
         code = self.process.wait()
         self._close(5)
         if code:
-            raise ValueError('FFmpeg render failed: ' + ''.join(self.errors)[-1500:])
+            raise ValueError(splice_platform.failure_message('FFmpeg render', code, self.errors))
         if self.read_error is not None:
             raise ValueError(f'Could not read the picture window: {self.read_error}') from self.read_error
         if self.received != self.expected:
@@ -4288,9 +4288,9 @@ def _pump_windows(project, picture, first, stop, total_frames, fps, width, heigh
         if state['error'] is not None and encoder_code is None:
             failure = state['error']
         elif encoder_code:
-            message = 'FFmpeg encoder failed: ' + ''.join(errors)[-1500:]
+            message = splice_platform.failure_message('FFmpeg encoder', encoder_code, errors)
             if spec['hardware']:
-                raise HardwareEncoderFailed(''.join(errors)[-300:].strip() or f'exit code {encoder_code}')
+                raise HardwareEncoderFailed(''.join(errors)[-300:].strip() or splice_platform.exit_reason(encoder_code))
             raise ValueError(message)
         elif state['error'] is not None:
             failure = state['error']
@@ -4298,7 +4298,7 @@ def _pump_windows(project, picture, first, stop, total_frames, fps, width, heigh
             raise ValueError('FFmpeg encoder exited before the final picture window')
         if failure is not None:
             if isinstance(failure, (BrokenPipeError, OSError)) and not isinstance(failure, (InterruptedError, TimeoutError)):
-                raise ValueError('FFmpeg encoder stopped: ' + ''.join(errors)[-1500:])
+                raise ValueError(splice_platform.failure_message('FFmpeg encoder', encoder.poll(), errors))
             raise failure
     finally:
         state['stop'] = True

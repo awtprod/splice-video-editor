@@ -163,5 +163,17 @@ window.SpliceAuth = (() => {
     };
     if (document.body) show(); else document.addEventListener('DOMContentLoaded', show);
   }
-  return {ready: !!token, sign, unsign, signature};
+  // The engine check (engine-status.js): does the server answering here hold the engine key this
+  // launch gave the page? It answers a fresh nonce with an HMAC by that key, which the page never
+  // sends, so another program listening on the port cannot pass. (A tab from before engine keys
+  // existed has none: it accepts any {"ok": true} from a server that took its secret.)
+  const engineKey = typeof session?.engineKey === 'string' ? session.engineKey : '';
+  async function provesEngine(nonce, proof) {
+    if (!engineKey) return true;
+    if (typeof proof !== 'string' || !crypto.subtle) return false;
+    const key = await crypto.subtle.importKey('raw', encoder.encode(engineKey), {name: 'HMAC', hash: 'SHA-256'}, false, ['sign']);
+    const expected = base64url(new Uint8Array(await crypto.subtle.sign('HMAC', key, encoder.encode('splice-ping\n' + nonce))));
+    return expected.length === proof.length && expected === proof;
+  }
+  return {ready: !!token, sign, unsign, signature, provesEngine};
 })();

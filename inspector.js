@@ -4,6 +4,18 @@
   const number = (value, fallback) => Number.isFinite(Number(value)) ? Number(value) : fallback;
   const label = (title, key, value, min, max, step = 1, suffix = '', group = '') =>
     `<label class="splice-control"><span>${title}<output data-value="${key}">${value}${suffix}</output></span><input aria-label="${title}" type="range" data-field="${key}" data-group="${group}" min="${min}" max="${max}" step="${step}" value="${value}"></label>`;
+  // The incoming transition's length (typed as frames or timecode) and where it sits on the cut.
+  const transitionTiming = (clip, editor, fps) => {
+    if (!clip.transition || clip.transition === 'none') return '';
+    const length = Math.min(7200, Math.max(1 / fps, Number(clip.transitionDuration) || .5));
+    const frames = Math.round(length * fps), align = editor.transitionAlign(clip);
+    const choices = [['center', 'Center on cut'], ['start', 'Start at cut'], ['end', 'End at cut'], ...(align === 'custom' ? [['custom', 'Custom']] : [])];
+    return `<label class="splice-number"><span>Length</span><input type="text" data-transition-length aria-label="Transition length (frames or timecode)" ` +
+      `title="Type frames (12) or timecode (00:00:00:12). ${frames} frame${frames === 1 ? '' : 's'}." value="${editor.formatTimecode(frames / fps, fps, false)}"></label>` +
+      `<p class="splice-handle transition-frames">${frames} frame${frames === 1 ? '' : 's'}</p>` +
+      `<label class="splice-number"><span>Alignment</span><select data-transition-align aria-label="Transition alignment">` +
+      choices.map(([value, label]) => `<option value="${value}"${value === align ? ' selected' : ''}>${label}</option>`).join('') + '</select></label>';
+  };
   const field = (title, key, value, min, max, step = .04, group = '') =>
     `<label class="splice-number"><span>${title}</span><input aria-label="${title}" type="number" data-field="${key}" data-group="${group}" min="${min}" max="${max}" step="${step}" value="${value}"></label>`;
   const section = (title, body) => `<section class="splice-section"><h3>${title}</h3>${body}</section>`;
@@ -116,7 +128,7 @@
         window.SpliceScopes.markup());
       html += section('Incoming transition',
         `<label class="splice-number"><span>Style</span><select aria-label="Transition style" data-field="transition">${clip.transition==='native'?option('native','Imported: '+(clip.transitionMatchName||'Premiere effect'),'native'):''}${option('none','Cut',clip.transition || 'none')}${option('dissolve','Cross dissolve',clip.transition || 'none')}${option('fade','Fade through black',clip.transition || 'none')}${option('wipe','Wipe left to right',clip.transition || 'none')}</select></label>` +
-        field('Length', 'transitionDuration', number(clip.transitionDuration, .5).toFixed(2), 1/fps, 7200, 1/fps) +
+        transitionTiming(clip, editor, fps) +
         (['dissolve','wipe'].includes(clip.transition) && !previousMedia?.still ? `<p class="splice-handle ${handle+1e-6 < number(clip.transitionDuration,.5)-number(clip.transitionBefore,0) ? 'splice-handle-warn' : ''}">Outgoing source handle: ${handle.toFixed(2)} s. ${previous ? '' : 'Place a video clip directly before this one.'}</p>` : '') +
         (clip.transition!=='none' && clip.transition!=='native' && number(clip.transitionDuration,.5)>clip.duration+number(clip.transitionBefore,0)+1e-6 ?
           `<p class="splice-handle">The available shot limits playback to ${(clip.duration+number(clip.transitionBefore,0)).toFixed(2)} s.</p>` : ''));
@@ -154,7 +166,7 @@
     if (clip.type === 'audio') {
       html += section('Incoming transition',
         `<label class="splice-number"><span>Style</span><select aria-label="Audio transition style" data-field="transition">${clip.transition==='native'?option('native','Imported: '+(clip.transitionMatchName||'Premiere effect'),'native'):''}${option('none','Cut',clip.transition || 'none')}${option('dissolve','Crossfade',clip.transition || 'none')}${option('fade','Dip (out, then in)',clip.transition || 'none')}</select></label>` +
-        field('Length','transitionDuration',number(clip.transitionDuration,.5).toFixed(2),1/fps,7200,1/fps));
+        transitionTiming(clip, editor, fps));
     }
     if (['video','audio','title'].includes(clip.type)) {
       const available=clip.type==='audio' ? ['volume'] : clip.type==='title' ? ['opacity'] :
@@ -213,13 +225,29 @@
     }
     for(const key of ['scale','x','y','rotation','opacity','volume',...gradeKeys])
       if(clip.keyframes?.[key]?.length) element.querySelector(`[data-field="${key}"]:not([data-group="trackMix"])`)?.setAttribute('disabled','');
-    if(clip.transition==='native') element.querySelector('[data-field="transitionDuration"]')?.setAttribute('disabled','');
+    if(clip.transition==='native'||locked) for(const input of element.querySelectorAll('[data-transition-length],[data-transition-align]')) input.disabled=true;
     if(locked) for(const input of element.querySelectorAll('[data-field]:not([data-group="trackMix"]),[data-key-add],[data-key-delete],[data-key-property],.splice-key-value,[data-action="import-lut"],[data-action="remove-lut"],[data-action="unnest-clip"],[data-action="mc-angle"],[data-action="mc-flatten"],[data-action="remove-subclip-limits"],[data-grade-tools] input,[data-grade-tools] select,[data-grade-tools] button:not([data-grade-action="copy"]):not([data-grade-action="cube"]):not([data-curve-tab])')) input.disabled=true;
     document.querySelector('#monitor-frame')?.classList.toggle('show-safe-area', showSafeArea);
     element.querySelector('[data-safe-area]')?.addEventListener('change',event=>{
       showSafeArea=event.target.checked;
       document.querySelector('#monitor-frame')?.classList.toggle('show-safe-area',showSafeArea);
     });
+    // Transition length (frames or timecode) and alignment.
+    const timing = patch => {
+      const active = editor.get().selected;
+      if (!active || active.id !== clip.id) return;
+      try { editor.setTransitionTiming(active.id, patch); }
+      catch (error) { window.alert(error.message || 'This transition cannot be changed.'); }
+      render(editor.get(), element, editor);
+    };
+    element.querySelector('[data-transition-length]')?.addEventListener('change', event => {
+      let seconds;
+      try { seconds = editor.parseDuration(event.target.value); }
+      catch (error) { window.alert(error.message); render(editor.get(), element, editor); return; }
+      timing({duration: seconds});
+    });
+    element.querySelector('[data-transition-length]')?.addEventListener('keydown', event => { if (event.key === 'Enter') event.target.blur(); });
+    element.querySelector('[data-transition-align]')?.addEventListener('change', event => { if (event.target.value !== 'custom') timing({align: event.target.value}); });
     for (const input of element.querySelectorAll('[data-field]')) {
       input.addEventListener('input', () => {
         const output = input.closest("label")?.querySelector("output");

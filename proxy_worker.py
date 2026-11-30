@@ -133,7 +133,7 @@ def _run_ffmpeg(command):
     code = process.wait()
     reader.join(5)
     if code:
-        message = errors.decode(errors='replace').strip()[-400:] or f'FFmpeg exited with code {code}'
+        message = splice_platform.failure_message('FFmpeg', code, errors.decode(errors='replace'), 400)
         _say('error ' + message)
         return 1
     _say('done')

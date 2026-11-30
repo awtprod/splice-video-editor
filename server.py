@@ -62,7 +62,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit, parse_qs, quote
 
-from premiere import open_project, save_project
+from premiere import clip_marker_count, open_project, save_project
 
 ROOT = Path(__file__).resolve().parent
 from premiere import MEDIA_ROOT
@@ -126,11 +126,12 @@ def sign_media_url(secret, url, ttl=None, now=None):
     return f"{url}{'&' if '?' in url else '?'}splice-exp={expires}&splice-sig={media_signature(secret, path, expires)}"
 
 
-def launch_page(secret, nonce):
+def launch_page(secret, nonce, engine_key=''):
     """The launch link's response: it stores the page secret in this tab's sessionStorage and
     opens the app. No other response contains the secret. Its one inline script runs by ``nonce``
-    (its Content-Security-Policy allows no other script)."""
-    data = json.dumps({'token': secret, 'mediaTtl': MEDIA_URL_TTL}).replace('<', '\\u003c')
+    (its Content-Security-Policy allows no other script). ``engine_key`` is the key this server
+    proves itself with to /api/ping (engine-status.js): the page keeps it and never sends it."""
+    data = json.dumps({'token': secret, 'mediaTtl': MEDIA_URL_TTL, **({'engineKey': engine_key} if engine_key else {})}).replace('<', '\\u003c')
     return ('<!doctype html><meta charset="utf-8"><title>Splice</title>'
             '<script nonce="' + nonce + '">(function(){var d=' + data + ';'
             'try{sessionStorage.setItem("splice-session",JSON.stringify(d))}catch(e){}location.replace("/")})()</script>'
@@ -197,6 +198,24 @@ def _json_body(body):
     if not isinstance(payload, dict):
         raise ValueError('Expected a JSON object')
     return payload
+
+
+def engine_proof(key, nonce):
+    """HMAC-SHA256 of the page's ping nonce by this launch's engine key, base64url."""
+    digest = hmac.new(key.encode(), b'splice-ping\n' + nonce.encode(), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(digest).rstrip(b'=').decode()
+
+
+@get('/api/ping')
+def ping(handler, query):
+    """The page's check that its engine is still the one it opened from (engine-status.js). Only
+    this server passes: it answers the page's nonce with an HMAC by the engine key it gave that
+    page when it opened, which the page never sends, so another program on the port cannot forge it.
+    A stopped server does not answer, and a restarted one refuses the old page secret (403)."""
+    nonce = query.get('nonce', [''])[0]
+    if not re.fullmatch(r'[A-Za-z0-9_-]{16,64}', nonce):
+        raise ValueError('Expected a ping nonce')
+    handler._json(200, {'ok': True, 'proof': engine_proof(handler.server.engine_key, nonce)})
 
 
 @get('/api/media/info')
@@ -576,14 +595,18 @@ def queue_reveal(handler, body):
 def premiere_sequence(handler, body):
     payload = _json_body(body)
     original = save_project(payload['project'])
-    handler._json(200, {'project': open_project(original, payload['index'])})
+    handler._json(200, {'project': open_project(original, payload['index']),
+                        'lostClipMarkers': clip_marker_count(payload['project'])})
 
 
 @post('/api/premiere/save')
 def premiere_save(handler, body):
-    data = save_project(_json_body(body)['project'])
+    project = _json_body(body)['project']
+    data = save_project(project)
     handler.send_response(200)
     handler.send_header('Content-Type', 'application/octet-stream')
+    # A Premiere project has no clip markers: how many this save dropped.
+    handler.send_header('X-Splice-Lost-Clip-Markers', str(clip_marker_count(project)))
     handler.send_header('Content-Disposition', 'attachment; filename="project.prproj"')
     handler.send_header('Content-Length', str(len(data)))
     handler.send_header('Cache-Control', 'no-store')
@@ -872,7 +895,8 @@ class Handler(BaseHTTPRequestHandler):
                 cookie = [('Set-Cookie', server.cookie())]
                 nonce = secrets.token_urlsafe(18)
                 self._policy = launch_policy(nonce)
-                self._reply(200, launch_page(server.page_token, nonce), 'text/html; charset=utf-8', cookie + page_headers)
+                self._reply(200, launch_page(server.page_token, nonce, server.engine_key), 'text/html; charset=utf-8',
+                            cookie + page_headers)
             elif self._session() and self._same_site_fetch():
                 # The printed link opened again in the browser that used it.
                 self._reply(303, b'', 'text/plain', [('Location', '/')] + page_headers)
@@ -997,6 +1021,8 @@ class StudioServer(ThreadingHTTPServer):
         # this server served; the page token proves a fetch was made by it.
         self.session = secrets.token_urlsafe(32)
         self.page_token = secrets.token_urlsafe(32)
+        # Proves this server to its page's engine check (/api/ping); never sent by the page.
+        self.engine_key = secrets.token_urlsafe(32)
         self.launch_token = launch_token
         self._launch_claimed = False
         self._launch_lock = threading.Lock()

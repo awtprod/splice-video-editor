@@ -190,7 +190,7 @@ class _Stream:
         if self.cancelled and self.cancelled.is_set():
             raise InterruptedError('Export cancelled')
         if code:
-            raise ValueError('FFmpeg limiter pass failed: ' + ''.join(self.errors)[-1500:])
+            raise ValueError(splice_platform.failure_message('FFmpeg limiter pass', code, self.errors))
 
     def close(self):
         self.done.set()

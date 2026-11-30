@@ -311,7 +311,7 @@
             `<option value="half" ${settings.debayer === 'half' ? 'selected' : ''}>Half</option>` +
             `<option value="quarter" ${settings.debayer === 'quarter' ? 'selected' : ''}>Quarter</option>` +
           `</select></label>` +
-        `<p class="${statusClass}" data-raw-status aria-live="polite">${esc(statusText)}</p>` +
+        `<div class="${statusClass}" data-raw-status aria-live="polite"${job?.error ? ` data-error="${esc(job.error)}"` : ''}>${job?.error ? SpliceErrors.node(job.error, 'raw').outerHTML : esc(statusText)}</div>` +
         `<div class="raw-actions">` +
           `<button type="button" data-raw-action="reset">Reset to Camera Metadata</button>` +
           `<button type="button" data-raw-action="open-decoders">RAW Decoders…</button>` +
@@ -339,8 +339,14 @@
       const source = editor.resolveClipMedia ? editor.resolveClipMedia(active, state.project).item
         : state.project.media.find(item => item.id === active.mediaId);
       const job = source && window.SpliceMedia?.rawPreviewStatus?.(source, active.rawSettings);
-      const text = previewStatus(job);
-      if (status.textContent !== text) status.textContent = text;
+      if (job?.error) {
+        // The plain message, with the decoder's own text behind Details.
+        if (status.dataset.error !== job.error) { SpliceErrors.show(status, job.error, 'raw'); status.dataset.error = job.error; }
+      } else {
+        const text = previewStatus(job);
+        delete status.dataset.error;
+        if (status.textContent !== text) status.textContent = text;
+      }
       status.className = job?.error ? 'raw-pending raw-error' : 'raw-pending';
     };
     window.addEventListener('splice-raw-preview', follow);
@@ -448,7 +454,7 @@
       const file = proxyInput.files?.[0];
       if (!file) return;
       const status = panel.querySelector('[data-raw-status]');
-      if (status) { status.className = 'raw-pending'; status.textContent = 'Attaching proxy…'; }
+      if (status) { status.className = 'raw-pending'; delete status.dataset.error; status.textContent = 'Attaching proxy…'; }
       try {
         const imported = await window.SpliceMedia.importFile(file);
         // The RAW original stays the clip's source: the attached file only stands in for its
@@ -463,7 +469,7 @@
         editor.refreshMedia?.();
         rerender();
       } catch (error) {
-        if (status) { status.className = 'raw-pending raw-error'; status.textContent = error.message || 'Could not attach proxy.'; }
+        if (status) { status.className = 'raw-pending raw-error'; delete status.dataset.error; SpliceErrors.show(status, error, 'raw'); }
       }
     });
 
