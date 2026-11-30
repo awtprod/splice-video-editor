@@ -29,6 +29,11 @@ from .timecode import frames_timecode, rate_text, snap_rate
 
 FORMAT = 'OTIO'
 MAX_OTIO_BYTES = 30 * 1024 * 1024
+#: Splice marker colour -> OTIO's, and OTIO's -> Splice's (PINK, MAGENTA and BLACK have no Splice twin)
+TO_OTIO = {'green': 'GREEN', 'red': 'RED', 'purple': 'PURPLE', 'orange': 'ORANGE', 'yellow': 'YELLOW', 'white': 'WHITE',
+           'blue': 'BLUE', 'cyan': 'CYAN'}
+FROM_OTIO = {'GREEN': 'green', 'RED': 'red', 'PURPLE': 'purple', 'ORANGE': 'orange', 'YELLOW': 'yellow', 'WHITE': 'white',
+             'BLUE': 'blue', 'CYAN': 'cyan', 'PINK': 'red', 'MAGENTA': 'purple', 'BLACK': 'white'}
 #: OTIO's own marker colours; anything else is written as RED
 MARKER_COLORS = ('PINK', 'RED', 'ORANGE', 'YELLOW', 'GREEN', 'CYAN', 'BLUE', 'PURPLE', 'MAGENTA', 'BLACK', 'WHITE')
 #: field order of each schema as OpenTimelineIO 0.18 writes it
@@ -153,9 +158,18 @@ class _Writer:
         if lost and not sound_copy:
             self.note(event, '; '.join(lost) + ': kept only in metadata.splice; Premiere Pro and Resolve do not apply it, '
                              'so set it again there (FCPXML and FCP 7 XML carry it).')
+        # Clip markers, in the clip's source time (the space of its source_range).
+        clip_markers = [] if event.kind == 'title' or sound_copy else [
+            self.marker(m, (event.source.start + m.source) * (event.source.rate or self.rate), event.source.rate or self.rate)
+            for m in event.markers]
         return _object('Clip.2', metadata=_json_safe({'splice': metadata}), name=name, source_range=source_range,
-                       effects=effects, markers=[], enabled=event.enabled, color=None,
+                       effects=effects, markers=clip_markers, enabled=event.enabled, color=None,
                        media_references={'DEFAULT_MEDIA': reference}, active_media_reference_key='DEFAULT_MEDIA')
+
+    def marker(self, marker, start, rate):
+        """A Marker.2 at ``start`` (frames at ``rate``); its duration is sequence frames."""
+        return _object('Marker.2', metadata={}, name=marker.name, color=TO_OTIO.get(marker.color, 'RED'),
+                       marked_range=time_range(start, Fraction(marker.duration) / self.rate * rate, rate), comment=marker.note)
 
     def transition(self, event):
         tr = event.transition
@@ -188,9 +202,9 @@ class _Writer:
             embedded = [e for e in cut.events if e.kind == 'video' and e.track == track and e.embedded_audio]
             if embedded:
                 tracks.append(self.track(f'V{track} sound', 'Audio', embedded, sound_copy=True))
-        markers = [_object('Marker.2', metadata={}, name=m.name,
-                           color=m.color.upper() if m.color.upper() in MARKER_COLORS else 'RED',
-                           marked_range=time_range(m.frame, m.duration, self.rate), comment='') for m in cut.markers]
+        markers = [self.marker(m, m.frame, self.rate) for m in cut.markers]
+        if cut.markers or any(e.markers for e in cut.events):
+            cut.report.add(FORMAT, 'Markers keep their name, colour, note (the comment) and duration; clip markers stay on their clips.')
         metadata = {'splice': {'width': cut.width, 'height': cut.height, 'rate': rate_text(self.rate),
                                'dropFrame': cut.drop, 'startTimecode': frames_timecode(cut.tc_start, self.rate, cut.drop)}}
         stack = _object('Stack.1', metadata={}, name=cut.name, source_range=None, effects=[], markers=markers, enabled=True,
@@ -257,6 +271,24 @@ def _range(value, what):
     if not isinstance(value, dict):
         raise ValueError(f'{what} is missing')
     return _seconds(value.get('start_time'), what), _seconds(value.get('duration'), what)
+
+
+def _read_marker(marker, origin, warnings):
+    """{'time', 'name', 'note', 'color', 'duration'} from a Marker; ``origin`` is subtracted from
+    its start (a clip marker's media start), so the time is seconds of that media (or the sequence)."""
+    try:
+        at, length = _range(_dict(marker).get('marked_range'), 'marker')
+    except (ValueError, AttributeError):
+        warnings.append('A marker with an unreadable range was skipped.')
+        return None
+    found = {'time': float(at - origin), 'name': str(marker.get('name') or 'Marker')[:500]}
+    if isinstance(marker.get('comment'), str) and marker['comment'].strip():
+        found['note'] = marker['comment'][:4000]
+    if FROM_OTIO.get(str(marker.get('color') or '').upper()):
+        found['color'] = FROM_OTIO[str(marker['color']).upper()]
+    if length > 0:
+        found['duration'] = float(length)
+    return found
 
 
 def _size(value, default) -> int:
@@ -395,6 +427,10 @@ def read(data: bytes, budget=None) -> dict:
             for key in ('volume', 'opacity', 'fadeIn', 'fadeOut', 'transform', 'linkGroup'):
                 if key in meta:
                     clip[key] = meta[key]
+            if clip.get('kind') in ('video', 'audio'):
+                found = [m for m in (_read_marker(marker, origin, warnings) for marker in _list(item.get('markers'))[:1000]) if m]
+                if found:
+                    clip['markers'] = found
             if isinstance(meta.get('keyframes'), dict):
                 clip['keyframes'] = meta['keyframes']
             if pending is not None:
@@ -411,11 +447,9 @@ def read(data: bytes, budget=None) -> dict:
             clips.append(clip)
             cursor += duration
     for marker in _list(stack.get('markers')):
-        try:
-            at, _length = _range(_dict(marker).get('marked_range'), 'marker')
-            markers.append({'time': float(at), 'name': str(marker.get('name') or 'Marker')})
-        except (ValueError, AttributeError):
-            warnings.append('A marker with an unreadable range was skipped.')
+        found = _read_marker(marker, Fraction(0), warnings)
+        if found:
+            markers.append(found)
     width, height = _size(splice.get('width'), 1920), _size(splice.get('height'), 1080)
     start_frames = round(_start) if isinstance(_start, (int, float, Fraction)) and _start >= 0 else None
     return build_project(str(document.get('name') or 'Imported OTIO'), rate, width, height, list(media.values()),

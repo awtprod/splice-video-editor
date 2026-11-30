@@ -1,0 +1,30 @@
+[package]
+name = "splice-render"
+description = "GPU conversion of decoded frames to 16-bit float linear light, and presentation."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+splice-media.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+bytemuck.workspace = true
+half.workspace = true
+serde.workspace = true
+log.workspace = true
+font8x8 = { version = "0.3", default-features = false, features = ["unicode"] }
+
+[features]
+# Zero-copy import of VAAPI frames as DMA-BUF textures (Linux, Vulkan). Off by default: the
+# imported image is not acquired from the foreign queue family (see src/dmabuf.rs).
+zero-copy = []
+
+[dev-dependencies]
+splice-testmedia.workspace = true
+
+[lints]
+workspace = true

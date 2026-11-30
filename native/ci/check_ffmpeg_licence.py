@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Independent check that FFmpeg library files are one LGPL build without GPL or non-free parts.
+
+This is the second guard beside splice-media's runtime check (tests/licence.rs). It does not
+go through Splice's code: it reads the library files themselves. Every FFmpeg library embeds
+"lib<name> license: <licence>" and its configure line, so the check is:
+
+* each of the required libraries is present;
+* each one's licence string contains "LGPL";
+* no library contains "--enable-gpl" or "--enable-nonfree" (they only occur in the configure
+  line);
+* all libraries carry the same configure line (a mixed set from two builds fails).
+
+Usage:
+  check_ffmpeg_licence.py DIR_OR_FILE...            scan library files
+  check_ffmpeg_licence.py --binary EXE [DIR...]     on Linux, scan the FFmpeg libraries EXE
+                                                    actually resolves (ldd), plus any DIRs
+  check_ffmpeg_licence.py --self-test               check the checker on synthetic files
+
+Exit status 0 when clean, 1 with a list of violations otherwise.
+"""
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+LIBS = ("avcodec", "avformat", "avutil", "swscale", "swresample")
+OPTIONAL = ("avfilter", "avdevice", "postproc")
+NAME = re.compile(r"^(?:lib)?(%s)(?:[-.][0-9][0-9.]*)?(?:\.so(?:\.[0-9]+)*|\.dll|\.dylib)$" % "|".join(LIBS + OPTIONAL))
+CONFIG = re.compile(rb"--prefix=[^\x00]*")
+
+
+def library_name(path):
+    m = NAME.match(os.path.basename(path))
+    return m.group(1) if m else None
+
+
+def find_libraries(paths):
+    found = {}
+    for p in paths:
+        if os.path.isdir(p):
+            for root, _, files in os.walk(p):
+                for f in sorted(files):
+                    full = os.path.join(root, f)
+                    if library_name(f) and not os.path.islink(full):
+                        found.setdefault(os.path.realpath(full), library_name(f))
+        elif library_name(p):
+            found.setdefault(os.path.realpath(p), library_name(p))
+    return found
+
+
+def ldd_libraries(binary):
+    out = subprocess.run(["ldd", binary], capture_output=True, text=True, check=True).stdout
+    found = {}
+    for line in out.splitlines():
+        m = re.search(r"=>\s*(\S+)", line)
+        if m and library_name(os.path.basename(m.group(1))):
+            path = os.path.realpath(m.group(1))
+            found[path] = library_name(os.path.basename(m.group(1)))
+        elif "not found" in line and library_name(line.split()[0]):
+            raise SystemExit(f"{binary}: {line.strip()}")
+    return found
+
+
+def check(found, required=LIBS):
+    violations = []
+    present = set(found.values())
+    for lib in required:
+        if lib not in present:
+            violations.append(f"lib{lib} not found")
+    configs = {}
+    for path, lib in sorted(found.items()):
+        data = open(path, "rb").read()
+        m = re.search(rb"lib" + lib.encode() + rb" license: ([^\x00]*)", data)
+        licence = m.group(1).decode(errors="replace") if m else None
+        if licence is None:
+            violations.append(f"{path}: no licence string")
+        elif "LGPL" not in licence:
+            violations.append(f"{path}: licensed {licence!r}")
+        for flag in (b"--enable-gpl", b"--enable-nonfree"):
+            if flag in data:
+                violations.append(f"{path}: configured with {flag.decode()}")
+        c = CONFIG.search(data)
+        configs[path] = c.group(0) if c else None
+        print(f"{lib:12} {licence!r:32} {path}")
+    distinct = {c for c in configs.values()}
+    if len(distinct) > 1:
+        violations.append("the libraries come from different builds (configure lines differ): "
+                          + ", ".join(os.path.basename(p) for p in configs))
+    return violations
+
+
+def self_test():
+    def lib(d, name, licence, config):
+        with open(os.path.join(d, f"lib{name}.so.1"), "wb") as f:
+            f.write(b"\x00junk\x00lib" + name.encode() + b" license: " + licence + b"\x00" + config + b"\x00")
+
+    lgpl, gpl = b"LGPL version 3 or later", b"GPL version 2 or later"
+    cfg = b"--prefix=/x --enable-version3 --enable-shared"
+    with tempfile.TemporaryDirectory() as d:
+        for n in LIBS:
+            lib(d, n, lgpl, cfg)
+        assert check(find_libraries([d])) == [], "clean set"
+        lib(d, "avformat", gpl, b"--prefix=/usr --enable-gpl --enable-shared")
+        v = check(find_libraries([d]))
+        assert any("licensed" in m for m in v) and any("--enable-gpl" in m for m in v), v
+        assert any("different builds" in m for m in v), v
+        lib(d, "avformat", lgpl, cfg + b" --enable-nonfree")
+        assert any("--enable-nonfree" in m for m in check(find_libraries([d]))), "nonfree"
+        os.remove(os.path.join(d, "libswscale.so.1"))
+        lib(d, "avformat", lgpl, cfg)
+        assert check(find_libraries([d])) == ["libswscale not found"], "missing library"
+    for name, lib_ in [("avcodec-62.dll", "avcodec"), ("libavutil.so.60.26.103", "avutil"), ("swscale-9.dll", "swscale"),
+                       ("libavformat.dylib", "avformat"), ("libavcodec.a", None), ("avcodec.lib", None)]:
+        assert library_name(name) == lib_, name
+    print("self-test passed")
+
+
+def main(argv):
+    if argv == ["--self-test"]:
+        self_test()
+        return 0
+    found = {}
+    if argv[:1] == ["--binary"]:
+        found.update(ldd_libraries(argv[1]))
+        argv = argv[2:]
+    found.update(find_libraries(argv))
+    if not found:
+        print("no FFmpeg libraries found", file=sys.stderr)
+        return 1
+    violations = check(found)
+    for v in violations:
+        print(f"VIOLATION: {v}", file=sys.stderr)
+    return 1 if violations else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

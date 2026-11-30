@@ -52,7 +52,7 @@
                 pictureStream: editor.clipAudioStream(picture, item) ?? 0, soundStream: sound.audioStream ?? 0,
                 pictureSeconds: Math.min(180, Math.max(1, (Number(picture.in) || 0) + picture.duration*(Number(picture.speed) || 1)))};
             })})});
-        if (!response.ok) throw Error(await response.text());
+        if (!response.ok) throw await window.SpliceErrors.responseError(response, 'Sync by sound failed');
         const {results} = await response.json();
         // Best match per picture clip.
         const best = new Map();

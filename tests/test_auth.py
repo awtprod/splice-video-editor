@@ -313,6 +313,16 @@ class CookieAlone(unittest.TestCase):
                 self.assertNotIn('unsafe-eval', policy)
                 self.assertNotIn("script-src 'self' 'unsafe-inline'", policy)
 
+    def test_the_engine_proves_itself_with_a_key_the_page_never_sends(self):
+        launch = server.launch_page('S' * 43, 'n0nce', 'K' * 43)
+        self.assertIn(b'"engineKey": "' + b'K' * 43 + b'"', launch)
+        import base64, hashlib, hmac as _hmac
+        expected = base64.urlsafe_b64encode(_hmac.new(b'K' * 43, b'splice-ping\nabcdefghijklmnop', hashlib.sha256).digest()).rstrip(b'=').decode()
+        self.assertEqual(server.engine_proof('K' * 43, 'abcdefghijklmnop'), expected)
+        self.assertNotEqual(server.engine_proof('S' * 43, 'abcdefghijklmnop'), expected, 'the page secret is not the key')
+        status = (ROOT / 'engine-status.js').read_text(encoding='utf-8')
+        self.assertNotIn('engineKey', status, 'the page never sends the engine key')
+
     def test_the_launch_page_keeps_the_secret_in_session_storage_only(self):
         launch = server.launch_page('S' * 43, 'n0nce')
         self.assertIn(b'sessionStorage.setItem', launch)

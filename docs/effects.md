@@ -55,6 +55,7 @@ These are refused at load, during an edit and on paste, with the same message th
 
 - A speed ramp on a multicam clip ("Speed ramps on multicam clips are not supported. Flatten the multicam clip first.").
 - A speed ramp on a reversed clip ("Speed ramps play forward. Turn off Reverse to ramp this clip.").
+- A speed ramp on a J- or L-cut, where the clip's linked partner starts or ends at a different time. One ramp cannot keep both sides in sync there: the partner's extra head or tail would have to keep the old speed. The message says how to get the ramp: trim both sides to the same edges (a straight cut), ramp, then Alt+drag the sound edge back out; or unlink them (Ctrl/Cmd+L) to ramp the picture alone.
 - Stabilizing a nested or multicam clip (stabilize the clips inside it instead), a generated clip, or a camera RAW clip ("Splice cannot stabilize a camera RAW clip yet. Stabilize an exported copy of the clip instead.").
 - Keyframes for more than 8 masks, and more than 100 keyframes for one property.
 
