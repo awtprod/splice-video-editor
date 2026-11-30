@@ -193,7 +193,7 @@ impl App {
 
 impl Running {
     fn current_frame(&self) -> u64 {
-        self.shown.map(|s| s.0).unwrap_or(0)
+        self.wanted.or_else(|| self.shown.map(|s| s.0)).unwrap_or(0)
     }
 
     /// Shows frame `n` (paused).
@@ -393,7 +393,7 @@ impl ApplicationHandler for App {
                 r.seek(frame);
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                let current = r.shown.map(|s| s.0).unwrap_or(0);
+                let current = r.current_frame();
                 match event.logical_key.as_ref() {
                     Key::Named(NamedKey::Space) => {
                         let rate = if r.rate == 0.0 { 1.0 } else { 0.0 };
