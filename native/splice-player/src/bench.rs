@@ -151,6 +151,13 @@ struct Report {
     slots: u64,
     shown: u64,
     dropped: u64,
+    /// Slots dropped because a stream's frame was not decoded in time, and because the GPU
+    /// finished after the slot ended; the first few dropped slots.
+    dropped_not_ready: u64,
+    dropped_late: u64,
+    dropped_slots: Vec<u64>,
+    /// The untimed preparation before playback (pipelines, textures, first upload).
+    warm_up_ms: f64,
     late_frames: u64,
     slot_ms: Summary,
     decode_ms: f64,
@@ -193,8 +200,30 @@ fn realtime(
     for s in streams.iter_mut() {
         s.generation = s.ra.play(s.start, s.direction, 1);
     }
-    // Let the queues fill as a player would before starting.
+    // Let the queues fill as a player would before starting, and prepare as a player does when
+    // a clip is loaded: the first frames go up and are composited once, untimed, which
+    // compiles the pipelines for their pixel layouts and allocates the textures and staging
+    // buffers. (Without this the first two or three slots miss their deadline.)
     std::thread::sleep(Duration::from_millis(400));
+    let warm = Instant::now();
+    let mut warm_upload = Vec::new();
+    for st in streams.iter_mut() {
+        let n = st.due(0);
+        if let Some(f) = st.ra.wait(st.generation, n, Duration::from_secs(10)) {
+            st.prepared = e.upload(&f, &mut warm_upload);
+        }
+    }
+    {
+        let placed = layout(0, streams);
+        let layers: Vec<Layer<'_>> = placed
+            .iter()
+            .filter_map(|&(i, t, opacity)| streams[i].prepared.as_ref().map(|g| Layer { opacity, ..Layer::new(g, t) }))
+            .collect();
+        e.comp.compose(&e.gpu, &e.target, &layers)?;
+        e.present.present_offscreen(&e.gpu, &e.target)?;
+        e.gpu.wait();
+    }
+    let warm_up_ms = warm.elapsed().as_secs_f64() * 1e3;
     let cache0 = e.cache.stats();
     let up0 = e.up.counters();
     let pic0 = splice_media::picture_allocations();
@@ -202,9 +231,21 @@ fn realtime(
     let start = Instant::now();
     let slot_time = |slot: u64| start + Duration::from_secs_f64(slot as f64 / fps);
     let (mut shown, mut dropped, mut late) = (0u64, 0u64, 0u64);
+    let (mut not_ready, mut late_gpu, mut dropped_slots) = (0u64, 0u64, Vec::new());
     let mut slot_ms = Vec::new();
     let mut upload_ms = Vec::new();
-    for slot in 0..slots {
+    let mut next_slot = 0u64;
+    let mut skipped_slots = 0u64;
+    while next_slot < slots {
+        // The slot due now: when behind (a stall), skip to it as a player does; the slots
+        // skipped are dropped frames.
+        let slot = ((start.elapsed().as_secs_f64() * fps) as u64).max(next_slot);
+        if slot >= slots {
+            skipped_slots += slots - next_slot;
+            break;
+        }
+        skipped_slots += slot - next_slot;
+        next_slot = slot + 1;
         let due = slot_time(slot);
         let now = Instant::now();
         if now < due {
@@ -260,8 +301,17 @@ fn realtime(
             shown += 1;
         } else {
             dropped += 1;
+            if !all_ready {
+                not_ready += 1;
+            } else {
+                late_gpu += 1;
+            }
+            if dropped_slots.len() < 16 {
+                dropped_slots.push(slot);
+            }
         }
     }
+    dropped += skipped_slots;
     let frames = slots.max(1) as f64 * streams.len() as f64;
     let allocs = alloc_count::snapshot() - alloc0;
     let cache = e.cache.stats();
@@ -281,6 +331,10 @@ fn realtime(
         slots,
         shown,
         dropped,
+        dropped_not_ready: not_ready,
+        dropped_late: late_gpu + skipped_slots,
+        dropped_slots,
+        warm_up_ms,
         late_frames: late,
         slot_ms: summarize(&slot_ms),
         decode_ms,
@@ -654,11 +708,11 @@ fn soak(args: &Args, seconds: f64) -> Result<(), Box<dyn std::error::Error>> {
     while started.elapsed().as_secs_f64() < seconds {
         let slots = ((fps * 10.0) as u64).min(s[0].frames.saturating_sub(1).max(1));
         let layout = |_: u64, st: &[Stream]| vec![(0usize, fit(&st[0]), 1.0f32)];
-        // Each round restarts where the last ended, wrapping at the end of the clip.
+        // Each round plays the clip (up to 10 s of it) from the start again: a loop.
+        s[0].start = 0;
         let r = realtime(&mut e, "soak", &mut s, fps, slots, &layout)?;
         totals.0 += r.shown;
         totals.1 += r.dropped;
-        s[0].start = (s[0].start + slots) % s[0].frames;
         samples.push(serde_json::json!({
             "t": started.elapsed().as_secs_f64(),
             "rss_mib": rss_mib(),

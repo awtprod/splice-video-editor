@@ -11,7 +11,7 @@
 use std::time::Instant;
 
 use splice_media::{VideoDecoder, VideoOptions};
-use splice_render::{Affine, Compositor, Gpu, GpuOptions, Layer, Linearize, Uploader};
+use splice_render::{Affine, Compositor, Gpu, GpuOptions, GpuTimer, Layer, Linearize, Uploader};
 
 use crate::Args;
 use crate::stats::{load_average, summarize};
@@ -40,7 +40,7 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     let decode_ms = decode_started.elapsed().as_secs_f64() * 1e3 / frames.len().max(1) as f64;
     let first = frames.first().ok_or("no frames")?;
     let (sw, sh) = (first.width, first.height);
-    let gpu = Gpu::new(&GpuOptions { software: args.software_gpu, ..Default::default() })?;
+    let gpu = Gpu::new(&GpuOptions { software: args.software_gpu, timestamps: true, ..Default::default() })?;
     let mut up = Uploader::new();
     let mut comp = Compositor::new(&gpu);
     comp.settings.linearize = Linearize::Display;
@@ -124,6 +124,25 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     };
     let p_1080 = pipelined(&wgpu_target::Target { texture: &out_1080, transform: fit }, &mut up, &mut comp)?;
     let p_src = pipelined(&wgpu_target::Target { texture: &out_src, transform: Affine::IDENTITY }, &mut up, &mut comp)?;
+    // Composite GPU time from timestamps, eight back to back (the sustained cost).
+    let mut ts_1080 = Vec::new();
+    let mut ts_src = Vec::new();
+    if let Some(mut timer) = GpuTimer::new(&gpu) {
+        for g in uploaded.iter().cycle().take(16) {
+            timer.mark(&gpu)?;
+            for _ in 0..8 {
+                comp.compose(&gpu, &out_1080, &[Layer::new(g, fit)])?;
+            }
+            timer.mark(&gpu)?;
+            for _ in 0..8 {
+                comp.compose(&gpu, &out_src, &[Layer::new(g, Affine::IDENTITY)])?;
+            }
+            timer.mark(&gpu)?;
+            let t = timer.read(&gpu)?;
+            ts_1080.push((t[1] - t[0]) / 8.0);
+            ts_src.push((t[2] - t[1]) / 8.0);
+        }
+    }
     let mean = |v: &[f64]| summarize(v).mean;
     let json = serde_json::json!({
         "file": args.file.file_name().map(|f| f.to_string_lossy().into_owned()),
@@ -139,6 +158,8 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         "upload_gpu_wait_ms": summarize(&gpu_part),
         "composite_1080_ms": summarize(&comp_1080),
         "composite_source_size_ms": summarize(&comp_src),
+        "composite_1080_gpu_ms": summarize(&ts_1080),
+        "composite_source_size_gpu_ms": summarize(&ts_src),
         "upload_composite_1080_ms": summarize(&both_1080),
         "upload_composite_source_size_ms": summarize(&both_src),
         "pipelined_1080_ms_per_frame": p_1080,
@@ -147,7 +168,7 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         "upload_counters": up.counters(),
     });
     println!(
-        "{} {}x{} {} | decode {:.2} | upload {:.2} (copy {:.2} cpu {:.2} gpu {:.2}) | composite 1080p {:.2} src {:.2} | upload+composite 1080p {:.2} src {:.2} | pipelined 1080p {:.2} src {:.2} ms/frame | load {}",
+        "{} {}x{} {} | decode {:.2} | upload {:.2} (copy {:.2} cpu {:.2} gpu {:.2}) | composite 1080p {:.2} src {:.2} (GPU timestamps, sustained: 1080p {:.2} src {:.2}) | upload+composite 1080p {:.2} src {:.2} | pipelined 1080p {:.2} src {:.2} ms/frame | load {}",
         args.file.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default(),
         sw,
         sh,
@@ -159,6 +180,8 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         mean(&gpu_part),
         mean(&comp_1080),
         mean(&comp_src),
+        mean(&ts_1080),
+        mean(&ts_src),
         mean(&both_1080),
         mean(&both_src),
         p_1080,
