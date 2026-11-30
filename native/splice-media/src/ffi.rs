@@ -842,7 +842,12 @@ pub(crate) fn frame_format_raw(frame: &ff::frame::Video) -> c_int {
 fn rows_of_plane(frame: &ff::frame::Video, plane: usize) -> usize {
     // SAFETY: `frame` owns a valid AVFrame; height and format are plain fields.
     let (height, format) = unsafe { ((*frame.as_ptr()).height.max(0) as usize, (*frame.as_ptr()).format) };
-    let Some(desc) = pixel_from_raw(format).and_then(pix_fmt_desc) else { return 0 };
+    // Called for every row read: FFmpeg's static descriptor directly (`pix_fmt_desc` copies
+    // the format's name, an allocation per row).
+    let Some(raw) = pixel_from_raw(format) else { return 0 };
+    // SAFETY: av_pix_fmt_desc_get accepts any AVPixelFormat value and returns either null or a
+    // pointer to a static, immutable descriptor table entry that lives for the whole program.
+    let Some(desc) = (unsafe { sys::av_pix_fmt_desc_get(raw.into()).as_ref() }) else { return 0 };
     let rgb = desc.flags & pixflag::RGB != 0;
     let n = (desc.nb_components as usize).min(4);
     let chroma = !rgb && n >= 3 && desc.comp[1..3].iter().any(|c| c.plane as usize == plane);
