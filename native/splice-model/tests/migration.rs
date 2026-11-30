@@ -126,3 +126,34 @@ fn opening_validates_like_the_reference() {
     assert!(!states.contains_key("title:3"));
     assert_eq!(states["video:3"].locked, Some(true));
 }
+
+#[test]
+fn rich_sequence_markers_and_clip_markers() {
+    let mut p = project(25.0);
+    p["markers"] =
+        json!([{"id": "k", "name": "Check", "time": 0.28, "color": "red", "note": "focus", "duration": 0.96}]);
+    p["clips"][0]["markers"] = json!([{"id": "c", "name": "Beat", "time": 3.21, "color": "blue"}]);
+    let imported = import_reference(&p, ImportOptions::default()).unwrap();
+    assert!(imported.report.is_clean(), "clip markers are source times: {:?}", imported.report);
+    let m = &imported.project.markers.as_ref().unwrap()[0];
+    assert_eq!((m.color.as_deref(), m.note.as_deref()), (Some("red"), Some("focus")));
+    assert_eq!(m.duration, Some(FrameRate::whole(25).unwrap().frames(24)));
+    let clip_marker = &imported.project.clip("v").unwrap().markers.as_ref().unwrap()[0];
+    assert_eq!(clip_marker.time, Time::from_secs_f64(3.21).unwrap());
+    assert!(close(&p, &export_reference(&imported.project)));
+    for (field, value, message) in [
+        ("markers", json!([{"name": "x".repeat(501), "time": 0}]), "This project file has invalid markers."),
+        ("markers", json!([{"name": "x", "time": 0, "duration": -1}]), "This project file has invalid markers."),
+        ("markers", json!([{"name": "x", "time": 86_401}]), "This project file has invalid markers."),
+    ] {
+        let mut bad = project(25.0);
+        bad[field] = value;
+        assert_eq!(import_reference(&bad, ImportOptions::default()).unwrap_err().message, message);
+    }
+    let mut bad = project(25.0);
+    bad["clips"][0]["markers"] = json!([{"name": "x", "time": 0, "note": 5}]);
+    assert_eq!(
+        import_reference(&bad, ImportOptions::default()).unwrap_err().message,
+        "This project file has an invalid clip."
+    );
+}

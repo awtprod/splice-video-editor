@@ -12,7 +12,9 @@ use crate::schema::{Clip, ClipKind, Project, Transition};
 use crate::time::Time;
 
 /// Check and finish an edit: `Ok(Some(next))` when it lands, `Ok(None)` when it changes nothing.
-pub fn commit(before: &Project, mut after: Project, linking: bool) -> Result<Option<Project>> {
+pub fn commit(before: &Project, mut after: Project, ctx: super::ops::Ctx) -> Result<Option<Project>> {
+    super::ops::ensure_unblocked(&ctx)?;
+    let linking = ctx.linking;
     curves::normalize_ramps(&mut after);
     if !linking {
         drop_lone_links(&mut after);

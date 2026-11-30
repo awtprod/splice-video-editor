@@ -307,6 +307,49 @@ fn track_mix(value: Value, ctx: &Ctx) -> TrackMix {
     }
 }
 
+/// Markers: sequence markers' times are timeline positions (reported when off the frame grid),
+/// clip markers' are source times.
+fn markers(list: Vec<Value>, ctx: &mut Ctx, path: &str, timeline: bool) -> Vec<Marker> {
+    list.into_iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let mut m = Fields::new(m, format!("{path}[{i}]"));
+            let time = if timeline { m.timeline_time("time", ctx, false) } else { m.source_time("time", ctx) };
+            Marker {
+                id: m.string("id"),
+                name: m.string("name").unwrap_or_default(),
+                time: time.unwrap_or(Time::ZERO),
+                color: m.string("color"),
+                note: m.string("note"),
+                duration: m.source_time("duration", ctx),
+                extra: m.extra(),
+            }
+        })
+        .collect()
+}
+
+fn markers_value(markers: &[Marker], out: &Out, timeline: bool) -> Value {
+    Value::Array(
+        markers
+            .iter()
+            .map(|m| {
+                let mut mo = Out::with(out.fps, out.rate, &m.extra);
+                mo.opt("id", &m.id);
+                mo.put("name", Value::String(m.name.clone()));
+                if timeline {
+                    mo.timeline("time", Some(m.time));
+                } else {
+                    mo.source("time", Some(m.time));
+                }
+                mo.opt("color", &m.color);
+                mo.opt("note", &m.note);
+                mo.source("duration", m.duration);
+                mo.finish()
+            })
+            .collect(),
+    )
+}
+
 fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip> {
     let id_hint = value.get("id").and_then(Value::as_str).map(str::to_owned).unwrap_or_else(|| index.to_string());
     let mut f = Fields::new(value, format!("{prefix}clips[{id_hint}]"));
@@ -323,6 +366,8 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
     let duration = f.timeline_time("duration", ctx, audio).ok_or_else(bad)?;
     let source_in = f.source_time("in", ctx).ok_or_else(bad)?;
     let keyframes = keyframes(&mut f, ctx);
+    let marker_path = f.at("markers");
+    let clip_markers = f.array("markers").map(|list| markers(list, ctx, &marker_path, false));
     let color = f.object("color").map(|mut c| ClipColor {
         brightness: c.f64("brightness"),
         contrast: c.f64("contrast"),
@@ -365,6 +410,7 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
         multicam_angle: f.int("multicamAngle"),
         multicam_audio_angle: f.int("multicamAudioAngle"),
         color_label: f.string("colorLabel"),
+        markers: clip_markers,
         keyframes,
         effects: f.typed("effects"),
         raw_settings: f.typed("rawSettings"),
@@ -501,16 +547,7 @@ fn project_value(value: Value, report: &mut MigrationReport, path: &str, depth: 
         mark_out: m.timeline_time("out", &mut ctx, false),
         extra: m.extra(),
     });
-    let markers = f.array("markers").map(|list| {
-        list.into_iter()
-            .enumerate()
-            .map(|(i, m)| {
-                let mut m = Fields::new(m, format!("{prefix}markers[{i}]"));
-                let time = m.timeline_time("time", &mut ctx, false).unwrap_or(Time::ZERO);
-                Marker { id: m.string("id"), name: m.string("name").unwrap_or_default(), time, extra: m.extra() }
-            })
-            .collect()
-    });
+    let markers = f.array("markers").map(|list| markers(list, &mut ctx, &format!("{prefix}markers"), true));
     let captions = f.array("captions").map(|list| {
         list.into_iter()
             .map(|c| {
@@ -812,6 +849,10 @@ fn clip_value(c: &Clip, project: &Project) -> Value {
     o.opt("multicamAngle", &c.multicam_angle);
     o.opt("multicamAudioAngle", &c.multicam_audio_angle);
     o.opt("colorLabel", &c.color_label);
+    if let Some(list) = &c.markers {
+        let v = markers_value(list, &o, false);
+        o.put("markers", v);
+    }
     if let Some(k) = &c.keyframes {
         o.put("keyframes", keyframes_value(k, project.fps, project.frame_rate));
     }
@@ -954,17 +995,8 @@ pub fn export_reference(project: &Project) -> Value {
         o.put("marks", mo.finish());
     }
     if let Some(markers) = &project.markers {
-        let list = markers
-            .iter()
-            .map(|m| {
-                let mut mo = Out::new(project, &m.extra);
-                mo.opt("id", &m.id);
-                mo.put("name", Value::String(m.name.clone()));
-                mo.timeline("time", Some(m.time));
-                mo.finish()
-            })
-            .collect();
-        o.put("markers", Value::Array(list));
+        let v = markers_value(markers, &o, true);
+        o.put("markers", v);
     }
     if let Some(captions) = &project.captions {
         let list = captions

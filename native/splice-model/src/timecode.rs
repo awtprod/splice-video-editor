@@ -188,6 +188,27 @@ pub fn parse(text: &str, rate: FrameRate, drop_frame: bool) -> Result<i64, Timec
     fields_to_frames(timecode_fields(text)?, rate, drop_frame)
 }
 
+/// A typed duration (`Editor.parseDuration`), as whole frames: a plain number is frames (`"12"`,
+/// `"12f"`, `"12 frames"`), anything with `:` or `;` a duration timecode (`"1:05"` is one second
+/// and five frames). Hours are not limited.
+pub fn parse_duration(text: &str, rate: FrameRate) -> Result<i64, TimecodeError> {
+    let value = text.trim().to_lowercase();
+    let digits: String = value.chars().take_while(char::is_ascii_digit).collect();
+    let rest = value[digits.len()..].trim_start();
+    if (1..=7).contains(&digits.len()) && ["", "f", "fr", "frame", "frames"].contains(&rest) {
+        return Ok(digits.parse().expect("digits"));
+    }
+    if !value.contains([':', ';']) {
+        return err("Type a duration in frames (12) or as timecode (00:00:01:05).");
+    }
+    let [hours, minutes, seconds, frames] = timecode_fields(&value)?;
+    let nominal = rate.nominal() as i64;
+    if frames >= nominal || minutes > 59 || seconds > 59 {
+        return err(format!("That duration is out of range for {} fps.", rate_label(rate.as_f64())));
+    }
+    Ok(((hours * 60 + minutes) * 60 + seconds) * nominal + frames)
+}
+
 /// A strict `HH:MM:SS:FF` label as interchange files write it (`interchange/timecode.py`
 /// `timecode_frames`): `;`, `.` or `,` before the frames means drop-frame unless `drop` forces
 /// one reading.
@@ -367,6 +388,20 @@ mod tests {
             tc.parse_position("00:59:00:00", base).unwrap_err().0,
             "That timecode is before the sequence start."
         );
+    }
+
+    #[test]
+    fn typed_durations() {
+        let r = FrameRate::whole(25).unwrap();
+        assert_eq!(parse_duration("12", r).unwrap(), 12);
+        assert_eq!(parse_duration(" 12 Frames ", r).unwrap(), 12);
+        assert_eq!(parse_duration("1:05", r).unwrap(), 30);
+        assert_eq!(parse_duration("00:00:01:05", r).unwrap(), 30);
+        assert_eq!(
+            parse_duration("1.5", r).unwrap_err().0,
+            "Type a duration in frames (12) or as timecode (00:00:01:05)."
+        );
+        assert_eq!(parse_duration("0:25", r).unwrap_err().0, "That duration is out of range for 25 fps.");
     }
 
     #[test]

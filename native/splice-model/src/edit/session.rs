@@ -30,6 +30,8 @@ pub struct Editor {
     pub linked_selection: bool,
     /// Where new ids come from.
     pub ids: Ids,
+    /// While set (the engine stopped), every edit, undo and redo is refused with this message.
+    pub edit_block: Option<String>,
 }
 
 impl Editor {
@@ -43,6 +45,7 @@ impl Editor {
             selected: None,
             linked_selection: true,
             ids: Ids::default(),
+            edit_block: None,
         }
     }
     /// The current project.
@@ -60,7 +63,12 @@ impl Editor {
     /// Run an operation: `f` gets the project, the editor context and the id source. A new state
     /// becomes the current one and an undo step; returns whether anything changed.
     pub fn apply(&mut self, f: impl FnOnce(&Project, Ctx, &mut Ids) -> Outcome) -> Result<bool> {
-        let ctx = Ctx { time: self.time, selected: self.selected.as_deref(), linking: self.linked_selection };
+        let ctx = Ctx {
+            time: self.time,
+            selected: self.selected.as_deref(),
+            linking: self.linked_selection,
+            block: self.edit_block.as_deref(),
+        };
         let mut ids = self.ids.clone();
         let next = f(&self.project, ctx, &mut ids)?;
         self.ids = ids;
@@ -92,6 +100,22 @@ impl Editor {
     pub fn replace_current(&mut self, project: Project) {
         self.project = Arc::new(project);
         self.clamp_time();
+    }
+    fn unblocked(&self) -> Result<()> {
+        match &self.edit_block {
+            Some(m) => crate::error::fail(crate::error::Code::Refused, m.clone()),
+            None => Ok(()),
+        }
+    }
+    /// Undo, refused while edits are blocked.
+    pub fn try_undo(&mut self) -> Result<bool> {
+        self.unblocked()?;
+        Ok(self.undo())
+    }
+    /// Redo, refused while edits are blocked.
+    pub fn try_redo(&mut self) -> Result<bool> {
+        self.unblocked()?;
+        Ok(self.redo())
     }
     /// Undo; false when there is nothing to undo.
     pub fn undo(&mut self) -> bool {

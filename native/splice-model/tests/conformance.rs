@@ -28,7 +28,7 @@ use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 
 use serde_json::Value;
-use splice_model::edit::ops::{self, ClipPatch, Ctx, Move, PlaceMode, Placement, TrackPatch};
+use splice_model::edit::ops::{self, ClipPatch, Ctx, MarkerPatch, Move, PlaceMode, Placement, TrackPatch};
 use splice_model::edit::session::Editor;
 use splice_model::edit::{Edge, Ids, commit};
 use splice_model::migrate::{ImportOptions, export_reference, import_reference};
@@ -87,8 +87,8 @@ fn run(op: &str, args: &Value, before: &Project, ctx: Ctx, ids: &mut Ids) -> Res
             ops::delete_clips(p, &strings(&args["ids"]), args["ripple"].as_bool().unwrap_or(false), ctx, ids)
         }
         "liftRange" => ops::lift_range(p, args["extract"].as_bool().unwrap_or(false), ctx, ids),
-        "setMark" => ops::set_mark(p, edge(&args["edge"]), opt_seconds(p, args.get("at"))),
-        "clearMarks" => ops::clear_marks(p),
+        "setMark" => ops::set_mark(p, edge(&args["edge"]), opt_seconds(p, args.get("at")), ctx),
+        "clearMarks" => ops::clear_marks(p, ctx),
         "markClip" => {
             let sel = args["id"].as_str();
             ops::mark_clip(p, Ctx { selected: sel, ..ctx })
@@ -161,10 +161,34 @@ fn run(op: &str, args: &Value, before: &Project, ctx: Ctx, ids: &mut Ids) -> Res
                 sync_locked: patch["syncLocked"].as_bool(),
                 hidden: patch["hidden"].as_bool(),
             };
-            ops::set_track_state(p, args["track"].as_i64().unwrap_or(0) as i32, &kind(&args["kind"]), tp)
+            ops::set_track_state(p, args["track"].as_i64().unwrap_or(0) as i32, &kind(&args["kind"]), tp, ctx)
         }
         "addMarker" => ops::add_marker(p, ctx, ids),
-        "removeMarker" => ops::remove_marker(p, &id("id"), ctx),
+        "removeMarker" => ops::update_marker(p, &id("id"), None, ctx),
+        "addClipMarker" => ops::add_clip_marker(p, ctx, ids),
+        "updateMarker" => {
+            let patch = &args["patch"];
+            let mp = MarkerPatch {
+                name: patch["name"].as_str().map(str::to_owned),
+                color: patch["color"].as_str().map(str::to_owned),
+                note: patch["note"].as_str().map(str::to_owned),
+                duration: opt_seconds(p, patch.get("duration")),
+                time: opt_seconds(p, patch.get("time")),
+            };
+            ops::update_marker(p, &id("id"), Some(&mp), ctx)
+        }
+        "addDefaultTransition" => {
+            let o = &args["options"];
+            let audio = args["kind"].as_str() == Some("audio");
+            let track = o["track"].as_i64().unwrap_or(if audio { -1 } else { 1 }) as i32;
+            let at = opt_seconds(p, o.get("at")).unwrap_or(ctx.time);
+            ops::add_default_transition(p, audio, seconds(p, &args["length"]), track, at, ctx)
+                .map(|r| r.map(|(n, _)| n))
+        }
+        "setTransitionTiming" => {
+            let t = &args["timing"];
+            ops::set_transition_timing(p, &id("id"), opt_seconds(p, t.get("duration")), t["align"].as_str(), ctx)
+        }
         "addTransition" => ops::add_transition(p, ctx),
         "setClipSpeed" => ops::set_clip_speed(p, &id("id"), args["speed"].as_f64().unwrap_or(f64::NAN), ctx),
         "updateClip" => {
@@ -181,7 +205,7 @@ fn run(op: &str, args: &Value, before: &Project, ctx: Ctx, ids: &mut Ids) -> Res
             let candidate = &args["candidate"];
             splice_model::validate::project(candidate)?;
             let after = import_reference(candidate, ImportOptions { validate: false })?.project;
-            commit(before, after, ctx.linking)
+            commit(before, after, ctx)
         }
         other => panic!("trace has an operation this test does not know: {other}"),
     }
@@ -189,14 +213,24 @@ fn run(op: &str, args: &Value, before: &Project, ctx: Ctx, ids: &mut Ids) -> Res
 
 // ---------------------------------------------------------------- equality
 
+/// Ids of the items in `field`; for `markers`, the clips' markers too.
 fn collect_ids(v: &Value, field: &str) -> Vec<String> {
-    v[field]
-        .as_array()
-        .map(|a| a.iter().filter_map(|c| c["id"].as_str().map(str::to_owned)).collect())
-        .unwrap_or_default()
+    let ids = |list: &Value| -> Vec<String> {
+        list.as_array()
+            .map(|a| a.iter().filter_map(|c| c["id"].as_str().map(str::to_owned)).collect())
+            .unwrap_or_default()
+    };
+    let mut out = ids(&v[field]);
+    if field == "markers" {
+        for clip in v["clips"].as_array().into_iter().flatten() {
+            out.extend(ids(&clip["markers"]));
+        }
+    }
+    out
 }
 
-/// Rename the ids an operation created and every link group, in order of appearance.
+/// Rename the ids an operation created (clips, sequence and clip markers) and every link group,
+/// in order of appearance.
 fn canonical(mut v: Value, before: &HashSet<String>) -> Value {
     let mut names: HashMap<String, String> = HashMap::new();
     let mut fresh = 0;
@@ -208,12 +242,20 @@ fn canonical(mut v: Value, before: &HashSet<String>) -> Value {
             }
         }
     }
+    let rename = |item: &mut Value, names: &HashMap<String, String>| {
+        if let Some(id) = item["id"].as_str().and_then(|id| names.get(id)).cloned() {
+            item["id"] = Value::String(id);
+        }
+    };
     let mut groups: HashMap<String, String> = HashMap::new();
     for field in ["clips", "markers"] {
         if let Some(items) = v[field].as_array_mut() {
             for item in items {
-                if let Some(id) = item["id"].as_str().and_then(|id| names.get(id)).cloned() {
-                    item["id"] = Value::String(id);
+                rename(item, &names);
+                if let Some(markers) = item.get_mut("markers").and_then(Value::as_array_mut) {
+                    for marker in markers {
+                        rename(marker, &names);
+                    }
                 }
                 if let Some(g) = item.get("linkGroup").and_then(Value::as_str).map(str::to_owned) {
                     let n = groups.len();
@@ -366,13 +408,14 @@ fn reference_traces_replay_identically() {
             );
             editor.selected = state["selected"].as_str().map(str::to_owned);
             editor.linked_selection = state["linked"].as_bool().unwrap_or(true);
+            editor.edit_block = state["block"].as_str().map(str::to_owned);
             let label =
                 if op == "edit" { format!("edit:{}", args["name"].as_str().unwrap_or("")) } else { op.to_owned() };
             let t = tally.entry(op.to_owned()).or_default();
             t.records += 1;
             let result: Result<bool, ModelError> = match op {
-                "undo" => Ok(editor.undo()),
-                "redo" => Ok(editor.redo()),
+                "undo" => editor.try_undo(),
+                "redo" => editor.try_redo(),
                 _ => editor.apply(|p, ctx, ids| run(op, args, p, ctx, ids)),
             };
             let where_ = format!("{} {seq} step {step} {label}", path.file_name().unwrap().to_string_lossy());

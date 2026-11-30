@@ -94,7 +94,7 @@ struct Step {
 }
 
 fn step() -> impl Strategy<Value = Step> {
-    (0u8..22, 0usize..1000, 0usize..1000, -40i64..40, any::<bool>())
+    (0u8..25, 0usize..1000, 0usize..1000, -40i64..40, any::<bool>())
         .prop_map(|(kind, pick, other, frames, flag)| Step { kind, pick, other, frames, flag })
 }
 
@@ -140,10 +140,14 @@ fn apply(e: &mut Editor, s: &Step) -> bool {
         10 => ops::nudge(p, std::slice::from_ref(&clip.id), s.frames.signum() * if s.flag { 5 } else { 1 }, ctx),
         11 => ops::toggle_enabled(p, std::slice::from_ref(&clip.id), None, ctx),
         12 => ops::toggle_link(p, &[clip.id.clone(), other.id.clone()], ctx, ids).map(|r| r.map(|(n, _)| n)),
-        13 => {
-            ops::set_track_state(p, clip.track, &clip.kind, TrackPatch { locked: Some(s.flag), ..Default::default() })
-        }
-        14 => ops::set_mark(p, if s.flag { Edge::Start } else { Edge::End }, Some(clip.start + f(s.frames.abs()))),
+        13 => ops::set_track_state(
+            p,
+            clip.track,
+            &clip.kind,
+            TrackPatch { locked: Some(s.flag), ..Default::default() },
+            ctx,
+        ),
+        14 => ops::set_mark(p, if s.flag { Edge::Start } else { Edge::End }, Some(clip.start + f(s.frames.abs())), ctx),
         15 => ops::lift_range(p, s.flag, ctx, ids),
         16 => {
             let how = Placement {
@@ -167,6 +171,16 @@ fn apply(e: &mut Editor, s: &Step) -> bool {
         18 => ops::add_marker(p, ctx, ids),
         19 => ops::add_transition(p, ctx),
         20 => ops::mark_clip(p, ctx),
+        21 => ops::add_clip_marker(p, ctx, ids),
+        22 => ops::add_default_transition(p, s.flag, f(s.frames.abs() + 1), clip.track, clip.start, ctx)
+            .map(|r| r.map(|(n, _)| n)),
+        23 => ops::set_transition_timing(
+            p,
+            &clip.id,
+            Some(f(s.frames.abs())),
+            Some(if s.flag { "start" } else { "center" }),
+            ctx,
+        ),
         _ => ops::delete_clips(p, &[clip.id.clone(), other.id.clone()], true, ctx, ids),
     });
     matches!(result, Ok(true))

@@ -71,6 +71,22 @@ fn track_state_key_ok(key: &str) -> bool {
     }
 }
 
+/// `validMarker`: a sequence or clip marker.
+pub fn valid_marker(marker: &Value) -> bool {
+    let text = |key: &str, max: usize| match get(marker, key) {
+        None => true,
+        Some(v) => v.as_str().is_some_and(|s| s.encode_utf16().count() <= max),
+    };
+    let day = MAX_TIMELINE_SECONDS;
+    plain_object(Some(marker)).is_some()
+        && string(get(marker, "name")).is_some_and(|n| n.encode_utf16().count() <= 500)
+        && finite(get(marker, "time")).is_some_and(|t| (0.0..=day).contains(&t))
+        && text("id", 128)
+        && text("color", 32)
+        && text("note", 4000)
+        && get(marker, "duration").is_none_or(|d| d.as_f64().is_some_and(|d| (0.0..=day).contains(&d)))
+}
+
 /// `validateTrackMix(key, mix)`.
 pub fn validate_track_mix(key: &str, mix: &Value) -> Result<()> {
     let canonical = {
@@ -218,9 +234,7 @@ fn validate_at(value: &Value, depth: usize, seen: &[NestKey]) -> Result<()> {
     }
     let markers = get(value, "markers");
     if !nullish(markers) {
-        let ok = array(markers).is_some_and(|list| {
-            list.iter().all(|m| truthy(Some(m)) && string(get(m, "name")).is_some() && finite(get(m, "time")).is_some())
-        });
+        let ok = array(markers).is_some_and(|list| list.len() <= 10_000 && list.iter().all(valid_marker));
         if !ok {
             return fail(Code::InvalidMarkers, "This project file has invalid markers.");
         }
@@ -389,7 +403,9 @@ fn check_clip<'a>(
         && !(link.is_some() && !string(link).is_some_and(|l| l.encode_utf16().count() <= 128))
         && !small_int("multicamAngle")
         && !small_int("multicamAudioAngle")
-        && !(get(clip, "colorLabel").is_some() && string(get(clip, "colorLabel")).is_none());
+        && !(get(clip, "colorLabel").is_some() && string(get(clip, "colorLabel")).is_none())
+        && get(clip, "markers")
+            .is_none_or(|m| m.as_array().is_some_and(|l| l.len() <= 1000 && l.iter().all(valid_marker)));
     if !ok {
         return fail(Code::InvalidClip, INVALID_CLIP);
     }

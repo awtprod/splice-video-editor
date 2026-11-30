@@ -295,17 +295,30 @@ pub struct Marks {
     pub extra: Extra,
 }
 
-/// A sequence marker.
+/// Marker colours, as in Premiere and OTIO (`Editor.MARKER_COLORS`); another name, from an older
+/// or imported project, shows as the first.
+pub const MARKER_COLORS: [&str; 8] = ["green", "red", "purple", "orange", "yellow", "white", "blue", "cyan"];
+
+/// A marker: on the sequence (`Project::markers`, at a timeline time) or on a clip
+/// (`Clip::markers`, at a time in the clip's source, so it stays on its frame when the clip is
+/// trimmed or moved).
 #[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Marker {
-    /// Identifier (newer markers have one).
+    /// Identifier, up to 128 characters.
     pub id: Option<String>,
-    /// Label.
+    /// Name, up to 500 characters.
     pub name: String,
-    /// Timeline time, on the frame grid.
+    /// Where it is: a timeline time on the frame grid (sequence markers) or a source time (clip
+    /// markers), within 24 hours.
     pub time: Time,
-    /// Unknown fields (Premiere's colour, comment, duration).
+    /// A colour name ([`MARKER_COLORS`]), up to 32 characters.
+    pub color: Option<String>,
+    /// A note, up to 4,000 characters.
+    pub note: Option<String>,
+    /// A range marker's length (0 or absent: a point), within 24 hours.
+    pub duration: Option<Time>,
+    /// Unknown fields.
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -769,6 +782,8 @@ pub struct Clip {
     pub multicam_audio_angle: Option<u8>,
     /// A colour label name (`blue`, `green`, ...).
     pub color_label: Option<String>,
+    /// Clip markers, at source times (at most 1,000).
+    pub markers: Option<Vec<Marker>>,
     /// Animated properties.
     pub keyframes: Option<Keyframes>,
     /// Crop, masks, key, blend, stabilization.

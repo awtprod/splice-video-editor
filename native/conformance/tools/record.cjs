@@ -95,7 +95,16 @@ function generate(seed, fps) {
     duration: f(Math.round(2 * fps)), in: 0, title: 'Lower third ' + i, color: {}, volume: 100, transition: 'none'});
   for (let i = 0; i < r.int(1, 3); i++) clips.push({id: 's' + i, mediaId: 'score', type: 'audio', track: -2, start: f(i * Math.round(9 * fps)),
     duration: f(Math.round(6 * fps)), in: f(r.int(0, Math.round(10 * fps))), volume: 80, transition: 'none'});
-  const markers = Array.from({length: r.int(0, 4)}, (_, i) => ({id: 'm' + i, name: 'Marker ' + (i + 1), time: f(r.int(0, t))}));
+  const COLORS = ['green', 'red', 'purple', 'orange', 'yellow', 'white', 'blue', 'cyan'];
+  const markers = Array.from({length: r.int(0, 4)}, (_, i) => {
+    const marker = {id: 'm' + i, name: 'Marker ' + (i + 1), time: f(r.int(0, t))};
+    if (r.chance(.6)) marker.color = r.pick(COLORS);
+    if (r.chance(.3)) marker.note = 'Note ' + i;
+    if (r.chance(.3)) marker.duration = f(r.int(1, 48));
+    return marker;
+  });
+  for (const clip of clips) if (clip.type !== 'title' && r.chance(.15))
+    clip.markers = [{id: 'c' + clip.id, name: 'Beat', time: clip.in + f(r.int(0, 10)), color: 'blue', ...(r.chance(.3) ? {duration: f(r.int(1, 12))} : {})}];
   const project = {name: 'Trace ' + seed, width: 1920, height: 1080, fps, media, clips, markers, trackCounts: {video: 4, audio: 3}};
   if (Math.abs(fps - 30000 / 1001) < .001) { project.dropFrame = true; project.startTimecode = 107892; }
   else project.startTimecode = Math.round(fps) * 3600;
@@ -119,6 +128,8 @@ function pageRunner() {
     E.select(state.selected);
     const revision = E.get().revision;
     let refused = null, candidate;
+    // engine-status.js blocks every edit while the engine is stopped.
+    E.setEditBlock(state.block || null);
     try {
       switch (op) {
         case 'split': E.split(); break;
@@ -150,15 +161,13 @@ function pageRunner() {
         case 'toggleEnabled': E.toggleEnabled(args.ids, args.lead); break;
         case 'toggleLink': E.toggleLink(args.ids); break;
         case 'setTrackState': E.setTrackState(args.track, args.kind, args.patch); break;
-        case 'addMarker': {
-          const s = E.get(), frame = Math.round(s.time * s.project.fps), markers = s.project.markers || [];
-          if (markers.find(m => Math.round(m.time * s.project.fps) === frame)) break; // the app asks for a name here
-          let highest = 0;
-          for (const marker of markers) { const match = /^Marker (\d+)$/.exec(marker.name || ''); if (match) highest = Math.max(highest, Number(match[1])); }
-          E.editProject(p => { p.markers ||= []; p.markers.push({id: crypto.randomUUID(), name: 'Marker ' + (highest + 1), time: frame / s.project.fps}); });
-          break;
-        }
-        case 'removeMarker': E.editProject(p => { p.markers ||= []; p.markers = p.markers.filter(m => m.id !== args.id); }); break;
+        // markers.js, as M, Alt+M and the Markers panel run it.
+        case 'addMarker': window.SpliceMarkers.addSequence(); break;
+        case 'addClipMarker': window.SpliceMarkers.addClip(); break;
+        case 'updateMarker': window.SpliceMarkers.update(args.id, args.patch); break;
+        case 'removeMarker': window.SpliceMarkers.update(args.id, null); break;
+        case 'addDefaultTransition': E.addDefaultTransition(args.kind, args.length, args.options); break;
+        case 'setTransitionTiming': E.setTransitionTiming(args.id, args.timing); break;
         case 'addTransition': E.addTransition(); break;
         case 'setClipSpeed': E.setClipSpeed(args.id, args.speed); break;
         case 'updateClip': E.updateClip(args.id, args.patch); break;
@@ -175,6 +184,7 @@ function pageRunner() {
         default: throw Error('unknown op ' + op);
       }
     } catch (error) { refused = String(error.message); }
+    finally { E.setEditBlock(null); }
     const changed = E.get().revision !== revision;
     const outcome = refused !== null ? {refused} : changed ? {accepted: window.__snapshot(E.get().project)} : {unchanged: true};
     return {outcome, candidate};
@@ -200,22 +210,45 @@ class Writer {
   }
 }
 
+// Other parts of the page (autosave, recovery checkpoints) also draw from crypto.randomUUID, on
+// timers, so the page's ids depend on timing. Recorded ids are renamed in order of first
+// appearance in each sequence (and named back for the arguments sent to the page): the same
+// seeds then give the same files, whatever the timing.
+const UUID = /00000000-0000-4000-8000-[0-9a-f]{12}/g;
+class Names {
+  constructor() { this.out = new Map(); this.back = new Map(); }
+  canon(value) {
+    return JSON.parse(JSON.stringify(value).replace(UUID, id => {
+      if (!this.out.has(id)) {
+        const name = '00000000-0000-4000-8000-' + (this.out.size + 1).toString(16).padStart(12, '0');
+        this.out.set(id, name); this.back.set(name, id);
+      }
+      return this.out.get(id);
+    }));
+  }
+  page(value) { return JSON.parse(JSON.stringify(value).replace(UUID, id => this.back.get(id) || id)); }
+}
+
 async function sequence(page, writer, name, project, steps) {
   await page.evaluate(() => window.__resetIds());
-  const loaded = await page.evaluate(p => { Editor.swapSequence(p); return window.__snapshot(Editor.get().project); }, project);
+  const names = new Names();
+  const loaded = names.canon(await page.evaluate(p => { Editor.swapSequence(p); return window.__snapshot(Editor.get().project); }, project));
   writer.push({seq: name, project: loaded});
   let current = loaded, step = 0;
   for (const make of steps) {
     const planned = typeof make === 'function' ? make(current) : make;
     if (!planned) continue;
     const {op, args = {}, state = {}} = planned;
-    const s = {time: state.time ?? 0, selected: state.selected ?? null, linked: state.linked ?? true};
-    const result = await page.evaluate(({op, args, s}) => {
+    const s = {time: state.time ?? 0, selected: state.selected ?? null, linked: state.linked ?? true, block: state.block ?? null};
+    const raw = await page.evaluate(({op, args, s}) => {
       window.Editor.seek(s.time);
       const effective = {...s, time: window.Editor.get().time};
       return {...window.__run(op, args, s), effective};
-    }, {op, args, s});
-    const record = {seq: name, step: step++, op, args, state: result.effective, outcome: result.outcome};
+    }, names.page({op, args, s}));
+    const result = names.canon(raw);
+    const effective = {time: result.effective.time, selected: result.effective.selected, linked: result.effective.linked};
+    if (s.block) effective.block = s.block;
+    const record = {seq: name, step: step++, op, args, state: effective, outcome: result.outcome};
     if (result.candidate) record.args = {...args, candidate: result.candidate};
     writer.push(record);
     if (result.outcome.accepted) current = result.outcome.accepted;
@@ -228,7 +261,8 @@ async function sequence(page, writer, name, project, steps) {
 const OPS = ['split', 'addEditAll', 'deleteClips', 'rippleDelete', 'liftRange', 'extract', 'setMark', 'clearMarks', 'markClip',
   'insert', 'overwrite', 'append', 'addToTimeline', 'moveClip', 'moveTrack', 'moveClips', 'nudge', 'trimStart', 'trimEnd',
   'rippleTrim', 'jlTrim', 'rollEdit', 'slipClip', 'slideClip', 'toggleEnabled', 'toggleLink', 'lock', 'syncLock', 'hide',
-  'addMarker', 'removeMarker', 'addTransition', 'setClipSpeed', 'reverse', 'transitionLength', 'undo', 'redo', 'invalid'];
+  'addMarker', 'removeMarker', 'addTransition', 'setClipSpeed', 'reverse', 'transitionLength', 'undo', 'redo', 'invalid',
+  'addClipMarker', 'updateMarker', 'defaultTransition', 'transitionTiming', 'trimMode', 'blocked'];
 
 function randomOp(r, p) {
   const fps = p.fps, frame = 1 / fps, clips = p.clips;
@@ -297,7 +331,35 @@ function randomOp(r, p) {
       const patch = kind === 'lock' ? {locked: !st.locked} : kind === 'syncLock' ? {syncLocked: st.syncLocked === false} : {hidden: !st.hidden};
       return {op: 'setTrackState', args: {track, kind: k, patch}, state};
     }
-    case 'removeMarker': { const m = (p.markers || [])[0]; return m ? {op: 'removeMarker', args: {id: m.id}, state} : null; }
+    case 'removeMarker': { const m = r.pick([...(p.markers || []), ...clips.flatMap(c => c.markers || [])]); return m ? {op: 'removeMarker', args: {id: m.id}, state} : null; }
+    case 'addClipMarker': return {op: 'addClipMarker', state};
+    case 'updateMarker': {
+      const m = r.pick([...(p.markers || []), ...clips.flatMap(c => c.markers || [])]); if (!m) return null;
+      const patch = r.pick([{name: 'Renamed'}, {color: r.pick(['red', 'cyan', 'magenta'])}, {note: r.chance(.5) ? 'A note' : ''}, {duration: frames(0, 30)},
+        {time: Math.max(0, m.time + frames(-5, 5))}, {name: 'x'.repeat(501)}, {duration: -1}]);
+      return {op: 'updateMarker', args: {id: m.id, patch}, state};
+    }
+    case 'defaultTransition': {
+      const audio = r.chance(.3);
+      return {op: 'addDefaultTransition', args: {kind: audio ? 'audio' : 'video', length: r.pick([1, .5, 2, 1 / fps, 10]),
+        options: {track: audio ? -r.int(1, 2) : r.int(1, 2), at: time}}, state};
+    }
+    case 'transitionTiming': {
+      const withT = clips.filter(c => c.transition && c.transition !== 'none'), c = withT.length && r.chance(.8) ? r.pick(withT) : any();
+      if (!c) return null;
+      const timing = {};
+      if (r.chance(.6)) timing.duration = frames(r.chance(.1) ? 0 : 1, 30);
+      if (r.chance(.6)) timing.align = r.pick(['center', 'start', 'end']);
+      return {op: 'setTransitionTiming', args: {id: c.id, timing}, state};
+    }
+    case 'trimMode': {
+      // trim-mode.js: roll, ripple or trim an edit point by ±1 or ±10 frames.
+      const lefts = clips.filter(nextTo), step = r.pick([-10, -1, 1, 10]) / fps;
+      if (lefts.length && r.chance(.5)) { const a = r.pick(lefts), b = nextTo(a); return {op: 'rollEdit', args: {left: a.id, right: b.id, boundary: b.start + step}, state}; }
+      const c = any(); if (!c) return null; const out = r.chance(.5);
+      return {op: 'trimEdge', args: {id: c.id, edge: out ? 'end' : 'start', at: (out ? c.start + c.duration : c.start) + step, ripple: r.chance(.5)}, state};
+    }
+    case 'blocked': return {...randomOp(r, p), state: {...state, block: 'Splice\'s engine has stopped. Restart Splice to keep editing.'}};
     case 'setClipSpeed': return {op: 'setClipSpeed', args: {id: id(), speed: r.pick([.5, 2, 1, 3, .25, 20])}, state};
     case 'reverse': { const c = any(); return c ? {op: 'updateClip', args: {id: c.id, patch: {reverse: !c.reverse}}, state} : null; }
     case 'transitionLength': { const c = any(); return c ? {op: 'updateClip', args: {id: c.id, patch: {transition: r.pick(['dissolve', 'none']), transitionDuration: frames(2, 20)}}, state} : null; }
@@ -352,6 +414,24 @@ function scripted(fps) {
     {op: 'toggleLink', args: {ids: ['v0']}}, {op: 'toggleLink', args: {ids: ['v0', 'a0']}}, {op: 'toggleLink', args: {ids: ['w0']}}, {op: 'toggleLink', args: {ids: ['t0', 'a3']}}]);
   add('speed, reverse and their refusals', [{op: 'setClipSpeed', args: {id: 'w0', speed: 2}}, {op: 'setClipSpeed', args: {id: 'w1', speed: .5}},
     {op: 'setClipSpeed', args: {id: 'w2', speed: 30}}, {op: 'updateClip', args: {id: 'w0', patch: {reverse: true}}}, {op: 'setClipSpeed', args: {id: 'k0', speed: 4}}]);
+  add('rich and clip markers', [{op: 'addMarker', state: {time: f(12)}}, {op: 'addMarker', state: {time: f(12)}},
+    {op: 'addClipMarker', state: {time: f(20), selected: 'v0'}}, {op: 'addClipMarker', state: {time: f(20), selected: 't0'}},
+    p => ({op: 'updateMarker', args: {id: p.markers?.[0]?.id || 'none', patch: {color: 'red', note: 'Check focus', duration: f(24)}}}),
+    p => ({op: 'updateMarker', args: {id: p.markers?.[0]?.id || 'none', patch: {note: ''}}}),
+    p => ({op: 'removeMarker', args: {id: p.clips.find(c => c.markers?.length)?.markers[0].id || 'none'}})]);
+  add('default transitions and their timing', [p => ({op: 'addDefaultTransition', args: {kind: 'video', length: 1, options: {track: 1, at: p.clips.find(c => c.id === 'v1').start}}}),
+    p => ({op: 'addDefaultTransition', args: {kind: 'audio', length: 1, options: {track: -1, at: p.clips.find(c => c.id === 'a2').start}}}),
+    {op: 'addDefaultTransition', args: {kind: 'video', length: 1, options: {track: 4, at: 0}}},
+    {op: 'setTransitionTiming', args: {id: 'v1', timing: {align: 'start'}}}, {op: 'setTransitionTiming', args: {id: 'v1', timing: {align: 'end', duration: f(10)}}},
+    {op: 'setTransitionTiming', args: {id: 'v1', timing: {duration: 0}}}, {op: 'setTransitionTiming', args: {id: 'w0', timing: {align: 'center'}}}]);
+  add('trim mode: roll, ripple and trim by one and ten frames', [p => { const b = p.clips.find(c => c.id === 'v1'); return {op: 'rollEdit', args: {left: 'v0', right: 'v1', boundary: b.start + f(10)}}; },
+    p => { const b = p.clips.find(c => c.id === 'v1'); return {op: 'rollEdit', args: {left: 'v0', right: 'v1', boundary: b.start - f(1)}}; },
+    p => { const a = p.clips.find(c => c.id === 'v2'); return {op: 'trimEdge', args: {id: 'v2', edge: 'end', at: a.start + a.duration + f(10), ripple: true}}; },
+    p => { const a = p.clips.find(c => c.id === 'v2'); return {op: 'trimEdge', args: {id: 'v2', edge: 'start', at: a.start - f(1), ripple: false}}; }]);
+  add('a trim clamped to the end of the source', [place({mode: 'overwrite', track: 4}, {time: 0}),
+    p => { const c = p.clips.find(c => c.track === 4); return c ? {op: 'trimEdge', args: {id: c.id, edge: 'end', at: c.start + c.duration + f(1), ripple: false}} : null; }]);
+  add('edits while the engine is stopped', [{op: 'split', state: {time: f(30), selected: 'v1', block: "Splice's engine has stopped. Restart Splice to keep editing."}},
+    {op: 'addMarker', state: {time: f(3), block: "Splice's engine has stopped. Restart Splice to keep editing."}}]);
   add('enable, disable, markers, nudge', [{op: 'toggleEnabled', args: {ids: ['v1'], lead: 'v1'}}, {op: 'toggleEnabled', args: {ids: ['v1', 'w0'], lead: 'v1'}},
     {op: 'addMarker', state: {time: f(12)}}, {op: 'addMarker', state: {time: f(12)}}, {op: 'nudge', args: {ids: ['w1'], frames: 5}}, {op: 'nudge', args: {ids: ['v0'], frames: -1}}]);
   return out;
@@ -492,18 +572,19 @@ const EXPECTED = {negStart: invalidClip, nanDuration: invalidClip, zeroDuration:
 async function recordEditChecks(page) {
   const writer = new Writer('edit-checks');
   await page.evaluate(() => window.__resetIds());
-  const base = await page.evaluate(editChecksBuild);
+  const names = new Names();
+  const base = names.canon(await page.evaluate(editChecksBuild));
   writer.push({seq: 'edit-checks', project: base});
   let step = 0;
   const state = {time: 3.32, selected: 'v1', linked: true};
   const lock = async locked => {
     const result = await page.evaluate(locked => window.__run('setTrackState', {track: 1, kind: 'video', patch: {locked}}, {time: 3.32, selected: 'v1', linked: true}), locked);
-    writer.push({seq: 'edit-checks', step: step++, op: 'setTrackState', args: {track: 1, kind: 'video', patch: {locked}}, state, outcome: result.outcome});
+    writer.push({seq: 'edit-checks', step: step++, op: 'setTrackState', args: {track: 1, kind: 'video', patch: {locked}}, state, outcome: names.canon(result.outcome)});
   };
   for (const [name, expected] of Object.entries(EXPECTED)) {
     // edit-checks.cjs locks V1 around this case.
     if (name === 'lockedMove') await lock(true);
-    const result = await page.evaluate(name => window.__run('edit', {name}, {time: 3.32, selected: 'v1', linked: true}), name);
+    const result = names.canon(await page.evaluate(name => window.__run('edit', {name}, {time: 3.32, selected: 'v1', linked: true}), name));
     const outcome = result.outcome;
     const got = outcome.refused ?? (outcome.accepted ? null : 'unchanged');
     assert.equal(got, expected, `edit-checks case ${name}: the reference no longer gives its recorded outcome`);
@@ -511,7 +592,7 @@ async function recordEditChecks(page) {
     if (name === 'lockedMove') await lock(false);
     if (outcome.accepted && !['valid', 'validMove'].includes(name)) {
       const undone = await page.evaluate(() => window.__run('undo', {}, {time: 3.32, selected: 'v1', linked: true}));
-      writer.push({seq: 'edit-checks', step: step++, op: 'undo', args: {}, state: {time: 3.32, selected: 'v1', linked: true}, outcome: undone.outcome});
+      writer.push({seq: 'edit-checks', step: step++, op: 'undo', args: {}, state: {time: 3.32, selected: 'v1', linked: true}, outcome: names.canon(undone.outcome)});
     }
   }
   return writer.close();
@@ -534,12 +615,21 @@ async function main() {
     await page.evaluate(pageRunner);
     // Nested previews are server renders that arrive later, not edits; keep runs deterministic.
     await page.evaluate(() => { if (window.SpliceMedia) window.SpliceMedia.prepareNested = () => {}; });
-    summary.push(await recordEditChecks(page));
+    // SPLICE_TRACE_ONLY=edit-checks,scripted,fuzz records some scenarios only.
+    const only = process.env.SPLICE_TRACE_ONLY?.split(',');
+    const want = name => !only || only.includes(name);
+    if (want('edit-checks')) summary.push(await recordEditChecks(page));
+    // SPLICE_TRACE_RATES=25,23.976,29.97df records some rates only.
+    const rates = process.env.SPLICE_TRACE_RATES?.split(',');
     for (const fps of [25, 24000 / 1001, 30000 / 1001]) {
       const label = fps === 25 ? '25' : fps < 24 ? '23.976' : '29.97df';
-      const scripts = new Writer('scripted-' + label);
-      for (const {name, project, steps} of scripted(fps)) await sequence(page, scripts, name, project, steps);
-      summary.push(scripts.close());
+      if (rates && !rates.includes(label)) continue;
+      if (want('scripted')) {
+        const scripts = new Writer('scripted-' + label);
+        for (const {name, project, steps} of scripted(fps)) await sequence(page, scripts, name, project, steps);
+        summary.push(scripts.close());
+      }
+      if (!want('fuzz')) continue;
       const fuzz = new Writer('fuzz-' + label);
       const seeds = Number(process.env.SPLICE_TRACE_SEEDS || 40), length = Number(process.env.SPLICE_TRACE_OPS || 60);
       for (let seed = 1; seed <= seeds; seed++) {

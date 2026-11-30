@@ -35,6 +35,24 @@ pub struct Ctx<'a> {
     pub selected: Option<&'a str>,
     /// Linked selection on (and not suspended).
     pub linking: bool,
+    /// While Splice's engine is stopped every edit is refused with this message
+    /// (`Editor.setEditBlock`); operations that would change nothing still change nothing.
+    pub block: Option<&'a str>,
+}
+
+impl Ctx<'_> {
+    /// The editor state with linked selection off (`Editor.withoutLinks`).
+    pub fn without_links(self) -> Self {
+        Ctx { linking: false, ..self }
+    }
+}
+
+/// `assertEditable`: refuse while edits are blocked.
+pub fn ensure_unblocked(ctx: &Ctx) -> Result<()> {
+    match ctx.block {
+        Some(message) => fail(Code::Refused, message),
+        None => Ok(()),
+    }
 }
 
 /// An operation's result: the next project, or `None` for no change.
@@ -262,9 +280,10 @@ pub fn split(p: &Project, ctx: Ctx, ids: &mut Ids) -> Outcome {
     ensure_linked_editable(p, clip, ctx.linking)?;
     let mut chosen: HashSet<String> = HashSet::from([clip.id.clone()]);
     chosen.extend(linked_clips(p, clip, ctx.linking).iter().map(|c| c.id.clone()));
+    ensure_unblocked(&ctx)?;
     let mut next = p.clone();
     split_clips(p, &mut next, &chosen, cut, ids)?;
-    commit(p, next, false)
+    commit(p, next, ctx.without_links())
 }
 
 /// `Editor.addEditAll()`: cut every clip on an unlocked track at the playhead.
@@ -279,9 +298,10 @@ pub fn add_edit_all(p: &Project, ctx: Ctx, ids: &mut Ids) -> Outcome {
     if chosen.is_empty() {
         return Ok(None);
     }
+    ensure_unblocked(&ctx)?;
     let mut next = p.clone();
     split_clips(p, &mut next, &chosen, cut, ids)?;
-    commit(p, next, false)
+    commit(p, next, ctx.without_links())
 }
 
 /// Clip indices by sync-anchor shift.
@@ -516,6 +536,7 @@ pub fn delete_clips(p: &Project, chosen: &[String], ripple: bool, ctx: Ctx, ids:
         }
     }
     let moves = |c: &Clip| !p.track_locked(&c.kind, c.track) && p.sync_locked(&c.kind, c.track);
+    ensure_unblocked(&ctx)?;
     let mut next = p.clone();
     next.clips.retain(|c| !selected.contains(&c.id));
     if ripple {
@@ -557,7 +578,7 @@ pub fn delete_clips(p: &Project, chosen: &[String], ripple: bool, ctx: Ctx, ids:
         }
     }
     super::drop_lone_links(&mut next);
-    commit(p, next, ctx.linking)
+    commit(p, next, ctx)
 }
 
 /// `Editor.liftRange({extract})`: remove the timeline In-Out range on every unlocked track,
@@ -568,6 +589,7 @@ pub fn lift_range(p: &Project, extract: bool, ctx: Ctx, ids: &mut Ids) -> Outcom
         return fail(Code::InvalidArgument, "Mark a timeline In and Out first (I and O).");
     };
     let lanes: HashSet<Lane> = p.clips.iter().filter(|c| !p.track_locked(&c.kind, c.track)).map(|c| c.lane()).collect();
+    ensure_unblocked(&ctx)?;
     let mut next = p.clone();
     let links = clear_range(p, &mut next, &lanes, from, to, true, ids)?;
     if extract {
@@ -580,7 +602,7 @@ pub fn lift_range(p: &Project, extract: bool, ctx: Ctx, ids: &mut Ids) -> Outcom
         next.marks = None;
     }
     links.settle(&mut next);
-    commit(p, next, ctx.linking)
+    commit(p, next, ctx)
 }
 
 // ------------------------------------------------------------------ placing source
@@ -702,6 +724,7 @@ fn base_clip(
         multicam_angle,
         multicam_audio_angle: None,
         color_label: None,
+        markers: None,
         keyframes: None,
         effects: None,
         raw_settings: None,
@@ -867,6 +890,7 @@ pub fn place_source(p: &Project, id: &str, how: &Placement, ctx: Ctx, ids: &mut 
         Selection { source_in: source_in.max(Time::ZERO), duration: length, audio_stream: range.audio_stream };
     let used_marks =
         !dragged && how.mode != PlaceMode::Append && (timeline.mark_in.is_some() || timeline.mark_out.is_some());
+    ensure_unblocked(&ctx)?;
     let mut next = p.clone();
     if how.mode == PlaceMode::Insert {
         insert_space(p, &mut next, &lane_set, start, length, ids)?;
@@ -887,7 +911,7 @@ pub fn place_source(p: &Project, id: &str, how: &Placement, ctx: Ctx, ids: &mut 
     if used_marks {
         next.marks = None;
     }
-    commit(p, next, ctx.linking)
+    commit(p, next, ctx)
 }
 
 /// `Editor.addToTimeline(id)`: append a source after the last picture (sound files at the
@@ -916,9 +940,10 @@ pub fn add_to_timeline(p: &Project, id: &str, ctx: Ctx, ids: &mut Ids) -> Outcom
         None
     };
     let clips = source_clips(p, item, &selection, None, start, Some(track), sound, ids);
+    ensure_unblocked(&ctx)?;
     let mut next = p.clone();
     next.clips.extend(clips.into_iter().map(Arc::new));
-    commit(p, next, ctx.linking)
+    commit(p, next, ctx)
 }
 
 /// `freeAudioTrack`: the first unlocked audio track free between two times.
@@ -962,6 +987,8 @@ pub struct ClipPatch {
     pub transition: Option<Transition>,
     /// New transition length.
     pub transition_duration: Option<Time>,
+    /// New lead of the transition before the cut.
+    pub transition_before: Option<Time>,
     /// New colour label.
     pub color_label: Option<String>,
     /// New volume.
@@ -987,6 +1014,7 @@ pub fn update_clip(p: &Project, id: &str, patch: &ClipPatch, ctx: Ctx) -> Outcom
         && patch.reverse.is_none_or(|v| Some(v) == clip.reverse)
         && patch.transition.as_ref().is_none_or(|v| Some(v) == clip.transition.as_ref())
         && patch.transition_duration.is_none_or(|v| Some(v) == clip.transition_duration)
+        && patch.transition_before.is_none_or(|v| Some(v) == clip.transition_before)
         && patch.color_label.as_ref().is_none_or(|v| Some(v) == clip.color_label.as_ref())
         && patch.volume.is_none_or(|v| Some(v) == clip.volume);
     if !clear_dip && all_same {
@@ -1036,6 +1064,7 @@ pub fn update_clip(p: &Project, id: &str, patch: &ClipPatch, ctx: Ctx) -> Outcom
             return fail(Code::BeyondSource, "Clip extends beyond available source footage.");
         }
     }
+    ensure_unblocked(&ctx)?;
     let mut next = p.clone();
     for (cid, change) in &changes {
         let original = (**find(p, cid).expect("present")).clone();
@@ -1063,6 +1092,9 @@ pub fn update_clip(p: &Project, id: &str, patch: &ClipPatch, ctx: Ctx) -> Outcom
         }
         if let Some(v) = change.transition_duration {
             target.transition_duration = Some(v);
+        }
+        if let Some(v) = change.transition_before {
+            target.transition_before = Some(v);
         }
         if let Some(v) = &change.color_label {
             target.color_label = Some(v.clone());
@@ -1103,7 +1135,7 @@ pub fn update_clip(p: &Project, id: &str, patch: &ClipPatch, ctx: Ctx) -> Outcom
             }
         }
     }
-    commit(p, next, ctx.linking)
+    commit(p, next, ctx)
 }
 
 /// One clip's new place in [`move_clips`].
@@ -1120,6 +1152,7 @@ pub struct Move {
 /// `Editor.moveClips(placements)`: move clips, keeping their track spacing.
 pub fn move_clips(p: &Project, moves: &[Move], ctx: Ctx) -> Outcome {
     let by_id: HashMap<&str, &Move> = moves.iter().map(|m| (m.id.as_str(), m)).collect();
+    ensure_unblocked(&ctx)?;
     let mut next = p.clone();
     for c in &mut next.clips {
         let Some(m) = by_id.get(c.id.as_str()) else { continue };
@@ -1131,7 +1164,7 @@ pub fn move_clips(p: &Project, moves: &[Move], ctx: Ctx) -> Outcome {
         c.start = start;
         c.track = m.track;
     }
-    commit(p, next, ctx.linking)
+    commit(p, next, ctx)
 }
 
 /// `workspace.js` nudge: move the chosen clips (and, with linked selection, their whole link
@@ -1232,6 +1265,7 @@ pub fn trim_edge(p: &Project, id: &str, edge: Edge, at: Time, ripple: bool, ctx:
             return fail(Code::BeyondSource, "Linked clip cannot be trimmed beyond its source.");
         }
     }
+    ensure_unblocked(&ctx)?;
     let mut next = p.clone();
     for i in 0..next.clips.len() {
         if !member_ids.contains(next.clips[i].id.as_str()) {
@@ -1269,7 +1303,7 @@ pub fn trim_edge(p: &Project, id: &str, edge: Edge, at: Time, ripple: bool, ctx:
             }
         }
     }
-    commit(p, next, ctx.linking)
+    commit(p, next, ctx)
 }
 
 fn head_room(p: &Project, c: &Clip) -> Time {
@@ -1331,6 +1365,7 @@ pub fn roll_edit(p: &Project, left_id: &str, right_id: &str, boundary: Time, ctx
     if shift.abs() < E7 {
         return Ok(None);
     }
+    ensure_unblocked(&ctx)?;
     let mut next = p.clone();
     for i in 0..next.clips.len() {
         let cid = next.clips[i].id.clone();
@@ -1357,7 +1392,7 @@ pub fn roll_edit(p: &Project, left_id: &str, right_id: &str, boundary: Time, ctx
             resize_keyframes(p, c, &original, head);
         }
     }
-    commit(p, next, ctx.linking)
+    commit(p, next, ctx)
 }
 
 /// `Editor.slipClip(id, delta)`: move the source under a clip, keeping its place.
@@ -1390,6 +1425,7 @@ pub fn slip_clip(p: &Project, id: &str, delta: Time, ctx: Ctx) -> Outcome {
         return Ok(None);
     }
     let ids: HashSet<&str> = members.iter().map(|m| m.id.as_str()).collect();
+    ensure_unblocked(&ctx)?;
     let mut next = p.clone();
     for c in &mut next.clips {
         if ids.contains(c.id.as_str()) {
@@ -1397,7 +1433,7 @@ pub fn slip_clip(p: &Project, id: &str, delta: Time, ctx: Ctx) -> Outcome {
             Arc::make_mut(c).source_in = v;
         }
     }
-    commit(p, next, ctx.linking)
+    commit(p, next, ctx)
 }
 
 fn ramp_ends(c: &Clip) -> Option<(f64, f64)> {
@@ -1488,6 +1524,7 @@ pub fn slide_clip(p: &Project, id: &str, delta: Time, ctx: Ctx) -> Outcome {
     if shift.abs() < E7 {
         return Ok(None);
     }
+    ensure_unblocked(&ctx)?;
     let mut next = p.clone();
     for part in &parts {
         let m = clip_mut(&mut next, &part.member.id).expect("present");
@@ -1513,7 +1550,7 @@ pub fn slide_clip(p: &Project, id: &str, delta: Time, ctx: Ctx) -> Outcome {
             resize_keyframes(p, right, &original, shift);
         }
     }
-    commit(p, next, ctx.linking)
+    commit(p, next, ctx)
 }
 
 // ------------------------------------------------------------------ enable, link
@@ -1544,6 +1581,7 @@ pub fn toggle_enabled(p: &Project, chosen: &[String], lead: Option<&str>, ctx: C
     if changing.is_empty() {
         return Ok(None);
     }
+    ensure_unblocked(&ctx)?;
     let mut next = p.clone();
     for c in &mut next.clips {
         if wanted.contains(&c.id) {
@@ -1553,7 +1591,7 @@ pub fn toggle_enabled(p: &Project, chosen: &[String], lead: Option<&str>, ctx: C
             }
         }
     }
-    commit(p, next, ctx.linking)
+    commit(p, next, ctx)
 }
 
 fn has_embedded_audio(p: &Project, clip: &Clip) -> bool {
@@ -1591,6 +1629,7 @@ fn detach_audio(source: &mut Project, index: usize, ids: &mut Ids) -> Result<Str
         enabled: None,
         embedded_audio: None,
         color_label: None,
+        markers: None,
         opacity: None,
         transform: None,
         title_style: None,
@@ -1654,6 +1693,7 @@ pub fn toggle_link(p: &Project, chosen: &[String], ctx: Ctx, ids: &mut Ids) -> R
         for c in p.clips.iter().filter(|c| c.link_group.as_ref().is_some_and(|g| groups.contains(g))) {
             ensure_editable(p, c, c.track)?;
         }
+        ensure_unblocked(&ctx)?;
         let mut next = p.clone();
         let pictures: HashMap<(String, i64), Arc<Clip>> = p
             .clips
@@ -1685,7 +1725,7 @@ pub fn toggle_link(p: &Project, chosen: &[String], ctx: Ctx, ids: &mut Ids) -> R
                 Arc::make_mut(c).link_group = None;
             }
         }
-        return Ok(commit(p, next, ctx.linking)?.map(|n| (n, LinkResult::Unlinked)));
+        return Ok(commit(p, next, ctx)?.map(|n| (n, LinkResult::Unlinked)));
     }
     if picked.len() == 1 {
         let clip = picked[0];
@@ -1693,12 +1733,13 @@ pub fn toggle_link(p: &Project, chosen: &[String], ctx: Ctx, ids: &mut Ids) -> R
             return fail(Code::Refused, "Select a picture clip and a sound clip to link them.");
         }
         ensure_editable(p, clip, clip.track)?;
+        ensure_unblocked(&ctx)?;
         let mut next = p.clone();
         let index = next.clip_index(&clip.id).expect("present");
         let sound_id = detach_audio(&mut next, index, ids)?;
         Arc::make_mut(&mut next.clips[index]).link_group = None;
         clip_mut(&mut next, &sound_id).expect("pushed").link_group = None;
-        return Ok(commit(p, next, ctx.linking)?.map(|n| (n, LinkResult::Separated)));
+        return Ok(commit(p, next, ctx)?.map(|n| (n, LinkResult::Separated)));
     }
     if picked.iter().any(|c| c.kind == ClipKind::Title) {
         return fail(Code::Refused, "Titles cannot be linked.");
@@ -1707,13 +1748,14 @@ pub fn toggle_link(p: &Project, chosen: &[String], ctx: Ctx, ids: &mut Ids) -> R
         ensure_editable(p, c, c.track)?;
     }
     let group = ids.fresh();
+    ensure_unblocked(&ctx)?;
     let mut next = p.clone();
     for c in &mut next.clips {
         if chosen.contains(&c.id) {
             Arc::make_mut(c).link_group = Some(group.clone());
         }
     }
-    Ok(commit(p, next, ctx.linking)?.map(|n| (n, LinkResult::Linked)))
+    Ok(commit(p, next, ctx)?.map(|n| (n, LinkResult::Linked)))
 }
 
 // ------------------------------------------------------------------ tracks, marks, markers
@@ -1731,7 +1773,7 @@ pub struct TrackPatch {
 
 /// `Editor.setTrackState(track, kind, patch)`. Not an edit through the checks (the reference
 /// writes it directly); a title lane's state is stored under its video track.
-pub fn set_track_state(p: &Project, track: i32, kind: &ClipKind, patch: TrackPatch) -> Outcome {
+pub fn set_track_state(p: &Project, track: i32, kind: &ClipKind, patch: TrackPatch, ctx: Ctx) -> Outcome {
     let key_kind = if *kind == ClipKind::Title { "video" } else { kind.as_str() };
     let key = format!("{key_kind}:{track}");
     let mut current = p.track_state_of(kind, track);
@@ -1759,6 +1801,7 @@ pub fn set_track_state(p: &Project, track: i32, kind: &ClipKind, patch: TrackPat
     if next_state.hidden != Some(true) {
         next_state.hidden = None;
     }
+    ensure_unblocked(&ctx)?;
     let mut next = p.clone();
     let states = next.track_state.get_or_insert_with(BTreeMap::new);
     states.insert(key, next_state);
@@ -1768,7 +1811,7 @@ pub fn set_track_state(p: &Project, track: i32, kind: &ClipKind, patch: TrackPat
 
 /// `Editor.setMark(edge, at)`: a timeline In or Out on the frame `at` is in (Out includes it);
 /// `None` clears it.
-pub fn set_mark(p: &Project, edge: Edge, at: Option<Time>) -> Outcome {
+pub fn set_mark(p: &Project, edge: Edge, at: Option<Time>, ctx: Ctx) -> Outcome {
     let mut marks = p.marks.clone().unwrap_or_default();
     match at {
         None => match edge {
@@ -1801,15 +1844,17 @@ pub fn set_mark(p: &Project, edge: Edge, at: Option<Time>) -> Outcome {
     if marks == current {
         return Ok(None);
     }
+    ensure_unblocked(&ctx)?;
     let mut next = p.clone();
     next.marks = Some(marks);
     Ok(Some(next))
 }
 
 /// `Editor.clearMarks()`.
-pub fn clear_marks(p: &Project) -> Outcome {
+pub fn clear_marks(p: &Project, ctx: Ctx) -> Outcome {
     match &p.marks {
         Some(m) if m.mark_in.is_some() || m.mark_out.is_some() || !m.extra.is_empty() => {
+            ensure_unblocked(&ctx)?;
             let mut next = p.clone();
             next.marks = None;
             Ok(Some(next))
@@ -1822,46 +1867,284 @@ pub fn clear_marks(p: &Project) -> Outcome {
 pub fn mark_clip(p: &Project, ctx: Ctx) -> Outcome {
     let clip = ctx.selected.and_then(|id| find(p, id)).or_else(|| clip_at(p, &ClipKind::Video, ctx.time));
     let Some(clip) = clip else { return fail(Code::InvalidArgument, "Select a clip to mark its range.") };
+    ensure_unblocked(&ctx)?;
     let mut next = p.clone();
     next.marks = Some(Marks { mark_in: Some(clip.start), mark_out: Some(snap(p, clip.end())), extra: Extra::new() });
     Ok(Some(next))
 }
 
-/// `workspace.js` addMarker: a marker on the playhead's frame named "Marker N" (no change when
-/// one is there already; the reference then asks for a name).
+/// "Marker N", N one more than the highest such number among every sequence and clip marker
+/// (`markers.js` nextName).
+fn next_marker_name(p: &Project) -> String {
+    let all = p.markers.iter().flatten().chain(p.clips.iter().flat_map(|c| c.markers.iter().flatten()));
+    let highest = all
+        .filter_map(|m| m.name.strip_prefix("Marker "))
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .map(|n| n.parse::<f64>().unwrap_or(f64::INFINITY))
+        .fold(0.0, f64::max);
+    format!("Marker {}", crate::js::number_text(highest + 1.0))
+}
+
+/// `markers.js` addSequence (M): a green sequence marker on the playhead's frame. On a frame that
+/// has one the reference opens it in the Markers panel instead: no change.
 pub fn add_marker(p: &Project, ctx: Ctx, ids: &mut Ids) -> Outcome {
     let rate = p.frame_rate;
     let frame = rate.frame_round(ctx.time);
-    let markers = p.markers.clone().unwrap_or_default();
-    if markers.iter().any(|m| rate.frame_round(m.time) == frame) {
+    if p.markers.iter().flatten().any(|m| rate.frame_round(m.time) == frame) {
         return Ok(None);
     }
-    let highest = markers
-        .iter()
-        .filter_map(|m| {
-            m.name
-                .strip_prefix("Marker ")
-                .and_then(|n| n.parse::<u64>().ok().filter(|_| n.bytes().all(|b| b.is_ascii_digit())))
-        })
-        .max()
-        .unwrap_or(0);
-    let mut next = p.clone();
-    let list = next.markers.get_or_insert_with(Vec::new);
-    list.push(Marker {
+    let marker = Marker {
         id: Some(ids.fresh()),
-        name: format!("Marker {}", highest + 1),
+        name: next_marker_name(p),
         time: rate.frames(frame),
+        color: Some("green".into()),
+        note: None,
+        duration: None,
         extra: Extra::new(),
-    });
-    commit(p, next, ctx.linking)
+    };
+    ensure_unblocked(&ctx)?;
+    let mut next = p.clone();
+    next.markers.get_or_insert_with(Vec::new).push(marker);
+    commit(p, next, ctx)
 }
 
-/// `workspace.js` editMarker with a blank name: remove a marker.
-pub fn remove_marker(p: &Project, id: &str, ctx: Ctx) -> Outcome {
+/// `match-frame.js` sourceAt: the source time a clip shows at clip-local time `local`.
+pub fn source_at(p: &Project, clip: &Clip, local: Time) -> Time {
+    if clip.is_reverse() {
+        return clip.source_in + (clip.duration - frame(p) - local).max(Time::ZERO).mul_f64(clip.speed());
+    }
+    clip.source_in + source_delta(clip, Time::ZERO, local)
+}
+
+/// `markers.js` addClip (Alt+M): a blue clip marker on the selected clip (or the clip under the
+/// playhead) at the playhead's source frame. On a source frame that has one: no change.
+pub fn add_clip_marker(p: &Project, ctx: Ctx, ids: &mut Ids) -> Outcome {
+    let eps = E6;
+    let selected =
+        ctx.selected.and_then(|id| find(p, id)).filter(|c| c.start <= ctx.time + eps && ctx.time < c.end() - eps);
+    let clip =
+        selected.or_else(|| clip_at(p, &ClipKind::Video, ctx.time)).or_else(|| clip_at(p, &ClipKind::Audio, ctx.time));
+    let Some(clip) = clip.filter(|c| c.kind != ClipKind::Title) else {
+        return fail(Code::InvalidArgument, "Select a clip under the playhead to add a clip marker.");
+    };
+    let at = snap(p, ctx.time);
+    let local = (at - clip.start).max(Time::ZERO).min(clip.duration - frame(p));
+    let source = source_at(p, clip, local);
+    let half = frame(p).ticks() / 2;
+    if clip.markers.iter().flatten().any(|m| (m.time - source).abs().ticks() < half) {
+        return Ok(None);
+    }
+    let seconds = (source.as_secs_f64() * 1e6).round() / 1e6;
+    let marker = Marker {
+        id: Some(ids.fresh()),
+        name: next_marker_name(p),
+        time: curves::float_time(seconds, p.frame_rate, p.fps),
+        color: Some("blue".into()),
+        note: None,
+        duration: None,
+        extra: Extra::new(),
+    };
+    ensure_unblocked(&ctx)?;
     let mut next = p.clone();
-    let Some(list) = next.markers.as_mut() else { return Ok(None) };
-    list.retain(|m| m.id.as_deref() != Some(id));
-    commit(p, next, ctx.linking)
+    clip_mut(&mut next, &clip.id).expect("present").markers.get_or_insert_with(Vec::new).push(marker);
+    commit(p, next, ctx)
+}
+
+/// A change to a marker (`markers.js` update): `Some` fields are set; an empty note removes it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MarkerPatch {
+    /// New name.
+    pub name: Option<String>,
+    /// New colour name.
+    pub color: Option<String>,
+    /// New note (`""` removes it).
+    pub note: Option<String>,
+    /// New length.
+    pub duration: Option<Time>,
+    /// New time.
+    pub time: Option<Time>,
+}
+
+/// `markers.js` update(id, patch): change a sequence or clip marker, or remove it (`None`). One
+/// undo step; a clip left without markers loses the list.
+pub fn update_marker(p: &Project, id: &str, patch: Option<&MarkerPatch>, ctx: Ctx) -> Outcome {
+    let change = |list: &mut Vec<Marker>| -> bool {
+        let Some(index) = list.iter().position(|m| m.id.as_deref() == Some(id)) else { return false };
+        match patch {
+            None => {
+                list.remove(index);
+            }
+            Some(patch) => {
+                let m = &mut list[index];
+                if let Some(v) = &patch.name {
+                    m.name = v.clone();
+                }
+                if let Some(v) = &patch.color {
+                    m.color = Some(v.clone());
+                }
+                if let Some(v) = &patch.note {
+                    m.note = (!v.is_empty()).then(|| v.clone());
+                }
+                if let Some(v) = patch.duration {
+                    m.duration = Some(v);
+                }
+                if let Some(v) = patch.time {
+                    m.time = v;
+                }
+            }
+        }
+        true
+    };
+    ensure_unblocked(&ctx)?;
+    let mut next = p.clone();
+    let in_sequence = next.markers.as_mut().is_some_and(&change);
+    if !in_sequence {
+        for c in &mut next.clips {
+            if c.markers.as_ref().is_some_and(|l| l.iter().any(|m| m.id.as_deref() == Some(id))) {
+                let c = Arc::make_mut(c);
+                let list = c.markers.as_mut().expect("present");
+                change(list);
+                if list.is_empty() {
+                    c.markers = None;
+                }
+                break;
+            }
+        }
+    }
+    commit(p, next, ctx)
+}
+
+/// What [`add_default_transition`] made.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultTransition {
+    /// The clip that carries it.
+    pub id: String,
+    /// Its length in frames.
+    pub frames: i64,
+    /// `center`, `start` or `end`.
+    pub align: &'static str,
+}
+
+/// `Editor.addDefaultTransition(kind, length, {track, at})` (Ctrl+D, Ctrl+Shift+D): a cross
+/// dissolve (or crossfade) at the cut nearest `at` on `track`, `length` long and centred on the
+/// cut; without the handles for that it starts or ends at the cut, and only then gets shorter.
+pub fn add_default_transition(
+    p: &Project,
+    audio: bool,
+    length: Time,
+    track: i32,
+    at: Time,
+    ctx: Ctx,
+) -> Result<Option<(Project, DefaultTransition)>> {
+    let rate = p.frame_rate;
+    let near = frame(p).ticks() / 2;
+    let kind = if audio { ClipKind::Audio } else { ClipKind::Video };
+    let name = format!("{}{}", if audio { "A" } else { "V" }, track.abs());
+    let lane: Vec<&Arc<Clip>> = p.clips.iter().filter(|c| c.kind == kind && c.track == track).collect();
+    let mut incoming: Option<&Arc<Clip>> = None;
+    for c in &lane {
+        if incoming.is_none_or(|i| (c.start - at).abs() < (i.start - at).abs()) {
+            incoming = Some(c);
+        }
+    }
+    let Some(incoming) = incoming else {
+        return fail(
+            Code::Refused,
+            format!("There is no {} clip on {name} to add a transition to.", if audio { "sound" } else { "picture" }),
+        );
+    };
+    ensure_editable(p, incoming, incoming.track)?;
+    let outgoing = lane.iter().find(|c| !Arc::ptr_eq(c, incoming) && (c.end() - incoming.start).abs().ticks() < near);
+    let spare = |c: &Clip, head: bool| -> Option<f64> {
+        let item = p.media_of(c)?;
+        if item.still == Some(true) || item.offline == Some(true) {
+            return None;
+        }
+        let speed = c.speed();
+        let (d, cin, dur) = (item.duration.as_secs_f64(), c.source_in.as_secs_f64(), c.duration.as_secs_f64());
+        let tail = (d - cin) / speed - dur;
+        Some(if head {
+            c.start.as_secs_f64().min(if c.is_reverse() { tail } else { cin / speed })
+        } else if c.is_reverse() {
+            cin / speed
+        } else {
+            tail
+        })
+    };
+    let fps = p.fps;
+    let room = |s: Option<f64>| s.map_or(i64::MAX, |s| (s * fps + 1e-6).floor().max(0.0) as i64);
+    let head_room = room(spare(incoming, true));
+    let tail_room = outgoing.map_or(i64::MAX, |o| room(spare(o, false)));
+    let incoming_frames = rate.frame_round(incoming.duration).max(1);
+    let wanted = rate.frame_round(length).clamp(1, (7200.0 * fps) as i64);
+    let modes: &[&'static str] = if outgoing.is_some() { &["center", "start", "end"] } else { &["start"] };
+    for frames in (1..=wanted).rev() {
+        for &align in modes {
+            let before = match align {
+                "center" => frames / 2,
+                "end" => frames,
+                _ => 0,
+            };
+            let after = frames - before;
+            if before > head_room || after > tail_room || after > incoming_frames {
+                continue;
+            }
+            let patch = ClipPatch {
+                transition: Some(Transition::Dissolve),
+                transition_duration: Some(rate.frames(frames)),
+                transition_before: Some(rate.frames(before)),
+                ..Default::default()
+            };
+            let made = DefaultTransition { id: incoming.id.clone(), frames, align };
+            return Ok(update_clip(p, &incoming.id, &patch, ctx)?.map(|n| (n, made)));
+        }
+    }
+    fail(
+        Code::TransitionHandles,
+        format!("The clips at this cut on {name} have no unused footage for a transition. Trim them to leave handles."),
+    )
+}
+
+/// A transition's alignment on its cut (`Editor.transitionAlign`).
+pub fn transition_align(p: &Project, clip: &Clip) -> &'static str {
+    let rate = p.frame_rate;
+    let frames = rate.frame_round(requested_transition_length(p, clip));
+    let before = rate.frame_round(transition_before(p, clip));
+    if before == 0 {
+        "start"
+    } else if before == frames {
+        "end"
+    } else if before == frames.div_euclid(2) {
+        "center"
+    } else {
+        "custom"
+    }
+}
+
+/// `Editor.setTransitionTiming(id, {duration, align})`: a transition's length and its alignment
+/// (`center`, `start` or `end`); either may be left out to keep it.
+pub fn set_transition_timing(p: &Project, id: &str, duration: Option<Time>, align: Option<&str>, ctx: Ctx) -> Outcome {
+    let clip = find(p, id).filter(|c| c.transition.as_ref().is_some_and(|t| *t != Transition::None));
+    let Some(clip) = clip else { return fail(Code::InvalidArgument, "Select a clip with an incoming transition.") };
+    let rate = p.frame_rate;
+    let frames = rate.frame_round(duration.unwrap_or_else(|| requested_transition_length(p, clip)));
+    if frames < 1 {
+        return fail(Code::InvalidArgument, "A transition is at least one frame long.");
+    }
+    let current = transition_align(p, clip);
+    let mode = align.filter(|a| !a.is_empty()).or((current != "custom").then_some(current));
+    let before = match mode {
+        Some("center") => frames / 2,
+        Some("end") => frames,
+        Some("start") => 0,
+        _ => frames.min(rate.frame_round(transition_before(p, clip))),
+    };
+    let patch = ClipPatch {
+        transition_duration: Some(rate.frames(frames)),
+        transition_before: Some(rate.frames(before)),
+        ..Default::default()
+    };
+    update_clip(p, id, &patch, ctx)
 }
 
 // ------------------------------------------------------------------ transitions, speed
