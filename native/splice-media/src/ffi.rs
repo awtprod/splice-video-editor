@@ -46,6 +46,22 @@ pub(crate) struct RawPixDesc {
 }
 
 /// The pixel-format descriptor FFmpeg keeps for `format`.
+/// Every pixel format this FFmpeg build describes, in table order.
+pub(crate) fn all_pix_fmts() -> Vec<ff::format::Pixel> {
+    let mut out = Vec::new();
+    let mut d: *const sys::AVPixFmtDescriptor = std::ptr::null();
+    loop {
+        // SAFETY: av_pix_fmt_desc_next takes null or a descriptor it returned, and returns the
+        // next entry of FFmpeg's static descriptor table or null after the last one.
+        d = unsafe { sys::av_pix_fmt_desc_next(d) };
+        if d.is_null() {
+            return out;
+        }
+        // SAFETY: `d` is a non-null entry of that static table.
+        out.push(unsafe { sys::av_pix_fmt_desc_get_id(d) }.into());
+    }
+}
+
 pub(crate) fn pix_fmt_desc(format: ff::format::Pixel) -> Option<RawPixDesc> {
     let raw: sys::AVPixelFormat = format.into();
     // SAFETY: av_pix_fmt_desc_get accepts any AVPixelFormat value and returns either null or a
@@ -1070,6 +1086,22 @@ mod tests {
         assert!(pixel_from_raw(NB + 1000).is_none());
         assert!(pixel_from_raw(-2).is_none());
         assert_eq!(pixel_from_raw(-1), Some(ff::format::Pixel::None));
+    }
+
+    /// Conversions and downloads of one format and size share one pool, and frames taken from
+    /// it reuse its buffers (a mutation that dropped the pool cache survived the review).
+    #[test]
+    fn frame_pools_are_kept_and_recycle_their_buffers() {
+        let a = frame_pool(ff::format::Pixel::YUV444P16LE, 72, 40).unwrap();
+        let b = frame_pool(ff::format::Pixel::YUV444P16LE, 72, 40).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a, &b), "the same pool for the same format and size");
+        let first = a.get().unwrap();
+        let id = frame_buffer_id(&first);
+        drop(first);
+        for _ in 0..20 {
+            let f = b.get().unwrap();
+            assert_eq!(frame_buffer_id(&f), id, "a released buffer is handed out again");
+        }
     }
 
     /// The raw row access takes its bounds from the frame, not the caller: claiming a 4:2:0

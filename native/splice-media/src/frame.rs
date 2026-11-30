@@ -86,7 +86,8 @@ impl PixelLayout {
     }
 
     /// Builds the layout of an FFmpeg pixel format, or `None` if the GPU path cannot read it
-    /// as is (packed 3-byte RGB, big-endian, bitstream, palette, float, Bayer, XYZ, hardware).
+    /// as is (packed 3-byte RGB, big-endian, bitstream, palette, float, Bayer, XYZ, samples
+    /// wider than 16 bits, hardware).
     pub(crate) fn from_desc(desc: &RawPixDesc) -> Option<PixelLayout> {
         let unsupported = pixflag::BE
             | pixflag::PAL
@@ -112,6 +113,11 @@ impl PixelLayout {
         let mut planes: Vec<Option<PlaneLayout>> = vec![None; plane_count];
         let mut components = Vec::with_capacity(n);
         for (i, c) in desc.comp[..n].iter().enumerate() {
+            // 8- and 16-bit sample containers only: 32-bit integer samples (gray32, gbrap32)
+            // would otherwise read as two 16-bit channels.
+            if c.depth as u32 + c.shift as u32 > 16 {
+                return None;
+            }
             let bytes = if c.depth as u32 + c.shift as u32 > 8 { 2 } else { 1 };
             if c.step % bytes != 0 || c.offset % bytes != 0 {
                 return None;
@@ -151,6 +157,12 @@ impl PixelLayout {
 /// The layout of an FFmpeg pixel format, or `None` if it needs converting first.
 pub fn layout_of(format: ffmpeg_next::format::Pixel) -> Option<PixelLayout> {
     ffi::pix_fmt_desc(format).and_then(|d| PixelLayout::from_desc(&d))
+}
+
+/// Every FFmpeg pixel format the GPU path reads as is (those [`layout_of`] describes): the
+/// layouts the shader generator must handle.
+pub fn direct_formats() -> Vec<ffmpeg_next::format::Pixel> {
+    ffi::all_pix_fmts().into_iter().filter(|&f| layout_of(f).is_some()).collect()
 }
 
 /// Which decoder produced a frame.
