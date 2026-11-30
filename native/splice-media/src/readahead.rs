@@ -116,14 +116,16 @@ impl ReadAhead {
     /// Starts a worker for `decoder`, caching into `cache` under `source`, keeping at most
     /// `depth` frames queued ahead of the consumer.
     ///
-    /// Fails only if the worker thread cannot be started. Prefer [`ReadAhead::for_decoder`],
-    /// which takes `source` from the file version the decoder actually opened.
+    /// `source` can be an application-defined cache key. The decoder's colour override is
+    /// incorporated into it. Fails only if the worker thread cannot be started. Prefer
+    /// [`ReadAhead::for_decoder`], which takes the key from the file version actually opened.
     pub fn new(
         decoder: impl Decoder,
         source: SourceId,
         cache: Arc<FrameCache>,
         depth: usize,
     ) -> std::io::Result<ReadAhead> {
+        let source = if decoder.source_id() == Some(source) { source } else { decoder.cache_source_id(source) };
         let frame_count = decoder.info().frame_count as u64;
         let interrupt = decoder.interrupter();
         let shared = Arc::new(Shared {
@@ -167,7 +169,8 @@ impl ReadAhead {
     /// new one. Fails if the decoder has no identity (not a regular file).
     pub fn for_decoder(decoder: impl Decoder, cache: Arc<FrameCache>, depth: usize) -> std::io::Result<ReadAhead> {
         let source = decoder
-            .source_id()
+            .identity()
+            .map(SourceId::of)
             .ok_or_else(|| std::io::Error::other("the decoder's file has no identity to cache it under"))?;
         Self::new(decoder, source, cache, depth)
     }

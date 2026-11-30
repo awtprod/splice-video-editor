@@ -11,7 +11,8 @@ use std::time::Duration;
 
 use splice_media::readahead::Owned;
 use splice_media::{
-    DecoderPool, Direction, FrameCache, PoolConfig, ReadAhead, SourceId, VideoDecoder, VideoFrame, VideoOptions,
+    ColorOverride, DecoderPool, Direction, FrameCache, Matrix, PoolConfig, ReadAhead, SourceId, VideoDecoder,
+    VideoFrame, VideoOptions,
 };
 use splice_testmedia as tm;
 
@@ -62,6 +63,64 @@ fn readahead(path: &Path, cache: &Arc<FrameCache>, depth: usize) -> ReadAhead {
 }
 
 const WAIT: Duration = Duration::from_secs(20);
+
+#[test]
+fn readahead_keeps_color_overrides_out_of_other_decoder_caches() {
+    let dir = tm::scratch("ra-color-options");
+    let Some(file) = long_gop(&dir, "color.mp4", 25) else { return };
+    let cache = FrameCache::new(8 << 20);
+    let source = SourceId::for_path(&file).unwrap();
+    let plain = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
+    assert_eq!(plain.source_id(), Some(source));
+    let plain_ra = ReadAhead::for_decoder(Owned(plain), cache.clone(), 2).unwrap();
+    let generation = plain_ra.seek(0);
+    let plain_frame = plain_ra.wait(generation, 0, WAIT).unwrap();
+    assert!(!plain_frame.color.overridden.matrix);
+    drop(plain_ra);
+
+    let options = VideoOptions {
+        color: ColorOverride { matrix: Some(Matrix::Bt601), ..Default::default() },
+        ..Default::default()
+    };
+    let changed = VideoDecoder::open(&file, &options).unwrap();
+    let changed_source = changed.source_id().unwrap();
+    assert_ne!(changed_source, source);
+    let explicit_ra = ReadAhead::new(Owned(changed), source, cache.clone(), 2).unwrap();
+    let generation = explicit_ra.seek(1);
+    assert!(explicit_ra.wait(generation, 1, WAIT).unwrap().color.overridden.matrix);
+    assert!(cache.contains(changed_source, 1));
+    drop(explicit_ra);
+    let changed = VideoDecoder::open(&file, &options).unwrap();
+    let changed_ra = ReadAhead::for_decoder(Owned(changed), cache.clone(), 2).unwrap();
+    let generation = changed_ra.seek(0);
+    let changed_frame = changed_ra.wait(generation, 0, WAIT).unwrap();
+    assert_eq!(changed_frame.color.matrix, Matrix::Bt601);
+    assert!(changed_frame.color.overridden.matrix);
+    assert!(cache.contains(source, 0));
+    assert!(cache.contains(changed_source, 0));
+
+    let pool = DecoderPool::new(PoolConfig { options: options.clone(), ..Default::default() });
+    let pooled = pool.checkout(&file).unwrap();
+    assert_eq!(pooled.source_id(), Some(changed_source));
+    let pooled_ra = ReadAhead::for_decoder(pooled, cache.clone(), 2).unwrap();
+    let generation = pooled_ra.seek(0);
+    assert_eq!(pooled_ra.wait(generation, 0, WAIT).unwrap().color.matrix, Matrix::Bt601);
+
+    let custom = SourceId(source.0 ^ 1);
+    let plain = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
+    let custom_ra = ReadAhead::new(Owned(plain), custom, cache.clone(), 2).unwrap();
+    let generation = custom_ra.seek(2);
+    assert!(!custom_ra.wait(generation, 2, WAIT).unwrap().color.overridden.matrix);
+    assert!(cache.contains(custom, 2));
+    drop(custom_ra);
+
+    let changed = VideoDecoder::open(&file, &options).unwrap();
+    let custom_ra = ReadAhead::new(Owned(changed), custom, cache.clone(), 2).unwrap();
+    let generation = custom_ra.seek(2);
+    assert!(custom_ra.wait(generation, 2, WAIT).unwrap().color.overridden.matrix);
+    assert!(cache.contains(SourceId::with_color(custom, &options.color), 2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
 #[test]
 fn forward_play_hands_out_every_frame_in_order() {

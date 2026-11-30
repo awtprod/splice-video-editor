@@ -6,8 +6,10 @@
 //! (the decoder's surface pool is small and must not be starved); cache their downloads.
 
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 
+use crate::color::ColorOverride;
 use crate::frame::VideoFrame;
 use crate::index_cache::FileIdentity;
 
@@ -19,6 +21,18 @@ pub struct SourceId(pub u64);
 impl SourceId {
     pub fn of(identity: &FileIdentity) -> SourceId {
         SourceId(identity.key())
+    }
+
+    /// Frames decoded with different colour overrides have different cache keys. The default
+    /// retains the file key used by existing `for_path` callers.
+    pub fn with_color(base: SourceId, color: &ColorOverride) -> SourceId {
+        if color.is_empty() {
+            return base;
+        }
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        base.hash(&mut hash);
+        color.hash(&mut hash);
+        SourceId(hash.finish())
     }
 
     pub fn for_path(path: &std::path::Path) -> std::io::Result<SourceId> {

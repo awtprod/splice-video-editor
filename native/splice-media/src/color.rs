@@ -3,7 +3,7 @@
 use serde::Serialize;
 
 /// The matrix that turns Y'CbCr into R'G'B'.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub enum Matrix {
     /// The samples are already R'G'B' (identity).
     Rgb,
@@ -34,7 +34,7 @@ impl Matrix {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub enum Range {
     /// "TV" / narrow / video range: 16-235 luma, 16-240 chroma at 8 bits.
     Limited,
@@ -42,7 +42,7 @@ pub enum Range {
     Full,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub enum Primaries {
     Bt709,
     Bt470m,
@@ -201,7 +201,7 @@ pub struct ColorInfo {
 /// `media.colorMatrix`, and the matching `matrix` for sources that have one. Sources tagged
 /// SMPTE 240M or FCC also need `Some(Matrix::Bt601)` for parity: the reference maps those tags
 /// to BT.601, this engine uses their own coefficients.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
 pub struct ColorOverride {
     pub matrix: Option<Matrix>,
     pub range: Option<Range>,

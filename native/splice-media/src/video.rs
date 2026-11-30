@@ -405,7 +405,14 @@ impl VideoDecoder {
 
     /// The frame-cache key of the file version this decoder decodes.
     pub fn source_id(&self) -> Option<crate::cache::SourceId> {
-        self.identity.as_ref().map(crate::cache::SourceId::of)
+        self.identity.as_ref().map(|identity| {
+            crate::cache::SourceId::with_color(crate::cache::SourceId::of(identity), &self.color_override)
+        })
+    }
+
+    /// Qualifies an explicit cache key with the decoder's colour interpretation.
+    pub(crate) fn cache_source_id(&self, base: crate::cache::SourceId) -> crate::cache::SourceId {
+        crate::cache::SourceId::with_color(base, &self.color_override)
     }
 
     fn open_once(
