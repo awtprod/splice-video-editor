@@ -423,3 +423,100 @@ fn the_monitor_applies_the_pixel_aspect_ratio() {
     assert!((x0 - 128.0).abs() < 1e-9, "centred: {x0}");
     assert!(((x1 - x0) / y1 - 4.0 / 3.0).abs() < 1e-12);
 }
+
+/// Independently computed RGB → XYZ for xy chromaticities with a D65 white (the standard
+/// normalised primary matrix), for checking the compositor's primaries conversion.
+fn npm(p: [[f64; 2]; 3]) -> [[f64; 3]; 3] {
+    let w = [0.3127 / 0.3290, 1.0, (1.0 - 0.3127 - 0.3290) / 0.3290];
+    let col = |c: [f64; 2]| [c[0] / c[1], 1.0, (1.0 - c[0] - c[1]) / c[1]];
+    let (r, g, b) = (col(p[0]), col(p[1]), col(p[2]));
+    let m = [[r[0], g[0], b[0]], [r[1], g[1], b[1]], [r[2], g[2], b[2]]];
+    let inv = inverse3(m);
+    let s: Vec<f64> = (0..3).map(|i| (0..3).map(|k| inv[i][k] * w[k]).sum()).collect();
+    [
+        [m[0][0] * s[0], m[0][1] * s[1], m[0][2] * s[2]],
+        [m[1][0] * s[0], m[1][1] * s[1], m[1][2] * s[2]],
+        [m[2][0] * s[0], m[2][1] * s[1], m[2][2] * s[2]],
+    ]
+}
+
+fn inverse3(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    // Gauss-Jordan, independent of the library's cofactor inverse.
+    let mut a = [[0.0; 6]; 3];
+    for i in 0..3 {
+        a[i][..3].copy_from_slice(&m[i]);
+        a[i][3 + i] = 1.0;
+    }
+    for c in 0..3 {
+        let p = (c..3).max_by(|&x, &y| a[x][c].abs().total_cmp(&a[y][c].abs())).unwrap();
+        a.swap(c, p);
+        let d = a[c][c];
+        for v in a[c].iter_mut() {
+            *v /= d;
+        }
+        for r in 0..3 {
+            if r != c {
+                let f = a[r][c];
+                for k in 0..6 {
+                    a[r][k] -= f * a[c][k];
+                }
+            }
+        }
+    }
+    [0, 1, 2].map(|i| [a[i][3], a[i][4], a[i][5]])
+}
+
+/// Layers with different primaries do not composite as if they were the same: linear BT.709
+/// red and linear BT.2020 red into a BT.709 target are different colours, and BT.2020 red is
+/// what the standard matrices say (review: both came out (1, 0, 0)).
+#[test]
+fn layers_are_converted_into_the_target_primaries() {
+    let Some(mut c) = ctx() else { return };
+    c.comp.settings.background = [0.0; 4];
+    let red = |code: i32| {
+        let color = ColorInfo::from_raw(
+            RawColor { space: 0, range: 2, primaries: code, trc: 8, chroma_location: 1 },
+            true,
+            false,
+            1,
+        );
+        VideoFrame::from_planes(
+            1,
+            1,
+            layout_of(Pixel::RGBA).unwrap(),
+            vec![Plane { width: 1, height: 1, row_bytes: 4, data: vec![255, 0, 0, 255] }],
+            color,
+        )
+    };
+    let p709 = [[0.640, 0.330], [0.300, 0.600], [0.150, 0.060]];
+    let p2020 = [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046]];
+    let to709 = {
+        let (a, b) = (npm(p2020), inverse3(npm(p709)));
+        (0..3)
+            .map(|i| (0..3).map(|j| (0..3).map(|k| b[i][k] * a[k][j]).sum::<f64>()).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    };
+    for (code, want) in [(1, [1.0, 0.0, 0.0]), (9, [to709[0][0], to709[1][0], to709[2][0]])] {
+        let g = c.upload_frame(&red(code));
+        let out = c.compose(1, 1, &[Layer::new(&g, Affine::IDENTITY)]);
+        for k in 0..3 {
+            assert!(
+                (out[k] as f64 - want[k]).abs() < 2e-3 * want[k].abs().max(1.0),
+                "primaries {code}: {out:?} vs {want:?}"
+            );
+        }
+    }
+    // 2020 red is outside 709: more than 1 in red, negative green and blue.
+    assert!(to709[0][0] > 1.6 && to709[1][0] < -0.1 && to709[2][0] < 0.0);
+    // Into a BT.2020 target, BT.709 red is inside: the inverse direction.
+    c.comp.settings.target_primaries = splice_media::Primaries::Bt2020;
+    let g = c.upload_frame(&red(1));
+    let out = c.compose(1, 1, &[Layer::new(&g, Affine::IDENTITY)]);
+    let to2020 = {
+        let (a, b) = (npm(p709), inverse3(npm(p2020)));
+        [0, 1, 2].map(|i| (0..3).map(|k| b[i][k] * a[k][0]).sum::<f64>())
+    };
+    for k in 0..3 {
+        assert!((out[k] as f64 - to2020[k]).abs() < 2e-3, "709 red in a 2020 target: {out:?} vs {to2020:?}");
+    }
+}

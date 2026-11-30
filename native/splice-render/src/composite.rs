@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use splice_media::{AlphaMode, Family, Matrix, Range, Transfer};
+use splice_media::{AlphaMode, Family, Matrix, Primaries, Range, Transfer};
 
 use crate::convert::Linearize;
 use crate::upload::GpuFrame;
@@ -201,7 +201,22 @@ pub struct ComposeSettings {
     /// Premultiplied linear background.
     pub background: [f64; 4],
     pub output: OutputMode,
+    /// The target's primaries: every layer is converted into them in linear light before it is
+    /// blended (see [`WORKING_SPACE`]).
+    pub target_primaries: Primaries,
 }
+
+/// Where the compositor does what, in one place:
+///
+/// * **Scaling** (resampling a layer to the output) happens on the layer's own samples, in its
+///   signal domain (Y'CbCr or R'G'B' before the transfer function), premultiplied by alpha.
+/// * **Blending** (opacity, over, dissolves) happens in **linear light, in the target's
+///   primaries** (`ComposeSettings::target_primaries`, BT.709 by default): each layer is
+///   linearised with its own transfer function and converted from its own primaries with a
+///   3×3 matrix (Bradford-adapted when the white points differ).
+/// * Grading, LUTs and HDR tone mapping are not done here yet.
+pub const WORKING_SPACE: &str =
+    "scaling: source signal domain, premultiplied; blending: linear light in the target's primaries";
 
 impl Default for ComposeSettings {
     fn default() -> Self {
@@ -211,6 +226,7 @@ impl Default for ComposeSettings {
             hlg_peak: 1000.0,
             background: [0.0, 0.0, 0.0, 1.0],
             output: OutputMode::Linear,
+            target_primaries: Primaries::Bt709,
         }
     }
 }
@@ -345,6 +361,8 @@ struct LayerParams {
     plane_size: [[f32; 4]; 4],
     /// Per plane: 1 / texture width, 1 / texture height.
     plane_inv: [[f32; 4]; 4],
+    /// Rows of the linear-light matrix from the layer's primaries to the target's.
+    prim: [[f32; 4]; 3],
     siting: [f32; 2],
     opacity: f32,
     hlg_lw: f32,
@@ -427,6 +445,8 @@ fn params(layer: &Layer<'_>, out_w: u32, out_h: u32, settings: &ComposeSettings)
     }
     let (sx, sy) = color.chroma_location.offsets();
     p.siting = [sx, sy];
+    let m = color.primaries.conversion_to(settings.target_primaries);
+    p.prim = m.map(|r| [r[0] as f32, r[1] as f32, r[2] as f32, 0.0]);
     Ok(p)
 }
 
@@ -509,6 +529,7 @@ pub(crate) fn generate(key: &ShaderKey) -> String {
     m_b: vec4<f32>,
     plane_size: array<vec4<f32>, 4>,
     plane_inv: array<vec4<f32>, 4>,
+    prim: array<vec4<f32>, 3>,
     siting: vec2<f32>,
     opacity: f32,
     hlg_lw: f32,
@@ -727,6 +748,10 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
 "#,
                 );
             }
+            // Into the target's primaries (identity when they are the same).
+            s.push_str(
+                "    lin = vec3<f32>(dot(l.prim[0].xyz, lin), dot(l.prim[1].xyz, lin), dot(l.prim[2].xyz, lin));\n",
+            );
             match key.blend {
                 Blend::Over => s.push_str("    let a = alpha * l.opacity;\n    return vec4<f32>(lin * a, a);\n}\n"),
                 Blend::Replace => s.push_str("    return vec4<f32>(lin, alpha * l.opacity);\n}\n"),

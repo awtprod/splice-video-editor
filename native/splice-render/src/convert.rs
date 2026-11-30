@@ -168,6 +168,8 @@ impl Converter {
             hlg_peak: self.settings.hlg_peak,
             background: [0.0; 4],
             output: OutputMode::Linear,
+            // One frame on its own, read back as it is: no change of primaries.
+            target_primaries: frame.color.primaries,
         };
         self.compositor.settings = base;
         let mut last = self.compositor.compose(gpu, &targets.linear, std::slice::from_ref(&layer))?;
