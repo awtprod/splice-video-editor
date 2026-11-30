@@ -38,6 +38,10 @@
 //!   (`ops::with_reference_rounding`) reproduces the reference's outcome exactly. Where a trim
 //!   stops at the source's limit, or a speed change, the reference can round up to half a frame
 //!   past the source; splice-model keeps every frame inside it.
+//! - **float tie at an exact boundary**: the same re-run reproduces the reference for another
+//!   operation, where a value lands exactly on a boundary and the reference's float noise decides.
+//! - **half-frame speed tie**: `setClipSpeed` whose exact new length is a whole number of frames
+//!   and a half; the reference's float noise picks the frame (see `half_frame_tie`).
 //! - **literal rate**: the project stores a literal `23.976` or `29.97`, which the reference uses
 //!   as is (1 ppm slower than the 24000/1001 or 30000/1001 the project means) and splice-model
 //!   reads as the standard rational. Re-running at exactly the literal rate reproduces the
