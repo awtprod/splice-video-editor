@@ -4,7 +4,6 @@ description = "GPU conversion of decoded frames to 16-bit float linear light, an
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
