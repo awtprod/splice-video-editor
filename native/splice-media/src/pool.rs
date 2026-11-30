@@ -10,7 +10,8 @@
 //!   for [`PoolConfig::streams`] concurrent streams, closes idle decoders to make room, and
 //!   gets fewer threads (at least one) when the budget is spent. Only when more decoders are
 //!   checked out at once than the budget has threads does the sum exceed it (one thread each).
-//! * **Shared indexes.** Decoders of the same file share its frame index; the first open builds
+//! * **Shared indexes, by file identity.** Decoders of the same file *version* share its frame
+//!   index (keyed by [`FileIdentity`], checked on every checkout; at most 64 kept); the first open builds
 //!   it (or loads it from the [`crate::IndexCache`]), later ones reuse it.
 
 use std::collections::HashMap;
@@ -19,6 +20,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::Result;
 use crate::index::FrameIndex;
+use crate::index_cache::FileIdentity;
 use crate::video::{DEFAULT_MAX_THREADS, VideoDecoder, VideoOptions};
 
 /// How the pool shares the machine.
@@ -63,12 +65,16 @@ struct Idle {
     decoder: VideoDecoder,
 }
 
+/// Indexes kept for reuse, at most this many (least recently used dropped).
+const MAX_INDEXES: usize = 64;
+
 struct Inner {
     idle: Vec<Idle>,
     checked_out: usize,
     threads: usize,
     clock: u64,
-    indexes: HashMap<PathBuf, (Arc<FrameIndex>, bool)>,
+    /// Built indexes by the file version they describe, with when each was last used.
+    indexes: HashMap<FileIdentity, (Arc<FrameIndex>, bool, u64)>,
     stats: PoolStats,
 }
 
@@ -111,12 +117,33 @@ impl DecoderPool {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// A decoder for `path`: an idle one if the pool has it, else a new one within the budget.
+    /// A decoder for `path`: an idle one if the pool has one for the file's current version,
+    /// else a new one within the budget.
+    ///
+    /// Reuse is by file *identity* (the same one the index cache uses), checked on every
+    /// checkout: if the file at `path` was replaced, idle decoders and the index of the old
+    /// version are dropped and the new version is opened and indexed afresh.
     pub fn checkout(self: &Arc<Self>, path: impl AsRef<Path>) -> Result<PooledDecoder> {
         let path = path.as_ref().to_path_buf();
+        let identity =
+            if std::fs::metadata(&path).is_ok_and(|m| m.is_file()) { FileIdentity::of(&path).ok() } else { None };
         let (threads, index) = {
             let mut inner = self.lock();
-            if let Some(i) = inner.idle.iter().rposition(|d| d.path == path) {
+            // Idle decoders of an older version of this file are stale: close them.
+            let before = inner.idle.len();
+            let mut freed = 0;
+            inner.idle.retain(|d| {
+                let stale = d.path == path && (identity.is_none() || d.decoder.identity() != identity.as_ref());
+                if stale {
+                    freed += d.threads;
+                }
+                !stale
+            });
+            inner.threads -= freed;
+            inner.stats.evictions += (before - inner.idle.len()) as u64;
+            if identity.is_some()
+                && let Some(i) = inner.idle.iter().rposition(|d| d.path == path)
+            {
                 let idle = inner.idle.remove(i);
                 inner.checked_out += 1;
                 inner.stats.reuses += 1;
@@ -144,11 +171,24 @@ impl DecoderPool {
             inner.checked_out += 1;
             inner.stats.opens += 1;
             inner.stats.peak_threads = inner.stats.peak_threads.max(inner.threads);
-            (threads, inner.indexes.get(&path).cloned())
+            inner.clock += 1;
+            let now = inner.clock;
+            let index = identity.and_then(|id| {
+                let e = inner.indexes.get_mut(&id)?;
+                e.2 = now;
+                Some((id, e.0.clone(), e.1))
+            });
+            (threads, index)
         };
         let options = VideoOptions { threads: Some(threads), ..self.config.options.clone() };
         let opened = match &index {
-            Some((index, field_coded)) => VideoDecoder::open_indexed(&path, index.clone(), *field_coded, &options),
+            Some((id, index, field_coded)) => {
+                match VideoDecoder::open_indexed(&path, index.clone(), *field_coded, id, &options) {
+                    // Replaced between the identity check and the open: open it afresh.
+                    Err(crate::Error::Changed(_)) => VideoDecoder::open(&path, &options),
+                    other => other,
+                }
+            }
             None => VideoDecoder::open(&path, &options),
         };
         match opened {
@@ -157,8 +197,18 @@ impl DecoderPool {
                 // A hardware decoder runs one thread: give the rest back.
                 let held = decoder.info().threads.min(threads);
                 inner.threads -= threads - held;
-                if index.is_none() {
-                    inner.indexes.insert(path.clone(), (decoder.index().clone(), decoder.info().field_coded));
+                if let Some(id) = decoder.identity().copied() {
+                    inner.clock += 1;
+                    let now = inner.clock;
+                    inner.indexes.insert(id, (decoder.index().clone(), decoder.info().field_coded, now));
+                    // Keep the map bounded (an old version's index is never looked up again: its
+                    // identity no longer matches any file, so it ages out).
+                    while inner.indexes.len() > MAX_INDEXES {
+                        let Some(oldest) = inner.indexes.iter().min_by_key(|(_, v)| v.2).map(|(k, _)| *k) else {
+                            break;
+                        };
+                        inner.indexes.remove(&oldest);
+                    }
                 }
                 Ok(PooledDecoder { decoder: Some(decoder), threads: held, path, pool: self.clone() })
             }
@@ -169,6 +219,11 @@ impl DecoderPool {
                 Err(e)
             }
         }
+    }
+
+    /// Indexes the pool holds for reuse (bounded, least recently used dropped).
+    pub fn indexes(&self) -> usize {
+        self.lock().indexes.len()
     }
 
     fn give_back(&self, path: PathBuf, threads: usize, decoder: VideoDecoder) {
@@ -197,11 +252,13 @@ impl DecoderPool {
     }
 
     /// Closes every idle decoder.
+    /// Closes every idle decoder and forgets every index.
     pub fn clear_idle(&self) {
         let mut inner = self.lock();
         let freed: usize = inner.idle.iter().map(|d| d.threads).sum();
         inner.threads -= freed;
         inner.idle.clear();
+        inner.indexes.clear();
     }
 }
 

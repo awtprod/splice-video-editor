@@ -341,3 +341,36 @@ fn an_interrupted_decoder_fails_fast_and_is_not_reused() {
     drop(fresh);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A clip replaced at the same path is never served from the old version's decoder or index:
+/// not by reuse of an idle decoder, not by the pool's shared index, not after `clear_idle`
+/// (review: the pool kept answering 70 frames for a 59-frame replacement).
+#[test]
+fn the_pool_notices_a_replaced_file() {
+    let dir = tm::scratch("pool-replace");
+    let (Some(a), Some(b)) = (long_gop(&dir, "a.mp4", 70), long_gop(&dir, "b.mp4", 59)) else { return };
+    let clip = dir.join("clip.mp4");
+    std::fs::copy(&a, &clip).unwrap();
+    let pool = DecoderPool::new(PoolConfig::default());
+    let first = pool.checkout(&clip).unwrap();
+    assert_eq!(first.info().frame_count, 70);
+    let old_source = first.source_id().unwrap();
+    drop(first); // idle now, with the 70-frame index kept for reuse
+    // Replaced by rename (a new inode) …
+    let tmp = dir.join("tmp.mp4");
+    std::fs::copy(&b, &tmp).unwrap();
+    std::fs::rename(&tmp, &clip).unwrap();
+    let mut second = pool.checkout(&clip).unwrap();
+    assert_eq!(second.info().frame_count, 59, "a fresh open of the new version");
+    assert_ne!(second.source_id().unwrap(), old_source, "a different frame-cache key");
+    exact(&second.seek_frame(58).unwrap(), 58, "new version");
+    drop(second);
+    // … and in place, over the same inode.
+    std::fs::write(&clip, std::fs::read(&a).unwrap()).unwrap();
+    assert_eq!(pool.checkout(&clip).unwrap().info().frame_count, 70);
+    pool.clear_idle();
+    assert_eq!(pool.indexes(), 0, "clear_idle forgets indexes too");
+    std::fs::write(&clip, std::fs::read(&b).unwrap()).unwrap();
+    assert_eq!(pool.checkout(&clip).unwrap().info().frame_count, 59);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

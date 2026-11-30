@@ -106,8 +106,7 @@ impl Engine {
         let info = dec.info().clone();
         let frames = info.frame_count as u64;
         let start = ((frames as f64 * start_fraction) as u64).min(frames.saturating_sub(1));
-        let source = SourceId::for_path(path)?;
-        let ra = ReadAhead::new(dec, source, self.cache.clone(), depth)?;
+        let ra = ReadAhead::for_decoder(dec, self.cache.clone(), depth)?;
         Ok(Stream {
             ra,
             frames,

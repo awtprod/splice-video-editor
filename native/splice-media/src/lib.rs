@@ -89,6 +89,8 @@ pub enum Error {
     Decode(ffmpeg_next::Error),
     /// Decoding gave up after this many consecutive per-frame errors.
     TooManyErrors(u32),
+    /// The file is not the version it was expected to be (replaced since it was indexed).
+    Changed(std::path::PathBuf),
 }
 
 impl Error {
@@ -114,6 +116,7 @@ impl std::fmt::Display for Error {
             Error::SeekFailed(n) => write!(f, "could not decode frame {n} from any keyframe"),
             Error::Decode(e) => write!(f, "decode: {e}"),
             Error::TooManyErrors(n) => write!(f, "{n} frames in a row failed to decode"),
+            Error::Changed(p) => write!(f, "{}: the file changed", p.display()),
         }
     }
 }

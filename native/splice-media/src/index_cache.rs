@@ -25,6 +25,11 @@ const VERSION: u32 = 1;
 const BLOCK: u64 = 64 * 1024;
 /// Refuse entries claiming more frames than this (about 46 days at 60 fps).
 const MAX_FRAMES: u64 = 1 << 28;
+/// Refuse entry files larger than this before reading them (a 24-hour 60 fps index is
+/// about 41 MB).
+const MAX_ENTRY_BYTES: u64 = 256 << 20;
+/// Makes temporary file names unique between threads of one process.
+static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// FNV-1a, 64-bit: a stable hash for cache keys and the entry checksum (not cryptographic;
 /// the identity's other fields, which are compared exactly, carry most of the weight).
@@ -38,7 +43,7 @@ fn fnv(mut h: u64, data: &[u8]) -> u64 {
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 
 /// What identifies one version of a file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FileIdentity {
     pub size: u64,
     /// Nanoseconds since the Unix epoch (0 if unknown).
@@ -184,7 +189,16 @@ impl IndexCache {
     /// The cached index for this version of the file, if there is a valid one.
     pub(crate) fn load(&self, id: &FileIdentity) -> Option<CachedIndex> {
         let started = Instant::now();
-        let bytes = match std::fs::read(self.entry_path(id)) {
+        // Check the size before reading: a damaged or foreign file is not read whole.
+        let path = self.entry_path(id);
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_ENTRY_BYTES) {
+            self.count(|s| {
+                s.rejected += 1;
+                s.misses += 1
+            });
+            return None;
+        }
+        let bytes = match std::fs::read(&path) {
             Ok(b) => b,
             Err(_) => {
                 self.count(|s| s.misses += 1);
@@ -215,7 +229,8 @@ impl IndexCache {
             std::fs::create_dir_all(&self.dir)?;
             let bytes = encode(stream, field_coded, index, id);
             let path = self.entry_path(id);
-            let tmp = self.dir.join(format!(".{:016x}.{}.tmp", id.key(), std::process::id()));
+            let n = TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = self.dir.join(format!(".{:016x}.{}.{n}.tmp", id.key(), std::process::id()));
             std::fs::write(&tmp, &bytes)?;
             std::fs::rename(&tmp, &path)?;
             Ok(())
@@ -441,6 +456,53 @@ mod tests {
                 build_time: Duration::from_millis(1),
                 cached: false,
             },
+        }
+    }
+
+    /// Re-seals an entry's body with a valid checksum after `edit` changes it.
+    fn reseal(bytes: &[u8], edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        let mut body = bytes[..bytes.len() - 8].to_vec();
+        edit(&mut body);
+        let sum = fnv(FNV_OFFSET, &body);
+        body.extend_from_slice(&sum.to_le_bytes());
+        body
+    }
+
+    /// An entry written by another cache format version or another libavformat is refused,
+    /// even with a valid checksum (mutation survivors of the review).
+    #[test]
+    fn other_format_and_library_versions_are_refused() {
+        let id = FileIdentity { size: 10, modified_ns: 1, changed_ns: 2, inode: 3, head_hash: 4, tail_hash: 5 };
+        let e = entry();
+        let bytes = encode(e.stream, e.field_coded, &e.index, &id);
+        assert!(decode(&bytes, &id).is_some());
+        for (at, what) in [(8usize, "format version"), (12, "libavformat version")] {
+            for v in [0u32, 1, 2, 0xffff_ffff] {
+                let forged = reseal(&bytes, |b| {
+                    let old = u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+                    let new = if v == old { v.wrapping_add(1) } else { v };
+                    b[at..at + 4].copy_from_slice(&new.to_le_bytes());
+                });
+                assert!(decode(&forged, &id).is_none(), "{what} {v} accepted");
+            }
+        }
+    }
+
+    /// Every part of the identity is in the key (mutation survivors: change time and tail hash
+    /// were left out without a test noticing).
+    #[test]
+    fn every_identity_field_changes_the_key() {
+        let id = FileIdentity { size: 10, modified_ns: 1, changed_ns: 2, inode: 3, head_hash: 4, tail_hash: 5 };
+        let variants = [
+            FileIdentity { size: 11, ..id },
+            FileIdentity { modified_ns: 9, ..id },
+            FileIdentity { changed_ns: 9, ..id },
+            FileIdentity { inode: 9, ..id },
+            FileIdentity { head_hash: 9, ..id },
+            FileIdentity { tail_hash: 9, ..id },
+        ];
+        for v in variants {
+            assert_ne!(v.key(), id.key(), "{v:?} has the same key as {id:?}");
         }
     }
 

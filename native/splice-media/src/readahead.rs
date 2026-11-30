@@ -116,7 +116,8 @@ impl ReadAhead {
     /// Starts a worker for `decoder`, caching into `cache` under `source`, keeping at most
     /// `depth` frames queued ahead of the consumer.
     ///
-    /// Fails only if the worker thread cannot be started.
+    /// Fails only if the worker thread cannot be started. Prefer [`ReadAhead::for_decoder`],
+    /// which takes `source` from the file version the decoder actually opened.
     pub fn new(
         decoder: impl Decoder,
         source: SourceId,
@@ -159,6 +160,16 @@ impl ReadAhead {
             run(decoder, source, cache, worker)
         })?;
         Ok(ReadAhead { shared, thread: Some(thread), frame_count, interrupt })
+    }
+
+    /// As [`ReadAhead::new`], caching under the decoder's own file version
+    /// ([`VideoDecoder::source_id`]), so frames of a replaced file can never be served for the
+    /// new one. Fails if the decoder has no identity (not a regular file).
+    pub fn for_decoder(decoder: impl Decoder, cache: Arc<FrameCache>, depth: usize) -> std::io::Result<ReadAhead> {
+        let source = decoder
+            .source_id()
+            .ok_or_else(|| std::io::Error::other("the decoder's file has no identity to cache it under"))?;
+        Self::new(decoder, source, cache, depth)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {

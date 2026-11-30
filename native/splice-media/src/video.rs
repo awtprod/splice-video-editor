@@ -220,6 +220,7 @@ pub struct VideoDecoder {
     keep_hw_frames: bool,
     thread_kind: ThreadKind,
     interrupt: crate::input::Interrupter,
+    identity: Option<crate::index_cache::FileIdentity>,
     stream_format: bool,
     eof_sent: bool,
     finished: bool,
@@ -353,18 +354,61 @@ fn timecode_of(input: &ff::format::context::Input, stream: usize) -> Option<Time
     tag(input.metadata()).and_then(|t| Timecode::parse(&t, "container"))
 }
 
+/// The identity of a regular file (`None` for anything else: opening a FIFO to hash it would
+/// block, and the input layer refuses non-files anyway).
+fn identity_of(path: &Path) -> Option<crate::index_cache::FileIdentity> {
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    crate::index_cache::FileIdentity::of(path).ok()
+}
+
 fn is_field_codec(id: ff::codec::Id) -> bool {
     // FFmpeg's HEVC and VVC decoders output one picture per field for field-coded streams.
     matches!(id, ff::codec::Id::HEVC | ff::codec::Id::VVC)
 }
 
 impl VideoDecoder {
+    /// Opens the best video stream of `path`.
+    ///
+    /// The file's identity ([`crate::FileIdentity`]) is read before and after opening; if it
+    /// changed in between (the file was replaced while it was being opened or indexed), the
+    /// open is retried, so a decoder and its index always describe one version of the file.
+    /// [`VideoDecoder::identity`] is that version.
     pub fn open(path: impl AsRef<Path>, options: &VideoOptions) -> Result<VideoDecoder> {
         crate::init();
         let path = path.as_ref().to_path_buf();
+        for _ in 0..3 {
+            let before = identity_of(&path);
+            let mut dec = Self::open_once(path.clone(), options, before.as_ref())?;
+            if before.is_none() || identity_of(&path) == before {
+                dec.identity = before;
+                return Ok(dec);
+            }
+            log::warn!("{} changed while it was being opened; opening it again", path.display());
+        }
+        Err(Error::Unsupported(format!("{} kept changing while it was being opened", path.display())))
+    }
+
+    /// The version of the file this decoder decodes (`None` if it could not be read: not a
+    /// regular file).
+    pub fn identity(&self) -> Option<&crate::index_cache::FileIdentity> {
+        self.identity.as_ref()
+    }
+
+    /// The frame-cache key of the file version this decoder decodes.
+    pub fn source_id(&self) -> Option<crate::cache::SourceId> {
+        self.identity.as_ref().map(crate::cache::SourceId::of)
+    }
+
+    fn open_once(
+        path: PathBuf,
+        options: &VideoOptions,
+        identity: Option<&crate::index_cache::FileIdentity>,
+    ) -> Result<VideoDecoder> {
         // A cached index for exactly this version of the file skips the scan and the probe.
-        let identity = options.index_cache.as_ref().and_then(|_| crate::index_cache::FileIdentity::of(&path).ok());
-        if let (Some(cache), Some(id)) = (&options.index_cache, &identity)
+        let identity = options.index_cache.as_ref().and(identity);
+        if let (Some(cache), Some(id)) = (&options.index_cache, identity)
             && let Some(cached) = cache.load(id)
         {
             let input = crate::input::open(&path, &options.input)?;
@@ -394,7 +438,7 @@ impl VideoDecoder {
         if index.is_empty() {
             return Err(Error::NoVideo);
         }
-        if let (Some(cache), Some(id)) = (&options.index_cache, &identity) {
+        if let (Some(cache), Some(id)) = (&options.index_cache, identity) {
             cache.store(id, stream, field_coded, &index);
         }
         let mut dec = Self::open_with_index(path, input, stream, Arc::new(index), options)?;
@@ -404,10 +448,14 @@ impl VideoDecoder {
 
     /// Opens a decoder on `path` with an index already built for it (by an earlier decoder of
     /// the same file): no demux pass, no probe.
+    ///
+    /// `identity` is the file version the index was built for: the file must still be that
+    /// version after it is opened, or this fails with [`Error::Changed`] (open it afresh).
     pub fn open_indexed(
         path: impl AsRef<Path>,
         index: Arc<FrameIndex>,
         field_coded: bool,
+        identity: &crate::index_cache::FileIdentity,
         options: &VideoOptions,
     ) -> Result<VideoDecoder> {
         crate::init();
@@ -415,16 +463,25 @@ impl VideoDecoder {
         let input = crate::input::open(&path, &options.input)?;
         let st = input.streams().best(ff::media::Type::Video).ok_or(Error::NoVideo)?;
         let stream = st.index();
-        let mut dec = Self::open_with_index(path, input, stream, index, options)?;
+        let mut dec = Self::open_with_index(path.clone(), input, stream, index, options)?;
         dec.info.field_coded = field_coded;
+        if identity_of(&path).as_ref() != Some(identity) {
+            return Err(Error::Changed(path));
+        }
+        dec.identity = Some(*identity);
         Ok(dec)
     }
 
     /// Opens another decoder on the same file reusing an index (no demux pass).
+    /// Fails with [`Error::Changed`] if the file is no longer the version this decoder has.
     pub fn reopen(&self, options: &VideoOptions) -> Result<VideoDecoder> {
         let input = crate::input::open(&self.path, &options.input)?;
         let mut dec = Self::open_with_index(self.path.clone(), input, self.stream, self.index.clone(), options)?;
         dec.info.field_coded = self.info.field_coded;
+        if self.identity.is_some() && identity_of(&self.path) != self.identity {
+            return Err(Error::Changed(self.path.clone()));
+        }
+        dec.identity = self.identity;
         Ok(dec)
     }
 
@@ -518,6 +575,7 @@ impl VideoDecoder {
             keep_hw_frames: options.hardware_frames,
             thread_kind: options.thread_kind,
             interrupt,
+            identity: None,
             stream_format,
             eof_sent: false,
             finished: false,
