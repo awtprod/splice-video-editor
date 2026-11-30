@@ -1945,6 +1945,8 @@ fn reference_traces_replay_identically() {
             editor.selected = state["selected"].as_str().map(ClipId::from);
             editor.linked_selection = state["linked"].as_bool().unwrap_or(true);
             editor.edit_block = state["block"].as_str().map(str::to_owned);
+            let time_before = editor.time;
+            let selected_before = editor.selected.clone();
             let t = tally.entry(op.to_owned()).or_default();
             t.records += 1;
             let result: Result<bool, ModelError> = match op {
@@ -1972,8 +1974,8 @@ fn reference_traces_replay_identically() {
                 before: &before,
                 before_value: &before_value,
                 known: known_ids(&before_value),
-                time: editor.time,
-                selected: editor.selected.clone(),
+                time: time_before,
+                selected: selected_before,
                 linking: editor.linked_selection,
                 block: editor.edit_block.clone(),
                 ref_fps,
@@ -1987,7 +1989,18 @@ fn reference_traces_replay_identically() {
                 reference_rerun: std::cell::OnceCell::new(),
                 predictions: std::cell::OnceCell::new(),
             };
-            let verdict = judge(&r, &ours, true);
+            let verdict = judge(&r, &ours, true).and_then(|reason| {
+                if r.history() && let (Outcome::Accepted(actual), Outcome::Accepted(expected)) = (&ours, &r.theirs) {
+                    if actual != expected {
+                        return Err("history restored a different project".into());
+                    }
+                    let expected_time = time_before.clamp_to(Time::ZERO, expected.timeline_end());
+                    if editor.time != expected_time {
+                        return Err(format!("playhead after {op}: {} / {expected_time}", editor.time));
+                    }
+                }
+                Ok(reason)
+            });
             if r.report.as_ref().is_some_and(|rep| !rep.off_grid.is_empty()) && verdict.is_ok() {
                 fixtures += 1;
             }
