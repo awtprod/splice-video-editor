@@ -4,7 +4,7 @@ are under `source/`. See COPYING.LGPLv2.1 and BUILD-INFO.txt.
 
 | Component | Licence | Use |
 |---|---|---|
-| zlib 1.3.1 | Zlib | Statically linked compression for image and container formats |
+| zlib 1.4 | Zlib | Statically linked compression for image and container formats |
 | dav1d 1.5.3 | BSD-2-Clause | AV1 software decoding |
 | nv-codec-headers 13.0.19.0 | MIT | NVIDIA runtime API declarations for NVENC and NVDEC |
 | Linux libva 2.17.0 and libdrm 2.4.114 | MIT and permissive notices in the Debian copyright files | System shared libraries for VAAPI and DRM |

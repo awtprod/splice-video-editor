@@ -11,7 +11,7 @@ jobs=${JOBS:-$(nproc)}
 export SOURCE_DATE_EPOCH=1704067200 LC_ALL=C TZ=UTC
 mkdir "$out"
 mkdir -p "$src" "$deps/lib" "$deps/include" "$out/notices"
-cp "$here"/{build.sh,sources.lock,README.md,action.yml} "$src/"
+cp "$here"/{build.sh,sources.lock,README.md,action.yml,THIRD-PARTY-NOTICES.md} "$src/"
 cp "$here/THIRD-PARTY-NOTICES.md" "$out/"
 while read -r target name hash url; do
     [[ $target == all || $target == "$platform" ]] || continue
@@ -20,7 +20,7 @@ while read -r target name hash url; do
 done < "$here/sources.lock"
 gpg --batch --dearmor -o release.gpg "$src/ffmpeg-devel.asc"
 gpgv --keyring "$work/release.gpg" "$src/ffmpeg-8.1.3.tar.xz.asc" "$src/ffmpeg-8.1.3.tar.xz"
-for name in ffmpeg-8.1.3.tar.xz zlib-1.3.1.tar.gz dav1d-1.5.3.tar.xz nv-headers.tar.gz; do
+for name in ffmpeg-8.1.3.tar.xz zlib-1.4.tar.xz dav1d-1.5.3.tar.xz nv-headers.tar.gz; do
     tar xf "$src/$name"
 done
 prefix=$deps
@@ -45,11 +45,11 @@ windows)
 *) exit 2 ;;
 esac
 # Only static dependency archives go into deps/lib. FFmpeg itself stays shared.
-cmake -S zlib-1.3.1 -B zbuild -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON
+cmake -S zlib-1.4 -B zbuild -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON
 cmake --build zbuild --target zlibstatic
-cp zbuild/libz*.a "$deps/lib/libz.a"
-cp zlib-1.3.1/zlib.h zbuild/zconf.h "$deps/include/"
-cp zlib-1.3.1/README "$out/notices/zlib.txt"
+cp zbuild/*z*.a "$deps/lib/libz.a"
+cp zlib-1.4/zlib.h zbuild/zconf.h "$deps/include/"
+cp zlib-1.4/README "$out/notices/zlib.txt"
 meson setup dbuild dav1d-1.5.3 --prefix="$prefix" --libdir=lib --default-library=static --buildtype=release \
     -Denable_tools=false -Denable_tests=false
 ninja -C dbuild install
