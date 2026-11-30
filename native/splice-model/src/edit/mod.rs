@@ -229,16 +229,21 @@ pub fn partners_within<'a>(project: &'a Project, clip: &Clip, linking: bool) -> 
 
 /// A link group reduced to one clip is no longer a link (`dropLoneLinks`).
 pub fn drop_lone_links(project: &mut Project) {
-    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut counts: std::collections::HashMap<&str, u32, checks::FastBuild> = Default::default();
     for c in &project.clips {
         if let Some(g) = &c.link_group {
-            *counts.entry(g.clone()).or_default() += 1;
+            *counts.entry(g.as_str()).or_default() += 1;
         }
     }
-    for c in &mut project.clips {
-        if c.link_group.as_ref().is_some_and(|g| counts[g] < 2) {
-            Arc::make_mut(c).link_group = None;
-        }
+    let lone: Vec<usize> = project
+        .clips
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.link_group.as_deref().is_some_and(|g| counts[g] < 2))
+        .map(|(i, _)| i)
+        .collect();
+    for i in lone {
+        Arc::make_mut(&mut project.clips[i]).link_group = None;
     }
 }
 
@@ -279,8 +284,7 @@ fn frame_key(project: &Project, clip: &Clip, at: Time) -> (bool, &'static str, i
 /// edit and a clip the edit made (a new id) has none.
 pub fn following_transition<'a>(base: &'a Project, id: &str) -> Option<&'a Arc<Clip>> {
     let clip = base.clip(id)?;
-    let sound_kind =
-        |t: &Option<Transition>| matches!(t, Some(Transition::Dissolve | Transition::Wipe | Transition::Fade));
+    let sound_kind = |t: &Option<Transition>| matches!(t, Some(Transition::Dissolve | Transition::Wipe | Transition::Fade));
     let any = base.clips.iter().any(|c| {
         sound_kind(&c.transition)
             || matches!(
@@ -291,16 +295,15 @@ pub fn following_transition<'a>(base: &'a Project, id: &str) -> Option<&'a Arc<C
     if !any {
         return None;
     }
-    let mut cuts: std::collections::HashMap<(bool, &'static str, i32, i64), &Arc<Clip>> = Default::default();
-    for c in &base.clips {
+    // The reference's index keeps, per type, track and start frame, the last clip with a dissolve
+    // or wipe (or a picture fade); a clip's follower is the one keyed by its own end frame.
+    let key = frame_key(base, clip, clip.end());
+    let next = base.clips.iter().rev().find(|c| {
         let t = c.transition_kind();
-        if matches!(t, Transition::Dissolve | Transition::Wipe) || (c.kind == ClipKind::Video && t == Transition::Fade)
-        {
-            cuts.insert(frame_key(base, c, c.start), c);
-        }
-    }
-    let next = cuts.get(&frame_key(base, clip, clip.end()))?;
-    (next.id != clip.id && next.transition_kind() != Transition::Fade).then_some(*next)
+        (matches!(t, Transition::Dissolve | Transition::Wipe) || (c.kind == ClipKind::Video && t == Transition::Fade))
+            && frame_key(base, c, c.start) == key
+    })?;
+    (next.id != clip.id && next.transition_kind() != Transition::Fade).then_some(next)
 }
 
 /// The topmost enabled clip of a kind at a time, on a visible track (`at`).

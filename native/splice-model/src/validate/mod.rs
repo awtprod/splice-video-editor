@@ -372,17 +372,26 @@ fn validate_at(value: &Value, depth: usize, seen: &[NestKey]) -> Result<()> {
 
     let clips = array(get(value, "clips")).expect("checked");
     let mut clip_ids: std::collections::HashSet<&str> = std::collections::HashSet::with_capacity(clips.len());
+    let lookup = |m: &str| by_id.get(m).map(|v| std::borrow::Cow::Borrowed(*v));
+    let exists = |m: &str| by_id.contains_key(m);
     for clip in clips {
-        check_clip(clip, &mut clip_ids, &by_id)?;
+        let id = string(get(clip, "id"));
+        check_clip(clip, id.is_some_and(|i| clip_ids.contains(i)), &exists, &lookup)?;
+        if let Some(id) = id {
+            clip_ids.insert(id);
+        }
     }
     Ok(())
 }
 
-fn check_clip<'a>(
-    clip: &'a Value,
-    clip_ids: &mut std::collections::HashSet<&'a str>,
-    by_id: &std::collections::HashMap<&str, &Value>,
-) -> Result<()> {
+/// Where a clip check looks up the clip's media item, as reference-shaped JSON (only needed for
+/// clips with effects or keyframes).
+pub type MediaLookup<'a> = &'a dyn Fn(&str) -> Option<std::borrow::Cow<'a, Value>>;
+
+/// One clip's checks (`validateProject`'s clip loop), given whether its id is already taken,
+/// whether a media id exists, and where to find a media item. Distinct codes, the reference's
+/// one message.
+pub fn check_clip(clip: &Value, taken: bool, has_media: &dyn Fn(&str) -> bool, media: MediaLookup<'_>) -> Result<()> {
     let id = string(get(clip, "id"));
     let kind = string(get(clip, "type"));
     let media_id = string(get(clip, "mediaId"));
@@ -391,23 +400,48 @@ fn check_clip<'a>(
     let small_int =
         |name: &str| get(clip, name).is_some() && !integer(get(clip, name)).is_some_and(|n| (0.0..=8.0).contains(&n));
     let link = get(clip, "linkGroup");
-    let ok = truthy(Some(clip))
-        && id.is_some()
-        && !clip_ids.contains(id.expect("checked"))
-        && kind.is_some_and(|k| ["video", "audio", "title"].contains(&k))
-        && (kind == Some("title") || media_id.is_some_and(|m| by_id.contains_key(m)))
-        && start.is_some_and(|s| s >= 0.0)
-        && duration.is_some_and(|d| d > 0.0)
-        && finite(get(clip, "in")).is_some_and(|i| i >= 0.0)
-        && finite(get(clip, "track")).is_some()
-        && !(link.is_some() && !string(link).is_some_and(|l| l.encode_utf16().count() <= 128))
-        && !small_int("multicamAngle")
-        && !small_int("multicamAudioAngle")
-        && !(get(clip, "colorLabel").is_some() && string(get(clip, "colorLabel")).is_none())
-        && get(clip, "markers")
-            .is_none_or(|m| m.as_array().is_some_and(|l| l.len() <= 1000 && l.iter().all(valid_marker)));
-    if !ok {
-        return fail(Code::InvalidClip, INVALID_CLIP);
+    let invalid = |code: Code, field: &str| {
+        let mut e = ModelError::new(code, INVALID_CLIP);
+        if let Some(id) = id {
+            e = e.at_clip(id).at_path(format!("clips[{id}].{field}"));
+        }
+        Err(e)
+    };
+    if !truthy(Some(clip)) || id.is_none() {
+        return invalid(Code::InvalidClipId, "id");
+    }
+    if taken {
+        return invalid(Code::DuplicateClipId, "id");
+    }
+    if !kind.is_some_and(|k| ["video", "audio", "title"].contains(&k)) {
+        return invalid(Code::InvalidClipType, "type");
+    }
+    if kind != Some("title") && !media_id.is_some_and(has_media) {
+        return invalid(Code::ClipMediaMissing, "mediaId");
+    }
+    if !start.is_some_and(|s| s >= 0.0) {
+        return invalid(Code::InvalidClipStart, "start");
+    }
+    if !duration.is_some_and(|d| d > 0.0) {
+        return invalid(Code::InvalidClipDuration, "duration");
+    }
+    if !finite(get(clip, "in")).is_some_and(|i| i >= 0.0) {
+        return invalid(Code::InvalidClipIn, "in");
+    }
+    if finite(get(clip, "track")).is_none() {
+        return invalid(Code::InvalidClipTrack, "track");
+    }
+    if link.is_some() && !string(link).is_some_and(|l| l.encode_utf16().count() <= 128) {
+        return invalid(Code::InvalidLinkGroup, "linkGroup");
+    }
+    if small_int("multicamAngle") || small_int("multicamAudioAngle") {
+        return invalid(Code::InvalidClipAngle, "multicamAngle");
+    }
+    if get(clip, "colorLabel").is_some() && string(get(clip, "colorLabel")).is_none() {
+        return invalid(Code::InvalidColorLabel, "colorLabel");
+    }
+    if !get(clip, "markers").is_none_or(|m| m.as_array().is_some_and(|l| l.len() <= 1000 && l.iter().all(valid_marker))) {
+        return invalid(Code::InvalidClipMarkers, "markers");
     }
     // Not a reference rule: the reference accepts any volume and then plays a NaN gain (a listed
     // divergence). `null` is the reference's "default" (`clip.volume ?? 100`).
@@ -483,7 +517,8 @@ fn check_clip<'a>(
         if ramped && truthy(get(clip, "reverse")) {
             return fail(Code::InvalidEffects, "Speed ramps play forward. Turn off Reverse to ramp this clip.");
         }
-        features::validate_effects_source(clip, media_id.and_then(|m| by_id.get(m).copied()))
+        let item = media_id.and_then(|m| media(m));
+        features::validate_effects_source(clip, item.as_deref())
             .map_err(wrap(Code::UnsupportedEffect))?;
     }
     let color = get(clip, "color");
@@ -503,7 +538,6 @@ fn check_clip<'a>(
         };
         features::validate_lut(lut.expect("checked"), intensity).map_err(wrap(Code::InvalidLut))?;
     }
-    clip_ids.insert(id.expect("checked"));
     Ok(())
 }
 

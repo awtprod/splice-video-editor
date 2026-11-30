@@ -70,8 +70,32 @@ codes! {
     InvalidSourceColour = "media.colour",
     /// A LUT is malformed.
     InvalidLut = "lut.invalid",
-    /// A clip is malformed, duplicated or refers to missing media.
+    /// A clip is malformed (not an object).
     InvalidClip = "clip.invalid",
+    /// A clip has no id, or it is not text.
+    InvalidClipId = "clip.id",
+    /// Two clips have the same id.
+    DuplicateClipId = "clip.duplicate-id",
+    /// A clip's type is not video, audio or title.
+    InvalidClipType = "clip.type",
+    /// A clip's media item is missing.
+    ClipMediaMissing = "clip.media-missing",
+    /// A clip's start is not a number at or after 0.
+    InvalidClipStart = "clip.start",
+    /// A clip's length is not a positive number.
+    InvalidClipDuration = "clip.duration",
+    /// A clip's source In is not a number at or after 0.
+    InvalidClipIn = "clip.in",
+    /// A clip's track is not a number.
+    InvalidClipTrack = "clip.track",
+    /// A clip's link group is not text of at most 128 characters.
+    InvalidLinkGroup = "clip.link-group",
+    /// A clip's multicam angle is not 0-8.
+    InvalidClipAngle = "clip.multicam-angle",
+    /// A clip's colour label is not text.
+    InvalidColorLabel = "clip.color-label",
+    /// A clip's markers are malformed or more than 1,000.
+    InvalidClipMarkers = "clip.markers",
     /// A clip ends past 24 hours.
     ClipPast24Hours = "clip.past-24h",
     /// A title's text is not text.

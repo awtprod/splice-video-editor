@@ -879,6 +879,11 @@ fn keyframes_value(k: &Keyframes, fps: f64, rate: FrameRate) -> Value {
     Value::Object(map)
 }
 
+/// One clip in the reference shape.
+pub fn clip_json(c: &Clip, project: &Project) -> Value {
+    clip_value(c, project)
+}
+
 fn clip_value(c: &Clip, project: &Project) -> Value {
     let mut o = Out::new(project, &c.extra);
     o.put("id", Value::String(c.id.clone()));
@@ -946,6 +951,11 @@ fn clip_value(c: &Clip, project: &Project) -> Value {
     o.opt("premiereIndex", &c.premiere_index);
     o.opt("nativeTimeRemap", &c.native_time_remap);
     o.finish()
+}
+
+/// One media item in the reference shape.
+pub fn media_json(m: &Media, project: &Project) -> Value {
+    media_value(m, project)
 }
 
 fn media_value(m: &Media, project: &Project) -> Value {

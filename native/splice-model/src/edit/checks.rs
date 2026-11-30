@@ -1,44 +1,208 @@
-//! The gate every edit passes (`Editor.editProject`): `normalizeRamps`, `dropLoneLinks` when
-//! linking is off, `validateProject`, `assertLockedTracksUnchanged`, `assertLinksStayAligned`
-//! when linking is on, `assertNoNewOverlaps` and `assertTransitionHandles`, in that order, with
-//! the reference's messages.
+//! The gate every edit passes (`Editor.editProject`): the engine-stopped block,
+//! `normalizeRamps`, `dropLoneLinks` when linking is off, `validateProject`,
+//! `assertLockedTracksUnchanged`, `assertLinksStayAligned` when linking is on,
+//! `assertNoNewOverlaps` and `assertTransitionHandles`, in that order, with the reference's
+//! messages.
+//!
+//! # Incremental
+//!
+//! An edit's cost follows what it changed, not the project's size. Unchanged clips are the
+//! previous state's own `Arc`s, so one pass of pointer lookups finds the clips an edit made or
+//! changed (a changed clip pairs with its prior by id) and those it removed. Validation then
+//! checks only those clips, the project's settings when they changed, and everything when the
+//! media pool changed (no edit operation changes it). Locks, links, overlaps and transition
+//! handles look only at the touched clips, link groups and lanes, as the reference's delta checks
+//! do.
+//!
+//! Debug builds (every test) also run the full `validateProject` after each commit and require
+//! the same outcome, so the incremental checks are proven equivalent on every traced edit.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
-use super::{curves, drop_lone_links, requested_transition_length, transition_before};
+use super::{curves, requested_transition_length, transition_before};
 use crate::error::{Code, Result, fail};
-use crate::schema::{Clip, ClipKind, Project, Transition};
+use crate::schema::{Clip, ClipKind, Lane, Project, Transition};
 use crate::time::Time;
+
+/// `.001` s, the reference's overlap tolerance.
+pub const OVERLAP_EPS: Time = Time::MILLISECOND;
+
+/// A small, fast, non-cryptographic hasher for pointers and ids (FxHash's mixing step). The
+/// keys are the program's own pointers and clip ids, not attacker-chosen.
+#[derive(Default, Clone, Copy)]
+pub struct FastHasher(u64);
+impl Hasher for FastHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0.rotate_left(5) ^ n).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+}
+/// A [`FastHasher`] builder.
+pub type FastBuild = BuildHasherDefault<FastHasher>;
+type Fast = FastBuild;
+type PtrSet = HashSet<usize, Fast>;
+
+fn ptr(clip: &Arc<Clip>) -> usize {
+    Arc::as_ptr(clip) as usize
+}
+
+/// What an edit changed in the clip list.
+pub struct Delta<'a> {
+    /// Clips that are new or differ from the clip with their id before (`shareUnchanged`'s
+    /// `changed`), in timeline order.
+    pub changed: Vec<&'a Arc<Clip>>,
+    /// The previous version of each changed clip that existed before, by id.
+    pub prior: HashMap<&'a str, &'a Arc<Clip>, Fast>,
+    /// Clips whose id is gone.
+    pub removed: Vec<&'a Arc<Clip>>,
+    /// The clip list is not the same clips in the same order.
+    pub reordered: bool,
+}
+
+impl<'a> Delta<'a> {
+    fn compute(before: &'a Project, after: &'a Project, before_ptrs: &PtrSet) -> Delta<'a> {
+        let after_ptrs: PtrSet = after.clips.iter().map(ptr).collect();
+        let gone: Vec<&Arc<Clip>> = before.clips.iter().filter(|c| !after_ptrs.contains(&ptr(c))).collect();
+        let gone_by_id: HashMap<&str, &Arc<Clip>, Fast> = gone.iter().map(|c| (c.id.as_str(), *c)).collect();
+        let fresh: Vec<&Arc<Clip>> = after.clips.iter().filter(|c| !before_ptrs.contains(&ptr(c))).collect();
+        let fresh_ids: HashSet<&str, Fast> = fresh.iter().map(|c| c.id.as_str()).collect();
+        let mut prior = HashMap::default();
+        let mut changed = Vec::with_capacity(fresh.len());
+        for c in fresh {
+            match gone_by_id.get(c.id.as_str()) {
+                Some(p) if ***p == **c => {}
+                Some(p) => {
+                    prior.insert(c.id.as_str(), *p);
+                    changed.push(c);
+                }
+                None => changed.push(c),
+            }
+        }
+        for c in gone.iter().filter(|c| fresh_ids.contains(c.id.as_str())) {
+            prior.entry(c.id.as_str()).or_insert(*c);
+        }
+        let removed: Vec<&Arc<Clip>> = gone.into_iter().filter(|c| !fresh_ids.contains(c.id.as_str())).collect();
+        let reordered = before.clips.len() != after.clips.len()
+            || before.clips.iter().zip(&after.clips).any(|(a, b)| !Arc::ptr_eq(a, b) && a.id != b.id)
+            || after_ptrs.len() != after.clips.len();
+        Delta { changed, prior, removed, reordered }
+    }
+    fn is_empty(&self) -> bool {
+        self.changed.is_empty() && self.removed.is_empty() && !self.reordered
+    }
+    /// Lanes holding a changed, prior or removed clip.
+    fn lanes(&self) -> HashSet<Lane, Fast> {
+        self.changed.iter().chain(self.prior.values()).chain(&self.removed).map(|c| c.lane()).collect()
+    }
+}
+
+/// Every project field but the clip list and media pool is the same.
+fn header_eq(a: &Project, b: &Project) -> bool {
+    a.schema_version == b.schema_version
+        && a.name == b.name
+        && a.width == b.width
+        && a.height == b.height
+        && a.frame_rate == b.frame_rate
+        && a.start_timecode == b.start_timecode
+        && a.drop_frame == b.drop_frame
+        && a.track_counts == b.track_counts
+        && a.track_state == b.track_state
+        && a.track_mix == b.track_mix
+        && a.master_fx == b.master_fx
+        && a.marks == b.marks
+        && a.markers == b.markers
+        && a.captions == b.captions
+        && a.bins == b.bins
+        && a.premiere_sequences == b.premiere_sequences
+        && a.compatibility_warnings == b.compatibility_warnings
+        && a.extra == b.extra
+}
+
+fn media_same(a: &Project, b: &Project) -> bool {
+    a.media.len() == b.media.len() && a.media.iter().zip(&b.media).all(|(x, y)| Arc::ptr_eq(x, y) || x == y)
+}
+
+/// `validateProject` for what the edit changed (see the module documentation).
+fn validate_delta(before: &Project, after: &Project, delta: &Delta) -> Result<()> {
+    if !media_same(before, after) {
+        return crate::validate::project(&crate::migrate::export_reference(after));
+    }
+    if !header_eq(before, after) {
+        let header = Project { clips: Vec::new(), media: Vec::new(), ..after.clone() };
+        crate::validate::project(&crate::migrate::export_reference(&header))?;
+    }
+    let many = delta.changed.len() > 32;
+    let mut counts: HashMap<&str, u32, Fast> = HashMap::default();
+    if many {
+        for c in &after.clips {
+            *counts.entry(c.id.as_str()).or_default() += 1;
+        }
+    }
+    let has_media = |id: &str| after.media_by_id(id).is_some();
+    let media_value =
+        |id: &str| after.media_by_id(id).map(|m| std::borrow::Cow::Owned(crate::migrate::media_json(m, after)));
+    for clip in &delta.changed {
+        let taken = if many {
+            counts[clip.id.as_str()] > 1
+        } else {
+            after.clips.iter().filter(|o| o.id == clip.id).nth(1).is_some()
+        };
+        let value = crate::migrate::clip_json(clip, after);
+        crate::validate::check_clip(&value, taken, &has_media, &media_value)?;
+    }
+    Ok(())
+}
 
 /// Check and finish an edit: `Ok(Some(next))` when it lands, `Ok(None)` when it changes nothing.
 pub fn commit(before: &Project, mut after: Project, ctx: super::ops::Ctx) -> Result<Option<Project>> {
     super::ops::ensure_unblocked(&ctx)?;
     let linking = ctx.linking;
-    curves::normalize_ramps(&mut after);
+    let before_ptrs: PtrSet = before.clips.iter().map(ptr).collect();
+    for clip in after.clips.iter_mut() {
+        if !before_ptrs.contains(&ptr(clip)) {
+            curves::normalize_clip_ramp(clip);
+        }
+    }
     if !linking {
-        drop_lone_links(&mut after);
+        super::drop_lone_links(&mut after);
     }
-    crate::validate::project(&crate::migrate::export_reference(&after))?;
-    let changed = changed_clips(before, &after);
-    locked_tracks_unchanged(before, &after, &changed)?;
+    let delta = Delta::compute(before, &after, &before_ptrs);
+    let validated = validate_delta(before, &after, &delta);
+    #[cfg(debug_assertions)]
+    {
+        let full = crate::validate::project(&crate::migrate::export_reference(&after));
+        assert_eq!(
+            validated.as_ref().err().map(|e| &e.message),
+            full.as_ref().err().map(|e| &e.message),
+            "the incremental validation disagrees with validateProject"
+        );
+    }
+    validated?;
+    locked_tracks_unchanged(before, &after, &delta)?;
     if linking {
-        links_stay_aligned(before, &after)?;
+        links_stay_aligned(before, &after, &delta)?;
     }
-    no_new_overlaps(before, &after, &changed)?;
-    transition_handles(before, &after)?;
-    after.duration = before.duration;
-    if before == &after {
+    no_new_overlaps(&after, &delta)?;
+    transition_handles(before, &after, &delta)?;
+    if delta.is_empty() && header_eq(before, &after) && media_same(before, &after) {
         return Ok(None);
     }
     after.duration = Some(after.timeline_end());
     Ok(Some(after))
-}
-
-/// Clips that are new or differ from the clip with their id before (`shareUnchanged`'s `changed`).
-fn changed_clips<'a>(before: &Project, after: &'a Project) -> Vec<&'a Arc<Clip>> {
-    let prior: HashMap<&str, &Arc<Clip>> = before.clips.iter().map(|c| (c.id.as_str(), c)).collect();
-    after.clips.iter().filter(|c| prior.get(c.id.as_str()).is_none_or(|p| ***p != ***c)).collect()
 }
 
 fn locked_refusal<T>(clip: &Clip) -> Result<T> {
@@ -46,21 +210,19 @@ fn locked_refusal<T>(clip: &Clip) -> Result<T> {
 }
 
 /// `assertLockedTracksUnchanged` (its delta form).
-fn locked_tracks_unchanged(before: &Project, after: &Project, changed: &[&Arc<Clip>]) -> Result<()> {
-    let prior: HashMap<&str, &Arc<Clip>> = before.clips.iter().map(|c| (c.id.as_str(), c)).collect();
-    for clip in changed {
-        if let Some(p) = prior.get(clip.id.as_str())
-            && before.track_locked(&p.kind, p.track)
-        {
-            return locked_refusal(p);
+fn locked_tracks_unchanged(before: &Project, after: &Project, delta: &Delta) -> Result<()> {
+    for clip in &delta.changed {
+        if let Some(p) = delta.prior.get(clip.id.as_str()) {
+            if before.track_locked(&p.kind, p.track) {
+                return locked_refusal(p);
+            }
         }
         if after.track_locked(&clip.kind, clip.track) {
             return locked_refusal(clip);
         }
     }
-    let present: std::collections::HashSet<&str> = after.clips.iter().map(|c| c.id.as_str()).collect();
-    for clip in &before.clips {
-        if !present.contains(clip.id.as_str()) && before.track_locked(&clip.kind, clip.track) {
+    for clip in &delta.removed {
+        if before.track_locked(&clip.kind, clip.track) {
             return locked_refusal(clip);
         }
     }
@@ -77,43 +239,66 @@ pub fn sync_anchor(clip: &Clip) -> f64 {
     }
 }
 
-/// `assertLinksStayAligned`.
-fn links_stay_aligned(before: &Project, after: &Project) -> Result<()> {
+/// The reference's link-alignment tolerance, seconds.
+pub const LINK_TOLERANCE: f64 = 0.001;
+
+/// `assertLinksStayAligned`, over the link groups the edit touched (all of them past 64, as the
+/// reference does).
+fn links_stay_aligned(before: &Project, after: &Project, delta: &Delta) -> Result<()> {
     let together = || fail(Code::LinkedTogether, "Linked audio and video must be edited together.");
     let aligned = || fail(Code::LinkedAligned, "Linked audio and video must stay aligned.");
-    let group = |p: &Project| {
-        let mut g: Vec<(String, Vec<Arc<Clip>>)> = Vec::new();
-        let mut index: HashMap<String, usize> = HashMap::new();
+    let mut touched: HashSet<&str, Fast> = HashSet::default();
+    for c in delta.changed.iter().chain(delta.prior.values()).chain(&delta.removed) {
+        if let Some(g) = &c.link_group {
+            touched.insert(g);
+        }
+    }
+    if touched.is_empty() {
+        return Ok(());
+    }
+    let all = touched.len() > 64;
+    let wanted = |g: &str| all || touched.contains(g);
+    let group = |p: &'_ Project| {
+        let mut order: Vec<String> = Vec::new();
+        let mut groups: HashMap<String, Vec<Arc<Clip>>, Fast> = HashMap::default();
         for c in &p.clips {
-            if let Some(k) = &c.link_group {
-                let i = *index.entry(k.clone()).or_insert_with(|| {
-                    g.push((k.clone(), Vec::new()));
-                    g.len() - 1
-                });
-                g[i].1.push(c.clone());
+            if let Some(k) = c.link_group.as_deref().filter(|k| wanted(k)) {
+                let list = groups.entry(k.to_owned()).or_default();
+                if list.is_empty() {
+                    order.push(k.to_owned());
+                }
+                list.push(c.clone());
             }
         }
-        g
+        (order, groups)
     };
-    let groups = group(before);
-    let after_groups: HashMap<String, Vec<Arc<Clip>>> = group(after).into_iter().collect();
-    let current: HashMap<&str, &Arc<Clip>> = after.clips.iter().map(|c| (c.id.as_str(), c)).collect();
-    for (key, members) in &groups {
-        let empty = Vec::new();
+    let (order, groups) = group(before);
+    let (_, after_groups) = group(after);
+    let members_before: HashSet<&str, Fast> = groups.values().flatten().map(|c| c.id.as_str()).collect();
+    let current: HashMap<&str, &Arc<Clip>, Fast> =
+        after.clips.iter().filter(|c| members_before.contains(c.id.as_str())).map(|c| (c.id.as_str(), c)).collect();
+    let empty = Vec::new();
+    for key in &order {
+        let members = &groups[key];
         let after_members = after_groups.get(key).unwrap_or(&empty);
-        if after_members.len() == members.len() && after_members.iter().zip(members).all(|(a, b)| a == b) {
+        if after_members.len() == members.len()
+            && after_members.iter().zip(members).all(|(a, b)| Arc::ptr_eq(a, b) || a == b)
+        {
             continue;
         }
         if !after_members.is_empty() && super::pieces_group(members.iter().map(|m| m.as_ref())) {
-            if members.iter().any(|m| current.get(m.id.as_str()).is_some_and(|c| c.link_group.as_ref() != Some(key))) {
+            if members
+                .iter()
+                .any(|m| current.get(m.id.as_str()).is_some_and(|c| c.link_group.as_deref() != Some(key.as_str())))
+            {
                 return together();
             }
-            let priors: HashMap<&str, &Arc<Clip>> = members.iter().map(|m| (m.id.as_str(), m)).collect();
+            let priors: HashMap<&str, &Arc<Clip>, Fast> = members.iter().map(|m| (m.id.as_str(), m)).collect();
             let shifts: Vec<f64> = after_members
                 .iter()
                 .filter_map(|c| priors.get(c.id.as_str()).map(|p| sync_anchor(c) - sync_anchor(p)))
                 .collect();
-            if shifts.iter().any(|s| (s - shifts[0]).abs() > 0.001) {
+            if shifts.iter().any(|s| (s - shifts[0]).abs() > LINK_TOLERANCE) {
                 return aligned();
             }
             continue;
@@ -134,7 +319,7 @@ fn links_stay_aligned(before: &Project, after: &Project) -> Result<()> {
             ]);
         }
         for values in &changes[1..] {
-            if values.iter().zip(&changes[0]).any(|(v, first)| (v - first).abs() > 0.001) {
+            if values.iter().zip(&changes[0]).any(|(v, first)| (v - first).abs() > LINK_TOLERANCE) {
                 return aligned();
             }
         }
@@ -142,43 +327,46 @@ fn links_stay_aligned(before: &Project, after: &Project) -> Result<()> {
     Ok(())
 }
 
-/// `.001` s, the reference's overlap tolerance.
-pub const OVERLAP_EPS: Time = Time::MILLISECOND;
-
-fn same_lane_overlap(a: &Clip, b: &Clip) -> bool {
+/// Two clips on one lane overlap by more than [`OVERLAP_EPS`].
+pub fn same_lane_overlap(a: &Clip, b: &Clip) -> bool {
     (a.kind == ClipKind::Audio) == (b.kind == ClipKind::Audio)
         && a.track == b.track
         && a.start < b.end() - OVERLAP_EPS
         && b.start < a.end() - OVERLAP_EPS
 }
 
-fn unchanged(clip: &Clip, prior: Option<&&Arc<Clip>>) -> bool {
-    prior.is_some_and(|p| {
-        p.start == clip.start && p.duration == clip.duration && p.track == clip.track && p.kind == clip.kind
-    })
+fn unchanged(clip: &Clip, prior: Option<&Arc<Clip>>) -> bool {
+    prior.is_some_and(|p| p.start == clip.start && p.duration == clip.duration && p.track == clip.track && p.kind == clip.kind)
 }
 
 /// `assertNoNewOverlaps` (its delta form, both branches, so the clip the message names is the
-/// reference's).
-fn no_new_overlaps(before: &Project, after: &Project, changed: &[&Arc<Clip>]) -> Result<()> {
-    if changed.is_empty() {
+/// reference's). A clip the edit did not change is its own prior.
+fn no_new_overlaps(after: &Project, delta: &Delta) -> Result<()> {
+    if delta.changed.is_empty() {
         return Ok(());
     }
-    let original: HashMap<&str, &Arc<Clip>> = before.clips.iter().map(|c| (c.id.as_str(), c)).collect();
     let lane_key = |c: &Clip| (c.kind == ClipKind::Audio, c.track);
-    let touched: std::collections::HashSet<(bool, i32)> = changed.iter().map(|c| lane_key(c)).collect();
-    let check = |later: &Clip, earlier: &Clip| -> Result<()> {
-        let prior = original.get(later.id.as_str());
-        let old_other = original.get(earlier.id.as_str());
-        if unchanged(later, prior) && unchanged(earlier, old_other) {
+    let touched: HashSet<(bool, i32), Fast> = delta.changed.iter().map(|c| lane_key(c)).collect();
+    let changed_ids: HashSet<&str, Fast> = delta.changed.iter().map(|c| c.id.as_str()).collect();
+    let prior_of = |c: &Arc<Clip>| -> Option<Arc<Clip>> {
+        if changed_ids.contains(c.id.as_str()) {
+            delta.prior.get(c.id.as_str()).map(|p| (*p).clone())
+        } else {
+            Some(c.clone())
+        }
+    };
+    let check = |later: &Arc<Clip>, earlier: &Arc<Clip>| -> Result<()> {
+        let prior = prior_of(later);
+        let old_other = prior_of(earlier);
+        if unchanged(later, prior.as_ref()) && unchanged(earlier, old_other.as_ref()) {
             return Ok(());
         }
-        let was_overlapping = match (prior, old_other) {
+        let was_overlapping = match (&prior, &old_other) {
             (Some(p), Some(o)) => same_lane_overlap(p, o),
             _ => false,
         };
         if !was_overlapping {
-            let moved = if unchanged(later, prior) { earlier } else { later };
+            let moved = if unchanged(later, prior.as_ref()) { earlier } else { later };
             return fail(
                 Code::Overlap,
                 format!("Move blocked: {} track {} already has a clip there.", moved.kind.as_str(), moved.track.abs()),
@@ -186,19 +374,18 @@ fn no_new_overlaps(before: &Project, after: &Project, changed: &[&Arc<Clip>]) ->
         }
         Ok(())
     };
-    if changed.len() <= 16 {
-        let position: HashMap<*const Clip, usize> =
-            after.clips.iter().enumerate().map(|(i, c)| (Arc::as_ptr(c), i)).collect();
+    if delta.changed.len() <= 16 {
+        let position = |c: &Arc<Clip>| after.clips.iter().position(|o| Arc::ptr_eq(o, c));
         for other in &after.clips {
             if !touched.contains(&lane_key(other)) {
                 continue;
             }
-            for clip in changed {
+            for clip in &delta.changed {
                 if Arc::ptr_eq(clip, other) || !same_lane_overlap(clip, other) {
                     continue;
                 }
-                let clip_first = clip.start < other.start
-                    || (clip.start == other.start && position[&Arc::as_ptr(clip)] < position[&Arc::as_ptr(other)]);
+                let clip_first =
+                    clip.start < other.start || (clip.start == other.start && position(clip) < position(other));
                 if clip_first {
                     check(other, clip)?;
                 } else {
@@ -246,19 +433,21 @@ struct Shortage {
 
 const DIP_GENERATOR: i64 = 1_414_680_150;
 
-fn shortages(p: &Project) -> HashMap<String, Shortage> {
+/// `transitionShortages`, for the transitions on the given lanes (a shortage depends only on a
+/// clip and the clip before it on its own lane).
+fn shortages(p: &Project, lanes: &HashSet<Lane, Fast>) -> HashMap<String, Shortage> {
     let mut out = HashMap::new();
+    let on = |c: &Clip| lanes.contains(&c.lane());
     let transitions: Vec<&Arc<Clip>> =
-        p.clips.iter().filter(|c| c.transition.as_ref().is_some_and(super::is_blend)).collect();
+        p.clips.iter().filter(|c| on(c) && c.transition.as_ref().is_some_and(super::is_blend)).collect();
     if transitions.is_empty() {
         return out;
     }
-    let media: HashMap<&str, &crate::schema::Media> = p.media.iter().map(|m| (m.id.as_str(), m.as_ref())).collect();
-    let media_of = |c: &Clip| c.media_id.as_deref().and_then(|id| media.get(id).copied());
+    let media_of = |c: &Clip| c.media_id.as_deref().and_then(|id| p.media_by_id(id)).map(|m| m.as_ref());
     let boundary = |c: &Clip, at: Time| (c.kind.as_str().to_owned(), c.track, p.frame_rate.frame_round(at));
     let mut ends: HashMap<(String, i32, i64), &Arc<Clip>> = HashMap::new();
     for c in &p.clips {
-        if c.kind != ClipKind::Title && media_of(c).is_none_or(|m| m.native_generator != Some(DIP_GENERATOR)) {
+        if on(c) && c.kind != ClipKind::Title && media_of(c).is_none_or(|m| m.native_generator != Some(DIP_GENERATOR)) {
             ends.insert(boundary(c, c.end()), c);
         }
     }
@@ -310,12 +499,16 @@ fn shortages(p: &Project) -> HashMap<String, Shortage> {
 }
 
 /// `assertTransitionHandles`: no transition may come to need more unused source than it had.
-fn transition_handles(before: &Project, after: &Project) -> Result<()> {
-    let now = shortages(after);
+fn transition_handles(before: &Project, after: &Project, delta: &Delta) -> Result<()> {
+    let lanes = delta.lanes();
+    if lanes.is_empty() {
+        return Ok(());
+    }
+    let now = shortages(after, &lanes);
     if now.is_empty() {
         return Ok(());
     }
-    let original = shortages(before);
+    let original = shortages(before, &lanes);
     // The reference walks a Map in insertion (clip) order.
     for clip in &after.clips {
         let Some(limits) = now.get(&clip.id) else { continue };
@@ -323,10 +516,7 @@ fn transition_handles(before: &Project, after: &Project) -> Result<()> {
         if limits.incoming > prior.map_or(0.0, |p| p.incoming) + 1e-6 {
             return fail(
                 Code::TransitionHandles,
-                format!(
-                    "This transition needs {} s of unused incoming footage.",
-                    crate::js::to_fixed(limits.before, 2)
-                ),
+                format!("This transition needs {} s of unused incoming footage.", crate::js::to_fixed(limits.before, 2)),
             );
         }
         if limits.outgoing > prior.map_or(0.0, |p| p.outgoing) + 1e-6 {

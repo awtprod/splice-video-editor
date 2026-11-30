@@ -1,0 +1,122 @@
+//! Edit cost at scale: local edits (move, trim, split, slip, roll, add marker) on timelines of
+//! 1,000, 10,000 and 20,000 clips (64 tracks of linked picture and sound, 50 sources), median of
+//! repeated runs, in a release build.
+//!
+//! The target is 1 ms at 10,000 clips and 2 ms at 20,000. CI machines vary, so the assertion uses
+//! a generous bound (`SPLICE_PERF_BOUND_MS`, default 10 ms per 10,000 clips): an edit that
+//! re-checks or re-copies the whole project again (70-200 ms before this test existed) fails it.
+//! Debug builds also run the full validator after every edit (to prove the incremental one
+//! equivalent), so the timing assertion runs in release builds only:
+//!
+//! ```text
+//! cargo test -p splice-model --release --test perf -- --nocapture
+//! ```
+
+use std::time::Instant;
+
+use serde_json::{Value, json};
+use splice_model::Project;
+use splice_model::edit::Edge;
+use splice_model::edit::Ids;
+use splice_model::edit::ops::{self, ClipPatch, Ctx};
+use splice_model::migrate::{ImportOptions, import_reference};
+
+pub fn build_pub(n: usize, tracks: i64) -> Value {
+    build(n, tracks)
+}
+
+fn build(n: usize, tracks: i64) -> Value {
+    let fps = 25.0;
+    let media: Vec<Value> = (0..50)
+        .map(|i| {
+            json!({"id": format!("m{i}"), "name": format!("m{i}"), "src": format!("m{i}.mp4"), "type": "video",
+                "duration": 3600.0, "audioChannels": 2})
+        })
+        .collect();
+    let pairs = tracks / 2;
+    let per_lane = n / (2 * pairs as usize);
+    let mut clips = Vec::new();
+    for lane in 1..=pairs {
+        let mut t = 0i64;
+        for i in 0..per_lane {
+            let len = 25 + ((i * 7 + lane as usize) % 50) as i64;
+            let base = json!({"mediaId": format!("m{}", (i + lane as usize) % 50), "start": t as f64 / fps,
+                "duration": len as f64 / fps, "in": (10 + i % 100) as f64 / fps, "title": "", "volume": 100,
+                "transition": if i % 5 == 1 { "dissolve" } else { "none" }, "transitionDuration": 0.2,
+                "linkGroup": format!("g{lane}-{i}")});
+            let mut v = base.clone();
+            v["id"] = json!(format!("v{lane}-{i}"));
+            v["type"] = json!("video");
+            v["track"] = json!(lane);
+            v["color"] = json!({"brightness": 100, "contrast": 100, "saturation": 100});
+            let mut a = base;
+            a["id"] = json!(format!("a{lane}-{i}"));
+            a["type"] = json!("audio");
+            a["track"] = json!(-lane);
+            a["transition"] = json!("none");
+            clips.push(v);
+            clips.push(a);
+            t += len + if i % 9 == 0 { 3 } else { 0 };
+        }
+    }
+    json!({"name": "big", "width": 1920, "height": 1080, "fps": fps, "media": media, "clips": clips,
+        "trackCounts": {"video": pairs, "audio": pairs}, "markers": [{"id": "mk", "name": "M", "time": 1.0}]})
+}
+
+fn median<R>(reps: usize, mut f: impl FnMut() -> R) -> (f64, R) {
+    let mut times = Vec::with_capacity(reps);
+    let mut last = None;
+    for _ in 0..reps {
+        let t0 = Instant::now();
+        last = Some(f());
+        times.push(t0.elapsed().as_secs_f64() * 1e3);
+    }
+    times.sort_by(f64::total_cmp);
+    (times[times.len() / 2], last.expect("ran"))
+}
+
+fn timings(p: &Project) -> Vec<(&'static str, f64)> {
+    let n = p.clips.len();
+    let mid = p.clips[n / 2].clone();
+    let id = mid.id.clone();
+    let ctx = Ctx { time: mid.start + p.frame_rate.frames(3), selected: Some(&id), linking: true, block: None };
+    let f = p.frame_rate.frame();
+    let right = p.clips.iter().find(|c| c.kind == mid.kind && c.track == mid.track && c.start == mid.end()).cloned();
+    let mut ids = Ids::default();
+    let reps = 21;
+    let mut out = Vec::new();
+    let mut run = |label: &'static str, r: (f64, splice_model::Result<Option<Project>>)| {
+        assert!(matches!(r.1, Ok(Some(_))), "{label} on {n} clips: {:?}", r.1.map(|o| o.is_some()));
+        out.push((label, r.0));
+    };
+    let move_patch = ClipPatch { start: Some(mid.start + f), ..Default::default() };
+    run("move", median(reps, || ops::update_clip(p, &id, &move_patch, ctx)));
+    run("trim", median(reps, || ops::trim_edge(p, &id, Edge::End, mid.end() - f, false, ctx)));
+    run("split", median(reps, || ops::split(p, ctx, &mut ids)));
+    run("slip", median(reps, || ops::slip_clip(p, &id, f, ctx)));
+    if let Some(right) = &right {
+        run("roll", median(reps, || ops::roll_edit(p, &id, &right.id, mid.end() - f, ctx)));
+    }
+    run("add marker", median(reps, || ops::add_marker(p, ctx, &mut ids)));
+    out
+}
+
+#[test]
+fn local_edits_stay_fast_at_scale() {
+    let bound_per_10k: f64 = std::env::var("SPLICE_PERF_BOUND_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10.0);
+    println!("\n| Clips | move | trim | split | slip | roll | add marker |");
+    println!("|---:|---:|---:|---:|---:|---:|---:|");
+    for (n, tracks) in [(1_000usize, 8i64), (10_000, 64), (20_000, 64)] {
+        let project = import_reference(&build(n, tracks), ImportOptions::default()).expect("valid").project;
+        let results = timings(&project);
+        let cells: Vec<String> = results.iter().map(|(_, ms)| format!("{ms:.3} ms")).collect();
+        println!("| {} | {} |", project.clips.len(), cells.join(" | "));
+        if cfg!(debug_assertions) {
+            continue;
+        }
+        let bound = bound_per_10k * (n as f64 / 10_000.0).max(1.0);
+        for (label, ms) in results {
+            assert!(ms <= bound, "{label} on {n} clips took {ms:.3} ms, over the {bound} ms bound");
+        }
+    }
+}

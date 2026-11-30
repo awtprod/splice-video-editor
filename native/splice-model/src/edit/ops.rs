@@ -329,6 +329,10 @@ impl LinkSides {
         }
         LinkSides { anchors, origins, sides: BTreeMap::new() }
     }
+    /// Whether `assign` would change a clip of this id.
+    fn touches(&self, id: &str) -> bool {
+        self.origins.contains_key(id)
+    }
     fn assign(&mut self, piece: &mut Clip, original_id: &str, side: &str, ids: &mut Ids) {
         let Some(origin) = self.origins.get(original_id).cloned() else { return };
         let key = format!("{origin}:{side}");
@@ -429,6 +433,10 @@ fn clear_range(
     for original in &snapshot.clips {
         let spans = original.link_group.as_ref().is_some_and(|g| spanning.contains(g));
         let side = |s: &'static str| if spans { "spanning" } else { s };
+        if !crossing(original) && !links.touches(&original.id) {
+            kept.push(original.clone());
+            continue;
+        }
         let mut clip = (**original).clone();
         if !crossing(original) {
             let s = side(if original.start >= to - E6 { "after" } else { "before" });
@@ -483,6 +491,13 @@ fn insert_space(
     let mut links = LinkSides::new(source, &touched);
     let mut additions = Vec::new();
     for i in 0..source.clips.len() {
+        {
+            let c = &source.clips[i];
+            let untouched_before = !moves(source, c) || (c.start < at - E5 && c.end() <= at + E5);
+            if untouched_before && !links.touches(&c.id) {
+                continue;
+            }
+        }
         let mut clip = (*source.clips[i]).clone();
         let id = clip.id.clone();
         if !moves(source, &clip) {

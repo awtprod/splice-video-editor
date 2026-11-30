@@ -187,8 +187,8 @@ fn native_files_are_validated_on_every_open() {
         edit(&mut v);
         open_native(&v.to_string()).unwrap_err()
     };
-    assert_eq!(broken(&|v| v["clips"][0]["duration"] = json!("-5")).code, Code::InvalidClip);
-    assert_eq!(broken(&|v| v["clips"][0]["mediaId"] = json!("nope")).code, Code::InvalidClip);
+    assert_eq!(broken(&|v| v["clips"][0]["duration"] = json!("-5")).code, Code::InvalidClipDuration);
+    assert_eq!(broken(&|v| v["clips"][0]["mediaId"] = json!("nope")).code, Code::ClipMediaMissing);
     assert_eq!(broken(&|v| v["clips"][2]["track"] = json!(0)).code, Code::UnsupportedTrack);
     assert_eq!(broken(&|v| v["frameRate"] = json!("-3")).code, Code::Unreadable);
     let overlap = broken(&|v| v["clips"][2]["track"] = json!(1)); // the title onto V1, over clip v
@@ -204,7 +204,7 @@ fn opening_validates_like_the_reference() {
     let mut p = project(25.0);
     p["clips"][0]["duration"] = json!(0);
     let error = import_reference(&p, ImportOptions::default()).unwrap_err();
-    assert_eq!(error.code, Code::InvalidClip);
+    assert_eq!(error.code, Code::InvalidClipDuration);
     assert_eq!(error.message, "This project file has an invalid clip.");
     // A start timecode stored as text by older builds is converted, as the reference does.
     let mut p = project(30000.0 / 1001.0);
