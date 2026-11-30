@@ -46,6 +46,38 @@ defaults:
     shell: bash
 
 jobs:
+  # splice-model is pure data and logic (no FFmpeg, no GPU): its own job builds and tests it with
+  # neither installed, on both platforms, including the replay of the reference editor's traces
+  # (native/conformance/traces). The linux and windows jobs also test it as part of the workspace.
+  model:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Rust toolchain (pinned in native/rust-toolchain.toml)
+        working-directory: native
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal -c rustfmt,clippy
+          rustc --version
+          test "$(rustc --version | cut -d' ' -f2)" = "$channel"
+      - name: Format
+        working-directory: native
+        run: cargo fmt -p splice-model --check
+      - name: Clippy
+        working-directory: native
+        run: cargo clippy --locked -p splice-model --all-targets -- -D warnings
+      - name: Test
+        working-directory: native
+        run: cargo test --locked -p splice-model -- --nocapture
+
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 60

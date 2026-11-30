@@ -19,6 +19,11 @@ allow = [
     "Unicode-3.0",
 ]
 
+# Splice's own crates are unpublished and carry no licence field until the project's licence is
+# chosen. Every dependency is still checked against the allow list above.
+[licenses.private]
+ignore = true
+
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
