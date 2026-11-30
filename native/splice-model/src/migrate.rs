@@ -658,7 +658,7 @@ fn project_value(value: Value, report: &mut MigrationReport, path: &str, depth: 
         premiere_sequences: f.strings("premiereSequences"),
         compatibility_warnings: f.strings("compatibilityWarnings"),
         media: media_list,
-        clips,
+        clips: crate::clips::Clips::from_vec(clips),
         duration: None,
         extra: Map::new(),
     };

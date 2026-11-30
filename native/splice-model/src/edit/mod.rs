@@ -183,7 +183,16 @@ pub fn is_still(project: &Project, clip: &Clip) -> bool {
 /// Other clips in a clip's link group (`groupMembers`).
 pub fn group_members<'a>(project: &'a Project, clip: &Clip) -> Vec<&'a Arc<Clip>> {
     match &clip.link_group {
-        Some(g) => project.clips.iter().filter(|o| o.id != clip.id && o.link_group.as_ref() == Some(g)).collect(),
+        Some(g) => {
+            let id = clip.id.as_str();
+            let h = crate::clips::text_hash(g);
+            project
+                .clips
+                .entries()
+                .filter(|(_, o, s)| s.group_hash == h && o.link_group.as_deref() == Some(g.as_str()) && o.id != id)
+                .map(|(_, o, _)| o)
+                .collect()
+        }
         None => Vec::new(),
     }
 }
@@ -229,21 +238,34 @@ pub fn partners_within<'a>(project: &'a Project, clip: &Clip, linking: bool) -> 
 
 /// A link group reduced to one clip is no longer a link (`dropLoneLinks`).
 pub fn drop_lone_links(project: &mut Project) {
-    let mut counts: std::collections::HashMap<&str, u32, checks::FastBuild> = Default::default();
-    for c in &project.clips {
-        if let Some(g) = &c.link_group {
-            *counts.entry(g.as_str()).or_default() += 1;
+    // Counted by the link groups' hashes in the clip summaries (sorted, no clip is read): a group
+    // whose hash no other clip shares has one member. (Two different groups with one 64-bit hash,
+    // about one chance in 2³⁵ at 20,000 groups, would both keep their links.)
+    let mut hashes: Vec<u64> = project.clips.summaries().map(|s| s.group_hash).filter(|h| *h != 0).collect();
+    hashes.sort_unstable();
+    let mut lone: Vec<u64> = Vec::new();
+    let mut i = 0;
+    while i < hashes.len() {
+        let mut j = i + 1;
+        while j < hashes.len() && hashes[j] == hashes[i] {
+            j += 1;
         }
+        if j - i == 1 {
+            lone.push(hashes[i]);
+        }
+        i = j;
     }
-    let lone: Vec<usize> = project
+    if lone.is_empty() {
+        return;
+    }
+    let at: Vec<usize> = project
         .clips
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c.link_group.as_deref().is_some_and(|g| counts[g] < 2))
-        .map(|(i, _)| i)
+        .entries()
+        .filter(|(_, _, s)| s.group_hash != 0 && lone.binary_search(&s.group_hash).is_ok())
+        .map(|(i, _, _)| i)
         .collect();
-    for i in lone {
-        Arc::make_mut(&mut project.clips[i]).link_group = None;
+    for i in at {
+        project.clips.make_mut(i).link_group = None;
     }
 }
 
@@ -284,25 +306,24 @@ fn frame_key(project: &Project, clip: &Clip, at: Time) -> (bool, &'static str, i
 /// edit and a clip the edit made (a new id) has none.
 pub fn following_transition<'a>(base: &'a Project, id: &str) -> Option<&'a Arc<Clip>> {
     let clip = base.clip(id)?;
-    let sound_kind = |t: &Option<Transition>| matches!(t, Some(Transition::Dissolve | Transition::Wipe | Transition::Fade));
-    let any = base.clips.iter().any(|c| {
-        sound_kind(&c.transition)
-            || matches!(
-                c.audio_transition,
-                Some(crate::schema::AudioTransition::Crossfade | crate::schema::AudioTransition::Dip)
-            )
-    });
-    if !any {
-        return None;
-    }
     // The reference's index keeps, per type, track and start frame, the last clip with a dissolve
-    // or wipe (or a picture fade); a clip's follower is the one keyed by its own end frame.
+    // or wipe (or a picture fade); a clip's follower is the one keyed by its own end frame. (The
+    // index is empty when no clip has a sound-making transition; a follower would itself be one,
+    // so looking on the clip's own lane only gives the same answer.)
     let key = frame_key(base, clip, clip.end());
-    let next = base.clips.iter().rev().find(|c| {
-        let t = c.transition_kind();
-        (matches!(t, Transition::Dissolve | Transition::Wipe) || (c.kind == ClipKind::Video && t == Transition::Fade))
-            && frame_key(base, c, c.start) == key
-    })?;
+    let lane = clip.lane();
+    let next = base
+        .clips
+        .entries()
+        .filter(|(_, _, s)| s.lane == lane)
+        .map(|(_, c, _)| c)
+        .filter(|c| {
+            let t = c.transition_kind();
+            (matches!(t, Transition::Dissolve | Transition::Wipe)
+                || (c.kind == ClipKind::Video && t == Transition::Fade))
+                && frame_key(base, c, c.start) == key
+        })
+        .last()?;
     (next.id != clip.id && next.transition_kind() != Transition::Fade).then_some(next)
 }
 

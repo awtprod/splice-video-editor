@@ -440,7 +440,8 @@ pub fn check_clip(clip: &Value, taken: bool, has_media: &dyn Fn(&str) -> bool, m
     if get(clip, "colorLabel").is_some() && string(get(clip, "colorLabel")).is_none() {
         return invalid(Code::InvalidColorLabel, "colorLabel");
     }
-    if !get(clip, "markers").is_none_or(|m| m.as_array().is_some_and(|l| l.len() <= 1000 && l.iter().all(valid_marker))) {
+    if !get(clip, "markers").is_none_or(|m| m.as_array().is_some_and(|l| l.len() <= 1000 && l.iter().all(valid_marker)))
+    {
         return invalid(Code::InvalidClipMarkers, "markers");
     }
     // Not a reference rule: the reference accepts any volume and then plays a NaN gain (a listed
@@ -517,9 +518,8 @@ pub fn check_clip(clip: &Value, taken: bool, has_media: &dyn Fn(&str) -> bool, m
         if ramped && truthy(get(clip, "reverse")) {
             return fail(Code::InvalidEffects, "Speed ramps play forward. Turn off Reverse to ramp this clip.");
         }
-        let item = media_id.and_then(|m| media(m));
-        features::validate_effects_source(clip, item.as_deref())
-            .map_err(wrap(Code::UnsupportedEffect))?;
+        let item = media_id.and_then(media);
+        features::validate_effects_source(clip, item.as_deref()).map_err(wrap(Code::UnsupportedEffect))?;
     }
     let color = get(clip, "color");
     let grade = color.and_then(|c| get(c, "grade"));

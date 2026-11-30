@@ -163,7 +163,7 @@ pub struct Project {
     /// The media pool (`media`).
     pub media: Vec<Arc<Media>>,
     /// Every timeline item (`clips`), in the order the reference keeps them.
-    pub clips: Vec<Arc<Clip>>,
+    pub clips: crate::clips::Clips,
     /// The timeline's end (`duration`): the latest clip end. Derived; written for the reference.
     pub duration: Option<Time>,
     /// Unknown fields.
@@ -990,7 +990,7 @@ impl Project {
             premiere_sequences: None,
             compatibility_warnings: None,
             media: Vec::new(),
-            clips: Vec::new(),
+            clips: crate::clips::Clips::new(),
             duration: Some(Time::ZERO),
             extra: Extra::new(),
         }
@@ -1001,11 +1001,11 @@ impl Project {
     }
     /// The clip with an id.
     pub fn clip(&self, id: &str) -> Option<&Arc<Clip>> {
-        self.clips.iter().find(|c| c.id == id)
+        self.clips.find(id)
     }
     /// The index of the clip with an id.
     pub fn clip_index(&self, id: &str) -> Option<usize> {
-        self.clips.iter().position(|c| c.id == id)
+        self.clips.position(id)
     }
     /// A clip's media.
     pub fn media_of(&self, clip: &Clip) -> Option<&Arc<Media>> {
@@ -1013,7 +1013,7 @@ impl Project {
     }
     /// The latest clip end (the reference's `duration()`).
     pub fn timeline_end(&self) -> Time {
-        self.clips.iter().map(|c| c.end()).max().unwrap_or(Time::ZERO).max(Time::ZERO)
+        self.clips.end()
     }
     /// Whether sequence labels are drop-frame (`usesDropFrame`).
     pub fn uses_drop_frame(&self) -> bool {

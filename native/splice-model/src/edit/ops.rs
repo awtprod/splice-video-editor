@@ -87,8 +87,9 @@ fn ensure_linked_editable(p: &Project, clip: &Clip, linking: bool) -> Result<()>
 fn find<'a>(p: &'a Project, id: &str) -> Option<&'a Arc<Clip>> {
     p.clip(id)
 }
-fn clip_mut<'a>(p: &'a mut Project, id: &str) -> Option<&'a mut Clip> {
-    p.clips.iter_mut().find(|c| c.id == id).map(Arc::make_mut)
+fn clip_mut<'a>(p: &'a mut Project, id: &str) -> Option<crate::clips::ClipMut<'a>> {
+    let i = p.clips.position(id)?;
+    Some(p.clips.make_mut(i))
 }
 fn fresh_color() -> ClipColor {
     ClipColor { brightness: Some(100.0), contrast: Some(100.0), saturation: Some(100.0), ..Default::default() }
@@ -232,28 +233,40 @@ pub fn split_clip_at(
 /// `splitClips`: cut the chosen clips at a frame; members of a cut link group wholly after the
 /// cut join the right-hand group.
 fn split_clips(base: &Project, source: &mut Project, chosen: &HashSet<String>, cut: Time, ids: &mut Ids) -> Result<()> {
-    let crossing: HashSet<String> = source
+    let chosen_ids: Vec<&str> = chosen.iter().map(String::as_str).collect();
+    let crossing_at: Vec<usize> = source
         .clips
-        .iter()
-        .filter(|c| chosen.contains(&c.id) && c.start < cut - E6 && c.end() > cut + E6)
-        .map(|c| c.id.clone())
+        .positions_of(&chosen_ids)
+        .into_iter()
+        .filter(|&i| {
+            let c = &source.clips[i];
+            c.start < cut - E6 && c.end() > cut + E6
+        })
         .collect();
+    let crossing: HashSet<String> = crossing_at.iter().map(|&i| source.clips[i].id.clone()).collect();
     let mut groups: HashMap<String, String> = HashMap::new();
-    for c in &source.clips {
-        if let Some(g) = &c.link_group
-            && crossing.contains(&c.id)
+    for &i in &crossing_at {
+        if let Some(g) = &source.clips[i].link_group
             && !groups.contains_key(g)
         {
             groups.insert(g.clone(), ids.fresh());
         }
     }
+    // The clips to visit, in timeline order: the crossing ones and the members of their groups.
+    let mut visit: Vec<usize> = crossing_at.clone();
+    for g in groups.keys() {
+        let h = crate::clips::text_hash(g);
+        visit.extend(source.clips.entries().filter(|(_, _, s)| s.group_hash == h).map(|(i, _, _)| i));
+    }
+    visit.sort_unstable();
+    visit.dedup();
     let mut rights = Vec::new();
-    for i in 0..source.clips.len() {
+    for i in visit {
         let id = source.clips[i].id.clone();
         if crossing.contains(&id) {
             let mut c = (*source.clips[i]).clone();
             let right = split_clip_at(base, &mut c, cut, source, ids)?;
-            source.clips[i] = Arc::new(c);
+            source.clips.set(i, Arc::new(c));
             let Some(mut right) = right else { continue };
             if let Some(g) = &source.clips[i].link_group {
                 right.link_group = groups.get(g).cloned();
@@ -263,7 +276,7 @@ fn split_clips(base: &Project, source: &mut Project, chosen: &HashSet<String>, c
             && groups.contains_key(&g)
             && source.clips[i].start >= cut - E6
         {
-            Arc::make_mut(&mut source.clips[i]).link_group = groups.get(&g).cloned();
+            source.clips.make_mut(i).link_group = groups.get(&g).cloned();
         }
     }
     source.clips.extend(rights);
@@ -373,7 +386,7 @@ impl LinkSides {
                     continue;
                 }
                 for &i in *set {
-                    Arc::make_mut(&mut source.clips[i]).link_group = None;
+                    source.clips.make_mut(i).link_group = None;
                 }
             }
         }
@@ -406,7 +419,7 @@ fn clear_range(
         let tail = head + requested_transition_length(source, c);
         let cut_in_range = c.start >= from - E6 && if lift { c.start <= to + E6 } else { c.start < to - E6 };
         if cut_in_range || (head < to - E6 && tail > from + E6) {
-            let c = Arc::make_mut(&mut source.clips[i]);
+            let mut c = source.clips.make_mut(i);
             c.transition = Some(Transition::None);
             c.transition_before = None;
             c.transition_duration = None;
@@ -428,13 +441,13 @@ fn clear_range(
         .filter_map(|c| c.link_group.clone())
         .collect();
     let mut links = LinkSides::new(source, &touched);
-    let mut kept: Vec<Arc<Clip>> = Vec::new();
+    let mut kept = crate::clips::Clips::new();
     let snapshot = source.clone();
-    for original in &snapshot.clips {
+    for (_, original, summary) in snapshot.clips.entries() {
         let spans = original.link_group.as_ref().is_some_and(|g| spanning.contains(g));
         let side = |s: &'static str| if spans { "spanning" } else { s };
         if !crossing(original) && !links.touches(&original.id) {
-            kept.push(original.clone());
+            kept.push_summarized(original.clone(), *summary);
             continue;
         }
         let mut clip = (**original).clone();
@@ -518,7 +531,7 @@ fn insert_space(
             links.assign(&mut clip, &id, "before", ids);
         }
         if *source.clips[i] != clip {
-            source.clips[i] = Arc::new(clip);
+            source.clips.set(i, Arc::new(clip));
         }
     }
     source.clips.extend(additions);
@@ -580,17 +593,17 @@ pub fn delete_clips(p: &Project, chosen: &[String], ripple: bool, ctx: Ctx, ids:
                 }
             }
         }
-        for c in &mut next.clips {
+        next.clips.for_each_mut(|c| {
             if !moves(c) {
-                continue;
+                return;
             }
             let shift =
                 spans.iter().filter(|(_, end)| *end <= c.start + MS).fold(Time::ZERO, |sum, (b, e)| sum + (*e - *b));
             if shift != Time::ZERO {
                 let start = snap(p, c.start - shift).max(Time::ZERO);
-                Arc::make_mut(c).start = start;
+                c.to_mut().start = start;
             }
-        }
+        });
         for links in &settles {
             links.settle(&mut next);
         }
@@ -611,12 +624,12 @@ pub fn lift_range(p: &Project, extract: bool, ctx: Ctx, ids: &mut Ids) -> Outcom
     let mut next = p.clone();
     let links = clear_range(p, &mut next, &lanes, from, to, true, ids)?;
     if extract {
-        for c in &mut next.clips {
+        next.clips.for_each_mut(|c| {
             if lanes.contains(&c.lane()) && c.start >= to - E6 {
                 let start = snap(p, c.start - (to - from));
-                Arc::make_mut(c).start = start;
+                c.to_mut().start = start;
             }
-        }
+        });
         next.marks = None;
     }
     links.settle(&mut next);
@@ -1086,7 +1099,7 @@ pub fn update_clip(p: &Project, id: &str, patch: &ClipPatch, ctx: Ctx) -> Outcom
     let mut next = p.clone();
     for (cid, change) in &changes {
         let original = (**find(p, cid).expect("present")).clone();
-        let target = clip_mut(&mut next, cid).expect("present");
+        let mut target = clip_mut(&mut next, cid).expect("present");
         if let Some(v) = change.start {
             target.start = snap(p, v);
         }
@@ -1149,7 +1162,7 @@ pub fn update_clip(p: &Project, id: &str, patch: &ClipPatch, ctx: Ctx) -> Outcom
                 );
             } else {
                 let shift = if edge == Edge::Start { target.start - original.start } else { Time::ZERO };
-                resize_keyframes(p, target, &original, shift);
+                resize_keyframes(p, &mut target, &original, shift);
             }
         }
     }
@@ -1172,16 +1185,17 @@ pub fn move_clips(p: &Project, moves: &[Move], ctx: Ctx) -> Outcome {
     let by_id: HashMap<&str, &Move> = moves.iter().map(|m| (m.id.as_str(), m)).collect();
     ensure_unblocked(&ctx)?;
     let mut next = p.clone();
-    for c in &mut next.clips {
-        let Some(m) = by_id.get(c.id.as_str()) else { continue };
+    next.clips.try_for_each_mut(|c| {
+        let Some(m) = by_id.get(c.id.as_str()) else { return Ok(()) };
         if if c.kind == ClipKind::Audio { m.track >= 0 } else { m.track < 1 } {
             return fail(Code::InvalidArgument, "There is no room to move the selection and keep its track spacing.");
         }
         let start = snap(p, m.start);
-        let c = Arc::make_mut(c);
+        let c = c.to_mut();
         c.start = start;
         c.track = m.track;
-    }
+        Ok(())
+    })?;
     commit(p, next, ctx)
 }
 
@@ -1276,7 +1290,9 @@ pub fn trim_edge(p: &Project, id: &str, edge: Edge, at: Time, ripple: bool, ctx:
     let member_ids: HashSet<&str> =
         std::iter::once(clip.id.as_str()).chain(partners.iter().map(|c| c.id.as_str())).collect();
     let ripple_shift = if edge == Edge::Start { -shift } else { shift };
-    for member in p.clips.iter().filter(|c| member_ids.contains(c.id.as_str())) {
+    let member_list: Vec<&str> = member_ids.iter().copied().collect();
+    let member_at = p.clips.positions_of(&member_list);
+    for member in member_at.iter().map(|&i| &p.clips[i]) {
         let mspeed = member.speed();
         let next_in = member.source_in
             + if edge == Edge::Start && !member.is_reverse() {
@@ -1302,19 +1318,16 @@ pub fn trim_edge(p: &Project, id: &str, edge: Edge, at: Time, ripple: bool, ctx:
     }
     ensure_unblocked(&ctx)?;
     let mut next = p.clone();
-    for i in 0..next.clips.len() {
-        if !member_ids.contains(next.clips[i].id.as_str()) {
-            continue;
-        }
-        let original = (**find(p, &next.clips[i].id).expect("present")).clone();
-        let member = Arc::make_mut(&mut next.clips[i]);
+    for &i in &member_at {
+        let original = (*p.clips[i]).clone();
+        let mut member = next.clips.make_mut(i);
         let mspeed = member.speed();
         if edge == Edge::Start {
             if !ripple {
                 member.start = snap(p, member.start + shift);
             }
             if !member.is_reverse() {
-                member.source_in = (member.source_in + source_delta(member, Time::ZERO, shift)).max(Time::ZERO);
+                member.source_in = (member.source_in + source_delta(&member, Time::ZERO, shift)).max(Time::ZERO);
             }
             member.duration = snap(p, member.duration - shift);
         } else {
@@ -1324,19 +1337,19 @@ pub fn trim_edge(p: &Project, id: &str, edge: Edge, at: Time, ripple: bool, ctx:
             }
         }
         let head_shift = if ripple { original.duration - member.duration } else { member.start - original.start };
-        resize_keyframes(p, member, &original, if edge == Edge::Start { head_shift } else { Time::ZERO });
+        resize_keyframes(p, &mut member, &original, if edge == Edge::Start { head_shift } else { Time::ZERO });
     }
     if ripple {
-        for c in &mut next.clips {
+        next.clips.for_each_mut(|c| {
             if !member_ids.contains(c.id.as_str())
                 && c.start >= old_end - MS
                 && !p.track_locked(&c.kind, c.track)
                 && p.sync_locked(&c.kind, c.track)
             {
                 let start = snap(p, c.start + ripple_shift).max(Time::ZERO);
-                Arc::make_mut(c).start = start;
+                c.to_mut().start = start;
             }
-        }
+        });
     }
     commit(p, next, ctx)
 }
@@ -1402,29 +1415,27 @@ pub fn roll_edit(p: &Project, left_id: &str, right_id: &str, boundary: Time, ctx
     }
     ensure_unblocked(&ctx)?;
     let mut next = p.clone();
-    for i in 0..next.clips.len() {
+    let both: Vec<&str> = left_ids.iter().chain(&right_ids).copied().collect();
+    for i in p.clips.positions_of(&both) {
         let cid = next.clips[i].id.clone();
         let is_left = left_ids.contains(cid.as_str());
-        if !is_left && !right_ids.contains(cid.as_str()) {
-            continue;
-        }
         let original = (**find(p, &cid).expect("present")).clone();
-        let c = Arc::make_mut(&mut next.clips[i]);
+        let mut c = next.clips.make_mut(i);
         let speed = c.speed();
         if is_left {
             c.duration += shift;
             if c.is_reverse() {
                 c.source_in = (c.source_in - scale(shift, speed)).max(Time::ZERO);
             }
-            resize_keyframes(p, c, &original, Time::ZERO);
+            resize_keyframes(p, &mut c, &original, Time::ZERO);
         } else {
             c.start += shift;
             c.duration -= shift;
             if !c.is_reverse() {
-                c.source_in = (c.source_in + source_delta(c, Time::ZERO, shift)).max(Time::ZERO);
+                c.source_in = (c.source_in + source_delta(&c, Time::ZERO, shift)).max(Time::ZERO);
             }
             let head = c.start - original.start;
-            resize_keyframes(p, c, &original, head);
+            resize_keyframes(p, &mut c, &original, head);
         }
     }
     commit(p, next, ctx)
@@ -1462,11 +1473,10 @@ pub fn slip_clip(p: &Project, id: &str, delta: Time, ctx: Ctx) -> Outcome {
     let ids: HashSet<&str> = members.iter().map(|m| m.id.as_str()).collect();
     ensure_unblocked(&ctx)?;
     let mut next = p.clone();
-    for c in &mut next.clips {
-        if ids.contains(c.id.as_str()) {
-            let v = (c.source_in + shift).max(Time::ZERO);
-            Arc::make_mut(c).source_in = v;
-        }
+    let list: Vec<&str> = ids.iter().copied().collect();
+    for i in p.clips.positions_of(&list) {
+        let mut c = next.clips.make_mut(i);
+        c.source_in = (c.source_in + shift).max(Time::ZERO);
     }
     commit(p, next, ctx)
 }
@@ -1562,27 +1572,29 @@ pub fn slide_clip(p: &Project, id: &str, delta: Time, ctx: Ctx) -> Outcome {
     ensure_unblocked(&ctx)?;
     let mut next = p.clone();
     for part in &parts {
-        let m = clip_mut(&mut next, &part.member.id).expect("present");
-        m.start = snap(p, m.start + shift);
+        {
+            let mut m = clip_mut(&mut next, &part.member.id).expect("present");
+            m.start = snap(p, m.start + shift);
+        }
         if let Some(b) = part.before {
             let original = (**b).clone();
-            let left = clip_mut(&mut next, &b.id).expect("present");
+            let mut left = clip_mut(&mut next, &b.id).expect("present");
             let speed = left.speed();
             left.duration = snap(p, left.duration + shift);
             if left.is_reverse() {
                 left.source_in = (left.source_in - scale(shift, speed)).max(Time::ZERO);
             }
-            resize_keyframes(p, left, &original, Time::ZERO);
+            resize_keyframes(p, &mut left, &original, Time::ZERO);
         }
         if let Some(a) = part.after {
             let original = (**a).clone();
-            let right = clip_mut(&mut next, &a.id).expect("present");
+            let mut right = clip_mut(&mut next, &a.id).expect("present");
             right.start = snap(p, right.start + shift);
             right.duration = snap(p, right.duration - shift);
             if !right.is_reverse() {
-                right.source_in = (right.source_in + source_delta(right, Time::ZERO, shift)).max(Time::ZERO);
+                right.source_in = (right.source_in + source_delta(&right, Time::ZERO, shift)).max(Time::ZERO);
             }
-            resize_keyframes(p, right, &original, shift);
+            resize_keyframes(p, &mut right, &original, shift);
         }
     }
     commit(p, next, ctx)
@@ -1618,14 +1630,14 @@ pub fn toggle_enabled(p: &Project, chosen: &[String], lead: Option<&str>, ctx: C
     }
     ensure_unblocked(&ctx)?;
     let mut next = p.clone();
-    for c in &mut next.clips {
+    next.clips.for_each_mut(|c| {
         if wanted.contains(&c.id) {
             let target = if disable { Some(false) } else { None };
             if c.enabled != target {
-                Arc::make_mut(c).enabled = target;
+                c.to_mut().enabled = target;
             }
         }
-    }
+    });
     commit(p, next, ctx)
 }
 
@@ -1700,7 +1712,7 @@ fn detach_audio(source: &mut Project, index: usize, ids: &mut Ids) -> Result<Str
     picture.fade_out = None;
     picture.fade_clock = None;
     let sound_id = sound.id.clone();
-    source.clips[index] = Arc::new(picture);
+    source.clips.set(index, Arc::new(picture));
     source.clips.push(Arc::new(sound));
     Ok(sound_id)
 }
@@ -1737,15 +1749,15 @@ pub fn toggle_link(p: &Project, chosen: &[String], ctx: Ctx, ids: &mut Ids) -> R
             .map(|c| ((c.link_group.clone().expect("grouped"), p.frame_rate.frame_round(c.start)), c.clone()))
             .collect();
         let sound_kind = |t: &Transition| matches!(t, Transition::Dissolve | Transition::Wipe | Transition::Fade);
-        for c in &mut next.clips {
+        next.clips.for_each_mut(|c| {
             if c.kind != ClipKind::Audio || sound_kind(&c.transition_kind()) {
-                continue;
+                return;
             }
-            let Some(g) = &c.link_group else { continue };
-            let Some(picture) = pictures.get(&(g.clone(), p.frame_rate.frame_round(c.start))) else { continue };
+            let Some(g) = &c.link_group else { return };
+            let Some(picture) = pictures.get(&(g.clone(), p.frame_rate.frame_round(c.start))) else { return };
             let pt = picture.transition_kind();
             if sound_kind(&pt) {
-                let c = Arc::make_mut(c);
+                let c = c.to_mut();
                 c.transition = Some(if pt == Transition::Fade { Transition::Fade } else { Transition::Dissolve });
                 if picture.transition_duration.is_some() {
                     c.transition_duration = picture.transition_duration;
@@ -1754,12 +1766,12 @@ pub fn toggle_link(p: &Project, chosen: &[String], ctx: Ctx, ids: &mut Ids) -> R
                     c.transition_before = picture.transition_before;
                 }
             }
-        }
-        for c in &mut next.clips {
+        });
+        next.clips.for_each_mut(|c| {
             if c.link_group.as_ref().is_some_and(|g| groups.contains(g)) {
-                Arc::make_mut(c).link_group = None;
+                c.to_mut().link_group = None;
             }
-        }
+        });
         return Ok(commit(p, next, ctx)?.map(|n| (n, LinkResult::Unlinked)));
     }
     if picked.len() == 1 {
@@ -1772,7 +1784,7 @@ pub fn toggle_link(p: &Project, chosen: &[String], ctx: Ctx, ids: &mut Ids) -> R
         let mut next = p.clone();
         let index = next.clip_index(&clip.id).expect("present");
         let sound_id = detach_audio(&mut next, index, ids)?;
-        Arc::make_mut(&mut next.clips[index]).link_group = None;
+        next.clips.make_mut(index).link_group = None;
         clip_mut(&mut next, &sound_id).expect("pushed").link_group = None;
         return Ok(commit(p, next, ctx)?.map(|n| (n, LinkResult::Separated)));
     }
@@ -1785,11 +1797,11 @@ pub fn toggle_link(p: &Project, chosen: &[String], ctx: Ctx, ids: &mut Ids) -> R
     let group = ids.fresh();
     ensure_unblocked(&ctx)?;
     let mut next = p.clone();
-    for c in &mut next.clips {
+    next.clips.for_each_mut(|c| {
         if chosen.contains(&c.id) {
-            Arc::make_mut(c).link_group = Some(group.clone());
+            c.to_mut().link_group = Some(group.clone());
         }
-    }
+    });
     Ok(commit(p, next, ctx)?.map(|n| (n, LinkResult::Linked)))
 }
 
@@ -2034,15 +2046,16 @@ pub fn update_marker(p: &Project, id: &str, patch: Option<&MarkerPatch>, ctx: Ct
     let mut next = p.clone();
     let in_sequence = next.markers.as_mut().is_some_and(&change);
     if !in_sequence {
-        for c in &mut next.clips {
-            if c.markers.as_ref().is_some_and(|l| l.iter().any(|m| m.id.as_deref() == Some(id))) {
-                let c = Arc::make_mut(c);
-                let list = c.markers.as_mut().expect("present");
-                change(list);
-                if list.is_empty() {
-                    c.markers = None;
-                }
-                break;
+        let holder = next
+            .clips
+            .iter()
+            .position(|c| c.markers.as_ref().is_some_and(|l| l.iter().any(|m| m.id.as_deref() == Some(id))));
+        if let Some(i) = holder {
+            let mut c = next.clips.make_mut(i);
+            let list = c.markers.as_mut().expect("present");
+            change(list);
+            if list.is_empty() {
+                c.markers = None;
             }
         }
     }

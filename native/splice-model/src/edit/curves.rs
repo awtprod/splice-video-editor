@@ -452,24 +452,24 @@ pub fn source_delta(clip: &Clip, a: Time, b: Time) -> Time {
 }
 
 /// `normalizeRamps` for one clip: a ramped clip's nominal speed is its average, to six decimals,
-/// 0.1-16.
-pub fn normalize_clip_ramp(clip: &mut std::sync::Arc<Clip>) {
-    let Some(points) = ramp_points(clip) else { return };
+/// 0.1-16. `Some(speed)` when the clip's stored speed is not that.
+pub fn normalized_ramp_speed(clip: &Clip) -> Option<f64> {
+    let points = ramp_points(clip)?;
     if clip.duration <= Time::ZERO {
-        return;
+        return None;
     }
     let d = clip.duration.as_secs_f64();
     let average = ((ramp_source(&points, d) / d * 1e6).round() / 1e6).clamp(0.1, 16.0);
-    if clip.speed != Some(average) {
-        std::sync::Arc::make_mut(clip).speed = Some(average);
-    }
+    (clip.speed != Some(average)).then_some(average)
 }
 
 /// `normalizeRamps` over a whole project.
 pub fn normalize_ramps(project: &mut crate::schema::Project) {
-    for clip in &mut project.clips {
-        normalize_clip_ramp(clip);
-    }
+    project.clips.for_each_mut(|c| {
+        if let Some(speed) = normalized_ramp_speed(c) {
+            c.to_mut().speed = Some(speed);
+        }
+    });
 }
 
 #[cfg(test)]

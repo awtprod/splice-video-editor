@@ -77,6 +77,9 @@ jobs:
       - name: Test
         working-directory: native
         run: cargo test --locked -p splice-model -- --nocapture
+      - name: Edit timing at 1k, 10k and 20k clips (release)
+        working-directory: native
+        run: cargo test --locked --release -p splice-model --test perf -- --nocapture
 
   linux:
     runs-on: ubuntu-latest

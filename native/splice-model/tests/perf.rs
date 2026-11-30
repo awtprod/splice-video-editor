@@ -21,6 +21,7 @@ use splice_model::edit::Ids;
 use splice_model::edit::ops::{self, ClipPatch, Ctx};
 use splice_model::migrate::{ImportOptions, import_reference};
 
+/// The benchmark timeline (for profiling from other tests).
 pub fn build_pub(n: usize, tracks: i64) -> Value {
     build(n, tracks)
 }
@@ -78,10 +79,16 @@ fn median<R>(reps: usize, mut f: impl FnMut() -> R) -> (f64, R) {
 fn timings(p: &Project) -> Vec<(&'static str, f64)> {
     let n = p.clips.len();
     let mid = p.clips[n / 2].clone();
+    // A cut in the middle (a clip with a neighbour right after it) for the roll.
+    let cut = (n / 2..n)
+        .find_map(|i| {
+            let left = &p.clips[i];
+            p.clips.iter().find(|c| c.lane() == left.lane() && c.start == left.end()).map(|r| (left.clone(), r.clone()))
+        })
+        .expect("a cut");
     let id = mid.id.clone();
     let ctx = Ctx { time: mid.start + p.frame_rate.frames(3), selected: Some(&id), linking: true, block: None };
     let f = p.frame_rate.frame();
-    let right = p.clips.iter().find(|c| c.kind == mid.kind && c.track == mid.track && c.start == mid.end()).cloned();
     let mut ids = Ids::default();
     let reps = 21;
     let mut out = Vec::new();
@@ -94,9 +101,8 @@ fn timings(p: &Project) -> Vec<(&'static str, f64)> {
     run("trim", median(reps, || ops::trim_edge(p, &id, Edge::End, mid.end() - f, false, ctx)));
     run("split", median(reps, || ops::split(p, ctx, &mut ids)));
     run("slip", median(reps, || ops::slip_clip(p, &id, f, ctx)));
-    if let Some(right) = &right {
-        run("roll", median(reps, || ops::roll_edit(p, &id, &right.id, mid.end() - f, ctx)));
-    }
+    let (left, right) = &cut;
+    run("roll", median(reps, || ops::roll_edit(p, &left.id, &right.id, left.end() - f, ctx)));
     run("add marker", median(reps, || ops::add_marker(p, ctx, &mut ids)));
     out
 }
@@ -106,7 +112,10 @@ fn local_edits_stay_fast_at_scale() {
     let bound_per_10k: f64 = std::env::var("SPLICE_PERF_BOUND_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(10.0);
     println!("\n| Clips | move | trim | split | slip | roll | add marker |");
     println!("|---:|---:|---:|---:|---:|---:|---:|");
-    for (n, tracks) in [(1_000usize, 8i64), (10_000, 64), (20_000, 64)] {
+    // Debug builds re-validate everything after each edit, so they time the small size only.
+    let sizes: &[(usize, i64)] =
+        if cfg!(debug_assertions) { &[(1_000, 8)] } else { &[(1_000, 8), (10_000, 64), (20_000, 64)] };
+    for &(n, tracks) in sizes {
         let project = import_reference(&build(n, tracks), ImportOptions::default()).expect("valid").project;
         let results = timings(&project);
         let cells: Vec<String> = results.iter().map(|(_, ms)| format!("{ms:.3} ms")).collect();

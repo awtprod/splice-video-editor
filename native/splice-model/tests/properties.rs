@@ -40,8 +40,9 @@ fn start_projects() -> Vec<Project> {
 fn check(p: &Project) -> Result<(), String> {
     validate::project(&export_reference(p)).map_err(|e| format!("validation: {e}"))?;
     let eps = Time::MILLISECOND;
-    for (i, a) in p.clips.iter().enumerate() {
-        for b in &p.clips[i + 1..] {
+    let all = p.clips.to_vec();
+    for (i, a) in all.iter().enumerate() {
+        for b in &all[i + 1..] {
             if a.lane() == b.lane() && a.start < b.end() - eps && b.start < a.end() - eps {
                 return Err(format!("{} and {} overlap", a.id, b.id));
             }
