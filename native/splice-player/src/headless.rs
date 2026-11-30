@@ -20,6 +20,8 @@ use crate::Args;
 struct FrameRecord {
     frame: u64,
     shown_frame: u64,
+    width: u32,
+    height: u32,
     pts: i64,
     time_base: splice_media::Rational,
     /// Exact seconds from the first frame, as a fraction.
@@ -88,6 +90,8 @@ pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         records.push(FrameRecord {
             frame: n,
             shown_frame: frame.frame_number,
+            width: w,
+            height: h,
             pts: frame.pts,
             time_base: frame.time_base,
             time: frame.time,
