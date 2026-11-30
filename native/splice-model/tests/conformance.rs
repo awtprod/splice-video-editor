@@ -59,8 +59,9 @@
 //! `SPLICE_INJECT=1`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde_json::Value;
 use splice_model::edit::ops::{self, ClipPatch, Ctx, MarkerPatch, Move, PlaceMode, Placement, TrackPatch};
@@ -83,6 +84,48 @@ fn read_trace(path: &PathBuf) -> Vec<Value> {
     let file = std::fs::File::open(path).expect("trace");
     let reader = BufReader::new(flate2::read::GzDecoder::new(file));
     reader.lines().map(|l| serde_json::from_str(&l.expect("line")).expect("json")).collect()
+}
+
+fn rational_oracle_input(before: &Value, record: &Value, file: &str) -> Value {
+    let p = migrate(before);
+    let stored_rate = before["fps"].as_f64().expect("reference fps");
+    let seconds_at_rate = |value| {
+        let time = splice_model::migrate::exact_from_reference(value, stored_rate, p.frame_rate);
+        splice_model::migrate::reference_float(time, p.frame_rate)
+    };
+    let convert = |value: Option<&mut Value>| {
+        if let Some(v) = value
+            && let Some(seconds) = v.as_f64()
+        {
+            *v = Value::from(seconds_at_rate(seconds));
+        }
+    };
+
+    let op = record["op"].as_str().expect("operation");
+    let mut args = record["args"].clone();
+    match op {
+        "trimEdge" | "setMark" => convert(args.get_mut("at")),
+        "rollEdit" => convert(args.get_mut("boundary")),
+        "slipClip" | "slideClip" => convert(args.get_mut("delta")),
+        "moveClip" => convert(args.get_mut("start")),
+        "placeSource" => {
+            for field in ["/options/at", "/options/marks/in", "/options/marks/out"] {
+                convert(args.pointer_mut(field));
+            }
+        }
+        "moveClips" => {
+            for placement in args["placements"].as_array_mut().expect("placements") {
+                convert(placement.get_mut("start"));
+            }
+        }
+        _ => {}
+    }
+    let seq = record["seq"].as_str().expect("sequence");
+    let step = record["step"].as_u64().expect("step");
+    let mut ctx = record["state"].clone();
+    ctx["time"] = Value::from(seconds_at_rate(ctx["time"].as_f64().unwrap_or(0.0)));
+    serde_json::json!({"name": format!("{file}/{seq}/{step}"), "before": export_reference(&p), "op": op,
+        "args": args, "ctx": {"time": ctx["time"], "selected": ctx["selected"], "linked": ctx["linked"], "block": ctx["block"]}})
 }
 
 fn import(value: &Value, rate: Option<FrameRate>) -> splice_model::migrate::Imported {
@@ -673,6 +716,7 @@ struct Record<'a> {
     /// The leaves of the before-state the reference left unchanged (see `unchanged_but_changed`).
     kept: std::cell::OnceCell<(BTreeMap<String, Value>, BTreeSet<String>)>,
     reference_rerun: std::cell::OnceCell<Outcome>,
+    oracle: Option<Arc<Value>>,
     predictions: std::cell::OnceCell<Vec<(&'static str, Expect)>>,
 }
 
@@ -829,6 +873,7 @@ enum Expect {
     Unchanged,
     /// Exactly this state.
     State(Box<Project>),
+    RawState(Arc<Value>),
     /// The reference's state with these canonical paths set (`None`: absent); nothing else may
     /// differ (the derived timeline length aside, which is checked against the clips).
     Patch(Vec<(String, Option<Value>)>),
@@ -871,6 +916,20 @@ fn as_expect(o: &Outcome) -> Expect {
         }
         Outcome::Unchanged => Expect::Unchanged,
         Outcome::Accepted(p) => Expect::State(p.clone()),
+    }
+}
+
+fn oracle_expect(r: &Record, v: &Value) -> Expect {
+    if let Some(p) = v.get("accepted") {
+        assert!(p.is_object(), "rational oracle accepted state must be a project");
+        Expect::RawState(Arc::new(canonical(p.clone(), &r.known)))
+    } else if let Some(message) = v.get("refused").and_then(Value::as_str) {
+        let (code, clip) = expected_refusal(r, message).expect("rational oracle refusal code");
+        Expect::Refused { code, clip, message: Some(message.to_owned()) }
+    } else if v.get("unchanged") == Some(&Value::Bool(true)) {
+        Expect::Unchanged
+    } else {
+        panic!("invalid rational oracle outcome: {v}")
     }
 }
 
@@ -1028,21 +1087,28 @@ fn predict(r: &Record) -> Vec<(&'static str, Expect)> {
     if literal_rate(r.ref_fps).is_some() && !r.history() && literal_reproduces(r) {
         let fade = fade_patch(r);
         if fade.is_empty() {
-            out.push(("literal rate", as_expect(r.reference_rerun())));
-        } else if let Outcome::Accepted(p) = r.reference_rerun() {
+            out.push(("literal rate", oracle_expect(r, r.oracle.as_deref().expect("rational reference outcome"))));
+        } else if let Some(p) = r.oracle.as_deref().and_then(|v| v.get("accepted")) {
             // The reference's logic bakes the fade at the rational rate too: keep it, as
             // splice-model does.
-            let mut keep = (**p).clone();
+            let mut keep = p.clone();
+            let before = export_reference(r.before);
             for (path, _) in &fade {
                 if let Some((id, _)) = clip_field(path)
-                    && let (Some(i), Some(b)) = (keep.clips.position(id), r.before.clip(id))
+                    && let Some(b) = before["clips"].as_array().and_then(|clips| clips.iter().find(|c| c["id"] == id))
+                    && let Some(c) =
+                        keep["clips"].as_array_mut().and_then(|clips| clips.iter_mut().find(|c| c["id"] == id))
                 {
-                    let mut c = keep.clips.make_mut(i);
-                    c.fade_in = b.fade_in;
-                    c.keyframes = b.keyframes.clone();
+                    for field in ["fadeIn", "keyframes"] {
+                        if let Some(value) = b.get(field) {
+                            c[field] = value.clone();
+                        } else if let Some(object) = c.as_object_mut() {
+                            object.shift_remove(field);
+                        }
+                    }
                 }
             }
-            out.push(("literal rate with a fade at a cut", Expect::State(Box::new(keep))));
+            out.push(("literal rate with a fade at a cut", Expect::RawState(Arc::new(canonical(keep, &r.known)))));
         }
     }
     // A clip marker with the playhead exactly on a clip's edge: whether that clip is under the
@@ -1553,6 +1619,12 @@ fn meets(r: &Record, ours: &Outcome, expect: &Expect) -> Result<(), String> {
             let d = project_diffs(mine, p, &r.known);
             if d.is_empty() { Ok(()) } else { Err(format!("differs from the prediction at {}", d[0])) }
         }
+        (Expect::RawState(p), Outcome::Accepted(mine)) => {
+            let ours = shape(mine, &r.known);
+            let mut d = Vec::new();
+            differ(&ours, p, "", &mut d);
+            if d.is_empty() { Ok(()) } else { Err(format!("differs from the prediction at {}", d[0])) }
+        }
         (Expect::Patch(patch), Outcome::Accepted(mine)) => {
             let Some(theirs_shape) = r.theirs_shape() else { return Err("no reference state".into()) };
             let ours_shape = shape(mine, &r.known);
@@ -1585,7 +1657,7 @@ fn expect_name(e: &Expect) -> &'static str {
     match e {
         Expect::Refused { .. } => "a refusal",
         Expect::Unchanged => "no change",
-        Expect::State(_) | Expect::Patch(_) => "a state",
+        Expect::State(_) | Expect::RawState(_) | Expect::Patch(_) => "a state",
     }
 }
 
@@ -1865,6 +1937,7 @@ fn judge_with(
         kept: std::cell::OnceCell::new(),
         literal: std::cell::OnceCell::new(),
         reference_rerun: r.reference_rerun.clone(),
+        oracle: r.oracle.clone(),
         predictions: std::cell::OnceCell::new(),
         known: r.known.clone(),
         selected: r.selected.clone(),
@@ -1887,8 +1960,7 @@ struct Tally {
     excused: usize,
 }
 
-#[test]
-fn reference_traces_replay_identically() {
+fn trace_paths() -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = std::fs::read_dir(traces_dir())
         .expect("native/conformance/traces exists (run native/conformance/tools/record.cjs)")
         .map(|e| e.expect("entry").path())
@@ -1896,6 +1968,52 @@ fn reference_traces_replay_identically() {
         .collect();
     paths.sort();
     assert!(!paths.is_empty(), "no traces");
+    paths
+}
+
+#[test]
+#[ignore = "regenerate the rational-rate reference fixture"]
+fn generate_rational_oracle_input() {
+    let output = std::env::var_os("SPLICE_LITERAL_EXPORT").expect("SPLICE_LITERAL_EXPORT path");
+    let mut writer = std::io::BufWriter::new(std::fs::File::create(output).expect("oracle input"));
+    for path in trace_paths() {
+        let file = path.file_name().expect("file name").to_string_lossy();
+        let rows = read_trace(&path);
+        let mut before = &Value::Null;
+        for record in &rows {
+            let Some(op) = record["op"].as_str() else {
+                before = &record["project"];
+                continue;
+            };
+            if literal_rate(before["fps"].as_f64().expect("reference fps")).is_some() && !matches!(op, "undo" | "redo")
+            {
+                let input = rational_oracle_input(before, record, &file);
+                serde_json::to_writer(&mut writer, &input).expect("oracle input JSON");
+                writer.write_all(b"\n").expect("oracle input line");
+            }
+            if let Some(after) = record["outcome"].get("accepted") {
+                before = after;
+            }
+        }
+    }
+    writer.flush().expect("finish oracle input");
+}
+
+fn read_rational_oracle() -> HashMap<String, Arc<Value>> {
+    let path = traces_dir().parent().expect("trace directory parent").join("rational-oracle-output.jsonl.gz");
+    let mut oracle = HashMap::new();
+    for mut row in read_trace(&path) {
+        let name = row["name"].as_str().expect("oracle name").to_owned();
+        let outcome = row.get_mut("outcome").expect("oracle outcome").take();
+        assert!(oracle.insert(name.clone(), Arc::new(outcome)).is_none(), "duplicate oracle {name}");
+    }
+    oracle
+}
+
+#[test]
+fn reference_traces_replay_identically() {
+    let paths = trace_paths();
+    let rational_oracle = std::cell::OnceCell::new();
     // The self-test runs in release builds (CI runs this test there) or with SPLICE_INJECT=1;
     // debug builds replay without it (their edits also run the full validator, slowly).
     let inject = match std::env::var("SPLICE_INJECT").as_deref() {
@@ -1987,10 +2105,24 @@ fn reference_traces_replay_identically() {
                 before_shape: std::cell::OnceCell::new(),
                 kept: std::cell::OnceCell::new(),
                 reference_rerun: std::cell::OnceCell::new(),
+                oracle: if literal_rate(ref_fps).is_some() && !matches!(op, "undo" | "redo") {
+                    let key = format!("{file}/{seq}/{step}");
+                    Some(
+                        rational_oracle
+                            .get_or_init(read_rational_oracle)
+                            .get(&key)
+                            .unwrap_or_else(|| panic!("missing rational oracle {key}"))
+                            .clone(),
+                    )
+                } else {
+                    None
+                },
                 predictions: std::cell::OnceCell::new(),
             };
             let verdict = judge(&r, &ours, true).and_then(|reason| {
-                if r.history() && let (Outcome::Accepted(actual), Outcome::Accepted(expected)) = (&ours, &r.theirs) {
+                if r.history()
+                    && let (Outcome::Accepted(actual), Outcome::Accepted(expected)) = (&ours, &r.theirs)
+                {
                     if actual != expected {
                         return Err("history restored a different project".into());
                     }

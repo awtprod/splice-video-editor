@@ -34,14 +34,13 @@ Two profiles:
   transitions, and an operation mix weighted towards trims to the source end, splits at a clip's
   end and trim mode.
 
-The recorder's corpus is 19 files, 22,311 records, about 1.9 MB.
+A focused literal-59.94 sequence records a one-frame slip and trim. The recorder’s corpus contains 20 files and 22,313 records.
 
 `independent-*.jsonl.gz` (12 files, 6,924 records, 0.6 MB) is a corpus an independent reviewer
 recorded from the same reference with their own edge-weighted generator (not in this repository),
 committed whole and unchanged except for the file-name prefix: 59.94 DF, literal 23.976 and 29.97,
 24, 29.97 DF and 50, scripted and fuzzed. It exercises cases the recorder's seeds do not (a ripple
-trim that moves no edge, a linked pair with a reversed picture). The replay reads both: 31 files,
-29,235 records.
+trim that moves no edge, a linked pair with a reversed picture). The replay reads both corpora, totalling 32 files and 29,237 records.
 
 Each file is gzipped JSON lines. A sequence starts with `{"seq", "project"}`; each operation is
 `{"seq", "step", "op", "args", "state": {"time", "selected", "linked", "block"}, "outcome"}` with
@@ -89,6 +88,8 @@ validated in full. Then:
 - **Accepted edits** must give the reference's after-state in the reference shape. Every number
   agrees to one tick, exactly, times and values alike. The only normalisation is renaming the ids
   the operation created and the link group names.
+- **Accepted undo and redo** must restore the entire migrated project exactly. The playhead stays
+  at its recorded pre-edit position, clamped to the restored timeline.
 - **Strict checks** no rule can excuse:
   - migrating the reference's state reports no snap, except the listed `edit-checks` fixtures
     (named by clip, field and displacement);
@@ -103,6 +104,20 @@ under test. Wherever the reference changed nothing, splice-model must change not
 where the rule's cause itself does. Most predictions run the reference's own logic on a
 before-state that removes the cause (a source ending at its last whole frame, 10 ms shorter, or
 where a clip reads now).
+
+For literal-rate divergences, the expected outcome comes from a second run of the JavaScript
+editor. It receives the migrated project at its rational frame rate and the corresponding edit
+arguments and playhead. The Rust replay reads those recorded outcomes from
+`rational-oracle-output.jsonl.gz`. To regenerate from the repository root:
+
+```sh
+(
+  cd native
+  SPLICE_LITERAL_EXPORT="$PWD/target/rational-input.jsonl" \
+    cargo test --release -p splice-model --test conformance generate_rational_oracle_input -- --ignored
+)
+node native/conformance/tools/rational-oracle.cjs native/target/rational-input.jsonl native/conformance/rational-oracle-output.jsonl.gz
+```
 
 **The gate's self-test** runs in release builds, as CI does. Every passing record, history
 included, receives every corruption that applies to it, and every one must fail the record. The
@@ -121,7 +136,7 @@ corruption passes, or if any passing record received none.
 
 | Rule | Records |
 |---|---:|
-| literal rate | 1,298 |
+| literal rate | 1,299 |
 | rounding past the source | 142 |
 | float noise | 13 |
 | source allowance | 8 |
@@ -135,7 +150,7 @@ corruption passes, or if any passing record received none.
 | nullClip | 1 |
 | sub-tick keyframe time | 1 |
 
-Every other record (27,757 of 29,235) matches exactly.
+Every other record (27,758 of 29,237) matches exactly.
 
 Environment variables:
 

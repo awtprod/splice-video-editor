@@ -644,13 +644,22 @@ async function main() {
     // SPLICE_TRACE_ONLY=edit-checks,scripted,fuzz records some scenarios only.
     const only = process.env.SPLICE_TRACE_ONLY?.split(',');
     const want = name => !only || only.includes(name);
+    if (want('literal-59.94')) {
+      const writer = new Writer('literal-59.94');
+      await sequence(page, writer, 'literal 59.94 slip and trim', generate(6001, 59.94), [
+        {op: 'slipClip', args: {id: 'v0', delta: 1 / 59.94}},
+        p => { const c = p.clips.find(clip => clip.id === 'v0');
+          return {op: 'trimEdge', args: {id: c.id, edge: 'end', at: c.start + c.duration - 1 / 59.94}}; },
+      ]);
+      summary.push(writer.close());
+    }
     if (want('edit-checks')) summary.push(await recordEditChecks(page));
     // SPLICE_TRACE_RATES=25,23.976,29.97df,59.94,23.976lit,29.97lit,24,50 records some rates only.
     const rates = process.env.SPLICE_TRACE_RATES?.split(',');
     // Two profiles: 'base' (25, 23.976 and 29.97 DF as the editor stores them) and 'edge' (59.94,
     // literal 23.976 and 29.97 floats, 24, 29.97 DF and 50, with the edge-weighted generator).
     // SPLICE_TRACE_PROFILES=base,edge chooses.
-    const profiles = process.env.SPLICE_TRACE_PROFILES?.split(',') || ['base', 'edge'];
+    const profiles = process.env.SPLICE_TRACE_PROFILES?.split(',').filter(Boolean) || ['base', 'edge'];
     const PROFILES = {
       base: {rates: [[25, '25'], [24000 / 1001, '23.976'], [30000 / 1001, '29.97df']], prefix: '', seed: (seed, fps) => seed * 104729 + Math.round(fps * 1000), project: seed => seed},
       edge: {rates: [[60000 / 1001, '59.94'], [23.976, '23.976lit'], [29.97, '29.97lit'], [24, '24'], [30000 / 1001, '29.97df'], [50, '50']], prefix: 'edge-',
@@ -684,4 +693,6 @@ async function main() {
   for (const s of summary) console.log(`${path.relative(root, s.file)}: ${s.records} records, ${s.bytes} bytes, ${JSON.stringify(s.counts)}`);
 }
 
-main().catch(error => { console.error(error); process.exitCode = 1; });
+if (require.main === module) main().catch(error => { console.error(error); process.exitCode = 1; });
+
+module.exports = {pageRunner, deterministicIds};
