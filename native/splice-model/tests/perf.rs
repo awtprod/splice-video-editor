@@ -15,11 +15,11 @@
 use std::time::Instant;
 
 use serde_json::{Value, json};
-use splice_model::ValidProject;
 use splice_model::edit::Edge;
 use splice_model::edit::Ids;
 use splice_model::edit::ops::{self, Ctx, Move};
 use splice_model::migrate::{ImportOptions, import_reference};
+use splice_model::{Time, ValidProject};
 
 /// The benchmark timeline (for profiling from other tests).
 pub fn build_pub(n: usize, tracks: i64) -> Value {
@@ -35,9 +35,11 @@ fn build(n: usize, tracks: i64) -> Value {
         })
         .collect();
     let pairs = tracks / 2;
-    let per_lane = n / (2 * pairs as usize);
+    // Exactly `n` clips: the pairs are shared out evenly, the remainder going to the first lanes.
+    let (per_lane_base, extra_pairs) = (n / 2 / pairs as usize, n / 2 % pairs as usize);
     let mut clips = Vec::new();
     for lane in 1..=pairs {
+        let per_lane = per_lane_base + usize::from((lane as usize) <= extra_pairs);
         let mut t = 0i64;
         for i in 0..per_lane {
             let len = 25 + ((i * 7 + lane as usize) % 50) as i64;
@@ -78,7 +80,26 @@ fn median<R>(reps: usize, mut f: impl FnMut() -> R) -> (f64, R) {
 
 fn timings(p: &ValidProject) -> Vec<(&'static str, f64)> {
     let n = p.clips.len();
-    let mid = p.clips[n / 2].clone();
+    // The first linked pair on a middle lane with room after it for the move (every ninth clip
+    // is followed by a gap).
+    let f = p.frame_rate.frame();
+    let room = |c: &splice_model::schema::Clip| {
+        p.clips.iter().all(|o| o.lane() != c.lane() || o.id == c.id || o.start < c.start || o.start >= c.end() + f + f)
+    };
+    let lane = p.clips.iter().map(|c| c.track.signed()).max().unwrap_or(1) / 2;
+    let middle = Time::from_ticks(p.timeline_end().ticks() / 2);
+    let mid = p
+        .clips
+        .iter()
+        .filter(|c| c.track.signed() == lane && c.start >= middle && room(c))
+        .filter(|c| matches!(c.transition, None | Some(splice_model::schema::Transition::None)))
+        .find(|c| {
+            c.link_group
+                .as_ref()
+                .is_some_and(|g| p.clips.iter().any(|o| o.id != c.id && o.link_group.as_ref() == Some(g) && room(o)))
+        })
+        .expect("a linked pair with room")
+        .clone();
     // A cut in the middle (a clip with a neighbour right after it) for the roll.
     let cut = (n / 2..n)
         .find_map(|i| {
@@ -88,9 +109,8 @@ fn timings(p: &ValidProject) -> Vec<(&'static str, f64)> {
         .expect("a cut");
     let id = mid.id.clone();
     let ctx = Ctx { time: mid.start + p.frame_rate.frames(3), selected: Some(&id), linking: true, block: None };
-    let f = p.frame_rate.frame();
     let mut ids = Ids::default();
-    let reps = 21;
+    let reps = 61;
     let mut out = Vec::new();
     let mut run = |label: &'static str, r: (f64, splice_model::Result<Option<ValidProject>>)| {
         assert!(matches!(r.1, Ok(Some(_))), "{label} on {n} clips: {:?}", r.1.map(|o| o.is_some()));
@@ -126,6 +146,7 @@ fn local_edits_stay_fast_at_scale() {
     for &(n, tracks) in sizes {
         let project =
             import_reference(&build(n, tracks), ImportOptions::default()).and_then(|i| i.valid()).expect("valid");
+        assert_eq!(project.clips.len(), n, "the fixture builds exactly the requested clips");
         let results = timings(&project);
         let cells: Vec<String> = results.iter().map(|(_, ms)| format!("{ms:.3} ms")).collect();
         println!("| {} | {} |", project.clips.len(), cells.join(" | "));

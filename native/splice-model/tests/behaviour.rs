@@ -1,0 +1,122 @@
+//! Review-round-3 repros: behaviour the reviewer found wrong, each of which failed before its
+//! fix. A marked placement stays inside its source, `commit` returns only projects that reopen,
+//! an outward trim never shortens, and a volume-only edit is not judged on source it does not
+//! read.
+
+use serde_json::{Value, json};
+use splice_model::edit::commit;
+use splice_model::edit::ops::{self, Ctx};
+use splice_model::migrate::{ImportOptions, import_reference};
+use splice_model::{Time, ValidProject};
+
+fn base() -> Value {
+    json!({"name": "B", "width": 1920, "height": 1080, "fps": 25,
+    "media": [{"id": "m", "name": "M", "src": "m.mp4", "type": "video", "duration": 60, "audioChannels": 2}],
+    "clips": [
+        {"id": "v", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 1, "linkGroup": "g"},
+        {"id": "a", "mediaId": "m", "type": "audio", "track": -1, "start": 0, "duration": 1, "in": 1, "linkGroup": "g"},
+        {"id": "b", "mediaId": "m", "type": "audio", "track": -2, "start": 1, "duration": 1, "in": 5},
+        {"id": "c", "mediaId": "m", "type": "audio", "track": -2, "start": 0, "duration": 1, "in": 9}
+    ]})
+}
+
+fn open(v: &Value) -> ValidProject {
+    import_reference(v, ImportOptions::default()).and_then(|i| i.valid()).expect("valid")
+}
+
+fn ctx() -> Ctx<'static> {
+    Ctx { time: Time::ZERO, selected: None, linking: true, block: None }
+}
+
+#[test]
+fn marked_place_keeps_source_inside() {
+    let mut v = base();
+    v["media"][0]["duration"] = json!(0.995);
+    v["clips"] = json!([]);
+    v["marks"] = json!({"in":0,"out":1});
+    let p = open(&v);
+    let how = ops::Placement {
+        mode: ops::PlaceMode::Overwrite,
+        track: Some(1),
+        audio_track: Some(-1),
+        marks: None,
+        at: None,
+    };
+    if let Ok(Some(after)) = ops::place_source(&p, "m", &how, ctx(), &mut Default::default()) {
+        for c in &after.clips {
+            let end = c.source_in + c.duration.mul_f64(c.speed()).unwrap();
+            assert!(
+                end <= p.media[0].duration,
+                "{} reads {} ticks beyond end",
+                c.id,
+                (end - p.media[0].duration).ticks()
+            );
+        }
+    }
+}
+#[test]
+fn commit_rate_must_reopen() {
+    let p = open(&base());
+    let mut after = p.to_project();
+    after.frame_rate = splice_model::FrameRate::new(24000, 1001).unwrap();
+    if let Ok(Some(q)) = commit(&p, after, ctx()) {
+        splice_model::migrate::open_native(&splice_model::migrate::save_native(&q)).unwrap();
+    }
+}
+#[test]
+fn commit_media_change_must_reopen() {
+    let p = open(&base());
+    let mut after = p.to_project();
+    std::sync::Arc::make_mut(&mut after.media[0]).name.push('x');
+    after.clips.make_mut(0).start = Time::TICK;
+    if let Ok(Some(q)) = commit(&p, after, ctx().without_links()) {
+        splice_model::migrate::open_native(&splice_model::migrate::save_native(&q)).unwrap();
+    }
+}
+#[test]
+fn m11_reference_floor() {
+    let mut v = base();
+    v["media"][0]["duration"] = json!(2);
+    v["clips"].as_array_mut().unwrap().truncate(1);
+    v["clips"][0].as_object_mut().unwrap().remove("linkGroup");
+    let p = open(&v);
+    let q = ops::with_reference_rounding(|| ops::set_clip_speed(&p, "v", 1.5, ctx())).unwrap().unwrap();
+    assert_eq!(q.clips[0].duration, p.frame_rate.frames(16));
+}
+#[test]
+fn last_track_on_live_edit() {
+    let p = open(&base());
+    let q = ops::move_clips(&p, &[ops::Move { id: "v".into(), start: Time::ZERO, track: 1000 }], ctx().without_links())
+        .unwrap()
+        .unwrap();
+    assert_eq!(q.clips[0].track.signed(), 1000);
+    splice_model::migrate::open_native(&splice_model::migrate::save_native(&q)).unwrap();
+}
+#[test]
+fn small_outward_drag_does_not_shorten_sound() {
+    let mut v = base();
+    v["clips"].as_array_mut().unwrap().remove(0);
+    v["clips"].as_array_mut().unwrap().truncate(1);
+    v["clips"][0]["duration"] = json!(1.009);
+    v["clips"][0].as_object_mut().unwrap().remove("linkGroup");
+    let p = open(&v);
+    let c = &p.clips[0];
+    let at = c.end() + Time::from_micros_approx(3000);
+    if let Ok(Some(q)) = ops::trim_edge(&p, &c.id, splice_model::edit::Edge::End, at, false, ctx()) {
+        assert!(q.clips[0].end() >= c.end(), "outward {:?} from {} shortened to {}", at, c.end(), q.clips[0].end());
+    }
+}
+#[test]
+fn volume_does_not_require_more_source() {
+    let mut v = base();
+    let mut a = v["clips"][1].clone();
+    a.as_object_mut().unwrap().remove("linkGroup");
+    a["duration"] = json!(0.025);
+    a["in"] = json!(0.975);
+    v["clips"] = json!([a]);
+    v["media"][0]["duration"] = json!(1);
+    let p = open(&v);
+    let q =
+        ops::update_clip(&p, "a", &ops::ClipPatch { volume: Some(77.), ..Default::default() }, ctx()).unwrap().unwrap();
+    assert_eq!(q.clips[0].duration, p.clips[0].duration);
+}

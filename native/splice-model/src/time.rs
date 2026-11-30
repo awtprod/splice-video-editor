@@ -471,7 +471,12 @@ impl FrameRate {
     }
     /// Whether a time is on this rate's frame grid.
     pub fn is_on_grid(self, t: Time) -> bool {
-        self.frames(self.frame_round(t)) == t
+        // A rate whose frame is not a whole number of ticks (a literal 2997/125) rounds each
+        // frame time to a tick, so a length taken between two of them may be a tick off its own
+        // rounded frame: that tick is the representation's resolution. Every standard rate is
+        // exact.
+        let slack = if self.is_tick_exact() { Time::ZERO } else { Time::TICK };
+        (self.frames(self.frame_round(t)) - t).abs() <= slack
     }
 }
 

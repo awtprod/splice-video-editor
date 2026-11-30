@@ -7,6 +7,8 @@
 //! - every clip lies within its source (constant-speed clips of finite, non-still media);
 //! - every timeline position is on the frame grid (sound clips: the frame or 48 kHz grid);
 //! - the project passes `validateProject`;
+//! - the project saves and reopens (`open_native(save_native(..))`) as the same project;
+//! - a trim never moves its edge against the drag, however small the drag (a fraction of a frame);
 //! - undo then redo returns the identical state.
 
 use std::collections::HashMap;
@@ -14,6 +16,7 @@ use std::io::{BufRead, BufReader};
 
 use proptest::prelude::*;
 use serde_json::Value;
+use splice_model::edit::curves::source_delta;
 use splice_model::edit::ops::{self, ClipPatch, Move, PlaceMode, Placement, TrackPatch};
 use splice_model::edit::session::Editor;
 use splice_model::edit::{Edge, is_still, media_duration_of};
@@ -44,6 +47,44 @@ fn start_projects() -> Vec<Project> {
                         std::sync::Arc::make_mut(&mut p.media[i]).duration = used - Time::from_micros_approx(5_000);
                     }
                 }
+                // Two in three start with media that ends between frames (30 ms past the whole
+                // frames it had): trims stopped by it, and placements near its end, then leave
+                // off-grid sound lengths and reach for source the file does not have.
+                if out.len() % 3 != 0 {
+                    // ... and a three second timeline range marked, which an In-only placement fills.
+                    if p.marks.is_none() {
+                        p.marks = Some(splice_model::schema::Marks {
+                            mark_in: Some(Time::ZERO),
+                            mark_out: Some(p.frame_rate.frames(p.frame_rate.frame_round(Time::from_secs(3)))),
+                            extra: Default::default(),
+                        });
+                    }
+                    for m in p.media.iter_mut().filter(|m| m.still != Some(true) && m.duration > Time::ZERO) {
+                        std::sync::Arc::make_mut(m).duration += Time::from_micros_approx(30_000);
+                    }
+                    // ... and sound clips ending 9 ms past a frame (an off-grid length a sound
+                    // clip may have) where nothing follows closely and the source allows it.
+                    let snapshot = p.clone();
+                    for (n, c) in snapshot.clips.iter().enumerate() {
+                        let grow = Time::from_micros_approx(9_000);
+                        let room = snapshot.clips.iter().all(|o| {
+                            o.id == c.id
+                                || o.lane() != c.lane()
+                                || o.start < c.start
+                                || o.start >= c.end() + grow + grow
+                        });
+                        let linked = c.link_group.is_some();
+                        let fits = media_duration_of(&snapshot, c).is_some_and(|m| {
+                            c.source_in + splice_model::edit::scale(c.duration + grow, c.speed()) <= m
+                        });
+                        // Only where whole frames are whole samples (25 fps), or the length stays
+                        // on neither grid for a reason that is the fixture's.
+                        let whole_samples = snapshot.frame_rate.frame().to_samples(48_000).is_some();
+                        if c.kind == ClipKind::Audio && whole_samples && !linked && room && fits && c.ramp().is_none() {
+                            p.clips.make_mut(n).duration += grow;
+                        }
+                    }
+                }
                 out.push(p);
             }
         }
@@ -51,12 +92,18 @@ fn start_projects() -> Vec<Project> {
     out
 }
 
-/// How far past its source a clip reads (negative: inside).
+/// How far past its source a clip reads (negative: inside). A speed-ramped clip reads where its
+/// ramp's integral says (`source_delta`).
 fn past(p: &Project, c: &splice_model::schema::Clip) -> Option<Time> {
-    if c.ramp().is_some() || is_still(p, c) {
+    if is_still(p, c) {
         return None;
     }
-    Some(c.source_in + splice_model::edit::scale(c.duration, c.speed()) - media_duration_of(p, c)?)
+    let used = if c.ramp().is_some() {
+        c.source_in + source_delta(c, Time::ZERO, c.duration)
+    } else {
+        c.source_in + splice_model::edit::scale(c.duration, c.speed())
+    };
+    Some(used - media_duration_of(p, c)?)
 }
 
 /// The edit rule: no clip reads past its source unless it already did, and then no further (a new
@@ -73,6 +120,29 @@ fn source_rule(before: &Project, after: &Project) -> Result<(), String> {
         if now > was {
             return Err(format!("{} reads {now} past its source (before: {was})", c.id));
         }
+    }
+    Ok(())
+}
+
+/// A dragged edge never ends on the wrong side of where it was: outward never shortens, inward
+/// never lengthens (the clip's own edge; it is the same clip whatever the trim did to partners).
+fn drag_rule(before: &splice_model::schema::Clip, edge: Edge, at: Time, after: &Project) -> Result<(), String> {
+    let Some(now) = after.clip(&before.id) else { return Err(format!("{} vanished in a trim", before.id)) };
+    let (old, new) = if edge == Edge::Start { (before.start, now.start) } else { (before.end(), now.end()) };
+    // The end moving later (or the start earlier) lengthens the clip.
+    match at.cmp(&old) {
+        std::cmp::Ordering::Greater if new < old => Err(format!("dragged to {at}, the edge went from {old} to {new}")),
+        std::cmp::Ordering::Less if new > old => Err(format!("dragged to {at}, the edge went from {old} to {new}")),
+        _ => Ok(()),
+    }
+}
+
+/// The project survives a save and an open, unchanged.
+fn reopens(p: &Project) -> Result<(), String> {
+    let text = splice_model::migrate::save_native(p);
+    let back = splice_model::migrate::open_native(&text).map_err(|e| format!("the project does not reopen: {e}"))?;
+    if export_reference(&back) != export_reference(p) {
+        return Err("the reopened project differs from the saved one".into());
     }
     Ok(())
 }
@@ -123,11 +193,47 @@ struct Step {
     other: usize,
     frames: i64,
     flag: bool,
+    /// A fraction of a frame, in thousandths (a sub-frame drag distance, either way).
+    sub: i64,
 }
 
 fn step() -> impl Strategy<Value = Step> {
-    (0u8..25, 0usize..1000, 0usize..1000, -40i64..40, any::<bool>())
-        .prop_map(|(kind, pick, other, frames, flag)| Step { kind, pick, other, frames, flag })
+    (0u8..26, 0usize..1000, 0usize..1000, -40i64..40, any::<bool>(), -1000i64..1000).prop_map(
+        |(kind, pick, other, frames, flag, sub)| Step {
+            kind: if matches!(kind, 11 | 18) { 3 } else { kind },
+            pick,
+            other,
+            frames,
+            flag,
+            sub,
+        },
+    )
+}
+
+/// The trim a step asks for (kinds 3 and 4): the clip, its edge, where it is dragged to and
+/// whether it ripples. The drag is whole frames plus a fraction of one.
+fn trim_request(p: &Project, s: &Step) -> Option<(splice_model::schema::Clip, Edge, Time, bool)> {
+    if p.clips.is_empty() || !matches!(s.kind, 3 | 4) {
+        return None;
+    }
+    // Half the time a clip whose end is between frames (a sound clip), where snapping the
+    // request can disagree with the drag.
+    let off_grid: Vec<_> = p.clips.iter().filter(|c| !p.frame_rate.is_on_grid(c.end())).collect();
+    let between = s.other.is_multiple_of(2) && !off_grid.is_empty();
+    let clip =
+        if between { off_grid[s.pick % off_grid.len()].clone() } else { p.clips[s.pick % p.clips.len()].clone() };
+    let frame = p.frame_rate.frame();
+    let fraction = Time::from_ticks(frame.ticks() * s.sub / 1000);
+    let (edge, whole, ripple) = if between {
+        // Its end, dragged less than a frame (either way) or a few frames.
+        (Edge::End, if s.frames % 3 == 0 { s.frames / 12 } else { 0 }, s.kind == 4)
+    } else if s.kind == 3 {
+        (if s.flag { Edge::Start } else { Edge::End }, s.frames / 12, false)
+    } else {
+        (Edge::End, s.frames / 16, true)
+    };
+    let from = if edge == Edge::Start { clip.start } else { clip.end() };
+    Some((clip.as_ref().clone(), edge, from + p.frame_rate.frames(whole) + fraction, ripple))
 }
 
 fn apply(e: &mut Editor, s: &Step) -> bool {
@@ -146,15 +252,10 @@ fn apply(e: &mut Editor, s: &Step) -> bool {
         0 => ops::split(p, ctx, ids),
         1 => ops::add_edit_all(p, ctx, ids),
         2 => ops::delete_clips(p, std::slice::from_ref(&clip.id), s.flag, ctx, ids),
-        3 => ops::trim_edge(
-            p,
-            &clip.id,
-            if s.flag { Edge::Start } else { Edge::End },
-            if s.flag { clip.start } else { clip.end() } + f(s.frames / 3),
-            false,
-            ctx,
-        ),
-        4 => ops::trim_edge(p, &clip.id, Edge::End, clip.end() + f(s.frames / 4), true, ctx),
+        3 | 4 => {
+            let (target, edge, at, ripple) = trim_request(p, s).expect("a trim");
+            ops::trim_edge(p, &target.id, edge, at, ripple, ctx)
+        }
         5 => ops::slip_clip(p, &clip.id, f(s.frames), ctx),
         6 => ops::slide_clip(p, &clip.id, f(s.frames / 4), ctx),
         7 => ops::roll_edit(p, &clip.id, &other.id, clip.end() + f(s.frames / 5), ctx),
@@ -217,7 +318,35 @@ fn apply(e: &mut Editor, s: &Step) -> bool {
             Some(if s.flag { "start" } else { "center" }),
             ctx,
         ),
-        _ => ops::delete_clips(p, &[clip.id.clone(), other.id.clone()], true, ctx, ids),
+        24 => ops::delete_clips(p, &[clip.id.clone(), other.id.clone()], true, ctx, ids),
+        _ => {
+            // Four-point placement with marks inside the media and near its end.
+            let end = if media.duration > Time::ZERO { media.duration } else { f(30) };
+            let out =
+                (end - Time::from_ticks(p.frame_rate.frame().ticks() * (s.sub.abs() % 700) / 100)).max(Time::ZERO);
+            let from = (out - f(1 + s.frames.abs() % 20)).max(Time::ZERO);
+            // Half the time only an In, so a marked timeline range sets the length: the In sits
+            // 0 to 12 ms either side of where three seconds would just fit.
+            let (from, out) = if s.sub % 2 == 0 {
+                let fit =
+                    (end - Time::from_secs(3) + Time::from_micros_approx(s.sub.abs() % 12 * 1000)).max(Time::ZERO);
+                (fit, None)
+            } else {
+                (from, Some(out))
+            };
+            let how = Placement {
+                mode: if s.flag { PlaceMode::Insert } else { PlaceMode::Overwrite },
+                track: Some(if media.kind == splice_model::schema::MediaKind::Audio {
+                    -1
+                } else {
+                    1 + (s.pick % 3) as i64
+                }),
+                audio_track: Some(-1 - (s.other % 3) as i64),
+                marks: Some(SourceMarks { mark_in: Some(from), mark_out: out, extra: Default::default() }),
+                at: None,
+            };
+            ops::place_source(p, &media.id, &how, ctx, ids)
+        }
     });
     matches!(result, Ok(true))
 }
@@ -230,12 +359,17 @@ fn run_sequence(start: usize, steps: &[Step]) -> Result<(), String> {
     let mut editor = Editor::new(splice_model::ValidProject::check(project).map_err(|e| format!("start: {e}"))?);
     for (n, s) in steps.iter().enumerate() {
         let previous = editor.project().clone();
+        let request = trim_request(&previous, s);
         if !apply(&mut editor, s) {
             continue;
         }
         let now = editor.project().clone();
         check(&now).map_err(|e| format!("after step {n} {s:?}: {e}"))?;
         source_rule(&previous, &now).map_err(|e| format!("after step {n} {s:?}: {e}"))?;
+        if let Some((clip, edge, at, _)) = request {
+            drag_rule(&clip, edge, at, &now).map_err(|e| format!("after step {n} {s:?}: {e}"))?;
+        }
+        reopens(&now).map_err(|e| format!("after step {n} {s:?}: {e}"))?;
         if !(editor.undo() && editor.redo() && splice_model::ValidProject::ptr_eq(editor.project(), &now)) {
             return Err(format!("after step {n} {s:?}: undo then redo did not return the identical state"));
         }
@@ -271,12 +405,52 @@ fn regressions() {
     // at 29.97, then a one-frame ripple trim of the end; the trim rounded the length up past the
     // source. The start projects come from the traces, so tests/boundaries.rs keeps a
     // self-contained copy of the case (a_trim_stopped_by_the_source_stays_inside_it).
-    let step = |kind, pick, other, frames, flag| Step { kind, pick, other, frames, flag };
+    let step = |kind, pick, other, frames, flag| Step {
+        kind: if matches!(kind, 11 | 18) { 3 } else { kind },
+        pick,
+        other,
+        frames,
+        flag,
+        sub: 0,
+    };
     let cases: Vec<(usize, Vec<Step>)> =
         vec![(69, vec![step(16, 748, 140, 0, true), step(16, 771, 349, 0, true), step(4, 661, 0, 4, false)])];
     for (start, steps) in cases {
         if let Err(error) = run_sequence(start, &steps) {
             panic!("regression ({start}, {steps:?}): {error}");
+        }
+    }
+}
+
+/// A sound clip whose edges sit between frames, dragged by every distance from -45 to 45 ms in
+/// 1 ms steps (under a frame at 25 fps, and a little over): an edge never ends on the wrong side
+/// of where it was dragged from, and what is accepted reopens.
+#[test]
+fn sub_frame_drags_never_go_against_the_drag() {
+    use splice_model::edit::ops::Ctx;
+    for (offset_ms, start_ms) in [(0i64, 0i64), (9, 0), (19, 0), (31, 0), (9, 1009), (-7, 2013)] {
+        let media = serde_json::json!([{"id": "m", "name": "M", "src": "m.mp4", "type": "audio", "duration": 60}]);
+        let clip = serde_json::json!({"id": "a", "mediaId": "m", "type": "audio", "track": -1,
+            "start": 5.0 + start_ms as f64 / 1000.0, "duration": 2.0 + offset_ms as f64 / 1000.0, "in": 10.0});
+        let project = serde_json::json!({"name": "S", "width": 1920, "height": 1080, "fps": 25,
+            "media": media, "clips": [clip]});
+        let p = import_reference(&project, ImportOptions::default()).and_then(|i| i.valid()).expect("valid");
+        let ctx = Ctx { time: Time::ZERO, selected: None, linking: true, block: None };
+        let c = p.clips[0].clone();
+        for edge in [Edge::Start, Edge::End] {
+            for ripple in [false, true] {
+                let old = if edge == Edge::Start { c.start } else { c.end() };
+                for d in -45i64..=45 {
+                    let at = old + Time::from_micros_approx(d * 1000);
+                    let Ok(Some(q)) = ops::trim_edge(&p, &c.id, edge, at, ripple, ctx) else { continue };
+                    let new = if edge == Edge::Start { q.clips[0].start } else { q.clips[0].end() };
+                    assert!(
+                        (d >= 0 && new >= old) || (d <= 0 && new <= old),
+                        "{edge:?} dragged {d} ms from {old} ended at {new} (clip {offset_ms}/{start_ms})"
+                    );
+                    reopens(&q).expect("reopens");
+                }
+            }
         }
     }
 }

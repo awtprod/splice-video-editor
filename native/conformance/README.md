@@ -76,66 +76,66 @@ Each file is written whole. If Chrome refuses to start with "Socket path too lon
 ## Replaying
 
 ```sh
-cd native && cargo test -p splice-model --test conformance -- --nocapture
+cd native && cargo test -p splice-model --test conformance -- --nocapture           # replay
+cd native && cargo test --release -p splice-model --test conformance -- --nocapture # with the self-test (CI)
 ```
 
-Each record starts from the reference's own before-state, migrated and validated in full. Then:
+Each record, undo and redo included, starts from the reference's own before-state, migrated and
+validated in full. Then:
 
-- **Refusals** must have the same message, and splice-model's `Code` must be the one listed for
-  that message (`EXPECTED_CODES`).
-- **Accepted edits** must give the reference's after-state, compared field by field in the
-  reference shape (top-level `duration` included). Every number must agree within one tick,
-  absolutely, with no allowance for keyframe values or markers. The only normalisation is
-  renaming the ids the operation created and the link group names.
-- **Migration** of the reference's after-state must report no snap, except the listed
-  `edit-checks` fixtures, which are named by clip, field and displacement.
-- **Frame positions** splice-model writes must be bit-for-bit the floats the reference's `snap`
-  writes.
+- **Refusals** must have the same message, the one `Code` listed for it (`EXPECTED_CODES`; the
+  generic invalid-clip message has a cause per record), and a context naming a clip the
+  operation touched (or the clip that cause names).
+- **Accepted edits** must give the reference's after-state in the reference shape. Every number
+  agrees to one tick, exactly, times and values alike. The only normalisation is renaming the ids
+  the operation created and the link group names.
+- **Strict checks** no rule can excuse:
+  - migrating the reference's state reports no snap, except the listed `edit-checks` fixtures
+    (named by clip, field and displacement);
+  - frame positions are bit-for-bit `k / fps`;
+  - the project's duration is its clips' end;
+  - the result saves and reopens as the same project.
 
-A record that differs passes only for a listed divergence (`splice-model/README.md`). Each is a
-predicate that names:
+A record that differs passes only when a listed cause (`splice-model/README.md`, "In editing")
+**predicts** splice-model's outcome and the outcome equals the prediction to one tick. Each rule's
+eligibility comes from the reference's record and the before-state only, never from the outcome
+under test. Wherever the reference changed nothing, splice-model must change nothing, except
+where the rule's cause itself does. Most predictions run the reference's own logic on a
+before-state that removes the cause (a source ending at its last whole frame, 10 ms shorter, or
+where a clip reads now).
 
-- the operation;
-- the fields that may differ, and by how much;
-- where the reference's outcome comes from its own rounding, that re-running the operation with
-  that rounding (`ops::with_reference_rounding`) reproduces the reference's whole outcome.
+**The gate's self-test** runs in release builds, as CI does. Every passing record, history
+included, receives every corruption that applies to it, and every one must fail the record. The
+classes:
 
-Everything outside those fields must still match exactly.
+- an unrelated clip's source In moved by 2 ticks, by 2 ppm and by a frame;
+- that clip's start, length, track, label, opacity, pan, volume and transition length;
+- a marker's time, note, colour and length;
+- the project's name, and its length by 12 hours;
+- no change instead, or a change instead;
+- a wrong refusal code, or a wrong refusal clip;
+- an unlisted migration snap.
 
-**The gate's self-test.** It runs in the same test, in CI. Each passing record is corrupted and
-judged again, and every corruption must fail:
+The test counts tries and catches per class and per rule, and fails if any is zero, if any
+corruption passes, or if any passing record received none.
 
-- every accepted state is renamed (on every Add Marker, and on everything else);
-- every refusal gets a wrong code;
-- a picture is moved off the frame grid in the reference's state, on every excused record and
-  every 25th other;
-- each excused record gets a corruption next to its reason. For example, a frame added beside a
-  rounded edge, a timeline coordinate moved at a literal rate, or a fade's length changed by a
-  microsecond on float noise.
-
-The test prints three tables:
-
-- traces and outcomes per operation;
-- the records each reason excused, by operation;
-- the injected corruptions, caught and tried.
-
-| Reason | Records |
+| Rule | Records |
 |---|---:|
-| literal rate (source coordinates 1 ppm apart, timeline exact) | 1,319 |
-| rounding past the source (trims the source limit stopped) | 103 |
-| source allowance (the reference's 10 ms past the source) | 44 |
-| float noise | 19 |
+| literal rate | 1,298 |
+| rounding past the source | 142 |
+| float noise | 13 |
+| source allowance | 8 |
 | minimum length | 4 |
-| reversed partner | 4 |
-| float tie at an exact boundary | 3 |
 | half-frame speed tie | 3 |
+| already past its source | 2 |
+| fade at a cut | 2 |
 | ripple of an unmoved edge | 2 |
-| sub-tick keyframe time | 1 |
+| clip marker at a clip's edge | 1 |
+| literal rate with a fade at a cut | 1 |
 | nullClip | 1 |
+| sub-tick keyframe time | 1 |
 
-Every other record (27,732 of 29,235) matches exactly. There are no individually listed records:
-every excused record meets a named rule whose reason is written beside it in
-`tests/conformance.rs` and in `splice-model/README.md`.
+Every other record (27,757 of 29,235) matches exactly.
 
 Environment variables:
 
@@ -143,4 +143,7 @@ Environment variables:
 |---|---|
 | `SPLICE_TRACES_DIR=<dir>` | replay another corpus recorded with the same tool |
 | `SPLICE_CONFORMANCE_OUT=<file>` | write every failure and every escaped corruption to a file |
-| `SPLICE_DEBUG_FAIL=1` | print the clips a failing record touched: before, splice-model, the reference, the re-run |
+| `SPLICE_DEBUG_FAIL=1` | print the clips a failing record touched, before and in the reference's state, and the trim counterfactual |
+| `SPLICE_DEBUG_LITERAL=1` | print why a literal-rate record's re-run at the float rate does not reproduce the reference |
+| `SPLICE_INJECT=0` / `1` | turn the self-test off or on (default: on in release builds) |
+| `SPLICE_DIFFS=<n>` | how many differences a failure lists |

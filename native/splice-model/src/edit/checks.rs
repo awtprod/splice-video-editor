@@ -106,6 +106,27 @@ impl<'a> Delta<'a> {
     }
 }
 
+/// The project-level settings (every header field but the sequence's annotations: its marks,
+/// markers and captions) are the same. A change to one of these can make clips that were valid
+/// invalid (a new frame rate leaves them off its grid), so it takes the whole native validation.
+fn settings_eq(a: &Project, b: &Project) -> bool {
+    a.schema_version == b.schema_version
+        && a.name == b.name
+        && a.width == b.width
+        && a.height == b.height
+        && a.frame_rate == b.frame_rate
+        && a.start_timecode == b.start_timecode
+        && a.drop_frame == b.drop_frame
+        && a.track_counts == b.track_counts
+        && a.track_state == b.track_state
+        && a.track_mix == b.track_mix
+        && a.master_fx == b.master_fx
+        && a.bins == b.bins
+        && a.premiere_sequences == b.premiere_sequences
+        && a.compatibility_warnings == b.compatibility_warnings
+        && a.extra == b.extra
+}
+
 /// Every project field but the clip list and media pool is the same.
 fn header_eq(a: &Project, b: &Project) -> bool {
     a.schema_version == b.schema_version
@@ -134,8 +155,12 @@ fn media_same(a: &Project, b: &Project) -> bool {
 
 /// `validateProject` for what the edit changed (see the module documentation).
 fn validate_delta(before: &Project, after: &Project, delta: &Delta) -> Result<()> {
-    if !media_same(before, after) {
-        return crate::validate::project(&crate::migrate::export_reference(after));
+    // Any change to the project's settings or media pool takes the whole native validation (it
+    // includes the reference's, the frame grid, tracks and overlaps): only an edit that leaves
+    // both alone takes the incremental path below. The sequence's annotations (marks, markers,
+    // captions) cannot make a clip invalid, so a change to them only has its header validated.
+    if !media_same(before, after) || !settings_eq(before, after) {
+        return crate::migrate::validate_native(after);
     }
     if !header_eq(before, after) {
         validate_header(after)?;
@@ -186,11 +211,14 @@ pub fn commit(before: &ValidProject, mut after: Project, ctx: super::ops::Ctx) -
         // overlaps, which `no_new_overlaps` below checks with the edit's own messages.
         let full = crate::validate::project(&crate::migrate::export_reference(&after))
             .and_then(|()| after.clips.iter().try_for_each(|c| crate::migrate::check_native_clip(after.frame_rate, c)));
-        assert_eq!(
-            validated.as_ref().err().map(|e| &e.message),
-            full.as_ref().err().map(|e| &e.message),
-            "the incremental validation disagrees with the full native validation"
-        );
+        // (`validate_native`, which a settings or media change takes, also finds overlaps.)
+        if validated.as_ref().err().is_none_or(|e| e.code != Code::Overlap) {
+            assert_eq!(
+                validated.as_ref().err().map(|e| &e.message),
+                full.as_ref().err().map(|e| &e.message),
+                "the incremental validation disagrees with the full native validation"
+            );
+        }
     }
     validated?;
     locked_tracks_unchanged(before, &after, &delta)?;

@@ -170,25 +170,40 @@ Not ported (the project model reads, validates and writes everything these produ
 
 ## Listed divergences
 
-Where splice-model decides differently from the reference on purpose. The conformance replay
-excuses a record only for one of these, each reproduced narrowly (see `native/conformance`).
+Where splice-model decides differently from the reference on purpose.
+
+### In editing (the replay's rules)
+
+Each row is one rule of the conformance replay (`REASONS` in `tests/conformance.rs`), in the same
+order. A rule PREDICTS splice-model's outcome from the reference's record and the cause, and the
+outcome must equal the prediction to one tick. Most predictions run the reference's own logic on a
+before-state that removes the cause.
+
+| Rule | Reference | splice-model | Prediction |
+|---|---|---|---|
+| nullClip | crashes on `edit-checks`' null clip | refuses: invalid clip (`clip.id`) | that refusal |
+| float noise | rewrites a time it did not change by float noise (at an exact rate) | no change | no change |
+| rounding past the source | a trim the source stops between frames rounds to the nearest frame, reading up to half a frame past the source, partners up to 10 ms past theirs (then may collide, or meet the stopped engine) | stops at the last whole frame inside; refuses a partner that would read past | the reference's logic with the trimmed clip's source ending at that last whole frame, each partner's 10 ms sooner (start edge: the In at a whole frame, given back) |
+| minimum length | lengthens a clip shorter than a frame dragged inward, or calls a partner left under a frame "beyond its source" | refuses: `edit.minimum-length`, naming the clip | that refusal |
+| already past its source | clamps an end trim of a clip already past its source to the source, moving the edge by less than a frame its snapped length follows | moves no edge it cannot | the reference's logic with that clip's source ending where it reads now |
+| source allowance | lets an edit leave a clip up to 10 ms past its source; refuses edits to a clip already past it | lets no clip read past its source, or further past than before | the reference's logic with those sources 10 ms shorter, or long enough |
+| half-frame speed tie | a speed whose exact length is a whole number and a half of frames: float noise picks a frame | rounds the half up | the reference's state, the clip (and partners) a frame longer |
+| literal rate | a project storing a literal 23.976 / 29.97 / 59.94 measures with its float frame, 1 ppm off | reads the rational rate, the timeline rescaled (frames kept) | the reference's logic at the rational rate (when the same logic at the float rate reproduces the reference's outcome, to that rate's resolution) |
+| literal rate with a fade at a cut | both causes above and below | both | the same, the fade kept |
+| fade at a cut | a cut exactly at a fade's end bakes the fade into volume keys (its offset a hair short) | keeps the fade | the reference's state with the fade kept |
+| clip marker at a clip's edge | a playhead exactly on a clip's edge: its float decides which clip is under it | picks by the exact time | the reference's marker on the clip splice-model picks, at that clip's source time |
+| ripple of an unmoved edge | a ripple trim that moves no edge still ripples by the clamped sliver, snapping synced sound onto the frame grid | no change | no change |
+| sub-tick keyframe time | interpolates with a key time that is not a whole tick (9/26 s) | keeps the key at its nearest tick | the same interpolation with the key at that tick |
+
+### In importing, opening and validating
 
 | Case | Reference | splice-model |
 |---|---|---|
-| A trim stopped by the end of a source that is not a whole number of frames | rounds the length up, reading up to half a frame past the source (and may ripple the following clips a frame further than it trimmed) | rounds inward, only when the source limit is what stopped the trim, never against the drag |
-| An edit leaving a clip (or a linked partner) up to 10 ms past its source | allows it (checks a speed change's own clip only) | refuses (`edit.beyond-source`), or keeps it inside (a speed change takes a frame less) |
-| A clip that already reads up to 10 ms past its source | refuses edits to it | allows edits that leave it no further past |
-| A trim the one-frame minimum would turn against the drag (a 10 ms sound clip dragged inward, a partner left under a frame) | lengthens the clip, or calls it "beyond its source" | refuses: `edit.minimum-length` |
-| A literal `23.976` / `29.97` / `59.94` float rate | uses the float (1 ppm slow) | the standard rational, the timeline rescaled uniformly (frames kept); source distances it derives from frames differ by 1 ppm |
-| A value exactly on a boundary (a half-frame speed result, a cut exactly at a fade's end, a playhead exactly on a clip's edge) | float noise decides | the exact value decides |
-| A ripple trim the source stops less than half a frame out (the trimmed clip's snapped length does not change) | still ripples the following clips by that sliver, snapping off-grid (synced sound) clips onto the frame grid, out of sync | no change |
-| An end trim of a link group pairing a reversed clip with a forward one | refuses: beyond its source (the raw shift takes the reversed In before the source's start) | refuses: must stay aligned (its inward rounding passes the source check; an end trim changes only the reversed clip's In, which both editors' alignment rule refuses) |
-| A keyframe time that is not a whole number of ticks (9/26 s) | interpolates with the exact float | keeps the nearest tick (within 1.8 ns): a value resampled next to it differs by at most the segment's slope times a tick |
-| `edit-checks`' null clip | crashes (`Cannot read properties of null`) | refuses: invalid clip |
+| A literal 23.976 / 29.97 / 59.94 float rate | uses the float | the standard rational, the timeline rescaled uniformly (frames kept), source coordinates in file seconds; reported |
+| A rate above 1,000 fps, a frame side above 100,000 px, a fractional track or one beyond ±1,000 | opens it | refuses, naming what and where |
+| Clips overlapping on a track by more than 1 ms (the reference's own edit tolerance) | opens the file | refuses to open it, naming both clips and the track |
 | A non-number `volume` (`{}`, NaN, `"3"`, `true`) | accepts it, then fails in Web Audio | refuses: invalid clip volume |
-| A rate above 1,000 fps, a frame side above 100,000 px, a fractional track or one beyond ±1,000 | opens it | refuses with a message saying which and where |
-| Clips that overlap on a track | opens the file | refuses to open it, naming both clips and the track |
-| A picture within 24 hours whose snapped start would end past them | (keeps floats) | snaps it down and reports it |
+| A picture within 24 hours whose snapped start would end past them | keeps floats | snaps it down and reports it |
 | Drop-frame start timecodes near the 24-hour wrap | wraps at `24·3600·ceil(fps)` frames | wraps at the exact drop-frame day |
 
 ## Unifying with `splice-media`'s time

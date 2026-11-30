@@ -971,7 +971,8 @@ pub fn place_source(p: &ValidProject, id: &str, how: &Placement, ctx: Ctx, ids: 
     }
     if item.still != Some(true)
         && item.duration != Time::ZERO
-        && source_in + scale(length, speed) > item.duration + CENTISECOND
+        && source_in + scale(length, speed)
+            > item.duration + if reference_rounding() { CENTISECOND } else { Time::ZERO }
     {
         return fail(
             Code::BeyondSource,
@@ -1141,14 +1142,20 @@ pub fn update_clip(p: &ValidProject, id: &str, patch: &ClipPatch, ctx: Ctx) -> O
         // The requested length (the reference checks it) and, in splice-model's own rounding,
         // also the snapped length it writes.
         let written = if reference_rounding() { duration } else { snap(p, duration).max(duration) };
-        let beyond = source_limit(p, target).is_some_and(|l| source_in + scale(written, speed) > l);
+        // splice-model judges an edit only on what it changes; the reference checks every clip
+        // the edit reaches.
+        let reads_changed =
+            reference_rounding() || change.duration.is_some() || change.source_in.is_some() || change.speed.is_some();
+        let beyond = reads_changed && source_limit(p, target).is_some_and(|l| source_in + scale(written, speed) > l);
         if start < Time::ZERO
             || source_in < Time::ZERO
             || duration <= Time::ZERO
             || !(0.1..=16.0).contains(&speed)
             || beyond
         {
-            return fail(Code::BeyondSource, "Clip extends beyond available source footage.");
+            return Err(
+                ModelError::new(Code::BeyondSource, "Clip extends beyond available source footage.").at_clip(cid)
+            );
         }
     }
     ensure_unblocked(&ctx)?;
@@ -1333,7 +1340,7 @@ pub fn trim_edge(p: &ValidProject, id: &str, edge: Edge, at: Time, ripple: bool,
     // (or further past it than before); see `trim_fit`.
     if !reference_rounding() {
         let old_edge = if edge == Edge::Start { old_start } else { old_end };
-        let drag = boundary.cmp(&old_edge);
+        let drag = at.cmp(&old_edge);
         if drag == std::cmp::Ordering::Equal {
             return Ok(None);
         }
@@ -1344,7 +1351,7 @@ pub fn trim_edge(p: &ValidProject, id: &str, edge: Edge, at: Time, ripple: bool,
             // clip already reads past does the same: no change.
             let by_minimum = if edge == Edge::End { new_end == old_start + f } else { new_start == old_end - f };
             if by_minimum {
-                return fail(Code::MinimumLength, MINIMUM_LENGTH);
+                return Err(ModelError::new(Code::MinimumLength, MINIMUM_LENGTH).at_clip(&clip.id));
             }
             return Ok(None);
         }
@@ -1378,12 +1385,18 @@ pub fn trim_edge(p: &ValidProject, id: &str, edge: Edge, at: Time, ripple: bool,
             next_in + scale(next_duration, mspeed)
         };
         if next_duration < f - MS && !reference_rounding() {
-            return fail(Code::MinimumLength, MINIMUM_LENGTH);
+            return Err(ModelError::new(Code::MinimumLength, MINIMUM_LENGTH).at_clip(&member.id));
         }
-        if next_duration < f - MS
-            || (!is_still(p, member) && (next_in < -MS || max.is_some_and(|m| used_end > m + CENTISECOND)))
-        {
-            return fail(Code::BeyondSource, "Linked clip cannot be trimmed beyond its source.");
+        // The reference allows 10 ms past the source's end and 1 ms before its start;
+        // splice-model allows none (or no more than the clip already reads past).
+        let (early, late) = if reference_rounding() {
+            (-MS, max.map(|m| m + CENTISECOND))
+        } else {
+            (Time::ZERO.min(member.source_in), source_limit(p, member))
+        };
+        if next_duration < f - MS || (!is_still(p, member) && (next_in < early || late.is_some_and(|l| used_end > l))) {
+            return Err(ModelError::new(Code::BeyondSource, "Linked clip cannot be trimmed beyond its source.")
+                .at_clip(&member.id));
         }
     }
     ensure_unblocked(&ctx)?;
@@ -1491,9 +1504,11 @@ fn trim_fit(p: &Project, members: &[&Arc<Clip>], edge: Edge, shift: Time, ripple
             }
         }
     }
-    let (mut partner_short, mut partner_past) = (false, false);
+    // The first partner that is short, or reads past its source, at the last shift tried.
+    let (mut partner_short, mut partner_past): (Option<&str>, Option<&str>) = (None, None);
     for candidate in candidates {
-        let (mut fits, mut short, mut past, mut any_moved) = (true, false, false, false);
+        let (mut fits, mut any_moved, mut target_fits) = (true, false, true);
+        let (mut short, mut past): (Option<&str>, Option<&str>) = (None, None);
         for (n, member) in members.iter().enumerate() {
             let (_, source_in, duration) = trimmed(p, member, edge, candidate, ripple);
             let moved = match edge {
@@ -1501,30 +1516,51 @@ fn trim_fit(p: &Project, members: &[&Arc<Clip>], edge: Edge, shift: Time, ripple
                 Edge::Start => member.duration - duration,
             };
             let with_drag = moved == Time::ZERO || (moved < Time::ZERO) == (shift < Time::ZERO);
-            any_moved |= moved != Time::ZERO;
+            // The trimmed clip's own edge is what the drag moves.
+            any_moved |= n == 0 && moved != Time::ZERO;
             let head = if edge == Edge::Start { candidate } else { Time::ZERO };
             let inside = is_still(p, member)
                 || (source_in >= Time::ZERO.min(member.source_in)
                     && source_limit(p, member).is_none_or(|l| source_end_used(member, source_in, duration, head) <= l));
             let long = duration >= f;
-            if n > 0 {
-                short |= !long;
-                past |= !inside;
+            if n == 0 {
+                target_fits = with_drag && inside && long;
+            }
+            // A partner's shortfall counts only at a shift the trimmed clip itself can take.
+            if n > 0 && target_fits {
+                short = short.or((!long).then_some(member.id.as_str()));
+                past = past.or((!inside).then_some(member.id.as_str()));
             }
             fits &= with_drag && inside && long;
         }
-        // A shift no member's snapped length follows moves no edge: no change (a ripple by it
-        // would only snap later sound clips onto the frame grid, away from their pictures).
+        // The trimmed clip can take this shift and a partner cannot: the partner lacks the
+        // footage (or the length), and the trim is refused rather than shortened for it.
+        if target_fits && any_moved {
+            if let Some(id) = short {
+                return Err(ModelError::new(Code::MinimumLength, MINIMUM_LENGTH).at_clip(id));
+            }
+            if let Some(id) = past {
+                return Err(
+                    ModelError::new(Code::BeyondSource, "Linked clip cannot be trimmed beyond its source.").at_clip(id)
+                );
+            }
+        }
+        // A shift the trimmed clip's snapped length does not follow moves no edge: no change
+        // (a partner's own snapping, or a ripple by it, would only move sound clips by a fraction
+        // of a frame, away from their pictures).
+        if !any_moved {
+            return Ok(Time::ZERO);
+        }
         if fits {
-            return Ok(if any_moved { candidate } else { Time::ZERO });
+            return Ok(candidate);
         }
         (partner_short, partner_past) = (short, past);
     }
-    if partner_short {
-        return fail(Code::MinimumLength, MINIMUM_LENGTH);
+    if let Some(id) = partner_short {
+        return Err(ModelError::new(Code::MinimumLength, MINIMUM_LENGTH).at_clip(id));
     }
-    if partner_past {
-        return fail(Code::BeyondSource, "Linked clip cannot be trimmed beyond its source.");
+    if let Some(id) = partner_past {
+        return Err(ModelError::new(Code::BeyondSource, "Linked clip cannot be trimmed beyond its source.").at_clip(id));
     }
     Ok(Time::ZERO)
 }
