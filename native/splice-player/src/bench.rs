@@ -31,9 +31,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use splice_media::{
-    DecoderPool, Direction, FrameCache, IndexCache, PoolConfig, ReadAhead, SourceId, VideoFrame, VideoOptions,
-};
+use splice_media::{DecoderPool, Direction, FrameCache, IndexCache, PoolConfig, ReadAhead, VideoFrame, VideoOptions};
 use splice_render::{Affine, Compositor, Gpu, GpuFrame, GpuOptions, GpuTimer, Layer, Linearize, Presenter, Uploader};
 
 use crate::Args;
@@ -780,7 +778,9 @@ fn zero_copy(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         let Some(frame) = dec.next_frame()? else { break };
         decode_ms.push(t.elapsed().as_secs_f64() * 1e3);
         let t = Instant::now();
-        let g = match splice_render::dmabuf::import_frame(&gpu, &frame) {
+        // SAFETY: this benchmark is single-threaded: nothing else submits to the queue while a
+        // frame is imported, composited or dropped (see `import_frame`'s contract).
+        let g = match unsafe { splice_render::dmabuf::import_frame(&gpu, &frame) } {
             Ok(g) => g,
             Err(e) => {
                 error = Some(e.to_string());

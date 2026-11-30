@@ -5,7 +5,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use splice_media::{Direction, FrameCache, FrameIndex, IndexCache, ReadAhead, SourceId, VideoDecoder, VideoOptions};
+use splice_media::{Direction, FrameCache, FrameIndex, IndexCache, ReadAhead, VideoDecoder, VideoOptions};
 use splice_render::{Affine, Compositor, Gpu, GpuFrame, GpuOptions, Layer, Linearize, Presenter, Uploader};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;

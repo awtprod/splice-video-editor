@@ -99,6 +99,10 @@ impl Drop for PlaneTexture {
 
 /// A frame's planes on the GPU, in the source's format, with what the compositor needs to
 /// convert them.
+///
+/// The frame owns its textures: they go back to the uploader's pool (or, imported, are
+/// released to their external owner) only when the frame is dropped, so a frame that is still
+/// referenced never changes. To keep a frame in a cache and show it, share it in an `Arc`.
 pub struct GpuFrame {
     // Field order is drop order: the bind group and textures go before anything that keeps
     // their memory alive (an imported DMA-BUF mapping).
@@ -124,8 +128,17 @@ pub struct GpuFrame {
 }
 
 impl GpuFrame {
-    /// The plane textures (formats `R8Uint` … `Rgba16Uint`, as the layout says).
-    pub fn textures(&self) -> Vec<&wgpu::Texture> {
+    /// The plane textures. Crate-private: a pooled texture goes back to the pool when this
+    /// frame drops, so no handle to it may outlive the frame (share the frame itself, in an
+    /// `Arc`, instead).
+    ///
+    /// ```compile_fail
+    /// # fn f(g: &splice_render::GpuFrame) {
+    /// let escaped = g.textures()[0].clone(); // a pooled texture cannot be taken out of its frame
+    /// # }
+    /// ```
+    #[allow(dead_code)]
+    pub(crate) fn textures(&self) -> Vec<&wgpu::Texture> {
         self.planes.iter().map(|p| &p.texture).collect()
     }
 

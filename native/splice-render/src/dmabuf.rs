@@ -50,7 +50,9 @@ struct Imported {
 
 impl Drop for Imported {
     fn drop(&mut self) {
-        // The GpuFrame has waited for the last submission that read the textures.
+        // The GpuFrame has waited for the last submission that read the textures. The queue is
+        // not used concurrently: `import_frame`'s caller promised to drop the frame on the
+        // only thread submitting to it.
         if let Err(e) = transfer(&self.device, &self.queue, &self.textures, Transfer::Release) {
             log::warn!("DMA-BUF release: {e}");
         }
@@ -154,7 +156,17 @@ fn transfer(device: &wgpu::Device, queue: &wgpu::Queue, textures: &[wgpu::Textur
 /// Imports a VAAPI frame's surface as plane textures without copying. Fails (and the caller
 /// uploads instead) when the frame is not a hardware surface, the device cannot import
 /// DMA-BUFs, or a layer has a format this does not handle.
-pub fn import_frame(gpu: &Gpu, frame: &VideoFrame) -> Result<GpuFrame> {
+///
+/// # Safety
+///
+/// The ownership transfers are raw `vkQueueSubmit` calls on wgpu's queue, which Vulkan requires
+/// to be externally synchronised, and wgpu offers no lock to take for it. The caller must make
+/// sure that **no other thread submits to `gpu.queue` (or polls `gpu.device` in a way that
+/// submits) while this function runs, and while the returned frame is dropped** (its drop
+/// submits the release barrier). In practice: import, composite and drop frames on the one
+/// thread that renders. The feature stays off by default until wgpu-hal offers a way to do this
+/// soundly.
+pub unsafe fn import_frame(gpu: &Gpu, frame: &VideoFrame) -> Result<GpuFrame> {
     crate::convert::check_size(gpu, frame.width, frame.height)?;
     if !gpu.summary.dmabuf_import {
         return Err(Error::Unsupported("the device has no DMA-BUF import (VK_EXT_external_memory_dma_buf)".into()));

@@ -374,3 +374,34 @@ fn premultiplied_sources_are_unpremultiplied() {
         assert!((out[k] as f64 - want[k]).abs() < 2e-3, "channel {k}: {out:?} vs {want:?}");
     }
 }
+
+/// A frame that is still referenced keeps its textures: uploading more frames never changes
+/// it (review: a texture taken out of a dropped frame was reused and turned from red to blue).
+/// Only when the last reference drops do its textures go back to the pool.
+#[test]
+fn a_retained_frame_never_changes_under_its_consumer() {
+    let Some(mut c) = ctx() else { return };
+    c.comp.settings.background = [0.0; 4];
+    let one = |rgba: [u8; 4]| {
+        VideoFrame::from_planes(
+            1,
+            1,
+            layout_of(Pixel::RGBA).unwrap(),
+            vec![Plane { width: 1, height: 1, row_bytes: 4, data: rgba.to_vec() }],
+            linear_rgb_color(),
+        )
+    };
+    let red = std::sync::Arc::new(c.upload_frame(&one([255, 0, 0, 255])));
+    let held = red.clone(); // a cache entry, say
+    drop(red);
+    for _ in 0..8 {
+        let blue = c.upload_frame(&one([0, 0, 255, 255]));
+        drop(blue);
+    }
+    let out = c.compose(1, 1, &[Layer::new(&held, Affine::IDENTITY)]);
+    assert!((out[0] - 1.0).abs() < 1e-3 && out[2].abs() < 1e-3, "the retained frame changed: {out:?}");
+    let before = c.up.counters().textures_created;
+    drop(held);
+    let _again = c.upload_frame(&one([0, 255, 0, 255]));
+    assert_eq!(c.up.counters().textures_created, before, "the released texture is reused");
+}
