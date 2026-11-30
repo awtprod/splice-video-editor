@@ -1301,12 +1301,8 @@ fn bound_inf(t: Option<Time>) -> Time {
     t.unwrap_or(Time::MAX)
 }
 
-/// How much of an outward trim the ramp can play, including any keys beyond the current cut.
-fn ramp_trim_extension(p: &Project, clip: &Clip, points: &[curves::Point], edge: Edge, boundary: Time) -> Time {
-    let (requested, limit) = match edge {
-        Edge::Start => (clip.start - boundary, Time::ZERO),
-        Edge::End => (boundary - clip.end(), bound_inf(source_limit(p, clip))),
-    };
+/// How much of a requested extension fits, including any ramp keys beyond the current cut.
+fn ramp_extension(clip: &Clip, points: &[curves::Point], edge: Edge, requested: Time, end_limit: Option<Time>) -> Time {
     if requested <= Time::ZERO {
         return Time::ZERO;
     }
@@ -1314,7 +1310,7 @@ fn ramp_trim_extension(p: &Project, clip: &Clip, points: &[curves::Point], edge:
         let local = if edge == Edge::Start { -extension } else { clip.duration + extension };
         let Some(offset) = Time::from_secs_f64(curves::ramp_source(points, local.as_secs_f64())) else { return false };
         let source = clip.source_in + offset;
-        if edge == Edge::Start { source >= limit } else { source <= limit }
+        if edge == Edge::Start { source >= Time::ZERO } else { end_limit.is_none_or(|end| source <= end) }
     };
     if fits(requested) {
         return requested;
@@ -1349,7 +1345,8 @@ pub fn trim_edge(p: &ValidProject, id: &str, edge: Edge, at: Time, ripple: bool,
     } else if !reference_rounding()
         && let Some(points) = curves::ramp_points(clip)
     {
-        let extension = ramp_trim_extension(p, clip, &points, edge, boundary);
+        let requested = if edge == Edge::Start { old_start - boundary } else { boundary - old_end };
+        let extension = ramp_extension(clip, &points, edge, requested, source_limit(p, clip));
         (old_start - extension, old_end + extension)
     } else {
         let earliest = match (clip.is_reverse(), source_end) {
@@ -1631,20 +1628,25 @@ pub fn roll_edit(p: &ValidProject, left_id: &str, right_id: &str, boundary: Time
     for c in outgoing.iter().chain(&incoming) {
         ensure_editable(p, c, c.track)?;
     }
+    let requested = boundary - right.start;
+    let extension = snap(p, requested).abs();
     let f = frame(p);
     let neg = |t: Time| if t == Time::MAX { Time::MIN } else { -t };
     let earliest = outgoing
         .iter()
         .map(|c| f - c.duration)
-        .chain(incoming.iter().map(|c| (-c.start).max(neg(room_before(p, c)))))
+        .chain(incoming.iter().map(|c| (-c.start).max(neg(edit_room(p, c, Edge::Start, extension)))))
         .max()
         .expect("clips");
-    let latest =
-        outgoing.iter().map(|c| room_after(p, c)).chain(incoming.iter().map(|c| c.duration - f)).min().expect("clips");
+    let latest = outgoing
+        .iter()
+        .map(|c| edit_room(p, c, Edge::End, extension))
+        .chain(incoming.iter().map(|c| c.duration - f))
+        .min()
+        .expect("clips");
     let rate = p.frame_rate;
     let lower = rate.frames(rate.frame_ceil(earliest - E7));
     let upper = rate.frames(rate.frame_floor(latest + E7));
-    let requested = boundary - right.start;
     if requested == Time::ZERO
         || lower > upper
         || (requested < Time::ZERO && lower > Time::ZERO)
@@ -1731,31 +1733,20 @@ pub fn slip_clip(p: &ValidProject, id: &str, delta: Time, ctx: Ctx) -> Outcome {
     commit(p, next, ctx)
 }
 
-fn ramp_ends(c: &Clip) -> Option<(f64, f64)> {
-    let points = curves::ramp_points(c)?;
-    Some(((points[0].value / 100.0).max(0.1), (points[points.len() - 1].value / 100.0).max(0.1)))
-}
-fn source_head(p: &Project, c: &Clip) -> Time {
-    if is_still(p, c) {
-        return Time::MAX;
+/// Source footage available for a handle or an edit at a timeline edge.
+fn source_room(c: &Clip, edge: Edge, requested: Time, source_end: Option<Time>) -> Time {
+    if let Some(points) = curves::ramp_points(c) {
+        return ramp_extension(c, &points, edge, requested, source_end);
     }
-    unscale(c.source_in, ramp_ends(c).map_or(c.speed(), |r| r.0))
-}
-fn source_tail(p: &Project, c: &Clip) -> Time {
-    if is_still(p, c) {
-        return Time::MAX;
-    }
-    let Some(m) = media_duration_of(p, c) else { return Time::MAX };
-    match ramp_ends(c) {
-        Some((_, end)) => unscale(m - c.source_in - source_delta(c, Time::ZERO, c.duration), end),
-        None => unscale(m - c.source_in, c.speed()) - c.duration,
+    if (edge == Edge::Start) != c.is_reverse() {
+        unscale(c.source_in, c.speed())
+    } else {
+        source_end.map_or(Time::MAX, |end| unscale(end - c.source_in, c.speed()) - c.duration)
     }
 }
-fn room_before(p: &Project, c: &Clip) -> Time {
-    if c.is_reverse() { source_tail(p, c) } else { source_head(p, c) }
-}
-fn room_after(p: &Project, c: &Clip) -> Time {
-    if c.is_reverse() { source_head(p, c) } else { source_tail(p, c) }
+
+fn edit_room(p: &Project, c: &Clip, edge: Edge, requested: Time) -> Time {
+    if is_still(p, c) { Time::MAX } else { source_room(c, edge, requested, media_duration_of(p, c)) }
 }
 
 /// `Editor.slideClip(id, delta)`: move a clip between its neighbours, which give and take the
@@ -1781,6 +1772,7 @@ pub fn slide_clip(p: &ValidProject, id: &str, delta: Time, ctx: Ctx) -> Outcome 
             Part { member, before, after, lane }
         })
         .collect();
+    let extension = snap(p, delta).abs();
     let (mut lower, mut upper) = (Time::MIN, Time::MAX);
     for part in &parts {
         for item in [Some(part.member), part.before, part.after].into_iter().flatten() {
@@ -1791,7 +1783,7 @@ pub fn slide_clip(p: &ValidProject, id: &str, delta: Time, ctx: Ctx) -> Outcome 
         match part.before {
             Some(b) => {
                 lower = lower.max(f - b.duration);
-                upper = upper.min(room_after(p, b));
+                upper = upper.min(edit_room(p, b, Edge::End, extension));
             }
             None => {
                 let prior = part.lane.iter().filter(|o| o.start < m.start).map(|o| o.end()).max().unwrap_or(Time::ZERO);
@@ -1801,7 +1793,7 @@ pub fn slide_clip(p: &ValidProject, id: &str, delta: Time, ctx: Ctx) -> Outcome 
         match part.after {
             Some(a) => {
                 upper = upper.min(a.duration - f);
-                let room = room_before(p, a);
+                let room = edit_room(p, a, Edge::Start, extension);
                 lower = lower.max(if room == Time::MAX { Time::MIN } else { -room });
             }
             None => {
@@ -2379,28 +2371,20 @@ pub fn add_default_transition(
     };
     ensure_editable(p, incoming, incoming.track)?;
     let outgoing = lane.iter().find(|c| !Arc::ptr_eq(c, incoming) && (c.end() - incoming.start).abs().ticks() < near);
-    let spare = |c: &Clip, head: bool| -> Option<f64> {
-        let item = p.media_of(c)?;
-        if item.still == Some(true) || item.offline == Some(true) {
-            return None;
-        }
-        let speed = c.speed();
-        let (d, cin, dur) = (item.duration.as_secs_f64(), c.source_in.as_secs_f64(), c.duration.as_secs_f64());
-        let tail = (d - cin) / speed - dur;
-        Some(if head {
-            c.start.as_secs_f64().min(if c.is_reverse() { tail } else { cin / speed })
-        } else if c.is_reverse() {
-            cin / speed
-        } else {
-            tail
-        })
-    };
-    let fps = p.frame_rate.as_f64();
-    let room = |s: Option<f64>| s.map_or(i64::MAX, |s| (s * fps + 1e-6).floor().max(0.0) as i64);
-    let head_room = room(spare(incoming, true));
-    let tail_room = outgoing.map_or(i64::MAX, |o| room(spare(o, false)));
-    let incoming_frames = rate.frame_round(incoming.duration).max(1);
+    let fps = rate.as_f64();
     let wanted = rate.frame_round(length).clamp(1, (7200.0 * fps) as i64);
+    let spare_frames = |c: &Clip, edge: Edge| {
+        let Some(item) = p.media_of(c) else { return i64::MAX };
+        if item.still == Some(true) || item.offline == Some(true) {
+            return i64::MAX;
+        }
+        let room = source_room(c, edge, rate.frames(wanted), Some(item.duration));
+        let room = if edge == Edge::Start { room.min(c.start) } else { room };
+        (room.as_secs_f64() * fps + 1e-6).floor().max(0.0) as i64
+    };
+    let head_room = spare_frames(incoming, Edge::Start);
+    let tail_room = outgoing.map_or(i64::MAX, |o| spare_frames(o, Edge::End));
+    let incoming_frames = rate.frame_round(incoming.duration).max(1);
     let modes: &[&'static str] = if outgoing.is_some() { &["center", "start", "end"] } else { &["start"] };
     for frames in (1..=wanted).rev() {
         for &align in modes {

@@ -406,3 +406,51 @@ fn ordinary_trims_follow_the_speed_ramp_at_each_edge() {
     let frozen = project(100, 0, 1, 0., 0., 0.5);
     assert_eq!(trim(&frozen, Edge::End, 35).clips[0].duration, frozen.frame_rate.frames(35));
 }
+
+#[test]
+fn rolls_and_slides_can_extend_either_frozen_edge() {
+    for frozen_tail in [true, false] {
+        let mut value = base();
+        let (first, last) = if frozen_tail { (100, 0) } else { (0, 100) };
+        value["media"][0]["duration"] = json!(0.5);
+        value["clips"] = json!([
+            {"id":"ramp","mediaId":"m","type":"video","track":1,"start":if frozen_tail {0} else {1},
+                "duration":1,"in":0,"keyframes":{"speed":[{"time":0,"value":first},{"time":1,"value":last}]}},
+            {"id":"plain","mediaId":"m","type":"video","track":1,"start":if frozen_tail {1.0} else {0.6},
+                "duration":0.4,"in":0}
+        ]);
+        let p = open(&value);
+        let frame = p.frame_rate.frame();
+        let (left, right, shift) = if frozen_tail { ("ramp", "plain", frame) } else { ("plain", "ramp", -frame) };
+        let cut = p.clip(right).unwrap().start;
+        let roll = ops::roll_edit(&p, left, right, cut + shift, ctx()).unwrap().expect("legal roll");
+        let slide = ops::slide_clip(&p, "plain", shift, ctx()).unwrap().expect("legal slide");
+        for next in [roll, slide] {
+            let ramp = next.clip("ramp").unwrap();
+            assert_eq!(ramp.duration, Time::from_secs(1) + frame);
+            assert_eq!(next.clip(right).unwrap().start, cut + shift);
+            assert_eq!(
+                splice_model::edit::curves::source_delta(ramp, Time::ZERO, ramp.duration),
+                next.media[0].duration
+            );
+        }
+    }
+}
+
+#[test]
+fn default_dissolve_uses_an_alignment_the_ramp_can_supply() {
+    let mut value = base();
+    value["media"][0]["duration"] = json!(2.2);
+    value["clips"] = json!([
+        {"id":"left","mediaId":"m","type":"video","track":1,"start":0,"duration":1,"in":0,"speed":2,
+         "keyframes":{"speed":[{"time":0,"value":100},{"time":1,"value":300}]}},
+        {"id":"right","mediaId":"m","type":"video","track":1,"start":1,"duration":1,"in":0.5}
+    ]);
+    let p = open(&value);
+    let right = p.clip("right").unwrap();
+    let length = p.frame_rate.frames(4);
+    let (next, made) =
+        ops::add_default_transition(&p, false, length, right.track, right.start, ctx()).unwrap().unwrap();
+    assert_eq!((made.frames, made.align), (4, "end"));
+    assert_eq!(next.clip("right").unwrap().transition_before, Some(length));
+}
