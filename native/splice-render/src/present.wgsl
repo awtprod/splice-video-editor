@@ -7,7 +7,8 @@ struct Present {
     encode_srgb: u32,
     exposure: f32,
     overlay: u32,
-    _pad: u32,
+    // 1: the picture is a premultiplied composite; 0: straight alpha.
+    premultiplied: u32,
     // Where the text overlay goes, in screen UV (0..1, y down): x0, y0, x1, y1.
     text_rect: vec4<f32>,
 }
@@ -46,8 +47,8 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     var c = vec3<f32>(0.0);
     if (all(in.uv >= vec2<f32>(0.0)) && all(in.uv <= vec2<f32>(1.0))) {
         let s = textureSampleLevel(picture, picture_sampler, in.uv, 0.0);
-        // Straight alpha over black.
-        c = s.rgb * s.a * u.exposure;
+        // Over black: a composite is already premultiplied; a straight-alpha frame is not.
+        c = select(s.rgb * s.a, s.rgb, u.premultiplied != 0u) * u.exposure;
     }
     let tr = u.text_rect;
     if (u.overlay != 0u && all(in.screen >= tr.xy) && all(in.screen < tr.zw)) {

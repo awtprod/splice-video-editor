@@ -7,6 +7,7 @@ use std::os::raw::c_int;
 use std::ptr;
 
 use ff::ffi as sys;
+use ff::packet::Mut as _;
 use ff::packet::Ref as _;
 use ffmpeg_next as ff;
 
@@ -45,6 +46,22 @@ pub(crate) struct RawPixDesc {
 }
 
 /// The pixel-format descriptor FFmpeg keeps for `format`.
+/// Every pixel format this FFmpeg build describes, in table order.
+pub(crate) fn all_pix_fmts() -> Vec<ff::format::Pixel> {
+    let mut out = Vec::new();
+    let mut d: *const sys::AVPixFmtDescriptor = std::ptr::null();
+    loop {
+        // SAFETY: av_pix_fmt_desc_next takes null or a descriptor it returned, and returns the
+        // next entry of FFmpeg's static descriptor table or null after the last one.
+        d = unsafe { sys::av_pix_fmt_desc_next(d) };
+        if d.is_null() {
+            return out;
+        }
+        // SAFETY: `d` is a non-null entry of that static table.
+        out.push(unsafe { sys::av_pix_fmt_desc_get_id(d) }.into());
+    }
+}
+
 pub(crate) fn pix_fmt_desc(format: ff::format::Pixel) -> Option<RawPixDesc> {
     let raw: sys::AVPixelFormat = format.into();
     // SAFETY: av_pix_fmt_desc_get accepts any AVPixelFormat value and returns either null or a
@@ -272,6 +289,27 @@ pub(crate) fn packet_is_discard(packet: &ff::Packet) -> bool {
     flags & sys::AV_PKT_FLAG_DISCARD as c_int != 0
 }
 
+/// Makes an unopened decoder copy each packet's `opaque` value to the frames it produces
+/// (`AV_CODEC_FLAG_COPY_OPAQUE`), so a picture can be traced to its packet.
+pub(crate) fn set_copy_opaque(ctx: &mut ff::codec::Context) {
+    // SAFETY: `ctx` owns an AVCodecContext that is not open yet, so its flags may be set.
+    unsafe { (*ctx.as_mut_ptr()).flags |= sys::AV_CODEC_FLAG_COPY_OPAQUE as c_int };
+}
+
+/// Tags a packet with a plain integer (its ordinal), carried to its frames.
+pub(crate) fn set_packet_tag(packet: &mut ff::Packet, tag: u64) {
+    // SAFETY: `packet` owns a valid AVPacket; `opaque` is a plain user field FFmpeg never
+    // dereferences (it is only copied to frames); an integer stored in it is never used as a
+    // pointer.
+    unsafe { (*packet.as_mut_ptr()).opaque = tag as usize as *mut std::ffi::c_void };
+}
+
+/// The integer a frame inherited from its packet with [`set_packet_tag`].
+pub(crate) fn frame_tag(frame: &ff::frame::Video) -> u64 {
+    // SAFETY: `frame` owns a valid AVFrame; `opaque` is read as a plain value, not dereferenced.
+    unsafe { (*frame.as_ptr()).opaque as usize as u64 }
+}
+
 pub(crate) const SEEK_BACKWARD: c_int = 1;
 pub(crate) const SEEK_BYTE: c_int = 2;
 
@@ -421,6 +459,7 @@ pub(crate) fn attach_hw_device(
     ctx: &mut ff::codec::Context,
     device: &HwDevice,
     hw_format: sys::AVPixelFormat,
+    extra_frames: u32,
 ) -> Result<(), ff::Error> {
     // SAFETY: `ctx` owns an AVCodecContext that is not open yet, so its fields may be set. The new
     // buffer reference is owned by the context and released by avcodec_free_context. `opaque`
@@ -434,17 +473,45 @@ pub(crate) fn attach_hw_device(
         (*raw).hw_device_ctx = r;
         (*raw).opaque = hw_format as c_int as isize as *mut std::ffi::c_void;
         (*raw).get_format = Some(get_hw_format);
+        // Surfaces the caller may hold beyond what the decoder needs for references (frames
+        // kept as hardware surfaces in a read-ahead queue).
+        (*raw).extra_hw_frames = extra_frames.min(64) as c_int;
     }
     Ok(())
 }
 
-/// Copies a hardware frame into system memory (NV12, P010, ...), keeping its timestamps and
-/// colour properties.
+/// The software format and the allocated (coded) size of a hardware frame's surfaces, from
+/// its `AVHWFramesContext`: a 1920×1080 H.264 picture lives in a 1920×1088 surface.
+pub(crate) fn hw_frames_geometry(frame: &ff::frame::Video) -> Option<(ff::format::Pixel, u32, u32)> {
+    // SAFETY: `frame` owns a valid AVFrame. When hw_frames_ctx is set its data is the
+    // AVHWFramesContext the decoder allocated, which the frame keeps alive; only plain fields
+    // are read.
+    unsafe {
+        let ctx = (*frame.as_ptr()).hw_frames_ctx.as_ref()?;
+        let frames = &*(ctx.data as *const sys::AVHWFramesContext);
+        Some((frames.sw_format.into(), frames.width.max(0) as u32, frames.height.max(0) as u32))
+    }
+}
+
+/// Copies a hardware frame into system memory (NV12, P010, ...) in a pooled buffer, keeping its
+/// timestamps and colour properties.
+///
+/// `av_hwframe_transfer_data` requires the destination to be allocated at the *frames
+/// context's* size, not the displayed size: the buffer comes from a pool of that size, and the
+/// result is cropped to the displayed size afterwards (bottom and right; the plane pointers do
+/// not move).
 pub(crate) fn download_hw_frame(src: &ff::frame::Video) -> Result<ff::frame::Video, ff::Error> {
-    let mut dst = ff::frame::Video::empty();
-    // SAFETY: `src` is a decoded hardware frame with a valid hw_frames_ctx; `dst` is a freshly
-    // allocated, empty AVFrame which av_hwframe_transfer_data allocates buffers for. Both stay
-    // owned by their wrappers.
+    let (sw, coded_w, coded_h) = hw_frames_geometry(src).ok_or_else(|| ff::Error::from(sys::AVERROR(sys::EINVAL)))?;
+    let (w, h) = (src.width(), src.height());
+    if w == 0 || h == 0 || w > coded_w || h > coded_h {
+        return Err(ff::Error::from(sys::AVERROR(sys::EINVAL)));
+    }
+    let pool = frame_pool(sw, coded_w, coded_h)?;
+    let mut dst = pool.get()?;
+    // SAFETY: `src` is a decoded hardware frame with a valid hw_frames_ctx; `dst` has buffers of
+    // the surface's software format at the frames context's size (from the pool), as
+    // av_hwframe_transfer_data requires, which it fills. Shrinking width and height afterwards
+    // only narrows what is read from the same buffers. Both frames stay owned by their wrappers.
     unsafe {
         let ret = sys::av_hwframe_transfer_data(dst.as_mut_ptr(), src.as_ptr(), 0);
         if ret < 0 {
@@ -454,6 +521,8 @@ pub(crate) fn download_hw_frame(src: &ff::frame::Video) -> Result<ff::frame::Vid
         if ret < 0 {
             return Err(ff::Error::from(ret));
         }
+        (*dst.as_mut_ptr()).width = w as c_int;
+        (*dst.as_mut_ptr()).height = h as c_int;
     }
     Ok(dst)
 }
@@ -462,12 +531,32 @@ pub(crate) fn download_hw_frame(src: &ff::frame::Video) -> Result<ff::frame::Vid
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct DmabufPlane {
-    /// The object's file descriptor (a duplicate, owned by the caller).
-    pub fd: std::os::fd::OwnedFd,
-    pub drm_format: u32,
-    pub modifier: u64,
-    pub offset: u64,
-    pub pitch: u64,
+    /// The object's file descriptor (a duplicate, owned by the frame).
+    pub(crate) fd: std::os::fd::OwnedFd,
+    pub(crate) drm_format: u32,
+    pub(crate) modifier: u64,
+    pub(crate) offset: u64,
+    pub(crate) pitch: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl DmabufPlane {
+    pub fn fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        use std::os::fd::AsFd;
+        self.fd.as_fd()
+    }
+    pub fn drm_format(&self) -> u32 {
+        self.drm_format
+    }
+    pub fn modifier(&self) -> u64 {
+        self.modifier
+    }
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+    pub fn pitch(&self) -> u64 {
+        self.pitch
+    }
 }
 
 /// A hardware frame exported as DMA-BUF planes (one per DRM layer). The mapping is held until
@@ -475,11 +564,33 @@ pub struct DmabufPlane {
 #[cfg(target_os = "linux")]
 pub struct DmabufFrame {
     mapped: ff::frame::Video,
-    pub planes: Vec<DmabufPlane>,
-    pub width: u32,
-    pub height: u32,
+    // Private: importing trusts these to describe `mapped` exactly (they come from its DRM
+    // descriptor), so safe code must not be able to change them.
+    planes: Vec<DmabufPlane>,
+    width: u32,
+    height: u32,
+    sw_format: ff::format::Pixel,
+}
+
+#[cfg(target_os = "linux")]
+impl DmabufFrame {
+    /// One entry per DRM layer, as FFmpeg's descriptor gives them.
+    pub fn planes(&self) -> &[DmabufPlane] {
+        &self.planes
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
     /// The software format the surface holds (NV12, P010, ...).
-    pub sw_format: ff::format::Pixel,
+    pub fn sw_format(&self) -> ff::format::Pixel {
+        self.sw_format
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -588,6 +699,13 @@ pub(crate) fn codec_intra_only(id: ff::codec::Id) -> bool {
     // SAFETY: avcodec_descriptor_get accepts any codec id and returns null or a pointer to a
     // static descriptor.
     unsafe { sys::avcodec_descriptor_get(raw).as_ref() }.is_some_and(|d| d.props & PROP_INTRA_ONLY != 0)
+}
+
+/// The coded picture size an unopened decoder context was given by its stream parameters.
+pub(crate) fn context_size(ctx: &ff::codec::Context) -> (u32, u32) {
+    // SAFETY: `ctx` owns a valid AVCodecContext; width and height are plain integer fields.
+    let (w, h) = unsafe { ((*ctx.as_ptr()).width, (*ctx.as_ptr()).height) };
+    (w.max(0) as u32, h.max(0) as u32)
 }
 
 /// The container's start time in AV_TIME_BASE units, if it has one.
@@ -719,35 +837,236 @@ pub(crate) fn frame_format_raw(frame: &ff::frame::Video) -> c_int {
     unsafe { (*frame.as_ptr()).format }
 }
 
-/// Copies `rows` rows of `row_bytes` bytes from plane `plane` of a software frame into a tightly
-/// packed vector. Handles negative line sizes (bottom-up images), which the safe wrapper's
-/// `data()` slice cannot describe.
-pub(crate) fn copy_plane_rows(frame: &ff::frame::Video, plane: usize, row_bytes: usize, rows: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(row_bytes * rows);
-    if plane >= 8 {
-        return out;
+/// Rows plane `plane` of a software frame holds, from the frame itself: its height, shifted
+/// down by the format's vertical chroma subsampling when the plane carries chroma.
+fn rows_of_plane(frame: &ff::frame::Video, plane: usize) -> usize {
+    // SAFETY: `frame` owns a valid AVFrame; height and format are plain fields.
+    let (height, format) = unsafe { ((*frame.as_ptr()).height.max(0) as usize, (*frame.as_ptr()).format) };
+    // Called for every row read: FFmpeg's static descriptor directly (`pix_fmt_desc` copies
+    // the format's name, an allocation per row).
+    let Some(raw) = pixel_from_raw(format) else { return 0 };
+    // SAFETY: av_pix_fmt_desc_get accepts any AVPixelFormat value and returns either null or a
+    // pointer to a static, immutable descriptor table entry that lives for the whole program.
+    let Some(desc) = (unsafe { sys::av_pix_fmt_desc_get(raw.into()).as_ref() }) else { return 0 };
+    let rgb = desc.flags & pixflag::RGB != 0;
+    let n = (desc.nb_components as usize).min(4);
+    let chroma = !rgb && n >= 3 && desc.comp[1..3].iter().any(|c| c.plane as usize == plane);
+    if chroma { height.div_ceil(1 << desc.log2_chroma_h) } else { height }
+}
+
+/// One row of plane `plane` of a software frame: `row_bytes` bytes starting at
+/// `data[plane] + y * linesize[plane]` (negative line sizes, for bottom-up images, included).
+///
+/// Every bound comes from the frame itself, not from the caller: the row must be inside the
+/// rows the frame's height and format give that plane, and `row_bytes` within its line size.
+/// Otherwise (or for a null plane) the slice is empty. `rows` only narrows the range further.
+pub(crate) fn plane_row(frame: &ff::frame::Video, plane: usize, row_bytes: usize, rows: usize, y: usize) -> &[u8] {
+    if plane >= 8 || y >= rows || y >= rows_of_plane(frame, plane) {
+        return &[];
     }
-    // SAFETY: `frame` owns a decoded software frame whose plane `plane` holds at least `rows`
-    // rows (the caller derives `rows` from the frame's height and the format's subsampling) of
-    // at least `row_bytes` bytes (derived from the width and the format's sample layout), each
-    // starting at data[plane] + y * linesize[plane]; FFmpeg guarantees that much is allocated
-    // and initialised for a frame it returns. The frame is not modified while borrowed.
+    // SAFETY: `frame` owns a decoded software frame (its buffers are reference counted and not
+    // written while any reference, ours included, is held). For a plane FFmpeg filled, the rows
+    // its height and pixel format give that plane (computed above from the frame's own fields,
+    // so nothing outside this function can widen it) each start at data[plane] + y * linesize
+    // and hold at least |linesize| bytes: FFmpeg allocates and initialises that much for every
+    // frame it returns. `y` is below that row count and `row_bytes` at most |linesize| (checked
+    // below). The slice borrows `frame`, so the buffer outlives it.
     unsafe {
         let f = &*frame.as_ptr();
         let base = f.data[plane];
-        if base.is_null() {
-            return out;
-        }
         let stride = f.linesize[plane] as isize;
-        if (stride.unsigned_abs()) < row_bytes {
-            return out;
+        if base.is_null() || stride.unsigned_abs() < row_bytes {
+            return &[];
         }
-        for y in 0..rows as isize {
-            let row = std::slice::from_raw_parts(base.offset(y * stride), row_bytes);
-            out.extend_from_slice(row);
-        }
+        std::slice::from_raw_parts(base.offset(y as isize * stride), row_bytes)
     }
-    out
+}
+
+/// Whether plane `plane` of a software frame holds `rows` rows of `row_bytes` bytes, and its
+/// line size (negative for bottom-up images).
+pub(crate) fn plane_geometry(frame: &ff::frame::Video, plane: usize, row_bytes: usize) -> Option<isize> {
+    if plane >= 8 {
+        return None;
+    }
+    // SAFETY: `frame` owns a valid AVFrame; data and linesize are plain fields read, not
+    // dereferenced.
+    let (base, stride) = unsafe {
+        let f = &*frame.as_ptr();
+        (f.data[plane], f.linesize[plane] as isize)
+    };
+    (!base.is_null() && stride.unsigned_abs() >= row_bytes).then_some(stride)
+}
+
+/// The address of the buffer backing a software frame's first plane (`buf[0]->data`), as an
+/// identity for diagnostics: a decoder that recycles pooled buffers hands back the same few
+/// addresses over and over.
+pub(crate) fn frame_buffer_id(frame: &ff::frame::Video) -> Option<usize> {
+    // SAFETY: `frame` owns a valid AVFrame; buf[0] is null or a buffer reference the frame owns,
+    // and only its data pointer value is read.
+    unsafe {
+        let f = &*frame.as_ptr();
+        f.buf[0].as_ref().map(|b| b.data as usize)
+    }
+}
+
+// ---------------------------------------------------------------- pooled picture buffers
+
+/// Picture buffers this crate allocated from its pools (new buffers only, not reuses): stays
+/// flat in steady-state playback. FFmpeg's own decoder pools are separate (see
+/// [`frame_buffer_id`] for how those are observed).
+pub(crate) static POOL_ALLOCATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+unsafe extern "C" fn counting_alloc(size: usize) -> *mut sys::AVBufferRef {
+    POOL_ALLOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // SAFETY: av_buffer_alloc accepts any size and returns null on failure.
+    unsafe { sys::av_buffer_alloc(size) }
+}
+
+/// A pool of picture buffers for one pixel format and size. Frames taken from it reuse the
+/// buffers earlier frames released, so converting or downloading frame after frame makes no
+/// new picture allocation once the pool holds as many buffers as are in flight.
+pub(crate) struct FramePool {
+    pool: *mut sys::AVBufferPool,
+    // Private and fixed at construction: `get` hands out frames of exactly this format and
+    // size, laid out by `linesizes` and `offsets` computed from them.
+    format: ff::format::Pixel,
+    width: u32,
+    height: u32,
+    linesizes: [c_int; 4],
+    offsets: [usize; 4],
+    planes: usize,
+}
+
+// SAFETY: AVBufferPool is thread-safe (av_buffer_pool_get and the release of its buffers lock
+// the pool internally). The other fields are plain data.
+unsafe impl Send for FramePool {}
+// SAFETY: as above; `get` only calls av_buffer_pool_get.
+unsafe impl Sync for FramePool {}
+
+impl FramePool {
+    pub(crate) fn new(format: ff::format::Pixel, width: u32, height: u32) -> Result<FramePool, ff::Error> {
+        let raw: sys::AVPixelFormat = format.into();
+        let enomem = || ff::Error::from(sys::AVERROR(sys::ENOMEM));
+        if width == 0 || height == 0 || width > 1 << 16 || height > 1 << 16 {
+            return Err(ff::Error::from(sys::AVERROR(sys::EINVAL)));
+        }
+        let mut linesizes = [0 as c_int; 4];
+        // Lines start 64-byte aligned (what FFmpeg's SIMD and the GPU upload like best).
+        let aligned_width = width.next_multiple_of(64) as c_int;
+        // SAFETY: `linesizes` has the four entries av_image_fill_linesizes writes.
+        let ret = unsafe { sys::av_image_fill_linesizes(linesizes.as_mut_ptr(), raw, aligned_width) };
+        if ret < 0 {
+            return Err(ff::Error::from(ret));
+        }
+        for l in &mut linesizes {
+            *l = (*l as u32).next_multiple_of(64) as c_int;
+        }
+        let wide: [isize; 4] = linesizes.map(|l| l as isize);
+        let mut sizes = [0usize; 4];
+        // SAFETY: `sizes` has four entries and `wide` the four line sizes for this format.
+        let ret = unsafe { sys::av_image_fill_plane_sizes(sizes.as_mut_ptr(), raw, height as c_int, wide.as_ptr()) };
+        if ret < 0 {
+            return Err(ff::Error::from(ret));
+        }
+        let mut offsets = [0usize; 4];
+        let mut total = 0usize;
+        let mut planes = 0;
+        for i in 0..4 {
+            if sizes[i] == 0 {
+                break;
+            }
+            offsets[i] = total;
+            total = total.checked_add(sizes[i].next_multiple_of(64)).ok_or_else(enomem)?;
+            planes += 1;
+        }
+        // Padding past the last plane for SIMD over-reads (FFmpeg's AV_INPUT_BUFFER_PADDING_SIZE).
+        total += 64;
+        // SAFETY: `counting_alloc` has the signature av_buffer_pool_init expects.
+        let pool = unsafe { sys::av_buffer_pool_init(total, Some(counting_alloc)) };
+        if pool.is_null() {
+            return Err(enomem());
+        }
+        Ok(FramePool { pool, format, width, height, linesizes, offsets, planes })
+    }
+
+    /// A frame of this pool's format and size whose planes point into one pooled buffer.
+    pub(crate) fn get(&self) -> Result<ff::frame::Video, ff::Error> {
+        let mut frame = ff::frame::Video::empty();
+        // SAFETY: `frame` is a freshly allocated, empty AVFrame. The buffer reference from the
+        // pool is handed to the frame (buf[0]), which releases it back to the pool when the
+        // frame is freed. Plane pointers stay inside that buffer: `offsets` and `linesizes` were
+        // computed by av_image_fill_plane_sizes for this format, width and height, and the
+        // buffer holds their sum (each rounded up to 64) plus padding.
+        unsafe {
+            let buf = sys::av_buffer_pool_get(self.pool);
+            if buf.is_null() {
+                return Err(ff::Error::from(sys::AVERROR(sys::ENOMEM)));
+            }
+            let f = frame.as_mut_ptr();
+            (*f).buf[0] = buf;
+            (*f).format = sys::AVPixelFormat::from(self.format) as c_int;
+            (*f).width = self.width as c_int;
+            (*f).height = self.height as c_int;
+            for i in 0..self.planes {
+                (*f).data[i] = (*buf).data.add(self.offsets[i]);
+                (*f).linesize[i] = self.linesizes[i];
+            }
+            (*f).extended_data = (*f).data.as_mut_ptr();
+        }
+        Ok(frame)
+    }
+}
+
+impl Drop for FramePool {
+    fn drop(&mut self) {
+        // SAFETY: `pool` came from av_buffer_pool_init. Uninit frees it once every buffer taken
+        // from it has been released, so frames still alive stay valid.
+        unsafe { sys::av_buffer_pool_uninit(&mut self.pool) };
+    }
+}
+
+/// A small process-wide cache of frame pools by (format, width, height), most recent first.
+static POOLS: std::sync::Mutex<Vec<std::sync::Arc<FramePool>>> = std::sync::Mutex::new(Vec::new());
+const MAX_POOLS: usize = 16;
+
+/// The shared pool for this format and size.
+pub(crate) fn frame_pool(
+    format: ff::format::Pixel,
+    width: u32,
+    height: u32,
+) -> Result<std::sync::Arc<FramePool>, ff::Error> {
+    let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = pools.iter().position(|p| p.format == format && p.width == width && p.height == height) {
+        let p = pools.remove(i);
+        pools.insert(0, p.clone());
+        return Ok(p);
+    }
+    let p = std::sync::Arc::new(FramePool::new(format, width, height)?);
+    pools.insert(0, p.clone());
+    pools.truncate(MAX_POOLS);
+    Ok(p)
+}
+
+/// The software format a hardware frame's surface holds (NV12, P010, ...).
+pub(crate) fn hw_sw_format(frame: &ff::frame::Video) -> Option<ff::format::Pixel> {
+    // SAFETY: `frame` owns a valid AVFrame. When hw_frames_ctx is set its data is the
+    // AVHWFramesContext the decoder allocated, which the frame keeps alive.
+    unsafe {
+        let ctx = (*frame.as_ptr()).hw_frames_ctx.as_ref()?;
+        let frames = ctx.data as *const sys::AVHWFramesContext;
+        Some((*frames).sw_format.into())
+    }
+}
+
+/// The Direct3D 11 texture and array slice of a D3D11VA frame (`data[0]`, `data[1]`), as raw
+/// values. Valid while the frame is alive.
+pub(crate) fn hw_d3d11_texture(frame: &ff::frame::Video) -> (usize, usize) {
+    // SAFETY: `frame` owns a valid AVFrame; data[0] and data[1] are read as plain values. For a
+    // D3D11VA frame FFmpeg documents them as the ID3D11Texture2D pointer and the slice index.
+    unsafe {
+        let f = &*frame.as_ptr();
+        (f.data[0] as usize, f.data[1] as usize)
+    }
 }
 
 #[cfg(test)]
@@ -772,6 +1091,37 @@ mod tests {
         assert!(pixel_from_raw(NB + 1000).is_none());
         assert!(pixel_from_raw(-2).is_none());
         assert_eq!(pixel_from_raw(-1), Some(ff::format::Pixel::None));
+    }
+
+    /// Conversions and downloads of one format and size share one pool, and frames taken from
+    /// it reuse its buffers (a mutation that dropped the pool cache survived the review).
+    #[test]
+    fn frame_pools_are_kept_and_recycle_their_buffers() {
+        let a = frame_pool(ff::format::Pixel::YUV444P16LE, 72, 40).unwrap();
+        let b = frame_pool(ff::format::Pixel::YUV444P16LE, 72, 40).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a, &b), "the same pool for the same format and size");
+        let first = a.get().unwrap();
+        let id = frame_buffer_id(&first);
+        drop(first);
+        for _ in 0..20 {
+            let f = b.get().unwrap();
+            assert_eq!(frame_buffer_id(&f), id, "a released buffer is handed out again");
+        }
+    }
+
+    /// The raw row access takes its bounds from the frame, not the caller: claiming a 4:2:0
+    /// chroma plane has as many rows as luma does not reach past the rows it has.
+    #[test]
+    fn row_access_is_bounded_by_the_frame_itself() {
+        let pool = FramePool::new(ff::format::Pixel::YUV420P, 64, 64).unwrap();
+        let frame = pool.get().unwrap();
+        assert_eq!(rows_of_plane(&frame, 0), 64);
+        assert_eq!(rows_of_plane(&frame, 1), 32);
+        assert_eq!(plane_row(&frame, 1, 32, 64, 31).len(), 32);
+        assert!(plane_row(&frame, 1, 32, 64, 32).is_empty(), "row 32 of a 32-row plane");
+        assert!(plane_row(&frame, 1, 32, 64, 63).is_empty());
+        assert!(plane_row(&frame, 0, 1 << 20, 64, 0).is_empty(), "wider than the line");
+        assert!(plane_row(&frame, 5, 1, 64, 0).is_empty(), "no such plane");
     }
 
     #[test]

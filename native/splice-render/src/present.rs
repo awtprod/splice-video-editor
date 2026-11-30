@@ -1,4 +1,6 @@
-//! Presents the converted frame to a window surface, letterboxed, with a text overlay.
+//! Presents a composite (or a converted frame) to a window surface, letterboxed, with a text
+//! overlay, encoding linear light for the surface. An off-screen presenter runs the same pass
+//! into an 8-bit sRGB texture.
 
 use std::time::Instant;
 
@@ -11,7 +13,7 @@ struct PresentUniform {
     encode_srgb: u32,
     exposure: f32,
     overlay: u32,
-    _pad: u32,
+    premultiplied: u32,
     text_rect: [f32; 4],
 }
 
@@ -22,7 +24,10 @@ pub struct PresentStats {
 }
 
 pub struct Presenter {
-    pub surface: wgpu::Surface<'static>,
+    /// The window surface, or `None` for an off-screen presenter ([`Presenter::offscreen`]).
+    pub surface: Option<wgpu::Surface<'static>>,
+    /// The off-screen target (an 8-bit sRGB texture of the window's size).
+    offscreen: Option<wgpu::Texture>,
     pub config: wgpu::SurfaceConfiguration,
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
@@ -34,6 +39,39 @@ pub struct Presenter {
 }
 
 impl Presenter {
+    /// A presenter that draws into an off-screen 8-bit sRGB texture instead of a window: the
+    /// same encode pass, for benchmarks and tests without a display.
+    pub fn offscreen(gpu: &Gpu, width: u32, height: u32) -> Result<Presenter> {
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format,
+            width: width.max(1),
+            height: height.max(1),
+            present_mode: wgpu::PresentMode::Fifo,
+            desired_maximum_frame_latency: 2,
+            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            view_formats: vec![],
+            color_space: wgpu::SurfaceColorSpace::Auto,
+        };
+        let mut p = Self::build(gpu, None, config, false)?;
+        p.offscreen = Some(Self::offscreen_texture(gpu, width, height));
+        Ok(p)
+    }
+
+    fn offscreen_texture(gpu: &Gpu, width: u32, height: u32) -> wgpu::Texture {
+        gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("offscreen present"),
+            size: wgpu::Extent3d { width: width.max(1), height: height.max(1), depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        })
+    }
+
     pub fn new(gpu: &Gpu, surface: wgpu::Surface<'static>, width: u32, height: u32) -> Result<Presenter> {
         let caps = surface.get_capabilities(&gpu.adapter);
         if caps.formats.is_empty() {
@@ -60,6 +98,16 @@ impl Presenter {
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
         surface.configure(&gpu.device, &config);
+        Self::build(gpu, Some(surface), config, encode_srgb)
+    }
+
+    fn build(
+        gpu: &Gpu,
+        surface: Option<wgpu::Surface<'static>>,
+        config: wgpu::SurfaceConfiguration,
+        encode_srgb: bool,
+    ) -> Result<Presenter> {
+        let format = config.format;
         let device = &gpu.device;
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("present"),
@@ -145,7 +193,18 @@ impl Presenter {
         });
         let text_size = (1, 1);
         let text = Self::text_texture(gpu, text_size);
-        Ok(Presenter { surface, config, pipeline, layout, uniform, sampler, text, text_size, encode_srgb })
+        Ok(Presenter {
+            surface,
+            offscreen: None,
+            config,
+            pipeline,
+            layout,
+            uniform,
+            sampler,
+            text,
+            text_size,
+            encode_srgb,
+        })
     }
 
     fn text_texture(gpu: &Gpu, (w, h): (u32, u32)) -> wgpu::Texture {
@@ -168,7 +227,10 @@ impl Presenter {
     pub fn resize(&mut self, gpu: &Gpu, width: u32, height: u32) {
         self.config.width = width.max(1);
         self.config.height = height.max(1);
-        self.surface.configure(&gpu.device, &self.config);
+        match &self.surface {
+            Some(s) => s.configure(&gpu.device, &self.config),
+            None => self.offscreen = Some(Self::offscreen_texture(gpu, width, height)),
+        }
     }
 
     /// Replaces the overlay text (coverage bitmap from [`crate::text::render`]).
@@ -189,7 +251,7 @@ impl Presenter {
         );
     }
 
-    /// Draws `picture` (linear `Rgba16Float`, `pw`×`ph`) letterboxed into the surface.
+    /// Draws `picture` (linear `Rgba16Float`, straight alpha) letterboxed into the surface.
     pub fn present(
         &mut self,
         gpu: &Gpu,
@@ -197,15 +259,67 @@ impl Presenter {
         overlay: bool,
         overlay_scale: u32,
     ) -> Result<PresentStats> {
+        self.present_with(gpu, picture, overlay, overlay_scale, false)
+    }
+
+    /// Draws a composite (linear `Rgba16Float`, premultiplied alpha, see [`crate::Compositor`])
+    /// letterboxed into the surface, encoded for it.
+    pub fn present_composite(
+        &mut self,
+        gpu: &Gpu,
+        picture: &wgpu::Texture,
+        overlay: bool,
+        overlay_scale: u32,
+    ) -> Result<PresentStats> {
+        self.present_with(gpu, picture, overlay, overlay_scale, true)
+    }
+
+    /// Draws a composite into the off-screen target. Returns the submission (not waited).
+    pub fn present_offscreen(&mut self, gpu: &Gpu, picture: &wgpu::Texture) -> Result<wgpu::SubmissionIndex> {
+        let view = self
+            .offscreen
+            .as_ref()
+            .ok_or(Error::Surface("not an off-screen presenter".into()))?
+            .create_view(&Default::default());
+        self.draw(gpu, picture, &view, false, 1, true)
+    }
+
+    fn present_with(
+        &mut self,
+        gpu: &Gpu,
+        picture: &wgpu::Texture,
+        overlay: bool,
+        overlay_scale: u32,
+        premultiplied: bool,
+    ) -> Result<PresentStats> {
         let started = Instant::now();
-        let frame = match self.surface.get_current_texture() {
+        let Some(surface) = &self.surface else {
+            self.present_offscreen(gpu, picture)?;
+            return Ok(PresentStats { present_ms: started.elapsed().as_secs_f64() * 1e3 });
+        };
+        let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f) | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                self.surface.configure(&gpu.device, &self.config);
+                surface.configure(&gpu.device, &self.config);
                 return Ok(PresentStats::default());
             }
             other => return Err(Error::Surface(format!("{other:?}"))),
         };
+        let view = frame.texture.create_view(&Default::default());
+        self.draw(gpu, picture, &view, overlay, overlay_scale, premultiplied)?;
+        gpu.queue.present(frame);
+        Ok(PresentStats { present_ms: started.elapsed().as_secs_f64() * 1e3 })
+    }
+
+    fn draw(
+        &mut self,
+        gpu: &Gpu,
+        picture: &wgpu::Texture,
+        view: &wgpu::TextureView,
+        overlay: bool,
+        overlay_scale: u32,
+        premultiplied: bool,
+    ) -> Result<wgpu::SubmissionIndex> {
         let (sw, sh) = (self.config.width as f32, self.config.height as f32);
         let (pw, ph) = (picture.width() as f32, picture.height() as f32);
         let scale = (sw / pw).min(sh / ph);
@@ -216,7 +330,7 @@ impl Presenter {
             encode_srgb: self.encode_srgb as u32,
             exposure: 1.0,
             overlay: overlay as u32,
-            _pad: 0,
+            premultiplied: premultiplied as u32,
             text_rect: [8.0 / sw, 8.0 / sh, (8.0 + tw as f32) / sw, (8.0 + th as f32) / sh],
         };
         gpu.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));
@@ -232,13 +346,12 @@ impl Presenter {
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&text_view) },
             ],
         });
-        let view = frame.texture.create_view(&Default::default());
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("present"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -255,8 +368,6 @@ impl Presenter {
             pass.set_bind_group(0, &bind, &[]);
             pass.draw(0..3, 0..1);
         }
-        gpu.queue.submit([encoder.finish()]);
-        gpu.queue.present(frame);
-        Ok(PresentStats { present_ms: started.elapsed().as_secs_f64() * 1e3 })
+        Ok(gpu.queue.submit([encoder.finish()]))
     }
 }

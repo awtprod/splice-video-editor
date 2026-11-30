@@ -119,6 +119,19 @@ Planned, in order of expected gain:
 5. **D3D11 zero-copy** on Windows (shared textures from D3D11VA), and the DMA-BUF path made sound (queue-family acquire, implicit-sync fences) so the `zero-copy` feature can default on.
 6. **Decode-ahead threads** that fill the pool in playback direction.
 
+### Status after the media and render foundations (2026-11-30)
+
+Items 1–4 and 6 are built, and the Linux half of 5; numbers, tests and what is not verified are in `native/README.md` ("Media and render foundations").
+
+- **Frames.** `VideoFrame::pixels` is `Pixels::Cpu` (the decoder's reference-counted `AVFrame` planes, read in place) or `Pixels::Hardware` (VAAPI surface, D3D11 texture). Conversions and downloads use buffer pools. No `Vec` copy of a picture anywhere.
+- **Upload.** One CPU copy, `AVFrame` rows → a ring of four mapped staging buffers (several threads for large frames) → plane textures in the source format, packed two or four samples per 4-byte texel because 2-byte texels copy four times slower on the UHD 630. Uploads are submitted ahead of the composite.
+- **Compositor.** Per layer, a fragment shader generated for the pixel layout converts at output resolution into a premultiplied linear `Rgba16Float` target; chroma via `textureGather`, exact weights in f32. No full-size intermediate. UHD ProRes into a 1080p monitor: 2.6 ms GPU (was 20 ms), upload + composite pipelined 6.5 ms per frame (was 26.5 ms).
+- **Pool and index.** `DecoderPool` (LRU, one thread budget, shared indexes), `IndexCache` keyed by file identity (size, mtime, ctime/creation time, inode, head/tail hashes), MXF index tables for intra-only essence. Seeks go by the keyframe's PTS (from the DTS they decoded an extra GOP on B-frame MP4s). Slice threads for intra codecs up to about 1080p.
+- **Decode-ahead.** `ReadAhead` + `FrameCache`: forward, reverse by GOP/chunk through the cache with prefetch, shuttle steps, generations so no stale or out-of-order frame is handed out.
+- **Audio.** `AudioReader`: exact pass-through at the source rate, `rubato` at the exact ratio otherwise, each stream placed by its own start time.
+- **Zero-copy.** Linux: DMA-BUF import into `GpuFrame` with acquire/release ownership transfers through `VK_QUEUE_FAMILY_EXTERNAL` (wgpu-hal 30 does not enable `VK_EXT_queue_family_foreign`); identical to the copy path on ANV; still off by default. Windows D3D11 → DX12: not built.
+- **Divergence worth knowing.** FFmpeg's MP4 muxer rounds empty edits to a 1 ms movie timescale, and a stream-copy cut between frames starts video and audio at different instants; Splice plays such files as their timestamps say (as FFmpeg does), so the A/V tests make their files exact.
+
 ### Where `splice-media` time meets `splice-model`
 
 `splice-media::time::{Rational, Timestamp}` is a deliberately small local type (reduced `i64` fraction, `i128` intermediates, nearest-rounding rescale). When `splice-model`'s exact `Time` lands, `Rational` should become that type (or convert losslessly into it) and `Timestamp` should be `(pts, time_base)` over it; the conversion points are `VideoFrame::{time, timestamp(), duration_time()}`, `VideoInfo::{start, start_offset, frame_rate}`, `FrameIndex::{time_of, frame_at}`, `VideoDecoder::seek_time` and `AudioDecoder::{open, seek_sample}`.

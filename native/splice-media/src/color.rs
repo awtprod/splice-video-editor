@@ -3,7 +3,7 @@
 use serde::Serialize;
 
 /// The matrix that turns Y'CbCr into R'G'B'.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub enum Matrix {
     /// The samples are already R'G'B' (identity).
     Rgb,
@@ -34,7 +34,7 @@ impl Matrix {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub enum Range {
     /// "TV" / narrow / video range: 16-235 luma, 16-240 chroma at 8 bits.
     Limited,
@@ -42,7 +42,7 @@ pub enum Range {
     Full,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub enum Primaries {
     Bt709,
     Bt470m,
@@ -58,8 +58,97 @@ pub enum Primaries {
     Unknown,
 }
 
+impl Primaries {
+    /// CIE 1931 xy of red, green, blue and white (ITU-T H.273). `None` for XYZ and unknown.
+    pub fn chromaticities(self) -> Option<[[f64; 2]; 4]> {
+        const D65: [f64; 2] = [0.3127, 0.3290];
+        const C: [f64; 2] = [0.310, 0.316];
+        Some(match self {
+            Primaries::Bt709 => [[0.640, 0.330], [0.300, 0.600], [0.150, 0.060], D65],
+            Primaries::Bt470m => [[0.67, 0.33], [0.21, 0.71], [0.14, 0.08], C],
+            Primaries::Bt470bg => [[0.64, 0.33], [0.29, 0.60], [0.15, 0.06], D65],
+            Primaries::Smpte170m | Primaries::Smpte240m => [[0.630, 0.340], [0.310, 0.595], [0.155, 0.070], D65],
+            Primaries::Film => [[0.681, 0.319], [0.243, 0.692], [0.145, 0.049], C],
+            Primaries::Bt2020 => [[0.708, 0.292], [0.170, 0.797], [0.131, 0.046], D65],
+            Primaries::DciP3 => [[0.680, 0.320], [0.265, 0.690], [0.150, 0.060], [0.314, 0.351]],
+            Primaries::DisplayP3 => [[0.680, 0.320], [0.265, 0.690], [0.150, 0.060], D65],
+            Primaries::Ebu3213 => [[0.630, 0.340], [0.295, 0.605], [0.155, 0.077], D65],
+            Primaries::Xyz | Primaries::Unknown => return None,
+        })
+    }
+
+    /// Linear RGB in these primaries → CIE XYZ (Y of white = 1).
+    pub fn to_xyz(self) -> Option<[[f64; 3]; 3]> {
+        let [r, g, b, w] = self.chromaticities()?;
+        let xyz = |c: [f64; 2]| [c[0] / c[1], 1.0, (1.0 - c[0] - c[1]) / c[1]];
+        let (r, g, b, w) = (xyz(r), xyz(g), xyz(b), xyz(w));
+        let m = [[r[0], g[0], b[0]], [r[1], g[1], b[1]], [r[2], g[2], b[2]]];
+        let s = mul_vec(invert(m)?, w);
+        Some([
+            [m[0][0] * s[0], m[0][1] * s[1], m[0][2] * s[2]],
+            [m[1][0] * s[0], m[1][1] * s[1], m[1][2] * s[2]],
+            [m[2][0] * s[0], m[2][1] * s[1], m[2][2] * s[2]],
+        ])
+    }
+
+    /// The 3×3 matrix taking linear light in `self` to linear light in `to`, with a Bradford
+    /// adaptation when their white points differ. The identity when either side has no
+    /// chromaticities (XYZ, unknown) or they are the same.
+    pub fn conversion_to(self, to: Primaries) -> [[f64; 3]; 3] {
+        const IDENTITY: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        if self == to {
+            return IDENTITY;
+        }
+        let (Some(a), Some(b), Some(ca), Some(cb)) =
+            (self.to_xyz(), to.to_xyz(), self.chromaticities(), to.chromaticities())
+        else {
+            return IDENTITY;
+        };
+        let Some(b_inv) = invert(b) else { return IDENTITY };
+        let adapt = bradford(ca[3], cb[3]).unwrap_or(IDENTITY);
+        mul(b_inv, mul(adapt, a))
+    }
+}
+
+fn mul(a: [[f64; 3]; 3], b: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    let mut m = [[0.0; 3]; 3];
+    for (i, row) in m.iter_mut().enumerate() {
+        for (j, v) in row.iter_mut().enumerate() {
+            *v = (0..3).map(|k| a[i][k] * b[k][j]).sum();
+        }
+    }
+    m
+}
+
+fn mul_vec(a: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    [0, 1, 2].map(|i| a[i][0] * v[0] + a[i][1] * v[1] + a[i][2] * v[2])
+}
+
+fn invert(m: [[f64; 3]; 3]) -> Option<[[f64; 3]; 3]> {
+    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    if det.abs() < 1e-12 {
+        return None;
+    }
+    let c = |a: usize, b: usize, c: usize, d: usize| m[a][b] * m[c][d] - m[a][d] * m[c][b];
+    Some([
+        [c(1, 1, 2, 2) / det, -c(0, 1, 2, 2) / det, c(0, 1, 1, 2) / det],
+        [-c(1, 0, 2, 2) / det, c(0, 0, 2, 2) / det, -c(0, 0, 1, 2) / det],
+        [c(1, 0, 2, 1) / det, -c(0, 0, 2, 1) / det, c(0, 0, 1, 1) / det],
+    ])
+}
+
+/// Bradford chromatic adaptation from white `from` to white `to` (xy), in XYZ.
+fn bradford(from: [f64; 2], to: [f64; 2]) -> Option<[[f64; 3]; 3]> {
+    const B: [[f64; 3]; 3] = [[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]];
+    let xyz = |c: [f64; 2]| [c[0] / c[1], 1.0, (1.0 - c[0] - c[1]) / c[1]];
+    let (s, d) = (mul_vec(B, xyz(from)), mul_vec(B, xyz(to)));
+    let scale = [[d[0] / s[0], 0.0, 0.0], [0.0, d[1] / s[1], 0.0], [0.0, 0.0, d[2] / s[2]]];
+    Some(mul(invert(B)?, mul(scale, B)))
+}
+
 /// The transfer characteristic (the curve the signal was encoded with).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub enum Transfer {
     /// BT.709 / BT.601 / BT.2020 SDR camera curve (H.273 1, 6, 14, 15).
     Bt709,
@@ -112,7 +201,7 @@ pub struct ColorInfo {
 /// `media.colorMatrix`, and the matching `matrix` for sources that have one. Sources tagged
 /// SMPTE 240M or FCC also need `Some(Matrix::Bt601)` for parity: the reference maps those tags
 /// to BT.601, this engine uses their own coefficients.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
 pub struct ColorOverride {
     pub matrix: Option<Matrix>,
     pub range: Option<Range>,
@@ -344,6 +433,31 @@ mod tests {
         assert_eq!(c.matrix.coefficients(), Some((0.30, 0.11)));
         assert!(!c.guessed.matrix);
         assert_ne!(Matrix::Smpte240m.coefficients(), Matrix::Bt601.coefficients());
+    }
+
+    /// BT.709 → BT.2020 against ITU-R BT.2087's published matrix, and the round trip.
+    #[test]
+    fn primaries_conversion_matches_bt2087() {
+        let m = Primaries::Bt709.conversion_to(Primaries::Bt2020);
+        let want = [[0.6274, 0.3293, 0.0433], [0.0691, 0.9195, 0.0114], [0.0164, 0.0880, 0.8956]];
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!((m[i][j] - want[i][j]).abs() < 1e-4, "{m:?}");
+            }
+        }
+        let back = mul(Primaries::Bt2020.conversion_to(Primaries::Bt709), m);
+        for (i, row) in back.iter().enumerate() {
+            for (j, v) in row.iter().enumerate() {
+                assert!((v - if i == j { 1.0 } else { 0.0 }).abs() < 1e-9);
+            }
+        }
+        assert_eq!(Primaries::Unknown.conversion_to(Primaries::Bt709)[0], [1.0, 0.0, 0.0]);
+        // Rows sum to 1: white stays white (D65 to D65, and DCI white adapted to D65).
+        for p in [Primaries::Smpte170m, Primaries::Bt470bg, Primaries::DisplayP3, Primaries::DciP3, Primaries::Bt2020] {
+            for row in p.conversion_to(Primaries::Bt709) {
+                assert!((row.iter().sum::<f64>() - 1.0).abs() < 1e-6, "{p:?}");
+            }
+        }
     }
 
     #[test]

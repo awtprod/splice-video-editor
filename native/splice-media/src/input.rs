@@ -19,7 +19,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ffmpeg_next as ff;
@@ -48,11 +48,29 @@ struct Deadline {
     base: Instant,
     /// Nanoseconds since `base` after which FFmpeg is told to give up.
     at_ns: AtomicU64,
+    /// Set by an [`Interrupter`]: every blocking call gives up, and re-arming does not clear it.
+    abort: Arc<AtomicBool>,
 }
 
 impl Deadline {
     fn expired(&self) -> bool {
-        self.base.elapsed().as_nanos() as u64 > self.at_ns.load(Ordering::Relaxed)
+        self.abort.load(Ordering::Relaxed) || self.base.elapsed().as_nanos() as u64 > self.at_ns.load(Ordering::Relaxed)
+    }
+}
+
+/// Aborts the blocking FFmpeg calls of one decoder from another thread (through the same
+/// `AVIOInterruptCB` as the I/O deadline): the call in progress and every later one fail with
+/// [`crate::Error::TimedOut`]. For shutting a worker down while it is inside a read.
+#[derive(Clone, Debug, Default)]
+pub struct Interrupter(pub(crate) Arc<AtomicBool>);
+
+impl Interrupter {
+    pub fn abort(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
     }
 }
 
@@ -65,6 +83,10 @@ pub(crate) struct MediaInput {
 
 impl MediaInput {
     /// Starts the deadline for the next blocking operation.
+    pub fn interrupter(&self) -> Interrupter {
+        Interrupter(self.deadline.abort.clone())
+    }
+
     pub fn arm(&self) {
         let at = self.deadline.base.elapsed() + self.timeout;
         self.deadline.at_ns.store(at.as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
@@ -94,6 +116,21 @@ pub(crate) fn map_err(e: ff::Error) -> Error {
 
 /// Opens `path` for demuxing under `options`.
 pub(crate) fn open(path: &Path, options: &InputOptions) -> Result<MediaInput> {
+    open_with(path, options, &Interrupter::default())
+}
+
+/// As [`open`], abortable through `interrupt`.
+pub(crate) fn open_with(path: &Path, options: &InputOptions, interrupt: &Interrupter) -> Result<MediaInput> {
+    open_with_options(path, options, interrupt, &[])
+}
+
+/// As [`open_with`], with extra demuxer options (e.g. `ignore_editlist`).
+pub(crate) fn open_with_options(
+    path: &Path,
+    options: &InputOptions,
+    interrupt: &Interrupter,
+    extra: &[(&str, &str)],
+) -> Result<MediaInput> {
     crate::init();
     let text = path.to_str().ok_or_else(|| Error::Unsupported(format!("non-UTF-8 path {}", path.display())))?;
     let url = if options.extra_protocols.is_empty() || !text.contains("://") {
@@ -113,7 +150,10 @@ pub(crate) fn open(path: &Path, options: &InputOptions) -> Result<MediaInput> {
     }
     let mut dict = ff::Dictionary::new();
     dict.set("protocol_whitelist", &whitelist);
-    let deadline = Arc::new(Deadline { base: Instant::now(), at_ns: AtomicU64::new(0) });
+    for (k, v) in extra {
+        dict.set(k, v);
+    }
+    let deadline = Arc::new(Deadline { base: Instant::now(), at_ns: AtomicU64::new(0), abort: interrupt.0.clone() });
     let at = options.io_timeout.as_nanos().min(u64::MAX as u128) as u64;
     deadline.at_ns.store(at, Ordering::Relaxed);
     let cb = deadline.clone();
@@ -129,7 +169,7 @@ mod tests {
 
     #[test]
     fn deadline_expires() {
-        let d = Deadline { base: Instant::now(), at_ns: AtomicU64::new(0) };
+        let d = Deadline { base: Instant::now(), at_ns: AtomicU64::new(0), abort: Arc::default() };
         std::thread::sleep(Duration::from_millis(2));
         assert!(d.expired());
         d.at_ns.store(u64::MAX, Ordering::Relaxed);

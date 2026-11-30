@@ -14,6 +14,9 @@ ffmpeg-next.workspace = true
 ffmpeg-sys-next = { version = "9.1", default-features = false }
 log.workspace = true
 serde.workspace = true
+# Sample-rate conversion to the output device's rate (MIT OR Apache-2.0).
+rubato = { version = "5.1", default-features = false, features = ["fft_resampler"] }
+audioadapter-buffers = "5.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
