@@ -15,7 +15,11 @@ cp "$here"/{build.sh,sources.lock,README.md,action.yml,THIRD-PARTY-NOTICES.md} "
 cp "$here/THIRD-PARTY-NOTICES.md" "$out/"
 while read -r target name hash url; do
     [[ $target == all || $target == "$platform" ]] || continue
-    curl --fail --location --silent --show-error --retry 3 --max-time 180 -o "$src/$name" "$url"
+    if [[ -f "$here/$name" ]]; then
+        cp "$here/$name" "$src/$name"
+    else
+        curl --fail --location --silent --show-error --retry 3 --max-time 180 -o "$src/$name" "$url"
+    fi
     echo "$hash  $src/$name" | sha256sum -c -
 done < "$here/sources.lock"
 gpg --batch --dearmor -o release.gpg "$src/ffmpeg-devel.asc"
@@ -49,7 +53,7 @@ cmake -S zlib-1.4 -B zbuild -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION
 cmake --build zbuild --target zlibstatic
 cp zbuild/*z*.a "$deps/lib/libz.a"
 cp zlib-1.4/zlib.h zbuild/zconf.h "$deps/include/"
-cp zlib-1.4/README "$out/notices/zlib.txt"
+cp zlib-1.4/LICENSE "$out/notices/zlib.txt"
 meson setup dbuild dav1d-1.5.3 --prefix="$prefix" --libdir=lib --default-library=static --buildtype=release \
     -Denable_tools=false -Denable_tests=false
 ninja -C dbuild install
@@ -77,8 +81,9 @@ done
 if grep -E '^WARNING: (.*disabled|.*did not match)' configure-summary; then exit 1; fi
 make -j"$jobs"
 make install DESTDIR="$work/stage"
-cp -a "$work/stage/splice/." "$out/"
+cp -a "$work/stage/splice/"{include,lib} "$out/"
 if [[ $platform == windows ]]; then
+    cp -a "$work/stage/splice/bin" "$out/"
     mv "$out"/bin/*.lib "$out/lib/"
     export PATH="$out/bin:$PATH"
 else
