@@ -69,6 +69,7 @@ flags=(--prefix=/splice --enable-shared --disable-static --disable-programs --di
     --disable-autodetect --disable-network --disable-avdevice --disable-avfilter --disable-everything
     --enable-swscale --enable-swresample --enable-protocol=file
     --enable-demuxer=mov,mxf,mpegts,mpegps,matroska,avi,wav,aiff,flac,mp3,aac,ogg,image2,yuv4mpegpipe,image_png_pipe,image_jpeg_pipe,image_tiff_pipe,image_dpx_pipe,image_exr_pipe
+    --enable-bsf=extract_extradata
     --enable-parser=h264,hevc,av1,vp9,mpegvideo,mjpeg,png,dpx,prores,prores_raw,ffv1,dnxhd,aac,aac_latm,ac3,mpegaudio,flac,opus
     --enable-decoder="prores,prores_raw,dnxhd,h264,hevc,av1,libdav1d,vp9,mpeg2video,mjpeg,png,tiff,exr,dpx,rawvideo,ffv1,aac,aac_latm,mp3,mp3float,flac,alac,ac3,eac3,opus,$(pcm decoder)"
     --enable-encoder="prores_ks,dnxhd,png,tiff,dpx,exr,aac,h264_nvenc,hevc_nvenc,av1_nvenc,$(pcm encoder)"
