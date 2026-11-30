@@ -1,14 +1,12 @@
 //! The reference's limits, exactly at and one past each boundary: track numbers, marker counts,
 //! the 1 ms overlap tolerance, the link-alignment tolerance and the undo history length.
 
-use std::sync::Arc;
-
 use serde_json::{Value, json};
 use splice_model::edit::commit;
 use splice_model::edit::ops::{self, Ctx};
 use splice_model::edit::session::{Editor, HISTORY_LIMIT};
 use splice_model::migrate::{ImportOptions, import_reference};
-use splice_model::{Code, Project, Time, validate};
+use splice_model::{Code, Project, Time, ValidProject, validate};
 
 fn base() -> Value {
     json!({"name": "B", "width": 1920, "height": 1080, "fps": 25,
@@ -21,8 +19,8 @@ fn base() -> Value {
     ]})
 }
 
-fn open(v: &Value) -> Project {
-    import_reference(v, ImportOptions::default()).expect("valid").project
+fn open(v: &Value) -> ValidProject {
+    import_reference(v, ImportOptions::default()).and_then(|i| i.valid()).expect("valid")
 }
 
 fn ctx() -> Ctx<'static> {
@@ -60,7 +58,7 @@ fn marker_counts_stop_at_10000_and_1000() {
 fn the_overlap_tolerance_is_one_millisecond() {
     let before = open(&base());
     let place = |start: Time| {
-        let mut after = before.clone();
+        let mut after = before.to_project();
         let i = after.clips.position("c").expect("c");
         after.clips.make_mut(i).start = start;
         after.clips.make_mut(i).duration = Time::from_secs(1);
@@ -78,7 +76,7 @@ fn the_overlap_tolerance_is_one_millisecond() {
 fn linked_clips_stay_within_one_millisecond() {
     let before = open(&base());
     let nudge_sound = |by: Time| {
-        let mut after = before.clone();
+        let mut after = before.to_project();
         let i = after.clips.position("a").expect("a");
         let start = after.clips[i].start;
         after.clips.make_mut(i).start = start + by;
@@ -106,7 +104,7 @@ fn undo_keeps_fifty_steps() {
     }
     assert_eq!(undone, 50);
     while editor.redo() {}
-    assert!(Arc::ptr_eq(editor.project(), &top));
+    assert!(ValidProject::ptr_eq(editor.project(), &top));
 }
 
 /// The same tolerance seen from the other clip: moving the later clip back over the earlier one
@@ -115,7 +113,7 @@ fn undo_keeps_fifty_steps() {
 fn the_overlap_tolerance_holds_from_either_side() {
     let before = open(&base());
     let place = |start: Time| {
-        let mut after = before.clone();
+        let mut after = before.to_project();
         let i = after.clips.position("b").expect("b");
         after.clips.make_mut(i).start = start;
         commit(&before, after, ctx())

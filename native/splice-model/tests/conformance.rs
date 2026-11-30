@@ -56,7 +56,7 @@ use splice_model::edit::{Edge, Ids, commit};
 use splice_model::migrate::{ImportOptions, export_reference, import_reference};
 use splice_model::schema::{ClipKind, Project, SourceMarks, TrackRef, Transition};
 use splice_model::time::TICKS_PER_SECOND;
-use splice_model::{ClipId, Code, FrameRate, ModelError, Time};
+use splice_model::{ClipId, Code, FrameRate, ModelError, Time, ValidProject};
 
 fn traces_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("conformance").join("traces")
@@ -99,7 +99,13 @@ fn kind(v: &Value) -> ClipKind {
 }
 
 /// Run one traced operation in splice-model.
-fn run(op: &str, args: &Value, before: &Project, ctx: Ctx, ids: &mut Ids) -> Result<Option<Project>, ModelError> {
+fn run(
+    op: &str,
+    args: &Value,
+    before: &ValidProject,
+    ctx: Ctx,
+    ids: &mut Ids,
+) -> Result<Option<ValidProject>, ModelError> {
     let p = before;
     let id = |k: &str| args[k].as_str().unwrap_or("").to_owned();
     match op {
@@ -489,7 +495,9 @@ fn reference_traces_replay_identically() {
                 let project = record["project"].clone();
                 ref_fps = project["fps"].as_f64().unwrap_or(25.0);
                 REFERENCE_FPS.with(|f| f.set(ref_fps));
-                session = Some(Editor::new(migrate(&project)));
+                session = Some(Editor::new(
+                    ValidProject::check(migrate(&project)).expect("the reference's project is valid"),
+                ));
                 reference = Some(project);
                 continue;
             }
@@ -580,10 +588,12 @@ fn reference_traces_replay_identically() {
             // Continue from the reference's state (its ids), keeping splice-model's undo steps.
             match theirs {
                 Outcome::Accepted(after) => {
-                    editor.replace_current(*after);
+                    editor.replace_current(
+                        ValidProject::check(*after).unwrap_or_else(|e| panic!("{where_}: the reference's state: {e}")),
+                    );
                     reference = Some(outcome["accepted"].clone());
                 }
-                _ => editor.replace_current(before.as_ref().clone()),
+                _ => editor.replace_current(before.clone()),
             }
         }
     }
@@ -643,7 +653,7 @@ fn excuse(
     label: &str,
     ours: &Outcome,
     theirs: &Outcome,
-    before: &std::sync::Arc<Project>,
+    before: &ValidProject,
     before_value: &Value,
     args: &Value,
     editor: &Editor,
@@ -673,12 +683,12 @@ fn excuse(
         linking: editor.linked_selection,
         block: editor.edit_block.as_deref(),
     };
-    let rerun = |project: &Project| -> Outcome {
+    let rerun = |project: &ValidProject| -> Outcome {
         let mut ids = Ids::counter("rerun-");
         match ops::with_reference_rounding(|| run(op, args, project, ctx, &mut ids)) {
             Err(e) => Outcome::Refused(e.message),
             Ok(None) => Outcome::Unchanged,
-            Ok(Some(p)) => Outcome::Accepted(Box::new(p)),
+            Ok(Some(p)) => Outcome::Accepted(Box::new(p.into_project())),
         }
     };
     if agree(&rerun(before), theirs, before_value, 1.0).is_ok() {
@@ -689,7 +699,8 @@ fn excuse(
         });
     }
     if let Some(rate) = literal_rate(ref_fps) {
-        let lit_before = import(before_value, Some(rate)).project;
+        let lit_before = ValidProject::check(import(before_value, Some(rate)).project)
+            .expect("the reference's project is valid at its literal rate");
         let raw_time = outcome_state_time(outcome).unwrap_or_else(|| editor.time.as_secs_f64());
         let lit_ctx_time = splice_model::migrate::exact_from_reference(raw_time, ref_fps, rate);
         let ctx = Ctx { time: lit_ctx_time, ..ctx };
@@ -697,7 +708,7 @@ fn excuse(
         let lit_ours = match ops::with_reference_rounding(|| run(op, args, &lit_before, ctx, &mut ids)) {
             Err(e) => Outcome::Refused(e.message),
             Ok(None) => Outcome::Unchanged,
-            Ok(Some(p)) => Outcome::Accepted(Box::new(p)),
+            Ok(Some(p)) => Outcome::Accepted(Box::new(p.into_project())),
         };
         let (lit_theirs, _) = expected(outcome, Some(rate));
         // Two ticks (the literal rate's frames are not whole ticks), and the one microsecond by

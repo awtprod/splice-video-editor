@@ -1,18 +1,16 @@
 //! An editing session: the current project, the playhead, the selection, linked selection and
 //! the undo history (`Editor`'s state in `engine.js`).
 //!
-//! Undo keeps whole states, as the reference does: each is an `Arc<Project>` whose unchanged
+//! Undo keeps whole states, as the reference does: each is a [`ValidProject`] whose unchanged
 //! clips and media are shared with its neighbours, so fifty steps of a large timeline hold one
 //! copy of each clip. Undo then redo returns the identical state (the same `Arc`).
-
-use std::sync::Arc;
 
 use super::Ids;
 use super::ops::{Ctx, Outcome};
 use crate::error::Result;
 use crate::ids::ClipId;
-use crate::schema::Project;
 use crate::time::Time;
+use crate::valid::ValidProject;
 
 /// The reference keeps fifty undo steps.
 pub const HISTORY_LIMIT: usize = 50;
@@ -20,9 +18,9 @@ pub const HISTORY_LIMIT: usize = 50;
 /// An editing session.
 #[derive(Debug, Clone)]
 pub struct Editor {
-    project: Arc<Project>,
-    history: Vec<Arc<Project>>,
-    future: Vec<Arc<Project>>,
+    project: ValidProject,
+    history: Vec<ValidProject>,
+    future: Vec<ValidProject>,
     /// The playhead.
     pub time: Time,
     /// The selected clip.
@@ -37,9 +35,9 @@ pub struct Editor {
 
 impl Editor {
     /// A session on a project.
-    pub fn new(project: Project) -> Editor {
+    pub fn new(project: ValidProject) -> Editor {
         Editor {
-            project: Arc::new(project),
+            project,
             history: Vec::new(),
             future: Vec::new(),
             time: Time::ZERO,
@@ -50,7 +48,7 @@ impl Editor {
         }
     }
     /// The current project.
-    pub fn project(&self) -> &Arc<Project> {
+    pub fn project(&self) -> &ValidProject {
         &self.project
     }
     /// Undo steps available.
@@ -63,7 +61,7 @@ impl Editor {
     }
     /// Run an operation: `f` gets the project, the editor context and the id source. A new state
     /// becomes the current one and an undo step; returns whether anything changed.
-    pub fn apply(&mut self, f: impl FnOnce(&Project, Ctx, &mut Ids) -> Outcome) -> Result<bool> {
+    pub fn apply(&mut self, f: impl FnOnce(&ValidProject, Ctx, &mut Ids) -> Outcome) -> Result<bool> {
         let ctx = Ctx {
             time: self.time,
             selected: self.selected.as_deref(),
@@ -77,7 +75,7 @@ impl Editor {
             None => Ok(false),
             Some(next) => {
                 self.remember();
-                self.project = Arc::new(next);
+                self.project = next;
                 self.clamp_time();
                 Ok(true)
             }
@@ -98,8 +96,8 @@ impl Editor {
     }
     /// Put a project in place of the current one without an undo step (to follow a recorded
     /// trace, or to load a project into a running session).
-    pub fn replace_current(&mut self, project: Project) {
-        self.project = Arc::new(project);
+    pub fn replace_current(&mut self, project: ValidProject) {
+        self.project = project;
         self.clamp_time();
     }
     fn unblocked(&self) -> Result<()> {
@@ -111,7 +109,7 @@ impl Editor {
     /// Add an undo step for `previous` without changing the current project (to follow a
     /// recorded trace where the reference made an undo step and splice-model, on purpose, did not).
     #[doc(hidden)]
-    pub fn push_history(&mut self, previous: Arc<Project>) {
+    pub fn push_history(&mut self, previous: ValidProject) {
         self.history.push(previous);
         if self.history.len() > HISTORY_LIMIT {
             self.history.remove(0);

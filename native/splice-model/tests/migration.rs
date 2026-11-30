@@ -252,3 +252,23 @@ fn rich_sequence_markers_and_clip_markers() {
         "This project file has an invalid clip."
     );
 }
+
+/// Only a validated project can be edited: `ValidProject::check` runs the full validation, so a
+/// project changed through its public fields (here two clips given one id, and a picture moved
+/// off the frame grid) has to pass it again.
+#[test]
+fn a_valid_project_is_checked_in_full() {
+    let imported = import_reference(&project(25.0), ImportOptions::default()).expect("valid");
+    let valid = imported.clone().valid().expect("valid");
+    assert_eq!(*valid, imported.project);
+    let mut twin = valid.to_project();
+    let id = twin.clips[0].id.clone();
+    twin.clips.make_mut(1).id = id;
+    assert_eq!(splice_model::ValidProject::check(twin).unwrap_err().code, Code::DuplicateClipId);
+    let mut off = valid.to_project();
+    let i = off.clips.iter().position(|c| c.kind == splice_model::schema::ClipKind::Video).expect("a picture");
+    off.clips.make_mut(i).start = Time::from_micros_approx(1_234);
+    assert_eq!(splice_model::ValidProject::check(off).unwrap_err().code, Code::OffGrid);
+    // The original is untouched.
+    assert!(splice_model::ValidProject::check(valid.to_project()).is_ok());
+}

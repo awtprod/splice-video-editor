@@ -26,6 +26,7 @@ use crate::error::{Code, Result, fail};
 use crate::ids::ClipId;
 use crate::schema::{Clip, ClipKind, Lane, Project, TrackRef, Transition};
 use crate::time::Time;
+use crate::valid::ValidProject;
 
 /// `.001` s, the reference's overlap tolerance.
 pub const OVERLAP_EPS: Time = Time::MILLISECOND;
@@ -159,7 +160,7 @@ fn validate_delta(before: &Project, after: &Project, delta: &Delta) -> Result<()
 }
 
 /// Check and finish an edit: `Ok(Some(next))` when it lands, `Ok(None)` when it changes nothing.
-pub fn commit(before: &Project, mut after: Project, ctx: super::ops::Ctx) -> Result<Option<Project>> {
+pub fn commit(before: &ValidProject, mut after: Project, ctx: super::ops::Ctx) -> Result<Option<ValidProject>> {
     super::ops::ensure_unblocked(&ctx)?;
     let linking = ctx.linking;
     after.clips.for_each_mut_unshared(&before.clips, |clip| {
@@ -192,7 +193,7 @@ pub fn commit(before: &Project, mut after: Project, ctx: super::ops::Ctx) -> Res
         return Ok(None);
     }
     after.duration = Some(after.timeline_end());
-    Ok(Some(after))
+    Ok(Some(ValidProject::checked_edit(after)))
 }
 
 fn locked_refusal<T>(clip: &Clip) -> Result<T> {

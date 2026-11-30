@@ -196,14 +196,14 @@ fn run_sequence(start: usize, steps: &[Step]) -> Result<(), String> {
     let projects = start_projects();
     let project = projects[start % projects.len()].clone();
     check(&project).map_err(|e| format!("start: {e}"))?;
-    let mut editor = Editor::new(project);
+    let mut editor = Editor::new(splice_model::ValidProject::check(project).map_err(|e| format!("start: {e}"))?);
     for (n, s) in steps.iter().enumerate() {
         if !apply(&mut editor, s) {
             continue;
         }
         let now = editor.project().clone();
         check(&now).map_err(|e| format!("after step {n} {s:?}: {e}"))?;
-        if !(editor.undo() && editor.redo() && std::sync::Arc::ptr_eq(editor.project(), &now)) {
+        if !(editor.undo() && editor.redo() && splice_model::ValidProject::ptr_eq(editor.project(), &now)) {
             return Err(format!("after step {n} {s:?}: undo then redo did not return the identical state"));
         }
     }

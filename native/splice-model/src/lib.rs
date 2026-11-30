@@ -23,9 +23,11 @@ pub mod migrate;
 pub mod schema;
 pub mod time;
 pub mod timecode;
+pub mod valid;
 pub mod validate;
 
 pub use error::{Code, ModelError, Result};
 pub use ids::{ClipId, LinkGroupId, MarkerId, MediaId};
 pub use schema::Project;
 pub use time::{FrameRate, Time};
+pub use valid::ValidProject;

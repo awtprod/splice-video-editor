@@ -15,7 +15,7 @@
 use std::time::Instant;
 
 use serde_json::{Value, json};
-use splice_model::Project;
+use splice_model::ValidProject;
 use splice_model::edit::Edge;
 use splice_model::edit::Ids;
 use splice_model::edit::ops::{self, ClipPatch, Ctx};
@@ -76,7 +76,7 @@ fn median<R>(reps: usize, mut f: impl FnMut() -> R) -> (f64, R) {
     (times[times.len() / 2], last.expect("ran"))
 }
 
-fn timings(p: &Project) -> Vec<(&'static str, f64)> {
+fn timings(p: &ValidProject) -> Vec<(&'static str, f64)> {
     let n = p.clips.len();
     let mid = p.clips[n / 2].clone();
     // A cut in the middle (a clip with a neighbour right after it) for the roll.
@@ -92,7 +92,7 @@ fn timings(p: &Project) -> Vec<(&'static str, f64)> {
     let mut ids = Ids::default();
     let reps = 21;
     let mut out = Vec::new();
-    let mut run = |label: &'static str, r: (f64, splice_model::Result<Option<Project>>)| {
+    let mut run = |label: &'static str, r: (f64, splice_model::Result<Option<ValidProject>>)| {
         assert!(matches!(r.1, Ok(Some(_))), "{label} on {n} clips: {:?}", r.1.map(|o| o.is_some()));
         out.push((label, r.0));
     };
@@ -116,7 +116,8 @@ fn local_edits_stay_fast_at_scale() {
     let sizes: &[(usize, i64)] =
         if cfg!(debug_assertions) { &[(1_000, 8)] } else { &[(1_000, 8), (10_000, 64), (20_000, 64)] };
     for &(n, tracks) in sizes {
-        let project = import_reference(&build(n, tracks), ImportOptions::default()).expect("valid").project;
+        let project =
+            import_reference(&build(n, tracks), ImportOptions::default()).and_then(|i| i.valid()).expect("valid");
         let results = timings(&project);
         let cells: Vec<String> = results.iter().map(|(_, ms)| format!("{ms:.3} ms")).collect();
         println!("| {} | {} |", project.clips.len(), cells.join(" | "));

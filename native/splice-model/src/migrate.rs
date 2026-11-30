@@ -92,6 +92,13 @@ pub struct Imported {
     pub report: MigrationReport,
 }
 
+impl Imported {
+    /// The project, validated in full, to edit ([`ValidProject::check`]).
+    pub fn valid(self) -> Result<crate::valid::ValidProject> {
+        crate::valid::ValidProject::check(self.project)
+    }
+}
+
 /// A float time from a reference project as migration reads it: the reference's own frame
 /// (`round(seconds × reference_fps)` with its stored float rate) when within
 /// [`TOLERANCE_FRAMES`] of one, else the nearest tick. For times a reference session produces
