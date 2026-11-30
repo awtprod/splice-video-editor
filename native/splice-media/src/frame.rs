@@ -269,6 +269,7 @@ impl CpuPicture {
     }
 }
 
+#[derive(Clone, Copy)]
 enum PlaneSrc<'a> {
     Av(&'a ff::frame::Video, usize),
     Owned(&'a [u8]),
@@ -286,6 +287,17 @@ pub struct PlaneRef<'a> {
 }
 
 impl<'a> PlaneRef<'a> {
+    /// Another reference to the same plane (for splitting a copy across threads).
+    pub fn clone_ref(&self) -> PlaneRef<'a> {
+        PlaneRef {
+            width: self.width,
+            height: self.height,
+            row_bytes: self.row_bytes,
+            stride: self.stride,
+            src: self.src,
+        }
+    }
+
     /// Row `y` (`row_bytes` bytes), or an empty slice past the last row.
     pub fn row(&self, y: u32) -> &'a [u8] {
         if y >= self.height {

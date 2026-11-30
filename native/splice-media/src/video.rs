@@ -54,6 +54,20 @@ impl HwPreference {
 /// Most frame threads one decoder gets by default.
 pub const DEFAULT_MAX_THREADS: usize = 8;
 
+/// How a software decoder uses its threads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub enum ThreadKind {
+    /// Slice threads for intra-only codecs that support them up to about 1080p (a seek costs
+    /// one picture), frame threads otherwise (more throughput at UHD).
+    #[default]
+    Auto,
+    /// One picture per thread: the most throughput, but a seek refills one picture per thread.
+    Frame,
+    /// Threads share each picture's slices (intra codecs): a picture comes out as soon as it
+    /// is decoded.
+    Slice,
+}
+
 /// Options for opening a video decoder.
 #[derive(Clone, Debug, Default)]
 pub struct VideoOptions {
@@ -68,6 +82,8 @@ pub struct VideoOptions {
     /// [`VideoOptions::threads_for`] (cores ÷ decoders, at least 1, at most
     /// [`DEFAULT_MAX_THREADS`]) until a shared decode pool exists.
     pub threads: Option<usize>,
+    /// Frame or slice threads (see [`ThreadKind`]).
+    pub thread_kind: ThreadKind,
     /// Per-source colour override (see [`ColorOverride`]).
     pub color: ColorOverride,
     /// How the file is opened (protocols, I/O deadline).
@@ -202,6 +218,7 @@ pub struct VideoDecoder {
     hw: Option<HwDevice>,
     hw_status: HwStatus,
     keep_hw_frames: bool,
+    thread_kind: ThreadKind,
     stream_format: bool,
     eof_sent: bool,
     finished: bool,
@@ -232,6 +249,7 @@ fn open_decoder(
     stream: usize,
     hw: Option<&HwDevice>,
     threads: usize,
+    kind: ThreadKind,
     extra_surfaces: u32,
 ) -> Result<ff::decoder::Video> {
     let st = input.stream(stream).ok_or(Error::NoVideo)?;
@@ -244,8 +262,26 @@ fn open_decoder(
     }
     // Hardware decoders run single-threaded: with frame threads, a flush after a seek can hand
     // back surfaces whose decode was abandoned ("Failed to sync surface" on Intel VAAPI).
+    //
+    // Intra-only codecs that can split a picture into slices (ProRes, DNxHR, ...) can use slice
+    // threads: every picture comes out as soon as it is decoded, so a seek or a step costs one
+    // picture. With frame threads a seek first refills one picture per thread.
+    let can_slice = ff::decoder::find(ctx.id())
+        .is_some_and(|c| c.capabilities().contains(ff::codec::capabilities::Capabilities::SLICE_THREADS));
+    let (w, h) = ffi::context_size(&ctx);
+    let slices = can_slice
+        && match kind {
+            // Up to about 1080p: there slice threads decode fast enough for 60 fps and a seek
+            // costs a quarter of what it does with frame threads (ProRes 422 HQ 1080p on 20
+            // threads: 6.8 vs 21 ms). Above it frame threads keep up where slices do not (UHD
+            // ProRes 422 HQ: 13 ms per picture with 8 frame threads, 23 with 8 slice threads),
+            // and reverse play decodes chunks so it does not seek per frame.
+            ThreadKind::Auto => ffi::codec_intra_only(ctx.id()) && (w as u64 * h as u64) <= 2048 * 1152,
+            ThreadKind::Slice => true,
+            ThreadKind::Frame => false,
+        };
     ctx.set_threading(ff::codec::threading::Config {
-        kind: ff::codec::threading::Type::Frame,
+        kind: if slices { ff::codec::threading::Type::Slice } else { ff::codec::threading::Type::Frame },
         count: if hw.is_some() { 1 } else { threads.max(1) },
     });
     // Packet timestamps are in the stream time base. FFmpeg 8.1 decoders drop frame timestamps
@@ -267,7 +303,7 @@ struct Probe {
 fn probe_first_picture(path: &Path, stream: usize, options: &InputOptions) -> Result<Option<Probe>> {
     const MAX_PACKETS: usize = 2048;
     let mut input = crate::input::open(path, options)?;
-    let mut decoder = open_decoder(&input, stream, None, 1, 0)?;
+    let mut decoder = open_decoder(&input, stream, None, 1, ThreadKind::Frame, 0)?;
     let mut sent = 0;
     let mut eof = false;
     loop {
@@ -404,7 +440,8 @@ impl VideoDecoder {
         let mut chosen = None;
         for (api, device) in options.hw.candidates() {
             match HwDevice::open(api, device.as_deref()) {
-                Ok(dev) => match open_decoder(&input, stream, Some(&dev), threads, extra_surfaces) {
+                Ok(dev) => match open_decoder(&input, stream, Some(&dev), threads, options.thread_kind, extra_surfaces)
+                {
                     Ok(d) => {
                         attempts.push(format!("{api:?}: opened"));
                         chosen = Some((d, dev));
@@ -417,7 +454,7 @@ impl VideoDecoder {
         }
         let (decoder, hw) = match chosen {
             Some((d, dev)) => (d, Some(dev)),
-            None => (open_decoder(&input, stream, None, threads, 0)?, None),
+            None => (open_decoder(&input, stream, None, threads, options.thread_kind, 0)?, None),
         };
         let st = input.stream(stream).ok_or(Error::NoVideo)?;
         let tb = index.time_base;
@@ -477,6 +514,7 @@ impl VideoDecoder {
             hw,
             hw_status,
             keep_hw_frames: options.hardware_frames,
+            thread_kind: options.thread_kind,
             stream_format,
             eof_sent: false,
             finished: false,
@@ -703,7 +741,7 @@ impl VideoDecoder {
         if self.parked_hw.is_some() {
             return Ok(());
         }
-        let sw = open_decoder(&self.input, self.stream, None, self.threads, 0)?;
+        let sw = open_decoder(&self.input, self.stream, None, self.threads, self.thread_kind, 0)?;
         self.parked_hw = Some(std::mem::replace(&mut self.decoder, sw));
         Ok(())
     }

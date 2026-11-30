@@ -23,6 +23,9 @@ use crate::frame::VideoFrame;
 use crate::index::{FrameIndex, Numbering};
 use crate::video::VideoDecoder;
 
+/// Frames decoded per reverse step at least (intra-only media; long GOPs decode their GOP).
+const REVERSE_CHUNK: u64 = 12;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub enum Direction {
     Forward,
@@ -191,7 +194,10 @@ impl ReadAhead {
     /// frames behind `n` in the play direction, are dropped; frames ahead stay queued.
     pub fn take(&self, generation: u64, n: u64) -> Option<VideoFrame> {
         let mut s = self.lock();
-        take_locked(&mut s, generation, Some(n), None).0
+        let f = take_locked(&mut s, generation, Some(n), None).0;
+        // Room in the queue: the worker may be waiting for it.
+        self.shared.wake.notify_all();
+        f
     }
 
     /// Waits up to `timeout` for frame `n` of `generation`.
@@ -199,8 +205,10 @@ impl ReadAhead {
         let deadline = Instant::now() + timeout;
         let mut s = self.lock();
         loop {
-            if let (Some(f), _) = take_locked(&mut s, generation, Some(n), None) {
-                self.shared.wake.notify_all();
+            let taken = take_locked(&mut s, generation, Some(n), None).0;
+            // Taking or purging may have made room: the worker may be waiting for it.
+            self.shared.wake.notify_all();
+            if let Some(f) = taken {
                 return Some(f);
             }
             if s.generation != generation || s.request == Request::Idle && s.queue.is_empty() {
@@ -220,9 +228,7 @@ impl ReadAhead {
     pub fn take_due(&self, generation: u64, due: u64, direction: Direction) -> (Option<VideoFrame>, u64) {
         let mut s = self.lock();
         let r = take_locked(&mut s, generation, None, Some((due, direction)));
-        if r.0.is_some() {
-            self.shared.wake.notify_all();
-        }
+        self.shared.wake.notify_all();
         r
     }
 }
@@ -240,11 +246,13 @@ fn take_locked(
     exact: Option<u64>,
     due: Option<(u64, Direction)>,
 ) -> (Option<VideoFrame>, u64) {
-    // Drop frames of other generations (they can only be older).
+    // Drop frames of generations before the current one. (Not "other than the one asked
+    // for": a consumer asking with a stale generation must not throw away current frames.)
     let before = s.queue.len();
-    s.queue.retain(|(g, _)| *g == generation);
+    let current = s.generation;
+    s.queue.retain(|(g, _)| *g == current);
     s.stats.discarded += (before - s.queue.len()) as u64;
-    if generation != s.generation {
+    if generation != current {
         return (None, 0);
     }
     let direction = match s.request {
@@ -408,9 +416,16 @@ impl<D: Decoder> Worker<D> {
             }
             return None;
         }
+        // Reverse: decode forward from a keyframe at least REVERSE_CHUNK frames back, caching
+        // every frame; the frames before n are then served from the cache as reverse play
+        // reaches them. For long GOPs that is the GOP; for intra-only media it turns one seek
+        // per frame into one per chunk.
+        let start = if direction == Direction::Reverse {
+            gop_start(&self.index, n.saturating_sub(REVERSE_CHUNK - 1)).min(start)
+        } else {
+            start
+        };
         if direction == Direction::Reverse && start < n {
-            // Decode the GOP up to n, caching it; the frames before n are then served from the
-            // cache as reverse play reaches them.
             let mut f = self.seek(start)?;
             while f.frame_number < n {
                 if cancelled() {
@@ -428,8 +443,10 @@ fn run<D: Decoder>(dec: D, source: SourceId, cache: Arc<FrameCache>, shared: Arc
     let index = dec.index().clone();
     let count = index.len() as u64;
     let mut w = Worker { dec, source, cache, index, next: None, shared: shared.clone() };
+    // The last chunk start prefetched for, so a prefetch is not repeated.
+    let mut prefetched: Option<(u64, u64)> = None;
     loop {
-        let (generation, request, n) = {
+        let (generation, request, n, prefetch) = {
             let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if s.stop {
@@ -437,12 +454,35 @@ fn run<D: Decoder>(dec: D, source: SourceId, cache: Arc<FrameCache>, shared: Arc
                 }
                 let full = s.queue.len() >= s.depth;
                 if s.request != Request::Idle && !full {
-                    break;
+                    break (s.generation, s.request, s.cursor, None);
+                }
+                // Reverse play with a full queue: decode the chunk the queue will need next
+                // into the cache now, instead of when the consumer gets there.
+                // The target is the highest frame not cached yet among the next `depth` the
+                // queue will want: decoding its chunk caches everything from the chunk start up
+                // to it, so no frame in between is left for a second decode.
+                if let Request::Play { direction: Direction::Reverse, step } = s.request {
+                    let wanted = (0..s.depth as u64)
+                        .map(|k| s.cursor.checked_sub(k * step))
+                        .take_while(Option::is_some)
+                        .flatten()
+                        .find(|&m| !w.cache.contains(w.source, m));
+                    if let Some(m) = wanted {
+                        let key = (s.generation, m);
+                        if prefetched != Some(key) {
+                            prefetched = Some(key);
+                            break (s.generation, s.request, s.cursor, Some(m));
+                        }
+                    }
                 }
                 s = shared.wake.wait(s).unwrap_or_else(|e| e.into_inner());
             }
-            (s.generation, s.request, s.cursor)
         };
+        if let Some(ahead) = prefetch {
+            let cancelled = || shared.state.lock().map(|s| s.generation != generation || s.stop).unwrap_or(true);
+            let _ = w.produce(ahead, Direction::Reverse, &cancelled);
+            continue;
+        }
         let direction = match request {
             Request::Play { direction, .. } => direction,
             _ => Direction::Forward,

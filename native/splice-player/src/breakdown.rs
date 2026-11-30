@@ -17,7 +17,15 @@ use crate::Args;
 use crate::stats::{load_average, summarize};
 
 pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
-    let mut dec = VideoDecoder::open(&args.file, &VideoOptions { hw: args.hw.clone(), ..Default::default() })?;
+    let mut dec = VideoDecoder::open(
+        &args.file,
+        &VideoOptions {
+            hw: args.hw.clone(),
+            threads: args.threads,
+            thread_kind: args.thread_kind,
+            ..Default::default()
+        },
+    )?;
     let n = args.frames.as_deref().map(|s| s.parse::<usize>()).transpose()?.unwrap_or(48);
     let mut frames = Vec::new();
     let decode_started = Instant::now();

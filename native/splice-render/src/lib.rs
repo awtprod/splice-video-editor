@@ -21,12 +21,14 @@ pub mod dmabuf;
 mod gpu;
 mod present;
 pub mod text;
+mod timer;
 pub mod upload;
 
 pub use composite::{Affine, Blend, ComposeSettings, Compositor, Layer, OutputMode, Rect};
 pub use convert::{ConvertSettings, ConvertTimings, Converter, Linearize, MAX_PIXELS, Output, read_texture};
 pub use gpu::{AdapterSummary, Gpu, GpuOptions};
 pub use present::{PresentStats, Presenter};
+pub use timer::GpuTimer;
 pub use upload::{GpuFrame, UploadCounters, UploadTimings, Uploader};
 
 pub use wgpu;

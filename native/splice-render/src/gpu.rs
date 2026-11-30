@@ -12,6 +12,8 @@ pub struct GpuOptions {
     pub software: bool,
     /// Ask for DMA-BUF import support (Linux, Vulkan) when the adapter has it.
     pub want_dmabuf: bool,
+    /// Ask for GPU timestamps (benchmarks, [`crate::GpuTimer`]) when the adapter has them.
+    pub timestamps: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -83,6 +85,10 @@ impl Gpu {
         let dmabuf = adapter.features().contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
         if options.want_dmabuf && dmabuf {
             features |= wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+        }
+        let timestamps = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        if options.timestamps && adapter.features().contains(timestamps) {
+            features |= timestamps;
         }
         let limits = wgpu::Limits::default().using_resolution(adapter.limits());
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {

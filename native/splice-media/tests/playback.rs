@@ -141,7 +141,9 @@ fn shuttle_seek_and_pause_never_hand_out_stale_or_out_of_order_frames() {
                 Direction::Forward => start + k * step,
                 Direction::Reverse => start - k * step,
             };
-            let f = ra.wait(g, n, WAIT).unwrap_or_else(|| panic!("{dir_:?}×{step} frame {n}: {:?}", ra.last_error()));
+            let f = ra.wait(g, n, WAIT).unwrap_or_else(|| {
+                panic!("{dir_:?}×{step} frame {n}: {:?} {:?} queued {}", ra.last_error(), ra.stats(), ra.queued())
+            });
             exact(&f, n, &format!("{dir_:?}×{step}"));
             if let Some(l) = last {
                 assert!(if dir_ == Direction::Forward { n > l } else { n < l }, "in play direction");

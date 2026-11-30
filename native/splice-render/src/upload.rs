@@ -244,6 +244,8 @@ pub struct Uploader {
     next: usize,
     textures: Arc<Mutex<TexturePool>>,
     counters: UploadCounters,
+    /// Threads that copy a large frame into the staging buffer.
+    pub copy_threads: usize,
     pub last: UploadTimings,
 }
 
@@ -252,6 +254,21 @@ impl Default for Uploader {
         Self::new()
     }
 }
+
+/// A band of rows to copy: plane, first and last row, staging pitch, row bytes, destination.
+type Band<'a> = (splice_media::PlaneRef<'a>, usize, usize, usize, usize, wgpu::WriteOnly<'a, [u8]>);
+
+/// A band handed to a copy thread.
+struct SendBand<'a>(Band<'a>);
+
+// SAFETY: a `WriteOnly<'a, [u8]>` is a unique, write-only view of a range of mapped memory, the
+// write-only counterpart of `&'a mut [u8]` (which is `Send`, since `u8` is). wgpu-types implements
+// `Send` only for sized `T` (`unsafe impl<T: Send> Send for WriteOnly<'_, T>` carries the implicit
+// `Sized` bound), which leaves slices out; nothing about a slice makes it thread-bound. The bands
+// are carved from one mapped range with `split_at`, so they never overlap; nothing else touches
+// the mapping until every copy thread has been joined (`std::thread::scope`), and only then is
+// the buffer unmapped. `PlaneRef` is `Send` itself (it borrows a `Sync` decoded frame).
+unsafe impl Send for SendBand<'_> {}
 
 struct PlanePlan {
     format: wgpu::TextureFormat,
@@ -271,6 +288,7 @@ impl Uploader {
             next: 0,
             textures: Arc::default(),
             counters: UploadCounters::default(),
+            copy_threads: std::thread::available_parallelism().map_or(2, |n| (n.get() / 4).clamp(1, 4)),
             last: UploadTimings::default(),
         }
     }
@@ -399,17 +417,58 @@ impl Uploader {
                 .map_err(|e| Error::Map(format!("staging buffer not mapped: {e:?}")))?;
             // wgpu hands mapped memory out write-only (it may be write-combined): rows are
             // copied straight from the decoder's buffer into their place in the staging buffer.
-            let mut dst = view.slice(..);
+            // Large frames are copied in row bands on a few threads (one memcpy-bound core
+            // does about 8 GB/s here; a UHD 4:2:2 10-bit frame is 33 MB).
+            let mut rest = view.slice(..);
+            let mut bands = Vec::new();
+            let threads = if total >= 4 << 20 { self.copy_threads } else { 1 };
+            let mut at = 0usize;
             for (i, pp) in plan.iter().enumerate() {
                 let p = picture.plane(i).ok_or(Error::Unsupported("missing plane".into()))?;
-                for y in 0..pp.height as usize {
-                    let row = p.row(y as u32);
-                    if row.len() != pp.row_bytes {
-                        return Err(Error::Unsupported("plane row shorter than its size".into()));
-                    }
-                    let at = pp.offset + y * pp.pitch;
-                    dst.slice(at..at + pp.row_bytes).copy_from_slice(row);
+                // Skip to the plane (planes are laid out back to back).
+                let (_, tail) = rest.split_at(pp.offset - at);
+                rest = tail;
+                let rows = pp.height as usize;
+                let per = rows.div_ceil(threads);
+                let mut y0 = 0;
+                while y0 < rows {
+                    let y1 = (y0 + per).min(rows);
+                    let (band, tail) = rest.split_at((y1 - y0) * pp.pitch);
+                    rest = tail;
+                    bands.push((p.clone_ref(), y0, y1, pp.pitch, pp.row_bytes, band));
+                    y0 = y1;
                 }
+                at = pp.offset + rows * pp.pitch;
+            }
+            let copy = |(p, y0, y1, pitch, row_bytes, mut band): Band<'_>| -> bool {
+                for y in y0..y1 {
+                    let row = p.row(y as u32);
+                    if row.len() != row_bytes {
+                        return false;
+                    }
+                    let at = (y - y0) * pitch;
+                    band.slice(at..at + row_bytes).copy_from_slice(row);
+                }
+                true
+            };
+            let ok = if threads <= 1 {
+                bands.into_iter().all(copy)
+            } else {
+                // Deal the bands out round-robin: each thread gets a share of every plane.
+                let mut per_thread: Vec<Vec<SendBand<'_>>> = (0..threads).map(|_| Vec::new()).collect();
+                for (k, b) in bands.into_iter().enumerate() {
+                    per_thread[k % threads].push(SendBand(b));
+                }
+                std::thread::scope(|sc| {
+                    let handles: Vec<_> = per_thread
+                        .into_iter()
+                        .map(|work| sc.spawn(move || work.into_iter().all(|b| copy(b.0))))
+                        .collect();
+                    handles.into_iter().all(|h| h.join().unwrap_or(false))
+                })
+            };
+            if !ok {
+                return Err(Error::Unsupported("plane row shorter than its size".into()));
             }
         }
         let copy_ms = copy_started.elapsed().as_secs_f64() * 1e3;

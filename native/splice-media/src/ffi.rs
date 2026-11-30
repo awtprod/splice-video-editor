@@ -597,6 +597,13 @@ pub(crate) fn codec_intra_only(id: ff::codec::Id) -> bool {
     unsafe { sys::avcodec_descriptor_get(raw).as_ref() }.is_some_and(|d| d.props & PROP_INTRA_ONLY != 0)
 }
 
+/// The coded picture size an unopened decoder context was given by its stream parameters.
+pub(crate) fn context_size(ctx: &ff::codec::Context) -> (u32, u32) {
+    // SAFETY: `ctx` owns a valid AVCodecContext; width and height are plain integer fields.
+    let (w, h) = unsafe { ((*ctx.as_ptr()).width, (*ctx.as_ptr()).height) };
+    (w.max(0) as u32, h.max(0) as u32)
+}
+
 /// The container's start time in AV_TIME_BASE units, if it has one.
 pub(crate) fn input_start_time(input: &ff::format::context::Input) -> Option<i64> {
     // SAFETY: `input` owns an open AVFormatContext; start_time is a plain integer field.
