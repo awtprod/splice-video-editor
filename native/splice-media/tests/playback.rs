@@ -338,7 +338,9 @@ fn an_interrupted_decoder_fails_fast_and_is_not_reused() {
     let fresh = pool.checkout(&file).unwrap();
     assert!(!fresh.interrupter().is_aborted(), "a fresh decoder, not the aborted one");
     assert_eq!(pool.stats().reuses, 0);
+    // Closed before the files are removed (Windows cannot delete an open file).
     drop(fresh);
+    drop(pool);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -356,10 +358,15 @@ fn the_pool_notices_a_replaced_file() {
     assert_eq!(first.info().frame_count, 70);
     let old_source = first.source_id().unwrap();
     drop(first); // idle now, with the 70-frame index kept for reuse
-    // Replaced by rename (a new inode) …
-    let tmp = dir.join("tmp.mp4");
-    std::fs::copy(&b, &tmp).unwrap();
-    std::fs::rename(&tmp, &clip).unwrap();
+    // Replaced by rename (a new inode) … (Windows cannot rename over a file a decoder holds
+    // open: it is rewritten in place there, a different size and modification time.)
+    if cfg!(windows) {
+        std::fs::write(&clip, std::fs::read(&b).unwrap()).unwrap();
+    } else {
+        let tmp = dir.join("tmp.mp4");
+        std::fs::copy(&b, &tmp).unwrap();
+        std::fs::rename(&tmp, &clip).unwrap();
+    }
     let mut second = pool.checkout(&clip).unwrap();
     assert_eq!(second.info().frame_count, 59, "a fresh open of the new version");
     assert_ne!(second.source_id().unwrap(), old_source, "a different frame-cache key");
@@ -372,5 +379,7 @@ fn the_pool_notices_a_replaced_file() {
     assert_eq!(pool.indexes(), 0, "clear_idle forgets indexes too");
     std::fs::write(&clip, std::fs::read(&b).unwrap()).unwrap();
     assert_eq!(pool.checkout(&clip).unwrap().info().frame_count, 59);
+    // Closed before the files are removed (Windows cannot delete an open file).
+    drop(pool);
     std::fs::remove_dir_all(&dir).unwrap();
 }

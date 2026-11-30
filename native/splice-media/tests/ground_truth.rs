@@ -140,6 +140,8 @@ fn mpeg2_program_stream_with_b_pictures() {
     for k in [69u64, 14, 24, 0, 37] {
         assert!(bytes(&second.seek_frame(k).unwrap()) == truth[k as usize], "cached index: seek {k}");
     }
+    // Closed before the files are removed (Windows cannot delete an open file).
+    drop((first, second));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

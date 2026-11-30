@@ -418,6 +418,8 @@ fn a_two_entry_audio_edit_list_is_applied_to_the_sample() {
     r.read(&mut v).unwrap();
     let loud: Vec<usize> = v.iter().enumerate().filter(|(_, s)| s.abs() > 0.01).map(|(i, _)| i).collect();
     assert_eq!(loud, vec![36123], "exactly one impulse, where the edit list puts it");
+    // Closed before the files are removed (Windows cannot delete an open file).
+    drop(r);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -456,6 +458,8 @@ fn a_two_entry_video_edit_list_shows_the_edited_frames() {
         let scale = (1u32 << (f.layout.components[0].depth - 8)) as f64;
         assert_eq!(tm::read_index(|x, y| f.sample(0, x, y) as f64 / scale), expected[k as usize], "seek {k}");
     }
+    // Closed before the files are removed (Windows cannot delete an open file).
+    drop(dec);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
