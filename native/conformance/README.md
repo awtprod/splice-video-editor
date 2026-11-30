@@ -34,7 +34,14 @@ Two profiles:
   transitions, and an operation mix weighted towards trims to the source end, splits at a clip's
   end and trim mode.
 
-The corpus is 19 files, 22,311 records, about 1.9 MB.
+The recorder's corpus is 19 files, 22,311 records, about 1.9 MB.
+
+`independent-*.jsonl.gz` (12 files, 6,924 records, 0.6 MB) is a corpus an independent reviewer
+recorded from the same reference with their own edge-weighted generator (not in this repository),
+committed whole and unchanged except for the file-name prefix: 59.94 DF, literal 23.976 and 29.97,
+24, 29.97 DF and 50, scripted and fuzzed. It exercises cases the recorder's seeds do not (a ripple
+trim that moves no edge, a linked pair with a reversed picture). The replay reads both: 31 files,
+29,235 records.
 
 Each file is gzipped JSON lines. A sequence starts with `{"seq", "project"}`; each operation is
 `{"seq", "step", "op", "args", "state": {"time", "selected", "linked", "block"}, "outcome"}` with
@@ -114,15 +121,21 @@ The test prints three tables:
 
 | Reason | Records |
 |---|---:|
-| literal rate (source coordinates 1 ppm apart, timeline exact) | 901 |
-| rounding past the source (trims the source limit stopped) | 68 |
-| source allowance (the reference's 10 ms past the source) | 22 |
-| float noise | 14 |
+| literal rate (source coordinates 1 ppm apart, timeline exact) | 1,319 |
+| rounding past the source (trims the source limit stopped) | 103 |
+| source allowance (the reference's 10 ms past the source) | 44 |
+| float noise | 19 |
 | minimum length | 4 |
-| listed record (three records, each listed with the exact outcome it allows) | 3 |
-| float tie at an exact boundary | 2 |
-| half-frame speed tie | 2 |
+| reversed partner | 4 |
+| float tie at an exact boundary | 3 |
+| half-frame speed tie | 3 |
+| ripple of an unmoved edge | 2 |
+| sub-tick keyframe time | 1 |
 | nullClip | 1 |
+
+Every other record (27,732 of 29,235) matches exactly. There are no individually listed records:
+every excused record meets a named rule whose reason is written beside it in
+`tests/conformance.rs` and in `splice-model/README.md`.
 
 Environment variables:
 

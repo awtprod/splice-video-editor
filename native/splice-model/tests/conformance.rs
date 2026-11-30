@@ -52,7 +52,14 @@
 //! - **float tie at an exact boundary**: a cut exactly at a fade's end (the reference bakes the
 //!   same fade into keyframes), a playhead exactly on a clip's edge (each puts a clip marker on a
 //!   different clip).
-//! - **listed record**: `LISTED_RECORDS`, each with the exact outcome it allows.
+//! - **ripple of an unmoved edge**: a ripple trim whose clamped shift moves no edge; the
+//!   reference still ripples by it, snapping off-grid sound onto the grid; splice-model makes no
+//!   change.
+//! - **reversed partner**: an end trim of a reversed clip linked to a forward one; both refuse,
+//!   the reference for the source, splice-model (whose inward rounding passes that check) for
+//!   alignment.
+//! - **sub-tick keyframe time**: a key time that is not a whole tick; a value resampled next to
+//!   it differs by at most the slope times a tick.
 //!
 //! The gate tests itself: every passing record is corrupted (renamed, a wrong code, an unlisted
 //! snap, a corruption next to its reason) and judged again, and every corruption must fail.
@@ -590,13 +597,14 @@ const REASONS: &[&str] = &[
     "half-frame speed tie",
     "literal rate",
     "float tie at an exact boundary",
-    "listed record",
+    "ripple of an unmoved edge",
+    "reversed partner",
+    "sub-tick keyframe time",
 ];
 
 /// One recorded operation and what the replay knows about it. Re-runs are computed once.
 struct Record<'a> {
     op: &'a str,
-    step: u64,
     label: String,
     seq: &'a str,
     args: &'a Value,
@@ -656,11 +664,6 @@ fn past_source(p: &Project, id: &str) -> Option<Time> {
     let media = c.media_id.as_deref().and_then(|m| p.media_by_id(m))?;
     let used = c.duration.mul_f64(c.speed()).ok()?;
     Some((c.source_in + used - media.duration).max(Time::ZERO - c.source_in))
-}
-
-/// The ids of the clips that differ between two states.
-fn changed_clips(before: &Project, after: &Project, known: &HashSet<String>) -> HashSet<String> {
-    project_diffs(before, after, known).iter().filter_map(|d| d.clip_field().map(|(c, _)| c.to_owned())).collect()
 }
 
 /// Whether the reference's raw after-state differs from its raw before-state only by float noise
@@ -750,7 +753,7 @@ fn judge(r: &Record, ours: &Outcome) -> Result<Option<&'static str>, String> {
     }
     Err(match diffs {
         Some(mut d) => {
-            d.truncate(6);
+            d.truncate(std::env::var("SPLICE_DIFFS").ok().and_then(|n| n.parse().ok()).unwrap_or(6));
             format!("projects differ:\n      {}", d.iter().map(Diff::to_string).collect::<Vec<_>>().join("\n      "))
         }
         None => format!("reference {}, splice-model {}", describe(&r.theirs), describe(ours)),
@@ -841,7 +844,9 @@ fn excused(r: &Record, ours: &Outcome, diffs: Option<&[Diff]>, reason: &str) -> 
                         _ => false,
                     }
                 });
-                ok && shifts.windows(2).all(|w| near(w[0].0, w[1].0) && near(w[0].1, w[1].1))
+                // Each side snaps an off-grid (synced sound) clip onto the grid itself, so shifts may
+                // differ clip to clip; the difference between the two sides is one amount.
+                ok && shifts.windows(2).all(|w| near(w[0].1 - w[0].0, w[1].1 - w[1].0))
             };
             // The reference reads past the source, or clamps a start trim's In at 0 (reading
             // before the source by shifting the picture against it).
@@ -941,8 +946,11 @@ fn excused(r: &Record, ours: &Outcome, diffs: Option<&[Diff]>, reason: &str) -> 
                 let already = |id: &str| past_source(r.before, id).is_some_and(|t| t > Time::ZERO && t <= allowance);
                 // The clips the operation names, or (Ctrl+D names none) those it changed.
                 let mut touched = r.touched();
+                // (the clips whose transition it set)
                 if let Outcome::Accepted(mine) = ours {
-                    touched.extend(changed_clips(r.before, mine, &r.known));
+                    touched.extend(project_diffs(r.before, mine, &r.known).iter().filter_map(|d| {
+                        d.clip_field().filter(|(_, f)| f.starts_with("transition")).map(|(c, _)| c.to_owned())
+                    }));
                 }
                 return touched.iter().any(|id| already(id))
                     && match ours {
@@ -965,8 +973,40 @@ fn excused(r: &Record, ours: &Outcome, diffs: Option<&[Diff]>, reason: &str) -> 
                         _ => false,
                     };
             }
-            let Outcome::Refused(_, Some(code)) = ours else { return false };
-            if !matches!(*code, "edit.beyond-source" | "edit.minimum-length") {
+            // A speed change: the reference keeps the rounded length, reading up to 10 ms past the
+            // source; splice-model takes a frame less and stays inside. Only the clip's (and its
+            // partners') lengths differ, by that frame.
+            if let (Outcome::Accepted(mine), Outcome::Accepted(theirs)) = (ours, &r.theirs) {
+                let touched = r.touched();
+                return r.op == "setClipSpeed"
+                    && touched
+                        .iter()
+                        .any(|id| past_source(theirs, id).is_some_and(|t| t > Time::ZERO && t <= allowance))
+                    && touched
+                        .iter()
+                        .all(|id| past_source(mine, id) <= past_source(r.before, id).map(|t| t.max(Time::ZERO)))
+                    && diffs.is_some_and(|d| {
+                        !d.is_empty()
+                            && d.iter().all(|d| {
+                                (d.path == ".duration"
+                                    || d.clip_field().is_some_and(|(c, f)| touched.contains(c) && f == "duration"))
+                                    && d.numbers().is_some_and(|(x, y)| {
+                                        (y - x - rate.frame().as_secs_f64()).abs() <= TICK_SECONDS
+                                    })
+                            })
+                    });
+            }
+            // Our refusal names the source (or the minimum length) in its own words.
+            let Outcome::Refused(message, Some(code)) = ours else { return false };
+            let words = match *code {
+                "edit.beyond-source" => {
+                    message == "Linked clip cannot be trimmed beyond its source."
+                        || message == "Clip extends beyond available source footage."
+                }
+                "edit.minimum-length" => message == ops::MINIMUM_LENGTH,
+                _ => false,
+            };
+            if !words {
                 return false;
             }
             match &r.theirs {
@@ -1040,6 +1080,17 @@ fn excused(r: &Record, ours: &Outcome, diffs: Option<&[Diff]>, reason: &str) -> 
                 _ => return false,
             };
             let mine_value = canonical(export_reference(mine), &r.known);
+            // A fade baked at a cut exactly on its end (see the float tie) may come with it.
+            let baked = match &r.theirs {
+                Outcome::Accepted(theirs) => fade_baked_clips(mine, theirs, &diffs),
+                _ => HashSet::new(),
+            };
+            let diffs: Vec<Diff> = diffs
+                .into_iter()
+                .filter(|d| {
+                    !d.clip_field().is_some_and(|(c, f)| baked.contains(c) && (f == "fadeIn" || f == "keyframes"))
+                })
+                .collect();
             !diffs.is_empty()
                 && diffs.iter().all(|d| {
                     let Some((clip, field)) = d.clip_field() else { return false };
@@ -1065,22 +1116,10 @@ fn excused(r: &Record, ours: &Outcome, diffs: Option<&[Diff]>, reason: &str) -> 
             // A cut exactly at a fade's end: the reference's offset came out a hair short, so it
             // baked the fade into volume keyframes; splice-model keeps the fade. The same ramp.
             let fade_baked = || {
-                let clips: HashSet<&str> = diffs.iter().filter_map(|d| d.clip_field().map(|(c, _)| c)).collect();
-                clips.len() == 1
-                    && diffs.iter().all(|d| d.clip_field().is_some_and(|(_, f)| f == "fadeIn" || f == "keyframes"))
-                    && clips.iter().all(|id| {
-                        let (Some(a), Some(b)) = (mine.clip(id), theirs.clip(id)) else { return false };
-                        let Some(fade) = a.fade_in.filter(|f| *f > Time::ZERO) else { return false };
-                        let keys = b.keyframes.as_ref().and_then(|k| (k.len() == 1).then(|| k.get("volume")).flatten());
-                        a.keyframes.is_none()
-                            && b.fade_in.is_none_or(|f| f == Time::ZERO)
-                            && keys.is_some_and(|k| {
-                                k.len() == 2
-                                    && k[0].time == Time::ZERO
-                                    && k[0].value == 0.0
-                                    && (k[1].time - fade).abs() <= Time::TICK
-                                    && (k[1].value - a.volume.unwrap_or(100.0)).abs() < 1e-9
-                            })
+                let baked = fade_baked_clips(mine, theirs, diffs);
+                !baked.is_empty()
+                    && diffs.iter().all(|d| {
+                        d.clip_field().is_some_and(|(c, f)| baked.contains(c) && (f == "fadeIn" || f == "keyframes"))
                     })
             };
             // A clip marker at a playhead exactly on a clip's edge: whether that clip is under the
@@ -1107,36 +1146,116 @@ fn excused(r: &Record, ours: &Outcome, diffs: Option<&[Diff]>, reason: &str) -> 
             };
             fade_baked() || marker_at_cut()
         }
-        // Records the gate lists one by one (see `LISTED_RECORDS`).
-        "listed record" => LISTED_RECORDS.iter().any(|(seq, step, op, check)| {
-            r.seq == *seq && r.step == *step && r.op == *op && check(ours, &r.theirs, diffs)
-        }),
+        // A ripple trim whose shift moves no edge (the source stopped it less than half a frame
+        // out, so the trimmed clip's snapped length stays): the reference still ripples the
+        // following clips by that shift and snaps each, which moves only off-grid ones (synced
+        // sound) onto the frame grid, out of sync with their pictures; splice-model makes no change.
+        "ripple of an unmoved edge" => {
+            let (Outcome::Unchanged, Outcome::Accepted(theirs)) = (ours, &r.theirs) else { return false };
+            let touched = r.touched();
+            r.op == "trimEdge"
+                && r.args["ripple"].as_bool() == Some(true)
+                && same_outcome(r.reference_rerun(), &r.theirs, &r.known)
+                && {
+                    let d = project_diffs(r.before, theirs, &r.known);
+                    !d.is_empty()
+                        && d.iter().all(|d| {
+                            d.path == ".duration"
+                                || d.clip_field().is_some_and(|(c, f)| {
+                                    f == "start"
+                                        && !touched.contains(c)
+                                        && match (r.before.clip(c), theirs.clip(c)) {
+                                            (Some(b), Some(t)) => {
+                                                !rate.is_on_grid(b.start)
+                                                    && rate.is_on_grid(t.start)
+                                                    && (t.start - b.start).abs() < rate.frame()
+                                            }
+                                            _ => false,
+                                        }
+                                })
+                        })
+                }
+        }
+        // A link group pairing a reversed clip with a forward one: an end trim changes the
+        // reversed clip's In and not the forward one's, which both editors' alignment rule refuses.
+        // The reference meets its source check first (the requested shift takes the reversed In
+        // before the source's start); splice-model's inward rounding of that shift passes the
+        // source check, and the alignment check refuses.
+        "reversed partner" => {
+            let touched = r.touched();
+            let reversed: Vec<bool> =
+                touched.iter().filter_map(|id| r.before.clip(id)).map(|c| c.is_reverse()).collect();
+            r.op == "trimEdge"
+                && reversed.iter().any(|x| *x)
+                && reversed.iter().any(|x| !*x)
+                && same_outcome(r.reference_rerun(), &r.theirs, &r.known)
+                && matches!((ours, &r.theirs), (Outcome::Refused(_, Some("edit.link-aligned")), Outcome::Refused(m, _))
+                    if m == "Linked clip cannot be trimmed beyond its source.")
+        }
+        // A keyframe time the reference stores that is not a whole number of ticks (9/26 s):
+        // migration keeps the nearest tick (within 1.8 ns), so a value the edit resamples between
+        // that key and its neighbour differs by at most the segment's slope times a tick.
+        "sub-tick keyframe time" => {
+            let Some(diffs) = diffs else { return false };
+            let before = &r.before_value;
+            !diffs.is_empty()
+                && diffs.iter().all(|d| {
+                    let Some((clip, field)) = d.clip_field() else { return false };
+                    let Some(rest) = field.strip_prefix("keyframes.") else { return false };
+                    let Some((prop, _)) = rest.split_once('[') else { return false };
+                    let Some(keys) = before["clips"]
+                        .as_array()
+                        .and_then(|cs| cs.iter().find(|c| c["id"].as_str() == Some(clip)))
+                        .and_then(|c| c["keyframes"][prop].as_array())
+                    else {
+                        return false;
+                    };
+                    let points: Vec<(f64, f64)> =
+                        keys.iter().filter_map(|k| Some((k["time"].as_f64()?, k["value"].as_f64()?))).collect();
+                    let sub_tick = points.iter().any(|(t, _)| {
+                        let ticks = t * TICKS_PER_SECOND as f64;
+                        (ticks - ticks.round()).abs() > 1e-3
+                    });
+                    let slope = points
+                        .windows(2)
+                        .filter(|w| w[1].0 > w[0].0)
+                        .map(|w| ((w[1].1 - w[0].1) / (w[1].0 - w[0].0)).abs())
+                        .fold(0.0, f64::max);
+                    field.ends_with(".value")
+                        && sub_tick
+                        && d.numbers().is_some_and(|(x, y)| (x - y).abs() <= slope * TICK_SECONDS + 1e-12 * y.abs())
+                })
+        }
         _ => false,
     }
 }
 
-/// Records whose difference the gate lists individually, each with the exact outcome it allows.
-type ListedCheck = fn(&Outcome, &Outcome, Option<&[Diff]>) -> bool;
-const LISTED_RECORDS: &[(&str, u64, &str, ListedCheck)] = &[
-    // Literal 23.976: a ripple end trim of a clip whose linked picture has 33 ms of source left.
-    // The reference refuses for the source; splice-model's own result fails its alignment check
-    // instead. Both refuse; the cause of the different refusal is not yet traced.
-    ("edge-fuzz 23.976lit seed 12", 34, "trimEdge", listed_aligned_for_source),
-    ("edge-fuzz 23.976lit seed 12", 37, "trimEdge", listed_aligned_for_source),
-    // Slide: one resampled opacity key 1.5e-7 (2e-9 relative) from the reference's float.
-    ("fuzz 25 seed 34", 25, "slideClip", |ours, theirs, diffs| {
-        matches!((ours, theirs), (Outcome::Accepted(_), Outcome::Accepted(_)))
-            && diffs.is_some_and(|d| {
-                d.len() == 1
-                    && d[0].path == ".clips[v3].keyframes.opacity[0].value"
-                    && d[0].numbers().is_some_and(|(x, y)| (x - y).abs() < 1e-6)
-            })
-    }),
-];
-
-fn listed_aligned_for_source(ours: &Outcome, theirs: &Outcome, _: Option<&[Diff]>) -> bool {
-    matches!((ours, theirs), (Outcome::Refused(_, Some("edit.link-aligned")), Outcome::Refused(m, _))
-        if m == "Linked clip cannot be trimmed beyond its source.")
+/// The clips whose only differences are a fade-in splice-model keeps and the reference baked into
+/// the same volume ramp (keys 0 at 0 and the clip's volume at the fade's length): the reference's
+/// offset at a cut exactly on the fade's end came out a hair short of it.
+fn fade_baked_clips(mine: &Project, theirs: &Project, diffs: &[Diff]) -> HashSet<String> {
+    let clips: HashSet<&str> = diffs
+        .iter()
+        .filter_map(|d| d.clip_field().filter(|(_, f)| *f == "fadeIn" || *f == "keyframes").map(|(c, _)| c))
+        .collect();
+    clips
+        .into_iter()
+        .filter(|id| {
+            let (Some(a), Some(b)) = (mine.clip(id), theirs.clip(id)) else { return false };
+            let Some(fade) = a.fade_in.filter(|f| *f > Time::ZERO) else { return false };
+            let keys = b.keyframes.as_ref().and_then(|k| (k.len() == 1).then(|| k.get("volume")).flatten());
+            a.keyframes.is_none()
+                && b.fade_in.is_none_or(|f| f == Time::ZERO)
+                && keys.is_some_and(|k| {
+                    k.len() == 2
+                        && k[0].time == Time::ZERO
+                        && k[0].value == 0.0
+                        && (k[1].time - fade).abs() <= Time::TICK
+                        && (k[1].value - a.volume.unwrap_or(100.0)).abs() < 1e-9
+                })
+        })
+        .map(str::to_owned)
+        .collect()
 }
 
 // ---------------------------------------------------------------- injections
@@ -1154,6 +1273,9 @@ const INJECTIONS: &[&str] = &[
     "next to nullClip",
     "next to the source allowance or minimum length",
     "next to a float tie",
+    "next to a ripple of an unmoved edge",
+    "next to a reversed partner",
+    "next to a sub-tick keyframe time",
 ];
 
 /// The corrupted variants of a passing record: (injection, our outcome, the reference's
@@ -1239,6 +1361,10 @@ fn injections(
             }
             out.push((INJECTIONS[7], Outcome::Accepted(Box::new(q)), t, rep));
         }
+        (Some("source allowance"), Outcome::Accepted(p)) => {
+            let (t, rep) = theirs();
+            out.push((INJECTIONS[9], shift_first(p, "start"), t, rep));
+        }
         (Some("source allowance" | "minimum length"), Outcome::Refused(m, _)) => {
             let (t, rep) = theirs();
             out.push((INJECTIONS[9], Outcome::Refused(m.clone(), Some("edit.overlap")), t, rep));
@@ -1246,6 +1372,32 @@ fn injections(
         (Some("float tie at an exact boundary"), Outcome::Accepted(p)) => {
             let (t, rep) = theirs();
             out.push((INJECTIONS[10], shift_first(p, "start"), t, rep));
+        }
+        (Some("ripple of an unmoved edge"), _) => {
+            // The reference also moved an on-grid clip.
+            let mut raw = r.outcome["accepted"].clone();
+            if let Some(clip) = raw["clips"].as_array_mut().and_then(|c| c.iter_mut().find(|c| c["type"] == "video")) {
+                let start = clip["start"].as_f64().unwrap_or(0.0) + 1.0 / r.ref_fps;
+                clip["start"] = Value::from(start);
+            }
+            let (t, rep) = expected(&serde_json::json!({"accepted": raw}), None);
+            out.push((INJECTIONS[11], ours.clone(), t, rep));
+        }
+        (Some("reversed partner"), Outcome::Refused(m, _)) => {
+            let (t, rep) = theirs();
+            out.push((INJECTIONS[12], Outcome::Refused(m.clone(), Some("edit.beyond-source")), t, rep));
+        }
+        (Some("sub-tick keyframe time"), Outcome::Accepted(p)) => {
+            let (t, rep) = theirs();
+            let mut q = (**p).clone();
+            let target = q.clips.iter().position(|c| c.keyframes.as_ref().is_some_and(|k| !k.is_empty()));
+            if let Some(i) = target {
+                let mut c = q.clips.make_mut(i);
+                if let Some(list) = c.keyframes.as_mut().and_then(|k| k.values_mut().next()) {
+                    list[0].value += 1e-4;
+                }
+            }
+            out.push((INJECTIONS[13], Outcome::Accepted(Box::new(q)), t, rep));
         }
         (Some("nullClip"), Outcome::Refused(_, code)) => {
             let (t, rep) = theirs();
@@ -1365,7 +1517,6 @@ fn reference_traces_replay_identically() {
             }
             let r = Record {
                 op,
-                step,
                 label: label.clone(),
                 seq,
                 args,

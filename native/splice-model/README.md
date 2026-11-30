@@ -176,11 +176,14 @@ excuses a record only for one of these, each reproduced narrowly (see `native/co
 | Case | Reference | splice-model |
 |---|---|---|
 | A trim stopped by the end of a source that is not a whole number of frames | rounds the length up, reading up to half a frame past the source (and may ripple the following clips a frame further than it trimmed) | rounds inward, only when the source limit is what stopped the trim, never against the drag |
-| An edit leaving a clip (or a linked partner) up to 10 ms past its source | allows it (checks a speed change's own clip only) | refuses (`edit.beyond-source`), or keeps it inside |
+| An edit leaving a clip (or a linked partner) up to 10 ms past its source | allows it (checks a speed change's own clip only) | refuses (`edit.beyond-source`), or keeps it inside (a speed change takes a frame less) |
 | A clip that already reads up to 10 ms past its source | refuses edits to it | allows edits that leave it no further past |
 | A trim the one-frame minimum would turn against the drag (a 10 ms sound clip dragged inward, a partner left under a frame) | lengthens the clip, or calls it "beyond its source" | refuses: `edit.minimum-length` |
 | A literal `23.976` / `29.97` / `59.94` float rate | uses the float (1 ppm slow) | the standard rational, the timeline rescaled uniformly (frames kept); source distances it derives from frames differ by 1 ppm |
 | A value exactly on a boundary (a half-frame speed result, a cut exactly at a fade's end, a playhead exactly on a clip's edge) | float noise decides | the exact value decides |
+| A ripple trim the source stops less than half a frame out (the trimmed clip's snapped length does not change) | still ripples the following clips by that sliver, snapping off-grid (synced sound) clips onto the frame grid, out of sync | no change |
+| An end trim of a link group pairing a reversed clip with a forward one | refuses: beyond its source (the raw shift takes the reversed In before the source's start) | refuses: must stay aligned (its inward rounding passes the source check; an end trim changes only the reversed clip's In, which both editors' alignment rule refuses) |
+| A keyframe time that is not a whole number of ticks (9/26 s) | interpolates with the exact float | keeps the nearest tick (within 1.8 ns): a value resampled next to it differs by at most the segment's slope times a tick |
 | `edit-checks`' null clip | crashes (`Cannot read properties of null`) | refuses: invalid clip |
 | A non-number `volume` (`{}`, NaN, `"3"`, `true`) | accepts it, then fails in Web Audio | refuses: invalid clip volume |
 | A rate above 1,000 fps, a frame side above 100,000 px, a fractional track or one beyond ±1,000 | opens it | refuses with a message saying which and where |
