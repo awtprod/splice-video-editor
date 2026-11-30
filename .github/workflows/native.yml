@@ -56,7 +56,7 @@ jobs:
           sudo apt-get update -q
           # lavapipe (software Vulkan), the Vulkan loader, libclang for bindgen, ALSA, X11/Wayland
           # headers for winit, and Xvfb for the windowed smoke test.
-          sudo apt-get install -y -q --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools \
+          sudo apt-get install -y -q --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools libva-drm2 \
             clang libclang-dev pkg-config libasound2-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev \
             libxcursor-dev libxi-dev libxrandr-dev xvfb xauth
       - name: Rust toolchain (pinned in native/rust-toolchain.toml)
@@ -169,7 +169,7 @@ jobs:
           native/ci/package_ffmpeg_notices.sh "$out" "$RUNNER_TEMP/lgpl"
           ldd "$out/splice-player" | grep -E 'avcodec|avformat'
           # The shipped binary and libraries, checked again by the independent guard.
-          python3 native/ci/check_ffmpeg_licence.py --binary "$out/splice-player" "$out/lib"
+          env -u LD_LIBRARY_PATH python3 native/ci/check_ffmpeg_licence.py --binary "$out/splice-player" "$out/lib"
       - name: Upload
         if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
