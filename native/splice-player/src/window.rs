@@ -131,7 +131,7 @@ impl App {
         eprintln!("gpu: {} ({}, {})", gpu.summary.name, gpu.summary.backend, gpu.summary.device_type);
         let cache = FrameCache::new(self.args.cache_mib.unwrap_or(1024) << 20);
         let source = SourceId::for_path(&self.args.file)?;
-        let ra = ReadAhead::new(splice_media::readahead::Owned(dec), source, cache.clone(), 8);
+        let ra = ReadAhead::new(splice_media::readahead::Owned(dec), source, cache.clone(), 8)?;
         let fps = info.frame_rate.map_or(24.0, |r| r.to_f64());
         let mut running = Running {
             window,

@@ -174,6 +174,12 @@ impl DecoderPool {
     fn give_back(&self, path: PathBuf, threads: usize, decoder: VideoDecoder) {
         let mut inner = self.lock();
         inner.checked_out -= 1;
+        if decoder.interrupter().is_aborted() {
+            // Its I/O was aborted (a read-ahead shut down mid-read): close it.
+            inner.threads -= threads;
+            inner.stats.evictions += 1;
+            return;
+        }
         inner.clock += 1;
         let used = inner.clock;
         inner.idle.push(Idle { path, used, threads, decoder });

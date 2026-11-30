@@ -219,6 +219,7 @@ pub struct VideoDecoder {
     hw_status: HwStatus,
     keep_hw_frames: bool,
     thread_kind: ThreadKind,
+    interrupt: crate::input::Interrupter,
     stream_format: bool,
     eof_sent: bool,
     finished: bool,
@@ -499,6 +500,7 @@ impl VideoDecoder {
         };
         let hw_status = HwStatus { active: hw.as_ref().map(|h| h.api), attempts, software_seeks: 0 };
         let stream_format = ffi::input_is_stream_format(&input);
+        let interrupt = input.interrupter();
         Ok(VideoDecoder {
             path,
             input,
@@ -515,6 +517,7 @@ impl VideoDecoder {
             hw_status,
             keep_hw_frames: options.hardware_frames,
             thread_kind: options.thread_kind,
+            interrupt,
             stream_format,
             eof_sent: false,
             finished: false,
@@ -533,6 +536,11 @@ impl VideoDecoder {
 
     pub fn index(&self) -> &Arc<FrameIndex> {
         &self.index
+    }
+
+    /// Aborts this decoder's blocking I/O from another thread (see [`crate::Interrupter`]).
+    pub fn interrupter(&self) -> crate::input::Interrupter {
+        self.interrupt.clone()
     }
 
     pub fn hw_status(&self) -> &HwStatus {
@@ -581,6 +589,11 @@ impl VideoDecoder {
             // Feed one packet of our stream. A fresh packet per read: av_read_frame does not
             // unref the packet it fills, so reusing one would leak every skipped packet.
             loop {
+                // Aborted from another thread: FFmpeg only consults the interrupt callback when
+                // it goes to the file, so check between packets too.
+                if self.interrupt.is_aborted() {
+                    return Err(Error::TimedOut);
+                }
                 self.input.arm();
                 let mut packet = ff::Packet::empty();
                 match packet.read(&mut self.input) {
@@ -717,7 +730,7 @@ impl VideoDecoder {
                 if !self.read_to_packet(kf.pos)? {
                     self.input.arm();
                     if ffi::seek_stream(&mut self.input, self.stream, i64::MIN / 2, ffi::SEEK_BACKWARD).is_err() {
-                        self.input = crate::input::open(&self.path, &self.input_options)?;
+                        self.input = crate::input::open_with(&self.path, &self.input_options, &self.interrupt)?;
                     }
                     self.reset_decoder();
                     if !self.read_to_packet(kf.pos)? {
@@ -767,7 +780,7 @@ impl VideoDecoder {
     fn rewind(&mut self) -> Result<()> {
         self.input.arm();
         if ffi::seek_stream(&mut self.input, self.stream, i64::MIN / 2, ffi::SEEK_BACKWARD).is_err() {
-            self.input = crate::input::open(&self.path, &self.input_options)?;
+            self.input = crate::input::open_with(&self.path, &self.input_options, &self.interrupt)?;
         }
         self.reset_decoder();
         self.next_output = 0;
@@ -799,6 +812,9 @@ impl VideoDecoder {
     /// too the seek is completed by a software decoder, which then serves the frames after it
     /// until the next seek. A seek never fails because of the hardware path.
     pub fn seek_frame(&mut self, n: u64) -> Result<VideoFrame> {
+        if self.interrupt.is_aborted() {
+            return Err(Error::TimedOut);
+        }
         let started = Instant::now();
         self.restore_hardware();
         let mut stats = SeekStats::default();

@@ -54,7 +54,7 @@ pub use frame::{
 };
 pub use index::{FrameIndex, IndexSource, Keyframe, Numbering};
 pub use index_cache::{FileIdentity, IndexCache, IndexCacheStats};
-pub use input::InputOptions;
+pub use input::{InputOptions, Interrupter};
 pub use pool::{DecoderPool, PoolConfig, PoolStats, PooledDecoder};
 pub use readahead::{Direction, ReadAhead, ReadAheadStats};
 pub use time::{Rational, Timestamp};

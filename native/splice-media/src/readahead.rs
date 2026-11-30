@@ -71,6 +71,8 @@ struct State {
     direction: Direction,
     depth: usize,
     stop: bool,
+    /// The worker has returned.
+    finished: bool,
     stats: ReadAheadStats,
     last_error: Option<String>,
 }
@@ -86,6 +88,8 @@ pub struct ReadAhead {
     shared: Arc<Shared>,
     thread: Option<std::thread::JoinHandle<()>>,
     frame_count: u64,
+    /// Aborts the worker's decoder I/O on drop, so shutdown does not wait out a slow read.
+    interrupt: crate::input::Interrupter,
 }
 
 /// The decoder a worker owns: a plain one or one from a [`crate::DecoderPool`].
@@ -111,8 +115,16 @@ impl std::ops::DerefMut for Owned {
 impl ReadAhead {
     /// Starts a worker for `decoder`, caching into `cache` under `source`, keeping at most
     /// `depth` frames queued ahead of the consumer.
-    pub fn new(decoder: impl Decoder, source: SourceId, cache: Arc<FrameCache>, depth: usize) -> ReadAhead {
+    ///
+    /// Fails only if the worker thread cannot be started.
+    pub fn new(
+        decoder: impl Decoder,
+        source: SourceId,
+        cache: Arc<FrameCache>,
+        depth: usize,
+    ) -> std::io::Result<ReadAhead> {
         let frame_count = decoder.info().frame_count as u64;
+        let interrupt = decoder.interrupter();
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 generation: 0,
@@ -123,6 +135,7 @@ impl ReadAhead {
                 direction: Direction::Forward,
                 depth: depth.max(1),
                 stop: false,
+                finished: false,
                 stats: ReadAheadStats::default(),
                 last_error: None,
             }),
@@ -130,11 +143,22 @@ impl ReadAhead {
             ready: Condvar::new(),
         });
         let worker = shared.clone();
-        let thread = std::thread::Builder::new()
-            .name("splice-readahead".into())
-            .spawn(move || run(decoder, source, cache, worker))
-            .ok();
-        ReadAhead { shared, thread, frame_count }
+        let thread = std::thread::Builder::new().name("splice-readahead".into()).spawn(move || {
+            let done = worker.clone();
+            // Mark the worker finished however it ends (its decoder is dropped first).
+            struct Finished(Arc<Shared>);
+            impl Drop for Finished {
+                fn drop(&mut self) {
+                    if let Ok(mut s) = self.0.state.lock() {
+                        s.finished = true;
+                    }
+                    self.0.ready.notify_all();
+                }
+            }
+            let _finished = Finished(done);
+            run(decoder, source, cache, worker)
+        })?;
+        Ok(ReadAhead { shared, thread: Some(thread), frame_count, interrupt })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -157,7 +181,10 @@ impl ReadAhead {
         };
         s.cursor = cursor.min(self.frame_count.saturating_sub(1));
         s.last_taken = None;
+        // Wake the worker (a new request) and every consumer waiting on the old one: their
+        // generation is gone and they must return now, not at their timeout.
         self.shared.wake.notify_all();
+        self.shared.ready.notify_all();
         s.generation
     }
 
@@ -525,10 +552,24 @@ fn run<D: Decoder>(dec: D, source: SourceId, cache: Arc<FrameCache>, shared: Arc
 
 impl Drop for ReadAhead {
     fn drop(&mut self) {
-        if let Ok(mut s) = self.shared.state.lock() {
-            s.stop = true;
-        }
+        let mut s = self.lock();
+        s.stop = true;
         self.shared.wake.notify_all();
+        self.shared.ready.notify_all();
+        // Give the worker a moment to finish the frame it is on; if it is still inside a
+        // decode (a slow or stalled read), abort its I/O through the decoder's interrupt
+        // callback so shutdown does not wait out the I/O deadline. An aborted decoder is not
+        // used again (a pool closes it instead of reusing it).
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while !s.finished {
+            let now = Instant::now();
+            if now >= deadline {
+                self.interrupt.abort();
+                break;
+            }
+            s = self.shared.ready.wait_timeout(s, deadline - now).map(|r| r.0).unwrap_or_else(|e| e.into_inner().0);
+        }
+        drop(s);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }

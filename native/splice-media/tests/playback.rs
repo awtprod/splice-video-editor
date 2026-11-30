@@ -58,7 +58,7 @@ fn long_gop(dir: &Path, name: &str, frames: u32) -> Option<PathBuf> {
 
 fn readahead(path: &Path, cache: &Arc<FrameCache>, depth: usize) -> ReadAhead {
     let dec = VideoDecoder::open(path, &VideoOptions { threads: Some(2), ..Default::default() }).unwrap();
-    ReadAhead::new(Owned(dec), SourceId::for_path(path).unwrap(), cache.clone(), depth)
+    ReadAhead::new(Owned(dec), SourceId::for_path(path).unwrap(), cache.clone(), depth).unwrap()
 }
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -257,7 +257,8 @@ fn the_pool_shares_a_thread_budget_and_reuses_decoders() {
     assert!(s.evictions >= 6, "{s:?}");
     // A decoder from the pool can drive a read-ahead.
     let cache = FrameCache::new(4 << 20);
-    let ra = ReadAhead::new(pool.checkout(&files[0]).unwrap(), SourceId::for_path(&files[0]).unwrap(), cache, 4);
+    let ra =
+        ReadAhead::new(pool.checkout(&files[0]).unwrap(), SourceId::for_path(&files[0]).unwrap(), cache, 4).unwrap();
     let g = ra.play(20, Direction::Reverse, 1);
     for n in (15..=20).rev() {
         exact(&ra.wait(g, n, WAIT).unwrap(), n, "pooled read-ahead");
@@ -265,4 +266,78 @@ fn the_pool_shares_a_thread_budget_and_reuses_decoders() {
     drop(ra);
     assert_eq!(pool.stats().checked_out, 0, "the read-ahead returned its decoder");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A decoder that blocks its first use until released, to hold the worker inside a decode.
+struct Gated {
+    d: VideoDecoder,
+    gate: std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+}
+
+impl std::ops::Deref for Gated {
+    type Target = VideoDecoder;
+    fn deref(&self) -> &VideoDecoder {
+        &self.d
+    }
+}
+
+impl std::ops::DerefMut for Gated {
+    fn deref_mut(&mut self) -> &mut VideoDecoder {
+        if let Some((tx, rx)) = self.gate.get_mut().unwrap().take() {
+            tx.send(()).unwrap();
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+        &mut self.d
+    }
+}
+
+/// A consumer waiting for a request that is replaced returns at once, not at its timeout
+/// (review: cancellation woke the worker's condition variable, not the consumer's).
+#[test]
+fn a_replaced_request_wakes_its_waiting_consumer() {
+    let dir = tm::scratch("ra-cancel");
+    let Some(file) = long_gop(&dir, "c.mp4", 50) else { return };
+    let d = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let gated = Gated { d, gate: std::sync::Mutex::new(Some((entered_tx, release_rx))) };
+    let ra = Arc::new(ReadAhead::new(gated, SourceId::for_path(&file).unwrap(), FrameCache::new(1 << 20), 2).unwrap());
+    let g = ra.seek(3);
+    entered.recv_timeout(Duration::from_secs(5)).unwrap(); // the worker is inside the decode
+    let waited = std::thread::scope(|s| {
+        let ra2 = ra.clone();
+        let waiter = s.spawn(move || {
+            let t = std::time::Instant::now();
+            assert!(ra2.wait(g, 3, Duration::from_secs(3)).is_none(), "an obsolete request yields nothing");
+            t.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        ra.pause();
+        let waited = waiter.join().unwrap();
+        release.send(()).unwrap();
+        waited
+    });
+    assert!(waited < Duration::from_millis(1000), "the waiter slept {waited:?} after its request was replaced");
+    drop(ra);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// An aborted decoder's blocking calls fail at once, and a pool does not hand it out again.
+#[test]
+fn an_interrupted_decoder_fails_fast_and_is_not_reused() {
+    let dir = tm::scratch("ra-abort");
+    let Some(file) = long_gop(&dir, "a.mp4", 50) else { return };
+    let pool = DecoderPool::new(PoolConfig::default());
+    let mut d = pool.checkout(&file).unwrap();
+    d.interrupter().abort();
+    let t = std::time::Instant::now();
+    let e = d.seek_frame(40).unwrap_err();
+    assert!(e.is_fatal(), "{e}");
+    assert!(t.elapsed() < Duration::from_secs(2));
+    drop(d);
+    let fresh = pool.checkout(&file).unwrap();
+    assert!(!fresh.interrupter().is_aborted(), "a fresh decoder, not the aborted one");
+    assert_eq!(pool.stats().reuses, 0);
+    drop(fresh);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
