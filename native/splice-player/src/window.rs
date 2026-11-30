@@ -221,6 +221,9 @@ impl Running {
     }
 
     fn set_rate(&mut self, rate: f64) {
+        if rate == 0.0 && self.rate == 0.0 {
+            return;
+        }
         let from = self.current_frame();
         self.rate = rate;
         if rate == 0.0 {
