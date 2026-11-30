@@ -1757,7 +1757,7 @@ fn detach_audio(source: &mut Project, index: usize, ids: &mut Ids) -> Result<Cli
         }
     }
     let mut picture = (*clip).clone();
-    if let Some(volume) = picture.keyframes.as_mut().and_then(|k| k.remove("volume")) {
+    if let Some(volume) = picture.keyframes.as_mut().and_then(|k| k.shift_remove("volume")) {
         let mut keys = Keyframes::new();
         keys.insert("volume".into(), volume);
         sound.keyframes = Some(keys);

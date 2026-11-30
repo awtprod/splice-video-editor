@@ -377,8 +377,8 @@ pub struct Keyframe {
 
 /// A clip's keyframes, by property: `opacity`, `x`, `y`, `scale`, `rotation`, `volume`, `pan`,
 /// `speed` (a speed ramp, percent), grade controls (`exposure`, `brightness`, ...), `crop.*`,
-/// `mask.N.*`.
-pub type Keyframes = BTreeMap<String, Vec<Keyframe>>;
+/// `mask.N.*`. In the file's order: the reference keeps an object's key order, and so does this.
+pub type Keyframes = indexmap::IndexMap<String, Vec<Keyframe>>;
 
 /// Picture position and size (percent of the frame; degrees).
 #[skip_serializing_none]
@@ -443,7 +443,7 @@ pub struct Grade {
     /// Grade bypassed.
     pub bypass: Option<bool>,
     /// Curves (`master`, `red`, `green`, `blue`): up to 16 `[x, y]` points in 0-1, increasing x.
-    pub curves: Option<BTreeMap<String, Vec<[f64; 2]>>>,
+    pub curves: Option<indexmap::IndexMap<String, Vec<[f64; 2]>>>,
     /// Hue vs saturation: up to 16 `[hue 0-1, saturation 0-2]` points.
     pub hue_sat: Option<Vec<[f64; 2]>>,
     /// Unknown fields.

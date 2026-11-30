@@ -272,3 +272,20 @@ fn a_valid_project_is_checked_in_full() {
     // The original is untouched.
     assert!(splice_model::ValidProject::check(valid.to_project()).is_ok());
 }
+
+/// Keyframed properties keep the file's order through migration, export and the native format
+/// (the reference keeps an object's key order; an ordered map in place of a sorted one).
+#[test]
+fn keyframes_keep_their_key_order() {
+    let mut v = project(25.0);
+    v["clips"][0]["keyframes"] = json!({
+        "x": [{"time": 0, "value": 0}], "opacity": [{"time": 0, "value": 100}], "brightness": [{"time": 0, "value": 1}]
+    });
+    let order = |k: &Value| k.as_object().expect("keyframes").keys().cloned().collect::<Vec<_>>();
+    let wanted = vec!["x".to_owned(), "opacity".into(), "brightness".into()];
+    let imported = import_reference(&v, ImportOptions::default()).expect("valid").project;
+    assert_eq!(imported.clips[0].keyframes.as_ref().expect("keys").keys().cloned().collect::<Vec<_>>(), wanted);
+    assert_eq!(order(&export_reference(&imported)["clips"][0]["keyframes"]), wanted);
+    let native = open_native(&save_native(&imported)).expect("opens");
+    assert_eq!(order(&export_reference(&native)["clips"][0]["keyframes"]), wanted);
+}
