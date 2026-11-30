@@ -267,3 +267,34 @@ fn non_finite_clip_volume_is_rejected_without_changing_gain_or_history() {
     let reopened = open_native(&save_native(editor.project())).unwrap();
     assert_eq!(reopened.clip("a").unwrap().volume, Some(37.5));
 }
+
+#[test]
+fn non_finite_speed_keys_are_rejected_without_changing_the_edit_session() {
+    let mut value = base();
+    value["clips"][0]["keyframes"] = json!({"speed": [{"time": 0, "value": 100}, {"time": 1, "value": 100}]});
+    let before = open(&value);
+    let mut editor = Editor::new(before.clone());
+    let set_keys = |editor: &mut Editor, values: [f64; 2]| {
+        editor.apply(|project, ctx, _| {
+            let mut next = project.to_project();
+            {
+                let mut clip = next.clips.make_mut(0);
+                let keys = clip.keyframes.as_mut().unwrap().get_mut("speed").unwrap();
+                for (key, value) in keys.iter_mut().zip(values) {
+                    key.value = value;
+                }
+            }
+            commit(project, next, ctx)
+        })
+    };
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for values in [[value, value], [100.0, value]] {
+            assert_eq!(set_keys(&mut editor, values).unwrap_err().code, Code::InvalidKeyframes);
+            assert!(ValidProject::ptr_eq(editor.project(), &before));
+            assert_eq!(editor.undo_depth(), 0);
+        }
+    }
+    assert!(set_keys(&mut editor, [100.0, 200.0]).unwrap());
+    assert_eq!(editor.project().clip("v").unwrap().speed, Some(1.5));
+    assert_eq!(editor.undo_depth(), 1);
+}

@@ -435,7 +435,11 @@ pub fn ramp_source(points: &[Point], local: f64) -> f64 {
 
 /// A clip's ramp keys, ordered, when it has a ramp.
 pub fn ramp_points(clip: &Clip) -> Option<Vec<Point>> {
-    clip.ramp().map(|keys| ordered(&keys.iter().map(Point::of).collect::<Vec<_>>()))
+    let keys = clip.ramp()?;
+    let points = ordered(&keys.iter().map(Point::of).collect::<Vec<_>>());
+    // A typed edit can reach normalization before validation. Leave invalid keys intact for
+    // the validator instead of integrating an empty or partial curve.
+    (points.len() == keys.len()).then_some(points)
 }
 
 /// Source time between clip-local times `a` and `b` (`sourceDelta`): the ramp's integral, or
