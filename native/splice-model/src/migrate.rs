@@ -1340,9 +1340,13 @@ pub fn validate_native(project: &Project) -> Result<()> {
 }
 
 /// The rules a native project adds to `validateProject` for one clip: its track exists and
-/// suits its kind, and pictures and titles sit on the frame grid. The edit gate checks every
-/// clip an edit changed with it; [`validate_native`] every clip.
+/// suits its kind, its volume is finite when set, and pictures and titles sit on the frame grid.
+/// Both the edit gate and [`validate_native`] use these rules.
 pub(crate) fn check_native_clip(rate: FrameRate, clip: &Clip) -> Result<()> {
+    // JSON represents a non-finite float as null, which is also a valid default volume.
+    if clip.volume.is_some_and(|gain| !gain.is_finite()) {
+        return Err(ModelError::invalid_clip_volume(&clip.id));
+    }
     check_track(&clip.id, &clip.kind, f64::from(clip.track.signed()))?;
     if clip.kind != ClipKind::Audio && !(rate.is_on_grid(clip.start) && rate.is_on_grid(clip.duration)) {
         return Err(ModelError::new(

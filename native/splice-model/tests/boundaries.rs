@@ -214,3 +214,27 @@ fn a_speed_change_keeps_within_the_source() {
         ops::with_reference_rounding(|| ops::set_clip_speed(&p, "v", 2.0, ctx())).unwrap().expect("changed");
     assert_eq!(frames(&reference), 124, "the reference's 10 ms allowance");
 }
+
+#[test]
+fn non_finite_clip_volume_is_rejected_without_changing_gain_or_history() {
+    let mut value = base();
+    value["clips"][1]["volume"] = Value::Null;
+    let mut editor = Editor::new(open(&value));
+    assert_eq!(editor.project().clip("a").unwrap().volume, None);
+    let set_gain = |editor: &mut Editor, gain| {
+        let patch = ops::ClipPatch { volume: Some(gain), ..Default::default() };
+        editor.apply(|p, ctx, _| ops::update_clip(p, "a", &patch, ctx))
+    };
+    assert!(set_gain(&mut editor, 37.5).unwrap());
+    for gain in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let error = set_gain(&mut editor, gain).unwrap_err();
+        assert_eq!(error.code, Code::InvalidVolume);
+        assert_eq!(error.context.clip.as_deref(), Some("a"));
+        let mut invalid = editor.project().to_project();
+        invalid.clips.make_mut(1).volume = Some(gain);
+        assert_eq!(ValidProject::check(invalid).unwrap_err(), error);
+    }
+    assert_eq!(editor.undo_depth(), 1);
+    let reopened = open_native(&save_native(editor.project())).unwrap();
+    assert_eq!(reopened.clip("a").unwrap().volume, Some(37.5));
+}

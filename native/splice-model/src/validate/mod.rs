@@ -448,8 +448,7 @@ pub fn check_clip(clip: &Value, taken: bool, has_media: &dyn Fn(&str) -> bool, m
     // divergence). `null` is the reference's "default" (`clip.volume ?? 100`).
     let volume = get(clip, "volume");
     if !nullish(volume) && finite(volume).is_none() {
-        return Err(ModelError::new(Code::InvalidVolume, "This project file has an invalid clip volume.")
-            .at_clip(id.expect("checked")));
+        return Err(ModelError::invalid_clip_volume(id.expect("checked")));
     }
     if start.expect("checked") + duration.expect("checked") > MAX_TIMELINE_SECONDS {
         return fail(Code::ClipPast24Hours, "This project file has a clip placed past 24 hours on the timeline.");

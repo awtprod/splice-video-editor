@@ -182,6 +182,9 @@ impl ModelError {
     pub fn new(code: Code, message: impl Into<String>) -> ModelError {
         ModelError { code, message: message.into(), context: Context::default() }
     }
+    pub(crate) fn invalid_clip_volume(id: &str) -> ModelError {
+        ModelError::new(Code::InvalidVolume, "This project file has an invalid clip volume.").at_clip(id)
+    }
     /// The same refusal, located at a clip.
     pub fn at_clip(mut self, id: &str) -> ModelError {
         self.context.clip = Some(id.to_owned());
