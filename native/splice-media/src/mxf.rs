@@ -21,7 +21,7 @@ use std::path::Path;
 const PREFIX: [u8; 4] = [0x06, 0x0e, 0x2b, 0x34];
 /// Most partitions and segments read before giving up.
 const MAX_PARTITIONS: usize = 1 << 16;
-const MAX_INDEX_BYTES: u64 = 256 << 20;
+pub(crate) const MAX_INDEX_BYTES: u64 = 256 << 20;
 
 /// What the index tables say about the indexed essence.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -184,7 +184,7 @@ pub(crate) fn read_index(path: &Path) -> Option<MxfIndex> {
         let header_bytes = be_u64(value, 32)?;
         let idx_bytes = be_u64(value, 40)?;
         let body_sid = be_u32(value, 60)?;
-        index_bytes += idx_bytes.saturating_add(header_bytes);
+        index_bytes = index_bytes.checked_add(idx_bytes)?.checked_add(header_bytes)?;
         if index_bytes > MAX_INDEX_BYTES {
             return None;
         }
@@ -264,7 +264,8 @@ pub(crate) fn read_index(path: &Path) -> Option<MxfIndex> {
     }
     let mut next = 0i64;
     let mut all_key = true;
-    for s in &segments {
+    let mut cbr_bytes = 0u64;
+    for (i, s) in segments.iter().enumerate() {
         if s.start != next || s.duration < 0 {
             return None;
         }
@@ -274,8 +275,19 @@ pub(crate) fn read_index(path: &Path) -> Option<MxfIndex> {
                 return None;
             }
             all_key &= s.key_flags.iter().all(|k| *k);
+        } else if s.duration > 0 {
+            let unit = u64::from(s.edit_unit_bytes);
+            let mut bytes = (s.duration as u64).checked_mul(unit)?;
+            if i + 1 == segments.len() {
+                // Only the trailing fill of the final unit may be absent.
+                bytes -= (unit / 2).min(64 << 10).saturating_sub(1);
+            }
+            cbr_bytes = cbr_bytes.checked_add(bytes)?;
         }
         next = next.checked_add(s.duration)?;
+    }
+    if cbr_bytes > 0 && cbr_bytes > body_bytes()? {
+        return None;
     }
     (next > 0).then_some(MxfIndex { edit_rate, duration: next as u64, all_key, exact })
 }

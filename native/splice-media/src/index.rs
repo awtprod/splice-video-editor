@@ -173,6 +173,13 @@ impl FrameIndex {
             }
         };
         let Some(first) = first else { return Ok(None) };
+        // Keep the expanded table within the same budget as the source index metadata.
+        let bytes_per_frame = (size_of::<i64>() + size_of::<Keyframe>()) as u64;
+        if mxf.duration > crate::mxf::MAX_INDEX_BYTES / bytes_per_frame
+            || first.checked_add(mxf.duration as i64 - 1).is_none()
+        {
+            return Ok(None);
+        }
         let n = mxf.duration as usize;
         let pts: Vec<i64> = (0..n as i64).map(|i| first + i).collect();
         let keyframes =
