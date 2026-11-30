@@ -1301,6 +1301,37 @@ fn bound_inf(t: Option<Time>) -> Time {
     t.unwrap_or(Time::MAX)
 }
 
+/// How much of an outward trim the ramp can play, including any keys beyond the current cut.
+fn ramp_trim_extension(p: &Project, clip: &Clip, points: &[curves::Point], edge: Edge, boundary: Time) -> Time {
+    let (requested, limit) = match edge {
+        Edge::Start => (clip.start - boundary, Time::ZERO),
+        Edge::End => (boundary - clip.end(), bound_inf(source_limit(p, clip))),
+    };
+    if requested <= Time::ZERO {
+        return Time::ZERO;
+    }
+    let fits = |extension: Time| {
+        let local = if edge == Edge::Start { -extension } else { clip.duration + extension };
+        let Some(offset) = Time::from_secs_f64(curves::ramp_source(points, local.as_secs_f64())) else { return false };
+        let source = clip.source_in + offset;
+        if edge == Edge::Start { source >= limit } else { source <= limit }
+    };
+    if fits(requested) {
+        return requested;
+    }
+    // Speed keys are non-negative, so the playable extensions form one interval.
+    let (mut lo, mut hi) = (0, requested.ticks());
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if fits(Time::from_ticks(mid)) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Time::from_ticks(lo)
+}
+
 /// `Editor.trimEdge(id, edge, at, {ripple})`.
 pub fn trim_edge(p: &ValidProject, id: &str, edge: Edge, at: Time, ripple: bool, ctx: Ctx) -> Outcome {
     let Some(clip) = find(p, id) else { return Ok(None) };
@@ -1315,6 +1346,11 @@ pub fn trim_edge(p: &ValidProject, id: &str, edge: Edge, at: Time, ripple: bool,
     let source_end = media_duration_of(p, clip);
     let (earliest, latest) = if still {
         (Time::ZERO, Time::MAX)
+    } else if !reference_rounding()
+        && let Some(points) = curves::ramp_points(clip)
+    {
+        let extension = ramp_trim_extension(p, clip, &points, edge, boundary);
+        (old_start - extension, old_end + extension)
     } else {
         let earliest = match (clip.is_reverse(), source_end) {
             (true, Some(e)) => old_start - unscale(e - clip.source_in - scale(clip.duration, speed), speed),

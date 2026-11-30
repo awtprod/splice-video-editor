@@ -372,3 +372,37 @@ fn frozen_outgoing_handle_can_hold_at_the_source_end() {
         splice_model::Code::TransitionHandles
     );
 }
+
+#[test]
+fn ordinary_trims_follow_the_speed_ramp_at_each_edge() {
+    use splice_model::edit::Edge;
+    let project = |first, last, last_key_time, start: f64, source_in: f64, media_duration: f64| {
+        let mut value = base();
+        value["media"][0]["duration"] = json!(media_duration);
+        value["clips"] = json!([{"id":"v","mediaId":"m","type":"video","track":1,"start":start,
+            "duration":1,"in":source_in,"speed":2,
+            "keyframes":{"speed":[{"time":0,"value":first},{"time":last_key_time,"value":last}]}}]);
+        open(&value)
+    };
+    let trim = |p: &ValidProject, edge, frame| {
+        ops::trim_edge(p, "v", edge, p.frame_rate.frames(frame), false, ctx()).unwrap().expect("legal extension")
+    };
+    let falling = project(300, 100, 1, 0., 0., 2.2);
+    for requested in [30, 31] {
+        let next = trim(&falling, Edge::End, requested);
+        let c = &next.clips[0];
+        assert_eq!(c.end(), next.frame_rate.frames(30));
+        assert_eq!(splice_model::edit::curves::source_delta(c, Time::ZERO, c.duration), next.media[0].duration);
+    }
+    let rising = project(100, 300, 1, 1., 0.2, 3.);
+    let next = trim(&rising, Edge::Start, 19);
+    assert_eq!(next.clips[0].start, next.frame_rate.frames(20));
+    assert_eq!(next.clips[0].source_in, Time::ZERO);
+
+    // The last key may lie past the cut. At 1.2 s this ramp has consumed 1.2 + 1.2² / 2.
+    let ongoing = project(100, 300, 2, 0., 0., 1.92);
+    assert_eq!(trim(&ongoing, Edge::End, 35).clips[0].duration, ongoing.frame_rate.frames(30));
+
+    let frozen = project(100, 0, 1, 0., 0., 0.5);
+    assert_eq!(trim(&frozen, Edge::End, 35).clips[0].duration, frozen.frame_rate.frames(35));
+}
