@@ -276,17 +276,46 @@ enum PlaneSrc<'a> {
 }
 
 /// One plane of a [`CpuPicture`], read row by row.
+///
+/// Its geometry is private and fixed when the picture is wrapped: [`CpuPicture::wrap`] checks
+/// that the decoder's plane holds `height` rows of at least `row_bytes` bytes, and the raw row
+/// access in `ffi::plane_row` relies on exactly these values. Safe code can read them, never
+/// change them.
+///
+/// ```compile_fail
+/// # fn f(p: &mut splice_media::PlaneRef<'_>) {
+/// p.height = 1 << 20; // the geometry the raw row access relies on cannot be changed
+/// # }
+/// ```
 pub struct PlaneRef<'a> {
-    pub width: u32,
-    pub height: u32,
-    /// Bytes of samples per row.
-    pub row_bytes: usize,
-    /// Distance between rows in the backing buffer (negative for bottom-up images).
-    pub stride: isize,
+    width: u32,
+    height: u32,
+    row_bytes: usize,
+    stride: isize,
     src: PlaneSrc<'a>,
 }
 
 impl<'a> PlaneRef<'a> {
+    /// Samples per row.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Rows.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Bytes of samples per row.
+    pub fn row_bytes(&self) -> usize {
+        self.row_bytes
+    }
+
+    /// Distance between rows in the backing buffer (negative for bottom-up images).
+    pub fn stride(&self) -> isize {
+        self.stride
+    }
+
     /// Another reference to the same plane (for splitting a copy across threads).
     pub fn clone_ref(&self) -> PlaneRef<'a> {
         PlaneRef {

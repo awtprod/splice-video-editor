@@ -468,12 +468,32 @@ pub(crate) fn download_hw_frame(src: &ff::frame::Video) -> Result<ff::frame::Vid
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct DmabufPlane {
-    /// The object's file descriptor (a duplicate, owned by the caller).
-    pub fd: std::os::fd::OwnedFd,
-    pub drm_format: u32,
-    pub modifier: u64,
-    pub offset: u64,
-    pub pitch: u64,
+    /// The object's file descriptor (a duplicate, owned by the frame).
+    pub(crate) fd: std::os::fd::OwnedFd,
+    pub(crate) drm_format: u32,
+    pub(crate) modifier: u64,
+    pub(crate) offset: u64,
+    pub(crate) pitch: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl DmabufPlane {
+    pub fn fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        use std::os::fd::AsFd;
+        self.fd.as_fd()
+    }
+    pub fn drm_format(&self) -> u32 {
+        self.drm_format
+    }
+    pub fn modifier(&self) -> u64 {
+        self.modifier
+    }
+    pub fn offset(&self) -> u64 {
+        self.offset
+    }
+    pub fn pitch(&self) -> u64 {
+        self.pitch
+    }
 }
 
 /// A hardware frame exported as DMA-BUF planes (one per DRM layer). The mapping is held until
@@ -481,11 +501,33 @@ pub struct DmabufPlane {
 #[cfg(target_os = "linux")]
 pub struct DmabufFrame {
     mapped: ff::frame::Video,
-    pub planes: Vec<DmabufPlane>,
-    pub width: u32,
-    pub height: u32,
+    // Private: importing trusts these to describe `mapped` exactly (they come from its DRM
+    // descriptor), so safe code must not be able to change them.
+    planes: Vec<DmabufPlane>,
+    width: u32,
+    height: u32,
+    sw_format: ff::format::Pixel,
+}
+
+#[cfg(target_os = "linux")]
+impl DmabufFrame {
+    /// One entry per DRM layer, as FFmpeg's descriptor gives them.
+    pub fn planes(&self) -> &[DmabufPlane] {
+        &self.planes
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
     /// The software format the surface holds (NV12, P010, ...).
-    pub sw_format: ff::format::Pixel,
+    pub fn sw_format(&self) -> ff::format::Pixel {
+        self.sw_format
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -732,25 +774,35 @@ pub(crate) fn frame_format_raw(frame: &ff::frame::Video) -> c_int {
     unsafe { (*frame.as_ptr()).format }
 }
 
+/// Rows plane `plane` of a software frame holds, from the frame itself: its height, shifted
+/// down by the format's vertical chroma subsampling when the plane carries chroma.
+fn rows_of_plane(frame: &ff::frame::Video, plane: usize) -> usize {
+    // SAFETY: `frame` owns a valid AVFrame; height and format are plain fields.
+    let (height, format) = unsafe { ((*frame.as_ptr()).height.max(0) as usize, (*frame.as_ptr()).format) };
+    let Some(desc) = pixel_from_raw(format).and_then(pix_fmt_desc) else { return 0 };
+    let rgb = desc.flags & pixflag::RGB != 0;
+    let n = (desc.nb_components as usize).min(4);
+    let chroma = !rgb && n >= 3 && desc.comp[1..3].iter().any(|c| c.plane as usize == plane);
+    if chroma { height.div_ceil(1 << desc.log2_chroma_h) } else { height }
+}
+
 /// One row of plane `plane` of a software frame: `row_bytes` bytes starting at
 /// `data[plane] + y * linesize[plane]` (negative line sizes, for bottom-up images, included).
 ///
-/// Returns an empty slice when the request is not inside what the frame holds: a null plane, a
-/// row past `rows`, or a line shorter than `row_bytes`. Callers pass the `rows` and `row_bytes`
-/// they derived from the frame's size and its format's layout ([`plane_geometry`] checks them
-/// once when a picture is wrapped); the check here keeps a mistaken caller from reading out of
-/// bounds.
+/// Every bound comes from the frame itself, not from the caller: the row must be inside the
+/// rows the frame's height and format give that plane, and `row_bytes` within its line size.
+/// Otherwise (or for a null plane) the slice is empty. `rows` only narrows the range further.
 pub(crate) fn plane_row(frame: &ff::frame::Video, plane: usize, row_bytes: usize, rows: usize, y: usize) -> &[u8] {
-    if plane >= 8 || y >= rows {
+    if plane >= 8 || y >= rows || y >= rows_of_plane(frame, plane) {
         return &[];
     }
     // SAFETY: `frame` owns a decoded software frame (its buffers are reference counted and not
-    // written while any reference, ours included, is held). For a plane FFmpeg filled, `rows`
-    // rows of at least |linesize| bytes each start at data[plane] + y * linesize: FFmpeg
-    // allocates and initialises that much for every frame it returns, and the caller derived
-    // `rows` from the frame's height and the format's subsampling. The checks above and below
-    // keep (plane, y, row_bytes) inside that region. The slice borrows `frame`, so the buffer
-    // outlives it.
+    // written while any reference, ours included, is held). For a plane FFmpeg filled, the rows
+    // its height and pixel format give that plane (computed above from the frame's own fields,
+    // so nothing outside this function can widen it) each start at data[plane] + y * linesize
+    // and hold at least |linesize| bytes: FFmpeg allocates and initialises that much for every
+    // frame it returns. `y` is below that row count and `row_bytes` at most |linesize| (checked
+    // below). The slice borrows `frame`, so the buffer outlives it.
     unsafe {
         let f = &*frame.as_ptr();
         let base = f.data[plane];
@@ -807,9 +859,11 @@ unsafe extern "C" fn counting_alloc(size: usize) -> *mut sys::AVBufferRef {
 /// new picture allocation once the pool holds as many buffers as are in flight.
 pub(crate) struct FramePool {
     pool: *mut sys::AVBufferPool,
-    pub format: ff::format::Pixel,
-    pub width: u32,
-    pub height: u32,
+    // Private and fixed at construction: `get` hands out frames of exactly this format and
+    // size, laid out by `linesizes` and `offsets` computed from them.
+    format: ff::format::Pixel,
+    width: u32,
+    height: u32,
     linesizes: [c_int; 4],
     offsets: [usize; 4],
     planes: usize,
@@ -969,6 +1023,21 @@ mod tests {
         assert!(pixel_from_raw(NB + 1000).is_none());
         assert!(pixel_from_raw(-2).is_none());
         assert_eq!(pixel_from_raw(-1), Some(ff::format::Pixel::None));
+    }
+
+    /// The raw row access takes its bounds from the frame, not the caller: claiming a 4:2:0
+    /// chroma plane has as many rows as luma does not reach past the rows it has.
+    #[test]
+    fn row_access_is_bounded_by_the_frame_itself() {
+        let pool = FramePool::new(ff::format::Pixel::YUV420P, 64, 64).unwrap();
+        let frame = pool.get().unwrap();
+        assert_eq!(rows_of_plane(&frame, 0), 64);
+        assert_eq!(rows_of_plane(&frame, 1), 32);
+        assert_eq!(plane_row(&frame, 1, 32, 64, 31).len(), 32);
+        assert!(plane_row(&frame, 1, 32, 64, 32).is_empty(), "row 32 of a 32-row plane");
+        assert!(plane_row(&frame, 1, 32, 64, 63).is_empty());
+        assert!(plane_row(&frame, 0, 1 << 20, 64, 0).is_empty(), "wider than the line");
+        assert!(plane_row(&frame, 5, 1, 64, 0).is_empty(), "no such plane");
     }
 
     #[test]

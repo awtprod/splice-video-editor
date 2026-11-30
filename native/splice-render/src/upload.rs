@@ -385,24 +385,24 @@ impl Uploader {
         let mut total = 0usize;
         for (i, pl) in frame.layout.planes.iter().enumerate() {
             let p = picture.plane(i).ok_or(Error::Unsupported("missing plane".into()))?;
-            let expected = p.width as usize * pl.channels as usize * pl.bytes_per_sample as usize;
-            if p.row_bytes != expected || p.width == 0 || p.height == 0 {
+            let expected = p.width() as usize * pl.channels as usize * pl.bytes_per_sample as usize;
+            if p.row_bytes() != expected || p.width() == 0 || p.height() == 0 {
                 return Err(Error::Unsupported("plane data shorter than its size".into()));
             }
             let (format, pack) = plane_format(pl.bytes_per_sample, pl.channels)?;
-            let texels = p.width.div_ceil(pack as u32);
+            let texels = p.width().div_ceil(pack as u32);
             let texel_bytes = pack as usize * pl.channels as usize * pl.bytes_per_sample as usize;
             let pitch = (texels as usize * texel_bytes).next_multiple_of(ROW_ALIGN);
             plan.push(PlanePlan {
                 format,
                 pack,
                 width: texels,
-                height: p.height,
-                row_bytes: p.row_bytes,
+                height: p.height(),
+                row_bytes: p.row_bytes(),
                 pitch,
                 offset: total,
             });
-            total += pitch * p.height as usize;
+            total += pitch * p.height() as usize;
         }
         let waited = Instant::now();
         let slot = self.staging(gpu, total as u64)?;

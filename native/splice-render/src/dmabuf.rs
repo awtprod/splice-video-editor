@@ -162,8 +162,8 @@ pub fn import_frame(gpu: &Gpu, frame: &VideoFrame) -> Result<GpuFrame> {
     let surface = frame.hardware().ok_or_else(|| Error::Unsupported("not a hardware frame".into()))?;
     let mapped = surface.map_dmabuf().map_err(|e| Error::Unsupported(format!("DRM PRIME map: {e}")))?;
     let mut textures = Vec::new();
-    for (i, plane) in mapped.planes.iter().enumerate() {
-        let (format, divisor) = match plane.drm_format {
+    for (i, plane) in mapped.planes().iter().enumerate() {
+        let (format, divisor) = match plane.drm_format() {
             f if f == fourcc(b"R8  ") => (wgpu::TextureFormat::R8Uint, if i == 0 { 1 } else { 2 }),
             f if f == fourcc(b"GR88") => (wgpu::TextureFormat::Rg8Uint, 2),
             f if f == fourcc(b"R16 ") => (wgpu::TextureFormat::R16Uint, if i == 0 { 1 } else { 2 }),
@@ -171,8 +171,8 @@ pub fn import_frame(gpu: &Gpu, frame: &VideoFrame) -> Result<GpuFrame> {
             other => return Err(Error::Unsupported(format!("DRM format {:?}", other.to_le_bytes()))),
         };
         let size = wgpu::Extent3d {
-            width: mapped.width.div_ceil(divisor),
-            height: mapped.height.div_ceil(divisor),
+            width: mapped.width().div_ceil(divisor),
+            height: mapped.height().div_ceil(divisor),
             depth_or_array_layers: 1,
         };
         let hal_desc = hal::TextureDescriptor {
@@ -186,7 +186,7 @@ pub fn import_frame(gpu: &Gpu, frame: &VideoFrame) -> Result<GpuFrame> {
             memory_flags: hal::MemoryFlags::empty(),
             view_formats: vec![],
         };
-        let fd = plane.fd.try_clone().map_err(|e| Error::Unsupported(format!("dup DMA-BUF fd: {e}")))?;
+        let fd = plane.fd().try_clone_to_owned().map_err(|e| Error::Unsupported(format!("dup DMA-BUF fd: {e}")))?;
         // SAFETY: the device was created with VULKAN_EXTERNAL_MEMORY_DMA_BUF (checked above via
         // the summary). `fd` is a DMA-BUF of the decoded surface; `hal_desc`, the modifier, pitch
         // and offset come from FFmpeg's DRM PRIME descriptor of that same layer, as
@@ -197,7 +197,7 @@ pub fn import_frame(gpu: &Gpu, frame: &VideoFrame) -> Result<GpuFrame> {
                 .as_hal::<hal::api::Vulkan>()
                 .ok_or_else(|| Error::Unsupported("not a Vulkan device".into()))?;
             device
-                .texture_from_dmabuf_fd(fd, &hal_desc, plane.modifier, plane.pitch, plane.offset)
+                .texture_from_dmabuf_fd(fd, &hal_desc, plane.modifier(), plane.pitch(), plane.offset())
                 .map_err(|e| Error::Device(format!("DMA-BUF import: {e:?}")))?
         };
         let desc = wgpu::TextureDescriptor {
