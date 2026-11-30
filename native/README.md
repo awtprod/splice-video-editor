@@ -147,7 +147,7 @@ What ran where: decode, tests and benchmarks on real hardware (the CPU and the U
 
 ## Licences
 
-The workspace is MIT OR Apache-2.0. `cargo-deny` runs on Linux and Windows CI with **advisories**, licences, bans and sources: only MIT, Apache-2.0 (with the LLVM exception), BSD-2/3, ISC, Zlib, WTFPL and Unicode-3.0, only crates.io, and no crate with a RustSec advisory or a yanked version.
+Splice's own code has **no licence yet**: the project's licence is the owner's open decision (see the repository README), so the crates here declare none. `cargo-deny` runs on Linux and Windows CI with **advisories**, licences, bans and sources: only MIT, Apache-2.0 (with the LLVM exception), BSD-2/3, ISC, Zlib, WTFPL and Unicode-3.0, only crates.io, and no crate with a RustSec advisory or a yanked version.
 
 FFmpeg is linked as shared libraries (Option A in the plan). **The artifacts are a distribution** (the repository is public), so:
 
