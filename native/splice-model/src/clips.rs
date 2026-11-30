@@ -7,13 +7,21 @@
 //! not change, and each chunk keeps a compact [`Summary`] of its clips (id and link-group hashes,
 //! lane, start and end) that lookups and scans read instead of the clips themselves.
 //!
+//! Lookups by clip id or link group go through an index (id hash to first position and count,
+//! group hash to positions) that is built on the first lookup and then shared by every state
+//! derived from this one while their clips keep their positions, ids and groups: changing a
+//! clip's times, appending clips (found by a short scan of the clips added since) and replacing a
+//! clip by one with the same id and group all keep it. Removing clips, or changing a clip's id or
+//! group, drops it, and the next lookup builds it again.
+//!
 //! The summaries can never go stale: the only ways to change a clip are [`Clips::make_mut`]
 //! (whose guard re-summarizes the clip when it is dropped), [`Clips::set`], [`Clips::push`],
 //! [`Clips::retain`] and the constructors.
 
+use std::collections::HashMap;
 use std::hash::Hasher;
 use std::ops::{Deref, DerefMut, Index};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -71,13 +79,27 @@ struct Chunk {
     summary: Vec<Summary>,
 }
 
+/// Clips appended since the index was built that lookups scan before it is rebuilt.
+const TAIL_LIMIT: usize = 4 * CHUNK;
+
+/// Where each id and link group is, for the first `len` clips.
+#[derive(Debug, Default)]
+struct IdIndex {
+    len: usize,
+    /// Id hash: the first position with it and how many clips have it.
+    ids: HashMap<u64, (u32, u32), crate::edit::checks::FastBuild>,
+    /// Group hash: the positions with it, in order.
+    groups: HashMap<u64, Vec<u32>, crate::edit::checks::FastBuild>,
+}
+
 /// A sequence's clips, in the reference's order.
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct Clips {
     chunks: Vec<Arc<Chunk>>,
     /// `starts[k]` is the index of chunk `k`'s first clip.
     starts: Vec<usize>,
     len: usize,
+    index: Arc<OnceLock<IdIndex>>,
 }
 
 impl Clips {
@@ -96,6 +118,7 @@ impl Clips {
         clips
     }
     fn reindex(&mut self) {
+        self.forget_index();
         self.chunks.retain(|c| !c.items.is_empty());
         self.starts.clear();
         let mut at = 0;
@@ -146,27 +169,75 @@ impl Clips {
     pub fn entries(&self) -> impl Iterator<Item = (usize, &Arc<Clip>, &Summary)> {
         self.chunks.iter().flat_map(|c| c.items.iter().zip(&c.summary)).enumerate().map(|(i, (c, s))| (i, c, s))
     }
+    fn forget_index(&mut self) {
+        if self.index.get().is_some() {
+            self.index = Arc::default();
+        }
+    }
+    fn id_index(&self) -> &IdIndex {
+        self.index.get_or_init(|| {
+            let mut index = IdIndex { len: self.len, ..IdIndex::default() };
+            index.ids.reserve(self.len);
+            for (i, s) in self.summaries().enumerate() {
+                let entry = index.ids.entry(s.id_hash).or_insert((i as u32, 0));
+                entry.1 += 1;
+                if s.group_hash != 0 {
+                    index.groups.entry(s.group_hash).or_default().push(i as u32);
+                }
+            }
+            index
+        })
+    }
+    /// The clips appended since the index was built.
+    fn tail(&self, from: usize) -> impl Iterator<Item = (usize, &Arc<Clip>, &Summary)> {
+        let k = if from >= self.len { self.chunks.len() } else { self.locate(from).0 };
+        let first = self.starts.get(k).copied().unwrap_or(self.len);
+        self.chunks[k..]
+            .iter()
+            .flat_map(|c| c.items.iter().zip(&c.summary))
+            .enumerate()
+            .map(move |(i, (c, s))| (first + i, c, s))
+            .filter(move |(i, _, _)| *i >= from)
+    }
+    /// The positions of the clips with an id, in order.
+    fn id_positions(&self, id: &str) -> impl Iterator<Item = usize> + '_ {
+        let h = text_hash(id);
+        let index = self.id_index();
+        let indexed: Box<dyn Iterator<Item = usize> + '_> = match index.ids.get(&h) {
+            None => Box::new(std::iter::empty()),
+            Some(&(first, 1)) => Box::new(std::iter::once(first as usize)),
+            // Duplicate ids (an invalid project) or a hash collision: scan the indexed clips.
+            Some(&(first, _)) => Box::new(
+                self.entries()
+                    .skip(first as usize)
+                    .take_while(move |(i, _, _)| *i < index.len)
+                    .filter(move |(_, _, s)| s.id_hash == h)
+                    .map(|(i, _, _)| i),
+            ),
+        };
+        let tail = self.tail(index.len).filter(move |(_, _, s)| s.id_hash == h).map(|(i, _, _)| i);
+        let id = id.to_owned();
+        indexed.chain(tail).filter(move |&i| self[i].id == *id)
+    }
     /// The index of the clip with an id.
     pub fn position(&self, id: &str) -> Option<usize> {
-        let h = text_hash(id);
-        self.entries().find(|(_, c, s)| s.id_hash == h && c.id == id).map(|(i, _, _)| i)
+        self.id_positions(id).next()
     }
     /// The clip with an id.
     pub fn find(&self, id: &str) -> Option<&Arc<Clip>> {
-        let h = text_hash(id);
-        self.entries().find(|(_, c, s)| s.id_hash == h && c.id == id).map(|(_, c, _)| c)
+        self.position(id).map(|i| &self[i])
     }
     /// How many clips have this id.
     pub fn count_id(&self, id: &str) -> usize {
-        let h = text_hash(id);
-        self.entries().filter(|(_, c, s)| s.id_hash == h && c.id == id).count()
+        self.id_positions(id).count()
     }
     /// The clips in a link group, in order.
     pub fn in_group<'a>(&'a self, group: &'a str) -> impl Iterator<Item = &'a Arc<Clip>> + 'a {
         let h = text_hash(group);
-        self.entries()
-            .filter(move |(_, c, s)| s.group_hash == h && c.link_group.as_deref() == Some(group))
-            .map(|(_, c, _)| c)
+        let index = self.id_index();
+        let indexed = index.groups.get(&h).map(Vec::as_slice).unwrap_or_default().iter().map(|&i| i as usize);
+        let tail = self.tail(index.len).filter(move |(_, _, s)| s.group_hash == h).map(|(i, _, _)| i);
+        indexed.chain(tail).map(|i| &self[i]).filter(move |c| c.link_group.as_deref() == Some(group))
     }
     /// The clips on a lane, in order.
     pub fn in_lane(&self, lane: Lane) -> impl Iterator<Item = &Arc<Clip>> {
@@ -179,14 +250,19 @@ impl Clips {
     /// Change the clip at an index; its summary is updated when the guard is dropped.
     pub fn make_mut(&mut self, i: usize) -> ClipMut<'_> {
         let (k, j) = self.locate(i);
-        ClipMut { chunk: Arc::make_mut(&mut self.chunks[k]), j }
+        ClipMut { chunk: Arc::make_mut(&mut self.chunks[k]), j, index: &mut self.index }
     }
     /// Put a clip at an index.
     pub fn set(&mut self, i: usize, clip: Arc<Clip>) {
         let (k, j) = self.locate(i);
         let chunk = Arc::make_mut(&mut self.chunks[k]);
-        chunk.summary[j] = Summary::of(&clip);
+        let summary = Summary::of(&clip);
+        let moved = !same_keys(&chunk.summary[j], &summary);
+        chunk.summary[j] = summary;
         chunk.items[j] = clip;
+        if moved {
+            self.forget_index();
+        }
     }
     /// Add a clip at the end.
     pub fn push(&mut self, clip: Arc<Clip>) {
@@ -209,6 +285,9 @@ impl Clips {
             }
         }
         self.len += 1;
+        if self.index.get().is_some_and(|index| self.len - index.len > TAIL_LIMIT) {
+            self.forget_index();
+        }
     }
     /// Add clips at the end.
     pub fn extend(&mut self, clips: impl IntoIterator<Item = Arc<Clip>>) {
@@ -218,18 +297,22 @@ impl Clips {
     }
     /// Keep the clips `keep` accepts. Chunks with nothing removed stay shared.
     pub fn retain(&mut self, mut keep: impl FnMut(&Arc<Clip>) -> bool) {
+        let mut removed = false;
         for chunk in &mut self.chunks {
             let flags: Vec<bool> = chunk.items.iter().map(&mut keep).collect();
             if flags.iter().all(|f| *f) {
                 continue;
             }
+            removed = true;
             let c = Arc::make_mut(chunk);
             let mut flags_iter = flags.iter();
             c.items.retain(|_| *flags_iter.next().expect("flag"));
             let mut flags_iter = flags.iter();
             c.summary.retain(|_| *flags_iter.next().expect("flag"));
         }
-        self.reindex();
+        if removed {
+            self.reindex();
+        }
     }
     /// What changed from `before` to `self`, by identity: `(fresh, gone)`, the clips of `self`
     /// that are not `before`'s own `Arc`s, and the clips of `before` that are not in `self`.
@@ -262,11 +345,10 @@ impl Clips {
     }
     /// The indices of the clips whose ids are in `ids`.
     pub fn positions_of(&self, ids: &[&str]) -> Vec<usize> {
-        let hashes: Vec<u64> = ids.iter().map(|i| text_hash(i)).collect();
-        self.entries()
-            .filter(|(_, c, s)| hashes.iter().zip(ids).any(|(h, id)| *h == s.id_hash && c.id == *id))
-            .map(|(i, _, _)| i)
-            .collect()
+        let mut found: Vec<usize> = ids.iter().flat_map(|id| self.id_positions(id)).collect();
+        found.sort_unstable();
+        found.dedup();
+        found
     }
     /// Visit the clips in chunks `before` does not share (the clips an edit may have made or
     /// changed), changing those the visitor asks to change.
@@ -274,6 +356,7 @@ impl Clips {
         let shared: std::collections::HashSet<usize, crate::edit::checks::FastBuild> =
             before.chunks.iter().map(|k| Arc::as_ptr(k) as usize).collect();
         let mut index = 0;
+        let mut moved = false;
         for chunk in &mut self.chunks {
             let n = chunk.items.len();
             if shared.contains(&(Arc::as_ptr(chunk) as usize)) {
@@ -285,10 +368,15 @@ impl Clips {
                 visit(&mut slot);
                 if slot.touched {
                     let c = Arc::make_mut(slot.chunk);
-                    c.summary[j] = Summary::of(&c.items[j]);
+                    let summary = Summary::of(&c.items[j]);
+                    moved |= !same_keys(&c.summary[j], &summary);
+                    c.summary[j] = summary;
                 }
                 index += 1;
             }
+        }
+        if moved {
+            self.forget_index();
         }
     }
     /// Visit every clip in order, changing those the visitor asks to change
@@ -302,19 +390,26 @@ impl Clips {
     /// [`Clips::for_each_mut`] that stops at the first error.
     pub fn try_for_each_mut<E>(&mut self, mut visit: impl FnMut(&mut Slot<'_>) -> Result<(), E>) -> Result<(), E> {
         let mut index = 0;
-        for chunk in &mut self.chunks {
+        let mut moved = false;
+        let result = self.chunks.iter_mut().try_for_each(|chunk| {
             for j in 0..chunk.items.len() {
                 let mut slot = Slot { chunk, j, index, touched: false };
                 let result = visit(&mut slot);
                 if slot.touched {
                     let c = Arc::make_mut(slot.chunk);
-                    c.summary[j] = Summary::of(&c.items[j]);
+                    let summary = Summary::of(&c.items[j]);
+                    moved |= !same_keys(&c.summary[j], &summary);
+                    c.summary[j] = summary;
                 }
                 result?;
                 index += 1;
             }
+            Ok(())
+        });
+        if moved {
+            self.forget_index();
         }
-        Ok(())
+        result
     }
     /// The clips as a vector.
     pub fn to_vec(&self) -> Vec<Arc<Clip>> {
@@ -352,10 +447,16 @@ impl Deref for Slot<'_> {
     }
 }
 
+/// Whether two summaries have the same id and group (so the index still holds).
+fn same_keys(a: &Summary, b: &Summary) -> bool {
+    a.id_hash == b.id_hash && a.group_hash == b.group_hash
+}
+
 /// A mutable clip in a [`Clips`]; re-summarizes it when dropped.
 pub struct ClipMut<'a> {
     chunk: &'a mut Chunk,
     j: usize,
+    index: &'a mut Arc<OnceLock<IdIndex>>,
 }
 impl Deref for ClipMut<'_> {
     type Target = Clip;
@@ -370,7 +471,24 @@ impl DerefMut for ClipMut<'_> {
 }
 impl Drop for ClipMut<'_> {
     fn drop(&mut self) {
-        self.chunk.summary[self.j] = Summary::of(&self.chunk.items[self.j]);
+        let summary = Summary::of(&self.chunk.items[self.j]);
+        if !same_keys(&self.chunk.summary[self.j], &summary) && self.index.get().is_some() {
+            *self.index = Arc::default();
+        }
+        self.chunk.summary[self.j] = summary;
+    }
+}
+
+impl Clone for Clips {
+    /// Shares the chunks, and the index only once it is built: an index not yet built is never
+    /// shared, so it is always built from the clips of the one state that reads it.
+    fn clone(&self) -> Clips {
+        Clips {
+            chunks: self.chunks.clone(),
+            starts: self.starts.clone(),
+            len: self.len,
+            index: if self.index.get().is_some() { self.index.clone() } else { Arc::default() },
+        }
     }
 }
 
@@ -415,5 +533,104 @@ impl Serialize for Clips {
 impl<'de> Deserialize<'de> for Clips {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Clips, D::Error> {
         Ok(Clips::from_vec(Vec::<Arc<Clip>>::deserialize(d)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn clips(n: usize) -> Clips {
+        let items: Vec<_> = (0..n)
+            .map(|i| {
+                json!({"id": format!("c{i}"), "mediaId": "m", "type": if i % 2 == 0 { "video" } else { "audio" },
+                    "track": if i % 2 == 0 { 1 } else { -1 }, "start": (i / 2) as f64, "duration": 1, "in": 0,
+                    "linkGroup": format!("g{}", i / 2)})
+            })
+            .collect();
+        let v = json!({"name": "I", "width": 1920, "height": 1080, "fps": 25,
+            "media": [{"id": "m", "name": "M", "src": "m.mp4", "type": "video", "duration": 1e5, "audioChannels": 2}],
+            "clips": items});
+        crate::migrate::import_reference(&v, crate::migrate::ImportOptions::default()).expect("valid").project.clips
+    }
+
+    /// Every lookup through the index agrees with a scan of the clips themselves.
+    fn agrees(c: &Clips) {
+        let ids: Vec<String> = c.iter().map(|k| k.id.to_string()).chain(["nope".to_owned()]).collect();
+        for id in &ids {
+            let scan: Vec<usize> = c.iter().enumerate().filter(|(_, k)| k.id == *id).map(|(i, _)| i).collect();
+            assert_eq!(c.position(id), scan.first().copied(), "{id}");
+            assert_eq!(c.count_id(id), scan.len(), "{id}");
+        }
+        let groups: Vec<String> = c.iter().filter_map(|k| k.link_group.as_deref().map(str::to_owned)).collect();
+        for g in groups.iter().map(String::as_str).chain(["nope"]) {
+            let scan: Vec<&str> =
+                c.iter().filter(|k| k.link_group.as_deref() == Some(g)).map(|k| k.id.as_str()).collect();
+            let found: Vec<&str> = c.in_group(g).map(|k| k.id.as_str()).collect();
+            assert_eq!(found, scan, "{g}");
+        }
+        let wanted: Vec<&str> = ids.iter().step_by(7).map(String::as_str).collect();
+        let scan: Vec<usize> =
+            c.iter().enumerate().filter(|(_, k)| wanted.contains(&k.id.as_str())).map(|(i, _)| i).collect();
+        assert_eq!(c.positions_of(&wanted), scan);
+    }
+
+    #[test]
+    fn the_index_follows_every_change() {
+        let mut c = clips(300);
+        agrees(&c);
+        let shared = c.clone();
+        // Times only: the index is kept, and shared with the state it came from.
+        c.make_mut(10).start = Time::from_secs(500);
+        assert!(Arc::ptr_eq(&c.index, &shared.index));
+        agrees(&c);
+        // Appended clips are found before the index is rebuilt; a duplicate id counts twice.
+        let mut extra = (*c[3]).clone();
+        extra.id = "fresh".into();
+        c.push(Arc::new(extra));
+        c.push(c[5].clone());
+        assert!(Arc::ptr_eq(&c.index, &shared.index));
+        agrees(&c);
+        // A new id or group drops it.
+        c.make_mut(20).id = "renamed".into();
+        agrees(&c);
+        c.make_mut(21).link_group = Some("g-new".into());
+        agrees(&c);
+        let mut swapped = (*c[30]).clone();
+        swapped.id = "swapped".into();
+        c.set(30, Arc::new(swapped));
+        agrees(&c);
+        c.for_each_mut(|slot| {
+            if slot.index() == 40 {
+                slot.to_mut().link_group = None;
+            }
+        });
+        agrees(&c);
+        // Removing clips shifts positions.
+        c.retain(|k| !k.id.ends_with('7'));
+        agrees(&c);
+        // Many appends: the index is rebuilt.
+        for i in 0..(TAIL_LIMIT + 10) {
+            let mut k = (*c[0]).clone();
+            k.id = format!("t{i}").into();
+            c.push(Arc::new(k));
+        }
+        agrees(&c);
+        // Two states cloned before either builds the index each get their own.
+        let mut a = clips(10);
+        let mut b = a.clone();
+        let mut x = (*a[0]).clone();
+        x.id = "x".into();
+        a.push(Arc::new(x));
+        let mut y = (*b[0]).clone();
+        y.id = "y".into();
+        b.push(Arc::new(y));
+        agrees(&b);
+        agrees(&a);
+        assert_eq!(a.position("x"), Some(10));
+        // The state it came from still reads its own clips.
+        agrees(&shared);
+        assert_eq!(shared.position("c10"), Some(10));
     }
 }
