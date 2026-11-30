@@ -244,5 +244,6 @@ pub unsafe fn import_frame(gpu: &Gpu, frame: &VideoFrame) -> Result<GpuFrame> {
         Some(Box::new(keep)),
     )?;
     g.alpha = frame.alpha;
+    g.sample_aspect_ratio = frame.sample_aspect_ratio;
     Ok(g)
 }

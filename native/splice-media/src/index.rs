@@ -376,10 +376,52 @@ impl FrameIndex {
         Rational::from_int(pts - self.pts.first().copied().unwrap_or(0)) * self.time_base
     }
 
+    /// The frame due `elapsed` seconds after playback started at frame `from`, at `rate`
+    /// (1 normal speed, 2 double, −1 reverse): through the presentation timestamps, so
+    /// variable frame rate plays at its own pace rather than at a nominal rate.
+    pub fn frame_due(&self, from: u64, elapsed: f64, rate: f64) -> u64 {
+        let Some(&start) = self.pts.get(from as usize) else { return from };
+        let t0 = self.time_of(start).to_f64();
+        let t = (t0 + elapsed * rate).max(0.0);
+        let n = self.frame_at(Rational::from_f64_with_den(t, 1_000_000)) as u64;
+        n.min(self.len().saturating_sub(1) as u64)
+    }
+
     /// The frame shown at `time` seconds from the first frame.
     pub fn frame_at(&self, time: Rational) -> usize {
         let first = self.pts.first().copied().unwrap_or(0);
         let ticks = time.checked_div(self.time_base).map(|t| t.mul_int_floor(1)).unwrap_or(0);
         self.shown_at(first.saturating_add(ticks))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A 25 fps grid with every fifth frame dropped (20 shown per second): one second in is
+    /// frame 20, not 25 (review: the monitor used the nominal rate); 2.16 s is frame 43.
+    #[test]
+    fn frames_are_due_by_their_timestamps() {
+        let pts: Vec<i64> = (0..100).filter(|n| n % 5 != 0).map(|n| n * 512).collect();
+        let index = FrameIndex {
+            pts,
+            keyframes: vec![],
+            time_base: Rational::new(1, 12800).unwrap(),
+            missing_timestamps: 0,
+            leading_dropped: 0,
+            numbering: Numbering::Timestamps,
+            source: IndexSource::PacketScan,
+            build_time: Duration::ZERO,
+            cached: false,
+        };
+        // Frame k of the index is grid frame g with g % 5 != 0; time 0 is grid frame 1.
+        assert_eq!(index.frame_due(0, 0.0, 1.0), 0);
+        assert_eq!(index.frame_due(0, 0.96, 1.0), 19, "grid frame 25 at 1.00 s is dropped: 24 (index 19) is shown");
+        assert_eq!(index.frame_due(0, 1.0, 1.0), 20);
+        assert_eq!(index.frame_due(0, 2.16, 1.0), 43);
+        // Reverse and double speed through the same timestamps.
+        assert_eq!(index.frame_due(43, 1.2, -1.0), 19, "2.12 s − 1.2 s = 0.92 s: grid frame 24");
+        assert_eq!(index.frame_due(0, 0.5, 2.0), 20);
     }
 }

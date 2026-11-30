@@ -405,3 +405,21 @@ fn a_retained_frame_never_changes_under_its_consumer() {
     let _again = c.upload_frame(&one([0, 255, 0, 255]));
     assert_eq!(c.up.counters().textures_created, before, "the released texture is reused");
 }
+
+/// The monitor applies the frame's pixel aspect ratio: 720×576 with 16:15 pixels is 4:3, so in
+/// a 1024×576 window it is 768 wide, centred (review: the monitor assumed square pixels and
+/// showed it 5:4).
+#[test]
+fn the_monitor_applies_the_pixel_aspect_ratio() {
+    let Some(mut c) = ctx() else { return };
+    let mut f = source(720, 576, (1, 1), 7).frame;
+    f.sample_aspect_ratio = splice_media::Rational::new(16, 15);
+    let g = c.upload_frame(&f);
+    assert_eq!(g.sample_aspect_ratio, splice_media::Rational::new(16, 15));
+    let t = Affine::fit_frame(&g, 1024, 576);
+    let (x0, _) = t.apply(0.0, 0.0);
+    let (x1, y1) = t.apply(720.0, 576.0);
+    assert!(((x1 - x0) - 768.0).abs() < 1e-9 && (y1 - 576.0).abs() < 1e-9, "{t:?}");
+    assert!((x0 - 128.0).abs() < 1e-9, "centred: {x0}");
+    assert!(((x1 - x0) / y1 - 4.0 / 3.0).abs() < 1e-12);
+}

@@ -57,7 +57,6 @@ struct Running {
     show_overlay: bool,
     cursor_x: f64,
     frame_count: u64,
-    fps: f64,
     decoder_name: String,
     needs_present: bool,
 }
@@ -131,7 +130,6 @@ impl App {
         eprintln!("gpu: {} ({}, {})", gpu.summary.name, gpu.summary.backend, gpu.summary.device_type);
         let cache = FrameCache::new(self.args.cache_mib.unwrap_or(1024) << 20);
         let ra = ReadAhead::for_decoder(splice_media::readahead::Owned(dec), cache.clone(), 8)?;
-        let fps = info.frame_rate.map_or(24.0, |r| r.to_f64());
         let mut running = Running {
             window,
             gpu,
@@ -166,7 +164,6 @@ impl App {
             show_overlay: true,
             cursor_x: 0.0,
             frame_count: info.frame_count as u64,
-            fps,
             decoder_name,
             needs_present: false,
         };
@@ -247,11 +244,9 @@ impl Running {
             let t = splice_media::Rational::from_f64_with_den(a.clock().max(0.0), 1_000_000);
             return self.index.frame_at(t) as u64;
         }
-        let k = (at.elapsed().as_secs_f64() * self.fps) as u64;
-        match self.direction {
-            Direction::Forward => (from + k * self.step).min(self.frame_count.saturating_sub(1)),
-            Direction::Reverse => from.saturating_sub(k * self.step),
-        }
+        // The wall clock, mapped to a frame through the presentation timestamps (not a nominal
+        // frame rate: variable frame rate plays at its own pace).
+        self.index.frame_due(from, at.elapsed().as_secs_f64(), self.rate)
     }
 
     /// Takes the frame to show now, if there is a new one, and uploads it.
@@ -300,9 +295,8 @@ impl Running {
             self.target = Some(Compositor::target(&self.gpu, w, h)?);
         }
         let Some(target) = &self.target else { return Ok(()) };
-        // The picture fitted to the window, square pixels unless the stream says otherwise.
-        let par = 1.0;
-        let fit = Affine::fit(frame.width, frame.height, par, w, h);
+        // The picture fitted to the window with its pixel aspect ratio.
+        let fit = Affine::fit_frame(frame, w, h);
         let t = Instant::now();
         let (gpu, comp, presenter, overlay) = (&self.gpu, &mut self.comp, &mut self.presenter, self.show_overlay);
         splice_render::catch_panic(|| comp.compose(gpu, target, &[Layer::new(frame, fit)]).map(|_| ()))?;

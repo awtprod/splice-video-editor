@@ -433,7 +433,10 @@ fn stage_costs(
 }
 
 fn fit(s: &Stream) -> Affine {
-    Affine::fit(s.width, s.height, 1.0, OUT_W, OUT_H)
+    match &s.current {
+        Some(g) => Affine::fit_frame(g, OUT_W, OUT_H),
+        None => Affine::fit(s.width, s.height, 1.0, OUT_W, OUT_H),
+    }
 }
 
 pub fn run(args: &Args) -> Result<(), Box<dyn std::error::Error>> {

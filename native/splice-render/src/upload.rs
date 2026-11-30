@@ -115,6 +115,8 @@ pub struct GpuFrame {
     pub width: u32,
     pub height: u32,
     pub alpha: AlphaMode,
+    /// Pixel aspect ratio (width / height of one sample), from the frame; `None` is square.
+    pub sample_aspect_ratio: Option<splice_media::Rational>,
     pub frame_number: u64,
     /// The submission that wrote the planes.
     pub written_by: Option<wgpu::SubmissionIndex>,
@@ -175,6 +177,7 @@ impl GpuFrame {
             width,
             height,
             alpha,
+            sample_aspect_ratio: None,
             frame_number,
             written_by: None,
             bytes: 0,
@@ -533,6 +536,7 @@ impl Uploader {
             width: frame.width,
             height: frame.height,
             alpha: frame.alpha,
+            sample_aspect_ratio: frame.sample_aspect_ratio,
             frame_number: frame.frame_number,
             written_by: Some(submission),
             bytes: self.last.bytes,

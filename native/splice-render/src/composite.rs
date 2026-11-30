@@ -104,6 +104,13 @@ impl Affine {
         Self::fit_into(w, h, par, 0.0, 0.0, out_w as f64, out_h as f64)
     }
 
+    /// Fits a frame to an `out_w`×`out_h` monitor with its pixel aspect ratio (a 720×576 frame
+    /// with 16:15 pixels shows 4:3).
+    pub fn fit_frame(frame: &GpuFrame, out_w: u32, out_h: u32) -> Affine {
+        let par = frame.sample_aspect_ratio.map_or(1.0, |r| r.to_f64()).clamp(0.01, 100.0);
+        Self::fit(frame.width, frame.height, par, out_w, out_h)
+    }
+
     /// As [`Affine::fit`], into the rectangle at (`x`, `y`) of `rw`×`rh` output pixels.
     pub fn fit_into(w: u32, h: u32, par: f64, x: f64, y: f64, rw: f64, rh: f64) -> Affine {
         let dw = w as f64 * par.max(1e-6);
