@@ -1,0 +1,162 @@
+//! A RAM-budgeted cache of decoded frames, keyed by (source identity, frame number).
+//!
+//! Frames are held by reference (the decoder's buffers; see [`crate::frame`]), so a cached
+//! frame costs its picture's bytes and nothing is copied in or out. Least recently used frames
+//! are evicted once the cached pictures exceed the budget. Hardware surfaces are not cached
+//! (the decoder's surface pool is small and must not be starved); cache their downloads.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+
+use crate::frame::VideoFrame;
+use crate::index_cache::FileIdentity;
+
+/// Identifies one version of one source file (see [`FileIdentity`]), so frames of a file that
+/// changed on disk are never mistaken for the new file's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
+pub struct SourceId(pub u64);
+
+impl SourceId {
+    pub fn of(identity: &FileIdentity) -> SourceId {
+        SourceId(identity.key())
+    }
+
+    pub fn for_path(path: &std::path::Path) -> std::io::Result<SourceId> {
+        Ok(Self::of(&FileIdentity::of(path)?))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct CacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub inserts: u64,
+    pub evictions: u64,
+    pub frames: usize,
+    pub bytes: usize,
+    pub budget: usize,
+}
+
+impl CacheStats {
+    pub fn hit_rate(&self) -> f64 {
+        let total = self.hits + self.misses;
+        if total == 0 { 0.0 } else { self.hits as f64 / total as f64 }
+    }
+}
+
+type Key = (SourceId, u64);
+
+struct Inner {
+    frames: HashMap<Key, (VideoFrame, u64)>,
+    /// Use tick → key, oldest first.
+    order: BTreeMap<u64, Key>,
+    tick: u64,
+    bytes: usize,
+    stats: CacheStats,
+}
+
+/// Decoded frames under a RAM budget.
+pub struct FrameCache {
+    budget: usize,
+    inner: Mutex<Inner>,
+}
+
+impl FrameCache {
+    pub fn new(budget_bytes: usize) -> Arc<FrameCache> {
+        Arc::new(FrameCache {
+            budget: budget_bytes,
+            inner: Mutex::new(Inner {
+                frames: HashMap::new(),
+                order: BTreeMap::new(),
+                tick: 0,
+                bytes: 0,
+                stats: CacheStats { budget: budget_bytes, ..Default::default() },
+            }),
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn budget(&self) -> usize {
+        self.budget
+    }
+
+    pub fn stats(&self) -> CacheStats {
+        let inner = self.lock();
+        CacheStats { frames: inner.frames.len(), bytes: inner.bytes, ..inner.stats }
+    }
+
+    /// Frame `n` of `source`, if cached (counts a hit or a miss and marks it recently used).
+    pub fn get(&self, source: SourceId, n: u64) -> Option<VideoFrame> {
+        let mut inner = self.lock();
+        inner.tick += 1;
+        let tick = inner.tick;
+        match inner.frames.get_mut(&(source, n)) {
+            Some((frame, used)) => {
+                let frame = frame.clone();
+                let old = std::mem::replace(used, tick);
+                inner.order.remove(&old);
+                inner.order.insert(tick, (source, n));
+                inner.stats.hits += 1;
+                Some(frame)
+            }
+            None => {
+                inner.stats.misses += 1;
+                None
+            }
+        }
+    }
+
+    /// Whether frame `n` is cached (no statistics, no use).
+    pub fn contains(&self, source: SourceId, n: u64) -> bool {
+        self.lock().frames.contains_key(&(source, n))
+    }
+
+    /// Caches a frame (system-memory pictures only; larger than the budget: not cached).
+    pub fn insert(&self, source: SourceId, frame: &VideoFrame) {
+        let cost = frame.byte_size();
+        if frame.cpu().is_none() || cost == 0 || cost > self.budget {
+            return;
+        }
+        let mut inner = self.lock();
+        inner.tick += 1;
+        let tick = inner.tick;
+        let key = (source, frame.frame_number);
+        if let Some((old, used)) = inner.frames.insert(key, (frame.clone(), tick)) {
+            inner.order.remove(&used);
+            inner.bytes -= old.byte_size();
+        }
+        inner.order.insert(tick, key);
+        inner.bytes += cost;
+        inner.stats.inserts += 1;
+        while inner.bytes > self.budget {
+            let Some((_, oldest)) = inner.order.pop_first() else { break };
+            if let Some((f, _)) = inner.frames.remove(&oldest) {
+                inner.bytes -= f.byte_size();
+                inner.stats.evictions += 1;
+            }
+        }
+    }
+
+    /// Drops every frame of `source`.
+    pub fn forget(&self, source: SourceId) {
+        let mut inner = self.lock();
+        let keys: Vec<(u64, Key)> =
+            inner.frames.iter().filter(|(k, _)| k.0 == source).map(|(k, (_, used))| (*used, *k)).collect();
+        for (used, key) in keys {
+            inner.order.remove(&used);
+            if let Some((f, _)) = inner.frames.remove(&key) {
+                inner.bytes -= f.byte_size();
+            }
+        }
+    }
+
+    pub fn clear(&self) {
+        let mut inner = self.lock();
+        inner.frames.clear();
+        inner.order.clear();
+        inner.bytes = 0;
+    }
+}

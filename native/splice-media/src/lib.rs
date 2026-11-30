@@ -27,16 +27,22 @@
 
 pub mod audio;
 pub mod audio_reader;
+pub mod cache;
 pub mod color;
 mod ffi;
 pub mod frame;
 pub mod index;
+pub mod index_cache;
 mod input;
+mod mxf;
+pub mod pool;
+pub mod readahead;
 pub mod time;
 pub mod video;
 
 pub use audio::{AudioDecoder, AudioInfo};
 pub use audio_reader::AudioReader;
+pub use cache::{CacheStats, FrameCache, SourceId};
 pub use color::{ChromaLocation, ColorInfo, ColorOverride, Matrix, Primaries, Range, Transfer};
 #[cfg(target_os = "linux")]
 pub use ffi::{DmabufFrame, DmabufPlane};
@@ -47,7 +53,10 @@ pub use frame::{
     picture_allocations,
 };
 pub use index::{FrameIndex, IndexSource, Keyframe, Numbering};
+pub use index_cache::{FileIdentity, IndexCache, IndexCacheStats};
 pub use input::InputOptions;
+pub use pool::{DecoderPool, PoolConfig, PoolStats, PooledDecoder};
+pub use readahead::{Direction, ReadAhead, ReadAheadStats};
 pub use time::{Rational, Timestamp};
 pub use video::{HwPreference, HwStatus, SeekStats, Timecode, VideoDecoder, VideoInfo, VideoOptions};
 

@@ -51,6 +51,8 @@ pub enum IndexSource {
     Container,
     /// A demux pass over every packet of the stream (reads the file).
     PacketScan,
+    /// The MXF file's index table segments (intra-only essence): read without demuxing.
+    MxfIndexTable,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -68,8 +70,10 @@ pub struct FrameIndex {
     pub leading_dropped: usize,
     pub numbering: Numbering,
     pub source: IndexSource,
-    /// How long building the index took.
+    /// How long building the index took (loading it, when it came from the cache).
     pub build_time: Duration,
+    /// Loaded from the [`crate::IndexCache`] rather than built.
+    pub cached: bool,
 }
 
 impl FrameIndex {
@@ -84,7 +88,61 @@ impl FrameIndex {
         if intra_only && let Some(index) = Self::from_container_with(path, stream, options)? {
             return Ok(index);
         }
+        if intra_only && let Some(index) = Self::from_mxf(path, stream, options)? {
+            return Ok(index);
+        }
         Self::scan_with(path, stream, intra_only, options)
+    }
+
+    /// The index from an MXF file's index tables, for intra-only essence (every edit unit a
+    /// key frame). Frame N is edit unit N: its timestamp is the stream's first timestamp plus N
+    /// in the stream time base, which FFmpeg's MXF demuxer sets to 1 / edit rate. Anything that
+    /// does not fit that (another time base, a duration the demuxer disagrees with) falls back
+    /// to the packet scan.
+    fn from_mxf(path: &std::path::Path, stream: usize, options: &InputOptions) -> crate::Result<Option<FrameIndex>> {
+        let started = std::time::Instant::now();
+        let mut input = crate::input::open(path, options)?;
+        if !input.format().name().split(',').any(|n| n == "mxf") {
+            return Ok(None);
+        }
+        let Some(mxf) = crate::mxf::read_index(path) else { return Ok(None) };
+        let st = input.stream(stream).ok_or(ff::Error::StreamNotFound)?;
+        let tb = st.time_base();
+        let duration = st.duration();
+        // Every frame of an intra-only codec is a key frame, whatever the entries' flags say
+        // (FFmpeg's own MXF writer leaves the random-access flag clear on ProRes entries).
+        if (tb.numerator() as i64, tb.denominator() as i64) != (mxf.edit_rate.1 as i64, mxf.edit_rate.0 as i64)
+            || (duration > 0 && duration as u64 != mxf.duration)
+            || (!mxf.exact && duration <= 0)
+        {
+            return Ok(None);
+        }
+        // The first packet of the stream gives the timestamp of edit unit 0.
+        let first = loop {
+            input.arm();
+            let mut packet = ff::Packet::empty();
+            match packet.read(&mut input) {
+                Ok(()) if packet.stream() == stream => break packet.pts().or(packet.dts()),
+                Ok(()) | Err(ff::Error::InvalidData) => continue,
+                Err(_) => break None,
+            }
+        };
+        let Some(first) = first else { return Ok(None) };
+        let n = mxf.duration as usize;
+        let pts: Vec<i64> = (0..n as i64).map(|i| first + i).collect();
+        let keyframes =
+            pts.iter().enumerate().map(|(i, &p)| Keyframe { pts: p, dts: p, pos: -1, decode_index: i }).collect();
+        Ok(Some(FrameIndex {
+            pts,
+            keyframes,
+            time_base: Rational::from_ff(tb).ok_or(crate::Error::Unsupported("zero time base".into()))?,
+            missing_timestamps: 0,
+            leading_dropped: 0,
+            numbering: Numbering::Timestamps,
+            source: IndexSource::MxfIndexTable,
+            build_time: started.elapsed(),
+            cached: false,
+        }))
     }
 
     /// The index from the container's sample table, if it has a complete one.
@@ -125,6 +183,7 @@ impl FrameIndex {
             numbering: Numbering::Timestamps,
             source: IndexSource::Container,
             build_time: started.elapsed(),
+            cached: false,
         }))
     }
 
@@ -227,6 +286,7 @@ impl FrameIndex {
             numbering,
             source: IndexSource::PacketScan,
             build_time: started.elapsed(),
+            cached: false,
         })
     }
 

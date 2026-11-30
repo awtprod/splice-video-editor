@@ -79,6 +79,9 @@ pub struct VideoOptions {
     /// Extra hardware surfaces for frames held outside the decoder (default 8 when
     /// `hardware_frames` is set).
     pub surfaces_in_flight: Option<u32>,
+    /// Where frame indexes are cached between runs (`None`: always build them). A file seen
+    /// before opens without scanning it ([`crate::IndexCache`]).
+    pub index_cache: Option<Arc<crate::IndexCache>>,
 }
 
 impl VideoOptions {
@@ -322,6 +325,18 @@ impl VideoDecoder {
     pub fn open(path: impl AsRef<Path>, options: &VideoOptions) -> Result<VideoDecoder> {
         crate::init();
         let path = path.as_ref().to_path_buf();
+        // A cached index for exactly this version of the file skips the scan and the probe.
+        let identity = options.index_cache.as_ref().and_then(|_| crate::index_cache::FileIdentity::of(&path).ok());
+        if let (Some(cache), Some(id)) = (&options.index_cache, &identity)
+            && let Some(cached) = cache.load(id)
+        {
+            let input = crate::input::open(&path, &options.input)?;
+            if input.stream(cached.stream).is_some_and(|s| s.parameters().medium() == ff::media::Type::Video) {
+                let mut dec = Self::open_with_index(path, input, cached.stream, Arc::new(cached.index), options)?;
+                dec.info.field_coded = cached.field_coded;
+                return Ok(dec);
+            }
+        }
         let input = crate::input::open(&path, &options.input)?;
         let st = input.streams().best(ff::media::Type::Video).ok_or(Error::NoVideo)?;
         let stream = st.index();
@@ -342,7 +357,28 @@ impl VideoDecoder {
         if index.is_empty() {
             return Err(Error::NoVideo);
         }
+        if let (Some(cache), Some(id)) = (&options.index_cache, &identity) {
+            cache.store(id, stream, field_coded, &index);
+        }
         let mut dec = Self::open_with_index(path, input, stream, Arc::new(index), options)?;
+        dec.info.field_coded = field_coded;
+        Ok(dec)
+    }
+
+    /// Opens a decoder on `path` with an index already built for it (by an earlier decoder of
+    /// the same file): no demux pass, no probe.
+    pub fn open_indexed(
+        path: impl AsRef<Path>,
+        index: Arc<FrameIndex>,
+        field_coded: bool,
+        options: &VideoOptions,
+    ) -> Result<VideoDecoder> {
+        crate::init();
+        let path = path.as_ref().to_path_buf();
+        let input = crate::input::open(&path, &options.input)?;
+        let st = input.streams().best(ff::media::Type::Video).ok_or(Error::NoVideo)?;
+        let stream = st.index();
+        let mut dec = Self::open_with_index(path, input, stream, index, options)?;
         dec.info.field_coded = field_coded;
         Ok(dec)
     }
@@ -634,7 +670,12 @@ impl VideoDecoder {
             // timestamp maps to (up to a whole GOP late), so seek by byte position instead.
             ffi::seek_stream(&mut self.input, self.stream, kf.pos, ffi::SEEK_BYTE)?;
         } else {
-            ffi::seek_stream(&mut self.input, self.stream, kf.dts, ffi::SEEK_BACKWARD)?;
+            // By the keyframe's presentation timestamp: demuxers index samples by a timestamp
+            // at or below it (MOV/MP4 by decode time, which an edit list shifts relative to
+            // packet DTS), so seeking backward from the PTS lands on this keyframe. Seeking
+            // from the packet DTS landed one keyframe early on B-frame MP4s and decoded a whole
+            // extra GOP per seek. Landing late is caught by `seek_exact`, which backs off.
+            ffi::seek_stream(&mut self.input, self.stream, kf.pts, ffi::SEEK_BACKWARD)?;
         }
         self.reset_decoder();
         Ok(())
