@@ -1,7 +1,8 @@
 //! Audio output through `cpal`, and the audio clock that video follows.
 //!
-//! An audio thread decodes ahead into a queue at the device's rate and channel count; the
-//! device callback drains it. The clock is the timeline sample of the next sample the device
+//! An audio thread reads ahead into a queue at the device's rate and channel count
+//! ([`AudioReader`]: sample-exact at the source rate, `rubato` otherwise, every stream placed
+//! by its own start time); the device callback drains it. The clock is the timeline sample of the next sample the device
 //! will play, so the picture is timed by what is heard. With no device (or a failure to open
 //! one) the player runs on the wall clock instead and says so.
 
@@ -12,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use splice_media::{AudioDecoder, Timestamp};
+use splice_media::{AudioReader, Timestamp};
 
 struct Shared {
     queue: Mutex<VecDeque<f32>>,
@@ -39,8 +40,7 @@ impl AudioOut {
     /// Opens the default output device and an audio decoder for `file`. `origin` is the
     /// timeline origin (the first video frame).
     pub fn open(file: PathBuf, origin: Timestamp) -> Result<AudioOut, String> {
-        let probe = AudioDecoder::open(&file, Some(origin)).map_err(|e| format!("no audio: {e}"))?;
-        let src_rate = probe.info().rate;
+        let probe = AudioReader::open(&file, Some(origin), 48000).map_err(|e| format!("no audio: {e}"))?;
         drop(probe);
         let host = cpal::default_host();
         let device = host.default_output_device().ok_or("no audio output device")?;
@@ -76,7 +76,7 @@ impl AudioOut {
         .map_err(|e| format!("audio stream: {e}"))?;
         stream.play().map_err(|e| format!("audio play: {e}"))?;
         let feeder = shared.clone();
-        let thread = std::thread::spawn(move || feed(file, origin, src_rate, rate, channels, feeder));
+        let thread = std::thread::spawn(move || feed(file, origin, rate, channels, feeder));
         Ok(AudioOut { _stream: stream, shared, rate, channels, device: name, thread: Some(thread) })
     }
 
@@ -139,83 +139,46 @@ fn fill<T: Copy + Default>(shared: &Shared, out: &mut [T], channels: usize, conv
     shared.head.fetch_add(take as i64, Ordering::AcqRel);
 }
 
-/// Decodes ahead of the device, resampling linearly to the device rate and mapping channels
-/// (a proof-of-concept resampler; the plan's `rubato` replaces it).
-fn feed(file: PathBuf, origin: Timestamp, src_rate: u32, rate: u32, channels: u16, shared: Arc<Shared>) {
-    let Ok(mut dec) = AudioDecoder::open(&file, Some(origin)) else { return };
-    let ratio = src_rate as f64 / rate as f64;
+/// Decodes ahead of the device at its rate ([`AudioReader`]: exact at the source rate,
+/// `rubato` otherwise, each stream placed by its own start time) and maps channels by index
+/// (mono is copied to every device channel; extra source channels are dropped).
+fn feed(file: PathBuf, origin: Timestamp, rate: u32, channels: u16, shared: Arc<Shared>) {
+    let Ok(mut reader) = AudioReader::open(&file, Some(origin), rate) else { return };
+    let src_ch = reader.channels().max(1) as usize;
     let ch = channels as usize;
     let mut generation = u64::MAX;
-    let mut src: Vec<f32> = Vec::new(); // interleaved at the source rate, source channels
-    let mut src_channels;
-    let mut src_first = 0i64; // source sample index of src[0]
-    let mut next_out = 0i64; // device-rate timeline sample to produce next
+    let block = 1024;
+    let mut src = vec![0f32; block * src_ch];
+    let mut out = Vec::with_capacity(block * ch);
     let ahead = rate as usize * ch / 2;
     while !shared.stop.load(Ordering::Acquire) {
         let g = shared.generation.load(Ordering::Acquire);
         if g != generation {
             generation = g;
-            next_out = shared.seek_to.load(Ordering::Acquire);
-            let src_at = (next_out as f64 * ratio).floor() as i64;
-            let _ = dec.seek_sample(src_at.max(0));
-            src.clear();
-            src_first = src_at.max(0);
+            if reader.seek(shared.seek_to.load(Ordering::Acquire)).is_err() {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
         }
         let queued = shared.queue.lock().map(|q| q.len()).unwrap_or(0);
         if queued > ahead {
             std::thread::sleep(Duration::from_millis(10));
             continue;
         }
-        let block = match dec.next_block() {
-            Ok(Some(b)) => b,
-            // One bad packet: skip it.
-            Err(e) if !e.is_fatal() => continue,
-            _ => {
-                std::thread::sleep(Duration::from_millis(20));
-                continue;
-            }
-        };
-        if src.is_empty() {
-            src_first = block.first_sample;
+        if reader.read(&mut src).is_err() {
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
         }
-        src_channels = block.channels.max(1) as usize;
-        src.extend_from_slice(&block.samples);
-        let src_frames = (src.len() / src_channels) as i64;
-        let mut out = Vec::with_capacity(4096 * ch);
-        let mut pre_roll = 0i64;
-        loop {
-            let pos = next_out as f64 * ratio - src_first as f64;
-            let i = pos.floor() as i64;
-            if i + 1 >= src_frames {
-                break;
-            }
-            if i < 0 {
-                // Before the first decoded sample (audio starts after this point): silence.
-                out.extend(std::iter::repeat_n(0.0, ch));
-                next_out += 1;
-                pre_roll += 1;
-                if pre_roll > rate as i64 {
-                    break;
-                }
-                continue;
-            }
-            let t = (pos - i as f64) as f32;
+        out.clear();
+        for frame in src.chunks_exact(src_ch) {
             for c in 0..ch {
-                let sc = c.min(src_channels - 1);
-                let a = src[i as usize * src_channels + sc];
-                let b = src[(i as usize + 1) * src_channels + sc];
-                out.push(a + (b - a) * t);
+                out.push(if src_ch == 1 { frame[0] } else { frame.get(c).copied().unwrap_or(0.0) });
             }
-            next_out += 1;
         }
-        // Drop consumed source samples, keeping one for interpolation.
-        let consumed = ((next_out as f64 * ratio).floor() as i64 - src_first - 1).clamp(0, src_frames);
-        src.drain(..consumed as usize * src_channels);
-        src_first += consumed;
         if let Ok(mut q) = shared.queue.lock()
             && shared.generation.load(Ordering::Acquire) == generation
         {
-            q.extend(out);
+            q.extend(out.iter().copied());
         }
     }
 }

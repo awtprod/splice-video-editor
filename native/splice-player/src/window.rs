@@ -1,12 +1,12 @@
-//! The windowed player: winit window, wgpu surface, a decode thread, audio-clock sync.
+//! The windowed player: winit window, wgpu surface, and the engine (a decode-ahead worker
+//! filling a queue through the frame cache, the upload ring, the compositor), with the audio
+//! clock.
 
-use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::time::{Duration, Instant};
 
-use splice_media::{VideoDecoder, VideoFrame, VideoOptions};
-use splice_render::{Converter, Gpu, GpuOptions, Linearize, Presenter};
+use splice_media::{Direction, FrameCache, FrameIndex, IndexCache, ReadAhead, VideoDecoder, VideoOptions};
+use splice_render::{Affine, Compositor, Gpu, GpuFrame, GpuOptions, Layer, Linearize, Presenter, Uploader};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -17,86 +17,6 @@ use winit::window::{Window, WindowId};
 use crate::Args;
 use crate::audio_out::AudioOut;
 use crate::stats::{peak_rss_mib, summarize};
-
-enum Cmd {
-    Seek {
-        frame: u64,
-        generation: u64,
-    },
-    /// +1 forward, -1 reverse, 0 hold.
-    Direction(i32),
-    Quit,
-}
-
-struct Msg {
-    generation: u64,
-    frame: VideoFrame,
-    decode_ms: f64,
-}
-
-/// Decodes on its own thread: sequentially forward, by exact seeks in reverse.
-fn decode_thread(mut dec: VideoDecoder, cmds: Receiver<Cmd>, out: SyncSender<Msg>) {
-    let mut generation = 0;
-    let mut direction = 0;
-    let mut pending_seek: Option<u64> = None;
-    let mut next: Option<u64> = None; // last frame sent
-    let count = dec.info().frame_count as u64;
-    loop {
-        let idle = direction == 0 && pending_seek.is_none();
-        let first = if idle {
-            match cmds.recv() {
-                Ok(c) => Some(c),
-                Err(_) => return,
-            }
-        } else {
-            cmds.try_recv().ok()
-        };
-        let mut cmd = first;
-        while let Some(c) = cmd {
-            match c {
-                Cmd::Seek { frame, generation: g } => {
-                    pending_seek = Some(frame.min(count.saturating_sub(1)));
-                    generation = g;
-                }
-                Cmd::Direction(d) => direction = d,
-                Cmd::Quit => return,
-            }
-            cmd = cmds.try_recv().ok();
-        }
-        let started = Instant::now();
-        let result = if let Some(n) = pending_seek.take() {
-            dec.seek_frame(n).map(Some)
-        } else if direction > 0 {
-            dec.next_frame()
-        } else if direction < 0 {
-            match next {
-                Some(n) if n > 0 => dec.seek_frame(n - 1).map(Some),
-                _ => {
-                    direction = 0;
-                    continue;
-                }
-            }
-        } else {
-            continue;
-        };
-        match result {
-            Ok(Some(frame)) => {
-                next = Some(frame.frame_number);
-                let msg = Msg { generation, frame, decode_ms: started.elapsed().as_secs_f64() * 1e3 };
-                if out.send(msg).is_err() {
-                    return;
-                }
-            }
-            Ok(None) => direction = 0,
-            // One bad frame: log it and keep playing.
-            Err(e) if !e.is_fatal() => log::warn!("decode: {e}"),
-            Err(e) => {
-                log::error!("decode: {e}");
-                direction = 0;
-            }
-        }
-    }
-}
 
 struct Stats {
     presented: u64,
@@ -113,23 +33,30 @@ struct Running {
     window: Arc<Window>,
     gpu: Gpu,
     presenter: Presenter,
-    conv: Converter,
-    cmds: Sender<Cmd>,
-    frames: Receiver<Msg>,
-    worker: Option<std::thread::JoinHandle<()>>,
+    up: Uploader,
+    comp: Compositor,
+    target: Option<splice_render::wgpu::Texture>,
+    ra: ReadAhead,
+    cache: Arc<FrameCache>,
+    index: Arc<FrameIndex>,
+    generation: u64,
+    direction: Direction,
+    /// Frames advanced per display slot (shuttle speed).
+    step: u64,
+    /// Where the current play request started, and when.
+    play_from: (u64, Instant),
+    /// A seek waiting for its frame.
+    wanted: Option<u64>,
     audio: Option<AudioOut>,
     audio_status: String,
-    generation: u64,
-    queue: VecDeque<Msg>,
+    current: Option<GpuFrame>,
     shown: Option<(u64, f64)>,
     rate: f64,
-    clock_base: (Instant, f64),
     stats: Stats,
     last_overlay: Instant,
     show_overlay: bool,
     cursor_x: f64,
     frame_count: u64,
-    frame_period: f64,
     decoder_name: String,
     needs_present: bool,
 }
@@ -169,13 +96,14 @@ impl App {
         )?;
         let size = window.inner_size();
         let presenter = Presenter::new(&gpu, surface, size.width, size.height)?;
-        let mut conv = Converter::new(&gpu);
+        let mut comp = Compositor::new(&gpu);
         // The monitor shows display light (BT.1886 for SDR), encoded for the surface.
-        conv.settings.linearize = Linearize::Display;
-        conv.settings.write_signal = false;
-        let dec =
-            VideoDecoder::open(&self.args.file, &VideoOptions { hw: self.args.hw.clone(), ..Default::default() })?;
+        comp.settings.linearize = Linearize::Display;
+        let index_cache = IndexCache::default_location().map(|d| Arc::new(IndexCache::new(d)));
+        let options = VideoOptions { hw: self.args.hw.clone(), index_cache, ..Default::default() };
+        let dec = VideoDecoder::open(&self.args.file, &options)?;
         let info = dec.info().clone();
+        let index = dec.index().clone();
         let decoder_name = format!(
             "{} {}x{} {} | {}",
             info.codec,
@@ -200,25 +128,28 @@ impl App {
         };
         eprintln!("audio: {audio_status}");
         eprintln!("gpu: {} ({}, {})", gpu.summary.name, gpu.summary.backend, gpu.summary.device_type);
-        let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
-        let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel(6);
-        let worker = std::thread::spawn(move || decode_thread(dec, cmd_rx, frame_tx));
-        let frame_period = info.frame_rate.and_then(|r| r.recip()).map_or(1.0 / 24.0, |p| p.to_f64());
+        let cache = FrameCache::new(self.args.cache_mib.unwrap_or(1024) << 20);
+        let ra = ReadAhead::for_decoder(splice_media::readahead::Owned(dec), cache.clone(), 8)?;
         let mut running = Running {
             window,
             gpu,
             presenter,
-            conv,
-            cmds: cmd_tx,
-            frames: frame_rx,
-            worker: Some(worker),
+            up: Uploader::new(),
+            comp,
+            target: None,
+            ra,
+            cache,
+            index,
+            generation: 0,
+            direction: Direction::Forward,
+            step: 1,
+            play_from: (0, Instant::now()),
+            wanted: None,
             audio,
             audio_status,
-            generation: 0,
-            queue: VecDeque::new(),
+            current: None,
             shown: None,
             rate: 0.0,
-            clock_base: (Instant::now(), 0.0),
             stats: Stats {
                 presented: 0,
                 dropped: 0,
@@ -233,7 +164,6 @@ impl App {
             show_overlay: true,
             cursor_x: 0.0,
             frame_count: info.frame_count as u64,
-            frame_period,
             decoder_name,
             needs_present: false,
         };
@@ -247,8 +177,7 @@ impl App {
 
     fn finish(&mut self, el: &ActiveEventLoop) {
         if let Some(r) = self.running.as_mut() {
-            let _ = r.cmds.send(Cmd::Quit);
-            while r.frames.try_recv().is_ok() {}
+            r.ra.pause();
             if let Some(path) = &self.args.stats_json {
                 let json = r.report();
                 if let Err(e) = std::fs::write(path, serde_json::to_string_pretty(&json).unwrap_or_default()) {
@@ -256,99 +185,102 @@ impl App {
                 }
             }
             eprintln!("{}", serde_json::to_string(&r.report()).unwrap_or_default());
-            if let Some(w) = r.worker.take() {
-                while r.frames.try_recv().is_ok() {}
-                drop(std::mem::replace(&mut r.frames, std::sync::mpsc::sync_channel(1).1));
-                let _ = w.join();
-            }
         }
+        self.running = None;
         el.exit();
     }
 }
 
 impl Running {
-    fn clock(&self) -> f64 {
-        if let (Some(a), true) = (&self.audio, self.rate == 1.0) {
-            return a.clock();
-        }
-        self.clock_base.1 + self.clock_base.0.elapsed().as_secs_f64() * self.rate
+    fn current_frame(&self) -> u64 {
+        frame_for_controls(self.wanted, self.shown.map(|s| s.0))
     }
 
-    fn current_time(&self) -> f64 {
-        self.shown.map(|s| s.1).unwrap_or(0.0)
-    }
-
+    /// Shows frame `n` (paused).
     fn seek(&mut self, frame: u64) {
-        self.generation += 1;
-        self.queue.clear();
-        let _ = self.cmds.send(Cmd::Seek { frame, generation: self.generation });
+        let n = frame.min(self.frame_count.saturating_sub(1));
         if self.rate != 0.0 {
-            let t = frame as f64 * self.frame_period;
-            self.clock_base = (Instant::now(), t);
-            if let Some(a) = &self.audio {
-                a.seek(t);
-            }
+            self.play(n);
+            return;
+        }
+        self.generation = self.ra.seek(n);
+        self.wanted = Some(n);
+    }
+
+    fn play(&mut self, from: u64) {
+        self.direction = if self.rate < 0.0 { Direction::Reverse } else { Direction::Forward };
+        self.step = self.rate.abs().max(1.0) as u64;
+        self.generation = self.ra.play(from, self.direction, self.step);
+        self.play_from = (from, Instant::now());
+        self.wanted = None;
+        if let Some(a) = &self.audio {
+            let t = self.index.time_of(self.index.pts.get(from as usize).copied().unwrap_or(0)).to_f64();
+            a.seek(t);
+            a.set_playing(self.rate == 1.0);
         }
     }
 
     fn set_rate(&mut self, rate: f64) {
-        let t = self.current_time();
-        self.rate = rate;
-        self.clock_base = (Instant::now(), t);
-        let direction = if rate > 0.0 {
-            1
-        } else if rate < 0.0 {
-            -1
-        } else {
-            0
-        };
-        let _ = self.cmds.send(Cmd::Direction(direction));
-        if let Some(a) = &self.audio {
-            a.set_playing(rate == 1.0);
-            if rate == 1.0 {
-                a.seek(t);
-            }
+        if rate == 0.0 && self.rate == 0.0 {
+            return;
         }
-        if rate != 0.0 && self.stats.play_started.is_none() {
+        let from = self.current_frame();
+        self.rate = rate;
+        if rate == 0.0 {
+            if let Some(a) = &self.audio {
+                a.set_playing(false);
+            }
+            self.generation = self.ra.pause();
+            return;
+        }
+        if self.stats.play_started.is_none() {
             self.stats.play_started = Some((Instant::now(), self.stats.presented));
         }
+        self.play(from);
     }
 
-    /// Takes decoded frames and picks the one due now. Returns the frame to show, if new.
-    fn pick(&mut self) -> Option<Msg> {
-        while let Ok(m) = self.frames.try_recv() {
-            if m.generation == self.generation {
-                self.queue.push_back(m);
-            }
+    /// The frame due now in the current play request.
+    fn due(&self) -> u64 {
+        let (from, at) = self.play_from;
+        if let (Some(a), Direction::Forward, 1) = (&self.audio, self.direction, self.step) {
+            // The audio clock: the frame shown at the sample the device is about to play.
+            let t = splice_media::Rational::from_f64_with_den(a.clock().max(0.0), 1_000_000);
+            return self.index.frame_at(t) as u64;
         }
-        if self.rate == 0.0 {
-            // Paused: show what the last seek produced.
-            return self.queue.pop_front();
-        }
-        let now = self.clock();
-        let mut pick = None;
-        while let Some(front) = self.queue.front() {
-            let t = front.frame.time.to_f64();
-            let due = if self.rate > 0.0 { t <= now + 1e-4 } else { t >= now - 1e-4 };
-            if !due {
-                break;
-            }
-            if pick.is_some() {
-                self.stats.dropped += 1;
-            }
-            pick = self.queue.pop_front();
-        }
-        pick
+        // The wall clock, mapped to a frame through the presentation timestamps (not a nominal
+        // frame rate: variable frame rate plays at its own pace).
+        self.index.frame_due(from, at.elapsed().as_secs_f64(), self.rate)
     }
 
-    fn show(&mut self, msg: Msg) -> Result<(), splice_render::Error> {
-        let t = splice_render::catch_panic(|| self.conv.convert(&self.gpu, &msg.frame, true))?;
-        self.shown = Some((msg.frame.frame_number, msg.frame.time.to_f64()));
-        self.stats.decode_ms.push(msg.decode_ms);
-        self.stats.upload_ms.push(t.upload_ms);
-        self.stats.gpu_ms.push(t.gpu_ms);
+    /// Takes the frame to show now, if there is a new one, and uploads it.
+    fn pick(&mut self) -> Result<(), splice_render::Error> {
+        let frame = if let Some(n) = self.wanted {
+            let f = self.ra.take(self.generation, n);
+            if f.is_some() {
+                self.wanted = None;
+            }
+            f
+        } else if self.rate != 0.0 {
+            let (f, skipped) = self.ra.take_due(self.generation, self.due(), self.direction);
+            self.stats.dropped += skipped;
+            f
+        } else {
+            None
+        };
+        let Some(f) = frame else { return Ok(()) };
+        let t = Instant::now();
+        let g = splice_render::catch_panic(|| self.up.upload(&self.gpu, &f))?;
+        self.stats.upload_ms.push(t.elapsed().as_secs_f64() * 1e3);
+        let ra = self.ra.stats();
+        self.stats.decode_ms.push(ra.decode_ms / ra.decoded.max(1) as f64);
+        self.shown = Some((f.frame_number, f.time.to_f64()));
+        self.current = Some(g);
         self.needs_present = true;
-        if msg.frame.frame_number + 1 >= self.frame_count && self.rate > 0.0 {
+        let at_end = match self.direction {
+            Direction::Forward => f.frame_number + self.step >= self.frame_count,
+            Direction::Reverse => f.frame_number < self.step,
+        };
+        if at_end && self.rate != 0.0 {
             self.set_rate(0.0);
         }
         Ok(())
@@ -360,10 +292,19 @@ impl Running {
             let bitmap = splice_render::text::render(&self.overlay_lines());
             self.presenter.set_overlay(&self.gpu, &bitmap);
         }
-        let Some(picture) = self.conv.linear() else { return Ok(()) };
-        let picture = picture.clone();
-        let (presenter, gpu, overlay) = (&mut self.presenter, &self.gpu, self.show_overlay);
-        let p = splice_render::catch_panic(|| presenter.present(gpu, &picture, overlay, 2))?;
+        let Some(frame) = &self.current else { return Ok(()) };
+        let (w, h) = (self.presenter.config.width, self.presenter.config.height);
+        if self.target.as_ref().is_none_or(|t| (t.width(), t.height()) != (w, h)) {
+            self.target = Some(Compositor::target(&self.gpu, w, h)?);
+        }
+        let Some(target) = &self.target else { return Ok(()) };
+        // The picture fitted to the window with its pixel aspect ratio.
+        let fit = Affine::fit_frame(frame, w, h);
+        let t = Instant::now();
+        let (gpu, comp, presenter, overlay) = (&self.gpu, &mut self.comp, &mut self.presenter, self.show_overlay);
+        splice_render::catch_panic(|| comp.compose(gpu, target, &[Layer::new(frame, fit)]).map(|_| ()))?;
+        self.stats.gpu_ms.push(t.elapsed().as_secs_f64() * 1e3);
+        let p = splice_render::catch_panic(|| presenter.present_composite(gpu, target, overlay, 2))?;
         self.stats.present_ms.push(p.present_ms);
         self.stats.presented += 1;
         self.needs_present = false;
@@ -373,19 +314,26 @@ impl Running {
     fn overlay_lines(&self) -> Vec<String> {
         let last = |v: &Vec<f64>| v.iter().rev().take(24).sum::<f64>() / v.len().clamp(1, 24) as f64;
         let (n, t) = self.shown.unwrap_or((0, 0.0));
+        let cache = self.cache.stats();
         vec![
             format!("decoder  {}", self.decoder_name),
             format!("gpu      {} ({})", self.gpu.summary.name, self.gpu.summary.backend),
             format!(
-                "decode {:6.2} ms  upload {:5.2} ms  gpu {:5.2} ms  present {:5.2} ms",
+                "decode {:6.2} ms  upload {:5.2} ms  composite {:5.2} ms  present {:5.2} ms",
                 last(&self.stats.decode_ms),
                 last(&self.stats.upload_ms),
                 last(&self.stats.gpu_ms),
                 last(&self.stats.present_ms)
             ),
             format!(
-                "frame {n}/{}  {:8.3}s  {:+.0}x  dropped {}  presented {}",
-                self.frame_count, t, self.rate, self.stats.dropped, self.stats.presented
+                "frame {n}/{}  {:8.3}s  {:+.0}x  dropped {}  presented {}  cache {:.0} MiB {:.0}% hits",
+                self.frame_count,
+                t,
+                self.rate,
+                self.stats.dropped,
+                self.stats.presented,
+                cache.bytes as f64 / (1 << 20) as f64,
+                cache.hit_rate() * 100.0
             ),
             format!("audio    {}", self.audio_status),
         ]
@@ -402,7 +350,7 @@ impl Running {
             "playback": play,
             "decode_ms": summarize(&self.stats.decode_ms),
             "upload_ms": summarize(&self.stats.upload_ms),
-            "gpu_ms": summarize(&self.stats.gpu_ms),
+            "composite_ms": summarize(&self.stats.gpu_ms),
             "present_ms": summarize(&self.stats.present_ms),
             "decoder": self.decoder_name,
             "gpu": self.gpu.summary,
@@ -410,10 +358,16 @@ impl Running {
             "audio": self.audio_status,
             "audio_underruns": self.audio.as_ref().map(|a| a.underruns()),
             "window": [self.presenter.config.width, self.presenter.config.height],
+            "cache": self.cache.stats(),
+            "read_ahead": self.ra.stats(),
             "seconds": self.stats.started.elapsed().as_secs_f64(),
             "peak_rss_mib": peak_rss_mib(),
         })
     }
+}
+
+fn frame_for_controls(wanted: Option<u64>, shown: Option<u64>) -> u64 {
+    wanted.or(shown).unwrap_or(0)
 }
 
 impl ApplicationHandler for App {
@@ -446,7 +400,7 @@ impl ApplicationHandler for App {
                 r.seek(frame);
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
-                let current = r.shown.map(|s| s.0).unwrap_or(0);
+                let current = r.current_frame();
                 match event.logical_key.as_ref() {
                     Key::Named(NamedKey::Space) => {
                         let rate = if r.rate == 0.0 { 1.0 } else { 0.0 };
@@ -454,7 +408,7 @@ impl ApplicationHandler for App {
                     }
                     Key::Named(NamedKey::ArrowRight) => {
                         r.set_rate(0.0);
-                        r.seek((current + 1).min(r.frame_count - 1));
+                        r.seek((current + 1).min(r.frame_count.saturating_sub(1)));
                     }
                     Key::Named(NamedKey::ArrowLeft) => {
                         r.set_rate(0.0);
@@ -489,10 +443,8 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         let Some(r) = self.running.as_mut() else { return };
-        if let Some(msg) = r.pick()
-            && let Err(e) = r.show(msg)
-        {
-            log::warn!("convert: {e}");
+        if let Err(e) = r.pick() {
+            log::warn!("upload: {e}");
         }
         if r.needs_present || r.last_overlay.elapsed() > Duration::from_millis(500) {
             r.window.request_redraw();
@@ -505,5 +457,15 @@ impl ApplicationHandler for App {
         }
         let wait = if r.rate != 0.0 { Duration::from_millis(2) } else { Duration::from_millis(20) };
         el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + wait));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_pending_seek_is_the_position_for_play_and_shuttle() {
+        assert_eq!(super::frame_for_controls(Some(624), Some(0)), 624);
+        assert_eq!(super::frame_for_controls(None, Some(12)), 12);
+        assert_eq!(super::frame_for_controls(None, None), 0);
     }
 }

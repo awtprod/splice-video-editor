@@ -67,7 +67,7 @@ fn check(path: &Path, options: &VideoOptions, seeks: usize) -> Report {
     let mut targets: Vec<u64> = vec![0, n - 1, n / 2, 1];
     for k in dec.index().keyframes.iter().take(12) {
         let at = match dec.index().numbering {
-            Numbering::Timestamps => dec.index().number_of(k.pts).unwrap() as u64,
+            Numbering::Timestamps | Numbering::Packets => dec.index().number_of(k.pts).unwrap() as u64,
             Numbering::OutputOrder => k.decode_index as u64,
         };
         targets.extend([at.saturating_sub(1), at, (at + 1).min(n - 1)]);

@@ -1,10 +1,18 @@
-//! The minimal GPU pipeline for the player proof of concept: decoded planes go up as integer
-//! textures, a compute shader converts them to 16-bit float linear-light RGBA with the
-//! frame's own matrix, range and transfer, and the result is presented or read back.
+//! The GPU side of Splice: upload of decoded planes, a compositor, and presentation.
+//!
+//! * [`Uploader`] copies a frame's planes from the decoder's buffers through a ring of mapped
+//!   staging buffers into plane textures **in the source's own format** ([`GpuFrame`]): the
+//!   unit a GPU frame cache keeps. No conversion happens at upload.
+//! * [`Compositor`] draws N layers (plane textures plus a transform, opacity and crop) into a
+//!   16-bit float target at output resolution. Each layer converts Y'CbCr to linear RGB in its
+//!   own draw with a shader generated for its pixel layout, and layers blend in linear light.
+//! * [`Presenter`] encodes the composite for a window surface; [`Converter`] is the
+//!   single-layer, 1:1 special case with read-back (tests, headless output).
 //!
 //! Nothing here rounds through 8 bits: samples are uploaded as `R8Uint`/`R16Uint` (or their
 //! two- and four-channel forms), converted in 32-bit float, and stored as `Rgba16Float`.
 
+pub mod composite;
 mod convert;
 /// Zero-copy DMA-BUF import (Linux, Vulkan). Behind the off-by-default `zero-copy` feature:
 /// see the module documentation for what is not sound yet.
@@ -13,10 +21,15 @@ pub mod dmabuf;
 mod gpu;
 mod present;
 pub mod text;
+mod timer;
+pub mod upload;
 
-pub use convert::{ConvertSettings, ConvertTimings, Converter, Linearize, MAX_PIXELS, Output};
+pub use composite::{Affine, Blend, ComposeSettings, Compositor, Layer, OutputMode, Rect};
+pub use convert::{ConvertSettings, ConvertTimings, Converter, Linearize, MAX_PIXELS, Output, read_texture};
 pub use gpu::{AdapterSummary, Gpu, GpuOptions};
 pub use present::{PresentStats, Presenter};
+pub use timer::GpuTimer;
+pub use upload::{GpuFrame, UploadCounters, UploadTimings, Uploader};
 
 pub use wgpu;
 

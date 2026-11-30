@@ -668,3 +668,139 @@ fn stream_copy_trim_keeps_every_shown_frame() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An H.264 MPEG program stream whose packets after the first carry no timestamp (what
+/// FFmpeg's PS muxer writes for tiny pictures that share a pack): every picture FFmpeg decodes
+/// is indexed and reachable, in order and by seeking. (Found while testing the LGPL FFmpeg
+/// build: the index used to report one frame of three.)
+#[test]
+fn program_stream_with_timestamps_on_the_first_packet_only() {
+    if !tm::has_encoder("libx264") {
+        assert!(std::env::var_os("SPLICE_TEST_REQUIRE_ALL").is_none(), "libx264 is required");
+        return;
+    }
+    let dir = tm::scratch("ps-untimed");
+    // The fixture of native/ffmpeg/tests/generate.py: three 64×64 pictures.
+    let tiny = dir.join("h264.mpg");
+    tm::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=s=64x64:r=25",
+        "-frames:v",
+        "3",
+        "-c:v",
+        "libx264",
+        "-threads",
+        "1",
+        "-f",
+        "mpeg",
+        "-fflags",
+        "+bitexact",
+        &tiny.to_string_lossy(),
+    ]);
+    let mut dec = VideoDecoder::open(&tiny, &VideoOptions::default()).unwrap();
+    assert!(dec.index().missing_timestamps > 0, "the fixture has untimed packets");
+    assert_eq!(dec.info().frame_count, 3, "every picture FFmpeg decodes is indexed");
+    let mut n = 0;
+    while let Some(f) = dec.next_frame().unwrap() {
+        assert_eq!(f.frame_number, n);
+        assert_eq!(f.duration, 3600, "one 25 fps frame in the 90 kHz time base");
+        n += 1;
+    }
+    assert_eq!(n, 3);
+    for k in [2u64, 0, 1] {
+        assert_eq!(dec.seek_frame(k).unwrap().frame_number, k);
+    }
+    // A longer one, numbered by its pictures: whatever timestamps the muxer writes, every
+    // frame is the one it claims to be, in order and after seeks.
+    let long = dir.join("numbered.mpg");
+    tm::numbered(
+        &long,
+        &tm::Numbered {
+            rate: "25",
+            seconds: 4.0,
+            codec: &["-c:v", "libx264", "-g", "25", "-bf", "2", "-x264-params", "log-level=error"],
+            extra: &["-f", "mpeg"],
+            ..Default::default()
+        },
+    );
+    let mut dec = VideoDecoder::open(&long, &VideoOptions::default()).unwrap();
+    assert_eq!(dec.info().frame_count, 100);
+    let mut n = 0;
+    while let Some(f) = dec.next_frame().unwrap() {
+        assert_eq!((f.frame_number, shown_number(&f)), (n, n), "in order");
+        n += 1;
+    }
+    assert_eq!(n, 100);
+    let mut rng = tm::Rng::new(5);
+    for _ in 0..20 {
+        let k = rng.below(100);
+        let f = dec.seek_frame(k).unwrap();
+        assert_eq!((f.frame_number, shown_number(&f)), (k, k), "seek to {k}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A hardware frame whose surface is larger than the picture (1080p H.264 decodes into
+/// 1920×1088 surfaces) downloads into a buffer of the surface's size, as
+/// `av_hwframe_transfer_data` requires (review: it allocated the displayed 1080 rows), and the
+/// downloaded picture equals the software decode. Runs where VAAPI is available
+/// (`SPLICE_TEST_HW=vaapi` requires it).
+#[test]
+fn a_cropped_hardware_frame_downloads_from_a_surface_sized_buffer() {
+    if !cfg!(target_os = "linux") || !require("libx264") {
+        return;
+    }
+    let dir = tm::scratch("hw-crop");
+    let file = dir.join("crop.mp4");
+    tm::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=1920x1080:r=25:d=0.4",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        &s(&file),
+    ]);
+    let hw = VideoOptions {
+        hw: splice_media::HwPreference::Api(splice_media::HwApi::Vaapi, std::env::var("SPLICE_VAAPI_DEVICE").ok()),
+        hardware_frames: true,
+        ..Default::default()
+    };
+    let mut dec = VideoDecoder::open(&file, &hw).unwrap();
+    if dec.hw_status().active.is_none() {
+        assert!(std::env::var("SPLICE_TEST_HW").as_deref() != Ok("vaapi"), "VAAPI required: {:?}", dec.hw_status());
+        eprintln!("SKIP: no VAAPI");
+        std::fs::remove_dir_all(&dir).unwrap();
+        return;
+    }
+    let mut sw = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
+    for n in 0..5u64 {
+        let f = dec.next_frame().unwrap().unwrap();
+        let surface = f.hardware().expect("kept as a surface");
+        assert_eq!(surface.allocated_size(), Some((1920, 1088)));
+        let down = f.to_cpu().unwrap();
+        assert_eq!((down.width, down.height), (1920, 1080));
+        let reference = sw.next_frame().unwrap().unwrap();
+        assert_eq!(reference.frame_number, n);
+        for y in [0u32, 539, 1079] {
+            for x in [0u32, 960, 1919] {
+                assert_eq!(down.sample(0, x, y), reference.sample(0, x, y), "frame {n} luma ({x},{y})");
+            }
+        }
+        // The download is NV12, the software decode planar 4:2:0: compare by component.
+        for y in [0u32, 540, 1078] {
+            for x in [0u32, 960, 1918] {
+                for c in [1usize, 2] {
+                    assert_eq!(down.sample(c, x, y), reference.sample(c, x, y), "frame {n} chroma {c} ({x},{y})");
+                }
+            }
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

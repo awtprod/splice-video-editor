@@ -14,29 +14,17 @@ use std::path::Path;
 use splice_media::{
     ColorInfo, Matrix, PixelLayout, Plane, Range, Transfer, VideoDecoder, VideoFrame, VideoOptions, frame::layout_of,
 };
-use splice_render::{Converter, Gpu, GpuOptions, Linearize, Output};
+use splice_render::{Converter, Linearize, Output};
 use splice_testmedia as tm;
+
+mod common;
+use common::gpu;
 
 const W: u32 = 256;
 const H: u32 = 128;
 const PATCH: u32 = 32;
 /// 1 code at 10 bits.
 const CODE10: f64 = 1.0 / 1023.0;
-
-fn gpu() -> Option<Gpu> {
-    let software = std::env::var("SPLICE_TEST_GPU").map(|v| v != "hardware").unwrap_or(true);
-    match Gpu::new(&GpuOptions { software, ..Default::default() }) {
-        Ok(g) => {
-            eprintln!("GPU: {:?}", g.summary);
-            Some(g)
-        }
-        Err(e) if std::env::var_os("SPLICE_ALLOW_NO_GPU").is_some() => {
-            eprintln!("SKIP: {e}");
-            None
-        }
-        Err(e) => panic!("{e} (set SPLICE_ALLOW_NO_GPU=1 to skip GPU tests)"),
-    }
-}
 
 struct Spec {
     pix_fmt: &'static str,

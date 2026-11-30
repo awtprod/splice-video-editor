@@ -1,0 +1,444 @@
+//! Decode-ahead, the frame cache and the decoder pool, checked by the frame numbers burned
+//! into every picture.
+//!
+//! The invariant everywhere: a frame handed out is exactly the frame asked for (by number and
+//! by picture), within one generation frames come strictly in play direction, and after a new
+//! request no frame of an older request is ever handed out.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use splice_media::readahead::Owned;
+use splice_media::{
+    ColorOverride, DecoderPool, Direction, FrameCache, Matrix, PoolConfig, ReadAhead, SourceId, VideoDecoder,
+    VideoFrame, VideoOptions,
+};
+use splice_testmedia as tm;
+
+fn picture_number(f: &VideoFrame) -> u64 {
+    let scale = (1u32 << (f.layout.components[0].depth - 8)) as f64;
+    tm::read_index(|x, y| f.sample(0, x, y) as f64 / scale)
+}
+
+fn exact(f: &VideoFrame, n: u64, what: &str) {
+    assert_eq!(f.frame_number, n, "{what}: number");
+    assert_eq!(picture_number(f), n, "{what}: picture");
+}
+
+fn long_gop(dir: &Path, name: &str, frames: u32) -> Option<PathBuf> {
+    if !tm::has_encoder("libx264") {
+        eprintln!("SKIP: no libx264");
+        assert!(std::env::var_os("SPLICE_TEST_REQUIRE_ALL").is_none());
+        return None;
+    }
+    let path = dir.join(name);
+    let seconds = frames as f64 / 25.0;
+    tm::numbered(
+        &path,
+        &tm::Numbered {
+            rate: "25",
+            seconds,
+            codec: &[
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-bf",
+                "3",
+                "-g",
+                "25",
+                "-x264-params",
+                "log-level=error",
+            ],
+            ..Default::default()
+        },
+    );
+    Some(path)
+}
+
+fn readahead(path: &Path, cache: &Arc<FrameCache>, depth: usize) -> ReadAhead {
+    let dec = VideoDecoder::open(path, &VideoOptions { threads: Some(2), ..Default::default() }).unwrap();
+    ReadAhead::new(Owned(dec), SourceId::for_path(path).unwrap(), cache.clone(), depth).unwrap()
+}
+
+const WAIT: Duration = Duration::from_secs(20);
+
+#[test]
+fn readahead_keeps_color_overrides_out_of_other_decoder_caches() {
+    let dir = tm::scratch("ra-color-options");
+    let Some(file) = long_gop(&dir, "color.mp4", 25) else { return };
+    let cache = FrameCache::new(8 << 20);
+    let source = SourceId::for_path(&file).unwrap();
+    let plain = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
+    assert_eq!(plain.source_id(), Some(source));
+    let plain_ra = ReadAhead::for_decoder(Owned(plain), cache.clone(), 2).unwrap();
+    let generation = plain_ra.seek(0);
+    let plain_frame = plain_ra.wait(generation, 0, WAIT).unwrap();
+    assert!(!plain_frame.color.overridden.matrix);
+    drop(plain_ra);
+
+    let options = VideoOptions {
+        color: ColorOverride { matrix: Some(Matrix::Bt601), ..Default::default() },
+        ..Default::default()
+    };
+    let changed = VideoDecoder::open(&file, &options).unwrap();
+    let changed_source = changed.source_id().unwrap();
+    assert_ne!(changed_source, source);
+    let explicit_ra = ReadAhead::new(Owned(changed), source, cache.clone(), 2).unwrap();
+    let generation = explicit_ra.seek(1);
+    assert!(explicit_ra.wait(generation, 1, WAIT).unwrap().color.overridden.matrix);
+    assert!(cache.contains(changed_source, 1));
+    drop(explicit_ra);
+    let changed = VideoDecoder::open(&file, &options).unwrap();
+    let changed_ra = ReadAhead::for_decoder(Owned(changed), cache.clone(), 2).unwrap();
+    let generation = changed_ra.seek(0);
+    let changed_frame = changed_ra.wait(generation, 0, WAIT).unwrap();
+    assert_eq!(changed_frame.color.matrix, Matrix::Bt601);
+    assert!(changed_frame.color.overridden.matrix);
+    assert!(cache.contains(source, 0));
+    assert!(cache.contains(changed_source, 0));
+
+    let pool = DecoderPool::new(PoolConfig { options: options.clone(), ..Default::default() });
+    let pooled = pool.checkout(&file).unwrap();
+    assert_eq!(pooled.source_id(), Some(changed_source));
+    let pooled_ra = ReadAhead::for_decoder(pooled, cache.clone(), 2).unwrap();
+    let generation = pooled_ra.seek(0);
+    assert_eq!(pooled_ra.wait(generation, 0, WAIT).unwrap().color.matrix, Matrix::Bt601);
+
+    let custom = SourceId(source.0 ^ 1);
+    let plain = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
+    let custom_ra = ReadAhead::new(Owned(plain), custom, cache.clone(), 2).unwrap();
+    let generation = custom_ra.seek(2);
+    assert!(!custom_ra.wait(generation, 2, WAIT).unwrap().color.overridden.matrix);
+    assert!(cache.contains(custom, 2));
+    drop(custom_ra);
+
+    let changed = VideoDecoder::open(&file, &options).unwrap();
+    let custom_ra = ReadAhead::new(Owned(changed), custom, cache.clone(), 2).unwrap();
+    let generation = custom_ra.seek(2);
+    assert!(custom_ra.wait(generation, 2, WAIT).unwrap().color.overridden.matrix);
+    assert!(cache.contains(SourceId::with_color(custom, &options.color), 2));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn forward_play_hands_out_every_frame_in_order() {
+    let dir = tm::scratch("ra-forward");
+    let Some(file) = long_gop(&dir, "f.mp4", 150) else { return };
+    let cache = FrameCache::new(64 << 20);
+    let ra = readahead(&file, &cache, 6);
+    let g = ra.play(0, Direction::Forward, 1);
+    for n in 0..150 {
+        let f = ra.wait(g, n, WAIT).unwrap_or_else(|| panic!("frame {n}: {:?}", ra.last_error()));
+        exact(&f, n, "forward");
+    }
+    let s = ra.stats();
+    assert_eq!(s.seeks, 1, "one seek to start, then in order: {s:?}");
+    assert!(s.decoded <= 151, "{s:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn reverse_play_decodes_each_gop_once() {
+    let dir = tm::scratch("ra-reverse");
+    let Some(file) = long_gop(&dir, "r.mp4", 150) else { return };
+    // Room for a couple of GOPs of 256×128 4:2:0 (49 KiB each).
+    let cache = FrameCache::new(8 << 20);
+    let ra = readahead(&file, &cache, 6);
+    let g = ra.play(149, Direction::Reverse, 1);
+    for n in (0..150).rev() {
+        let f = ra.wait(g, n, WAIT).unwrap_or_else(|| {
+            panic!(
+                "frame {n}: {:?} stats {:?} cached {} queued {}",
+                ra.last_error(),
+                ra.stats(),
+                cache.contains(SourceId::for_path(&file).unwrap(), n),
+                ra.queued()
+            )
+        });
+        exact(&f, n, "reverse");
+    }
+    let s = ra.stats();
+    eprintln!("reverse 150 frames: {s:?}, cache {:?}", cache.stats());
+    // Six GOPs of 25: each decoded once (plus the frames a seek decodes to land).
+    assert!(s.decoded <= 150 + 6 * 4, "each GOP decoded once: {s:?}");
+    assert!(s.seeks <= 7, "{s:?}");
+    assert!(cache.stats().bytes <= cache.budget());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn shuttle_seek_and_pause_never_hand_out_stale_or_out_of_order_frames() {
+    let dir = tm::scratch("ra-jkl");
+    let Some(file) = long_gop(&dir, "s.mp4", 250) else { return };
+    let cache = FrameCache::new(16 << 20);
+    let ra = readahead(&file, &cache, 8);
+    // (start, direction, step, frames to take)
+    let script: [(u64, Direction, u64, u64); 9] = [
+        (10, Direction::Forward, 1, 30),
+        (40, Direction::Forward, 2, 20),
+        (80, Direction::Forward, 4, 15),
+        (140, Direction::Reverse, 1, 30),
+        (110, Direction::Reverse, 2, 20),
+        (70, Direction::Reverse, 8, 8),
+        (200, Direction::Forward, 8, 6),
+        (249, Direction::Reverse, 4, 20),
+        (0, Direction::Forward, 1, 10),
+    ];
+    let mut old_generations = Vec::new();
+    for (start, dir_, step, count) in script {
+        let g = ra.play(start, dir_, step);
+        // A stale generation never yields anything.
+        for &old in &old_generations {
+            assert!(ra.take(old, start).is_none());
+            assert!(ra.take_due(old, start, dir_).0.is_none());
+        }
+        let mut last: Option<u64> = None;
+        for k in 0..count {
+            let n = match dir_ {
+                Direction::Forward => start + k * step,
+                Direction::Reverse => start - k * step,
+            };
+            let f = ra.wait(g, n, WAIT).unwrap_or_else(|| {
+                panic!("{dir_:?}×{step} frame {n}: {:?} {:?} queued {}", ra.last_error(), ra.stats(), ra.queued())
+            });
+            exact(&f, n, &format!("{dir_:?}×{step}"));
+            if let Some(l) = last {
+                assert!(if dir_ == Direction::Forward { n > l } else { n < l }, "in play direction");
+            }
+            // Asking again for a frame already handed out gives nothing.
+            assert!(ra.take(g, n).is_none(), "frame {n} handed out twice");
+            last = Some(n);
+        }
+        old_generations.push(g);
+        // A pause in between (K).
+        let p = ra.pause();
+        assert!(ra.take_due(p, 0, Direction::Forward).0.is_none());
+        old_generations.push(p);
+    }
+    // Seek: exactly the frame asked for, decoded from the nearest keyframe.
+    for n in [3u64, 177, 24, 25, 26, 249, 0] {
+        let g = ra.seek(n);
+        exact(&ra.wait(g, n, WAIT).unwrap(), n, "seek");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_newest_due_frame_is_handed_out_and_late_ones_are_skipped() {
+    let dir = tm::scratch("ra-due");
+    let Some(file) = long_gop(&dir, "d.mp4", 100) else { return };
+    let cache = FrameCache::new(16 << 20);
+    let ra = readahead(&file, &cache, 10);
+    let g = ra.play(0, Direction::Forward, 1);
+    // Let the queue fill, then ask for frame 6 as if the clock were there already.
+    std::thread::sleep(Duration::from_millis(500));
+    let (f, skipped) = ra.take_due(g, 6, Direction::Forward);
+    let f = f.expect("a due frame");
+    exact(&f, 6, "due");
+    assert_eq!(skipped, 6, "frames 0..5 were late");
+    // Not due yet: nothing.
+    assert!(ra.take_due(g, 6, Direction::Forward).0.is_none());
+    // Never behind: asking for frame 3 now yields nothing.
+    assert!(ra.take(g, 3).is_none());
+    let (f, _) = ra.take_due(g, 7, Direction::Forward);
+    exact(&f.unwrap(), 7, "next due");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_cache_keeps_to_its_budget_and_serves_repeats() {
+    let dir = tm::scratch("cache-budget");
+    let Some(file) = long_gop(&dir, "c.mp4", 100) else { return };
+    let mut dec = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
+    let src = SourceId::for_path(&file).unwrap();
+    let first = dec.seek_frame(0).unwrap();
+    let size = first.byte_size();
+    let cache = FrameCache::new(size * 10);
+    cache.insert(src, &first);
+    while let Some(f) = dec.next_frame().unwrap() {
+        cache.insert(src, &f);
+        assert!(cache.stats().bytes <= size * 10);
+    }
+    let s = cache.stats();
+    assert_eq!(s.frames, 10, "{s:?}");
+    // The ten most recent frames are there, exactly.
+    for n in 90..100 {
+        exact(&cache.get(src, n).unwrap(), n, "cached");
+    }
+    assert!(cache.get(src, 0).is_none());
+    assert_eq!(cache.stats().hits, 10);
+    // Another source's frame numbers do not collide.
+    assert!(cache.get(SourceId(src.0 ^ 1), 95).is_none());
+    // A frame held by the cache keeps the decoder's buffer: no copy was made.
+    let a = cache.get(src, 95).unwrap();
+    let b = cache.get(src, 95).unwrap();
+    assert_eq!(a.cpu().unwrap().buffer_id(), b.cpu().unwrap().buffer_id());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_pool_shares_a_thread_budget_and_reuses_decoders() {
+    if !tm::has_encoder("libx264") {
+        return;
+    }
+    let dir = tm::scratch("pool");
+    let files: Vec<PathBuf> = (0..12).map(|i| long_gop(&dir, &format!("p{i}.mp4"), 25).unwrap()).collect();
+    let pool =
+        DecoderPool::new(PoolConfig { max_open: 6, thread_budget: 8, streams: 4, options: VideoOptions::default() });
+    // Four at once: two threads each, the budget exactly.
+    let held: Vec<_> = files[..4].iter().map(|f| pool.checkout(f).unwrap()).collect();
+    assert!(held.iter().all(|d| d.threads() == 2), "{:?}", held.iter().map(|d| d.threads()).collect::<Vec<_>>());
+    assert_eq!(pool.stats().threads, 8);
+    // A fifth gets one thread: the budget is spent and nothing is idle.
+    let fifth = pool.checkout(&files[4]).unwrap();
+    assert_eq!(fifth.threads(), 1);
+    drop(fifth);
+    drop(held);
+    // All idle now; opening others closes idle ones to stay within budget and max_open.
+    for f in &files {
+        let mut d = pool.checkout(f).unwrap();
+        exact(&d.seek_frame(12).unwrap(), 12, "pooled");
+        let s = pool.stats();
+        assert!(s.threads <= 8, "{s:?}");
+        assert!(s.open <= 6, "{s:?}");
+    }
+    let before = pool.stats();
+    // The most recent file is still open: handed out again without opening.
+    let again = pool.checkout(&files[11]).unwrap();
+    assert_eq!(pool.stats().reuses, before.reuses + 1);
+    assert_eq!(pool.stats().opens, before.opens);
+    drop(again);
+    let s = pool.stats();
+    eprintln!("pool: {s:?}");
+    assert!(s.peak_threads <= 9, "{s:?}");
+    assert!(s.evictions >= 6, "{s:?}");
+    // A decoder from the pool can drive a read-ahead.
+    let cache = FrameCache::new(4 << 20);
+    let ra =
+        ReadAhead::new(pool.checkout(&files[0]).unwrap(), SourceId::for_path(&files[0]).unwrap(), cache, 4).unwrap();
+    let g = ra.play(20, Direction::Reverse, 1);
+    for n in (15..=20).rev() {
+        exact(&ra.wait(g, n, WAIT).unwrap(), n, "pooled read-ahead");
+    }
+    drop(ra);
+    assert_eq!(pool.stats().checked_out, 0, "the read-ahead returned its decoder");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A decoder that blocks its first use until released, to hold the worker inside a decode.
+struct Gated {
+    d: VideoDecoder,
+    gate: std::sync::Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
+}
+
+impl std::ops::Deref for Gated {
+    type Target = VideoDecoder;
+    fn deref(&self) -> &VideoDecoder {
+        &self.d
+    }
+}
+
+impl std::ops::DerefMut for Gated {
+    fn deref_mut(&mut self) -> &mut VideoDecoder {
+        if let Some((tx, rx)) = self.gate.get_mut().unwrap().take() {
+            tx.send(()).unwrap();
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+        &mut self.d
+    }
+}
+
+/// A consumer waiting for a request that is replaced returns at once, not at its timeout
+/// (review: cancellation woke the worker's condition variable, not the consumer's).
+#[test]
+fn a_replaced_request_wakes_its_waiting_consumer() {
+    let dir = tm::scratch("ra-cancel");
+    let Some(file) = long_gop(&dir, "c.mp4", 50) else { return };
+    let d = VideoDecoder::open(&file, &VideoOptions::default()).unwrap();
+    let (entered_tx, entered) = std::sync::mpsc::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let gated = Gated { d, gate: std::sync::Mutex::new(Some((entered_tx, release_rx))) };
+    let ra = Arc::new(ReadAhead::new(gated, SourceId::for_path(&file).unwrap(), FrameCache::new(1 << 20), 2).unwrap());
+    let g = ra.seek(3);
+    entered.recv_timeout(Duration::from_secs(5)).unwrap(); // the worker is inside the decode
+    let waited = std::thread::scope(|s| {
+        let ra2 = ra.clone();
+        let waiter = s.spawn(move || {
+            let t = std::time::Instant::now();
+            assert!(ra2.wait(g, 3, Duration::from_secs(3)).is_none(), "an obsolete request yields nothing");
+            t.elapsed()
+        });
+        std::thread::sleep(Duration::from_millis(40));
+        ra.pause();
+        let waited = waiter.join().unwrap();
+        release.send(()).unwrap();
+        waited
+    });
+    assert!(waited < Duration::from_millis(1000), "the waiter slept {waited:?} after its request was replaced");
+    drop(ra);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// An aborted decoder's blocking calls fail at once, and a pool does not hand it out again.
+#[test]
+fn an_interrupted_decoder_fails_fast_and_is_not_reused() {
+    let dir = tm::scratch("ra-abort");
+    let Some(file) = long_gop(&dir, "a.mp4", 50) else { return };
+    let pool = DecoderPool::new(PoolConfig::default());
+    let mut d = pool.checkout(&file).unwrap();
+    d.interrupter().abort();
+    let t = std::time::Instant::now();
+    let e = d.seek_frame(40).unwrap_err();
+    assert!(e.is_fatal(), "{e}");
+    assert!(t.elapsed() < Duration::from_secs(2));
+    drop(d);
+    let fresh = pool.checkout(&file).unwrap();
+    assert!(!fresh.interrupter().is_aborted(), "a fresh decoder, not the aborted one");
+    assert_eq!(pool.stats().reuses, 0);
+    // Closed before the files are removed (Windows cannot delete an open file).
+    drop(fresh);
+    drop(pool);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A clip replaced at the same path is never served from the old version's decoder or index:
+/// not by reuse of an idle decoder, not by the pool's shared index, not after `clear_idle`
+/// (review: the pool kept answering 70 frames for a 59-frame replacement).
+#[test]
+fn the_pool_notices_a_replaced_file() {
+    let dir = tm::scratch("pool-replace");
+    let (Some(a), Some(b)) = (long_gop(&dir, "a.mp4", 70), long_gop(&dir, "b.mp4", 59)) else { return };
+    let clip = dir.join("clip.mp4");
+    std::fs::copy(&a, &clip).unwrap();
+    let pool = DecoderPool::new(PoolConfig::default());
+    let first = pool.checkout(&clip).unwrap();
+    assert_eq!(first.info().frame_count, 70);
+    let old_source = first.source_id().unwrap();
+    drop(first); // idle now, with the 70-frame index kept for reuse
+    // Replaced by rename (a new inode) … (Windows cannot rename over a file a decoder holds
+    // open: it is rewritten in place there, a different size and modification time.)
+    if cfg!(windows) {
+        std::fs::write(&clip, std::fs::read(&b).unwrap()).unwrap();
+    } else {
+        let tmp = dir.join("tmp.mp4");
+        std::fs::copy(&b, &tmp).unwrap();
+        std::fs::rename(&tmp, &clip).unwrap();
+    }
+    let mut second = pool.checkout(&clip).unwrap();
+    assert_eq!(second.info().frame_count, 59, "a fresh open of the new version");
+    assert_ne!(second.source_id().unwrap(), old_source, "a different frame-cache key");
+    exact(&second.seek_frame(58).unwrap(), 58, "new version");
+    drop(second);
+    // … and in place, over the same inode.
+    std::fs::write(&clip, std::fs::read(&a).unwrap()).unwrap();
+    assert_eq!(pool.checkout(&clip).unwrap().info().frame_count, 70);
+    pool.clear_idle();
+    assert_eq!(pool.indexes(), 0, "clear_idle forgets indexes too");
+    std::fs::write(&clip, std::fs::read(&b).unwrap()).unwrap();
+    assert_eq!(pool.checkout(&clip).unwrap().info().frame_count, 59);
+    // Closed before the files are removed (Windows cannot delete an open file).
+    drop(pool);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

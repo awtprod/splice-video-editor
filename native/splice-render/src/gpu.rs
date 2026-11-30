@@ -12,6 +12,8 @@ pub struct GpuOptions {
     pub software: bool,
     /// Ask for DMA-BUF import support (Linux, Vulkan) when the adapter has it.
     pub want_dmabuf: bool,
+    /// Ask for GPU timestamps (benchmarks, [`crate::GpuTimer`]) when the adapter has them.
+    pub timestamps: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -31,6 +33,11 @@ pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub summary: AdapterSummary,
+    /// How a frame's plane textures are bound (group 0 of every compositor pipeline), shared so
+    /// a frame's bind group is made once, at upload, and works with every pipeline.
+    pub(crate) frame_layout: wgpu::BindGroupLayout,
+    /// Nearest, clamp-to-edge: gathers and loads of integer plane textures.
+    pub(crate) nearest: wgpu::Sampler,
 }
 
 impl Gpu {
@@ -79,6 +86,10 @@ impl Gpu {
         if options.want_dmabuf && dmabuf {
             features |= wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
         }
+        let timestamps = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        if options.timestamps && adapter.features().contains(timestamps) {
+            features |= timestamps;
+        }
         let limits = wgpu::Limits::default().using_resolution(adapter.limits());
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("splice"),
@@ -101,7 +112,16 @@ impl Gpu {
             software: info.device_type == wgpu::DeviceType::Cpu,
             dmabuf_import: options.want_dmabuf && dmabuf,
         };
-        Ok(Gpu { instance, adapter, device, queue, summary })
+        let frame_layout = crate::composite::frame_bind_layout(&device);
+        let nearest = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("nearest clamp"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        Ok(Gpu { instance, adapter, device, queue, summary, frame_layout, nearest })
     }
 
     /// Blocks until all submitted GPU work is done.

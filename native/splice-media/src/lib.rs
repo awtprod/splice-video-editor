@@ -5,9 +5,12 @@
 //!   (Windows), falling back to software when the hardware cannot decode the stream.
 //! * [`VideoDecoder::seek_frame`] returns exactly frame N, numbered in presentation order from
 //!   a demux-pass [`FrameIndex`].
-//! * [`VideoFrame`] carries planes of 8/16-bit samples with their [`PixelLayout`] and
-//!   [`ColorInfo`] so the renderer can convert them without guessing.
-//! * [`AudioDecoder`] decodes to interleaved f32, placed on the same timeline by sample index.
+//! * [`VideoFrame`] is one type for pictures in system memory (the decoder's reference-counted
+//!   buffers, never copied) and hardware surfaces, with their [`PixelLayout`] and [`ColorInfo`]
+//!   so the renderer can convert them without guessing.
+//! * [`AudioDecoder`] decodes to interleaved f32, placed on the same timeline by sample index;
+//!   [`AudioReader`] reads it as a continuous signal at the output device's rate (exact
+//!   pass-through at the source rate, `rubato` otherwise), honouring each stream's start time.
 //! * Time is exact: [`Timestamp`]s in the stream time base and [`Rational`] seconds, never `f64`.
 //! * Inputs are local regular files read through the `file` protocol only, with a deadline on
 //!   every blocking FFmpeg call ([`InputOptions`]).
@@ -23,27 +26,40 @@
 //!   from the index, not from a counter). Players log it and keep going.
 
 pub mod audio;
+pub mod audio_reader;
+pub mod cache;
 pub mod color;
 mod ffi;
 pub mod frame;
 pub mod index;
+pub mod index_cache;
 mod input;
+mod mov;
+mod mxf;
+pub mod pool;
+pub mod readahead;
 pub mod time;
 pub mod video;
 
 pub use audio::{AudioDecoder, AudioInfo};
+pub use audio_reader::AudioReader;
+pub use cache::{CacheStats, FrameCache, SourceId};
 pub use color::{ChromaLocation, ColorInfo, ColorOverride, Matrix, Primaries, Range, Transfer};
 #[cfg(target_os = "linux")]
 pub use ffi::{DmabufFrame, DmabufPlane};
 pub use ffi::{HwApi, LibraryInfo, LibraryLicence, library_info};
 pub use frame::{
-    AlphaMode, AudioBlock, Component, ContentLight, DecoderKind, Family, FieldOrder, MasteringDisplay, Orientation,
-    PixelLayout, Plane, PlaneLayout, ScanType, VideoFrame,
+    AlphaMode, AudioBlock, Component, ContentLight, CpuPicture, D3d11Texture, DecoderKind, Family, FieldOrder,
+    HwSurface, MasteringDisplay, Orientation, PixelLayout, Pixels, Plane, PlaneLayout, PlaneRef, ScanType, VideoFrame,
+    picture_allocations,
 };
 pub use index::{FrameIndex, IndexSource, Keyframe, Numbering};
-pub use input::InputOptions;
+pub use index_cache::{FileIdentity, IndexCache, IndexCacheStats};
+pub use input::{InputOptions, Interrupter};
+pub use pool::{DecoderPool, PoolConfig, PoolStats, PooledDecoder};
+pub use readahead::{Direction, ReadAhead, ReadAheadStats};
 pub use time::{Rational, Timestamp};
-pub use video::{HwPreference, HwStatus, SeekStats, Timecode, VideoDecoder, VideoInfo, VideoOptions};
+pub use video::{HwPreference, HwStatus, SeekStats, ThreadKind, Timecode, VideoDecoder, VideoInfo, VideoOptions};
 
 /// FFmpeg's pixel-format enum, for building frames by hand (tests, tools).
 pub use ffmpeg_next::format::Pixel;
@@ -74,6 +90,8 @@ pub enum Error {
     Decode(ffmpeg_next::Error),
     /// Decoding gave up after this many consecutive per-frame errors.
     TooManyErrors(u32),
+    /// The file is not the version it was expected to be (replaced since it was indexed).
+    Changed(std::path::PathBuf),
 }
 
 impl Error {
@@ -99,6 +117,7 @@ impl std::fmt::Display for Error {
             Error::SeekFailed(n) => write!(f, "could not decode frame {n} from any keyframe"),
             Error::Decode(e) => write!(f, "decode: {e}"),
             Error::TooManyErrors(n) => write!(f, "{n} frames in a row failed to decode"),
+            Error::Changed(p) => write!(f, "{}: the file changed", p.display()),
         }
     }
 }
