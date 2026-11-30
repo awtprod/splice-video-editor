@@ -1,11 +1,28 @@
-//! Decoded frames as plain data: planes of 8- or 16-bit samples plus the layout and colour
-//! information a renderer needs to interpret them.
+//! Decoded frames: one type for pictures in system memory and on the GPU, plus the layout and
+//! colour information a renderer needs to interpret them.
+//!
+//! A [`VideoFrame`] holds its pixels as [`Pixels`]:
+//!
+//! * [`Pixels::Cpu`]: planes of 8- or 16-bit samples that **reference the decoder's own
+//!   buffers** (the `AVFrame`, reference counted). Nothing is copied into a `Vec`; cloning a
+//!   frame clones a reference. FFmpeg's decoders allocate pictures from per-decoder buffer pools,
+//!   and the crate's own conversions and hardware downloads use pools too ([`picture_allocations`]),
+//!   so steady-state decoding makes no per-frame picture allocation. A picture is read with
+//!   [`VideoFrame::plane`] row by row (line sizes, including negative ones, are the decoder's).
+//! * [`Pixels::Hardware`]: a decoder surface (a VAAPI surface on Linux, a Direct3D 11 texture on
+//!   Windows), kept alive as long as the frame is. [`HwSurface::map_dmabuf`] exports it as
+//!   DMA-BUFs, [`HwSurface::d3d11_texture`] gives the texture, and [`VideoFrame::to_cpu`]
+//!   downloads it into a pooled buffer.
 
+use std::sync::Arc;
+
+use ffmpeg_next as ff;
 use serde::Serialize;
 
 use crate::color::ColorInfo;
-use crate::ffi::{self, RawPixDesc, pixflag};
+use crate::ffi::{self, HwApi, RawPixDesc, pixflag};
 use crate::time::{Rational, Timestamp};
+use crate::{Error, Result};
 
 /// What the samples mean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -152,7 +169,8 @@ impl std::fmt::Display for DecoderKind {
     }
 }
 
-/// One plane's samples, tightly packed rows of `row_bytes` (no padding).
+/// One plane's samples, tightly packed rows of `row_bytes` (no padding). Used to build frames
+/// by hand ([`VideoFrame::from_planes`]); decoded frames reference the decoder's buffers instead.
 #[derive(Clone, Debug)]
 pub struct Plane {
     pub data: Vec<u8>,
@@ -160,6 +178,220 @@ pub struct Plane {
     pub height: u32,
     /// Bytes per row in `data` (= width × channels × bytes per sample).
     pub row_bytes: usize,
+}
+
+/// Size of one plane of a picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PlaneGeom {
+    width: u32,
+    height: u32,
+    /// Bytes of samples per row (width × channels × bytes per sample).
+    row_bytes: usize,
+    /// Distance between rows in the backing buffer (negative for bottom-up images).
+    stride: isize,
+}
+
+enum Storage {
+    /// The decoder's (or a pool's) reference-counted frame.
+    Av(ff::frame::Video),
+    /// Planes built by hand.
+    Owned(Vec<Plane>),
+}
+
+struct CpuInner {
+    storage: Storage,
+    planes: Vec<PlaneGeom>,
+}
+
+/// A picture in system memory: the decoder's reference-counted buffers, never a copy.
+#[derive(Clone)]
+pub struct CpuPicture(Arc<CpuInner>);
+
+impl CpuPicture {
+    /// Wraps a decoded software frame whose layout is `layout`. Fails if a plane the layout needs
+    /// is missing or narrower than its rows.
+    pub(crate) fn wrap(frame: ff::frame::Video, layout: &PixelLayout) -> Result<CpuPicture> {
+        let (w, h) = (frame.width(), frame.height());
+        let mut planes = Vec::with_capacity(layout.planes.len());
+        for (i, pl) in layout.planes.iter().enumerate() {
+            let width = w.div_ceil(1 << pl.log2_w);
+            let height = h.div_ceil(1 << pl.log2_h);
+            let row_bytes = width as usize * pl.channels as usize * pl.bytes_per_sample as usize;
+            let stride = ffi::plane_geometry(&frame, i, row_bytes)
+                .ok_or_else(|| Error::Unsupported(format!("plane {i} of a {w}×{h} frame is missing or short")))?;
+            planes.push(PlaneGeom { width, height, row_bytes, stride });
+        }
+        Ok(CpuPicture(Arc::new(CpuInner { storage: Storage::Av(frame), planes })))
+    }
+
+    fn owned(planes: Vec<Plane>) -> CpuPicture {
+        let geoms = planes
+            .iter()
+            .map(|p| PlaneGeom {
+                width: p.width,
+                height: p.height,
+                row_bytes: p.row_bytes,
+                stride: p.row_bytes as isize,
+            })
+            .collect();
+        CpuPicture(Arc::new(CpuInner { storage: Storage::Owned(planes), planes: geoms }))
+    }
+
+    pub fn plane_count(&self) -> usize {
+        self.0.planes.len()
+    }
+
+    pub fn plane(&self, i: usize) -> Option<PlaneRef<'_>> {
+        let g = *self.0.planes.get(i)?;
+        let src = match &self.0.storage {
+            Storage::Av(f) => PlaneSrc::Av(f, i),
+            Storage::Owned(p) => PlaneSrc::Owned(&p[i].data),
+        };
+        Some(PlaneRef { width: g.width, height: g.height, row_bytes: g.row_bytes, stride: g.stride, src })
+    }
+
+    /// Bytes of sample data (rows only, without line padding).
+    pub fn byte_size(&self) -> usize {
+        self.0.planes.iter().map(|p| p.row_bytes * p.height as usize).sum()
+    }
+
+    /// Identity of the backing buffer (diagnostics: pooled decoding recycles a few addresses).
+    pub fn buffer_id(&self) -> Option<usize> {
+        match &self.0.storage {
+            Storage::Av(f) => ffi::frame_buffer_id(f),
+            Storage::Owned(p) => p.first().map(|p| p.data.as_ptr() as usize),
+        }
+    }
+
+    /// How many references to this picture exist (frames, caches, queues).
+    pub fn references(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+}
+
+enum PlaneSrc<'a> {
+    Av(&'a ff::frame::Video, usize),
+    Owned(&'a [u8]),
+}
+
+/// One plane of a [`CpuPicture`], read row by row.
+pub struct PlaneRef<'a> {
+    pub width: u32,
+    pub height: u32,
+    /// Bytes of samples per row.
+    pub row_bytes: usize,
+    /// Distance between rows in the backing buffer (negative for bottom-up images).
+    pub stride: isize,
+    src: PlaneSrc<'a>,
+}
+
+impl<'a> PlaneRef<'a> {
+    /// Row `y` (`row_bytes` bytes), or an empty slice past the last row.
+    pub fn row(&self, y: u32) -> &'a [u8] {
+        if y >= self.height {
+            return &[];
+        }
+        match self.src {
+            PlaneSrc::Av(f, i) => ffi::plane_row(f, i, self.row_bytes, self.height as usize, y as usize),
+            PlaneSrc::Owned(d) => {
+                let at = y as usize * self.row_bytes;
+                d.get(at..at + self.row_bytes).unwrap_or(&[])
+            }
+        }
+    }
+
+    /// The rows as one tightly packed vector (tests and tools; playback never copies).
+    pub fn to_vec(&self) -> Vec<u8> {
+        let mut v = Vec::with_capacity(self.row_bytes * self.height as usize);
+        for y in 0..self.height {
+            v.extend_from_slice(self.row(y));
+        }
+        v
+    }
+}
+
+/// A decoder surface on the GPU, alive as long as any frame referencing it.
+#[derive(Clone)]
+pub struct HwSurface(Arc<HwInner>);
+
+struct HwInner {
+    frame: ff::frame::Video,
+    api: HwApi,
+    sw_format: ff::format::Pixel,
+}
+
+impl HwSurface {
+    pub(crate) fn wrap(frame: ff::frame::Video, api: HwApi) -> Result<HwSurface> {
+        let sw_format = ffi::hw_sw_format(&frame).ok_or(Error::Unsupported("not a hardware frame".into()))?;
+        Ok(HwSurface(Arc::new(HwInner { frame, api, sw_format })))
+    }
+
+    pub fn api(&self) -> HwApi {
+        self.0.api
+    }
+
+    /// The software format the surface holds (NV12, P010, ...).
+    pub fn sw_format(&self) -> ff::format::Pixel {
+        self.0.sw_format
+    }
+
+    /// Copies the surface into a pooled system-memory picture.
+    pub fn download(&self) -> Result<CpuPicture> {
+        let layout = layout_of(self.0.sw_format)
+            .ok_or_else(|| Error::Unsupported(format!("surface format {:?}", self.0.sw_format)))?;
+        let frame = ffi::download_hw_frame(&self.0.frame).map_err(Error::Decode)?;
+        CpuPicture::wrap(frame, &layout)
+    }
+
+    /// Exports the surface as DMA-BUF planes (VAAPI). The mapping holds a reference to the
+    /// surface, so the decoder cannot reuse it while the mapping lives.
+    #[cfg(target_os = "linux")]
+    pub fn map_dmabuf(&self) -> Result<ffi::DmabufFrame> {
+        ffi::map_dmabuf(&self.0.frame).map_err(Error::Decode)
+    }
+
+    /// The `ID3D11Texture2D*` and array slice of a D3D11VA surface, as raw values valid while
+    /// this surface (or a clone) is alive. `None` for other APIs.
+    pub fn d3d11_texture(&self) -> Option<D3d11Texture> {
+        (self.0.api == HwApi::D3d11va).then(|| {
+            let (texture, slice) = ffi::hw_d3d11_texture(&self.0.frame);
+            D3d11Texture { texture, slice: slice as u32 }
+        })
+    }
+
+    pub fn references(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+}
+
+/// A Direct3D 11 decoder surface: an array texture and the slice holding this picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct D3d11Texture {
+    /// `ID3D11Texture2D*` (not reference counted here: valid while the [`HwSurface`] lives).
+    pub texture: usize,
+    pub slice: u32,
+}
+
+/// Where a frame's pixels are.
+#[derive(Clone)]
+pub enum Pixels {
+    Cpu(CpuPicture),
+    Hardware(HwSurface),
+}
+
+impl std::fmt::Debug for Pixels {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Pixels::Cpu(p) => write!(f, "Cpu({} planes, {} bytes)", p.plane_count(), p.byte_size()),
+            Pixels::Hardware(h) => write!(f, "Hardware({:?}, {:?})", h.api(), h.sw_format()),
+        }
+    }
+}
+
+/// New picture buffers this crate's pools have allocated so far (conversions and hardware
+/// downloads; decoders use FFmpeg's internal pools). Flat in steady state.
+pub fn picture_allocations() -> u64 {
+    ffi::POOL_ALLOCATIONS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Which field of an interlaced picture comes first in time.
@@ -226,16 +458,19 @@ pub struct ContentLight {
     pub max_fall: u32,
 }
 
-/// A decoded picture in system memory.
+/// A decoded picture, in system memory or on the GPU (see the module documentation).
 ///
 /// Each frame carries its own format (size, layout, colour): a stream may change resolution
-/// or pixel format mid-way, and [`crate::VideoInfo`] follows the last frame decoded.
+/// or pixel format mid-way, and [`crate::VideoInfo`] follows the last frame decoded. Cloning is
+/// cheap: the pixels are reference counted.
 #[derive(Clone, Debug)]
 pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
+    /// How the samples are laid out: for a hardware surface, the layout of the software format
+    /// it holds (NV12, P010), which is also how its DMA-BUF planes are read.
     pub layout: PixelLayout,
-    pub planes: Vec<Plane>,
+    pub pixels: Pixels,
     pub color: ColorInfo,
     /// Presentation timestamp in `time_base` units.
     pub pts: i64,
@@ -262,25 +497,61 @@ pub struct VideoFrame {
 }
 
 impl VideoFrame {
-    /// Reads one sample (already shifted down to its `depth` bits) — for tests and tools.
+    /// The system-memory picture, if the pixels are there.
+    pub fn cpu(&self) -> Option<&CpuPicture> {
+        match &self.pixels {
+            Pixels::Cpu(p) => Some(p),
+            Pixels::Hardware(_) => None,
+        }
+    }
+
+    pub fn hardware(&self) -> Option<&HwSurface> {
+        match &self.pixels {
+            Pixels::Hardware(h) => Some(h),
+            Pixels::Cpu(_) => None,
+        }
+    }
+
+    /// Plane `i` of a system-memory picture (`None` for a hardware surface).
+    pub fn plane(&self, i: usize) -> Option<PlaneRef<'_>> {
+        self.cpu()?.plane(i)
+    }
+
+    /// Number of planes the layout has.
+    pub fn plane_count(&self) -> usize {
+        self.layout.planes.len()
+    }
+
+    /// The same frame in system memory: itself if it already is, else the hardware surface
+    /// downloaded into a pooled buffer.
+    pub fn to_cpu(&self) -> Result<VideoFrame> {
+        match &self.pixels {
+            Pixels::Cpu(_) => Ok(self.clone()),
+            Pixels::Hardware(h) => Ok(VideoFrame { pixels: Pixels::Cpu(h.download()?), ..self.clone() }),
+        }
+    }
+
+    /// Reads one sample (already shifted down to its `depth` bits): for tests and tools. A
+    /// hardware frame (or a position outside the picture) reads as 0.
     pub fn sample(&self, component: usize, x: u32, y: u32) -> u32 {
         let c = self.layout.components[component];
         let pl = self.layout.planes[c.plane as usize];
-        let plane = &self.planes[c.plane as usize];
-        let (px, py) = ((x >> pl.log2_w) as usize, (y >> pl.log2_h) as usize);
+        let Some(plane) = self.plane(c.plane as usize) else { return 0 };
+        let (px, py) = ((x >> pl.log2_w) as usize, y >> pl.log2_h);
         let bytes = pl.bytes_per_sample as usize;
-        let at = py * plane.row_bytes + (px * pl.channels as usize + c.channel as usize) * bytes;
-        let raw = if bytes == 2 {
-            u16::from_le_bytes([plane.data[at], plane.data[at + 1]]) as u32
-        } else {
-            plane.data[at] as u32
+        let row = plane.row(py);
+        let at = (px * pl.channels as usize + c.channel as usize) * bytes;
+        let raw = match (bytes, row.get(at..at + bytes)) {
+            (2, Some(b)) => u16::from_le_bytes([b[0], b[1]]) as u32,
+            (_, Some(b)) => b[0] as u32,
+            (_, None) => return 0,
         };
         (raw >> c.shift) & ((1u32 << c.depth) - 1)
     }
 
-    /// Total bytes of sample data.
+    /// Total bytes of sample data (0 for a hardware surface).
     pub fn byte_size(&self) -> usize {
-        self.planes.iter().map(|p| p.data.len()).sum()
+        self.cpu().map_or(0, |p| p.byte_size())
     }
 
     /// A frame built by hand (tests, tools): pts 0 in a 1/1 time base, one tick long,
@@ -297,7 +568,7 @@ impl VideoFrame {
             width,
             height,
             layout,
-            planes,
+            pixels: Pixels::Cpu(CpuPicture::owned(planes)),
             color,
             pts: 0,
             time_base: Rational::ONE,

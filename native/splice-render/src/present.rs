@@ -11,7 +11,7 @@ struct PresentUniform {
     encode_srgb: u32,
     exposure: f32,
     overlay: u32,
-    _pad: u32,
+    premultiplied: u32,
     text_rect: [f32; 4],
 }
 
@@ -189,13 +189,36 @@ impl Presenter {
         );
     }
 
-    /// Draws `picture` (linear `Rgba16Float`, `pw`×`ph`) letterboxed into the surface.
+    /// Draws `picture` (linear `Rgba16Float`, straight alpha) letterboxed into the surface.
     pub fn present(
         &mut self,
         gpu: &Gpu,
         picture: &wgpu::Texture,
         overlay: bool,
         overlay_scale: u32,
+    ) -> Result<PresentStats> {
+        self.present_with(gpu, picture, overlay, overlay_scale, false)
+    }
+
+    /// Draws a composite (linear `Rgba16Float`, premultiplied alpha, see [`crate::Compositor`])
+    /// letterboxed into the surface, encoded for it.
+    pub fn present_composite(
+        &mut self,
+        gpu: &Gpu,
+        picture: &wgpu::Texture,
+        overlay: bool,
+        overlay_scale: u32,
+    ) -> Result<PresentStats> {
+        self.present_with(gpu, picture, overlay, overlay_scale, true)
+    }
+
+    fn present_with(
+        &mut self,
+        gpu: &Gpu,
+        picture: &wgpu::Texture,
+        overlay: bool,
+        overlay_scale: u32,
+        premultiplied: bool,
     ) -> Result<PresentStats> {
         let started = Instant::now();
         let frame = match self.surface.get_current_texture() {
@@ -216,7 +239,7 @@ impl Presenter {
             encode_srgb: self.encode_srgb as u32,
             exposure: 1.0,
             overlay: overlay as u32,
-            _pad: 0,
+            premultiplied: premultiplied as u32,
             text_rect: [8.0 / sw, 8.0 / sh, (8.0 + tw as f32) / sw, (8.0 + th as f32) / sh],
         };
         gpu.queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&uniform));

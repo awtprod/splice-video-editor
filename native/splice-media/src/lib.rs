@@ -5,8 +5,9 @@
 //!   (Windows), falling back to software when the hardware cannot decode the stream.
 //! * [`VideoDecoder::seek_frame`] returns exactly frame N, numbered in presentation order from
 //!   a demux-pass [`FrameIndex`].
-//! * [`VideoFrame`] carries planes of 8/16-bit samples with their [`PixelLayout`] and
-//!   [`ColorInfo`] so the renderer can convert them without guessing.
+//! * [`VideoFrame`] is one type for pictures in system memory (the decoder's reference-counted
+//!   buffers, never copied) and hardware surfaces, with their [`PixelLayout`] and [`ColorInfo`]
+//!   so the renderer can convert them without guessing.
 //! * [`AudioDecoder`] decodes to interleaved f32, placed on the same timeline by sample index.
 //! * Time is exact: [`Timestamp`]s in the stream time base and [`Rational`] seconds, never `f64`.
 //! * Inputs are local regular files read through the `file` protocol only, with a deadline on
@@ -37,8 +38,9 @@ pub use color::{ChromaLocation, ColorInfo, ColorOverride, Matrix, Primaries, Ran
 pub use ffi::{DmabufFrame, DmabufPlane};
 pub use ffi::{HwApi, LibraryInfo, LibraryLicence, library_info};
 pub use frame::{
-    AlphaMode, AudioBlock, Component, ContentLight, DecoderKind, Family, FieldOrder, MasteringDisplay, Orientation,
-    PixelLayout, Plane, PlaneLayout, ScanType, VideoFrame,
+    AlphaMode, AudioBlock, Component, ContentLight, CpuPicture, D3d11Texture, DecoderKind, Family, FieldOrder,
+    HwSurface, MasteringDisplay, Orientation, PixelLayout, Pixels, Plane, PlaneLayout, PlaneRef, ScanType, VideoFrame,
+    picture_allocations,
 };
 pub use index::{FrameIndex, IndexSource, Keyframe, Numbering};
 pub use input::InputOptions;

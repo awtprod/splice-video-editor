@@ -1,0 +1,843 @@
+//! The compositor: N layers (a frame's plane textures plus a transform, opacity and crop) drawn
+//! into one 16-bit float target at output resolution, blended in linear light.
+//!
+//! **Deferred conversion.** Y'CbCr → R'G'B' → linear happens inside each layer's own draw, per
+//! *output* pixel: there is no full-size float intermediate per frame, and a UHD source shown
+//! in a 1080p monitor only converts the 2 million pixels it covers. The target is premultiplied
+//! linear light (`Rgba16Float`); [`crate::Presenter`] encodes it for the surface.
+//!
+//! **One shader per pixel layout.** The fragment shader is generated for each combination of
+//! layout (planar / semi-planar / packed, bit depth and shift, chroma subsampling, alpha), how
+//! it is sampled (1:1, or bilinear when the layer is scaled or rotated), transfer function and
+//! output, and cached. Plane, channel, shift and mask are constants in the code, not uniforms,
+//! so there is no per-pixel indirection or `switch`. Integer samples are read exactly
+//! (`textureLoad`, or `textureGather` for the 2×2 footprint of a bilinear tap: one fetch for
+//! four chroma samples) and normalised and interpolated in f32, honouring chroma siting.
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
+use splice_media::{AlphaMode, Family, Matrix, Range, Transfer};
+
+use crate::convert::Linearize;
+use crate::upload::GpuFrame;
+use crate::{Error, Gpu, Result};
+
+/// The target format of every composite.
+pub const TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// Bind group 0 of every pipeline: four plane textures (unused slots repeat plane 0) and the
+/// nearest sampler used for gathers.
+pub(crate) fn frame_bind_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let tex = |binding| wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Uint,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    };
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("frame planes"),
+        entries: &[
+            tex(0),
+            tex(1),
+            tex(2),
+            tex(3),
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                count: None,
+            },
+        ],
+    })
+}
+
+/// A 2-D affine map from source luma pixels to output pixels:
+/// `x' = a·x + b·y + c`, `y' = d·x + e·y + f` (pixel edges at integers, centres at +0.5).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Affine {
+    pub a: f64,
+    pub b: f64,
+    pub c: f64,
+    pub d: f64,
+    pub e: f64,
+    pub f: f64,
+}
+
+impl Affine {
+    pub const IDENTITY: Affine = Affine { a: 1.0, b: 0.0, c: 0.0, d: 0.0, e: 1.0, f: 0.0 };
+
+    pub fn translate(x: f64, y: f64) -> Affine {
+        Affine { c: x, f: y, ..Self::IDENTITY }
+    }
+
+    pub fn scale(sx: f64, sy: f64) -> Affine {
+        Affine { a: sx, e: sy, ..Self::IDENTITY }
+    }
+
+    /// Rotation by `degrees` counter-clockwise on screen (y down) about the origin.
+    pub fn rotate(degrees: f64) -> Affine {
+        let (s, c) = degrees.to_radians().sin_cos();
+        Affine { a: c, b: s, c: 0.0, d: -s, e: c, f: 0.0 }
+    }
+
+    /// `self` after `first`: applies `first`, then `self`.
+    pub fn then(self, after: Affine) -> Affine {
+        let m = after;
+        Affine {
+            a: m.a * self.a + m.b * self.d,
+            b: m.a * self.b + m.b * self.e,
+            c: m.a * self.c + m.b * self.f + m.c,
+            d: m.d * self.a + m.e * self.d,
+            e: m.d * self.b + m.e * self.e,
+            f: m.d * self.c + m.e * self.f + m.f,
+        }
+    }
+
+    /// Scales a `w`×`h` picture (with pixel aspect `par`) to fit inside `out_w`×`out_h`,
+    /// centred (letterbox or pillarbox).
+    pub fn fit(w: u32, h: u32, par: f64, out_w: u32, out_h: u32) -> Affine {
+        Self::fit_into(w, h, par, 0.0, 0.0, out_w as f64, out_h as f64)
+    }
+
+    /// As [`Affine::fit`], into the rectangle at (`x`, `y`) of `rw`×`rh` output pixels.
+    pub fn fit_into(w: u32, h: u32, par: f64, x: f64, y: f64, rw: f64, rh: f64) -> Affine {
+        let dw = w as f64 * par.max(1e-6);
+        let s = (rw / dw).min(rh / h as f64);
+        let (ow, oh) = (dw * s, h as f64 * s);
+        Affine { a: s * par.max(1e-6), b: 0.0, c: x + (rw - ow) / 2.0, d: 0.0, e: s, f: y + (rh - oh) / 2.0 }
+    }
+
+    pub fn apply(&self, x: f64, y: f64) -> (f64, f64) {
+        (self.a * x + self.b * y + self.c, self.d * x + self.e * y + self.f)
+    }
+
+    pub fn inverse(&self) -> Option<Affine> {
+        let det = self.a * self.e - self.b * self.d;
+        if det.abs() < 1e-12 || !det.is_finite() {
+            return None;
+        }
+        let (a, b, d, e) = (self.e / det, -self.b / det, -self.d / det, self.a / det);
+        Some(Affine { a, b, c: -(a * self.c + b * self.f), d, e, f: -(d * self.c + e * self.f) })
+    }
+
+    /// Identity scale with a whole-pixel offset: every output pixel is exactly one source pixel.
+    pub fn is_pixel_exact(&self) -> bool {
+        self.a == 1.0
+            && self.e == 1.0
+            && self.b == 0.0
+            && self.d == 0.0
+            && self.c.fract() == 0.0
+            && self.f.fract() == 0.0
+    }
+}
+
+/// How a layer combines with what is below it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Blend {
+    /// Premultiplied "over" in linear light (the normal case).
+    Over,
+    /// Write the layer's straight colour and alpha, ignoring what is below (tests and the
+    /// single-frame [`crate::Converter`]).
+    Replace,
+}
+
+/// What a composite writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum OutputMode {
+    /// Linear light (`Linearize` decides scene or display referred).
+    Linear,
+    /// The R'G'B'A signal before the transfer function (tests, headless PNGs). Use with one
+    /// `Replace` layer.
+    Signal,
+}
+
+/// A rectangle in source pixels: `x0 ≤ x < x1`, `y0 ≤ y < y1`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x0: f64,
+    pub y0: f64,
+    pub x1: f64,
+    pub y1: f64,
+}
+
+/// One layer of a composite.
+pub struct Layer<'a> {
+    pub frame: &'a GpuFrame,
+    /// Source pixels → output pixels.
+    pub transform: Affine,
+    /// 0..1, multiplies alpha.
+    pub opacity: f32,
+    /// The part of the source shown; `None` for all of it.
+    pub crop: Option<Rect>,
+    pub blend: Blend,
+}
+
+impl<'a> Layer<'a> {
+    pub fn new(frame: &'a GpuFrame, transform: Affine) -> Layer<'a> {
+        Layer { frame, transform, opacity: 1.0, crop: None, blend: Blend::Over }
+    }
+}
+
+/// Settings shared by every layer of a composite.
+#[derive(Clone, Copy, Debug)]
+pub struct ComposeSettings {
+    pub linearize: Linearize,
+    /// cd/m² that maps to 1.0 for display-referred and PQ output.
+    pub ref_white: f32,
+    /// HLG display peak for the OOTF, cd/m².
+    pub hlg_peak: f32,
+    /// Premultiplied linear background.
+    pub background: [f64; 4],
+    pub output: OutputMode,
+}
+
+impl Default for ComposeSettings {
+    fn default() -> Self {
+        ComposeSettings {
+            linearize: Linearize::Scene,
+            ref_white: 100.0,
+            hlg_peak: 1000.0,
+            background: [0.0, 0.0, 0.0, 1.0],
+            output: OutputMode::Linear,
+        }
+    }
+}
+
+/// A component's place in the planes, as compiled into a shader.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Slot {
+    plane: u8,
+    channel: u8,
+    shift: u8,
+    depth: u8,
+}
+
+/// Everything that changes the generated code.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ShaderKey {
+    /// 0 Y'CbCr, 1 R'G'B', 2 gray.
+    family: u8,
+    /// Y/R, Cb/G, Cr/B, A.
+    slots: [Option<Slot>; 4],
+    /// Per plane: log2 of the horizontal and vertical subsampling.
+    subsampling: Vec<(u8, u8)>,
+    pixel_exact: bool,
+    premultiplied: bool,
+    transfer: Transfer,
+    display: bool,
+    output: OutputMode,
+    blend: Blend,
+}
+
+impl ShaderKey {
+    fn of(frame: &GpuFrame, transform: &Affine, settings: &ComposeSettings, blend: Blend) -> Result<ShaderKey> {
+        let layout = &frame.layout;
+        let color = &frame.color;
+        // Y'CbCr-layout samples tagged with the identity matrix (H.273 0, "GBR") are R'G'B'
+        // stored in the Y, Cb and Cr planes as G, B and R: read them as RGB.
+        let gbr = layout.family == Family::Yuv && color.matrix == Matrix::Rgb;
+        if gbr && (layout.log2_chroma_w != 0 || layout.log2_chroma_h != 0) {
+            return Err(Error::Unsupported(format!("identity (RGB) matrix on subsampled {}", layout.ffmpeg_name)));
+        }
+        if layout.planes.len() > 4 || layout.components.len() > 4 || layout.components.is_empty() {
+            return Err(Error::Unsupported(format!("{} planes", layout.planes.len())));
+        }
+        let family = match layout.family {
+            _ if gbr => 1,
+            Family::Yuv => 0,
+            Family::Rgb => 1,
+            Family::Gray => 2,
+        };
+        let slot =
+            |c: &splice_media::Component| Slot { plane: c.plane, channel: c.channel, shift: c.shift, depth: c.depth };
+        let comps: Vec<Slot> = layout.components.iter().map(slot).collect();
+        let mut slots = [None; 4];
+        match (layout.family, comps.len()) {
+            (Family::Gray, 1) => slots[0] = Some(comps[0]),
+            (Family::Gray, 2) => {
+                slots[0] = Some(comps[0]);
+                slots[3] = Some(comps[1]);
+            }
+            _ if gbr => {
+                // (Y, Cb, Cr) = (G, B, R): R from Cr, G from Y, B from Cb.
+                slots[0] = Some(comps[2]);
+                slots[1] = Some(comps[0]);
+                slots[2] = Some(comps[1]);
+                slots[3] = comps.get(3).copied();
+            }
+            _ => {
+                for (i, c) in comps.iter().enumerate() {
+                    slots[i] = Some(*c);
+                }
+            }
+        }
+        if !layout.has_alpha {
+            slots[3] = None;
+        }
+        if family != 2 && slots[..3].iter().any(Option::is_none) {
+            return Err(Error::Unsupported(format!("{} has too few components", layout.ffmpeg_name)));
+        }
+        if family == 0 && color.matrix.coefficients().is_none() {
+            return Err(Error::Unsupported(format!("{:?} matrix", color.matrix)));
+        }
+        Ok(ShaderKey {
+            family,
+            slots,
+            subsampling: layout.planes.iter().map(|p| (p.log2_w, p.log2_h)).collect(),
+            pixel_exact: transform.is_pixel_exact(),
+            premultiplied: frame.alpha == AlphaMode::Premultiplied,
+            transfer: color.transfer,
+            display: settings.linearize == Linearize::Display,
+            output: settings.output,
+            blend,
+        })
+    }
+}
+
+/// The per-layer uniform block (matches `L` in the generated WGSL).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
+struct LayerParams {
+    /// Output pixel → source pixel: x = inv0 · (x', y', 1), y = inv1 · (x', y', 1).
+    inv0: [f32; 4],
+    inv1: [f32; 4],
+    crop: [f32; 4],
+    /// The four corners of the layer in NDC: (c0, c1), (c2, c3).
+    quad: [[f32; 4]; 2],
+    offset: [f32; 4],
+    scale: [f32; 4],
+    m_r: [f32; 4],
+    m_g: [f32; 4],
+    m_b: [f32; 4],
+    /// Per plane: width, height, 1/width, 1/height.
+    plane_size: [[f32; 4]; 4],
+    siting: [f32; 2],
+    opacity: f32,
+    hlg_lw: f32,
+    ref_white: f32,
+    _pad: [f32; 3],
+}
+
+const PARAM_STRIDE: u64 = 256;
+
+fn params(layer: &Layer<'_>, out_w: u32, out_h: u32, settings: &ComposeSettings) -> Result<LayerParams> {
+    let frame = layer.frame;
+    let layout = &frame.layout;
+    let color = &frame.color;
+    let inv = layer.transform.inverse().ok_or(Error::Unsupported("the layer's transform is singular".into()))?;
+    let (w, h) = (frame.width as f64, frame.height as f64);
+    let crop = layer.crop.unwrap_or(Rect { x0: 0.0, y0: 0.0, x1: w, y1: h });
+    let crop = Rect { x0: crop.x0.max(0.0), y0: crop.y0.max(0.0), x1: crop.x1.min(w), y1: crop.y1.min(h) };
+    let ndc = |(x, y): (f64, f64)| [(2.0 * x / out_w as f64 - 1.0) as f32, (1.0 - 2.0 * y / out_h as f64) as f32];
+    let t = &layer.transform;
+    let c0 = ndc(t.apply(crop.x0, crop.y0));
+    let c1 = ndc(t.apply(crop.x1, crop.y0));
+    let c2 = ndc(t.apply(crop.x0, crop.y1));
+    let c3 = ndc(t.apply(crop.x1, crop.y1));
+    let gbr = layout.family == Family::Yuv && color.matrix == Matrix::Rgb;
+    let as_rgb = layout.family == Family::Rgb || gbr;
+    let mut p = LayerParams {
+        inv0: [inv.a as f32, inv.b as f32, inv.c as f32, 0.0],
+        inv1: [inv.d as f32, inv.e as f32, inv.f as f32, 0.0],
+        crop: [crop.x0 as f32, crop.y0 as f32, crop.x1 as f32, crop.y1 as f32],
+        quad: [[c0[0], c0[1], c1[0], c1[1]], [c2[0], c2[1], c3[0], c3[1]]],
+        opacity: layer.opacity.clamp(0.0, 1.0),
+        hlg_lw: settings.hlg_peak,
+        ref_white: settings.ref_white,
+        ..Default::default()
+    };
+    for (i, pl) in layout.planes.iter().enumerate().take(4) {
+        let pw = frame.width.div_ceil(1 << pl.log2_w) as f32;
+        let ph = frame.height.div_ceil(1 << pl.log2_h) as f32;
+        p.plane_size[i] = [pw, ph, 1.0 / pw, 1.0 / ph];
+    }
+    // Normalisation per slot, in the order the key uses (Y/R, Cb/G, Cr/B, A).
+    let mut comps: Vec<Option<splice_media::Component>> = layout.components.iter().copied().map(Some).collect();
+    if layout.family == Family::Gray {
+        let a = if layout.has_alpha { comps.get(1).copied().flatten() } else { None };
+        comps = vec![comps[0], None, None, a];
+    } else if gbr {
+        comps = vec![comps[2], comps[0], comps[1], comps.get(3).copied().flatten()];
+    }
+    for (i, c) in comps.iter().enumerate().take(4) {
+        let Some(c) = c else { continue };
+        let d = c.depth as i32;
+        let max = ((1u64 << d) - 1) as f64;
+        let k = 2f64.powi(d - 8);
+        let chroma = !as_rgb && layout.family == Family::Yuv && (i == 1 || i == 2);
+        let alpha = i == 3;
+        // Limited range scales by a bit shift (H.273), not by 1023/255.
+        let (offset, scale) = match (color.range, chroma, alpha) {
+            (_, _, true) => (0.0, 1.0 / max),
+            (Range::Limited, false, _) => (16.0 * k, 1.0 / (219.0 * k)),
+            (Range::Limited, true, _) => (128.0 * k, 1.0 / (224.0 * k)),
+            (Range::Full, false, _) => (0.0, 1.0 / max),
+            (Range::Full, true, _) => (2f64.powi(d - 1), 1.0 / max),
+        };
+        p.offset[i] = offset as f32;
+        p.scale[i] = scale as f32;
+    }
+    if layout.family == Family::Yuv
+        && !gbr
+        && let Some((kr, kb)) = color.matrix.coefficients()
+    {
+        let kg = 1.0 - kr - kb;
+        // R' = Y' + 2(1-Kr) Cr;  B' = Y' + 2(1-Kb) Cb;  G' = (Y' - Kr R' - Kb B') / Kg.
+        let rv = 2.0 * (1.0 - kr);
+        let bu = 2.0 * (1.0 - kb);
+        p.m_r = [1.0, 0.0, rv as f32, 0.0];
+        p.m_b = [1.0, bu as f32, 0.0, 0.0];
+        p.m_g = [1.0, (-kb * bu / kg) as f32, (-kr * rv / kg) as f32, 0.0];
+    }
+    let (sx, sy) = color.chroma_location.offsets();
+    p.siting = [sx, sy];
+    Ok(p)
+}
+
+const TRANSFER_FNS: &str = r#"
+fn bt709_inverse_oetf(e: f32) -> f32 {
+    if (e < 0.081) { return e / 4.5; }
+    return pow((e + 0.099) / 1.099, 1.0 / 0.45);
+}
+fn srgb_eotf(e: f32) -> f32 {
+    if (e <= 0.04045) { return e / 12.92; }
+    return pow((e + 0.055) / 1.055, 2.4);
+}
+fn smpte240_inverse_oetf(e: f32) -> f32 {
+    if (e < 0.0913) { return e / 4.0; }
+    return pow((e + 0.1115) / 1.1115, 1.0 / 0.45);
+}
+// SMPTE ST 2084: signal -> absolute luminance in cd/m^2.
+fn pq_eotf(e: f32) -> f32 {
+    let m1 = 2610.0 / 16384.0;
+    let m2 = 2523.0 / 4096.0 * 128.0;
+    let c1 = 3424.0 / 4096.0;
+    let c2 = 2413.0 / 4096.0 * 32.0;
+    let c3 = 2392.0 / 4096.0 * 32.0;
+    let ep = pow(max(e, 0.0), 1.0 / m2);
+    return 10000.0 * pow(max(ep - c1, 0.0) / (c2 - c3 * ep), 1.0 / m1);
+}
+// ARIB STD-B67 inverse OETF: signal -> normalised scene light [0, 1].
+fn hlg_inverse_oetf(e: f32) -> f32 {
+    let a = 0.17883277;
+    let b = 1.0 - 4.0 * a;
+    let c = 0.5 - a * log(4.0 * a);
+    if (e <= 0.5) { return e * e / 3.0; }
+    return (exp((e - c) / a) + b) / 12.0;
+}
+fn sgn(x: f32) -> f32 { return select(1.0, -1.0, x < 0.0); }
+// H.273 9 and 10: logarithmic curves, V = 1 + log10(L) / k (k = 2 or 2.5), 0 below the range.
+fn log_inverse(e: f32, k: f32) -> f32 {
+    if (e <= 0.0) { return 0.0; }
+    return pow(10.0, (e - 1.0) * k);
+}
+"#;
+
+/// The body of `linearize(e)` for one transfer and mode.
+fn linearize_body(t: Transfer, display: bool) -> &'static str {
+    match (t, display) {
+        // BT.709/601/2020 camera curve: scene light (inverse OETF), or BT.1886 display light.
+        (Transfer::Bt709, false) => "return sgn(e) * bt709_inverse_oetf(abs(e));",
+        (Transfer::Bt709 | Transfer::Smpte240m, true) => "return sgn(e) * pow(abs(e), 2.4);",
+        (Transfer::Gamma22, _) => "return sgn(e) * pow(abs(e), 2.2);",
+        (Transfer::Gamma28, _) => "return sgn(e) * pow(abs(e), 2.8);",
+        (Transfer::Smpte240m, false) => "return sgn(e) * smpte240_inverse_oetf(abs(e));",
+        (Transfer::Linear, _) => "return e;",
+        (Transfer::Srgb, _) => "return sgn(e) * srgb_eotf(abs(e));",
+        // PQ is display-referred by definition: 1.0 = ref_white cd/m^2 in both modes.
+        (Transfer::Pq, _) => "return pq_eotf(e) / l.ref_white;",
+        // HLG scene light; the OOTF is applied per pixel in display mode.
+        (Transfer::Hlg, _) => "return hlg_inverse_oetf(max(e, 0.0));",
+        (Transfer::Log100, _) => "return log_inverse(e, 2.0);",
+        (Transfer::Log316, _) => "return log_inverse(e, 2.5);",
+        // SMPTE ST 428-1: L = 52.37 / 48 × E'^2.6.
+        (Transfer::Smpte428, _) => "return sgn(e) * (52.37 / 48.0) * pow(abs(e), 2.6);",
+    }
+}
+
+const CHANNEL: [char; 4] = ['x', 'y', 'z', 'w'];
+
+/// Generates the WGSL for one key.
+pub(crate) fn generate(key: &ShaderKey) -> String {
+    let mut s = String::new();
+    s.push_str(
+        r#"struct L {
+    inv0: vec4<f32>,
+    inv1: vec4<f32>,
+    crop: vec4<f32>,
+    quad: array<vec4<f32>, 2>,
+    offset: vec4<f32>,
+    scale: vec4<f32>,
+    m_r: vec4<f32>,
+    m_g: vec4<f32>,
+    m_b: vec4<f32>,
+    plane_size: array<vec4<f32>, 4>,
+    siting: vec2<f32>,
+    opacity: f32,
+    hlg_lw: f32,
+    ref_white: f32,
+}
+@group(0) @binding(0) var p0: texture_2d<u32>;
+@group(0) @binding(1) var p1: texture_2d<u32>;
+@group(0) @binding(2) var p2: texture_2d<u32>;
+@group(0) @binding(3) var p3: texture_2d<u32>;
+@group(0) @binding(4) var samp: sampler;
+@group(1) @binding(0) var<uniform> l: L;
+
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    // Two triangles over the layer's four corners: (0, 1, 2), (2, 1, 3).
+    var order = array<u32, 6>(0u, 1u, 2u, 2u, 1u, 3u);
+    let c = order[i];
+    let pair = l.quad[c / 2u];
+    let xy = select(pair.xy, pair.zw, (c % 2u) == 1u);
+    return vec4<f32>(xy, 0.0, 1.0);
+}
+"#,
+    );
+    if key.output == OutputMode::Linear {
+        s.push_str(TRANSFER_FNS);
+        let _ = writeln!(s, "fn linearize(e: f32) -> f32 {{ {} }}", linearize_body(key.transfer, key.display));
+    }
+    s.push_str(
+        r#"
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let o = vec3<f32>(pos.xy, 1.0);
+    // Source luma pixel position (centres at +0.5).
+    let s = vec2<f32>(dot(l.inv0.xyz, o), dot(l.inv1.xyz, o));
+    if (s.x < l.crop.x || s.y < l.crop.y || s.x >= l.crop.z || s.y >= l.crop.w) { discard; }
+    // Sample-index coordinates: sample i sits at q = i.
+    let q = s - vec2<f32>(0.5);
+"#,
+    );
+    // Per plane: either a direct load (1:1 and not subsampled) or the coordinates of a 2×2
+    // footprint for gathers.
+    let used_planes: Vec<u8> = {
+        let mut v: Vec<u8> = key.slots.iter().flatten().map(|c| c.plane).collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    };
+    let direct = |plane: u8| {
+        let (lw, lh) = key.subsampling.get(plane as usize).copied().unwrap_or((0, 0));
+        key.pixel_exact && lw == 0 && lh == 0
+    };
+    for &pl in &used_planes {
+        let (lw, lh) = key.subsampling.get(pl as usize).copied().unwrap_or((0, 0));
+        if direct(pl) {
+            let _ = writeln!(
+                s,
+                "    let t{pl} = textureLoad(p{pl}, clamp(vec2<i32>(round(q)), vec2<i32>(0), vec2<i32>(l.plane_size[{pl}].xy) - vec2<i32>(1)), 0);"
+            );
+        } else {
+            let fx = (1u32 << lw) as f32;
+            let fy = (1u32 << lh) as f32;
+            let sx = if lw > 0 { "l.siting.x" } else { "0.0" };
+            let sy = if lh > 0 { "l.siting.y" } else { "0.0" };
+            // u = (q − siting·(f − 1)) / f: the position in this plane's sample grid.
+            let _ = writeln!(
+                s,
+                "    let u{pl} = (q - vec2<f32>({sx}, {sy}) * vec2<f32>({fm1x:.1}, {fm1y:.1})) / vec2<f32>({fx:.1}, {fy:.1});",
+                fm1x = fx - 1.0,
+                fm1y = fy - 1.0
+            );
+            let _ = writeln!(s, "    let i{pl} = floor(u{pl});");
+            let _ = writeln!(s, "    let w{pl} = u{pl} - i{pl};");
+            // Gather at the shared corner of texels i and i+1: the footprint is exactly those.
+            let _ = writeln!(s, "    let g{pl} = (i{pl} + vec2<f32>(1.0)) * l.plane_size[{pl}].zw;");
+        }
+    }
+    for (k, slot) in key.slots.iter().enumerate() {
+        let Some(c) = slot else { continue };
+        let mask = (1u32 << c.depth) - 1;
+        let pl = c.plane;
+        if direct(pl) {
+            let _ = writeln!(
+                s,
+                "    let c{k} = (f32((t{pl}.{ch} >> {sh}u) & {mask}u) - l.offset.{kc}) * l.scale.{kc};",
+                ch = CHANNEL[c.channel as usize],
+                sh = c.shift,
+                kc = CHANNEL[k]
+            );
+        } else {
+            // textureGather returns (i0,j1), (i1,j1), (i1,j0), (i0,j0) in x, y, z, w.
+            let _ = writeln!(
+                s,
+                "    let n{k} = (vec4<f32>((textureGather({ch}, p{pl}, samp, g{pl}) >> vec4<u32>({sh}u)) & vec4<u32>({mask}u)) - vec4<f32>(l.offset.{kc})) * l.scale.{kc};",
+                ch = c.channel,
+                sh = c.shift,
+                kc = CHANNEL[k]
+            );
+            let _ =
+                writeln!(s, "    let c{k} = mix(mix(n{k}.w, n{k}.z, w{pl}.x), mix(n{k}.x, n{k}.y, w{pl}.x), w{pl}.y);");
+        }
+    }
+    match key.family {
+        0 => s.push_str(
+            "    let ycc = vec3<f32>(c0, c1, c2);\n    var rgb = vec3<f32>(dot(l.m_r.xyz, ycc), dot(l.m_g.xyz, ycc), dot(l.m_b.xyz, ycc));\n",
+        ),
+        1 => s.push_str("    var rgb = vec3<f32>(c0, c1, c2);\n"),
+        _ => s.push_str("    var rgb = vec3<f32>(c0, c0, c0);\n"),
+    }
+    if key.slots[3].is_some() {
+        s.push_str("    let alpha = c3;\n");
+    } else {
+        s.push_str("    let alpha = 1.0;\n");
+    }
+    if key.premultiplied {
+        s.push_str("    if (alpha > 0.0) { rgb = rgb / alpha; }\n");
+    }
+    match key.output {
+        OutputMode::Signal => s.push_str("    return vec4<f32>(rgb, alpha);\n}\n"),
+        OutputMode::Linear => {
+            s.push_str("    var lin = vec3<f32>(linearize(rgb.r), linearize(rgb.g), linearize(rgb.b));\n");
+            if key.transfer == Transfer::Hlg && key.display {
+                s.push_str(
+                    r#"    // BT.2100 HLG OOTF (gamma 1.2 at 1000 cd/m^2, extended for other peaks).
+    let gamma = 1.2 + 0.42 * log(l.hlg_lw / 1000.0) / log(10.0);
+    let ys = dot(vec3<f32>(0.2627, 0.6780, 0.0593), lin);
+    lin = lin * (l.hlg_lw * pow(max(ys, 1e-12), gamma - 1.0) / l.ref_white);
+"#,
+                );
+            }
+            match key.blend {
+                Blend::Over => s.push_str("    let a = alpha * l.opacity;\n    return vec4<f32>(lin * a, a);\n}\n"),
+                Blend::Replace => s.push_str("    return vec4<f32>(lin, alpha * l.opacity);\n}\n"),
+            }
+        }
+    }
+    s
+}
+
+/// Draws layers into a 16-bit float target. Pipelines are generated per pixel layout and kept.
+pub struct Compositor {
+    pipelines: HashMap<ShaderKey, wgpu::RenderPipeline>,
+    pipeline_layout: wgpu::PipelineLayout,
+    uniform_layout: wgpu::BindGroupLayout,
+    uniform: wgpu::Buffer,
+    uniform_bind: wgpu::BindGroup,
+    capacity: u64,
+    staging: Vec<u8>,
+    pub settings: ComposeSettings,
+    /// Shader variants compiled so far.
+    pub compiled: usize,
+}
+
+impl Compositor {
+    pub fn new(gpu: &Gpu) -> Compositor {
+        let device = &gpu.device;
+        let uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("layer params"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: wgpu::BufferSize::new(std::mem::size_of::<LayerParams>() as u64),
+                },
+                count: None,
+            }],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("composite"),
+            bind_group_layouts: &[Some(&gpu.frame_layout), Some(&uniform_layout)],
+            immediate_size: 0,
+        });
+        let capacity = 16;
+        let (uniform, uniform_bind) = Self::uniforms(device, &uniform_layout, capacity);
+        Compositor {
+            pipelines: HashMap::new(),
+            pipeline_layout,
+            uniform_layout,
+            uniform,
+            uniform_bind,
+            capacity,
+            staging: Vec::new(),
+            settings: ComposeSettings::default(),
+            compiled: 0,
+        }
+    }
+
+    fn uniforms(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, layers: u64) -> (wgpu::Buffer, wgpu::BindGroup) {
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("layer params"),
+            size: layers * PARAM_STRIDE,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("layer params"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &uniform,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(std::mem::size_of::<LayerParams>() as u64),
+                }),
+            }],
+        });
+        (uniform, bind)
+    }
+
+    fn pipeline(&mut self, gpu: &Gpu, key: &ShaderKey) -> &wgpu::RenderPipeline {
+        if !self.pipelines.contains_key(key) {
+            let source = generate(key);
+            let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("layer"),
+                source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+            let blend = match key.blend {
+                Blend::Over => Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                Blend::Replace => None,
+            };
+            let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("layer"),
+                layout: Some(&self.pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: TARGET_FORMAT,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState { cull_mode: None, ..Default::default() },
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            self.compiled += 1;
+            self.pipelines.insert(key.clone(), pipeline);
+        }
+        &self.pipelines[key]
+    }
+
+    /// Makes a target texture for composites of this size.
+    pub fn target(gpu: &Gpu, width: u32, height: u32) -> Result<wgpu::Texture> {
+        crate::convert::check_size(gpu, width, height)?;
+        Ok(gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("composite"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TARGET_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        }))
+    }
+
+    /// Draws `layers` (bottom first) into `target` (an `Rgba16Float` render target), cleared to
+    /// the background first. Returns the submission; does not wait for it.
+    pub fn compose(
+        &mut self,
+        gpu: &Gpu,
+        target: &wgpu::Texture,
+        layers: &[Layer<'_>],
+    ) -> Result<wgpu::SubmissionIndex> {
+        if target.format() != TARGET_FORMAT {
+            return Err(Error::Unsupported(format!("composite target must be {TARGET_FORMAT:?}")));
+        }
+        let (w, h) = (target.width(), target.height());
+        let settings = self.settings;
+        let scopes = crate::convert::Scopes::push(gpu);
+        let result = (|| {
+            let mut keys = Vec::with_capacity(layers.len());
+            self.staging.clear();
+            for layer in layers {
+                keys.push(ShaderKey::of(layer.frame, &layer.transform, &settings, layer.blend)?);
+                let p = params(layer, w, h, &settings)?;
+                let at = self.staging.len();
+                self.staging.resize(at + PARAM_STRIDE as usize, 0);
+                self.staging[at..at + std::mem::size_of::<LayerParams>()].copy_from_slice(bytemuck::bytes_of(&p));
+            }
+            if layers.len() as u64 > self.capacity {
+                self.capacity = (layers.len() as u64).next_power_of_two();
+                let (u, b) = Self::uniforms(&gpu.device, &self.uniform_layout, self.capacity);
+                self.uniform = u;
+                self.uniform_bind = b;
+            }
+            if !self.staging.is_empty() {
+                gpu.queue.write_buffer(&self.uniform, 0, &self.staging);
+            }
+            for key in &keys {
+                self.pipeline(gpu, key);
+            }
+            let view = target.create_view(&Default::default());
+            let mut encoder =
+                gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("composite") });
+            {
+                let [r, g, b, a] = settings.background;
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("composite"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                for (i, (layer, key)) in layers.iter().zip(&keys).enumerate() {
+                    pass.set_pipeline(&self.pipelines[key]);
+                    pass.set_bind_group(0, &layer.frame.bind, &[]);
+                    pass.set_bind_group(1, &self.uniform_bind, &[(i as u64 * PARAM_STRIDE) as u32]);
+                    pass.draw(0..6, 0..1);
+                }
+            }
+            let submission = gpu.queue.submit([encoder.finish()]);
+            for layer in layers {
+                layer.frame.mark_used(&submission);
+            }
+            Ok(submission)
+        })();
+        scopes.pop()?;
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn affine_inverse_and_fit() {
+        let t = Affine::scale(0.5, 0.5).then(Affine::translate(10.0, 20.0));
+        let inv = t.inverse().unwrap();
+        let (x, y) = t.apply(100.0, 40.0);
+        let (bx, by) = inv.apply(x, y);
+        assert!((bx - 100.0).abs() < 1e-9 && (by - 40.0).abs() < 1e-9);
+        assert!(Affine::translate(3.0, -2.0).is_pixel_exact());
+        assert!(!Affine::translate(0.5, 0.0).is_pixel_exact());
+        let fit = Affine::fit(3840, 2160, 1.0, 1920, 1080);
+        assert_eq!((fit.a, fit.e, fit.c, fit.f), (0.5, 0.5, 0.0, 0.0));
+        let pillar = Affine::fit(1440, 1080, 1.0, 1920, 1080);
+        assert_eq!(pillar.c, 240.0);
+        assert!(Affine::scale(0.0, 1.0).inverse().is_none());
+    }
+}

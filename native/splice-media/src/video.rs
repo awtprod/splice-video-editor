@@ -10,8 +10,8 @@ use serde::Serialize;
 use crate::color::{ColorInfo, ColorOverride, RawColor};
 use crate::ffi::{self, HwApi, HwDevice, RawStreamProps};
 use crate::frame::{
-    AlphaMode, ContentLight, DecoderKind, Family, FieldOrder, MasteringDisplay, Orientation, PixelLayout, Plane,
-    ScanType, VideoFrame, layout_of,
+    AlphaMode, ContentLight, CpuPicture, DecoderKind, Family, FieldOrder, HwSurface, MasteringDisplay, Orientation,
+    PixelLayout, Pixels, ScanType, VideoFrame, layout_of,
 };
 use crate::index::{FrameIndex, Numbering};
 use crate::input::{InputOptions, MediaInput};
@@ -72,6 +72,13 @@ pub struct VideoOptions {
     pub color: ColorOverride,
     /// How the file is opened (protocols, I/O deadline).
     pub input: InputOptions,
+    /// Hand hardware-decoded frames back as surfaces ([`crate::Pixels::Hardware`]) instead of
+    /// downloading them. The decoder then keeps [`VideoOptions::surfaces_in_flight`] extra
+    /// surfaces so that many frames can be held (in a read-ahead queue) without starving it.
+    pub hardware_frames: bool,
+    /// Extra hardware surfaces for frames held outside the decoder (default 8 when
+    /// `hardware_frames` is set).
+    pub surfaces_in_flight: Option<u32>,
 }
 
 impl VideoOptions {
@@ -191,6 +198,7 @@ pub struct VideoDecoder {
     threads: usize,
     hw: Option<HwDevice>,
     hw_status: HwStatus,
+    keep_hw_frames: bool,
     stream_format: bool,
     eof_sent: bool,
     finished: bool,
@@ -221,6 +229,7 @@ fn open_decoder(
     stream: usize,
     hw: Option<&HwDevice>,
     threads: usize,
+    extra_surfaces: u32,
 ) -> Result<ff::decoder::Video> {
     let st = input.stream(stream).ok_or(Error::NoVideo)?;
     let mut ctx = ff::codec::Context::from_parameters(st.parameters())?;
@@ -228,7 +237,7 @@ fn open_decoder(
         let codec = ff::decoder::find(ctx.id()).ok_or(Error::Unsupported("no decoder".into()))?;
         let fmt = ffi::hw_pix_fmt(&codec, device.api)
             .ok_or_else(|| Error::Unsupported(format!("{:?} cannot decode {:?}", device.api, ctx.id())))?;
-        ffi::attach_hw_device(&mut ctx, device, fmt)?;
+        ffi::attach_hw_device(&mut ctx, device, fmt, extra_surfaces)?;
     }
     // Hardware decoders run single-threaded: with frame threads, a flush after a seek can hand
     // back surfaces whose decode was abandoned ("Failed to sync surface" on Intel VAAPI).
@@ -255,7 +264,7 @@ struct Probe {
 fn probe_first_picture(path: &Path, stream: usize, options: &InputOptions) -> Result<Option<Probe>> {
     const MAX_PACKETS: usize = 2048;
     let mut input = crate::input::open(path, options)?;
-    let mut decoder = open_decoder(&input, stream, None, 1)?;
+    let mut decoder = open_decoder(&input, stream, None, 1, 0)?;
     let mut sent = 0;
     let mut eof = false;
     loop {
@@ -354,11 +363,12 @@ impl VideoDecoder {
         options: &VideoOptions,
     ) -> Result<VideoDecoder> {
         let threads = options.thread_count();
+        let extra_surfaces = if options.hardware_frames { options.surfaces_in_flight.unwrap_or(8) } else { 0 };
         let mut attempts = Vec::new();
         let mut chosen = None;
         for (api, device) in options.hw.candidates() {
             match HwDevice::open(api, device.as_deref()) {
-                Ok(dev) => match open_decoder(&input, stream, Some(&dev), threads) {
+                Ok(dev) => match open_decoder(&input, stream, Some(&dev), threads, extra_surfaces) {
                     Ok(d) => {
                         attempts.push(format!("{api:?}: opened"));
                         chosen = Some((d, dev));
@@ -371,7 +381,7 @@ impl VideoDecoder {
         }
         let (decoder, hw) = match chosen {
             Some((d, dev)) => (d, Some(dev)),
-            None => (open_decoder(&input, stream, None, threads)?, None),
+            None => (open_decoder(&input, stream, None, threads, 0)?, None),
         };
         let st = input.stream(stream).ok_or(Error::NoVideo)?;
         let tb = index.time_base;
@@ -430,6 +440,7 @@ impl VideoDecoder {
             threads,
             hw,
             hw_status,
+            keep_hw_frames: options.hardware_frames,
             stream_format,
             eof_sent: false,
             finished: false,
@@ -651,7 +662,7 @@ impl VideoDecoder {
         if self.parked_hw.is_some() {
             return Ok(());
         }
-        let sw = open_decoder(&self.input, self.stream, None, self.threads)?;
+        let sw = open_decoder(&self.input, self.stream, None, self.threads, 0)?;
         self.parked_hw = Some(std::mem::replace(&mut self.decoder, sw));
         Ok(())
     }
@@ -761,8 +772,31 @@ impl VideoDecoder {
 
     fn convert(&mut self, frame: ff::frame::Video, frame_number: u64, pts: i64) -> Result<VideoFrame> {
         let props = ffi::frame_props(&frame);
+        let api = self.hw.as_ref().map(|h| h.api).unwrap_or(HwApi::Vaapi);
+        // A hardware surface stays on the GPU when asked and when its software format is one
+        // the renderer reads directly (NV12, P010); otherwise it is downloaded into a pooled
+        // buffer.
+        if props.has_hw_frames
+            && self.keep_hw_frames
+            && let Some(sw) = ffi::hw_sw_format(&frame)
+            && let Some(layout) = layout_of(sw)
+        {
+            let decoded_format = ffi::pix_fmt_desc(sw).map(|d| d.name).unwrap_or_default();
+            let (width, height) = (frame.width(), frame.height());
+            let surface = HwSurface::wrap(frame, api)?;
+            return Ok(self.finish(
+                Pixels::Hardware(surface),
+                layout,
+                decoded_format,
+                width,
+                height,
+                &props,
+                frame_number,
+                pts,
+                DecoderKind::Hardware(api),
+            ));
+        }
         let (frame, decoder) = if props.has_hw_frames {
-            let api = self.hw.as_ref().map(|h| h.api).unwrap_or(HwApi::Vaapi);
             (ffi::download_hw_frame(&frame).map_err(Error::Decode)?, DecoderKind::Hardware(api))
         } else {
             (frame, DecoderKind::Software)
@@ -770,11 +804,29 @@ impl VideoDecoder {
         let raw_format = ffi::frame_format_raw(&frame);
         let format = ffi::pixel_from_raw(raw_format).ok_or(Error::UnsupportedPixelFormat(raw_format))?;
         let decoded_format = ffi::pix_fmt_desc(format).map(|d| d.name).unwrap_or_default();
-        let jpeg = decoded_format.starts_with("yuvj");
         let (frame, layout) = match layout_of(format) {
             Some(l) => (frame, l),
             None => self.make_supported(frame, format)?,
         };
+        let (width, height) = (frame.width(), frame.height());
+        let picture = CpuPicture::wrap(frame, &layout)?;
+        Ok(self.finish(Pixels::Cpu(picture), layout, decoded_format, width, height, &props, frame_number, pts, decoder))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        &mut self,
+        pixels: Pixels,
+        layout: PixelLayout,
+        decoded_format: String,
+        width: u32,
+        height: u32,
+        props: &ffi::RawFrameProps,
+        frame_number: u64,
+        pts: i64,
+        decoder: DecoderKind,
+    ) -> VideoFrame {
+        let jpeg = decoded_format.starts_with("yuvj");
         let color = ColorInfo::from_raw(
             RawColor {
                 space: props.color_space,
@@ -785,20 +837,23 @@ impl VideoDecoder {
             },
             layout.family == Family::Rgb,
             jpeg,
-            frame.height(),
+            height,
         )
         .with_override(&self.color_override);
-        let planes = copy_planes(&frame, &layout);
-        let (width, height) = (frame.width(), frame.height());
         // Track the stream's current format: a mid-stream change shows in `info()`.
-        let this = (width, height, decoded_format.clone());
-        if self.last_format.as_ref().is_some_and(|last| *last != this) {
-            self.info.format_changes += 1;
+        let same = |(w, h, f): &(u32, u32, String)| *w == width && *h == height && *f == decoded_format;
+        match &self.last_format {
+            Some(last) if same(last) => {}
+            last => {
+                if last.is_some() {
+                    self.info.format_changes += 1;
+                }
+                self.info.pix_fmt = decoded_format.clone();
+                self.last_format = Some((width, height, decoded_format.clone()));
+            }
         }
         self.info.width = width;
         self.info.height = height;
-        self.info.pix_fmt = decoded_format.clone();
-        self.last_format = Some(this);
         let sample_aspect_ratio = Rational::new(props.sample_aspect_ratio.0 as i64, props.sample_aspect_ratio.1 as i64)
             .filter(|r| r.num > 0)
             .or(self.info.sample_aspect_ratio);
@@ -817,11 +872,11 @@ impl VideoDecoder {
             (true, 1) => AlphaMode::Premultiplied,
             (true, _) => AlphaMode::Straight,
         };
-        Ok(VideoFrame {
+        VideoFrame {
             width,
             height,
             layout,
-            planes,
+            pixels,
             color,
             pts,
             time_base: self.index.time_base,
@@ -836,7 +891,7 @@ impl VideoDecoder {
             alpha,
             mastering_display: props.mastering.or(self.stream_props.mastering),
             content_light: props.content_light.or(self.stream_props.content_light),
-        })
+        }
     }
 
     /// Converts a frame whose layout the GPU path cannot read into the nearest one it can,
@@ -873,7 +928,8 @@ impl VideoDecoder {
             )?;
             self.scaler = Some((format, w, h, ffi::Scaler(ctx)));
         }
-        let mut out = ff::frame::Video::empty();
+        // The converted picture goes into a pooled buffer: no allocation per frame.
+        let mut out = ffi::frame_pool(target, w, h).map_err(Error::Decode)?.get().map_err(Error::Decode)?;
         if let Some((_, _, _, ctx)) = self.scaler.as_mut() {
             ctx.0.run(&frame, &mut out).map_err(Error::Decode)?;
         }
@@ -884,22 +940,6 @@ impl VideoDecoder {
         let layout = layout_of(target).ok_or(Error::Unsupported(format!("{target:?}")))?;
         Ok((out, layout))
     }
-}
-
-fn copy_planes(frame: &ff::frame::Video, layout: &PixelLayout) -> Vec<Plane> {
-    let (w, h) = (frame.width(), frame.height());
-    layout
-        .planes
-        .iter()
-        .enumerate()
-        .map(|(i, pl)| {
-            let pw = w.div_ceil(1 << pl.log2_w);
-            let ph = h.div_ceil(1 << pl.log2_h);
-            let row_bytes = pw as usize * pl.channels as usize * pl.bytes_per_sample as usize;
-            let data = ffi::copy_plane_rows(frame, i, row_bytes, ph as usize);
-            Plane { data, width: pw, height: ph, row_bytes }
-        })
-        .collect()
 }
 
 #[cfg(test)]

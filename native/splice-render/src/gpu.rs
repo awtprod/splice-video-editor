@@ -31,6 +31,11 @@ pub struct Gpu {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub summary: AdapterSummary,
+    /// How a frame's plane textures are bound (group 0 of every compositor pipeline), shared so
+    /// a frame's bind group is made once, at upload, and works with every pipeline.
+    pub(crate) frame_layout: wgpu::BindGroupLayout,
+    /// Nearest, clamp-to-edge: gathers and loads of integer plane textures.
+    pub(crate) nearest: wgpu::Sampler,
 }
 
 impl Gpu {
@@ -101,7 +106,16 @@ impl Gpu {
             software: info.device_type == wgpu::DeviceType::Cpu,
             dmabuf_import: options.want_dmabuf && dmabuf,
         };
-        Ok(Gpu { instance, adapter, device, queue, summary })
+        let frame_layout = crate::composite::frame_bind_layout(&device);
+        let nearest = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("nearest clamp"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        Ok(Gpu { instance, adapter, device, queue, summary, frame_layout, nearest })
     }
 
     /// Blocks until all submitted GPU work is done.

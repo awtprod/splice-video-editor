@@ -59,7 +59,7 @@ pub enum Primaries {
 }
 
 /// The transfer characteristic (the curve the signal was encoded with).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 pub enum Transfer {
     /// BT.709 / BT.601 / BT.2020 SDR camera curve (H.273 1, 6, 14, 15).
     Bt709,
