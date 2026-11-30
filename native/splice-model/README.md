@@ -4,15 +4,18 @@ Phase 1 of the native rewrite (`docs/native/architecture.md`): Splice's project 
 Rust library. It reads and writes projects, keeps time exactly, validates as the reference
 application does, and runs its edit operations with undo. No media I/O, no interface, no `unsafe`.
 
+From `native/` (it is a member of the native workspace and needs neither FFmpeg nor a GPU):
+
 ```sh
-cargo test                                   # unit, migration, conformance and property tests
-cargo test --test conformance -- --nocapture # with the per-operation coverage table
-cargo run --bin splice -- validate project.splice.json
-cargo run --bin splice -- migrate project.splice.json project.native.json
+cargo test -p splice-model                                     # unit, migration, conformance, property tests
+cargo test -p splice-model --test conformance -- --nocapture  # with the per-operation coverage table
+cargo run -p splice-model --bin splice -- validate project.splice.json
+cargo run -p splice-model --bin splice -- migrate project.splice.json project.native.json
 ```
 
-It builds standalone (its own `[workspace]` and `.github/workflows/native-model.yml`) until the
-native workspace in `native/Cargo.toml` lands; it then joins that workspace and its workflow.
+CI: the `model` job of `.github/workflows/native.yml` (Linux and Windows, no FFmpeg installed);
+the workspace jobs test it too. The property test runs a fixed seed and case count on every
+platform; `SPLICE_PROPTEST_SEED` and `SPLICE_PROPTEST_CASES` make other runs.
 
 ## Modules
 
@@ -49,10 +52,12 @@ with three- and four-point rules (timeline In/Out, back-timing from either Out, 
 speed limit), add to timeline, move and move with track change, move several, nudge, trim in and
 out, ripple trim, J/L trims with linking off, roll, slip, slide, enable/disable, link, unlink and
 separating a camera clip's sound, track lock, sync lock and hide, timeline marks, mark clip,
-sequence markers (add, remove), adding and resizing a transition, constant speed and reverse with
-their refusals, and undo/redo.
+sequence and clip markers with colour, note and duration (add, update, remove), adding, resizing
+and aligning a transition, the default transition (Ctrl+D) with its fallbacks, trim mode's roll,
+ripple and trim by ±1 and ±10 frames, constant speed and reverse with their refusals, undo/redo,
+and the refusal of every edit while the engine is stopped.
 
 Not yet ported: multicam angle switching, nest/unnest, subclip creation, bins, speed-ramp
-editing (ramps are validated, normalized and honoured by every operation above), transition
-alignment edits, reset clip, sync sound, bring into sync, the audio mixer and master effects
-operations, and gestures (several edits as one undo step).
+editing (ramps are validated, normalized and honoured by every operation above), reset clip, sync
+sound, bring into sync, the audio mixer and master effects operations, and gestures (several edits
+as one undo step). Match frame is read-only (`ops::source_at` gives a clip's source time).

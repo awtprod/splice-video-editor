@@ -16,7 +16,9 @@ Chromium), then drives the real `Editor` object:
 - `scripted-<rate>.jsonl.gz`: three- and four-point edits (timeline In, back-timing, fit to fill
   and its refusal), insert with sync locks, lift and extract with undo and redo, ripple delete
   across linked sound, J/L trims, roll, slip, slide, link/unlink/separate, speed and reverse,
-  enable, markers and nudge.
+  enable, rich sequence and clip markers, default transitions and their timing, trim mode by ±1
+  and ±10 frames, a trim clamped to the end of the source, edits while the engine is stopped,
+  and nudge.
 - `fuzz-<rate>.jsonl.gz`: 40 seeded projects per rate, 60 random operations each (valid and
   invalid arguments, linked selection on and off, locks, undo and redo).
 
@@ -37,16 +39,19 @@ From the repository root, with Chromium or Chrome and Python 3 installed (as for
 node native/conformance/tools/record.cjs        # writes native/conformance/traces/*.jsonl.gz
 ```
 
-Runs are deterministic: `crypto.randomUUID` is a counter in the recorder's page and nested-preview
-renders (server work that arrives later, not an edit) are switched off there, so the same seeds
-give byte-identical files. `SPLICE_TRACE_SEEDS` and `SPLICE_TRACE_OPS` change the fuzz size. If
+It takes about four minutes. Runs are deterministic: the page's UUIDs (which other parts of the
+page also draw, on timers) are renamed in order of first appearance in each sequence, and
+nested-preview renders (server work that arrives later, not an edit) are switched off in the
+recorder's page, so the same seeds give byte-identical files. `SPLICE_TRACE_SEEDS` and
+`SPLICE_TRACE_OPS` change the fuzz size; `SPLICE_TRACE_ONLY=edit-checks,scripted,fuzz` and
+`SPLICE_TRACE_RATES=25,23.976,29.97df` record some of it (each file is written whole). If
 Chrome refuses to start with "Socket path too long", set `SPLICE_TEST_SCRATCH` and `TMPDIR` to a
 short directory such as one from `mktemp -d /tmp/s.XXXX`.
 
 ## Replaying
 
 ```sh
-cd native/splice-model && cargo test --test conformance -- --nocapture
+cd native && cargo test -p splice-model --test conformance -- --nocapture
 ```
 
 prints a table of traces, outcomes and passes per operation. Equality is defined in the test's
