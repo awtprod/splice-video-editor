@@ -1308,19 +1308,26 @@ pub fn validate_native(project: &Project) -> Result<()> {
     }
     for (lane, mut list) in lanes {
         list.sort_by_key(|c| c.start);
-        for pair in list.windows(2) {
-            if pair[1].start < pair[0].end() - crate::edit::checks::OVERLAP_EPS {
+        let mut clips = list.into_iter();
+        let Some(mut furthest) = clips.next() else { continue };
+        for clip in clips {
+            // Only one prior clip can reach past this start by more than the tolerance:
+            // two such clips would already have overlapped each other.
+            if crate::edit::checks::same_lane_overlap(furthest, clip) {
                 return Err(ModelError::new(
                     Code::Overlap,
                     format!(
                         "Clips {} and {} overlap on {} track {}.",
-                        pair[0].id,
-                        pair[1].id,
+                        furthest.id,
+                        clip.id,
                         if lane.is_audio() { "audio" } else { "video" },
                         lane.index()
                     ),
                 )
-                .at_clip(&pair[1].id));
+                .at_clip(&clip.id));
+            }
+            if clip.end() > furthest.end() {
+                furthest = clip;
             }
         }
     }

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use splice_model::edit::commit;
 use splice_model::edit::ops::{self, Ctx};
 use splice_model::edit::session::{Editor, HISTORY_LIMIT};
-use splice_model::migrate::{ImportOptions, import_reference};
+use splice_model::migrate::{ImportOptions, import_reference, open_native, save_native};
 use splice_model::{Code, Project, Time, ValidProject, validate};
 
 fn base() -> Value {
@@ -94,6 +94,29 @@ fn the_overlap_tolerance_is_one_millisecond() {
     assert!(matches!(exactly, Ok(Some(_))), "{exactly:?}");
     let over = place(Time::MILLISECOND + Time::TICK).unwrap_err();
     assert_eq!(over.code, Code::Overlap);
+}
+
+#[test]
+fn a_move_beside_sub_millisecond_audio_reopens_in_either_clip_order() {
+    let mut value = base();
+    value["clips"] = json!([
+        {"id":"long","mediaId":"m","type":"audio","track":-1,"start":0.04,"duration":1,"in":0},
+        {"id":"short","mediaId":"m","type":"audio","track":-1,"start":0,"duration":0.0005,"in":0},
+        {"id":"later","mediaId":"m","type":"audio","track":-1,"start":2,"duration":1,"in":0}
+    ]);
+    for _ in 0..2 {
+        let mut editor = Editor::new(open(&value));
+        let place = ops::Move { id: "long".into(), start: Time::ZERO, track: -1 };
+        assert!(editor.apply(|p, ctx, _| ops::move_clips(p, &[place], ctx)).unwrap());
+        let project = editor.project();
+        assert_eq!(open_native(&save_native(project)).unwrap(), project.to_project());
+
+        // The short clip must not hide an overlap between the two longer clips.
+        let mut invalid = project.to_project();
+        invalid.clips.make_mut(2).start = project.frame_rate.frame();
+        assert_eq!(open_native(&save_native(&invalid)).unwrap_err().code, Code::Overlap);
+        value["clips"].as_array_mut().unwrap().swap(0, 1);
+    }
 }
 
 /// Linked picture and sound may drift by 1 ms between edits (the reference's tolerance), not more.
