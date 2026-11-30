@@ -73,24 +73,20 @@ pub struct Delta<'a> {
 impl<'a> Delta<'a> {
     fn compute(before: &'a Project, after: &'a Project) -> Delta<'a> {
         let (fresh, gone) = after.clips.diff(&before.clips);
-        let gone_by_id: HashMap<&str, &Arc<Clip>, Fast> = gone.iter().map(|c| (c.id.as_str(), *c)).collect();
-        let fresh_ids: HashSet<&str, Fast> = fresh.iter().map(|c| c.id.as_str()).collect();
+        let mut gone_by_id: HashMap<&str, &Arc<Clip>, Fast> = gone.iter().map(|c| (c.id.as_str(), *c)).collect();
         let mut prior = HashMap::default();
         let mut changed = Vec::with_capacity(fresh.len());
         for c in fresh {
-            match gone_by_id.get(c.id.as_str()) {
-                Some(p) if ***p == **c => {}
-                Some(p) => {
-                    prior.insert(c.id.as_str(), *p);
-                    changed.push(c);
+            // A valid before-state has one clip per ID. Only one replacement can match it.
+            if let Some(previous) = gone_by_id.remove(c.id.as_str()) {
+                prior.insert(c.id.as_str(), previous);
+                if **previous == **c {
+                    continue;
                 }
-                None => changed.push(c),
             }
+            changed.push(c);
         }
-        for c in gone.iter().filter(|c| fresh_ids.contains(c.id.as_str())) {
-            prior.entry(c.id.as_str()).or_insert(*c);
-        }
-        let removed: Vec<&Arc<Clip>> = gone.into_iter().filter(|c| !fresh_ids.contains(c.id.as_str())).collect();
+        let removed = gone.into_iter().filter(|c| gone_by_id.contains_key(c.id.as_str())).collect::<Vec<_>>();
         let reordered = changed.is_empty()
             && removed.is_empty()
             && !after.clips.same_order(&before.clips)

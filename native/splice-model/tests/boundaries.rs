@@ -41,6 +41,18 @@ fn appending_the_same_clip_arc_rejects_duplicate_id() {
 }
 
 #[test]
+fn equal_replacement_matches_only_one_prior_occurrence() {
+    let before = open(&base());
+    let mut after = before.to_project();
+    let replacement = std::sync::Arc::new((*before.clips[0]).clone());
+    after.clips.set(0, replacement.clone());
+    assert!(commit(&before, after.clone(), ctx()).unwrap().is_none());
+    after.marks = Some(splice_model::schema::Marks { mark_in: Some(Time::ZERO), ..Default::default() });
+    after.clips.push(replacement);
+    assert_eq!(commit(&before, after, ctx()).unwrap_err().code, Code::DuplicateClipId);
+}
+
+#[test]
 fn mixer_tracks_stop_at_64() {
     for (key, ok) in [("64", true), ("-64", true), ("65", false), ("-65", false), ("0", false)] {
         let mut v = base();

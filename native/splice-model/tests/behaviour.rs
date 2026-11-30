@@ -214,3 +214,22 @@ fn roll_with_outgoing_speed_ramp_respects_source_end() {
     let end = left.source_in + splice_model::edit::curves::source_delta(left, Time::ZERO, left.duration);
     assert!(end <= clamped.media[0].duration);
 }
+
+#[test]
+fn duration_patch_checks_resized_speed_ramp() {
+    let ramp = |start, end, media_duration| {
+        let mut value = base();
+        value["media"][0]["duration"] = json!(media_duration);
+        value["clips"] = json!([{"id":"v","mediaId":"m","type":"video","track":1,
+            "start":0,"duration":1,"in":0,"speed":2,
+            "keyframes":{"speed":[{"time":0,"value":start},{"time":1,"value":end}]}}]);
+        open(&value)
+    };
+    let patch = ops::ClipPatch { duration: Some(Time::from_ratio(27, 25).unwrap()), ..Default::default() };
+    // Both ramps use 2 s initially. The extra two frames use 0.24 s at 300% or 0.08 s at 100%.
+    let rising = ramp(100, 300, 2.2);
+    assert_eq!(ops::update_clip(&rising, "v", &patch, ctx()).unwrap_err().code, splice_model::Code::BeyondSource);
+    let falling = ramp(300, 100, 2.1);
+    let updated = ops::update_clip(&falling, "v", &patch, ctx()).unwrap().expect("two frames fit");
+    assert_eq!(updated.clips[0].duration, patch.duration.unwrap());
+}

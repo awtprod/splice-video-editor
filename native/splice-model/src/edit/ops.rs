@@ -1133,35 +1133,18 @@ pub fn update_clip(p: &ValidProject, id: &str, patch: &ClipPatch, ctx: Ctx) -> O
         };
         changes.push((partner.id.clone(), linked));
     }
-    for (cid, change) in &changes {
-        let target = find(p, cid).expect("present");
-        let start = change.start.unwrap_or(target.start);
-        let source_in = change.source_in.unwrap_or(target.source_in);
-        let duration = change.duration.unwrap_or(target.duration);
-        let speed = change.speed.or(target.speed).unwrap_or(1.0);
-        // The requested length (the reference checks it) and, in splice-model's own rounding,
-        // also the snapped length it writes.
-        let written = if reference_rounding() { duration } else { snap(p, duration).max(duration) };
-        // splice-model judges an edit only on what it changes; the reference checks every clip
-        // the edit reaches.
-        let reads_changed =
-            reference_rounding() || change.duration.is_some() || change.source_in.is_some() || change.speed.is_some();
-        let beyond = reads_changed && source_limit(p, target).is_some_and(|l| source_in + scale(written, speed) > l);
-        if start < Time::ZERO
-            || source_in < Time::ZERO
-            || duration <= Time::ZERO
-            || !(0.1..=16.0).contains(&speed)
-            || beyond
-        {
-            return Err(
-                ModelError::new(Code::BeyondSource, "Clip extends beyond available source footage.").at_clip(cid)
-            );
-        }
-    }
-    ensure_unblocked(&ctx)?;
     let mut next = p.to_project();
     for (cid, change) in &changes {
-        let original = (**find(p, cid).expect("present")).clone();
+        let original = find(p, cid).expect("present");
+        let start = change.start.unwrap_or(original.start);
+        let source_in = change.source_in.unwrap_or(original.source_in);
+        let duration = change.duration.unwrap_or(original.duration);
+        let speed = change.speed.or(original.speed).unwrap_or(1.0);
+        let beyond_source =
+            || ModelError::new(Code::BeyondSource, "Clip extends beyond available source footage.").at_clip(cid);
+        if start < Time::ZERO || source_in < Time::ZERO || duration <= Time::ZERO || !(0.1..=16.0).contains(&speed) {
+            return Err(beyond_source());
+        }
         let mut target = clip_mut(&mut next, cid).expect("present");
         if let Some(v) = change.start {
             target.start = snap(p, v);
@@ -1225,7 +1208,22 @@ pub fn update_clip(p: &ValidProject, id: &str, patch: &ClipPatch, ctx: Ctx) -> O
                 );
             } else {
                 let shift = if edge == Edge::Start { target.start - original.start } else { Time::ZERO };
-                resize_keyframes(p, &mut target, &original, shift);
+                resize_keyframes(p, &mut target, original, shift);
+            }
+        }
+        let reads_changed = change.duration.is_some() || change.source_in.is_some() || change.speed.is_some();
+        if (reads_changed || reference_rounding())
+            && let Some(limit) = source_limit(p, original)
+        {
+            // The reference checks the requested length at nominal speed. Native edits also
+            // check the length actually written and integrate the candidate's resized ramp.
+            let end = if reference_rounding() {
+                source_in + scale(duration, speed)
+            } else {
+                source_end_used(&target, source_in, duration.max(target.duration), Time::ZERO)
+            };
+            if end > limit {
+                return Err(beyond_source());
             }
         }
     }
