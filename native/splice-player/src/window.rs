@@ -193,7 +193,7 @@ impl App {
 
 impl Running {
     fn current_frame(&self) -> u64 {
-        self.wanted.or_else(|| self.shown.map(|s| s.0)).unwrap_or(0)
+        frame_for_controls(self.wanted, self.shown.map(|s| s.0))
     }
 
     /// Shows frame `n` (paused).
@@ -363,6 +363,10 @@ impl Running {
     }
 }
 
+fn frame_for_controls(wanted: Option<u64>, shown: Option<u64>) -> u64 {
+    wanted.or(shown).unwrap_or(0)
+}
+
 impl ApplicationHandler for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.running.is_none()
@@ -450,5 +454,15 @@ impl ApplicationHandler for App {
         }
         let wait = if r.rate != 0.0 { Duration::from_millis(2) } else { Duration::from_millis(20) };
         el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + wait));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_pending_seek_is_the_position_for_play_and_shuttle() {
+        assert_eq!(super::frame_for_controls(Some(624), Some(0)), 624);
+        assert_eq!(super::frame_for_controls(None, Some(12)), 12);
+        assert_eq!(super::frame_for_controls(None, None), 0);
     }
 }
