@@ -6,8 +6,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use splice_media::{
-    AudioDecoder, ColorOverride, DecoderKind, Error, FieldOrder, HwApi, HwPreference, InputOptions, Matrix, Rational,
-    ScanType, VideoDecoder, VideoFrame, VideoOptions,
+    AudioDecoder, ColorOverride, Error, FieldOrder, InputOptions, Matrix, Rational, ScanType, VideoDecoder, VideoFrame,
+    VideoOptions,
 };
 use splice_testmedia as tm;
 
@@ -344,9 +344,11 @@ fn hostile_inputs_are_refused() {
         matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
         "a media file made Splice open a network connection"
     );
-    // A file whose name looks like a protocol is still read as a file.
     if tm::has_encoder("prores_ks") {
-        let odd = dir.join("http:odd.mov");
+        // A file whose name looks like a protocol is still read as a file (":" is not allowed
+        // in Windows file names).
+        let name = if cfg!(windows) { "plain.mov" } else { "http:odd.mov" };
+        let odd = dir.join(name);
         tm::numbered(&odd, &tm::Numbered { seconds: 0.5, codec: &["-c:v", "prores_ks"], ..Default::default() });
         let mut d = VideoDecoder::open(&odd, &options).unwrap();
         assert_eq!(shown_number(&d.seek_frame(3).unwrap()), 3);
@@ -573,6 +575,7 @@ fn untagged_colour_follows_the_height_rule_and_the_override() {
 #[cfg(target_os = "linux")]
 #[test]
 fn hardware_seek_errors_fall_back() {
+    use splice_media::{DecoderKind, HwApi, HwPreference};
     if !require("libx265") {
         return;
     }
