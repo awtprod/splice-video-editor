@@ -295,3 +295,36 @@ fn mov_with_an_edit_list_from_a_stream_copy_trim() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Reading one sample two seconds before the audio starts buffers one sample, not the two
+/// seconds of silence in between (review: the gap used to be materialised whole), and a read
+/// across the start is the silence followed by the stream's own samples.
+#[test]
+fn a_gap_before_the_audio_is_not_materialised() {
+    let dir = tm::scratch("audio-gap");
+    let wav = write_click_wav(&dir);
+    for rate in [RATE, 44100] {
+        let mut r = AudioReader::open(&wav, None, rate).unwrap();
+        let ch = r.channels() as usize;
+        r.seek(-2 * rate as i64).unwrap();
+        let mut one = vec![1f32; ch];
+        r.read(&mut one).unwrap();
+        assert!(one.iter().all(|s| *s == 0.0));
+        assert!(
+            r.buffered_frames() <= 2048,
+            "{rate} Hz: {} frames buffered for a one-sample read",
+            r.buffered_frames()
+        );
+        // Across the start: ten frames of silence, then what a read from 0 gives.
+        let mut from_zero = AudioReader::open(&wav, None, rate).unwrap();
+        let mut want = vec![0f32; 4096 * ch];
+        from_zero.read(&mut want).unwrap();
+        r.seek(-10).unwrap();
+        let mut got = vec![1f32; (4096 + 10) * ch];
+        r.read(&mut got).unwrap();
+        assert!(got[..10 * ch].iter().all(|s| *s == 0.0));
+        let worst = got[10 * ch..].iter().zip(&want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(worst < 2e-5, "{rate} Hz: read across the start differs by {worst}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

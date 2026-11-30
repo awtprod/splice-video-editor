@@ -44,6 +44,8 @@ struct Source {
     first: i64,
     /// The decoder has no more blocks.
     eof: bool,
+    /// A decoded block not yet (fully) placed, and how many of its frames are.
+    pending: Option<(crate::frame::AudioBlock, usize)>,
 }
 
 impl Source {
@@ -59,53 +61,60 @@ impl Source {
         self.buf.clear();
         self.first = at;
         self.eof = false;
+        self.pending = None;
         Ok(())
     }
 
-    /// Makes `buf` hold at least `frames` frames from `first` (silence past the end).
+    /// Makes `buf` hold at least `frames` frames from `first` (silence past the end), and no
+    /// more than the larger of that and what it already held: a gap before the next block is
+    /// filled only as far as asked, and the rest of a block waits in `pending`. Memory is
+    /// bounded by the request, never by how far apart two blocks' timestamps are.
     fn fill(&mut self, frames: i64) -> Result<()> {
         while self.frames() < frames {
-            if self.eof {
-                let missing = (frames - self.frames()) as usize * self.channels;
-                self.buf.resize(self.buf.len() + missing, 0.0);
+            let need = (frames - self.frames()) as usize;
+            if self.eof && self.pending.is_none() {
+                self.buf.resize(self.buf.len() + need * self.channels, 0.0);
                 break;
             }
-            let block = match self.dec.next_block() {
-                Ok(Some(b)) => b,
-                Ok(None) => {
-                    self.eof = true;
-                    continue;
-                }
-                // One bad packet: its samples become silence (the next block's position says
-                // how long the gap is).
-                Err(e) if !e.is_fatal() => continue,
-                Err(e) => return Err(e),
+            let (block, used) = match self.pending.take() {
+                Some(p) => p,
+                None => match self.dec.next_block() {
+                    Ok(Some(b)) => (b, 0),
+                    Ok(None) => {
+                        self.eof = true;
+                        continue;
+                    }
+                    // One bad packet: its samples become silence (the next block's position
+                    // says how long the gap is).
+                    Err(e) if !e.is_fatal() => continue,
+                    Err(e) => return Err(e),
+                },
             };
             let bc = block.channels.max(1) as usize;
             let end = self.first + self.frames();
-            let mut start = block.first_sample;
-            let mut samples: &[f32] = &block.samples;
+            let mut at = used;
+            let mut start = block.first_sample + used as i64;
             if start < end {
                 // Overlap (or a block from before the position): keep only what is new.
-                let skip = ((end - start) as usize).min(block.frames());
-                samples = &samples[skip * bc..];
-                start = end;
+                let skip = ((end - start) as usize).min(block.frames() - at);
+                at += skip;
+                start += skip as i64;
+            }
+            if at >= block.frames() {
+                continue;
             }
             if start > end {
-                // A gap: silence until the block.
-                let gap = (start - end) as usize * self.channels;
-                self.buf.resize(self.buf.len() + gap, 0.0);
-            }
-            if bc == self.channels {
-                self.buf.extend_from_slice(samples);
-            } else {
-                // A mid-stream channel-count change: map by index, silence for missing ones.
-                for frame in samples.chunks_exact(bc) {
-                    for c in 0..self.channels {
-                        self.buf.push(frame.get(c).copied().unwrap_or(0.0));
-                    }
+                // A gap: silence until the block, but only as much as is asked for.
+                let gap = ((start - end) as usize).min(need);
+                self.buf.resize(self.buf.len() + gap * self.channels, 0.0);
+                if gap == need {
+                    self.pending = Some((block, at));
+                    break;
                 }
+                continue_with(self, block, at, need - gap, bc);
+                continue;
             }
+            continue_with(self, block, at, need, bc);
         }
         Ok(())
     }
@@ -115,6 +124,25 @@ impl Source {
         let n = (at - self.first).clamp(0, self.frames()) as usize;
         self.buf.drain(..n * self.channels);
         self.first += n as i64;
+    }
+}
+
+/// Appends up to `need` frames of `block` from frame `at`, keeping the rest pending.
+fn continue_with(src: &mut Source, block: crate::frame::AudioBlock, at: usize, need: usize, bc: usize) {
+    let take = (block.frames() - at).min(need);
+    let samples = &block.samples[at * bc..(at + take) * bc];
+    if bc == src.channels {
+        src.buf.extend_from_slice(samples);
+    } else {
+        // A mid-stream channel-count change: map by index, silence for missing ones.
+        for frame in samples.chunks_exact(bc) {
+            for c in 0..src.channels {
+                src.buf.push(frame.get(c).copied().unwrap_or(0.0));
+            }
+        }
+    }
+    if at + take < block.frames() {
+        src.pending = Some((block, at + take));
     }
 }
 
@@ -180,7 +208,7 @@ impl AudioReader {
                 out: Vec::new(),
             })
         };
-        let src = Source { dec, channels, buf: Vec::new(), first: 0, eof: false };
+        let src = Source { dec, channels, buf: Vec::new(), first: 0, eof: false, pending: None };
         let mut r = AudioReader { src, in_rate, out_rate, resampling, pos: 0, ready: Vec::new() };
         r.seek(0)?;
         Ok(r)
@@ -205,6 +233,12 @@ impl AudioReader {
     /// The decoder's stream facts (start offset, codec, ...).
     pub fn info(&self) -> &crate::AudioInfo {
         self.src.dec.info()
+    }
+
+    /// Frames buffered at the source rate (diagnostics and tests: bounded by the reads made).
+    #[doc(hidden)]
+    pub fn buffered_frames(&self) -> usize {
+        self.src.buf.len() / self.src.channels.max(1)
     }
 
     /// The output-rate timeline sample the next `read` starts at.
