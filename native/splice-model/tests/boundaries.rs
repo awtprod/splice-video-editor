@@ -6,7 +6,7 @@ use splice_model::edit::commit;
 use splice_model::edit::ops::{self, Ctx};
 use splice_model::edit::session::{Editor, HISTORY_LIMIT};
 use splice_model::migrate::{ImportOptions, import_reference, open_native, save_native};
-use splice_model::{Code, Project, Time, ValidProject, validate};
+use splice_model::{Code, FrameRate, Project, Time, ValidProject, validate};
 
 fn base() -> Value {
     json!({"name": "B", "width": 1920, "height": 1080, "fps": 25,
@@ -25,6 +25,35 @@ fn open(v: &Value) -> ValidProject {
 
 fn ctx() -> Ctx<'static> {
     Ctx { time: Time::ZERO, selected: None, linking: true, block: None }
+}
+
+#[test]
+fn project_frame_rate_limit_applies_on_open_and_edit() {
+    let before = open(&base());
+    let mut sequence = before.to_project();
+    sequence.clips = Default::default();
+    sequence.media.clear();
+    for (num, den, supported) in [(1000, 1, true), (1_000_001, 1000, false)] {
+        sequence.frame_rate = FrameRate::new(num, den).unwrap();
+        let mut outer = before.to_project();
+        std::sync::Arc::make_mut(&mut outer.media[0]).nested_project = Some(Box::new(sequence.clone()));
+        for project in [&sequence, &outer] {
+            for result in [
+                open_native(&save_native(project)).map(|_| ()),
+                ValidProject::check(project.clone()).map(|_| ()),
+                commit(&before, project.clone(), ctx()).map(|_| ()),
+            ] {
+                assert_eq!(result.map_err(|e| e.code), if supported { Ok(()) } else { Err(Code::UnsupportedRate) });
+            }
+        }
+        let options = ImportOptions { rate: Some(sequence.frame_rate), ..ImportOptions::default() };
+        let mut reference = base();
+        reference["clips"] = json!([]);
+        assert_eq!(
+            import_reference(&reference, options).err().map(|e| e.code),
+            (!supported).then_some(Code::UnsupportedRate)
+        );
+    }
 }
 
 #[test]

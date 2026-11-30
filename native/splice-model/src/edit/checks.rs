@@ -151,13 +151,6 @@ fn media_same(a: &Project, b: &Project) -> bool {
 
 /// `validateProject` for what the edit changed (see the module documentation).
 fn validate_delta(before: &Project, after: &Project, delta: &Delta) -> Result<()> {
-    // Any change to the project's settings or media pool takes the whole native validation (it
-    // includes the reference's, the frame grid, tracks and overlaps): only an edit that leaves
-    // both alone takes the incremental path below. The sequence's annotations (marks, markers,
-    // captions) cannot make a clip invalid, so a change to them only has its header validated.
-    if !media_same(before, after) || !settings_eq(before, after) {
-        return crate::migrate::validate_native(after);
-    }
     if !header_eq(before, after) {
         validate_header(after)?;
     }
@@ -200,21 +193,20 @@ pub fn commit(before: &ValidProject, mut after: Project, ctx: super::ops::Ctx) -
         super::drop_lone_links(&mut after);
     }
     let delta = Delta::compute(before, &after);
-    let validated = validate_delta(before, &after, &delta);
+    // Settings or media changes can invalidate untouched clips and nested sequences.
+    let incremental = media_same(before, &after) && settings_eq(before, &after);
+    let validated =
+        if incremental { validate_delta(before, &after, &delta) } else { crate::migrate::validate_native(&after) };
     #[cfg(debug_assertions)]
-    {
-        // The full native validation (`validateProject` and the native rules), less the lane
-        // overlaps, which `no_new_overlaps` below checks with the edit's own messages.
+    if incremental {
+        // Compare the incremental checks against every clip. Lane overlaps are checked below.
         let full = crate::validate::project(&crate::migrate::export_reference(&after))
             .and_then(|()| after.clips.iter().try_for_each(|c| crate::migrate::check_native_clip(after.frame_rate, c)));
-        // (`validate_native`, which a settings or media change takes, also finds overlaps.)
-        if validated.as_ref().err().is_none_or(|e| e.code != Code::Overlap) {
-            assert_eq!(
-                validated.as_ref().err().map(|e| &e.message),
-                full.as_ref().err().map(|e| &e.message),
-                "the incremental validation disagrees with the full native validation"
-            );
-        }
+        assert_eq!(
+            validated.as_ref().err().map(|e| &e.message),
+            full.as_ref().err().map(|e| &e.message),
+            "the incremental validation disagrees with the full native validation"
+        );
     }
     validated?;
     locked_tracks_unchanged(before, &after, &delta)?;

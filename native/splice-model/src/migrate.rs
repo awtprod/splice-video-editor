@@ -703,6 +703,16 @@ fn media(value: Value, ctx: &mut Ctx, report_depth: usize, prefix: &str) -> Resu
     })
 }
 
+fn check_project_rate(fps: f64) -> Result<()> {
+    if fps > FrameRate::MAX_PROJECT_FPS {
+        return fail(
+            Code::UnsupportedRate,
+            format!("{fps} fps is not supported: Splice reads frame rates up to 1,000 fps."),
+        );
+    }
+    Ok(())
+}
+
 fn project_value(
     value: Value,
     report: &mut MigrationReport,
@@ -713,14 +723,12 @@ fn project_value(
     let mut f = Fields::new(value, path);
     let bad = || ModelError::new(Code::InvalidSettings, "This project file has invalid settings or timeline data.");
     let fps = f.f64("fps").filter(|n| *n > 0.0).ok_or_else(bad)?;
-    if fps > 1000.0 {
-        return fail(
-            Code::UnsupportedRate,
-            format!("{fps} fps is not supported: Splice reads frame rates up to 1,000 fps."),
-        );
-    }
+    check_project_rate(fps)?;
     let rate = match rate_override {
-        Some(r) => r,
+        Some(r) => {
+            check_project_rate(r.as_f64())?;
+            r
+        }
         None => FrameRate::from_fps(fps).ok_or_else(bad)?,
     };
     if !rate.is_tick_exact() && rate_override.is_none() {
@@ -1297,8 +1305,9 @@ fn upgrade_step(value: &mut Value, from: u32) -> Result<()> {
 /// file might not: no two clips overlapping on a lane, picture and title positions on the frame
 /// grid.
 pub fn validate_native(project: &Project) -> Result<()> {
-    crate::validate::project(&export_reference(project))?;
     let rate = project.frame_rate;
+    check_project_rate(rate.as_f64())?;
+    crate::validate::project(&export_reference(project))?;
     for clip in &project.clips {
         check_native_clip(rate, clip)?;
     }

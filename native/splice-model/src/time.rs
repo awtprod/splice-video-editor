@@ -367,6 +367,8 @@ pub const STANDARD_RATES: [FrameRate; 10] = [
 ];
 
 impl FrameRate {
+    pub(crate) const MAX_PROJECT_FPS: f64 = 1000.0;
+
     /// 23.976 fps.
     pub const FPS_23_976: FrameRate = FrameRate::new_unchecked(24000, 1001);
     /// 29.97 fps.
@@ -393,7 +395,7 @@ impl FrameRate {
     /// 29.97002997 both mean 30000/1001, as in `interchange/timecode.py` snap_rate), a whole
     /// number when within 1e-4 of one, otherwise the nearest thousandth (`12.5` is 25/2).
     pub fn from_fps(fps: f64) -> Option<FrameRate> {
-        if !fps.is_finite() || fps <= 0.0 || fps > 1000.0 {
+        if !fps.is_finite() || fps <= 0.0 || fps > Self::MAX_PROJECT_FPS {
             return None;
         }
         let nearest = STANDARD_RATES
