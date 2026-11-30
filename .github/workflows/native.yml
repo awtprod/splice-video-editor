@@ -9,11 +9,13 @@ on:
     paths:
       - 'native/**'
       - '.github/workflows/native.yml'
+      - '.github/workflows/native-ffmpeg.yml'
   push:
     branches: [dev, main]
     paths:
       - 'native/**'
       - '.github/workflows/native.yml'
+      - '.github/workflows/native-ffmpeg.yml'
   workflow_dispatch:
 
 permissions:
