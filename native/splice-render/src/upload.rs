@@ -34,17 +34,35 @@ pub const RING: usize = 4;
 /// wgpu's required alignment of `bytes_per_row` in buffer-to-texture copies.
 const ROW_ALIGN: usize = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
 
-pub(crate) fn plane_format(bytes: u8, channels: u8) -> Result<wgpu::TextureFormat> {
+/// The texture format of a plane and how many consecutive samples share a texel.
+///
+/// Samples narrower than four bytes are packed side by side, so every texel is at least four
+/// bytes: an 8-bit plane becomes `Rgba8Uint` holding four samples, a 16-bit plane `Rg16Uint`
+/// holding two, 8-bit CbCr pairs `Rgba8Uint` holding two pairs. The samples themselves are the
+/// decoder's, unconverted (the compositor's shaders unpack them). This is purely for the copy:
+/// on the UHD 630 a buffer-to-texture copy of 16.6 MB took 4.4 ms into `R16Uint` and 1.1 ms
+/// into `Rg16Uint` (the same bytes).
+pub(crate) fn plane_format(bytes: u8, channels: u8) -> Result<(wgpu::TextureFormat, u8)> {
     use wgpu::TextureFormat as F;
     Ok(match (bytes, channels) {
-        (1, 1) => F::R8Uint,
-        (1, 2) => F::Rg8Uint,
-        (1, 4) => F::Rgba8Uint,
-        (2, 1) => F::R16Uint,
-        (2, 2) => F::Rg16Uint,
-        (2, 4) => F::Rgba16Uint,
+        (1, 1) => (F::Rgba8Uint, 4),
+        (1, 2) => (F::Rgba8Uint, 2),
+        (1, 4) => (F::Rgba8Uint, 1),
+        (2, 1) => (F::Rg16Uint, 2),
+        (2, 2) => (F::Rg16Uint, 1),
+        (2, 4) => (F::Rgba16Uint, 1),
         _ => return Err(Error::Unsupported(format!("{bytes}-byte {channels}-channel plane"))),
     })
+}
+
+/// Channels of an integer texture format.
+fn format_channels(f: wgpu::TextureFormat) -> u8 {
+    use wgpu::TextureFormat as F;
+    match f {
+        F::R8Uint | F::R16Uint | F::R32Uint => 1,
+        F::Rg8Uint | F::Rg16Uint | F::Rg32Uint => 2,
+        _ => 4,
+    }
 }
 
 type TextureKey = (wgpu::TextureFormat, u32, u32);
@@ -86,6 +104,8 @@ pub struct GpuFrame {
     // their memory alive (an imported DMA-BUF mapping).
     pub(crate) bind: wgpu::BindGroup,
     pub(crate) planes: Vec<PlaneTexture>,
+    /// Samples per texel, per plane.
+    pub(crate) pack: Vec<u8>,
     pub layout: PixelLayout,
     pub color: ColorInfo,
     pub width: u32,
@@ -128,8 +148,14 @@ impl GpuFrame {
         }
         let bind = frame_bind_group(gpu, &textures);
         let alpha = if layout.has_alpha { AlphaMode::Straight } else { AlphaMode::None };
+        let pack = textures
+            .iter()
+            .zip(&layout.planes)
+            .map(|(t, p)| (format_channels(t.format()) / p.channels.max(1)).max(1))
+            .collect();
         Ok(GpuFrame {
             bind,
+            pack,
             planes: textures.into_iter().map(|texture| PlaneTexture { texture, pool: None }).collect(),
             layout,
             color,
@@ -229,6 +255,8 @@ impl Default for Uploader {
 
 struct PlanePlan {
     format: wgpu::TextureFormat,
+    pack: u8,
+    /// Texture width (texels).
     width: u32,
     height: u32,
     row_bytes: usize,
@@ -343,10 +371,14 @@ impl Uploader {
             if p.row_bytes != expected || p.width == 0 || p.height == 0 {
                 return Err(Error::Unsupported("plane data shorter than its size".into()));
             }
-            let pitch = p.row_bytes.next_multiple_of(ROW_ALIGN);
+            let (format, pack) = plane_format(pl.bytes_per_sample, pl.channels)?;
+            let texels = p.width.div_ceil(pack as u32);
+            let texel_bytes = pack as usize * pl.channels as usize * pl.bytes_per_sample as usize;
+            let pitch = (texels as usize * texel_bytes).next_multiple_of(ROW_ALIGN);
             plan.push(PlanePlan {
-                format: plane_format(pl.bytes_per_sample, pl.channels)?,
-                width: p.width,
+                format,
+                pack,
+                width: texels,
                 height: p.height,
                 row_bytes: p.row_bytes,
                 pitch,
@@ -423,6 +455,7 @@ impl Uploader {
         Ok(GpuFrame {
             bind,
             planes,
+            pack: plan.iter().map(|p| p.pack).collect(),
             layout: frame.layout.clone(),
             color: frame.color,
             width: frame.width,

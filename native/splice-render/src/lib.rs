@@ -24,7 +24,7 @@ pub mod text;
 pub mod upload;
 
 pub use composite::{Affine, Blend, ComposeSettings, Compositor, Layer, OutputMode, Rect};
-pub use convert::{ConvertSettings, ConvertTimings, Converter, Linearize, MAX_PIXELS, Output};
+pub use convert::{ConvertSettings, ConvertTimings, Converter, Linearize, MAX_PIXELS, Output, read_texture};
 pub use gpu::{AdapterSummary, Gpu, GpuOptions};
 pub use present::{PresentStats, Presenter};
 pub use upload::{GpuFrame, UploadCounters, UploadTimings, Uploader};

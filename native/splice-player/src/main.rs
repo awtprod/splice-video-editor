@@ -10,6 +10,7 @@
 
 mod audio_out;
 mod bench;
+mod breakdown;
 mod headless;
 mod stats;
 mod window;
@@ -25,6 +26,7 @@ pub struct Args {
     pub software_gpu: bool,
     pub headless: bool,
     pub bench: bool,
+    pub breakdown: bool,
     pub info: bool,
     pub frames: Option<String>,
     pub out: Option<PathBuf>,
@@ -53,6 +55,7 @@ fn parse() -> Result<Args, String> {
         software_gpu: false,
         headless: false,
         bench: false,
+        breakdown: false,
         info: false,
         frames: None,
         out: None,
@@ -87,6 +90,7 @@ fn parse() -> Result<Args, String> {
             "--gpu" => args.software_gpu = value("--gpu")? == "software",
             "--headless" => args.headless = true,
             "--bench" => args.bench = true,
+            "--bench-breakdown" => args.breakdown = true,
             "--info" => args.info = true,
             "--frames" => args.frames = Some(value("--frames")?),
             "--out" => args.out = Some(PathBuf::from(value("--out")?)),
@@ -140,6 +144,8 @@ fn main() {
         info(&args)
     } else if args.headless {
         headless::run(&args)
+    } else if args.breakdown {
+        breakdown::run(&args)
     } else if args.bench {
         bench::run(&args)
     } else {

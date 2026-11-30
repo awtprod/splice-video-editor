@@ -203,45 +203,50 @@ impl Converter {
             Output::Linear => &t.linear,
             Output::Signal => t.signal.as_ref().ok_or(Error::Unsupported("the signal image is not kept".into()))?,
         };
-        let (w, h) = t.size;
-        let row = (w as u64 * 8).div_ceil(256) * 256;
-        let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("readback"),
-            size: row * h as u64,
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = gpu.device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            tex.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &buffer,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(row as u32),
-                    rows_per_image: Some(h),
-                },
-            },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        );
-        gpu.queue.submit([encoder.finish()]);
-        let slice = buffer.slice(..);
-        let (tx, rx) = std::sync::mpsc::channel();
-        slice.map_async(wgpu::MapMode::Read, move |r| {
-            let _ = tx.send(r);
-        });
-        gpu.wait();
-        rx.recv().map_err(|e| Error::Map(e.to_string()))?.map_err(|e| Error::Map(e.to_string()))?;
-        let data = slice.get_mapped_range().map_err(|e| Error::Map(format!("{e:?}")))?;
-        let mut out = Vec::with_capacity((w * h * 4) as usize);
-        for y in 0..h as usize {
-            let line = &data[y * row as usize..y * row as usize + w as usize * 8];
-            out.extend(line.as_chunks::<2>().0.iter().map(|b| half::f16::from_le_bytes(*b).to_f32()));
-        }
-        drop(data);
-        buffer.unmap();
-        Ok((w, h, out))
+        read_texture(gpu, tex)
     }
+}
+
+/// Reads an `Rgba16Float` texture (a composite target) back as RGBA f32, row-major, no
+/// padding. Waits for the GPU.
+pub fn read_texture(gpu: &Gpu, tex: &wgpu::Texture) -> Result<(u32, u32, Vec<f32>)> {
+    if tex.format() != wgpu::TextureFormat::Rgba16Float {
+        return Err(Error::Unsupported(format!("read-back of {:?}", tex.format())));
+    }
+    let (w, h) = (tex.width(), tex.height());
+    let row = (w as u64 * 8).div_ceil(256) * 256;
+    let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("readback"),
+        size: row * h as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        tex.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row as u32), rows_per_image: Some(h) },
+        },
+        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+    );
+    gpu.queue.submit([encoder.finish()]);
+    let slice = buffer.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |r| {
+        let _ = tx.send(r);
+    });
+    gpu.wait();
+    rx.recv().map_err(|e| Error::Map(e.to_string()))?.map_err(|e| Error::Map(e.to_string()))?;
+    let data = slice.get_mapped_range().map_err(|e| Error::Map(format!("{e:?}")))?;
+    let mut out = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h as usize {
+        let line = &data[y * row as usize..y * row as usize + w as usize * 8];
+        out.extend(line.as_chunks::<2>().0.iter().map(|b| half::f16::from_le_bytes(*b).to_f32()));
+    }
+    drop(data);
+    buffer.unmap();
+    Ok((w, h, out))
 }
 
 /// Validation and out-of-memory error scopes around a block of GPU calls, so their errors

@@ -217,6 +217,18 @@ struct Slot {
     depth: u8,
 }
 
+/// How one plane is stored in its texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PlaneKey {
+    /// log2 of the horizontal and vertical subsampling.
+    lw: u8,
+    lh: u8,
+    /// Consecutive samples per texel (1, 2 or 4; see [`crate::upload`]).
+    pack: u8,
+    /// Channels per sample (1 for planar, 2 for semi-planar chroma, 4 for packed RGBA).
+    channels: u8,
+}
+
 /// Everything that changes the generated code.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ShaderKey {
@@ -224,8 +236,8 @@ pub(crate) struct ShaderKey {
     family: u8,
     /// Y/R, Cb/G, Cr/B, A.
     slots: [Option<Slot>; 4],
-    /// Per plane: log2 of the horizontal and vertical subsampling.
-    subsampling: Vec<(u8, u8)>,
+    /// Per plane: subsampling, packing and channels.
+    planes: Vec<PlaneKey>,
     pixel_exact: bool,
     premultiplied: bool,
     transfer: Transfer,
@@ -288,7 +300,12 @@ impl ShaderKey {
         Ok(ShaderKey {
             family,
             slots,
-            subsampling: layout.planes.iter().map(|p| (p.log2_w, p.log2_h)).collect(),
+            planes: layout
+                .planes
+                .iter()
+                .zip(&frame.pack)
+                .map(|(p, &pack)| PlaneKey { lw: p.log2_w, lh: p.log2_h, pack, channels: p.channels })
+                .collect(),
             pixel_exact: transform.is_pixel_exact(),
             premultiplied: frame.alpha == AlphaMode::Premultiplied,
             transfer: color.transfer,
@@ -314,8 +331,10 @@ struct LayerParams {
     m_r: [f32; 4],
     m_g: [f32; 4],
     m_b: [f32; 4],
-    /// Per plane: width, height, 1/width, 1/height.
+    /// Per plane: texture width, texture height, width and height in samples.
     plane_size: [[f32; 4]; 4],
+    /// Per plane: 1 / texture width, 1 / texture height.
+    plane_inv: [[f32; 4]; 4],
     siting: [f32; 2],
     opacity: f32,
     hlg_lw: f32,
@@ -323,7 +342,7 @@ struct LayerParams {
     _pad: [f32; 3],
 }
 
-const PARAM_STRIDE: u64 = 256;
+const PARAM_STRIDE: u64 = 512;
 
 fn params(layer: &Layer<'_>, out_w: u32, out_h: u32, settings: &ComposeSettings) -> Result<LayerParams> {
     let frame = layer.frame;
@@ -351,10 +370,12 @@ fn params(layer: &Layer<'_>, out_w: u32, out_h: u32, settings: &ComposeSettings)
         ref_white: settings.ref_white,
         ..Default::default()
     };
-    for (i, pl) in layout.planes.iter().enumerate().take(4) {
+    for (i, (pl, tex)) in layout.planes.iter().zip(&frame.planes).enumerate().take(4) {
         let pw = frame.width.div_ceil(1 << pl.log2_w) as f32;
         let ph = frame.height.div_ceil(1 << pl.log2_h) as f32;
-        p.plane_size[i] = [pw, ph, 1.0 / pw, 1.0 / ph];
+        let (tw, th) = (tex.texture.width() as f32, tex.texture.height() as f32);
+        p.plane_size[i] = [tw, th, pw, ph];
+        p.plane_inv[i] = [1.0 / tw, 1.0 / th, 0.0, 0.0];
     }
     // Normalisation per slot, in the order the key uses (Y/R, Cb/G, Cr/B, A).
     let mut comps: Vec<Option<splice_media::Component>> = layout.components.iter().copied().map(Some).collect();
@@ -477,6 +498,7 @@ pub(crate) fn generate(key: &ShaderKey) -> String {
     m_g: vec4<f32>,
     m_b: vec4<f32>,
     plane_size: array<vec4<f32>, 4>,
+    plane_inv: array<vec4<f32>, 4>,
     siting: vec2<f32>,
     opacity: f32,
     hlg_lw: f32,
@@ -524,22 +546,32 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         v.dedup();
         v
     };
-    let direct = |plane: u8| {
-        let (lw, lh) = key.subsampling.get(plane as usize).copied().unwrap_or((0, 0));
-        key.pixel_exact && lw == 0 && lh == 0
+    let plane =
+        |pl: u8| key.planes.get(pl as usize).copied().unwrap_or(PlaneKey { lw: 0, lh: 0, pack: 1, channels: 1 });
+    let direct = |pl: u8| {
+        let k = plane(pl);
+        key.pixel_exact && k.lw == 0 && k.lh == 0
     };
     for &pl in &used_planes {
-        let (lw, lh) = key.subsampling.get(pl as usize).copied().unwrap_or((0, 0));
+        let k = plane(pl);
+        let pack = k.pack.max(1) as i32;
         if direct(pl) {
+            // One texel load; with packing, the sample's channels sit at (x % pack) · channels.
             let _ = writeln!(
                 s,
-                "    let t{pl} = textureLoad(p{pl}, clamp(vec2<i32>(round(q)), vec2<i32>(0), vec2<i32>(l.plane_size[{pl}].xy) - vec2<i32>(1)), 0);"
+                "    let x{pl} = clamp(vec2<i32>(round(q)), vec2<i32>(0), vec2<i32>(l.plane_size[{pl}].zw) - vec2<i32>(1));"
             );
+            if pack > 1 {
+                let _ = writeln!(s, "    let t{pl} = textureLoad(p{pl}, vec2<i32>(x{pl}.x / {pack}, x{pl}.y), 0);");
+                let _ = writeln!(s, "    let r{pl} = (x{pl}.x % {pack}) * {};", k.channels);
+            } else {
+                let _ = writeln!(s, "    let t{pl} = textureLoad(p{pl}, x{pl}, 0);");
+            }
         } else {
-            let fx = (1u32 << lw) as f32;
-            let fy = (1u32 << lh) as f32;
-            let sx = if lw > 0 { "l.siting.x" } else { "0.0" };
-            let sy = if lh > 0 { "l.siting.y" } else { "0.0" };
+            let fx = (1u32 << k.lw) as f32;
+            let fy = (1u32 << k.lh) as f32;
+            let sx = if k.lw > 0 { "l.siting.x" } else { "0.0" };
+            let sy = if k.lh > 0 { "l.siting.y" } else { "0.0" };
             // u = (q − siting·(f − 1)) / f: the position in this plane's sample grid.
             let _ = writeln!(
                 s,
@@ -549,30 +581,76 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             );
             let _ = writeln!(s, "    let i{pl} = floor(u{pl});");
             let _ = writeln!(s, "    let w{pl} = u{pl} - i{pl};");
-            // Gather at the shared corner of texels i and i+1: the footprint is exactly those.
-            let _ = writeln!(s, "    let g{pl} = (i{pl} + vec2<f32>(1.0)) * l.plane_size[{pl}].zw;");
+            if pack > 1 {
+                // Samples a = i and b = i + 1, clamped to the plane; a's texel and its right
+                // neighbour are gathered, and b is in one of them.
+                let _ = writeln!(s, "    let sw{pl} = i32(l.plane_size[{pl}].z);");
+                let _ = writeln!(s, "    let sa{pl} = clamp(i32(i{pl}.x), 0, sw{pl} - 1);");
+                let _ = writeln!(s, "    let sb{pl} = clamp(i32(i{pl}.x) + 1, 0, sw{pl} - 1);");
+                let _ = writeln!(s, "    let ka{pl} = sa{pl} / {pack};");
+                let _ = writeln!(s, "    let same{pl} = (sb{pl} / {pack}) == ka{pl};");
+                let _ = writeln!(s, "    let qa{pl} = sa{pl} % {pack};");
+                let _ = writeln!(s, "    let qb{pl} = sb{pl} % {pack};");
+                let _ =
+                    writeln!(s, "    let g{pl} = vec2<f32>(f32(ka{pl}) + 1.0, i{pl}.y + 1.0) * l.plane_inv[{pl}].xy;");
+            } else {
+                // Gather at the shared corner of texels i and i+1: the footprint is exactly those.
+                let _ = writeln!(s, "    let g{pl} = (i{pl} + vec2<f32>(1.0)) * l.plane_inv[{pl}].xy;");
+            }
         }
     }
     for (k, slot) in key.slots.iter().enumerate() {
         let Some(c) = slot else { continue };
         let mask = (1u32 << c.depth) - 1;
         let pl = c.plane;
+        let pk = plane(pl);
+        let pack = pk.pack.max(1);
+        let (sh, kc) = (c.shift, CHANNEL[k]);
         if direct(pl) {
+            let texel = if pack > 1 {
+                format!("t{pl}[r{pl} + {}]", c.channel)
+            } else {
+                format!("t{pl}.{}", CHANNEL[c.channel as usize])
+            };
+            let _ = writeln!(s, "    let c{k} = (f32(({texel} >> {sh}u) & {mask}u) - l.offset.{kc}) * l.scale.{kc};");
+            continue;
+        }
+        if pack > 1 {
+            // One gather per packed position; pick the sample's position for a and b.
+            for q in 0..pack {
+                let _ = writeln!(
+                    s,
+                    "    let h{k}_{q} = textureGather({}, p{pl}, samp, g{pl});",
+                    q as u32 * pk.channels as u32 + c.channel as u32
+                );
+            }
+            let pick = |var: &str| {
+                let mut e = format!("h{k}_0");
+                for q in 1..pack {
+                    e = format!("select({e}, h{k}_{q}, {var}{pl} == {q})");
+                }
+                e
+            };
+            let _ = writeln!(s, "    let va{k} = {};", pick("qa"));
+            let _ = writeln!(s, "    let vb{k} = {};", pick("qb"));
+            // Gather order: x (i0,j1), y (i1,j1), z (i1,j0), w (i0,j0). a is in the left
+            // texel; b in the left one too when `same`, else in the right one.
             let _ = writeln!(
                 s,
-                "    let c{k} = (f32((t{pl}.{ch} >> {sh}u) & {mask}u) - l.offset.{kc}) * l.scale.{kc};",
-                ch = CHANNEL[c.channel as usize],
-                sh = c.shift,
-                kc = CHANNEL[k]
+                "    let m{k} = vec4<u32>(va{k}.w, select(vb{k}.z, vb{k}.w, same{pl}), va{k}.x, select(vb{k}.y, vb{k}.x, same{pl}));"
             );
+            let _ = writeln!(
+                s,
+                "    let n{k} = (vec4<f32>((m{k} >> vec4<u32>({sh}u)) & vec4<u32>({mask}u)) - vec4<f32>(l.offset.{kc})) * l.scale.{kc};"
+            );
+            let _ =
+                writeln!(s, "    let c{k} = mix(mix(n{k}.x, n{k}.y, w{pl}.x), mix(n{k}.z, n{k}.w, w{pl}.x), w{pl}.y);");
         } else {
             // textureGather returns (i0,j1), (i1,j1), (i1,j0), (i0,j0) in x, y, z, w.
             let _ = writeln!(
                 s,
                 "    let n{k} = (vec4<f32>((textureGather({ch}, p{pl}, samp, g{pl}) >> vec4<u32>({sh}u)) & vec4<u32>({mask}u)) - vec4<f32>(l.offset.{kc})) * l.scale.{kc};",
-                ch = c.channel,
-                sh = c.shift,
-                kc = CHANNEL[k]
+                ch = c.channel
             );
             let _ =
                 writeln!(s, "    let c{k} = mix(mix(n{k}.w, n{k}.z, w{pl}.x), mix(n{k}.x, n{k}.y, w{pl}.x), w{pl}.y);");
