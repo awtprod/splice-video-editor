@@ -233,3 +233,26 @@ fn duration_patch_checks_resized_speed_ramp() {
     let updated = ops::update_clip(&falling, "v", &patch, ctx()).unwrap().expect("two frames fit");
     assert_eq!(updated.clips[0].duration, patch.duration.unwrap());
 }
+
+#[test]
+fn slide_into_a_falling_ramp_keeps_its_source_end() {
+    let mut value = base();
+    value["media"][0]["duration"] = json!(2);
+    value["clips"] = json!([
+        {"id":"moving","mediaId":"m","type":"video","track":1,"start":0,"duration":1,"in":0},
+        {"id":"incoming","mediaId":"m","type":"video","track":1,"start":1,"duration":1,"in":0,
+         "speed":2,"keyframes":{"speed":[{"time":0,"value":300},{"time":1,"value":100}]}}
+    ]);
+    let mut editor = splice_model::edit::session::Editor::new(open(&value));
+    let frame = editor.project().frame_rate.frame();
+    assert!(editor.apply(|p, ctx, _| ops::slide_clip(p, "moving", frame, ctx)).unwrap());
+    let project = editor.project();
+    let incoming = project.clip("incoming").unwrap();
+    assert_eq!(project.clip("moving").unwrap().start, frame);
+    assert_eq!(incoming.start, Time::from_secs(1) + frame);
+    assert_eq!(incoming.duration, Time::from_secs(1) - frame);
+    // The removed frame averages 296% speed, so its source span is 0.1184 s at 25 fps.
+    assert_eq!(incoming.source_in, Time::from_secs_f64(0.1184).unwrap());
+    let source_span = splice_model::edit::curves::source_delta(incoming, Time::ZERO, incoming.duration);
+    assert_eq!(incoming.source_in + source_span, Time::from_secs(2));
+}

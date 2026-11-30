@@ -1782,34 +1782,32 @@ pub fn slide_clip(p: &ValidProject, id: &str, delta: Time, ctx: Ctx) -> Outcome 
             m.start = snap(p, m.start + shift);
         }
         if let Some(b) = part.before {
-            let original = (**b).clone();
             let mut left = clip_mut(&mut next, &b.id).expect("present");
             let speed = left.speed();
             left.duration = snap(p, left.duration + shift);
             if left.is_reverse() {
                 left.source_in = (left.source_in - scale(shift, speed)).max(Time::ZERO);
             }
+            resize_keyframes(p, &mut left, b, Time::ZERO);
             if source_limit(p, b)
                 .is_some_and(|limit| source_end_used(&left, left.source_in, left.duration, Time::ZERO) > limit)
             {
                 return Ok(None);
             }
-            resize_keyframes(p, &mut left, &original, Time::ZERO);
         }
         if let Some(a) = part.after {
-            let original = (**a).clone();
             let mut right = clip_mut(&mut next, &a.id).expect("present");
             right.start = snap(p, right.start + shift);
             right.duration = snap(p, right.duration - shift);
             if !right.is_reverse() {
-                right.source_in = (right.source_in + source_delta(&right, Time::ZERO, shift)).max(Time::ZERO);
+                right.source_in = (right.source_in + source_delta(a, Time::ZERO, shift)).max(Time::ZERO);
             }
+            resize_keyframes(p, &mut right, a, shift);
             if source_limit(p, a)
                 .is_some_and(|limit| source_end_used(&right, right.source_in, right.duration, Time::ZERO) > limit)
             {
                 return Ok(None);
             }
-            resize_keyframes(p, &mut right, &original, shift);
         }
     }
     commit(p, next, ctx)
