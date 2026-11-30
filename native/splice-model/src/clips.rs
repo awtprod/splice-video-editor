@@ -325,8 +325,7 @@ impl Clips {
             self.reindex();
         }
     }
-    /// What changed from `before` to `self`, by identity: `(fresh, gone)`, the clips of `self`
-    /// that are not `before`'s own `Arc`s, and the clips of `before` that are not in `self`.
+    /// What changed from `before` to `self`, by identity and occurrence count: `(fresh, gone)`.
     /// Only chunks the two lists do not share are looked at.
     pub fn diff<'a>(&'a self, before: &'a Clips) -> (Vec<&'a Arc<Clip>>, Vec<&'a Arc<Clip>>) {
         type Set = std::collections::HashSet<usize, crate::edit::checks::FastBuild>;
@@ -344,10 +343,25 @@ impl Clips {
             .filter(|k| !mine.contains(&(Arc::as_ptr(k) as usize)))
             .flat_map(|k| k.items.iter())
             .collect();
-        let item_ptrs = |list: &[&Arc<Clip>]| -> Set { list.iter().map(|c| Arc::as_ptr(c) as usize).collect() };
-        let (fresh_ptrs, gone_ptrs) = (item_ptrs(&fresh), item_ptrs(&gone));
-        let fresh = fresh.into_iter().filter(|c| !gone_ptrs.contains(&(Arc::as_ptr(c) as usize))).collect();
-        let gone = gone.into_iter().filter(|c| !fresh_ptrs.contains(&(Arc::as_ptr(c) as usize))).collect();
+        let mut balance: HashMap<usize, isize, crate::edit::checks::FastBuild> = HashMap::default();
+        for c in &fresh {
+            *balance.entry(Arc::as_ptr(c) as usize).or_default() += 1;
+        }
+        for c in &gone {
+            *balance.entry(Arc::as_ptr(c) as usize).or_default() -= 1;
+        }
+        // Emit only uncancelled occurrences, in each list's original order.
+        let mut take = |clip: &Arc<Clip>, side: isize| {
+            let count = balance.get_mut(&(Arc::as_ptr(clip) as usize)).expect("counted");
+            if count.signum() == side {
+                *count -= side;
+                true
+            } else {
+                false
+            }
+        };
+        let fresh = fresh.into_iter().filter(|clip| take(clip, 1)).collect();
+        let gone = gone.into_iter().filter(|clip| take(clip, -1)).collect();
         (fresh, gone)
     }
     /// The same clips (by identity) in the same order.

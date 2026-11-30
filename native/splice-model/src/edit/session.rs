@@ -36,6 +36,8 @@ pub struct Editor {
 impl Editor {
     /// A session on a project.
     pub fn new(project: ValidProject) -> Editor {
+        let mut ids = Ids::default();
+        ids.reserve_project(&project);
         Editor {
             project,
             history: Vec::new(),
@@ -43,7 +45,7 @@ impl Editor {
             time: Time::ZERO,
             selected: None,
             linked_selection: true,
-            ids: Ids::default(),
+            ids,
             edit_block: None,
         }
     }
@@ -97,6 +99,7 @@ impl Editor {
     /// Put a project in place of the current one without an undo step (to follow a recorded
     /// trace, or to load a project into a running session).
     pub fn replace_current(&mut self, project: ValidProject) {
+        self.ids.reserve_project(&project);
         self.project = project;
         self.clamp_time();
     }

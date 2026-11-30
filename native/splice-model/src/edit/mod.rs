@@ -42,18 +42,56 @@ pub fn unscale(t: Time, factor: f64) -> Time {
 #[derive(Debug, Clone)]
 pub struct Ids {
     prefix: String,
-    next: u64,
+    // (extra hyphens after the prefix, numeric suffix). Another hyphen opens a new
+    // namespace when a persisted ID already has the largest possible suffix.
+    high_water: (usize, u64),
 }
 
 impl Ids {
     /// Ids `<prefix>1`, `<prefix>2`, ...
     pub fn counter(prefix: &str) -> Ids {
-        Ids { prefix: prefix.to_owned(), next: 0 }
+        Ids { prefix: prefix.to_owned(), high_water: (0, 0) }
     }
+
+    fn reserve(&mut self, id: &str) {
+        if let Some(tail) = id.strip_prefix(&self.prefix) {
+            let digits = tail.trim_start_matches('-');
+            if let Ok(number) = digits.parse::<u64>() {
+                self.high_water = self.high_water.max((tail.len() - digits.len(), number));
+            }
+        }
+    }
+
+    fn reserve_project(&mut self, project: &Project) {
+        for media in &project.media {
+            self.reserve(&media.id);
+            if let Some(nested) = &media.nested_project {
+                self.reserve_project(nested);
+            }
+        }
+        for clip in &project.clips {
+            self.reserve(&clip.id);
+            if let Some(group) = &clip.link_group {
+                self.reserve(group);
+            }
+            for id in clip.markers.iter().flatten().filter_map(|marker| marker.id.as_ref()) {
+                self.reserve(id);
+            }
+        }
+        for id in project.markers.iter().flatten().filter_map(|marker| marker.id.as_ref()) {
+            self.reserve(id);
+        }
+    }
+
     /// A fresh id.
     pub fn fresh<T: From<String>>(&mut self) -> T {
-        self.next += 1;
-        T::from(format!("{}{}", self.prefix, self.next))
+        let (depth, number) = self.high_water;
+        self.high_water = match number.checked_add(1) {
+            Some(next) => (depth, next),
+            None => (depth + 1, 1),
+        };
+        let (depth, number) = self.high_water;
+        T::from(format!("{}{}{number}", self.prefix, "-".repeat(depth)))
     }
 }
 

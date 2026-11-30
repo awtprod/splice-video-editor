@@ -28,6 +28,19 @@ fn ctx() -> Ctx<'static> {
 }
 
 #[test]
+fn appending_the_same_clip_arc_rejects_duplicate_id() {
+    let before = open(&base());
+    for change_marks in [false, true] {
+        let mut after = before.to_project();
+        after.clips.push(after.clips[0].clone());
+        if change_marks {
+            after.marks = Some(splice_model::schema::Marks { mark_in: Some(Time::ZERO), ..Default::default() });
+        }
+        assert_eq!(commit(&before, after, ctx()).unwrap_err().code, Code::DuplicateClipId);
+    }
+}
+
+#[test]
 fn mixer_tracks_stop_at_64() {
     for (key, ok) in [("64", true), ("-64", true), ("65", false), ("-65", false), ("0", false)] {
         let mut v = base();

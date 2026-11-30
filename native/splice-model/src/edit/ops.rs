@@ -1565,19 +1565,6 @@ fn trim_fit(p: &Project, members: &[&Arc<Clip>], edge: Edge, shift: Time, ripple
     Ok(Time::ZERO)
 }
 
-fn head_room(p: &Project, c: &Clip) -> Time {
-    if is_still(p, c) { Time::MAX } else { unscale(c.source_in, c.speed()) }
-}
-fn tail_room(p: &Project, c: &Clip) -> Time {
-    if is_still(p, c) {
-        return Time::MAX;
-    }
-    match media_duration_of(p, c) {
-        Some(m) => unscale(m - c.source_in, c.speed()) - c.duration,
-        None => Time::MAX,
-    }
-}
-
 /// `Editor.rollEdit(leftId, rightId, boundary)`: move a cut, trimming both sides.
 pub fn roll_edit(p: &ValidProject, left_id: &str, right_id: &str, boundary: Time, ctx: Ctx) -> Outcome {
     let (Some(left), Some(right)) = (find(p, left_id), find(p, right_id)) else { return Ok(None) };
@@ -1601,19 +1588,11 @@ pub fn roll_edit(p: &ValidProject, left_id: &str, right_id: &str, boundary: Time
     let earliest = outgoing
         .iter()
         .map(|c| f - c.duration)
-        .chain(
-            incoming
-                .iter()
-                .map(|c| (-c.start).max(neg(if c.is_reverse() { tail_room(p, c) } else { head_room(p, c) }))),
-        )
+        .chain(incoming.iter().map(|c| (-c.start).max(neg(room_before(p, c)))))
         .max()
         .expect("clips");
-    let latest = outgoing
-        .iter()
-        .map(|c| if c.is_reverse() { head_room(p, c) } else { tail_room(p, c) })
-        .chain(incoming.iter().map(|c| c.duration - f))
-        .min()
-        .expect("clips");
+    let latest =
+        outgoing.iter().map(|c| room_after(p, c)).chain(incoming.iter().map(|c| c.duration - f)).min().expect("clips");
     let rate = p.frame_rate;
     let lower = rate.frames(rate.frame_ceil(earliest - E7));
     let upper = rate.frames(rate.frame_floor(latest + E7));
@@ -1652,6 +1631,11 @@ pub fn roll_edit(p: &ValidProject, left_id: &str, right_id: &str, boundary: Time
             }
             let head = c.start - original.start;
             resize_keyframes(p, &mut c, &original, head);
+        }
+        if source_limit(p, &original)
+            .is_some_and(|limit| source_end_used(&c, c.source_in, c.duration, Time::ZERO) > limit)
+        {
+            return Ok(None);
         }
     }
     commit(p, next, ctx)

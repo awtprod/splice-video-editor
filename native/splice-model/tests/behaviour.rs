@@ -186,3 +186,31 @@ fn legal_roll_and_slide_still_move_forward() {
     let slid = ops::slide_clip(&project, "right", frame, ctx()).unwrap().expect("legal slide");
     assert_eq!(slid.clip("right").unwrap().start, project.clips[1].start + frame);
 }
+
+#[test]
+fn roll_with_outgoing_speed_ramp_respects_source_end() {
+    let mut value = base();
+    value["media"][0]["duration"] = json!(2.2);
+    value["clips"] = json!([
+        {"id":"left","mediaId":"m","type":"video","track":1,"start":0,"duration":1,"in":0,
+         "keyframes":{"speed":[{"time":0,"value":100},{"time":1,"value":300}]}},
+        {"id":"right","mediaId":"m","type":"video","track":1,"start":1,"duration":1,"in":0}
+    ]);
+    let project = open(&value);
+    let cut = project.clips[1].start;
+    let frame = project.frame_rate.frame();
+    let legal =
+        ops::roll_edit(&project, "left", "right", cut + frame, ctx()).unwrap().expect("one frame of source room");
+    let left = legal.clip("left").unwrap();
+    let end = left.source_in + splice_model::edit::curves::source_delta(left, Time::ZERO, left.duration);
+    assert!(end <= legal.media[0].duration);
+    assert_eq!(legal.clip("right").unwrap().start, cut + frame);
+
+    let clamped = ops::roll_edit(&project, "left", "right", cut + frame + frame, ctx())
+        .unwrap()
+        .expect("roll can use its remaining source room");
+    assert_eq!(clamped.clip("right").unwrap().start, cut + frame);
+    let left = clamped.clip("left").unwrap();
+    let end = left.source_in + splice_model::edit::curves::source_delta(left, Time::ZERO, left.duration);
+    assert!(end <= clamped.media[0].duration);
+}
