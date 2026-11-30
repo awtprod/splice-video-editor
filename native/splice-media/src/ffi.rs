@@ -623,7 +623,7 @@ impl LibraryLicence {
             return Some(format!("{} is licensed {:?}", self.name, self.license));
         }
         for flag in ["--enable-gpl", "--enable-nonfree", "--enable-version3"] {
-            if self.configuration.split_whitespace().any(|w| w == flag) {
+            if self.configuration.contains(flag) {
                 return Some(format!("{} was configured with {flag}", self.name));
             }
         }

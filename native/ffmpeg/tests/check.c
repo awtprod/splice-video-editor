@@ -27,7 +27,8 @@ static int decode(const char *path, const char *name) {
     AVCodecContext *ctx = NULL;
     AVPacket *packet = av_packet_alloc();
     AVFrame *frame = av_frame_alloc();
-    int success = 0;
+    int success = 0, frames = 0;
+    const int required = strstr(path, ".mpg") || strstr(path, ".vob") ? 2 : 1;
     if (!frame || !packet || avformat_open_input(&input, path, NULL, NULL) < 0 ||
         avformat_find_stream_info(input, NULL) < 0) goto done;
     // MOV registers the v410 fourcc as rawvideo. Exercise the dedicated decoder
@@ -60,7 +61,12 @@ static int decode(const char *path, const char *name) {
                 result = avcodec_send_packet(ctx, eof ? NULL : packet);
                 if (result >= 0) {
                     result = avcodec_receive_frame(ctx, frame);
-                    success = result >= 0 && (frame->width > 0 || frame->nb_samples > 0);
+                    while (result >= 0) {
+                        if (frame->width > 0 || frame->nb_samples > 0) frames++;
+                        av_frame_unref(frame);
+                        result = avcodec_receive_frame(ctx, frame);
+                    }
+                    success = frames >= required;
                 }
             }
             if (success || (result < 0 && result != AVERROR(EAGAIN))) break;

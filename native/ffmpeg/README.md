@@ -30,7 +30,9 @@ Linux needs libva2 (libva ≥ 2.9), libva-drm2 and libdrm2 even for software
 decoding. The player finds its private `*-splice.so.N` libraries in
 `$ORIGIN/lib`. Unversioned SDK linker aliases support ffmpeg-sys-next's
 stock `-lavcodec` names. The shipped runtime directory contains only private
-sonames. Give development test commands their own library search path;
+sonames. FFmpeg symbol versions stay upstream-compatible for library replacement;
+an application loading two FFmpeg builds into one global ELF symbol namespace
+can still interpose symbols. Give development test commands their own library search path;
 keep the system FFmpeg CLI on its normal runtime path.
 
 The Linux image digest is in action.yml. Its apt sources use the timestamp in

@@ -8,7 +8,7 @@ import zipfile
 def generate(folder):
     def media(name, source, *args):
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", source,
-                        *args, str(folder / name)], check=True, timeout=30)
+                        *args, "-fflags", "+bitexact", str(folder / name)], check=True, timeout=30)
 
     def video(name, codec, *options, size="64x64", rate="25", frames="3"):
         media(name, f"color=s={size}:r={rate}", "-frames:v", frames, "-c:v", codec,
@@ -29,7 +29,8 @@ def generate(folder):
     video("h264.h264", "libx264")
     video("hevc.hevc", "libx265", "-x265-params", "pools=none:frame-threads=1:log-level=error")
     video("vp8.webm", "libvpx")
-    for name, codec in [("mp2.ts", "mp2"), ("vorbis.ogg", "libvorbis"),
+    for name, codec in [("mp2.ts", "mp2"), ("wavpack.wv", "wavpack"),
+                        ("ac3.ac3", "ac3"), ("eac3.eac3", "eac3"), ("vorbis.ogg", "libvorbis"),
                         ("pcm_s16le.w64", "pcm_s16le"), ("pcm_s16be.caf", "pcm_s16be"),
                         ("pcm_s16be.aiff", "pcm_s16be"), ("pcm_s16le.mxf", "pcm_s16le")]:
         args = ["-f", "mxf_opatom"] if name.endswith(".mxf") else []

@@ -7,5 +7,5 @@ all zlib-1.4.tar.xz 4f11c512053d7bab8d9e9b89bde3575add3e4c50a383b42ef6cb837035fc
 all dav1d-1.5.3.tar.xz 732010aa5ef461fa93355ed2c6c5fedb48ddc4b74e697eaabe8907eaeb943011 https://download.videolan.org/pub/videolan/dav1d/1.5.3/dav1d-1.5.3.tar.xz
 all nv-headers.tar.gz 86d15d1a7c0ac73a0eafdfc57bebfeba7da8264595bf531cf4d8db1c22940116 https://codeload.github.com/FFmpeg/nv-codec-headers/tar.gz/refs/tags/n13.0.19.0
 windows amf.pkg.tar.zst d23c1df34ca8c63c73bbda89c97f14ab8302dabd66fed122ba14a99161e88efc https://repo.msys2.org/mingw/ucrt64/mingw-w64-ucrt-x86_64-amf-headers-1.4.36.0-1-any.pkg.tar.zst
-linux libva-dev.deb ea3ecdc7f01eb4519701ad17616dbd3e1afb28745d61f11f5af4d26bf6f7db4d https://deb.debian.org/debian/pool/main/libv/libva/libva-dev_2.17.0-1_amd64.deb
-linux libdrm-dev.deb 073e7ac28672c7fb55141cf39ba1daa25667bd578c76dc43eb4f911b8d3a259a https://deb.debian.org/debian/pool/main/libd/libdrm/libdrm-dev_2.4.114-1+b1_amd64.deb
+linux libva-dev.deb ea3ecdc7f01eb4519701ad17616dbd3e1afb28745d61f11f5af4d26bf6f7db4d https://snapshot.debian.org/archive/debian/20261129T000000Z/pool/main/libv/libva/libva-dev_2.17.0-1_amd64.deb
+linux libdrm-dev.deb 073e7ac28672c7fb55141cf39ba1daa25667bd578c76dc43eb4f911b8d3a259a https://snapshot.debian.org/archive/debian/20261129T000000Z/pool/main/libd/libdrm/libdrm-dev_2.4.114-1+b1_amd64.deb
