@@ -442,15 +442,38 @@ pub(crate) fn attach_hw_device(
     Ok(())
 }
 
+/// The software format and the allocated (coded) size of a hardware frame's surfaces, from
+/// its `AVHWFramesContext`: a 1920×1080 H.264 picture lives in a 1920×1088 surface.
+pub(crate) fn hw_frames_geometry(frame: &ff::frame::Video) -> Option<(ff::format::Pixel, u32, u32)> {
+    // SAFETY: `frame` owns a valid AVFrame. When hw_frames_ctx is set its data is the
+    // AVHWFramesContext the decoder allocated, which the frame keeps alive; only plain fields
+    // are read.
+    unsafe {
+        let ctx = (*frame.as_ptr()).hw_frames_ctx.as_ref()?;
+        let frames = &*(ctx.data as *const sys::AVHWFramesContext);
+        Some((frames.sw_format.into(), frames.width.max(0) as u32, frames.height.max(0) as u32))
+    }
+}
+
 /// Copies a hardware frame into system memory (NV12, P010, ...) in a pooled buffer, keeping its
 /// timestamps and colour properties.
+///
+/// `av_hwframe_transfer_data` requires the destination to be allocated at the *frames
+/// context's* size, not the displayed size: the buffer comes from a pool of that size, and the
+/// result is cropped to the displayed size afterwards (bottom and right; the plane pointers do
+/// not move).
 pub(crate) fn download_hw_frame(src: &ff::frame::Video) -> Result<ff::frame::Video, ff::Error> {
-    let sw = hw_sw_format(src).ok_or_else(|| ff::Error::from(sys::AVERROR(sys::EINVAL)))?;
-    let pool = frame_pool(sw, src.width(), src.height())?;
+    let (sw, coded_w, coded_h) = hw_frames_geometry(src).ok_or_else(|| ff::Error::from(sys::AVERROR(sys::EINVAL)))?;
+    let (w, h) = (src.width(), src.height());
+    if w == 0 || h == 0 || w > coded_w || h > coded_h {
+        return Err(ff::Error::from(sys::AVERROR(sys::EINVAL)));
+    }
+    let pool = frame_pool(sw, coded_w, coded_h)?;
     let mut dst = pool.get()?;
     // SAFETY: `src` is a decoded hardware frame with a valid hw_frames_ctx; `dst` has buffers of
-    // the surface's software format and size (from the pool), which av_hwframe_transfer_data
-    // fills. Both stay owned by their wrappers.
+    // the surface's software format at the frames context's size (from the pool), as
+    // av_hwframe_transfer_data requires, which it fills. Shrinking width and height afterwards
+    // only narrows what is read from the same buffers. Both frames stay owned by their wrappers.
     unsafe {
         let ret = sys::av_hwframe_transfer_data(dst.as_mut_ptr(), src.as_ptr(), 0);
         if ret < 0 {
@@ -460,6 +483,8 @@ pub(crate) fn download_hw_frame(src: &ff::frame::Video) -> Result<ff::frame::Vid
         if ret < 0 {
             return Err(ff::Error::from(ret));
         }
+        (*dst.as_mut_ptr()).width = w as c_int;
+        (*dst.as_mut_ptr()).height = h as c_int;
     }
     Ok(dst)
 }

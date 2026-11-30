@@ -376,6 +376,12 @@ impl HwSurface {
         self.0.sw_format
     }
 
+    /// The surface's allocated size (the frames context's; larger than the picture when the
+    /// stream is cropped, e.g. 1920×1088 for 1080p H.264).
+    pub fn allocated_size(&self) -> Option<(u32, u32)> {
+        ffi::hw_frames_geometry(&self.0.frame).map(|(_, w, h)| (w, h))
+    }
+
     /// Copies the surface into a pooled system-memory picture.
     pub fn download(&self) -> Result<CpuPicture> {
         let layout = layout_of(self.0.sw_format)
