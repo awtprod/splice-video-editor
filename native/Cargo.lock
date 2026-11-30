@@ -2089,6 +2089,7 @@ dependencies = [
 name = "splice-render"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "bytemuck",
  "font8x8",
  "half",

@@ -751,87 +751,101 @@ fn soak(args: &Args, seconds: f64) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// `--bench --zero-copy`: VAAPI frames imported into wgpu as DMA-BUF textures (no download, no
-/// upload), timed per frame, and checked against the copying path on the first frame. Needs
-/// the off-by-default `zero-copy` feature.
+/// `--bench --zero-copy`: VAAPI frames kept as surfaces and imported as DMA-BUF plane textures
+/// (no download, no upload), composited into 1080p, timed per frame, and the composite compared
+/// with the copying path's on the same frames. Needs the off-by-default `zero-copy` feature.
 #[cfg(all(target_os = "linux", feature = "zero-copy"))]
 fn zero_copy(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
-    use splice_media::{HwApi, HwPreference, Pixel, VideoDecoder, frame::layout_of};
-    use splice_render::{Converter, Output};
+    use splice_media::{HwApi, HwPreference, VideoDecoder};
     let device = std::env::var("SPLICE_VAAPI_DEVICE").ok();
-    let options = VideoOptions { hw: HwPreference::Api(HwApi::Vaapi, device), ..Default::default() };
+    let options =
+        VideoOptions { hw: HwPreference::Api(HwApi::Vaapi, device), hardware_frames: true, ..Default::default() };
     let mut dec = VideoDecoder::open(&args.file, &options)?;
     if dec.hw_status().active.is_none() {
         return Err(format!("VAAPI not available: {:?}", dec.hw_status()).into());
     }
-    let gpu = Gpu::new(&GpuOptions { software: args.software_gpu, want_dmabuf: true, timestamps: false })?;
-    let mut conv = Converter::new(&gpu);
+    let gpu = Gpu::new(&GpuOptions { software: args.software_gpu, want_dmabuf: true, timestamps: true })?;
+    let mut comp = Compositor::new(&gpu);
+    comp.settings.linearize = Linearize::Display;
+    let mut up = Uploader::new();
+    let target = Compositor::target(&gpu, OUT_W, OUT_H)?;
+    let copy_target = Compositor::target(&gpu, OUT_W, OUT_H)?;
     let n = args.frames.as_deref().map(|s| s.parse::<u64>()).transpose()?.unwrap_or(120);
-    let mut import_ms = Vec::new();
-    let mut convert_ms = Vec::new();
-    let mut decode_ms = Vec::new();
-    let mut first_signal = None;
+    let (mut decode_ms, mut import_ms, mut composite_ms) = (Vec::new(), Vec::new(), Vec::new());
+    let mut worst = 0f32;
+    let mut compared = 0;
     let mut error = None;
+    let mut held = VecDeque::new();
     for i in 0..n {
         let t = Instant::now();
-        let Some((frame, number, color)) = dec.next_dmabuf()? else { break };
+        let Some(frame) = dec.next_frame()? else { break };
         decode_ms.push(t.elapsed().as_secs_f64() * 1e3);
-        let layout = match frame.sw_format {
-            Pixel::NV12 => layout_of(Pixel::NV12),
-            Pixel::P010LE => layout_of(Pixel::P010LE),
-            other => return Err(format!("surface format {other:?}").into()),
-        }
-        .ok_or("layout")?;
         let t = Instant::now();
-        let described = format!("{:?}", frame.planes);
-        let (width, height) = (frame.width, frame.height);
-        let mut imported = match splice_render::dmabuf::import(&gpu, frame) {
-            Ok(p) => p,
+        let g = match splice_render::dmabuf::import_frame(&gpu, &frame) {
+            Ok(g) => g,
             Err(e) => {
-                error = Some(format!("{e} (planes {described})"));
+                error = Some(e.to_string());
                 break;
             }
         };
         import_ms.push(t.elapsed().as_secs_f64() * 1e3);
+        let fit = Affine::fit(g.width, g.height, 1.0, OUT_W, OUT_H);
         let t = Instant::now();
-        let submission = conv.convert_textures(&gpu, &imported.textures(), &layout, &color, width, height)?;
-        imported.used_by(submission);
+        comp.compose(&gpu, &target, &[Layer::new(&g, fit)])?;
         gpu.wait();
-        convert_ms.push(t.elapsed().as_secs_f64() * 1e3);
-        if i == 0 {
-            first_signal = Some((number, conv.read_back(&gpu, Output::Signal)?.2));
+        composite_ms.push(t.elapsed().as_secs_f64() * 1e3);
+        // Every 16th frame: the copying path on the same frame must give the same picture.
+        if i % 16 == 0 {
+            let copied = up.upload(&gpu, &frame.to_cpu()?)?;
+            comp.compose(&gpu, &copy_target, &[Layer::new(&copied, fit)])?;
+            let a = splice_render::read_texture(&gpu, &target)?.2;
+            let b = splice_render::read_texture(&gpu, &copy_target)?.2;
+            worst = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(worst, f32::max);
+            compared += 1;
         }
-        // Dropping waits for the conversion, then releases the textures and the mapping.
-        drop(imported);
+        // Hold a few, as a GPU frame cache would: their surfaces stay out of the decoder.
+        held.push_back(g);
+        if held.len() > 4 {
+            held.pop_front();
+        }
     }
-    // The copying path on the same frame, for comparison.
-    let mut diff = None;
-    if let Some((number, zero)) = &first_signal {
-        let mut copy_dec = VideoDecoder::open(&args.file, &options)?;
-        let f = copy_dec.seek_frame(*number)?;
-        conv.convert(&gpu, &f, true)?;
-        let copied = conv.read_back(&gpu, Output::Signal)?.2;
-        diff = Some(zero.iter().zip(&copied).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max));
-    }
+    drop(held);
     let json = serde_json::json!({
-        "file": args.file.file_name().map(|f| f.to_string_lossy().into_owned()),
+        "file": file_name(&args.file),
         "gpu": gpu.summary,
         "frames": import_ms.len(),
         "error": error,
-        "decode_map_ms": summarize(&decode_ms),
+        "decode_ms": summarize(&decode_ms),
         "import_ms": summarize(&import_ms),
-        "convert_ms": summarize(&convert_ms),
-        "max_difference_vs_copy_path": diff,
+        "composite_1080_ms": summarize(&composite_ms),
+        "frames_compared_with_copy_path": compared,
+        "max_difference_vs_copy_path": worst,
+        "load_average": load_average(),
     });
-    let text = serde_json::to_string_pretty(&json)?;
+    println!(
+        "zero-copy (VAAPI → DMA-BUF): {} frames, import {:.2} ms, composite 1080p {:.2} ms, max difference vs copy path {worst} over {compared} frames{}",
+        import_ms.len(),
+        summarize(&import_ms).mean,
+        summarize(&composite_ms).mean,
+        error.map(|e| format!(" (stopped: {e})")).unwrap_or_default()
+    );
     if let Some(path) = &args.stats_json {
-        std::fs::write(path, &text)?;
+        std::fs::write(path, serde_json::to_string_pretty(&json)?)?;
     }
-    println!("{text}");
     Ok(())
 }
 
-#[cfg(not(all(target_os = "linux", feature = "zero-copy")))]
+/// Windows: D3D11VA surfaces are not imported into wgpu yet (see the README, "Zero-copy").
+#[cfg(windows)]
+fn zero_copy(_args: &Args) -> Result<(), Box<dyn std::error::Error>> {
+    println!(
+        "zero-copy (D3D11VA → shared texture → DX12): not implemented in this build; frames are downloaded and \
+         uploaded (see native/README.md, \"Zero-copy\", for the plan and how to measure it on a Windows GPU)"
+    );
+    Ok(())
+}
+
+#[cfg(not(any(windows, all(target_os = "linux", feature = "zero-copy"))))]
 fn zero_copy(_args: &Args) -> Result<(), Box<dyn std::error::Error>> {
     Err("--zero-copy imports VAAPI DMA-BUFs: Linux only, built with --features zero-copy".into())
 }
