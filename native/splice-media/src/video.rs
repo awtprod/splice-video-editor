@@ -707,6 +707,25 @@ impl VideoDecoder {
             // MPEG-TS/PS seek by timestamp lands on the keyframe after the byte position the
             // timestamp maps to (up to a whole GOP late), so seek by byte position instead.
             ffi::seek_stream(&mut self.input, self.stream, kf.pos, ffi::SEEK_BYTE)?;
+            if self.index.numbering == Numbering::OutputOrder {
+                // Output-order numbering counts pictures from this keyframe, so decoding must
+                // start exactly at its packet: a byte seek into a program stream can resume at
+                // a packet of a neighbouring GOP. Read up to the keyframe's own packet (by
+                // position) and hand that to the decoder; if the seek went past it, start over
+                // from the beginning of the file.
+                self.reset_decoder();
+                if !self.read_to_packet(kf.pos)? {
+                    self.input.arm();
+                    if ffi::seek_stream(&mut self.input, self.stream, i64::MIN / 2, ffi::SEEK_BACKWARD).is_err() {
+                        self.input = crate::input::open(&self.path, &self.input_options)?;
+                    }
+                    self.reset_decoder();
+                    if !self.read_to_packet(kf.pos)? {
+                        return Err(Error::SeekFailed(kf.decode_index as u64));
+                    }
+                }
+                return Ok(());
+            }
         } else {
             // By the keyframe's presentation timestamp: demuxers index samples by a timestamp
             // at or below it (MOV/MP4 by decode time, which an edit list shifts relative to
@@ -717,6 +736,32 @@ impl VideoDecoder {
         }
         self.reset_decoder();
         Ok(())
+    }
+
+    /// Reads packets until this stream's packet at byte `pos`, and sends it to the decoder.
+    /// `false` if a later packet of the stream came first (the read went past `pos`).
+    fn read_to_packet(&mut self, pos: i64) -> Result<bool> {
+        loop {
+            self.input.arm();
+            let mut packet = ff::Packet::empty();
+            match packet.read(&mut self.input) {
+                Ok(()) if packet.stream() == self.stream => {
+                    let at = packet.position() as i64;
+                    if at == pos {
+                        match self.decoder.send_packet(&packet) {
+                            Ok(()) | Err(ff::Error::Eof) => return Ok(true),
+                            Err(e) => return Err(Error::Decode(e)),
+                        }
+                    }
+                    if at > pos {
+                        return Ok(false);
+                    }
+                }
+                Ok(()) | Err(ff::Error::InvalidData) => {}
+                Err(ff::Error::Eof) => return Ok(false),
+                Err(e) => return Err(crate::input::map_err(e)),
+            }
+        }
     }
 
     fn rewind(&mut self) -> Result<()> {
@@ -789,6 +834,18 @@ impl VideoDecoder {
             Numbering::OutputOrder => self.index.keyframe_before_number(n as usize),
         }
         .map(|k| k.saturating_sub(extra));
+        // A program or transport stream seeks by byte position, and output-order numbering
+        // needs to start exactly at a keyframe's packet: a keyframe whose packet has no known
+        // position (packets sharing a pack) cannot be sought to, so start from the nearest
+        // earlier one that can, or from the beginning.
+        if self.stream_format && self.index.numbering == Numbering::OutputOrder {
+            while let Some(i) = k {
+                if self.index.keyframes[i].pos >= 0 {
+                    break;
+                }
+                k = i.checked_sub(1);
+            }
+        }
         let mut attempts = 0u32;
         loop {
             attempts += 1;

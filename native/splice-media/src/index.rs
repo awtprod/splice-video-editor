@@ -205,10 +205,16 @@ impl FrameIndex {
             key: bool,
             /// A keyframe (possibly a discarded one) came at or before this packet.
             decodable: bool,
+            /// The packet had a timestamp of its own.
+            timed: bool,
         }
         let started = std::time::Instant::now();
         let mut input: MediaInput = crate::input::open(path, options)?;
-        let time_base = input.stream(stream).ok_or(ff::Error::StreamNotFound)?.time_base();
+        let st = input.stream(stream).ok_or(ff::Error::StreamNotFound)?;
+        let time_base = st.time_base();
+        let frame_rate = Rational::from_ff(st.avg_frame_rate())
+            .filter(|r| r.num > 0)
+            .or_else(|| Rational::from_ff(st.rate()).filter(|r| r.num > 0));
         let mut entries = Vec::new();
         let mut missing = 0u64;
         let mut last_dts: Option<i64> = None;
@@ -256,6 +262,7 @@ impl FrameIndex {
                 pos: packet.position() as i64,
                 key: packet.is_key(),
                 decodable: seen_key,
+                timed: packet.pts().or(dts).is_some(),
             });
         }
         // Nothing before the first keyframe (in decode order) can be decoded. If the demuxer
@@ -269,18 +276,34 @@ impl FrameIndex {
             }
             pts.push(e.pts);
         }
-        let numbering = if all_pts_equal_dts && !intra_only && pts.len() > 1 {
+        let tb = Rational::from_ff(time_base).ok_or(crate::Error::Unsupported("zero time base".into()))?;
+        let mut numbering = if all_pts_equal_dts && !intra_only && pts.len() > 1 {
             Numbering::OutputOrder
         } else {
             Numbering::Timestamps
         };
+        // Packets without timestamps of their own (an MPEG program stream carrying a PTS only
+        // on the first packet, say) cannot be numbered by timestamp: the decoder hands their
+        // pictures back without one. Number the pictures in decoder output order instead, on
+        // a constant-rate grid from the first timestamp the stream does give. (Placing them a
+        // tick after the last DTS put them before the first picture's PTS, and the decode
+        // probe then dropped them as leading pictures: three pictures indexed as one.)
+        if entries[leading..].iter().any(|e| !e.timed) && pts.len() > 1 {
+            let base = entries[leading..].iter().filter(|e| e.timed).map(|e| e.pts).min().unwrap_or(0);
+            let period = frame_rate.and_then(|r| r.recip()).map_or(1, |p| crate::time::rescale(1, p, tb).max(1));
+            pts = (0..pts.len() as i64).map(|k| base + k * period).collect();
+            for k in &mut keyframes {
+                k.pts = pts[k.decode_index];
+            }
+            numbering = Numbering::OutputOrder;
+        }
         pts.sort_unstable();
         pts.dedup();
         keyframes.sort_by_key(|k| k.pts);
         Ok(FrameIndex {
             pts,
             keyframes,
-            time_base: Rational::from_ff(time_base).ok_or(crate::Error::Unsupported("zero time base".into()))?,
+            time_base: tb,
             missing_timestamps: missing,
             leading_dropped: leading,
             numbering,
