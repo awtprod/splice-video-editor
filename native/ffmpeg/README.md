@@ -26,20 +26,35 @@ Windows links Rust/MSVC via lib/*.lib and loads bin/*.dll. The archived
 windows-time.patch disables MinGW’s optional winpthreads clock and sleep functions,
 selecting FFmpeg’s built-in timing fallbacks. The build checks the resulting
 DLL imports against the packaged libraries and Windows system runtime.
-Linux requires the system libva, libva-drm and libdrm runtime libraries.
+Linux needs libva2 (libva ≥ 2.9), libva-drm2 and libdrm2 even for software
+decoding. The player finds its private `*-splice.so.N` libraries in
+`$ORIGIN/lib`. Unversioned SDK linker aliases support ffmpeg-sys-next's
+stock `-lavcodec` names. The shipped runtime directory contains only private
+sonames. Give development test commands their own library search path;
+keep the system FFmpeg CLI on its normal runtime path.
+
+The Linux image digest is in action.yml. Its apt sources use the timestamp in
+debian.sources. Windows uses rolling MSYS2 packages; bump toolchain-epoch in
+sources.lock to invalidate cached SDKs after a toolchain change. BUILD-INFO
+records the tool versions and Windows package versions. Each cache restore
+checks the source inputs against the checkout's lock, library licences and
+Windows DLL imports.
 
 ## Change a codec
 
 Edit the appropriate component array in build.sh and add or exercise an
 engine fixture using the codec. Review the enabled components in both SDKs.
+Regenerate tests/fixtures.zip with tests/generate.py and a full FFmpeg CLI.
+Update tests/expected.txt when intentionally changing the runtime registry.
 The only protocol is file. The engine uses no filters. VAAPI provides Intel
 hardware encoding on Linux and Media Foundation provides platform encoding
 on Windows. Vulkan and QSV would require additional SDKs and are omitted.
-Hardware execution depends on the device and driver.
+VAAPI, NVENC, AMF and Media Foundation encoders are compiled in. They have not been run on physical hardware.
 
 Keep FFmpeg shared, autodetection off, and GPL, version3 and nonfree disabled.
 Pin any added dependency in sources.lock, archive its exact input, and add its
 licence to THIRD-PARTY-NOTICES.md and the SDK. The included release signature
-is checked against the pinned FFmpeg release key. Codec patent licensing is
+is checked against the pinned ffmpeg-devel.asc key, fingerprint
+`FCF9 86EA 15E6 E293 A564 4F10 B432 2F04 D676 58D8`. Codec patent licensing is
 separate from the LGPL, including for H.264, HEVC, AAC, AC-3 and ProRes
 decoding as implemented by FFmpeg.

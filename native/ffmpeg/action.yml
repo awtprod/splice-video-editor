@@ -12,7 +12,10 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        docker run --rm -v "$GITHUB_ACTION_PATH:/recipe:ro" -v "$RUNNER_TEMP:/result" debian:bookworm-slim bash -euo pipefail -c '
+        docker run --rm -v "$GITHUB_ACTION_PATH:/recipe:ro" -v "$RUNNER_TEMP:/result" -v /etc/ssl/certs/ca-certificates.crt:/bootstrap-ca.pem:ro debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e bash -euo pipefail -c '
+          cp /recipe/debian.sources /etc/apt/sources.list.d/debian.sources
+          export APT_CONFIG=/tmp/bootstrap-apt.conf
+          echo "Acquire::https::CaInfo \"/bootstrap-ca.pem\"; Acquire::Retries \"3\";" > "$APT_CONFIG"
           apt-get update -q
           apt-get install -y --no-install-recommends build-essential ca-certificates cmake curl gpg gpgv meson nasm ninja-build pkg-config xz-utils
           mkdir /build && cd /build
@@ -39,6 +42,13 @@ runs:
         cd "$RUNNER_TEMP"
         mkdir lgpl
         tar xzf splice-ffmpeg.tar.gz -C lgpl
+        platform=linux
+        if [[ $RUNNER_OS == Windows ]]; then
+          platform=windows
+          bash "$GITHUB_ACTION_PATH/check-imports.sh" lgpl
+        fi
+        awk -v os="$platform" '$1=="all" || $1==os {print $3 "  " $2}' "$GITHUB_ACTION_PATH/sources.lock" > inputs.sha256
+        (cd lgpl/source && sha256sum -c ../../inputs.sha256)
         python "$GITHUB_ACTION_PATH/../ci/check_ffmpeg_licence.py" lgpl
     - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository

@@ -11,7 +11,8 @@ jobs=${JOBS:-$(nproc)}
 export SOURCE_DATE_EPOCH=1704067200 LC_ALL=C TZ=UTC
 mkdir "$out"
 mkdir -p "$src" "$deps/lib" "$deps/include" "$out/notices"
-cp "$here"/{build.sh,sources.lock,README.md,action.yml,THIRD-PARTY-NOTICES.md,windows-time.patch} "$src/"
+cp "$here"/{build.sh,sources.lock,README.md,action.yml,debian.sources,check-imports.sh,THIRD-PARTY-NOTICES.md,windows-time.patch} "$src/"
+cp -r "$here/tests" "$src/"
 cp "$here/THIRD-PARTY-NOTICES.md" "$out/"
 while read -r target name hash url; do
     [[ $target == all || $target == "$platform" ]] || continue
@@ -34,7 +35,7 @@ linux)
     apt-get install -y --no-install-recommends "$src/libva-dev.deb" "$src/libdrm-dev.deb"
     cp /usr/share/doc/libva-dev/copyright "$out/notices/libva.txt"
     cp /usr/share/doc/libdrm-dev/copyright "$out/notices/libdrm.txt"
-    platform_flags+=(--enable-vaapi --enable-libdrm --enable-encoder=h264_vaapi,hevc_vaapi,av1_vaapi)
+    platform_flags+=(--build-suffix=-splice --enable-vaapi --enable-libdrm --enable-encoder=h264_vaapi,hevc_vaapi,av1_vaapi)
     backends=(vaapi nvdec)
     ;;
 windows)
@@ -42,6 +43,7 @@ windows)
     prefix=$(cygpath -m "$deps")
     tar xf "$src/amf.pkg.tar.zst"
     cp -r ucrt64/include/AMF "$deps/include/"
+    cp -r "$MINGW_PREFIX/share/licenses/crt" "$out/notices/mingw-w64-crt"
     cp ucrt64/share/licenses/amf-headers/LICENSE "$out/notices/amf.txt"
     platform_flags+=(--enable-w32threads --disable-pthreads --enable-d3d11va --enable-d3d12va --enable-dxva2 --enable-amf --enable-mediafoundation
         --enable-encoder=h264_amf,hevc_amf,av1_amf,h264_mf,hevc_mf,av1_mf)
@@ -69,12 +71,12 @@ pcm() {
 flags=(--prefix=/splice --enable-shared --disable-static --disable-programs --disable-doc --disable-debug
     --disable-autodetect --disable-network --disable-avdevice --disable-avfilter --disable-everything
     --enable-swscale --enable-swresample --enable-protocol=file
-    --enable-demuxer=mov,mxf,mpegts,mpegps,matroska,avi,wav,aiff,flac,mp3,aac,ogg,image2,yuv4mpegpipe,image_png_pipe,image_jpeg_pipe,image_tiff_pipe,image_dpx_pipe,image_exr_pipe
-    --enable-bsf=extract_extradata
-    --enable-parser=h264,hevc,av1,vp9,mpegvideo,mjpeg,png,dpx,prores,prores_raw,ffv1,dnxhd,aac,aac_latm,ac3,mpegaudio,flac,opus
-    --enable-decoder="prores,prores_raw,dnxhd,h264,hevc,av1,libdav1d,vp9,mpeg2video,mjpeg,png,tiff,exr,dpx,rawvideo,ffv1,aac,aac_latm,mp3,mp3float,flac,alac,ac3,eac3,opus,$(pcm decoder)"
-    --enable-encoder="prores_ks,dnxhd,png,tiff,dpx,exr,aac,h264_nvenc,hevc_nvenc,av1_nvenc,$(pcm encoder)"
-    --enable-muxer=mov,mp4,mxf,wav,image2 --enable-zlib --enable-libdav1d --enable-ffnvcodec --enable-nvdec --enable-nvenc
+    --enable-demuxer=mov,mxf,mpegts,mpegps,matroska,avi,wav,aiff,flac,mp3,aac,ogg,image2,yuv4mpegpipe,image_png_pipe,image_jpeg_pipe,image_tiff_pipe,image_dpx_pipe,image_exr_pipe,mpegvideo,h264,hevc,m4v,dv,srt,webvtt,w64,caf
+    --enable-bsf=extract_extradata,h264_mp4toannexb,hevc_mp4toannexb
+    --enable-parser=h264,hevc,av1,vp9,mpegvideo,mjpeg,png,dpx,prores,prores_raw,ffv1,dnxhd,aac,aac_latm,ac3,mpegaudio,flac,opus,mpeg4video,vp8,vorbis,jpeg2000
+    --enable-decoder="prores,prores_raw,dnxhd,h264,hevc,av1,libdav1d,vp9,mpeg2video,mjpeg,png,tiff,exr,dpx,rawvideo,ffv1,aac,aac_latm,mp3,mp3float,flac,alac,ac3,eac3,opus,mp2,mp2float,dvvideo,v210,r210,v410,cfhd,qtrle,jpeg2000,mpeg4,vp8,vorbis,mov_text,subrip,webvtt,ccaption,$(pcm decoder)"
+    --enable-encoder="prores_ks,dnxhd,png,tiff,dpx,exr,aac,v210,qtrle,h264_nvenc,hevc_nvenc,av1_nvenc,$(pcm encoder)"
+    --enable-muxer=mov,mp4,mxf,wav,image2,mxf_opatom,matroska,aiff --enable-zlib --enable-libdav1d --enable-ffnvcodec --enable-nvdec --enable-nvenc
     --pkg-config-flags=--static --extra-cflags="-I$prefix/include" --extra-ldflags="-L$prefix/lib")
 for backend in "${backends[@]}"; do
     flags+=("--enable-hwaccel=h264_$backend,hevc_$backend,av1_$backend,vp9_$backend,mpeg2_$backend")
@@ -87,24 +89,28 @@ cp -a "$work/stage/splice/"{include,lib} "$out/"
 if [[ $platform == windows ]]; then
     cp -a "$work/stage/splice/bin" "$out/"
     mv "$out"/bin/*.lib "$out/lib/"
-    # A runner can load extra DLLs from MinGW on PATH that a player installation lacks.
-    objdump -p "$out"/bin/*.dll | awk '/DLL Name:/ {print tolower($3)}' | tr -d '\r' | sort -u > "$out/windows-imports.txt"
-    test -s "$out/windows-imports.txt"
-    while read -r dll; do
-        case "$dll" in
-            api-ms-win-*.dll|kernel32.dll|ole32.dll|user32.dll|bcrypt.dll) continue ;;
-        esac
-        [[ -f "$out/bin/$dll" ]] || { echo "Unpackaged Windows import: $dll" >&2; exit 1; }
-    done < "$out/windows-imports.txt"
+    "$here/check-imports.sh" "$out" > "$out/windows-imports.txt"
     export PATH="$out/bin:$PATH"
 else
+    # ffmpeg-sys-next's FFMPEG_DIR path links -lavcodec etc. Only the linker
+    # needs these aliases. DT_NEEDED records the private sonames from the ELFs.
+    for so in "$out"/lib/*-splice.so; do
+        ln -s "$(basename "$so")" "${so%-splice.so}.so"
+    done
     export LD_LIBRARY_PATH="$out/lib"
 fi
+for pc in "$out"/lib/pkgconfig/*.pc; do
+    sed -i -e 's|^prefix=.*|prefix=${pcfiledir}/../..|' -e 's|^libdir=.*|libdir=${prefix}/lib|' \
+        -e 's|^includedir=.*|includedir=${prefix}/include|' -e '/^Libs.private:/d' "$pc"
+done
+gcc "$here/tests/check.c" -I"$out/include" -L"$out/lib" -lavformat -lavcodec -lavutil -o sdk-test
+python3 "$here/tests/check.py" ./sdk-test "$platform"
 make -j"$jobs" fate-cabac fate-golomb
-cp COPYING.LGPLv2.1 "$out/"
+cp CREDITS LICENSE.md COPYING.LGPLv2.1 "$out/"
 {
     printf './configure'; printf ' %q' "${flags[@]}" "${platform_flags[@]}"; echo
     cat configure-summary "$here/sources.lock"
+    if [[ $platform == windows ]]; then pacman -Q; fi
     gcc --version
     nasm -v
     meson --version

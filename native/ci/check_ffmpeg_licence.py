@@ -27,7 +27,7 @@ import tempfile
 
 LIBS = ("avcodec", "avformat", "avutil", "swscale", "swresample")
 OPTIONAL = ("avfilter", "avdevice", "postproc")
-NAME = re.compile(r"^(?:lib)?(%s)(?:[-.][0-9][0-9.]*)?(?:\.so(?:\.[0-9]+)*|\.dll|\.dylib)$" % "|".join(LIBS + OPTIONAL))
+NAME = re.compile(r"^(?:lib)?(%s)(?:-splice)?(?:[-.][0-9][0-9.]*)?(?:\.so(?:\.[0-9]+)*|\.dll|\.dylib)$" % "|".join(LIBS + OPTIONAL))
 CONFIG = re.compile(rb"--prefix=[^\x00]*")
 
 

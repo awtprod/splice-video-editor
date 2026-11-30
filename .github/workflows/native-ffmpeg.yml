@@ -1,10 +1,10 @@
 name: FFmpeg SDK
 on:
   workflow_dispatch:
-  push:
-    branches: [dev, main]
+  pull_request:
     paths:
       - 'native/ffmpeg/**'
+      - 'native/ci/check_ffmpeg_licence.py'
       - '.github/workflows/native-ffmpeg.yml'
 permissions:
   contents: read

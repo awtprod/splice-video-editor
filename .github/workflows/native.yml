@@ -84,7 +84,6 @@ jobs:
           tar xJf "$dl/$FFMPEG_BUILD-linux64-gpl-8.1.tar.xz" -C "$RUNNER_TEMP/gpl" --strip-components=1
           {
             echo "FFMPEG_DIR=$RUNNER_TEMP/lgpl"
-            echo "LD_LIBRARY_PATH=$RUNNER_TEMP/lgpl/lib"
             echo "SPLICE_TEST_FFMPEG=$RUNNER_TEMP/gpl/bin/ffmpeg"
             echo "SPLICE_TEST_FFPROBE=$RUNNER_TEMP/gpl/bin/ffprobe"
             echo "SPLICE_TEST_TMP=$RUNNER_TEMP/splice-tests"
@@ -119,6 +118,8 @@ jobs:
         working-directory: native
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Test
+        env:
+          LD_LIBRARY_PATH: ${{ runner.temp }}/lgpl/lib
         working-directory: native
         run: cargo test --locked -- --nocapture 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: Leak check (AddressSanitizer + LeakSanitizer on the decode tests)
@@ -126,6 +127,7 @@ jobs:
         env:
           # -Zsanitizer on the pinned stable compiler (RUSTC_BOOTSTRAP) rather than a second,
           # nightly toolchain: the same compiler as the shipped build, nothing else to pin.
+          LD_LIBRARY_PATH: ${{ runner.temp }}/lgpl/lib
           RUSTC_BOOTSTRAP: '1'
           RUSTFLAGS: -Zsanitizer=address
           ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:allocator_may_return_null=1
@@ -150,6 +152,7 @@ jobs:
           media="$RUNNER_TEMP/smoke"; mkdir -p "$media"
           "$SPLICE_TEST_FFMPEG" -nostdin -v error -f lavfi -i testsrc2=s=1920x1080:r=24000/1001:d=2 \
             -f lavfi -i sine=r=48000:d=2 -c:v prores_ks -profile:v 3 -c:a pcm_s24le "$media/clip.mov"
+          ln -s "$FFMPEG_DIR/lib" target/release/lib
           player=target/release/splice-player
           "$player" --info "$media/clip.mov"
           "$player" --headless --frames 0,23,47 --out "$media/headless" "$media/clip.mov"
@@ -166,7 +169,7 @@ jobs:
           cp native/target/release/splice-player "$out/"
           # Only the soname files the binary loads (artifacts turn symlinks into full copies).
           find "$RUNNER_TEMP/lgpl/lib" -regextype posix-extended \
-            -regex '.*/lib(avcodec|avformat|avutil|swresample|swscale)\.so\.[0-9]+' -exec cp -L {} "$out/lib/" \;
+            -regex '.*/lib(avcodec|avformat|avutil|swresample|swscale)-splice\.so\.[0-9]+' -exec cp -L {} "$out/lib/" \;
           ls -l "$out/lib"
           native/ci/package_ffmpeg_notices.sh "$out" "$RUNNER_TEMP/lgpl"
           ldd "$out/splice-player" | grep -E 'avcodec|avformat'

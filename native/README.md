@@ -13,7 +13,7 @@ The start of the Rust rewrite planned in [`docs/native/architecture.md`](../docs
 
 Rust 1.100.1, pinned in `rust-toolchain.toml` (rustup installs it on first use; `cargo +stable` works too while stable is the same release), and FFmpeg 6.1–9.1 development libraries.
 
-- **Linux**: either the distribution's packages (`libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev`, plus `clang libclang-dev pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev`), or set `FFMPEG_DIR` to an LGPL shared build (as CI does) and run with its `lib/` on `LD_LIBRARY_PATH`. The window needs `libxkbcommon-x11` at run time. VAAPI needs `libva` and a driver. Without them the player decodes in software (see "Hardware decode").
+- **Linux**: either the distribution's packages (`libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev`, plus `clang libclang-dev pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev`), or set `FFMPEG_DIR` to an LGPL shared build (as CI does) and give test commands a process-local `LD_LIBRARY_PATH="$FFMPEG_DIR/lib"`. The window needs `libxkbcommon-x11` at run time. The packaged player loads its private libraries from `$ORIGIN/lib`. Even software decoding needs libva2 (libva ≥ 2.9), libva-drm2 and libdrm2. Hardware decoding additionally requires a working driver.
 - **Windows**: set `FFMPEG_DIR` to an LGPL shared build (with `include/`, `lib/*.lib`, `bin/*.dll`) and `LIBCLANG_PATH` to LLVM's `bin`, and put the DLLs on `PATH` or next to the exe.
 
 ```sh
