@@ -70,16 +70,9 @@ The spike builds the same thing in **egui and GPUI**: a timeline of 10,000 clips
 
 Result (2026-11-29): [ui-toolkit-spike.md](ui-toolkit-spike.md) recommends **egui**. GPUI forces a CPU copy of every viewer frame, which more than halved the viewer's frame rate on an integrated GPU; on everything else egui measured equal or better.
 
-## FFmpeg and licensing (*open*)
+## FFmpeg and licensing
 
-Linking FFmpeg changes the licence question that is already open for Splice.
-
-- **Option A (default in this plan):** link an **LGPL** build of FFmpeg's libraries dynamically. That covers all decoding, ProRes, DNxHR, and hardware H.264/HEVC/AV1 encoders. Software x264 and x265, which are GPL, stay in a separate `ffmpeg` program that Splice pipes frames to, as today. Splice's own licence stays the owner's free choice.
-- **Option B:** link a GPL build. Simpler, but Splice must then be released under the GPL.
-
-Option A's obligations: ship the FFmpeg libraries as replaceable files, their source and build configuration, and credit FFmpeg in the application.
-
-Option A is now the decision for the build Splice releases with; see "Decisions and deliberate divergences from the reference" below for the exact FFmpeg build.
+The native player dynamically links Splice’s LGPL-2.1-or-later FFmpeg build. CI packages the replaceable shared libraries with their sources, recipe and notices. The GPL command with x264 and x265 only generates test fixtures. The project licence remains the owner's decision. Codec patent licensing is separate, including for H.264, HEVC, AAC, AC-3 and FFmpeg's ProRes decoder.
 
 ## Decisions and deliberate divergences from the reference
 
@@ -96,8 +89,7 @@ Recorded so that a test that differs from the reference app is read as intended,
 
 ### FFmpeg for releases: Splice's own minimal LGPL v2.1 build (decided 2026-11-29)
 
-- The proof of concept and its CI artifacts use FFmpeg-Builds' LGPL **v3** shared libraries (opencore-amr and aribb24 force `--enable-version3`). The artifacts carry the LGPLv3 and GPLv3 texts, a notice listing the third-party libraries compiled into the DLLs, and the exact source and build-script references (`native/README.md`, "Licences").
-- The release build is Splice's own: FFmpeg configured **without** `--enable-version3`, `--enable-gpl` or `--enable-nonfree` (LGPL-2.1-or-later), with only the decoders, demuxers, encoders, muxers and protocols Splice uses, no network protocols and no autodetection, built in CI with its source archived per release. Proposed configure line: `native/ffmpeg/README.md`. Building it is a separate job.
+The Windows and Linux builds use a checksum-pinned, signed release with autodetection disabled and file-only I/O. See the [build recipe and component policy](../../native/ffmpeg/README.md).
 
 ### Sanitizers on the pinned stable compiler
 

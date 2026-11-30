@@ -6,8 +6,8 @@ go through Splice's code: it reads the library files themselves. Every FFmpeg li
 "lib<name> license: <licence>" and its configure line, so the check is:
 
 * each of the required libraries is present;
-* each one's licence string contains "LGPL";
-* no library contains "--enable-gpl" or "--enable-nonfree" (they only occur in the configure
+* each one's licence string equals "LGPL version 2.1 or later";
+* no library contains "--enable-gpl", "--enable-version3" or "--enable-nonfree" (they only occur in the configure
   line);
 * all libraries carry the same configure line (a mixed set from two builds fails).
 
@@ -27,7 +27,7 @@ import tempfile
 
 LIBS = ("avcodec", "avformat", "avutil", "swscale", "swresample")
 OPTIONAL = ("avfilter", "avdevice", "postproc")
-NAME = re.compile(r"^(?:lib)?(%s)(?:[-.][0-9][0-9.]*)?(?:\.so(?:\.[0-9]+)*|\.dll|\.dylib)$" % "|".join(LIBS + OPTIONAL))
+NAME = re.compile(r"^(?:lib)?(%s)(?:-splice)?(?:[-.][0-9][0-9.]*)?(?:\.so(?:\.[0-9]+)*|\.dll|\.dylib)$" % "|".join(LIBS + OPTIONAL))
 CONFIG = re.compile(rb"--prefix=[^\x00]*")
 
 
@@ -76,12 +76,14 @@ def check(found, required=LIBS):
         licence = m.group(1).decode(errors="replace") if m else None
         if licence is None:
             violations.append(f"{path}: no licence string")
-        elif "LGPL" not in licence:
+        elif licence != "LGPL version 2.1 or later":
             violations.append(f"{path}: licensed {licence!r}")
-        for flag in (b"--enable-gpl", b"--enable-nonfree"):
+        for flag in (b"--enable-gpl", b"--enable-version3", b"--enable-nonfree"):
             if flag in data:
                 violations.append(f"{path}: configured with {flag.decode()}")
         c = CONFIG.search(data)
+        if c is None:
+            violations.append(f"{path}: missing configure line")
         configs[path] = c.group(0) if c else None
         print(f"{lib:12} {licence!r:32} {path}")
     distinct = {c for c in configs.values()}
@@ -96,12 +98,15 @@ def self_test():
         with open(os.path.join(d, f"lib{name}.so.1"), "wb") as f:
             f.write(b"\x00junk\x00lib" + name.encode() + b" license: " + licence + b"\x00" + config + b"\x00")
 
-    lgpl, gpl = b"LGPL version 3 or later", b"GPL version 2 or later"
-    cfg = b"--prefix=/x --enable-version3 --enable-shared"
+    lgpl, gpl = b"LGPL version 2.1 or later", b"GPL version 2 or later"
+    cfg = b"--prefix=/x --enable-shared"
     with tempfile.TemporaryDirectory() as d:
         for n in LIBS:
             lib(d, n, lgpl, cfg)
         assert check(find_libraries([d])) == [], "clean set"
+        lib(d, "avformat", b"LGPL version 3 or later", cfg + b" --enable-version3")
+        v = check(find_libraries([d]))
+        assert any("licensed" in m for m in v) and any("--enable-version3" in m for m in v), v
         lib(d, "avformat", gpl, b"--prefix=/usr --enable-gpl --enable-shared")
         v = check(find_libraries([d]))
         assert any("licensed" in m for m in v) and any("--enable-gpl" in m for m in v), v
