@@ -8,7 +8,9 @@
 //! * [`VideoFrame`] is one type for pictures in system memory (the decoder's reference-counted
 //!   buffers, never copied) and hardware surfaces, with their [`PixelLayout`] and [`ColorInfo`]
 //!   so the renderer can convert them without guessing.
-//! * [`AudioDecoder`] decodes to interleaved f32, placed on the same timeline by sample index.
+//! * [`AudioDecoder`] decodes to interleaved f32, placed on the same timeline by sample index;
+//!   [`AudioReader`] reads it as a continuous signal at the output device's rate (exact
+//!   pass-through at the source rate, `rubato` otherwise), honouring each stream's start time.
 //! * Time is exact: [`Timestamp`]s in the stream time base and [`Rational`] seconds, never `f64`.
 //! * Inputs are local regular files read through the `file` protocol only, with a deadline on
 //!   every blocking FFmpeg call ([`InputOptions`]).
@@ -24,6 +26,7 @@
 //!   from the index, not from a counter). Players log it and keep going.
 
 pub mod audio;
+pub mod audio_reader;
 pub mod color;
 mod ffi;
 pub mod frame;
@@ -33,6 +36,7 @@ pub mod time;
 pub mod video;
 
 pub use audio::{AudioDecoder, AudioInfo};
+pub use audio_reader::AudioReader;
 pub use color::{ChromaLocation, ColorInfo, ColorOverride, Matrix, Primaries, Range, Transfer};
 #[cfg(target_os = "linux")]
 pub use ffi::{DmabufFrame, DmabufPlane};
