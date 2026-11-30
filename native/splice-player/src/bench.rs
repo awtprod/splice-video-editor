@@ -94,7 +94,18 @@ impl Engine {
         comp.settings.linearize = Linearize::Display;
         let target = Compositor::target(&gpu, OUT_W, OUT_H)?;
         let present = Presenter::offscreen(&gpu, OUT_W, OUT_H)?;
-        Ok(Engine { gpu, pool, cache, up: Uploader::new(), comp, present, target, buffers: HashSet::new(), upload_failures: 0, upload_error: None })
+        Ok(Engine {
+            gpu,
+            pool,
+            cache,
+            up: Uploader::new(),
+            comp,
+            present,
+            target,
+            buffers: HashSet::new(),
+            upload_failures: 0,
+            upload_error: None,
+        })
     }
 
     fn stream(

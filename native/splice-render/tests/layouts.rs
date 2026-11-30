@@ -55,8 +55,8 @@ fn case(format: ff::format::Pixel, seed: u64) -> Case {
     // them: Y, Cb, Cr, A / R, G, B, A / Y, A.
     let mut values: Vec<Vec<u32>> = Vec::new();
     let mut sizes = Vec::new();
-    for c in 0..n {
-        let d = desc.comp[c].depth as u32;
+    for (c, comp) in desc.comp[..n].iter().enumerate() {
+        let d = comp.depth as u32;
         let max = ((1u64 << d) - 1) as u32;
         let chroma = yuv && (c == 1 || c == 2);
         let (w, h) = if chroma { (W.div_ceil(1 << cw_log), H.div_ceil(1 << ch_log)) } else { (W, H) };
