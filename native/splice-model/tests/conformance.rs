@@ -283,6 +283,37 @@ struct Tally {
     noise: usize,
 }
 
+/// `trimEdge` clamps the moved edge to the source's first or last moment. When that moment is
+/// off the frame grid, the reference snaps the new length to the nearest frame, which can put
+/// the clip up to half a frame past its source (and then into the next clip, which it refuses
+/// as an overlap); splice-model keeps the last whole frame inside the source. This is true of a
+/// record exactly when the clamp hit an off-grid limit that snapping rounds outwards.
+fn trim_rounds_past_source(before: &Project, args: &Value) -> bool {
+    use splice_model::edit::{is_still, media_duration_of};
+    let Some(clip) = args["id"].as_str().and_then(|id| before.clip(id)) else { return false };
+    if is_still(before, clip) || clip.ramp().is_some() {
+        return false;
+    }
+    let rate = before.frame_rate;
+    let at = seconds(before, &args["at"]);
+    let boundary = rate.snap(at);
+    let speed = clip.speed();
+    let end_edge = args["edge"].as_str() == Some("end");
+    let source_end = media_duration_of(before, clip);
+    let limit = match (end_edge, clip.is_reverse(), source_end) {
+        (true, false, Some(e)) => Some(clip.start + (e - clip.source_in).div_f64(speed)),
+        (true, true, _) => Some(clip.end() + clip.source_in.div_f64(speed)),
+        (false, false, _) => Some(clip.start - clip.source_in.div_f64(speed)),
+        (false, true, Some(e)) => Some(clip.start - (e - clip.source_in - clip.duration.mul_f64(speed)).div_f64(speed)),
+        _ => None,
+    };
+    let Some(limit) = limit else { return false };
+    if rate.is_on_grid(limit) || (!end_edge && limit <= Time::ZERO) {
+        return false;
+    }
+    if end_edge { boundary > limit && rate.snap(limit) > limit } else { boundary < limit && rate.snap(limit) < limit }
+}
+
 /// `setClipSpeed` keeps the source span to the nearest timeline frame: `round(frames × old /
 /// new)`. When that is exactly half a frame (63 frames at 2×: 31.5), the reference rounds its
 /// float, whose noise (2.5199999999999996 s for 63 frames) decides the frame either way;
@@ -310,6 +341,7 @@ fn reference_traces_replay_identically() {
     let mut failures: Vec<String> = Vec::new();
     let mut divergences_seen: HashSet<&str> = HashSet::new();
     let mut ties = 0;
+    let mut past_source = 0;
     for path in &paths {
         let mut reference: Option<Value> = None;
         let mut session: Option<Editor> = None;
@@ -366,6 +398,10 @@ fn reference_traces_replay_identically() {
                             }
                         }
                     }
+                    Ok(_) if op == "trimEdge" && trim_rounds_past_source(&before, args) => {
+                        t.divergent += 1;
+                        past_source += 1;
+                    }
                     Ok(changed) => {
                         ok = false;
                         failures.push(format!(
@@ -399,7 +435,10 @@ fn reference_traces_replay_identically() {
                         known.extend(collect_ids(&before_value, "markers"));
                         let mut diffs = Vec::new();
                         differ(&canonical(ours, &known), &canonical(theirs, &known), "", &mut diffs);
-                        if !diffs.is_empty() && op == "setClipSpeed" && half_frame_tie(&before, args) {
+                        if !diffs.is_empty() && op == "trimEdge" && trim_rounds_past_source(&before, args) {
+                            t.divergent += 1;
+                            past_source += 1;
+                        } else if !diffs.is_empty() && op == "setClipSpeed" && half_frame_tie(&before, args) {
                             // KNOWN_SPEED_TIE: see below.
                             t.divergent += 1;
                             ties += 1;
@@ -414,6 +453,10 @@ fn reference_traces_replay_identically() {
                         // 13.56 s): after migration nothing changed, which is what splice-model says.
                         t.noise += 1;
                     }
+                    Ok(_) if op == "trimEdge" && trim_rounds_past_source(&before, args) => {
+                        t.divergent += 1;
+                        past_source += 1;
+                    }
                     Ok(false) => {
                         ok = false;
                         failures.push(format!("{where_}: reference accepted, splice-model made no change"));
@@ -424,18 +467,11 @@ fn reference_traces_replay_identically() {
                     }
                 }
                 // Continue from the reference's state (its ids), keeping splice-model's undo steps.
-                if let Ok(true) = result {
-                    editor.replace_current(migrate(&after_value));
-                }
+                editor.replace_current(migrate(&after_value));
                 reference = Some(after_value);
             }
             if ok {
                 t.passed += 1;
-            }
-            if !ok && !matches!(result, Ok(true)) && outcome.get("accepted").is_some() {
-                // Keep replaying from the reference's state.
-                let after_value = reference.clone().expect("set");
-                editor.replace_current(migrate(&after_value));
             }
         }
     }
@@ -455,6 +491,7 @@ fn reference_traces_replay_identically() {
     }
     println!("| **all** | {} | | | | {} | | {} |\n", total.records, total.passed, total.divergent);
     println!("half-frame speed ties (setClipSpeed): {ties}");
+    println!("trims the reference rounds past the source (trimEdge): {past_source}");
     for d in KNOWN_DIVERGENCES {
         assert!(divergences_seen.contains(d.0), "known divergence {} no longer occurs: remove it", d.0);
     }

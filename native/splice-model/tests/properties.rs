@@ -172,23 +172,58 @@ fn apply(e: &mut Editor, s: &Step) -> bool {
     matches!(result, Ok(true))
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig { cases: 48, ..ProptestConfig::default() })]
-    #[test]
-    fn invariants_hold_after_any_operations(start in 0usize..1000, steps in proptest::collection::vec(step(), 1..40)) {
-        let projects = start_projects();
-        let project = projects[start % projects.len()].clone();
-        prop_assert!(check(&project).is_ok(), "start: {:?}", check(&project));
-        let mut editor = Editor::new(project);
-        for s in &steps {
-            if !apply(&mut editor, s) {
-                continue;
-            }
-            let now = editor.project().clone();
-            prop_assert!(check(&now).is_ok(), "after {:?}: {:?}", s, check(&now));
-            prop_assert!(editor.undo());
-            prop_assert!(editor.redo());
-            prop_assert!(std::sync::Arc::ptr_eq(editor.project(), &now), "undo then redo returns the identical state");
+/// Run one sequence; `Err` describes the first broken invariant.
+fn run_sequence(start: usize, steps: &[Step]) -> Result<(), String> {
+    let projects = start_projects();
+    let project = projects[start % projects.len()].clone();
+    check(&project).map_err(|e| format!("start: {e}"))?;
+    let mut editor = Editor::new(project);
+    for (n, s) in steps.iter().enumerate() {
+        if !apply(&mut editor, s) {
+            continue;
+        }
+        let now = editor.project().clone();
+        check(&now).map_err(|e| format!("after step {n} {s:?}: {e}"))?;
+        if !(editor.undo() && editor.redo() && std::sync::Arc::ptr_eq(editor.project(), &now)) {
+            return Err(format!("after step {n} {s:?}: undo then redo did not return the identical state"));
+        }
+    }
+    Ok(())
+}
+
+/// The fixed run every platform makes: the same seed, the same cases, no failure files (the
+/// cases that once failed are pinned in `regressions` below instead). `SPLICE_PROPTEST_CASES`
+/// and `SPLICE_PROPTEST_SEED` make a larger or different run.
+#[test]
+fn invariants_hold_after_any_operations() {
+    use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+    let cases = std::env::var("SPLICE_PROPTEST_CASES").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+    let seed: u64 = std::env::var("SPLICE_PROPTEST_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or(20_261_130);
+    let config = Config { cases, failure_persistence: None, ..Config::default() };
+    let mut bytes = [0u8; 32];
+    bytes[..8].copy_from_slice(&seed.to_le_bytes());
+    let mut runner = TestRunner::new_with_rng(config, TestRng::from_seed(RngAlgorithm::ChaCha, &bytes));
+    let strategy = (0usize..1000, proptest::collection::vec(step(), 1..40));
+    let result = runner.run(&strategy, |(start, steps)| {
+        run_sequence(start, &steps).map_err(proptest::test_runner::TestCaseError::fail)
+    });
+    if let Err(error) = result {
+        panic!("seed {seed}: {error}");
+    }
+}
+
+/// Sequences that once broke an invariant, pinned so every platform runs them.
+#[test]
+fn regressions() {
+    // Seed 2 (and CI's random run): two inserts of a whole 20 s source at 29.97, then a one-frame
+    // ripple trim of the end. The trim clamped to the source's end, 20 s, which is off the frame
+    // grid, and snapping rounded the length up: the clip read 0.02 s past its source.
+    let step = |kind, pick, other, frames, flag| Step { kind, pick, other, frames, flag };
+    let cases: Vec<(usize, Vec<Step>)> =
+        vec![(69, vec![step(16, 748, 140, 0, true), step(16, 771, 349, 0, true), step(4, 661, 0, 4, false)])];
+    for (start, steps) in cases {
+        if let Err(error) = run_sequence(start, &steps) {
+            panic!("regression ({start}, {steps:?}): {error}");
         }
     }
 }

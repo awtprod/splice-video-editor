@@ -1195,6 +1195,12 @@ pub fn trim_edge(p: &Project, id: &str, edge: Edge, at: Time, ripple: bool, ctx:
     let new_start =
         if edge == Edge::Start { boundary.clamp_to(earliest.max(Time::ZERO), old_end - f) } else { old_start };
     let new_end = if edge == Edge::End { boundary.clamp_to(old_start + f, latest) } else { old_end };
+    // A trim clamped to the source's first or last moment (off the frame grid) keeps the frame
+    // inside the source. The reference snaps the new length to the nearest frame instead, which
+    // can read up to half a frame past the source (KNOWN_DIVERGENCES in tests/conformance.rs).
+    let rate = p.frame_rate;
+    let new_start = if rate.is_on_grid(new_start) { new_start } else { rate.frames(rate.frame_ceil(new_start)) };
+    let new_end = if rate.is_on_grid(new_end) { new_end } else { rate.frames(rate.frame_floor(new_end)) };
     let shift = if edge == Edge::Start { new_start - old_start } else { new_end - old_end };
     if shift == Time::ZERO {
         return Ok(None);
