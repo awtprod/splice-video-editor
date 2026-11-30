@@ -230,9 +230,10 @@ fn invariants_hold_after_any_operations() {
 /// Sequences that once broke an invariant, pinned so every platform runs them.
 #[test]
 fn regressions() {
-    // Seed 2 (and CI's random run): two inserts of a whole 20 s source at 29.97, then a one-frame
-    // ripple trim of the end. The trim clamped to the source's end, 20 s, which is off the frame
-    // grid, and snapping rounded the length up: the clip read 0.02 s past its source.
+    // Seed 2 (and CI's random run), on the corpus of the time: two inserts of a whole 20 s source
+    // at 29.97, then a one-frame ripple trim of the end; the trim rounded the length up past the
+    // source. The start projects come from the traces, so tests/boundaries.rs keeps a
+    // self-contained copy of the case (a_trim_stopped_by_the_source_stays_inside_it).
     let step = |kind, pick, other, frames, flag| Step { kind, pick, other, frames, flag };
     let cases: Vec<(usize, Vec<Step>)> =
         vec![(69, vec![step(16, 748, 140, 0, true), step(16, 771, 349, 0, true), step(4, 661, 0, 4, false)])];

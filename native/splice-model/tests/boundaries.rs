@@ -1,0 +1,170 @@
+//! The reference's limits, exactly at and one past each boundary: track numbers, marker counts,
+//! the 1 ms overlap tolerance, the link-alignment tolerance and the undo history length.
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use splice_model::edit::commit;
+use splice_model::edit::ops::{self, Ctx};
+use splice_model::edit::session::{Editor, HISTORY_LIMIT};
+use splice_model::migrate::{ImportOptions, import_reference};
+use splice_model::{Code, Project, Time, validate};
+
+fn base() -> Value {
+    json!({"name": "B", "width": 1920, "height": 1080, "fps": 25,
+    "media": [{"id": "m", "name": "M", "src": "m.mp4", "type": "video", "duration": 60, "audioChannels": 2}],
+    "clips": [
+        {"id": "v", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 1, "linkGroup": "g"},
+        {"id": "a", "mediaId": "m", "type": "audio", "track": -1, "start": 0, "duration": 1, "in": 1, "linkGroup": "g"},
+        {"id": "b", "mediaId": "m", "type": "audio", "track": -2, "start": 1, "duration": 1, "in": 5},
+        {"id": "c", "mediaId": "m", "type": "audio", "track": -2, "start": 0, "duration": 1, "in": 9}
+    ]})
+}
+
+fn open(v: &Value) -> Project {
+    import_reference(v, ImportOptions::default()).expect("valid").project
+}
+
+fn ctx() -> Ctx<'static> {
+    Ctx { time: Time::ZERO, selected: None, linking: true, block: None }
+}
+
+#[test]
+fn mixer_tracks_stop_at_64() {
+    for (key, ok) in [("64", true), ("-64", true), ("65", false), ("-65", false), ("0", false)] {
+        let mut v = base();
+        v["trackMix"] = json!({key: {"gain": 100}});
+        assert_eq!(validate::project(&v).is_ok(), ok, "trackMix {key}");
+    }
+}
+
+#[test]
+fn marker_counts_stop_at_10000_and_1000() {
+    let markers =
+        |n: usize| Value::Array((0..n).map(|i| json!({"name": "m", "time": i as f64 / 25.0 % 3600.0})).collect());
+    let mut v = base();
+    v["markers"] = markers(10_000);
+    assert!(validate::project(&v).is_ok());
+    v["markers"] = markers(10_001);
+    assert_eq!(validate::project(&v).unwrap_err().code, Code::InvalidMarkers);
+    let mut v = base();
+    v["clips"][0]["markers"] = markers(1_000);
+    assert!(validate::project(&v).is_ok());
+    v["clips"][0]["markers"] = markers(1_001);
+    assert_eq!(validate::project(&v).unwrap_err().code, Code::InvalidClipMarkers);
+}
+
+/// A clip moved to overlap its neighbour by exactly 1 ms is allowed (the reference's tolerance);
+/// one tick more is an overlap.
+#[test]
+fn the_overlap_tolerance_is_one_millisecond() {
+    let before = open(&base());
+    let place = |start: Time| {
+        let mut after = before.clone();
+        let i = after.clips.position("c").expect("c");
+        after.clips.make_mut(i).start = start;
+        after.clips.make_mut(i).duration = Time::from_secs(1);
+        commit(&before, after, ctx())
+    };
+    // c ends where b starts (1 s); move c later so its end overlaps b's start.
+    let exactly = place(Time::MILLISECOND);
+    assert!(matches!(exactly, Ok(Some(_))), "{exactly:?}");
+    let over = place(Time::MILLISECOND + Time::TICK).unwrap_err();
+    assert_eq!(over.code, Code::Overlap);
+}
+
+/// Linked picture and sound may drift by 1 ms between edits (the reference's tolerance), not more.
+#[test]
+fn linked_clips_stay_within_one_millisecond() {
+    let before = open(&base());
+    let nudge_sound = |by: Time| {
+        let mut after = before.clone();
+        let i = after.clips.position("a").expect("a");
+        let start = after.clips[i].start;
+        after.clips.make_mut(i).start = start + by;
+        commit(&before, after, ctx())
+    };
+    assert!(matches!(nudge_sound(Time::from_micros_approx(500)), Ok(Some(_))));
+    assert!(matches!(nudge_sound(Time::MILLISECOND), Ok(Some(_))));
+    let drift = nudge_sound(Time::from_micros_approx(1_500)).unwrap_err();
+    assert_eq!(drift.code, Code::LinkedAligned);
+}
+
+#[test]
+fn undo_keeps_fifty_steps() {
+    assert_eq!(HISTORY_LIMIT, 50);
+    let mut editor = Editor::new(open(&base()));
+    for frame in 1..=60 {
+        let at = Time::from_ratio(frame, 25).expect("frame");
+        assert!(editor.apply(|p, c, _| ops::set_mark(p, splice_model::edit::Edge::Start, Some(at), c)).unwrap());
+    }
+    assert_eq!(editor.undo_depth(), 50);
+    let top = editor.project().clone();
+    let mut undone = 0;
+    while editor.undo() {
+        undone += 1;
+    }
+    assert_eq!(undone, 50);
+    while editor.redo() {}
+    assert!(Arc::ptr_eq(editor.project(), &top));
+}
+
+/// The same tolerance seen from the other clip: moving the later clip back over the earlier one
+/// by exactly 1 ms is allowed, by one tick more it is not.
+#[test]
+fn the_overlap_tolerance_holds_from_either_side() {
+    let before = open(&base());
+    let place = |start: Time| {
+        let mut after = before.clone();
+        let i = after.clips.position("b").expect("b");
+        after.clips.make_mut(i).start = start;
+        commit(&before, after, ctx())
+    };
+    assert!(matches!(place(Time::from_secs(1) - Time::MILLISECOND), Ok(Some(_))));
+    assert_eq!(place(Time::from_secs(1) - Time::MILLISECOND - Time::TICK).unwrap_err().code, Code::Overlap);
+}
+
+/// A trim stopped by the end of a source that is not a whole number of frames (599.6 frames at
+/// 29.97) keeps the clip inside the source; the reference rounds the length up to 600 frames and
+/// reads 0.4 frame past the file.
+#[test]
+fn a_trim_stopped_by_the_source_stays_inside_it() {
+    let v = json!({"name": "T", "width": 1920, "height": 1080, "fps": 30000.0 / 1001.0,
+        "media": [{"id": "m", "name": "M", "src": "m.mp4", "type": "video", "duration": 599.6 * 1001.0 / 30000.0}],
+        "clips": [{"id": "v", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 599.0 * 1001.0 / 30000.0, "in": 0}]});
+    let p = open(&v);
+    let rate = p.frame_rate;
+    let clip = p.clip("v").expect("v").clone();
+    let source_end = p.media[0].duration;
+    let after =
+        ops::trim_edge(&p, "v", splice_model::edit::Edge::End, clip.end() + rate.frame(), false, ctx()).unwrap();
+    let kept = after.as_ref().and_then(|a| a.clip("v").map(|c| c.end())).unwrap_or(clip.end());
+    assert!(kept <= source_end, "the trim reads past the source: {kept} > {source_end}");
+    // Dragging out never shortens, and no drag never moves the edge.
+    assert!(kept >= clip.end());
+    assert_eq!(ops::trim_edge(&p, "v", splice_model::edit::Edge::End, clip.end(), false, ctx()).unwrap(), None);
+    // The reference's rounding would read past it.
+    let reference = ops::with_reference_rounding(|| {
+        ops::trim_edge(&p, "v", splice_model::edit::Edge::End, clip.end() + rate.frame(), false, ctx())
+    })
+    .unwrap()
+    .expect("the reference trims");
+    assert!(reference.clip("v").expect("v").end() > source_end);
+}
+
+/// `setClipSpeed`'s 10 ms allowance, in both modes: 249 frames at 2× is 124.5 frames, which
+/// rounds to 125 and would read 20 ms past a source that has 9.98 s after the clip's In. The
+/// reference allows 10 ms and so takes 124 frames, as splice-model (which allows nothing) does.
+#[test]
+fn a_speed_change_keeps_within_the_source() {
+    let v = json!({"name": "S", "width": 1920, "height": 1080, "fps": 25,
+        "media": [{"id": "m", "name": "M", "src": "m.mp4", "type": "video", "duration": 10}],
+        "clips": [{"id": "v", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 9.96, "in": 0.02}]});
+    let p = open(&v);
+    let frames = |p: &Project| p.frame_rate.frame_round(p.clip("v").expect("v").duration);
+    let ours = ops::set_clip_speed(&p, "v", 2.0, ctx()).unwrap().expect("changed");
+    assert_eq!(frames(&ours), 124);
+    let reference =
+        ops::with_reference_rounding(|| ops::set_clip_speed(&p, "v", 2.0, ctx())).unwrap().expect("changed");
+    assert_eq!(frames(&reference), 124, "the reference's 10 ms allowance");
+}
