@@ -24,7 +24,7 @@ use std::sync::Arc;
 use super::{curves, requested_transition_length, transition_before};
 use crate::error::{Code, Result, fail};
 use crate::ids::ClipId;
-use crate::schema::{Clip, ClipKind, Lane, Project, Transition};
+use crate::schema::{Clip, ClipKind, Lane, Project, TrackRef, Transition};
 use crate::time::Time;
 
 /// `.001` s, the reference's overlap tolerance.
@@ -196,7 +196,7 @@ pub fn commit(before: &Project, mut after: Project, ctx: super::ops::Ctx) -> Res
 }
 
 fn locked_refusal<T>(clip: &Clip) -> Result<T> {
-    fail(Code::TrackLocked, format!("Unlock {} track {} before editing.", clip.kind.as_str(), clip.track.abs()))
+    fail(Code::TrackLocked, format!("Unlock {} track {} before editing.", clip.kind.as_str(), clip.track.index()))
 }
 
 /// `assertLockedTracksUnchanged` (its delta form).
@@ -347,7 +347,7 @@ fn no_new_overlaps(after: &Project, delta: &Delta) -> Result<()> {
         return Ok(());
     }
     let lane_key = |c: &Clip| (c.kind == ClipKind::Audio, c.track);
-    let touched: HashSet<(bool, i32), Fast> = delta.changed.iter().map(|c| lane_key(c)).collect();
+    let touched: HashSet<(bool, TrackRef), Fast> = delta.changed.iter().map(|c| lane_key(c)).collect();
     let touched_lanes: HashSet<Lane, Fast> = delta.changed.iter().map(|c| c.lane()).collect();
     let changed_ids: HashSet<&str, Fast> = delta.changed.iter().map(|c| c.id.as_str()).collect();
     let prior_of = |c: &Arc<Clip>| -> Option<Arc<Clip>> {
@@ -371,7 +371,11 @@ fn no_new_overlaps(after: &Project, delta: &Delta) -> Result<()> {
             let moved = if unchanged(later, prior.as_ref()) { earlier } else { later };
             return fail(
                 Code::Overlap,
-                format!("Move blocked: {} track {} already has a clip there.", moved.kind.as_str(), moved.track.abs()),
+                format!(
+                    "Move blocked: {} track {} already has a clip there.",
+                    moved.kind.as_str(),
+                    moved.track.index()
+                ),
             );
         }
         Ok(())
@@ -400,7 +404,7 @@ fn no_new_overlaps(after: &Project, delta: &Delta) -> Result<()> {
         }
         return Ok(());
     }
-    type LaneClips<'a> = Vec<((bool, i32), Vec<&'a Arc<Clip>>)>;
+    type LaneClips<'a> = Vec<((bool, TrackRef), Vec<&'a Arc<Clip>>)>;
     let mut lanes: LaneClips = Vec::new();
     for (_, clip, summary) in after.clips.entries() {
         if !touched_lanes.contains(&summary.lane) {
@@ -454,7 +458,7 @@ fn shortages(p: &Project, lanes: &HashSet<Lane, Fast>) -> HashMap<ClipId, Shorta
     }
     let media_of = |c: &Clip| c.media_id.as_deref().and_then(|id| p.media_by_id(id)).map(|m| m.as_ref());
     let boundary = |c: &Clip, at: Time| (c.kind.as_str().to_owned(), c.track, p.frame_rate.frame_round(at));
-    let mut ends: HashMap<(String, i32, i64), &Arc<Clip>> = HashMap::new();
+    let mut ends: HashMap<(String, TrackRef, i64), &Arc<Clip>> = HashMap::new();
     for c in on_lanes.iter().copied() {
         if c.kind != ClipKind::Title && media_of(c).is_none_or(|m| m.native_generator != Some(DIP_GENERATOR)) {
             ends.insert(boundary(c, c.end()), c);

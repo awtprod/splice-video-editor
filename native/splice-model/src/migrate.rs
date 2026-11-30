@@ -502,7 +502,8 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
         native_time_remap: f.raw("nativeTimeRemap"),
         id: id.into(),
         kind,
-        track: track_value as i32,
+        // `check_track` above refused anything outside 1..64 (picture) or -1..-64 (sound).
+        track: TrackRef::from_signed(track_value as i64).expect("a track 1-64: checked above"),
         start,
         duration,
         source_in,
@@ -924,7 +925,7 @@ fn clip_value(c: &Clip, project: &Project) -> Value {
     o.put("id", Value::String(c.id.to_string()));
     o.opt("mediaId", &c.media_id);
     o.put("type", Value::String(c.kind.as_str().to_owned()));
-    o.put("track", Value::from(c.track));
+    o.put("track", Value::from(c.track.signed()));
     o.timeline("start", Some(c.start));
     o.timeline("duration", Some(c.duration));
     o.source("in", Some(c.source_in));
@@ -1192,7 +1193,7 @@ pub fn validate_native(project: &Project) -> Result<()> {
     crate::validate::project(&export_reference(project))?;
     let rate = project.frame_rate;
     for clip in &project.clips {
-        check_track(&clip.id, &clip.kind, clip.track as f64)?;
+        check_track(&clip.id, &clip.kind, f64::from(clip.track.signed()))?;
         if clip.kind != ClipKind::Audio && !(rate.is_on_grid(clip.start) && rate.is_on_grid(clip.duration)) {
             return Err(ModelError::new(
                 Code::OffGrid,
@@ -1215,8 +1216,8 @@ pub fn validate_native(project: &Project) -> Result<()> {
                         "Clips {} and {} overlap on {} track {}.",
                         pair[0].id,
                         pair[1].id,
-                        if lane.audio { "audio" } else { "video" },
-                        lane.track.abs()
+                        if lane.is_audio() { "audio" } else { "video" },
+                        lane.index()
                     ),
                 )
                 .at_clip(&pair[1].id));
@@ -1251,6 +1252,17 @@ pub fn open_native(text: &str) -> Result<Project> {
         upgrade_step(&mut value, from)?;
     }
     value["schemaVersion"] = Value::from(SCHEMA_VERSION);
+    // A track that does not exist cannot be read into a `TrackRef`; say which clip has it.
+    for (i, c) in value.get("clips").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        let (Some(track), Ok(kind)) = (
+            c.get("track").and_then(Value::as_f64),
+            serde_json::from_value::<ClipKind>(c.get("type").cloned().unwrap_or_default()),
+        ) else {
+            continue;
+        };
+        let id = c.get("id").and_then(Value::as_str).map_or_else(|| i.to_string(), str::to_owned);
+        check_track(&id, &kind, track)?;
+    }
     let project: Project =
         serde_json::from_value(value).map_err(|e| ModelError::new(Code::Unreadable, e.to_string()))?;
     validate_native(&project)?;

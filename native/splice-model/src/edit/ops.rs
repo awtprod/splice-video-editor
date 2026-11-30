@@ -94,11 +94,19 @@ fn snap(p: &Project, t: Time) -> Time {
 fn frame(p: &Project) -> Time {
     p.frame_rate.frame()
 }
-fn locked_message(kind: &ClipKind, track: i32) -> String {
-    format!("Unlock {} track {} before editing.", kind.as_str(), track.abs())
+/// Video track 1.
+fn first_video() -> TrackRef {
+    TrackRef::video(1).expect("track 1 exists")
+}
+/// Audio track 1.
+fn first_audio() -> TrackRef {
+    TrackRef::audio(1).expect("track 1 exists")
+}
+fn locked_message(kind: &ClipKind, track: TrackRef) -> String {
+    format!("Unlock {} track {} before editing.", kind.as_str(), track.index())
 }
 /// `ensureEditable(clip, destination)`.
-fn ensure_editable(p: &Project, clip: &Clip, destination: i32) -> Result<()> {
+fn ensure_editable(p: &Project, clip: &Clip, destination: TrackRef) -> Result<()> {
     if p.track_locked(&clip.kind, clip.track) || p.track_locked(&clip.kind, destination) {
         return fail(Code::TrackLocked, locked_message(&clip.kind, clip.track));
     }
@@ -742,7 +750,7 @@ pub fn source_selection(p: &Project, item: &Media, marks: &SourceMarks, stream: 
 fn base_clip(
     id: ClipId,
     kind: ClipKind,
-    track: i32,
+    track: TrackRef,
     item: &Media,
     p: &Project,
     sel: &Selection,
@@ -816,12 +824,12 @@ fn source_clips(
     sel: &Selection,
     speed: Option<f64>,
     start: Time,
-    video_track: Option<i32>,
-    audio_track: Option<i32>,
+    video_track: Option<TrackRef>,
+    audio_track: Option<TrackRef>,
     ids: &mut Ids,
 ) -> Vec<Clip> {
     if item.kind == MediaKind::Audio || video_track.is_none() {
-        let track = audio_track.unwrap_or(-1);
+        let track = audio_track.unwrap_or_else(first_audio);
         return vec![base_clip(ids.fresh(), ClipKind::Audio, track, item, p, sel, start, speed)];
     }
     let mut picture =
@@ -879,23 +887,23 @@ pub fn place_source(p: &Project, id: &str, how: &Placement, ctx: Ctx, ids: &mut 
         }
         return fail(Code::InvalidArgument, "Choose a timeline track.");
     }
-    let mut lanes: Vec<(ClipKind, i64)> = Vec::new();
-    if let Some(t) = picture_track {
-        lanes.push((ClipKind::Video, t));
-    }
-    if let Some(t) = sound_track {
-        lanes.push((ClipKind::Audio, t));
-    }
-    for (kind, n) in &lanes {
-        if *n == 0 || n.abs() > 64 || (*kind == ClipKind::Audio) != (*n < 0) {
+    let mut lane_set: HashSet<Lane> = HashSet::new();
+    let (mut picture, mut sound): (Option<TrackRef>, Option<TrackRef>) = (None, None);
+    for (kind, n) in [(ClipKind::Video, picture_track), (ClipKind::Audio, sound_track)] {
+        let Some(n) = n else { continue };
+        let Some(track) = TrackRef::from_signed(n).filter(|t| t.is_audio() == (kind == ClipKind::Audio)) else {
             return fail(Code::InvalidArgument, "Choose a valid timeline track.");
+        };
+        if p.track_locked(&kind, track) {
+            return fail(Code::TrackLocked, locked_message(&kind, track));
         }
-        if p.track_locked(kind, *n as i32) {
-            return fail(Code::TrackLocked, locked_message(kind, *n as i32));
+        lane_set.insert(track);
+        if kind == ClipKind::Audio {
+            sound = Some(track);
+        } else {
+            picture = Some(track);
         }
     }
-    let lane_set: HashSet<Lane> =
-        lanes.iter().map(|(k, n)| Lane { audio: *k == ClipKind::Audio, track: *n as i32 }).collect();
     let marks = how.marks.clone().or_else(|| item.source_marks.clone()).unwrap_or_default();
     let has_in = marks.mark_in.is_some();
     let has_out = marks.mark_out.is_some();
@@ -965,16 +973,7 @@ pub fn place_source(p: &Project, id: &str, how: &Placement, ctx: Ctx, ids: &mut 
     } else {
         clear_range(p, &mut next, &lane_set, start, start + length, false, ids)?.settle(&mut next);
     }
-    let clips = source_clips(
-        p,
-        item,
-        &selection,
-        (speed != 1.0).then_some(speed),
-        start,
-        picture_track.map(|t| t as i32),
-        sound_track.map(|t| t as i32),
-        ids,
-    );
+    let clips = source_clips(p, item, &selection, (speed != 1.0).then_some(speed), start, picture, sound, ids);
     next.clips.extend(clips.into_iter().map(Arc::new));
     if used_marks {
         next.marks = None;
@@ -999,11 +998,11 @@ pub fn add_to_timeline(p: &Project, id: &str, ctx: Ctx, ids: &mut Ids) -> Outcom
     };
     let selection =
         source_selection(p, item, &item.source_marks.clone().unwrap_or_default(), item.source_audio_stream.as_ref())?;
-    let track = if item.kind == MediaKind::Audio { -1 } else { 1 };
+    let track = if item.kind == MediaKind::Audio { first_audio() } else { first_video() };
     let sound = if item.kind == MediaKind::Audio {
         Some(track)
     } else if has_sound(p, item) {
-        free_audio_track(p, start, start + selection.duration, -1, None)
+        free_audio_track(p, start, start + selection.duration, first_audio(), None)
     } else {
         None
     };
@@ -1015,13 +1014,9 @@ pub fn add_to_timeline(p: &Project, id: &str, ctx: Ctx, ids: &mut Ids) -> Outcom
 }
 
 /// `freeAudioTrack`: the first unlocked audio track free between two times.
-fn free_audio_track(p: &Project, from: Time, to: Time, preferred: i32, ignore: Option<&str>) -> Option<i32> {
+fn free_audio_track(p: &Project, from: Time, to: Time, preferred: TrackRef, ignore: Option<&str>) -> Option<TrackRef> {
     let mut candidates = vec![preferred];
-    for i in 1..=64 {
-        if i != -preferred {
-            candidates.push(-i);
-        }
-    }
+    candidates.extend((1..=i64::from(MAX_TRACK)).filter_map(TrackRef::audio).filter(|t| *t != preferred));
     candidates.into_iter().find(|&track| {
         !p.track_locked(&ClipKind::Audio, track)
             && !p.clips.iter().any(|c| {
@@ -1071,13 +1066,15 @@ pub fn update_clip(p: &Project, id: &str, patch: &ClipPatch, ctx: Ctx) -> Outcom
     {
         return fail(Code::InvalidArgument, "Choose a valid timeline track.");
     }
-    ensure_editable(p, clip, patch.track.map_or(clip.track, |t| t as i32))?;
+    let destination =
+        patch.track.map_or(clip.track, |t| TrackRef::from_signed(t).expect("a track 1-64: checked above"));
+    ensure_editable(p, clip, destination)?;
     let clear_dip = (clip.picture_dip.is_some() || clip.transition_clock.is_some())
         && (patch.transition.is_some() || patch.transition_duration.is_some());
     let all_same = patch.start.is_none_or(|v| v == clip.start)
         && patch.duration.is_none_or(|v| v == clip.duration)
         && patch.source_in.is_none_or(|v| v == clip.source_in)
-        && patch.track.is_none_or(|v| v == clip.track as i64)
+        && patch.track.is_none_or(|v| v == i64::from(clip.track.signed()))
         && patch.speed.is_none_or(|v| Some(v) == clip.speed)
         && patch.reverse.is_none_or(|v| Some(v) == clip.reverse)
         && patch.transition.as_ref().is_none_or(|v| Some(v) == clip.transition.as_ref())
@@ -1147,7 +1144,7 @@ pub fn update_clip(p: &Project, id: &str, patch: &ClipPatch, ctx: Ctx) -> Outcom
             target.source_in = v;
         }
         if let Some(v) = change.track {
-            target.track = v as i32;
+            target.track = TrackRef::from_signed(v).expect("a track 1-64: the patch was checked above");
         }
         if let Some(v) = change.speed {
             target.speed = Some(v);
@@ -1224,13 +1221,15 @@ pub fn move_clips(p: &Project, moves: &[Move], ctx: Ctx) -> Outcome {
     let mut next = p.clone();
     next.clips.try_for_each_mut(|c| {
         let Some(m) = by_id.get(c.id.as_str()) else { return Ok(()) };
-        if if c.kind == ClipKind::Audio { m.track >= 0 } else { m.track < 1 } {
+        let Some(track) =
+            TrackRef::from_signed(i64::from(m.track)).filter(|t| t.is_audio() == (c.kind == ClipKind::Audio))
+        else {
             return fail(Code::InvalidArgument, "There is no room to move the selection and keep its track spacing.");
-        }
+        };
         let start = snap(p, m.start);
         let c = c.to_mut();
         c.start = start;
-        c.track = m.track;
+        c.track = track;
         Ok(())
     })?;
     commit(p, next, ctx)
@@ -1256,7 +1255,7 @@ pub fn nudge(p: &Project, chosen: &[ClipId], frames: i64, ctx: Ctx) -> Outcome {
         return fail(Code::Refused, "The selection is already at the start of the sequence.");
     }
     let moves: Vec<Move> =
-        picked.iter().map(|c| Move { id: c.id.clone(), start: c.start + step, track: c.track }).collect();
+        picked.iter().map(|c| Move { id: c.id.clone(), start: c.start + step, track: c.track.signed() }).collect();
     move_clips(p, &moves, ctx)
 }
 
@@ -1697,7 +1696,8 @@ fn has_embedded_audio(p: &Project, clip: &Clip) -> bool {
 /// `detachAudio(source, clip)`: give a picture clip's embedded sound its own linked clip.
 fn detach_audio(source: &mut Project, index: usize, ids: &mut Ids) -> Result<ClipId> {
     let clip = source.clips[index].clone();
-    let Some(track) = free_audio_track(source, clip.start - transition_before(source, &clip), clip.end(), -1, None)
+    let Some(track) =
+        free_audio_track(source, clip.start - transition_before(source, &clip), clip.end(), first_audio(), None)
     else {
         return fail(Code::Refused, "There is no free, unlocked audio track for this clip's sound.");
     };
@@ -1866,9 +1866,9 @@ pub struct TrackPatch {
 
 /// `Editor.setTrackState(track, kind, patch)`. Not an edit through the checks (the reference
 /// writes it directly); a title lane's state is stored under its video track.
-pub fn set_track_state(p: &Project, track: i32, kind: &ClipKind, patch: TrackPatch, ctx: Ctx) -> Outcome {
+pub fn set_track_state(p: &Project, track: TrackRef, kind: &ClipKind, patch: TrackPatch, ctx: Ctx) -> Outcome {
     let key_kind = if *kind == ClipKind::Title { "video" } else { kind.as_str() };
-    let key = format!("{key_kind}:{track}");
+    let key = format!("{key_kind}:{}", track.signed());
     let mut current = p.track_state_of(kind, track);
     current.locked = Some(current.locked.unwrap_or(false));
     current.sync_locked = Some(current.sync_locked.unwrap_or(true));
@@ -1898,7 +1898,7 @@ pub fn set_track_state(p: &Project, track: i32, kind: &ClipKind, patch: TrackPat
     let mut next = p.clone();
     let states = next.track_state.get_or_insert_with(BTreeMap::new);
     states.insert(key, next_state);
-    states.remove(&format!("title:{track}"));
+    states.remove(&format!("title:{}", track.signed()));
     Ok(Some(next))
 }
 
@@ -2126,14 +2126,14 @@ pub fn add_default_transition(
     p: &Project,
     audio: bool,
     length: Time,
-    track: i32,
+    track: TrackRef,
     at: Time,
     ctx: Ctx,
 ) -> Result<Option<(Project, DefaultTransition)>> {
     let rate = p.frame_rate;
     let near = frame(p).ticks() / 2;
     let kind = if audio { ClipKind::Audio } else { ClipKind::Video };
-    let name = format!("{}{}", if audio { "A" } else { "V" }, track.abs());
+    let name = format!("{}{}", if audio { "A" } else { "V" }, track.index());
     let lane: Vec<&Arc<Clip>> = p.clips.iter().filter(|c| c.kind == kind && c.track == track).collect();
     let mut incoming: Option<&Arc<Clip>> = None;
     for c in &lane {

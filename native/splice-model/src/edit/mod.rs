@@ -17,7 +17,7 @@ pub mod session;
 
 use std::sync::Arc;
 
-use crate::schema::{Clip, ClipKind, Lane, Media, Project, Transition};
+use crate::schema::{Clip, ClipKind, Lane, Media, Project, TrackRef, Transition};
 use crate::time::Time;
 
 pub use checks::commit;
@@ -291,7 +291,7 @@ pub fn is_blend(t: &Transition) -> bool {
     matches!(t, Transition::Dissolve | Transition::Wipe | Transition::Fade)
 }
 
-fn frame_key(project: &Project, clip: &Clip, at: Time) -> (bool, &'static str, i32, i64) {
+fn frame_key(project: &Project, clip: &Clip, at: Time) -> (bool, &'static str, TrackRef, i64) {
     let kind = match clip.kind {
         ClipKind::Video => "video",
         ClipKind::Audio => "audio",

@@ -54,7 +54,7 @@ use splice_model::edit::ops::{self, ClipPatch, Ctx, MarkerPatch, Move, PlaceMode
 use splice_model::edit::session::Editor;
 use splice_model::edit::{Edge, Ids, commit};
 use splice_model::migrate::{ImportOptions, export_reference, import_reference};
-use splice_model::schema::{ClipKind, Project, SourceMarks, Transition};
+use splice_model::schema::{ClipKind, Project, SourceMarks, TrackRef, Transition};
 use splice_model::time::TICKS_PER_SECOND;
 use splice_model::{ClipId, Code, FrameRate, ModelError, Time};
 
@@ -183,7 +183,9 @@ fn run(op: &str, args: &Value, before: &Project, ctx: Ctx, ids: &mut Ids) -> Res
                 sync_locked: patch["syncLocked"].as_bool(),
                 hidden: patch["hidden"].as_bool(),
             };
-            ops::set_track_state(p, args["track"].as_i64().unwrap_or(0) as i32, &kind(&args["kind"]), tp, ctx)
+            let track = TrackRef::from_signed(args["track"].as_i64().unwrap_or(0))
+                .ok_or_else(|| ModelError::new(Code::InvalidArgument, "Choose a valid timeline track."))?;
+            ops::set_track_state(p, track, &kind(&args["kind"]), tp, ctx)
         }
         "addMarker" => ops::add_marker(p, ctx, ids),
         "removeMarker" => ops::update_marker(p, &id("id"), None, ctx),
@@ -202,7 +204,8 @@ fn run(op: &str, args: &Value, before: &Project, ctx: Ctx, ids: &mut Ids) -> Res
         "addDefaultTransition" => {
             let o = &args["options"];
             let audio = args["kind"].as_str() == Some("audio");
-            let track = o["track"].as_i64().unwrap_or(if audio { -1 } else { 1 }) as i32;
+            let track = TrackRef::from_signed(o["track"].as_i64().unwrap_or(if audio { -1 } else { 1 }))
+                .ok_or_else(|| ModelError::new(Code::InvalidArgument, "Choose a valid timeline track."))?;
             let at = opt_seconds(p, o.get("at")).unwrap_or(ctx.time);
             ops::add_default_transition(p, audio, seconds(p, &args["length"]), track, at, ctx)
                 .map(|r| r.map(|(n, _)| n))

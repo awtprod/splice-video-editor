@@ -719,8 +719,8 @@ pub struct Clip {
     /// Picture, sound or title (`type`).
     #[serde(rename = "type")]
     pub kind: ClipKind,
-    /// Track: video and title tracks 1-64 (titles share video track N's lane), audio -1 to -64.
-    pub track: i32,
+    /// Track: video and title tracks V1-V64 (titles share video track N's lane), audio A1-A64.
+    pub track: TrackRef,
     /// Timeline position of the first frame.
     pub start: Time,
     /// Timeline length.
@@ -946,7 +946,7 @@ impl Clip {
     }
     /// The lane: titles share the video lane of their track number.
     pub fn lane(&self) -> Lane {
-        Lane { audio: self.kind == ClipKind::Audio, track: self.track }
+        self.track
     }
     /// The speed-ramp keys, when the clip has a ramp.
     pub fn ramp(&self) -> Option<&Vec<Keyframe>> {
@@ -958,14 +958,116 @@ impl Clip {
     }
 }
 
-/// A timeline lane: audio track N, or video track N (shared by titles on N).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Lane {
-    /// An audio lane.
-    pub audio: bool,
-    /// The track number.
-    pub track: i32,
+/// The highest track number of each kind.
+pub const MAX_TRACK: u8 = 64;
+
+/// Which kind of track: picture (shared by titles) or sound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TrackKind {
+    /// A picture track, V1-V64 (titles share it).
+    Video,
+    /// A sound track, A1-A64.
+    Audio,
 }
+
+impl TrackKind {
+    /// The track kind a clip of this kind sits on.
+    pub fn of(kind: &ClipKind) -> TrackKind {
+        if *kind == ClipKind::Audio { TrackKind::Audio } else { TrackKind::Video }
+    }
+}
+
+/// A track: its kind and its number, 1-64. The reference writes it as one signed number (video
+/// and title tracks 1 to 64, audio -1 to -64), and so do the file formats here; in memory a track
+/// can only be one of the 128 that exist.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TrackRef {
+    kind: TrackKind,
+    index: u8,
+}
+
+impl TrackRef {
+    /// A track of a kind, when `index` is 1-64.
+    pub fn new(kind: TrackKind, index: i64) -> Option<TrackRef> {
+        (1..=MAX_TRACK as i64).contains(&index).then_some(TrackRef { kind, index: index as u8 })
+    }
+    /// Video track `index` (1-64).
+    pub fn video(index: i64) -> Option<TrackRef> {
+        TrackRef::new(TrackKind::Video, index)
+    }
+    /// Audio track `index` (1-64).
+    pub fn audio(index: i64) -> Option<TrackRef> {
+        TrackRef::new(TrackKind::Audio, index)
+    }
+    /// The track the reference numbers `n` (1 to 64: video, -1 to -64: audio).
+    pub fn from_signed(n: i64) -> Option<TrackRef> {
+        if n < 0 { TrackRef::audio(-n) } else { TrackRef::video(n) }
+    }
+    /// The reference's number for it (audio tracks negative).
+    pub fn signed(self) -> i32 {
+        match self.kind {
+            TrackKind::Video => self.index as i32,
+            TrackKind::Audio => -(self.index as i32),
+        }
+    }
+    /// The kind.
+    pub fn kind(self) -> TrackKind {
+        self.kind
+    }
+    /// The number, 1-64.
+    pub fn index(self) -> u8 {
+        self.index
+    }
+    /// A sound track.
+    pub fn is_audio(self) -> bool {
+        self.kind == TrackKind::Audio
+    }
+}
+
+impl std::fmt::Debug for TrackRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}{}", if self.is_audio() { "A" } else { "V" }, self.index)
+    }
+}
+
+impl std::fmt::Display for TrackRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self, f)
+    }
+}
+
+/// Video tracks first, then audio tracks, each by the reference's signed number (so audio
+/// tracks run A64 to A1), the order the reference's lane keys sort in.
+impl Ord for TrackRef {
+    fn cmp(&self, other: &TrackRef) -> std::cmp::Ordering {
+        (self.is_audio(), self.signed()).cmp(&(other.is_audio(), other.signed()))
+    }
+}
+impl PartialOrd for TrackRef {
+    fn partial_cmp(&self, other: &TrackRef) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Serialize for TrackRef {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_i32(self.signed())
+    }
+}
+impl<'de> Deserialize<'de> for TrackRef {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<TrackRef, D::Error> {
+        let n = i64::deserialize(deserializer)?;
+        TrackRef::from_signed(n).ok_or_else(|| {
+            serde::de::Error::custom(format!(
+                "track {n} does not exist: tracks are 1 to 64 (video) or -1 to -64 (audio)"
+            ))
+        })
+    }
+}
+
+/// A timeline lane: audio track N, or video track N (shared by titles on N). A clip's lane is its
+/// track.
+pub type Lane = TrackRef;
 
 impl Project {
     /// A new empty sequence, as `Editor.newProject` makes one (start 01:00:00:00, 4 video and
@@ -1029,26 +1131,26 @@ impl Project {
         }
     }
     /// A track's state (`trackState`), with a title lane falling back to its video track.
-    pub fn track_state_of(&self, kind: &ClipKind, track: i32) -> TrackState {
+    pub fn track_state_of(&self, kind: &ClipKind, track: TrackRef) -> TrackState {
         let states = match &self.track_state {
             Some(s) => s,
             None => return TrackState::default(),
         };
-        let key = |k: &str| format!("{k}:{track}");
+        let key = |k: &str| format!("{k}:{}", track.signed());
         let own = states.get(&key(kind.as_str()));
         let fallback = if *kind == ClipKind::Title { states.get(&key("video")) } else { None };
         own.or(fallback).cloned().unwrap_or_default()
     }
     /// Whether a track is locked.
-    pub fn track_locked(&self, kind: &ClipKind, track: i32) -> bool {
+    pub fn track_locked(&self, kind: &ClipKind, track: TrackRef) -> bool {
         self.track_state_of(kind, track).locked == Some(true)
     }
     /// Whether a track is sync-locked (absent means on).
-    pub fn sync_locked(&self, kind: &ClipKind, track: i32) -> bool {
+    pub fn sync_locked(&self, kind: &ClipKind, track: TrackRef) -> bool {
         self.track_state_of(kind, track).sync_locked != Some(false)
     }
     /// Whether a picture track is hidden.
-    pub fn track_hidden(&self, kind: &ClipKind, track: i32) -> bool {
+    pub fn track_hidden(&self, kind: &ClipKind, track: TrackRef) -> bool {
         self.track_state_of(kind, track).hidden == Some(true)
     }
 }

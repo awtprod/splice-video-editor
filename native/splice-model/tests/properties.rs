@@ -135,7 +135,11 @@ fn apply(e: &mut Editor, s: &Step) -> bool {
         ),
         9 => ops::move_clips(
             p,
-            &[Move { id: clip.id.clone(), start: (clip.start + f(s.frames)).max(Time::ZERO), track: clip.track }],
+            &[Move {
+                id: clip.id.clone(),
+                start: (clip.start + f(s.frames)).max(Time::ZERO),
+                track: clip.track.signed(),
+            }],
             ctx,
         ),
         10 => ops::nudge(p, std::slice::from_ref(&clip.id), s.frames.signum() * if s.flag { 5 } else { 1 }, ctx),
