@@ -1,0 +1,194 @@
+//! Synthetic test media, made at test time with the `ffmpeg` program (never committed).
+//!
+//! Frame-number-coded sources follow the reference app's `tests/test_render_exactness.py`:
+//! each frame carries its own index in luma blocks, so a decoded frame says which frame it is
+//! without trusting any timestamp. Here the frame is 256×128 with eight 32-pixel blocks, each a
+//! base-4 digit drawn at luma 16 + 60·digit, which survives ProRes, DNxHR and long-GOP coding.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+
+pub const W: u32 = 256;
+pub const H: u32 = 128;
+pub const BLOCKS: u32 = 8;
+pub const BASE: u32 = 4;
+pub const STEP: u32 = 60;
+pub const LOW: u32 = 16;
+
+/// The `ffmpeg` program used to make test media (`SPLICE_TEST_FFMPEG`, else `ffmpeg` on PATH).
+pub fn ffmpeg_program() -> String {
+    std::env::var("SPLICE_TEST_FFMPEG").unwrap_or_else(|_| "ffmpeg".into())
+}
+
+pub fn ffprobe_program() -> String {
+    std::env::var("SPLICE_TEST_FFPROBE").unwrap_or_else(|_| "ffprobe".into())
+}
+
+/// Runs ffmpeg with `args` (after `-nostdin -y -v error`), panicking with its output on failure.
+pub fn ffmpeg(args: &[&str]) {
+    let out = Command::new(ffmpeg_program())
+        .args(["-nostdin", "-y", "-v", "error"])
+        .args(args)
+        .output()
+        .expect("run ffmpeg (set SPLICE_TEST_FFMPEG to its path)");
+    assert!(out.status.success(), "ffmpeg {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+}
+
+/// Runs ffmpeg and returns its stdout.
+pub fn ffmpeg_output(args: &[&str]) -> Vec<u8> {
+    let out = Command::new(ffmpeg_program()).args(["-nostdin", "-v", "error"]).args(args).output().expect("run ffmpeg");
+    assert!(out.status.success(), "ffmpeg {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    out.stdout
+}
+
+pub fn ffprobe_json(args: &[&str]) -> String {
+    let out =
+        Command::new(ffprobe_program()).args(["-v", "error", "-of", "json"]).args(args).output().expect("run ffprobe");
+    assert!(out.status.success(), "ffprobe failed: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Whether the test ffmpeg has an encoder (x264 and x265 are not in LGPL builds).
+pub fn has_encoder(name: &str) -> bool {
+    static LIST: OnceLock<String> = OnceLock::new();
+    let list = LIST.get_or_init(|| {
+        Command::new(ffmpeg_program())
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    });
+    list.lines().any(|l| l.split_whitespace().nth(1) == Some(name))
+}
+
+/// A per-test scratch directory under `SPLICE_TEST_TMP` (else the system temp dir).
+pub fn scratch(name: &str) -> PathBuf {
+    let base = std::env::var_os("SPLICE_TEST_TMP").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let dir = base.join(format!("splice-test-{}-{name}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create scratch dir");
+    dir
+}
+
+/// The lavfi luma expression that draws the frame number N.
+pub fn index_expression() -> String {
+    (0..BLOCKS)
+        .map(|b| {
+            format!(
+                "if(between(X,{lo},{hi}),{LOW}+{STEP}*mod(floor(N/{p}),{BASE}),0)",
+                lo = 32 * b,
+                hi = 32 * b + 31,
+                p = BASE.pow(b)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+/// How to encode a numbered source.
+#[derive(Clone, Debug)]
+pub struct Numbered<'a> {
+    /// Frame rate as an ffmpeg rate string ("24", "30000/1001").
+    pub rate: &'a str,
+    pub seconds: f64,
+    /// Encoder arguments (codec, pixel format, GOP...).
+    pub codec: &'a [&'a str],
+    /// Presentation-time expression in seconds (for VFR), as `setpts='(expr)/TB'`.
+    pub pts: Option<&'a str>,
+    /// Extra output arguments.
+    pub extra: &'a [&'a str],
+    /// Alpha expression (for formats with alpha).
+    pub alpha: Option<&'a str>,
+}
+
+impl Default for Numbered<'_> {
+    fn default() -> Self {
+        Numbered { rate: "24", seconds: 4.0, codec: &[], pts: None, extra: &[], alpha: None }
+    }
+}
+
+/// A source whose frame N shows the number N.
+pub fn numbered(path: &Path, spec: &Numbered) -> PathBuf {
+    let mut graph = match spec.alpha {
+        Some(a) => format!("format=yuva444p,geq=lum='{}':cb=128:cr=128:a='{a}'", index_expression()),
+        None => format!("format=yuv444p,geq=lum='{}':cb=128:cr=128", index_expression()),
+    };
+    if let Some(p) = spec.pts {
+        graph.push_str(&format!(",setpts='({p})/TB'"));
+    }
+    let src = format!("color=black:s={W}x{H}:r={}:d={}", spec.rate, spec.seconds);
+    let mut args: Vec<&str> = vec!["-f", "lavfi", "-i", &src, "-vf", &graph];
+    if spec.pts.is_some() {
+        args.extend(["-fps_mode", "passthrough"]);
+    }
+    args.extend(spec.codec.iter().copied());
+    args.extend(spec.extra.iter().copied());
+    let p = path.to_string_lossy().into_owned();
+    args.push(&p);
+    ffmpeg(&args);
+    path.to_path_buf()
+}
+
+/// Reads the frame number from a decoded frame, given its luma at (x, y) scaled to 8 bits.
+pub fn read_index(luma8: impl Fn(u32, u32) -> f64) -> u64 {
+    let mut value = 0u64;
+    for b in 0..BLOCKS {
+        let mut total = 0.0;
+        let mut count = 0.0;
+        for y in (24..H - 24).step_by(4) {
+            for x in (32 * b + 8..32 * b + 24).step_by(2) {
+                total += luma8(x, y);
+                count += 1.0;
+            }
+        }
+        let digit = ((total / count - LOW as f64) / STEP as f64).round().clamp(0.0, (BASE - 1) as f64) as u64;
+        value += digit * (BASE as u64).pow(b);
+    }
+    value
+}
+
+/// Presentation times (seconds from the first frame) that ffprobe reports, in order.
+pub fn ffprobe_frame_times(path: &Path) -> Vec<f64> {
+    let json = ffprobe_json(&[
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "frame=best_effort_timestamp_time",
+        &path.to_string_lossy(),
+    ]);
+    let mut times: Vec<f64> = json
+        .split("\"best_effort_timestamp_time\": \"")
+        .skip(1)
+        .filter_map(|s| s.split('"').next()?.parse().ok())
+        .collect();
+    times.sort_by(f64::total_cmp);
+    if let Some(&first) = times.first() {
+        for t in &mut times {
+            *t -= first;
+        }
+    }
+    times
+}
+
+/// A small deterministic random generator (xorshift64*), so tests need no extra crates.
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Rng {
+        Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1)
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545F4914F6CDD1D)
+    }
+
+    /// Uniform in `0..n`.
+    pub fn below(&mut self, n: u64) -> u64 {
+        self.next_u64() % n.max(1)
+    }
+}

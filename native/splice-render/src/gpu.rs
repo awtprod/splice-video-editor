@@ -1,0 +1,111 @@
+//! Adapter and device selection.
+
+use serde::Serialize;
+
+use crate::{Error, Result};
+
+/// How to pick the GPU.
+#[derive(Clone, Debug, Default)]
+pub struct GpuOptions {
+    /// Use the software adapter (lavapipe on Linux, WARP on Windows). Also set by
+    /// `SPLICE_GPU=software`.
+    pub software: bool,
+    /// Ask for DMA-BUF import support (Linux, Vulkan) when the adapter has it.
+    pub want_dmabuf: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AdapterSummary {
+    pub name: String,
+    pub backend: String,
+    pub device_type: String,
+    pub driver: String,
+    pub driver_info: String,
+    pub software: bool,
+    pub dmabuf_import: bool,
+}
+
+pub struct Gpu {
+    pub instance: wgpu::Instance,
+    pub adapter: wgpu::Adapter,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub summary: AdapterSummary,
+}
+
+impl Gpu {
+    /// Creates a device without a window (headless rendering and tests).
+    pub fn new(options: &GpuOptions) -> Result<Gpu> {
+        Self::with_instance(Self::instance(None), options, None)
+    }
+
+    /// The instance, optionally bound to a display (winit's owned display handle).
+    pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle().with_env();
+        if std::env::var_os("WGPU_BACKEND").is_none() {
+            desc.backends = wgpu::Backends::VULKAN | wgpu::Backends::DX12;
+        }
+        desc.display = display;
+        wgpu::Instance::new(desc)
+    }
+
+    pub fn with_instance(
+        instance: wgpu::Instance,
+        options: &GpuOptions,
+        surface: Option<&wgpu::Surface<'_>>,
+    ) -> Result<Gpu> {
+        let software = options.software || std::env::var("SPLICE_GPU").map(|v| v == "software").unwrap_or(false);
+        // SPLICE_GPU_ADAPTER picks an adapter by (part of) its name, e.g. "Intel" or "llvmpipe".
+        let wanted = std::env::var("SPLICE_GPU_ADAPTER").ok().filter(|w| !w.is_empty() && !software);
+        let adapter = match wanted {
+            Some(w) => pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()))
+                .into_iter()
+                .find(|a| {
+                    a.get_info().name.to_lowercase().contains(&w.to_lowercase())
+                        && surface.is_none_or(|s| a.is_surface_supported(s))
+                })
+                .ok_or_else(|| Error::NoAdapter(format!("no adapter named like {w:?}")))?,
+            None => pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                force_fallback_adapter: software,
+                compatible_surface: surface,
+                apply_limit_buckets: false,
+            }))
+            .map_err(|e| Error::NoAdapter(format!("{e} (software adapter requested: {software})")))?,
+        };
+        let info = adapter.get_info();
+        let mut features = wgpu::Features::empty();
+        let dmabuf = adapter.features().contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF);
+        if options.want_dmabuf && dmabuf {
+            features |= wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+        }
+        let limits = wgpu::Limits::default().using_resolution(adapter.limits());
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("splice"),
+            required_features: features,
+            required_limits: limits,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))
+        .map_err(|e| Error::Device(e.to_string()))?;
+        // wgpu's default handler panics on any error outside an error scope. Log instead: the
+        // converter and presenter wrap their work in scopes and report errors as `Err`.
+        device.on_uncaptured_error(std::sync::Arc::new(|e: wgpu::Error| log::error!("wgpu: {e}")));
+        let summary = AdapterSummary {
+            name: info.name.clone(),
+            backend: format!("{:?}", info.backend),
+            device_type: format!("{:?}", info.device_type),
+            driver: info.driver.clone(),
+            driver_info: info.driver_info.clone(),
+            software: info.device_type == wgpu::DeviceType::Cpu,
+            dmabuf_import: options.want_dmabuf && dmabuf,
+        };
+        Ok(Gpu { instance, adapter, device, queue, summary })
+    }
+
+    /// Blocks until all submitted GPU work is done.
+    pub fn wait(&self) {
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+}

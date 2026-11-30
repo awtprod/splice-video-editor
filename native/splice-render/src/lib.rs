@@ -1,0 +1,68 @@
+//! The minimal GPU pipeline for the player proof of concept: decoded planes go up as integer
+//! textures, a compute shader converts them to 16-bit float linear-light RGBA with the
+//! frame's own matrix, range and transfer, and the result is presented or read back.
+//!
+//! Nothing here rounds through 8 bits: samples are uploaded as `R8Uint`/`R16Uint` (or their
+//! two- and four-channel forms), converted in 32-bit float, and stored as `Rgba16Float`.
+
+mod convert;
+/// Zero-copy DMA-BUF import (Linux, Vulkan). Behind the off-by-default `zero-copy` feature:
+/// see the module documentation for what is not sound yet.
+#[cfg(all(target_os = "linux", feature = "zero-copy"))]
+pub mod dmabuf;
+mod gpu;
+mod present;
+pub mod text;
+
+pub use convert::{ConvertSettings, ConvertTimings, Converter, Linearize, MAX_PIXELS, Output};
+pub use gpu::{AdapterSummary, Gpu, GpuOptions};
+pub use present::{PresentStats, Presenter};
+
+pub use wgpu;
+
+#[derive(Debug)]
+pub enum Error {
+    NoAdapter(String),
+    Device(String),
+    Surface(String),
+    Unsupported(String),
+    /// The frame is larger than the device or [`MAX_PIXELS`] allows.
+    TooLarge(String),
+    Map(String),
+    /// A panic inside wgpu or the driver, caught at the render boundary.
+    Panic(String),
+}
+
+/// Runs `f`, turning a panic inside it (wgpu validation in code paths without an error scope,
+/// a driver bug) into [`Error::Panic`] so one bad frame cannot take the process down.
+pub fn catch_panic<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(r) => r,
+        Err(p) => {
+            let msg = p
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| p.downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_else(|| "unknown panic".into());
+            Err(Error::Panic(msg))
+        }
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::NoAdapter(s) => write!(f, "no GPU adapter: {s}"),
+            Error::Device(s) => write!(f, "GPU device: {s}"),
+            Error::Surface(s) => write!(f, "surface: {s}"),
+            Error::Unsupported(s) => write!(f, "unsupported: {s}"),
+            Error::TooLarge(s) => write!(f, "frame too large: {s}"),
+            Error::Map(s) => write!(f, "readback: {s}"),
+            Error::Panic(s) => write!(f, "GPU code panicked: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;

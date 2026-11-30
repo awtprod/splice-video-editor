@@ -1,0 +1,10 @@
+[package]
+name = "splice-testmedia"
+description = "Synthetic test media made with the ffmpeg program at test time."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
