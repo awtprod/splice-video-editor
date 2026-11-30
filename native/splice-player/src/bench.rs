@@ -76,6 +76,9 @@ struct Engine {
     present: Presenter,
     target: splice_render::wgpu::Texture,
     buffers: HashSet<usize>,
+    /// Uploads that failed (each also logged), and the last error.
+    upload_failures: u64,
+    upload_error: Option<String>,
 }
 
 impl Engine {
@@ -91,7 +94,7 @@ impl Engine {
         comp.settings.linearize = Linearize::Display;
         let target = Compositor::target(&gpu, OUT_W, OUT_H)?;
         let present = Presenter::offscreen(&gpu, OUT_W, OUT_H)?;
-        Ok(Engine { gpu, pool, cache, up: Uploader::new(), comp, present, target, buffers: HashSet::new() })
+        Ok(Engine { gpu, pool, cache, up: Uploader::new(), comp, present, target, buffers: HashSet::new(), upload_failures: 0, upload_error: None })
     }
 
     fn stream(
@@ -132,6 +135,8 @@ impl Engine {
             }
             Err(e) => {
                 log::warn!("upload: {e}");
+                self.upload_failures += 1;
+                self.upload_error = Some(format!("upload of frame {}: {e}", f.frame_number));
                 None
             }
         }
@@ -158,6 +163,8 @@ struct Report {
     dropped_late_gpu: u64,
     dropped_skipped: u64,
     dropped_slots: Vec<u64>,
+    /// Frames that could not be uploaded (their slots are dropped, counted as not ready).
+    upload_failures: u64,
     /// The untimed preparation before playback: the queue pre-roll (400 ms), the first
     /// upload and composite (pipelines, textures, staging buffers).
     warm_up_ms: f64,
@@ -231,6 +238,7 @@ fn realtime(
     let up0 = e.up.counters();
     let pic0 = splice_media::picture_allocations();
     let alloc0 = alloc_count::snapshot();
+    let failures0 = e.upload_failures;
     let start = Instant::now();
     let slot_time = |slot: u64| start + Duration::from_secs_f64(slot as f64 / fps);
     let (mut shown, mut dropped, mut late) = (0u64, 0u64, 0u64);
@@ -328,7 +336,11 @@ fn realtime(
     let decode: Vec<_> = streams.iter().map(|s| s.ra.stats()).collect();
     let decoded: u64 = decode.iter().map(|d| d.decoded).sum();
     let decode_ms: f64 = decode.iter().map(|d| d.decode_ms).sum::<f64>() / decoded.max(1) as f64;
-    let errors: Vec<String> = streams.iter().filter_map(|s| s.ra.last_error()).collect();
+    let mut errors: Vec<String> = streams.iter().filter_map(|s| s.ra.last_error()).collect();
+    let upload_failures = e.upload_failures - failures0;
+    if upload_failures > 0 {
+        errors.extend(e.upload_error.clone());
+    }
     for s in streams.iter_mut() {
         s.ra.pause();
         s.prepared = None;
@@ -344,6 +356,7 @@ fn realtime(
         dropped_late_gpu: late_gpu,
         dropped_skipped: skipped_slots,
         dropped_slots,
+        upload_failures,
         warm_up_ms,
         late_frames: late,
         slot_ms: summarize(&slot_ms),
@@ -597,6 +610,7 @@ fn scrub(e: &mut Engine, args: &Args, seconds: f64) -> Result<Report, Box<dyn st
     let total = ((rate * seconds) as u64).max(1);
     let cache0 = e.cache.stats();
     let alloc0 = alloc_count::snapshot();
+    let failures0 = e.upload_failures;
     let mut rng = 0x9E37_79B9_7F4A_7C15u64;
     let mut latency = Vec::new();
     let mut upload_ms = Vec::new();
@@ -655,6 +669,8 @@ fn scrub(e: &mut Engine, args: &Args, seconds: f64) -> Result<Report, Box<dyn st
         slots: total,
         shown,
         dropped: late,
+        upload_failures: e.upload_failures - failures0,
+        errors: e.upload_error.clone().filter(|_| e.upload_failures > failures0).into_iter().collect(),
         slot_ms: summarize(&latency),
         decode_ms: decode.decode_ms / decode.decoded.max(1) as f64,
         upload_cpu_ms: summarize(&upload_ms),
