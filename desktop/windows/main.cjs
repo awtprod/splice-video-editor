@@ -35,7 +35,7 @@ function guardPermissions(target) {
 // Chromium's profile and caches are per machine, so they live under
 // %LOCALAPPDATA%\Splice (next to the media cache), not in the roaming profile
 // Electron would pick by default. An explicit --user-data-dir still wins.
-if (!app.commandLine.hasSwitch('user-data-dir')) {
+if (windows && !app.commandLine.hasSwitch('user-data-dir')) {
   const local = process.env.LOCALAPPDATA || join(app.getPath('home'), 'AppData', 'Local')
   app.setPath('userData', join(process.env.SPLICE_DATA_DIR || join(local, 'Splice'), 'desktop'))
 }
@@ -96,10 +96,11 @@ function engineReason(lead, stderr, code, signal) {
 function startBackend() {
   const root = process.resourcesPath
   const source = join(root, 'splice')
-  const env = serverEnvironment(root)
+  const env = windows ? serverEnvironment(root) : { ...process.env }
   env.PYTHONDONTWRITEBYTECODE = '1'
   env.PYTHONUTF8 = '1'
-  const child = spawn(join(root, 'python', windows ? 'python.exe' : 'python3'), [
+  const python = windows ? join(root, 'python', 'python.exe') : '/usr/bin/python3'
+  const child = spawn(python, [
     '-B', '-u', join(source, 'server.py'), '--port', String(port), '--exit-with-stdin', '--require-ffmpeg-features'
   ], {
     cwd: source,

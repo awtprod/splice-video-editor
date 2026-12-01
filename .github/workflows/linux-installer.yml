@@ -1,0 +1,74 @@
+name: Linux installer
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  installer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+      - name: Build the Debian package
+        run: |
+          npm ci --prefix desktop/windows
+          python3 desktop/linux/build.py artifacts/installer
+      - name: Install the package
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y desktop-file-utils libgtk-3-bin openbox scrot xdotool xvfb ./artifacts/installer/Splice-Linux-amd64.deb
+          desktop-file-validate /usr/share/applications/splice.desktop
+          test "$(stat -c '%u:%g:%a' /opt/splice/chrome-sandbox)" = 0:0:4755
+          node desktop/windows/fuses.mjs check /opt/splice/Splice
+      - name: Open the installed desktop app twice
+        run: |
+          mkdir -p artifacts/linux-installer-proof
+          export SPLICE_DATA_DIR="$RUNNER_TEMP/splice-data"
+          export XDG_CONFIG_HOME="$RUNNER_TEMP/splice-config"
+          timeout 120 dbus-run-session -- xvfb-run -a -s '-screen 0 1600x1000x24' bash -e <<'SH'
+          openbox >/dev/null 2>&1 &
+          trap 'kill "$!"' EXIT
+          for pass in 1 2; do
+            gtk-launch splice
+            window=$(timeout 45 xdotool search --sync --onlyvisible --limit 1 --name '^Splice — Video editor$')
+            # A raw request to the running server is refused without a launch link.
+            test "$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:47834/)" = 403
+            xdotool windowactivate --sync "$window"
+            scrot "artifacts/linux-installer-proof/Splice-launch-$pass.png"
+            xdotool key --clearmodifiers alt+F4
+            timeout 15 bash -c 'while ps -C Splice -o stat= | grep -q "^[^Z]"; do sleep 0.25; done'
+            if curl -s --max-time 2 -o /dev/null http://127.0.0.1:47834/; then
+              echo 'The editor server is still running after the window closed.' >&2
+              exit 1
+            fi
+          done
+          SH
+      - name: Uninstall and keep user data
+        run: |
+          test -d "$RUNNER_TEMP/splice-config/Splice"
+          sudo apt-get remove -y splice
+          test ! -e /usr/bin/splice
+          test ! -e /usr/share/applications/splice.desktop
+          test -d "$RUNNER_TEMP/splice-config/Splice"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        with:
+          name: Splice-Linux-amd64
+          path: artifacts/installer/Splice-Linux-amd64.deb
+          if-no-files-found: error
+          compression-level: 0
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: always()
+        with:
+          name: Linux-installer-verification
+          path: artifacts/linux-installer-proof
+          if-no-files-found: ignore
