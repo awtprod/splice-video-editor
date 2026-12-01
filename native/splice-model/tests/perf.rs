@@ -1,0 +1,161 @@
+//! Edit cost at scale: local edits (move, trim, split, slip, roll, add marker) on timelines of
+//! 1,000, 10,000 and 20,000 clips (64 tracks of linked picture and sound, 50 sources), median of
+//! repeated runs, in a release build.
+//!
+//! The target is 1 ms at 10,000 clips and 2 ms at 20,000; the test fails when a median exceeds
+//! 2 ms at 1,000 or 10,000 clips or 4 ms at 20,000 (twice the target, for CI machines). "Move" is
+//! `move_clips` on a linked picture and its sound, as the timeline drags them.
+//! Debug builds also run the full validator after every edit (to prove the incremental one
+//! equivalent), so the timing assertion runs in release builds only:
+//!
+//! ```text
+//! cargo test -p splice-model --release --test perf -- --nocapture
+//! ```
+
+use std::time::Instant;
+
+use serde_json::{Value, json};
+use splice_model::edit::Edge;
+use splice_model::edit::Ids;
+use splice_model::edit::ops::{self, Ctx, Move};
+use splice_model::migrate::{ImportOptions, import_reference};
+use splice_model::{Time, ValidProject};
+
+/// The benchmark timeline (for profiling from other tests).
+pub fn build_pub(n: usize, tracks: i64) -> Value {
+    build(n, tracks)
+}
+
+fn build(n: usize, tracks: i64) -> Value {
+    let fps = 25.0;
+    let media: Vec<Value> = (0..50)
+        .map(|i| {
+            json!({"id": format!("m{i}"), "name": format!("m{i}"), "src": format!("m{i}.mp4"), "type": "video",
+                "duration": 3600.0, "audioChannels": 2})
+        })
+        .collect();
+    let pairs = tracks / 2;
+    // Exactly `n` clips: the pairs are shared out evenly, the remainder going to the first lanes.
+    let (per_lane_base, extra_pairs) = (n / 2 / pairs as usize, n / 2 % pairs as usize);
+    let mut clips = Vec::new();
+    for lane in 1..=pairs {
+        let per_lane = per_lane_base + usize::from((lane as usize) <= extra_pairs);
+        let mut t = 0i64;
+        for i in 0..per_lane {
+            let len = 25 + ((i * 7 + lane as usize) % 50) as i64;
+            let base = json!({"mediaId": format!("m{}", (i + lane as usize) % 50), "start": t as f64 / fps,
+                "duration": len as f64 / fps, "in": (10 + i % 100) as f64 / fps, "title": "", "volume": 100,
+                "transition": if i % 5 == 1 { "dissolve" } else { "none" }, "transitionDuration": 0.2,
+                "linkGroup": format!("g{lane}-{i}")});
+            let mut v = base.clone();
+            v["id"] = json!(format!("v{lane}-{i}"));
+            v["type"] = json!("video");
+            v["track"] = json!(lane);
+            v["color"] = json!({"brightness": 100, "contrast": 100, "saturation": 100});
+            let mut a = base;
+            a["id"] = json!(format!("a{lane}-{i}"));
+            a["type"] = json!("audio");
+            a["track"] = json!(-lane);
+            a["transition"] = json!("none");
+            clips.push(v);
+            clips.push(a);
+            t += len + if i % 9 == 0 { 3 } else { 0 };
+        }
+    }
+    json!({"name": "big", "width": 1920, "height": 1080, "fps": fps, "media": media, "clips": clips,
+        "trackCounts": {"video": pairs, "audio": pairs}, "markers": [{"id": "mk", "name": "M", "time": 1.0}]})
+}
+
+fn median<R>(reps: usize, mut f: impl FnMut() -> R) -> (f64, R) {
+    let mut times = Vec::with_capacity(reps);
+    let mut last = None;
+    for _ in 0..reps {
+        let t0 = Instant::now();
+        last = Some(f());
+        times.push(t0.elapsed().as_secs_f64() * 1e3);
+    }
+    times.sort_by(f64::total_cmp);
+    (times[times.len() / 2], last.expect("ran"))
+}
+
+fn timings(p: &ValidProject) -> Vec<(&'static str, f64)> {
+    let n = p.clips.len();
+    // The first linked pair on a middle lane with room after it for the move (every ninth clip
+    // is followed by a gap).
+    let f = p.frame_rate.frame();
+    let room = |c: &splice_model::schema::Clip| {
+        p.clips.iter().all(|o| o.lane() != c.lane() || o.id == c.id || o.start < c.start || o.start >= c.end() + f + f)
+    };
+    let lane = p.clips.iter().map(|c| c.track.signed()).max().unwrap_or(1) / 2;
+    let middle = Time::from_ticks(p.timeline_end().ticks() / 2);
+    let mid = p
+        .clips
+        .iter()
+        .filter(|c| c.track.signed() == lane && c.start >= middle && room(c))
+        .filter(|c| matches!(c.transition, None | Some(splice_model::schema::Transition::None)))
+        .find(|c| {
+            c.link_group
+                .as_ref()
+                .is_some_and(|g| p.clips.iter().any(|o| o.id != c.id && o.link_group.as_ref() == Some(g) && room(o)))
+        })
+        .expect("a linked pair with room")
+        .clone();
+    // A cut in the middle (a clip with a neighbour right after it) for the roll.
+    let cut = (n / 2..n)
+        .find_map(|i| {
+            let left = &p.clips[i];
+            p.clips.iter().find(|c| c.lane() == left.lane() && c.start == left.end()).map(|r| (left.clone(), r.clone()))
+        })
+        .expect("a cut");
+    let id = mid.id.clone();
+    let ctx = Ctx { time: mid.start + p.frame_rate.frames(3), selected: Some(&id), linking: true, block: None };
+    let mut ids = Ids::default();
+    let reps = 61;
+    let mut out = Vec::new();
+    let mut run = |label: &'static str, r: (f64, splice_model::Result<Option<ValidProject>>)| {
+        assert!(matches!(r.1, Ok(Some(_))), "{label} on {n} clips: {:?}", r.1.map(|o| o.is_some()));
+        out.push((label, r.0));
+    };
+    // The linked pair: the picture and its sound move together.
+    let partner = mid
+        .link_group
+        .as_ref()
+        .and_then(|g| p.clips.iter().find(|c| c.id != mid.id && c.link_group.as_ref() == Some(g)));
+    let moves: Vec<Move> = std::iter::once(&mid)
+        .chain(partner)
+        .map(|c| Move { id: c.id.clone(), start: c.start + f, track: c.track.signed() })
+        .collect();
+    assert_eq!(moves.len(), 2, "a linked pair");
+    run("move", median(reps, || ops::move_clips(p, &moves, ctx)));
+    run("trim", median(reps, || ops::trim_edge(p, &id, Edge::End, mid.end() - f, false, ctx)));
+    run("split", median(reps, || ops::split(p, ctx, &mut ids)));
+    run("slip", median(reps, || ops::slip_clip(p, &id, f, ctx)));
+    let (left, right) = &cut;
+    run("roll", median(reps, || ops::roll_edit(p, &left.id, &right.id, left.end() - f, ctx)));
+    run("add marker", median(reps, || ops::add_marker(p, ctx, &mut ids)));
+    out
+}
+
+#[test]
+fn local_edits_stay_fast_at_scale() {
+    println!("\n| Clips | move | trim | split | slip | roll | add marker |");
+    println!("|---:|---:|---:|---:|---:|---:|---:|");
+    // Debug builds re-validate everything after each edit, so they time the small size only.
+    let sizes: &[(usize, i64)] =
+        if cfg!(debug_assertions) { &[(1_000, 8)] } else { &[(1_000, 8), (10_000, 64), (20_000, 64)] };
+    for &(n, tracks) in sizes {
+        let project =
+            import_reference(&build(n, tracks), ImportOptions::default()).and_then(|i| i.valid()).expect("valid");
+        assert_eq!(project.clips.len(), n, "the fixture builds exactly the requested clips");
+        let results = timings(&project);
+        let cells: Vec<String> = results.iter().map(|(_, ms)| format!("{ms:.3} ms")).collect();
+        println!("| {} | {} |", project.clips.len(), cells.join(" | "));
+        if cfg!(debug_assertions) {
+            continue;
+        }
+        let bound = if n > 10_000 { 4.0 } else { 2.0 };
+        for (label, ms) in results {
+            assert!(ms <= bound, "{label} on {n} clips took {ms:.3} ms, over the {bound} ms bound");
+        }
+    }
+}
