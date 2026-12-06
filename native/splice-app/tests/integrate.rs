@@ -149,6 +149,13 @@ fn export_dialog_cancel_leaves_the_file_then_an_export_ffprobe_reads() {
     h.step();
     shoot(&mut h, "int-03-export-dialog");
     click_button(&mut h, "Export");
+    // The earlier file is replaced only once confirmed.
+    assert!(
+        matches!(&h.state().dialog, Some(Dialog::Export(_, Some(e))) if e.ends_with("already exists. Replace it?")),
+        "asks before replacing"
+    );
+    shoot(&mut h, "int-03b-export-replace");
+    click_button(&mut h, "Replace");
     assert!(matches!(h.state().dialog, Some(Dialog::ExportRunning)), "progress shows");
     click_button(&mut h, "Cancel");
     step_until(&mut h, "the cancelled export", |a| a.export.is_none());
@@ -175,6 +182,7 @@ fn export_dialog_cancel_leaves_the_file_then_an_export_ffprobe_reads() {
     s.loudness = Some(-23.0);
     s.ceiling = Some(-1.0);
     s.mixdown = Mixdown::Stereo;
+    s.replace = true;
     h.state_mut().run(Command::Export(Box::new(s))).unwrap();
     step_until(&mut h, "the export", |a| a.export.is_none());
     h.step();

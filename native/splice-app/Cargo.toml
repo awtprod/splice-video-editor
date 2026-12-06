@@ -22,6 +22,8 @@ splice-engine = { path = "../splice-engine" }
 splice-audio = { path = "../splice-audio" }
 splice-aaf = { path = "../splice-aaf" }
 splice-nleprojects = { path = "../splice-nleprojects" }
+# File identity (symbolic and hard links, letter case) for the write rule.
+same-file = "1"
 serde.workspace = true
 serde_json.workspace = true
 log.workspace = true

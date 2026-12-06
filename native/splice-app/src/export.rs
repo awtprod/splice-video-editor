@@ -130,6 +130,8 @@ pub struct ExportSettings {
     pub loudness: Option<f64>,
     /// Hold true peaks under this (dBTP).
     pub ceiling: Option<f64>,
+    /// The user confirmed replacing the existing file at `path`.
+    pub replace: bool,
 }
 
 impl ExportSettings {
@@ -148,6 +150,7 @@ impl ExportSettings {
             mixdown: Mixdown::Stereo,
             loudness: None,
             ceiling: Some(-1.0),
+            replace: false,
         }
     }
 

@@ -182,6 +182,47 @@ pub fn reference_json(project: &ValidProject, base: Option<&Path>) -> Json {
     v
 }
 
+/// Makes sure a usable copy of `dest` as it was is kept before it is replaced: an existing
+/// backup must be a file that reads as a Premiere project; otherwise one is written beside it
+/// (synced, renamed into place) and read back equal to `dest`. Any doubt refuses the save.
+fn ensure_backup(dest: &Path) -> Result<(), String> {
+    let backup = premiere_backup(dest);
+    let shown = backup.display();
+    if backup.symlink_metadata().is_ok() {
+        let usable = backup.is_file()
+            && std::fs::read(&backup)
+                .ok()
+                .is_some_and(|b| splice_nleprojects::premiere::open_project(&b, 0, &Default::default()).is_ok());
+        if !usable {
+            return Err(format!(
+                "{shown} is in the way of the backup and is not a readable Premiere project (a folder, or an \
+                 incomplete copy): move it away and save back again. {} was not changed.",
+                dest.display()
+            ));
+        }
+        return Ok(());
+    }
+    let original = std::fs::read(dest).map_err(|e| format!("Could not read {}: {e}", dest.display()))?;
+    let name = backup.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let temp = backup.with_file_name(format!(".{name}.{}.partial", std::process::id()));
+    let written = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        f.write_all(&original)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&temp, &backup)
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("Could not keep a copy of {} first ({e}); it was not changed.", dest.display()));
+    }
+    if std::fs::read(&backup).ok().as_deref() != Some(original.as_slice()) {
+        return Err(format!("The copy {shown} does not read back as written; {} was not changed.", dest.display()));
+    }
+    Ok(())
+}
+
 /// The copy a first save back keeps of the Premiere project as it was.
 pub fn premiere_backup(path: &Path) -> PathBuf {
     let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -196,10 +237,7 @@ pub fn save_premiere(project: &ValidProject, dest: &Path, index: i64) -> Result<
     let value = splice_model::migrate::export_reference(project);
     let bytes = splice_nleprojects::premiere::save_project(&value, &splice_nleprojects::cli::Roots::default())
         .map_err(|e| format!("Premiere cannot take this project: {e}"))?;
-    let backup = premiere_backup(dest);
-    if dest.exists() && !backup.exists() {
-        std::fs::copy(dest, &backup).map_err(|e| format!("Could not keep a copy of {} first: {e}", dest.display()))?;
-    }
+    ensure_backup(dest)?;
     let check = |b: &[u8]| splice_nleprojects::premiere::open_project(b, index, &Default::default()).map(|_| ());
     splice_nleprojects::cli::write_output(dest, &bytes, &[], splice_nleprojects::cli::Output::Premiere, &check)
         .map_err(|e| format!("Could not save {}: {e}", dest.display()))?;
@@ -231,6 +269,8 @@ pub struct AafSettings {
     pub media_folder: String,
     /// Only `[start, end)` of the timeline.
     pub range: Option<(Time, Time)>,
+    /// The user confirmed replacing the existing AAF at `path`.
+    pub replace: bool,
 }
 
 impl AafSettings {
@@ -246,6 +286,7 @@ impl AafSettings {
             sample_rate: 48_000,
             media_folder: "Audio Files".into(),
             range: None,
+            replace: false,
         }
     }
 }

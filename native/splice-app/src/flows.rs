@@ -54,11 +54,23 @@ impl SpliceApp {
         }));
     }
 
+    /// The write rule ([`crate::guard`]) for a delivery to `path`: refused over anything the
+    /// project reads or was opened from; another existing file only once `replace` confirms it.
+    pub fn confirmed_destination(&self, path: &Path, replace: bool) -> Result<(), String> {
+        match self.guard().check(path, None)? {
+            crate::guard::Dest::Replaces(p) if !replace => {
+                Err(format!("{} already exists. Replace it?", p.display()))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Starts an export (the dialog's Export button, and tests).
     pub fn start_export(&mut self, settings: ExportSettings) -> Result<(), String> {
         if self.export.is_some() {
             return Err("An export is already running.".into());
         }
+        self.confirmed_destination(&settings.path, settings.replace)?;
         let gpu = self.gpu.as_ref().map(|g| g.gpu.clone()).ok_or("Exporting needs a GPU (none was found).")?;
         let selection: Vec<_> = self.selection.iter().cloned().collect();
         let base = self.doc.base_dir().map(Path::to_path_buf);
@@ -97,6 +109,11 @@ impl SpliceApp {
         if settings.path.as_os_str().is_empty() {
             return Err("Choose where to write the AAF.".into());
         }
+        self.confirmed_destination(&settings.path, settings.replace)?;
+        if settings.consolidate {
+            let folder = settings.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            self.guard().check_folder(&folder.join(&settings.media_folder))?;
+        }
         let project = self.doc.project().clone();
         let base = self.doc.base_dir().map(Path::to_path_buf);
         let shown = settings.path.display().to_string();
@@ -129,6 +146,10 @@ impl SpliceApp {
         if self.interchange.is_some() {
             return Err("A turnover or project conversion is already running.".into());
         }
+        // The .prproj is this operation's own file; nothing else the project reads may be.
+        let guard = self.guard();
+        guard.check(&foreign.path, Some(&foreign.path))?;
+        guard.check(&crate::interchange::premiere_backup(&foreign.path), None)?;
         let project = self.doc.project().clone();
         let shown = foreign.path.display().to_string();
         self.interchange = Some(crate::interchange::Job::spawn(format!("Saving {shown}"), move || {
@@ -352,6 +373,16 @@ impl SpliceApp {
                     }
                     ui.horizontal(|ui| {
                         if ui.button("Export").clicked() {
+                            s.replace = false;
+                            match self.start_export((*s).clone()) {
+                                Ok(()) => *keep = false,
+                                Err(e) => error = Some(e),
+                            }
+                        }
+                        if error.as_ref().is_some_and(|e| e.ends_with("already exists. Replace it?"))
+                            && ui.button("Replace").clicked()
+                        {
+                            s.replace = true;
                             match self.start_export((*s).clone()) {
                                 Ok(()) => *keep = false,
                                 Err(e) => error = Some(e),
@@ -453,6 +484,16 @@ impl SpliceApp {
                     }
                     ui.horizontal(|ui| {
                         if ui.button("Write AAF").clicked() {
+                            s.replace = false;
+                            match self.start_turnover((*s).clone()) {
+                                Ok(()) => *keep = false,
+                                Err(e) => error = Some(e),
+                            }
+                        }
+                        if error.as_ref().is_some_and(|e| e.ends_with("already exists. Replace it?"))
+                            && ui.button("Replace").clicked()
+                        {
+                            s.replace = true;
                             match self.start_turnover((*s).clone()) {
                                 Ok(()) => *keep = false,
                                 Err(e) => error = Some(e),

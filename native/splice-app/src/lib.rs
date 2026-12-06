@@ -16,6 +16,7 @@ pub mod document;
 pub mod engine;
 pub mod export;
 pub mod flows;
+pub mod guard;
 pub mod icons;
 pub mod interchange;
 pub mod keymap;

@@ -3671,6 +3671,7 @@ dependencies = [
  "png",
  "pollster",
  "ron",
+ "same-file",
  "serde",
  "serde_json",
  "splice-aaf",
