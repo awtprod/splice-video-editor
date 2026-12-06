@@ -184,6 +184,10 @@ impl SpliceApp {
     pub fn take_interchange(&mut self) {
         let Some(outcome) = self.interchange.as_ref().and_then(|j| j.take()) else { return };
         self.interchange = None;
+        if matches!(outcome, Outcome::TimelineExported(_) | Outcome::TimelineImported(_) | Outcome::ResolveSaved(..)) {
+            self.take_timeline_outcome(outcome);
+            return;
+        }
         if matches!(outcome, Outcome::Opened(_)) {
             self.doc.editor.edit_block = None;
             if matches!(self.dialog, Some(Dialog::Busy(_))) {
@@ -232,6 +236,7 @@ impl SpliceApp {
                 }
                 self.notify_error(e);
             }
+            Outcome::TimelineExported(_) | Outcome::TimelineImported(_) | Outcome::ResolveSaved(..) => {}
             Outcome::Turnover(Err(e)) => {
                 self.notify_error(format!("AAF turnover: {e}"));
                 self.dialog = Some(Dialog::TurnoverDone(format!("The turnover was not written.\n\n{e}")));
@@ -289,7 +294,7 @@ impl SpliceApp {
                     ui.heading(&title);
                     egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                         for l in &lines {
-                            ui.label(RichText::new(l).small());
+                            ui.label(RichText::new(crate::theme::shown(l)).small());
                         }
                     });
                     if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {

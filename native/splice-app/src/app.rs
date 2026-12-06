@@ -555,8 +555,52 @@ impl SpliceApp {
         );
         self.source.shift = shift;
         self.source.proxy = proxy;
+        // Camera RAW originals have no FFmpeg decoder: the engine develops them, in a project of
+        // this one clip (its RAW settings and colour reading as the program would use them).
+        let raw = self.source.file.as_deref().is_some_and(|f| splice_raw::vendor::detect(f).is_some()) || item.raw == Some(true);
+        let engine = if raw && video {
+            match self.source_project(item, rate.unwrap_or(p.frame_rate), duration) {
+                Ok(sp) => Some(sp),
+                Err(e) => {
+                    self.source.status = e;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        self.source.use_engine(engine, self.doc.base_dir().map(Path::to_path_buf));
         self.frame_sync();
         Ok(())
+    }
+
+    /// A project of one clip showing a media item whole, at its own rate and size (the source
+    /// monitor draws RAW originals through the engine with it).
+    pub fn source_project(&self, item: &Media, rate: FrameRate, duration: Time) -> Result<splice_model::ValidProject, String> {
+        let full = splice_model::migrate::export_reference(self.doc.project());
+        let m = full
+            .get("media")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.iter().find(|x| x.get("id").and_then(|i| i.as_str()) == Some(item.id.as_str())))
+            .cloned()
+            .ok_or("Media is unavailable.")?;
+        let probed = self.probed.get(&item.id);
+        let dim = |k: &str, probed: Option<u32>, fallback: u32| {
+            probed.filter(|v| *v > 0).or_else(|| item.extra.get(k).and_then(|v| v.as_u64()).map(|v| v as u32)).unwrap_or(fallback)
+        };
+        let p = self.doc.project();
+        let (w, h) = (dim("width", probed.map(|i| i.width), p.width), dim("height", probed.map(|i| i.height), p.height));
+        let (d, n) = rate.frame().as_ratio();
+        let frames = rate.frame_round(duration).max(1);
+        let json = serde_json::json!({
+            "name": item.name, "width": w, "height": h, "fps": rate.as_f64(), "frameRate": format!("{n}/{d}"),
+            "media": [m],
+            "clips": [{"id": "source", "mediaId": item.id.as_str(), "type": "video", "track": 1, "start": 0,
+                       "duration": rate.frames(frames).as_secs_f64(), "in": 0}],
+        });
+        let imported = splice_model::migrate::import_reference(&json, splice_model::migrate::ImportOptions::default())
+            .map_err(|e| format!("{}: {}", item.name, e.message))?;
+        imported.valid().map_err(|e| format!("{}: {}", item.name, e.message))
     }
 
     /// Waits until every probe and background job has finished and been taken in (tests, and
@@ -1172,6 +1216,19 @@ impl SpliceApp {
                     ui.close();
                 }
                 ui.separator();
+                if ui.add_enabled(self.interchange.is_none(), egui::Button::new("Import timeline…")).clicked() {
+                    self.open_file_dialog(crate::dialogs::Purpose::ImportTimeline);
+                    ui.close();
+                }
+                if ui.add_enabled(self.interchange.is_none(), egui::Button::new("Export timeline…")).clicked() {
+                    self.open_timeline_export();
+                    ui.close();
+                }
+                if ui.add_enabled(self.interchange.is_none(), egui::Button::new("Save to Resolve library…")).clicked() {
+                    self.open_resolve_save();
+                    ui.close();
+                }
+                ui.separator();
                 if ui.button("Preferences…").clicked() {
                     if self.audio_devices.is_none() {
                         self.audio_devices = Some(crate::sound::devices());
@@ -1346,6 +1403,19 @@ pub fn media_item(id: &MediaId, info: &ProbeInfo, bin: Option<String>) -> Media 
     }
     m.fps = info.fps();
     m.bin = bin;
+    if let Some((format, defaults)) = &info.raw {
+        // A camera original: the engine develops it (`splice-raw`), with these as the clip's
+        // RAW settings until changed.
+        m.raw = Some(true);
+        m.extra.insert("rawFormat".into(), format.clone().into());
+        if !defaults.is_null() {
+            m.extra.insert("rawDefaults".into(), defaults.clone());
+        }
+        if info.width > 0 && info.height > 0 {
+            m.extra.insert("width".into(), info.width.into());
+            m.extra.insert("height".into(), info.height.into());
+        }
+    }
     m
 }
 

@@ -27,6 +27,8 @@ pub enum Then {
     Recover(usize),
     /// Open sequence or timeline `index` of a Premiere or Resolve project.
     OpenForeign(PathBuf, i64),
+    /// Import a timeline file as a new project.
+    ImportTimeline(PathBuf),
 }
 
 /// What a file browser is choosing.
@@ -48,6 +50,8 @@ pub enum Purpose {
     LutFolder,
     /// Where to write the markers list.
     ExportMarkers,
+    /// A timeline file to import (FCPXML, FCP 7 XML, EDL, OTIO).
+    ImportTimeline,
 }
 
 impl Purpose {
@@ -64,6 +68,7 @@ impl Purpose {
             Purpose::Lut(_) => "Choose a look LUT",
             Purpose::LutFolder => "Choose a folder of LUTs",
             Purpose::ExportMarkers => "Export markers",
+            Purpose::ImportTimeline => "Import a timeline",
         }
     }
     /// A file is written under a typed name (asks before replacing one).
@@ -82,6 +87,9 @@ impl Purpose {
             Purpose::ImportFolder | Purpose::RelinkFolder | Purpose::LutFolder => false,
             Purpose::Lut(_) => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cube")),
             Purpose::ExportMarkers => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("txt")),
+            Purpose::ImportTimeline => path
+                .extension()
+                .is_some_and(|e| ["fcpxml", "xml", "edl", "otio"].iter().any(|x| e.eq_ignore_ascii_case(x))),
             Purpose::OpenPremiere => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("prproj")),
             Purpose::OpenResolve => {
                 path.extension().is_some_and(|e| e.eq_ignore_ascii_case("drp"))
@@ -203,6 +211,10 @@ pub enum Dialog {
     Busy(String),
     /// Make a multicam clip: sources, name, sync, sound (and why the last try was refused).
     Multicam(Box<crate::multicam::CreateMulticam>),
+    /// Export timeline settings (and why the last start was refused, or which files exist).
+    TimelineExport(Box<crate::timeline_io::TimelineExport>, Option<String>),
+    /// Save to Resolve library: settings, the last check and the save.
+    ResolveSave(Box<crate::timeline_io::ResolveSave>),
 }
 
 /// The frame rates offered for new projects.
@@ -281,6 +293,7 @@ impl SpliceApp {
             Then::OpenDialog => self.open_file_dialog(Purpose::Open),
             Then::Recover(i) => self.pending.push(Command::Recover(i)),
             Then::OpenForeign(p, i) => self.pending.push(Command::OpenForeign(p, i)),
+            Then::ImportTimeline(p) => self.pending.push(Command::ImportTimeline(p)),
             Then::NewProject => {
                 let p = self.doc.project();
                 let rate = RATES.iter().position(|(_, n, d)| FrameRate::new(*n, *d) == Some(p.frame_rate)).unwrap_or(0);
@@ -375,6 +388,17 @@ impl SpliceApp {
                 let dir = chosen.into_iter().find(|p| p.is_dir()).unwrap_or_else(|| b.dir.clone());
                 self.pending.push(Command::BrowseLuts(dir));
             }
+            Purpose::ImportTimeline => {
+                let Some(p) = chosen.into_iter().find(|p| p.is_file()) else {
+                    b.error = Some("Choose an .fcpxml, .xml, .edl or .otio timeline file.".into());
+                    return false;
+                };
+                if self.doc.dirty() {
+                    self.dialog = Some(Dialog::Unsaved(Then::ImportTimeline(p)));
+                } else {
+                    self.pending.push(Command::ImportTimeline(p));
+                }
+            }
             Purpose::ExportMarkers => {
                 let name = b.name.trim();
                 if name.is_empty() {
@@ -433,6 +457,7 @@ impl SpliceApp {
             | Dialog::ConfirmPremiereSave(..)
             | Dialog::Busy(..)) => self.delivery_dialog(ctx, d, &mut keep),
             d @ Dialog::Multicam(..) => self.pro_dialog(ctx, d, &mut keep),
+            d @ (Dialog::TimelineExport(..) | Dialog::ResolveSave(..)) => self.timeline_dialog(ctx, d, &mut keep),
             Dialog::Saving(path) => {
                 egui::Modal::new(Id::unique("saving")).show(ctx, |ui| {
                     ui.horizontal(|ui| {
@@ -581,6 +606,7 @@ impl SpliceApp {
                             Purpose::Lut(_) => "Apply",
                             Purpose::LutFolder => "Browse this folder",
                             Purpose::ExportMarkers => "Export",
+                            Purpose::ImportTimeline => "Import",
                         };
                         if ui.button(ok).clicked() {
                             confirm = true;

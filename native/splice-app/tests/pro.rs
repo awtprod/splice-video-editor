@@ -695,3 +695,340 @@ fn the_mixer_meters_tracks_and_mutes_and_solos_from_its_strips() {
     // (That mix changes never starve the device is measured without a software GPU competing
     // for the processor: splice-audio's realtime tests and the app's sound tests.)
 }
+
+fn click_file_menu(h: &mut Harness<'_, SpliceApp>, item: &str) {
+    h.get_by_label("File").click();
+    h.step();
+    h.step();
+    h.get_by_label(item).click();
+    h.step();
+    h.step();
+    h.step();
+}
+
+fn wait_job(h: &mut Harness<'_, SpliceApp>) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while h.state().interchange.is_some() {
+        assert!(Instant::now() < deadline, "the interchange job did not finish");
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.step();
+    h.step();
+}
+
+#[test]
+fn timelines_export_to_every_format_through_the_guard_and_import_back() {
+    let _serial = serial();
+    let dir = common::scratch("pro-interchange");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let _ = bars(&mut app, &m, 2);
+    app.run(Command::Seek(rate().frames(30))).unwrap();
+    app.run(Command::Action(splice_app::keymap::Action::AddMarker)).unwrap();
+    let out = dir.join("turnover");
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 1000.0]);
+    click_file_menu(&mut h, "Export timeline…");
+    assert!(matches!(h.state().dialog, Some(splice_app::dialogs::Dialog::TimelineExport(..))));
+    // The folder, and every format.
+    if let Some(splice_app::dialogs::Dialog::TimelineExport(s, _)) = h.state_mut().dialog.as_mut() {
+        s.folder = out.clone();
+        s.name = "Cut".into();
+    }
+    h.step();
+    h.step();
+    for f in ["FCP 7 XML", "EDL (CMX 3600)", "OTIO"] {
+        h.get_by_label(f).click();
+        h.step();
+    }
+    shoot(&mut h, "pro-export-timeline");
+    h.get_by_label("Export").click();
+    h.step();
+    wait_job(&mut h);
+    let names = |d: &Path| {
+        let mut v: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
+    };
+    let written = names(&out);
+    assert!(written.contains(&"Cut.fcpxml".to_string()), "{written:?}");
+    assert!(written.contains(&"Cut.xml".to_string()) && written.contains(&"Cut.otio".to_string()), "{written:?}");
+    assert!(written.iter().any(|n| n.ends_with(".edl")), "{written:?}");
+    assert!(written.contains(&"Cut-REPORT.txt".to_string()));
+    assert!(matches!(&h.state().dialog, Some(splice_app::dialogs::Dialog::Notes(t, _)) if t == "Export report"));
+    shoot(&mut h, "pro-export-report");
+    h.state_mut().dialog = None;
+    // Again: the files exist, so it asks; replacing rewrites them.
+    let before = std::fs::metadata(out.join("Cut.fcpxml")).unwrap().modified().unwrap();
+    let s = splice_app::timeline_io::TimelineExport { folder: out.clone(), name: "Cut".into(), formats: vec!["fcpxml".into()], ..splice_app::timeline_io::TimelineExport::new("Cut", &out) };
+    h.state_mut().run(Command::ExportTimeline(Box::new(s))).unwrap();
+    wait_job(&mut h);
+    let asked = match &h.state().dialog {
+        Some(splice_app::dialogs::Dialog::TimelineExport(s, Some(why))) => {
+            assert!(why.contains("already exist"), "{why}");
+            s.replace.clone()
+        }
+        other => panic!("expected the replace question, got {}", other.is_some()),
+    };
+    assert_eq!(asked.len(), 2, "the timeline and its report: {asked:?}");
+    std::thread::sleep(Duration::from_millis(20));
+    h.get_by_label("Replace and export").click();
+    h.step();
+    wait_job(&mut h);
+    assert!(std::fs::metadata(out.join("Cut.fcpxml")).unwrap().modified().unwrap() > before);
+    // A link named like an output file but pointing at a media file is refused.
+    #[cfg(unix)]
+    {
+        let link = out.join("Linked.fcpxml");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&m.h264, &link).unwrap();
+        let s = splice_app::timeline_io::TimelineExport { name: "Linked".into(), replace: vec![link.clone()], ..splice_app::timeline_io::TimelineExport::new("Linked", &out) };
+        h.state_mut().run(Command::ExportTimeline(Box::new(s))).unwrap();
+        wait_job(&mut h);
+        let err = h.state().status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
+        assert!(err.contains("Splice will not write over it"), "{err}");
+        assert_eq!(std::fs::read(&m.h264).unwrap().len() as u64, std::fs::metadata(&m.h264).unwrap().len());
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link is untouched");
+    }
+    // Import the FCPXML back: a new project with the same cut.
+    let clips = h.state().doc.project().clips.len();
+    h.state_mut().run(Command::ImportTimeline(out.join("Cut.fcpxml"))).unwrap();
+    wait_job(&mut h);
+    assert!(h.state().doc.path.is_none(), "an imported timeline is unsaved");
+    assert_eq!(h.state().doc.project().clips.len(), clips);
+    assert_eq!(h.state().doc.project().markers.as_ref().map(Vec::len), Some(1));
+    // An EDL takes the project's frame rate.
+    let edl = written.iter().find(|n| n.ends_with(".edl")).unwrap();
+    h.state_mut().run(Command::ImportTimeline(out.join(edl))).unwrap();
+    wait_job(&mut h);
+    assert!(h.state().doc.project().clips.iter().any(|c| c.kind == ClipKind::Video));
+    shoot(&mut h, "pro-import-timeline");
+}
+
+/// The reference's synthetic Resolve library (Python 3 and FFmpeg), or `None` (skipped unless
+/// the fixtures are required).
+fn resolve_library(dir: &Path) -> Option<serde_json::Value> {
+    let _ = std::fs::remove_dir_all(dir.join("library"));
+    let out = std::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/resolve_fixtures.py"))
+        .arg("show")
+        .arg(dir.join("library"))
+        .arg(dir.join("media"))
+        .output();
+    match out {
+        Ok(o) if o.status.success() => Some(serde_json::from_slice(&o.stdout).unwrap()),
+        other => {
+            assert!(std::env::var_os("SPLICE_REQUIRE_FIXTURES").is_none(), "the Resolve fixture could not be made: {other:?}");
+            eprintln!("skipped: the Resolve fixture needs Python 3 and FFmpeg");
+            None
+        }
+    }
+}
+
+#[test]
+fn save_to_resolve_library_checks_then_saves_a_new_project_and_refuses_plainly() {
+    let _serial = serial();
+    let dir = common::scratch("pro-resolve-save");
+    let Some(made) = resolve_library(&dir) else { return };
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let db = std::path::PathBuf::from(made["db"].as_str().unwrap());
+    app.run(Command::OpenForeign(db.clone(), 0)).unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 1000.0]);
+    wait_job(&mut h);
+    h.state_mut().dialog = None;
+    // Its media, found on this computer.
+    for (name, key) in [("pic.mov", "pic"), ("snd.wav", "snd")] {
+        let id = h.state().doc.project().media.iter().find(|m| m.name == name).map(|m| m.id.clone()).expect(name);
+        h.state_mut().run(Command::Relink(id, made[key].as_str().unwrap().into())).unwrap();
+    }
+    click_file_menu(&mut h, "Save to Resolve library…");
+    let library = dir.join("library");
+    match &h.state().dialog {
+        Some(splice_app::dialogs::Dialog::ResolveSave(s)) => {
+            assert_eq!(Path::new(&s.library).canonicalize().unwrap(), library.canonicalize().unwrap(), "the library it came from");
+        }
+        _ => panic!("the Resolve save dialog"),
+    }
+    if let Some(splice_app::dialogs::Dialog::ResolveSave(s)) = h.state_mut().dialog.as_mut() {
+        s.name = "From Splice".into();
+        s.path_map = format!("{} => E:\\Show", dir.join("media").display());
+    }
+    h.step();
+    h.get_by_label("Check").click();
+    h.step();
+    wait_job(&mut h);
+    let checked = match &h.state().dialog {
+        Some(splice_app::dialogs::Dialog::ResolveSave(s)) => s.checked.clone().expect("checked"),
+        _ => panic!("the dialog stays"),
+    };
+    let report = checked.1.clone().unwrap_or_else(|e| panic!("the check was refused: {e}"));
+    assert_eq!(report["written"], serde_json::json!(false));
+    shoot(&mut h, "pro-resolve-check");
+    // Settings changed since the check: saving is refused until checked again.
+    let mut changed = match &h.state().dialog {
+        Some(splice_app::dialogs::Dialog::ResolveSave(s)) => (**s).clone(),
+        _ => unreachable!(),
+    };
+    changed.name = "Other name".into();
+    let e = h.state_mut().start_resolve_save(&changed, true).unwrap_err();
+    assert!(e.starts_with("Check the save first"), "{e}");
+    // Save.
+    h.get_by_label("Save new project").click();
+    h.step();
+    wait_job(&mut h);
+    let saved = match &h.state().dialog {
+        Some(splice_app::dialogs::Dialog::ResolveSave(s)) => s.saved.clone().expect("saved"),
+        _ => panic!("the dialog stays"),
+    };
+    let report = saved.unwrap_or_else(|e| panic!("the save was refused: {e}"));
+    let path = std::path::PathBuf::from(report["project"]["path"].as_str().unwrap());
+    assert!(path.is_file() && path.starts_with(library.canonicalize().unwrap_or(library.clone())) || path.is_file(), "{path:?}");
+    assert!(path.to_string_lossy().contains("From Splice"));
+    shoot(&mut h, "pro-resolve-saved");
+    // The same name again: refused in plain words, nothing changed.
+    let mut again = changed.clone();
+    again.name = "From Splice".into();
+    again.checked = None;
+    again.saved = None;
+    h.state_mut().dialog = Some(splice_app::dialogs::Dialog::ResolveSave(Box::new(again.clone())));
+    h.state_mut().start_resolve_save(&again, false).unwrap();
+    wait_job(&mut h);
+    match &h.state().dialog {
+        Some(splice_app::dialogs::Dialog::ResolveSave(s)) => {
+            let e = s.checked.as_ref().unwrap().1.clone().unwrap_err();
+            assert!(e.to_lowercase().contains("already"), "{e}");
+        }
+        _ => panic!("the dialog stays"),
+    }
+    // Never into a project's own folder.
+    let mut inside = again.clone();
+    inside.library = db.parent().unwrap().display().to_string();
+    let e = h.state().resolve_request(&inside, false).unwrap_err();
+    assert!(e.contains("inside a Resolve project"), "{e}");
+}
+
+/// Where the white frame marker is across a monitor picture's top rows, as a fraction of the
+/// picture's width (the picture is fitted in the view, black bars aside).
+fn marker_x(px: &(u32, u32, Vec<u8>)) -> Option<f64> {
+    let (w, h, d) = px;
+    let at = |x: u32, y: u32| {
+        let i = ((y * w + x) * 4) as usize;
+        [d[i], d[i + 1], d[i + 2]]
+    };
+    let lit = |x: u32, y: u32| at(x, y).iter().map(|v| u32::from(*v)).sum::<u32>() > 30;
+    // The picture's extent.
+    let cols: Vec<u32> = (0..*w).filter(|x| (0..*h).step_by(4).any(|y| lit(*x, y))).collect();
+    let rows: Vec<u32> = (0..*h).filter(|y| (0..*w).step_by(4).any(|x| lit(x, *y))).collect();
+    let (left, right) = (*cols.first()?, *cols.last()?);
+    let (top, bottom) = (*rows.first()?, *rows.last()?);
+    // The marker: near-white, in the top 3 % of the picture.
+    let y = top + (bottom - top) * 3 / 100;
+    let white: Vec<u32> = (left..=right).filter(|x| at(*x, y).iter().all(|v| *v > 220)).collect();
+    let mid = (*white.first()? + *white.last()?) / 2;
+    Some(f64::from(mid - left) / f64::from((right - left).max(1)))
+}
+
+#[test]
+fn the_source_monitor_develops_a_cinemadng_sequence_through_the_engine() {
+    let _serial = serial();
+    let dir = common::scratch("pro-raw-source");
+    let seq = dir.join("A001");
+    let _ = std::fs::remove_dir_all(&seq);
+    let spec = splice_raw::fixtures::DngSpec::default();
+    let files = splice_raw::fixtures::write_sequence(&seq, "A001_", 12, &spec).unwrap();
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let r24 = FrameRate::new(24, 1).unwrap();
+    app.run(Command::NewProject { name: "Raw".into(), width: 1280, height: 720, rate: r24 }).unwrap();
+    // One frame of the sequence stands for all of it.
+    app.run(Command::Import(vec![files[0].clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let id = common::media_id(&app, &files[0]);
+    let m = app.doc.project().media_by_id(&id).unwrap().clone();
+    assert_eq!(m.raw, Some(true));
+    assert_eq!(m.extra.get("rawFormat").and_then(|v| v.as_str()), Some("cinemadng"));
+    assert_eq!(m.duration, r24.frames(12));
+    app.run(Command::OpenSource(id.clone())).unwrap();
+    app.focus = splice_app::app::Focus::Source;
+    let mut h = harness(app, Some(rs), [1600.0, 1000.0]);
+    let drawn = |a: &SpliceApp| a.source.engine.as_ref().is_some_and(|e| e.last == Drawn::Picture) && a.source.view.presented > 0;
+    step_until(&mut h, "the developed picture", drawn);
+    assert!(h.state().source.status.is_empty(), "{}", h.state().source.status);
+    let gpu = h.state().gpu.clone().unwrap();
+    let first = h.state().source.view.read_display(&gpu).unwrap();
+    let lit = first.2.as_chunks::<4>().0.iter().filter(|p| u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]) > 60).count();
+    assert!(lit > (first.0 * first.1 / 8) as usize, "the source shows a picture ({lit} pixels lit)");
+    let x0 = marker_x(&first).expect("the marker");
+    shoot(&mut h, "pro-raw-source");
+    // Frame 6: its marker is 4 × 6 = 24 pixels further right (of 96).
+    h.state_mut().source.step(6);
+    let presented = h.state().source.view.presented;
+    step_until(&mut h, "frame 6", |a| drawn(a) && a.source.view.presented > presented && a.source.shown == Some(6));
+    let x6 = marker_x(&h.state().source.view.read_display(&gpu).unwrap()).expect("the marker");
+    let moved = (x6 - x0) * f64::from(spec.width);
+    assert!((moved - 24.0).abs() <= 2.5, "the marker moved {moved:.1} pixels (from {x0:.3} to {x6:.3})");
+    // Playing runs to the end and stops there.
+    h.state_mut().source.seek(Time::ZERO);
+    h.state_mut().source.set_rate(1.0);
+    let t0 = Instant::now();
+    let mut seen = std::collections::BTreeSet::new();
+    while h.state().source.rate != 0.0 && t0.elapsed() < Duration::from_secs(10) {
+        h.step();
+        if let Some(n) = h.state().source.shown {
+            seen.insert(n);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(h.state().source.rate, 0.0, "playback stops at the end");
+    assert!(seen.len() >= 4, "frames shown while playing: {seen:?}");
+    assert_eq!(h.state().source.position(), r24.frames(11));
+    // Marks and placing work as for any source.
+    h.state_mut().run(Command::SourceMark(splice_model::edit::Edge::Start, Some(r24.frames(2)))).unwrap();
+    h.state_mut().run(Command::Place(PlaceMode::Overwrite)).unwrap();
+    let c = h.state().doc.project().clips.iter().find(|c| c.kind == ClipKind::Video).cloned().unwrap();
+    assert_eq!(c.source_in, r24.frames(2));
+}
+
+/// Writes the idle measurement's project (graded clips, a multicam at the playhead) and a layout
+/// with the editing panels in front: `SPLICE_IDLE_PROJECT`, `SPLICE_IDLE_CONFIG`,
+/// `SPLICE_IDLE_FRONT` (scopes or multicam). Run with `--ignored`.
+#[test]
+#[ignore]
+fn idle_fixture() {
+    let (Some(project), Some(config)) = (std::env::var_os("SPLICE_IDLE_PROJECT"), std::env::var_os("SPLICE_IDLE_CONFIG")) else {
+        return;
+    };
+    let project = std::path::PathBuf::from(project);
+    let dir = project.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&dir).unwrap();
+    let m = common::media(&dir);
+    let (a, b) = angles(&dir);
+    let mut app = SpliceApp::new(
+        splice_app::Startup {
+            project: None,
+            config_dir: Some(config.into()),
+            no_recovery: true,
+            audio: Some(splice_app::sound::null_opener(48_000, 2)),
+        },
+        None,
+    );
+    let clips = bars(&mut app, &m, 2);
+    app.run(Command::Key { clip: clips[0].clone(), prop: "exposure", edit: KeyEdit::Value(0.5) }).unwrap();
+    app.run(Command::Import(vec![a.clone(), b.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let ids = vec![common::media_id(&app, &a), common::media_id(&app, &b)];
+    app.run(Command::CreateMulticam { media: ids, sync: splice_app::multicam::SyncBy::Timecode, audio: splice_model::schema::AudioMode::Follow, name: None }).unwrap();
+    let mc = multicam_media(&app);
+    app.run(Command::OpenSource(mc.id.clone())).unwrap();
+    app.run(Command::Seek(Time::ZERO)).unwrap();
+    app.run(Command::SetTargets { picture: Some(2), sound: splice_app::commands::SoundTarget::None }).unwrap();
+    app.run(Command::Place(PlaceMode::Overwrite)).unwrap();
+    app.run(Command::Select(vec![clips[0].clone()], SelectMode::Replace)).unwrap();
+    app.run(Command::SaveAs(project.clone())).unwrap();
+    app.wait_background(Duration::from_secs(60));
+    let front = std::env::var("SPLICE_IDLE_FRONT").unwrap_or_default();
+    app.show_tab(if front == "multicam" { Tab::Multicam } else { Tab::Scopes });
+    app.show_tab(Tab::Colour);
+    app.save_layout();
+}

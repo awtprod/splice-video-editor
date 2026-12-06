@@ -3698,10 +3698,12 @@ dependencies = [
  "splice-aaf",
  "splice-audio",
  "splice-engine",
+ "splice-interchange",
  "splice-media",
  "splice-model",
  "splice-nleprojects",
  "splice-player",
+ "splice-raw",
  "splice-render",
  "splice-testmedia",
 ]

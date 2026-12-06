@@ -192,6 +192,10 @@ pub enum Command {
     /// Write the markers list to a file (CSV, or text for `.txt`); `replace` names the existing
     /// file the user agreed to replace.
     ExportMarkers(PathBuf, Option<PathBuf>),
+    /// Import a timeline file (FCPXML, FCP 7 XML, EDL, OTIO) as a new project.
+    ImportTimeline(PathBuf),
+    /// Export the timeline (FCPXML, FCP 7 XML, EDL, OTIO).
+    ExportTimeline(Box<crate::timeline_io::TimelineExport>),
     /// Trim mode on (at the cut nearest the playhead) or off.
     TrimMode(bool),
     /// Trim mode's next trim type.
@@ -495,6 +499,8 @@ impl SpliceApp {
                 }
             }
             Command::TrimCycle => self.cycle_trim(),
+            Command::ImportTimeline(path) => self.import_timeline(path)?,
+            Command::ExportTimeline(s) => self.start_timeline_export(*s)?,
             Command::EditMarker(id, patch) => {
                 if let Some(c) = patch.as_ref().and_then(|p| p.color.as_deref())
                     && !splice_model::schema::MARKER_COLORS.contains(&c)

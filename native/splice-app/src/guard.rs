@@ -205,6 +205,24 @@ impl Guard {
         if real.exists() && !mine { Ok(Dest::Replaces(real)) } else { Ok(Dest::New(real)) }
     }
 
+    /// Checks a Resolve library a new project is added to (the only way Splice writes into
+    /// one): a folder, not inside a project, and not one the project's media live in.
+    pub fn check_library(&self, library: &Path) -> Result<PathBuf, String> {
+        let f = resolve(library)?;
+        if !f.is_dir() {
+            return Err(format!("{} is not a folder.", library.display()));
+        }
+        if f.ancestors().any(|d| d.join("Project.db").exists()) {
+            return Err(format!("{} is inside a Resolve project: choose the library folder.", library.display()));
+        }
+        for (p, what) in &self.protected {
+            if same_file(&f, p) {
+                return Err(format!("{} is {what}, not a Resolve library.", library.display()));
+            }
+        }
+        Ok(f)
+    }
+
     /// Checks a folder that new files are published into (a consolidated AAF's media folder),
     /// as the folder the system will use ([`resolve`]): refused when it holds a file the project
     /// reads or is in a Resolve library. Returns that folder.

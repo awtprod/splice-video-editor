@@ -72,6 +72,12 @@ pub enum Outcome {
     Opened(Result<Opened, String>),
     PremiereSaved(Result<PathBuf, String>),
     Turnover(Result<TurnoverReport, String>),
+    /// A timeline export made in memory (written once checked).
+    TimelineExported(Result<Box<crate::timeline_io::Made>, String>),
+    /// A timeline file read as a project.
+    TimelineImported(Result<Box<crate::timeline_io::Imported>, String>),
+    /// A Resolve save's report (`true`: saved; `false`: checked).
+    ResolveSaved(Result<serde_json::Value, String>, bool),
     /// The worker stopped without a result (it could not start, or it failed).
     Failed(String),
 }

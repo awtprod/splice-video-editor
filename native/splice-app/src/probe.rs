@@ -47,6 +47,9 @@ pub struct ProbeInfo {
     pub thumb: Option<Thumb>,
     /// Peak level per 1/100 s (sound files), 0-1.
     pub peaks: Option<Arc<Vec<f32>>>,
+    /// A camera RAW original (`splice-raw`): its format id and what the file recorded (the
+    /// clip's RAW settings default to these).
+    pub raw: Option<(String, serde_json::Value)>,
 }
 
 impl ProbeInfo {
@@ -154,6 +157,8 @@ impl Prober {
 pub const MEDIA_EXTENSIONS: &[&str] = &[
     "mov", "mp4", "m4v", "mxf", "mkv", "avi", "mts", "m2ts", "ts", "webm", "mpg", "mpeg", "wav", "aif", "aiff", "mp3",
     "m4a", "aac", "flac", "ogg", "opus", "png", "jpg", "jpeg", "tif", "tiff", "bmp", "dpx", "exr",
+    // Camera RAW (`splice_raw::vendor::RAW_EXTENSIONS`).
+    "dng", "braw", "r3d", "ari", "arx", "crm", "nev", "cr3", "cr2", "nef", "arw", "raf", "orf", "rw2",
 ];
 
 /// Whether a file name looks like media.
@@ -187,10 +192,46 @@ pub fn media_in_folder(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Probes a camera RAW original (a CinemaDNG frame stands for its whole sequence).
+fn probe_raw(path: &Path, name: String) -> Result<ProbeInfo, String> {
+    let p = splice_raw::probe::probe(path, None).map_err(|e| format!("{name}: {e}"))?;
+    let frame_rate = p.rate.as_deref().and_then(|r| {
+        let (n, d) = r.split_once('/')?;
+        Some((n.trim().parse::<i64>().ok()?, d.trim().parse::<i64>().ok()?))
+    });
+    let frames = p.frame_count.unwrap_or(1);
+    let duration = match frame_rate {
+        _ if p.still => Time::ZERO,
+        Some((n, d)) if n > 0 && d > 0 => Time::from_ratio_round(frames as i128 * d as i128, n as i128).unwrap_or(Time::ZERO),
+        _ => Time::ZERO,
+    };
+    Ok(ProbeInfo {
+        path: path.to_path_buf(),
+        name,
+        video: true,
+        still: p.still,
+        duration,
+        frame_rate,
+        width: p.width.unwrap_or(0),
+        height: p.height.unwrap_or(0),
+        codec: p.raw_format_label.clone(),
+        audio_channels: 0,
+        audio_rate: 0,
+        timecode: p.timecode.clone(),
+        colour: None,
+        thumb: None,
+        peaks: None,
+        raw: Some((p.raw_format.clone(), p.raw_defaults.clone())),
+    })
+}
+
 /// Probes one file (blocking).
 pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
     splice_media::init();
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if splice_raw::vendor::detect(path).is_some() {
+        return probe_raw(path, name);
+    }
     let options = VideoOptions { hw: HwPreference::Software, threads: Some(2), ..Default::default() };
     match VideoDecoder::open(path, &options) {
         Ok(mut dec) => {
@@ -232,6 +273,7 @@ pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
                 colour,
                 thumb,
                 peaks: None,
+                raw: None,
             })
         }
         Err(video_error) => {
@@ -285,6 +327,7 @@ pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
                 colour: None,
                 thumb: None,
                 peaks: Some(Arc::new(peaks)),
+                raw: None,
             })
         }
     }

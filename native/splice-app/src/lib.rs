@@ -36,6 +36,7 @@ pub mod source;
 pub mod strips;
 pub mod theme;
 pub mod timeline;
+pub mod timeline_io;
 pub mod trim;
 pub mod writer;
 
