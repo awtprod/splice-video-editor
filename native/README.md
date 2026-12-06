@@ -13,6 +13,7 @@ The start of the Rust rewrite planned in [`docs/native/architecture.md`](../docs
 | `splice-app` | The editor: docked bins, source and program monitors, GPU-drawn timeline, inspector, on egui. See [`splice-app/README.md`](splice-app/README.md). |
 | `splice-testmedia` | Test helpers that make synthetic media with the `ffmpeg` program at test time (nothing is committed). |
 | `splice-audio` | Sound (phase 4): the mix of a `splice-model` sequence to the sample, EQ and dynamics, the reference's time-stretch, BS.1770 loudness, normalization and the true-peak limiter, stems, offline render for export and real-time device playback (`cpal`) with an allocation-free callback. The reference's sound tests run against it. See [`splice-audio/README.md`](splice-audio/README.md). |
+| `splice-nleprojects` | Premiere (`.prproj`) and Resolve (`.drp`, library `Project.db`) projects: read into the reference's project shape and `splice-model`, Premiere saved back into its original; bounded against hostile files. The reference's Premiere and Resolve tests run against it. See [`splice-nleprojects/README.md`](splice-nleprojects/README.md). |
 
 ## Build
 
