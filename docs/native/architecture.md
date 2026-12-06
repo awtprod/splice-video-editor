@@ -148,16 +148,31 @@ Not ported yet: multicam sound, selecting or mixing several audio streams of one
 
 The reference's Premiere and Resolve tests run against `splice-nleprojects` through a switch
 (`SPLICE_NLE_PROJECTS`; `tests/nle_projects.py`, run by `tests/nle_conformance.py`). Of
-`test_premiere.py` and `test_resolve.py` (103 tests), 75 call the binary; 101 pass and 2 skip as
-reference internals (a patched `os.stat` in the snapshot copy, the standard-library zstd backend);
-none fail. The other 28 test the reference's Python internals directly (its blob codecs, snapshot
-reaping, media probing, server routes) and do not reach the binary; their passing is not evidence
-for the native code. `tests/nle_premiere_parity.py`: every opening of the 22 Adobe projects (45
-sequences) gives the reference's project exactly, values and JSON number types; saving each
-sequence unedited and with 16 kinds of edit (765 saves) gives the reference's XML byte for byte in
-613 and the same reopened project in 148 (new objects' random identifiers), 4 refused by both;
-11 new projects (rates, drop-frame, titles, transitions, linked and split camera sound, states and
-markers) reopen as the reference's do.
+`test_premiere.py`, `test_resolve.py` and `test_resolve_write.py` (199 tests), 109 call the binary
+(75 open tests, 34 save tests); 184 pass and 15 skip as reference internals: a patched `os.stat`
+in the snapshot copy, the standard-library zstd backend, and 13 save tests that inject a fault or
+a race by patching the reference writer's own functions (`Writer.apply`, `_transitions`,
+`first_overlap`, `items.media_view`, `place.move_no_replace`, `shutil.copyfile`), which a
+subprocess cannot see; the binary's lock, no-replace rename and stale clean-up have native tests,
+and every save runs its self-checks. None fail. The other 75 (90 do not reach the binary, 15 of
+them the skips) test the reference's Python internals directly (its blob codecs, snapshot reaping, media probing, server routes, path
+mapping, staging clean-up, item and media rules) and do not reach the binary; their passing is
+not evidence for the native code. `tests/nle_premiere_parity.py`: every opening of the 22 Adobe
+projects (45 sequences) gives the reference's project exactly, values and JSON number types;
+saving each sequence unedited and with 16 kinds of edit (765 saves) gives the reference's XML byte
+for byte in 613 and the same reopened project in 148 (new objects' random identifiers), 4 refused
+by both; 11 new projects (rates, drop-frame, titles, transitions, linked and split camera sound,
+states and markers) reopen as the reference's do. `tests/nle_resolve_write_parity.py`: 12 saves
+of the synthetic seed library (untouched; trims, reorders, a linked insert, a new WAV and track
+switches; effects and unwritten edits; the same without the opt-in; a crossfade's length, kind and
+an out-of-evidence length; a deletion keeping a graded clip; a check; a template; a `.drp` seed
+with and without the opt-in) give the reference's report and the same rows in every table of the
+written project, random ids masked.
+
+Resolve saving never writes a `.drp` and never changes an existing project, in the reference and
+here alike: a save adds a new project folder to the library, built from a copy of the seed in the
+library's staging folder, verified, and moved in with one no-replace rename. Resolve may have the
+library open meanwhile; nothing it holds is touched.
 
 | Case | Reference | splice-nleprojects | Why |
 |---|---|---|---|
@@ -169,6 +184,9 @@ markers) reopen as the reference's do.
 | A `.drp`'s XML nesting | No depth limit | 512 levels (Premiere: 256) | Bounded recursion |
 | Premiere bins that form a cycle | Recursion error | Refused: "Premiere bins form a cycle" | |
 | Resolve media linking (`link_media`) | A Python callback probing files | The binary reports the paths and takes the callback's results | Probing is `splice-media`'s; the format logic stays here |
+| Resolve save callbacks (`originals`, `resolve_media`, `remember`) | Python callbacks | Their answers are passed in the request (the kept original's path, each media URL's local file); remembering the library is the caller's | The server keeps the originals and the media folders |
+| Local time of a new media file's modification (Resolve's `Clip` field 3) | `time.localtime` | The system's zone data (`TZ`, `/etc/localtime`, its POSIX rule past the last transition); none on Windows, where new files are reported as not measured | No libc time zone in safe Rust |
+| Name folding for "a project of this name exists" | `casefold` after NFD | Unicode lower case (`ς` as `σ`) after NFD | Folds the same names for every case the tests and Windows' rules exercise |
 
 `test_original_stays_out_of_the_model` is timing-dependent in both: the fixture builds the `.drp`
 twice and the zip records the time, so a run that crosses a two-second boundary differs.

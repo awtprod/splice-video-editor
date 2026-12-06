@@ -370,7 +370,7 @@ pub fn snapshot(path: &Path, folder: &Path, attempts: usize, pause: Duration) ->
     Err(Error::invalid("Resolve is saving this project right now. Wait for the save to finish, then open it again."))
 }
 
-fn io_text(e: &std::io::Error) -> String {
+pub fn io_text(e: &std::io::Error) -> String {
     match e.kind() {
         std::io::ErrorKind::NotFound => "No such file or directory".into(),
         std::io::ErrorKind::PermissionDenied => "Permission denied".into(),

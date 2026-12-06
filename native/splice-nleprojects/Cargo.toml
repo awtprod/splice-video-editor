@@ -25,6 +25,11 @@ rusqlite = { version = "0.43", features = ["bundled", "hooks", "limits"] }
 base64 = "0.22"
 sha2 = "0.10"
 same-file = "1"
+unicode-normalization = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+# renameat2(RENAME_NOREPLACE), O_NOFOLLOW opens and access(2) for placing a project in a library.
+rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process"] }
 
 [lints.rust]
 unsafe_code = "forbid"

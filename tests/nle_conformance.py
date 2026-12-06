@@ -19,7 +19,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULES = ('tests.test_premiere', 'tests.test_resolve')
+MODULES = ('tests.test_premiere', 'tests.test_resolve', 'tests.test_resolve_write')
 
 # Each listed failure: the test id, and the exception its traceback must end with (class, and
 # text it contains). Any other failure, or a listed test failing another way, fails the run.
@@ -28,10 +28,40 @@ EXPECTED = {}
 SKIPS = {
     'test_resolve.LibraryTests.test_project_changing_during_copy_is_retried': 'patches os.stat inside the reference snapshot copy',
     'test_resolve.ZstdBoundaryTests.test_standard_library_output_is_bounded_while_decoding': 'patches the standard-library zstd decoder',
+    # The save tests that inject faults or races by patching the reference writer's own functions
+    # (a patch cannot reach a subprocess). The binary's self-checks, lock and no-replace rename
+    # are tested natively (cargo test: resolve::place, resolve::save) and by every save, whose
+    # self-check must pass.
+    'test_resolve_write.SafetyTests.test_a_failure_leaves_nothing_in_the_library':
+        'patches Writer.apply, save._copy_seed and save.read_back',
+    'test_resolve_write.SafetyTests.test_the_project_is_staged_beside_and_moved_in_with_one_rename':
+        'spies on place.move_no_replace',
+    'test_resolve_write.SafetyTests.test_two_saves_of_one_name_one_wins_the_other_fails_cleanly':
+        'slows Writer.apply',
+    'test_resolve_write.SafetyTests.test_a_full_disk_while_copying_the_seed_is_a_clean_refusal':
+        'patches shutil.copyfile',
+    'test_resolve_write.TransitionChangeTests.test_the_self_check_compares_transitions_per_cut':
+        'patches Writer._transitions',
+    'test_resolve_write.TransitionChangeTests.test_a_replacement_refused_for_overlap_leaves_the_resolve_crossfade':
+        'patches writer.first_overlap',
+    'test_resolve_write.MediaStartSaveTests.test_inserts_from_media_with_two_starts_are_refused_and_reported_per_clip':
+        'patches items.media_view',
+    'test_resolve_write.SelfCheckMutantTests.test_an_unmeant_row_change_fails_the_self_check':
+        'plants a fault through Writer.apply',
+    'test_resolve_write.SelfCheckMutantTests.test_an_item_read_back_elsewhere_than_meant_fails_the_self_check':
+        'plants a fault through Writer.apply',
+    'test_resolve_write.SelfCheckMutantTests.test_a_disabled_flag_read_back_otherwise_fails_the_self_check':
+        'plants a fault through Writer.apply',
+    'test_resolve_write.SelfCheckMutantTests.test_a_lost_journal_mode_fails_the_self_check':
+        'plants a fault through Writer.apply',
+    'test_resolve_write.SelfCheckMutantTests.test_a_changed_page_size_fails_the_self_check':
+        'plants a fault through Writer.apply',
+    'test_resolve_write.SelfCheckMutantTests.test_a_sidecar_left_beside_the_project_fails_even_a_check':
+        'plants a fault through Writer.apply',
 }
-# Tests that must reach the binary at least this often (75 tests did when this was written);
-# every listed failure must reach it too.
-MIN_TESTS_CALLING_THE_BINARY = 75
+# Tests that must reach the binary at least this often (109 did when this was written: 75 of the
+# open tests and 34 of the save tests); every listed failure must reach it too.
+MIN_TESTS_CALLING_THE_BINARY = 109
 
 
 def _short(test):

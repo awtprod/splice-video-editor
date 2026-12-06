@@ -9,6 +9,7 @@
 //! splice-nleprojects drp-open [--index N | --timeline-id ID]   stdin .drp -> reference JSON
 //! splice-nleprojects library-open <Project.db> [--index N | --timeline-id ID]
 //! splice-nleprojects library-list <folder>
+//! splice-nleprojects resolve-save                        stdin request JSON -> a new project in a Resolve library
 //! ```
 //!
 //! `roots` are `--media-root DIR` and `--assets-root DIR`: Splice's managed-media and bundled
@@ -431,4 +432,37 @@ pub fn premiere_reads_back(bytes: &[u8]) -> Result<()> {
     let mut doc = crate::premiere::document::Document::from_bytes(bytes)?;
     crate::premiere::model::parse(&mut doc)?;
     Ok(())
+}
+
+/// Check (`confirm` false) or save Splice timelines as a new project in a Resolve disk library
+/// (`resolve.save.run`). `input` holds the dialog's request (`payload`), the kept originals the
+/// caller found for its seed (`originals.library`, `originals.drp`: paths or null), Splice's
+/// private folder (`scratch`), the local file of each media URL in the request (`media`), whether a
+/// `.drp` may seed the save (`drpSeed`) and, optionally, the time new media are stamped with
+/// (`now`, seconds since 1970). A refusal names the reference's exception class.
+pub fn resolve_save(input: &Json) -> std::result::Result<Json, crate::resolve::writer::SaveError> {
+    use crate::resolve::writer::SaveError;
+    let path = |v: Option<&Json>| v.and_then(Json::as_str).filter(|s| !s.is_empty()).map(PathBuf::from);
+    let originals = input.get("originals");
+    let scratch = path(input.get("scratch")).ok_or_else(|| SaveError::value("resolve-save needs a scratch folder"))?;
+    let mut media_files = std::collections::HashMap::new();
+    if let Some(map) = input.get("media").and_then(Json::as_object) {
+        for (src, local) in map {
+            if let Some(local) = local.as_str() {
+                media_files.insert(src.clone(), PathBuf::from(local));
+            }
+        }
+    }
+    let now = input.get("now").and_then(Json::as_i64).unwrap_or_else(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    });
+    let ctx = crate::resolve::save::Context {
+        original_library: path(originals.and_then(|o| o.get("library"))),
+        original_drp: path(originals.and_then(|o| o.get("drp"))),
+        scratch,
+        media_files,
+        drp_seed: input.get("drpSeed") != Some(&Json::Bool(false)),
+        now,
+    };
+    crate::resolve::save::run(input.get("payload").unwrap_or(&Json::Null), &ctx)
 }

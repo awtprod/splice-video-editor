@@ -207,3 +207,61 @@ class _ZstdUnderTest:
 def zstd_under_test(module):
     """The zstd module the tests call: the reference's own, or routed to the binary."""
     return _ZstdUnderTest(module) if native() else module
+
+
+# --------------------------------------------------------------------------- Resolve saving
+
+_SAVE_ERRORS = {
+    'PlaceError': lambda m, c: __import__('resolve.place', fromlist=['PlaceError']).PlaceError(m),
+    'WriteError': lambda m, c: __import__('resolve.writer', fromlist=['WriteError']).WriteError(m),
+    'ResolveError': lambda m, c: __import__('resolve.source', fromlist=['ResolveError']).ResolveError(m),
+    'MediaPoolError': lambda m, c: __import__('resolve.mediapool', fromlist=['MediaPoolError']).MediaPoolError(
+        c or 'bad_template', m),
+    'ValueError': lambda m, c: ValueError(m),
+    'OSError': lambda m, c: OSError(m),
+    'DatabaseError': lambda m, c: __import__('sqlite3').DatabaseError(m),
+}
+
+
+def save_resolve(payload, *, originals, scratch, resolve_media, drp_seed=None, remember=None):
+    """``resolve.save.run`` (a check or a save of timelines as a new library project). Under the
+    switch the callbacks run here first, as the reference runs them: the kept originals of the
+    request's seed, and the local file of every media URL the request names; the binary gets their
+    answers and does the rest (staging, writing, self-checks, the rename into the library)."""
+    if not native():
+        from resolve import save
+        return save.run(payload, originals=originals, scratch=scratch, resolve_media=resolve_media,
+                        drp_seed=drp_seed, remember=remember)
+    seed = payload.get('seed') if isinstance(payload, dict) and isinstance(payload.get('seed'), dict) else {}
+    sha = seed.get('sha256')
+    kept = {'library': None, 'drp': None}
+    if isinstance(sha, str) and len(sha) == 64 and all(c in '0123456789abcdef' for c in sha):
+        for kind in kept:
+            if seed.get('kind') == kind:
+                path = originals(kind, sha)
+                kept[kind] = str(path) if path is not None else None
+    media = {}
+    for project in (payload.get('timelines') or []) if isinstance(payload, dict) else []:
+        for entry in (project.get('media') or []) if isinstance(project, dict) else []:
+            src = entry.get('src') if isinstance(entry, dict) else None
+            if isinstance(src, str) and src and src not in media:
+                try:
+                    media[src] = str(resolve_media(src))
+                except (ValueError, OSError):
+                    continue
+    request = {'payload': payload, 'originals': kept, 'scratch': str(scratch), 'media': media,
+               'drpSeed': drp_seed is not None}
+    _log('resolve-save')
+    run = subprocess.run([native(), 'resolve-save', *_limits()], input=json.dumps(request).encode('utf-8'),
+                         capture_output=True, timeout=600)
+    if run.returncode == 1:
+        try:
+            error = json.loads(run.stderr.decode('utf-8', 'replace').strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            raise RuntimeError(f'{native()} resolve-save failed: {run.stderr!r}') from None
+        raise _SAVE_ERRORS.get(error.get('class'), lambda m, c: RuntimeError(m))(error.get('message'), error.get('code'))
+    if run.returncode:
+        raise RuntimeError(f'{native()} resolve-save failed ({run.returncode}): {run.stderr.decode("utf-8", "replace")}')
+    if remember is not None and payload.get('confirm') is True:
+        remember(Path(payload['library']).expanduser() / 'Resolve Projects')
+    return json.loads(run.stdout)

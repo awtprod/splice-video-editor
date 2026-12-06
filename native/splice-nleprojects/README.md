@@ -19,6 +19,7 @@ cargo run -p splice-nleprojects -- premiere-save --output project.prproj < proje
 cargo run -p splice-nleprojects -- drp-open --timeline-id ID < project.drp
 cargo run -p splice-nleprojects -- library-open "Resolve Projects/Users/guest/Projects/X/Project.db"
 cargo run -p splice-nleprojects -- library-list "Resolve Projects"
+cargo run -p splice-nleprojects -- resolve-save < request.json        # a new project in a Resolve library
 ```
 
 Exit status: 0 done, 1 refused (the reason on stderr), 2 usage.
@@ -28,7 +29,8 @@ destination, flush it, check it (the native project parses; the Premiere project
 rename it into place, so a refusal or failure leaves an existing destination byte for byte as it
 was; a replaced file keeps its mode, and its owner and group where permitted. An output that is the input (by any path: `..`, symbolic or hard link, letter case) is
 refused, and so is anything a Resolve library is made of (`Project.db`, `-wal`, `-shm`,
-`-journal`, an existing SQLite file): this crate never writes Resolve libraries. Without
+`-journal`, an existing SQLite file): `--output` never writes into a Resolve library, and
+`resolve-save` (below) only ever adds a new project folder to one. Without
 `--output`, `premiere-save` writes to standard output only after the whole save succeeded; do not
 redirect it onto an existing project, since the shell empties the file before the save starts.
 
@@ -38,7 +40,7 @@ redirect it onto an existing project, since the shell empties the file before th
 |---|---|---|---|
 | Import | Every sequence: tracks, clips (video, audio, titles, nested sequences, generators as placeholders), in/out, speed and reverse, time-remap flag, Clip > Enable, links, transitions (dissolve, dip to black, wipe, sound crossfades; others kept as `native` with their match name), Lumetri and Splice brightness, volume and its fades or keyframes, Motion (position, scale, rotation and their keyframes), opacity and keyframes, title text/position/size/font/colours/outline/alignment, sequence markers (note, duration, colour), captions (text, timing, font, size, fill), track lock/sync lock/hidden, audio track gain/pan/mute, start timecode and drop-frame display, bins, media paths, unused media and generators in bins | Timelines (and compound/multicam clips as ordinary tracks), tracks and their names, clips, generators and Fusion titles as placeholders, in points, speed/reverse from the retime map, transform (position x measured; y and zoom approximate), opacity, clip volume in dB, disabled clips, locked/hidden/muted tracks, links, cross dissolves and sound crossfades, timeline markers, media pool entries a timeline uses, bins, frame rate, resolution, start timecode (drop-frame inferred only from a drop-frame hour) | The same as `.drp`, read through a private snapshot (opening never reads the library in place; listing reads each `Project.db` in place, read-only and immutable, after its size, header and sidecar checks) |
 | Warned, not imported | Track solo, volume keys outside the trim, generators (no preview), anything the reference warns about | Every unsupported item with its timeline, track and timecode (grouped per kind): grades, Fusion compositions, Fairlight clip effects and mixer, other Inspector effects, clip markers, unknown flags, offline or foreign media | Same as `.drp` |
-| Export | Into the project it came from (`premiereOriginal`), or a new project: see below | Not exported by the reference | The reference saves into libraries (`resolve/save.py`); not ported here, and refused (see below) |
+| Export | Into the project it came from (`premiereOriginal`), or a new project: see below | Never written back as a `.drp` (nor by the reference): saved as a new library project whose seed the `.drp` is converted into, only with "allow unproven changes" | A new project in the same library, made from a copy of the original (or a template project): see below. The original project is never changed |
 
 ### Premiere export (`premiere-save`)
 
@@ -70,6 +72,48 @@ captions and caption text or style edits, title colour and outline-colour edits,
 bin moves, importing media other than MP4 and MOV movies, one sound stream of a multi-stream file,
 retimed fades and dips, subclips.
 
+### Resolve save (`resolve-save`)
+
+The reference's `resolve/save.py` and its writer, ported whole. Standard input holds the dialog's
+request (`payload`: library, new name, user, seed, timelines, path mapping, opt-ins, `confirm`),
+the kept original the caller found for the seed (`originals.library` / `originals.drp`), Splice's
+private folder (`scratch`), the local file of each media URL in the request (`media`), whether a
+`.drp` may seed a save (`drpSeed`) and optionally the time new media are stamped with (`now`). The
+report goes to standard output; a refusal goes to standard error as JSON naming the reference's
+exception class (`PlaceError`, `WriteError`, `ResolveError`, `MediaPoolError`, `ValueError`).
+
+- What it writes: the seed (the original's kept copy, its live `Project.db` if unchanged since it
+  was opened, a template project, or a `.drp` converted with a Resolve 21 project of the library
+  as the schema donor) is copied, changed in one SQLite transaction and checked; everything Splice
+  did not edit carries over row for row. Written: trims, moves, track changes, deletions (clips
+  carrying grades, Fusion, effects or markers are kept and reported), new clips from pool media
+  or from new files authored from their measured facts (`ffprobe`; the verified kinds only unless
+  allowed), links, disabled pictures, clip volume (dB), timeline rename and start timecode, track
+  names, and Resolve's 0 dB / +3 dB sound crossfades at 29.97 fps (2 to 16 frames, centred).
+  Written only with "allow unproven changes": track lock/hide/mute flags, position X, a `.drp`
+  seed. Everything else is reported per clip and not written (keyframes, colour, other
+  transforms, titles, fades, picture transitions, new tracks, speed changes on new clips...).
+- Safety, exactly as the reference: the folder must be a disk library Resolve made (a `User.db`
+  or a project of Resolve's), with no link below it; the name must be new after Unicode
+  normalization and case folding and one Windows and shares can hold. The project is built in
+  `Resolve Projects/.splice-staging/build-*` on the projects' file system under an exclusive
+  `flock`ed lock of its name, given the modes and owner of the library's projects and moved in
+  with one `renameat2(RENAME_NOREPLACE)` (elsewhere a rename right after a fresh check), so no
+  existing project is ever replaced or changed; a second save of the same name fails cleanly;
+  what killed saves left is removed by the next one (only Splice's own, marked entries, never a
+  live save's). A check (`confirm` false) runs the same path in the private folder. The
+  reference does not detect Resolve having the library open and does not need to: it never
+  writes into an existing project, and the new one appears beside the others.
+- Verified before it is placed: SQLite's integrity check; the seed's journal mode (rollback),
+  page size and encoding kept and no `-journal`/`-wal`/`-shm` left; every row the writer did not
+  mean to change identical (compared row by row, the new project id standing for the old); and
+  the project read back with Splice's reader, each timeline compared with what was meant
+  (tracks, starts, durations, in points, links, disabled clips, transitions per cut). Any
+  difference refuses the save and nothing is placed.
+- New media are measured on this computer: its local time zone comes from the system's zone
+  data (`TZ`, `/etc/localtime`); where none is found (Windows) new files are not measured and are
+  reported instead.
+
 ## Untrusted input
 
 - Sizes: `.prproj` 50 MB packed / 250 MB of XML; `.drp` 256 MB, 20,000 members, 128 MB per XML
@@ -92,13 +136,21 @@ retimed fades and dips, subclips.
 
 ## Conformance
 
-`tests/nle_projects.py` routes the reference's `test_premiere.py` and `test_resolve.py` through
-this binary when `SPLICE_NLE_PROJECTS` is set; `tests/nle_conformance.py` runs them, counts the
-tests that really reached the binary and fails on any failure not listed with its exact test id
-and exception, on any unlisted skip, and when fewer tests reach the binary than it records.
-`tests/nle_premiere_parity.py` checks every Adobe fixture: opening equal to the reference with the
-same JSON number types, and saving (unedited and with 12 kinds of edit) byte-identical or
-reopening identically.
+`tests/nle_projects.py` routes the reference's `test_premiere.py`, `test_resolve.py` and
+`test_resolve_write.py` through this binary when `SPLICE_NLE_PROJECTS` is set;
+`tests/nle_conformance.py` runs them, counts the tests that really reached the binary and fails
+on any failure not listed with its exact test id and exception, on any unlisted skip, and when
+fewer tests reach the binary than it records. Last run: 199 tests, 184 pass, 0 fail, 15 skipped
+(2 open tests and 13 save tests that inject faults by patching the reference's own functions,
+which a subprocess cannot see); 109 of them reached the binary (75 open, 34 save tests). The other
+49 save tests are unit tests of the reference's internals (codecs, path mapping, staging clean-up,
+item and media rules) and run against the reference only; their Rust ports have their own tests
+here. `tests/nle_premiere_parity.py` checks every Adobe fixture: opening equal to the reference
+with the same JSON number types, and saving (unedited and with 12 kinds of edit) byte-identical or
+reopening identically. `tests/nle_resolve_write_parity.py` saves 12 edits of the synthetic seed
+library (trims, moves, inserts, new media, effects, crossfades, deletions, a check, a template, a
+`.drp` seed with and without the opt-in) with both and requires the same report and the same rows
+in every table of the written project, random ids masked.
 Reading limits the tests lower with `mock.patch` are passed on (`--limit NAME=VALUE`). Resolve
 media linking is the caller's callback: the binary reports the paths (`--pending-media`), the
 callback runs in Python as in the reference, and its results come back (`--link-results`).

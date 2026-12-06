@@ -16,6 +16,7 @@ on:
       # The reference's Premiere and Resolve tests, which run against splice-nleprojects.
       - 'tests/test_premiere.py'
       - 'tests/test_resolve.py'
+      - 'tests/test_resolve_write.py'
       - 'tests/nle_*.py'
       - 'tests/resolve_fixtures.py'
       - 'tests/fixtures/**'
@@ -36,6 +37,7 @@ on:
       # The reference's Premiere and Resolve tests, which run against splice-nleprojects.
       - 'tests/test_premiere.py'
       - 'tests/test_resolve.py'
+      - 'tests/test_resolve_write.py'
       - 'tests/nle_*.py'
       - 'tests/resolve_fixtures.py'
       - 'tests/fixtures/**'
@@ -109,10 +111,12 @@ jobs:
         working-directory: native
         run: cargo test --locked --release -p splice-model --test conformance -- --nocapture
 
-  # splice-nleprojects reads and writes Premiere and Resolve projects: pure data (no FFmpeg, no
-  # GPU; SQLite is compiled in). Its own job builds and tests it on both platforms and, on Linux,
-  # runs the reference's Premiere and Resolve tests against the release binary
-  # (tests/nle_conformance.py: unexpected failures, or listed ones that now pass, fail the job).
+  # splice-nleprojects reads and writes Premiere and Resolve projects: pure data (no FFmpeg
+  # libraries, no GPU; SQLite is compiled in; a Resolve save runs the ffprobe command to measure
+  # new media). Its own job builds and tests it on both platforms and, on Linux, runs the
+  # reference's Premiere and Resolve tests against the release binary (tests/nle_conformance.py:
+  # unexpected failures, or listed ones that now pass, fail the job) and compares its saves with
+  # the reference's (the parity scripts).
   nleprojects:
     strategy:
       fail-fast: false
@@ -152,6 +156,7 @@ jobs:
           export SPLICE_DATA_DIR="$RUNNER_TEMP/splice-nle-data"
           python3 tests/nle_conformance.py native/target/release/splice-nleprojects --summary "$RUNNER_TEMP/nle-conformance.json" 2>&1 | tee "$RUNNER_TEMP/nle-conformance.log"
           python3 tests/nle_premiere_parity.py native/target/release/splice-nleprojects 2>&1 | tee "$RUNNER_TEMP/nle-premiere-parity.log"
+          python3 tests/nle_resolve_write_parity.py native/target/release/splice-nleprojects 2>&1 | tee "$RUNNER_TEMP/nle-resolve-write-parity.log"
 
   linux:
     runs-on: ubuntu-latest
