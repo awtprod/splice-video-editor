@@ -15,6 +15,8 @@ pub mod place;
 pub mod rows;
 pub mod save;
 pub mod source;
+#[cfg(windows)]
+mod win;
 pub mod writer;
 pub mod zstd;
 

@@ -31,5 +31,10 @@ unicode-normalization = "0.1"
 # renameat2(RENAME_NOREPLACE), O_NOFOLLOW opens and access(2) for placing a project in a library.
 rustix = { version = "1.1", default-features = false, features = ["std", "fs", "process"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Time"] }
+
 [lints.rust]
-unsafe_code = "forbid"
+# Denied everywhere but `src/resolve/win.rs`: the two Windows calls a Resolve save needs
+# (a rename that never replaces, the local time zone), each with its safety argument.
+unsafe_code = "deny"

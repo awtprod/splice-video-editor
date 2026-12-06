@@ -143,6 +143,23 @@ pub fn mapped(path: &str, rules: &[(String, String)]) -> (String, Option<usize>)
 /// The offset (seconds east of UTC) of this computer's wall clock at `t` (seconds since 1970).
 pub fn local_offset(t: i64) -> Result<i64, String> {
     let tz = std::env::var("TZ").ok();
+    #[cfg(windows)]
+    {
+        // A POSIX `TZ` rule the user set wins, as it does for the C runtime; otherwise the
+        // system's dynamic time-zone data.
+        if let Some(rule) = tz.as_deref().map(|v| v.strip_prefix(':').unwrap_or(v)).filter(|v| !v.is_empty())
+            && let Some(offset) = posix_offset(rule, t)
+        {
+            return Ok(offset);
+        }
+        super::win::local_offset(t).ok_or_else(|| "the time zone of this computer is not known".to_string())
+    }
+    #[cfg(not(windows))]
+    unix_offset(t, tz)
+}
+
+#[cfg(not(windows))]
+fn unix_offset(t: i64, tz: Option<String>) -> Result<i64, String> {
     let (file, rule) = match tz.as_deref() {
         None => (Some("/etc/localtime".to_string()), None),
         Some("") => return Ok(0),
@@ -170,14 +187,17 @@ pub fn local_offset(t: i64) -> Result<i64, String> {
     Err("the time zone of this computer is not known".into())
 }
 
+#[cfg(not(windows))]
 fn be32(d: &[u8], i: usize) -> Option<i64> {
     Some(i32::from_be_bytes(d.get(i..i + 4)?.try_into().ok()?) as i64)
 }
 
+#[cfg(not(windows))]
 fn be64(d: &[u8], i: usize) -> Option<i64> {
     Some(i64::from_be_bytes(d.get(i..i + 8)?.try_into().ok()?))
 }
 
+#[cfg(not(windows))]
 /// The UTC offset at `t` from a TZif file (RFC 8536), its footer rule past the last transition.
 fn tzif_offset(d: &[u8], t: i64) -> Option<i64> {
     if d.get(..4)? != b"TZif" {
@@ -485,5 +505,13 @@ mod tests {
         assert_eq!(posix_offset("EST5EDT,M3.2.0,M11.1.0", winter), Some(-5 * 3600));
         assert_eq!(posix_offset("UTC0", winter), Some(0));
         assert_eq!(posix_offset("<+0530>-5:30", winter), Some(5 * 3600 + 1800));
+    }
+
+    #[test]
+    fn this_computer_has_a_local_time() {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let offset = local_offset(now).unwrap();
+        assert!(offset.abs() <= 14 * 3600, "{offset}");
+        assert!(ctime_text(now).unwrap().len() == 24);
     }
 }

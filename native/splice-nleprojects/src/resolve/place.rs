@@ -348,7 +348,12 @@ pub enum MoveError {
     Os(std::io::Error),
 }
 
-/// Rename `folder` to `target` without replacing anything.
+/// Rename `folder` to `target` without replacing anything: an existing `target` (even an empty
+/// folder) is never replaced and is reported as [`MoveError::Exists`], never as success.
+///
+/// Linux: `renameat2(RENAME_NOREPLACE)`. Windows: `MoveFileExW` without
+/// `MOVEFILE_REPLACE_EXISTING` (the reference's `os.rename`). Elsewhere, or where the file system
+/// refuses `RENAME_NOREPLACE`: [`claim_then_rename`].
 pub fn move_no_replace(folder: &Path, target: &Path) -> Result<(), MoveError> {
     #[cfg(target_os = "linux")]
     {
@@ -361,11 +366,48 @@ pub fn move_no_replace(folder: &Path, target: &Path) -> Result<(), MoveError> {
             Err(e) => return Err(MoveError::Os(std::io::Error::from_raw_os_error(e.raw_os_error()))),
         }
     }
-    if !cfg!(windows) && fs::symlink_metadata(target).is_ok() {
-        return Err(MoveError::Exists);
+    #[cfg(windows)]
+    {
+        const ERROR_FILE_EXISTS: i32 = 80;
+        const ERROR_ALREADY_EXISTS: i32 = 183;
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        match super::win::move_no_replace(folder, target) {
+            Ok(()) => Ok(()),
+            Err(e) => match e.raw_os_error() {
+                Some(ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS) => Err(MoveError::Exists),
+                // A folder moved onto an existing folder is refused as access denied.
+                Some(ERROR_ACCESS_DENIED) if fs::symlink_metadata(target).is_ok() => Err(MoveError::Exists),
+                _ => Err(MoveError::Os(e)),
+            },
+        }
     }
-    fs::rename(folder, target)
-        .map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { MoveError::Exists } else { MoveError::Os(e) })
+    #[cfg(not(windows))]
+    claim_then_rename(folder, target)
+}
+
+/// The no-replace rename without a no-replace system call: `target` is claimed by creating it (an
+/// exclusive `mkdir`, which fails if anything is there), then `folder` is renamed onto that empty
+/// folder of ours. Anything that appeared at `target` first makes the claim fail; anything put
+/// into the claimed folder meanwhile makes the rename fail (not empty), and the claim is
+/// withdrawn. Someone else's folder is never replaced.
+#[cfg(not(windows))]
+pub fn claim_then_rename(folder: &Path, target: &Path) -> Result<(), MoveError> {
+    match fs::create_dir(target) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(MoveError::Exists),
+        Err(e) => return Err(MoveError::Os(e)),
+    }
+    match fs::rename(folder, target) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = fs::remove_dir(target);
+            if e.kind() == std::io::ErrorKind::DirectoryNotEmpty || e.kind() == std::io::ErrorKind::AlreadyExists {
+                Err(MoveError::Exists)
+            } else {
+                Err(MoveError::Os(e))
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -384,12 +426,9 @@ fn open_nofollow(path: &Path) -> std::io::Result<fs::File> {
     fs::File::open(path)
 }
 
-/// Whether a live process holds the lock file's `flock`: Some(true/false), or None where the
-/// file system cannot tell.
+/// Whether a live process holds the lock file's lock (`flock` on Unix, `LockFileEx` on
+/// Windows): Some(true/false), or None where the file system cannot tell.
 fn held(path: &Path) -> std::io::Result<Option<bool>> {
-    if !cfg!(unix) {
-        return Ok(None);
-    }
     let f = open_nofollow(path)?;
     match f.try_lock() {
         Ok(()) => {
@@ -471,14 +510,25 @@ pub fn clean_stale(root: &Path, now: Option<f64>, limit: Option<f64>) -> Vec<Str
     let locks: Vec<&fs::DirEntry> = entries.iter().filter(|e| is_lock(&e.file_name().to_string_lossy())).collect();
     let mut live: Vec<String> = Vec::new();
     let mut unlockable = false;
+    let mut unknown_live = false;
     for e in locks {
         let path = e.path();
         let Ok(st) = fs::symlink_metadata(&path) else { continue };
         if !st.is_file() || !my_file(&st) {
             continue;
         }
-        let (Ok(named), Ok(h)) = (read_lock(&path), held(&path)) else { continue };
-        let Some(named) = named else { continue };
+        let Ok(h) = held(&path) else { continue };
+        let named = match read_lock(&path) {
+            Ok(Some(n)) => n,
+            Ok(None) => continue,
+            // Windows locks are mandatory: a lock a live save holds cannot be read, so which
+            // build folder is its own is unknown, and none is removed this time.
+            Err(_) if h == Some(true) => {
+                unknown_live = true;
+                continue;
+            }
+            Err(_) => continue,
+        };
         unlockable = unlockable || h.is_none();
         let lim = if h.is_none() { STALE_SECONDS_UNLOCKABLE } else { limit.unwrap_or(STALE_SECONDS) };
         if h == Some(true) || age(&st, now) < lim {
@@ -498,7 +548,7 @@ pub fn clean_stale(root: &Path, now: Option<f64>, limit: Option<f64>) -> Vec<Str
         }
         let lim = if unlockable { STALE_SECONDS_UNLOCKABLE } else { limit.unwrap_or(STALE_SECONDS) };
         let name = e.file_name().to_string_lossy().into_owned();
-        if live.contains(&name) || age(&st, now) < lim {
+        if unknown_live || live.contains(&name) || age(&st, now) < lim {
             continue;
         }
         if fs::remove_dir_all(&path).is_ok() {
@@ -765,6 +815,9 @@ impl Staging {
         {
             left.push(work.display().to_string());
         }
+        // The lock is released before its file is removed: Windows cannot remove an open file's
+        // name at once, which would keep the staging folder from going.
+        self.lock_file = None;
         if let Some(lock) = self.lock.take() {
             match fs::remove_file(&lock) {
                 Ok(()) => {}
@@ -772,7 +825,6 @@ impl Staging {
                 Err(_) => left.push(lock.display().to_string()),
             }
         }
-        self.lock_file = None;
         let _ = fs::remove_dir(&self.staging);
         left
     }
@@ -891,6 +943,34 @@ mod tests {
             ["build-0123456789abcdef", "build-fedcba9876543210", "lock-0123456789abcdef0123456789abcdef"]
         );
         assert!(foreign.exists() && other.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn the_fallback_claims_the_name_first_and_never_replaces() {
+        let dir = library();
+        let folder = dir.join("mine");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("Project.db"), b"mine").unwrap();
+        for existing in ["empty", "full", "file"] {
+            let target = dir.join(existing);
+            match existing {
+                "empty" => fs::create_dir(&target).unwrap(),
+                "full" => {
+                    fs::create_dir(&target).unwrap();
+                    fs::write(target.join("Project.db"), b"theirs").unwrap();
+                }
+                _ => fs::write(&target, b"theirs").unwrap(),
+            }
+            assert!(matches!(claim_then_rename(&folder, &target), Err(MoveError::Exists)), "{existing}");
+            assert!(folder.join("Project.db").exists());
+        }
+        assert_eq!(fs::read(dir.join("full/Project.db")).unwrap(), b"theirs");
+        assert!(fs::read_dir(dir.join("empty")).unwrap().next().is_none());
+        claim_then_rename(&folder, &dir.join("new")).unwrap();
+        assert_eq!(fs::read(dir.join("new/Project.db")).unwrap(), b"mine");
+        assert!(!folder.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 }
