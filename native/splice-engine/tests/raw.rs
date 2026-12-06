@@ -482,3 +482,27 @@ fn colour_applies_after_the_raw_develop_everywhere_and_raw_counts_as_sdr_bt709()
     assert!(hlg.to_string().contains("HLG"), "{hlg}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// A missing frame copied back into its folder shows in the same engine, and so does a frame
+/// appended past the end (the folder's stamp; an unreadable stamp counts as changed). From the
+/// review's probe (val-50-r3).
+#[test]
+fn a_filled_gap_and_an_appended_frame_show_in_the_same_engine() {
+    let Some(gpu) = common::gpu() else { return };
+    let d = dir("gap-fill");
+    let files = write_sequence(&d, "A001_", 8, &DngSpec::default()).unwrap();
+    std::fs::remove_file(&files[3]).unwrap();
+    let p = sequence_project(&files[0], json!({}));
+    let mut e = engine(&gpu);
+    let at_frame = |e: &mut Engine, f: i64| marker(&render(e, &gpu, &p, f, Strictness::Export).1, 96) / 4;
+    assert_eq!(at_frame(&mut e, 3), 2, "the gap holds the previous picture");
+    assert_eq!(at_frame(&mut e, 8), 7, "past the end holds the last frame");
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    splice_raw::fixtures::write_dng(&files[3], &DngSpec { frame_index: 3, ..Default::default() }).unwrap();
+    assert_eq!(at_frame(&mut e, 3), 3, "the filled gap shows");
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    splice_raw::fixtures::write_dng(&d.join("A001_000009.dng"), &DngSpec { frame_index: 8, ..Default::default() })
+        .unwrap();
+    assert_eq!(at_frame(&mut e, 8), 8, "the appended frame shows");
+    let _ = std::fs::remove_dir_all(&d);
+}

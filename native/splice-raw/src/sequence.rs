@@ -91,12 +91,23 @@ pub fn stamp(path: &Path) -> Option<Stamp> {
 /// back afterwards.
 #[cfg(windows)]
 fn windows_node(path: &Path) -> Option<u64> {
+    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
         GetFileInformationByHandleEx,
     };
-    let f = std::fs::File::open(path).ok()?;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    // Attributes only, sharing everything, and backup semantics: a folder opens too (its stamp
+    // is what shows a frame copied back into a sequence).
+    let f = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+        .ok()?;
     let h = f.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
     // SAFETY: `h` is an open handle owned by `f` for this block; both structures are zeroed,
     // sized and written only by the calls.
@@ -300,6 +311,21 @@ mod tests {
         std::fs::copy(&p, &q).unwrap();
         std::fs::File::options().write(true).open(&q).unwrap().set_modified(t).unwrap();
         assert_ne!(file_identity(&p), file_identity(&q));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder has a stamp (on Windows it must be opened with backup semantics), and it moves
+    /// when a file is added: a missing frame copied back is seen.
+    #[test]
+    fn folders_have_stamps_that_move_when_a_file_is_added() {
+        let dir = crate::fixtures::scratch_dir("dir-stamp");
+        let before = stamp(&dir);
+        assert!(before.is_some(), "a folder's stamp can be read");
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(dir.join("A001_000004.dng"), [0u8; 16]).unwrap();
+        let after = stamp(&dir);
+        assert!(after.is_some());
+        assert_ne!(after, before, "adding a file changes the folder's stamp");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

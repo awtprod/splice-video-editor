@@ -321,9 +321,10 @@ impl RawState {
     /// The open source for a file, reopened when its folder or (for `member`) a frame changed.
     pub fn open(&mut self, media: &Media, path: &Path, format: RawFormat) -> Result<&Source> {
         let dir = path.parent().map(stamp).unwrap_or(None);
+        // A folder whose stamp cannot be read counts as changed, never as unchanged.
         let stale = match self.sources.get(path) {
             None => true,
-            Some(s) => s.dir_stamp != dir,
+            Some(s) => dir.is_none() || s.dir_stamp != dir,
         };
         if stale {
             let s = open_source(media, path, format, dir)?;
@@ -339,7 +340,9 @@ impl RawState {
             return Ok(false);
         }
         let i = (n as usize).min(src.watch.len() - 1);
-        if stamp(&src.watch[i]) == src.watch_stamps[i] {
+        // An unreadable stamp (then or now) counts as changed, never as unchanged.
+        let now = stamp(&src.watch[i]);
+        if now.is_some() && now == src.watch_stamps[i] {
             return Ok(false);
         }
         let (format, dir) = (src.format, src.dir_stamp);
