@@ -61,7 +61,7 @@ fn nested_label(kind: &str) -> Option<&'static str> {
     }
 }
 
-fn audio_fade(name: &str) -> Option<&'static str> {
+pub fn audio_fade(name: &str) -> Option<&'static str> {
     match name {
         "Cross Fade 0DB" | "Cross Fade 0 dB" => Some("Constant Gain"),
         "Cross Fade +3DB" | "Cross Fade +3 dB" => Some("Constant Power"),

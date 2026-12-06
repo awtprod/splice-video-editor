@@ -9,6 +9,7 @@
 //! splice-nleprojects drp-open [--index N | --timeline-id ID]   stdin .drp -> reference JSON
 //! splice-nleprojects library-open <Project.db> [--index N | --timeline-id ID]
 //! splice-nleprojects library-list <folder>
+//! splice-nleprojects resolve-save                        stdin request JSON -> a new project in a Resolve library
 //! ```
 //!
 //! `roots` are `--media-root DIR` and `--assets-root DIR`: Splice's managed-media and bundled
@@ -345,7 +346,8 @@ fn is_library_name(name: &str) -> bool {
 /// link, a hard link, `..` or letter case) any of `inputs`; refused for anything a Resolve library
 /// is made of (this crate never writes libraries) and for an existing file of another kind;
 /// `validate` runs first; the bytes go to a new file beside `dest`, flushed, and replace it with
-/// one rename, so a refusal or a failure leaves an existing `dest` exactly as it was.
+/// one rename, so a refusal or a failure leaves an existing `dest` exactly as it was. A replaced
+/// file keeps its mode (and owner and group where permitted).
 pub fn write_output(
     dest: &Path,
     bytes: &[u8],
@@ -397,12 +399,35 @@ pub fn write_output(
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
     };
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let temp = dir.join(format!(".{name}.splice-{}-{nanos:x}.tmp", std::process::id()));
+    clean_stale_temps(&dir, &name);
+    let previous = std::fs::metadata(dest).ok();
+    let (mut f, temp) = create_temp(&dir, &name)
+        .map_err(|e| Error::invalid(format!("cannot write {shown}: {e}; nothing was changed")))?;
     let result = (|| -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        // Until here the copy is readable by this user only (0600 on Unix, whatever the umask).
+        // The final mode: a replaced file's (and its owner and group where this user may set
+        // them; set first, since a change of owner clears set-id bits), else a new file's.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let mode = match &previous {
+                Some(old) => {
+                    if std::os::unix::fs::fchown(&f, Some(old.uid()), Some(old.gid())).is_err() {
+                        let _ = std::os::unix::fs::fchown(&f, None, Some(old.gid()));
+                    }
+                    old.mode() & 0o7777
+                }
+                None => 0o666 & !umask(),
+            };
+            f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            f.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        if let Some(old) = &previous {
+            f.set_permissions(old.permissions())?;
+        }
         drop(f);
         std::fs::rename(&temp, dest)
     })();
@@ -413,9 +438,103 @@ pub fn write_output(
     Ok(())
 }
 
+const TEMP_TAG: &str = ".splice-";
+
+/// The private sibling an output is written to before it is renamed into place
+/// (`.<name>.splice-<pid>-<time>.tmp`, created new, mode 0600 on Unix).
+pub fn create_temp(dir: &Path, name: &str) -> std::io::Result<(std::fs::File, PathBuf)> {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let temp = dir.join(format!(".{name}{TEMP_TAG}{}-{nanos:x}.tmp", std::process::id()));
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    Ok((o.open(&temp)?, temp))
+}
+
+/// Remove the temporary siblings an interrupted write of `name` left in `dir`: those of a
+/// process that no longer runs (Unix), or older than an hour (elsewhere).
+pub fn clean_stale_temps(dir: &Path, name: &str) {
+    let prefix = format!(".{name}{TEMP_TAG}");
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let file = e.file_name().to_string_lossy().into_owned();
+        let Some(rest) = file.strip_prefix(&prefix).and_then(|r| r.strip_suffix(".tmp")) else { continue };
+        let Some((pid, stamp)) = rest.split_once('-') else { continue };
+        let (Ok(pid), true) = (pid.parse::<u32>(), stamp.bytes().all(|b| b.is_ascii_hexdigit())) else { continue };
+        let Ok(meta) = std::fs::symlink_metadata(e.path()) else { continue };
+        if !meta.is_file() || pid == std::process::id() {
+            continue;
+        }
+        if !process_gone(pid, &meta) {
+            continue;
+        }
+        let _ = std::fs::remove_file(e.path());
+    }
+}
+
+#[cfg(unix)]
+fn process_gone(pid: u32, _meta: &std::fs::Metadata) -> bool {
+    let Some(pid) = rustix::process::Pid::from_raw(pid as i32) else { return true };
+    matches!(rustix::process::test_kill_process(pid), Err(e) if e == rustix::io::Errno::SRCH)
+}
+
+#[cfg(not(unix))]
+fn process_gone(_pid: u32, meta: &std::fs::Metadata) -> bool {
+    meta.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age.as_secs() > 3600)
+}
+
+/// This process's file-creation mask (Linux: from `/proc/self/status`; elsewhere 022).
+#[cfg(unix)]
+fn umask() -> u32 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("Umask:").map(|v| v.trim().to_string())))
+        .and_then(|v| u32::from_str_radix(&v, 8).ok())
+        .unwrap_or(0o022)
+}
+
 /// A saved Premiere project reads back.
 pub fn premiere_reads_back(bytes: &[u8]) -> Result<()> {
     let mut doc = crate::premiere::document::Document::from_bytes(bytes)?;
     crate::premiere::model::parse(&mut doc)?;
     Ok(())
+}
+
+/// Check (`confirm` false) or save Splice timelines as a new project in a Resolve disk library
+/// (`resolve.save.run`). `input` holds the dialog's request (`payload`), the kept originals the
+/// caller found for its seed (`originals.library`, `originals.drp`: paths or null), Splice's
+/// private folder (`scratch`), the local file of each media URL in the request (`media`), whether a
+/// `.drp` may seed the save (`drpSeed`) and, optionally, the time new media are stamped with
+/// (`now`, seconds since 1970). A refusal names the reference's exception class.
+pub fn resolve_save(input: &Json) -> std::result::Result<Json, crate::resolve::writer::SaveError> {
+    use crate::resolve::writer::SaveError;
+    let path = |v: Option<&Json>| v.and_then(Json::as_str).filter(|s| !s.is_empty()).map(PathBuf::from);
+    let originals = input.get("originals");
+    let scratch = path(input.get("scratch")).ok_or_else(|| SaveError::value("resolve-save needs a scratch folder"))?;
+    let mut media_files = std::collections::HashMap::new();
+    if let Some(map) = input.get("media").and_then(Json::as_object) {
+        for (src, local) in map {
+            if let Some(local) = local.as_str() {
+                media_files.insert(src.clone(), PathBuf::from(local));
+            }
+        }
+    }
+    let now = input.get("now").and_then(Json::as_i64).unwrap_or_else(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    });
+    let ctx = crate::resolve::save::Context {
+        original_library: path(originals.and_then(|o| o.get("library"))),
+        original_drp: path(originals.and_then(|o| o.get("drp"))),
+        scratch,
+        media_files,
+        // Only an explicit `true`: the reference has no converter unless its caller passes one.
+        drp_seed: input.get("drpSeed") == Some(&Json::Bool(true)),
+        now,
+        hooks: Default::default(),
+    };
+    crate::resolve::save::run(input.get("payload").unwrap_or(&Json::Null), &ctx)
 }

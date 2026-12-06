@@ -168,22 +168,35 @@ The AAF plan builds its own copy of the reference's cut (`splice-aaf/src/cut.rs`
 
 The reference's Premiere and Resolve tests run against `splice-nleprojects` through a switch
 (`SPLICE_NLE_PROJECTS`; `tests/nle_projects.py`, run by `tests/nle_conformance.py`). Of
-`test_premiere.py` and `test_resolve.py` (103 tests), 75 call the binary; 93 pass, 2 skip as
-reference internals (a patched `os.stat` in the snapshot copy, the standard-library zstd backend)
-and 8 fail as listed below, each matched by test id and exception. The other 28 test the
-reference's Python internals directly (its blob codecs, snapshot reaping, media probing, server
-routes) and do not reach the binary; their passing is not evidence for the native code.
-`test_resolve_write.py` (library saves) is not ported. `tests/nle_premiere_parity.py`: every
-opening of the 22 Adobe projects (45 sequences) gives the reference's project exactly, values and
-JSON number types; saving each sequence unedited and with 12 kinds of edit gives the reference's
-XML byte for byte in 513 of 585 cases and the same reopened project in 56 (new marker GUIDs; one
-title's payload hash), 13 refused by native only (below), 3 refused by both, none different.
+`test_premiere.py`, `test_resolve.py` and `test_resolve_write.py` (199 tests), 109 call the binary
+(75 open tests, 34 save tests); 184 pass and 15 skip as reference internals: a patched `os.stat`
+in the snapshot copy, the standard-library zstd backend, and 13 save tests that inject a fault or
+a race by patching the reference writer's own functions (`Writer.apply`, `_transitions`,
+`first_overlap`, `items.media_view`, `place.move_no_replace`, `shutil.copyfile`), which a
+subprocess cannot see; each has a native counterpart that injects the same fault at the same
+production step (`tests/resolve_save.rs`, mapping in its header). None fail. The other 75 (90 do not reach the binary, 15 of
+them the skips) test the reference's Python internals directly (its blob codecs, snapshot reaping, media probing, server routes, path
+mapping, staging clean-up, item and media rules) and do not reach the binary; their passing is
+not evidence for the native code. `tests/nle_premiere_parity.py`: every opening of the 22 Adobe
+projects (45 sequences) gives the reference's project exactly, values and JSON number types;
+saving each sequence unedited and with 16 kinds of edit (765 saves) gives the reference's XML byte
+for byte in 613 and the same reopened project in 148 (new objects' random identifiers), 4 refused
+by both; 11 new projects (rates, drop-frame, titles, transitions, linked and split camera sound,
+states and markers) reopen as the reference's do. `tests/nle_resolve_write_parity.py`: 12 saves
+of the synthetic seed library (untouched; trims, reorders, a linked insert, a new WAV and track
+switches; effects and unwritten edits; the same without the opt-in; a crossfade's length, kind and
+an out-of-evidence length; a deletion keeping a graded clip; a check; a template; a `.drp` seed
+with and without the opt-in) give the reference's report and the same rows in every table of the
+written project, random ids masked.
+
+Resolve saving never writes a `.drp` and never changes an existing project, in the reference and
+here alike: a save adds a new project folder to the library, built from a copy of the seed in the
+library's staging folder, verified, and moved in with one no-replace rename. Resolve may have the
+library open meanwhile; nothing it holds is touched.
 
 | Case | Reference | splice-nleprojects | Why |
 |---|---|---|---|
-| Saving a project not opened from a `.prproj` (8 of `test_premiere`'s 11 tests), or a `.prproj` without a sequence | Builds the project, sequence, media objects and placements (py-premiere's builders and media parsers) | Refuses: not ported yet | The builders are the larger half of py-premiere; this slice ports reading and editing in place |
-| Other unported edits: new clips, titles, captions, transitions; caption text/style; title style payload rewrites; relinks and bin moves; retimed fades; subclips | Writes them | Refuses with a message naming the edit | Never dropped silently |
-| An unchanged title font in a save | Re-stores the styled-text payload under a new content-derived `BinaryHash` | Leaves the payload and its hash as they were | Same project on reopening |
+| Edits not ported yet: new captions, caption text and style, title colours, relinks and bin moves, media other than MP4/MOV, one stream of a multi-stream file, retimed fades, subclips | Writes them | Refuses with a message naming the edit | Never dropped silently |
 | zstd | Standard library, `zstandard`, `pyzstd` or its own pure-Python decoder | `ruzstd` behind the reference's frame checks (one frame, no dictionary, block walk, declared size, checksum) and a 64 MB window bound | One decoder (`ruzstd` ≥ 0.9.1, which bounds each block's output at 128 KiB: RUSTSEC-2026-0344); refusals use the reference's words where the cause is the one it names |
 | Fields the writer does not write (a clip's new media, unknown clip settings, colour/transform/title/keyframe settings Premiere is not given, media renames and bin moves, track counts, extra mixer and caption settings) | Saved, and silently dropped | Refused, naming the field | No edit is lost without a message |
 | Malformed project JSON (`clips` missing, null or not a list of objects; lists and maps of the wrong kind) | Fails or saves an empty timeline depending on the field | Refused: "Invalid project: ..." | Malformed input is never an empty timeline |
@@ -191,6 +204,12 @@ title's payload hash), 13 refused by native only (below), 3 refused by both, non
 | A `.drp`'s XML nesting | No depth limit | 512 levels (Premiere: 256) | Bounded recursion |
 | Premiere bins that form a cycle | Recursion error | Refused: "Premiere bins form a cycle" | |
 | Resolve media linking (`link_media`) | A Python callback probing files | The binary reports the paths and takes the callback's results | Probing is `splice-media`'s; the format logic stays here |
+| Resolve save callbacks (`originals`, `resolve_media`, `remember`) | Python callbacks | Their answers are passed in the request (the kept original's path, each media URL's local file); remembering the library is the caller's | The server keeps the originals and the media folders |
+| Local time of a new media file's modification (Resolve's `Clip` field 3) | `time.localtime` | The system's zone data (`TZ`, `/etc/localtime`, its POSIX rule past the last transition); on Windows `SystemTimeToTzSpecificLocalTimeEx` with the dynamic zone | No libc time zone in safe Rust |
+| A new clip whose file cannot be measured (unknown time zone, no `ffprobe`, unlinked) | Reported, and the project is saved without it | A confirmed save is refused naming the clips; a check reports them | A placed project never lacks a clip the request holds |
+| A `.drp` seed when the caller says nothing about a converter | Refused (no converter) | Refused unless `drpSeed` is JSON `true` | |
+| The final move where `RENAME_NOREPLACE` is not available | A rename right after a fresh check | The name is claimed with an exclusive `mkdir` first | An empty folder appearing in between is never replaced |
+| Name folding for "a project of this name exists" | `casefold` after NFD | Unicode lower case (`ς` as `σ`) after NFD | Folds the same names for every case the tests and Windows' rules exercise |
 
 `test_original_stays_out_of_the_model` is timing-dependent in both: the fixture builds the `.drp`
 twice and the zip records the time, so a run that crosses a two-second boundary differs.

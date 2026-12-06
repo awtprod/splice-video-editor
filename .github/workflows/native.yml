@@ -20,6 +20,7 @@ on:
       # The reference's Premiere and Resolve tests, which run against splice-nleprojects.
       - 'tests/test_premiere.py'
       - 'tests/test_resolve.py'
+      - 'tests/test_resolve_write.py'
       - 'tests/nle_*.py'
       - 'tests/resolve_fixtures.py'
       - 'tests/fixtures/**'
@@ -43,6 +44,7 @@ on:
       # The reference's Premiere and Resolve tests, which run against splice-nleprojects.
       - 'tests/test_premiere.py'
       - 'tests/test_resolve.py'
+      - 'tests/test_resolve_write.py'
       - 'tests/nle_*.py'
       - 'tests/resolve_fixtures.py'
       - 'tests/fixtures/**'
@@ -118,10 +120,12 @@ jobs:
         working-directory: native
         run: cargo test --locked --release -p splice-model --test conformance -- --nocapture
 
-  # splice-nleprojects reads and writes Premiere and Resolve projects: pure data (no FFmpeg, no
-  # GPU; SQLite is compiled in). Its own job builds and tests it on both platforms and, on Linux,
-  # runs the reference's Premiere and Resolve tests against the release binary
-  # (tests/nle_conformance.py: unexpected failures, or listed ones that now pass, fail the job).
+  # splice-nleprojects reads and writes Premiere and Resolve projects: pure data (no FFmpeg
+  # libraries, no GPU; SQLite is compiled in; a Resolve save runs the ffprobe command to measure
+  # new media). Its own job builds and tests it on both platforms and, on Linux, runs the
+  # reference's Premiere and Resolve tests against the release binary (tests/nle_conformance.py:
+  # unexpected failures, or listed ones that now pass, fail the job) and compares its saves with
+  # the reference's (the parity scripts).
   nleprojects:
     strategy:
       fail-fast: false
@@ -147,8 +151,18 @@ jobs:
       - name: Clippy
         working-directory: native
         run: cargo clippy --locked -p splice-nleprojects --all-targets -- -D warnings
+      # The save tests make their synthetic seed library with tests/resolve_fixtures.py and FFmpeg
+      # (tests/resolve_save.rs); here a missing tool fails them instead of skipping them.
+      - name: FFmpeg for the save tests (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q ffmpeg
+      - name: FFmpeg for the save tests (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg -y --no-progress
       - name: Test
         working-directory: native
+        env:
+          SPLICE_REQUIRE_FIXTURES: '1'
         run: cargo test --locked -p splice-nleprojects -- --nocapture
       - name: Release build
         working-directory: native
@@ -157,10 +171,10 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
-          sudo apt-get update -q && sudo apt-get install -y -q ffmpeg
           export SPLICE_DATA_DIR="$RUNNER_TEMP/splice-nle-data"
           python3 tests/nle_conformance.py native/target/release/splice-nleprojects --summary "$RUNNER_TEMP/nle-conformance.json" 2>&1 | tee "$RUNNER_TEMP/nle-conformance.log"
           python3 tests/nle_premiere_parity.py native/target/release/splice-nleprojects 2>&1 | tee "$RUNNER_TEMP/nle-premiere-parity.log"
+          python3 tests/nle_resolve_write_parity.py native/target/release/splice-nleprojects 2>&1 | tee "$RUNNER_TEMP/nle-resolve-write-parity.log"
 
   linux:
     runs-on: ubuntu-latest

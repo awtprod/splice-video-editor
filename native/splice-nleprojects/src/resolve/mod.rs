@@ -2,9 +2,22 @@
 //! (`resolve/__init__.py`).
 
 pub mod blobs;
+pub mod codec;
+pub mod drp_seed;
+pub mod effects;
+pub mod facts;
 pub mod importer;
+pub mod items;
+pub mod json;
 pub mod limits;
+pub mod mediapool;
+pub mod place;
+pub mod rows;
+pub mod save;
 pub mod source;
+#[cfg(windows)]
+mod win;
+pub mod writer;
 pub mod zstd;
 
 use std::path::Path;
@@ -14,6 +27,11 @@ use serde_json::{Map, Value as Json};
 use crate::Result;
 
 pub use source::{Source, list_library};
+
+/// A random (version 4) uuid in lower-case text.
+pub fn uuid4() -> String {
+    crate::premiere::save::uuid4()
+}
 
 /// Which timeline to open.
 #[derive(Debug, Clone, Copy)]

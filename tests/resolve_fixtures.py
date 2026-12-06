@@ -900,9 +900,33 @@ def _seed_main(argv):
     print(json.dumps({'db': str(db), 'pic': str(pic), 'snd': str(snd), 'start': made['start']}))
 
 
+def _show_main(argv):
+    """``show LIBRARY MEDIA_FOLDER [--grade]``: the seed library ``test_resolve_write.py`` uses (its
+    media named ``E:\\Show\\pic.mov`` and ``E:\\Show\\snd.wav`` for Resolve), FFmpeg media made
+    once in MEDIA_FOLDER, a schema donor project beside the seed, and the seed as ``seed.drp`` in
+    MEDIA_FOLDER's parent. Prints the paths and the ids made (for the native writer's own tests)."""
+    library, folder = argv[:2]
+    pic, snd = Path(folder) / 'pic.mov', Path(folder) / 'snd.wav'
+    if not (pic.exists() and snd.exists()):
+        Path(folder).mkdir(parents=True, exist_ok=True)
+        pic, snd = make_media(folder)
+    db, made = seed_library(library, ('E:\\Show\\pic.mov', str(pic)), ('E:\\Show\\snd.wav', str(snd)),
+                            with_grade='--grade' in argv)
+    import shutil
+    donor = Path(library) / 'Resolve Projects' / 'Users' / 'guest' / 'Projects' / 'Template'
+    donor.mkdir()
+    shutil.copyfile(db, donor / 'Project.db')
+    drp = Path(library).parent / 'seed.drp'
+    drp_from_db(db, drp)
+    print(json.dumps({'db': str(db), 'pic': str(pic), 'snd': str(snd), 'drp': str(drp), 'ids': made}, default=str))
+
+
 if __name__ == '__main__' and sys.argv[1:2] == ['seed']:
     import json
     _seed_main(sys.argv[2:])
+elif __name__ == '__main__' and sys.argv[1:2] == ['show']:
+    import json
+    _show_main(sys.argv[2:])
 elif __name__ == '__main__':
     mode, out, video, audio = sys.argv[1:5]
     spec = sample(video, audio, generator='--no-generator' not in sys.argv[5:])
