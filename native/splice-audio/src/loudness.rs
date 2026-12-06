@@ -52,6 +52,11 @@ pub trait Program {
     fn rewind(&mut self) -> Result<(), Error>;
     /// Fills up to `out[c].len()` frames per channel; returns frames written (0 at the end).
     fn read(&mut self, out: &mut [Vec<f32>]) -> Result<usize, Error>;
+    /// Which speaker each channel is (an FFmpeg channel mask), when known. Loudness weights
+    /// channels by it (LFE excluded); `None` uses FFmpeg's default layout for the count.
+    fn speakers(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// An in-memory program (tests, short ranges).
@@ -130,15 +135,48 @@ pub enum MonoWeighting {
     DualMono,
 }
 
-fn ebur(channels: usize, rate: u32, mode: Mode, mono: MonoWeighting) -> Result<EbuR128, Error> {
-    let mut m =
-        EbuR128::new(channels as u32, rate, mode).map_err(|e| Error::Invalid(format!("loudness meter: {e:?}")))?;
+/// BS.1770 channel roles for a program's speakers: front and centre speakers weight 1,
+/// surrounds (back, side, back centre) 1.41, LFE is not measured. `speakers`: an FFmpeg mask,
+/// or `None` for FFmpeg's default layout of the count. Speakers BS.1770 gives no weight for
+/// here (top, wide, ...) are refused rather than guessed.
+pub fn channel_roles(channels: usize, speakers: Option<u64>) -> Result<Vec<Channel>, Error> {
+    use crate::layout::{SourceLayout, speaker::*};
+    let mask = match speakers.filter(|m| m.count_ones() as usize == channels) {
+        Some(m) => m,
+        None => SourceLayout::ffmpeg_default(channels).map(|l| l.mask).ok_or_else(|| {
+            Error::Invalid(format!("Cannot measure loudness: {channels} channels whose speakers are not known"))
+        })?,
+    };
+    let mut roles = Vec::with_capacity(channels);
+    for bit in (0..64).map(|b| 1u64 << b).filter(|b| mask & b != 0) {
+        roles.push(match bit {
+            FL => Channel::Left,
+            FR => Channel::Right,
+            FC | FLC | FRC => Channel::Center,
+            LFE => Channel::Unused,
+            BL | SL => Channel::LeftSurround,
+            BR | SR | BC => Channel::RightSurround,
+            _ => {
+                return Err(Error::Invalid(format!(
+                    "Cannot measure loudness: speaker 0x{bit:x} has no BS.1770 weight here"
+                )));
+            }
+        });
+    }
+    Ok(roles)
+}
+
+fn ebur(channels: usize, rate: u32, mode: Mode, mono: MonoWeighting, speakers: Option<u64>) -> Result<EbuR128, Error> {
+    let err = |e| Error::Invalid(format!("loudness meter: {e:?}"));
+    let mut m = EbuR128::new(channels as u32, rate, mode).map_err(err)?;
     if channels == 1 {
         let channel = match mono {
             MonoWeighting::Mono => Channel::Center,
             MonoWeighting::DualMono => Channel::DualMono,
         };
-        m.set_channel(0, channel).map_err(|e| Error::Invalid(format!("loudness meter: {e:?}")))?;
+        m.set_channel(0, channel).map_err(err)?;
+    } else {
+        m.set_channel_map(&channel_roles(channels, speakers)?).map_err(err)?;
     }
     Ok(m)
 }
@@ -157,13 +195,20 @@ pub struct Meter {
 }
 
 impl Meter {
+    /// A meter for `channels` in FFmpeg's default layout for the count.
     pub fn new(channels: usize, rate: u32) -> Result<Meter, Error> {
-        Meter::with_weighting(channels, rate, MonoWeighting::Mono)
+        Meter::with_layout(channels, rate, None, MonoWeighting::Mono)
     }
 
     /// A meter that weights a one-channel program as `mono` says.
     pub fn with_weighting(channels: usize, rate: u32, mono: MonoWeighting) -> Result<Meter, Error> {
-        let m = ebur(channels, rate, Mode::I | Mode::LRA | Mode::M | Mode::S | Mode::SAMPLE_PEAK, mono)?;
+        Meter::with_layout(channels, rate, None, mono)
+    }
+
+    /// A meter for channels that are the speakers of `speakers` (an FFmpeg mask; LFE is not
+    /// measured, though it counts toward the true peak).
+    pub fn with_layout(channels: usize, rate: u32, speakers: Option<u64>, mono: MonoWeighting) -> Result<Meter, Error> {
+        let m = ebur(channels, rate, Mode::I | Mode::LRA | Mode::M | Mode::S | Mode::SAMPLE_PEAK, mono, speakers)?;
         Ok(Meter {
             m,
             tp: crate::dsp::truepeak::TruePeak::new(channels),
@@ -228,7 +273,7 @@ impl Meter {
 pub fn measure(program: &mut dyn Program, gain_db: f64) -> Result<Measurement, Error> {
     program.rewind()?;
     let ch = program.channels();
-    let mut meter = Meter::new(ch, program.rate())?;
+    let mut meter = Meter::with_layout(ch, program.rate(), program.speakers(), MonoWeighting::Mono)?;
     let mut buf = vec![vec![0f32; BLOCK]; ch];
     let gain = if gain_db != 0.0 { 10f64.powf(gain_db / 20.0) } else { 1.0 };
     loop {
@@ -453,6 +498,9 @@ impl Program for Finished<'_> {
     fn frames(&self) -> u64 {
         self.inner.frames()
     }
+    fn speakers(&self) -> Option<u64> {
+        self.inner.speakers()
+    }
     fn rewind(&mut self) -> Result<(), Error> {
         self.pos = 0;
         self.inner.rewind()
@@ -552,13 +600,17 @@ pub fn finish(
         close_normalization(&mut report, normalization, &input);
         return Ok(Finish { gain_db: 0.0, runs: Vec::new(), report });
     }
+    // Each attempt fixes a gain, builds the limiter envelope for it and measures the result.
+    // Only an attempt whose measured output is under the ceiling is kept, and the gain,
+    // envelope and measurement returned are always that one attempt's: a gain is never
+    // returned that was not measured with its own envelope.
     let mut margin = LIMITER_MARGIN_DB;
-    let mut output = input;
-    let mut runs = Vec::new();
+    let mut verified: Option<(f64, Vec<Run>, Measurement)> = None;
     let attempts = if normalization.is_some_and(|n| n.limit) { NORMALIZE_ATTEMPTS } else { 1 };
-    for _ in 0..attempts {
+    for attempt in 0..attempts {
+        let mut held = None;
         for retry in 0..LIMITER_ATTEMPTS {
-            runs = Vec::new();
+            let mut runs = Vec::new();
             let peak = input.true_peak + gain;
             if let Some(c) = ceiling
                 && (retry > 0 || (peak.is_finite() && peak > c - margin))
@@ -567,34 +619,64 @@ pub fn finish(
                 let over = over_windows(program, gain, threshold)?;
                 runs = envelope(&over, threshold, program.rate());
             }
-            output = measure(&mut Finished::new(program, runs.clone(), gain), 0.0)?;
-            report.limiter_acted = !runs.is_empty();
-            report.limiter_regions = runs.len();
-            report.max_reduction_db = runs
-                .iter()
-                .map(|r| 20.0 * r.gains.iter().copied().fold(f64::INFINITY, f64::min).log10())
-                .fold(0.0, f64::min);
+            let output = measure(&mut Finished::new(program, runs.clone(), gain), 0.0)?;
             match ceiling {
                 Some(c) if output.true_peak.is_finite() && output.true_peak > c => {
                     margin += output.true_peak - c + 0.05;
                 }
-                _ => break,
+                _ => {
+                    held = Some((gain, runs, output));
+                    break;
+                }
             }
         }
+        // The limiter could not hold this gain: keep the last attempt that it did hold.
+        let Some(this) = held else { break };
+        let integrated = this.2.integrated;
+        verified = Some(this);
         let Some(n) = normalization.filter(|n| n.limit) else { break };
-        if !output.integrated.is_finite() {
+        if !integrated.is_finite() {
             break;
         }
-        let miss = n.target - output.integrated;
-        if miss.abs() <= NORMALIZE_TOLERANCE_LU {
+        let miss = n.target - integrated;
+        if miss.abs() <= NORMALIZE_TOLERANCE_LU || attempt + 1 == attempts {
             break;
         }
         gain += miss;
     }
+    let Some((gain, runs, output)) = verified else {
+        return Err(Error::Invalid(format!(
+            "The true-peak limiter could not hold the program under the {} dBTP ceiling; nothing was delivered",
+            ceiling.unwrap_or(0.0)
+        )));
+    };
+    report.limiter_acted = !runs.is_empty();
+    report.limiter_regions = runs.len();
+    report.max_reduction_db =
+        runs.iter().map(|r| 20.0 * r.gains.iter().copied().fold(f64::INFINITY, f64::min).log10()).fold(0.0, f64::min);
     report.gain_db = gain;
     report.output = output;
     close_normalization(&mut report, normalization, &output);
     Ok(Finish { gain_db: gain, runs, report })
+}
+
+impl FinishReport {
+    /// Replaces the output measurement with one of the delivered file (the exact samples
+    /// written) and recomputes whether the target was reached from it.
+    pub fn delivered(&mut self, normalization: Option<Normalization>, measured: &Measurement) {
+        if self.input.integrated.is_finite() {
+            self.reached = None;
+            self.shortfall_lu = None;
+            self.note = None;
+        }
+        close_normalization(self, normalization, measured);
+        if normalization.is_some_and(|n| n.limit) && self.reached == Some(false) {
+            self.note = Some(format!(
+                "The program cannot reach the target under the true-peak ceiling: it is {:.1} LU short after limiting.",
+                self.shortfall_lu.unwrap_or(0.0).abs()
+            ));
+        }
+    }
 }
 
 fn close_normalization(report: &mut FinishReport, normalization: Option<Normalization>, output: &Measurement) {
@@ -681,6 +763,62 @@ mod tests {
         let ceiling = 10f32.powf(-6.0 / 20.0);
         for c in 0..2 {
             assert!(buf[c][47999].abs() <= ceiling, "last frame {}", buf[c][47999]);
+        }
+    }
+
+    #[test]
+    fn the_returned_gain_envelope_and_measurement_belong_together() {
+        // A dynamic program: a tone with a louder second half and a click.
+        let make = || {
+            let n = 4 * 48000;
+            let c: Vec<f32> = (0..n)
+                .map(|i| {
+                    let level = if i < n / 2 { 0.05 } else { 0.3 };
+                    let click = if i == n / 3 { 0.9 } else { 0.0 };
+                    level * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48000.0).sin() as f32 + click
+                })
+                .collect();
+            Buffer::new(48000, vec![c.clone(), c])
+        };
+        // Reachable and unreachable targets, ordinary and extreme ceilings, both modes.
+        for (target, ceiling) in
+            [(-8.0, -24.0), (-8.0, -1.0), (-14.0, -6.0), (-23.0, -1.0), (-36.0, -24.0), (-8.0, 0.0)]
+        {
+            for limit in [true, false] {
+                let mut b = make();
+                let n = Normalization { target, limit };
+                let f = finish(&mut b, Some(ceiling), Some(n)).unwrap();
+                // Measured again, independently, from the gain and envelope returned.
+                let again = measure(&mut Finished::new(&mut b, f.runs.clone(), f.gain_db), 0.0).unwrap();
+                let what = format!("target {target} ceiling {ceiling} limit {limit}: {:?}", f.report);
+                assert!((again.true_peak - f.report.output.true_peak).abs() < 1e-9, "{what}");
+                assert!((again.integrated - f.report.output.integrated).abs() < 1e-9, "{what}");
+                assert!(again.true_peak <= ceiling, "{what}");
+            }
+        }
+    }
+
+    #[test]
+    fn surround_and_lfe_are_weighted_by_speaker() {
+        use crate::layout::speaker::*;
+        assert_eq!(
+            channel_roles(3, Some(FL | FR | LFE)).unwrap(),
+            vec![Channel::Left, Channel::Right, Channel::Unused]
+        );
+        assert_eq!(channel_roles(3, None).unwrap()[2], Channel::Unused, "FFmpeg reads 3 channels as 2.1");
+        assert_eq!(channel_roles(3, Some(FL | FR | FC)).unwrap()[2], Channel::Center);
+        assert!(channel_roles(3, Some(FL | FR | 0x800)).is_err(), "top centre has no weight here");
+        assert!(channel_roles(9, None).is_err());
+        // A tone in the third channel only: LFE is not measured, a centre is.
+        let tone: Vec<f32> = (0..4 * 48000)
+            .map(|i| 0.25 * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / 48000.0).sin() as f32)
+            .collect();
+        let quiet: Vec<f32> = tone.iter().map(|x| x * 0.1).collect();
+        for (mask, want) in [(FL | FR | LFE, -35.0), (FL | FR | FC, -15.0)] {
+            let mut m = Meter::with_layout(3, 48000, Some(mask), MonoWeighting::Mono).unwrap();
+            m.add(&[&quiet, &vec![0.0; tone.len()], &tone], tone.len()).unwrap();
+            let got = m.measurement().integrated;
+            assert!((got - want).abs() < 0.1, "mask {mask:x}: {got}");
         }
     }
 

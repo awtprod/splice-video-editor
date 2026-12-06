@@ -93,6 +93,13 @@ impl PcmSource for MixSource {
 }
 
 impl Program for MixSource {
+    fn speakers(&self) -> Option<u64> {
+        Some(match self.layout() {
+            Layout::Mono => crate::layout::SourceLayout::MONO.mask,
+            Layout::Stereo => crate::layout::SourceLayout::STEREO.mask,
+            Layout::Surround51 => crate::layout::SourceLayout::SURROUND_51.mask,
+        })
+    }
     fn channels(&self) -> usize {
         self.layout().channels()
     }
@@ -384,9 +391,24 @@ pub fn export_wav(
 ) -> Result<Exported, Error> {
     let mut mix = mix_source(project, &provider, opts, None, Master::Full)?;
     let finish = loudness::finish(&mut mix, opts.ceiling, opts.normalization)?;
+    let mut finish = finish;
     let warnings = mix.mixer().warnings.clone();
     let frames =
         write_wav(&mut loudness::Finished::new(&mut mix, finish.runs.clone(), finish.gain_db), path, opts.format)?;
+    // The report describes the file as delivered: measured from the samples written, after
+    // every gain stage and the sample format's rounding. A file over its ceiling is not delivered.
+    let delivered = loudness::measure(&mut crate::wav::WavReader::open(path)?, 0.0)?;
+    if let Some(c) = opts.ceiling
+        && delivered.true_peak.is_finite()
+        && delivered.true_peak > c
+    {
+        let _ = std::fs::remove_file(path);
+        return Err(Error::Invalid(format!(
+            "The delivered file measured {:.2} dBTP, over its {c} dBTP ceiling; it was removed",
+            delivered.true_peak
+        )));
+    }
+    finish.report.delivered(opts.normalization, &delivered);
     let mut report = report_json(&finish, opts);
     report["warnings"] = json!(warnings.iter().chain(mix.mixer().plan().notes.iter()).collect::<Vec<_>>());
     Ok(Exported { frames, finish, report, warnings })

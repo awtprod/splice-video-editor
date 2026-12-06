@@ -154,6 +154,24 @@ impl SourceLayout {
         })
     }
 
+    /// FFmpeg's layout for a channel count when a file names none (measured with FFmpeg 8:
+    /// 3 channels are 2.1, 4 are 4.0, 5 are 5.0, 6 are 5.1, 7 are 6.1, 8 are 7.1).
+    pub fn ffmpeg_default(channels: usize) -> Option<SourceLayout> {
+        use speaker::*;
+        let mask = match channels {
+            1 => FC,
+            2 => FL | FR,
+            3 => FL | FR | LFE,
+            4 => FL | FR | FC | BC,
+            5 => FL | FR | FC | BL | BR,
+            6 => FL | FR | FC | LFE | BL | BR,
+            7 => FL | FR | FC | LFE | BC | SL | SR,
+            8 => FL | FR | FC | LFE | BL | BR | SL | SR,
+            _ => return None,
+        };
+        Some(SourceLayout { mask })
+    }
+
     /// The fold to the clip's signal, or an error naming what cannot be mixed.
     pub fn fold(&self) -> Result<Fold, crate::Error> {
         use speaker::*;

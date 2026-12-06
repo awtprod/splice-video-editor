@@ -68,6 +68,42 @@ fn the_delivered_file_holds_the_ceiling_on_its_last_sample() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn the_report_describes_the_file_written_even_when_the_target_cannot_be_reached() {
+    let dir = splice_testmedia::scratch("audio-unreachable");
+    let n = RATE as usize * 4;
+    // A mono source (folded to the stereo program): a tone with a loud second half.
+    let src: Vec<f32> = (0..n)
+        .map(|i| {
+            let level = if i < n / 2 { 0.1 } else { 0.32 };
+            level * (2.0 * std::f64::consts::PI * 997.0 * i as f64 / RATE as f64).sin() as f32
+        })
+        .collect();
+    for (target, ceiling, limit) in
+        [(-8.0, -24.0, true), (-8.0, -24.0, false), (-14.0, -1.0, true), (-20.0, -6.0, true)]
+    {
+        let mut mem = MemoryProvider::new();
+        mem.insert("m", RATE, 1, src.clone());
+        let p = one_clip(audio_media(""), 4.0);
+        let opts = ExportOptions {
+            ceiling: Some(ceiling),
+            normalization: Some(splice_audio::loudness::Normalization { target, limit }),
+            format: SampleFormat::Pcm24,
+            ..Default::default()
+        };
+        let out = dir.join(format!("u{target}{ceiling}{limit}.wav"));
+        let done = render::export_wav(&p, Arc::new(mem), &opts, &out).expect("exports");
+        let mut file = splice_audio::wav::WavReader::open(&out).unwrap();
+        let measured = splice_audio::loudness::measure(&mut file, 0.0).unwrap();
+        let reported = &done.report["output"];
+        let what = format!("target {target} ceiling {ceiling} limit {limit}: report {reported}, file {measured:?}");
+        assert!(measured.true_peak <= ceiling, "{what}");
+        assert!((reported["truePeakDbtp"].as_f64().unwrap() - measured.true_peak).abs() <= 0.006, "{what}");
+        assert!((reported["integratedLufs"].as_f64().unwrap() - measured.integrated).abs() <= 0.006, "{what}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn nested(missing_src: &str) -> splice_model::Project {
     project(json!({
         "name": "t", "width": 32, "height": 18, "fps": 25,

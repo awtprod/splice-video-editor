@@ -60,6 +60,17 @@ pub struct WavWriter {
 
 impl WavWriter {
     pub fn create(path: &Path, rate: u32, channels: usize, format: SampleFormat) -> Result<WavWriter, Error> {
+        WavWriter::create_with_mask(path, rate, channels, format, mask(channels))
+    }
+
+    /// A writer whose header names the speakers `speakers` (an FFmpeg/WAVE channel mask).
+    pub fn create_with_mask(
+        path: &Path,
+        rate: u32,
+        channels: usize,
+        format: SampleFormat,
+        speakers: u32,
+    ) -> Result<WavWriter, Error> {
         let mut out = BufWriter::new(File::create(path)?);
         let bytes = format.bytes();
         let block = (channels * bytes) as u16;
@@ -74,7 +85,7 @@ impl WavWriter {
         h.extend_from_slice(&((bytes * 8) as u16).to_le_bytes());
         h.extend_from_slice(&22u16.to_le_bytes());
         h.extend_from_slice(&((bytes * 8) as u16).to_le_bytes());
-        h.extend_from_slice(&mask(channels).to_le_bytes());
+        h.extend_from_slice(&speakers.to_le_bytes());
         // KSDATAFORMAT_SUBTYPE_PCM / _IEEE_FLOAT
         let sub: u16 = if format == SampleFormat::Float32 { 3 } else { 1 };
         h.extend_from_slice(&sub.to_le_bytes());
@@ -165,6 +176,8 @@ pub struct WavReader {
     channels: usize,
     format: u16,
     bits: u16,
+    /// The speakers the file names (`WAVE_FORMAT_EXTENSIBLE`), when it does.
+    mask: Option<u64>,
     /// Bytes of sample data, the offset of its first byte, and how many have been read.
     data_bytes: u64,
     data_start: u64,
@@ -183,6 +196,8 @@ impl WavReader {
             return Err(bad("no RIFF/WAVE header"));
         }
         let (mut format, mut channels, mut rate, mut bits) = (0u16, 0usize, 0u32, 0u16);
+        let mut mask = None;
+        let file_len = file.get_ref().metadata()?.len();
         let mut at: u64 = 12;
         loop {
             let mut chunk = [0u8; 8];
@@ -202,6 +217,8 @@ impl WavReader {
                 rate = u32::from_le_bytes([f[4], f[5], f[6], f[7]]);
                 bits = u16::from_le_bytes([f[14], f[15]]);
                 if format == 0xFFFE && f.len() >= 26 {
+                    let m = u32::from_le_bytes([f[20], f[21], f[22], f[23]]) as u64;
+                    mask = (m != 0).then_some(m);
                     format = u16::from_le_bytes([f[24], f[25]]);
                 }
                 if size % 2 == 1 {
@@ -215,12 +232,26 @@ impl WavReader {
                 if !supported {
                     return Err(bad(&format!("encoding {format} with {bits} bits per sample")));
                 }
+                let frame = channels as u64 * (bits as u64 / 8);
+                if !size.is_multiple_of(frame) {
+                    return Err(bad("its sample data ends in the middle of a frame"));
+                }
+                let present = file_len.saturating_sub(body);
+                if present < size {
+                    return Err(Error::Invalid(format!(
+                        "{}: the file is incomplete: its header declares {} frames, it holds {}",
+                        path.display(),
+                        size / frame,
+                        present / frame
+                    )));
+                }
                 return Ok(WavReader {
                     file,
                     rate,
                     channels,
                     format,
                     bits,
+                    mask,
                     data_bytes: size,
                     data_start: body,
                     read_bytes: 0,
@@ -265,6 +296,13 @@ impl WavReader {
         }
         self.raw.resize(n * frame, 0);
         let got = read_full(&mut self.file, &mut self.raw)?;
+        if got < self.raw.len() {
+            return Err(Error::Invalid(format!(
+                "the WAV file ended early: {} frames read of the {} its header declares",
+                self.read_bytes / frame as u64 + (got / frame) as u64,
+                self.frames()
+            )));
+        }
         let n = got / frame;
         self.read_bytes += (n * frame) as u64;
         for f in 0..n {
@@ -312,6 +350,9 @@ impl crate::loudness::Program for WavReader {
     fn read(&mut self, out: &mut [Vec<f32>]) -> Result<usize, Error> {
         WavReader::read(self, out)
     }
+    fn speakers(&self) -> Option<u64> {
+        self.mask
+    }
 }
 
 #[cfg(test)]
@@ -341,6 +382,46 @@ mod tests {
                 }
             }
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn incomplete_files_are_errors_not_shorter_programs() {
+        let dir = std::env::temp_dir().join(format!("splice-audio-truncwav-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("full.wav");
+        let mut w = WavWriter::create(&p, 48000, 2, SampleFormat::Pcm16).unwrap();
+        w.write_planar(&[vec![0.1; 4 * 48000], vec![0.1; 4 * 48000]], 4 * 48000).unwrap();
+        w.finish().unwrap();
+        assert_eq!(WavReader::open(&p).unwrap().frames(), 4 * 48000);
+        // Keep the header and the first second only.
+        let header = 68u64;
+        let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        f.set_len(header + 48000 * 4).unwrap();
+        drop(f);
+        let err = WavReader::open(&p).err().expect("refused").to_string();
+        assert!(err.contains("incomplete") && err.contains("192000") && err.contains("48000"), "{err}");
+        // A data chunk that ends inside a frame.
+        let f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+        use std::io::{Seek, SeekFrom, Write};
+        let mut f = f;
+        f.seek(SeekFrom::Start(64)).unwrap();
+        f.write_all(&(48000u32 * 4 - 1).to_le_bytes()).unwrap();
+        drop(f);
+        assert!(WavReader::open(&p).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_reader_keeps_the_speakers_a_file_names() {
+        use crate::loudness::Program;
+        let dir = std::env::temp_dir().join(format!("splice-audio-maskwav-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("21.wav");
+        let mut w = WavWriter::create_with_mask(&p, 48000, 3, SampleFormat::Float32, 0xB).unwrap();
+        w.write_planar(&[vec![0.0; 10], vec![0.0; 10], vec![0.0; 10]], 10).unwrap();
+        w.finish().unwrap();
+        assert_eq!(WavReader::open(&p).unwrap().speakers(), Some(0xB));
         let _ = std::fs::remove_dir_all(dir);
     }
 
