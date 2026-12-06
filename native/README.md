@@ -10,8 +10,10 @@ The start of the Rust rewrite planned in [`docs/native/architecture.md`](../docs
 | `splice-model` | The project model: typed versioned format, exact time, validation, edit operations, undo (see its README). |
 | `splice-engine` | The render engine (Phase 2): a sequence evaluated at a time (cuts, speed, ramps, transforms, crops, opacity, keyframes, transitions, titles) and drawn through `splice-render` for the monitor and, at full size, for the export. See its README. |
 | `splice-cli` | The `splice` command: `validate`, `probe`, `render-frame` (PNG, EXR, raw), `export` (ProRes, DNxHR, FFV1, hardware H.264/HEVC in MOV, MP4, MXF, MKV), `convert`, `bench`. |
+| `splice-app` | The editor: docked bins, source and program monitors, GPU-drawn timeline, inspector, on egui. See [`splice-app/README.md`](splice-app/README.md). |
 | `splice-testmedia` | Test helpers that make synthetic media with the `ffmpeg` program at test time (nothing is committed). |
 | `splice-audio` | Sound (phase 4): the mix of a `splice-model` sequence to the sample, EQ and dynamics, the reference's time-stretch, BS.1770 loudness, normalization and the true-peak limiter, stems, offline render for export and real-time device playback (`cpal`) with an allocation-free callback. The reference's sound tests run against it. See [`splice-audio/README.md`](splice-audio/README.md). |
+| `splice-aaf` | AAF turnover to sound post (phase 6, interchange): the compound-file container and AAF object model, linked and consolidated AAF with Broadcast WAV media and handles (read through `splice-audio`), and AAF read back into a `splice-model` project. The reference's AAF tests run against it. See [`splice-aaf/README.md`](splice-aaf/README.md). |
 | `splice-nleprojects` | Premiere (`.prproj`) and Resolve (`.drp`, library `Project.db`) projects: read into the reference's project shape and `splice-model`, Premiere saved back into its original; bounded against hostile files. The reference's Premiere and Resolve tests run against it. See [`splice-nleprojects/README.md`](splice-nleprojects/README.md). |
 
 ## Build

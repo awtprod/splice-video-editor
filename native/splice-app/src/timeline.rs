@@ -1,0 +1,1169 @@
+//! The timeline panel: GPU-drawn tracks through egui's painter, only what is in view.
+//!
+//! Clips are found per track by binary search in a [`LaneIndex`] built once per project state
+//! (clips on a track never overlap, so start order is also end order), so the cost of a frame
+//! follows what is on screen, not the length of the sequence. Sub-pixel clips are merged when
+//! zoomed out.
+//!
+//! Mouse (as the reference): click selects (Shift/Ctrl adds), drag moves (to other tracks too),
+//! dragging an edge trims (Alt: this side of a linked pair only; Shift: roll the cut), Alt+drag
+//! slips, Alt+Shift+drag slides, dragging empty space draws a selection rectangle, the ruler
+//! scrubs, the razor tool cuts. Ctrl/Alt+wheel zooms around the pointer, the wheel scrolls
+//! tracks, Shift+wheel scrolls time. Edits are sent as [`Command`]s.
+
+use std::collections::BTreeMap;
+
+use egui::{Align2, Color32, CursorIcon, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use splice_model::edit::Edge;
+use splice_model::edit::project_ops::track_count;
+use splice_model::schema::{ClipKind, Project, TrackKind, TrackRef};
+use splice_model::{ClipId, Time};
+
+use crate::app::{SpliceApp, Tool};
+use crate::commands::Command;
+use crate::theme;
+
+/// Width of the track headers.
+pub const HEADER_W: f32 = 150.0;
+/// Height of the ruler.
+pub const RULER_H: f32 = 26.0;
+/// Smallest track height.
+pub const MIN_TRACK_H: f32 = 22.0;
+/// Pointer distance that counts as a clip edge.
+pub const EDGE_PX: f32 = 6.0;
+/// Pointer distance that snaps.
+pub const SNAP_PX: f32 = 8.0;
+
+/// One clip's span on its track.
+#[derive(Clone, Copy, Debug)]
+pub struct Entry {
+    pub start: Time,
+    pub end: Time,
+    /// Position in the project's clip list.
+    pub index: usize,
+}
+
+/// Clips by track, in time order, for culling and hit tests.
+#[derive(Default)]
+pub struct LaneIndex {
+    pub lanes: BTreeMap<TrackRef, Vec<Entry>>,
+    /// Every clip start and end, sorted, without duplicates.
+    pub edits: Vec<Time>,
+}
+
+impl LaneIndex {
+    /// Builds the index of a project.
+    pub fn build(p: &Project) -> LaneIndex {
+        let mut lanes: BTreeMap<TrackRef, Vec<Entry>> = BTreeMap::new();
+        let mut edits = Vec::with_capacity(p.clips.len() * 2);
+        for (index, c) in p.clips.iter().enumerate() {
+            lanes.entry(c.track).or_default().push(Entry { start: c.start, end: c.end(), index });
+            edits.push(c.start);
+            edits.push(c.end());
+        }
+        for v in lanes.values_mut() {
+            v.sort_by_key(|e| (e.start, e.end));
+        }
+        edits.sort_unstable();
+        edits.dedup();
+        LaneIndex { lanes, edits }
+    }
+
+    /// The clips of a track that overlap `[from, to)`.
+    pub fn visible(&self, lane: TrackRef, from: Time, to: Time) -> &[Entry] {
+        let Some(v) = self.lanes.get(&lane) else { return &[] };
+        let first = v.partition_point(|e| e.end <= from);
+        let last = v.partition_point(|e| e.start < to);
+        if first >= last { &[] } else { &v[first..last] }
+    }
+
+    /// The clip of a track at a time.
+    pub fn at(&self, lane: TrackRef, t: Time) -> Option<&Entry> {
+        let v = self.lanes.get(&lane)?;
+        let i = v.partition_point(|e| e.end <= t);
+        v.get(i).filter(|e| e.start <= t)
+    }
+
+    /// The previous / next edit point from `t`.
+    pub fn edit_from(&self, t: Time, forward: bool) -> Option<Time> {
+        if forward {
+            let i = self.edits.partition_point(|e| *e <= t);
+            self.edits.get(i).copied()
+        } else {
+            let i = self.edits.partition_point(|e| *e < t);
+            i.checked_sub(1).map(|i| self.edits[i])
+        }
+    }
+}
+
+/// The source monitor's picture being dragged (an egui drag-and-drop payload).
+#[derive(Clone, Debug)]
+pub struct SourceDrag(pub splice_model::MediaId);
+
+/// Finds the row and clip under a panel position.
+type HitTest<'a> = dyn Fn(&TimelineView, egui::Vec2) -> Option<(usize, Option<Entry>)> + 'a;
+
+/// What a drag in the timeline is doing.
+#[derive(Clone, Debug)]
+pub enum Drag {
+    Scrub,
+    Marquee { from: Pos2, additive: bool },
+    Move { grab: ClipId, from_x: f32, from_row: usize, delta: Time, rows: i32 },
+    Trim { id: ClipId, edge: Edge, at: Time, linked: bool },
+    Roll { left: ClipId, right: ClipId, at: Time },
+    Slip { id: ClipId, from_x: f32, delta: Time },
+    Slide { id: ClipId, from_x: f32, delta: Time },
+    Height { lane: TrackRef, from_y: f32, from_h: f32 },
+}
+
+/// The timeline's view state.
+pub struct TimelineView {
+    /// Pixels per second.
+    pub pps: f64,
+    /// Seconds at the left edge of the clip area.
+    pub left: f64,
+    /// Vertical scroll, pixels.
+    pub top: f32,
+    /// Track heights that differ from the default.
+    pub heights: BTreeMap<TrackRef, f32>,
+    pub drag: Option<Drag>,
+    /// The lane index and the project state it was built for.
+    pub index: LaneIndex,
+    index_for: Option<splice_model::ValidProject>,
+    /// The panel rectangle last frame (tests drive the pointer through it).
+    pub rect: Rect,
+    /// A snap line to draw.
+    snap_x: Option<f32>,
+    /// Clips drawn last frame (a measure of culling).
+    pub drawn: usize,
+    /// Follow the playhead during playback.
+    pub follow: bool,
+    /// Media with no playable original (missing, or only a proxy), checked when the project
+    /// changes rather than on every frame.
+    pub offline: std::collections::HashSet<splice_model::MediaId>,
+}
+
+impl Default for TimelineView {
+    fn default() -> TimelineView {
+        TimelineView {
+            pps: 40.0,
+            left: 0.0,
+            top: 0.0,
+            heights: BTreeMap::new(),
+            drag: None,
+            index: LaneIndex::default(),
+            index_for: None,
+            rect: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 300.0)),
+            snap_x: None,
+            drawn: 0,
+            follow: true,
+            offline: Default::default(),
+        }
+    }
+}
+
+/// The rows from top to bottom: picture tracks highest first, then sound tracks from A1.
+pub fn rows(p: &Project) -> Vec<TrackRef> {
+    let v = track_count(p, TrackKind::Video);
+    let a = track_count(p, TrackKind::Audio);
+    let mut out: Vec<TrackRef> = (1..=v as i64).rev().filter_map(TrackRef::video).collect();
+    out.extend((1..=a as i64).filter_map(TrackRef::audio));
+    out
+}
+
+impl TimelineView {
+    /// Rebuilds the lane index if the project changed.
+    pub fn refresh(&mut self, p: &splice_model::ValidProject, base: Option<&std::path::Path>) {
+        if self.index_for.as_ref().is_some_and(|q| splice_model::ValidProject::ptr_eq(q, p)) {
+            return;
+        }
+        self.index = LaneIndex::build(p);
+        self.offline = p
+            .media
+            .iter()
+            .filter(|m| {
+                m.nested_project.is_none() && m.multicam.is_none() && !m.src.is_empty() || m.offline == Some(true)
+            })
+            .filter(|m| crate::document::resolve_media(m, base).is_none_or(|f| f.proxy))
+            .map(|m| m.id.clone())
+            .collect();
+        self.index_for = Some(p.clone());
+    }
+
+    /// A track's height.
+    pub fn height(&self, lane: TrackRef) -> f32 {
+        self.heights.get(&lane).copied().unwrap_or(if lane.is_audio() { 40.0 } else { 46.0 })
+    }
+
+    /// The x of a time, in panel coordinates.
+    pub fn x_of(&self, t: Time) -> f32 {
+        HEADER_W + ((t.as_secs_f64() - self.left) * self.pps) as f32
+    }
+
+    /// The time at an x, in panel coordinates.
+    pub fn time_at(&self, x: f32) -> Time {
+        Time::from_secs_f64(self.left + (x - HEADER_W) as f64 / self.pps).unwrap_or(Time::ZERO).max(Time::ZERO)
+    }
+
+    /// The visible time range for a panel width.
+    pub fn span(&self, width: f32) -> (Time, Time) {
+        let from = Time::from_secs_f64(self.left.max(0.0)).unwrap_or(Time::ZERO);
+        let to = Time::from_secs_f64(self.left + (width - HEADER_W).max(0.0) as f64 / self.pps).unwrap_or(Time::MAX);
+        (from, to)
+    }
+
+    /// The top y of each row, in panel coordinates.
+    pub fn row_tops(&self, rows: &[TrackRef]) -> Vec<f32> {
+        let mut y = RULER_H - self.top;
+        rows.iter()
+            .map(|r| {
+                let at = y;
+                y += self.height(*r);
+                at
+            })
+            .collect()
+    }
+
+    /// Zooms by `factor` keeping the time under `x` in place.
+    pub fn zoom_around(&mut self, x: f32, factor: f64) {
+        let t = self.left + (x - HEADER_W) as f64 / self.pps;
+        self.pps = (self.pps * factor).clamp(0.005, 4000.0);
+        self.left = (t - (x - HEADER_W) as f64 / self.pps).max(0.0);
+    }
+
+    /// Fits `duration` into the clip area.
+    pub fn zoom_to_fit(&mut self, duration: Time) {
+        let w = (self.rect.width() - HEADER_W - 20.0).max(50.0) as f64;
+        let d = duration.as_secs_f64().max(1.0);
+        self.pps = (w / d).clamp(0.005, 4000.0);
+        self.left = 0.0;
+    }
+
+    /// Scrolls so `t` is in view (playback follows the playhead a page at a time).
+    pub fn reveal(&mut self, t: Time) {
+        let w = (self.rect.width() - HEADER_W).max(50.0) as f64;
+        let s = t.as_secs_f64();
+        let right = self.left + w / self.pps;
+        if s < self.left || s > right - 10.0 / self.pps {
+            self.left = (s - w * 0.1 / self.pps).max(0.0);
+        }
+    }
+
+    /// Scrolls the tracks so `lane` is in view, a little below the ruler.
+    pub fn scroll_to_track(&mut self, p: &Project, lane: TrackRef) {
+        let rows = rows(p);
+        let Some(r) = rows.iter().position(|l| *l == lane) else { return };
+        let above: f32 = rows[..r].iter().map(|l| self.height(*l)).sum();
+        self.top = (above - 40.0).max(0.0);
+    }
+
+    /// The panel position of the middle of a clip (tests drive the pointer with it).
+    pub fn clip_center(&self, p: &Project, id: &str) -> Option<Pos2> {
+        let c = p.clip(id)?;
+        let rows = rows(p);
+        let tops = self.row_tops(&rows);
+        let r = rows.iter().position(|l| *l == c.track)?;
+        let x = (self.x_of(c.start) + self.x_of(c.end())) / 2.0;
+        Some(self.rect.min + vec2(x, tops[r] + self.height(c.track) / 2.0))
+    }
+}
+
+fn ruler_step(pps: f64, fps: f64) -> (f64, u32) {
+    // (seconds per major tick, minor ticks per major)
+    let frame = 1.0 / fps.max(1.0);
+    let steps = [
+        (frame, 1),
+        (frame * 5.0, 5),
+        (frame * 10.0, 2),
+        (1.0, 4),
+        (2.0, 2),
+        (5.0, 5),
+        (10.0, 2),
+        (30.0, 3),
+        (60.0, 4),
+        (300.0, 5),
+        (600.0, 2),
+        (1800.0, 3),
+        (3600.0, 4),
+    ];
+    for (s, m) in steps {
+        if s * pps >= 90.0 {
+            return (s, m);
+        }
+    }
+    (7200.0, 4)
+}
+
+fn clip_color(kind: &ClipKind, label: Option<&str>) -> Color32 {
+    if let Some(c) = label.and_then(theme::label_color) {
+        return c;
+    }
+    match kind {
+        ClipKind::Audio => theme::CLIP_AUDIO,
+        ClipKind::Title => theme::CLIP_TITLE,
+        _ => theme::CLIP_VIDEO,
+    }
+}
+
+impl SpliceApp {
+    /// Draws the timeline panel and turns input into commands.
+    pub fn timeline_ui(&mut self, ui: &mut Ui) {
+        self.timeline_toolbar(ui);
+        let project = self.doc.project().clone();
+        let base = self.doc.base_dir().map(std::path::Path::to_path_buf);
+        self.timeline.refresh(&project, base.as_deref());
+        let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        self.timeline.rect = rect;
+        let rows = rows(&project);
+        let tops = self.timeline.row_tops(&rows);
+        let total_h: f32 = rows.iter().map(|r| self.timeline.height(*r)).sum();
+        let o = rect.min.to_vec2();
+        let rate = project.frame_rate;
+        let fps = rate.as_f64();
+
+        // ---------------------------------------------------------------- input
+        let (pointer, scroll, zoom, mods, pressed, released, double) = ui.input(|i| {
+            // The modifiers held when the button went down (not those at the end of the frame).
+            let press_mods = i.events.iter().find_map(|e| match e {
+                egui::Event::PointerButton { pressed: true, modifiers, .. } => Some(*modifiers),
+                _ => None,
+            });
+            (
+                i.pointer.latest_pos(),
+                i.smooth_scroll_delta,
+                i.zoom_delta(),
+                press_mods.unwrap_or(i.modifiers),
+                i.pointer.primary_pressed(),
+                i.pointer.primary_released(),
+                i.pointer.button_double_clicked(egui::PointerButton::Primary),
+            )
+        });
+        let local = pointer.map(|p| (p - o).to_vec2());
+        if resp.hovered() {
+            if zoom != 1.0 {
+                if let Some(l) = local {
+                    self.timeline.zoom_around(l.x, zoom as f64);
+                }
+            } else if scroll != egui::Vec2::ZERO {
+                if mods.alt && scroll.y != 0.0 {
+                    if let Some(l) = local {
+                        self.timeline.zoom_around(l.x, (1.0 + scroll.y as f64 / 300.0).clamp(0.5, 2.0));
+                    }
+                } else if mods.shift || scroll.x != 0.0 {
+                    let dx = if scroll.x != 0.0 { scroll.x } else { scroll.y };
+                    self.timeline.left = (self.timeline.left - dx as f64 / self.timeline.pps).max(0.0);
+                } else {
+                    let max_top = (total_h - (rect.height() - RULER_H) + 20.0).max(0.0);
+                    self.timeline.top = (self.timeline.top - scroll.y).clamp(0.0, max_top);
+                }
+            }
+        }
+        let hit = |view: &TimelineView, l: egui::Vec2| -> Option<(usize, Option<Entry>)> {
+            if l.y < RULER_H || l.x < HEADER_W {
+                return None;
+            }
+            let r = tops.iter().zip(&rows).position(|(top, lane)| l.y >= *top && l.y < top + view.height(*lane))?;
+            let t = view.time_at(l.x);
+            Some((r, view.index.at(rows[r], t).copied()))
+        };
+        if let Some(l) = local {
+            if pressed && resp.contains_pointer() && self.timeline.drag.is_none() {
+                self.timeline_press(l, mods, &project, &rows, &tops, &hit);
+            }
+            if self.timeline.drag.is_some() {
+                self.timeline_drag(l, mods, &project, &rows);
+            }
+            if released && self.timeline.drag.is_some() {
+                self.timeline_release(l, &project, &rows, &tops);
+            }
+            if double
+                && resp.contains_pointer()
+                && let Some((_, Some(e))) = hit(&self.timeline, l)
+                && let Some(c) = project.clips.get(e.index)
+                && let Some(m) = c.media_id.clone()
+            {
+                self.pending.push(Command::MatchFrameOf(c.id.clone()));
+                let _ = m;
+            }
+            if resp.hovered() && self.timeline.drag.is_none() {
+                let icon = match hit(&self.timeline, l) {
+                    _ if self.tool == Tool::Razor => CursorIcon::Crosshair,
+                    Some((_, Some(e))) => {
+                        let (x0, x1) = (self.timeline.x_of(e.start), self.timeline.x_of(e.end));
+                        if (l.x - x0).abs() < EDGE_PX || (l.x - x1).abs() < EDGE_PX {
+                            CursorIcon::ResizeHorizontal
+                        } else {
+                            CursorIcon::Grab
+                        }
+                    }
+                    _ if l.x < HEADER_W && l.y > RULER_H => {
+                        let near_edge = tops
+                            .iter()
+                            .zip(&rows)
+                            .any(|(t, lane)| (l.y - (t + self.timeline.height(*lane))).abs() < 3.0);
+                        if near_edge { CursorIcon::ResizeVertical } else { CursorIcon::Default }
+                    }
+                    _ => CursorIcon::Default,
+                };
+                ui.ctx().set_cursor_icon(icon);
+            }
+        }
+        // Repaint continuously only while dragging (egui repaints on input anyway).
+        if self.timeline.drag.is_some() {
+            ui.ctx().request_repaint();
+        }
+        // The source monitor's picture dropped here: place it on that track at that time.
+        let drop_at = |view: &TimelineView, l: egui::Vec2| -> Option<(TrackRef, Time)> {
+            if l.y < RULER_H || l.x < HEADER_W {
+                return None;
+            }
+            let r = tops.iter().zip(&rows).position(|(top, lane)| l.y >= *top && l.y < top + view.height(*lane))?;
+            Some((rows[r], view.time_at(l.x)))
+        };
+        if resp.dnd_hover_payload::<SourceDrag>().is_some()
+            && let Some((lane, _)) = local.and_then(|l| drop_at(&self.timeline, l))
+            && let Some(r) = rows.iter().position(|x| *x == lane)
+        {
+            let row =
+                Rect::from_min_size(pos2(HEADER_W, tops[r]), vec2(rect.width() - HEADER_W, self.timeline.height(lane)));
+            ui.painter().rect_stroke(row.translate(o), 0.0, Stroke::new(2.0, theme::ACCENT), StrokeKind::Inside);
+        }
+        if resp.dnd_release_payload::<SourceDrag>().is_some()
+            && let Some((lane, t)) = local.and_then(|l| drop_at(&self.timeline, l))
+        {
+            let at = self.snap_time(t, &project, &[]);
+            self.timeline.snap_x = None;
+            self.pending.push(Command::PlaceAt { lane, at, insert: mods.command || mods.ctrl });
+        }
+
+        // Keep some of the sequence in view.
+        let end = project.timeline_end().as_secs_f64();
+        let page = (rect.width() - HEADER_W).max(50.0) as f64 / self.timeline.pps;
+        self.timeline.left = self.timeline.left.clamp(0.0, (end - page * 0.1).max(0.0));
+        let max_top = (total_h - (rect.height() - RULER_H) + 20.0).max(0.0);
+        self.timeline.top = self.timeline.top.clamp(0.0, max_top);
+
+        // ---------------------------------------------------------------- drawing
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, theme::BG);
+        let (from, to) = self.timeline.span(rect.width());
+        let lanes_clip = Rect::from_min_max(rect.min + vec2(HEADER_W, RULER_H), rect.max);
+        let lp = painter.with_clip_rect(lanes_clip);
+        let font = FontId::proportional(11.0);
+        let small = FontId::proportional(10.0);
+        // Track backgrounds and the In/Out range.
+        for (r, lane) in rows.iter().enumerate() {
+            let h = self.timeline.height(*lane);
+            let row = Rect::from_min_size(pos2(HEADER_W, tops[r]), vec2(rect.width() - HEADER_W, h)).translate(o);
+            if row.max.y < lanes_clip.min.y || row.min.y > lanes_clip.max.y {
+                continue;
+            }
+            lp.rect_filled(row, 0.0, if lane.is_audio() { theme::PANEL } else { theme::PANEL2 });
+            lp.line_segment([row.left_bottom(), row.right_bottom()], Stroke::new(1.0, theme::BG));
+        }
+        if let Some(m) = &project.marks {
+            let a = m.mark_in.map_or(HEADER_W, |t| self.timeline.x_of(t));
+            let b = m.mark_out.map_or(rect.width(), |t| self.timeline.x_of(t + rate.frame()));
+            if m.mark_in.is_some() || m.mark_out.is_some() {
+                lp.rect_filled(
+                    Rect::from_x_y_ranges(a..=b, RULER_H..=rect.height()).translate(o),
+                    0.0,
+                    theme::MARK_RANGE,
+                );
+            }
+        }
+        // Clips.
+        let mut drawn = 0usize;
+        let move_preview = match &self.timeline.drag {
+            Some(Drag::Move { delta, rows: dr, .. }) => Some((*delta, *dr)),
+            _ => None,
+        };
+        for (r, lane) in rows.iter().enumerate() {
+            let h = self.timeline.height(*lane);
+            let y0 = tops[r] + 1.0;
+            if y0 + h < RULER_H || y0 > rect.height() {
+                continue;
+            }
+            let mut merged_until = f32::NEG_INFINITY;
+            for e in self.timeline.index.visible(*lane, from, to) {
+                let Some(c) = project.clips.get(e.index) else { continue };
+                let x0 = self.timeline.x_of(e.start);
+                let x1 = self.timeline.x_of(e.end);
+                if x1 - x0 < 1.5 && x1 <= merged_until + 1.0 {
+                    continue;
+                }
+                drawn += 1;
+                let selected = self.selection.contains(&c.id);
+                let media = project.media_of(c);
+                let label = c.color_label.as_deref().or(media.and_then(|m| m.color_label.as_deref()));
+                let mut fill = clip_color(&c.kind, label);
+                if !c.is_enabled() {
+                    fill = fill.gamma_multiply(0.35);
+                }
+                let body = Rect::from_min_max(pos2(x0.max(HEADER_W - 2.0), y0), pos2(x1.max(x0 + 1.0), y0 + h - 2.0))
+                    .translate(o);
+                if x1 - x0 < 3.0 {
+                    lp.rect_filled(body, 0.0, fill);
+                    merged_until = x1;
+                    continue;
+                }
+                lp.rect_filled(body, 2.0, fill.gamma_multiply(0.85));
+                let offline = c.media_id.as_ref().is_some_and(|m| self.timeline.offline.contains(m));
+                if selected {
+                    lp.rect_stroke(body, 2.0, Stroke::new(2.0, theme::ACCENT), StrokeKind::Inside);
+                } else {
+                    lp.rect_stroke(body, 2.0, Stroke::new(1.0, Color32::from_black_alpha(90)), StrokeKind::Inside);
+                }
+                if body.width() > 24.0 {
+                    if c.kind == ClipKind::Audio
+                        && let Some(peaks) =
+                            c.media_id.as_ref().and_then(|m| self.probed.get(m)).and_then(|i| i.peaks.clone())
+                    {
+                        draw_waveform(&lp, body, c, &peaks, &self.timeline, o.x);
+                    }
+                    let name = c
+                        .title
+                        .as_deref()
+                        .filter(|t| !t.is_empty())
+                        .or(media.map(|m| m.name.as_str()))
+                        .unwrap_or("Clip");
+                    let mut text = String::new();
+                    if !c.is_enabled() {
+                        text.push_str("OFF ");
+                    }
+                    if offline {
+                        text.push_str("OFFLINE ");
+                    }
+                    let mut text_x = 4.0;
+                    if c.link_group.is_some() {
+                        let ir = Rect::from_min_size(
+                            pos2(body.min.x.max(lanes_clip.min.x) + 2.0, body.min.y + 2.0),
+                            vec2(14.0, 12.0),
+                        );
+                        crate::icons::paint(&lp, ir, crate::icons::Icon::Link, theme::TEXT);
+                        text_x = 18.0;
+                    }
+                    if c.speed() != 1.0 {
+                        text.push_str(&format!("{:.0}% ", c.speed() * 100.0));
+                    }
+                    text.push_str(name);
+                    let text_pos = pos2(body.min.x.max(lanes_clip.min.x) + text_x, body.min.y + 3.0);
+                    lp.with_clip_rect(body.intersect(lanes_clip)).text(
+                        text_pos,
+                        Align2::LEFT_TOP,
+                        text,
+                        font.clone(),
+                        if offline { theme::WARN } else { theme::TEXT },
+                    );
+                    if let Some(t) = c.transition.as_ref().filter(|t| splice_model::edit::is_blend(t)) {
+                        let w = (splice_model::edit::transition_length(&project, c).as_secs_f64() * self.timeline.pps)
+                            as f32;
+                        let tr = Rect::from_min_size(pos2(body.min.x, body.max.y - 8.0), vec2(w.max(4.0), 6.0));
+                        lp.rect_filled(tr, 1.0, Color32::from_white_alpha(60));
+                        let _ = t;
+                    }
+                }
+                merged_until = x1;
+            }
+        }
+        self.timeline.drawn = drawn;
+        // Drag previews.
+        match &self.timeline.drag {
+            Some(Drag::Move { .. }) => {
+                if let Some((delta, dr)) = move_preview {
+                    for id in self.moving_ids(&project) {
+                        let Some(c) = project.clip(&id) else { continue };
+                        let Some(r) = rows.iter().position(|l| *l == c.track) else { continue };
+                        let dr = if Some(c.track.is_audio()) == self.grab_audio(&project) { dr } else { 0 };
+                        let Some(nr) = shift_row(&rows, r, dr, c.track.is_audio()) else { continue };
+                        let x0 = self.timeline.x_of((c.start + delta).max(Time::ZERO));
+                        let x1 = self.timeline.x_of((c.end() + delta).max(Time::ZERO));
+                        let y = tops[nr] + 1.0;
+                        let g = Rect::from_min_max(pos2(x0, y), pos2(x1, y + self.timeline.height(rows[nr]) - 2.0))
+                            .translate(o);
+                        lp.rect_stroke(g, 2.0, Stroke::new(2.0, Color32::WHITE), StrokeKind::Inside);
+                    }
+                }
+            }
+            Some(Drag::Trim { id, edge, at, .. }) => {
+                if let Some(c) = project.clip(id)
+                    && let Some(r) = rows.iter().position(|l| *l == c.track)
+                {
+                    let (a, b) = if *edge == Edge::Start { (*at, c.end()) } else { (c.start, *at) };
+                    let g = Rect::from_min_max(
+                        pos2(self.timeline.x_of(a), tops[r] + 1.0),
+                        pos2(self.timeline.x_of(b), tops[r] + self.timeline.height(c.track) - 1.0),
+                    )
+                    .translate(o);
+                    lp.rect_stroke(g, 2.0, Stroke::new(2.0, theme::ACCENT), StrokeKind::Inside);
+                }
+            }
+            Some(Drag::Roll { at, .. }) => {
+                let x = self.timeline.x_of(*at) + o.x;
+                lp.line_segment([pos2(x, rect.min.y + RULER_H), pos2(x, rect.max.y)], Stroke::new(2.0, theme::ACCENT));
+            }
+            Some(Drag::Marquee { from, .. }) => {
+                if let Some(l) = local {
+                    let r = Rect::from_two_pos(*from, pos2(l.x, l.y)).translate(o);
+                    lp.rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(0xc3, 0xf4, 0x6a, 24));
+                    lp.rect_stroke(r, 0.0, Stroke::new(1.0, theme::ACCENT), StrokeKind::Inside);
+                }
+            }
+            _ => {}
+        }
+        if let Some(x) = self.timeline.snap_x {
+            lp.line_segment(
+                [pos2(x + o.x, rect.min.y + RULER_H), pos2(x + o.x, rect.max.y)],
+                Stroke::new(1.0, Color32::WHITE),
+            );
+        }
+        // Sequence markers.
+        for m in project.markers.iter().flatten() {
+            let x = self.timeline.x_of(m.time) + o.x;
+            if x < rect.min.x + HEADER_W || x > rect.max.x {
+                continue;
+            }
+            let c = m.color.as_deref().and_then(theme::label_color).unwrap_or(Color32::from_rgb(0x4c, 0xa0, 0xe0));
+            painter.add(egui::Shape::convex_polygon(
+                vec![pos2(x - 4.0, rect.min.y + 12.0), pos2(x + 4.0, rect.min.y + 12.0), pos2(x, rect.min.y + 20.0)],
+                c,
+                Stroke::NONE,
+            ));
+        }
+        // Ruler.
+        let ruler = Rect::from_min_size(rect.min + vec2(HEADER_W, 0.0), vec2(rect.width() - HEADER_W, RULER_H));
+        painter.rect_filled(ruler, 0.0, theme::PANEL2);
+        let rp = painter.with_clip_rect(ruler);
+        let (major, minor) = ruler_step(self.timeline.pps, fps);
+        let first = (self.timeline.left / major).floor() as i64;
+        let tc = project.timecode();
+        let mut k = first;
+        loop {
+            let s = k as f64 * major;
+            let x = HEADER_W + ((s - self.timeline.left) * self.timeline.pps) as f32;
+            if x > rect.width() {
+                break;
+            }
+            rp.line_segment([pos2(x, 12.0) + o, pos2(x, RULER_H) + o], Stroke::new(1.0, theme::MUTED));
+            if let Some(t) = Time::from_secs_f64(s) {
+                rp.text(pos2(x + 3.0, 1.0) + o, Align2::LEFT_TOP, tc.label(t), small.clone(), theme::MUTED);
+            }
+            for m in 1..minor {
+                let xm = x + (major / minor as f64 * m as f64 * self.timeline.pps) as f32;
+                rp.line_segment([pos2(xm, 19.0) + o, pos2(xm, RULER_H) + o], Stroke::new(1.0, theme::LINE));
+            }
+            k += 1;
+        }
+        // Playhead.
+        let px = self.timeline.x_of(self.doc.editor.time) + o.x;
+        if px >= rect.min.x + HEADER_W && px <= rect.max.x {
+            painter.line_segment([pos2(px, rect.min.y), pos2(px, rect.max.y)], Stroke::new(1.5, theme::ACCENT));
+            painter.add(egui::Shape::convex_polygon(
+                vec![pos2(px - 6.0, rect.min.y), pos2(px + 6.0, rect.min.y), pos2(px, rect.min.y + 9.0)],
+                theme::ACCENT,
+                Stroke::NONE,
+            ));
+        }
+        // Track headers.
+        let head_clip = Rect::from_min_max(rect.min + vec2(0.0, RULER_H), pos2(rect.min.x + HEADER_W, rect.max.y));
+        painter.rect_filled(Rect::from_min_size(rect.min, vec2(HEADER_W, RULER_H)), 0.0, theme::PANEL2);
+        painter.text(
+            rect.min + vec2(8.0, RULER_H / 2.0),
+            Align2::LEFT_CENTER,
+            tc.label(self.doc.editor.time),
+            FontId::monospace(12.0),
+            theme::ACCENT,
+        );
+        for (r, lane) in rows.iter().enumerate() {
+            let h = self.timeline.height(*lane);
+            let head = Rect::from_min_size(pos2(0.0, tops[r]), vec2(HEADER_W, h)).translate(o);
+            if !head.intersects(head_clip) {
+                continue;
+            }
+            self.track_header(ui, head.intersect(head_clip), head, *lane, &project);
+        }
+        painter.line_segment(
+            [pos2(rect.min.x + HEADER_W, rect.min.y), pos2(rect.min.x + HEADER_W, rect.max.y)],
+            Stroke::new(1.0, theme::LINE),
+        );
+    }
+
+    fn track_header(&mut self, ui: &mut Ui, visible: Rect, head: Rect, lane: TrackRef, project: &Project) {
+        let painter = ui.painter_at(visible);
+        let kind = if lane.is_audio() { ClipKind::Audio } else { ClipKind::Video };
+        let state = project.track_state_of(&kind, lane);
+        let locked = state.locked == Some(true);
+        painter.rect_filled(head, 0.0, if locked { Color32::from_rgb(0x2a, 0x22, 0x1c) } else { theme::PANEL2 });
+        painter.line_segment([head.left_bottom(), head.right_bottom()], Stroke::new(1.0, theme::BG));
+        let name = format!("{}{}", if lane.is_audio() { "A" } else { "V" }, lane.index());
+        painter.text(
+            head.left_top() + vec2(8.0, 6.0),
+            Align2::LEFT_TOP,
+            &name,
+            FontId::proportional(12.0),
+            theme::TEXT,
+        );
+        let mix =
+            project.track_mix.as_ref().and_then(|m| m.get(&format!("-{}", lane.index()))).cloned().unwrap_or_default();
+        use crate::icons::Icon;
+        let mut buttons: Vec<(Result<Icon, &str>, String, bool, Command)> = vec![
+            (
+                Ok(Icon::Lock),
+                format!("{} {name}", if locked { "Unlock" } else { "Lock" }),
+                locked,
+                Command::TrackLock(lane, !locked),
+            ),
+            (
+                Ok(Icon::Sync),
+                format!("Sync lock {name}"),
+                state.sync_locked != Some(false),
+                Command::TrackSync(lane, state.sync_locked == Some(false)),
+            ),
+        ];
+        if lane.is_audio() {
+            buttons.push((
+                Err("M"),
+                format!("Mute {name}"),
+                mix.mute == Some(true),
+                Command::TrackMute(lane.index(), mix.mute != Some(true)),
+            ));
+            buttons.push((
+                Err("S"),
+                format!("Solo {name}"),
+                mix.solo == Some(true),
+                Command::TrackSolo(lane.index(), mix.solo != Some(true)),
+            ));
+        } else {
+            let hidden = state.hidden == Some(true);
+            let icon = if hidden { Icon::EyeOff } else { Icon::Eye };
+            buttons.push((
+                Ok(icon),
+                format!("{} {name}", if hidden { "Show" } else { "Hide" }),
+                !hidden,
+                Command::TrackHide(lane, !hidden),
+            ));
+        }
+        let mut x = head.min.x + 36.0;
+        let y = head.min.y + 4.0;
+        for (text, label, on, cmd) in buttons {
+            let r = Rect::from_min_size(pos2(x, y), vec2(22.0, 18.0));
+            if r.max.y <= visible.max.y && r.min.y >= visible.min.y {
+                let key = match text {
+                    Ok(i) => format!("{i:?}"),
+                    Err(t) => t.to_string(),
+                };
+                let resp = ui.interact(r, egui::Id::unique(("track-btn", lane, key)), Sense::click());
+                let resp = resp.on_hover_text(&label);
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, &label));
+                let fill = if on { theme::ACCENT_DARK } else { theme::PANEL };
+                painter.rect_filled(r, 3.0, fill);
+                painter.rect_stroke(
+                    r,
+                    3.0,
+                    Stroke::new(1.0, if on { theme::ACCENT } else { theme::LINE }),
+                    StrokeKind::Inside,
+                );
+                let color = if on { theme::ACCENT } else { theme::MUTED };
+                match text {
+                    Ok(icon) => crate::icons::paint(&painter, r.shrink(2.0), icon, color),
+                    Err(t) => {
+                        painter.text(r.center(), Align2::CENTER_CENTER, t, FontId::proportional(11.0), color);
+                    }
+                }
+                if resp.clicked() {
+                    self.pending.push(cmd);
+                }
+            }
+            x += 25.0;
+        }
+    }
+
+    fn timeline_toolbar(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            for (tool, icon, tip) in [
+                (Tool::Select, crate::icons::Icon::Select, "Selection tool (V)"),
+                (Tool::Razor, crate::icons::Icon::Razor, "Razor tool (C)"),
+            ] {
+                if crate::icons::button(ui, icon, tip, self.tool == tool).clicked() {
+                    self.tool = tool;
+                }
+            }
+            ui.separator();
+            if ui.selectable_label(self.prefs.snapping, "Snap").on_hover_text("Snapping (N)").clicked() {
+                self.pending.push(Command::Action(crate::keymap::Action::ToggleSnap));
+            }
+            if ui.selectable_label(self.prefs.ripple, "Ripple").on_hover_text("Ripple trims and deletes (R)").clicked()
+            {
+                self.pending.push(Command::Action(crate::keymap::Action::ToggleRipple));
+            }
+            if ui
+                .selectable_label(self.prefs.linked_selection, "Linked")
+                .on_hover_text("Linked selection (Ctrl+Shift+L)")
+                .clicked()
+            {
+                self.pending.push(Command::Action(crate::keymap::Action::ToggleLinkedSelection));
+            }
+            ui.separator();
+            if ui.small_button("+V").on_hover_text("Add a video track").clicked() {
+                self.pending.push(Command::AddTrack(TrackKind::Video));
+            }
+            if ui.small_button("−V").on_hover_text("Remove the top video track").clicked() {
+                self.pending.push(Command::RemoveTrack(TrackKind::Video));
+            }
+            if ui.small_button("+A").on_hover_text("Add an audio track").clicked() {
+                self.pending.push(Command::AddTrack(TrackKind::Audio));
+            }
+            if ui.small_button("−A").on_hover_text("Remove the bottom audio track").clicked() {
+                self.pending.push(Command::RemoveTrack(TrackKind::Audio));
+            }
+            ui.separator();
+            if ui.small_button("−").on_hover_text("Zoom out (-)").clicked() {
+                self.pending.push(Command::Action(crate::keymap::Action::ZoomOut));
+            }
+            if ui.small_button("+").on_hover_text("Zoom in (=)").clicked() {
+                self.pending.push(Command::Action(crate::keymap::Action::ZoomIn));
+            }
+            if ui.small_button("Fit").on_hover_text("Zoom to fit (\\)").clicked() {
+                self.pending.push(Command::Action(crate::keymap::Action::ZoomFit));
+            }
+            ui.label(
+                egui::RichText::new(format!("{} clips", self.doc.project().clips.len())).color(theme::MUTED).small(),
+            );
+        });
+    }
+
+    /// Clips that a move of the selection carries (the selection and, with linked selection,
+    /// their link partners).
+    pub fn moving_ids(&self, project: &Project) -> Vec<ClipId> {
+        let mut ids: Vec<ClipId> = self.selection.iter().cloned().collect();
+        if self.prefs.linked_selection {
+            let groups: Vec<_> =
+                ids.iter().filter_map(|i| project.clip(i)).filter_map(|c| c.link_group.clone()).collect();
+            for g in groups {
+                for c in project.clips.in_group(&g) {
+                    if !ids.contains(&c.id) {
+                        ids.push(c.id.clone());
+                    }
+                }
+            }
+        }
+        ids
+    }
+
+    fn grab_audio(&self, project: &Project) -> Option<bool> {
+        match &self.timeline.drag {
+            Some(Drag::Move { grab, .. }) => project.clip(grab).map(|c| c.track.is_audio()),
+            _ => self.last_grab.as_ref().and_then(|g| project.clip(g)).map(|c| c.track.is_audio()),
+        }
+    }
+
+    fn snap_time(&mut self, t: Time, project: &Project, exclude: &[ClipId]) -> Time {
+        self.timeline.snap_x = None;
+        if !self.prefs.snapping {
+            return project.frame_rate.snap(t);
+        }
+        let limit = SNAP_PX as f64 / self.timeline.pps;
+        let mut best: Option<(f64, Time)> = None;
+        let mut consider = |c: Time| {
+            let d = (c.as_secs_f64() - t.as_secs_f64()).abs();
+            if d <= limit && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, c));
+            }
+        };
+        consider(self.doc.editor.time);
+        if let Some(m) = &project.marks {
+            m.mark_in.into_iter().chain(m.mark_out).for_each(&mut consider);
+        }
+        for m in project.markers.iter().flatten() {
+            consider(m.time);
+        }
+        let lo = Time::from_secs_f64(t.as_secs_f64() - limit).unwrap_or(Time::ZERO);
+        let hi = Time::from_secs_f64(t.as_secs_f64() + limit).unwrap_or(Time::MAX);
+        for v in self.timeline.index.lanes.values() {
+            let i = v.partition_point(|e| e.end < lo);
+            for e in v[i..].iter().take_while(|e| e.start <= hi) {
+                if project.clips.get(e.index).is_some_and(|c| exclude.contains(&c.id)) {
+                    continue;
+                }
+                consider(e.start);
+                consider(e.end);
+            }
+        }
+        match best {
+            Some((_, c)) => {
+                self.timeline.snap_x = Some(self.timeline.x_of(c));
+                c
+            }
+            None => project.frame_rate.snap(t),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn timeline_press(
+        &mut self,
+        l: egui::Vec2,
+        mods: egui::Modifiers,
+        project: &Project,
+        rows: &[TrackRef],
+        tops: &[f32],
+        hit: &HitTest<'_>,
+    ) {
+        self.focus = crate::app::Focus::Program;
+        if l.y < RULER_H && l.x >= HEADER_W {
+            self.timeline.drag = Some(Drag::Scrub);
+            return;
+        }
+        if l.x < HEADER_W {
+            // Resize a track from its lower edge.
+            if let Some((lane, top)) =
+                rows.iter().zip(tops).find(|(lane, t)| (l.y - (**t + self.timeline.height(**lane))).abs() < 3.0)
+            {
+                self.timeline.drag = Some(Drag::Height { lane: *lane, from_y: l.y, from_h: l.y - top });
+            }
+            return;
+        }
+        let Some((row, entry)) = hit(&self.timeline, l) else { return };
+        let Some(e) = entry else {
+            if !(mods.shift || mods.command || mods.ctrl) {
+                self.pending.push(Command::Select(Vec::new(), crate::commands::SelectMode::Replace));
+            }
+            self.timeline.drag =
+                Some(Drag::Marquee { from: pos2(l.x, l.y), additive: mods.shift || mods.command || mods.ctrl });
+            return;
+        };
+        let Some(c) = project.clips.get(e.index) else { return };
+        let id = c.id.clone();
+        if self.tool == Tool::Razor {
+            let t = self.snap_time(self.timeline.time_at(l.x), project, &[]);
+            self.pending.push(Command::Razor { id, at: t, linked: !mods.alt });
+            return;
+        }
+        let (x0, x1) = (self.timeline.x_of(e.start), self.timeline.x_of(e.end));
+        let near_start = (l.x - x0).abs() < EDGE_PX && x1 - x0 > EDGE_PX * 2.0 || (l.x - x0).abs() < 2.0;
+        let near_end = (l.x - x1).abs() < EDGE_PX;
+        if near_start || near_end {
+            let edge = if near_end { Edge::End } else { Edge::Start };
+            if mods.shift {
+                // Roll the cut with the neighbour on this track.
+                let lane = rows[row];
+                let neighbour = if edge == Edge::End {
+                    self.timeline.index.lanes.get(&lane).and_then(|v| v.iter().find(|o| o.start == e.end))
+                } else {
+                    self.timeline.index.lanes.get(&lane).and_then(|v| v.iter().find(|o| o.end == e.start))
+                };
+                if let Some(nb) = neighbour.and_then(|n| project.clips.get(n.index)) {
+                    let (left, right) = if edge == Edge::End { (id, nb.id.clone()) } else { (nb.id.clone(), id) };
+                    let at = if edge == Edge::End { e.end } else { e.start };
+                    self.timeline.drag = Some(Drag::Roll { left, right, at });
+                    return;
+                }
+            }
+            self.pending.push(Command::Select(vec![id.clone()], crate::commands::SelectMode::Replace));
+            let at = if edge == Edge::End { e.end } else { e.start };
+            self.timeline.drag = Some(Drag::Trim { id, edge, at, linked: !mods.alt });
+            return;
+        }
+        if mods.alt {
+            self.pending.push(Command::Select(vec![id.clone()], crate::commands::SelectMode::Replace));
+            self.timeline.drag = Some(if mods.shift {
+                Drag::Slide { id, from_x: l.x, delta: Time::ZERO }
+            } else {
+                Drag::Slip { id, from_x: l.x, delta: Time::ZERO }
+            });
+            return;
+        }
+        let mode = if mods.command || mods.ctrl {
+            crate::commands::SelectMode::Toggle
+        } else if mods.shift {
+            crate::commands::SelectMode::Add
+        } else if self.selection.contains(&id) {
+            crate::commands::SelectMode::Keep
+        } else {
+            crate::commands::SelectMode::Replace
+        };
+        self.pending.push(Command::Select(vec![id.clone()], mode));
+        self.timeline.drag = Some(Drag::Move { grab: id, from_x: l.x, from_row: row, delta: Time::ZERO, rows: 0 });
+    }
+
+    fn timeline_drag(&mut self, l: egui::Vec2, _mods: egui::Modifiers, project: &Project, rows: &[TrackRef]) {
+        let Some(drag) = self.timeline.drag.clone() else { return };
+        match drag {
+            Drag::Scrub => {
+                let t = project.frame_rate.snap(self.timeline.time_at(l.x));
+                self.pending.push(Command::Seek(t));
+            }
+            Drag::Height { lane, from_y, from_h } => {
+                let h = (from_h + l.y - from_y).clamp(MIN_TRACK_H, 240.0);
+                self.timeline.heights.insert(lane, h);
+            }
+            Drag::Move { grab, from_x, from_row, .. } => {
+                let Some(c) = project.clip(&grab) else { return };
+                let raw = Time::from_secs_f64((l.x - from_x) as f64 / self.timeline.pps).unwrap_or(Time::ZERO);
+                let moving = self.moving_ids(project);
+                // Snap the grabbed clip's start or end.
+                let start = (c.start + raw).max(Time::ZERO);
+                let snapped_start = self.snap_time(start, project, &moving);
+                let delta = if snapped_start != project.frame_rate.snap(start) {
+                    snapped_start - c.start
+                } else {
+                    let end = c.end() + raw;
+                    let snapped_end = self.snap_time(end, project, &moving);
+                    if snapped_end != project.frame_rate.snap(end) {
+                        snapped_end - c.end()
+                    } else {
+                        project.frame_rate.snap(raw)
+                    }
+                };
+                let tops = self.timeline.row_tops(rows);
+                let row = tops
+                    .iter()
+                    .zip(rows)
+                    .position(|(t, lane)| l.y >= *t && l.y < t + self.timeline.height(*lane))
+                    .unwrap_or(from_row);
+                let dr = if rows.get(row).is_some_and(|r| r.is_audio() == c.track.is_audio()) {
+                    row as i32 - from_row as i32
+                } else {
+                    0
+                };
+                self.timeline.drag = Some(Drag::Move { grab, from_x, from_row, delta, rows: dr });
+            }
+            Drag::Trim { id, edge, linked, .. } => {
+                let t = self.snap_time(self.timeline.time_at(l.x), project, std::slice::from_ref(&id));
+                self.timeline.drag = Some(Drag::Trim { id, edge, at: t, linked });
+            }
+            Drag::Roll { left, right, .. } => {
+                let t = self.snap_time(self.timeline.time_at(l.x), project, &[left.clone(), right.clone()]);
+                self.timeline.drag = Some(Drag::Roll { left, right, at: t });
+            }
+            Drag::Slip { id, from_x, .. } => {
+                let d = Time::from_secs_f64((l.x - from_x) as f64 / self.timeline.pps).unwrap_or(Time::ZERO);
+                self.timeline.drag = Some(Drag::Slip { id, from_x, delta: project.frame_rate.snap(d) });
+            }
+            Drag::Slide { id, from_x, .. } => {
+                let d = Time::from_secs_f64((l.x - from_x) as f64 / self.timeline.pps).unwrap_or(Time::ZERO);
+                self.timeline.drag = Some(Drag::Slide { id, from_x, delta: project.frame_rate.snap(d) });
+            }
+            Drag::Marquee { .. } => {}
+        }
+    }
+
+    fn timeline_release(&mut self, l: egui::Vec2, project: &Project, rows: &[TrackRef], tops: &[f32]) {
+        let drag = self.timeline.drag.take();
+        self.timeline.snap_x = None;
+        if let Some(Drag::Move { grab, .. }) = &drag {
+            self.last_grab = Some(grab.clone());
+        }
+        match drag {
+            Some(Drag::Move { delta, rows: dr, .. }) => {
+                if delta == Time::ZERO && dr == 0 {
+                    return;
+                }
+                let mut moves = Vec::new();
+                let grab_audio = self.grab_audio(project);
+                for id in self.moving_ids(project) {
+                    let Some(c) = project.clip(&id) else { continue };
+                    let Some(r) = rows.iter().position(|x| *x == c.track) else { continue };
+                    // Rows move only clips of the grabbed clip's kind; partners keep their tracks.
+                    let dr = if Some(c.track.is_audio()) == grab_audio { dr } else { 0 };
+                    let track = match shift_row(rows, r, dr, c.track.is_audio()) {
+                        Some(nr) => rows[nr],
+                        None => {
+                            // Past the last track: a new one is needed (the move makes it).
+                            let n = i64::from(c.track.index()) + i64::from(if c.track.is_audio() { dr } else { -dr });
+                            let Some(t) = TrackRef::new(c.track.kind(), n) else { continue };
+                            t
+                        }
+                    };
+                    moves.push(splice_model::edit::ops::Move {
+                        id: c.id.clone(),
+                        start: (c.start + delta).max(Time::ZERO),
+                        track: track.signed(),
+                    });
+                }
+                self.pending.push(Command::MoveClips(moves));
+            }
+            Some(Drag::Trim { id, edge, at, linked }) => {
+                self.pending.push(Command::Trim { id, edge, at, ripple: self.prefs.ripple, linked });
+            }
+            Some(Drag::Roll { left, right, at }) => self.pending.push(Command::Roll { left, right, at }),
+            Some(Drag::Slip { id, delta, .. }) if delta != Time::ZERO => {
+                let speed = project.clip(&id).map_or(1.0, |c| c.speed());
+                let source = Time::from_secs_f64(-delta.as_secs_f64() * speed).unwrap_or(Time::ZERO);
+                self.pending.push(Command::Slip { id, delta: source });
+            }
+            Some(Drag::Slide { id, delta, .. }) if delta != Time::ZERO => {
+                self.pending.push(Command::Slide { id, delta })
+            }
+            Some(Drag::Marquee { from, additive }) => {
+                let r = Rect::from_two_pos(from, pos2(l.x, l.y));
+                if r.width() < 3.0 && r.height() < 3.0 {
+                    // A click on empty track space moves the playhead.
+                    let t = project.frame_rate.snap(self.timeline.time_at(l.x));
+                    self.pending.push(Command::Seek(t));
+                    return;
+                }
+                let (t0, t1) = (self.timeline.time_at(r.min.x), self.timeline.time_at(r.max.x));
+                let mut ids = Vec::new();
+                for (lane, top) in rows.iter().zip(tops) {
+                    let h = self.timeline.height(*lane);
+                    if top + h < r.min.y || *top > r.max.y {
+                        continue;
+                    }
+                    for e in self.timeline.index.visible(*lane, t0, t1.max(t0 + Time::TICK)) {
+                        if let Some(c) = project.clips.get(e.index) {
+                            ids.push(c.id.clone());
+                        }
+                    }
+                }
+                let mode =
+                    if additive { crate::commands::SelectMode::Add } else { crate::commands::SelectMode::Replace };
+                self.pending.push(Command::Select(ids, mode));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The row a clip lands on when the grabbed clip moved `dr` rows (picture rows count upwards
+/// from V1, sound rows downwards from A1); `None` when there is no such track yet.
+fn shift_row(rows: &[TrackRef], r: usize, dr: i32, audio: bool) -> Option<usize> {
+    let nr = r as i64 + i64::from(dr);
+    let lane = rows.get(usize::try_from(nr).ok()?)?;
+    (lane.is_audio() == audio).then_some(nr as usize)
+}
+
+fn draw_waveform(
+    p: &egui::Painter,
+    body: Rect,
+    c: &splice_model::schema::Clip,
+    peaks: &[f32],
+    view: &TimelineView,
+    ox: f32,
+) {
+    let clip_rect = body.shrink2(vec2(1.0, 3.0));
+    let mid = clip_rect.center().y + 4.0;
+    let half = (clip_rect.height() / 2.0 - 4.0).max(2.0);
+    let x0 = clip_rect.min.x.max(p.clip_rect().min.x);
+    let x1 = clip_rect.max.x.min(p.clip_rect().max.x);
+    let per = crate::probe::PEAKS_PER_SECOND as f64;
+    let speed = c.speed();
+    let mut x = x0;
+    let mut shapes = Vec::new();
+    while x < x1 {
+        let t_seq = view.left + (x - ox - HEADER_W) as f64 / view.pps;
+        let local = t_seq - c.start.as_secs_f64();
+        let src = c.source_in.as_secs_f64() + local * speed;
+        let a = (src * per).max(0.0) as usize;
+        let b = ((src + speed / view.pps) * per).max(0.0) as usize;
+        let v = peaks
+            .get(a..=b.min(peaks.len().saturating_sub(1)).max(a))
+            .map_or(0.0, |s| s.iter().fold(0f32, |m, v| m.max(*v)));
+        let h = v * half;
+        shapes.push(egui::Shape::line_segment(
+            [pos2(x, mid - h), pos2(x, mid + h)],
+            Stroke::new(1.0, Color32::from_white_alpha(110)),
+        ));
+        x += 2.0;
+    }
+    p.extend(shapes);
+}

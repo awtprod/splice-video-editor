@@ -1,0 +1,319 @@
+//! The writer: one thread for the whole process that performs every project write, manual saves
+//! and autosaves alike, of every document, in the order they were asked for (two documents
+//! saving the same file are ordered too).
+//!
+//! * Every job carries the *generation* of its snapshot, from one counter for the whole process
+//!   ([`next_generation`]), so a higher generation is always a newer state of a file, whichever
+//!   document (new, opened, reopened) wrote it.
+//! * One document's jobs queued for the same destination are coalesced; jobs of different
+//!   documents are only ordered. A job older than the last one written to its destination is
+//!   dropped: newest wins, an older state is never published over a newer one.
+//! * Each write goes to its own temporary file in the destination's folder (unique per job),
+//!   is synced, then renamed over the destination; on Unix the folder is synced after the
+//!   rename. Two writes can never share a temporary file.
+//! * After a manual save is renamed into place, the writer records the saved generation next to
+//!   the document's recovery files (before deleting any) and then deletes this run's recovery
+//!   files that are not newer, and the other run's files whose work the user recovered. A
+//!   recovery file of another run is never deleted otherwise. Because the
+//!   same thread writes autosaves, an autosave queued before a save has been published (and is
+//!   then removed) by the time the save completes; one queued after it is newer and is kept.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use splice_model::ValidProject;
+use splice_model::migrate::save_native;
+
+use crate::dialogs::Then;
+use crate::document::Recovery;
+use crate::prefs::{WriteHook, WriteStage};
+
+/// What a job writes.
+pub enum JobKind {
+    /// The project file; `then` continues an unsaved-changes prompt once it is written.
+    Save {
+        then: Option<Then>,
+        /// This run's recovery files (autosaves and their markers) to delete when no newer than
+        /// this save. Files of other runs in the list are left alone.
+        recovery: Vec<PathBuf>,
+        /// Another run's recovery files whose work this save holds (the user recovered it):
+        /// deleted once it is written.
+        adopted: Vec<PathBuf>,
+        /// Where to record the saved generation (read at startup to ignore stale recoveries).
+        record: PathBuf,
+    },
+    /// The recovery file, with its marker.
+    Autosave { marker: Recovery },
+}
+
+/// One write.
+pub struct WriteJob {
+    pub kind: JobKind,
+    pub path: PathBuf,
+    pub generation: u64,
+    pub project: ValidProject,
+}
+
+/// A finished (or superseded) write.
+pub enum WriteDone {
+    Saved {
+        path: PathBuf,
+        generation: u64,
+        project: ValidProject,
+        result: Result<(), String>,
+        then: Option<Then>,
+    },
+    Autosaved {
+        generation: u64,
+        result: Result<(), String>,
+    },
+    /// A newer job for the same destination made this one unnecessary.
+    Superseded {
+        generation: u64,
+    },
+}
+
+/// A document's connection to the process-wide writer: its jobs go into the one queue, and its
+/// results come back on its own channel.
+pub struct Writer {
+    id: u64,
+    reply: Sender<WriteDone>,
+    rx: Receiver<WriteDone>,
+    hook: Option<WriteHook>,
+    /// Jobs sent and not yet reported back.
+    pub pending: usize,
+}
+
+/// The saved generation of a project file, recorded beside its recovery files.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct SavedRecord {
+    pub session: String,
+    pub generation: u64,
+}
+
+/// A job in the shared queue, with where its result goes.
+struct Envelope {
+    writer: u64,
+    reply: Sender<WriteDone>,
+    hook: Option<WriteHook>,
+    job: WriteJob,
+}
+
+/// The next generation: one counter for the whole process, so generations only ever increase
+/// for a path, whichever document (New, Open, reopened) writes it.
+pub fn next_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// The one writer thread of the process: every write of every document, in the order asked.
+fn queue() -> Option<&'static Sender<Envelope>> {
+    static QUEUE: OnceLock<Option<Sender<Envelope>>> = OnceLock::new();
+    QUEUE
+        .get_or_init(|| {
+            let (tx, rx) = channel::<Envelope>();
+            match std::thread::Builder::new().name("splice-writer".into()).spawn(move || run(rx)) {
+                Ok(_) => Some(tx),
+                Err(e) => {
+                    log::error!("could not start the project writer: {e}");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+impl Writer {
+    /// A connection to the writer. `hook` holds this connection's writes at chosen points
+    /// (tests).
+    pub fn new(hook: Option<WriteHook>) -> Writer {
+        static IDS: AtomicU64 = AtomicU64::new(0);
+        let (reply, rx) = channel::<WriteDone>();
+        Writer { id: IDS.fetch_add(1, Ordering::AcqRel) + 1, reply, rx, hook, pending: 0 }
+    }
+
+    /// Queues a write.
+    pub fn send(&mut self, job: WriteJob) {
+        let env = Envelope { writer: self.id, reply: self.reply.clone(), hook: self.hook.clone(), job };
+        let sent = queue().is_some_and(|q| q.send(env).is_ok());
+        if sent {
+            self.pending += 1;
+        } else {
+            log::error!("the project writer has stopped");
+        }
+    }
+
+    /// Finished writes, without waiting.
+    pub fn drain(&mut self) -> Vec<WriteDone> {
+        let out: Vec<WriteDone> = self.rx.try_iter().collect();
+        self.pending = self.pending.saturating_sub(out.len());
+        out
+    }
+
+    /// Waits up to `timeout` for one finished write.
+    pub fn wait(&mut self, timeout: Duration) -> Option<WriteDone> {
+        let r = self.rx.recv_timeout(timeout).ok();
+        if r.is_some() {
+            self.pending = self.pending.saturating_sub(1);
+        }
+        r
+    }
+}
+
+fn run(jobs: Receiver<Envelope>) {
+    // The newest generation published to each destination, by any document.
+    let mut last: HashMap<PathBuf, u64> = HashMap::new();
+    while let Ok(first) = jobs.recv() {
+        // Take everything queued now. Within one document, keep only its newest job per
+        // destination (carrying a superseded save's continuation forward); jobs of different
+        // documents are never merged, only ordered.
+        let mut batch = vec![first];
+        batch.extend(jobs.try_iter());
+        batch.sort_by_key(|e| e.job.generation);
+        let mut newest: HashMap<(PathBuf, u64), u64> = HashMap::new();
+        for e in &batch {
+            newest.insert((e.job.path.clone(), e.writer), e.job.generation);
+        }
+        let mut carried: HashMap<(PathBuf, u64), Then> = HashMap::new();
+        for Envelope { writer, reply, hook, job } in batch {
+            let key = (job.path.clone(), writer);
+            let superseded = newest.get(&key).is_some_and(|g| *g > job.generation);
+            let older_than_disk = last.get(&job.path).is_some_and(|g| *g >= job.generation);
+            if superseded || older_than_disk {
+                if let JobKind::Save { then: Some(t), .. } = job.kind {
+                    if superseded {
+                        carried.insert(key, t);
+                    } else {
+                        // A newer state of this file is already on disk: this one must not
+                        // replace it, and its continuation must not run as if it had saved.
+                        let _ = reply.send(WriteDone::Saved {
+                            path: job.path.clone(),
+                            generation: job.generation,
+                            project: job.project,
+                            result: Err(format!("A newer version of {} was saved first.", job.path.display())),
+                            then: Some(t),
+                        });
+                        continue;
+                    }
+                }
+                let _ = reply.send(WriteDone::Superseded { generation: job.generation });
+                continue;
+            }
+            let bytes = save_native(&job.project);
+            let result = write_file(&job.path, bytes.as_bytes(), job.generation, hook.as_ref());
+            match job.kind {
+                JobKind::Save { then, recovery, adopted, record } => {
+                    if result.is_ok() {
+                        last.insert(job.path.clone(), job.generation);
+                        // The record first, then the clean-up: a crash between them leaves
+                        // recovery files that startup can label as older than the save.
+                        let rec = SavedRecord {
+                            session: crate::document::session_id().to_string(),
+                            generation: job.generation,
+                        };
+                        if let Err(e) = write_file(
+                            &record,
+                            serde_json::to_string(&rec).unwrap_or_default().as_bytes(),
+                            job.generation,
+                            None,
+                        ) {
+                            log::warn!("{e}");
+                        }
+                        for file in recovery {
+                            remove_recovery_if_not_newer(&file, job.generation);
+                        }
+                        for file in adopted {
+                            let _ = std::fs::remove_file(&file);
+                            let _ = std::fs::remove_file(file.with_extension("json"));
+                        }
+                    }
+                    let then = then.or_else(|| carried.remove(&key));
+                    let result = result.map_err(|e| format!("Could not save {}: {e}", job.path.display()));
+                    let _ = reply.send(WriteDone::Saved {
+                        path: job.path,
+                        generation: job.generation,
+                        project: job.project,
+                        result,
+                        then,
+                    });
+                }
+                JobKind::Autosave { marker } => {
+                    let result = result.and_then(|()| {
+                        let marker_path = job.path.with_extension("json");
+                        write_file(
+                            &marker_path,
+                            serde_json::to_string(&marker).unwrap_or_default().as_bytes(),
+                            job.generation,
+                            None,
+                        )
+                    });
+                    if result.is_ok() {
+                        last.insert(job.path.clone(), job.generation);
+                    }
+                    let result = result.map_err(|e| format!("autosave to {}: {e}", job.path.display()));
+                    let _ = reply.send(WriteDone::Autosaved { generation: job.generation, result });
+                }
+            }
+        }
+    }
+}
+
+/// Deletes one of this run's recovery files and its marker unless the marker says it holds a
+/// newer generation. Another run's file (by name or by marker) is never deleted here.
+fn remove_recovery_if_not_newer(file: &Path, saved: u64) {
+    if !crate::document::is_own(file) {
+        return;
+    }
+    let marker = file.with_extension("json");
+    let keep = std::fs::read_to_string(&marker)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Recovery>(&t).ok())
+        .is_some_and(|m| m.session != crate::document::session_id() || m.generation > saved);
+    if !keep {
+        let _ = std::fs::remove_file(file);
+        let _ = std::fs::remove_file(marker);
+    }
+}
+
+/// Writes `bytes` to `path` through a temporary file unique to this write, synced, then renamed
+/// into place (and the folder synced on Unix).
+pub fn write_file(path: &Path, bytes: &[u8], generation: u64, hook: Option<&WriteHook>) -> Result<(), String> {
+    use std::io::Write;
+    let err = |e: std::io::Error| e.to_string();
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "file".into());
+    let stamp = Instant::now().elapsed().as_nanos()
+        ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let tmp = dir.join(format!(".{name}.{}.{generation}.{stamp:x}.tmp", std::process::id()));
+    let written = (|| {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(err)?;
+        if let Some(h) = hook {
+            h(WriteStage::Write, path);
+        }
+        f.write_all(bytes).map_err(err)?;
+        f.sync_all().map_err(err)?;
+        drop(f);
+        if let Some(h) = hook {
+            h(WriteStage::Rename, path);
+        }
+        std::fs::rename(&tmp, path).map_err(err)?;
+        #[cfg(unix)]
+        if let Ok(d) = std::fs::File::open(&dir) {
+            let _ = d.sync_all();
+        }
+        Ok(())
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
+}
