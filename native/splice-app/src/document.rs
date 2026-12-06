@@ -400,7 +400,8 @@ impl Document {
     /// undo step: it is part of the save.
     fn rebased(&self, project: &ValidProject, new_dir: &Path) -> Option<ValidProject> {
         let old_dir = self.base_dir().map(Path::to_path_buf)?;
-        let canon = |d: &Path| std::fs::canonicalize(d).unwrap_or_else(|_| lexical(d));
+        // Ordinary paths (not Windows' verbatim `\\?\` form): what is computed here is stored.
+        let canon = |d: &Path| std::fs::canonicalize(d).map(|c| crate::guard::plain(&c)).unwrap_or_else(|_| lexical(d));
         let (old_c, new_c) = (canon(&old_dir), canon(new_dir));
         if old_c == new_c {
             return None;

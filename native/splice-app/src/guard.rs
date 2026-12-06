@@ -46,8 +46,36 @@ fn is_library_name(name: &str) -> bool {
 /// meaning depends on folders a writer would create, which is how a path could reach a file
 /// other than the one checked.
 pub fn resolve(p: &Path) -> Result<PathBuf, String> {
+    resolve_verbatim(p).map(|r| plain(&r))
+}
+
+/// A Windows verbatim path (`\\?\C:\x`, `\\?\UNC\server\share\x`, which `canonicalize`
+/// returns) in its ordinary form (`C:\x`, `\\server\share\x`), for anything shown or stored in a
+/// file (an AAF locator, a project's media path, a report); other paths unchanged.
+pub fn plain(p: &Path) -> PathBuf {
+    if cfg!(windows) { PathBuf::from(plain_text(&p.to_string_lossy())) } else { p.to_path_buf() }
+}
+
+/// [`plain`] on text (on every system, so it is tested everywhere).
+pub fn plain_text(p: &str) -> String {
+    if let Some(rest) = p.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = p.strip_prefix(r"\\?\") {
+        let b = rest.as_bytes();
+        // Only a drive path: other verbatim forms (`\\?\Volume{..}`) have no ordinary spelling.
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return rest.to_string();
+        }
+    }
+    p.to_string()
+}
+
+fn resolve_verbatim(p: &Path) -> Result<PathBuf, String> {
     use std::path::Component;
     let abs = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(p) };
+    let text = p.to_string_lossy();
+    let names_a_folder = text.ends_with('/') || (cfg!(windows) && text.ends_with('\\'));
     let mut out = PathBuf::new();
     let mut missing = false;
     for c in abs.components() {
@@ -60,6 +88,9 @@ pub fn resolve(p: &Path) -> Result<PathBuf, String> {
                         "{} goes up (\"..\") from a folder that does not exist: write the path without it.",
                         p.display()
                     ));
+                }
+                if !out.is_dir() {
+                    return Err(format!("{} goes up (\"..\") from a file: write the path without it.", p.display()));
                 }
                 out.pop();
             }
@@ -84,6 +115,9 @@ pub fn resolve(p: &Path) -> Result<PathBuf, String> {
                 }
             }
         }
+    }
+    if names_a_folder && !out.is_dir() {
+        return Err(format!("{} ends with a separator, so it names a folder, not a file.", p.display()));
     }
     Ok(out)
 }

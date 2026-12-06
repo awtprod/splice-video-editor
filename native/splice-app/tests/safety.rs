@@ -440,3 +440,39 @@ fn the_export_dialogs_replace_button_confirms_only_the_file_it_asked_about() {
     assert_eq!(std::fs::read(&b).unwrap(), b"b");
     assert_eq!(std::fs::read(&a).unwrap(), b"a");
 }
+
+#[test]
+fn save_as_asks_before_replacing_a_file_however_its_name_is_typed() {
+    use egui::Role;
+    use egui_kittest::kittest::Queryable as _;
+    let dir = common::scratch("safety-saveas-spelling");
+    let other = dir.join("other.splice");
+    std::fs::write(&other, b"another project").unwrap();
+    std::fs::write(dir.join("a.txt"), b"a").unwrap();
+    for typed in ["other.splice/", "a.txt/../other.splice"] {
+        let mut app = common::app(&dir);
+        app.run(Command::AddTrack(splice_model::schema::TrackKind::Audio)).unwrap();
+        app.open_file_dialog(splice_app::dialogs::Purpose::SaveAs);
+        if let Some(splice_app::dialogs::Dialog::File(b)) = app.dialog.as_mut() {
+            b.enter(dir.clone());
+            b.name = typed.into();
+        }
+        let mut h = egui_kittest::Harness::builder()
+            .with_size([1400.0, 900.0])
+            .with_accessibility_check(false)
+            .build_ui_state(|ui, app: &mut SpliceApp| app.frame(ui), app);
+        for _ in 0..3 {
+            h.step();
+        }
+        h.get_by_role_and_label(Role::Button, "Save").click();
+        for _ in 0..3 {
+            h.step();
+        }
+        h.state_mut().wait_background(Duration::from_secs(30));
+        assert_eq!(
+            std::fs::read(&other).unwrap(),
+            b"another project",
+            "Save As typed as {typed:?} replaced other.splice without asking"
+        );
+    }
+}

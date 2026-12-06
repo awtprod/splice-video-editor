@@ -299,6 +299,16 @@ impl SpliceApp {
                         return false;
                     }
                 };
+                // The file the system will write for that name (a trailing separator, "..", a
+                // linked folder are resolved as it resolves them, or refused).
+                let target = match crate::guard::resolve(&target) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        b.error = Some(e);
+                        b.confirm_replace = None;
+                        return false;
+                    }
+                };
                 // An existing file is replaced only after the user confirms it.
                 // The Replace button is the only consent: Save again just asks again.
                 if target.exists() && !(replace && b.confirm_replace.as_ref() == Some(&target)) {

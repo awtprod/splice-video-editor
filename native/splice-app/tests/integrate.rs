@@ -22,6 +22,13 @@ use splice_model::edit::ops::PlaceMode;
 use splice_model::schema::ClipKind;
 use splice_model::{FrameRate, Time};
 
+/// These tests share one GPU (WARP on Windows is a CPU rasterizer): they run one at a time, so
+/// a frame-time measurement never competes with another test's export.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn rate() -> FrameRate {
     FrameRate::new(24000, 1001).unwrap()
 }
@@ -71,6 +78,7 @@ fn wait_app(h: &mut Harness<'_, SpliceApp>) {
 
 #[test]
 fn play_follows_the_sound_clock_with_meters_and_mute_is_heard_at_once() {
+    let _serial = serial();
     let dir = common::scratch("int-play");
     let m = common::media(&dir);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
@@ -146,6 +154,7 @@ fn play_follows_the_sound_clock_with_meters_and_mute_is_heard_at_once() {
 
 #[test]
 fn the_interface_never_waits_for_the_first_play() {
+    let _serial = serial();
     let dir = common::scratch("int-first-play");
     let m = common::media(&dir);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
@@ -176,6 +185,7 @@ fn the_interface_never_waits_for_the_first_play() {
 
 #[test]
 fn a_slow_source_never_stalls_the_interface() {
+    let _serial = serial();
     let dir = common::scratch("int-slow-source");
     let m = common::media(&dir);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
@@ -214,6 +224,7 @@ fn a_slow_source_never_stalls_the_interface() {
 
 #[test]
 fn export_dialog_cancel_leaves_the_file_then_an_export_ffprobe_reads() {
+    let _serial = serial();
     let dir = common::scratch("int-export");
     let m = common::media(&dir);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
@@ -325,6 +336,7 @@ fn export_dialog_cancel_leaves_the_file_then_an_export_ffprobe_reads() {
 
 #[test]
 fn aaf_turnover_from_the_dialog_linked_and_consolidated() {
+    let _serial = serial();
     let dir = common::scratch("int-aaf");
     let m = common::media(&dir);
     let mut app = common::app(&dir);
@@ -375,6 +387,7 @@ fn fixture(name: &str) -> PathBuf {
 
 #[test]
 fn a_premiere_project_opens_read_only_and_saves_back_and_a_resolve_one_opens() {
+    let _serial = serial();
     let dir = common::scratch("int-premiere");
     let prproj = dir.join("muting.prproj");
     std::fs::copy(fixture("13_track_mute.prproj"), &prproj).unwrap();
@@ -441,6 +454,7 @@ fn a_premiere_project_opens_read_only_and_saves_back_and_a_resolve_one_opens() {
 
 #[test]
 fn the_timeline_shows_thumbnails_waveforms_and_engine_notices() {
+    let _serial = serial();
     let dir = common::scratch("int-strips");
     let m = common::media(&dir);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
@@ -490,6 +504,7 @@ fn display_code(signal: u8) -> f64 {
 
 #[test]
 fn the_program_monitor_shows_what_the_export_holds() {
+    let _serial = serial();
     let dir = common::scratch("int-colour");
     let m = common::media(&dir);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
