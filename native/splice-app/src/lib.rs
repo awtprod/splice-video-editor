@@ -10,21 +10,27 @@
 
 pub mod app;
 pub mod background;
+pub mod colour;
 pub mod commands;
 pub mod dialogs;
 pub mod document;
 pub mod engine;
 pub mod export;
 pub mod flows;
+pub mod grade;
 pub mod guard;
 pub mod icons;
 pub mod interchange;
 pub mod keymap;
+pub mod markers;
+pub mod mixer;
 pub mod monitor;
+pub mod multicam;
 pub mod panels;
 pub mod prefs;
 pub mod probe;
 pub mod program;
+pub mod scopes;
 pub mod sound;
 pub mod source;
 pub mod strips;

@@ -564,6 +564,32 @@ impl SpliceApp {
                                 .on_hover_text(text);
                         }
                     }
+                    // The keyframe lane: the selected clip's keyframes (every property) as
+                    // diamonds along its foot; a click goes to one.
+                    if selected && body.height() >= 22.0 && c.keyframes.is_some() {
+                        let lane = Rect::from_min_max(pos2(body.min.x, body.max.y - 11.0), body.max);
+                        lp.rect_filled(lane.intersect(lanes_clip), 0.0, Color32::from_black_alpha(110));
+                        for t in crate::grade::key_times(c, None) {
+                            let x = self.timeline.x_of(c.start + t) + o.x;
+                            if x < lane.min.x - 4.0 || x > lane.max.x + 4.0 || x < lanes_clip.min.x {
+                                continue;
+                            }
+                            let d = pos2(x, lane.center().y);
+                            let at_head = self.doc.editor.time == c.start + t;
+                            lp.add(egui::Shape::convex_polygon(
+                                vec![d + vec2(0.0, -4.5), d + vec2(4.5, 0.0), d + vec2(0.0, 4.5), d + vec2(-4.5, 0.0)],
+                                if at_head { theme::ACCENT } else { Color32::from_gray(225) },
+                                Stroke::new(1.0, Color32::from_black_alpha(160)),
+                            ));
+                            let hit = Rect::from_center_size(d, vec2(10.0, 10.0));
+                            let r = ui
+                                .interact(hit, egui::Id::unique(("key-lane", c.id.as_str(), t.as_ratio())), Sense::click())
+                                .on_hover_text(format!("Keyframe at {}", project.timecode().label(c.start + t)));
+                            if r.clicked() {
+                                self.pending.push(Command::Seek(c.start + t));
+                            }
+                        }
+                    }
                     let name = c
                         .title
                         .as_deref()

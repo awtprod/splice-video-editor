@@ -42,6 +42,10 @@ pub enum Purpose {
     OpenPremiere,
     /// A Resolve project (`.drp`) or a library's `Project.db`.
     OpenResolve,
+    /// A `.cube` look for a clip.
+    Lut(splice_model::ClipId),
+    /// A folder of `.cube` looks to browse.
+    LutFolder,
 }
 
 impl Purpose {
@@ -55,10 +59,12 @@ impl Purpose {
             Purpose::Relink(_) => "Relink media",
             Purpose::OpenPremiere => "Open a Premiere project",
             Purpose::OpenResolve => "Open a Resolve project or library",
+            Purpose::Lut(_) => "Choose a look LUT",
+            Purpose::LutFolder => "Choose a folder of LUTs",
         }
     }
     fn folders_only(&self) -> bool {
-        matches!(self, Purpose::ImportFolder | Purpose::RelinkFolder)
+        matches!(self, Purpose::ImportFolder | Purpose::RelinkFolder | Purpose::LutFolder)
     }
     fn shows(&self, path: &Path) -> bool {
         match self {
@@ -66,7 +72,8 @@ impl Purpose {
                 path.extension().is_some_and(|e| e == crate::document::EXTENSION || e == "json")
             }
             Purpose::Import | Purpose::Relink(_) => crate::probe::is_media_file(path),
-            Purpose::ImportFolder | Purpose::RelinkFolder => false,
+            Purpose::ImportFolder | Purpose::RelinkFolder | Purpose::LutFolder => false,
+            Purpose::Lut(_) => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cube")),
             Purpose::OpenPremiere => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("prproj")),
             Purpose::OpenResolve => {
                 path.extension().is_some_and(|e| e.eq_ignore_ascii_case("drp"))
@@ -344,6 +351,17 @@ impl SpliceApp {
                 };
                 self.pending.push(Command::Relink(id.clone(), p));
             }
+            Purpose::Lut(id) => {
+                let Some(p) = chosen.into_iter().find(|p| p.is_file()) else {
+                    b.error = Some("Choose a .cube file.".into());
+                    return false;
+                };
+                self.pending.push(Command::LoadLut(id.clone(), p));
+            }
+            Purpose::LutFolder => {
+                let dir = chosen.into_iter().find(|p| p.is_dir()).unwrap_or_else(|| b.dir.clone());
+                self.pending.push(Command::BrowseLuts(dir));
+            }
             Purpose::OpenPremiere | Purpose::OpenResolve => {
                 let Some(p) = chosen.into_iter().find(|p| p.is_file()) else {
                     b.error = Some("Choose a project file.".into());
@@ -514,6 +532,8 @@ impl SpliceApp {
                             Purpose::Relink(_) => "Relink",
                             Purpose::Import => "Import",
                             Purpose::OpenPremiere | Purpose::OpenResolve => "Read",
+                            Purpose::Lut(_) => "Apply",
+                            Purpose::LutFolder => "Browse this folder",
                         };
                         if ui.button(ok).clicked() {
                             confirm = true;

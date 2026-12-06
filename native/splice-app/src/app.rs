@@ -31,11 +31,27 @@ pub enum Tab {
     Program,
     Timeline,
     Inspector,
+    Colour,
+    Scopes,
+    Markers,
+    Mixer,
+    Multicam,
 }
 
 impl Tab {
     /// Every panel.
-    pub const ALL: [Tab; 5] = [Tab::Bins, Tab::Source, Tab::Program, Tab::Timeline, Tab::Inspector];
+    pub const ALL: [Tab; 10] = [
+        Tab::Bins,
+        Tab::Source,
+        Tab::Program,
+        Tab::Timeline,
+        Tab::Inspector,
+        Tab::Colour,
+        Tab::Scopes,
+        Tab::Markers,
+        Tab::Mixer,
+        Tab::Multicam,
+    ];
     /// The panel's title.
     pub fn title(self) -> &'static str {
         match self {
@@ -44,19 +60,25 @@ impl Tab {
             Tab::Program => "Program",
             Tab::Timeline => "Timeline",
             Tab::Inspector => "Inspector",
+            Tab::Colour => "Colour",
+            Tab::Scopes => "Scopes",
+            Tab::Markers => "Markers",
+            Tab::Mixer => "Mixer",
+            Tab::Multicam => "Multicam",
         }
     }
 }
 
 /// The default layout: source and program monitors side by side with the inspector, bins and
-/// timeline below.
+/// timeline below. The multicam angles and the scopes are tabs beside the source monitor; the
+/// colour page, markers and mixer beside the inspector.
 pub fn default_layout() -> DockState<Tab> {
-    let mut d = DockState::new(vec![Tab::Source]);
+    let mut d = DockState::new(vec![Tab::Source, Tab::Multicam, Tab::Scopes]);
     let s = d.main_surface_mut();
     let [top, bottom] = s.split_below(NodeIndex::root(), 0.52, vec![Tab::Timeline]);
     let [source, right] = s.split_right(top, 0.40, vec![Tab::Program]);
     let _ = source;
-    s.split_right(right, 0.68, vec![Tab::Inspector]);
+    s.split_right(right, 0.68, vec![Tab::Inspector, Tab::Colour, Tab::Markers, Tab::Mixer]);
     s.split_left(bottom, 0.26, vec![Tab::Bins]);
     d
 }
@@ -141,6 +163,32 @@ pub struct ProgramMonitor {
     pub audio: Box<dyn AudioMonitor>,
     pub last: Drawn,
     rendered: Option<(Time, splice_model::ValidProject, (u32, u32))>,
+    /// The second picture the panels asked for (a multicam grid, the colour page's "before").
+    pub extra_view: MonitorView,
+    /// What was asked of the renderer beside the frame, last time.
+    aux: Option<AuxKey>,
+    /// The "before" picture is being drawn (the colour page's split is on).
+    pub aux_before: Option<()>,
+}
+
+/// What the panels asked for beside the program frame (to notice a change).
+#[derive(Clone)]
+struct AuxKey {
+    scopes: bool,
+    multicam: Option<(splice_engine::MulticamPosition, (u32, u32))>,
+    before: Option<splice_model::ValidProject>,
+}
+
+impl PartialEq for AuxKey {
+    fn eq(&self, o: &AuxKey) -> bool {
+        self.scopes == o.scopes
+            && self.multicam == o.multicam
+            && match (&self.before, &o.before) {
+                (None, None) => true,
+                (Some(a), Some(b)) => splice_model::ValidProject::ptr_eq(a, b),
+                _ => false,
+            }
+    }
 }
 
 /// A status-bar message.
@@ -232,6 +280,12 @@ pub struct SpliceApp {
     pub program_force: bool,
     /// Where each panel was drawn last frame (tests crop screenshots with them).
     pub panel_rects: HashMap<Tab, egui::Rect>,
+    /// The panels drawn this frame (the front tab of each group).
+    pub visible: std::collections::HashSet<Tab>,
+    /// Where the program picture was drawn last frame.
+    pub program_rect: Option<egui::Rect>,
+    pub colour: crate::colour::ColourPage,
+    pub scopes: crate::scopes::ScopesView,
     /// Where the source picture was drawn last frame.
     pub source_rect: Option<egui::Rect>,
     /// Saves, autosaves and folder listings running off the interface thread.
@@ -272,6 +326,13 @@ pub struct Startup {
 }
 
 impl SpliceApp {
+    /// Brings a panel to the front of its group.
+    pub fn show_tab(&mut self, tab: Tab) {
+        if let Some(path) = self.dock.find_tab(&tab) {
+            let _ = self.dock.set_active_tab(path);
+        }
+    }
+
     /// The application, with or without a GPU (without one, the monitors show nothing).
     pub fn new(startup: Startup, gpu: Option<GpuContext>) -> SpliceApp {
         let config_dir = startup.config_dir.unwrap_or_else(crate::prefs::config_dir);
@@ -321,6 +382,9 @@ impl SpliceApp {
                 audio: Box::new(audio),
                 last: Drawn::Black,
                 rendered: None,
+                extra_view: MonitorView::default(),
+                aux: None,
+                aux_before: None,
             },
             levels: Levels::default(),
             strips: crate::strips::Strips::default(),
@@ -344,6 +408,10 @@ impl SpliceApp {
             close_now: false,
             program_force: true,
             panel_rects: HashMap::new(),
+            visible: Default::default(),
+            program_rect: None,
+            colour: Default::default(),
+            scopes: Default::default(),
             source_rect: None,
             background: Default::default(),
             generation: 0,
@@ -784,8 +852,29 @@ impl SpliceApp {
     pub fn update_program(&mut self) -> bool {
         let Some(gpu) = self.gpu.clone() else { return false };
         let Some(size) = self.program.view.size() else { return false };
-        let p = self.doc.project().clone();
+        let p = self.shown_project();
         let t = self.doc.editor.time;
+        // What the open panels want beside the frame.
+        let scopes = self.visible.contains(&Tab::Scopes);
+        let multicam = self.multicam_ask(&p);
+        let before = if multicam.is_none() { self.before_project(&p) } else { None };
+        if before.is_some()
+            && let Err(e) = self.program.extra_view.ensure(&gpu, size.0, size.1)
+        {
+            log::warn!("before/after picture: {e}");
+        }
+        let key = AuxKey { scopes, multicam: multicam.clone(), before: before.clone() };
+        if self.program.aux.as_ref() != Some(&key) {
+            let extra = match (multicam, before) {
+                (Some((position, size)), _) => Some(crate::engine::Extra::Multicam { position, size }),
+                (None, Some(project)) => Some(crate::engine::Extra::Before { project }),
+                _ => None,
+            };
+            self.program.aux_before = key.before.as_ref().map(|_| ());
+            self.program.renderer.set_aux(crate::engine::Aux { scopes, extra });
+            self.program.aux = Some(key);
+            self.program_force = true;
+        }
         let same = self
             .program
             .rendered
@@ -798,7 +887,7 @@ impl SpliceApp {
         let playing = (self.transport.rate != 0.0).then_some(self.transport.rate);
         let base = self.doc.base_dir().map(Path::to_path_buf);
         let req = RenderRequest { project: &p, time: t, playing, base: base.as_deref() };
-        let drawn = self.program.renderer.render(&gpu, &req, &mut self.program.view);
+        let drawn = self.program.renderer.render_with(&gpu, &req, &mut self.program.view, Some(&mut self.program.extra_view));
         let waiting = drawn == Drawn::Waiting;
         self.program.last = drawn;
         // While playing the picture on screen may be an earlier frame than `t` (the newest one
@@ -888,6 +977,7 @@ impl SpliceApp {
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        self.visible.clear();
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let mut dock = std::mem::replace(&mut self.dock, DockState::new(vec![]));
             DockArea::new(&mut dock)
@@ -1263,19 +1353,26 @@ impl TabViewer for Tabs<'_> {
 
     fn scroll_bars(&self, tab: &Tab) -> [bool; 2] {
         match tab {
-            Tab::Inspector => [false, true],
+            Tab::Inspector | Tab::Markers => [false, true],
+            Tab::Mixer => [true, false],
             _ => [false, false],
         }
     }
 
     fn ui(&mut self, ui: &mut Ui, tab: &mut Tab) {
         self.app.panel_rects.insert(*tab, ui.max_rect());
+        self.app.visible.insert(*tab);
         match tab {
             Tab::Bins => self.app.bins_ui(ui),
             Tab::Source => self.app.source_ui(ui),
             Tab::Program => self.app.program_ui(ui),
             Tab::Timeline => self.app.timeline_ui(ui),
             Tab::Inspector => self.app.inspector_ui(ui),
+            Tab::Colour => self.app.colour_ui(ui),
+            Tab::Scopes => self.app.scopes_ui(ui),
+            Tab::Markers => self.app.markers_ui(ui),
+            Tab::Mixer => self.app.mixer_ui(ui),
+            Tab::Multicam => self.app.multicam_ui(ui),
         }
     }
 }

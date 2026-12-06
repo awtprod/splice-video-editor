@@ -73,6 +73,27 @@ pub trait ProgramRenderer {
     fn shown(&self) -> Option<(Time, bool)> {
         None
     }
+    /// Renders as [`ProgramRenderer::render`], presenting the second picture the panels asked
+    /// for ([`ProgramRenderer::set_aux`]) in `extra`.
+    fn render_with(
+        &mut self,
+        ctx: &GpuContext,
+        req: &RenderRequest<'_>,
+        view: &mut MonitorView,
+        _extra: Option<&mut MonitorView>,
+    ) -> Drawn {
+        self.render(ctx, req, view)
+    }
+    /// What to draw beside the program frame: scopes, a multicam grid, the frame before a grade.
+    fn set_aux(&mut self, _aux: crate::engine::Aux) {}
+    /// The newest scopes, with a count that changes when new ones arrive.
+    fn scopes(&self) -> Option<(std::sync::Arc<splice_render::ScopeData>, u64)> {
+        None
+    }
+    /// The multicam grid on screen (tiles for labels and clicks), and why it failed if it did.
+    fn grid(&self) -> (Option<&splice_engine::GridReport>, Option<&str>) {
+        (None, None)
+    }
 }
 
 /// A renderer that draws nothing (no GPU).

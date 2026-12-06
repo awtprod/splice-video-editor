@@ -335,6 +335,41 @@ fn scopes_count_the_composite_signal() {
 }
 
 #[test]
+fn scopes_of_a_display_monitor_target_count_the_export_signal() {
+    // The editor's monitor draws for a BT.1886 display: scopes read from its target must count
+    // the same signal as scopes of the frame the export writes.
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("colour-scopes-display");
+    let grey = flat(&dir, "grey.mkv", "0x808080");
+    let red = flat(&dir, "red.mkv", "0xc03010");
+    let p = project(json!({
+        "name": "scopes", "width": 64, "height": 64, "fps": 24,
+        "media": [{"id": "g", "name": "g", "src": s(&grey), "type": "video", "duration": 2, "colorTransfer": "bt709", "colorPrimaries": "bt709"},
+                  {"id": "r", "name": "r", "src": s(&red), "type": "video", "duration": 2, "colorTransfer": "bt709", "colorPrimaries": "bt709"}],
+        "clips": [{"id": "a", "mediaId": "g", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0},
+                  {"id": "b", "mediaId": "r", "type": "video", "track": 2, "start": 0, "duration": 1, "in": 0,
+                   "transform": {"scale": 50, "x": 25}}]
+    }));
+    let settings = ScopeSettings { columns: 64, ..Default::default() };
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let (tex, enc, _) = e.render_frame(&gpu, &p, 0, 64, 64, Strictness::Monitor).unwrap();
+    let want = e.scopes(&gpu, &tex, enc, settings).unwrap();
+    let mut m = Engine::new(&gpu, EngineOptions { monitor: splice_engine::MonitorLight::Display, ..Default::default() });
+    let target = splice_render::Compositor::target(&gpu, 64, 64).unwrap();
+    m.render(&gpu, &p, &splice_engine::SequenceId::Main, splice_engine::Time::ZERO, &target).unwrap();
+    let display = ScopeSettings { display_light: true, ..settings };
+    let got = m.scopes(&gpu, &target, Encoding::Linear, display).unwrap();
+    // Within one level of 256 (the monitor's 16-bit float target rounds).
+    let peak = |h: &[u32]| h.iter().enumerate().max_by_key(|(_, c)| **c).map(|(i, _)| i as i64).unwrap();
+    for ch in 0..4 {
+        assert!((peak(&got.histogram[ch]) - peak(&want.histogram[ch])).abs() <= 1, "channel {ch}");
+    }
+    // Read as scene light (the old reading), the same target is off by many levels.
+    let scene = m.scopes(&gpu, &target, Encoding::Linear, settings).unwrap();
+    assert!((peak(&scene.histogram[3]) - peak(&want.histogram[3])).abs() > 4);
+}
+
+#[test]
 fn colour_is_no_longer_reported_but_masks_and_keys_still_are() {
     let p = project(json!({
         "name": "notices", "width": 64, "height": 64, "fps": 24,
