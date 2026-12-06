@@ -394,6 +394,13 @@ impl SpliceApp {
             ui.ctx().request_repaint();
         }
 
+        // Keep some of the sequence in view.
+        let end = project.timeline_end().as_secs_f64();
+        let page = (rect.width() - HEADER_W).max(50.0) as f64 / self.timeline.pps;
+        self.timeline.left = self.timeline.left.clamp(0.0, (end - page * 0.1).max(0.0));
+        let max_top = (total_h - (rect.height() - RULER_H) + 20.0).max(0.0);
+        self.timeline.top = self.timeline.top.clamp(0.0, max_top);
+
         // ---------------------------------------------------------------- drawing
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 0.0, theme::BG);

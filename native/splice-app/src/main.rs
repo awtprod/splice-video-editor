@@ -100,6 +100,9 @@ impl eframe::App for App {
         if let Some(b) = self.bench.as_mut() {
             if b.done() {
                 b.finish(&self.app);
+                self.bench = None;
+                // A measurement's edits are not work to keep: close without asking.
+                self.app.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else {
                 ctx.request_repaint();

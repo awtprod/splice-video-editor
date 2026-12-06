@@ -1,0 +1,51 @@
+# splice-app
+
+The Splice editor (phase 5a of [`docs/native/architecture.md`](../../docs/native/architecture.md)): egui 0.37 with `egui_dock` on the `wgpu` 30 device that `splice-render` composites with, so a monitor's picture is sampled by the interface without a copy.
+
+```sh
+cargo run --release -p splice-app -- [project.splice | reference.splice.json]
+SPLICE_GPU=software splice-app …            # lavapipe / WARP
+SPLICE_GPU_ADAPTER=Intel splice-app …       # pick an adapter by name
+splice-app --bench-timeline 10000 --bench-out t.json   # frame times, scripted session
+splice-app --screenshot out.png --screenshot-after 30 project.splice
+```
+
+## What is there
+
+| Area | State |
+|---|---|
+| Workspace | Docked, resizable, tabbed panels (bins, source, program, timeline, inspector); the layout is saved (`layout.ron`) and can be reset; menus; preferences (`preferences.json`); the reference app's dark palette; icons drawn by the painter (the bundled fonts have no transport symbols) |
+| Projects | New (size, rate), open, save, save as, recent projects, unsaved-changes prompt on new/open/quit; autosave (default every 60 s) and crash recovery at the next start; reference `.splice.json` opens through `splice-model`'s migration and saves as native under a new name. Its look is kept by the colour rule: once probed, a source with no matrix tag (or a 240M/FCC tag) and no `colorMatrix` gets `colorMatrix: bt601` |
+| Bins | Import files or a folder (probed on two background threads: kind, length, rate, size, codec, colour tag, thumbnail, waveform for sound files); list view with sortable metadata columns that drop when the panel is narrow; thumbnail view; bins and nested bins; search across bins; rename, move to bin, remove; offline media shown and relinked one at a time or from a folder (matched by file name) |
+| Source monitor | Plays the original file (no proxies) through `splice-media`'s decode-ahead; J/K/L shuttle (repeat doubles to 8×), frame steps, In/Out, timecode, scrub bar with the marked range; insert, overwrite, append with the reference's targeting (picture → Vn or none; sound with the picture's number, a chosen An, or left in the picture clip) |
+| Timeline | Drawn with egui's painter; only clips in view (binary search per track), sub-pixel clips merged; zoom around the pointer, scroll, snapping to edits, marks, markers and the playhead; click/Shift/Ctrl selection, marquee; drag to move (across tracks), edge trim (Alt: one side of a linked pair), Shift+edge roll, Alt+drag slip, Alt+Shift+drag slide, razor tool; track headers with lock, sync lock, hide (video), mute and solo (audio), resizable heights, add/remove tracks; ruler with timecode, In/Out range, markers, transitions, waveforms |
+| Edits | Every `splice-model` operation through one command layer (`commands::Command`) and the model's session: move, nudge, trim, ripple trim, roll, slip, slide, split/add edit (one or all tracks), lift, extract, delete, ripple delete, link/unlink, enable/disable, track lock/sync/hide/mute/solo/count, marks, markers, default transition, speed, inspector writes; undo/redo; a refused edit says why in the status bar and changes nothing |
+| Program monitor | Behind `program::ProgramRenderer`. `TopmostRenderer` (until `splice-engine` lands): the topmost enabled clip on a visible picture track, decoded through `splice-media` and composited by `splice-render` with its opacity, scale, position and rotation. Sound behind `program::AudioMonitor`; `PlayerAudio` (until `splice-audio` lands) plays the topmost audible sound clip through `splice-player`'s output, one source at a time, at 1× only |
+| Inspector | Name, source range, track, start, length, enabled, speed, opacity, scale, position, rotation; each change is one model edit (`project_ops::set_clip_look`, `set_clip_speed`, `toggle_enabled`) |
+| Keyboard | The reference keymap (`keymap::DEFAULT_KEYMAP`) plus V/C tools; remappable in File → Keyboard shortcuts (saved as `keymap.txt`); off while a text field has focus |
+
+## Tests
+
+`cargo test -p splice-app` (media is made with the `ffmpeg` program at test time):
+
+- `tests/ui.rs`: off-screen frames of the whole application (egui_kittest) rendered on the software GPU: open a project through the File menu and the file browser, import two files with Ctrl+I, open one in the source monitor from its context menu, mark with the keys, overwrite with `.`, click and delete a clip, undo, drag it, undo, save with Ctrl+S, reopen equal; mouse trims, slips, razor, zoom; J/K/L; typing in a field does not fire shortcuts; remapping; every panel renders and the program monitor shows the decoded picture; a 10,000-clip timeline's frame cost. Screenshots go to `SPLICE_SCREENS`.
+- `tests/session.rs`: the same flows through the command layer without a window, plus the reference colour rule, autosave and recovery, relinking from a folder.
+- `tests/fuzz.rs`: 1,500 random commands (seeded) on a generated sequence: the project always validates, a refused command changes nothing, every accepted edit is one undo step (undo gives the state before, redo the identical state after), and the native file round-trips.
+
+## Frame times, 10,000 clips, 1600×960
+
+Scripted in the real window (`--bench-timeline 10000`: idle, zoom out to the whole sequence and back around a moving pointer, scroll, drag a clip and drop it (an accepted move), scrub the ruler, play), release build, three runs each, host shared with other jobs (load average 9–20).
+
+| | lavapipe, X11 (Xvfb), no vsync | Intel UHD 630, Wayland (headless weston), compositor-paced |
+|---|---|---|
+| Frame ms p50 / p95, idle | 13.8–21.1 / 16.9–27.9 | 25.1 / 25.8–29.4 (paced) |
+| Zoom out to the whole sequence (3,263 merged clips drawn) | 18.5–28.6 / 27.4–55.6 | 25.1 / 25.2–32.8 (paced) |
+| Scroll / drag / scrub | 12.2–40.9 / 14.0–72.3 | 25.1 / 26.0–28.3 (paced) |
+| Interface CPU per frame p50 / p95, zoom out | 5.5–7.7 / 7.4–14.6 | 2.9–7.0 / 10.7–23.8 |
+| Interface CPU per frame p50 / p95, drag | 4.8–7.2 / 5.8–10.0 | 2.6–2.7 / 4.8–5.8 |
+
+The headless weston paces frames at about 40 per second, so on the UHD 630 the CPU column is the signal. The third lavapipe run coincided with a load average of 20. Results (JSON) are in the project's evidence folder.
+
+## Not verified
+
+A real Windows GPU (CI runs WARP), a physical display, Wayland with a desktop compositor, an audio device (none on the build host: sound is exercised only up to opening the device), HDR output, IME with a real input method, screen readers.

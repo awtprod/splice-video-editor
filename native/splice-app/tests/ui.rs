@@ -460,4 +460,8 @@ fn every_panel_renders_with_thumbnails_and_a_reference_project() {
     h.step();
     h.step();
     shoot(&mut h, "06-bin-list");
+    // Kept for running the real window on the same project.
+    let saved = dir.join("panels.splice");
+    h.state_mut().run(splice_app::Command::SaveAs(saved.clone())).unwrap();
+    eprintln!("saved {}", saved.display());
 }

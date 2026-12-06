@@ -37,12 +37,13 @@ pub struct Driver {
     step: usize,
     frame_in_step: u32,
     last: Option<Instant>,
-    samples: Vec<(Step, f64, f64)>,
+    samples: Vec<(Step, f64, f64, usize)>,
     cpu: Option<f64>,
     out: Option<PathBuf>,
     clips: usize,
     started: Instant,
     drag_from: Option<egui::Pos2>,
+    drag_step: f32,
 }
 
 impl Driver {
@@ -60,6 +61,7 @@ impl Driver {
             clips,
             started: Instant::now(),
             drag_from: None,
+            drag_step: 1.0,
         }
     }
 
@@ -83,7 +85,12 @@ impl Driver {
         if let Some(last) = self.last {
             let step = self.current();
             if step != Step::Warmup && step != Step::Done {
-                self.samples.push((step, now.duration_since(last).as_secs_f64() * 1e3, self.cpu.unwrap_or(f64::NAN)));
+                self.samples.push((
+                    step,
+                    now.duration_since(last).as_secs_f64() * 1e3,
+                    self.cpu.unwrap_or(f64::NAN),
+                    app.timeline.drawn,
+                ));
             }
         }
         self.last = Some(now);
@@ -92,8 +99,12 @@ impl Driver {
         let k = self.frame_in_step;
         match self.current() {
             Step::Warmup if k == 0 => {
-                app.timeline.zoom_to_fit(app.doc.project().timeline_end());
+                let p = app.doc.project().clone();
+                app.timeline.zoom_to_fit(p.timeline_end());
                 app.timeline.pps *= 40.0;
+                if let Some(v1) = splice_model::schema::TrackRef::video(1) {
+                    app.timeline.scroll_to_track(&p, v1);
+                }
             }
             Step::ZoomOut | Step::ZoomIn => {
                 let f = if self.current() == Step::ZoomOut { 0.94 } else { 1.0 / 0.94 };
@@ -102,6 +113,15 @@ impl Driver {
                 raw.events.push(Event::Zoom(f));
             }
             Step::Scroll => {
+                if k == 0 {
+                    let p = app.doc.project().clone();
+                    app.timeline.zoom_to_fit(p.timeline_end());
+                    app.timeline.pps *= 40.0;
+                    app.timeline.left = p.timeline_end().as_secs_f64() * 0.3;
+                    if let Some(v1) = splice_model::schema::TrackRef::video(1) {
+                        app.timeline.scroll_to_track(&p, v1);
+                    }
+                }
                 raw.events.push(Event::PointerMoved(mid));
                 raw.events.push(Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
@@ -112,15 +132,38 @@ impl Driver {
                 });
             }
             Step::Drag => {
-                if k == 0 {
+                // Frames 0-14 let the scroll's smoothing settle before the press.
+                if k == 15 {
                     let p = app.doc.project().clone();
-                    let (from, _) = app.timeline.span(r.width());
-                    let id = p
-                        .clips
-                        .iter()
-                        .find(|c| c.start > from && !c.track.is_audio() && c.track.index() == 1)
-                        .map(|c| c.id.clone());
-                    if let Some(at) = id.and_then(|id| app.timeline.clip_center(&p, &id)) {
+                    let inside = |at: &egui::Pos2| {
+                        r.shrink2(egui::vec2(splice_app::timeline::HEADER_W + 40.0, 40.0)).contains(*at)
+                    };
+                    // A picture clip in view with room after it, so the drop is an accepted move.
+                    let mut pick = None;
+                    for (lane, entries) in &app.timeline.index.lanes {
+                        if lane.is_audio() {
+                            continue;
+                        }
+                        for w in entries.windows(2) {
+                            let gap = (w[1].start - w[0].end).as_secs_f64();
+                            let Some(c) = p.clips.get(w[0].index) else { continue };
+                            if gap < 0.5 || c.link_group.is_none() {
+                                continue;
+                            }
+                            if let Some(at) = app.timeline.clip_center(&p, &c.id).filter(|at| inside(at)) {
+                                pick = Some((at, gap));
+                                break;
+                            }
+                        }
+                        if pick.is_some() {
+                            break;
+                        }
+                    }
+                    let at = pick.map(|(at, gap)| {
+                        self.drag_step = (gap * 0.8 * app.timeline.pps) as f32 / (STEPS[self.step].1 - 16) as f32;
+                        at
+                    });
+                    if let Some(at) = at {
                         self.drag_from = Some(at);
                         raw.events.push(Event::PointerMoved(at));
                         raw.events.push(Event::PointerButton {
@@ -130,8 +173,8 @@ impl Driver {
                             modifiers: Modifiers::NONE,
                         });
                     }
-                } else if let Some(at) = self.drag_from {
-                    let p = at + egui::vec2(k as f32 * 1.5, 0.0);
+                } else if let Some(at) = self.drag_from.filter(|_| k > 15) {
+                    let p = at + egui::vec2((k - 15) as f32 * self.drag_step, 0.0);
                     raw.events.push(Event::PointerMoved(p));
                     if k + 1 == STEPS[self.step].1 {
                         raw.events.push(Event::PointerButton {
@@ -185,9 +228,10 @@ impl Driver {
             let mut frame: Vec<f64> = self.samples.iter().filter(|x| x.0 == *s).map(|x| x.1).collect();
             let mut cpu: Vec<f64> =
                 self.samples.iter().filter(|x| x.0 == *s).map(|x| x.2).filter(|v| v.is_finite()).collect();
+            let drawn = self.samples.iter().filter(|x| x.0 == *s).map(|x| x.3).max().unwrap_or(0);
             steps.insert(
                 format!("{s:?}"),
-                serde_json::json!({"frame_ms": pct(&mut frame), "cpu_ms": pct(&mut cpu), "frames": frame.len()}),
+                serde_json::json!({"frame_ms": pct(&mut frame), "cpu_ms": pct(&mut cpu), "frames": frame.len(), "most_clips_drawn": drawn}),
             );
         }
         let gpu = app.gpu.as_ref().map(|g| g.gpu.summary.clone());
@@ -196,6 +240,8 @@ impl Driver {
             "steps": steps,
             "drawn_last_frame": app.timeline.drawn,
             "edits": app.doc.editor.undo_depth(),
+            "drag_from": self.drag_from.map(|p| [p.x, p.y]),
+            "status": app.status.as_ref().map(|s| s.text.clone()),
             "gpu": gpu,
             "seconds": self.started.elapsed().as_secs_f64(),
             "display": std::env::var("WAYLAND_DISPLAY").map(|d| format!("wayland {d}")).or_else(|_| std::env::var("DISPLAY").map(|d| format!("x11 {d}"))).unwrap_or_default(),
