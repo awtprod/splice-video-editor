@@ -10,7 +10,10 @@ const USAGE: &str = "usage: splice-nleprojects <command> [options]\n  inspect <f
 
 fn stdin_bytes(limit: u64) -> Result<Vec<u8>, splice_nleprojects::Error> {
     let mut out = Vec::new();
-    std::io::stdin().take(limit + 1).read_to_end(&mut out).map_err(|e| splice_nleprojects::Error::invalid(format!("cannot read input: {e}")))?;
+    std::io::stdin()
+        .take(limit + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| splice_nleprojects::Error::invalid(format!("cannot read input: {e}")))?;
     if out.len() as u64 > limit {
         return Err(splice_nleprojects::Error::invalid("The input is larger than Splice opens."));
     }
@@ -55,6 +58,13 @@ fn main() -> ExitCode {
     };
     let result = match command.as_str() {
         "premiere-open" => stdin_bytes(256 << 20).and_then(|data| cli::premiere_open(&data, &options)).map(Some),
+        "premiere-save" => match stdin_bytes(400 << 20).and_then(|data| cli::premiere_save(&data, &options)) {
+            Ok(bytes) => {
+                let mut out = std::io::stdout().lock();
+                return if out.write_all(&bytes).is_ok() { ExitCode::SUCCESS } else { ExitCode::from(2) };
+            }
+            Err(e) => Err(e),
+        },
         "drp-open" => stdin_bytes(300 << 20).and_then(|data| cli::drp_open(&data, &options, &link)).map(Some),
         "library-open" => {
             let path = match need("library-open") {
@@ -70,7 +80,10 @@ fn main() -> ExitCode {
         },
         "zstd-decompress" => {
             let max = options.index.max(0) as usize;
-            match stdin_bytes(300 << 20).and_then(|frame| splice_nleprojects::resolve::zstd::decompress(&frame, max).map_err(|e| splice_nleprojects::Error::invalid(e.0))) {
+            match stdin_bytes(300 << 20).and_then(|frame| {
+                splice_nleprojects::resolve::zstd::decompress(&frame, max)
+                    .map_err(|e| splice_nleprojects::Error::invalid(e.0))
+            }) {
                 Ok(bytes) => {
                     let mut out = std::io::stdout().lock();
                     return if out.write_all(&bytes).is_ok() { ExitCode::SUCCESS } else { ExitCode::from(2) };
@@ -83,7 +96,8 @@ fn main() -> ExitCode {
             Err(c) => return c,
         },
         "import" => {
-            let (Some(input), Some(output)) = (options.positional.first().cloned(), options.positional.get(1).cloned()) else {
+            let (Some(input), Some(output)) = (options.positional.first().cloned(), options.positional.get(1).cloned())
+            else {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
             };

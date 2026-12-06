@@ -215,10 +215,11 @@ impl Builder<'_> {
             let source = self.doc.resolve(source_ref)?;
             let Some(media_ref) = source.find("MediaSource/Media") else { continue };
             let media = self.doc.resolve(media_ref)?;
-            if let Some(path) = media.find_text("FilePath") {
-                if !path.is_empty() && !is_digits(path) {
-                    return Ok(Some(super::read::posix_path(path)));
-                }
+            if let Some(path) = media.find_text("FilePath")
+                && !path.is_empty()
+                && !is_digits(path)
+            {
+                return Ok(Some(super::read::posix_path(path)));
             }
         }
         Ok(None)
@@ -238,9 +239,21 @@ impl Builder<'_> {
             _ => ItemType::Clip,
         };
         let me = g.items.len();
-        g.items.push(Item { elem, kind, parent, children: vec![], master: None, media_path: None, clip_elements: vec![], default_out: None, sequence_uid: None });
+        g.items.push(Item {
+            elem,
+            kind,
+            parent,
+            children: vec![],
+            master: None,
+            media_path: None,
+            clip_elements: vec![],
+            default_out: None,
+            sequence_uid: None,
+        });
         let child_refs: Vec<usize> = match item_container(element) {
-            Some(c) => c.find_all("Items/Item").into_iter().map(|r| self.doc.resolve_index(r)).collect::<Result<_>>()?,
+            Some(c) => {
+                c.find_all("Items/Item").into_iter().map(|r| self.doc.resolve_index(r)).collect::<Result<_>>()?
+            }
             None => vec![],
         };
         for child in child_refs {
@@ -256,22 +269,22 @@ impl Builder<'_> {
             let master_i = self.doc.resolve_index(master_ref)?;
             let master = &self.doc.root.children[master_i];
             let media_path = self.media_path(master)?;
-            let clips: Vec<usize> = master.find_all("Clips/Clip").into_iter().map(|r| self.doc.resolve_index(r)).collect::<Result<_>>()?;
+            let clips: Vec<usize> =
+                master.find_all("Clips/Clip").into_iter().map(|r| self.doc.resolve_index(r)).collect::<Result<_>>()?;
             let mut default_out = None;
             let mut sequence_uid = None;
-            if let Some(&first) = clips.first() {
-                if let Some(core) = clip_core(&self.doc.root.children[first]) {
-                    if let Some(source_ref) = core.find("Source") {
-                        let source = self.doc.resolve(source_ref)?;
-                        if let Some(d) = source.find_text("OriginalDuration") {
-                            if !d.is_empty() {
-                                default_out = Some(py_int(d)?);
-                            }
-                        }
-                        if let Some(sref) = source.find("SequenceSource/Sequence") {
-                            sequence_uid = sref.get("ObjectURef").map(str::to_string);
-                        }
-                    }
+            if let Some(&first) = clips.first()
+                && let Some(core) = clip_core(&self.doc.root.children[first])
+                && let Some(source_ref) = core.find("Source")
+            {
+                let source = self.doc.resolve(source_ref)?;
+                if let Some(d) = source.find_text("OriginalDuration")
+                    && !d.is_empty()
+                {
+                    default_out = Some(py_int(d)?);
+                }
+                if let Some(sref) = source.find("SequenceSource/Sequence") {
+                    sequence_uid = sref.get("ObjectURef").map(str::to_string);
                 }
             }
             if let Some(uid) = master.get("ObjectUID") {
@@ -290,7 +303,11 @@ impl Builder<'_> {
     fn components(&self, chain_ref: Option<&Element>, depth: usize) -> Result<Vec<Component>> {
         let Some(chain_ref) = chain_ref else { return Ok(vec![]) };
         let chain = self.doc.resolve(chain_ref)?;
-        chain.find_all("ComponentChain/Components/Component").into_iter().map(|r| self.component(self.doc.resolve_index(r)?, depth)).collect()
+        chain
+            .find_all("ComponentChain/Components/Component")
+            .into_iter()
+            .map(|r| self.component(self.doc.resolve_index(r)?, depth))
+            .collect()
     }
 
     fn component(&self, elem: usize, depth: usize) -> Result<Component> {
@@ -304,7 +321,9 @@ impl Builder<'_> {
         }
         let inner = e.find("Component").or_else(|| e.find("AudioComponent/Component"));
         let params = match inner {
-            Some(inner) => inner.find_all("Params/Param").into_iter().map(|r| self.doc.resolve_index(r)).collect::<Result<_>>()?,
+            Some(inner) => {
+                inner.find_all("Params/Param").into_iter().map(|r| self.doc.resolve_index(r)).collect::<Result<_>>()?
+            }
             None => vec![],
         };
         Ok(Component { elem, params, subs })
@@ -336,7 +355,11 @@ impl Builder<'_> {
                 clips.push(item);
             }
         }
-        let transitions = e.find_all("ClipTrack/TransitionItems/TrackItems/TrackItem").into_iter().map(|r| self.doc.resolve_index(r)).collect::<Result<_>>()?;
+        let transitions = e
+            .find_all("ClipTrack/TransitionItems/TrackItems/TrackItem")
+            .into_iter()
+            .map(|r| self.doc.resolve_index(r))
+            .collect::<Result<_>>()?;
         Ok(Track { elem, index, media_type, clips, transitions })
     }
 
@@ -354,16 +377,24 @@ impl Builder<'_> {
 
     fn sequence(&self, elem: usize) -> Result<Sequence> {
         let e = &self.doc.root.children[elem];
-        let mut s = Sequence { elem, timebase: None, frame_size: None, video: vec![], audio: vec![], captions: vec![], markers: self.markers(e)? };
+        let mut s = Sequence {
+            elem,
+            timebase: None,
+            frame_size: None,
+            video: vec![],
+            audio: vec![],
+            captions: vec![],
+            markers: self.markers(e)?,
+        };
         for pair in e.find_all("TrackGroups/TrackGroup") {
             let Some(second) = pair.find("Second") else { continue };
             let group = self.doc.resolve(second)?;
             let media_type = match group.tag.as_str() {
                 "VideoTrackGroup" => {
-                    if let Some(tb) = group.find_text("TrackGroup/FrameRate") {
-                        if !tb.is_empty() {
-                            s.timebase = Some(py_int(tb)?);
-                        }
+                    if let Some(tb) = group.find_text("TrackGroup/FrameRate")
+                        && !tb.is_empty()
+                    {
+                        s.timebase = Some(py_int(tb)?);
                     }
                     s.frame_size = parse_frame_rect(group.find_text("FrameRect"))?;
                     "Video"
@@ -472,12 +503,15 @@ impl View<'_> {
         if it.kind == ItemType::Root {
             return project_name.to_string();
         }
-        if let Some(m) = it.master {
-            if let Some(n) = self.obj(m).find("Name") {
-                return n.text_str().to_string();
-            }
+        if let Some(m) = it.master
+            && let Some(n) = self.obj(m).find("Name")
+        {
+            return n.text_str().to_string();
         }
-        project_item_core(self.obj(it.elem)).and_then(|c| c.find("Name")).map(|n| n.text_str().to_string()).unwrap_or_default()
+        project_item_core(self.obj(it.elem))
+            .and_then(|c| c.find("Name"))
+            .map(|n| n.text_str().to_string())
+            .unwrap_or_default()
     }
 
     /// `ProjectItem.out_point` in ticks (`None` without media).
@@ -614,10 +648,10 @@ impl View<'_> {
         if t.media_type == "Audio" {
             let Some(p) = self.audio_param(t, "Mute", false)? else { return Ok(false) };
             let param = self.obj(p);
-            if let Some(start) = param.find_text("StartKeyframe") {
-                if !start.is_empty() {
-                    return Ok(start.split(',').nth(1) == Some("true"));
-                }
+            if let Some(start) = param.find_text("StartKeyframe")
+                && !start.is_empty()
+            {
+                return Ok(start.split(',').nth(1) == Some("true"));
             }
             return Ok(param.find_text("CurrentValue") == Some("true"));
         }
@@ -649,14 +683,12 @@ impl View<'_> {
                 }
             }
         }
-        if panner {
-            if let Some(pr) = e.find("AudioTrack/Panner") {
-                let p = self.doc.resolve(pr)?;
-                for r in p.find_all("PanProcessor/AudioComponent/Component/Params/Param") {
-                    let pi = self.doc.resolve_index(r)?;
-                    if self.obj(pi).find_text("Name") == Some(name) {
-                        return Ok(Some(pi));
-                    }
+        if panner && let Some(pr) = e.find("AudioTrack/Panner") {
+            let p = self.doc.resolve(pr)?;
+            for r in p.find_all("PanProcessor/AudioComponent/Component/Params/Param") {
+                let pi = self.doc.resolve_index(r)?;
+                if self.obj(pi).find_text("Name") == Some(name) {
+                    return Ok(Some(pi));
                 }
             }
         }

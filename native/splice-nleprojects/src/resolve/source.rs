@@ -122,7 +122,9 @@ fn replace_tag_colons(raw: &[u8]) -> (Vec<u8>, bool) {
             }
             if raw.get(j).is_some_and(|&c| c.is_ascii_alphabetic() || c == b'_') {
                 let mut k = j + 1;
-                while k < raw.len() && (raw[k].is_ascii_alphanumeric() || raw[k] == b'_' || raw[k] == b'.' || raw[k] == b'-') {
+                while k < raw.len()
+                    && (raw[k].is_ascii_alphanumeric() || raw[k] == b'_' || raw[k] == b'.' || raw[k] == b'-')
+                {
                     k += 1;
                 }
                 if raw.get(k) == Some(&b':') {
@@ -154,7 +156,8 @@ pub fn parse_xml(raw: &[u8], name: &str, budget: &mut usize) -> Result<Element> 
     if raw.starts_with(b"\xff\xfe")
         || raw.starts_with(b"\xfe\xff")
         || raw[..raw.len().min(256)].contains(&0)
-        || declared.is_some_and(|d| !utf8_names.contains(&String::from_utf8_lossy(&d).trim().to_ascii_lowercase().as_bytes()))
+        || declared
+            .is_some_and(|d| !utf8_names.contains(&String::from_utf8_lossy(&d).trim().to_ascii_lowercase().as_bytes()))
     {
         return Err(Error::invalid(format!("{name} is not UTF-8 XML, which Resolve always writes")));
     }
@@ -175,10 +178,14 @@ pub fn parse_xml(raw: &[u8], name: &str, budget: &mut usize) -> Result<Element> 
             *budget -= p.elements;
             Ok(p.root)
         }
-        Err(e) if e.0.contains("more than") && e.0.contains("elements") => {
-            Err(Error::invalid(format!("The project has more elements than Splice reads ({}); it may be damaged.", lim("MAX_ELEMENTS", MAX_ELEMENTS))))
-        }
-        Err(e) => Err(Error::invalid(format!("{name} is not well-formed XML ({}).", e.0.trim_start_matches("not well-formed XML: ")))),
+        Err(e) if e.0.contains("more than") && e.0.contains("elements") => Err(Error::invalid(format!(
+            "The project has more elements than Splice reads ({}); it may be damaged.",
+            lim("MAX_ELEMENTS", MAX_ELEMENTS)
+        ))),
+        Err(e) => Err(Error::invalid(format!(
+            "{name} is not well-formed XML ({}).",
+            e.0.trim_start_matches("not well-formed XML: ")
+        ))),
     }
 }
 
@@ -188,7 +195,9 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
 
 fn is_bin_member(name: &str) -> bool {
     // ^MediaPool/(.+/)?MpFolder\.xml$
-    name.starts_with("MediaPool/") && (name == "MediaPool/MpFolder.xml" || (name.ends_with("/MpFolder.xml") && name.len() > "MediaPool/".len() + "/MpFolder.xml".len()))
+    name.starts_with("MediaPool/")
+        && (name == "MediaPool/MpFolder.xml"
+            || (name.ends_with("/MpFolder.xml") && name.len() > "MediaPool/".len() + "/MpFolder.xml".len()))
 }
 
 fn is_seq_member(name: &str) -> bool {
@@ -223,7 +232,10 @@ pub fn load_drp(data: &[u8]) -> Result<Source> {
         return Err(Error::invalid("The file is empty."));
     }
     if data.len() > lim("MAX_DRP_BYTES", MAX_DRP_BYTES) {
-        return Err(Error::invalid(format!("The project file is larger than Splice opens ({} MB).", lim("MAX_DRP_BYTES", MAX_DRP_BYTES) / (1024 * 1024))));
+        return Err(Error::invalid(format!(
+            "The project file is larger than Splice opens ({} MB).",
+            lim("MAX_DRP_BYTES", MAX_DRP_BYTES) / (1024 * 1024)
+        )));
     }
     if data.starts_with(SQLITE_MAGIC) {
         return Err(Error::invalid("This is a Resolve library database. Use File → Open from Resolve library."));
@@ -253,9 +265,12 @@ pub fn load_drp(data: &[u8]) -> Result<Source> {
             return Err(Error::invalid("The project archive is encrypted."));
         }
         let limit = lim("MAX_MEMBER_BYTES", MAX_MEMBER_BYTES).min(xml_left);
-        let raw = zip::read(data, m, limit).map_err(|e| Error::invalid(format!("{name} cannot be read from the archive ({}).", e.0)))?;
+        let raw = zip::read(data, m, limit)
+            .map_err(|e| Error::invalid(format!("{name} cannot be read from the archive ({}).", e.0)))?;
         if raw.len() > limit {
-            return Err(Error::invalid("The project holds more XML than Splice reads; it may be damaged or not a Resolve project."));
+            return Err(Error::invalid(
+                "The project holds more XML than Splice reads; it may be damaged or not a Resolve project.",
+            ));
         }
         xml_left -= raw.len();
         let root = parse_xml(&raw, name, &mut budget)?;
@@ -266,7 +281,11 @@ pub fn load_drp(data: &[u8]) -> Result<Source> {
         _ => return Err(Error::invalid("project.xml is not a Resolve project description.")),
     };
     let bins = docs.iter().filter(|(n, _)| is_bin_member(n)).map(|(_, r)| r.clone()).collect();
-    let containers = docs.iter().filter(|(n, r)| is_seq_member(n) && r.tag == "Sm2SequenceContainer").map(|(_, r)| r.clone()).collect();
+    let containers = docs
+        .iter()
+        .filter(|(n, r)| is_seq_member(n) && r.tag == "Sm2SequenceContainer")
+        .map(|(_, r)| r.clone())
+        .collect();
     Ok(Source { kind: "drp", project, bins, containers, sha256: sha_hex(data), members: others })
 }
 
@@ -285,13 +304,18 @@ fn file_name(path: &Path) -> String {
 }
 
 fn mtime_ns(m: &std::fs::Metadata) -> i128 {
-    m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos() as i128).unwrap_or(0)
+    m.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0)
 }
 
 /// Copy `path` into `folder` once it holds still; returns the copy and its SHA-256.
 pub fn snapshot(path: &Path, folder: &Path, attempts: usize, pause: Duration) -> Result<(PathBuf, String)> {
     use std::io::{Read, Write};
-    let meta = std::fs::metadata(path).map_err(|e| Error::invalid(format!("Cannot read {}: {}.", file_name(path), io_text(&e))))?;
+    let meta = std::fs::metadata(path)
+        .map_err(|e| Error::invalid(format!("Cannot read {}: {}.", file_name(path), io_text(&e))))?;
     if !meta.is_file() {
         return Err(Error::invalid(format!("{} is not a regular file.", file_name(path))));
     }
@@ -302,19 +326,27 @@ pub fn snapshot(path: &Path, folder: &Path, attempts: usize, pause: Duration) ->
         if sidecar(path) {
             continue;
         }
-        let before = std::fs::metadata(path).map_err(|e| Error::invalid(format!("Cannot read {}: {}.", file_name(path), io_text(&e))))?;
+        let before = std::fs::metadata(path)
+            .map_err(|e| Error::invalid(format!("Cannot read {}: {}.", file_name(path), io_text(&e))))?;
         if before.len() > dbmax() {
-            return Err(Error::invalid(format!("This project database is larger than Splice opens ({} MB).", dbmax() / (1024 * 1024))));
+            return Err(Error::invalid(format!(
+                "This project database is larger than Splice opens ({} MB).",
+                dbmax() / (1024 * 1024)
+            )));
         }
         let copy = folder.join(format!("resolve-{}-{attempt}.db", std::process::id()));
         let mut digest = Sha256::new();
         let mut copied: u64 = 0;
         {
-            let mut sink = std::fs::File::create(&copy).map_err(|e| Error::invalid(format!("Cannot copy the project: {e}")))?;
-            let mut source = std::fs::File::open(path).map_err(|e| Error::invalid(format!("Cannot read {}: {}.", file_name(path), io_text(&e))))?;
+            let mut sink =
+                std::fs::File::create(&copy).map_err(|e| Error::invalid(format!("Cannot copy the project: {e}")))?;
+            let mut source = std::fs::File::open(path)
+                .map_err(|e| Error::invalid(format!("Cannot read {}: {}.", file_name(path), io_text(&e))))?;
             let mut buf = vec![0u8; 1 << 20];
             loop {
-                let n = source.read(&mut buf).map_err(|e| Error::invalid(format!("Cannot read {}: {e}", file_name(path))))?;
+                let n = source
+                    .read(&mut buf)
+                    .map_err(|e| Error::invalid(format!("Cannot read {}: {e}", file_name(path))))?;
                 if n == 0 {
                     break;
                 }
@@ -327,7 +359,8 @@ pub fn snapshot(path: &Path, folder: &Path, attempts: usize, pause: Duration) ->
                 sink.write_all(&buf[..n]).map_err(|e| Error::invalid(format!("Cannot copy the project: {e}")))?;
             }
         }
-        let after = std::fs::metadata(path).map_err(|e| Error::invalid(format!("Cannot read {}: {}.", file_name(path), io_text(&e))))?;
+        let after = std::fs::metadata(path)
+            .map_err(|e| Error::invalid(format!("Cannot read {}: {}.", file_name(path), io_text(&e))))?;
         let unchanged = before.len() == after.len() && mtime_ns(&before) == mtime_ns(&after);
         if unchanged && copied == after.len() && !sidecar(path) {
             return Ok((copy, digest.finalize().iter().map(|b| format!("{b:02x}")).collect()));
@@ -365,11 +398,19 @@ fn file_uri(path: &Path) -> String {
 /// A read-only, immutable connection with a deadline (SQLite creates no journal, WAL or lock).
 pub fn connect(path: &Path, deadline: Instant) -> Result<Connection> {
     let uri = file_uri(path) + "?mode=ro&immutable=1";
-    let conn = Connection::open_with_flags(uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-        .map_err(|e| Error::invalid(format!("The project database cannot be opened ({e}).")))?;
-    conn.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH, super::limits::get("MAX_VALUE_BYTES", MAX_VALUE_BYTES as i64) as i32).map_err(|e| Error::invalid(format!("The project database cannot be read ({e}).")))?;
+    let conn = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| Error::invalid(format!("The project database cannot be opened ({e}).")))?;
+    conn.set_limit(
+        rusqlite::limits::Limit::SQLITE_LIMIT_LENGTH,
+        super::limits::get("MAX_VALUE_BYTES", MAX_VALUE_BYTES as i64) as i32,
+    )
+    .map_err(|e| Error::invalid(format!("The project database cannot be read ({e}).")))?;
     conn.progress_handler(10_000, Some(move || Instant::now() > deadline));
-    conn.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA query_only = ON;").map_err(|e| Error::invalid(format!("The project database cannot be read ({e}).")))?;
+    conn.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA query_only = ON;")
+        .map_err(|e| Error::invalid(format!("The project database cannot be read ({e}).")))?;
     Ok(conn)
 }
 
@@ -433,19 +474,31 @@ impl<'c> Rows<'c> {
     /// Start reading.
     pub fn new(conn: &'c Connection) -> Result<Rows<'c>> {
         let mut stmt = conn.prepare("SELECT name FROM sqlite_master WHERE type='table'").map_err(sql_err)?;
-        let tables = stmt.query_map([], |r| r.get::<_, String>(0)).map_err(sql_err)?.collect::<std::result::Result<_, _>>().map_err(sql_err)?;
-        Ok(Rows { conn, rows_left: super::limits::get("MAX_ROWS", MAX_ROWS), bytes_left: super::limits::get("MAX_LOAD_BYTES", MAX_LOAD_BYTES), tables })
+        let tables = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(sql_err)?
+            .collect::<std::result::Result<_, _>>()
+            .map_err(sql_err)?;
+        Ok(Rows {
+            conn,
+            rows_left: super::limits::get("MAX_ROWS", MAX_ROWS),
+            bytes_left: super::limits::get("MAX_LOAD_BYTES", MAX_LOAD_BYTES),
+            tables,
+        })
     }
 
     /// Every row of a table.
     pub fn read(&mut self, table: &str, required: bool) -> Result<Vec<Row>> {
         if !self.tables.contains(table) {
             if required {
-                return Err(Error::invalid(format!("This database has no {table} table, so it is not a Resolve project.")));
+                return Err(Error::invalid(format!(
+                    "This database has no {table} table, so it is not a Resolve project."
+                )));
             }
             return Ok(vec![]);
         }
-        let count: i64 = self.conn.query_row(&format!("SELECT count(*) FROM {}", q(table)), [], |r| r.get(0)).map_err(sql_err)?;
+        let count: i64 =
+            self.conn.query_row(&format!("SELECT count(*) FROM {}", q(table)), [], |r| r.get(0)).map_err(sql_err)?;
         if count > self.rows_left {
             return Err(Error::invalid("The project has more rows than Splice reads; it may be damaged."));
         }
@@ -482,14 +535,22 @@ impl<'c> Rows<'c> {
 
 fn is_tag(s: &str) -> bool {
     let b = s.as_bytes();
-    !b.is_empty() && (b[0].is_ascii_alphabetic() || b[0] == b'_') && b[1..].iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'-')
+    !b.is_empty()
+        && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+        && b[1..].iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.' || c == b'-')
 }
+
+/// A join table: owner -> property -> ordered children.
+type Joins = HashMap<String, BTreeMap<String, Vec<(i64, String)>>>;
+
+/// Called with a library snapshot and its SHA-256 once it has been read.
+pub type Keep<'a> = &'a dyn Fn(&Path, &str);
 
 /// Lays library rows out as the `.drp` trees.
 pub struct Layout<'c> {
     rows: Rows<'c>,
     index: HashMap<String, Vec<(String, Row)>>,
-    joins: HashMap<String, HashMap<String, BTreeMap<String, Vec<(i64, String)>>>>,
+    joins: HashMap<String, Joins>,
     placed: HashSet<(&'static str, String)>,
     elements: usize,
 }
@@ -505,10 +566,10 @@ impl<'c> Layout<'c> {
             let mut out: Vec<(String, Row)> = Vec::new();
             let mut seen = HashSet::new();
             for row in self.rows.read(name, required)? {
-                if let Some(id) = key(get(&row, &format!("{name}_id"))) {
-                    if seen.insert(id.clone()) {
-                        out.push((id, row));
-                    }
+                if let Some(id) = key(get(&row, &format!("{name}_id")))
+                    && seen.insert(id.clone())
+                {
+                    out.push((id, row));
                 }
             }
             self.index.insert(name.to_string(), out);
@@ -521,7 +582,11 @@ impl<'c> Layout<'c> {
     }
 
     fn row(&mut self, table: &str, id: &str) -> Result<Row> {
-        self.table(table, true)?.iter().find(|(k, _)| k == id).map(|(_, r)| r.clone()).ok_or_else(|| Error::invalid("missing row"))
+        self.table(table, true)?
+            .iter()
+            .find(|(k, _)| k == id)
+            .map(|(_, r)| r.clone())
+            .ok_or_else(|| Error::invalid("missing row"))
     }
 
     fn ids(&mut self, table: &str, required: bool) -> Result<Vec<String>> {
@@ -530,14 +595,18 @@ impl<'c> Layout<'c> {
 
     fn vector(&mut self, join: &str, owner: &str, prop: &str) -> Result<Vec<String>> {
         if !self.joins.contains_key(join) {
-            let mut out: HashMap<String, BTreeMap<String, Vec<(i64, String)>>> = HashMap::new();
+            let mut out: Joins = HashMap::new();
             for row in self.rows.read(join, false)? {
                 let (Some(o), Some(c)) = (key(get(&row, "DbOwner")), key(get(&row, "DbAssociate"))) else { continue };
                 let index = match get(&row, "DbIndex") {
                     Some(Cell::Int(i)) => *i,
                     _ => 1 << 62,
                 };
-                out.entry(o).or_default().entry(key(get(&row, "DbPropertyName")).unwrap_or_default()).or_default().push((index, c));
+                out.entry(o)
+                    .or_default()
+                    .entry(key(get(&row, "DbPropertyName")).unwrap_or_default())
+                    .or_default()
+                    .push((index, c));
             }
             for props in out.values_mut() {
                 for children in props.values_mut() {
@@ -546,7 +615,11 @@ impl<'c> Layout<'c> {
             }
             self.joins.insert(join.to_string(), out);
         }
-        Ok(self.joins[join].get(owner).and_then(|p| p.get(prop)).map(|v| v.iter().map(|(_, c)| c.clone()).collect()).unwrap_or_default())
+        Ok(self.joins[join]
+            .get(owner)
+            .and_then(|p| p.get(prop))
+            .map(|v| v.iter().map(|(_, c)| c.clone()).collect())
+            .unwrap_or_default())
     }
 
     fn element(&mut self, table: &str, rid: &str, tag: Option<&str>, nested: &[&str]) -> Result<Element> {
@@ -563,7 +636,12 @@ impl<'c> Layout<'c> {
         node.set("DbId", rid);
         let id_col = format!("{table}_id");
         for (column, value) in &row {
-            if column == "DbType" || column == "DbSavedTime" || *column == id_col || nested.contains(&column.as_str()) || !is_tag(column) {
+            if column == "DbType"
+                || column == "DbSavedTime"
+                || *column == id_col
+                || nested.contains(&column.as_str())
+                || !is_tag(column)
+            {
                 continue;
             }
             let mut child = Element::new(column);
@@ -591,12 +669,12 @@ impl<'c> Layout<'c> {
         }
         root.children.push(handles);
         let config = key(get(&self.row("SM_Project", &pid)?, "CommonConfig"));
-        if let Some(config) = config {
-            if self.has("SM_Config", &config)? {
-                let mut holder = Element::new("CommonConfig");
-                holder.children.push(self.element("SM_Config", &config, Some("SM_Config"), &[])?);
-                root.children.push(holder);
-            }
+        if let Some(config) = config
+            && self.has("SM_Config", &config)?
+        {
+            let mut holder = Element::new("CommonConfig");
+            holder.children.push(self.element("SM_Config", &config, Some("SM_Config"), &[])?);
+            root.children.push(holder);
         }
         let mut holder = Element::new("LockableBlobMap");
         for bid in self.ids("BtLockableBlob", false)? {
@@ -621,19 +699,20 @@ impl<'c> Layout<'c> {
     }
 
     fn sequence(&mut self, parent: &mut Element, seq_id: Option<String>) -> Result<()> {
-        if let Some(seq_id) = seq_id {
-            if self.has("Sm2Sequence", &seq_id)? {
-                let mut holder = Element::new("Sequence");
-                holder.children.push(self.element("Sm2Sequence", &seq_id, Some("Sm2Sequence"), &[])?);
-                parent.children.push(holder);
-            }
+        if let Some(seq_id) = seq_id
+            && self.has("Sm2Sequence", &seq_id)?
+        {
+            let mut holder = Element::new("Sequence");
+            holder.children.push(self.element("Sm2Sequence", &seq_id, Some("Sm2Sequence"), &[])?);
+            parent.children.push(holder);
         }
         Ok(())
     }
 
     fn media(&mut self, mid: &str) -> Result<Element> {
         let row = self.row("Sm2MpMedia", mid)?;
-        let nested = ["Video", "Left", "Right", "LeftEye", "RightEye", "Sequence", "TimelineSharedHandle", "EmbeddedAudio"];
+        let nested =
+            ["Video", "Left", "Right", "LeftEye", "RightEye", "Sequence", "TimelineSharedHandle", "EmbeddedAudio"];
         let mut node = self.element("Sm2MpMedia", mid, None, &nested)?;
         for column in ["Video", "Left", "Right", "LeftEye", "RightEye"] {
             if let Some(info) = key(get(&row, column)) {
@@ -653,15 +732,15 @@ impl<'c> Layout<'c> {
             node.children.push(vec);
         }
         self.sequence(&mut node, key(get(&row, "Sequence")))?;
-        if let Some(tl) = key(get(&row, "TimelineSharedHandle")) {
-            if self.has("Sm2Timeline", &tl)? {
-                let mut handle = Element::new("TimelineSharedHandle");
-                let mut timeline = self.element("Sm2Timeline", &tl, Some("Sm2Timeline"), &["Sequence"])?;
-                let seq = key(get(&self.row("Sm2Timeline", &tl)?, "Sequence"));
-                self.sequence(&mut timeline, seq)?;
-                handle.children.push(timeline);
-                node.children.push(handle);
-            }
+        if let Some(tl) = key(get(&row, "TimelineSharedHandle"))
+            && self.has("Sm2Timeline", &tl)?
+        {
+            let mut handle = Element::new("TimelineSharedHandle");
+            let mut timeline = self.element("Sm2Timeline", &tl, Some("Sm2Timeline"), &["Sequence"])?;
+            let seq = key(get(&self.row("Sm2Timeline", &tl)?, "Sequence"));
+            self.sequence(&mut timeline, seq)?;
+            handle.children.push(timeline);
+            node.children.push(handle);
         }
         Ok(node)
     }
@@ -733,7 +812,8 @@ impl Drop for Scratch {
 fn scratch_dir(parent: Option<&Path>) -> Result<Scratch> {
     let base = parent.map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir);
     for n in 0..1000u32 {
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+        let nanos =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
         let p = base.join(format!("splice-resolve-{}-{nanos:x}-{n}", std::process::id()));
         if std::fs::create_dir(&p).is_ok() {
             #[cfg(unix)]
@@ -748,7 +828,7 @@ fn scratch_dir(parent: Option<&Path>) -> Result<Scratch> {
 }
 
 /// Read a library `Project.db` (or its folder) through a private snapshot.
-pub fn load_library(path: &Path, scratch: Option<&Path>, keep: Option<&dyn Fn(&Path, &str)>) -> Result<Source> {
+pub fn load_library(path: &Path, scratch: Option<&Path>, keep: Option<Keep>) -> Result<Source> {
     let path = if path.is_dir() { path.join("Project.db") } else { path.to_path_buf() };
     let folder = scratch_dir(scratch)?;
     let (copy, digest) = snapshot(&path, &folder.0, 6, Duration::from_millis(500))?;
@@ -815,21 +895,33 @@ pub fn list_library(root: &Path) -> Result<(Vec<serde_json::Value>, bool)> {
     }
     let (mut files, truncated) = project_files(root);
     if files.is_empty() {
-        return Err(Error::invalid("No Resolve projects were found in this folder. Choose the library folder that holds “Resolve Projects”."));
+        return Err(Error::invalid(
+            "No Resolve projects were found in this folder. Choose the library folder that holds “Resolve Projects”.",
+        ));
     }
     files.sort();
-    let deadline = Instant::now().checked_add(Duration::from_secs(super::limits::get("MAX_LIST_SECONDS", 60).max(0) as u64)).unwrap_or_else(Instant::now);
+    let deadline = Instant::now()
+        .checked_add(Duration::from_secs(super::limits::get("MAX_LIST_SECONDS", 60).max(0) as u64))
+        .unwrap_or_else(Instant::now);
     let expired = super::limits::get("MAX_LIST_SECONDS", 60) < 0;
     Ok((files.iter().map(|p| list_entry(p, deadline, expired)).collect(), truncated))
 }
 
 fn list_entry(path: &Path, deadline: Instant, expired: bool) -> serde_json::Value {
     use serde_json::{Value, json};
-    let folder = path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let folder =
+        path.parent().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mut entry = json!({"path": path.to_string_lossy(), "folder": folder, "name": folder, "saved": null, "timelines": null, "error": null});
     let result: Result<()> = (|| {
-        let info = std::fs::metadata(path).map_err(|e| Error::invalid(format!("[Errno] {}: '{}'", io_text(&e), path.display())))?;
-        entry["saved"] = crate::py::num(info.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs_f64()).unwrap_or(0.0));
+        let info = std::fs::metadata(path)
+            .map_err(|e| Error::invalid(format!("[Errno] {}: '{}'", io_text(&e), path.display())))?;
+        entry["saved"] = crate::py::num(
+            info.modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs_f64())
+                .unwrap_or(0.0),
+        );
         if !info.is_file() {
             entry["error"] = Value::from("Not a regular file");
         } else if info.len() > dbmax() {
@@ -848,28 +940,37 @@ fn list_entry(path: &Path, deadline: Instant, expired: bool) -> serde_json::Valu
             }
             let conn = connect(path, deadline.min(Instant::now() + Duration::from_secs(5)))?;
             let row: Option<(Option<String>, rusqlite::types::Value)> = conn
-                .query_row("SELECT ProjectName, LastModTimeInSecs FROM SM_Project LIMIT 2", [], |r| Ok((r.get::<_, Option<String>>(0).ok().flatten(), r.get::<_, rusqlite::types::Value>(1)?)))
+                .query_row("SELECT ProjectName, LastModTimeInSecs FROM SM_Project LIMIT 2", [], |r| {
+                    Ok((r.get::<_, Option<String>>(0).ok().flatten(), r.get::<_, rusqlite::types::Value>(1)?))
+                })
                 .map(Some)
                 .or_else(|e| if matches!(e, rusqlite::Error::QueryReturnedNoRows) { Ok(None) } else { Err(e) })
                 .map_err(|e| Error::invalid(e.to_string()))?;
             if let Some((name, saved)) = row {
                 let n = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()).unwrap_or(folder.clone());
                 entry["name"] = Value::from(n.chars().take(256).collect::<String>());
-                if let rusqlite::types::Value::Integer(s) = saved {
-                    if s > 0 {
-                        entry["saved"] = Value::from(s);
-                    }
+                if let rusqlite::types::Value::Integer(s) = saved
+                    && s > 0
+                {
+                    entry["saved"] = Value::from(s);
                 }
             }
             let count: i64 = conn
-                .query_row("SELECT count(*) FROM SM_Project_Sm2Timeline WHERE DbPropertyName='TimelineHandleVec'", [], |r| r.get(0))
+                .query_row(
+                    "SELECT count(*) FROM SM_Project_Sm2Timeline WHERE DbPropertyName='TimelineHandleVec'",
+                    [],
+                    |r| r.get(0),
+                )
                 .map_err(|e| Error::invalid(e.to_string()))?;
             entry["timelines"] = Value::from(count);
         }
         Ok(())
     })();
     if let Err(e) = result {
-        entry["error"] = Value::from(format!("Cannot read this project ({})", e.message.trim_start_matches("The project database cannot be opened (").trim_end_matches(").")));
+        entry["error"] = Value::from(format!(
+            "Cannot read this project ({})",
+            e.message.trim_start_matches("The project database cannot be opened (").trim_end_matches(").")
+        ));
     }
     entry
 }

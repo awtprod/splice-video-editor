@@ -96,8 +96,8 @@ pub fn fmt_g(x: f64) -> String {
     if (-4..6).contains(&exp) {
         let decimals = (5 - exp).max(0) as usize;
         let s = format!("{x:.decimals$}");
-        let s = if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s };
-        s
+
+        if s.contains('.') { s.trim_end_matches('0').trim_end_matches('.').to_string() } else { s }
     } else {
         let (m, _) = sci.split_once('e').unwrap_or((&sci, ""));
         let m = if m.contains('.') { m.trim_end_matches('0').trim_end_matches('.') } else { m };
@@ -111,10 +111,21 @@ mod tests {
 
     #[test]
     fn python_reprs() {
-        for (x, s) in [(1.0, "1.0"), (0.0001, "0.0001"), (1e16, "1e+16"), (1.5e-5, "1.5e-05"), (25.0, "25.0"), (0.1, "0.1"), (123456789.25, "123456789.25"), (-2.5, "-2.5")] {
+        for (x, s) in [
+            (1.0, "1.0"),
+            (0.0001, "0.0001"),
+            (1e16, "1e+16"),
+            (1.5e-5, "1.5e-05"),
+            (25.0, "25.0"),
+            (0.1, "0.1"),
+            (123456789.25, "123456789.25"),
+            (-2.5, "-2.5"),
+        ] {
             assert_eq!(repr_f64(x), s);
         }
-        for (x, s) in [(125.0, "125"), (80.0, "80"), (0.5, "0.5"), (1234567.0, "1.23457e+06"), (6.02, "6.02"), (-10.0, "-10")] {
+        for (x, s) in
+            [(125.0, "125"), (80.0, "80"), (0.5, "0.5"), (1234567.0, "1.23457e+06"), (6.02, "6.02"), (-10.0, "-10")]
+        {
             assert_eq!(fmt_g(x), s);
         }
         assert_eq!(round(2.675, 2), 2.67);

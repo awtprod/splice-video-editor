@@ -42,9 +42,9 @@ def native_skip(reason):
 
 def _test_name():
     for frame in inspect.stack():
-        if frame.function.startswith('test'):
-            owner = frame.frame.f_locals.get('self')
-            return f'{type(owner).__name__}.{frame.function}' if owner is not None else frame.function
+        owner = frame.frame.f_locals.get('self')
+        if isinstance(owner, unittest.TestCase):
+            return owner.id().removeprefix('tests.')
     return '?'
 
 

@@ -64,8 +64,6 @@ pub fn header(frame: &[u8]) -> Result<(usize, Option<u64>, bool), ZstdError> {
         if window > MAX_WINDOW {
             return err(format!("zstd: window of {window} bytes is larger than Splice decodes"));
         }
-    } else if size.is_some_and(|s| s > MAX_WINDOW) {
-        return err("zstd: frame is larger than Splice decodes");
     }
     Ok((offset + fcs_size, size, fhd & 0x04 != 0))
 }
@@ -136,6 +134,10 @@ pub fn decompress(frame: &[u8], max_output: usize) -> Result<Vec<u8>, ZstdError>
     if declared.is_some_and(|d| d > max_output as u64) {
         return err(format!("zstd frame declares {} bytes, over the {max_output} byte limit", declared.unwrap_or(0)));
     }
+    if frame[4] & 0x20 != 0 && declared.is_some_and(|d| d > MAX_WINDOW) {
+        // A single-segment frame's window is its whole content.
+        return err("zstd: frame is larger than Splice decodes");
+    }
     let end = frame_end(frame, offset, checksum)?;
     let mut source = Cursor::new(&frame[..end]);
     let mut decoder = FrameDecoder::new();
@@ -143,7 +145,9 @@ pub fn decompress(frame: &[u8], max_output: usize) -> Result<Vec<u8>, ZstdError>
     let mut out: Vec<u8> = Vec::new();
     let mut blocks = 0usize;
     loop {
-        let finished = decoder.decode_blocks(&mut source, BlockDecodingStrategy::UptoBlocks(1)).map_err(|e| ZstdError(describe(&format!("{e:?}"), &e.to_string())))?;
+        let finished = decoder
+            .decode_blocks(&mut source, BlockDecodingStrategy::UptoBlocks(1))
+            .map_err(|e| ZstdError(describe(&format!("{e:?}"), &e.to_string())))?;
         blocks += 1;
         if let Some(chunk) = decoder.collect() {
             out.extend_from_slice(&chunk);

@@ -1,10 +1,13 @@
 """Guard edits that cross the native Premiere object graph boundary."""
 import gzip
 import subprocess
+import sys
 import xml.etree.ElementTree as ET
 import tempfile
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
 
 from premiere import MEDIA_ROOT
 from nle_projects import open_project, save_project  # the reference, or SPLICE_NLE_PROJECTS

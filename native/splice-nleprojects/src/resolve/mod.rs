@@ -24,7 +24,12 @@ pub enum Pick<'a> {
     Id(&'a str),
 }
 
-fn open(model: &mut importer::Model, pick: Pick, link: Option<importer::LinkMedia>, source_ref: Map<String, Json>) -> Result<Json> {
+fn open(
+    model: &mut importer::Model,
+    pick: Pick,
+    link: Option<importer::LinkMedia>,
+    source_ref: Map<String, Json>,
+) -> Result<Json> {
     let index = match pick {
         Pick::Index(i) => i,
         Pick::Id(id) => importer::timeline_index(model, id)? as i64,
@@ -42,7 +47,12 @@ pub fn open_drp(data: &[u8], pick: Pick, link: Option<importer::LinkMedia>) -> R
 }
 
 /// Splice's project for one timeline of a library `Project.db` (read via a private snapshot).
-pub fn open_library_project(path: &Path, pick: Pick, link: Option<importer::LinkMedia>, scratch: Option<&Path>) -> Result<Json> {
+pub fn open_library_project(
+    path: &Path,
+    pick: Pick,
+    link: Option<importer::LinkMedia>,
+    scratch: Option<&Path>,
+) -> Result<Json> {
     let src = source::load_library(path, scratch, None)?;
     let mut model = importer::read(&src)?;
     let mut r = Map::new();

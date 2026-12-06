@@ -59,10 +59,13 @@ impl Budget {
 /// Hex text (a .drp column) to bytes.
 pub fn parse_hex(text: &str) -> BResult<Vec<u8>> {
     let s = text.trim();
-    if s.len() % 2 != 0 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return bad("a binary value is not valid hex");
     }
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| BlobError("a binary value is not valid hex".into()))).collect()
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| BlobError("a binary value is not valid hex".into())))
+        .collect()
 }
 
 /// `parse_int`: an i64 or `None`.
@@ -199,7 +202,7 @@ impl R<'_> {
             return Ok((None, off));
         }
         let n = n as usize;
-        if n % 2 != 0 || off + n > self.d.len() {
+        if !n.is_multiple_of(2) || off + n > self.d.len() {
             return bad("keyed dict: bad string length");
         }
         let units: Vec<u16> = self.d[off..off + n].chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
@@ -244,7 +247,8 @@ impl R<'_> {
             0x06 | 0x87 => Ok((Kd::Double(f64::from_be_bytes(self.take(off, 8)?.try_into().expect("8"))), off + 8)),
             0x07 => {
                 let code = u16::from_be_bytes(self.take(off, 2)?.try_into().expect("2"));
-                let c = char::from_u32(code as u32).ok_or_else(|| BlobError("keyed dict is truncated or malformed".into()))?;
+                let c = char::from_u32(code as u32)
+                    .ok_or_else(|| BlobError("keyed dict is truncated or malformed".into()))?;
                 Ok((Kd::Char(c), off + 2))
             }
             0x10 => {
@@ -317,10 +321,10 @@ pub fn keyed_entries(data: &[u8], header: Option<u32>) -> BResult<Vec<Entry>> {
     let r = R { d: data };
     let found = r.u32(0)?;
     let count = r.u32(4)? as usize;
-    if let Some(h) = header {
-        if found != h {
-            return bad(format!("keyed dict header {found}, not {h}"));
-        }
+    if let Some(h) = header
+        && found != h
+    {
+        return bad(format!("keyed dict header {found}, not {h}"));
     }
     if count > data.len() {
         return bad("keyed dict: implausible entry count");
@@ -615,7 +619,9 @@ pub fn timemap(data: &[u8]) -> BResult<Timemap> {
             return bad("retime map has an unexpected type");
         }
         let mut speed = None;
-        if let (Some(record), Some(source)) = (kd.get("XMax").and_then(Kd::as_float), kd.get("LastValidYOffset").and_then(Kd::as_float)) {
+        if let (Some(record), Some(source)) =
+            (kd.get("XMax").and_then(Kd::as_float), kd.get("LastValidYOffset").and_then(Kd::as_float))
+        {
             if !record.is_finite() || !source.is_finite() {
                 return bad("retime map is not finite");
             }
@@ -625,7 +631,7 @@ pub fn timemap(data: &[u8]) -> BResult<Timemap> {
         }
         return Ok(Timemap::Retimed(speed, kd));
     }
-    if data.len() < 9 || (data.len() - 1) % 8 != 0 {
+    if data.len() < 9 || !(data.len() - 1).is_multiple_of(8) {
         return bad("retime map has an unexpected length");
     }
     Ok(Timemap::Identity)
@@ -672,13 +678,15 @@ pub fn markers(payload: &[u8], limit: usize) -> BResult<Vec<Marker>> {
     for (number, _, holder) in protobuf(payload)? {
         let (2, Some(holder)) = (number, holder.bytes()) else { return bad("marker list has an unexpected field") };
         for (entry_number, _, entry) in protobuf(holder)? {
-            let (1 | 2, Some(entry)) = (entry_number, entry.bytes()) else { return bad("marker list has an unexpected entry") };
+            let (1 | 2, Some(entry)) = (entry_number, entry.bytes()) else {
+                return bad("marker list has an unexpected entry");
+            };
             let parts = protobuf(entry)?;
             let mut frame = pb_first(&parts, 1, Some(0)).and_then(Pb::int);
-            if frame.is_none() {
-                if let Some(nested) = pb_first(&parts, 1, Some(2)).and_then(Pb::bytes) {
-                    frame = pb_first(&protobuf(nested)?, 1, Some(0)).and_then(Pb::int);
-                }
+            if frame.is_none()
+                && let Some(nested) = pb_first(&parts, 1, Some(2)).and_then(Pb::bytes)
+            {
+                frame = pb_first(&protobuf(nested)?, 1, Some(0)).and_then(Pb::int);
             }
             let body = pb_first(&parts, 2, Some(2)).and_then(Pb::bytes);
             let (Some(frame), Some(body)) = (frame, body) else { return bad("marker without a frame or body") };
@@ -687,7 +695,11 @@ pub fn markers(payload: &[u8], limit: usize) -> BResult<Vec<Marker>> {
             let detail = pb_first(&inner_fields, 1, Some(2)).and_then(Pb::bytes).unwrap_or(&[]).to_vec();
             let fields = protobuf(&detail)?;
             let color = pb_first(&fields, 1, Some(0)).and_then(Pb::int);
-            let mut texts: Vec<String> = pb_all(&fields, 3, Some(2)).into_iter().filter_map(Pb::bytes).map(|b| String::from_utf8_lossy(b).into_owned()).collect();
+            let mut texts: Vec<String> = pb_all(&fields, 3, Some(2))
+                .into_iter()
+                .filter_map(Pb::bytes)
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .collect();
             texts.extend(["".to_string(), "".to_string(), "".to_string()]);
             let duration = parse_int(Some(&texts[1]));
             out.push(Marker {

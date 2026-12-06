@@ -6,7 +6,7 @@ use base64::Engine;
 use serde_json::{Map, Value as Json, json};
 
 use super::document::Document;
-use super::model::{self, Graph, TrackItem, View, secs, TICKS_PER_SECOND};
+use super::model::{self, Graph, TICKS_PER_SECOND, TrackItem, View, secs};
 use crate::py;
 use crate::{Error, Result};
 
@@ -15,8 +15,11 @@ const STILL_SUFFIXES: [&str; 4] = [".png", ".bmp", ".jpg", ".jpeg"];
 /// Marker colours in Premiere's palette order.
 pub const MARKER_COLORS: [&str; 8] = ["green", "red", "purple", "orange", "yellow", "white", "blue", "cyan"];
 /// Transition match names Splice maps.
-pub const TRANSITIONS: [(&str, &str, &str); 3] =
-    [("dissolve", "AE.ADBE Cross Dissolve New", "Cross Dissolve"), ("fade", "AE.ADBE Dip To Black", "Dip To Black"), ("wipe", "ADBE Wipe", "Wipe")];
+pub const TRANSITIONS: [(&str, &str, &str); 3] = [
+    ("dissolve", "AE.ADBE Cross Dissolve New", "Cross Dissolve"),
+    ("fade", "AE.ADBE Dip To Black", "Dip To Black"),
+    ("wipe", "ADBE Wipe", "Wipe"),
+];
 /// Sound crossfades Splice reads as a dissolve.
 pub const AUDIO_CROSSFADE_NAMES: [&str; 2] = ["Constant Gain", "Constant Power"];
 /// Drop-frame display formats per NTSC timebase: (drop, non-drop).
@@ -55,7 +58,13 @@ pub fn posix_path(path: &str) -> String {
     if path.is_empty() {
         return ".".into();
     }
-    let lead = if path.starts_with("//") && !path.starts_with("///") { "//" } else if path.starts_with('/') { "/" } else { "" };
+    let lead = if path.starts_with("//") && !path.starts_with("///") {
+        "//"
+    } else if path.starts_with('/') {
+        "/"
+    } else {
+        ""
+    };
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
     let body = parts.join("/");
     if body.is_empty() && lead.is_empty() { ".".into() } else { format!("{lead}{body}") }
@@ -87,7 +96,14 @@ pub fn open_project(data: &[u8], index: i64, options: &OpenOptions) -> Result<Js
     open_parsed(&doc, &graph, data, index, &[], options)
 }
 
-pub(crate) fn open_parsed(doc: &Document, graph: &Graph, data: &[u8], index: i64, seen: &[i64], options: &OpenOptions) -> Result<Json> {
+pub(crate) fn open_parsed(
+    doc: &Document,
+    graph: &Graph,
+    data: &[u8],
+    index: i64,
+    seen: &[i64],
+    options: &OpenOptions,
+) -> Result<Json> {
     if seen.contains(&index) {
         return Err(Error::invalid("Premiere sequence nesting cycle is unsupported"));
     }
@@ -134,9 +150,11 @@ impl Ctx<'_> {
                     "duration": duration, "thumb": "", "type": kind, "path": path, "bin": self.v.bin_path(item, &self.project_name)}));
             }
         }
-        Ok(json!({"name": "New sequence", "width": 1920, "height": 1080, "fps": 25, "media": media, "clips": [], "captions": [], "markers": [],
+        Ok(
+            json!({"name": "New sequence", "width": 1920, "height": 1080, "fps": 25, "media": media, "clips": [], "captions": [], "markers": [],
             "duration": 0, "trackState": {}, "trackCounts": {"video": 3, "audio": 3}, "premiereOriginal": self.original(),
-            "premiereManaged": [], "premiereSequences": [], "premiereSequence": 0}))
+            "premiereManaged": [], "premiereSequences": [], "premiereSequence": 0}),
+        )
     }
 
     fn nested_index(&self, clip: &TrackItem) -> Result<Option<usize>> {
@@ -187,7 +205,9 @@ impl Ctx<'_> {
         let mut native_ids: HashMap<(String, String), String> = HashMap::new();
         // Clip records with where they came from, for links and the enable flag.
         let mut origin: Vec<(&str, usize, usize)> = Vec::new();
-        let find_media = |media: &mut Vec<Map<String, Json>>, id: &str| media.iter().position(|m| m.get("id").and_then(Json::as_str) == Some(id));
+        let find_media = |media: &mut Vec<Map<String, Json>>, id: &str| {
+            media.iter().position(|m| m.get("id").and_then(Json::as_str) == Some(id))
+        };
         for (track_type, tracks) in [("video", &sequence.video), ("audio", &sequence.audio)] {
             for (track_number, track) in tracks.iter().enumerate() {
                 let ui_track = if track_type == "audio" { -(track_number as i64 + 1) } else { track_number as i64 + 1 };
@@ -209,9 +229,11 @@ impl Ctx<'_> {
                                 .unwrap_or_default();
                             managed.push(json!([track_type, track_number, clip_index]));
                             origin.push((track_type, track_number, clip_index));
-                            let mut c = obj(json!({"id": format!("c{}", clips.len() + 1), "mediaId": null, "start": start, "duration": duration,
+                            let mut c = obj(
+                                json!({"id": format!("c{}", clips.len() + 1), "mediaId": null, "start": start, "duration": duration,
                                 "in": 0, "track": track_number + 1, "type": "title", "premiereTrack": track_number, "premiereIndex": clip_index,
-                                "title": source_text, "color": {}, "volume": 100, "transition": "none"}));
+                                "title": source_text, "color": {}, "volume": 100, "transition": "none"}),
+                            );
                             c.extend(v.read_extended(item)?);
                             clips.push(c);
                             continue;
@@ -233,15 +255,20 @@ impl Ctx<'_> {
                             bump_duration(&mut media[at], in_point + duration);
                             managed.push(json!([track_type, track_number, clip_index]));
                             origin.push((track_type, track_number, clip_index));
-                            let mut c = obj(json!({"id": format!("c{}", clips.len() + 1), "mediaId": identity, "start": start, "duration": duration,
+                            let mut c = obj(
+                                json!({"id": format!("c{}", clips.len() + 1), "mediaId": identity, "start": start, "duration": duration,
                                 "in": in_point, "track": ui_track, "type": track_type, "nestedSequence": nested, "speed": v.speed(item)?,
                                 "reverse": v.reversed(item), "nativeTimeRemap": time_remap, "premiereTrack": track_number, "premiereIndex": clip_index,
-                                "title": "", "color": {}, "volume": 100, "transition": "none"}));
+                                "title": "", "color": {}, "volume": 100, "transition": "none"}),
+                            );
                             self.transition(track, item, &mut c)?;
                             clips.push(c);
                             continue;
                         }
-                        let key = (uid.clone().unwrap_or_else(|| format!("{track_type}-{track_number}-{clip_index}")), track_type.to_string());
+                        let key = (
+                            uid.clone().unwrap_or_else(|| format!("{track_type}-{track_number}-{clip_index}")),
+                            track_type.to_string(),
+                        );
                         let generator = match source_item {
                             Some(s) => v.generator_type(s)?,
                             None => None,
@@ -264,11 +291,17 @@ impl Ctx<'_> {
                         bump_duration(&mut media[at], in_point + duration);
                         managed.push(json!([track_type, track_number, clip_index]));
                         origin.push((track_type, track_number, clip_index));
-                        let unsupported = if source_item.is_some() && generator.is_some() { Json::Null } else { Json::from("Premiere source type is unavailable for preview and export") };
-                        let mut c = obj(json!({"id": format!("c{}", clips.len() + 1), "mediaId": identity, "start": start, "duration": duration,
+                        let unsupported = if source_item.is_some() && generator.is_some() {
+                            Json::Null
+                        } else {
+                            Json::from("Premiere source type is unavailable for preview and export")
+                        };
+                        let mut c = obj(
+                            json!({"id": format!("c{}", clips.len() + 1), "mediaId": identity, "start": start, "duration": duration,
                             "in": in_point, "track": ui_track, "type": track_type, "speed": v.speed(item)?, "reverse": v.reversed(item),
                             "nativeTimeRemap": time_remap, "nativeUnsupported": unsupported, "premiereTrack": track_number, "premiereIndex": clip_index,
-                            "title": "", "color": {}, "volume": 100, "transition": "none"}));
+                            "title": "", "color": {}, "volume": 100, "transition": "none"}),
+                        );
                         self.transition(track, item, &mut c)?;
                         clips.push(c);
                         continue;
@@ -285,10 +318,12 @@ impl Ctx<'_> {
                     managed.push(json!([track_type, track_number, clip_index]));
                     origin.push((track_type, track_number, clip_index));
                     let (color, volume) = v.read_effects(item)?;
-                    let mut c = obj(json!({"id": format!("c{}", clips.len() + 1), "mediaId": identities[&path], "start": start, "duration": duration,
+                    let mut c = obj(
+                        json!({"id": format!("c{}", clips.len() + 1), "mediaId": identities[&path], "start": start, "duration": duration,
                         "in": in_point, "track": ui_track, "type": track_type, "embeddedAudio": false, "speed": v.speed(item)?,
                         "reverse": v.reversed(item), "nativeTimeRemap": time_remap, "premiereTrack": track_number, "premiereIndex": clip_index,
-                        "title": "", "color": color, "volume": volume, "transition": "none"}));
+                        "title": "", "color": color, "volume": volume, "transition": "none"}),
+                    );
                     c.extend(v.read_extended(item)?);
                     self.transition(track, item, &mut c)?;
                     clips.push(c);
@@ -309,8 +344,11 @@ impl Ctx<'_> {
         }
         for link_ref in v.obj(sequence.elem).find_all("PersistentGroupContainer/LinkContainer/Links/Link") {
             let link = v.doc.resolve(link_ref)?;
-            let members: Vec<Option<usize>> =
-                link.find_all("TrackItemGroup/TrackItems/TrackItem").iter().map(|r| r.get("ObjectRef").and_then(|id| by_object.get(id).copied())).collect();
+            let members: Vec<Option<usize>> = link
+                .find_all("TrackItemGroup/TrackItems/TrackItem")
+                .iter()
+                .map(|r| r.get("ObjectRef").and_then(|id| by_object.get(id).copied()))
+                .collect();
             if members.iter().flatten().count() >= 2 {
                 let group = format!("premiere-link-{}", link.get("ObjectID").unwrap_or("None"));
                 for m in members.into_iter().flatten() {
@@ -343,9 +381,9 @@ impl Ctx<'_> {
                         if let Some(generator) = v.generator_type(item)? {
                             let uid = v.obj(g.items[item].elem).get("ObjectUID").map(str::to_string);
                             let key = (uid.clone().unwrap_or_else(|| "None".into()), "video".to_string());
-                            if !native_ids.contains_key(&key) {
+                            if let std::collections::hash_map::Entry::Vacant(e) = native_ids.entry(key) {
                                 let identity = format!("m{}", media.len() + 1);
-                                native_ids.insert(key, identity.clone());
+                                e.insert(identity.clone());
                                 let duration = self.out_seconds(item)?.map(nonneg).unwrap_or(py::int(5));
                                 media.push(obj(json!({"id": identity, "name": v.item_name(item, &self.project_name), "src": "", "duration": duration,
                                     "thumb": "", "type": "video", "bin": v.bin_path(item, &self.project_name), "premiereItemUID": uid, "nativeGenerator": generator})));
@@ -397,12 +435,11 @@ impl Ctx<'_> {
             if frames > 0 {
                 result.insert("startTimecode".into(), Json::from(frames));
             }
-            if let Some((_, (drop, non_drop))) = DROP_FRAME_DISPLAY.iter().find(|(t, _)| *t == tb) {
-                if let Some(display) = v.bag_int(sequence, "MZ.Sequence.VideoTimeDisplayFormat")? {
-                    if display == *drop || display == *non_drop {
-                        result.insert("dropFrame".into(), Json::Bool(display == *drop));
-                    }
-                }
+            if let Some((_, (drop, non_drop))) = DROP_FRAME_DISPLAY.iter().find(|(t, _)| *t == tb)
+                && let Some(display) = v.bag_int(sequence, "MZ.Sequence.VideoTimeDisplayFormat")?
+                && (display == *drop || display == *non_drop)
+            {
+                result.insert("dropFrame".into(), Json::Bool(display == *drop));
             }
         }
         let names: Vec<Json> = g.sequences.iter().map(|s| Json::from(v.sequence_name(s))).collect();
@@ -429,10 +466,11 @@ impl Ctx<'_> {
                     }
                     track_state.insert(key.clone(), Json::Object(s));
                 }
-                if kind == "video" && number == 3 {
-                    if let Some(s) = track_state.get(&key).cloned() {
-                        track_state.insert("title:4".into(), s);
-                    }
+                if kind == "video"
+                    && number == 3
+                    && let Some(s) = track_state.get(&key).cloned()
+                {
+                    track_state.insert("title:4".into(), s);
                 }
             }
         }
@@ -444,7 +482,10 @@ impl Ctx<'_> {
             let pan = py::round((balance - 0.5) * 200.0, 4);
             let mute = v.track_muted(track)?;
             if gain != 100.0 || pan != 0.0 || mute {
-                track_mix.insert((-(number as i64) - 1).to_string(), json!({"gain": gain, "pan": pan, "mute": mute, "solo": false}));
+                track_mix.insert(
+                    (-(number as i64) - 1).to_string(),
+                    json!({"gain": gain, "pan": pan, "mute": mute, "solo": false}),
+                );
             }
         }
         let mut captions = Vec::new();
@@ -457,7 +498,9 @@ impl Ctx<'_> {
                         _ => Ok(0),
                     }
                 };
-                let payload = model::text_data(v.doc, e)?.and_then(|d| v.doc.payload_ref(d)).ok_or_else(|| Error::invalid("caption has no styled-text payload"))?;
+                let payload = model::text_data(v.doc, e)?
+                    .and_then(|d| v.doc.payload_ref(d))
+                    .ok_or_else(|| Error::invalid("caption has no styled-text payload"))?;
                 let fill = super::flatbuf::read_style_color(&payload, 2)?;
                 captions.push(json!({"id": format!("caption-{ti}-{ci}"), "start": secs(tick("Start")?), "duration": secs(tick("End")? - tick("Start")?),
                     "text": caption.text, "track": ti, "fontFamily": super::flatbuf::read_font_family(&payload)?,
@@ -466,10 +509,11 @@ impl Ctx<'_> {
             }
         }
         let mut warnings: Vec<Json> = Vec::new();
-        if let Some(solo) = v.obj(sequence.elem).find_text("Node/Properties/AMM.CurrentSolo") {
-            if !solo.is_empty() && solo != "[]" {
-                warnings.push(Json::from("Native Premiere track solo is preserved but cannot be edited in Splice."));
-            }
+        if let Some(solo) = v.obj(sequence.elem).find_text("Node/Properties/AMM.CurrentSolo")
+            && !solo.is_empty()
+            && solo != "[]"
+        {
+            warnings.push(Json::from("Native Premiere track solo is preserved but cannot be edited in Splice."));
         }
         for clip in &clips {
             let source = media.iter().find(|m| m.get("id") == clip.get("mediaId"));
@@ -480,10 +524,13 @@ impl Ctx<'_> {
                     clip["start"].as_f64().unwrap_or(0.0)
                 )));
             }
-            if let Some(m) = source {
-                if m.get("nativeGenerator").is_some_and(|g| !g.is_null()) {
-                    warnings.push(Json::from(format!("{} is a native Premiere generator; preview and export are unavailable.", m["name"].as_str().unwrap_or(""))));
-                }
+            if let Some(m) = source
+                && m.get("nativeGenerator").is_some_and(|g| !g.is_null())
+            {
+                warnings.push(Json::from(format!(
+                    "{} is a native Premiere generator; preview and export are unavailable.",
+                    m["name"].as_str().unwrap_or("")
+                )));
             }
         }
         let markers: Vec<Json> = sequence.markers.iter().map(|&m| marker_data(v.obj(m))).collect::<Result<_>>()?;
@@ -537,7 +584,8 @@ pub fn static_audio_value(v: &View, param: Option<usize>, default: f64) -> Resul
 pub fn marker_data(e: &crate::xml::Element) -> Result<Json> {
     let blob = e.find("DVAMarker").ok_or_else(|| Error::invalid("marker has no DVAMarker payload"))?;
     let text = if blob.text_str().is_empty() { "{}" } else { blob.text_str() };
-    let data: Json = serde_json::from_str(text).map_err(|e| Error::invalid(format!("Premiere marker is not valid JSON: {e}")))?;
+    let data: Json =
+        serde_json::from_str(text).map_err(|e| Error::invalid(format!("Premiere marker is not valid JSON: {e}")))?;
     let inner = data.get("DVAMarker").filter(|v| v.is_object()).cloned().unwrap_or(json!({}));
     let s = |k: &str| inner.get(k).and_then(Json::as_str).unwrap_or("").to_string();
     let ticks = |v: Option<&Json>| -> Result<i64> {
@@ -591,4 +639,5 @@ pub fn marker_data(e: &crate::xml::Element) -> Result<Json> {
 }
 
 /// Packed marker colours by palette index.
-pub const MARKER_PACKED: [i64; 8] = [4281828977, 4281740498, 4289825711, 4280578025, 4281049552, 4294967295, 4294741314, 4292277273];
+pub const MARKER_PACKED: [i64; 8] =
+    [4281828977, 4281740498, 4289825711, 4280578025, 4281049552, 4294967295, 4294741314, 4292277273];

@@ -114,7 +114,8 @@ pub fn members(data: &[u8], max_members: usize) -> Result<Vec<Member>, ZipError>
         let c = u16_at(data, at + 32).ok_or(ZipError("truncated".into()))? as usize;
         let mut offset = u32_at(data, at + 42).ok_or(ZipError("truncated".into()))? as u64;
         let name_bytes = data.get(at + 46..at + 46 + n).ok_or(ZipError("truncated".into()))?;
-        let name = if flags & 0x800 != 0 { String::from_utf8_lossy(name_bytes).into_owned() } else { cp437(name_bytes) };
+        let name =
+            if flags & 0x800 != 0 { String::from_utf8_lossy(name_bytes).into_owned() } else { cp437(name_bytes) };
         // Zip64 extra field: sizes and offset that overflowed 32 bits.
         let extra = data.get(at + 46 + n..at + 46 + n + x).ok_or(ZipError("truncated".into()))?;
         let mut j = 0;
@@ -132,7 +133,15 @@ pub fn members(data: &[u8], max_members: usize) -> Result<Vec<Member>, ZipError>
             }
             j += 4 + len;
         }
-        out.push(Member { name: name.replace('\\', "/").to_string(), flags, method, crc, compressed, size, offset: offset + concat });
+        out.push(Member {
+            name: name.replace('\\', "/").to_string(),
+            flags,
+            method,
+            crc,
+            compressed,
+            size,
+            offset: offset + concat,
+        });
         at += 46 + n + x + c;
     }
     Ok(out)

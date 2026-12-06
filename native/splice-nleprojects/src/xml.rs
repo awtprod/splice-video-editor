@@ -366,7 +366,10 @@ impl<'a> Parser<'a> {
                 }
                 None => self.err("unclosed processing instruction"),
             }
-        } else if self.starts(b"<!DOCTYPE") || self.starts(b"<!ENTITY") || (self.starts(b"<!") && !self.starts(b"<![CDATA[")) {
+        } else if self.starts(b"<!DOCTYPE")
+            || self.starts(b"<!ENTITY")
+            || (self.starts(b"<!") && !self.starts(b"<![CDATA["))
+        {
             Err(XmlError("the document declares a document type or entity, which project files never do".into()))
         } else {
             Ok(false)
@@ -534,10 +537,10 @@ fn append_text(el: &mut Element, pending: &mut Option<String>, text: &str) {
 }
 
 fn flush(el: &mut Element, pending: &mut Option<String>) {
-    if let Some(t) = pending.take() {
-        if let Some(last) = el.children.last_mut() {
-            last.tail.get_or_insert_with(String::new).push_str(&t);
-        }
+    if let Some(t) = pending.take()
+        && let Some(last) = el.children.last_mut()
+    {
+        last.tail.get_or_insert_with(String::new).push_str(&t);
     }
 }
 
@@ -648,13 +651,13 @@ fn write_premiere(out: &mut String, e: &Element) -> Result<(), XmlError> {
     }
     for c in &e.children {
         write_premiere(out, c)?;
-        if let Some(tail) = &c.tail {
-            if !tail.is_empty() {
-                if !is_space(tail) {
-                    return Err(XmlError(format!("mixed content in <{}>: text after <{}>", e.tag, c.tag)));
-                }
-                out.push_str(tail);
+        if let Some(tail) = &c.tail
+            && !tail.is_empty()
+        {
+            if !is_space(tail) {
+                return Err(XmlError(format!("mixed content in <{}>: text after <{}>", e.tag, c.tag)));
             }
+            out.push_str(tail);
         }
     }
     out.push_str("</");

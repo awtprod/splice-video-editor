@@ -198,7 +198,9 @@ fn last_string_span(p: &[u8]) -> Result<Option<(i64, usize)>> {
 /// The caption text of a payload (its last string), or empty.
 pub fn decode_caption_text(p: &[u8]) -> String {
     match last_string_span(p) {
-        Ok(Some((offset, len))) => String::from_utf8_lossy(&p[offset as usize + 4..offset as usize + 4 + len]).into_owned(),
+        Ok(Some((offset, len))) => {
+            String::from_utf8_lossy(&p[offset as usize + 4..offset as usize + 4 + len]).into_owned()
+        }
         _ => String::new(),
     }
 }
@@ -280,7 +282,8 @@ pub fn read_font_family(p: &[u8]) -> Result<String> {
     if end > p.len() {
         return Err(bad(length, offset, p.len()));
     }
-    String::from_utf8(p[offset as usize + 4..end].to_vec()).map_err(|_| Error::invalid("caption font name is not UTF-8"))
+    String::from_utf8(p[offset as usize + 4..end].to_vec())
+        .map_err(|_| Error::invalid("caption font name is not UTF-8"))
 }
 
 fn font_string_span(p: &[u8]) -> Result<(i64, usize)> {

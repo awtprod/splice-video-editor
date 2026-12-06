@@ -157,11 +157,16 @@ impl View<'_> {
             let source = self.parameter(Some(text), "Source Text");
             let payload = source.and_then(|p| self.param(p).payload()).filter(|p| !p.is_empty());
             let (fill, stroke, stroke_width) = match &payload {
-                Some(p) => (flatbuf::read_style_color(p, 2)?, flatbuf::read_style_color(p, 4)?, flatbuf::read_style_float(p, 6)?),
+                Some(p) => (
+                    flatbuf::read_style_color(p, 2)?,
+                    flatbuf::read_style_color(p, 4)?,
+                    flatbuf::read_style_float(p, 6)?,
+                ),
                 None => (None, None, None),
             };
             let source = source.ok_or_else(|| Error::invalid("Premiere title has no Source Text parameter"))?;
-            let family = self.param(source).font_family()?.filter(|f| !f.is_empty()).unwrap_or_else(|| "DM Sans".into());
+            let family =
+                self.param(source).font_family()?.filter(|f| !f.is_empty()).unwrap_or_else(|| "DM Sans".into());
             let scale = self.value(Some(text), "Scale", N::I(100))?.f();
             let mut style = Map::new();
             style.insert("x".into(), py::num(py::round(position[0] * 100.0, 4)));
@@ -169,7 +174,10 @@ impl View<'_> {
             style.insert("fontFamily".into(), Json::from(family));
             style.insert("fontSize".into(), py::num(py::round(scale * 0.08, 4)));
             style.insert("color".into(), Json::from(fill.map(py::hex_color).unwrap_or_else(|| "#ffffff".into())));
-            style.insert("strokeColor".into(), Json::from(stroke.map(py::hex_color).unwrap_or_else(|| "#000000".into())));
+            style.insert(
+                "strokeColor".into(),
+                Json::from(stroke.map(py::hex_color).unwrap_or_else(|| "#000000".into())),
+            );
             style.insert(
                 "strokeWidth".into(),
                 match stroke_width {
@@ -177,10 +185,10 @@ impl View<'_> {
                     _ => py::int(0),
                 },
             );
-            if let Some(p) = self.param(source).payload().filter(|p| !p.is_empty()) {
-                if let Some(align) = flatbuf::title_alignment(&p)? {
-                    style.insert("align".into(), Json::from(align));
-                }
+            if let Some(p) = self.param(source).payload().filter(|p| !p.is_empty())
+                && let Some(align) = flatbuf::title_alignment(&p)?
+            {
+                style.insert("align".into(), Json::from(align));
             }
             result.insert("titleStyle".into(), Json::Object(style));
         }
@@ -225,7 +233,8 @@ impl View<'_> {
             result.insert("nativeVolumeOutsideTrim".into(), Json::Bool(true));
             return Ok(result);
         }
-        let numeric: Option<Vec<(f64, f64)>> = keys.iter().map(|(t, v)| v.as_ref().and_then(Value::number).map(|v| (*t, v))).collect();
+        let numeric: Option<Vec<(f64, f64)>> =
+            keys.iter().map(|(t, v)| v.as_ref().and_then(Value::number).map(|v| (*t, v))).collect();
         if let Some(keys) = numeric.as_ref().filter(|k| (2..=4).contains(&k.len())) {
             let (start, end) = (in_point, source_end);
             let (first, last) = (keys[0], keys[keys.len() - 1]);
@@ -241,15 +250,24 @@ impl View<'_> {
                     && keys[1..n - 1].iter().all(|k| close(k.1, peak))
                 {
                     result.insert("volume".into(), py::num(py::round(100.0 * peak, 4)));
-                    result.insert("fadeIn".into(), if fade_in { py::num(py::round((keys[1].0 - start) / speed, 4)) } else { py::int(0) });
-                    result.insert("fadeOut".into(), if fade_out { py::num(py::round((end - keys[n - 2].0) / speed, 4)) } else { py::int(0) });
+                    result.insert(
+                        "fadeIn".into(),
+                        if fade_in { py::num(py::round((keys[1].0 - start) / speed, 4)) } else { py::int(0) },
+                    );
+                    result.insert(
+                        "fadeOut".into(),
+                        if fade_out { py::num(py::round((end - keys[n - 2].0) / speed, 4)) } else { py::int(0) },
+                    );
                     return Ok(result);
                 }
             }
         }
         let points = self.read_keys(Some(level), clip, &|v| v * 100.0)?;
         keyframes(&mut result).insert("volume".into(), Json::Array(points));
-        let values: Vec<f64> = keys.iter().map(|(_, v)| v.as_ref().and_then(Value::number).ok_or_else(|| not_number("volume"))).collect::<Result<_>>()?;
+        let values: Vec<f64> = keys
+            .iter()
+            .map(|(_, v)| v.as_ref().and_then(Value::number).ok_or_else(|| not_number("volume")))
+            .collect::<Result<_>>()?;
         let peak = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         result.insert("volume".into(), py::num(py::round(100.0 * peak, 4)));
         Ok(result)

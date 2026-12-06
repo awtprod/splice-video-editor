@@ -46,12 +46,13 @@ fn unquote(path: &str) -> String {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 3 <= b.len() {
-            if let Ok(v) = u8::from_str_radix(&path[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
+        if b[i] == b'%'
+            && i + 3 <= b.len()
+            && let Ok(v) = u8::from_str_radix(&path[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
         }
         out.push(b[i]);
         i += 1;
@@ -66,10 +67,10 @@ impl Roots {
         for (prefix, base) in [("/assets/", &self.assets), ("/media/", &self.media)] {
             let Some(base) = base else { continue };
             let Ok(base) = std::fs::canonicalize(base) else { continue };
-            if let Ok(rel) = resolved.strip_prefix(&base) {
-                if resolved.is_file() {
-                    return format!("{prefix}{}", quote(&rel.to_string_lossy().replace('\\', "/")));
-                }
+            if let Ok(rel) = resolved.strip_prefix(&base)
+                && resolved.is_file()
+            {
+                return format!("{prefix}{}", quote(&rel.to_string_lossy().replace('\\', "/")));
             }
         }
         String::new()
@@ -96,7 +97,8 @@ impl Roots {
         };
         let base = base.ok_or_else(|| Error::invalid("Media file is unavailable"))?;
         let base = std::fs::canonicalize(base).map_err(|_| Error::invalid("Media file is unavailable"))?;
-        let resolved = std::fs::canonicalize(base.join(&rest)).map_err(|_| Error::invalid("Media file is unavailable"))?;
+        let resolved =
+            std::fs::canonicalize(base.join(&rest)).map_err(|_| Error::invalid("Media file is unavailable"))?;
         if !resolved.is_file() || !resolved.starts_with(&base) {
             return Err(Error::invalid("Media file is unavailable"));
         }
@@ -124,7 +126,8 @@ pub fn parse_options(args: &[String]) -> Result<Options> {
     let mut o = Options::default();
     let mut i = 0;
     while i < args.len() {
-        let value = |i: usize| args.get(i + 1).cloned().ok_or_else(|| Error::invalid(format!("{} needs a value", args[i])));
+        let value =
+            |i: usize| args.get(i + 1).cloned().ok_or_else(|| Error::invalid(format!("{} needs a value", args[i])));
         match args[i].as_str() {
             "--index" => {
                 o.index = value(i)?.parse().map_err(|_| Error::invalid("--index must be an integer"))?;
@@ -170,7 +173,9 @@ pub fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
     use std::io::Read;
     let f = std::fs::File::open(path).map_err(|e| Error::invalid(format!("cannot read {}: {e}", path.display())))?;
     let mut out = Vec::new();
-    f.take(limit + 1).read_to_end(&mut out).map_err(|e| Error::invalid(format!("cannot read {}: {e}", path.display())))?;
+    f.take(limit + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| Error::invalid(format!("cannot read {}: {e}", path.display())))?;
     if out.len() as u64 > limit {
         return Err(Error::invalid("The project file is larger than Splice opens."));
     }
@@ -199,9 +204,13 @@ pub fn linking(o: &mut Options) -> Result<Linking> {
             "--pending-media" => out = Linking::Pending,
             "--link-results" => {
                 let file = o.positional.get(i + 1).ok_or_else(|| Error::invalid("--link-results needs a file"))?;
-                let text = std::fs::read_to_string(file).map_err(|e| Error::invalid(format!("cannot read {file}: {e}")))?;
-                let v: Json = serde_json::from_str(&text).map_err(|e| Error::invalid(format!("{file} is not JSON: {e}")))?;
-                out = Linking::Results(v.as_array().cloned().ok_or_else(|| Error::invalid("--link-results must hold a list"))?);
+                let text =
+                    std::fs::read_to_string(file).map_err(|e| Error::invalid(format!("cannot read {file}: {e}")))?;
+                let v: Json =
+                    serde_json::from_str(&text).map_err(|e| Error::invalid(format!("{file} is not JSON: {e}")))?;
+                out = Linking::Results(
+                    v.as_array().cloned().ok_or_else(|| Error::invalid("--link-results must hold a list"))?,
+                );
                 i += 1;
             }
             other => rest.push(other.to_string()),
@@ -212,7 +221,10 @@ pub fn linking(o: &mut Options) -> Result<Linking> {
     Ok(out)
 }
 
-fn resolve_open(link: &Linking, open: &dyn Fn(Option<crate::resolve::importer::LinkMedia>) -> Result<Json>) -> Result<Json> {
+fn resolve_open(
+    link: &Linking,
+    open: &dyn Fn(Option<crate::resolve::importer::LinkMedia>) -> Result<Json>,
+) -> Result<Json> {
     match link {
         Linking::None => open(None),
         Linking::Results(results) => {
@@ -280,7 +292,8 @@ pub fn inspect(path: &Path, o: &Options) -> Result<Json> {
     let project = open_any(path, o)?;
     let kind = sniff(&read_file(path, 600 << 20)?);
     let count = |k: &str| project.get(k).and_then(Json::as_array).map(Vec::len).unwrap_or(0);
-    let names = project.get("premiereSequences").or_else(|| project.get("resolveTimelines")).cloned().unwrap_or(Json::Null);
+    let names =
+        project.get("premiereSequences").or_else(|| project.get("resolveTimelines")).cloned().unwrap_or(Json::Null);
     Ok(serde_json::json!({
         "format": kind, "name": project.get("name"), "sequences": names,
         "width": project.get("width"), "height": project.get("height"), "fps": project.get("fps"),
@@ -306,4 +319,10 @@ pub fn import(path: &Path, o: &Options) -> Result<(String, Vec<String>)> {
         notes.push(format!("note: {n}"));
     }
     Ok((splice_model::migrate::save_native(&imported.project), notes))
+}
+
+/// `premiere-save`: a reference-shaped project (JSON) back to `.prproj` bytes.
+pub fn premiere_save(json: &[u8], o: &Options) -> Result<Vec<u8>> {
+    let value: Json = serde_json::from_slice(json).map_err(|e| Error::invalid(format!("Invalid project ({e})")))?;
+    crate::premiere::save_project(&value, &o.roots)
 }

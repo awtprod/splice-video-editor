@@ -168,17 +168,29 @@ impl Document {
             .map_err(|e| Error::invalid(format!("not a Premiere project file: {e}")))?;
         let doc = Document::new(parsed.root, framing)?;
         // The serializer reproduces exactly what Premiere wrote; anything it would change is refused.
-        let again = xml::serialize_premiere(&doc.root).map_err(|e| Error::invalid(format!("cannot faithfully round-trip this file; {e}")))?;
+        let again = xml::serialize_premiere(&doc.root)
+            .map_err(|e| Error::invalid(format!("cannot faithfully round-trip this file; {e}")))?;
         if again != xml_bytes {
-            let off = again.iter().zip(&xml_bytes).position(|(a, b)| a != b).unwrap_or(again.len().min(xml_bytes.len()));
-            return Err(Error::invalid(format!("cannot faithfully round-trip this file; first divergence at payload offset {off}")));
+            let off =
+                again.iter().zip(&xml_bytes).position(|(a, b)| a != b).unwrap_or(again.len().min(xml_bytes.len()));
+            return Err(Error::invalid(format!(
+                "cannot faithfully round-trip this file; first divergence at payload offset {off}"
+            )));
         }
         Ok(doc)
     }
 
     /// Index a root element.
     pub fn new(root: Element, framing: Option<Framing>) -> Result<Document> {
-        let mut doc = Document { root, framing, by_id: HashMap::new(), by_uid: HashMap::new(), highest_id: 0, payloads: None, removed: Default::default() };
+        let mut doc = Document {
+            root,
+            framing,
+            by_id: HashMap::new(),
+            by_uid: HashMap::new(),
+            highest_id: 0,
+            payloads: None,
+            removed: Default::default(),
+        };
         doc.reindex()?;
         Ok(doc)
     }
@@ -195,16 +207,16 @@ impl Document {
                 if self.by_id.insert(id.to_string(), i).is_some() {
                     return Err(Error::invalid(format!("not a Premiere project file: duplicate ObjectID {id:?}")));
                 }
-                if let Ok(n) = id.parse::<u64>() {
-                    if id.bytes().all(|b| b.is_ascii_digit()) {
-                        self.highest_id = self.highest_id.max(n);
-                    }
+                if let Ok(n) = id.parse::<u64>()
+                    && id.bytes().all(|b| b.is_ascii_digit())
+                {
+                    self.highest_id = self.highest_id.max(n);
                 }
             }
-            if let Some(uid) = e.get("ObjectUID") {
-                if self.by_uid.insert(uid.to_string(), i).is_some() {
-                    return Err(Error::invalid(format!("not a Premiere project file: duplicate ObjectUID {uid:?}")));
-                }
+            if let Some(uid) = e.get("ObjectUID")
+                && self.by_uid.insert(uid.to_string(), i).is_some()
+            {
+                return Err(Error::invalid(format!("not a Premiere project file: duplicate ObjectUID {uid:?}")));
             }
         }
         self.payloads = None;
