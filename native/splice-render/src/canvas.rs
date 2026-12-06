@@ -212,7 +212,7 @@ impl Canvas {
         let to_frame = |from_linear: bool| {
             let code = full_screen(
                 &format!(
-                    "fn q(v: f32) -> u32 {{ return u32(clamp(ceil(4096.0 + v * 56064.0 - 0.001), 0.0, 65535.0)); }}\nfn qa(v: f32) -> u32 {{ return u32(clamp(round(v * 65535.0), 0.0, 65535.0)); }}
+                    "fn q(v: f32) -> u32 {{ return u32(clamp(ceil(4096.0 + v * 56064.0 + select(-0.001, 0.01, v > 0.0)), 0.0, 65535.0)); }}\nfn qa(v: f32) -> u32 {{ return u32(clamp(round(v * 65535.0), 0.0, 65535.0)); }}
 @fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {{
     let v = textureLoad(src, vec2<i32>(pos.xy), 0);
     let a = clamp(v.a, 0.0, 1.0);
@@ -369,11 +369,27 @@ impl Canvas {
     /// use the 16-bit "limited" scale (0 at code 4096, 1 at 60160), so values below black and
     /// above white (to −7 % and +109 %) pass through as they would drawn directly; alpha is full
     /// range. A signal composite is stored as it is; a linear one is encoded with the BT.709
-    /// OETF. Codes are rounded up (never below the composite's value, at most 1/56064 above),
+    /// OETF. Codes above black are rounded strictly up (by at least 0.01 and at most 1.01 of a
+    /// code: the reader's f32 `1/56064` scale must not land a whole code, such as white's 60160,
+    /// just below its value); black and below are rounded up as they are (0 stays exactly 0),
     /// so a frame drawn back on the signal lands on the same 16-bit float values as the composite
     /// held (a float target keeps the value at or below what is written). The frame's texture comes
     /// from a pool and goes back to it when the frame drops. Does not wait for the GPU.
     pub fn to_frame(&self, gpu: &Gpu, src: &wgpu::Texture, encoding: Encoding) -> Result<crate::GpuFrame> {
+        self.to_frame_in(gpu, src, encoding, splice_media::Primaries::Bt709, splice_media::Transfer::Bt709)
+    }
+
+    /// As [`Canvas::to_frame`], for a signal composite in other primaries and with another
+    /// curve (an HDR programme's PQ or HLG in BT.2020): the frame is tagged with them, so drawn
+    /// back into that programme it passes through unchanged.
+    pub fn to_frame_in(
+        &self,
+        gpu: &Gpu,
+        src: &wgpu::Texture,
+        encoding: Encoding,
+        primaries: splice_media::Primaries,
+        transfer: splice_media::Transfer,
+    ) -> Result<crate::GpuFrame> {
         if src.format() != TARGET_FORMAT {
             return Err(Error::Unsupported("a composite must be Rgba16Float".into()));
         }
@@ -394,8 +410,8 @@ impl Canvas {
         let color = splice_media::ColorInfo {
             matrix: Matrix::Rgb,
             range: Range::Limited,
-            primaries: splice_media::Primaries::Bt709,
-            transfer: splice_media::Transfer::Bt709,
+            primaries,
+            transfer,
             chroma_location: splice_media::ChromaLocation::Left,
             guessed: Default::default(),
             overridden: Default::default(),

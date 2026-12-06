@@ -53,7 +53,7 @@ fn file_name(p: &Path) -> String {
 
 /// What identifies a file's content on disk short of reading it: its size, modification time
 /// and the file system's own identity of it (device and inode with the status-change time on
-/// Unix; creation time and attributes on Windows). Two files on two cards with the same name,
+/// Unix; volume serial number, file index and change time on Windows). Two files on two cards with the same name,
 /// size and time still differ here, and a file copied over in place with its time preserved
 /// changes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -80,13 +80,48 @@ pub fn stamp(path: &Path) -> Option<Stamp> {
         crate::fnv1a(0, format!("{}:{}:{}:{}", m.dev(), m.ino(), m.ctime(), m.ctime_nsec()).as_bytes())
     };
     #[cfg(windows)]
-    let node = {
-        use std::os::windows::fs::MetadataExt;
-        crate::fnv1a(0, format!("{}:{}", m.creation_time(), m.file_attributes()).as_bytes())
-    };
+    let node = windows_node(path)?;
     #[cfg(not(any(unix, windows)))]
     let node = 0;
     Some(Stamp { len: m.len(), modified_ns: ns(m.modified()), node })
+}
+
+/// Windows: the volume serial number and 64-bit file index (the file's identity on its
+/// volume) and `ChangeTime`, which every write moves even when the modification time is put
+/// back afterwards.
+#[cfg(windows)]
+fn windows_node(path: &Path) -> Option<u64> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
+    };
+    let f = std::fs::File::open(path).ok()?;
+    let h = f.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+    // SAFETY: `h` is an open handle owned by `f` for this block; both structures are zeroed,
+    // sized and written only by the calls.
+    let (info, basic) = unsafe {
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(h, &mut info) == 0 {
+            return None;
+        }
+        let mut basic: FILE_BASIC_INFO = std::mem::zeroed();
+        if GetFileInformationByHandleEx(
+            h,
+            FileBasicInfo,
+            &mut basic as *mut FILE_BASIC_INFO as *mut core::ffi::c_void,
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        ) == 0
+        {
+            return None;
+        }
+        (info, basic)
+    };
+    Some(crate::fnv1a(
+        0,
+        format!("{}:{}:{}:{}", info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow, basic.ChangeTime)
+            .as_bytes(),
+    ))
 }
 
 /// The real path of a file or folder (as given when it cannot be resolved).
@@ -242,6 +277,31 @@ fn sidecar_wav(dir: &Path, prefix: &str) -> (Option<PathBuf>, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file rewritten in place with its size and modification time put back still has a new
+    /// stamp (Unix: the change time; Windows: the file's ChangeTime), and the same name, size
+    /// and time in another folder is another identity.
+    #[test]
+    fn stamps_see_in_place_rewrites_and_other_folders() {
+        let dir = crate::fixtures::scratch_dir("stamp");
+        let p = dir.join("A001.braw");
+        std::fs::write(&p, [1u8; 64]).unwrap();
+        let before = stamp(&p).unwrap();
+        let t = std::fs::metadata(&p).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(&p, [2u8; 64]).unwrap();
+        std::fs::File::options().write(true).open(&p).unwrap().set_modified(t).unwrap();
+        let after = stamp(&p).unwrap();
+        assert_eq!((after.len, after.modified_ns), (before.len, before.modified_ns));
+        assert_ne!(after, before, "an in-place rewrite changes the stamp");
+        let other = dir.join("card2");
+        std::fs::create_dir_all(&other).unwrap();
+        let q = other.join("A001.braw");
+        std::fs::copy(&p, &q).unwrap();
+        std::fs::File::options().write(true).open(&q).unwrap().set_modified(t).unwrap();
+        assert_ne!(file_identity(&p), file_identity(&q));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn patterns() {

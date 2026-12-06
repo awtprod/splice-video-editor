@@ -191,6 +191,11 @@ fn vendor_raw_without_a_decoder_is_refused_or_slated_or_proxied() {
     let p = make(media(json!({"rawAttachedProxy": proxy.to_string_lossy()})));
     let (w, px, _) = render(&mut e, &gpu, &p, 3, Strictness::Export);
     assert!(at(&px, w, 48, 32)[0] > 0.75);
+    // A whole export: the programme decision reads the proxy that plays, never the RAW file
+    // FFmpeg cannot open.
+    let out = d.join("proxied.mov");
+    let options = splice_engine::ExportOptions::new(splice_engine::encode::VideoCodec::parse("prores_hq").unwrap());
+    splice_engine::export(&mut engine(&gpu), &gpu, &p, &out, options).expect("exports through its attached proxy");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -386,5 +391,94 @@ fn same_named_dngs_on_two_cards_are_two_sources() {
     assert_eq!(decoded.len(), 2 * frame);
     let px = |f: usize| decoded[f * frame + (40 * 96 + 16) * 3 + 1];
     assert!(px(1) > px(0) + 60, "exported frames {} then {}", px(0), px(1));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// RAW develops before the colour chain: the developed frame is the clip's source, and a
+/// grade (here saturation 0) applies after it, flat, on a RAW clip inside a nest, on the nest
+/// clip over RAW, and on a RAW multicam angle. The export's programme decision counts a
+/// developed RAW source as tagged BT.709 SDR, as the reference counts its intermediate: a
+/// `source` export stays Rec. 709, a PQ master takes it as SDR, an HLG master (HLG sources
+/// only) refuses it.
+#[test]
+fn colour_applies_after_the_raw_develop_everywhere_and_raw_counts_as_sdr_bt709() {
+    let Some(gpu) = common::gpu() else { return };
+    let d = dir("colour");
+    let files = write_sequence(&d, "A001_", 6, &DngSpec::default()).unwrap();
+    let raw_media = json!({"id": "r", "name": "A001_000001.dng", "src": files[0].to_string_lossy(), "type": "video",
+                           "duration": 0.25, "raw": true, "fps": 24});
+    let grey = json!({"saturation": 0});
+    let clip = |id: &str, media: &str, colour: Option<&Value>| {
+        let mut c = json!({"id": id, "mediaId": media, "type": "video", "track": 1, "start": 0, "duration": 0.25, "in": 0,
+                           "rawSettings": {"decodeUsing": "clip", "exposure": 0.5}});
+        if let Some(col) = colour {
+            c["color"] = col.clone();
+        }
+        c
+    };
+    let flat = |colour: Option<&Value>| {
+        project(json!({"name": "f", "width": 96, "height": 64, "fps": 24, "media": [raw_media.clone()],
+            "clips": [clip("c", "r", colour)]}))
+    };
+    let nested = |inner: Option<&Value>, outer: Option<&Value>| {
+        let child = json!({"name": "child", "width": 96, "height": 64, "fps": 24, "media": [raw_media.clone()],
+            "clips": [clip("inner", "r", inner)]});
+        let mut o =
+            json!({"id": "outer", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 0.25, "in": 0});
+        if let Some(col) = outer {
+            o["color"] = col.clone();
+        }
+        project(json!({"name": "p", "width": 96, "height": 64, "fps": 24,
+            "media": [{"id": "n", "name": "child", "src": "", "type": "video", "duration": 0.25, "nestedSequence": "child",
+                       "nestedProject": child}], "clips": [o]}))
+    };
+    let mc = |colour: Option<&Value>| {
+        let mut c = clip("a", "mc", colour);
+        c["multicamAngle"] = json!(0);
+        project(json!({"name": "mc", "width": 96, "height": 64, "fps": 24,
+            "media": [raw_media.clone(), {"id": "mc", "name": "MC", "src": "", "type": "video", "duration": 0.25,
+                       "multicam": {"angles": [{"mediaId": "r"}], "audioMode": "camera1"}}],
+            "clips": [c]}))
+    };
+    let mut e = engine(&gpu);
+    // The red patch (top middle).
+    let red = |e: &mut Engine, p: &Project| {
+        let (w, px, notices) = render(e, &gpu, p, 2, Strictness::Export);
+        assert!(notices.iter().all(|n| !matches!(n.kind, NoticeKind::NotRenderedYet(_))), "{notices:?}");
+        at(&px, w, 48, 16)
+    };
+    let plain = red(&mut e, &flat(None));
+    assert!(plain[0] > plain[1] + 0.2, "the red patch is red: {plain:?}");
+    for (what, p) in [
+        ("flat", flat(Some(&grey))),
+        ("inside a nest", nested(Some(&grey), None)),
+        ("on the nest clip", nested(None, Some(&grey))),
+        ("multicam angle", mc(Some(&grey))),
+    ] {
+        let c = red(&mut e, &p);
+        assert!((c[0] - c[1]).abs() < 0.01 && (c[1] - c[2]).abs() < 0.01, "{what}: graded after the develop: {c:?}");
+    }
+    // The programme decision with RAW sources (ungraded: an HDR master refuses grades on
+    // SDR clips, which is the colour slice's rule, not RAW's).
+    use splice_engine::export::ColorSpace;
+    let export = |space: ColorSpace, codec: &str| {
+        let mut o = splice_engine::ExportOptions::new(splice_engine::encode::VideoCodec::parse(codec).unwrap());
+        o.color_space = space;
+        splice_engine::export(&mut engine(&gpu), &gpu, &nested(None, None), &d.join(format!("{space:?}.mov")), o)
+    };
+    let tags = |space: ColorSpace| {
+        let out = std::process::Command::new(splice_testmedia::ffprobe_program())
+            .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_transfer", "-of", "csv=p=0"])
+            .arg(d.join(format!("{space:?}.mov")))
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    export(ColorSpace::Source, "prores_hq").expect("a RAW source exports as Rec. 709");
+    assert_eq!(tags(ColorSpace::Source), "bt709");
+    export(ColorSpace::Pq, "prores_4444").expect("a PQ master conforms SDR RAW");
+    assert_eq!(tags(ColorSpace::Pq), "smpte2084");
+    let hlg = export(ColorSpace::Hlg, "prores_4444").expect_err("an HLG master takes HLG sources only");
+    assert!(hlg.to_string().contains("HLG"), "{hlg}");
     let _ = std::fs::remove_dir_all(&d);
 }

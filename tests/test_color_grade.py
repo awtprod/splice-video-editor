@@ -13,7 +13,8 @@ sys.path.insert(0, str(ROOT))
 import premiere  # noqa: E402
 from color_grade import tables, validate_grade  # noqa: E402
 from interchange.cut import build_cut  # noqa: E402
-from render_movie import REC709, _picture_grade, render_to_file  # noqa: E402
+from render_movie import REC709, _picture_grade  # noqa: E402
+from renderer_under_test import render_to_file  # noqa: E402
 
 
 def _ffmpeg(*arguments):

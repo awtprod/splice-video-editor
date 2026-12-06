@@ -19,6 +19,7 @@ use std::fmt::Write as _;
 
 use splice_media::{AlphaMode, Family, Matrix, Primaries, Range, Transfer};
 
+use crate::colour::{BlendMode, ColourCache, LayerColour, ToneMap};
 use crate::convert::Linearize;
 use crate::upload::GpuFrame;
 use crate::{Error, Gpu, Result};
@@ -217,6 +218,15 @@ pub struct Layer<'a> {
     /// Keeps only one side of a straight edge (wipes).
     pub edge: Option<EdgeMask>,
     pub blend: Blend,
+    /// The layer's colour nodes (grade, LUTs), run on the working signal.
+    pub colour: Option<LayerColour>,
+    /// How the layer combines with what is below (in the blend space).
+    pub mode: BlendMode,
+    /// A picture file whose transfer the file does not tag (PNG, TIFF, JPEG), read as the
+    /// reference and most editors read pictures: on an SDR timeline its code values are the
+    /// working signal; in an HDR program it is sRGB light with 203 cd/m² as white
+    /// (`render_movie._hdr_still_filter`). A tagged transfer is read as tagged.
+    pub graphic: bool,
 }
 
 impl<'a> Layer<'a> {
@@ -230,6 +240,9 @@ impl<'a> Layer<'a> {
             gain: 1.0,
             edge: None,
             blend: Blend::Over,
+            colour: None,
+            mode: BlendMode::Normal,
+            graphic: false,
         }
     }
 }
@@ -250,6 +263,22 @@ pub struct ComposeSettings {
     pub target_primaries: Primaries,
     /// Where layers blend: linear light (default) or the gamma-encoded signal.
     pub blend_space: BlendSpace,
+    /// PQ and HLG layers are tone mapped to SDR (an SDR timeline), as the reference does; `None`
+    /// passes their light through (HDR output, and the player).
+    pub tone_map: Option<ToneMap>,
+    /// The curve of the working signal: SDR (the BT.709 family, as [`Linearize`] says), or an
+    /// HDR program's PQ or HLG (every layer is brought into it with 203 cd/m² as reference
+    /// white, and blends on it). HDR programs need [`BlendSpace::Signal`].
+    pub signal: SignalCurve,
+}
+
+/// The working signal's curve (see [`ComposeSettings::signal`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SignalCurve {
+    #[default]
+    Sdr,
+    Pq,
+    Hlg,
 }
 
 /// Where the compositor does what, in one place:
@@ -260,7 +289,8 @@ pub struct ComposeSettings {
 ///   primaries** (`ComposeSettings::target_primaries`, BT.709 by default): each layer is
 ///   linearised with its own transfer function and converted from its own primaries with a
 ///   3×3 matrix (Bradford-adapted when the white points differ).
-/// * Grading, LUTs and HDR tone mapping are not done here yet.
+/// * **Colour** (tone mapping of HDR sources on SDR timelines, input LUT, grade, look LUT) runs on
+///   the **working signal** between reading and blending: see [`crate::colour`].
 pub const WORKING_SPACE: &str =
     "scaling: source signal domain, premultiplied; blending: linear light in the target's primaries";
 
@@ -274,6 +304,8 @@ impl Default for ComposeSettings {
             output: OutputMode::Linear,
             target_primaries: Primaries::Bt709,
             blend_space: BlendSpace::Linear,
+            tone_map: None,
+            signal: SignalCurve::Sdr,
         }
     }
 }
@@ -315,6 +347,16 @@ pub(crate) struct ShaderKey {
     output: OutputMode,
     blend: Blend,
     blend_space: BlendSpace,
+    /// The layer has a colour chain.
+    colour: bool,
+    /// PQ/HLG tone mapped to SDR.
+    tone_map: bool,
+    mode: BlendMode,
+    signal: SignalCurve,
+    /// See [`Layer::graphic`].
+    graphic: bool,
+    /// The layer's primaries are the target's (tagged).
+    target_primaries: bool,
     /// Blending on the signal, a BT.709-curve layer already in the target's primaries: linearising
     /// and encoding again is the identity, so the layer's R'G'B' is used as it is (exactly, not
     /// through two `pow`s, so a picture drawn twice, as a nested sequence is, lands on the same
@@ -323,7 +365,18 @@ pub(crate) struct ShaderKey {
 }
 
 impl ShaderKey {
-    fn of(frame: &GpuFrame, transform: &Affine, settings: &ComposeSettings, blend: Blend) -> Result<ShaderKey> {
+    /// Takes the working-signal path (colour, tone map or a blend mode).
+    fn working(&self) -> bool {
+        self.output == OutputMode::Linear
+            && (self.colour
+                || self.tone_map
+                || self.mode != BlendMode::Normal
+                || self.signal != SignalCurve::Sdr
+                || self.graphic)
+    }
+
+    fn of(layer: &Layer<'_>, settings: &ComposeSettings) -> Result<ShaderKey> {
+        let (frame, transform, blend) = (layer.frame, &layer.transform, layer.blend);
         let layout = &frame.layout;
         let color = &frame.color;
         // Y'CbCr-layout samples tagged with the identity matrix (H.273 0, "GBR") are R'G'B'
@@ -392,7 +445,16 @@ impl ShaderKey {
             output: settings.output,
             blend,
             blend_space: settings.blend_space,
+            colour: layer.colour.as_ref().is_some_and(|c| !c.chain.is_identity()),
+            tone_map: settings.signal == SignalCurve::Sdr
+                && settings.tone_map.is_some()
+                && matches!(color.transfer, Transfer::Pq | Transfer::Hlg),
+            mode: layer.mode,
+            signal: settings.signal,
+            graphic: layer.graphic && !matches!(color.transfer, Transfer::Pq | Transfer::Hlg),
+            target_primaries: !color.guessed.primaries && color.primaries == settings.target_primaries,
             passthrough: settings.blend_space == BlendSpace::Signal
+                && settings.signal == SignalCurve::Sdr
                 && settings.output == OutputMode::Linear
                 && color.transfer == Transfer::Bt709
                 && (color.guessed.primaries || color.primaries == settings.target_primaries),
@@ -431,6 +493,11 @@ struct LayerParams {
     edge: [f32; 4],
     /// Soft crop: feather (0: none), display aspect of the picture.
     soft: [f32; 4],
+    /// Tone map: reference white, Möbius parameter, peak; the colour chain's keyframe mix.
+    tm: [f32; 4],
+    /// HDR programs: rows of BT.709 → the target's primaries (a graded HDR layer is graded in
+    /// BT.709 linear light, as the reference grades it; `prim` then goes to BT.709).
+    prim2: [[f32; 4]; 3],
 }
 
 const PARAM_STRIDE: u64 = 512;
@@ -469,6 +536,16 @@ fn params(layer: &Layer<'_>, out_w: u32, out_h: u32, settings: &ComposeSettings)
         let par = frame.sample_aspect_ratio.map_or(1.0, |r| r.to_f64()).clamp(0.01, 100.0);
         p.soft = [layer.crop_feather, (w * par / h) as f32, 0.0, 0.0];
     }
+    let hdr_graded =
+        settings.signal != SignalCurve::Sdr && layer.colour.as_ref().is_some_and(|c| !c.chain.is_identity());
+    let m2 = if hdr_graded {
+        Primaries::Bt709.conversion_to(settings.target_primaries)
+    } else {
+        Primaries::Bt709.conversion_to(Primaries::Bt709)
+    };
+    p.prim2 = m2.map(|r| [r[0] as f32, r[1] as f32, r[2] as f32, 0.0]);
+    let tm = settings.tone_map.unwrap_or_default();
+    p.tm = [tm.ref_white, tm.param, tm.peak, layer.colour.as_ref().map_or(0.0, |c| c.mix.clamp(0.0, 1.0))];
     for (i, (pl, tex)) in layout.planes.iter().zip(&frame.planes).enumerate().take(4) {
         let pw = frame.width.div_ceil(1 << pl.log2_w) as f32;
         let ph = frame.height.div_ceil(1 << pl.log2_h) as f32;
@@ -519,9 +596,18 @@ fn params(layer: &Layer<'_>, out_w: u32, out_h: u32, settings: &ComposeSettings)
     // Primaries the stream does not tag are not converted: a guess (BT.601 for SD) is the
     // working space's own primaries, as in the reference and most editors; tagged primaries
     // (BT.2020, P3, a tagged BT.601 source) are converted.
-    let source_primaries = if color.guessed.primaries { settings.target_primaries } else { color.primaries };
+    // In an HDR program a guess is BT.709, the SDR material it conforms (the reference's).
+    let source_primaries = match (color.guessed.primaries, settings.signal) {
+        (true, SignalCurve::Sdr) => settings.target_primaries,
+        (true, _) => Primaries::Bt709,
+        (false, _) => color.primaries,
+    };
     let m = source_primaries.conversion_to(settings.target_primaries);
     p.prim = m.map(|r| [r[0] as f32, r[1] as f32, r[2] as f32, 0.0]);
+    if hdr_graded {
+        // Graded in BT.709 linear light (`prim2` goes on to the target's primaries).
+        p.prim = source_primaries.conversion_to(Primaries::Bt709).map(|r| [r[0] as f32, r[1] as f32, r[2] as f32, 0.0]);
+    }
     Ok(p)
 }
 
@@ -612,6 +698,8 @@ pub(crate) fn generate(key: &ShaderKey) -> String {
     gain: f32,
     edge: vec4<f32>,
     soft: vec4<f32>,
+    tm: vec4<f32>,
+    prim2: array<vec4<f32>, 3>,
 }
 @group(0) @binding(0) var p0: texture_2d<u32>;
 @group(0) @binding(1) var p1: texture_2d<u32>;
@@ -642,6 +730,43 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
             } else {
                 "fn encode(l: f32) -> f32 { let a = abs(l); if (a < 0.018) { return l * 4.5; } return sgn(l) * (1.099 * pow(a, 0.45) - 0.099); }\n"
             });
+        }
+        if key.working() && key.signal != SignalCurve::Sdr {
+            s.push_str(HDR_SIGNAL_FNS);
+            s.push_str(match key.signal {
+                SignalCurve::Pq => "fn encode_w(l: f32) -> f32 { return pq_oetf(l * l_tm_x() / 10000.0); }\n",
+                _ => {
+                    "fn encode_w(l: f32) -> f32 { return hlg_oetf(pow(max(l, 0.0) * l_tm_x() / 1000.0, 1.0 / 1.2)); }\n"
+                }
+            });
+            // SDR material into HLG: BT.2100's inverse OOTF on luminance (the reference's
+            // graphics conversion, `render_movie._hdr_still_filter`).
+            s.push_str(
+                "fn encode_hlg_sdr(lin: vec3<f32>) -> vec3<f32> {\n    let d = max(lin, vec3<f32>(0.0)) * (l_tm_x() / 1000.0);\n    let y = max(1e-6, dot(vec3<f32>(0.2627, 0.6780, 0.0593), d));\n    let sc = d * pow(y, -1.0 / 6.0);\n    return vec3<f32>(hlg_oetf(sc.r), hlg_oetf(sc.g), hlg_oetf(sc.b));\n}\n",
+            );
+            s.push_str(&crate::colour::chain_wgsl());
+            s.push_str(TONE_MAP_FNS);
+            if key.mode != BlendMode::Normal {
+                s.push_str("@group(3) @binding(0) var backdrop: texture_2d<f32>;\n");
+                s.push_str(&crate::colour::blend_wgsl(key.mode));
+            }
+        } else if key.working() {
+            // The working signal's curve (the one signal blending uses) both ways.
+            s.push_str(if key.display {
+                "fn encode_w(l: f32) -> f32 { return sgn(l) * pow(abs(l), 1.0 / 2.4); }\nfn decode_w(e: f32) -> f32 { return sgn(e) * pow(abs(e), 2.4); }\n"
+            } else {
+                "fn encode_w(l: f32) -> f32 { let a = abs(l); if (a < 0.018) { return l * 4.5; } return sgn(l) * (1.099 * pow(a, 0.45) - 0.099); }\nfn decode_w(e: f32) -> f32 { return sgn(e) * bt709_inverse_oetf(abs(e)); }\n"
+            });
+            if key.colour || key.tone_map {
+                s.push_str(&crate::colour::chain_wgsl());
+            }
+            if key.tone_map {
+                s.push_str(TONE_MAP_FNS);
+            }
+            if key.mode != BlendMode::Normal {
+                s.push_str("@group(3) @binding(0) var backdrop: texture_2d<f32>;\n");
+                s.push_str(&crate::colour::blend_wgsl(key.mode));
+            }
         }
     }
     s.push_str(
@@ -836,6 +961,10 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     } else {
         s.push_str("    let alpha = cov;\n");
     }
+    if key.working() {
+        working_body(&mut s, key);
+        return s;
+    }
     s.push_str("    rgb = rgb * l.gain;\n");
     if key.premultiplied {
         s.push_str("    if (alpha > 0.0) { rgb = rgb / alpha; }\n");
@@ -873,10 +1002,221 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     s
 }
 
+/// The HDR working signals' curves (light with reference white at 1.0 in, code values out).
+const HDR_SIGNAL_FNS: &str = r#"
+fn l_tm_x() -> f32 { return l.tm.x; }
+fn pq_oetf(y: f32) -> f32 {
+    let m1 = 2610.0 / 16384.0;
+    let m2 = 2523.0 / 4096.0 * 128.0;
+    let c1 = 3424.0 / 4096.0;
+    let c2 = 2413.0 / 4096.0 * 32.0;
+    let c3 = 2392.0 / 4096.0 * 32.0;
+    let p = pow(clamp(y, 0.0, 1.0), m1);
+    return pow((c1 + c2 * p) / (1.0 + c3 * p), m2);
+}
+fn hlg_oetf(e: f32) -> f32 {
+    let a = 0.17883277;
+    let b = 1.0 - 4.0 * a;
+    let c = 0.5 - a * log(4.0 * a);
+    if (e <= 1.0 / 12.0) { return sqrt(3.0 * max(e, 0.0)); }
+    return a * log(12.0 * e - b) + c;
+}
+"#;
+
+/// HDR to SDR as the reference converts it (see [`ToneMap`]).
+const TONE_MAP_FNS: &str = r#"
+fn hdr_linear(e: vec3<f32>) -> vec3<f32> {
+    if (HDR_IS_PQ) {
+        return vec3<f32>(pq_eotf(e.r), pq_eotf(e.g), pq_eotf(e.b)) / l.tm.x;
+    }
+    // HLG, display-referred as zimg reads it: the BT.2100 OOTF at 1000 cd/m^2 (gamma 1.2).
+    let sc = vec3<f32>(hlg_inverse_oetf(max(e.r, 0.0)), hlg_inverse_oetf(max(e.g, 0.0)), hlg_inverse_oetf(max(e.b, 0.0)));
+    return pow(sc, vec3<f32>(1.2)) * (1000.0 / l.tm.x);
+}
+fn mobius(lin: vec3<f32>) -> vec3<f32> {
+    let j = l.tm.y;
+    let peak = l.tm.z;
+    let sig = max(max(max(lin.r, lin.g), lin.b), 1e-6);
+    if (sig <= j) { return lin; }
+    let a = -j * j * (peak - 1.0) / (j * j - 2.0 * j + peak);
+    let b = (j * j - 2.0 * j * peak + peak) / max(peak - 1.0, 1e-6);
+    let mapped = (b * b + 2.0 * b * j + j * j) / (b - a) * (sig + a) / (sig + b);
+    return lin * (mapped / sig);
+}
+"#;
+
+/// The fragment's end on the working-signal path: into the working signal (tone mapping HDR
+/// sources on SDR timelines), the colour chain, the dip gain, out to the blend space, blended.
+fn working_body(s: &mut String, key: &ShaderKey) {
+    if key.premultiplied {
+        s.push_str("    if (alpha > 0.0) { rgb = rgb / alpha; }\n");
+    }
+    if key.signal != SignalCurve::Sdr {
+        // An HDR program: light with reference white (203 cd/m²) at 1.0. HDR sources as zimg
+        // reads them; SDR sources as BT.1886 display light (the reference's conform).
+        let hdr_source = matches!(key.transfer, Transfer::Pq | Transfer::Hlg);
+        *s = s.replace("HDR_IS_PQ", if key.transfer == Transfer::Pq { "true" } else { "false" });
+        if hdr_source {
+            s.push_str("    var lin = hdr_linear(rgb);\n");
+        } else if key.graphic || key.transfer == Transfer::Srgb {
+            // Pictures: sRGB light (zimg's reading of the reference's still graphics).
+            s.push_str("    var lin = vec3<f32>(sgn(rgb.r) * srgb_eotf(abs(rgb.r)), sgn(rgb.g) * srgb_eotf(abs(rgb.g)), sgn(rgb.b) * srgb_eotf(abs(rgb.b)));\n");
+        } else if matches!(key.transfer, Transfer::Bt709 | Transfer::Smpte240m) {
+            // SDR video: BT.1886 display light (zimg, display-referred).
+            s.push_str("    var lin = sign(rgb) * pow(abs(rgb), vec3<f32>(2.4));\n");
+        } else {
+            s.push_str("    var lin = vec3<f32>(linearize(rgb.r), linearize(rgb.g), linearize(rgb.b));\n");
+        }
+        s.push_str("    lin = vec3<f32>(dot(l.prim[0].xyz, lin), dot(l.prim[1].xyz, lin), dot(l.prim[2].xyz, lin));\n");
+        if key.colour {
+            // The reference's HDR-master grade: static primaries in linear light, a LUT on the
+            // BT.1886-encoded light with its headroom kept (no clamp), in BT.709 primaries.
+            s.push_str(
+                r#"    lin = hdr_primaries(lin);
+    if (hflag(1024u)) {
+        let e = pow(max(lin, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4));
+        lin = pow(max(colour_chain(e, 0.0), vec3<f32>(0.0)), vec3<f32>(2.4));
+    }
+    lin = vec3<f32>(dot(l.prim2[0].xyz, lin), dot(l.prim2[1].xyz, lin), dot(l.prim2[2].xyz, lin));
+"#,
+            );
+        }
+        let same_curve =
+            matches!((key.signal, key.transfer), (SignalCurve::Hlg, Transfer::Hlg) | (SignalCurve::Pq, Transfer::Pq));
+        if key.signal == SignalCurve::Hlg && !hdr_source {
+            s.push_str("    var w = encode_hlg_sdr(lin);\n");
+        } else if same_curve && !key.colour && (key.signal == SignalCurve::Hlg || key.target_primaries) {
+            // HLG into HLG, PQ in the programme's primaries into PQ (a nested sequence's frame):
+            // the code values as they are.
+            s.push_str("    var w = rgb;\n");
+        } else {
+            s.push_str("    var w = vec3<f32>(encode_w(lin.r), encode_w(lin.g), encode_w(lin.b));\n");
+        }
+        s.push_str("    w = w * l.gain;\n    let out = w;\n");
+        blend_out(s, key);
+        return;
+    }
+    if key.tone_map {
+        let pq = if key.transfer == Transfer::Pq { "true" } else { "false" };
+        let body = r#"    var lin = hdr_linear(rgb);
+    lin = vec3<f32>(dot(l.prim[0].xyz, lin), dot(l.prim[1].xyz, lin), dot(l.prim[2].xyz, lin));
+    lin = mobius(hdr_primaries(lin));
+    var w = pow(max(lin, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.4));
+"#;
+        *s = s.replace("HDR_IS_PQ", pq);
+        s.push_str(body);
+    } else if key.graphic || key.passthrough {
+        // An untagged picture on an SDR timeline, or a BT.709-curve layer in the target's
+        // primaries blended on the signal: its code values are the working signal, exactly
+        // (a nested sequence's picture, drawn again, lands on the same values).
+        s.push_str("    var w = rgb;\n");
+    } else {
+        s.push_str("    var lin = vec3<f32>(linearize(rgb.r), linearize(rgb.g), linearize(rgb.b));\n");
+        if key.transfer == Transfer::Hlg && key.display {
+            s.push_str(
+                r#"    let gamma = 1.2 + 0.42 * log(l.hlg_lw / 1000.0) / log(10.0);
+    let ys = dot(vec3<f32>(0.2627, 0.6780, 0.0593), lin);
+    lin = lin * (l.hlg_lw * pow(max(ys, 1e-12), gamma - 1.0) / l.ref_white);
+"#,
+            );
+        }
+        s.push_str(
+            "    lin = vec3<f32>(dot(l.prim[0].xyz, lin), dot(l.prim[1].xyz, lin), dot(l.prim[2].xyz, lin));\n    var w = vec3<f32>(encode_w(lin.r), encode_w(lin.g), encode_w(lin.b));\n",
+        );
+    }
+    if key.colour {
+        s.push_str("    w = colour_chain(w, l.tm.w);\n");
+    }
+    s.push_str("    w = w * l.gain;\n");
+    if key.blend_space == BlendSpace::Signal {
+        s.push_str("    let out = w;\n");
+    } else {
+        s.push_str("    let out = vec3<f32>(decode_w(w.r), decode_w(w.g), decode_w(w.b));\n");
+    }
+    blend_out(s, key);
+}
+
+/// The end of the working path: a blend mode against the backdrop, or over / replace.
+fn blend_out(s: &mut String, key: &ShaderKey) {
+    if key.mode != BlendMode::Normal {
+        // W3C compositing with a blend function, premultiplied backdrop.
+        s.push_str(
+            r#"    let as_ = alpha * l.opacity;
+    let bd = textureLoad(backdrop, vec2<i32>(pos.xy), 0);
+    let ab = bd.a;
+    let cb = select(vec3<f32>(0.0), bd.rgb / ab, ab > 0.0);
+    let mixed = (1.0 - ab) * out + ab * blend_mode(cb, out);
+    return vec4<f32>(as_ * mixed + (1.0 - as_) * bd.rgb, as_ + ab * (1.0 - as_));
+}
+"#,
+        );
+        return;
+    }
+    match key.blend {
+        Blend::Over => s.push_str("    let a = alpha * l.opacity;\n    return vec4<f32>(out * a, a);\n}\n"),
+        Blend::Replace => s.push_str("    return vec4<f32>(out, alpha * l.opacity);\n}\n"),
+    }
+}
+
+/// The adjustment pass: the backdrop's straight colour into the working signal, the chain, back,
+/// mixed by the opacity, premultiplied again.
+fn adjust_shader(space: BlendSpace, display: bool) -> String {
+    let mut s = String::from(TRANSFER_FNS);
+    s.push_str(if display {
+        "fn encode_w(l: f32) -> f32 { return sgn(l) * pow(abs(l), 1.0 / 2.4); }\nfn decode_w(e: f32) -> f32 { return sgn(e) * pow(abs(e), 2.4); }\n"
+    } else {
+        "fn encode_w(l: f32) -> f32 { let a = abs(l); if (a < 0.018) { return l * 4.5; } return sgn(l) * (1.099 * pow(a, 0.45) - 0.099); }\nfn decode_w(e: f32) -> f32 { return sgn(e) * bt709_inverse_oetf(abs(e)); }\n"
+    });
+    s.push_str(&crate::colour::chain_wgsl());
+    let (to_w, from_w) = if space == BlendSpace::Signal {
+        ("straight", "g")
+    } else {
+        (
+            "vec3<f32>(encode_w(straight.r), encode_w(straight.g), encode_w(straight.b))",
+            "vec3<f32>(decode_w(g.r), decode_w(g.g), decode_w(g.b))",
+        )
+    };
+    let _ = write!(
+        s,
+        r#"
+struct A {{ v: vec4<f32> }}
+@group(1) @binding(0) var<uniform> adj: A;
+@group(3) @binding(0) var backdrop: texture_2d<f32>;
+@vertex
+fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}}
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{
+    let bd = textureLoad(backdrop, vec2<i32>(pos.xy), 0);
+    if (bd.a <= 0.0) {{ return bd; }}
+    let straight = bd.rgb / bd.a;
+    let g = colour_chain({to_w}, adj.v.y);
+    let out = {from_w};
+    return vec4<f32>((straight + (out - straight) * adj.v.x) * bd.a, bd.a);
+}}
+"#
+    );
+    s
+}
+
 /// Draws layers into a 16-bit float target. Pipelines are generated per pixel layout and kept.
 pub struct Compositor {
     pipelines: HashMap<ShaderKey, wgpu::RenderPipeline>,
     pipeline_layout: wgpu::PipelineLayout,
+    /// Groups 0–3: planes, parameters, colour tables, backdrop (working-signal pipelines).
+    full_layout: wgpu::PipelineLayout,
+    colour: ColourCache,
+    no_colour: wgpu::BindGroup,
+    backdrop_layout: wgpu::BindGroupLayout,
+    /// A copy of the target under a blend-mode layer, and its bind group.
+    backdrop: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    /// Adjustment passes by (blend space, display-referred).
+    adjust: HashMap<(BlendSpace, bool), wgpu::RenderPipeline>,
+    adjust_layout: wgpu::PipelineLayout,
+    adjust_uniform_layout: wgpu::BindGroupLayout,
+    empty_bind: wgpu::BindGroup,
     uniform_layout: wgpu::BindGroupLayout,
     uniform: wgpu::Buffer,
     uniform_bind: wgpu::BindGroup,
@@ -908,11 +1248,75 @@ impl Compositor {
             bind_group_layouts: &[Some(&gpu.frame_layout), Some(&uniform_layout)],
             immediate_size: 0,
         });
+        let colour = ColourCache::new(gpu);
+        let backdrop_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("backdrop"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let full_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("composite with colour"),
+            bind_group_layouts: &[
+                Some(&gpu.frame_layout),
+                Some(&uniform_layout),
+                Some(&colour.layout),
+                Some(&backdrop_layout),
+            ],
+            immediate_size: 0,
+        });
+        let no_colour = colour.empty(gpu);
+        let empty_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("empty"), entries: &[] });
+        let empty_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("empty"),
+            layout: &empty_layout,
+            entries: &[],
+        });
+        let adjust_uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("adjust params"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let adjust_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("adjust"),
+            bind_group_layouts: &[
+                Some(&empty_layout),
+                Some(&adjust_uniform_layout),
+                Some(&colour.layout),
+                Some(&backdrop_layout),
+            ],
+            immediate_size: 0,
+        });
         let capacity = 16;
         let (uniform, uniform_bind) = Self::uniforms(device, &uniform_layout, capacity);
         Compositor {
             pipelines: HashMap::new(),
             pipeline_layout,
+            full_layout,
+            colour,
+            no_colour,
+            backdrop_layout,
+            backdrop: None,
+            adjust: HashMap::new(),
+            adjust_layout,
+            adjust_uniform_layout,
+            empty_bind,
             uniform_layout,
             uniform,
             uniform_bind,
@@ -953,12 +1357,14 @@ impl Compositor {
                 source: wgpu::ShaderSource::Wgsl(source.into()),
             });
             let blend = match key.blend {
+                _ if key.working() && key.mode != BlendMode::Normal => None,
                 Blend::Over => Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
                 Blend::Replace => None,
             };
+            let layout = if key.working() { &self.full_layout } else { &self.pipeline_layout };
             let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("layer"),
-                layout: Some(&self.pipeline_layout),
+                layout: Some(layout),
                 vertex: wgpu::VertexState {
                     module: &module,
                     entry_point: Some("vs"),
@@ -1041,13 +1447,26 @@ impl Compositor {
         let scopes = crate::convert::Scopes::push(gpu);
         let result = (|| {
             let mut keys = Vec::with_capacity(layers.len());
+            let mut colour_binds: Vec<Option<wgpu::BindGroup>> = Vec::with_capacity(layers.len());
             self.staging.clear();
             for layer in layers {
-                keys.push(ShaderKey::of(layer.frame, &layer.transform, &settings, layer.blend)?);
+                let key = ShaderKey::of(layer, &settings)?;
+                colour_binds.push(match &layer.colour {
+                    Some(c) if key.colour => Some(self.colour.bind(gpu, &c.chain)?),
+                    _ => None,
+                });
+                keys.push(key);
                 let p = params(layer, w, h, &settings)?;
                 let at = self.staging.len();
                 self.staging.resize(at + PARAM_STRIDE as usize, 0);
                 self.staging[at..at + std::mem::size_of::<LayerParams>()].copy_from_slice(bytemuck::bytes_of(&p));
+            }
+            let blends = keys.iter().any(|k| k.working() && k.mode != BlendMode::Normal);
+            if blends {
+                if !target.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+                    return Err(Error::Unsupported("blend modes need a target that can be copied from".into()));
+                }
+                self.ensure_backdrop(gpu, w, h);
             }
             if layers.len() as u64 > self.capacity {
                 self.capacity = (layers.len() as u64).next_power_of_two();
@@ -1061,10 +1480,38 @@ impl Compositor {
             for key in &keys {
                 self.pipeline(gpu, key);
             }
+            if self.backdrop.is_none() && keys.iter().any(ShaderKey::working) {
+                self.ensure_backdrop(gpu, 1, 1);
+            }
             let view = target.create_view(&Default::default());
             let mut encoder =
                 gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("composite") });
-            {
+            // One pass per run of layers; a blend-mode layer starts a new run after the target
+            // so far is copied to the backdrop it reads.
+            let mut start = 0usize;
+            let mut first = true;
+            while start < layers.len() || first {
+                let mut end = start;
+                while end < layers.len() {
+                    let k = &keys[end];
+                    if end > start && k.working() && k.mode != BlendMode::Normal {
+                        break;
+                    }
+                    end += 1;
+                }
+                if start < layers.len() && keys[start].working() && keys[start].mode != BlendMode::Normal {
+                    if first && clear {
+                        // Nothing drawn yet: the backdrop is the background.
+                        self.clear_pass(&mut encoder, &view, settings.background);
+                    }
+                    let (bd, _) = self.backdrop.as_ref().expect("made above");
+                    encoder.copy_texture_to_texture(
+                        target.as_image_copy(),
+                        bd.as_image_copy(),
+                        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                    );
+                    first = false;
+                }
                 let [r, g, b, a] = settings.background;
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("composite"),
@@ -1073,7 +1520,7 @@ impl Compositor {
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: if clear {
+                            load: if clear && first {
                                 wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a })
                             } else {
                                 wgpu::LoadOp::Load
@@ -1086,12 +1533,20 @@ impl Compositor {
                     occlusion_query_set: None,
                     multiview_mask: None,
                 });
-                for (i, (layer, key)) in layers.iter().zip(&keys).enumerate() {
+                first = false;
+                for i in start..end {
+                    let (layer, key) = (&layers[i], &keys[i]);
                     pass.set_pipeline(&self.pipelines[key]);
                     pass.set_bind_group(0, &layer.frame.bind, &[]);
                     pass.set_bind_group(1, &self.uniform_bind, &[(i as u64 * PARAM_STRIDE) as u32]);
+                    if key.working() {
+                        pass.set_bind_group(2, colour_binds[i].as_ref().unwrap_or(&self.no_colour), &[]);
+                        pass.set_bind_group(3, &self.backdrop.as_ref().expect("made above").1, &[]);
+                    }
                     pass.draw(0..6, 0..1);
                 }
+                drop(pass);
+                start = end;
             }
             let submission = gpu.queue.submit([encoder.finish()]);
             for layer in layers {
@@ -1101,6 +1556,159 @@ impl Compositor {
         })();
         scopes.pop()?;
         result
+    }
+
+    fn clear_pass(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, background: [f64; 4]) {
+        let [r, g, b, a] = background;
+        let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("composite clear"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+    }
+
+    /// A backdrop texture of at least `w`×`h` (exactly that size: copies are whole-texture).
+    fn ensure_backdrop(&mut self, gpu: &Gpu, w: u32, h: u32) {
+        if self.backdrop.as_ref().is_some_and(|(t, _)| t.width() == w && t.height() == h) {
+            return;
+        }
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("backdrop"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TARGET_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("backdrop"),
+            layout: &self.backdrop_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&texture.create_view(&Default::default())),
+            }],
+        });
+        self.backdrop = Some((texture, bind));
+    }
+
+    /// Grades what `target` holds in place (an adjustment layer): the colour chain on the
+    /// composite's working signal, mixed in by `opacity`. `target` holds premultiplied signal or
+    /// linear light per [`ComposeSettings::blend_space`] and needs copy-source usage.
+    pub fn adjust(
+        &mut self,
+        gpu: &Gpu,
+        target: &wgpu::Texture,
+        colour: &LayerColour,
+        opacity: f32,
+    ) -> Result<wgpu::SubmissionIndex> {
+        if target.format() != TARGET_FORMAT || !target.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+            return Err(Error::Unsupported("an adjustment needs an Rgba16Float target that can be copied from".into()));
+        }
+        let (w, h) = (target.width(), target.height());
+        let settings = self.settings;
+        let key = (settings.blend_space, settings.linearize == Linearize::Display);
+        let scopes = crate::convert::Scopes::push(gpu);
+        let result = (|| {
+            let bind = self.colour.bind(gpu, &colour.chain)?;
+            self.ensure_backdrop(gpu, w, h);
+            if !self.adjust.contains_key(&key) {
+                let source = adjust_shader(key.0, key.1);
+                let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("adjust"),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                });
+                let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("adjust"),
+                    layout: Some(&self.adjust_layout),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: TARGET_FORMAT,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: Default::default(),
+                    }),
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                    cache: None,
+                });
+                self.adjust.insert(key, pipeline);
+            }
+            let uniform = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("adjust params"),
+                size: 16,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let v = [opacity.clamp(0.0, 1.0), colour.mix.clamp(0.0, 1.0), 0.0, 0.0];
+            gpu.queue.write_buffer(&uniform, 0, bytemuck::cast_slice(&v));
+            let ubind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("adjust params"),
+                layout: &self.adjust_uniform_layout,
+                entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }],
+            });
+            let mut encoder =
+                gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("adjust") });
+            let (bd, bd_bind) = self.backdrop.as_ref().expect("made above");
+            encoder.copy_texture_to_texture(
+                target.as_image_copy(),
+                bd.as_image_copy(),
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            {
+                let view = target.create_view(&Default::default());
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("adjust"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                pass.set_pipeline(&self.adjust[&key]);
+                pass.set_bind_group(0, &self.empty_bind, &[]);
+                pass.set_bind_group(1, &ubind, &[]);
+                pass.set_bind_group(2, &bind, &[]);
+                pass.set_bind_group(3, bd_bind, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            Ok(gpu.queue.submit([encoder.finish()]))
+        })();
+        scopes.pop()?;
+        result
+    }
+
+    /// Drops cached colour tables and LUTs (they are rebuilt on use).
+    pub fn release_colour(&mut self) {
+        self.colour.clear();
     }
 }
 

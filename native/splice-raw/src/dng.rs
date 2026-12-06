@@ -668,3 +668,53 @@ pub fn bayer_plane(data: &[u8], meta: &DngMeta) -> Result<Vec<u16>> {
     }
     Ok(plane)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file larger than the budget is refused by its size before it is read.
+    #[test]
+    fn a_file_past_the_limit_is_refused_by_its_size() {
+        let d = crate::fixtures::scratch_dir("bounded-size");
+        let p = d.join("big.dng");
+        std::fs::write(&p, vec![0u8; 5000]).unwrap();
+        assert_eq!(read_bounded(&p, 1000).unwrap(), Err(5000));
+        assert_eq!(read_bounded(&p, 5000).unwrap().unwrap().len(), 5000);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A file that grows while it is read (here a FIFO, whose size reads as 0, fed without end):
+    /// reading stops at the budget plus one byte.
+    #[cfg(unix)]
+    #[test]
+    fn a_growing_file_is_read_at_most_to_the_limit_plus_one() {
+        use std::io::Write;
+        let d = crate::fixtures::scratch_dir("bounded-fifo");
+        let p = d.join("growing.dng");
+        let c = std::ffi::CString::new(p.to_string_lossy().as_bytes()).unwrap();
+        // SAFETY: mkfifo(3) with a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let writer_path = p.clone();
+        let written = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let count = written.clone();
+        let writer = std::thread::spawn(move || {
+            let mut f = std::fs::OpenOptions::new().write(true).open(&writer_path).unwrap();
+            let chunk = [7u8; 4096];
+            // Up to 64 MiB, or until the reader stops reading.
+            for _ in 0..(64 << 20) / 4096 {
+                if f.write_all(&chunk).is_err() {
+                    break;
+                }
+                count.fetch_add(4096, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        let limit = 100_000u64;
+        let got = read_bounded(&p, limit).unwrap();
+        assert_eq!(got, Err(limit + 1), "stopped at the limit plus one byte");
+        // The reader is closed: the writer stops at a full pipe buffer, far below 64 MiB.
+        writer.join().unwrap();
+        assert!(written.load(std::sync::atomic::Ordering::Relaxed) < limit + (4 << 20));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

@@ -241,6 +241,12 @@ pub(crate) struct RawStreamProps {
     /// `AVFieldOrder`: 0 unknown, 1 progressive, 2 TT, 3 BB, 4 TB, 5 BT.
     pub field_order: i32,
     pub sample_aspect_ratio: (i32, i32),
+    /// The stream's colour tags (`AVColorSpace`, `AVColorRange`, `AVColorPrimaries`,
+    /// `AVColorTransferCharacteristic`): a container's `colr` atom or the codec header.
+    pub color_space: i32,
+    pub color_range: i32,
+    pub color_primaries: i32,
+    pub color_trc: i32,
 }
 
 pub(crate) fn stream_props(input: &ff::format::context::Input, stream: usize) -> RawStreamProps {
@@ -266,6 +272,10 @@ pub(crate) fn stream_props(input: &ff::format::context::Input, stream: usize) ->
             content_light: get(T::AV_PKT_DATA_CONTENT_LIGHT_LEVEL).and_then(|(d, n)| parse_content_light(d, n)),
             field_order: par.field_order as i32,
             sample_aspect_ratio: (sar.num, sar.den),
+            color_space: par.color_space as i32,
+            color_range: par.color_range as i32,
+            color_primaries: par.color_primaries as i32,
+            color_trc: par.color_trc as i32,
         }
     }
 }

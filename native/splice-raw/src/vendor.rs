@@ -986,44 +986,90 @@ struct ProcessTree {
 unsafe impl Send for ProcessTree {}
 
 impl ProcessTree {
-    /// Takes ownership of `child` and what it starts. On Windows a process the child starts
-    /// before it is assigned (its first microseconds) is not in the job; Splice's decoders do
-    /// not start helpers that early.
-    fn adopt(child: &std::process::Child) -> ProcessTree {
+    /// Takes ownership of `child` and what it starts. On Windows the child was created
+    /// suspended (see [`run`]): it is put in a new kill-on-close job object and only then
+    /// resumed, so nothing it starts can escape the job; any failure on the way kills it and
+    /// fails the decode.
+    fn adopt(child: &mut std::process::Child, label: &str) -> Result<ProcessTree> {
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE};
+            use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+            };
             use windows_sys::Win32::System::JobObjects::{
                 AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
                 JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
             };
-            // SAFETY: plain Win32 calls on a fresh job and the child's own process handle (valid
-            // while `child` lives); the limit structure is fully initialised and sized.
-            let job = unsafe {
-                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-                if !job.is_null() {
-                    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-                    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                    SetInformationJobObject(
-                        job,
-                        JobObjectExtendedLimitInformation,
-                        &info as *const _ as *const core::ffi::c_void,
-                        std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                    );
-                    AssignProcessToJobObject(job, child.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE);
-                }
-                job
+            use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+            let fail = |child: &mut std::process::Child, what: &str| {
+                // SAFETY: GetLastError has no preconditions.
+                let code = unsafe { GetLastError() };
+                let _ = child.kill();
+                let _ = child.wait();
+                Error::Decoder(format!("Could not contain {label} in a job object ({what} failed, error {code})"))
             };
-            ProcessTree { job }
+            // SAFETY: plain Win32 calls on a fresh job, the child's own process handle (valid
+            // while `child` lives) and thread handles we open and close here; every structure
+            // is zeroed and sized; every result is checked.
+            unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if job.is_null() {
+                    return Err(fail(child, "CreateJobObjectW"));
+                }
+                let tree = ProcessTree { job };
+                let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                if SetInformationJobObject(
+                    job,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const core::ffi::c_void,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                ) == 0
+                {
+                    return Err(fail(child, "SetInformationJobObject"));
+                }
+                if AssignProcessToJobObject(job, child.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE) == 0 {
+                    return Err(fail(child, "AssignProcessToJobObject"));
+                }
+                // Resume the (only) thread of the suspended process.
+                let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+                if snap == INVALID_HANDLE_VALUE {
+                    return Err(fail(child, "CreateToolhelp32Snapshot"));
+                }
+                let mut entry: THREADENTRY32 = std::mem::zeroed();
+                entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+                let mut resumed = 0;
+                let mut more = Thread32First(snap, &mut entry) != 0;
+                while more {
+                    if entry.th32OwnerProcessID == child.id() {
+                        let t = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                        if !t.is_null() {
+                            if ResumeThread(t) != u32::MAX {
+                                resumed += 1;
+                            }
+                            CloseHandle(t);
+                        }
+                    }
+                    more = Thread32Next(snap, &mut entry) != 0;
+                }
+                CloseHandle(snap);
+                if resumed == 0 {
+                    return Err(fail(child, "ResumeThread"));
+                }
+                Ok(tree)
+            }
         }
         #[cfg(unix)]
         {
-            ProcessTree { group: child.id() as i32 }
+            let _ = label;
+            Ok(ProcessTree { group: child.id() as i32 })
         }
         #[cfg(not(any(unix, windows)))]
         {
-            let _ = child;
-            ProcessTree {}
+            let _ = (child, label);
+            Ok(ProcessTree {})
         }
     }
 
@@ -1221,8 +1267,14 @@ fn run(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    #[cfg(windows)]
+    {
+        // Suspended until it is in its job object (`ProcessTree::adopt`).
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
+    }
     let mut child = cmd.spawn().map_err(|e| Error::Decoder(format!("Could not start {label}: {e}")))?;
-    let tree = ProcessTree::adopt(&child);
+    let tree = ProcessTree::adopt(&mut child, label)?;
     let stderr = child.stderr.take().map(|e| std::thread::spawn(move || drain_tail(e)));
     let deadline = Instant::now() + timeout;
     let mut frames = Vec::new();
@@ -1652,6 +1704,16 @@ mod tests {
         let d = argv(Tool::DcrawEmu, &Job { exe: "/usr/bin/dcraw_emu".into(), ..job.clone() }, Path::new("/s"));
         assert_eq!(&d[1..8], ["-6", "-T", "-W", "-w", "-b", "4.000000", "-o"]);
         assert_eq!(unapplied(Tool::DcrawEmu, &s, &["kelvin", "iso"]), ["kelvin"]);
+    }
+
+    /// The standard-error tail keeps exactly its cap, the last bytes, however much is written.
+    #[test]
+    fn standard_error_keeps_only_its_tail() {
+        let mut stream = std::io::repeat(b'x').take(3 << 20).chain(&b"licence expired"[..]);
+        let tail = drain_tail(&mut stream);
+        assert_eq!(tail.len(), STDERR_TAIL);
+        assert!(tail.ends_with(b"licence expired"));
+        assert!(tail[..STDERR_TAIL - 15].iter().all(|&b| b == b'x'));
     }
 
     #[test]

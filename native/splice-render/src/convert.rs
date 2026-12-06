@@ -171,6 +171,8 @@ impl Converter {
             // One frame on its own, read back as it is: no change of primaries.
             target_primaries: frame.color.primaries,
             blend_space: crate::BlendSpace::Linear,
+            tone_map: None,
+            signal: crate::SignalCurve::Sdr,
         };
         self.compositor.settings = base;
         let mut last = self.compositor.compose(gpu, &targets.linear, std::slice::from_ref(&layer))?;

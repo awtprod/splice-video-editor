@@ -23,6 +23,7 @@ ab_glyph = "0.2"
 [dev-dependencies]
 splice-testmedia.workspace = true
 half.workspace = true
+flate2 = "1"
 
 # The mock RAW decoder's process checks (tests/raw_vendor.rs).
 [target.'cfg(unix)'.dev-dependencies]

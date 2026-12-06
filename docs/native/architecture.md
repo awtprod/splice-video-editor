@@ -85,7 +85,7 @@ Recorded so that a test that differs from the reference app is read as intended,
 - **Reference app:** every untagged source is BT.601 unless `media.colorMatrix` overrides it (`color_grade.py:316` `source_matrix`, `color-grade.js:322`), whatever its size. It also maps sources tagged SMPTE 240M or FCC to BT.601; the native engine uses those matrices' own H.273 coefficients (240M: Kr 0.212, Kb 0.087; FCC: Kr 0.30, Kb 0.11).
 - **Size of the difference:** up to 232 10-bit codes on saturated patches of untagged HD material (validation of PR #32).
 - **Mechanism:** `VideoOptions::color` (`ColorOverride`) overrides matrix, range, primaries and transfer per source, replacing tag and guess alike (`ColorInfo::overridden` records it).
-- **Importing a reference-app project must keep its look:** for every source with no matrix tag and no `media.colorMatrix`, set the override to `Matrix::Bt601`; for every source with a `media.colorMatrix`, set that matrix; for sources tagged 240M or FCC, set `Matrix::Bt601`. New projects use the engine's defaults. Done (2026-12-06) in `splice_engine::reference::apply_reference_colour_rule`, which `splice convert` and every `splice` command opening a reference project run: an untagged Y'CbCr source without `colorMatrix` gets `colorMatrix: "bt601"`, a 240M- or FCC-tagged one gets `colorMatrixOverride: "bt601"` (which replaces the tag); explicit settings and other tags are kept. On untagged 720p (Y'CbCr 110/90/180) the reference exports 192/81/31 opaque and 94/39/16 at half opacity, and so does the engine now (it gave 201/88/27 and 100/44/12 before).
+- **Importing a reference-app project must keep its look:** R'G'B' movies whose stream tags no transfer get `colorTransfer: "bt709"` (phase 3a); for every source with no matrix tag and no `media.colorMatrix`, set the override to `Matrix::Bt601`; for every source with a `media.colorMatrix`, set that matrix; for sources tagged 240M or FCC, set `Matrix::Bt601`. New projects use the engine's defaults. Done (2026-12-06) in `splice_engine::reference::apply_reference_colour_rule`, which `splice convert` and every `splice` command opening a reference project run: an untagged Y'CbCr source without `colorMatrix` gets `colorMatrix: "bt601"`, a 240M- or FCC-tagged one gets `colorMatrixOverride: "bt601"` (which replaces the tag); explicit settings and other tags are kept. On untagged 720p (Y'CbCr 110/90/180) the reference exports 192/81/31 opaque and 94/39/16 at half opacity, and so does the engine now (it gave 201/88/27 and 100/44/12 before).
 - **Tests:** `splice-media` `color::tests` (the height rule at 576/719/720/1080 lines, tags beat guesses, the override, 240M/FCC coefficients), `tests/robustness.rs` `untagged_colour_follows_the_height_rule_and_the_override` (decoded FFV1 at 720×576, 1280×536, 1280×720), `splice-render/tests/siting_and_limits.rs` (240M and FCC converted on the GPU with their coefficients).
 
 ### FFmpeg for releases: Splice's own minimal LGPL v2.1 build (decided 2026-11-29)
@@ -122,6 +122,26 @@ Each is intended; the conformance list names the reference tests they affect.
 | Sound clips on positive tracks | rendered | refused on import (splice-model's track rule) |
 | H.264 / HEVC | x264 / x265 (GPL), CRF 20 / 22 by default | hardware encoders only (VAAPI, NVENC, AMF, Media Foundation); constant quality maps the reference's `crf`, with the same defaults when no bit rate is asked for |
 | Source colour interpretation | `media.colorMatrix` reads an untagged source (a tag wins); without one an untagged source is read as BT.601, and 240M/FCC tags as BT.601 | `media.colorMatrix` (and `colorRange`, `colorPrimaries`, `colorTransfer` when present) reads what the stream leaves untagged; a tag wins. A reference project gets the import rule above when it is opened or converted (`splice_engine::reference::apply_reference_colour_rule`), so it keeps the reference's look; a new native project uses the industry convention (BT.709 from 720 lines, BT.601 below) |
+
+### Phase 3a colour divergences (2026-12-06)
+
+Each is intended; the conformance list names the reference tests they affect.
+
+| Case | Reference | Native engine |
+|---|---|---|
+| Where the grade is computed | FFmpeg filters on float R'G'B' after its bicubic fit, with the tables `color_grade.py` writes | the same tables (4,096-entry 1D, 33³ hue vs saturation, the LUT itself) read in f32 in each layer's draw after its one bilinear resample; GPU against the CPU chain within 0.5 10-bit codes (`splice-engine/tests/colour.rs`), tables against the reference's within 2·10⁻⁶ (`colour_tables.rs`) |
+| Brightness, contrast, saturation, exposure, white balance without wheels or curves | `lutrgb` and `colorchannelmixer` on 8- or 10-bit R'G'B': each stage rounds to an integer | the grade's tables in float (the monitor's maths), no rounding between stages |
+| Grade keyframe easing | eased mix sampled at 201 knots into straight lines | the model's exact curve (as Phase 2's keyframes) |
+| A clip whose only colour setting is its media's `colorMatrix` | routed through the grade, so clamped to 0..1 | not clamped (super-whites kept); the import rule writes `colorMatrix` for every untagged reference source, and clamping them all would change pictures the reference leaves alone |
+| HLG to linear light | zimg: the OOTF per channel (γ 1.2 at 1,000 cd/m²) | the same, so tone-mapped and HDR-master HLG match the reference to the code; BT.2100's luminance OOTF would desaturate (189, 125, 60 became 182, 129, 72) |
+| SDR material in HDR | zimg, display-referred: BT.1886 (γ 2.4), 203 cd/m² white; into HLG through the luminance inverse OOTF (graphics) | the same |
+| Picture files (PNG, TIFF, JPEG) | their code values are the Rec. 709 signal on an SDR programme; sRGB light (203 cd/m² white) in an HDR master (`_hdr_still_filter`) | the same for a picture whose file tags no transfer, in every project (a 128 grey stays 128; grey 64 in a PQ master is 10-bit luma 327 against the reference's 329); a tagged transfer is read as tagged. Phase 3a's first round wrote a transfer override for every R'G'B' source of a reference project, which also rewrote tagged R'G'B' PQ video; that rule is gone |
+| R'G'B' movies with no transfer tag (QuickTime Animation, R'G'B' screen recordings) | their code values are the Rec. 709 signal, at any size | a reference project's R'G'B' movies get `colorTransfer: "bt709"` on import (`apply_reference_colour_rule`), applied only where the stream tags no transfer, and match (grey 128 at 640×480: 10-bit luma 504 in Rec. 709, 429 in PQ, as the reference). In a native project the engine's guess applies: sRGB below 720 lines (504 becomes 460) |
+| Blend modes over a transparent backdrop | the monitor's `b + (mixed − b)·α` (not normalised by the result's alpha) | W3C compositing with premultiplied alpha; identical over an opaque backdrop, which is what the reference's tests use |
+| Blend modes with `BlendSpace::Linear` | – | the formulas on linear light (an option; signal blending is the default) |
+| `colorMatrix` on an SDR clip in an HDR master | refused | refused when the source tags its matrix (where the setting is the user's); not when the import rule wrote it for an untagged source |
+| H.264 / HEVC stand-in (`SPLICE_NATIVE_H264=prores_hq`) | H.264 never carries HDR; HEVC does at Main 10, its default profile | the test adapter decides the programme for the requested format and profile (`requested_hdr_capable`, from the reference's own codec table) before ProRes is substituted: `source` becomes `rec709` for a format that cannot carry HDR, and an explicit PQ or HLG request for one (which the reference refuses) is not run (`NotImplementedError`); `tests/test_renderer_under_test.py` |
+| Colour tags only in the container | FFmpeg 8.0 gives frames the container's tags | FFmpeg 8.1's ProRes decoder tags frames from the frame header only, so `splice-media` fills each tag a frame leaves unspecified from the stream (`colr` atom, codec parameters) |
 
 ### Sound: what `splice-audio` does differently from the reference (2026-12-06)
 
@@ -337,11 +357,13 @@ Colour: where both draw the same thing, values match within the stated tolerance
 
 **Develop.** Per sample: black level per CFA position, white − black span, white balance × exposure gains (2^(EV + BaselineExposure) × ISO/800), clamp; demosaic; highlight recovery; the camera → working-gamut matrix (ColorMatrix1/2 interpolated in mireds by CalibrationIlluminant, AsShotNeutral or Kelvin/tint, Bradford to D65, rows normalised so neutral stays neutral); the output curve through the reference's 65,536-entry table. **Demosaic: Malvar-He-Cutler (2004) 5×5 gradient-corrected filters at full resolution, bilinear on the two-pixel border; one 2×2 superpixel per output pixel at half, quarter and eighth** — the reference's own algorithms, so "at least as good" is "the same". On the GPU it is two fragment passes at full resolution (linearise into `R32Float`, then the 13-tap filter, highlights, matrix and curve) and one below it, in 32-bit float, into `Rgba16Uint` tagged full-range BT.709 R'G'B' (what the reference's developer hands its encoder). The CPU port in `splice-raw` matches `raw_bayer.decode_dng_frame` within 1 16-bit code on four sensor layouts × eight settings families × three scales (`splice-raw/tests/dng.rs`, run against the Python reference); the GPU matches the CPU port within 2 codes (`splice-render/tests/debayer.rs`, tolerance 4).
 
+**Colour.** RAW develops before the colour chain: the developed frame is the clip's source, and its grade, LUTs and blend mode apply after it as for any source (flat, inside nests at either level, on multicam angles; `splice-engine/tests/raw.rs`). For the export's programme (`range_profiles`), a developed RAW source counts as tagged BT.709 SDR, as the reference counts the BT.709 intermediate it develops RAW into before choosing; a clip with no decoder counts as its attached proxy. So a `source` export of RAW is Rec. 709, a PQ master conforms it as SDR, and an HLG master refuses it.
+
 **Nests and multicam.** A nested sequence draws its child plan through the same RAW path, with the child clip's settings, and a RAW multicam angle is an ordinary clip of the angle's media after the expansion; the nest cache key includes every RAW layer's settings, its sequence fingerprint (re-checked for the frame shown) and the debayer scale, so a nest drawn for the monitor at half resolution is never reused by the export, and a changed setting or repaired frame inside a nest shows at once.
 
 **Sequences and caches.** Frame `n` of a sequence is at `n / rate` (FrameRate tag, else the media item's rate, else 24). Missing frame numbers hold the previous picture, so later frames keep their time against the sound, and every member's name, size and time is in the sequence's fingerprint — the two fixes of reference commit 00554de (on `fix/reference-sync-and-dng`, not yet on `dev`), which are this slice's conformance cases (`splice-raw` sequence tests, `splice-engine/tests/raw.rs`: a deleted frame holds, a repaired middle frame shows at once in the same engine). The developed frame's GPU cache key is the fingerprint, the settings and the debayer scale; each frame file is checked (one `stat`) before its cached picture is used, the folder before a source is reused.
 
-**Source identity.** A sequence's fingerprint starts with the folder's real path and covers each member's name, size, modification time and the file system's own identity of it (device, inode and change time on Unix; creation time and attributes on Windows); a vendor clip or ProRes RAW file is identified by its real path and the same stamp. Two cards' same-named `shot.dng` of the same size and time are two sources (`splice-engine/tests/raw.rs`), and a clip repaired in place — its time kept — reopens: every decoded and developed cache (Bayer planes, vendor frames, ProRes RAW pictures, GPU frames, nests) is keyed on that identity.
+**Source identity.** A sequence's fingerprint starts with the folder's real path and covers each member's name, size, modification time and the file system's own identity of it (device, inode and change time on Unix; volume serial number, 64-bit file index and change time on Windows, read from the open file); a vendor clip or ProRes RAW file is identified by its real path and the same stamp. Two cards' same-named `shot.dng` of the same size and time are two sources (`splice-engine/tests/raw.rs`), and a clip repaired in place — its time kept — reopens: every decoded and developed cache (Bayer planes, vendor frames, ProRes RAW pictures, GPU frames, nests) is keyed on that identity.
 
 **Untrusted files.** The reference's limits (256 MiB files read through one handle at most limit + 1 bytes, 16384-pixel sides, 64 Mpixel images and tiles, 1024 entries per IFD, 64 IFDs, each IFD read once — a next-IFD chain that loops ends there and the image already read is the frame, as in the reference — per-tag count caps, one million decoded values per file, strips ≤ rows, tiles ≤ the grid, every offset checked) and lossless JPEG streams bounded by their tile (a marker inside a scan is an error, never decoded as the zeros read past it). Truncations at every 37th byte and 800 seeded mutations of plain and lossless-JPEG DNGs, IFD loops, 100 000-pixel sides and million-value tags fail cleanly in `splice-raw/tests/dng.rs`; the reference's header-bomb, fuzz-repro and 1 028-mutation tests pass against `splice raw` (below).
 
@@ -353,7 +375,7 @@ Results (2026-12-06, lavapipe; logs in the evidence folder, `native/raw/conforma
 
 | Test | Why |
 |---|---|
-| `test_sequence_detection_preview_export_parity_and_frame_accuracy` | Preview (the reference's proxy) against native export: 2.72 codes on the clipped-red patch against a limit of 2. Cause found: FFmpeg's swscale converts 16-bit RGB to limited-range Y'CbCr with a gain of 65535/65280 (0.39 %): a grey of 26805/65535 becomes Y16 27117 where BT.709 gives 27027 (10-bit 424 for 422.3), with or without `accurate_rnd`. Every reference RAW picture passes through it (proxy and FFV1 intermediate alike: grey Y10 424, bright patch 831–832), the native export writes the exact codes (422, 827 for 827.6). By the conformance rule above (an FFmpeg quirk: the native engine does the correct thing and records it), not copied; the tolerance is kept |
+| `test_sequence_detection_preview_export_parity_and_frame_accuracy` | Preview (the reference's proxy) against native export: 2.72 codes on the clipped-red patch against a limit of 2. Two causes, measured on that patch. (1) About 1 code: FFmpeg's swscale converts 16-bit RGB to limited-range Y'CbCr with a gain of 65535/65280 (0.39 %; a grey of 26805/65535 becomes Y16 27117 where BT.709 gives 27027, with or without `accurate_rnd`), which every reference RAW picture passes through (the proxy writes the patch at Y8 208), plus the proxy's 8-bit rounding: converted exactly, the preview's red is 255.83 and the native export's (Y10 827) 254.82. (2) The rest: the test decodes both with FFmpeg's default 8-bit Y'CbCr → RGB conversion, which brings the 10-bit export down to 252 and the preview to 255 (3 codes on that pixel, 2.72 over the patch). Also, the native export's luma is 0.6 of a code below the exact value there (827 for 827.6), not explained yet. Not copied (an FFmpeg quirk, per the rule above); the tolerance is kept |
 | `test_export_decodes_only_the_frames_the_cut_reads_and_stays_frame_accurate`, `test_h264_raw_export_is_not_conformed_twice`, `test_subclip_of_raw_media_exports_from_its_original_with_its_raw_settings`, `test_raw_clip_inside_a_nested_sequence_exports_with_its_raw_settings`, `test_raw_multicam_angle_exports_with_its_raw_settings` | Spy on the reference's `decode_to_intermediate`, which the native export does not have (it develops each frame as it is drawn); the nested and multicam exports themselves now run natively (RAW inside nests and as angles is tested in `splice-engine/tests/raw.rs`) |
 | `test_dcraw_emu_develops_each_frame_of_a_compressed_dng_window` | Mocks the Python parser to call an uncompressed file compressed; the native parser reads the real file and develops it itself |
 | `test_free_space_is_checked_before_tiff_staging_and_intermediates` | Its first assertion expects the refusal for a full-resolution 16-bit intermediate, which the native export never writes, and the free space is mocked in Python (`shutil.disk_usage`), which the native process cannot see. The native check the reference makes where native does write — before staging a vendor tool's TIFFs, with the reference's wording and margin — is tested in `splice-raw/tests/vendor_process.rs` |
@@ -368,7 +390,7 @@ Results (2026-12-06, lavapipe; logs in the evidence folder, `native/raw/conforma
 | Sequence fingerprint | `dev`: count, first and last file; 00554de: every member | Every member (00554de) |
 | Linearisation table | Ignored for uncompressed DNG (FFmpeg applies it to lossless JPEG) | Applied to both |
 | Lossless-JPEG DNG | FFmpeg's TIFF decoder, plane scaled to 16 bits | Own decoder on the file's levels: within 14 16-bit codes (0.05 of an 8-bit code) of the reference's route; the reference's own route-vs-builtin test allows 257 |
-| A developed picture's Y'CbCr | swscale's 16-bit RGB conversion, 65535/65280 too bright (grey 422.3 written as 424 in 10 bits) in the proxy and the intermediate | The exact BT.709 codes |
+| A developed picture's Y'CbCr | swscale's 16-bit RGB conversion, 65535/65280 too bright (grey 422.3 written as 424 in 10 bits) in the proxy and the intermediate | BT.709 without that gain (grey 422; the clipped-red patch 827 for 827.6, 0.6 low, cause not found yet) |
 | Opcode lists (defective pixels, lens corrections) | Not applied | Not applied; reported in `splice raw probe` (`opcodeListsIgnored`) |
 | Preview | A proxy (H.264 4:2:0) developed at the debayer quality | The GPU develops the original at the debayer quality; no proxy |
 | Export | Develops the cut's window into a 16-bit FFV1 intermediate first, after a free-space check | Develops each frame as it is drawn (full resolution), no intermediate, no free-space check |
@@ -407,6 +429,76 @@ Sources: blackmagicdesign.com developer pages, red.com R3D SDK licence agreement
 
 No real camera file was run (none may be used in this public repository): CinemaDNG and lossless JPEG were tested on synthetic frames whose lossless JPEG FFmpeg's TIFF decoder reads identically; ProRes RAW on a Bayer `rawvideo` stand-in (NUT; Splice's minimal FFmpeg build has no NUT demuxer, so that engine test runs where FFmpeg has one); vendor tools on mock programs only, as the reference's. The Windows vendor-tool path (no process group) and Windows WARP results come from CI only.
 
+### Phase 3a conformance: colour (2026-12-06)
+
+Routed through `splice` the same way: `test_color_grade`, `test_effects_color_tags` and
+`test_h264_color_conform` now import `render_to_file` from `tests/renderer_under_test.py` (they
+imported the reference export directly), the adapter maps `colorSpace` to `--color-space` (it
+was ignored as tuning), refuses `hdr` (HDR10 metadata) with `NotImplementedError`, and fills two
+fields the editor always writes (a picture file's media `type: "video"` with `still`, where a
+test wrote `"image"`, which the editor's validator refuses; `src: ""` for a generator).
+
+The colour class (render tests whose point is a grade, LUT, HDR conversion, blend mode or
+adjustment layer, in the modules below): **37 tests, 18 pass natively** with independent
+expectations (review round 1, 2026-12-06). 17 are in `native/ci/conformance-picture.txt` (CI on Linux and Windows,
+software GPUs), 9 of them in parity mode (each native render also matched against the reference export: mean difference per frame
+at most 2 codes); the list has 58 entries in all, with `test_renderer_under_test` (the adapter's
+own decisions, no render). The 18th, `test_sdr_program_in_hevc_main10_has_no_hdr10_metadata`,
+checks HEVC Main 10 output and is not in CI, where ProRes stands in for HEVC: it passes against
+the real VAAPI HEVC encoder on the UHD 630. Of the CI entries, five ask for H.264 and run as
+ProRes on CI (`test_untagged_and_rec601_sources`, `test_graded_over_ungraded_untagged_stack`,
+`test_hdr_animated_primaries_in_rec709_export`, `test_ordinary_tv_and_pc_ranges_and_internal_key_stripping`,
+`test_hdr_mp4_tone_maps_and_sets_rec709_signaling`): their native H.264 output is verified only
+on the UHD 630 with VAAPI, where all five pass without the stand-in. Logs: the evidence folder,
+`native/colour/conf` (`ci-list-gpl81.log`: the CI list with CI's FFmpeg; `vaapi.log`).
+
+**FFmpeg 8.1 and parity.** CI makes fixtures and runs the reference export with FFmpeg 8.1.3.
+There the reference fails two of these tests' own expectations: every blend mode except normal
+(`test_every_blend_mode_matches_the_shared_formula`: screen 148.9 for the formula's 176.5) and
+a half-transparent still in an HDR master (446 for 318.5). With FFmpeg 8.0.1 the reference
+passes both. Both run plain in CI (their expectations, the shared blend formula and BT.2408
+codes, do not depend on the reference) and pass in parity with FFmpeg 8.0.
+
+| Module | Colour tests | Pass | Not yet, and why |
+|---|---:|---:|---|
+| test_color_grade (render) | 6 | 6 | |
+| test_h264_color_conform | 3 | 2 | `test_sdr_composite_stays_untagged_until_the_delivery_conform` inspects the reference's filter graph |
+| test_effects, test_effects_regressions | 4 | 2 | `test_crop_masks_and_a_masked_adjustment_clip` needs masks (effects slice); `test_grade_and_effects_keep_sixteen_bits` writes TIFF |
+| test_effects_color_tags | 4 | 0 | each has TIFF or PNG deliveries (image sequences not built); one needs masks. Their ProRes and H.264 subcases pass, except the masked ProRes and ProRes 4444 subcases of `test_a_graded_clips_crop_and_mask_still_cut_the_picture` (masks) |
+| test_delivery | 6 | 5 | `test_hdr_master_title_matches_graphics_reference_white_and_red`: white and red titles land on the reference's codes, but its red-pixel count reads 4:2:2 chroma at glyph edges, where the native output filter and the title rasteriser differ (Phase 2 divergences); 0 pixels reach the threshold |
+| test_delivery_hdr_timecode (HDR) | 8 | 3 | HDR10 metadata and light-level measurement (`report['lightLevels']`, mastering display): 3; burn-ins 1; AV1 1 |
+| test_color_signaling | 5 | 0 | SDR program colour spaces (a BT.601, BT.2020 or P3 source exported in its own colour space) and image sequences are not built; the HDR tone-map test also writes DPX, PNG and EXR |
+| test_disabled_render | 1 | 0 | its grade now renders; it fails on the disabled clip's sound (audio slice) |
+
+Parity is not used where ProRes stands in for H.264 and the reference's lossy encode alone moves
+a 64×36 frame by 2.4–2.6 codes (`test_hdr_animated_primaries_in_rec709_export`,
+`test_hdr_mp4_tone_maps_and_sets_rec709_signaling`). `test_ordinary_tv_and_pc_ranges_and_internal_key_stripping`
+only checks that the picture is bright enough, a weak check of range scaling.
+`tests/test_lut.py` runs the reference's own filter builders, not a renderer; the native LUT
+maths is covered by `splice-render` unit tests, `tests/colour.rs` (3D and 1D LUTs, custom
+domains, partial intensity, against the CPU chain) and the parity tests above.
+
+**Colour inside nested sequences and multicam clips** (merge with phase 3b). A nest's child
+layers go through the same colour chain as top-level layers (the child is drawn with its own
+clips: grades, grade keyframes, input and look LUTs, blend modes, adjustment layers); a multicam
+clip's grade reaches the program through its angle clips, which carry the clip's colour. Each
+layer's colour plan holds its own clip (angle clips are made by the planner and are not in the
+project). The nest cache key covers every colour parameter that changes the nest's pixels: the
+control values and keyframe mix at that frame, which controls are keyframed, each LUT's content
+digest (shape, domain, samples; LUTs are embedded in the project, so a re-imported `.cube`
+file with new samples changes the key), the intensity, the blend mode, adjustment layers, each
+source's colour reading, and the programme (an HDR master draws its nests in PQ or HLG; the nest
+frame is tagged so and passes through). Natively a graded, LUT'd, blended and adjusted sequence
+draws the same nested as flat within a 16-bit step (`tests/colour.rs`), also in a PQ master. The
+export's programme counts what nests and multicam clips draw, as the reference does: a multicam
+clip as its angles' media, a nest as its intermediate would be tagged (the programme its own
+contents get for the child frames it shows in the range, chosen recursively with the same
+colour space; Rec. 709 for an SDR child; a child that cannot be one programme refuses the
+export). So PQ inside a nest or as an angle stays a PQ master, HLG inside a nest an HLG master,
+and a PQ clip beside an SDR nest is refused under `source`. On
+the way: `Canvas::to_frame` rounds codes above black strictly up, so a graded white (exactly
+1.0) comes back as 1.0, not one half-float step below.
+
 ### Phase 3b: nested sequences and multicam, picture and sound (2026-12-06)
 
 What is built (details in `native/splice-engine/README.md`, "What it draws"):
@@ -439,7 +531,7 @@ Divergences and changes found on the way:
 
 - **No intermediate.** The reference renders each nest into a ProRes or H.264 file (FFV1 for deep deliveries) and decodes it again; the engine draws the child into a 16-bit frame, so a nest costs no generation loss. Natively a plainly cut nest draws exactly the values its clips draw flat (asserted to the 16-bit float in `tests/nest_multicam.rs`); the reference's own nest-versus-flat tests pass on both.
 - **Super-white and below-black survive a nest** (to −7 % and +109 %, the 16-bit limited scale) as they do drawn flat; the reference's intermediate keeps what its codec keeps.
-- **The nest cache** keys a drawn nest frame on its whole resolved plan: every layer, source time, transform and transition, nests inside, size and rate, blending, background, and for each source the file it resolves to with its whole media item. Two nests with the same ids for different files, or a relink that keeps the ids, draw their own files (review of the first revision: the key held ids only and served one child's frames for another's). A cached frame replays its draw-time notices (an offline file) on every frame that reuses it.
+- **The nest cache** keys a drawn nest frame on its whole resolved plan: every layer, source time, transform and transition, nests inside, size and rate, blending, background, and for each source the file it resolves to with its whole media item. Two nests with the same ids for different files, or a relink that keeps the ids, draw their own files (review of the first revision: the key held ids only and served one child's frames for another's). A cached frame replays its draw-time notices (an offline file) on every frame that reuses it. With colour (phase 3a) the plan also carries each layer's grade, keyframe mix, LUT content digests, blend mode and adjustment layers, and the key the programme (Rec. 709, PQ or HLG).
 - **A nest past its end holds its last frame**; the export refuses a clip reading more than 50 ms past the nest's length (its media duration or last clip, whichever is later), as for files.
 - **Refused on opening.** The model refuses a fifth level of nesting and a sequence inside itself when a project opens, even in a nest no enabled clip uses; the reference refuses only nests it renders. Same messages' meaning ("more than four levels", "Circular nested sequence reference"); the engine keeps its own checks with the reference's exact words for projects made in code.
 - **Retimed dips without a dip transition** (`pictureDip` alone, as cuts, trims, multicam windows and the Premiere importer leave them) were ignored by the phase 2 engine; they now apply, as in the reference.
@@ -475,6 +567,8 @@ Phase 3b status (2026-12-06): nested sequences, multicam clips (picture, sound, 
 Phase 2 status (2026-12-06): `splice-engine` (one render graph for the monitor and the export: cuts, track stacking, enable/disable, source In/Out, fit, scale, rotation, position, crop, opacity, keyframes, cross dissolves, dips, wipes, titles, constant speed, reverse, ramps and freezes, sequence size and rate), the export encoders in `splice-media` (ProRes, DNxHR, FFV1, hardware H.264/HEVC; MOV, MP4, MXF, MKV) and the `splice` command (`splice-cli`). Results, performance and what is not rendered yet: "Phase 2 conformance" above, `native/README.md` and `native/splice-engine/README.md`.
 
 Phase 3d status (2026-12-06): camera RAW (above, "Phase 3d").
+
+Phase 3a status (2026-12-06): colour in `splice-render` and `splice-engine`: the grade (every control, keyframes), input and look LUTs, adjustment layers, blend modes, HDR tone mapping, HDR masters (PQ, HLG; SDR conformed to PQ) and their refusals, GPU scopes for the app. Not built: SDR program colour spaces, HDR10 metadata, HDR on the monitor. Results: "Phase 3a conformance" above.
 
 Phases 0 to 4 are well defined because the tests say what is right. Phase 5 is the long one. Reaching what the reference app does today is months of work.
 

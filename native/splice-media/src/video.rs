@@ -797,13 +797,13 @@ impl VideoDecoder {
                 }
                 let n = self.number_frame(&f).map(|(n, _)| n).unwrap_or(0);
                 let color = ColorInfo::from_raw(
-                    RawColor {
-                        space: props.color_space,
-                        range: props.color_range,
-                        primaries: props.color_primaries,
-                        trc: props.color_trc,
-                        chroma_location: props.chroma_location,
-                    },
+                    self.raw_color(
+                        props.color_space,
+                        props.color_range,
+                        props.color_primaries,
+                        props.color_trc,
+                        props.chroma_location,
+                    ),
                     false,
                     false,
                     f.height(),
@@ -1109,13 +1109,13 @@ impl VideoDecoder {
     ) -> VideoFrame {
         let jpeg = decoded_format.starts_with("yuvj");
         let color = ColorInfo::from_raw(
-            RawColor {
-                space: props.color_space,
-                range: props.color_range,
-                primaries: props.color_primaries,
-                trc: props.color_trc,
-                chroma_location: props.chroma_location,
-            },
+            self.raw_color(
+                props.color_space,
+                props.color_range,
+                props.color_primaries,
+                props.color_trc,
+                props.chroma_location,
+            ),
             layout.family == Family::Rgb,
             jpeg,
             height,
@@ -1175,8 +1175,26 @@ impl VideoDecoder {
         }
     }
 
+    /// A frame's colour tags, with the stream's (a MOV `colr` atom, the codec parameters) for
+    /// each one the frame leaves unspecified: FFmpeg 8.1's ProRes decoder tags frames from the
+    /// frame header only, so a file retagged in its container (`-c copy` with `-color_trc`)
+    /// lost its tags where 8.0 kept them.
+    fn raw_color(&self, space: i32, range: i32, primaries: i32, trc: i32, chroma_location: i32) -> RawColor {
+        let s = &self.stream_props;
+        // AVCOL_SPC_UNSPECIFIED, AVCOL_PRI_UNSPECIFIED and AVCOL_TRC_UNSPECIFIED are 2; ranges
+        // and the reserved values 0 for primaries and transfer mean unknown too.
+        let pick = |frame: i32, stream: i32, unknown: &[i32]| if unknown.contains(&frame) { stream } else { frame };
+        RawColor {
+            space: pick(space, s.color_space, &[2]),
+            range: pick(range, s.color_range, &[0]),
+            primaries: pick(primaries, s.color_primaries, &[0, 2]),
+            trc: pick(trc, s.color_trc, &[0, 2]),
+            chroma_location,
+        }
+    }
+
     /// Converts a frame whose layout the GPU path cannot read into the nearest one it can,
-    /// without losing precision (16-bit planar).
+    /// without losing precision (planar, 8 or 16 bits).
     fn make_supported(
         &mut self,
         frame: ff::frame::Video,
@@ -1186,11 +1204,18 @@ impl VideoDecoder {
         let desc = ffi::pix_fmt_desc(format).ok_or(Error::Unsupported(format!("{format:?}")))?;
         let rgb = desc.flags & ffi::pixflag::RGB != 0;
         let alpha = desc.flags & ffi::pixflag::ALPHA != 0;
-        let target = match (rgb, alpha) {
-            (true, true) => P::RGBA64LE,
-            (true, false) => P::GBRP16LE,
-            (false, true) => P::YUVA444P16LE,
-            (false, false) => P::YUV444P16LE,
+        // 8-bit sources stay 8-bit (planar): swscale widens 8 bits to 16 by a shift, not by
+        // ×257, so 8-bit white would read as 65280 / 65535 (a PNG's 255 became 254).
+        let deep = desc.comp.iter().take(desc.nb_components as usize).any(|c| c.depth > 8);
+        let target = match (rgb, alpha, deep) {
+            (true, true, true) => P::RGBA64LE,
+            (true, false, true) => P::GBRP16LE,
+            (false, true, true) => P::YUVA444P16LE,
+            (false, false, true) => P::YUV444P16LE,
+            (true, true, false) => P::GBRAP,
+            (true, false, false) => P::GBRP,
+            (false, true, false) => P::YUVA444P,
+            (false, false, false) => P::YUV444P,
         };
         let (w, h) = (frame.width(), frame.height());
         let rebuild = !matches!(&self.scaler, Some((f, sw, sh, _)) if *f == format && *sw == w && *sh == h);

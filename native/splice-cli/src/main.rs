@@ -38,7 +38,7 @@ const USAGE: &str = "usage:
   splice validate <project> [--sequence ID]
   splice probe <media>
   splice render-frame <project> <out.png|out.exr|out.rgba16f> --at <time> [--size WxH]
-  splice export <project> <out> [--codec NAME] [--container mov|mp4|mxf|mkv] [--range START:END] [--bitrate BPS] [--quality CRF] [--alpha] [--no-timecode] [--no-audio] [--hw-device PATH]
+  splice export <project> <out> [--codec NAME] [--container mov|mp4|mxf|mkv] [--range START:END] [--bitrate BPS] [--quality CRF] [--alpha] [--no-timecode] [--no-audio] [--hw-device PATH] [--color-space source|rec709|pq|hlg]
   splice convert <reference.splice.json> <out.json>
   splice plan <project> --at <time>
   splice codecs
@@ -407,6 +407,10 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
     options.picture_only = args.flag("no-audio");
     options.alpha = args.flag("alpha");
     options.timecode = !args.flag("no-timecode");
+    if let Some(c) = args.get("color-space") {
+        options.color_space = splice_engine::ColorSpace::parse(c)
+            .ok_or_else(|| usage(&format!("--color-space {c}: source, rec709, pq or hlg")))?;
+    }
     if let Some(c) = args.get("container") {
         options.container = Some(
             splice_media::encode::Container::of_path(Path::new(&format!("x.{c}")))

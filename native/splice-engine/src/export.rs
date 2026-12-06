@@ -49,6 +49,238 @@ pub struct ExportOptions {
     /// Set from anywhere (another thread, a signal handler) to cancel the export before its
     /// next frame.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// The program's colour space (the reference's `colorSpace`).
+    pub color_space: ColorSpace,
+}
+
+/// What an export's picture is written in (`delivery.py` `COLOR_SPACES`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub enum ColorSpace {
+    /// A single HDR source's own transfer (PQ or HLG) when the format carries HDR; otherwise
+    /// Rec. 709 (HDR sources tone mapped).
+    #[default]
+    Source,
+    /// Rec. 709: HDR sources tone mapped.
+    Rec709,
+    /// Rec. 2100 PQ: SDR sources conformed with 203 cd/m² as reference white.
+    Pq,
+    /// Rec. 2100 HLG: HLG sources only.
+    Hlg,
+}
+
+impl ColorSpace {
+    pub fn parse(text: &str) -> Option<ColorSpace> {
+        Some(match text {
+            "source" => ColorSpace::Source,
+            "rec709" => ColorSpace::Rec709,
+            "pq" => ColorSpace::Pq,
+            "hlg" => ColorSpace::Hlg,
+            _ => return None,
+        })
+    }
+}
+
+/// Whether a format can carry HDR (`delivery.py`: HEVC, ProRes and DNxHR at 10 bits or more).
+pub fn hdr_capable(codec: VideoCodec) -> bool {
+    let deep = codec.planar().depth >= 10;
+    deep && matches!(codec, VideoCodec::ProRes(_) | VideoCodec::DnxHr(_) | VideoCodec::Hevc { .. })
+}
+
+/// The program an export writes (`render_movie._render_delivery`): `None` for Rec. 709.
+/// `profiles`: the (transfer, fully tagged) of every video source drawn in the range.
+pub fn choose_program(
+    space: ColorSpace,
+    codec: VideoCodec,
+    profiles: &[Profile],
+) -> Result<Option<crate::colour::Program>> {
+    use splice_media::Transfer;
+    use splice_render::SignalCurve;
+    let capable = hdr_capable(codec);
+    let mut distinct: Vec<_> = profiles.to_vec();
+    distinct.sort_by_key(|p| format!("{p:?}"));
+    distinct.dedup();
+    let hdr = distinct.iter().any(|p| matches!(p.0, Transfer::Pq | Transfer::Hlg));
+    let label = format!("{codec:?}");
+    if matches!(space, ColorSpace::Pq | ColorSpace::Hlg) && !capable {
+        return Err(EngineError::Plan(format!(
+            "{label} cannot carry HDR: choose a 10-bit HEVC, AV1, ProRes or DNxHR HQX/444 format, or Rec. 709"
+        )));
+    }
+    if hdr && capable && distinct.len() != 1 && space == ColorSpace::Source {
+        return Err(EngineError::Plan(format!(
+            "A {label} HDR master needs one HDR color space. Select Rec. 2100 PQ or Rec. 709 to combine HDR and SDR sources."
+        )));
+    }
+    let single = (distinct.len() == 1 && distinct[0].3).then(|| distinct[0]);
+    let hlg_source = single.is_some_and(|p| p.0 == Transfer::Hlg);
+    Ok(match space {
+        ColorSpace::Rec709 => None,
+        ColorSpace::Pq => Some(crate::colour::Program { signal: SignalCurve::Pq }),
+        ColorSpace::Hlg if hlg_source => Some(crate::colour::Program { signal: SignalCurve::Hlg }),
+        ColorSpace::Hlg => {
+            return Err(EngineError::Plan(
+                "An HLG delivery keeps HLG sources as they are; this range has no single HLG source. \
+                 Splice does not convert other material to HLG: choose Rec. 2100 PQ or Rec. 709."
+                    .into(),
+            ));
+        }
+        ColorSpace::Source => match single {
+            Some(p) if capable && p.0 == Transfer::Pq => Some(crate::colour::Program { signal: SignalCurve::Pq }),
+            Some(p) if capable && p.0 == Transfer::Hlg => Some(crate::colour::Program { signal: SignalCurve::Hlg }),
+            _ => None,
+        },
+    })
+}
+
+/// A source's colour for the programme choice: (transfer, primaries, matrix, fully tagged).
+pub type Profile = (splice_media::Transfer, splice_media::Primaries, splice_media::Matrix, bool);
+
+/// The (transfer, primaries, matrix, fully tagged) of each video source that draws in timeline
+/// frames `[first, stop)` (stills and generators excluded, as the reference collects them).
+///
+/// A clip counts only where the picture planner draws it inside the range: its own frames, and
+/// the lead or tail frames of a dissolve or wipe only where [`plan::plan_frame`] shows it there
+/// (a clip after a cut or a dip to black contributes nothing before its start). Multicam clips
+/// count as the clips of their angles (as they are drawn). A nested sequence counts as the
+/// reference's intermediate of it is tagged: the programme its own contents get for the child
+/// frames it shows in the range (chosen with the same `space` and `codec`, recursively; Rec. 709
+/// for an SDR child), and a child whose contents cannot be one programme refuses the export.
+pub fn range_profiles(
+    engine: &mut Engine,
+    seq: &Project,
+    first: i64,
+    stop: i64,
+    space: ColorSpace,
+    codec: VideoCodec,
+) -> Result<Vec<Profile>> {
+    use splice_model::schema::{ClipKind, Transition};
+    let rate = seq.frame_rate;
+    let mut plans: std::collections::HashMap<i64, plan::FramePlan> = std::collections::HashMap::new();
+    let mut plan_at = |frame: i64| -> Result<plan::FramePlan> {
+        if let Some(p) = plans.get(&frame) {
+            return Ok(p.clone());
+        }
+        let p = plan::plan_frame(seq, frame, Strictness::Monitor)?;
+        if plans.len() < 4096 {
+            plans.insert(frame, p.clone());
+        }
+        Ok(p)
+    };
+    // Multicam clips as the clips of their angles, as the planner draws them.
+    let expanded = splice_model::editorial::expand_multicam(seq).map_err(EngineError::Plan)?;
+    let clips: Vec<Arc<splice_model::schema::Clip>> = match expanded {
+        Some(e) => e.clips,
+        None => seq.clips.iter().cloned().collect(),
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for clip in &clips {
+        if clip.kind != ClipKind::Video || seq.track_hidden(&clip.kind, clip.track) || !clip.is_enabled() {
+            continue;
+        }
+        let Some(m) = clip.media_id.as_deref().and_then(|id| seq.media_by_id(id)) else { continue };
+        let (root, _) = plan::root_media(seq, m)?;
+        if plan::is_still(root)
+            || root.native_generator.is_some()
+            || root.multicam.is_some()
+            || root.adjustment == Some(true)
+        {
+            continue;
+        }
+        let (own_a, own_b) = (rate.frame_ceil(clip.start), rate.frame_ceil(clip.end()));
+        // A dissolve's or wipe's lead before its start, and its tail past its end for the next
+        // clip's transition.
+        let lead = match clip.transition_kind() {
+            Transition::Dissolve | Transition::Wipe | Transition::Native => {
+                clip.transition_before.unwrap_or(Time::ZERO).max(Time::ZERO)
+            }
+            _ => Time::ZERO,
+        };
+        let tail = clips
+            .iter()
+            .filter(|n| {
+                n.track == clip.track && n.id != clip.id && rate.frame_round(n.start) == rate.frame_round(clip.end())
+            })
+            .filter(|n| matches!(n.transition_kind(), Transition::Dissolve | Transition::Wipe | Transition::Native))
+            .map(|n| n.transition_duration.unwrap_or(plan::DEFAULT_TRANSITION))
+            .max()
+            .unwrap_or(Time::ZERO);
+        let (lead_a, tail_b) = (rate.frame_floor(clip.start - lead), rate.frame_ceil(clip.end() + tail) + 1);
+        if let Some(child) = root.nested_project.as_deref() {
+            // The child frames the nest shows inside the range, asked of the planner.
+            let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+            for f in lead_a.max(first)..tail_b.min(stop) {
+                for l in plan_at(f)?.layers() {
+                    if l.clip == clip.id
+                        && let plan::Content::Nested { plan: p, .. } = &l.content
+                    {
+                        lo = lo.min(p.frame);
+                        hi = hi.max(p.frame);
+                    }
+                }
+            }
+            if lo > hi {
+                continue;
+            }
+            let inner = range_profiles(engine, child, lo, hi + 1, space, codec)?;
+            let profile = match choose_program(space, codec, &inner)? {
+                Some(p) if p.signal == splice_render::SignalCurve::Hlg => (
+                    splice_media::Transfer::Hlg,
+                    splice_media::Primaries::Bt2020,
+                    splice_media::Matrix::Bt2020Ncl,
+                    true,
+                ),
+                Some(_) => {
+                    (splice_media::Transfer::Pq, splice_media::Primaries::Bt2020, splice_media::Matrix::Bt2020Ncl, true)
+                }
+                None => {
+                    (splice_media::Transfer::Bt709, splice_media::Primaries::Bt709, splice_media::Matrix::Bt709, true)
+                }
+            };
+            out.push(profile);
+            continue;
+        }
+        // Its own frames, else the planner's lead or tail frames (a few frames).
+        let mut contributes = own_a.max(first) < own_b.min(stop);
+        if !contributes {
+            let candidates = (lead_a.max(first)..own_a.min(stop)).chain(own_b.max(first)..tail_b.min(stop));
+            for f in candidates {
+                if plan_at(f)?.layers().any(|l| l.clip == clip.id && matches!(l.content, plan::Content::Video { .. })) {
+                    contributes = true;
+                    break;
+                }
+            }
+        }
+        if !contributes {
+            continue;
+        }
+        let Some(mut path) = engine.resolve(root) else { continue };
+        // Camera RAW counts as what the reference develops it into before choosing the
+        // programme: tagged BT.709 SDR (its 16-bit intermediate); a clip with no decoder plays
+        // its attached proxy, which counts as its own tags.
+        match engine.raw_source_for_programme(root, &path)? {
+            Some(None) => {
+                if seen.insert(path) {
+                    out.push((
+                        splice_media::Transfer::Bt709,
+                        splice_media::Primaries::Bt709,
+                        splice_media::Matrix::Bt709,
+                        true,
+                    ));
+                }
+                continue;
+            }
+            Some(Some(proxy)) => path = proxy,
+            None => {}
+        }
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let c = engine.source_colour(&path)?;
+        let tagged = !(c.guessed.matrix || c.guessed.primaries || c.guessed.transfer);
+        out.push((c.transfer, c.primaries, c.matrix, tagged));
+    }
+    Ok(out)
 }
 
 /// What a progress callback asks for.
@@ -74,6 +306,7 @@ impl ExportOptions {
             timecode: true,
             progress: None,
             cancel: None,
+            color_space: ColorSpace::Source,
         }
     }
 }
@@ -368,12 +601,28 @@ pub fn export(
             options.codec
         )));
     }
+    let profiles = range_profiles(engine, seq, first, stop, options.color_space, options.codec)?;
+    let program = choose_program(options.color_space, options.codec, &profiles)?;
+    if program.is_some() {
+        settings.color = splice_media::encode::OutputColor {
+            matrix: splice_media::Matrix::Bt2020Ncl,
+            range: splice_media::Range::Limited,
+            primaries: splice_media::Primaries::Bt2020,
+            transfer: match program.map(|p| p.signal) {
+                Some(splice_render::SignalCurve::Hlg) => splice_media::Transfer::Hlg,
+                _ => splice_media::Transfer::Pq,
+            },
+        };
+    }
     let encoder = Encoder::create(path, settings, audio).map_err(EngineError::Encode)?;
     let previous = engine.transparent_background();
+    let previous_program = engine.program();
     engine.set_transparent_background(options.alpha);
-    let result = encode_frames(engine, gpu, seq, encoder, first, stop, &mut options);
+    let result =
+        engine.set_program(program).and_then(|()| encode_frames(engine, gpu, seq, encoder, first, stop, &mut options));
     // Back as it was, whatever happened.
     engine.set_transparent_background(previous);
+    let _ = engine.set_program(previous_program);
     let (encode, mut report) = result?;
     report.timecode = timecode;
     report.encode = encode;
