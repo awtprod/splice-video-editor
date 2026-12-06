@@ -21,6 +21,9 @@ default = ["media"]
 # Consolidation and probing (FFmpeg). Off, the crate writes and reads AAF and linked turnovers.
 media = ["dep:splice-audio", "splice-audio/media", "dep:ffmpeg-next", "dep:splice-media"]
 
+[dev-dependencies]
+splice-testmedia.workspace = true
+
 [[bin]]
 name = "splice-aaf"
 

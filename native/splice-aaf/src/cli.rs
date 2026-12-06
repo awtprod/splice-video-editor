@@ -80,6 +80,18 @@ fn read_json(path: &str) -> Result<Json, Failure> {
     serde_json::from_str(&text).map_err(|e| refused(format!("{path} is not JSON: {e}")))
 }
 
+/// Writes `path` whole or not at all: a new file beside it, then renamed over it.
+fn write_replacing(path: &Path, data: &[u8]) -> Result<(), Failure> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let beside = path.with_file_name(format!(".{name}.splice-aaf-partial"));
+    let result = std::fs::write(&beside, data).and_then(|_| std::fs::rename(&beside, path));
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&beside);
+        return Err(io(format!("{}: {e}", path.display())));
+    }
+    Ok(())
+}
+
 fn write(path: &Path, data: &[u8]) -> Result<(), Failure> {
     std::fs::write(path, data).map_err(|e| io(format!("{}: {e}", path.display())))
 }
@@ -145,26 +157,28 @@ fn export(args: &[String]) -> Result<(), Failure> {
         None => None,
     };
     let fail_at = flag(&a, "fail-at").and_then(|v| v.parse().ok());
+    let fail_publish_at = flag(&a, "fail-publish-at").and_then(|v| v.parse().ok());
     let export = Export {
         options,
         resolver: Resolver { media_root: flag(&a, "media-root").map(PathBuf::from) },
         seed,
         when: None,
-        hooks: Hooks { progress: None, cancelled: None, fail_at },
+        hooks: Hooks { progress: None, cancelled: None, fail_at, fail_publish_at },
         picture,
     };
     let out = PathBuf::from(out_path);
-    let (data, plan, wavs) = match flag(&a, "consolidate") {
+    let (_data, plan, wavs) = match flag(&a, "consolidate") {
         Some(folder) => {
             let media_folder = flag(&a, "media-folder").unwrap_or("Audio Files");
-            consolidate(&project, &export, Path::new(folder), media_folder)?
+            // the AAF is published with its media, all or nothing
+            consolidate(&project, &export, Path::new(folder), media_folder, &out)?
         }
         None => {
             let (data, plan) = turnover::linked(&project, &export).map_err(|e| refused(e.0))?;
+            write_replacing(&out, &data)?;
             (data, plan, Vec::new())
         }
     };
-    write(&out, &data)?;
     let base = out.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let mut files = vec![base];
     let media_folder = flag(&a, "media-folder").unwrap_or("Audio Files");
@@ -199,8 +213,9 @@ fn consolidate(
     export: &Export,
     folder: &Path,
     media_folder: &str,
+    aaf: &Path,
 ) -> Result<(Vec<u8>, crate::plan::Plan, Vec<PathBuf>), Failure> {
-    turnover::consolidated(project, export, folder, media_folder, &crate::consolidate::AudioSource)
+    turnover::consolidated(project, export, folder, media_folder, Some(aaf), &crate::consolidate::AudioSource)
         .map_err(|e| refused(e.0))
 }
 
@@ -210,6 +225,7 @@ fn consolidate(
     _export: &Export,
     _folder: &Path,
     _media_folder: &str,
+    _aaf: &Path,
 ) -> Result<(Vec<u8>, crate::plan::Plan, Vec<PathBuf>), Failure> {
     Err(refused("This build of splice-aaf has no media support, so it cannot consolidate; export a linked AAF"))
 }

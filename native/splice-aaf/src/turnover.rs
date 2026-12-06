@@ -214,53 +214,57 @@ pub fn linked(project: &Json, export: &Export) -> Result<(Vec<u8>, Plan), Interc
 }
 
 /// Consolidates with handles into `folder`: `media_folder`/ holds the BWFs, named by relative
-/// URLs (`<media_folder>/<name>.wav`) the way an AAF and its media folder travel together.
+/// URLs (`<media_folder>/<name>.wav`) the way an AAF and its media folder travel together. With
+/// `aaf`, the AAF is written there too. Everything is staged and published as one step
+/// ([`crate::staging`]): a failure leaves `folder` and `aaf` as they were, including the files
+/// of an earlier turnover to the same place. Returns the AAF, the plan and the published WAVs.
 pub fn consolidated(
     project: &Json,
     export: &Export,
     folder: &Path,
     media_folder: &str,
+    aaf: Option<&Path>,
     source: &dyn ChannelSource,
 ) -> Result<(Vec<u8>, Plan, Vec<PathBuf>), InterchangeError> {
-    let (mut plan, aaf) = build_plan(project, export)?;
+    let (mut plan, options) = build_plan(project, export)?;
     let rate = plan.cut.rate;
     let handles =
-        aaf.handle_frames.unwrap_or_else(|| Q::int(DEFAULT_HANDLE_SECONDS).mul(rate).round_half_even() as i64);
+        options.handle_frames.unwrap_or_else(|| Q::int(DEFAULT_HANDLE_SECONDS).mul(rate).round_half_even() as i64);
     if Q::int(handles) > Q::int(MAX_HANDLE_SECONDS).mul(rate) {
         return refuse(format!("AAF handles are at most {MAX_HANDLE_SECONDS} s"));
     }
     let handle_samples = plan.sample_i(handles);
     let mut regions = consolidate::plan_regions(&plan, handle_samples)?;
-    let target = folder.join(media_folder);
-    let url_for = |path: &Path| consolidate::relative_url(media_folder, path);
+    let mut staging = crate::staging::Staging::new(folder, media_folder).map_err(InterchangeError)?;
+    staging.fail_publish_at = export.hooks.fail_publish_at;
+    let url_for = |name: &str| consolidate::relative_url(media_folder, name);
     let when = bwf::When::now();
-    let written = consolidate::extract(&plan, &mut regions, &target, &url_for, source, &export.hooks, when)?;
-    let result = {
-        let seconds = handles as f64 / rate.to_f64();
-        let line = format!(
-            "Consolidated with {handles} frames ({seconds:.2} s) of handles where the source has them: {} mono 24-bit \
-             Broadcast WAV files at {} Hz in {media_folder}/, each with the original source time in its bext TimeReference.",
-            written.len(),
-            plan.rate
-        );
-        report(&mut plan, false, &[], &[line]);
-        writer::write(
-            &plan,
-            Sources::Consolidated { regions: &regions },
-            export.picture.as_ref(),
-            export.seed.unwrap_or_else(crate::ids::random_seed),
-            export.when.unwrap_or_else(Stamp::now),
-            env!("CARGO_PKG_VERSION"),
-        )
-        .map_err(|e| InterchangeError(e.0))
-    };
-    match result {
-        Ok(data) => Ok((data, plan, written)),
-        Err(e) => {
-            consolidate::clean_up(&written);
-            Err(e)
-        }
+    let mut files = consolidate::extract(&plan, &mut regions, &staging, &url_for, source, &export.hooks, when)?;
+    let seconds = handles as f64 / rate.to_f64();
+    let line = format!(
+        "Consolidated with {handles} frames ({seconds:.2} s) of handles where the source has them: {} mono 24-bit \
+         Broadcast WAV files at {} Hz in {media_folder}/, each with the original source time in its bext TimeReference.",
+        files.len(),
+        plan.rate
+    );
+    report(&mut plan, false, &[], &[line]);
+    let data = writer::write(
+        &plan,
+        Sources::Consolidated { regions: &regions },
+        export.picture.as_ref(),
+        export.seed.unwrap_or_else(crate::ids::random_seed),
+        export.when.unwrap_or_else(Stamp::now),
+        env!("CARGO_PKG_VERSION"),
+    )
+    .map_err(|e| InterchangeError(e.0))?;
+    let wavs: Vec<PathBuf> = files.iter().map(|(_, published)| published.clone()).collect();
+    if let Some(aaf) = aaf {
+        let staged = staging.stage_bytes("turnover.aaf", &data).map_err(InterchangeError)?;
+        // the AAF goes last: an earlier turnover's AAF is replaced only once all its media are
+        files.push((staged, aaf.to_path_buf()));
     }
+    staging.publish(&files).map_err(InterchangeError)?;
+    Ok((data, plan, wavs))
 }
 
 /// The plain-text turnover report for an AAF delivery (`interchange/api.py` `report_text` with

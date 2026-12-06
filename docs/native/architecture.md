@@ -151,7 +151,9 @@ The reference's AAF tests run against `splice-aaf` through a writer-under-test s
 |---|---|---|---|
 | Probing a source for missing fields | `ffprobe` | FFmpeg's libraries in-process (the same container duration in microseconds, stream layout, timecode and `time_reference` tags) | No subprocess; the same values |
 | Consolidating a source at another sample rate | FFmpeg `aresample` (soxr when built in) | `splice-audio`'s source reader: `rubato` FFT resampler at the exact ratio | One resampler for mix and turnover; equal rates are bit-exact in both |
-| A clip on a non-default audio stream of a multi-stream file, consolidated | Extracted from that stream | Refused with a message (linked AAF unaffected) | `splice-media` decodes a file's default stream only |
+| A clip on an audio stream other than the one FFmpeg decodes by default, consolidated | Extracted from that stream | Refused before any file is written (linked AAF unaffected) | `splice-media` decodes the file's best (default) audio stream only |
+| Constant-power crossfade | A linear dissolve, 3 dB low at the middle, not reported | The linear dissolve plus compensating clip gain under it (Splice's level within 0.2 dB), and a report line | AS-01 dissolves are linear; a DAW that rebuilds crossfades with its own curve plays it linear |
+| Consolidating into a folder that holds an earlier turnover | Writes over its files; a failure part way removes what this run wrote, which can be the earlier turnover's | Stages everything and publishes all or nothing, restoring the earlier files on failure | An existing AAF must never lose its media |
 | `bext` origination date and time | Local time | UTC | The writer does not know the host's zone |
 | Product version in the Identification | `1.0` | The crate version | |
 | Media linked in place (`/media/linked/...`) | Resolved through the server's link registry | Named by the item's `sourcePath`/`path`; `src` resolved under `--media-root` | No server |

@@ -97,6 +97,23 @@ pub fn probe_file(path: &Path) -> Result<Probe, String> {
     Ok(result)
 }
 
+/// The audio stream (its number among the file's audio streams, as a clip's `audioStream` counts
+/// them) that `splice-media` decodes: FFmpeg's best audio stream.
+#[cfg(feature = "media")]
+pub fn decoded_audio_stream(path: &Path) -> Result<i64, String> {
+    use ffmpeg_next as ff;
+    splice_media::init();
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let input = ff::format::input(&path).map_err(|e| format!("{name}: {e}"))?;
+    let best = input.streams().best(ff::media::Type::Audio).ok_or_else(|| format!("{name} has no sound"))?.index();
+    let ordinal = input
+        .streams()
+        .filter(|s| s.parameters().medium() == ff::media::Type::Audio)
+        .position(|s| s.index() == best)
+        .unwrap_or(0);
+    Ok(ordinal as i64)
+}
+
 #[cfg(not(feature = "media"))]
 pub fn probe_file(path: &Path) -> Result<Probe, String> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();

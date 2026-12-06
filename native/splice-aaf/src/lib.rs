@@ -38,6 +38,7 @@ pub mod plan;
 pub mod probe;
 pub mod q;
 pub mod reader;
+pub mod staging;
 pub mod timecode;
 pub mod turnover;
 pub mod writer;

@@ -252,8 +252,10 @@ jobs:
           export PATH="$RUNNER_TEMP/gpl/bin:$PATH" SPLICE_DATA_DIR="$RUNNER_TEMP/splice-aaf-data"
           export SPLICE_AUDIO_RENDERER="$PWD/native/target/release/splice-audio"
           export SPLICE_AAF_WRITER="$PWD/native/target/release/splice-aaf"
-          # One test at a time, counting the binary's runs per test; fails if any test fails or
-          # passes without starting the binary.
+          # One test at a time, counting the binary's runs per test. The gate fails on a missing
+          # reader, a missing or unexpected test, any failure, any skip but the opt-in 470 MB test,
+          # and a pass that did not start the binary.
+          python native/splice-aaf/tools/conformance.py --self-test
           "$RUNNER_TEMP/aaf-venv/bin/python" native/splice-aaf/tools/conformance.py "$RUNNER_TEMP/aaf-conformance.jsonl" \
             2>&1 | tee "$RUNNER_TEMP/aaf-conformance.log"
       - name: Package

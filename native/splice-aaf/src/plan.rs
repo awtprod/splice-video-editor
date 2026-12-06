@@ -121,6 +121,8 @@ pub struct Clip {
     pub pan: Vec<(i64, f64)>,
     /// `(transition length, cut point)` with the clip before.
     pub crossfade: Option<(i64, i64)>,
+    /// That crossfade is constant power (`sin`/`cos` legs) in Splice.
+    pub power: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -358,6 +360,7 @@ pub fn build(mut cut: Cut, options: &PlanOptions, notes: Vec<String>) -> Result<
                     envelope: Vec::new(),
                     pan: Vec::new(),
                     crossfade: None,
+                    power: false,
                 });
             }
             let first = infos[entries[0]].as_ref().expect("grouped events have info");
@@ -393,7 +396,7 @@ pub fn build(mut cut: Cut, options: &PlanOptions, notes: Vec<String>) -> Result<
         let mut track = Track { number: surround.unwrap_or(index as i64 + 1), name, clips, pan: None };
         crossfades(&mut plan, &mut track);
         for position in 0..track.clips.len() {
-            let tail = track.clips.get(position + 1).is_some_and(|c| c.crossfade.is_some());
+            let tail = track.clips.get(position + 1).and_then(|c| c.crossfade.map(|(length, _)| (length, c.power)));
             let mut clip = track.clips[position].clone();
             levels(&mut plan, &mut clip, origin, tail);
             track.clips[position] = clip;
@@ -477,6 +480,15 @@ fn crossfades(plan: &mut Plan, track: &mut Track) {
                 c.source -= cut_point;
                 c.length += cut_point;
                 c.crossfade = Some((length, cut_point));
+                c.power = t.power;
+                if t.power {
+                    let label = plan.cut.label(&event);
+                    plan.note(format!(
+                        "{label}: its constant-power crossfade is written as clip gain under the AAF's linear dissolve \
+                         (AS-01 dissolves are linear), so it plays at Splice's level; a DAW that replaces AAF crossfades \
+                         with its own curve plays it up to 3 dB lower at the middle."
+                    ));
+                }
             } else if !butted {
                 let inside = (length - cut_point).max(0);
                 let c = &mut track.clips[i];
@@ -533,7 +545,23 @@ fn refined(level: &dyn Fn(i64) -> f64, marks: &[i64]) -> Vec<(i64, f64)> {
 }
 
 /// The clip-gain envelope (clip level and keys × track level and automation), fades and pan.
-fn levels(plan: &mut Plan, clip: &mut Clip, origin: Q, tail_crossfade: bool) {
+/// The factor that turns the linear leg of an AAF dissolve (AS-01 12.19: the incoming clip at
+/// `x`, the outgoing at `1 − x`) into Splice's constant-power leg (`sin(πx/2)`, `cos(πx/2)`):
+/// clip gain under the transition, so `gain × linear leg = power leg`. Finite at the ends (π/2).
+pub fn power_compensation(incoming: bool, x: f64) -> f64 {
+    let half_pi = std::f64::consts::FRAC_PI_2;
+    if incoming {
+        if x <= 0.0 { half_pi } else { (half_pi * x).sin() / x }
+    } else if x >= 1.0 {
+        half_pi
+    } else {
+        (half_pi * x).cos() / (1.0 - x)
+    }
+}
+
+/// `tail`: the crossfade with the next clip, `(length, constant power)`.
+fn levels(plan: &mut Plan, clip: &mut Clip, origin: Q, tail: Option<(i64, bool)>) {
+    let tail_crossfade = tail.is_some();
     let event = plan.cut.events[clip.event].clone();
     let rate = plan.rate;
     let fade_in = if event.fade_in != 0 {
@@ -599,6 +627,8 @@ fn levels(plan: &mut Plan, clip: &mut Clip, origin: Q, tail_crossfade: bool) {
     let first = plan.sample_i(event.record_in) - clip.record;
     let last = plan.sample_i(event.record_out()) - clip.record;
     let volume = event.volume / 100.0;
+    let head_power = clip.crossfade;
+    let clip_power = clip.power;
     let level = |at: i64| -> f64 {
         let value = interp(&clip_keys, at, volume) * interp(&track_points, at, track_gain);
         let mut ramp = 1.0f64;
@@ -608,7 +638,19 @@ fn levels(plan: &mut Plan, clip: &mut Clip, origin: Q, tail_crossfade: bool) {
         if gain_out != 0 && at > last - gain_out {
             ramp = ramp.min((last - at).max(0) as f64 / gain_out as f64);
         }
-        (value * ramp).clamp(0.0, MAX_LEVEL)
+        let mut power = 1.0f64;
+        if let (Some((len, _)), true) = (head_power, clip_power)
+            && at < len
+        {
+            power *= power_compensation(true, at as f64 / len as f64);
+        }
+        if let Some((len, true)) = tail {
+            let start = length - len;
+            if at > start {
+                power *= power_compensation(false, (at - start) as f64 / len as f64);
+            }
+        }
+        (value * ramp * power).clamp(0.0, MAX_LEVEL)
     };
     let mut marks = vec![0, length];
     marks.extend(clip_keys.iter().map(|k| k.0).filter(|t| 0 < *t && *t < length));
@@ -622,6 +664,12 @@ fn levels(plan: &mut Plan, clip: &mut Clip, origin: Q, tail_crossfade: bool) {
     if gain_in != 0 && gain_out != 0 && gain_in + gain_out > last - first {
         let crossing = first + (gain_in * (last - first)).div_euclid(gain_in + gain_out);
         marks.extend([crossing, crossing + 1].into_iter().filter(|t| 0 < *t && *t < length));
+    }
+    if let (Some((len, _)), true) = (clip.crossfade, clip.power) {
+        marks.extend([len].into_iter().filter(|t| 0 < *t && *t < length));
+    }
+    if let Some((len, true)) = tail {
+        marks.extend([length - len].into_iter().filter(|t| 0 < *t && *t < length));
     }
     clip.envelope = refined(&level, &marks);
     if gain_in != 0 {

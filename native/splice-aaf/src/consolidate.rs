@@ -130,6 +130,8 @@ pub struct Hooks<'a> {
     pub cancelled: Option<&'a dyn Fn() -> bool>,
     /// Test hook: fail before decoding the `n`th file (1-based), as a failing decoder would.
     pub fail_at: Option<usize>,
+    /// Test hook: fail moving the `n`th file (1-based; the AAF is the last) into place.
+    pub fail_publish_at: Option<usize>,
 }
 
 /// Reads one channel of a source at the session rate: `read(first, length)` returns exactly
@@ -145,55 +147,56 @@ pub trait ChannelReader {
 
 /// Opens [`ChannelReader`]s for the plan's media.
 pub trait ChannelSource {
+    /// Refuses, before anything is written, a source channel this source cannot read as asked
+    /// (the default: every channel can be read).
+    fn check(&self, _plan: &Plan, _media: usize, _stream: i64) -> Result<(), String> {
+        Ok(())
+    }
     fn open(&self, plan: &Plan, media: usize, stream: i64, channel: i64) -> Result<Box<dyn ChannelReader>, String>;
 }
 
-/// Writes every region's mono BWF files into `folder`; fills `region.files`. Returns the paths
-/// written. A failure part way (decoding, cancel, a full disk) leaves none of this run's files.
+/// Writes every region's mono BWF files into the staging folder (new files only, created
+/// exclusively); fills `region.files` with their final paths and URLs. Returns the staged files
+/// and where each is published. Every source channel is checked before the first file is made.
 pub fn extract(
     plan: &Plan,
     regions: &mut [Region],
-    folder: &Path,
-    url_for: &dyn Fn(&Path) -> String,
+    staging: &crate::staging::Staging,
+    url_for: &dyn Fn(&str) -> String,
     source: &dyn ChannelSource,
     hooks: &Hooks,
     when: bwf::When,
-) -> Result<Vec<PathBuf>, InterchangeError> {
-    let created = !folder.exists();
-    std::fs::create_dir_all(folder).map_err(|e| InterchangeError(format!("{}: {e}", folder.display())))?;
-    let mut written = Vec::new();
-    let result = extract_into(plan, regions, folder, url_for, source, hooks, when, &mut written);
-    if result.is_err() {
-        clean_up(&written);
-        if created {
-            let _ = std::fs::remove_dir(folder);
-        }
-    }
-    result.map(|_| written)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn extract_into(
-    plan: &Plan,
-    regions: &mut [Region],
-    folder: &Path,
-    url_for: &dyn Fn(&Path) -> String,
-    source: &dyn ChannelSource,
-    hooks: &Hooks,
-    when: bwf::When,
-    written: &mut Vec<PathBuf>,
-) -> Result<(), InterchangeError> {
-    let total = regions.iter().map(|r| r.channels.len()).sum::<usize>().max(1);
-    let mut done = 0usize;
-    for region in regions.iter_mut() {
+) -> Result<Vec<(PathBuf, PathBuf)>, InterchangeError> {
+    for region in regions.iter() {
         let media = &plan.media[region.media];
         let src = &plan.cut.sources[media.source];
+        // RIFF sizes are 32-bit (RF64 is not written): refuse a region past that before any file
+        if bwf::header(1, plan.rate as u32, BITS, region.length as u64, &[0u8; 8 + bwf::BEXT_FIXED + 64]).is_err() {
+            return refuse(format!(
+                "{}: a consolidated region of {:.1} hours is larger than a Broadcast WAV can hold (4 GB); shorten the \
+                 handles or the clip, or export a linked AAF",
+                media.name,
+                region.length as f64 / plan.rate as f64 / 3600.0
+            ));
+        }
         if !src.local.as_ref().is_some_and(|p| p.is_file()) {
             return refuse(format!(
                 "{}: the source file is not on this machine, so it cannot be consolidated. Relink it, or export a linked AAF.",
                 media.name
             ));
         }
+        for &channel in &region.channels {
+            let Some((stream, _)) = media.channel(channel) else {
+                return refuse(format!("{}: channel {} is not in the source", media.name, channel + 1));
+            };
+            source.check(plan, region.media, stream).map_err(|e| InterchangeError(format!("{}: {e}", media.name)))?;
+        }
+    }
+    let total = regions.iter().map(|r| r.channels.len()).sum::<usize>().max(1);
+    let mut done = 0usize;
+    let mut staged = Vec::new();
+    for region in regions.iter_mut() {
+        let media = &plan.media[region.media];
         let reference = time_reference(plan, region, plan.rate);
         for &channel in &region.channels.clone() {
             if hooks.cancelled.is_some_and(|c| c()) {
@@ -206,7 +209,7 @@ fn extract_into(
                 return refuse(format!("{}: channel {} is not in the source", media.name, channel + 1));
             };
             let name = file_name(plan, region, channel);
-            let target = folder.join(&name);
+            let target = staging.media_file(&name);
             let description = format!("Splice AAF turnover: {} channel {}", media.name, channel + 1);
             let reference_name: String = name.chars().take(32).collect();
             let head = bwf::header(
@@ -224,18 +227,19 @@ fn extract_into(
                 ),
             )
             .map_err(InterchangeError)?;
-            written.push(target.clone());
             write_channel(plan, region, stream, index, &target, &head, source)
                 .map_err(|e| InterchangeError(format!("{}: could not read its sound: {e}", media.name)))?;
             let summary = bwf::summary(&head).map_err(InterchangeError)?;
-            region.files.insert(channel, RegionFile { url: url_for(&target), summary, name, path: target });
+            let published = staging.published_media(&name);
+            staged.push((target, published.clone()));
+            region.files.insert(channel, RegionFile { url: url_for(&name), summary, name, path: published });
             done += 1;
             if let Some(p) = hooks.progress {
                 p(done as f64 / total as f64);
             }
         }
     }
-    Ok(())
+    Ok(staged)
 }
 
 fn write_channel(
@@ -249,7 +253,12 @@ fn write_channel(
 ) -> Result<(), String> {
     use std::io::Write;
     let mut reader = source.open(plan, region.media, stream, channel)?;
-    let file = std::fs::File::create(target).map_err(|e| format!("{}: {e}", target.display()))?;
+    // a file this run makes, never one that was there
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+        .map_err(|e| format!("{}: {e}", target.display()))?;
     let mut out = std::io::BufWriter::with_capacity(1 << 20, file);
     out.write_all(head).map_err(|e| e.to_string())?;
     let mut count = 0i64;
@@ -273,16 +282,9 @@ fn write_channel(
     Ok(())
 }
 
-pub fn clean_up(paths: &[PathBuf]) {
-    for p in paths {
-        let _ = std::fs::remove_file(p);
-    }
-}
-
-/// The URL of a consolidated file inside `media_folder` (relative, percent-encoded).
-pub fn relative_url(media_folder: &str, path: &Path) -> String {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    format!("{}/{}", quote(media_folder, ""), quote(&name, ""))
+/// The URL of consolidated file `name` inside `media_folder` (relative, percent-encoded).
+pub fn relative_url(media_folder: &str, name: &str) -> String {
+    format!("{}/{}", quote(media_folder, ""), quote(name, ""))
 }
 
 /// Source channels through `splice-audio`'s [`splice_audio::source::MediaProvider`].
@@ -326,20 +328,29 @@ impl ChannelReader for AudioChannel {
 
 #[cfg(feature = "media")]
 impl ChannelSource for AudioSource {
+    /// `splice-media` decodes the audio stream FFmpeg picks as the file's best (its default), which
+    /// need not be the first. A clip on any other stream is refused: reading the decoded stream
+    /// instead would put another sound in the turnover.
+    fn check(&self, plan: &Plan, media: usize, stream: i64) -> Result<(), String> {
+        let src = &plan.cut.sources[plan.media[media].source];
+        let Some(local) = &src.local else { return Err("the source file is not on this machine".into()) };
+        let decoded = crate::probe::decoded_audio_stream(local)?;
+        if decoded != stream {
+            return Err(format!(
+                "the clip plays audio stream {stream}, but this build decodes only the file's default audio stream \
+                 ({decoded}), so it cannot be consolidated; export a linked AAF, or make stream {stream} the \
+                 file's default"
+            ));
+        }
+        Ok(())
+    }
+
     fn open(&self, plan: &Plan, media: usize, stream: i64, channel: i64) -> Result<Box<dyn ChannelReader>, String> {
         use splice_audio::source::{MediaProvider, SourceProvider};
+        self.check(plan, media, stream)?;
         let m = &plan.media[media];
         let src = &plan.cut.sources[m.source];
         let Some(local) = src.local.clone() else { return Err("the source file is not on this machine".into()) };
-        // splice-media decodes a file's default audio stream only
-        let first_stream = src.audio_streams.first().map(|s| s.0).unwrap_or(0);
-        if stream != first_stream && src.audio_streams.len() > 1 {
-            return Err(format!(
-                "audio stream {stream} of a file with {} streams cannot be consolidated yet (splice-media reads the \
-                 default stream only); export a linked AAF",
-                src.audio_streams.len()
-            ));
-        }
         let kind = if src.has_video { "video" } else { "audio" };
         let model_media: splice_model::schema::Media = serde_json::from_value(serde_json::json!({
             "id": src.id, "name": src.name, "src": "", "type": kind, "duration": "0",
@@ -363,6 +374,6 @@ mod tests {
         assert_eq!(safe("a/b:c", 60), "a-b-c");
         assert_eq!(safe("  ..x..  ", 60), "x");
         assert_eq!(safe("///", 60), "sound");
-        assert_eq!(relative_url("Q Audio Files", Path::new("/x/cam.A1.wav")), "Q%20Audio%20Files/cam.A1.wav");
+        assert_eq!(relative_url("Q Audio Files", "cam.A1.wav"), "Q%20Audio%20Files/cam.A1.wav");
     }
 }

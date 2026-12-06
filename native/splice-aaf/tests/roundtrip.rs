@@ -168,7 +168,8 @@ fn consolidated_turnover_holds_the_source_samples_with_handles() {
     ex.options.insert("aaf".into(), json!({"handleFrames": 5}));
     let package = dir.join("package");
     let (data, _plan, wavs) =
-        turnover::consolidated(&project, &ex, &package, "Audio Files", &splice_aaf::consolidate::AudioSource).unwrap();
+        turnover::consolidated(&project, &ex, &package, "Audio Files", None, &splice_aaf::consolidate::AudioSource)
+            .unwrap();
     let names: Vec<String> = wavs.iter().map(|w| w.file_name().unwrap().to_string_lossy().into_owned()).collect();
     assert_eq!(
         names,

@@ -34,7 +34,7 @@ the general `splice` command can take it over.
 | Tracks | Mono tracks per source channel (`A1 L`, `A1 R`, 5.1 numbered 1-6 as SMPTE 320M B), sequence timecode track | same |
 | Gain | Clip level × clip keyframes × track level × track automation, as Mono Audio Gain (constant or linear varying, within 0.02 dB) | same |
 | Fades | Mono Audio Dissolve against Filler (as Media Composer and Premiere write them), or in the gain envelope (`fades: "gain"`), legacy SourceClip fade properties (`"clip"`) | same |
-| Crossfades | Mono Audio Dissolve transitions between butted clips | same |
+| Crossfades | Mono Audio Dissolve transitions between butted clips. A constant-power crossfade is carried as clip gain under the (linear, AS-01 12.19) dissolve, `sin(πx/2)/x` and `cos(πx/2)/(1−x)`, so the AAF plays at Splice's level (within 0.2 dB of `splice-audio`, `tests/safety.rs`); the report says so, and that a DAW rebuilding crossfades with its own curve plays it up to 3 dB lower at the middle | same |
 | Pan | Mono Audio Pan on the track when shared by its clips, else on each clip (mono sources) | same |
 | Metadata | Master clip comments (original file, source timecode), source timecode on physical mobs, product identification | plus BWF `bext` (description, originator, TimeReference = original source time) |
 | Picture guide | — | `--picture` adds a V1 track referencing a reference movie (CDCIDescriptor, External container) |
@@ -64,6 +64,17 @@ recursion depth from the file) and caps objects and properties. `tests/untrusted
 hundreds of bit-flipped, truncated and random files, a FAT loop, a directory cycle and a stream
 claiming 1 TB: errors, no panics.
 
+## Consolidation: staged, then published
+
+A consolidated turnover is written into a staging folder inside the destination (same file
+system), new files only, and published as one step: each WAV and then the AAF are moved into place;
+an earlier turnover's file in the way is first moved aside, and if any move fails, everything
+published so far is taken back out and every earlier file restored (`src/staging.rs`). A failure at
+any point leaves the destination as it was (`tests/safety.rs` checks the hashes of an earlier
+turnover after failures decoding, publishing a WAV, publishing the AAF, and an AAF path that is in
+the way). A region larger than a RIFF WAV can hold (4 GB: about 8.2 hours of mono 24-bit at
+48 kHz) is refused before any file is written; RF64 is not written.
+
 ## Consolidation through splice-audio
 
 Each region's channel is read with `splice_audio::source::MediaProvider` (the offline source
@@ -77,7 +88,9 @@ at the exact rational ratio otherwise. 24-bit sources at the session rate come t
   `tests/test_aaf_container.py`) run against the binary through a writer-under-test switch
   (`SPLICE_AAF_WRITER`, `tests/aaf_under_test.py`), with the same expectations, read back by the
   same independent tools. `tools/conformance.py` runs them one at a time and counts the binary's
-  runs per test. In CI (Linux job, "AAF conformance"):
+  runs per test. It fails when pyaaf2 or olefile is missing, when the tests found are not exactly its
+  list of 29, on any failure, on any skip but the opt-in 470 MB test, and on a pass that did not start
+  the binary (`--self-test` checks those rules; CI runs it first). In CI (Linux job, "AAF conformance"):
 
   | Module | Tests | Native: pass, binary started (CI) | Native: opt-in, run once here | Reference: pass |
   |---|---:|---:|---:|---:|
@@ -104,8 +117,13 @@ at the exact rational ratio otherwise. 24-bit sources at the session rate come t
 ## Not done, not verified
 
 - **Not opened in Pro Tools, Fairlight, Nuendo or Media Composer** (none available here).
-- **Multi-stream sources**: consolidation reads a file's default audio stream only (`splice-media`);
-  a clip on another stream of a multi-stream file is refused with a message (linked AAFs are fine).
+- **Multi-stream sources**: consolidation reads the audio stream `splice-media` decodes (FFmpeg's
+  best, normally the file's default, which need not be the first). A clip on any other stream is
+  refused before any file is written (linked AAFs are fine); `tests/safety.rs` covers both
+  directions with the default on the first and on the second stream.
+- **Linked multichannel files**: each channel is its own file mob of the whole file, told apart by
+  `PhysicalTrackNumber`, without AS-01 ChannelIDs. A DAW could pick the wrong channel; not checked in
+  a DAW. Consolidated mono WAVs do not have this ambiguity.
 - **Linked-in-place media** (`/media/linked/...` through the server's registry) are named by their
   `sourcePath`/`path`, not resolved through the registry.
 - **Cut notes not ported**: camera RAW decode settings and named Splice effects (the reference's
