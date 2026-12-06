@@ -119,11 +119,26 @@ fn finite_or_ninf(v: f64) -> f64 {
     if v.is_finite() { v } else { f64::NEG_INFINITY }
 }
 
-fn ebur(channels: usize, rate: u32, mode: Mode) -> Result<EbuR128, Error> {
+/// How a one-channel program is weighted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MonoWeighting {
+    /// One channel, weight 1 (BS.1770; what FFmpeg's `ebur128` and the reference measure).
+    #[default]
+    Mono,
+    /// The channel counted twice, as when the mono signal plays on both sides of a stereo
+    /// system (+3.01 LU). Only when asked for.
+    DualMono,
+}
+
+fn ebur(channels: usize, rate: u32, mode: Mode, mono: MonoWeighting) -> Result<EbuR128, Error> {
     let mut m =
         EbuR128::new(channels as u32, rate, mode).map_err(|e| Error::Invalid(format!("loudness meter: {e:?}")))?;
     if channels == 1 {
-        m.set_channel(0, Channel::DualMono).map_err(|e| Error::Invalid(format!("loudness meter: {e:?}")))?;
+        let channel = match mono {
+            MonoWeighting::Mono => Channel::Center,
+            MonoWeighting::DualMono => Channel::DualMono,
+        };
+        m.set_channel(0, channel).map_err(|e| Error::Invalid(format!("loudness meter: {e:?}")))?;
     }
     Ok(m)
 }
@@ -143,7 +158,12 @@ pub struct Meter {
 
 impl Meter {
     pub fn new(channels: usize, rate: u32) -> Result<Meter, Error> {
-        let m = ebur(channels, rate, Mode::I | Mode::LRA | Mode::M | Mode::S | Mode::SAMPLE_PEAK)?;
+        Meter::with_weighting(channels, rate, MonoWeighting::Mono)
+    }
+
+    /// A meter that weights a one-channel program as `mono` says.
+    pub fn with_weighting(channels: usize, rate: u32, mono: MonoWeighting) -> Result<Meter, Error> {
+        let m = ebur(channels, rate, Mode::I | Mode::LRA | Mode::M | Mode::S | Mode::SAMPLE_PEAK, mono)?;
         Ok(Meter {
             m,
             tp: crate::dsp::truepeak::TruePeak::new(channels),
@@ -185,14 +205,18 @@ impl Meter {
         Ok(())
     }
 
+    /// The measurements so far. The true peak includes the oversampled points after the last
+    /// sample (as if silence followed): a peak on the final sample counts.
     pub fn measurement(&self) -> Measurement {
+        let mut tp = self.tp.clone();
+        tp.flush(|_, _| {});
         let channels = self.m.channels();
         let peak = |f: &dyn Fn(u32) -> f64| (0..channels).map(f).fold(0.0f64, f64::max);
         let integrated = self.m.loudness_global().map(finite_or_ninf).unwrap_or(f64::NEG_INFINITY);
         Measurement {
             integrated: if integrated > -70.0 { integrated } else { f64::NEG_INFINITY },
             range: self.m.loudness_range().ok().filter(|v| v.is_finite()).unwrap_or(0.0).max(0.0),
-            true_peak: db(self.tp.max_peak() as f64),
+            true_peak: db(tp.max_peak() as f64),
             sample_peak: db(peak(&|c| self.m.sample_peak(c).unwrap_or(0.0))),
             max_momentary: self.max_momentary,
             max_short_term: self.max_short,
@@ -625,6 +649,39 @@ mod tests {
         assert!(f.report.limiter_acted);
         assert!(f.report.output.true_peak <= -1.0, "{:?}", f.report);
         assert!((f.report.output.integrated + 10.0).abs() <= 0.2, "{:?}", f.report);
+    }
+
+    #[test]
+    fn mono_is_weighted_as_one_channel_unless_asked() {
+        // A 1 kHz sine at -20 dBFS peak in one channel: -23.0 LUFS (BS.1770, as FFmpeg reads it).
+        let mut b = sine(48000, 10.0, 1000.0, 0.1, 1);
+        let m = measure(&mut b, 0.0).unwrap();
+        assert!((m.integrated + 23.0).abs() < 0.05, "{m:?}");
+        let mut meter = Meter::with_weighting(1, 48000, MonoWeighting::DualMono).unwrap();
+        meter.add(&[&b.data[0]], b.data[0].len()).unwrap();
+        assert!((meter.measurement().integrated + 20.0).abs() < 0.05);
+    }
+
+    #[test]
+    fn limits_a_full_scale_last_sample() {
+        // Silent but for a full-scale final frame; -6 dBTP ceiling.
+        let mut data = vec![vec![0f32; 48000]; 2];
+        data[0][47999] = 1.0;
+        data[1][47999] = 1.0;
+        let mut b = Buffer::new(48000, data);
+        assert!(measure(&mut b, 0.0).unwrap().true_peak > -0.5);
+        let f = finish(&mut b, Some(-6.0), None).unwrap();
+        assert!(f.report.limiter_acted, "{:?}", f.report);
+        assert!(f.report.output.true_peak <= -6.0, "{:?}", f.report);
+        let mut out = Finished::new(&mut b, f.runs.clone(), f.gain_db);
+        out.rewind().unwrap();
+        let mut buf = vec![vec![0f32; 48000]; 2];
+        let n = out.read(&mut buf).unwrap();
+        assert_eq!(n, 48000);
+        let ceiling = 10f32.powf(-6.0 / 20.0);
+        for c in 0..2 {
+            assert!(buf[c][47999].abs() <= ceiling, "last frame {}", buf[c][47999]);
+        }
     }
 
     #[test]

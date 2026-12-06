@@ -11,9 +11,13 @@ publish.workspace = true
 splice-model = { path = "../splice-model" }
 # Decoding sources (FFmpeg). Off, the mixer takes sources from any `SourceProvider`.
 splice-media = { workspace = true, optional = true }
+# Reads a source's speaker layout (splice-media reports only a channel count).
+ffmpeg-next = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
+# The command's logger (device and source warnings go through `log`).
+env_logger.workspace = true
 # BS.1770 / EBU R128 loudness (MIT).
 ebur128 = "0.1"
 # Lock-free single-producer single-consumer ring for the device thread (MIT OR Apache-2.0).
@@ -23,8 +27,11 @@ cpal = { version = "0.18", optional = true }
 
 [features]
 default = ["media", "device"]
-media = ["dep:splice-media"]
+media = ["dep:splice-media", "dep:ffmpeg-next"]
 device = ["dep:cpal"]
+
+[dev-dependencies]
+splice-testmedia.workspace = true
 
 [[bin]]
 name = "splice-audio"

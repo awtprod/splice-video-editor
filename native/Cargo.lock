@@ -2221,12 +2221,15 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "ebur128",
+ "env_logger",
+ "ffmpeg-next",
  "log",
  "rtrb",
  "serde",
  "serde_json",
  "splice-media",
  "splice-model",
+ "splice-testmedia",
 ]
 
 [[package]]

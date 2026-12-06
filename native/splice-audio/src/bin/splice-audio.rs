@@ -221,9 +221,9 @@ fn render_cmd(args: &[String]) -> Result<(), Error> {
 
 fn measure_cmd(args: &[String]) -> Result<(), Error> {
     let Some(path) = args.first() else { return Err(Error::Invalid("usage: splice-audio measure FILE.wav".into())) };
-    let wav = splice_audio::wav::read(Path::new(path))?;
-    let mut buf = splice_audio::loudness::Buffer::new(wav.rate, wav.data);
-    let m = splice_audio::loudness::measure(&mut buf, 0.0)?;
+    // Streamed a block at a time: a feature-length file is never in memory whole.
+    let mut wav = splice_audio::wav::WavReader::open(Path::new(path))?;
+    let m = splice_audio::loudness::measure(&mut wav, 0.0)?;
     let f = |v: f64| if v.is_finite() { json!(v) } else { Value::Null };
     println!(
         "{}",
@@ -248,9 +248,20 @@ fn play_cmd(args: &[String]) -> Result<(), Error> {
     } else {
         Box::new(CpalDevice::open(arg(args, "--device").as_deref(), None, None)?)
     };
-    let seconds: f64 = arg(args, "--seconds").and_then(|s| s.parse().ok()).unwrap_or(5.0);
-    let from: f64 = arg(args, "--from").and_then(|s| s.parse().ok()).unwrap_or(0.0);
-    let rate: f64 = arg(args, "--rate").and_then(|s| s.parse().ok()).unwrap_or(1.0);
+    let number = |name: &str, default: f64, low: f64, high: f64| -> Result<f64, Error> {
+        match arg(args, name) {
+            None => Ok(default),
+            Some(s) => s
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && (low..=high).contains(v))
+                .ok_or_else(|| Error::Invalid(format!("{name}: use a number from {low} to {high}"))),
+        }
+    };
+    let seconds = number("--seconds", 5.0, 0.0, 86_400.0)?;
+    // Within 24 hours either way of the timeline's start, as the model's timeline is.
+    let from = number("--from", 0.0, -86_400.0, 86_400.0)?;
+    let rate = number("--rate", 1.0, -16.0, 16.0)?;
     let engine = Engine::start(plan, provider(root), device, EngineOptions { layout, ..Default::default() })?;
     engine.seek((from * engine.rate() as f64) as i64);
     if rate == 1.0 {
@@ -263,9 +274,26 @@ fn play_cmd(args: &[String]) -> Result<(), Error> {
         std::thread::sleep(std::time::Duration::from_millis(250));
         let meters: Vec<String> = engine.meters().iter().map(|(p, r)| format!("{p:.3}/{r:.3}")).collect();
         eprintln!("clock {:8.3}s  meters {}  {:?}", engine.clock_seconds(), meters.join(" "), engine.stats());
+        if engine.error().is_some() || engine.health() != splice_audio::realtime::Health::Ok {
+            break;
+        }
     }
-    println!("{}", json!({"device": engine.device_name(), "rate": engine.rate(), "stats": engine.stats()}));
-    Ok(())
+    println!(
+        "{}",
+        json!({"device": engine.device_name(), "rate": engine.rate(), "stats": engine.stats(),
+               "health": format!("{:?}", engine.health()), "error": engine.error()})
+    );
+    if let Some(e) = engine.error() {
+        return Err(Error::Device(format!("playback stopped: {e}")));
+    }
+    match engine.health() {
+        splice_audio::realtime::Health::DeviceLost => Err(Error::Device("the audio device went away".into())),
+        splice_audio::realtime::Health::StreamError => Err(Error::Device("the audio device reported an error".into())),
+        splice_audio::realtime::Health::Stalled => {
+            Err(Error::Device("the audio device stopped asking for audio".into()))
+        }
+        splice_audio::realtime::Health::Ok => Ok(()),
+    }
 }
 
 fn main() -> ExitCode {
@@ -290,4 +318,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn env_logger_init() {}
+fn env_logger_init() {
+    // Warnings by default (a device or source problem), more with RUST_LOG.
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+}

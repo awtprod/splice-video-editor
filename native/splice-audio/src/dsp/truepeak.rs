@@ -52,6 +52,7 @@ fn table() -> [[f32; TAPS]; PHASES] {
 }
 
 /// A streaming 4× true-peak detector for planar channels.
+#[derive(Clone)]
 pub struct TruePeak {
     taps: [[f32; TAPS]; PHASES],
     /// Per channel: the last `TAPS - 1` samples, then the block being processed.

@@ -8,7 +8,7 @@
 //! measured it, which is what [`export_wav`] does. An `AudioSource` trait in another crate
 //! is satisfied by forwarding its `read` to [`PcmSource::read`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -304,10 +304,13 @@ pub fn write_wav(source: &mut dyn Program, path: &Path, format: SampleFormat) ->
     let partial = path.with_file_name(format!(".{name}.{}.partial", std::process::id()));
     let result = write_wav_to(source, &partial, format);
     match result {
-        Ok(frames) => {
-            std::fs::rename(&partial, path)?;
-            Ok(frames)
-        }
+        Ok(frames) => match std::fs::rename(&partial, path) {
+            Ok(()) => Ok(frames),
+            Err(e) => {
+                let _ = std::fs::remove_file(&partial);
+                Err(e.into())
+            }
+        },
         Err(e) => {
             let _ = std::fs::remove_file(&partial);
             Err(e)
@@ -424,7 +427,6 @@ pub fn export_stems(
     let groups = stem_groups(&plan);
     let gain = mixed.finish.gain_db;
     let mut stems = Vec::new();
-    let mut files = BTreeMap::new();
     for (i, (name, keys)) in groups.iter().enumerate() {
         let file = format!("stem-{:02}-{}.wav", i + 1, safe_name(name));
         let mut src = mix_source(project, &provider, opts, Some(keys.iter().copied().collect()), Master::EqOnly)?;
@@ -432,7 +434,6 @@ pub fn export_stems(
         stems.push(
             json!({"name": name, "file": file, "tracks": keys.iter().map(|k| track_label(*k)).collect::<Vec<_>>()}),
         );
-        files.insert(file, ());
     }
     let mut iso_files = Vec::new();
     if isos {

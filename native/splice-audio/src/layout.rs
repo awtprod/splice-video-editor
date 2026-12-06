@@ -5,11 +5,13 @@
 //!
 //! Rules (all stated here, nowhere else):
 //!
-//! - **A source to the clip's stereo** (`to_stereo`), as FFmpeg's default `aformat` downmix the
-//!   reference relies on: mono is not upmixed (the mono pan law places it); stereo as is;
-//!   5.1 `Lo = L + 0.7071·C + 0.7071·Ls`, `Ro = R + 0.7071·C + 0.7071·Rs`, LFE dropped, no
-//!   normalization; 7.1 the same with both surround pairs at 0.7071; 3 to 5 channels and
-//!   other counts take the first two channels (or the first, twice, for one).
+//! - **A source to the clip's stereo** ([`SourceLayout::fold`]), by speaker, as FFmpeg's default
+//!   `aformat` downmix the reference relies on (measured: `logs/ffmpeg-fold-oracle.log` of this
+//!   slice): a one-channel source stays mono (the mono pan law places it); front left and right,
+//!   and front left/right of centre, to their side at 1; centre to both sides at 0.7071; back
+//!   and side surrounds to their side at 0.7071; back centre to both at 0.5; LFE dropped; no
+//!   normalization. Any other speaker (top, wide, downmix pairs, ...) and layouts whose speakers
+//!   are not known are refused with an error, never dropped.
 //! - **A track into a 5.1 program** ([`Route`]): front `L R`; centre `C = 0.7071·(L+R)`; LFE
 //!   `LFE = 0.7071·(L+R)`; surround `Ls Rs`.
 //! - **5.1 to stereo** (delivery `5.1-downmix`, ITU-R BS.775 fold-down without LFE):
@@ -104,23 +106,107 @@ impl Route {
     }
 }
 
-/// A source frame of `channels` samples to the clip's mono-or-stereo signal: returns `(l, r)`
-/// where a mono source gives `(x, x)` (callers that keep mono read `l`).
-#[inline]
-pub fn to_stereo(frame: &[f32]) -> (f32, f32) {
-    match frame.len() {
-        0 => (0.0, 0.0),
-        1 => (frame[0], frame[0]),
-        2 => (frame[0], frame[1]),
-        6 => (
-            frame[0] + ROUTE_GAIN * frame[2] + ROUTE_GAIN * frame[4],
-            frame[1] + ROUTE_GAIN * frame[2] + ROUTE_GAIN * frame[5],
-        ),
-        8 => (
-            frame[0] + ROUTE_GAIN * frame[2] + ROUTE_GAIN * frame[4] + ROUTE_GAIN * frame[6],
-            frame[1] + ROUTE_GAIN * frame[2] + ROUTE_GAIN * frame[5] + ROUTE_GAIN * frame[7],
-        ),
-        _ => (frame[0], frame[1]),
+/// Speaker bits, FFmpeg's `AV_CH_*` values. A native-order layout lists its channels in
+/// ascending bit order.
+pub mod speaker {
+    pub const FL: u64 = 0x1;
+    pub const FR: u64 = 0x2;
+    pub const FC: u64 = 0x4;
+    pub const LFE: u64 = 0x8;
+    pub const BL: u64 = 0x10;
+    pub const BR: u64 = 0x20;
+    pub const FLC: u64 = 0x40;
+    pub const FRC: u64 = 0x80;
+    pub const BC: u64 = 0x100;
+    pub const SL: u64 = 0x200;
+    pub const SR: u64 = 0x400;
+    /// Every speaker the fold handles.
+    pub const SUPPORTED: u64 = FL | FR | FC | LFE | BL | BR | FLC | FRC | BC | SL | SR;
+}
+
+/// A source's speakers: an FFmpeg channel mask, channels in ascending bit order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceLayout {
+    pub mask: u64,
+}
+
+impl SourceLayout {
+    pub const MONO: SourceLayout = SourceLayout { mask: speaker::FC };
+    pub const STEREO: SourceLayout = SourceLayout { mask: speaker::FL | speaker::FR };
+    /// 5.1 as Splice writes it (`L R C LFE Ls Rs`, back surrounds: FFmpeg's "5.1").
+    pub const SURROUND_51: SourceLayout =
+        SourceLayout { mask: speaker::FL | speaker::FR | speaker::FC | speaker::LFE | speaker::BL | speaker::BR };
+
+    pub fn channels(&self) -> usize {
+        self.mask.count_ones() as usize
+    }
+
+    /// The layout of a channel count when nothing says which speakers: mono, stereo, 5.1 and
+    /// 7.1 only (others are refused rather than guessed).
+    pub fn default_for(channels: usize) -> Option<SourceLayout> {
+        use speaker::*;
+        Some(match channels {
+            1 => SourceLayout::MONO,
+            2 => SourceLayout::STEREO,
+            6 => SourceLayout::SURROUND_51,
+            8 => SourceLayout { mask: FL | FR | FC | LFE | BL | BR | SL | SR },
+            _ => return None,
+        })
+    }
+
+    /// The fold to the clip's signal, or an error naming what cannot be mixed.
+    pub fn fold(&self) -> Result<Fold, crate::Error> {
+        use speaker::*;
+        let unsupported = self.mask & !SUPPORTED;
+        if self.mask == 0 || unsupported != 0 {
+            return Err(crate::Error::Source(format!(
+                "Sound with channel layout 0x{:x} cannot be mixed yet: only front, centre, LFE, back, side and back-centre speakers are",
+                self.mask
+            )));
+        }
+        if self.channels() == 1 {
+            return Ok(Fold { mono: true, coeffs: vec![(1.0, 1.0)] });
+        }
+        let half = 0.5f32;
+        let coeffs = (0..64)
+            .map(|b| 1u64 << b)
+            .filter(|bit| self.mask & bit != 0)
+            .map(|bit| match bit {
+                FL | FLC => (1.0, 0.0),
+                FR | FRC => (0.0, 1.0),
+                FC => (ROUTE_GAIN, ROUTE_GAIN),
+                LFE => (0.0, 0.0),
+                BL | SL => (ROUTE_GAIN, 0.0),
+                BR | SR => (0.0, ROUTE_GAIN),
+                _ => (half, half), // BC
+            })
+            .collect();
+        Ok(Fold { mono: false, coeffs })
+    }
+}
+
+/// How a source's frames become the clip's mono or stereo signal.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fold {
+    /// One channel: kept mono.
+    pub mono: bool,
+    /// Per source channel, its gains into left and right.
+    pub coeffs: Vec<(f32, f32)>,
+}
+
+impl Fold {
+    /// `(l, r)` of one source frame (a mono source gives `(x, x)`).
+    #[inline]
+    pub fn apply(&self, frame: &[f32]) -> (f32, f32) {
+        if self.mono {
+            return (frame[0], frame[0]);
+        }
+        let (mut l, mut r) = (0f32, 0f32);
+        for (x, (a, b)) in frame.iter().zip(&self.coeffs) {
+            l += a * x;
+            r += b * x;
+        }
+        (l, r)
     }
 }
 
@@ -179,6 +265,30 @@ impl DeviceMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folds_centre_and_rears_as_ffmpeg_does() {
+        use speaker::*;
+        // 3.0 with only the centre at 0.25: 0.176777 a side (the reference's value).
+        let f = SourceLayout { mask: FL | FR | FC }.fold().unwrap();
+        let (l, r) = f.apply(&[0.0, 0.0, 0.25]);
+        assert!((l - 0.176777).abs() < 1e-6 && (r - 0.176777).abs() < 1e-6, "{l} {r}");
+        // Quad, rear left only.
+        let f = SourceLayout { mask: FL | FR | BL | BR }.fold().unwrap();
+        let (l, r) = f.apply(&[0.0, 0.0, 0.25, 0.0]);
+        assert!((l - 0.176777).abs() < 1e-6 && r == 0.0, "{l} {r}");
+        // 4.0: back centre at 0.5 to both.
+        let f = SourceLayout { mask: FL | FR | FC | BC }.fold().unwrap();
+        assert_eq!(f.apply(&[0.0, 0.0, 0.0, 1.0]), (0.5, 0.5));
+    }
+
+    #[test]
+    fn refuses_layouts_it_cannot_fold() {
+        assert!(SourceLayout { mask: 0 }.fold().is_err());
+        assert!(SourceLayout { mask: 0x800 | 0x3 }.fold().is_err()); // top centre
+        assert!(SourceLayout::default_for(9).is_none());
+        assert!(SourceLayout::default_for(3).is_none());
+    }
 
     #[test]
     fn centred_mono_round_trips_through_stereo_fold() {

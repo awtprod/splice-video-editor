@@ -98,6 +98,7 @@ pub struct SpanReader {
     map: ChannelMap,
     track_mono: bool,
     src_channels: usize,
+    fold: layout::Fold,
     /// Input frames `lo..lo + len`, planar per event channel.
     lo: i64,
     buf: [Vec<f32>; 2],
@@ -105,11 +106,24 @@ pub struct SpanReader {
 }
 
 impl SpanReader {
-    fn new(reader: Box<dyn SourceReader>, anchor: i64, reverse: bool, map: ChannelMap, track_mono: bool) -> SpanReader {
+    fn new(
+        reader: Box<dyn SourceReader>,
+        anchor: i64,
+        reverse: bool,
+        map: ChannelMap,
+        track_mono: bool,
+    ) -> Result<SpanReader, Error> {
         let src_channels = reader.channels().max(1);
-        let mono_src = src_channels == 1;
+        let fold = reader.layout().fold()?;
+        if fold.coeffs.len() != src_channels {
+            return Err(Error::Source(format!(
+                "a source reports {src_channels} channels and a layout of {}",
+                fold.coeffs.len()
+            )));
+        }
+        let mono_src = fold.mono;
         let channels = if mono_src || track_mono { 1 } else { 2 };
-        SpanReader {
+        Ok(SpanReader {
             reader,
             anchor,
             reverse,
@@ -117,10 +131,11 @@ impl SpanReader {
             map,
             track_mono,
             src_channels,
+            fold,
             lo: 0,
             buf: [Vec::new(), Vec::new()],
             raw: Vec::new(),
-        }
+        })
     }
 
     fn hi(&self) -> i64 {
@@ -130,10 +145,10 @@ impl SpanReader {
     /// Converts one source frame to the event's channels.
     #[inline]
     fn convert(&self, frame: &[f32]) -> (f32, f32) {
-        if self.src_channels == 1 {
+        if self.fold.mono {
             return (frame[0], frame[0]);
         }
-        let (l, r) = layout::to_stereo(frame);
+        let (l, r) = self.fold.apply(frame);
         let (l, r) = match self.map {
             ChannelMap::Left => (l, l),
             ChannelMap::Right => (r, r),
@@ -230,8 +245,6 @@ struct TrackBus {
     route: Route,
     fx: FxChain,
     buf: [Vec<f32>; 2],
-    /// Events of this track touched this block.
-    used: bool,
 }
 
 /// Renders the mix of a [`Plan`].
@@ -257,7 +270,7 @@ impl Mixer {
     /// A mixer of `plan` reading sources from `provider` (nested sequences are mixed from their
     /// own projects, see [`crate::source::WithNested`]).
     pub fn new(plan: Arc<Plan>, provider: Arc<dyn SourceProvider>, opts: MixerOptions) -> Mixer {
-        let provider: Arc<dyn SourceProvider> = Arc::new(crate::source::WithNested::new(provider));
+        let provider: Arc<dyn SourceProvider> = Arc::new(crate::source::WithNested::new(provider, opts.strict));
         let mix_layout = opts.mix_layout();
         let rate = opts.rate;
         let mut order: Vec<(i64, i64, usize)> =
@@ -272,7 +285,6 @@ impl Mixer {
                     route: t.route,
                     fx: FxChain::new(t.fx.clone(), rate, 2, BLOCK),
                     buf: [vec![0.0; BLOCK], vec![0.0; BLOCK]],
-                    used: false,
                 },
             );
         }
@@ -341,6 +353,16 @@ impl Mixer {
     /// Renders output samples `start..start + frames` into planar `out` (one `Vec` per output
     /// channel, each at least `frames` long).
     pub fn render(&mut self, start: i64, out: &mut [Vec<f32>], frames: usize) -> Result<(), Error> {
+        // Positions are timeline samples; anything near i64's range (≈ 6 million years at
+        // 48 kHz) is a caller's error, refused rather than overflowed.
+        const LIMIT: i64 = 1 << 62;
+        let end = i64::try_from(frames).ok().and_then(|f| start.checked_add(f));
+        if !(-LIMIT..LIMIT).contains(&start) || end.is_none_or(|e| e > LIMIT) {
+            return Err(Error::Invalid(format!("Position out of range: sample {start} + {frames}")));
+        }
+        if out.len() < self.output_layout().channels() || out.iter().any(|c| c.len() < frames) {
+            return Err(Error::Invalid("Render buffer smaller than asked".into()));
+        }
         if start != self.next {
             let pre = (self.opts.preroll as i64).min(start.max(0));
             self.reset(start - pre);
@@ -389,7 +411,6 @@ impl Mixer {
         for t in self.tracks.values_mut() {
             t.buf[0][..n].fill(0.0);
             t.buf[1][..n].fill(0.0);
-            t.used = false;
         }
         let provider = self.provider.clone();
         let mut warnings = Vec::new();
@@ -411,8 +432,10 @@ impl Mixer {
                     continue;
                 }
             }
+            if let Some(span) = a.span.as_mut() {
+                warnings.extend(span.reader.take_warnings());
+            }
             let Some(bus) = self.tracks.get_mut(&a.ev.track) else { continue };
-            bus.used = true;
             mix_event(a, k0 as i64, m, rate as f64, &mut bus.buf, off);
         }
         self.warnings.extend(warnings);
@@ -497,7 +520,7 @@ fn produce(a: &mut Active, provider: &dyn SourceProvider, rate: u32, k0: i64, m:
         } else {
             (time_to_sample(ev.source, rate), false)
         };
-        a.span = Some(SpanReader::new(reader, anchor, reverse, ev.mapping.clone(), ev.track_mono));
+        a.span = Some(SpanReader::new(reader, anchor, reverse, ev.mapping.clone(), ev.track_mono)?);
     }
     let span = a.span.as_mut().expect("opened above");
     let ch = span.channels;

@@ -46,6 +46,9 @@ fn mask(channels: usize) -> u32 {
     }
 }
 
+/// The most sample data a RIFF WAV's 32-bit sizes can describe (RF64 is not written).
+pub const MAX_DATA_BYTES: u64 = u32::MAX as u64 - 1024;
+
 /// Writes interleaved frames to a WAV, fixing the sizes on [`WavWriter::finish`].
 pub struct WavWriter {
     out: BufWriter<File>,
@@ -83,6 +86,13 @@ impl WavWriter {
 
     /// Appends planar frames (`frames` of each channel).
     pub fn write_planar(&mut self, data: &[Vec<f32>], frames: usize) -> Result<(), Error> {
+        let block = (self.channels * self.format.bytes()) as u64;
+        if (self.frames + frames as u64) * block > MAX_DATA_BYTES {
+            return Err(Error::Invalid(format!(
+                "A WAV file holds at most 4 GiB of samples ({} frames of this format); export a shorter range or as stems",
+                MAX_DATA_BYTES / block
+            )));
+        }
         self.buf.clear();
         for i in 0..frames {
             for c in 0..self.channels {
@@ -116,9 +126,9 @@ impl WavWriter {
         let riff = 4 + 48 + 8 + data + data % 2;
         let mut f = self.out.into_inner().map_err(|e| Error::Io(e.into_error()))?;
         f.seek(SeekFrom::Start(4))?;
-        f.write_all(&(riff.min(u32::MAX as u64) as u32).to_le_bytes())?;
+        f.write_all(&(riff as u32).to_le_bytes())?;
         f.seek(SeekFrom::Start(64))?;
-        f.write_all(&(data.min(u32::MAX as u64) as u32).to_le_bytes())?;
+        f.write_all(&(data as u32).to_le_bytes())?;
         f.flush()?;
         Ok(self.frames)
     }
@@ -130,60 +140,178 @@ pub struct Wav {
     pub data: Vec<Vec<f32>>,
 }
 
-/// Reads a PCM (8/16/24/32-bit) or float (32/64-bit) WAV.
+/// Reads a whole PCM (8/16/24/32-bit) or float (32/64-bit) WAV into memory.
 pub fn read(path: &Path) -> Result<Wav, Error> {
-    let mut bytes = Vec::new();
-    File::open(path)?.read_to_end(&mut bytes)?;
-    let bad = || Error::Invalid(format!("{}: not a WAV file this reader understands", path.display()));
-    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
-        return Err(bad());
-    }
-    let u16_at = |b: &[u8], i: usize| u16::from_le_bytes([b[i], b[i + 1]]);
-    let u32_at = |b: &[u8], i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
-    let mut at = 12;
-    let (mut format, mut channels, mut rate, mut bits) = (0u16, 0usize, 0u32, 0u16);
-    while at + 8 <= bytes.len() {
-        let id = &bytes[at..at + 4];
-        let size = u32_at(&bytes, at + 4) as usize;
-        let body = at + 8;
-        if id == b"fmt " && body + 16 <= bytes.len() {
-            format = u16_at(&bytes, body);
-            channels = u16_at(&bytes, body + 2) as usize;
-            rate = u32_at(&bytes, body + 4);
-            bits = u16_at(&bytes, body + 14);
-            if format == 0xFFFE && body + 26 <= bytes.len() {
-                format = u16_at(&bytes, body + 24);
-            }
-        } else if id == b"data" {
-            if channels == 0 {
-                return Err(bad());
-            }
-            let end = (body + size).min(bytes.len());
-            let raw = &bytes[body..end];
-            let width = (bits as usize).div_ceil(8);
-            let frames = raw.len() / (width * channels);
-            let mut data = vec![Vec::with_capacity(frames); channels];
-            for f in 0..frames {
-                for (c, d) in data.iter_mut().enumerate() {
-                    let i = (f * channels + c) * width;
-                    let s = &raw[i..i + width];
-                    let v = match (format, bits) {
-                        (3, 32) => f32::from_le_bytes([s[0], s[1], s[2], s[3]]),
-                        (3, 64) => f64::from_le_bytes(s.try_into().map_err(|_| bad())?) as f32,
-                        (1, 8) => (s[0] as f32 - 128.0) / 128.0,
-                        (1, 16) => i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.0,
-                        (1, 24) => (i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8) as f32 / 8388608.0,
-                        (1, 32) => (i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f64 / 2147483648.0) as f32,
-                        _ => return Err(bad()),
-                    };
-                    d.push(v);
-                }
-            }
-            return Ok(Wav { rate, data });
+    let mut r = WavReader::open(path)?;
+    let mut data = vec![Vec::new(); r.channels()];
+    let mut buf = vec![vec![0f32; 65536]; r.channels()];
+    loop {
+        let n = r.read(&mut buf)?;
+        if n == 0 {
+            break;
         }
-        at = body + size + size % 2;
+        for (d, b) in data.iter_mut().zip(&buf) {
+            d.extend_from_slice(&b[..n]);
+        }
     }
-    Err(bad())
+    Ok(Wav { rate: r.rate(), data })
+}
+
+/// Reads a WAV a block at a time (a feature-length file is never in memory whole). Refuses
+/// headers it does not understand (zero channels or bits, unknown encodings) with an error.
+pub struct WavReader {
+    file: std::io::BufReader<File>,
+    rate: u32,
+    channels: usize,
+    format: u16,
+    bits: u16,
+    /// Bytes of sample data, the offset of its first byte, and how many have been read.
+    data_bytes: u64,
+    data_start: u64,
+    read_bytes: u64,
+    raw: Vec<u8>,
+}
+
+impl WavReader {
+    pub fn open(path: &Path) -> Result<WavReader, Error> {
+        let bad =
+            |why: &str| Error::Invalid(format!("{}: not a WAV file this reader understands ({why})", path.display()));
+        let mut file = std::io::BufReader::new(File::open(path)?);
+        let mut head = [0u8; 12];
+        file.read_exact(&mut head).map_err(|_| bad("too short"))?;
+        if &head[0..4] != b"RIFF" || &head[8..12] != b"WAVE" {
+            return Err(bad("no RIFF/WAVE header"));
+        }
+        let (mut format, mut channels, mut rate, mut bits) = (0u16, 0usize, 0u32, 0u16);
+        let mut at: u64 = 12;
+        loop {
+            let mut chunk = [0u8; 8];
+            if file.read_exact(&mut chunk).is_err() {
+                return Err(bad("no data chunk"));
+            }
+            let size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as u64;
+            let body = at + 8;
+            if &chunk[0..4] == b"fmt " {
+                if !(16..=1024).contains(&size) {
+                    return Err(bad("format chunk size"));
+                }
+                let mut f = vec![0u8; size as usize];
+                file.read_exact(&mut f).map_err(|_| bad("short format chunk"))?;
+                format = u16::from_le_bytes([f[0], f[1]]);
+                channels = u16::from_le_bytes([f[2], f[3]]) as usize;
+                rate = u32::from_le_bytes([f[4], f[5], f[6], f[7]]);
+                bits = u16::from_le_bytes([f[14], f[15]]);
+                if format == 0xFFFE && f.len() >= 26 {
+                    format = u16::from_le_bytes([f[24], f[25]]);
+                }
+                if size % 2 == 1 {
+                    file.seek_relative(1)?;
+                }
+            } else if &chunk[0..4] == b"data" {
+                let supported = matches!((format, bits), (3, 32) | (3, 64) | (1, 8) | (1, 16) | (1, 24) | (1, 32));
+                if channels == 0 || rate == 0 {
+                    return Err(bad("no channels or no sample rate"));
+                }
+                if !supported {
+                    return Err(bad(&format!("encoding {format} with {bits} bits per sample")));
+                }
+                return Ok(WavReader {
+                    file,
+                    rate,
+                    channels,
+                    format,
+                    bits,
+                    data_bytes: size,
+                    data_start: body,
+                    read_bytes: 0,
+                    raw: Vec::new(),
+                });
+            } else {
+                file.seek_relative((size + size % 2) as i64)?;
+            }
+            at = body.checked_add(size + size % 2).ok_or_else(|| bad("chunk sizes"))?;
+        }
+    }
+
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    /// Frames in the file.
+    pub fn frames(&self) -> u64 {
+        self.data_bytes / (self.channels as u64 * (self.bits as u64 / 8))
+    }
+
+    /// Back to the first frame.
+    pub fn rewind(&mut self) -> Result<(), Error> {
+        self.file.seek(SeekFrom::Start(self.data_start))?;
+        self.read_bytes = 0;
+        Ok(())
+    }
+
+    /// Fills up to `out[c].len()` frames of each channel; returns how many (0 at the end).
+    pub fn read(&mut self, out: &mut [Vec<f32>]) -> Result<usize, Error> {
+        let width = self.bits as usize / 8;
+        let frame = width * self.channels;
+        let want = out.iter().map(Vec::len).min().unwrap_or(0).min(65536);
+        let left = ((self.data_bytes - self.read_bytes) / frame as u64) as usize;
+        let n = want.min(left);
+        if n == 0 || out.len() < self.channels {
+            return Ok(0);
+        }
+        self.raw.resize(n * frame, 0);
+        let got = read_full(&mut self.file, &mut self.raw)?;
+        let n = got / frame;
+        self.read_bytes += (n * frame) as u64;
+        for f in 0..n {
+            for (c, o) in out.iter_mut().enumerate().take(self.channels) {
+                let i = f * frame + c * width;
+                let s = &self.raw[i..i + width];
+                o[f] = match (self.format, self.bits) {
+                    (3, 32) => f32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+                    (3, 64) => f64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]) as f32,
+                    (1, 8) => (s[0] as f32 - 128.0) / 128.0,
+                    (1, 16) => i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.0,
+                    (1, 24) => (i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8) as f32 / 8388608.0,
+                    _ => (i32::from_le_bytes([s[0], s[1], s[2], s[3]]) as f64 / 2147483648.0) as f32,
+                };
+            }
+        }
+        Ok(n)
+    }
+}
+
+fn read_full(r: &mut impl Read, buf: &mut [u8]) -> Result<usize, Error> {
+    let mut got = 0;
+    while got < buf.len() {
+        match r.read(&mut buf[got..])? {
+            0 => break,
+            k => got += k,
+        }
+    }
+    Ok(got)
+}
+
+impl crate::loudness::Program for WavReader {
+    fn channels(&self) -> usize {
+        self.channels
+    }
+    fn rate(&self) -> u32 {
+        self.rate
+    }
+    fn frames(&self) -> u64 {
+        WavReader::frames(self)
+    }
+    fn rewind(&mut self) -> Result<(), Error> {
+        WavReader::rewind(self)
+    }
+    fn read(&mut self, out: &mut [Vec<f32>]) -> Result<usize, Error> {
+        WavReader::read(self, out)
+    }
 }
 
 #[cfg(test)]
@@ -213,6 +341,29 @@ mod tests {
                 }
             }
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn malformed_headers_are_errors_not_panics() {
+        let dir = std::env::temp_dir().join(format!("splice-audio-badwav-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A valid layout with 2 channels and 0 bits per sample (divided by zero once).
+        let mut h = Vec::new();
+        h.extend_from_slice(b"RIFF\x2c\0\0\0WAVEfmt \x10\0\0\0");
+        h.extend_from_slice(&1u16.to_le_bytes());
+        h.extend_from_slice(&2u16.to_le_bytes());
+        h.extend_from_slice(&48000u32.to_le_bytes());
+        h.extend_from_slice(&0u32.to_le_bytes());
+        h.extend_from_slice(&0u16.to_le_bytes());
+        h.extend_from_slice(&0u16.to_le_bytes());
+        h.extend_from_slice(b"data\x08\0\0\0");
+        h.extend_from_slice(&[0u8; 8]);
+        let p = dir.join("zero-bits.wav");
+        std::fs::write(&p, &h).unwrap();
+        assert!(read(&p).is_err());
+        std::fs::write(&p, b"RIFF").unwrap();
+        assert!(read(&p).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

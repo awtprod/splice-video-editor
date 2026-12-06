@@ -3,20 +3,25 @@
 //! Three parts:
 //!
 //! - **The device callback** ([`Callback`]) runs on the driver's thread. It never allocates,
-//!   locks or blocks: it pops ready-made blocks from a lock-free ring (`rtrb`), maps the
-//!   program's channels to the device's ([`DeviceMap`]), counts underruns, updates the meters
-//!   and publishes the clock.
+//!   locks, waits or makes a system call: it pops ready-made blocks from a lock-free ring
+//!   (`rtrb`), maps the program's channels to the device's ([`DeviceMap`]), converts to the
+//!   device's sample format through a fixed buffer, counts underruns, updates the meters and
+//!   publishes the clock. It is the clock's only writer.
 //! - **The feeder** (a normal thread) owns the [`Mixer`]: it renders blocks ahead of the device
 //!   (decoding, effects, stretching: anything that may allocate or wait) according to the
-//!   transport (play, pause, seek, shuttle rate, scrub) and pushes them into the ring.
-//! - **The device layer** ([`Device`]): `cpal` ([`CpalDevice`]: WASAPI/ASIO on Windows,
-//!   ALSA/PipeWire/JACK on Linux) or [`NullDevice`] (a paced clock with no hardware, for tests
-//!   and machines without sound). The engine sees only the trait.
+//!   transport (play, pause, seek, shuttle rate, scrub) and pushes them into the ring. It tells
+//!   the callback about a stationary position (a seek while paused) through two atomics.
+//! - **The device layer** ([`Device`]): `cpal` ([`CpalDevice`]: WASAPI on Windows, ALSA on
+//!   Linux) or [`NullDevice`] (a paced clock with no hardware, for tests and machines without
+//!   sound). The engine sees only the trait. Device errors and stalls reach [`Engine::health`];
+//!   a feeder failure reaches [`Engine::error`].
 //!
 //! **Clock.** Every block carries the timeline position of its first frame and the timeline
 //! step per frame (the shuttle rate). At each callback the device's output latency (cpal's
 //! playback minus callback instant) is added, so [`Engine::clock`] answers "which timeline
-//! sample is the listener hearing now", the picture's clock.
+//! sample is the listener hearing now", the picture's clock. It never runs past the last frame
+//! handed to the device, so when callbacks stop (a stalled or lost device) the clock stops too.
+//! On pause it holds the position being heard at that moment.
 //!
 //! **Seeks** bump a generation: the callback drops blocks of older generations at once, so a
 //! seek is heard within one block of the feeder's render (about 5 ms) rather than after the
@@ -39,6 +44,10 @@ pub const BLOCK_FRAMES: usize = 256;
 pub const MAX_CHANNELS: usize = 8;
 /// Most device channels the meters report.
 pub const METER_CHANNELS: usize = 16;
+/// Samples (all channels) converted per pass for devices that do not take `f32`.
+pub const CONVERT_SAMPLES: usize = 4096;
+/// A device that has not asked for audio for this long while playing is reported stalled.
+pub const STALL: Duration = Duration::from_millis(250);
 
 /// One block of program audio in the ring.
 #[derive(Clone, Copy)]
@@ -66,72 +75,186 @@ impl Default for Block {
     }
 }
 
+/// One clock publication: timeline position `pos` is heard at wall time `wall` (ns since the
+/// engine started; later than the publication by the output latency), advancing `step`
+/// timeline samples per output sample. The clock reads between `from` (what was being heard
+/// when this was published: it never jumps back) and `end` (the position after the last frame
+/// handed to the device: it never runs past what the device was given).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ClockPoint {
+    pos: f64,
+    wall: i64,
+    step: f64,
+    from: f64,
+    end: f64,
+}
+
+impl ClockPoint {
+    /// The position heard at wall time `now`.
+    fn at(&self, now: i64, rate: f64) -> f64 {
+        let p = self.pos + (now - self.wall) as f64 * 1e-9 * rate * self.step;
+        let (lo, hi) = if self.step >= 0.0 { (self.from, self.end) } else { (self.end, self.from) };
+        if lo <= hi { p.clamp(lo, hi) } else { self.from }
+    }
+
+    fn still(pos: f64, wall: i64) -> ClockPoint {
+        ClockPoint { pos, wall, step: 0.0, from: pos, end: pos }
+    }
+}
+
+/// What the device reports through [`Engine::health`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Health {
+    Ok,
+    /// Playing, but the device has not asked for audio for [`STALL`] or longer.
+    Stalled,
+    /// The device went away (unplugged, disabled, taken by another program).
+    DeviceLost,
+    /// The device's stream reported another error.
+    StreamError,
+}
+
 /// What the callback publishes and the transport sets: atomics only.
 pub struct Shared {
     /// Blocks of this generation are played; others are dropped.
     accept: AtomicU64,
     playing: AtomicBool,
+    /// A stationary position for the clock (a seek while paused) and the generation it was set
+    /// at: the callback publishes it once it sees a generation here it has not seen.
+    seek_pos: AtomicU64,
+    seek_gen: AtomicU64,
     underruns: AtomicU64,
-    /// Callbacks that ran (diagnostics).
+    /// Callbacks that ran (diagnostics), and when the last one started.
     callbacks: AtomicU64,
-    /// Clock: a seqlock over (position bits, wall nanoseconds, step bits).
+    last_callback: AtomicI64,
+    /// Clock: a seqlock written by the device callback only.
     clock_seq: AtomicU64,
     clock_pos: AtomicU64,
     clock_wall: AtomicI64,
     clock_step: AtomicU64,
+    clock_from: AtomicU64,
+    clock_end: AtomicU64,
     /// Peak (f32 bits, ≥ 0) since the last read, and a 300 ms RMS, per device channel.
     peak: [AtomicU32; METER_CHANNELS],
     rms: [AtomicU32; METER_CHANNELS],
     /// Output latency the device reports, nanoseconds.
     latency_ns: AtomicU64,
+    /// 0 none, 1 device lost, 2 another stream error.
+    device_error: AtomicU32,
     epoch: Instant,
+    rate: f64,
 }
 
 impl Shared {
-    fn new() -> Shared {
+    fn new(rate: u32) -> Shared {
         Shared {
             accept: AtomicU64::new(0),
             playing: AtomicBool::new(false),
+            seek_pos: AtomicU64::new(0f64.to_bits()),
+            seek_gen: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
             callbacks: AtomicU64::new(0),
+            last_callback: AtomicI64::new(0),
             clock_seq: AtomicU64::new(0),
             clock_pos: AtomicU64::new(0f64.to_bits()),
             clock_wall: AtomicI64::new(0),
             clock_step: AtomicU64::new(0f64.to_bits()),
+            clock_from: AtomicU64::new(0f64.to_bits()),
+            clock_end: AtomicU64::new(0f64.to_bits()),
             peak: std::array::from_fn(|_| AtomicU32::new(0)),
             rms: std::array::from_fn(|_| AtomicU32::new(0)),
             latency_ns: AtomicU64::new(0),
+            device_error: AtomicU32::new(0),
             epoch: Instant::now(),
+            rate: rate as f64,
         }
     }
 
-    fn publish_clock(&self, position: f64, wall_ns: i64, step: f64) {
+    /// Only the device callback calls this: one writer.
+    fn publish(&self, c: ClockPoint) {
         self.clock_seq.fetch_add(1, Ordering::AcqRel);
-        self.clock_pos.store(position.to_bits(), Ordering::Release);
-        self.clock_wall.store(wall_ns, Ordering::Release);
-        self.clock_step.store(step.to_bits(), Ordering::Release);
+        self.clock_pos.store(c.pos.to_bits(), Ordering::Release);
+        self.clock_wall.store(c.wall, Ordering::Release);
+        self.clock_step.store(c.step.to_bits(), Ordering::Release);
+        self.clock_from.store(c.from.to_bits(), Ordering::Release);
+        self.clock_end.store(c.end.to_bits(), Ordering::Release);
         self.clock_seq.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// (position, wall nanoseconds, step) as last published.
-    fn read_clock(&self) -> (f64, i64, f64) {
-        loop {
+    /// The last publication. Readers are other threads; while the callback is writing they
+    /// retry a bounded number of times, then take what they read.
+    fn read(&self) -> ClockPoint {
+        let mut c = ClockPoint::still(0.0, 0);
+        for _ in 0..1000 {
             let s0 = self.clock_seq.load(Ordering::Acquire);
-            if s0 % 2 == 1 {
-                std::hint::spin_loop();
-                continue;
+            c = ClockPoint {
+                pos: f64::from_bits(self.clock_pos.load(Ordering::Acquire)),
+                wall: self.clock_wall.load(Ordering::Acquire),
+                step: f64::from_bits(self.clock_step.load(Ordering::Acquire)),
+                from: f64::from_bits(self.clock_from.load(Ordering::Acquire)),
+                end: f64::from_bits(self.clock_end.load(Ordering::Acquire)),
+            };
+            if s0.is_multiple_of(2) && self.clock_seq.load(Ordering::Acquire) == s0 {
+                break;
             }
-            let p = f64::from_bits(self.clock_pos.load(Ordering::Acquire));
-            let w = self.clock_wall.load(Ordering::Acquire);
-            let st = f64::from_bits(self.clock_step.load(Ordering::Acquire));
-            if self.clock_seq.load(Ordering::Acquire) == s0 {
-                return (p, w, st);
-            }
+            std::hint::spin_loop();
         }
+        c
+    }
+
+    /// The position heard now.
+    fn heard_now(&self) -> f64 {
+        self.read().at(self.now_ns(), self.rate)
     }
 
     fn now_ns(&self) -> i64 {
         self.epoch.elapsed().as_nanos() as i64
+    }
+}
+
+/// Reports device errors from a driver's error callback (atomics only, so it may run on the
+/// audio thread).
+#[derive(Clone)]
+pub struct ErrorReporter(Arc<Shared>);
+
+impl ErrorReporter {
+    /// The device went away.
+    pub fn device_lost(&self) {
+        self.0.device_error.store(1, Ordering::Release);
+    }
+    /// Any other stream error (a lost device is not overwritten).
+    pub fn stream_error(&self) {
+        let _ = self.0.device_error.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+/// A device sample format the callback converts to.
+pub trait DeviceSample: Copy + Send + 'static {
+    fn from_f32(x: f32) -> Self;
+}
+
+impl DeviceSample for f32 {
+    #[inline]
+    fn from_f32(x: f32) -> f32 {
+        x
+    }
+}
+impl DeviceSample for i16 {
+    #[inline]
+    fn from_f32(x: f32) -> i16 {
+        (x.clamp(-1.0, 1.0) * 32767.0).round() as i16
+    }
+}
+impl DeviceSample for u16 {
+    #[inline]
+    fn from_f32(x: f32) -> u16 {
+        ((x.clamp(-1.0, 1.0) * 32767.0).round() + 32768.0) as u16
+    }
+}
+impl DeviceSample for i32 {
+    #[inline]
+    fn from_f32(x: f32) -> i32 {
+        (x.clamp(-1.0, 1.0) as f64 * 2147483647.0).round() as i32
     }
 }
 
@@ -147,35 +270,81 @@ pub struct Callback {
     have: bool,
     rms_state: [f32; METER_CHANNELS],
     rms_coeff: f32,
-    /// Timeline position just after the last frame played.
-    heard_end: f64,
+    /// The last clock publication (the callback never reads the shared one back).
+    clock: ClockPoint,
+    was_playing: bool,
+    seek_seen: u64,
+    /// The generation of the block the clock was last published from.
+    clock_gen: u64,
+    /// Conversion buffer for devices that do not take `f32`, allocated with the callback.
+    scratch: Option<Box<[f32; CONVERT_SAMPLES]>>,
 }
 
 impl Callback {
-    /// Fills an interleaved device buffer. `latency` is the time from now until its first
-    /// frame is heard. Allocation-free and lock-free.
+    /// Reports device errors to this engine.
+    pub fn error_reporter(&self) -> ErrorReporter {
+        ErrorReporter(self.shared.clone())
+    }
+
+    /// Fills an interleaved device buffer of any [`DeviceSample`] type: `f32` directly, others
+    /// through the fixed conversion buffer a chunk of whole frames at a time. `latency` is the
+    /// time from now until the buffer's first frame is heard. Allocation-free, lock-free and
+    /// wait-free whatever the buffer's size or format.
+    pub fn fill_as<T: DeviceSample>(&mut self, out: &mut [T], latency: Duration) {
+        let dch = self.map.device_channels.max(1);
+        let chunk_frames = (CONVERT_SAMPLES / dch).max(1);
+        let frame_ns = 1e9 / self.shared.rate;
+        let Some(mut scratch) = self.scratch.take() else { return };
+        for (k, chunk) in out.chunks_mut(chunk_frames * dch).enumerate() {
+            let n = chunk.len();
+            let offset = Duration::from_nanos(((k * chunk_frames) as f64 * frame_ns) as u64);
+            self.fill(&mut scratch[..n], latency + offset);
+            for (o, x) in chunk.iter_mut().zip(scratch[..n].iter()) {
+                *o = T::from_f32(*x);
+            }
+        }
+        self.scratch = Some(scratch);
+    }
+
+    /// Fills an interleaved `f32` device buffer. `latency` is the time from now until its
+    /// first frame is heard.
     pub fn fill(&mut self, out: &mut [f32], latency: Duration) {
         let shared = &*self.shared;
+        let now = shared.now_ns();
         shared.callbacks.fetch_add(1, Ordering::Relaxed);
+        shared.last_callback.store(now, Ordering::Release);
         let dch = self.map.device_channels.max(1);
         let frames = out.len() / dch;
-        let now = shared.now_ns();
         let heard_at = now + latency.as_nanos() as i64;
         shared.latency_ns.store(latency.as_nanos() as u64, Ordering::Relaxed);
         let accept = shared.accept.load(Ordering::Acquire);
-        let playing = shared.playing.load(Ordering::Acquire);
-        let mut first_pos: Option<(f64, f64)> = None;
-        let mut playing = playing;
-        let mut i = 0;
-        while i < frames {
+        let mut playing = shared.playing.load(Ordering::Acquire);
+        if self.was_playing && !playing {
+            // Paused: hold the position being heard now.
+            let here = self.clock.at(now, shared.rate);
+            self.clock = ClockPoint::still(here, now);
+            shared.publish(self.clock);
+        }
+        let seek_gen = shared.seek_gen.load(Ordering::Acquire);
+        if seek_gen != self.seek_seen {
+            self.seek_seen = seek_gen;
             if !playing {
-                break;
+                let pos = f64::from_bits(shared.seek_pos.load(Ordering::Acquire));
+                self.clock = ClockPoint::still(pos, now);
+                shared.publish(self.clock);
             }
+        }
+        let mut first: Option<(f64, f64, u64)> = None;
+        let mut heard_end = self.clock.end;
+        let mut ended = false;
+        let mut i = 0;
+        while playing && i < frames {
             if self.have && self.used >= self.current.frames && self.current.end && self.current.generation == accept {
                 // The last block of a scrub grain has played: stop until the next command.
                 self.have = false;
                 shared.playing.store(false, Ordering::Release);
                 playing = false;
+                ended = true;
                 break;
             }
             if !self.have || self.used >= self.current.frames || self.current.generation != accept {
@@ -197,8 +366,8 @@ impl Callback {
                 }
             }
             let b = &self.current;
-            if first_pos.is_none() {
-                first_pos = Some((b.position + self.used as f64 * b.step, b.step));
+            if first.is_none() {
+                first = Some((b.position + self.used as f64 * b.step, b.step, b.generation));
             }
             let pc = self.program_channels;
             let take = (b.frames - self.used).min(frames - i);
@@ -209,21 +378,22 @@ impl Callback {
             }
             self.used += take;
             i += take;
-            self.heard_end = b.position + self.used as f64 * b.step;
+            heard_end = b.position + self.used as f64 * b.step;
         }
         for x in &mut out[i * dch..] {
             *x = 0.0;
         }
-        match (first_pos, playing) {
-            (Some((pos, step)), true) => shared.publish_clock(pos, heard_at, step),
-            // Stopped (paused, or a scrub grain ended): the clock holds after the last frame played.
-            (Some(_), false) => shared.publish_clock(self.heard_end, heard_at, 0.0),
-            (None, false) => {
-                let (p, _, _) = shared.read_clock();
-                shared.publish_clock(p, heard_at, 0.0);
-            }
-            (None, true) => {}
+        if let Some((pos, step, generation)) = first {
+            // Heard from `heard_at`, up to the last frame handed over (a grain that ended
+            // stops the clock there). Within one generation the clock continues from what is
+            // being heard; a new generation (a seek, scrub or rate change) starts at its block.
+            let from = if generation == self.clock_gen { self.clock.at(now, shared.rate) } else { pos };
+            self.clock_gen = generation;
+            self.clock = ClockPoint { pos, wall: heard_at, step, from, end: heard_end };
+            shared.publish(self.clock);
         }
+        // A grain that ended has its clock run out at its end: no pause freeze next time.
+        self.was_playing = playing && !ended;
         // Meters: what the device plays.
         for c in 0..dch.min(METER_CHANNELS) {
             let mut peak = 0f32;
@@ -263,16 +433,44 @@ pub trait Device {
     fn stop(&mut self);
 }
 
+/// The sample format a [`NullDevice`] asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NullFormat {
+    F32,
+    I16,
+    U16,
+}
+
+/// Controls a running [`NullDevice`] from a test: stall it (no callbacks) or report a lost
+/// device, as a driver would.
+#[derive(Clone)]
+pub struct NullControl {
+    stalled: Arc<AtomicBool>,
+    lost: Arc<AtomicBool>,
+}
+
+impl NullControl {
+    pub fn stall(&self, on: bool) {
+        self.stalled.store(on, Ordering::Release);
+    }
+    pub fn lose(&self) {
+        self.lost.store(true, Ordering::Release);
+    }
+}
+
 /// A paced device with no hardware: a thread that asks for `period` frames every period, the
-/// way a driver does. Its callback buffer is allocated once, before the first call.
+/// way a driver does. Its device buffer is allocated once, before the first call.
 pub struct NullDevice {
     rate: u32,
     channels: usize,
     period: usize,
-    latency: Duration,
+    /// The output latency reported to the callback.
+    pub latency: Duration,
+    pub format: NullFormat,
     stop: Arc<AtomicBool>,
+    control: NullControl,
     thread: Option<std::thread::JoinHandle<Callback>>,
-    /// Calls this before each callback on the device thread (tests mark the thread).
+    /// Calls this on the device thread before its first callback (tests mark the thread).
     pub on_thread: Option<Box<dyn Fn() + Send>>,
 }
 
@@ -283,11 +481,23 @@ impl NullDevice {
             channels,
             period,
             latency: Duration::from_millis(10),
+            format: NullFormat::F32,
             stop: Arc::new(AtomicBool::new(false)),
+            control: NullControl { stalled: Arc::new(AtomicBool::new(false)), lost: Arc::new(AtomicBool::new(false)) },
             thread: None,
             on_thread: None,
         }
     }
+
+    pub fn control(&self) -> NullControl {
+        self.control.clone()
+    }
+}
+
+enum NullBuf {
+    F32(Vec<f32>),
+    I16(Vec<i16>),
+    U16(Vec<u16>),
 }
 
 impl Device for NullDevice {
@@ -303,16 +513,31 @@ impl Device for NullDevice {
     fn start(&mut self, mut callback: Callback) -> Result<(), Error> {
         let (rate, channels, period, latency) = (self.rate, self.channels, self.period, self.latency);
         let stop = self.stop.clone();
+        let control = self.control.clone();
         let hook = self.on_thread.take();
+        let reporter = callback.error_reporter();
+        let mut buf = match self.format {
+            NullFormat::F32 => NullBuf::F32(vec![0.0; period * channels]),
+            NullFormat::I16 => NullBuf::I16(vec![0; period * channels]),
+            NullFormat::U16 => NullBuf::U16(vec![0; period * channels]),
+        };
         self.thread = Some(std::thread::spawn(move || {
-            let mut buf = vec![0f32; period * channels];
             let start = Instant::now();
             let mut n: u64 = 0;
             if let Some(h) = &hook {
                 h();
             }
             while !stop.load(Ordering::Acquire) {
-                callback.fill(&mut buf, latency);
+                if control.lost.swap(false, Ordering::AcqRel) {
+                    reporter.device_lost();
+                }
+                if !control.stalled.load(Ordering::Acquire) {
+                    match &mut buf {
+                        NullBuf::F32(b) => callback.fill_as(b.as_mut_slice(), latency),
+                        NullBuf::I16(b) => callback.fill_as(b.as_mut_slice(), latency),
+                        NullBuf::U16(b) => callback.fill_as(b.as_mut_slice(), latency),
+                    }
+                }
                 n += 1;
                 let due = start + Duration::from_secs_f64(n as f64 * period as f64 / rate as f64);
                 if let Some(wait) = due.checked_duration_since(Instant::now()) {
@@ -363,6 +588,7 @@ pub struct Engine {
     feeder: Option<std::thread::JoinHandle<()>>,
     device: Box<dyn Device>,
     stats: Arc<Mutex<Stats>>,
+    error: Arc<Mutex<Option<String>>>,
     rate: u32,
     layout: Layout,
     device_channels: usize,
@@ -396,7 +622,10 @@ impl Engine {
         if layout.channels() > MAX_CHANNELS {
             return Err(Error::Device("too many program channels".into()));
         }
-        let shared = Arc::new(Shared::new());
+        if rate == 0 || device.channels() == 0 {
+            return Err(Error::Device(format!("{} reports no channels or no rate", device.name())));
+        }
+        let shared = Arc::new(Shared::new(rate));
         let (prod, cons) = rtrb::RingBuffer::<Block>::new(options.ring_blocks.max(2));
         let device_channels = device.channels();
         let callback = Callback {
@@ -409,22 +638,28 @@ impl Engine {
             have: false,
             rms_state: [0.0; METER_CHANNELS],
             rms_coeff: 1.0 - (-1.0 / (0.3 * rate as f32)).exp(),
-            heard_end: 0.0,
+            clock: ClockPoint::still(0.0, 0),
+            was_playing: false,
+            seek_seen: 0,
+            clock_gen: u64::MAX,
+            scratch: Some(Box::new([0.0; CONVERT_SAMPLES])),
         };
         let (tx, rx) = mpsc::channel();
         let stats = Arc::new(Mutex::new(Stats::default()));
+        let error = Arc::new(Mutex::new(None));
         let opts = MixerOptions { rate, layout, preroll: rate as usize / 4, ..Default::default() };
         let mixer = Mixer::new(plan, provider.clone(), opts);
         let feeder = {
             let shared = shared.clone();
             let stats = stats.clone();
+            let error = error.clone();
             std::thread::Builder::new()
                 .name("splice-audio-feeder".into())
-                .spawn(move || feed(mixer, provider, prod, rx, shared, stats))
+                .spawn(move || feed(mixer, provider, prod, rx, shared, stats, error))
                 .map_err(Error::Io)?
         };
         device.start(callback)?;
-        Ok(Engine { shared, tx, feeder: Some(feeder), device, stats, rate, layout, device_channels })
+        Ok(Engine { shared, tx, feeder: Some(feeder), device, stats, error, rate, layout, device_channels })
     }
 
     pub fn rate(&self) -> u32 {
@@ -450,9 +685,12 @@ impl Engine {
     pub fn seek(&self, sample: i64) {
         let _ = self.tx.send(Command::Seek(sample));
     }
-    /// Shuttle rate (J/K/L): 1 normal, 2/4/8 faster, negative backwards, 0 stops.
+    /// Shuttle rate (J/K/L): 1 normal, 2/4/8 faster, negative backwards, 0 stops. Values that
+    /// are not finite are ignored; others are held to ±16.
     pub fn set_rate(&self, rate: f64) {
-        let _ = self.tx.send(Command::Rate(rate));
+        if rate.is_finite() {
+            let _ = self.tx.send(Command::Rate(rate));
+        }
     }
     /// Plays a short grain at `sample` (dragging the playhead).
     pub fn scrub(&self, sample: i64) {
@@ -463,17 +701,35 @@ impl Engine {
         let _ = self.tx.send(Command::Plan(plan));
     }
 
-    /// The timeline position being heard now, in output-rate samples (the picture follows it):
-    /// the last block position the device took, advanced by the time since it was heard.
+    /// The timeline position being heard now, in output-rate samples (the picture follows it).
     pub fn clock(&self) -> f64 {
-        let (pos, heard_at, step) = self.shared.read_clock();
-        let now = self.shared.now_ns();
-        pos + (now - heard_at) as f64 * 1e-9 * self.rate as f64 * step
+        self.shared.heard_now()
     }
 
     /// Clock in seconds.
     pub fn clock_seconds(&self) -> f64 {
         self.clock() / self.rate as f64
+    }
+
+    /// Whether the device is delivering what the engine gives it.
+    pub fn health(&self) -> Health {
+        match self.shared.device_error.load(Ordering::Acquire) {
+            1 => return Health::DeviceLost,
+            2 => return Health::StreamError,
+            _ => {}
+        }
+        let since = self.shared.now_ns() - self.shared.last_callback.load(Ordering::Acquire);
+        if self.shared.playing.load(Ordering::Acquire) && since > STALL.as_nanos() as i64 {
+            Health::Stalled
+        } else {
+            Health::Ok
+        }
+    }
+
+    /// Why the feeder stopped rendering (a source that failed, a position out of range), if it
+    /// did. Playback stops when this is set.
+    pub fn error(&self) -> Option<String> {
+        self.error.lock().ok().and_then(|e| e.clone())
     }
 
     /// Peak (since the last call) and RMS (300 ms) per device channel, linear.
@@ -515,14 +771,17 @@ fn feed(
     rx: mpsc::Receiver<Command>,
     shared: Arc<Shared>,
     stats: Arc<Mutex<Stats>>,
+    error: Arc<Mutex<Option<String>>>,
 ) {
     let ch = mixer.output_layout().channels();
     let mut generation = 0u64;
     let mut playing = false;
     let mut rate = 1.0f64;
     let mut pos = 0f64; // timeline sample of the next block's first frame
+    // A seek since the last pause: `pos` is where to start, not what the clock says.
+    let mut sought = true;
     let mut scrub: Option<(i64, usize)> = None; // (position, frames left)
-    let mut planar = vec![vec![0f32; BLOCK_FRAMES * 9]; ch];
+    let mut planar = vec![vec![0f32; BLOCK_FRAMES]; ch];
     // A chunk of timeline rendered forward, played from (for reverse and fast shuttle).
     let mut chunk: Vec<Vec<f32>> = vec![Vec::new(); ch];
     let mut chunk_start = i64::MIN;
@@ -533,6 +792,13 @@ fn feed(
         *g += 1;
         shared.accept.store(*g, Ordering::Release);
     };
+    let fail = |e: Error, shared: &Shared| {
+        log::error!("audio playback stopped: {e}");
+        if let Ok(mut slot) = error.lock() {
+            *slot = Some(e.to_string());
+        }
+        shared.playing.store(false, Ordering::Release);
+    };
     loop {
         // Commands first (never wait while there is room and something to play).
         let wait =
@@ -541,39 +807,50 @@ fn feed(
             Ok(cmd) => {
                 match cmd {
                     Command::Play => {
+                        if !sought {
+                            pos = shared.heard_now().round();
+                        }
                         playing = true;
                         scrub = None;
+                        rate = 1.0;
                         bump(&mut generation, &shared);
                         shared.playing.store(true, Ordering::Release);
                     }
                     Command::Pause => {
                         playing = false;
+                        scrub = None;
+                        sought = false;
                         shared.playing.store(false, Ordering::Release);
                         bump(&mut generation, &shared);
-                        pos = shared.read_clock().0.round();
                     }
                     Command::Seek(s) => {
                         pos = s as f64;
+                        sought = true;
                         bump(&mut generation, &shared);
-                        shared.publish_clock(pos, shared.now_ns(), 0.0);
+                        shared.seek_pos.store(pos.to_bits(), Ordering::Release);
+                        shared.seek_gen.store(generation, Ordering::Release);
                     }
                     Command::Rate(r) => {
+                        if playing || !sought {
+                            // Continue from what is heard, not from what was queued.
+                            pos = shared.heard_now().round();
+                        }
                         if r == 0.0 {
                             playing = false;
+                            sought = false;
                             shared.playing.store(false, Ordering::Release);
                         } else {
                             rate = r.clamp(-16.0, 16.0);
                             playing = true;
                             shared.playing.store(true, Ordering::Release);
                         }
-                        // Continue from what is heard, not from what was queued.
-                        pos = shared.read_clock().0.round();
                         bump(&mut generation, &shared);
                     }
                     Command::Scrub(s) => {
                         playing = false;
                         rate = 1.0;
                         pos = s as f64;
+                        sought = true;
                         scrub = Some((s, (SCRUB_SECONDS * mixer.rate() as f64) as usize));
                         bump(&mut generation, &shared);
                         shared.playing.store(true, Ordering::Release);
@@ -582,7 +859,9 @@ fn feed(
                         let opts = mixer.options().clone();
                         mixer = Mixer::new(p, provider.clone(), opts);
                         chunk_start = i64::MIN;
-                        pos = shared.read_clock().0.round();
+                        if playing {
+                            pos = shared.heard_now().round();
+                        }
                         bump(&mut generation, &shared);
                     }
                     Command::Stop => return,
@@ -592,10 +871,10 @@ fn feed(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
-        if tx.slots() == 0 || !(playing || scrub.is_some()) {
-            if scrub.is_none() && !playing {
-                continue;
-            }
+        if !(playing || scrub.is_some()) {
+            continue;
+        }
+        if tx.slots() == 0 {
             std::thread::sleep(Duration::from_micros(500));
             continue;
         }
@@ -608,12 +887,13 @@ fn feed(
         if let Some((at, left)) = scrub {
             // A scrub grain: normal speed, faded in and out over 2 ms.
             let take = n.min(left);
-            if mixer.render(pos as i64, &mut planar, take).is_err() {
+            if let Err(e) = mixer.render(pos as i64, &mut planar, take) {
                 scrub = None;
+                fail(e, &shared);
                 continue;
             }
             let total = (SCRUB_SECONDS * mixer.rate() as f64) as usize;
-            let ramp = (0.002 * mixer.rate() as f64) as usize;
+            let ramp = ((0.002 * mixer.rate() as f64) as usize).max(1);
             for i in 0..n {
                 let done = total - left + i;
                 let g = if i >= take { 0.0 } else { (done.min(total - done) as f32 / ramp as f32).min(1.0) };
@@ -627,8 +907,9 @@ fn feed(
             // The device stops when it has played this one.
             block.end = scrub.is_none();
         } else if rate == 1.0 {
-            if mixer.render(pos as i64, &mut planar, n).is_err() {
+            if let Err(e) = mixer.render(pos as i64, &mut planar, n) {
                 playing = false;
+                fail(e, &shared);
                 continue;
             }
             for i in 0..n {
@@ -642,16 +923,17 @@ fn feed(
             // Shuttle: read the timeline at `rate` per output frame (pitch follows, as a tape
             // shuttle does), from forward-rendered chunks of a quarter second.
             let chunk_len = (mixer.rate() as i64 / 4).max(4 * BLOCK_FRAMES as i64 * rate.abs().ceil() as i64);
+            let mut failed = None;
             for i in 0..n {
                 let p = pos + i as f64 * rate;
                 let base = p.floor() as i64;
-                if base < chunk_start || base + 1 >= chunk_start + chunk[0].len() as i64 {
-                    let start = if rate > 0.0 { base } else { base - chunk_len + 2 };
+                if base < chunk_start || base.saturating_add(1) >= chunk_start.saturating_add(chunk[0].len() as i64) {
+                    let start = if rate > 0.0 { base } else { base.saturating_sub(chunk_len - 2) };
                     for c in chunk.iter_mut() {
                         c.resize(chunk_len as usize, 0.0);
                     }
-                    if mixer.render(start, &mut chunk, chunk_len as usize).is_err() {
-                        playing = false;
+                    if let Err(e) = mixer.render(start, &mut chunk, chunk_len as usize) {
+                        failed = Some(e);
                         break;
                     }
                     chunk_start = start;
@@ -663,6 +945,11 @@ fn feed(
                     let b = chunk[c].get(at + 1).copied().unwrap_or(a);
                     block.data[i * ch + c] = a + (b - a) * f;
                 }
+            }
+            if let Some(e) = failed {
+                playing = false;
+                fail(e, &shared);
+                continue;
             }
             block.step = rate;
             pos += n as f64 * rate;
@@ -783,37 +1070,44 @@ impl Device for CpalDevice {
     }
     fn start(&mut self, mut callback: Callback) -> Result<(), Error> {
         use cpal::traits::{DeviceTrait, StreamTrait};
-        let err = |e| log::warn!("audio stream error: {e}");
+        let reporter = callback.error_reporter();
+        let err = move |e: cpal::Error| {
+            // Atomics only: this may run on the audio thread.
+            match e.kind() {
+                cpal::ErrorKind::DeviceNotAvailable => reporter.device_lost(),
+                _ => reporter.stream_error(),
+            }
+        };
         let latency = |info: &cpal::OutputCallbackInfo| {
             let ts = info.timestamp();
             ts.playback.duration_since(ts.callback)
         };
+        let config = self.config;
         let stream = match self.format {
             cpal::SampleFormat::F32 => self.device.build_output_stream(
-                self.config,
+                config,
                 move |out: &mut [f32], info: &cpal::OutputCallbackInfo| callback.fill(out, latency(info)),
                 err,
                 None,
             ),
-            cpal::SampleFormat::I16 => {
-                // Converted through a buffer sized at the first call (cpal's period is fixed for
-                // a stream; `reserve` keeps steady-state calls allocation-free).
-                let mut scratch: Vec<f32> = Vec::with_capacity(16384);
-                self.device.build_output_stream(
-                    self.config,
-                    move |out: &mut [i16], info: &cpal::OutputCallbackInfo| {
-                        if scratch.len() < out.len() {
-                            scratch.resize(out.len(), 0.0);
-                        }
-                        callback.fill(&mut scratch[..out.len()], latency(info));
-                        for (o, s) in out.iter_mut().zip(&scratch) {
-                            *o = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
-                        }
-                    },
-                    err,
-                    None,
-                )
-            }
+            cpal::SampleFormat::I16 => self.device.build_output_stream(
+                config,
+                move |out: &mut [i16], info: &cpal::OutputCallbackInfo| callback.fill_as(out, latency(info)),
+                err,
+                None,
+            ),
+            cpal::SampleFormat::U16 => self.device.build_output_stream(
+                config,
+                move |out: &mut [u16], info: &cpal::OutputCallbackInfo| callback.fill_as(out, latency(info)),
+                err,
+                None,
+            ),
+            cpal::SampleFormat::I32 => self.device.build_output_stream(
+                config,
+                move |out: &mut [i32], info: &cpal::OutputCallbackInfo| callback.fill_as(out, latency(info)),
+                err,
+                None,
+            ),
             other => return Err(Error::Device(format!("unsupported device sample format {other:?}"))),
         }
         .map_err(|e| Error::Device(format!("{}: {e}", self.name)))?;

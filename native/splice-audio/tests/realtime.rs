@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use splice_audio::Layout;
 use splice_audio::plan::{Plan, PlanOptions};
-use splice_audio::realtime::{Engine, EngineOptions, NullDevice};
+use splice_audio::realtime::{Engine, EngineOptions, Health, NullDevice, NullFormat};
 use splice_audio::source::MemoryProvider;
 
 struct Counting;
@@ -60,6 +60,10 @@ const RATE: u32 = 48000;
 
 /// A project with one 20 s clip of a 1 kHz tone at 0.5 on A1 (and a 5.1 variant's centre).
 fn start(layout: Layout, device_channels: usize, period: usize) -> (Engine, Arc<AtomicU64>) {
+    start_on(layout, NullDevice::new(RATE, device_channels, period))
+}
+
+fn start_on(layout: Layout, mut device: NullDevice) -> (Engine, Arc<AtomicU64>) {
     let project = serde_json::json!({
         "name": "rt", "width": 32, "height": 18, "fps": 25,
         "media": [{"id": "t", "name": "t", "type": "audio", "duration": 30, "src": ""}],
@@ -74,7 +78,6 @@ fn start(layout: Layout, device_channels: usize, period: usize) -> (Engine, Arc<
     let tone: Vec<f32> =
         (0..n).map(|i| 0.5 * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / RATE as f64).sin() as f32).collect();
     mem.insert("t", RATE, 1, tone);
-    let mut device = NullDevice::new(RATE, device_channels, period);
     let calls = Arc::new(AtomicU64::new(0));
     let c = calls.clone();
     device.on_thread = Some(Box::new(move || {
@@ -160,4 +163,85 @@ fn surround_program_on_a_six_channel_device_and_folded_on_a_stereo_one() {
     let m = engine.meters();
     // Folded: L = 0.7071 × C.
     assert!((m[0].0 - 0.3536).abs() < 0.01 && (m[1].0 - 0.3536).abs() < 0.01, "{m:?}");
+}
+
+#[test]
+fn a_sixteen_bit_six_channel_device_with_large_requests_does_not_allocate() {
+    let mut device = NullDevice::new(RATE, 6, 4096);
+    device.format = NullFormat::I16;
+    let (engine, started) = start_on(Layout::Surround51, device);
+    engine.play();
+    wait(1200);
+    let stats = engine.stats();
+    assert_eq!(started.load(Ordering::Relaxed), 1);
+    assert!(stats.callbacks > 10, "{stats:?}");
+    assert_eq!(DEVICE_ALLOCS.load(Ordering::Relaxed), 0, "the device callback allocated: {stats:?}");
+    let m = engine.meters();
+    // The centre-routed tone, through 16-bit conversion.
+    assert!((m[2].0 - 0.5).abs() < 0.01, "{m:?}");
+    let mut device = NullDevice::new(RATE, 2, 3000);
+    device.format = NullFormat::U16;
+    let (engine, _) = start_on(Layout::Stereo, device);
+    engine.play();
+    wait(500);
+    assert_eq!(DEVICE_ALLOCS.load(Ordering::Relaxed), 0, "the device callback allocated (u16)");
+}
+
+#[test]
+fn pause_holds_the_position_heard_at_that_moment() {
+    // 120 ms of output latency: the block being handed over is 120 ms ahead of what is heard.
+    let mut device = NullDevice::new(RATE, 2, 256);
+    device.latency = Duration::from_millis(120);
+    let (engine, _) = start_on(Layout::Stereo, device);
+    engine.seek(RATE as i64 * 10);
+    engine.play();
+    wait(600);
+    let before = engine.clock_seconds();
+    engine.pause();
+    wait(100);
+    let held = engine.clock_seconds();
+    wait(200);
+    let later = engine.clock_seconds();
+    assert!((held - before).abs() < 0.03, "paused at {before:.3}, clock shows {held:.3}");
+    assert_eq!(held, later, "the clock holds while paused");
+    // Playing again continues from there.
+    engine.play();
+    wait(400);
+    let resumed = engine.clock_seconds();
+    assert!((resumed - (held + 0.4 - 0.12)).abs() < 0.08, "resumed from {held:.3}: {resumed:.3}");
+}
+
+#[test]
+fn a_stalled_or_lost_device_stops_the_clock_and_is_reported() {
+    let device = NullDevice::new(RATE, 2, 256);
+    let control = device.control();
+    let (engine, _) = start_on(Layout::Stereo, device);
+    engine.play();
+    wait(400);
+    assert_eq!(engine.health(), Health::Ok);
+    control.stall(true);
+    wait(50);
+    let at_stall = engine.clock_seconds();
+    wait(500);
+    let after = engine.clock_seconds();
+    // At most the audio already handed over (one period plus the 10 ms latency) is heard.
+    assert!(after - at_stall < 0.03, "the clock ran on {:.3} s with no callbacks", after - at_stall);
+    assert_eq!(engine.health(), Health::Stalled);
+    control.stall(false);
+    wait(100);
+    assert_eq!(engine.health(), Health::Ok);
+    control.lose();
+    wait(100);
+    assert_eq!(engine.health(), Health::DeviceLost);
+}
+
+#[test]
+fn a_feeder_failure_is_reported_not_swallowed() {
+    let (engine, _) = start(Layout::Stereo, 2, 256);
+    engine.seek(i64::MAX - 100);
+    engine.play();
+    wait(300);
+    let e = engine.error().expect("the feeder reports why it stopped");
+    assert!(e.contains("out of range"), "{e}");
+    assert!(engine.clock_seconds().is_finite());
 }
