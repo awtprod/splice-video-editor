@@ -81,7 +81,12 @@ fn an_export_never_writes_over_the_media_it_reads() {
     for dest in tried {
         let r = export_to(&mut app, &dir, &dest, true);
         assert!(r.as_ref().is_err_and(|e| e.contains("media file")), "export to {}: {r:?}", dest.display());
-        assert_eq!(std::fs::read(&m.prores).unwrap(), before, "the camera file was replaced through {}", dest.display());
+        assert_eq!(
+            std::fs::read(&m.prores).unwrap(),
+            before,
+            "the camera file was replaced through {}",
+            dest.display()
+        );
     }
 }
 
@@ -129,7 +134,8 @@ fn a_turnover_never_writes_over_the_open_library_its_project_or_media() {
     assert_eq!(std::fs::read(&db).unwrap(), before, "the library is untouched");
     // A Premiere project opened, then a turnover aimed at it.
     let prproj = dir.join("cut.prproj");
-    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/13_track_mute.prproj"), &prproj).unwrap();
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/13_track_mute.prproj"), &prproj)
+        .unwrap();
     app.run(Command::OpenForeign(prproj.clone(), 0)).unwrap();
     app.wait_background(Duration::from_secs(60));
     let before = std::fs::read(&prproj).unwrap();
@@ -168,7 +174,8 @@ fn a_project_save_never_writes_over_media() {
 fn premiere_save_back_needs_a_verified_backup_first() {
     let dir = common::scratch("safety-backup");
     let prproj = dir.join("cut.prproj");
-    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/13_track_mute.prproj"), &prproj).unwrap();
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/13_track_mute.prproj"), &prproj)
+        .unwrap();
     let original = std::fs::read(&prproj).unwrap();
     let backup = splice_app::interchange::premiere_backup(&prproj);
     let mut app = common::app(&dir);
@@ -199,4 +206,33 @@ fn premiere_save_back_needs_a_verified_backup_first() {
     assert!(app.status.as_ref().is_some_and(|s| !s.error), "{:?}", app.status.as_ref().map(|s| s.text.clone()));
     assert_eq!(std::fs::read(&backup).unwrap(), original, "the backup holds the original");
     assert_ne!(std::fs::read(&prproj).unwrap(), original);
+}
+
+#[test]
+fn no_edit_is_taken_while_a_confirmed_open_replaces_the_document() {
+    let dir = common::scratch("safety-open");
+    let prproj = dir.join("cut.prproj");
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/13_track_mute.prproj"), &prproj)
+        .unwrap();
+    let mut app = common::app(&dir);
+    app.run(Command::AddTrack(splice_model::schema::TrackKind::Audio)).unwrap();
+    // The user confirmed Open (discarding this document); the import runs in the background.
+    app.run(Command::OpenForeign(prproj.clone(), 0)).unwrap();
+    let r = app.run(Command::TrackGain(1, 77.0));
+    assert!(r.is_err(), "an edit to the document being replaced is refused: {r:?}");
+    assert!(
+        matches!(app.dialog, Some(splice_app::dialogs::Dialog::Saving(_))) || app.dialog.is_some(),
+        "a modal says what is happening"
+    );
+    app.wait_background(Duration::from_secs(60));
+    assert!(app.doc.foreign.is_some(), "the project opened");
+    assert!(app.doc.editor.edit_block.is_none(), "editing is open again");
+    app.run(Command::TrackGain(1, 77.0)).unwrap();
+    // A failed open gives the document back, editable.
+    let broken = dir.join("broken.prproj");
+    std::fs::write(&broken, b"not a project").unwrap();
+    app.run(Command::OpenForeign(broken, 0)).unwrap();
+    app.wait_background(Duration::from_secs(60));
+    assert!(app.doc.editor.edit_block.is_none());
+    app.run(Command::TrackGain(1, 50.0)).unwrap();
 }

@@ -184,6 +184,8 @@ pub enum Dialog {
     TurnoverDone(String),
     /// Save back into this Premiere project?
     ConfirmPremiereSave(PathBuf),
+    /// Work that replaces the document is running: nothing can be edited meanwhile.
+    Busy(String),
 }
 
 /// The frame rates offered for new projects.
@@ -355,7 +357,8 @@ impl SpliceApp {
             | Dialog::ExportDone(..)
             | Dialog::Aaf(..)
             | Dialog::TurnoverDone(..)
-            | Dialog::ConfirmPremiereSave(..)) => self.delivery_dialog(ctx, d, &mut keep),
+            | Dialog::ConfirmPremiereSave(..)
+            | Dialog::Busy(..)) => self.delivery_dialog(ctx, d, &mut keep),
             Dialog::Saving(path) => {
                 egui::Modal::new(Id::unique("saving")).show(ctx, |ui| {
                     ui.horizontal(|ui| {

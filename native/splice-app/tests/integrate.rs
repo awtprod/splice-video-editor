@@ -120,13 +120,7 @@ fn play_follows_the_sound_clock_with_meters_and_mute_is_heard_at_once() {
     assert!(levels.tracks.get(&-2).is_none_or(|v| *v < 0.02), "A2 silent once muted: {levels:?}");
     assert!(levels.tracks.get(&-1).is_some_and(|v| *v > 0.03), "A1 still heard: {levels:?}");
     h.state_mut().stop_program();
-    // A playhead moved while paused plays a scrub grain there: the sound's clock goes there.
-    h.state_mut().run(Command::Seek(Time::from_secs(1))).unwrap();
-    h.step();
-    std::thread::sleep(Duration::from_millis(200));
-    h.step();
-    let mix = h.state().program.audio.meters();
-    assert!(mix.is_some(), "the sound engine runs");
+    // Scrubbing (a grain at the moved playhead) is checked in `tests/sound.rs`.
     shoot(&mut h, "int-02-stopped-meters");
 }
 

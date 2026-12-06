@@ -92,7 +92,9 @@ impl Guard {
         for m in project.media.iter() {
             let what = format!("the media file of \"{}\"", m.name);
             let named = [Some(m.src.as_str()), m.path.as_deref(), m.original_src.as_deref()];
-            for s in named.into_iter().flatten().filter(|s| !s.is_empty() && !s.contains("://") || s.starts_with("file://")) {
+            for s in
+                named.into_iter().flatten().filter(|s| !s.is_empty() && !s.contains("://") || s.starts_with("file://"))
+            {
                 let s = s.strip_prefix("file://").unwrap_or(s);
                 if s.is_empty() {
                     continue;
@@ -113,7 +115,8 @@ impl Guard {
     /// Checks a destination. `own` is the file this operation is meant to write (allowed).
     pub fn check(&self, dest: &Path, own: Option<&Path>) -> Result<Dest, String> {
         let shown = dest.display();
-        let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or(format!("{shown} names no file"))?;
+        let name =
+            dest.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or(format!("{shown} names no file"))?;
         if dest.is_dir() {
             return Err(format!("{shown} is a folder, not a file to write."));
         }

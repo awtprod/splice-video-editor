@@ -90,6 +90,8 @@ pub struct MixAudio {
     run: Option<Run>,
     /// Why the device clock is not followed (set when it is judged).
     clock_note: Cell<Option<&'static str>>,
+    /// When the sound was last moved back to the picture after the device lost time.
+    resynced: Option<Instant>,
     error: Option<String>,
 }
 
@@ -110,6 +112,7 @@ impl MixAudio {
             playing: None,
             run: None,
             clock_note: Cell::new(None),
+            resynced: None,
             error: None,
         }
     }
@@ -205,6 +208,23 @@ impl MixAudio {
         }
     }
 
+    /// Plays from `at` at `rate`: the sound is stopped, moved there, and started again (the
+    /// position is kept through a rate change).
+    fn restart(&mut self, at: Time, rate: f64) {
+        let sample = self.sample(at);
+        let Some(engine) = &self.engine else { return };
+        engine.pause();
+        engine.seek(sample);
+        if rate == 1.0 {
+            engine.play();
+        } else {
+            engine.set_rate(rate);
+        }
+        self.playing = Some(rate);
+        self.run = Some(Run { since: Instant::now(), from: at.as_secs_f64(), rate });
+        self.clock_note.set(None);
+    }
+
     fn judge(&self) -> Option<f64> {
         let engine = self.engine.as_ref()?;
         let run = self.run?;
@@ -278,21 +298,20 @@ impl AudioMonitor for MixAudio {
             return;
         }
         if self.playing == Some(rate) {
+            // The picture went on by the wall clock (the device stalled, or lost time): once the
+            // device is healthy again, the sound is moved to where the picture is, and only from
+            // then is its clock followed again. At most once a second, so a device that cannot
+            // keep time does not make the sound jump on every frame.
+            let healthy = self.engine.as_ref().is_some_and(|e| e.health() == Health::Ok && e.error().is_none());
+            let due = self.resynced.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(1));
+            if self.clock_note.get().is_some() && healthy && due {
+                self.restart(req.time, rate);
+                self.resynced = Some(Instant::now());
+            }
             return;
         }
-        let sample = self.sample(req.time);
-        let Some(engine) = &self.engine else { return };
-        if self.playing.is_none() {
-            engine.seek(sample);
-        }
-        if rate == 1.0 {
-            engine.play();
-        } else {
-            engine.set_rate(rate);
-        }
-        self.playing = Some(rate);
-        self.run = Some(Run { since: Instant::now(), from: req.time.as_secs_f64(), rate });
-        self.clock_note.set(None);
+        self.restart(req.time, rate);
+        self.resynced = None;
     }
 
     fn seek(&mut self, req: &RenderRequest<'_>) {
@@ -327,5 +346,9 @@ impl AudioMonitor for MixAudio {
 
     fn set_device(&mut self, name: Option<String>) {
         MixAudio::set_device(self, name);
+    }
+
+    fn position(&self) -> Option<f64> {
+        self.engine.as_ref().map(Engine::clock_seconds)
     }
 }

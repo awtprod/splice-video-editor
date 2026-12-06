@@ -681,7 +681,11 @@ impl SpliceApp {
         let p = self.doc.project().clone();
         // The sound device's clock leads when the audio monitor has one; else the wall clock.
         let secs = match self.program.audio.clock() {
-            Some(t) => t.as_secs_f64(),
+            Some(t) => {
+                // Where the wall clock would carry on from if the sound stops leading.
+                self.transport.anchor = Some((Instant::now(), t));
+                t.as_secs_f64()
+            }
             None => from.as_secs_f64() + at.elapsed().as_secs_f64() * self.transport.rate,
         };
         let end = p.timeline_end();
@@ -727,6 +731,11 @@ impl SpliceApp {
         if let Ok(Some(next)) = splice_model::edit::project_ops::set_track_mix(self.doc.project(), n, merged, ctx) {
             self.mix_preview = Some((n, merged, next));
         }
+    }
+
+    /// Runs the scrub step now (tests; the frame loop runs it every frame).
+    pub fn scrub_now(&mut self) {
+        self.scrub_sound();
     }
 
     /// A playhead moved while paused plays a short grain of the sound there (scrubbing).

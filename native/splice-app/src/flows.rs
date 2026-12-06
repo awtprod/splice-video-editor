@@ -58,9 +58,7 @@ impl SpliceApp {
     /// project reads or was opened from; another existing file only once `replace` confirms it.
     pub fn confirmed_destination(&self, path: &Path, replace: bool) -> Result<(), String> {
         match self.guard().check(path, None)? {
-            crate::guard::Dest::Replaces(p) if !replace => {
-                Err(format!("{} already exists. Replace it?", p.display()))
-            }
+            crate::guard::Dest::Replaces(p) if !replace => Err(format!("{} already exists. Replace it?", p.display())),
             _ => Ok(()),
         }
     }
@@ -133,6 +131,11 @@ impl SpliceApp {
         self.interchange = Some(crate::interchange::Job::spawn(format!("Opening {shown}"), move || {
             Outcome::Opened(crate::interchange::open(&path, index))
         }));
+        // The user has chosen to replace this document: it takes no more edits until the new
+        // one is in (or the open fails and it is given back).
+        self.stop_program();
+        self.doc.editor.edit_block = Some(format!("Opening {shown}…"));
+        self.dialog = Some(Dialog::Busy(format!("Opening {shown}…")));
         self.notify(format!("Opening {shown}…"));
         Ok(())
     }
@@ -163,6 +166,12 @@ impl SpliceApp {
     pub fn take_interchange(&mut self) {
         let Some(outcome) = self.interchange.as_ref().and_then(|j| j.take()) else { return };
         self.interchange = None;
+        if matches!(outcome, Outcome::Opened(_)) {
+            self.doc.editor.edit_block = None;
+            if matches!(self.dialog, Some(Dialog::Busy(_))) {
+                self.dialog = None;
+            }
+        }
         match outcome {
             Outcome::Inspected(Ok(found)) => {
                 self.notify(format!(
@@ -539,6 +548,19 @@ impl SpliceApp {
                     });
                 });
                 Dialog::ConfirmPremiereSave(path)
+            }
+            Dialog::Busy(text) => {
+                egui::Modal::new(Id::unique("busy")).show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(&text);
+                    });
+                });
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                if self.interchange.is_none() {
+                    *keep = false;
+                }
+                Dialog::Busy(text)
             }
             other => other,
         }

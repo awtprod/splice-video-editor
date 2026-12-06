@@ -105,6 +105,10 @@ pub trait AudioMonitor {
     }
     /// The output device (the preference; `None`: the default).
     fn set_device(&mut self, _name: Option<String>) {}
+    /// Where the sound engine is (seconds on the timeline), playing or not: what was heard last.
+    fn position(&self) -> Option<f64> {
+        None
+    }
 }
 
 /// Levels heard since the last read.
