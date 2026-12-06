@@ -228,6 +228,15 @@ class RequestProof(ServerTestCase):
         status, _, _ = self.server.request('POST', '/api/render', {'project': project})
         self.assertEqual(status, 404)
 
+    def test_a_client_that_disconnects_is_not_a_server_error(self):
+        def dropped(*args):
+            raise ConnectionAbortedError  # Windows' error for a connection the page dropped
+        with InProcessServer() as server, mock.patch.object(server.server, 'handle_error') as failed, \
+                mock.patch.object(server.server.RequestHandlerClass, '_reply', dropped):
+            with self.assertRaises(http.client.RemoteDisconnected):
+                server.get('/', {})
+        failed.assert_not_called()
+
     def test_launch_link_works_once(self):
         with InProcessServer('launch-secret') as server:
             navigate = {'Sec-Fetch-Site': 'none', 'Sec-Fetch-Mode': 'navigate'}

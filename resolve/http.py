@@ -63,7 +63,7 @@ def _answer(handler, work):
         handler._json(200, work())
     except (ResolveError, ValueError) as error:
         handler._json(400, {'error': str(error)})
-    except (BrokenPipeError, ConnectionResetError):
+    except ConnectionError:
         return
     except Exception as error:
         handler._json(500, {'error': f'The Resolve request failed ({type(error).__name__}: {error}).'})
