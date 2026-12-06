@@ -559,8 +559,9 @@ fn only_clips_drawn_inside_the_range_decide_the_program() {
     let mut e = Engine::new(&gpu, EngineOptions::default());
     let codec = splice_media::encode::VideoCodec::parse("prores_hq").unwrap();
     let program = |e: &mut Engine, p: &Project, first, stop| {
-        let profiles = splice_engine::export::range_profiles(e, p, first, stop).unwrap();
-        splice_engine::export::choose_program(splice_engine::ColorSpace::Source, codec, &profiles)
+        let space = splice_engine::ColorSpace::Source;
+        splice_engine::export::range_profiles(e, p, first, stop, space, codec)
+            .and_then(|profiles| splice_engine::export::choose_program(space, codec, &profiles))
     };
     // A dip to black: the SDR clip draws nothing before its start, so [0, 3) is a PQ master.
     let dip = make("fade");
@@ -842,16 +843,30 @@ fn a_keyframed_grade_on_a_still_inside_a_nest_follows_its_keys() {
     let child = json!({"name": "child", "width": 256, "height": 8, "fps": 25,
         "media": [{"id": "g", "name": "ramp.png", "src": s(&png), "type": "video", "duration": 1, "still": true}],
         "clips": [{"id": "c", "mediaId": "g", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0,
-                   "keyframes": {"exposure": [{"time": 0, "value": -1}, {"time": 0.96, "value": 1, "interp": "easeIn"}]}}]});
+                   "keyframes": {"exposure": [{"time": 0, "value": -1, "interp": "easeIn"}, {"time": 0.96, "value": 1}]}}]});
     let flat = project(child.clone());
     let nested =
         project(json!({"name": "parent", "width": 256, "height": 8, "fps": 25, "media": [nest_item("n", child, 1.0)],
         "clips": [{"id": "nest", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]}));
     let mut e = Engine::new(&gpu, EngineOptions::default());
+    let mut chains = splice_engine::colour::ChainCache::default();
     let mut previous = None;
     for frame in [0i64, 6, 12, 18, 24] {
         let a = render(&mut e, &gpu, &flat, frame);
         let b = render(&mut e, &gpu, &nested, frame);
+        // The nest shows the grade the eased keyframe mix gives at this frame: easeIn holds back
+        // half way (u = 0.5 at frame 12), and the picture is the CPU chain's at that mix.
+        let plan = plan_frame(&flat, frame, Strictness::Monitor).unwrap();
+        let cp = plan.layers().next().unwrap().colour.as_ref().expect("graded").clone();
+        let mix = cp.b.as_ref().map_or(0.0, |b| b.1);
+        if frame == 12 {
+            assert!(mix > 0.05 && mix < 0.45, "eased mix {mix}");
+        }
+        let chain = chains.chain(&cp.clip, &cp, false).unwrap();
+        let grey = block(16) as f32 / 255.0;
+        let want = chain.evaluate([grey; 3], mix as f32)[0];
+        let got_nest = at(&b, 256, 8 * 16 + 4, 4)[0];
+        assert!((got_nest - want).abs() < 1.0 / 1023.0, "frame {frame}: nest {got_nest} vs chain at mix {mix}: {want}");
         let worst = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
         assert!(worst < 0.25 / 1023.0, "frame {frame}: {worst}");
         let v = at(&b, 256, 8 * 16 + 4, 4)[0];
@@ -886,4 +901,107 @@ fn a_nest_in_an_hdr_master_carries_the_programmes_signal() {
     let b = render(&mut e, &gpu, &nested, 3);
     let worst = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
     assert!(worst < 0.25 / 1023.0, "PQ nest vs flat: {worst}");
+}
+
+// ---- The export's programme with nests and multicam clips (review round 3) ----
+
+/// An HLG or PQ (BT.2020, 10-bit 4:2:2 ProRes) grey.
+fn hdr_clip(dir: &Path, transfer: &str) -> PathBuf {
+    let path = dir.join(format!("{transfer}.mov"));
+    tm::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        &format!(
+            "color=c=gray:s=64x36:r=25:d=1,setparams=color_primaries=bt2020:color_trc={transfer}:colorspace=bt2020nc:range=tv"
+        ),
+        "-c:v",
+        "prores_ks",
+        "-profile:v",
+        "3",
+        "-pix_fmt",
+        "yuv422p10le",
+        "-movflags",
+        "+write_colr",
+        &s(&path),
+    ]);
+    path
+}
+
+#[test]
+fn nests_and_multicam_angles_decide_the_programme_as_the_reference_does() {
+    // The reference renders a nest to an intermediate tagged with the programme its own contents
+    // get, and cuts multicam clips into their angles' media; its choice for these timelines
+    // (ProRes HQ): PQ inside a nest and as an angle stay PQ under `source`; a PQ clip then an SDR
+    // nest is refused under `source`; HLG inside a nest is an HLG master under `hlg`.
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("colour-programme-nests");
+    let pq = hdr_clip(&dir, "smpte2084");
+    let hlg = hdr_clip(&dir, "arib-std-b67");
+    let sdr = dir.join("sdr.mov");
+    tm::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=gray:s=64x36:r=25:d=1",
+        "-c:v",
+        "prores_ks",
+        "-profile:v",
+        "3",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-colorspace",
+        "bt709",
+        "-movflags",
+        "+write_colr",
+        &s(&sdr),
+    ]);
+    let file = |id: &str, p: &Path| json!({"id": id, "name": id, "src": s(p), "type": "video", "duration": 1});
+    let child = |id: &str, p: &Path| {
+        json!({"name": format!("child-{id}"), "width": 64, "height": 36, "fps": 25, "media": [file(id, p)],
+            "clips": [{"id": "inner", "mediaId": id, "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]})
+    };
+    let codec = splice_media::encode::VideoCodec::parse("prores_hq").unwrap();
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let mut program = |p: &Project, space, stop| {
+        splice_engine::export::range_profiles(&mut e, p, 0, stop, space, codec)
+            .and_then(|profiles| splice_engine::export::choose_program(space, codec, &profiles))
+    };
+    let source = splice_engine::ColorSpace::Source;
+    let hlg_space = splice_engine::ColorSpace::Hlg;
+    let pq_program = Some(splice_engine::colour::Program { signal: splice_render::SignalCurve::Pq });
+    let hlg_program = Some(splice_engine::colour::Program { signal: splice_render::SignalCurve::Hlg });
+
+    // PQ inside a nest.
+    let nested_pq = project(json!({"name": "a", "width": 64, "height": 36, "fps": 25,
+        "media": [nest_item("n", child("p", &pq), 1.0)],
+        "clips": [{"id": "c", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]}));
+    assert_eq!(program(&nested_pq, source, 25).unwrap(), pq_program, "PQ inside a nest");
+
+    // PQ as a multicam angle.
+    let angle_pq = project(json!({"name": "b", "width": 64, "height": 36, "fps": 25,
+        "media": [file("p", &pq), {"id": "mc", "name": "mc", "src": "", "type": "video", "duration": 1,
+                                    "multicam": {"angles": [{"mediaId": "p"}]}}],
+        "clips": [{"id": "c", "mediaId": "mc", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0,
+                   "multicamAngle": 0}]}));
+    assert_eq!(program(&angle_pq, source, 25).unwrap(), pq_program, "PQ as a multicam angle");
+
+    // A PQ clip, then an SDR nest: mixed, refused under `source`.
+    let mixed = project(json!({"name": "c", "width": 64, "height": 36, "fps": 25,
+        "media": [file("p", &pq), nest_item("n", child("s", &sdr), 1.0)],
+        "clips": [{"id": "a", "mediaId": "p", "type": "video", "track": 1, "start": 0, "duration": 0.4, "in": 0},
+                  {"id": "b", "mediaId": "n", "type": "video", "track": 1, "start": 0.4, "duration": 0.6, "in": 0}]}));
+    let err = program(&mixed, source, 25).unwrap_err().to_string();
+    assert!(err.contains("one HDR color space"), "{err}");
+    // Its PQ part alone is a PQ master (the SDR nest draws nothing there).
+    assert_eq!(program(&mixed, source, 10).unwrap(), pq_program);
+
+    // HLG inside a nest, exported as HLG.
+    let nested_hlg = project(json!({"name": "d", "width": 64, "height": 36, "fps": 25,
+        "media": [nest_item("n", child("h", &hlg), 1.0)],
+        "clips": [{"id": "c", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]}));
+    assert_eq!(program(&nested_hlg, hlg_space, 25).unwrap(), hlg_program, "HLG inside a nest");
+    assert_eq!(program(&nested_hlg, source, 25).unwrap(), hlg_program);
 }

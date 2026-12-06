@@ -91,7 +91,7 @@ pub fn hdr_capable(codec: VideoCodec) -> bool {
 pub fn choose_program(
     space: ColorSpace,
     codec: VideoCodec,
-    profiles: &[(splice_media::Transfer, splice_media::Primaries, splice_media::Matrix, bool)],
+    profiles: &[Profile],
 ) -> Result<Option<crate::colour::Program>> {
     use splice_media::Transfer;
     use splice_render::SignalCurve;
@@ -132,30 +132,49 @@ pub fn choose_program(
     })
 }
 
+/// A source's colour for the programme choice: (transfer, primaries, matrix, fully tagged).
+pub type Profile = (splice_media::Transfer, splice_media::Primaries, splice_media::Matrix, bool);
+
 /// The (transfer, primaries, matrix, fully tagged) of each video source that draws in timeline
 /// frames `[first, stop)` (stills and generators excluded, as the reference collects them).
 ///
 /// A clip counts only where the picture planner draws it inside the range: its own frames, and
 /// the lead or tail frames of a dissolve or wipe only where [`plan::plan_frame`] shows it there
-/// (a clip after a cut or a dip to black contributes nothing before its start).
+/// (a clip after a cut or a dip to black contributes nothing before its start). Multicam clips
+/// count as the clips of their angles (as they are drawn). A nested sequence counts as the
+/// reference's intermediate of it is tagged: the programme its own contents get for the child
+/// frames it shows in the range (chosen with the same `space` and `codec`, recursively; Rec. 709
+/// for an SDR child), and a child whose contents cannot be one programme refuses the export.
 pub fn range_profiles(
     engine: &mut Engine,
     seq: &Project,
     first: i64,
     stop: i64,
-) -> Result<Vec<(splice_media::Transfer, splice_media::Primaries, splice_media::Matrix, bool)>> {
+    space: ColorSpace,
+    codec: VideoCodec,
+) -> Result<Vec<Profile>> {
     use splice_model::schema::{ClipKind, Transition};
     let rate = seq.frame_rate;
     let mut plans: std::collections::HashMap<i64, plan::FramePlan> = std::collections::HashMap::new();
-    let mut drawn_at = |frame: i64, id: &splice_model::ClipId| -> Result<bool> {
-        if let std::collections::hash_map::Entry::Vacant(e) = plans.entry(frame) {
-            e.insert(plan::plan_frame(seq, frame, Strictness::Monitor)?);
+    let mut plan_at = |frame: i64| -> Result<plan::FramePlan> {
+        if let Some(p) = plans.get(&frame) {
+            return Ok(p.clone());
         }
-        Ok(plans[&frame].layers().any(|l| &l.clip == id && matches!(l.content, plan::Content::Video { .. })))
+        let p = plan::plan_frame(seq, frame, Strictness::Monitor)?;
+        if plans.len() < 4096 {
+            plans.insert(frame, p.clone());
+        }
+        Ok(p)
+    };
+    // Multicam clips as the clips of their angles, as the planner draws them.
+    let expanded = splice_model::editorial::expand_multicam(seq).map_err(EngineError::Plan)?;
+    let clips: Vec<Arc<splice_model::schema::Clip>> = match expanded {
+        Some(e) => e.clips,
+        None => seq.clips.iter().cloned().collect(),
     };
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for clip in seq.clips.iter() {
+    for clip in &clips {
         if clip.kind != ClipKind::Video || seq.track_hidden(&clip.kind, clip.track) || !clip.is_enabled() {
             continue;
         }
@@ -163,40 +182,70 @@ pub fn range_profiles(
         let (root, _) = plan::root_media(seq, m)?;
         if plan::is_still(root)
             || root.native_generator.is_some()
-            || root.nested_project.is_some()
             || root.multicam.is_some()
             || root.adjustment == Some(true)
         {
             continue;
         }
-        // Its own frames.
         let (own_a, own_b) = (rate.frame_ceil(clip.start), rate.frame_ceil(clip.end()));
+        // A dissolve's or wipe's lead before its start, and its tail past its end for the next
+        // clip's transition.
+        let lead = match clip.transition_kind() {
+            Transition::Dissolve | Transition::Wipe | Transition::Native => {
+                clip.transition_before.unwrap_or(Time::ZERO).max(Time::ZERO)
+            }
+            _ => Time::ZERO,
+        };
+        let tail = clips
+            .iter()
+            .filter(|n| {
+                n.track == clip.track && n.id != clip.id && rate.frame_round(n.start) == rate.frame_round(clip.end())
+            })
+            .filter(|n| matches!(n.transition_kind(), Transition::Dissolve | Transition::Wipe | Transition::Native))
+            .map(|n| n.transition_duration.unwrap_or(plan::DEFAULT_TRANSITION))
+            .max()
+            .unwrap_or(Time::ZERO);
+        let (lead_a, tail_b) = (rate.frame_floor(clip.start - lead), rate.frame_ceil(clip.end() + tail) + 1);
+        if let Some(child) = root.nested_project.as_deref() {
+            // The child frames the nest shows inside the range, asked of the planner.
+            let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+            for f in lead_a.max(first)..tail_b.min(stop) {
+                for l in plan_at(f)?.layers() {
+                    if l.clip == clip.id
+                        && let plan::Content::Nested { plan: p, .. } = &l.content
+                    {
+                        lo = lo.min(p.frame);
+                        hi = hi.max(p.frame);
+                    }
+                }
+            }
+            if lo > hi {
+                continue;
+            }
+            let inner = range_profiles(engine, child, lo, hi + 1, space, codec)?;
+            let profile = match choose_program(space, codec, &inner)? {
+                Some(p) if p.signal == splice_render::SignalCurve::Hlg => (
+                    splice_media::Transfer::Hlg,
+                    splice_media::Primaries::Bt2020,
+                    splice_media::Matrix::Bt2020Ncl,
+                    true,
+                ),
+                Some(_) => {
+                    (splice_media::Transfer::Pq, splice_media::Primaries::Bt2020, splice_media::Matrix::Bt2020Ncl, true)
+                }
+                None => {
+                    (splice_media::Transfer::Bt709, splice_media::Primaries::Bt709, splice_media::Matrix::Bt709, true)
+                }
+            };
+            out.push(profile);
+            continue;
+        }
+        // Its own frames, else the planner's lead or tail frames (a few frames).
         let mut contributes = own_a.max(first) < own_b.min(stop);
         if !contributes {
-            // A dissolve's or wipe's lead before its start, and its tail past its end for the
-            // next clip's transition: asked of the planner, frame by frame (a few frames).
-            let lead = match clip.transition_kind() {
-                Transition::Dissolve | Transition::Wipe | Transition::Native => {
-                    clip.transition_before.unwrap_or(Time::ZERO).max(Time::ZERO)
-                }
-                _ => Time::ZERO,
-            };
-            let tail = seq
-                .clips
-                .iter()
-                .filter(|n| {
-                    n.track == clip.track
-                        && n.id != clip.id
-                        && rate.frame_round(n.start) == rate.frame_round(clip.end())
-                })
-                .filter(|n| matches!(n.transition_kind(), Transition::Dissolve | Transition::Wipe | Transition::Native))
-                .map(|n| n.transition_duration.unwrap_or(plan::DEFAULT_TRANSITION))
-                .max()
-                .unwrap_or(Time::ZERO);
-            let candidates = (rate.frame_floor(clip.start - lead).max(first)..own_a.min(stop))
-                .chain(own_b.max(first)..(rate.frame_ceil(clip.end() + tail) + 1).min(stop));
+            let candidates = (lead_a.max(first)..own_a.min(stop)).chain(own_b.max(first)..tail_b.min(stop));
             for f in candidates {
-                if drawn_at(f, &clip.id)? {
+                if plan_at(f)?.layers().any(|l| l.clip == clip.id && matches!(l.content, plan::Content::Video { .. })) {
                     contributes = true;
                     break;
                 }
@@ -518,7 +567,7 @@ pub fn export(
             options.codec
         )));
     }
-    let profiles = range_profiles(engine, seq, first, stop)?;
+    let profiles = range_profiles(engine, seq, first, stop, options.color_space, options.codec)?;
     let program = choose_program(options.color_space, options.codec, &profiles)?;
     if program.is_some() {
         settings.color = splice_media::encode::OutputColor {

@@ -376,7 +376,13 @@ digest (shape, domain, samples; LUTs are embedded in the project, so a re-import
 file with new samples changes the key), the intensity, the blend mode, adjustment layers, each
 source's colour reading, and the programme (an HDR master draws its nests in PQ or HLG; the nest
 frame is tagged so and passes through). Natively a graded, LUT'd, blended and adjusted sequence
-draws the same nested as flat within a 16-bit step (`tests/colour.rs`), also in a PQ master. On
+draws the same nested as flat within a 16-bit step (`tests/colour.rs`), also in a PQ master. The
+export's programme counts what nests and multicam clips draw, as the reference does: a multicam
+clip as its angles' media, a nest as its intermediate would be tagged (the programme its own
+contents get for the child frames it shows in the range, chosen recursively with the same
+colour space; Rec. 709 for an SDR child; a child that cannot be one programme refuses the
+export). So PQ inside a nest or as an angle stays a PQ master, HLG inside a nest an HLG master,
+and a PQ clip beside an SDR nest is refused under `source`. On
 the way: `Canvas::to_frame` rounds codes above black strictly up, so a graded white (exactly
 1.0) comes back as 1.0, not one half-float step below.
 
