@@ -17,7 +17,10 @@ import json
 import multiprocessing
 import os
 import re
-import resource
+try:
+    import resource  # noqa: F401  (Unix only; the memory checks run in a child that imports it itself)
+except ImportError:  # Windows
+    resource = None
 import socket
 import struct
 import subprocess
@@ -39,6 +42,7 @@ import server
 from interchange.api import handle as interchange_handle
 from interchange.media import probe_file
 from tests import raw_fixtures
+from tests import raw_under_test  # noqa: F401,E402  SPLICE_RAW_DECODER and SPLICE_RENDERER switches
 from tests.test_camera_raw import _IsolatedDataDirMixin, _children_of_this_process
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -167,7 +171,32 @@ def write(path: Path, data: bytes) -> Path:
 # ---------------------------------------------------------------------------
 
 _PROBE_CHILD = r'''
-import json, resource, sys, time
+import json, sys, time
+try:
+    import resource
+
+    def peak_mb():
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+except ImportError:  # Windows: the process's own peak working set (GetProcessMemoryInfo)
+    import ctypes
+    from ctypes import wintypes
+
+    class _Counters(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
+
+    def peak_mb():
+        kernel32, psapi = ctypes.WinDLL("kernel32"), ctypes.WinDLL("psapi")
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(_Counters), wintypes.DWORD]
+        counters = _Counters()
+        counters.cb = ctypes.sizeof(counters)
+        if not psapi.GetProcessMemoryInfo(kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+            raise ctypes.WinError()
+        return counters.PeakWorkingSetSize / (1024 * 1024)
 sys.path[:0] = [sys.argv[2], sys.argv[2] + "/tests"]
 import raw_decode
 start = time.monotonic()
@@ -177,7 +206,7 @@ try:
 except raw_decode.RawError as error:
     result = {"ok": False, "error": str(error)}
 result["seconds"] = time.monotonic() - start
-result["maxrssMB"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+result["maxrssMB"] = peak_mb()
 print(json.dumps(result))
 '''
 

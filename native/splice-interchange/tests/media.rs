@@ -77,3 +77,44 @@ fn path_mapping_takes_the_longest_folder() {
     assert_eq!(map_path("/Volumes/other/b.mov", &rules), ("X:\\other\\b.mov".to_string(), Some(0)));
     assert_eq!(map_path("/home/b.mov", &rules), ("/home/b.mov".to_string(), None));
 }
+
+/// Media URLs as the reference writes them (`interchange/xmeml.py` `pathurl`, `interchange/media.py`
+/// `file_url`; the expected strings were produced by those functions): FCP 7 XML writes a Windows
+/// drive as `file://localhost/C%3a/...`, FCPXML and OTIO as `file:///C:/...`; UNC shares keep their
+/// host; spaces, parentheses, `%` and `#` are percent-encoded on every platform's path.
+#[test]
+fn media_urls_match_the_reference_for_drives_unc_and_spaces() {
+    let cases: [(&str, &str, &str); 5] = [
+        (
+            r"C:\Users\runneradmin\AppData\Local\Temp\interchange_dng\A001_000001.dng",
+            "file://localhost/C%3a/Users/runneradmin/AppData/Local/Temp/interchange_dng/A001_000001.dng",
+            "file:///C:/Users/runneradmin/AppData/Local/Temp/interchange_dng/A001_000001.dng",
+        ),
+        (
+            r"D:\Card A (x86)\A001 C002.braw",
+            "file://localhost/D%3a/Card%20A%20%28x86%29/A001%20C002.braw",
+            "file:///D:/Card%20A%20%28x86%29/A001%20C002.braw",
+        ),
+        (
+            r"\\server\share\Raw Media\A001_000001.dng",
+            "file://server/share/Raw%20Media/A001_000001.dng",
+            "file://server/share/Raw%20Media/A001_000001.dng",
+        ),
+        (
+            "C:/Media/50% grey/#1.dng",
+            "file://localhost/C%3a/Media/50%25%20grey/%231.dng",
+            "file:///C:/Media/50%25%20grey/%231.dng",
+        ),
+        (
+            "/Volumes/Card A/A001_000001.dng",
+            "file://localhost/Volumes/Card%20A/A001_000001.dng",
+            "file:///Volumes/Card%20A/A001_000001.dng",
+        ),
+    ];
+    for (path, fcp7, url) in cases {
+        assert_eq!(splice_interchange::xmeml::pathurl(path), fcp7, "{path}");
+        assert_eq!(splice_interchange::media::file_url(path).unwrap(), url, "{path}");
+        // And back.
+        assert_eq!(splice_interchange::media::path_from_url(url).unwrap().replace('/', "\\"), path.replace('/', "\\"));
+    }
+}

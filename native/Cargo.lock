@@ -3737,6 +3737,7 @@ dependencies = [
  "splice-engine",
  "splice-media",
  "splice-model",
+ "splice-raw",
  "splice-render",
  "splice-testmedia",
 ]
@@ -3748,14 +3749,17 @@ dependencies = [
  "ab_glyph",
  "flate2",
  "half",
+ "libc",
  "log",
  "serde",
  "serde_json",
  "splice-media",
  "splice-model",
+ "splice-raw",
  "splice-render",
  "splice-testmedia",
  "wgpu",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3834,6 +3838,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "splice-raw"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "splice-render"
 version = "0.1.0"
 dependencies = [
@@ -3845,7 +3859,9 @@ dependencies = [
  "log",
  "pollster",
  "serde",
+ "serde_json",
  "splice-media",
+ "splice-raw",
  "splice-testmedia",
  "wgpu",
 ]

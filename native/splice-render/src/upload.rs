@@ -187,6 +187,46 @@ impl GpuFrame {
         })
     }
 
+    /// Wraps pooled plane textures written on the GPU (the debayer's output).
+    pub(crate) fn from_planes(
+        gpu: &Gpu,
+        planes: Vec<PlaneTexture>,
+        layout: PixelLayout,
+        color: ColorInfo,
+        width: u32,
+        height: u32,
+        frame_number: u64,
+    ) -> Result<GpuFrame> {
+        check_size(gpu, width, height)?;
+        if planes.len() != layout.planes.len() || planes.is_empty() || planes.len() > 4 {
+            return Err(Error::Unsupported("textures do not match the layout's planes".into()));
+        }
+        let textures: Vec<wgpu::Texture> = planes.iter().map(|p| p.texture.clone()).collect();
+        let bind = frame_bind_group(gpu, &textures);
+        let pack = textures
+            .iter()
+            .zip(&layout.planes)
+            .map(|(t, p)| (format_channels(t.format()) / p.channels.max(1)).max(1))
+            .collect();
+        Ok(GpuFrame {
+            bind,
+            pack,
+            planes,
+            alpha: if layout.has_alpha { AlphaMode::Straight } else { AlphaMode::None },
+            layout,
+            color,
+            width,
+            height,
+            sample_aspect_ratio: None,
+            frame_number,
+            written_by: None,
+            bytes: 0,
+            last_use: Mutex::new(None),
+            wait_device: None,
+            keepalive: None,
+        })
+    }
+
     pub(crate) fn mark_used(&self, submission: &wgpu::SubmissionIndex) {
         if let Ok(mut l) = self.last_use.lock() {
             *l = Some(submission.clone());
@@ -206,6 +246,34 @@ impl Drop for GpuFrame {
             drop(keep);
         }
     }
+}
+
+/// A texture from `pool` (or a new one with `usage`), going back to it when dropped. A pool
+/// holds textures of one usage (the debayer keeps its own).
+pub(crate) fn pooled_texture(
+    pool: &Arc<Mutex<TexturePool>>,
+    gpu: &Gpu,
+    key: TextureKey,
+    usage: wgpu::TextureUsages,
+) -> PlaneTexture {
+    let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
+    let texture = match p.free.get_mut(&key).and_then(|v| v.pop()) {
+        Some(t) => t,
+        None => {
+            p.created += 1;
+            gpu.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("pooled"),
+                size: wgpu::Extent3d { width: key.1, height: key.2, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: key.0,
+                usage,
+                view_formats: &[],
+            })
+        }
+    };
+    PlaneTexture { texture, pool: Some(pool.clone()) }
 }
 
 /// A pooled texture that can be drawn into and read as a frame plane (frames the GPU renders:

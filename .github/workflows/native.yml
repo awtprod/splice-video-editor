@@ -342,6 +342,10 @@ jobs:
           PATH="$(dirname "$SPLICE_TEST_FFMPEG"):$PATH" SPLICE_NATIVE_CLI="$splice" SPLICE_NATIVE_H264=prores_hq \
             SPLICE_AUDIO_RENDERER="$PWD/target/release/splice-audio" \
             SPLICE_DATA_DIR="$RUNNER_TEMP/splice-data" python3 ci/conformance.py
+          # The reference's camera RAW tests against `splice raw` and `splice export`
+          # (ci/conformance-raw.txt; each must call the native command).
+          PATH="$(dirname "$SPLICE_TEST_FFMPEG"):$PATH" SPLICE_NATIVE_CLI="$splice" SPLICE_NATIVE_H264=prores_hq \
+            SPLICE_DATA_DIR="$RUNNER_TEMP/splice-raw-data" python3 ci/conformance_raw.py
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.14'
@@ -517,6 +521,8 @@ jobs:
           PATH="$gpl:$PATH" SPLICE_NATIVE_CLI="$(cygpath -w "$PWD/target/release/splice.exe")" SPLICE_NATIVE_H264=prores_hq \
             SPLICE_AUDIO_RENDERER="$(cygpath -w "$PWD/target/release/splice-audio.exe")" \
             SPLICE_DATA_DIR="$(cygpath -w "$RUNNER_TEMP/splice-data")" python ci/conformance.py
+          PATH="$gpl:$PATH" SPLICE_NATIVE_CLI="$(cygpath -w "$PWD/target/release/splice.exe")" SPLICE_NATIVE_H264=prores_hq \
+            SPLICE_DATA_DIR="$(cygpath -w "$RUNNER_TEMP/splice-raw-data")" python ci/conformance_raw.py
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.14'

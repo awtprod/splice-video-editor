@@ -201,6 +201,12 @@ impl Converter {
         Ok(submission)
     }
 
+    /// Converts a frame already on the GPU (a developed RAW frame). Returns the submission
+    /// that reads it.
+    pub fn convert_gpu_frame(&mut self, gpu: &Gpu, frame: &GpuFrame) -> Result<wgpu::SubmissionIndex> {
+        self.draw(gpu, frame)
+    }
+
     /// Reads an output back as RGBA f32 (row-major, no padding). Waits for the GPU.
     pub fn read_back(&self, gpu: &Gpu, which: Output) -> Result<(u32, u32, Vec<f32>)> {
         let t = self.targets.as_ref().ok_or(Error::Unsupported("nothing converted".into()))?;

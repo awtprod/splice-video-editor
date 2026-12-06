@@ -258,13 +258,16 @@ fn an_export_starting_after_midnight_carries_its_timecode() {
 }
 
 #[test]
-fn a_subclip_reports_its_parents_unrendered_features() {
+fn a_subclip_of_a_raw_root_with_an_input_lut_plans_its_root_without_notices() {
+    // Camera RAW and input {"size": 2, "data": [0,0,0, 1,0,0, 0,1,0, 1,1,0, 0,0,1, 1,0,1, 0,1,1, 1,1,1]}s both render now (phase 3d and colour): a subclip reading such
+    // a root draws the root's source, and nothing is reported as not rendered.
     let dir = tm::scratch("review-subclip");
-    let src = dir.join("a.mov");
+    let src = dir.join("a.dng");
     let v = json!({
         "name": "sub", "width": 64, "height": 36, "fps": 24,
         "media": [
-            {"id": "root", "name": "root", "src": s(&src), "type": "video", "duration": 3, "raw": true},
+            {"id": "root", "name": "root", "src": s(&src), "type": "video", "duration": 3, "raw": true,
+             "inputLut": {"size": 2, "data": [0,0,0, 1,0,0, 0,1,0, 1,1,0, 0,0,1, 1,0,1, 0,1,1, 1,1,1]}},
             {"id": "child", "name": "child", "src": "", "type": "video", "duration": 1,
              "parentMediaId": "root", "subclipIn": 0.5, "subclipOut": 1.5}
         ],
@@ -272,10 +275,12 @@ fn a_subclip_reports_its_parents_unrendered_features() {
     });
     let p = project(v);
     let plan = plan_frame(&p, 0, Strictness::Monitor).unwrap();
+    assert!(!plan.notices.iter().any(|n| matches!(n.kind, NoticeKind::NotRenderedYet(_))), "{:?}", plan.notices);
     assert!(
-        plan.notices.iter().any(|n| n.kind == NoticeKind::NotRenderedYet("camera RAW decoding".into())),
-        "{:?}",
-        plan.notices
+        plan.layers().any(
+            |l| matches!(&l.content, splice_engine::plan::Content::Video { media, .. } if media.as_str() == "root")
+        ),
+        "the root's source is drawn"
     );
 }
 
