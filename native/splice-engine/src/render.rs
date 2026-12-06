@@ -1035,7 +1035,15 @@ impl Engine {
                 return Err(EngineError::Plan(st::TRIMMED.into()));
             }
         }
-        Ok(n.checked_sub(*first).and_then(|i| transforms.get(i as usize)).copied())
+        let inner = n.checked_sub(*first).and_then(|i| transforms.get(i as usize)).copied();
+        if let Some(t) = inner
+            && st::shown(&t, w, h) < 0.5
+        {
+            // Never silently: a frame moved mostly out of the picture (a wrong analysis, or
+            // settings that ask for it) is reported on the monitor and in the export.
+            warn(self, report, st::MOSTLY_OUT);
+        }
+        Ok(inner)
     }
 
     /// A layer's colour chain at this frame (built on first use).

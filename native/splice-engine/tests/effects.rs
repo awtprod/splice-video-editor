@@ -438,3 +438,116 @@ fn cancelling_while_another_caller_waits_ends_both_alike() {
     assert_eq!(waiter.join().unwrap(), Status::Cancelled);
     assert_eq!(stabilizer.wait(&id), Status::Cancelled);
 }
+
+/// Clips that never move analyse as no motion, and their transforms (default settings) leave
+/// the picture where it is: a lone stripe, bars, a box on black, a flat colour, grain that
+/// changes every frame, and a still test pattern. (The first analyser saw hundreds of pixels of
+/// motion in a still stripe, and exported black.)
+#[test]
+fn still_scenes_analyse_as_still() {
+    let dir = tm::scratch("fx-still-scenes");
+    let base = "s=640x360:r=24:d=1,format=yuv420p";
+    let scenes = [
+        ("stripe", format!("color=c=black:{base},drawbox=x=360:y=0:w=32:h=360:color=white:t=fill")),
+        ("bars", format!("color=c=gray:{base},drawbox=x=100:y=0:w=40:h=360:color=white:t=fill,drawbox=x=300:y=0:w=12:h=360:color=black:t=fill,drawbox=x=500:y=0:w=70:h=360:color=white:t=fill")),
+        ("bars and grain", format!("color=c=gray:{base},drawbox=x=100:y=0:w=40:h=360:color=white:t=fill,drawbox=x=500:y=0:w=70:h=360:color=black:t=fill,noise=alls=8:allf=t")),
+        ("box", format!("color=c=black:{base},drawbox=x=360:y=100:w=60:h=60:color=white:t=fill")),
+        ("flat", format!("color=c=0x406080:{base}")),
+        ("grain", format!("color=c=gray:{base},noise=alls=8:allf=t")),
+        ("pattern", format!("testsrc2={base},trim=end_frame=1,loop=loop=24:size=1,setpts=N/24/TB")),
+        ("small stripe", "color=c=black:s=320x192:r=25:d=1,format=yuv420p,drawbox=x=180:y=0:w=16:h=192:color=white:t=fill".to_owned()),
+    ];
+    let mut wrong = Vec::new();
+    for (i, (name, graph)) in scenes.iter().enumerate() {
+        let path = dir.join(format!("{i}.mkv"));
+        tm::ffmpeg(&["-f", "lavfi", "-i", graph, "-c:v", "ffv1", &s(&path)]);
+        let m = splice_engine::stabilize::analyze(&path, 0.0, 0.9, &mut |_, _| true).expect("analyses");
+        let (w, h) = (m.width as f64, m.height as f64);
+        let largest = m.steps.iter().chain(&m.tripod).map(|v| v[0].hypot(v[1]) + v[2].abs() * w.hypot(h)).fold(0.0, f64::max);
+        for settings in [
+            splice_engine::stabilize::Settings::default(),
+            splice_engine::stabilize::Settings { tripod: true, ..Default::default() },
+        ] {
+            let t = splice_engine::stabilize::transforms(&m, &settings, m.width, m.height);
+            let moved = t
+                .iter()
+                .flat_map(|t| {
+                    [(0.5, 0.5), (w / 2.0, h / 2.0), (w - 0.5, h - 0.5), (w - 0.5, 0.5), (0.5, h - 0.5)].map(|(x, y)| {
+                        let (u, v) = t.apply(x, y);
+                        (u - x).hypot(v - y)
+                    })
+                })
+                .fold(0.0, f64::max);
+            if largest >= 0.5 || moved >= 0.5 {
+                wrong.push(format!("{name}: motion up to {largest:.2} px, a pixel moved {moved:.2} px"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The export never reuses a cached stabilised nest: exported, its file replaced at the same
+/// path, exported again, the analysis no longer matches and the export refuses (served from the
+/// nest cache, the second export showed the old file's frame).
+#[test]
+fn a_stabilised_nest_is_checked_again_on_every_export() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("fx-stabilize-nest-export");
+    let shaky = pattern(&dir, "a.mkv", true, 3);
+    let still = pattern(&dir, "b.mkv", false, 3);
+    let store = dir.join("store");
+    let stabilizer = Stabilizer::new(Store::new(&store));
+    let id = stabilizer.start(&shaky, 0.4, 1.6).expect("starts");
+    assert!(matches!(stabilizer.wait(&id), Status::Done { .. }));
+    let child = json!({"name": "child", "width": 320, "height": 192, "fps": 25,
+        "media": [{"id": "m", "name": "m", "src": s(&shaky), "type": "video", "duration": 3}],
+        "clips": [{"id": "k", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 0.9, "in": 0.6,
+                   "effects": {"stabilize": {"analysis": id}}}]});
+    let p = project(json!({"name": "top", "width": 320, "height": 192, "fps": 25,
+        "media": [{"id": "n", "name": "n", "src": "", "type": "video", "duration": 0.9, "nestedSequence": "s-n", "nestedProject": child}],
+        "clips": [{"id": "c", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 0.9, "in": 0}]}));
+    let mut e = Engine::new(&gpu, EngineOptions { stabilize_store: Some(store), ..Default::default() });
+    e.render_frame(&gpu, &p, 3, 320, 192, Strictness::Export).expect("first export");
+    e.render_frame(&gpu, &p, 3, 320, 192, Strictness::Export).expect("second export");
+    std::fs::copy(&still, &shaky).unwrap();
+    let err = e.render_frame(&gpu, &p, 3, 320, 192, Strictness::Export).expect_err("refused after the file changed");
+    assert_eq!(err.to_string(), splice_engine::stabilize::MISSING);
+}
+
+/// A transform that moves a frame mostly out of the picture is never drawn silently: the frame
+/// reports it, on the monitor and in the export.
+#[test]
+fn a_frame_moved_mostly_out_of_the_picture_is_reported() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("fx-stabilize-out");
+    let clip = pattern(&dir, "a.mkv", false, 2);
+    let store = Store::new(dir.join("store"));
+    let id = "fedcba9876543210fedcba9876543210";
+    // A record that says the camera swung 250 pixels right over the clip.
+    let n = 30;
+    let motion = splice_engine::stabilize::Motion {
+        version: splice_engine::stabilize::VERSION,
+        file: splice_engine::stabilize::FileIdentity::of(&clip).unwrap(),
+        width: 320,
+        height: 192,
+        first: 10,
+        source: [0.4, 1.6],
+        offset: 0.4,
+        steps: (0..n).map(|i| if i == 0 { [0.0; 3] } else { [250.0 / n as f64, 0.0, 0.0] }).collect(),
+        tripod: (0..n).map(|i| [250.0 * i as f64 / n as f64, 0.0, 0.0]).collect(),
+        shake: 0.0,
+    };
+    store.save(id, &motion).unwrap();
+    let mut e = Engine::new(&gpu, EngineOptions { stabilize_store: Some(dir.join("store")), ..Default::default() });
+    let p = one_clip(&clip, json!({"stabilize": {"analysis": id, "tripod": true, "autoZoom": 0}}));
+    for strict in [Strictness::Monitor, Strictness::Export] {
+        let (_, _, report) = e.render_frame(&gpu, &p, 20, 320, 192, strict).unwrap();
+        assert!(
+            report.notices.iter().any(|n| n.to_string().contains("mostly out of the frame")),
+            "{strict:?}: {:?}",
+            report.notices
+        );
+    }
+    let (_, _, early) = e.render_frame(&gpu, &p, 0, 320, 192, Strictness::Monitor).unwrap();
+    assert!(!early.notices.iter().any(|n| n.to_string().contains("mostly out")), "{:?}", early.notices);
+}

@@ -64,6 +64,8 @@ pub const TRIMMED: &str = "A stabilized clip was trimmed past its analyzed range
 pub const TOO_SHORT: &str = "The stabilized range holds fewer than two frames";
 pub const TOO_LONG: &str = "Stabilize a range of up to three hours";
 pub const CANCELLED: &str = "Analysis cancelled: analyze the clip again";
+pub const MOSTLY_OUT: &str =
+    "stabilization moves this clip's picture mostly out of the frame: check its analysis and settings";
 pub const OUTDATED: &str = "This clip's stabilization analysis is outdated: analyze the clip again";
 pub const OTHER_FILE: &str = "This clip's stabilization analysis was made from another file: analyze the clip again";
 
@@ -454,7 +456,7 @@ fn cost(a: &Grey, b: &Grey, dx: i32, dy: i32, x0: i32, y0: i32, x1: i32, y1: i32
     (n > 0).then(|| s / n as f32)
 }
 
-/// The best whole-pixel shift in `[c − r, c + r]²` for the rectangle, with the costs around it.
+/// The best whole-pixel shift in `[c − r, c + r]²` for the rectangle and its cost.
 #[allow(clippy::too_many_arguments)]
 fn search(
     a: &Grey,
@@ -465,17 +467,44 @@ fn search(
     rect: (i32, i32, i32, i32),
     step: usize,
 ) -> Option<((i32, i32), f32)> {
-    let mut best: Option<((i32, i32), f32)> = None;
-    for dy in cy - r..=cy + r {
-        for dx in cx - r..=cx + r {
-            if let Some(c) = cost(a, b, dx, dy, rect.0, rect.1, rect.2, rect.3, step)
-                && best.is_none_or(|(_, bc)| c < bc)
-            {
-                best = Some(((dx, dy), c));
+    search_full(a, b, (cx, cy), r, rect, step).map(|m| (m.at, m.cost))
+}
+
+/// A search's result: the best shift, its cost, and every shift tried with its cost (how sure
+/// the match is: a repeated pattern or a flat picture matches as well elsewhere).
+struct Match {
+    at: (i32, i32),
+    cost: f32,
+    /// Every shift tried and its cost.
+    costs: Vec<((i32, i32), f32)>,
+}
+
+/// [`search`], with ties (within float noise) going to the shift nearest the search's centre: a
+/// picture that matches equally well everywhere along a stripe, or everywhere at all (flat
+/// colour), has not moved, rather than moved to the window's corner.
+fn search_full(a: &Grey, b: &Grey, c: (i32, i32), r: i32, rect: (i32, i32, i32, i32), step: usize) -> Option<Match> {
+    let mut costs: Vec<((i32, i32), f32)> = Vec::with_capacity(((2 * r + 1) * (2 * r + 1)) as usize);
+    for dy in c.1 - r..=c.1 + r {
+        for dx in c.0 - r..=c.0 + r {
+            if let Some(v) = cost(a, b, dx, dy, rect.0, rect.1, rect.2, rect.3, step) {
+                costs.push(((dx, dy), v));
             }
         }
     }
-    best
+    let dist = |p: (i32, i32)| (p.0 - c.0).abs() + (p.1 - c.1).abs();
+    let lowest = costs.iter().map(|x| x.1).fold(f32::INFINITY, f32::min);
+    if !lowest.is_finite() {
+        return None;
+    }
+    let tie = 1e-6 + 1e-4 * lowest;
+    let (at, cost_at) =
+        costs.iter().filter(|x| x.1 <= lowest + tie).min_by_key(|x| dist(x.0)).copied().expect("one at the lowest");
+    Some(Match { at, cost: cost_at, costs })
+}
+
+/// Whether a cost is clearly lower than another (a unique match against the next best place).
+fn clearly_best(best: f32, next: f32) -> bool {
+    next - best >= (0.3 * best).max(0.004)
 }
 
 /// One step: where `a`'s content moved in `b` (dx, dy in pixels of level 0, angle), searched
@@ -494,37 +523,47 @@ fn step(a: &[Grey], b: &[Grey], guesses: &[(f64, f64)]) -> ([f64; 3], bool) {
     let mut starts: Vec<(i32, i32)> = guesses.iter().map(|g| (g.0.round() as i32, g.1.round() as i32)).collect();
     starts.dedup();
     let reach_extra = if guesses.is_empty() { 0 } else { 4 };
-    let mut best: Option<([f64; 3], usize)> = None;
-    let mut searched = false;
-    let mut i = 0;
-    loop {
-        if i == starts.len() {
-            // From scratch, unless a start already has a clear majority of the blocks.
-            if searched || best.is_some_and(|(_, v)| v >= 50) {
-                break;
-            }
-            searched = true;
-            match coarse(a, b) {
-                Some(c) if !starts.contains(&c) => starts.push(c),
-                _ => break,
-            }
-        }
-        if let Some((p, votes)) = attempt(a, b, starts[i], reach_extra)
-            && best.is_none_or(|(_, v)| votes > v)
-        {
-            best = Some((p, votes));
-        }
-        i += 1;
+    // And a search from scratch, when it finds a shift clearly better than not moving.
+    // Not moving is a candidate only when nothing is clearly better than it: a picture whose
+    // whole moved is never pulled back to rest by the edges that agree with it standing still.
+    let whole = coarse(a, b);
+    let candidate = whole.unwrap_or((0, 0));
+    if !starts.contains(&candidate) {
+        starts.push(candidate);
     }
-    let Some(&fallback) = starts.last() else { return ([0.0; 3], false) };
-    match best {
-        Some((p, _)) => (p, true),
-        None => ([fallback.0 as f64, fallback.1 as f64, 0.0], false),
+    // Every start's answer with its support (sure blocks, then all blocks that agree). Among
+    // those nearly as well supported as the best, the one the whole picture matches best: a
+    // repeated pattern (a checkerboard) agrees as well with a shift a period away, the rest of
+    // the picture does not.
+    let found: Vec<([f64; 3], (usize, usize))> =
+        starts.iter().filter_map(|&start| attempt(a, b, start, reach_extra)).collect();
+    let most = found.iter().map(|f| f.1.0).max().unwrap_or(0);
+    let level = a.len().min(2) - 1;
+    let k = (1u32 << level) as f64;
+    let whole_cost = |p: &[f64; 3]| {
+        let (g, h) = (&a[level], &b[level]);
+        let (dx, dy) = ((p[0] / k).round() as i32, (p[1] / k).round() as i32);
+        let m = dx.abs().max(dy.abs()) + 2;
+        cost(g, h, dx, dy, m, m, g.w as i32 - m, g.h as i32 - m, 1).unwrap_or(f32::INFINITY)
+    };
+    let best = found
+        .iter()
+        .filter(|f| f.1.0 * 10 >= most * 6)
+        .min_by(|x, y| whole_cost(&x.0).total_cmp(&whole_cost(&y.0)).then(y.1.cmp(&x.1)))
+        .copied();
+    // Without blocks that agree: the whole picture's shift when it is clearly better than not
+    // moving (a frame with few corners), else no motion (a still, flat, striped or grainy
+    // picture), marked unsure.
+    match (best, whole) {
+        (Some((p, _)), _) => (p, true),
+        (None, Some(c)) => ([c.0 as f64, c.1 as f64, 0.0], false),
+        (None, None) => ([0.0; 3], false),
     }
 }
 
-/// Blocks matched around `(x, y)`, and the motion most of them agree with (and how many do).
-fn attempt(a: &[Grey], b: &[Grey], (x, y): (i32, i32), reach_extra: i32) -> Option<([f64; 3], usize)> {
+/// Blocks matched around `(x, y)`, and the motion most of them agree with (and how many sure
+/// blocks, then how many blocks in all, do).
+fn attempt(a: &[Grey], b: &[Grey], (x, y): (i32, i32), reach_extra: i32) -> Option<([f64; 3], (usize, usize))> {
     let (a0, b0) = (&a[0], &b[0]);
     let half_size = a.get(1).zip(b.get(1));
     let (w, h) = (a0.w as i32, a0.h as i32);
@@ -545,7 +584,12 @@ fn attempt(a: &[Grey], b: &[Grey], (x, y): (i32, i32), reach_extra: i32) -> Opti
         }
     }
     let centre = (w as f64 / 2.0, h as f64 / 2.0);
-    consensus(&fields, centre)
+    let found = consensus(&fields, centre);
+    if std::env::var_os("SPLICE_STAB_DEBUG").is_some() {
+        let sure = fields.iter().filter(|f| f.normal.is_none()).count();
+        eprintln!("DEBUG start ({x},{y}) fields {} sure {sure} -> {found:?}", fields.len());
+    }
+    found
 }
 
 /// The whole-pixel shift from scratch: coarse to fine over the pyramid.
@@ -555,7 +599,15 @@ fn coarse(a: &[Grey], b: &[Grey]) -> Option<(i32, i32)> {
     let r = (tw.min(th) / 4).max(4);
     // Every candidate is compared over the same central region (a region that shrank with the
     // shift favoured shifts that pushed changing parts, a timecode, off the edge).
-    let ((mut x, mut y), _) = search(&a[top], &b[top], 0, 0, r, (r, r, tw - r, th - r), 1)?;
+    let rect = (r, r, tw - r, th - r);
+    let found = search_full(&a[top], &b[top], (0, 0), r, rect, 1)?;
+    let still = cost(&a[top], &b[top], 0, 0, rect.0, rect.1, rect.2, rect.3, 1)?;
+    // Only a shift clearly better than not moving is a place to start from (whether it is unique
+    // is the blocks' to say: along vertical bars a whole-picture cost is flat in y).
+    if found.at == (0, 0) || still - found.cost < (0.15 * still).max(0.002) {
+        return None;
+    }
+    let (mut x, mut y) = found.at;
     for level in (0..top).rev() {
         let (w, h) = (a[level].w as i32, a[level].h as i32);
         let step = if w > 480 { 2 } else { 1 };
@@ -593,13 +645,19 @@ fn field(
     reach: i32,
 ) -> Option<Field> {
     let rect = (c.0 - half, c.1 - half, c.0 + half, c.1 + half);
-    let ((bx, by), _) = match half_size {
+    // The match (at half size first when there is one: wider for the same work), and every cost
+    // it saw, in that level's pixels.
+    let (coarse_match, unit) = match half_size {
         Some((a1, b1)) => {
             let r1 = (rect.0 / 2, rect.1 / 2, rect.2 / 2, rect.3 / 2);
-            let ((hx, hy), _) = search(a1, b1, around.0 / 2, around.1 / 2, reach / 2 + 1, r1, 1)?;
-            search(a, b, hx * 2, hy * 2, 2, rect, 2)?
+            (search_full(a1, b1, (around.0 / 2, around.1 / 2), reach / 2 + 1, r1, 1)?, 2)
         }
-        None => search(a, b, around.0, around.1, reach, rect, 2)?,
+        None => (search_full(a, b, around, reach, rect, 2)?, 1),
+    };
+    let ((bx, by), _) = if unit == 2 {
+        search(a, b, coarse_match.at.0 * 2, coarse_match.at.1 * 2, 2, rect, 2)?
+    } else {
+        (coarse_match.at, coarse_match.cost)
     };
     let ((fx, fy), c0) = search(a, b, bx, by, 1, rect, 1)?;
     let cost_at =
@@ -629,6 +687,20 @@ fn field(
         let l = nx.hypot(ny);
         Some((nx / l, ny / l))
     };
+    // Unique in the directions the block can tell: no other place (two pixels or more away,
+    // across the edge for an edge block) matches nearly as well. Noise, flat areas and repeated
+    // patterns fail this.
+    let ambiguous = coarse_match.costs.iter().any(|&((x, y), v)| {
+        let d = ((x - coarse_match.at.0) as f64, (y - coarse_match.at.1) as f64);
+        let away = match normal {
+            None => d.0.abs().max(d.1.abs()) >= 2.0,
+            Some((nx, ny)) => (d.0 * nx + d.1 * ny).abs() >= 1.5,
+        };
+        away && !clearly_best(coarse_match.cost, v)
+    });
+    if ambiguous {
+        return None;
+    }
     Some(Field { at: (c.0 as f64, c.1 as f64), v, normal })
 }
 
@@ -643,10 +715,10 @@ fn disagreement(f: &Field, p: &[f64; 3], c: (f64, f64)) -> f64 {
 }
 
 /// The motion most blocks agree with (within a pixel), refitted to them as translation and
-/// rotation about `c` (v ≈ t + a·(−(y − cy), x − cx)), with the number of blocks that agree;
-/// `None` without three sure blocks.
-fn consensus(fields: &[Field], c: (f64, f64)) -> Option<([f64; 3], usize)> {
-    if fields.iter().filter(|f| f.normal.is_none()).count() < 3 {
+/// rotation about `c` (v ≈ t + a·(−(y − cy), x − cx)), with the number of sure blocks and of
+/// all blocks that agree; `None` when too few agree.
+fn consensus(fields: &[Field], c: (f64, f64)) -> Option<([f64; 3], (usize, usize))> {
+    if fields.iter().filter(|f| f.normal.is_none()).count() < MIN_SURE_BLOCKS {
         return None;
     }
     let votes = |p: &[f64; 3]| fields.iter().filter(|f| disagreement(f, p, c) <= 1.0).count();
@@ -688,8 +760,22 @@ fn consensus(fields: &[Field], c: (f64, f64)) -> Option<([f64; 3], usize)> {
             None => break,
         }
     }
-    Some((p, votes(&p)))
+    // Enough of the picture must agree: at least MIN_SURE_BLOCKS sure blocks, and an eighth of
+    // the blocks that could tell.
+    let agreeing = fields.iter().filter(|f| f.normal.is_none() && disagreement(f, &p, c) <= 1.0).count();
+    let n = votes(&p);
+    if agreeing < MIN_SURE_BLOCKS || n * 8 < fields.len() {
+        return None;
+    }
+    Some((p, (agreeing, n)))
 }
+
+/// Blocks sure in both directions that must agree before a frame is taken as moving.
+const MIN_SURE_BLOCKS: usize = 3;
+/// The largest motion believed between neighbouring frames, as a fraction of the picture's
+/// smaller side, and the largest rotation (radians); more is taken as a failed match.
+const MAX_STEP: f64 = 0.25;
+const MAX_TURN: f64 = 0.1;
 
 fn solve3(m: [[f64; 3]; 3], r: [f64; 3]) -> Option<[f64; 3]> {
     let det = |m: &[[f64; 3]; 3]| {
@@ -767,18 +853,27 @@ pub fn analyze(path: &Path, source_in: f64, source_out: f64, progress: Progress<
         }
         let g = grey(&frame, k)?;
         let levels = pyramid(if width < 480 { g.double() } else { g });
-        let (mut s, sure) = match &previous {
+        let side = levels[0].w.min(levels[0].h) as f64;
+        let plausible = |v: &[f64; 3], scale: f64| {
+            v[0].hypot(v[1]) <= MAX_STEP * scale * side && v[2].abs() <= MAX_TURN * scale && v.iter().all(|x| x.is_finite())
+        };
+        let (mut s, mut sure) = match &previous {
             Some(p) => step(p, &levels, &[]),
             None => ([0.0; 3], true),
         };
+        if !plausible(&s, 1.0) {
+            // More than a camera moves between two frames: a failed match, taken as no motion.
+            (s, sure) = ([0.0; 3], false);
+        }
         // Against the first frame, from where the steps put it.
         let (rx, ry) = rotate(s[2], pose[0], pose[1]);
         let predicted = [rx + s[0], ry + s[1], pose[2] + s[2]];
         // (`s` and `pose` are in the analysis image's pixels until they are stored.)
-        let (direct, direct_sure) = match &reference {
+        let (direct, mut direct_sure) = match &reference {
             Some(r) => step(r, &levels, &[(predicted[0], predicted[1]), (pose[0], pose[1])]),
             None => ([0.0; 3], true),
         };
+        direct_sure &= plausible(&direct, 2.0);
         if !sure && direct_sure && pose_sure {
             // The step from the two frames' places against the first frame.
             let da = direct[2] - pose[2];
@@ -966,6 +1061,23 @@ pub fn transforms(m: &Motion, s: &Settings, width: u32, height: u32) -> Vec<Affi
     (0..n).map(|i| to.then(inner(i, magnify(zooms[i]))).then(back)).collect()
 }
 
+/// The share of a `w`×`h` stabilised picture that shows the source through `inner` (the rest
+/// is black), measured on a 16 × 16 grid of pixel centres.
+pub fn shown(inner: &Affine, w: u32, h: u32) -> f64 {
+    let (fw, fh) = (w as f64, h as f64);
+    let mut inside = 0;
+    for j in 0..16 {
+        for i in 0..16 {
+            let (x, y) = ((i as f64 + 0.5) * fw / 16.0, (j as f64 + 0.5) * fh / 16.0);
+            let (sx, sy) = inner.apply(x, y);
+            if (0.0..=fw).contains(&sx) && (0.0..=fh).contains(&sy) {
+                inside += 1;
+            }
+        }
+    }
+    inside as f64 / 256.0
+}
+
 // ------------------------------------------------------------------------------- jobs
 
 /// An analysis's state.
@@ -1068,7 +1180,11 @@ impl Stabilizer {
                 j.progress.store((done as f64 / total.max(1) as f64).min(0.99).to_bits(), Ordering::Relaxed);
                 !j.cancel.load(Ordering::Relaxed)
             };
-            let result = analyze(&path, source_in, source_out, &mut report).and_then(|m| store.save(&id2, &m));
+            // A panic inside the analysis still ends the job (waiters would otherwise wait forever).
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                analyze(&path, source_in, source_out, &mut report).and_then(|m| store.save(&id2, &m))
+            }))
+            .unwrap_or_else(|_| Err("Motion analysis failed unexpectedly: analyze the clip again".into()));
             *j.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
             j.ended.notify_all();
         });
