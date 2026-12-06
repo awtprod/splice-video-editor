@@ -15,6 +15,7 @@
 pub mod canvas;
 pub mod colour;
 pub mod composite;
+pub mod fx;
 mod convert;
 /// Zero-copy DMA-BUF import (Linux, Vulkan). Behind the off-by-default `zero-copy` feature:
 /// see the module documentation for what is not sound yet.
@@ -29,6 +30,7 @@ pub mod upload;
 
 pub use canvas::{Canvas, Encoding, PendingPlanes, PlaneFormat, Planes};
 pub use colour::{BlendMode, ColourChain, GradeTables, HdrPrimaries, LayerColour, Lut, LutKind, ToneMap};
+pub use fx::{AdjustWindow, Key, LayerFx, Mask, MaskShape, Stabilised};
 pub use composite::{
     Affine, Blend, BlendSpace, ComposeSettings, Compositor, EdgeMask, Layer, OutputMode, Rect, SignalCurve,
 };
