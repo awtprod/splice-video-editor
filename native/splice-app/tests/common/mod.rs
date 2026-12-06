@@ -104,3 +104,61 @@ pub fn media_id(app: &SpliceApp, path: &Path) -> splice_model::MediaId {
 pub fn settle(app: &mut SpliceApp) {
     app.wait_background(Duration::from_secs(60));
 }
+
+/// Holds the first project write that reaches `stage` for a destination `matches` accepts,
+/// until released (a controlled filesystem delay for ordering tests).
+/// (triggered, held, released), and the condition variable that signals changes.
+type GateState = std::sync::Arc<(std::sync::Mutex<(bool, bool, bool)>, std::sync::Condvar)>;
+
+#[derive(Clone)]
+pub struct Gate {
+    state: GateState,
+}
+
+impl Gate {
+    /// A gate and the hook to install (`app.write_hook = Some(hook)`).
+    pub fn new(
+        stage: splice_app::prefs::WriteStage,
+        matches: impl Fn(&Path) -> bool + Send + Sync + 'static,
+    ) -> (Gate, splice_app::prefs::WriteHook) {
+        let g = Gate { state: Default::default() };
+        let inner = g.state.clone();
+        let hook: splice_app::prefs::WriteHook = std::sync::Arc::new(move |s, path: &Path| {
+            if s != stage || !matches(path) {
+                return;
+            }
+            let (lock, cv) = &*inner;
+            let mut st = lock.lock().unwrap();
+            // (triggered, held, released)
+            if st.0 {
+                return;
+            }
+            st.0 = true;
+            st.1 = true;
+            cv.notify_all();
+            while !st.2 {
+                st = cv.wait(st).unwrap();
+            }
+            st.1 = false;
+        });
+        (g, hook)
+    }
+
+    /// Waits until a write is held at the gate.
+    pub fn wait_held(&self) {
+        let (lock, cv) = &*self.state;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut st = lock.lock().unwrap();
+        while !st.1 {
+            assert!(Instant::now() < deadline, "no write reached the gate");
+            st = cv.wait_timeout(st, Duration::from_millis(50)).unwrap().0;
+        }
+    }
+
+    /// Lets the held write go on.
+    pub fn release(&self) {
+        let (lock, cv) = &*self.state;
+        lock.lock().unwrap().2 = true;
+        cv.notify_all();
+    }
+}

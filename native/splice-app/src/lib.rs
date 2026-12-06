@@ -23,6 +23,7 @@ pub mod program;
 pub mod source;
 pub mod theme;
 pub mod timeline;
+pub mod writer;
 
 pub use app::{SpliceApp, Startup};
 pub use commands::Command;

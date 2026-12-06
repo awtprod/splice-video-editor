@@ -17,8 +17,6 @@ use splice_model::migrate::{open_any, save_native};
 use splice_model::schema::{MediaKind, Project};
 use splice_model::{FrameRate, MediaId, ValidProject};
 
-use crate::prefs::write_atomic;
-
 /// The extension of native projects.
 pub const EXTENSION: &str = "splice";
 
@@ -55,6 +53,17 @@ pub struct Document {
     pub autosave_dir: PathBuf,
     autosaved: Option<ValidProject>,
     last_autosave: Instant,
+    /// The last generation handed out (each snapshot for a write gets a new, higher one).
+    next_generation: u64,
+    /// The generation of the state on disk in the project file.
+    pub saved_generation: u64,
+    /// The generation of the last autosave asked for.
+    pub autosaved_generation: u64,
+    /// Every recovery file this document has written.
+    recovery_files: Vec<PathBuf>,
+    /// The state of the last save asked for, until it fails: an autosave of that same state
+    /// would only duplicate it.
+    saving: Option<ValidProject>,
 }
 
 /// What [`Document::apply_colour_rule`] needs to know about a probed source.
@@ -96,6 +105,11 @@ impl Document {
             autosave_dir: autosave_dir(),
             autosaved: None,
             last_autosave: Instant::now(),
+            next_generation: 0,
+            saved_generation: 0,
+            autosaved_generation: 0,
+            recovery_files: Vec::new(),
+            saving: None,
         }
     }
 
@@ -193,25 +207,63 @@ impl Document {
         format!("{stem}.{EXTENSION}")
     }
 
-    /// Saves synchronously (tests and tools; the application saves on a worker with
-    /// [`write_project`] and [`Document::saved_as`]).
-    pub fn save(&mut self, path: Option<&Path>) -> Result<PathBuf, String> {
-        let path = self.save_target(path)?;
-        let project = self.project().clone();
-        write_project(&path, &project)?;
-        self.saved_as(&path, project);
-        Ok(path)
+    /// A snapshot of the current state with a new, higher generation.
+    fn snapshot(&mut self) -> (u64, ValidProject) {
+        self.next_generation += 1;
+        (self.next_generation, self.project().clone())
     }
 
-    /// Records a finished save of `project` (a snapshot taken when the save started) to `path`:
-    /// the document is clean if nothing changed since, its autosave goes, and it now belongs to
-    /// that file.
-    pub fn saved_as(&mut self, path: &Path, project: ValidProject) {
-        let old_key = std::mem::replace(&mut self.autosave_key, autosave_key(Some(path)));
-        remove_autosave(&self.autosave_dir, &old_key);
-        remove_autosave(&self.autosave_dir, &self.autosave_key);
-        // The autosave files are gone: whatever state they held must be written again.
-        self.autosaved = None;
+    /// The writer job for a save of the current state to `target` (from [`Document::save_target`]):
+    /// a new generation, the recovery files a successful save makes stale, and where the saved
+    /// generation is recorded.
+    pub fn save_job(&mut self, target: PathBuf, then: Option<crate::dialogs::Then>) -> crate::writer::WriteJob {
+        let (generation, project) = self.snapshot();
+        self.saving = Some(project.clone());
+        let key = autosave_key(Some(&target));
+        let mut recovery = self.recovery_files.clone();
+        recovery.push(self.autosave_dir.join(format!("{}.{EXTENSION}", self.autosave_key)));
+        recovery.push(self.autosave_dir.join(format!("{key}.{EXTENSION}")));
+        recovery.sort();
+        recovery.dedup();
+        let record = self.autosave_dir.join(format!("{key}.saved.json"));
+        crate::writer::WriteJob {
+            kind: crate::writer::JobKind::Save { then, recovery, record },
+            path: target,
+            generation,
+            project,
+        }
+    }
+
+    /// Saves synchronously through a writer of its own (tests and tools).
+    pub fn save(&mut self, path: Option<&Path>) -> Result<PathBuf, String> {
+        let target = self.save_target(path)?;
+        let job = self.save_job(target.clone(), None);
+        let mut w = crate::writer::Writer::new(None);
+        w.send(job);
+        match w.wait(Duration::from_secs(60)) {
+            Some(crate::writer::WriteDone::Saved { path, generation, project, result, .. }) => {
+                result?;
+                self.saved_as(&path, project, generation);
+                Ok(path)
+            }
+            _ => Err(format!("Could not save {}", target.display())),
+        }
+    }
+
+    /// Records a finished save of `project` (the snapshot of `generation`) to `path`: the
+    /// document is clean if nothing changed since and now belongs to that file. A result older
+    /// than one already recorded changes nothing.
+    pub fn saved_as(&mut self, path: &Path, project: ValidProject, generation: u64) {
+        if generation < self.saved_generation {
+            return;
+        }
+        self.saved_generation = generation;
+        self.autosave_key = autosave_key(Some(path));
+        // The writer removed recovery files not newer than this save: an autosave of a state at
+        // or before it must be written again if that state comes back (redo).
+        if self.autosaved_generation <= generation {
+            self.autosaved = None;
+        }
         self.saved = project;
         self.path = Some(path.to_path_buf());
         self.origin = Origin::Native;
@@ -223,25 +275,48 @@ impl Document {
     }
 
     fn needs_autosave(&self) -> bool {
-        self.dirty() && !self.autosaved.as_ref().is_some_and(|a| ValidProject::ptr_eq(a, self.project()))
+        let same = |s: &Option<ValidProject>| s.as_ref().is_some_and(|a| ValidProject::ptr_eq(a, self.project()));
+        self.dirty() && !same(&self.autosaved) && !same(&self.saving)
     }
 
-    /// The autosave to write now, if one is needed: its file, the project snapshot and the
-    /// recovery marker. Marks it as written ([`Document::autosave_failed`] undoes that).
-    pub fn take_autosave(&mut self) -> Option<AutosaveJob> {
+    /// A save failed: its state is not on disk, so autosaves of it are needed again.
+    pub fn save_failed(&mut self) {
+        self.saving = None;
+    }
+
+    /// The writer job for an autosave of the current state, if one is needed. Its marker names
+    /// the project file, the protected reference original, the session and the generation.
+    pub fn take_autosave(&mut self) -> Option<crate::writer::WriteJob> {
         self.last_autosave = Instant::now();
         if !self.needs_autosave() {
             return None;
         }
+        let (generation, project) = self.snapshot();
         let file = self.autosave_dir.join(format!("{}.{EXTENSION}", self.autosave_key));
-        let marker = Recovery { project: self.path.clone(), saved_at: unix_now(), name: self.project().name.clone() };
-        self.autosaved = Some(self.project().clone());
-        Some(AutosaveJob { file, project: self.project().clone(), marker })
+        let marker = Recovery {
+            project: self.path.clone(),
+            saved_at: unix_now(),
+            name: project.name.clone(),
+            protected_original: self.source_path.clone(),
+            session: session_id().to_string(),
+            generation,
+        };
+        self.autosaved = Some(project.clone());
+        self.autosaved_generation = generation;
+        if !self.recovery_files.contains(&file) {
+            self.recovery_files.push(file.clone());
+        }
+        Some(crate::writer::WriteJob {
+            kind: crate::writer::JobKind::Autosave { marker },
+            path: file,
+            generation,
+            project,
+        })
     }
 
     /// An autosave could not be written: try again next time.
-    pub fn autosave_failed(&mut self, project: &ValidProject) {
-        if self.autosaved.as_ref().is_some_and(|a| ValidProject::ptr_eq(a, project)) {
+    pub fn autosave_failed(&mut self, generation: u64) {
+        if self.autosaved_generation == generation {
             self.autosaved = None;
         }
     }
@@ -249,23 +324,30 @@ impl Document {
     /// Writes an autosave now, synchronously, if there are unsaved changes not yet autosaved.
     pub fn autosave_now(&mut self) -> Option<PathBuf> {
         let job = self.take_autosave()?;
-        match job.write() {
-            Ok(()) => Some(job.file),
-            Err(e) => {
-                log::warn!("autosave: {e}");
-                self.autosave_failed(&job.project);
+        let (file, generation) = (job.path.clone(), job.generation);
+        let mut w = crate::writer::Writer::new(None);
+        w.send(job);
+        match w.wait(Duration::from_secs(60)) {
+            Some(crate::writer::WriteDone::Autosaved { result: Ok(()), .. }) => Some(file),
+            _ => {
+                self.autosave_failed(generation);
                 None
             }
         }
     }
 
-    /// Removes this document's autosave (on a clean close).
+    /// Removes this document's autosaves (on a clean close or an explicit discard).
     pub fn discard_autosave(&self) {
         remove_autosave(&self.autosave_dir, &self.autosave_key);
+        for f in &self.recovery_files {
+            let _ = std::fs::remove_file(f);
+            let _ = std::fs::remove_file(f.with_extension("json"));
+        }
     }
 
     /// Opens an autosave left by a session that did not close cleanly. The recovered project
-    /// keeps its original path (if it had one) and counts as unsaved.
+    /// keeps its original path (if it had one) and the reference original it must never write
+    /// over, and counts as unsaved.
     pub fn recover(entry: &RecoveryEntry) -> Result<Document, String> {
         let text = std::fs::read_to_string(&entry.file).map_err(|e| format!("Could not read the autosave: {e}"))?;
         let project = open_any(&text)
@@ -275,9 +357,63 @@ impl Document {
         if let Some(dir) = entry.file.parent() {
             d.autosave_dir = dir.to_path_buf();
         }
+        d.source_path = entry.info.protected_original.clone();
         d.saved = ValidProject::check(Project::new("", 16, 16, FrameRate::whole(25).expect("25"))).expect("valid");
         d.autosave_key = entry.file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or(d.autosave_key);
+        d.recovery_files.push(entry.file.clone());
         Ok(d)
+    }
+
+    /// Before saving into `new_dir`: rewrites media paths stored relative to the project's
+    /// current folder so they name the same files from the new folder (relative to it when the
+    /// two share a root, absolute otherwise). A path is never re-resolved by file name. Not an
+    /// undo step: it is part of the save.
+    pub fn rebase_media(&mut self, new_dir: &Path) {
+        let Some(old_dir) = self.base_dir().map(Path::to_path_buf) else { return };
+        let canon = |d: &Path| std::fs::canonicalize(d).unwrap_or_else(|_| lexical(d));
+        let (old_c, new_c) = (canon(&old_dir), canon(new_dir));
+        if old_c == new_c {
+            return;
+        }
+        let rebase = |v: &str| -> Option<String> {
+            let plain = v.strip_prefix("file://").unwrap_or(v);
+            if plain.is_empty()
+                || plain.starts_with("/media/")
+                || Path::new(plain).is_absolute()
+                || plain.contains("://")
+            {
+                return None;
+            }
+            let abs = lexical(&old_c.join(plain));
+            let out = relative_to(&new_c, &abs).unwrap_or(abs);
+            Some(out.to_string_lossy().into_owned())
+        };
+        let mut next = self.project().to_project();
+        let mut changed = false;
+        for item in next.media.iter_mut() {
+            let mut m = (**item).clone();
+            let mut touch = |field: &mut String| {
+                if let Some(v) = rebase(field) {
+                    *field = v;
+                    changed = true;
+                }
+            };
+            touch(&mut m.src);
+            if let Some(p) = m.path.as_mut() {
+                touch(p);
+            }
+            if let Some(o) = m.original_src.as_mut() {
+                touch(o);
+            }
+            *item = std::sync::Arc::new(m);
+        }
+        if !changed {
+            return;
+        }
+        match ValidProject::check(next) {
+            Ok(v) => self.editor.replace_current(v),
+            Err(e) => log::warn!("could not rebase media paths: {}", e.message),
+        }
     }
 
     /// Applies the reference colour rule to a probed source (reference imports only): sets
@@ -299,31 +435,61 @@ impl Document {
     }
 }
 
-/// An autosave to write (on a worker).
-pub struct AutosaveJob {
-    pub file: PathBuf,
-    pub project: ValidProject,
-    pub marker: Recovery,
-}
-
-impl AutosaveJob {
-    /// Writes the project and its marker.
-    pub fn write(&self) -> Result<(), String> {
-        write_atomic(&self.file, save_native(&self.project).as_bytes())
-            .and_then(|()| {
-                write_atomic(
-                    &self.file.with_extension("json"),
-                    serde_json::to_string(&self.marker).unwrap_or_default().as_bytes(),
-                )
-            })
-            .map_err(|e| format!("autosave to {}: {e}", self.file.display()))
-    }
-}
-
-/// Serialises and writes a project atomically (run on a worker thread).
+/// Serialises and writes a project to `path` through its own temporary file (tools and tests;
+/// the application writes through the document's [`crate::writer::Writer`]).
 pub fn write_project(path: &Path, project: &ValidProject) -> Result<(), String> {
-    let text = save_native(project);
-    write_atomic(path, text.as_bytes()).map_err(|e| format!("Could not save {}: {e}", path.display()))
+    crate::writer::write_file(path, save_native(project).as_bytes(), 0, None)
+        .map_err(|e| format!("Could not save {}: {e}", path.display()))
+}
+
+/// `p` with `.` and `..` folded away (without touching the filesystem).
+fn lexical(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// `target` relative to the folder `from`, when both are absolute and share more than their
+/// root (else `None`: use the absolute path).
+pub fn relative_to(from: &Path, target: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let a: Vec<Component> = from.components().collect();
+    let b: Vec<Component> = target.components().collect();
+    let common = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let roots = a.iter().take_while(|c| matches!(c, Component::Prefix(_) | Component::RootDir)).count();
+    if !from.is_absolute() || !target.is_absolute() || common <= roots {
+        return None;
+    }
+    let mut out = PathBuf::new();
+    for _ in common..a.len() {
+        out.push("..");
+    }
+    for c in &b[common..] {
+        out.push(c.as_os_str());
+    }
+    Some(out)
+}
+
+/// This run of the application (recovery markers and saved records name it, so generations
+/// from different runs are never compared).
+pub fn session_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        let nanos =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        format!("{}-{nanos:x}", std::process::id())
+    })
 }
 
 /// Whether two paths name the same file (by canonical path when both exist).
@@ -335,7 +501,8 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// What an autosave's marker file records.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(default)]
 pub struct Recovery {
     /// The project's own file, if it had one.
     pub project: Option<PathBuf>,
@@ -343,6 +510,12 @@ pub struct Recovery {
     pub saved_at: u64,
     /// The project's name.
     pub name: String,
+    /// The reference project the document was migrated from, which must never be written.
+    pub protected_original: Option<PathBuf>,
+    /// The run that wrote it.
+    pub session: String,
+    /// The document generation it holds.
+    pub generation: u64,
 }
 
 /// An autosave found at startup.
@@ -370,8 +543,29 @@ pub fn find_recoveries(dir: &Path) -> Vec<RecoveryEntry> {
             let info = std::fs::read_to_string(file.with_extension("json"))
                 .ok()
                 .and_then(|t| serde_json::from_str::<Recovery>(&t).ok())
-                .unwrap_or(Recovery { project: None, saved_at: 0, name: String::new() });
+                .unwrap_or_default();
             RecoveryEntry { file, info }
+        })
+        // A recovery file is offered only if it is newer than the project saved from the same
+        // run (a crash between a save's rename and its clean-up leaves a stale one).
+        .filter(|e| {
+            let record = e.file.with_extension("saved.json");
+            let saved = std::fs::read_to_string(&record)
+                .ok()
+                .and_then(|t| serde_json::from_str::<crate::writer::SavedRecord>(&t).ok());
+            let older = saved.is_some_and(|r| r.session == e.info.session && r.generation >= e.info.generation);
+            // A recovery file holding exactly what its project file holds offers nothing.
+            let same = e.info.project.as_ref().is_some_and(|p| {
+                let read = |f: &Path| {
+                    std::fs::read_to_string(f).ok().and_then(|t| splice_model::migrate::open_native(&t).ok())
+                };
+                matches!((read(p), read(&e.file)), (Some(a), Some(b)) if a == b)
+            });
+            let stale = older || same;
+            if stale {
+                remove_recovery(e);
+            }
+            !stale
         })
         .collect();
     out.sort_by_key(|e| std::cmp::Reverse(e.info.saved_at));

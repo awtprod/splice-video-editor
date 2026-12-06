@@ -156,6 +156,19 @@ pub struct SpliceApp {
     pub discard_on_exit: bool,
     /// The window title last sent.
     title: String,
+    /// Holds project writes at chosen points (tests only; see [`SpliceApp::set_write_hook`]).
+    pub write_hook: Option<crate::prefs::WriteHook>,
+    /// The open document's writer: every save and autosave of it, in order.
+    pub writer: crate::writer::Writer,
+}
+
+/// The process exit status: 1 when a save made on the way out failed (its recovery file is
+/// kept).
+pub static EXIT_CODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// See [`EXIT_CODE`].
+pub fn exit_code() -> i32 {
+    EXIT_CODE.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// How the application starts.
@@ -231,6 +244,8 @@ impl SpliceApp {
             generation: 0,
             discard_on_exit: false,
             title: String::new(),
+            write_hook: None,
+            writer: crate::writer::Writer::new(None),
         };
         app.program.audio.set_enabled(app.prefs.audio);
         app.doc.autosave_dir = app.config_dir.join("autosave");
@@ -284,6 +299,13 @@ impl SpliceApp {
         // Work queued for the old document (imports, listings) must not land in the new one.
         self.prober.cancel_all();
         self.generation += 1;
+        // The old writer finishes what it was given; the new document gets its own.
+        self.writer = crate::writer::Writer::new(self.write_hook.clone());
+        // The monitors show nothing of the old project.
+        if let Some(gpu) = self.gpu.clone() {
+            self.source.view.clear(&gpu);
+            self.program.view.clear(&gpu);
+        }
         let autosave_dir = self.config_dir.join("autosave");
         self.doc = d;
         if self.doc.origin != crate::document::Origin::Recovered {
@@ -360,25 +382,92 @@ impl SpliceApp {
         loop {
             self.take_probes(None);
             self.take_background();
-            if (self.prober.pending() == 0 && self.background.pending == 0) || Instant::now() > deadline {
+            self.take_writes();
+            let idle = self.prober.pending() == 0 && self.background.pending == 0 && self.writer.pending == 0;
+            if idle || Instant::now() > deadline {
                 return;
             }
             std::thread::sleep(Duration::from_millis(5));
         }
     }
 
-    /// Starts saving to `path` (or the document's own file) on a worker; `then` runs after it
-    /// succeeds. Refuses the reference project the document was migrated from.
+    /// Starts saving to `path` (or the document's own file) through the document's writer;
+    /// `then` runs after it succeeds. Refuses the reference project the document was migrated
+    /// from. Saving into another folder first rewrites relative media paths so they still name
+    /// the same files. With a continuation (quit, new, open) no edit is accepted until it is
+    /// done, and the final state also goes to the recovery file in case the save fails.
     pub fn start_save(&mut self, path: Option<PathBuf>, then: Option<crate::dialogs::Then>) -> Result<(), String> {
         let target = self.doc.save_target(path.as_deref())?;
-        let project = self.doc.project().clone();
-        let generation = self.generation;
+        if let Some(dir) = target.parent() {
+            self.doc.rebase_media(dir);
+        }
+        if then.is_some() {
+            self.doc.editor.edit_block = Some("Saving before continuing…".into());
+            self.start_autosave();
+            self.dialog = Some(Dialog::Saving(target.clone()));
+        }
         self.notify(format!("Saving {}…", target.display()));
-        self.background.spawn("save", move || {
-            let result = crate::document::write_project(&target, &project);
-            crate::background::Done::Saved { generation, path: target, project, result, then }
-        });
+        let job = self.doc.save_job(target, then);
+        self.writer.send(job);
         Ok(())
+    }
+
+    /// Writes an autosave of the current state through the writer, if one is needed.
+    pub fn start_autosave(&mut self) {
+        if let Some(job) = self.doc.take_autosave() {
+            self.writer.send(job);
+        }
+    }
+
+    /// Installs a hook that holds writes at chosen points (tests): a new writer that uses it.
+    pub fn set_write_hook(&mut self, hook: crate::prefs::WriteHook) {
+        self.write_hook = Some(hook);
+        self.writer = crate::writer::Writer::new(self.write_hook.clone());
+    }
+
+    fn end_blocking_save(&mut self) {
+        self.doc.editor.edit_block = None;
+        if matches!(self.dialog, Some(Dialog::Saving(_))) {
+            self.dialog = None;
+        }
+    }
+
+    /// Takes in finished writes.
+    pub fn take_writes(&mut self) {
+        use crate::writer::WriteDone;
+        for done in self.writer.drain() {
+            match done {
+                WriteDone::Saved { path, generation, project, result, then } => match result {
+                    Ok(()) => {
+                        self.doc.saved_as(&path, project, generation);
+                        self.prefs.add_recent(&path);
+                        self.save_prefs();
+                        self.notify(format!("Saved {}", path.display()));
+                        if let Some(then) = then {
+                            self.end_blocking_save();
+                            self.continue_with(then);
+                        }
+                    }
+                    Err(e) => {
+                        self.notify_error(e);
+                        self.doc.save_failed();
+                        if let Some(then) = then {
+                            self.end_blocking_save();
+                            if then == crate::dialogs::Then::Quit {
+                                // Quit anyway, reporting failure; the recovery file stays.
+                                EXIT_CODE.store(1, std::sync::atomic::Ordering::Release);
+                                self.close_now = true;
+                            }
+                        }
+                    }
+                },
+                WriteDone::Autosaved { generation, result: Err(e) } => {
+                    log::warn!("{e}");
+                    self.doc.autosave_failed(generation);
+                }
+                WriteDone::Autosaved { .. } | WriteDone::Superseded { .. } => {}
+            }
+        }
     }
 
     /// Takes in finished background jobs.
@@ -386,31 +475,6 @@ impl SpliceApp {
         use crate::background::{Done, Listing};
         for done in self.background.drain() {
             match done {
-                Done::Saved { generation, path, project, result, then } => {
-                    if generation != self.generation {
-                        continue;
-                    }
-                    match result {
-                        Ok(()) => {
-                            self.doc.saved_as(&path, project);
-                            self.prefs.add_recent(&path);
-                            self.save_prefs();
-                            self.notify(format!("Saved {}", path.display()));
-                            if let Some(then) = then {
-                                self.continue_with(then);
-                            }
-                        }
-                        Err(e) => self.notify_error(e),
-                    }
-                }
-                Done::Autosaved { generation, project, result } => {
-                    if generation == self.generation
-                        && let Err(e) = result
-                    {
-                        log::warn!("{e}");
-                        self.doc.autosave_failed(&project);
-                    }
-                }
                 Done::Listed { generation, purpose, dir, files } => {
                     if generation != self.generation {
                         continue;
@@ -605,6 +669,7 @@ impl SpliceApp {
         }
         self.take_probes(Some(&ctx));
         self.take_background();
+        self.take_writes();
         self.handle_keys(&ctx);
         self.run_pending();
         self.frame_sync();
@@ -629,7 +694,7 @@ impl SpliceApp {
         let mut busy = self.transport.rate != 0.0;
         busy |= self.update_program();
         busy |= self.source.update(self.gpu.as_ref());
-        busy |= self.prober.pending() > 0 || self.background.pending > 0;
+        busy |= self.prober.pending() > 0 || self.background.pending > 0 || self.writer.pending > 0;
         if busy {
             ctx.request_repaint();
         }
@@ -637,14 +702,8 @@ impl SpliceApp {
             self.save_layout();
         }
         let every = Duration::from_secs(u64::from(self.prefs.autosave_seconds));
-        if self.doc.autosave_due(every)
-            && let Some(job) = self.doc.take_autosave()
-        {
-            let generation = self.generation;
-            self.background.spawn("autosave", move || {
-                let result = job.write();
-                crate::background::Done::Autosaved { generation, project: job.project, result }
-            });
+        if self.doc.autosave_due(every) {
+            self.start_autosave();
         }
         if self.prefs.autosave_seconds != 0 && self.doc.dirty() {
             ctx.request_repaint_after(every);

@@ -578,6 +578,13 @@ fn save_as_asks_before_replacing_and_never_replaces_the_reference_original() {
         h.step();
     }
     assert_eq!(std::fs::read(&other).unwrap(), other_bytes, "nothing written before the answer");
+    // Pressing Save again is not consent: only Replace is.
+    h.get_by_label("Save").click();
+    h.state_mut().wait_background(Duration::from_secs(10));
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(std::fs::read(&other).unwrap(), other_bytes, "a second Save does not replace it");
     h.get_by_label("Replace").click();
     wait_settled(&mut h);
     let written = std::fs::read_to_string(&other).unwrap();
@@ -719,4 +726,41 @@ fn dragging_the_source_picture_onto_a_track_places_it_there() {
     assert_eq!(v.track, splice_model::schema::TrackRef::video(2).unwrap(), "on the track it was dropped on");
     assert!((v.start.as_secs_f64() - 1.0).abs() < 0.05, "at the drop time: {:?}", v.start);
     assert!(p.clips.iter().any(|c| c.kind == ClipKind::Audio && c.track.index() == 2), "its sound follows to A2");
+}
+
+#[test]
+fn save_and_quit_keeps_edits_made_while_saving() {
+    let dir = common::scratch("ui-save-quit");
+    let path = dir.join("p.splice");
+    let mut app = common::app(&dir);
+    app.prefs.autosave_seconds = 0;
+    app.doc.save(Some(&path)).unwrap();
+    app.run(splice_app::Command::AddTrack(splice_model::schema::TrackKind::Video)).unwrap();
+    let target = path.clone();
+    let (gate, hook) = common::Gate::new(splice_app::prefs::WriteStage::Rename, move |p| p == target);
+    app.set_write_hook(hook);
+    let mut h = harness(app, None, [1400.0, 900.0]);
+    h.get_by_label("File").click();
+    h.step();
+    h.step();
+    h.get_by_label("Quit").click();
+    for _ in 0..4 {
+        h.step();
+    }
+    h.get_by_label("Save").click();
+    h.step();
+    h.step();
+    gate.wait_held();
+    // An edit attempted while the save is being written.
+    let _ = h.state_mut().run(splice_app::Command::AddTrack(splice_model::schema::TrackKind::Video));
+    gate.release();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !(h.state().close_now || h.state().allow_close) {
+        assert!(Instant::now() < deadline, "the quit never finished");
+        h.state_mut().wait_background(Duration::from_millis(50));
+        h.step();
+    }
+    let on_disk = splice_model::migrate::open_native(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(&on_disk, h.state().doc.project().project(), "what the window showed at exit is what is on disk");
+    assert_eq!(splice_app::app::exit_code(), 0);
 }

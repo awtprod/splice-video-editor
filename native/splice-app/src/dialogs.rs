@@ -139,9 +139,16 @@ pub struct RelinkChoice {
 /// An open dialog.
 pub enum Dialog {
     RelinkChoices(Vec<RelinkChoice>),
+    /// A save that must finish before the next step (quit, new, open); edits wait.
+    Saving(PathBuf),
     Recover,
     Unsaved(Then),
-    NewProject { name: String, width: u32, height: u32, rate: usize },
+    NewProject {
+        name: String,
+        width: u32,
+        height: u32,
+        rate: usize,
+    },
     Preferences(Box<Prefs>),
     Keymap(String, Option<String>),
     About,
@@ -228,7 +235,7 @@ impl SpliceApp {
         }
     }
 
-    fn choose(&mut self, b: &mut FileBrowser) -> bool {
+    fn choose(&mut self, b: &mut FileBrowser, replace: bool) -> bool {
         let chosen: Vec<PathBuf> = if b.selected.is_empty() {
             if b.name.is_empty() { Vec::new() } else { vec![b.dir.join(&b.name)] }
         } else {
@@ -258,7 +265,8 @@ impl SpliceApp {
                     }
                 };
                 // An existing file is replaced only after the user confirms it.
-                if target.exists() && b.confirm_replace.as_ref() != Some(&target) {
+                // The Replace button is the only consent: Save again just asks again.
+                if target.exists() && !(replace && b.confirm_replace.as_ref() == Some(&target)) {
                     b.confirm_replace = Some(target);
                     b.error = None;
                     return false;
@@ -300,6 +308,16 @@ impl SpliceApp {
         let Some(dialog) = self.dialog.take() else { return };
         let mut keep = true;
         let dialog = match dialog {
+            Dialog::Saving(path) => {
+                egui::Modal::new(Id::unique("saving")).show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(format!("Saving {}…", path.display()));
+                    });
+                });
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                Dialog::Saving(path)
+            }
             Dialog::RelinkChoices(mut choices) => {
                 egui::Modal::new(Id::unique("relink-choices")).show(ctx, |ui| {
                     ui.set_width(640.0);
@@ -366,6 +384,7 @@ impl SpliceApp {
                     });
                     let mut go_into = None;
                     let mut confirm = false;
+                    let mut replace = false;
                     egui::ScrollArea::vertical().max_height(360.0).auto_shrink([false, false]).show(ui, |ui| {
                         for (path, dir) in b.entries.clone() {
                             let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -418,6 +437,7 @@ impl SpliceApp {
                             ui.colored_label(theme::WARN, format!("{name} already exists. Replace it?"));
                             if ui.button("Replace").clicked() {
                                 confirm = true;
+                                replace = true;
                             }
                             if ui.button("Don't replace").clicked() {
                                 b.confirm_replace = None;
@@ -440,7 +460,7 @@ impl SpliceApp {
                             keep = false;
                         }
                     });
-                    if confirm && self.choose(&mut b) {
+                    if confirm && self.choose(&mut b, replace) {
                         keep = false;
                     }
                 });

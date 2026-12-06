@@ -201,4 +201,10 @@ fn main() {
         eprintln!("splice-app: {e}");
         std::process::exit(1);
     }
+    // A save on the way out failed: say so in the exit status (the recovery file is kept).
+    let code = splice_app::app::exit_code();
+    if code != 0 {
+        eprintln!("splice-app: the project could not be saved before quitting; its recovery file was kept");
+        std::process::exit(code);
+    }
 }

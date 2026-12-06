@@ -1,5 +1,5 @@
-//! Work the interface thread hands off: project saves and autosaves (serialisation, writing and
-//! syncing the file) and folder listings for import and relink. Each job runs on its own thread
+//! Work the interface thread hands off besides writes (those go through [`crate::writer`]):
+//! folder listings for import and relink. Each job runs on its own thread
 //! with a snapshot (a `ValidProject` is a shared, immutable state, so taking one is free) and
 //! reports back through a channel the interface drains every frame. Results carry the document
 //! generation they were started for, so work for a closed document is ignored.
@@ -7,10 +7,6 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
-
-use splice_model::ValidProject;
-
-use crate::dialogs::Then;
 
 /// What a folder listing is for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,10 +17,6 @@ pub enum Listing {
 
 /// A finished job.
 pub enum Done {
-    /// A save of `project` to `path`; `then` continues an unsaved-changes prompt.
-    Saved { generation: u64, path: PathBuf, project: ValidProject, result: Result<(), String>, then: Option<Then> },
-    /// An autosave of `project`.
-    Autosaved { generation: u64, project: ValidProject, result: Result<(), String> },
     /// The media files found in a folder (and its subfolders).
     Listed { generation: u64, purpose: Listing, dir: PathBuf, files: Vec<PathBuf> },
 }

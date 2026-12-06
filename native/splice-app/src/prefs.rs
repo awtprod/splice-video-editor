@@ -94,6 +94,24 @@ impl Prefs {
 /// Writes a file through a temporary file in the same folder and a rename, so a crash never
 /// leaves half a file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_hooked(path, bytes, None)
+}
+
+/// Where a project write is (for tests that hold a write at a chosen point).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteStage {
+    /// The temporary file is open, nothing written yet.
+    Write,
+    /// The temporary file is written and synced; the rename is next.
+    Rename,
+}
+
+/// Called at each [`WriteStage`] of a project or autosave write with the destination (tests
+/// block in it to force an ordering; the application installs none).
+pub type WriteHook = std::sync::Arc<dyn Fn(WriteStage, &Path) + Send + Sync>;
+
+/// [`write_atomic`] with a hook.
+pub fn write_atomic_hooked(path: &Path, bytes: &[u8], hook: Option<&WriteHook>) -> std::io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
@@ -102,8 +120,14 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     {
         use std::io::Write;
         let mut f = std::fs::File::create(&tmp)?;
+        if let Some(h) = hook {
+            h(WriteStage::Write, path);
+        }
         f.write_all(bytes)?;
         f.sync_all()?;
+    }
+    if let Some(h) = hook {
+        h(WriteStage::Rename, path);
     }
     std::fs::rename(&tmp, path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
