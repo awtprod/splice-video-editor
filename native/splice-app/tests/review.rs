@@ -327,7 +327,7 @@ fn an_audio_clock_is_the_program_master_and_the_sound_preference_applies() {
     assert!(t > 0.1 && t < 0.3, "the playhead follows the audio clock (0.2 s), not the wall clock (0.4 s): {t}");
     app.stop_program();
     // The Sound preference reaches the program's output too.
-    let mut out = splice_app::program::PlayerAudio::default();
+    let mut out = splice_app::sound::MixAudio::new(Default::default(), splice_app::sound::null_opener(48_000, 2));
     splice_app::program::AudioMonitor::set_enabled(&mut out, false);
     assert!(splice_app::program::AudioMonitor::status(&out).contains("off"));
 }

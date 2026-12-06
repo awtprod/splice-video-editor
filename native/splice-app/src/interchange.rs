@@ -1,0 +1,365 @@
+//! Other applications' projects and turnovers, on worker threads:
+//!
+//! * **Open a Premiere project** (`.prproj`) or **a Resolve project** (`.drp`, or a library's
+//!   `Project.db`) through `splice-nleprojects`, read only: the file is inspected first (its
+//!   sequences or timelines, to choose one, and what will not carry over), then the chosen one is
+//!   imported through `splice-model`'s migration. What the file holds that Splice does not map
+//!   (`compatibilityWarnings`) is shown, never dropped silently. The opened project is unsaved;
+//!   the file it came from is never written by Save.
+//! * **Save back to Premiere**: a project opened from a `.prproj` carries the original
+//!   (`premiereOriginal`); `splice-nleprojects` edits that original object graph in place with
+//!   the current state, checks the result reads back, and it replaces the `.prproj` in one
+//!   rename (the first save back keeps a copy of the file as it was). What Premiere cannot be
+//!   given is refused with the reason, and nothing is written.
+//! * **AAF turnover** to sound post through `splice-aaf`: linked (pointing at the original files)
+//!   or consolidated (mono Broadcast WAVs with handles beside the AAF, published all or nothing),
+//!   fades as transitions or in the gain envelope, 48 or 96 kHz; its report is shown at the end.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, channel};
+
+use serde_json::Value as Json;
+use splice_model::{Time, ValidProject};
+
+/// Which application a project came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Premiere,
+    Resolve,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Premiere => "Premiere",
+            Kind::Resolve => "Resolve",
+        }
+    }
+}
+
+/// The project a document was opened from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Foreign {
+    pub kind: Kind,
+    pub path: PathBuf,
+    /// The sequence or timeline opened.
+    pub index: i64,
+}
+
+/// What a foreign project holds, to choose from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Inspected {
+    pub path: PathBuf,
+    pub kind: Kind,
+    pub name: String,
+    /// Sequence (Premiere) or timeline (Resolve) names, in index order.
+    pub sequences: Vec<String>,
+    /// What will not carry over.
+    pub warnings: Vec<String>,
+}
+
+/// A project opened from another application.
+pub struct Opened {
+    pub foreign: Foreign,
+    pub project: ValidProject,
+    /// Compatibility warnings and migration notes.
+    pub notes: Vec<String>,
+}
+
+/// What a finished job produced.
+pub enum Outcome {
+    Inspected(Result<Inspected, String>),
+    Opened(Result<Opened, String>),
+    PremiereSaved(Result<PathBuf, String>),
+    Turnover(Result<TurnoverReport, String>),
+    /// The worker stopped without a result (it could not start, or it failed).
+    Failed(String),
+}
+
+/// A job running on a worker.
+pub struct Job {
+    /// What it is doing, for the status line.
+    pub what: String,
+    rx: Receiver<Outcome>,
+}
+
+impl Job {
+    /// Runs `f` on a worker.
+    pub fn spawn(what: impl Into<String>, f: impl FnOnce() -> Outcome + Send + 'static) -> Job {
+        let (tx, rx) = channel();
+        let what = what.into();
+        // If the thread cannot start, `tx` goes with the closure and the job reports failure.
+        if let Err(e) = std::thread::Builder::new().name("splice-interchange".into()).spawn(move || {
+            let _ = tx.send(f());
+        }) {
+            log::error!("could not start a worker: {e}");
+        }
+        Job { what, rx }
+    }
+
+    /// The outcome, once finished (a worker that stopped without one is reported as failed).
+    pub fn take(&self) -> Option<Outcome> {
+        match self.rx.try_recv() {
+            Ok(o) => Some(o),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(self.failed()),
+        }
+    }
+
+    /// Waits for the outcome (tests).
+    pub fn wait(&self, timeout: std::time::Duration) -> Option<Outcome> {
+        match self.rx.recv_timeout(timeout) {
+            Ok(o) => Some(o),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Some(self.failed()),
+        }
+    }
+
+    fn failed(&self) -> Outcome {
+        Outcome::Failed(format!("{}: the work stopped without finishing (see the log).", self.what))
+    }
+}
+
+/// The kind of project a file holds, from its first bytes and name.
+pub fn kind_of(path: &Path) -> Result<Kind, String> {
+    use std::io::Read;
+    let mut head = [0u8; 16];
+    let n = std::fs::File::open(path)
+        .and_then(|mut f| f.read(&mut head))
+        .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+    Ok(match splice_nleprojects::cli::sniff(&head[..n]) {
+        "premiere" => Kind::Premiere,
+        _ => Kind::Resolve,
+    })
+}
+
+fn options(index: i64) -> splice_nleprojects::cli::Options {
+    splice_nleprojects::cli::Options { index, ..Default::default() }
+}
+
+fn strings(v: Option<&Json>) -> Vec<String> {
+    v.and_then(Json::as_array)
+        .map(|a| {
+            a.iter()
+                .map(|x| match x {
+                    Json::String(s) => s.clone(),
+                    other => other
+                        .get("name")
+                        .and_then(Json::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| other.to_string()),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Reads what a project holds (blocking; run it on a worker).
+pub fn inspect(path: &Path) -> Result<Inspected, String> {
+    let kind = kind_of(path)?;
+    let v = splice_nleprojects::cli::inspect(path, &options(0)).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(Inspected {
+        path: path.to_path_buf(),
+        kind,
+        name: v.get("name").and_then(Json::as_str).unwrap_or_default().to_string(),
+        sequences: strings(v.get("sequences")),
+        warnings: strings(v.get("warnings")),
+    })
+}
+
+/// Opens sequence or timeline `index` of a project (blocking).
+pub fn open(path: &Path, index: i64) -> Result<Opened, String> {
+    let kind = kind_of(path)?;
+    let value =
+        splice_nleprojects::cli::open_any(path, &options(index)).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut notes = strings(value.get("compatibilityWarnings"));
+    let imported = splice_model::migrate::import_reference(&value, splice_model::migrate::ImportOptions::default())
+        .map_err(|e| format!("{}: {}", path.display(), e.message))?;
+    if !imported.report.off_grid.is_empty() {
+        notes.push(format!("{} values were off the frame grid and were snapped.", imported.report.off_grid.len()));
+    }
+    notes.extend(imported.report.notes.iter().cloned());
+    let project = imported.valid().map_err(|e| format!("{}: {}", path.display(), e.message))?;
+    Ok(Opened { foreign: Foreign { kind, path: path.to_path_buf(), index }, project, notes })
+}
+
+/// The reference-shaped project the interchange crates read, with every media item's file
+/// resolved as the application resolves it (relative paths against the project folder).
+pub fn reference_json(project: &ValidProject, base: Option<&Path>) -> Json {
+    let mut v = splice_model::migrate::export_reference(project);
+    if let Some(media) = v.get_mut("media").and_then(Json::as_array_mut) {
+        for m in media.iter_mut() {
+            let id = m.get("id").and_then(Json::as_str).unwrap_or_default().to_string();
+            let Some(item) = project.media.iter().find(|x| x.id.as_str() == id) else { continue };
+            if let Some(f) = crate::document::resolve_media(item, base) {
+                m["path"] = Json::from(f.path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    v
+}
+
+/// Makes sure a usable copy of `dest` as it was is kept before it is replaced: an existing
+/// backup must be a file that reads as a Premiere project; otherwise one is written beside it
+/// (synced, renamed into place) and read back equal to `dest`. Any doubt refuses the save.
+fn ensure_backup(dest: &Path) -> Result<(), String> {
+    let backup = premiere_backup(dest);
+    let shown = backup.display();
+    if backup.symlink_metadata().is_ok() {
+        let usable = backup.is_file()
+            && std::fs::read(&backup)
+                .ok()
+                .is_some_and(|b| splice_nleprojects::premiere::open_project(&b, 0, &Default::default()).is_ok());
+        if !usable {
+            return Err(format!(
+                "{shown} is in the way of the backup and is not a readable Premiere project (a folder, or an \
+                 incomplete copy): move it away and save back again. {} was not changed.",
+                dest.display()
+            ));
+        }
+        return Ok(());
+    }
+    let original = std::fs::read(dest).map_err(|e| format!("Could not read {}: {e}", dest.display()))?;
+    let name = backup.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let temp = backup.with_file_name(format!(".{name}.{}.partial", std::process::id()));
+    let written = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        f.write_all(&original)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&temp, &backup)
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("Could not keep a copy of {} first ({e}); it was not changed.", dest.display()));
+    }
+    if std::fs::read(&backup).ok().as_deref() != Some(original.as_slice()) {
+        return Err(format!("The copy {shown} does not read back as written; {} was not changed.", dest.display()));
+    }
+    Ok(())
+}
+
+/// The copy a first save back keeps of the Premiere project as it was.
+pub fn premiere_backup(path: &Path) -> PathBuf {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    path.with_file_name(format!("{stem}.before-splice.prproj"))
+}
+
+/// Saves `project` back into the Premiere project `dest` it was opened from (blocking): the
+/// original carried in the project is edited, checked to read back, and replaces `dest` in one
+/// rename; the first time, `dest` is copied aside first ([`premiere_backup`]). A refusal writes
+/// nothing.
+pub fn save_premiere(project: &ValidProject, dest: &Path, index: i64) -> Result<PathBuf, String> {
+    let value = splice_model::migrate::export_reference(project);
+    let bytes = splice_nleprojects::premiere::save_project(&value, &splice_nleprojects::cli::Roots::default())
+        .map_err(|e| format!("Premiere cannot take this project: {e}"))?;
+    ensure_backup(dest)?;
+    let check = |b: &[u8]| splice_nleprojects::premiere::open_project(b, index, &Default::default()).map(|_| ());
+    splice_nleprojects::cli::write_output(dest, &bytes, &[], splice_nleprojects::cli::Output::Premiere, &check)
+        .map_err(|e| format!("Could not save {}: {e}", dest.display()))?;
+    Ok(dest.to_path_buf())
+}
+
+/// How fades travel in an AAF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fades {
+    /// A dissolve to silence, as Media Composer and Premiere write them.
+    Transition,
+    /// In the clip-gain envelope.
+    Gain,
+}
+
+/// The AAF turnover dialog's choices.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AafSettings {
+    /// The AAF file.
+    pub path: PathBuf,
+    /// Mono Broadcast WAVs with handles beside the AAF (else it links the original files).
+    pub consolidate: bool,
+    /// Handles in frames (consolidated).
+    pub handle_frames: i64,
+    pub fades: Fades,
+    /// 48000 or 96000.
+    pub sample_rate: i64,
+    /// The media folder's name, beside the AAF (consolidated).
+    pub media_folder: String,
+    /// Only `[start, end)` of the timeline.
+    pub range: Option<(Time, Time)>,
+    /// The existing file the user confirmed replacing (it must be `path`'s file).
+    pub replace: Option<PathBuf>,
+    /// The existing file the dialog last asked about: its Replace button confirms that one.
+    pub asked: Option<PathBuf>,
+}
+
+impl AafSettings {
+    /// A linked turnover of the whole timeline, written as `name.aaf` in `folder`.
+    pub fn new(name: &str, folder: &Path, rate: splice_model::FrameRate) -> AafSettings {
+        let stem: String =
+            name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        AafSettings {
+            path: folder.join(format!("{}.aaf", if stem.is_empty() { "turnover" } else { &stem })),
+            consolidate: false,
+            handle_frames: rate.frame_round(Time::from_secs(2)),
+            fades: Fades::Transition,
+            sample_rate: 48_000,
+            media_folder: "Audio Files".into(),
+            range: None,
+            replace: None,
+            asked: None,
+        }
+    }
+}
+
+/// What a turnover wrote.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TurnoverReport {
+    pub aaf: PathBuf,
+    pub wavs: Vec<PathBuf>,
+    /// The turnover report (the reference's text).
+    pub text: String,
+}
+
+/// Writes an AAF turnover (blocking; run it on a worker).
+pub fn turnover(project: &ValidProject, base: Option<&Path>, s: &AafSettings) -> Result<TurnoverReport, String> {
+    use splice_aaf::turnover;
+    let json = reference_json(project, base);
+    let mut options = serde_json::Map::new();
+    options.insert(
+        "aaf".into(),
+        serde_json::json!({
+            "sampleRate": s.sample_rate,
+            "handleFrames": s.handle_frames,
+            "fades": match s.fades { Fades::Transition => "transition", Fades::Gain => "gain" },
+        }),
+    );
+    if let Some((a, b)) = s.range {
+        options.insert("range".into(), serde_json::json!({"start": a.as_secs_f64(), "end": b.as_secs_f64()}));
+    }
+    let export = turnover::Export { options, ..Default::default() };
+    let name = s.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if s.consolidate {
+        let folder = s.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let (_data, plan, wavs) = turnover::consolidated(
+            &json,
+            &export,
+            folder,
+            &s.media_folder,
+            Some(&s.path),
+            &splice_aaf::consolidate::AudioSource,
+        )
+        .map_err(|e| e.0)?;
+        let mut files = vec![name];
+        files.extend(
+            wavs.iter().map(|w| {
+                format!("{}/{}", s.media_folder, w.file_name().map(|n| n.to_string_lossy()).unwrap_or_default())
+            }),
+        );
+        Ok(TurnoverReport { aaf: s.path.clone(), wavs, text: turnover::report_text(&plan, &files) })
+    } else {
+        let (data, plan) = turnover::linked(&json, &export).map_err(|e| e.0)?;
+        crate::writer::write_file(&s.path, &data, 0, None)
+            .map_err(|e| format!("Could not write {}: {e}", s.path.display()))?;
+        Ok(TurnoverReport { aaf: s.path.clone(), wavs: Vec::new(), text: turnover::report_text(&plan, &[name]) })
+    }
+}

@@ -472,20 +472,27 @@ impl<'a> Finished<'a> {
 
     /// The gain for program sample `n` (as `f32`, as the reference's gain stream).
     fn gain_at(&self, n: u64) -> f32 {
-        let w = (n / WINDOW as u64) as usize;
-        let k = (n % WINDOW as u64) as f64;
-        // Runs are few and sorted; a linear scan is fine.
-        for run in &self.runs {
-            if w >= run.first && w < run.first + run.gains.len() {
-                let i = w - run.first;
-                let value = run.gains[i];
-                let following = run.gains.get(i + 1).copied().unwrap_or(1.0);
-                let step = (following - value) / WINDOW as f64;
-                return (self.gain * (value + step * k)) as f32;
-            }
-        }
-        self.gain as f32
+        finished_gain(&self.runs, self.gain, n)
     }
+}
+
+/// The gain [`Finished`] applies to program sample `n`: the linear `gain` (from `gain_db`)
+/// times the limiter envelope `runs`, as `f32`. For a caller that owns its program (an
+/// encoder's sound source) and applies the finish itself.
+pub fn finished_gain(runs: &[Run], gain: f64, n: u64) -> f32 {
+    let w = (n / WINDOW as u64) as usize;
+    let k = (n % WINDOW as u64) as f64;
+    // Runs are few and sorted; a linear scan is fine.
+    for run in runs {
+        if w >= run.first && w < run.first + run.gains.len() {
+            let i = w - run.first;
+            let value = run.gains[i];
+            let following = run.gains.get(i + 1).copied().unwrap_or(1.0);
+            let step = (following - value) / WINDOW as f64;
+            return (gain * (value + step * k)) as f32;
+        }
+    }
+    gain as f32
 }
 
 impl Program for Finished<'_> {

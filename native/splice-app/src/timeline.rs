@@ -141,6 +141,11 @@ pub struct TimelineView {
     /// Media with no playable original (missing, or only a proxy), checked when the project
     /// changes rather than on every frame.
     pub offline: std::collections::HashSet<splice_model::MediaId>,
+    /// The file each media item plays from (checked when the project changes).
+    pub paths: std::collections::HashMap<splice_model::MediaId, std::path::PathBuf>,
+    /// What the render engine cannot draw as asked, per clip (features not rendered yet,
+    /// fallbacks), from its frame plan when the project changes.
+    pub notices: std::collections::HashMap<ClipId, Vec<String>>,
 }
 
 impl Default for TimelineView {
@@ -158,6 +163,8 @@ impl Default for TimelineView {
             drawn: 0,
             follow: true,
             offline: Default::default(),
+            paths: Default::default(),
+            notices: Default::default(),
         }
     }
 }
@@ -187,6 +194,12 @@ impl TimelineView {
             .filter(|m| crate::document::resolve_media(m, base).is_none_or(|f| f.proxy))
             .map(|m| m.id.clone())
             .collect();
+        self.paths = p
+            .media
+            .iter()
+            .filter_map(|m| crate::document::resolve_media(m, base).map(|f| (m.id.clone(), f.path)))
+            .collect();
+        self.notices = clip_notices(p);
         self.index_for = Some(p.clone());
     }
 
@@ -463,7 +476,8 @@ impl SpliceApp {
         }
         if let Some(m) = &project.marks {
             let a = m.mark_in.map_or(HEADER_W, |t| self.timeline.x_of(t));
-            let b = m.mark_out.map_or(rect.width(), |t| self.timeline.x_of(t + rate.frame()));
+            // The Out mark is stored as the end of its frame.
+            let b = m.mark_out.map_or(rect.width(), |t| self.timeline.x_of(t));
             if m.mark_in.is_some() || m.mark_out.is_some() {
                 lp.rect_filled(
                     Rect::from_x_y_ranges(a..=b, RULER_H..=rect.height()).translate(o),
@@ -515,11 +529,40 @@ impl SpliceApp {
                     lp.rect_stroke(body, 2.0, Stroke::new(1.0, Color32::from_black_alpha(90)), StrokeKind::Inside);
                 }
                 if body.width() > 24.0 {
-                    if c.kind == ClipKind::Audio
-                        && let Some(peaks) =
-                            c.media_id.as_ref().and_then(|m| self.probed.get(m)).and_then(|i| i.peaks.clone())
+                    let source = clip_source(&project, c, &self.timeline.paths);
+                    if c.kind == ClipKind::Video
+                        && body.height() >= 24.0
+                        && let Some((path, shift)) = &source
                     {
-                        draw_waveform(&lp, body, c, &peaks, &self.timeline, o.x);
+                        draw_filmstrip(&lp, body, c, &project, path, *shift, &self.timeline, &mut self.strips, o.x);
+                    }
+                    if c.kind == ClipKind::Audio {
+                        let probed = c.media_id.as_ref().and_then(|m| self.probed.get(m)).and_then(|i| i.peaks.clone());
+                        let peaks = probed.or_else(|| source.as_ref().and_then(|(path, _)| self.strips.wave(path)));
+                        if let Some(peaks) = peaks {
+                            let shift = source.as_ref().map_or(Time::ZERO, |s| s.1);
+                            draw_waveform(&lp, body, c, &project, shift, &peaks, &self.timeline, o.x);
+                        }
+                    }
+                    if let Some(notes) = self.timeline.notices.get(&c.id) {
+                        let mark = Rect::from_min_size(pos2(body.max.x - 14.0, body.min.y + 2.0), vec2(12.0, 11.0));
+                        if mark.min.x > lanes_clip.min.x {
+                            lp.add(egui::Shape::convex_polygon(
+                                vec![pos2(mark.center().x, mark.min.y), mark.right_bottom(), mark.left_bottom()],
+                                theme::WARN,
+                                Stroke::NONE,
+                            ));
+                            lp.text(
+                                mark.center() + vec2(0.0, 1.5),
+                                Align2::CENTER_CENTER,
+                                "!",
+                                small.clone(),
+                                theme::BG,
+                            );
+                            let text = notes.join("\n");
+                            ui.interact(mark, egui::Id::unique(("clip-notice", c.id.as_str())), Sense::hover())
+                                .on_hover_text(text);
+                        }
                     }
                     let name = c
                         .title
@@ -674,6 +717,22 @@ impl SpliceApp {
             FontId::monospace(12.0),
             theme::ACCENT,
         );
+        // The master meter: one bar per output channel at the header's right.
+        let master = self.levels.master.clone();
+        let n = master.len().max(2);
+        for (i, v) in (0..n).map(|i| (i, master.get(i).copied().unwrap_or(0.0))) {
+            let bar = Rect::from_min_size(
+                rect.min + vec2(HEADER_W - 8.0 - 5.0 * (n - i) as f32, 3.0),
+                vec2(4.0, RULER_H - 6.0),
+            );
+            draw_meter(&painter, bar, v);
+        }
+        let master_rect =
+            Rect::from_min_size(rect.min + vec2(HEADER_W - 8.0 - 5.0 * n as f32, 0.0), vec2(5.0 * n as f32, RULER_H));
+        let peak = master.iter().fold(0f32, |m, v| m.max(*v));
+        ui.interact(master_rect, egui::Id::unique("master-meter"), Sense::hover())
+            .on_hover_text(format!("Master: {}", meter_text(peak)))
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, "Master meter"));
         for (r, lane) in rows.iter().enumerate() {
             let h = self.timeline.height(*lane);
             let head = Rect::from_min_size(pos2(0.0, tops[r]), vec2(HEADER_W, h)).translate(o);
@@ -742,6 +801,57 @@ impl SpliceApp {
                 !hidden,
                 Command::TrackHide(lane, !hidden),
             ));
+        }
+        // This track's level (what is heard of it), at the header's right edge.
+        let key = if lane.is_audio() { -i32::from(lane.index()) } else { i32::from(lane.index()) };
+        let level = self.levels.tracks.get(&key).copied().unwrap_or(0.0);
+        let bar =
+            Rect::from_min_max(pos2(head.max.x - 7.0, head.min.y + 3.0), pos2(head.max.x - 3.0, head.max.y - 3.0));
+        if bar.intersects(visible) {
+            draw_meter(&painter, bar, level);
+            ui.interact(bar.intersect(visible), egui::Id::unique(("track-meter", lane)), Sense::hover())
+                .on_hover_text(format!("{name}: {}", meter_text(level)));
+        }
+        // Fader and pan of a sound track (a drag is heard at once and is one undo step).
+        if lane.is_audio() && head.height() >= 38.0 {
+            let n = lane.index();
+            let preview = self.mix_preview.as_ref().filter(|(t, _, _)| *t == n).map(|(_, patch, _)| *patch);
+            let mut gain = preview.and_then(|p| p.gain).unwrap_or(mix.gain.unwrap_or(100.0));
+            let mut pan = preview.and_then(|p| p.pan).unwrap_or(mix.pan.unwrap_or(0.0));
+            let gr = Rect::from_min_size(pos2(head.min.x + 36.0, head.min.y + 22.0), vec2(56.0, 16.0));
+            let pr = Rect::from_min_size(pos2(head.min.x + 96.0, head.min.y + 22.0), vec2(44.0, 16.0));
+            if gr.max.y <= visible.max.y && gr.min.y >= visible.min.y {
+                let g = ui
+                    .put(gr, egui::DragValue::new(&mut gain).range(0.0..=200.0).speed(0.5).max_decimals(0).suffix("%"))
+                    .on_hover_text(format!("{name} volume (100% is unity)"));
+                let p = ui
+                    .put(
+                        pr,
+                        egui::DragValue::new(&mut pan)
+                            .range(-100.0..=100.0)
+                            .speed(0.5)
+                            .max_decimals(0)
+                            .custom_formatter(|v, _| match v {
+                                v if v < -0.5 => format!("L{:.0}", -v),
+                                v if v > 0.5 => format!("R{v:.0}"),
+                                _ => "C".into(),
+                            }),
+                    )
+                    .on_hover_text(format!("{name} pan"));
+                use splice_model::edit::project_ops::MixPatch;
+                if g.changed() {
+                    self.preview_mix(n, MixPatch { gain: Some(gain), ..Default::default() });
+                }
+                if p.changed() {
+                    self.preview_mix(n, MixPatch { pan: Some(pan), ..Default::default() });
+                }
+                if g.drag_stopped() || (g.changed() && !g.dragged()) {
+                    self.pending.push(Command::TrackGain(n, gain));
+                }
+                if p.drag_stopped() || (p.changed() && !p.dragged()) {
+                    self.pending.push(Command::TrackPan(n, pan));
+                }
+            }
         }
         let mut x = head.min.x + 36.0;
         let y = head.min.y + 4.0;
@@ -1132,10 +1242,13 @@ fn shift_row(rows: &[TrackRef], r: usize, dr: i32, audio: bool) -> Option<usize>
     (lane.is_audio() == audio).then_some(nr as usize)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_waveform(
     p: &egui::Painter,
     body: Rect,
     c: &splice_model::schema::Clip,
+    project: &splice_model::ValidProject,
+    shift: Time,
     peaks: &[f32],
     view: &TimelineView,
     ox: f32,
@@ -1146,15 +1259,19 @@ fn draw_waveform(
     let x0 = clip_rect.min.x.max(p.clip_rect().min.x);
     let x1 = clip_rect.max.x.min(p.clip_rect().max.x);
     let per = crate::probe::PEAKS_PER_SECOND as f64;
-    let speed = c.speed();
     let mut x = x0;
     let mut shapes = Vec::new();
+    let px = 2.0;
     while x < x1 {
-        let t_seq = view.left + (x - ox - HEADER_W) as f64 / view.pps;
-        let local = t_seq - c.start.as_secs_f64();
-        let src = c.source_in.as_secs_f64() + local * speed;
-        let a = (src * per).max(0.0) as usize;
-        let b = ((src + speed / view.pps) * per).max(0.0) as usize;
+        // Source times of this column (speed, reverse and ramps through the model).
+        let at = |x: f32| {
+            let t_seq = view.left + (x - ox - HEADER_W) as f64 / view.pps;
+            let local = Time::from_secs_f64((t_seq - c.start.as_secs_f64()).max(0.0)).unwrap_or(Time::ZERO);
+            (splice_model::edit::ops::source_at(project, c, local) + shift).as_secs_f64()
+        };
+        let (sa, sb) = (at(x), at(x + px));
+        let a = (sa.min(sb) * per).max(0.0) as usize;
+        let b = (sa.max(sb) * per).max(0.0) as usize;
         let v = peaks
             .get(a..=b.min(peaks.len().saturating_sub(1)).max(a))
             .map_or(0.0, |s| s.iter().fold(0f32, |m, v| m.max(*v)));
@@ -1163,7 +1280,135 @@ fn draw_waveform(
             [pos2(x, mid - h), pos2(x, mid + h)],
             Stroke::new(1.0, Color32::from_white_alpha(110)),
         ));
-        x += 2.0;
+        x += px;
     }
     p.extend(shapes);
+}
+
+/// The file a clip plays and the shift from the clip's source times to that file's (a
+/// subclip's offset in its parent), or `None` for clips without a playable file.
+fn clip_source(
+    project: &splice_model::ValidProject,
+    c: &splice_model::schema::Clip,
+    paths: &std::collections::HashMap<splice_model::MediaId, std::path::PathBuf>,
+) -> Option<(std::path::PathBuf, Time)> {
+    let r = splice_model::edit::resolve(project, c);
+    let item = r.item?;
+    paths.get(&item.id).map(|p| (p.clone(), r.in_shift))
+}
+
+/// Thumbnails along a picture clip, one per slot of the track's height (16:9 slots), each the
+/// source picture at the slot's start on a grid of the slot's length (so scrolling reuses them).
+#[allow(clippy::too_many_arguments)]
+fn draw_filmstrip(
+    p: &egui::Painter,
+    body: Rect,
+    c: &splice_model::schema::Clip,
+    project: &splice_model::ValidProject,
+    path: &std::path::Path,
+    shift: Time,
+    view: &TimelineView,
+    strips: &mut crate::strips::Strips,
+    ox: f32,
+) {
+    let inner = body.shrink2(vec2(1.0, 1.0));
+    let h = inner.height() - 14.0;
+    if h < 12.0 {
+        return;
+    }
+    let slot = (h * 16.0 / 9.0).max(16.0);
+    let visible = inner.intersect(p.clip_rect());
+    if visible.width() <= 0.0 {
+        return;
+    }
+    // Slots are laid from the clip's start so they do not move as it scrolls.
+    let first = ((visible.min.x - inner.min.x) / slot).floor().max(0.0);
+    let step = Time::from_secs_f64((slot as f64 / view.pps * c.speed()).max(1e-3)).unwrap_or(Time::from_secs(1));
+    let mut x = inner.min.x + first * slot;
+    while x < visible.max.x {
+        let first_tile = x <= inner.min.x + 0.5;
+        let t_seq = view.left + (x - ox - HEADER_W) as f64 / view.pps;
+        let local = if first_tile {
+            Time::ZERO
+        } else {
+            Time::from_secs_f64((t_seq - c.start.as_secs_f64()).max(0.0)).unwrap_or(Time::ZERO)
+        };
+        let src = splice_model::edit::ops::source_at(project, c, local) + shift;
+        let r = Rect::from_min_size(pos2(x, inner.min.y + 14.0), vec2(slot - 1.0, h));
+        // The clip's first tile is its In point exactly; the rest sit on a grid that scrolling
+        // and zooming reuse.
+        let grid = (!first_tile).then_some(step);
+        if let Some(tex) = strips.thumb(path, src.max(Time::ZERO), grid) {
+            let [tw, th] = tex.size();
+            let w = (h * tw as f32 / th.max(1) as f32).min(slot - 1.0);
+            let img = Rect::from_min_size(r.min, vec2(w, h));
+            p.with_clip_rect(inner.intersect(p.clip_rect())).image(
+                tex.id(),
+                img,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::from_white_alpha(230),
+            );
+        } else {
+            p.rect_filled(r.intersect(inner), 1.0, Color32::from_black_alpha(40));
+        }
+        x += slot;
+    }
+}
+
+/// A level meter bar (bottom up): green to -18 dBFS, yellow to -6, red above.
+fn draw_meter(p: &egui::Painter, bar: Rect, level: f32) {
+    p.rect_filled(bar, 1.0, Color32::from_black_alpha(120));
+    let db = if level > 0.0 { 20.0 * level.log10() } else { -120.0 };
+    let f = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+    if f <= 0.0 {
+        return;
+    }
+    let lit = Rect::from_min_max(pos2(bar.min.x, bar.max.y - bar.height() * f), bar.max);
+    let color = if db > -6.0 {
+        Color32::from_rgb(0xe0, 0x50, 0x40)
+    } else if db > -18.0 {
+        Color32::from_rgb(0xe0, 0xc0, 0x40)
+    } else {
+        Color32::from_rgb(0x50, 0xc0, 0x60)
+    };
+    p.rect_filled(lit, 1.0, color);
+}
+
+/// A level in words for hover text.
+fn meter_text(level: f32) -> String {
+    if level <= 0.0 { "silent".into() } else { format!("peak {:.1} dBFS", 20.0 * level.log10()) }
+}
+
+/// What the render engine's frame plan says it cannot draw as asked, per clip: each clip's
+/// first frame is planned (one plan covers every clip at that frame).
+pub fn clip_notices(p: &splice_model::ValidProject) -> std::collections::HashMap<ClipId, Vec<String>> {
+    let mut out: std::collections::HashMap<ClipId, Vec<String>> = Default::default();
+    let mut planned = std::collections::HashSet::new();
+    let rate = p.frame_rate;
+    for c in p.clips.iter().filter(|c| c.kind != ClipKind::Audio && c.is_enabled()) {
+        if planned.len() > 2000 {
+            break;
+        }
+        if out.contains_key(&c.id) {
+            continue;
+        }
+        let frame = rate.frame_ceil(c.start).max(0);
+        if !planned.insert(frame) {
+            continue;
+        }
+        let Ok(plan) = splice_engine::plan_frame(p, frame, splice_engine::Strictness::Monitor) else { continue };
+        for n in plan.notices {
+            if let Some(id) = n.clip.clone() {
+                let text = match &n.kind {
+                    splice_engine::NoticeKind::NotRenderedYet(what) => format!("{what}: not rendered yet"),
+                    splice_engine::NoticeKind::Warning(what) => what.clone(),
+                };
+                let list = out.entry(id).or_default();
+                if !list.contains(&text) {
+                    list.push(text);
+                }
+            }
+        }
+    }
+    out
 }

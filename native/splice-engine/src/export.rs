@@ -43,11 +43,14 @@ pub struct ExportOptions {
     pub alpha: bool,
     /// Write the start timecode (a timecode track in MOV/MP4, MXF's material timecode).
     pub timecode: bool,
+    /// The file's colour encoding (matrix, range, primaries, transfer); `None`: BT.709 limited
+    /// range, the encoder's default.
+    pub color: Option<splice_media::encode::OutputColor>,
     /// Called after each frame with (frames done, frames in all); returning
     /// [`ExportControl::Stop`] cancels the export.
     pub progress: Option<Box<dyn FnMut(u64, u64) -> ExportControl>>,
-    /// Set from anywhere (another thread, a signal handler) to cancel the export before its
-    /// next frame.
+    /// Set from anywhere (another thread, a signal handler) to cancel the export: honoured
+    /// before each frame and once more just before the finished file is put in place.
     pub cancel: Option<Arc<AtomicBool>>,
     /// The program's colour space (the reference's `colorSpace`).
     pub color_space: ColorSpace,
@@ -304,6 +307,7 @@ impl ExportOptions {
             picture_only: false,
             alpha: false,
             timecode: true,
+            color: None,
             progress: None,
             cancel: None,
             color_space: ColorSpace::Source,
@@ -585,6 +589,9 @@ pub fn export(
     settings.bitrate = options.bitrate;
     settings.quality = options.quality;
     settings.hw_device = options.hw_device.clone();
+    if let Some(color) = options.color {
+        settings.color = color;
+    }
     let timecode = if options.timecode { Some(start_timecode(seq, first)?) } else { None };
     settings.timecode = timecode.clone();
     if options.picture_only {
@@ -706,7 +713,12 @@ fn encode_frames(
             return Err(EngineError::Cancelled);
         }
     }
-    let encode = encoder.finish().map_err(EngineError::Encode)?;
+    // A cancel is honoured until the moment the finished file would be put in place.
+    let cancel = options.cancel.clone();
+    let encode = encoder
+        .finish_unless(|| cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)))
+        .map_err(EngineError::Encode)?
+        .ok_or(EngineError::Cancelled)?;
     let n = total.max(1) as f64;
     (report.render_ms, report.planes_ms, report.encode_ms) = (render_ms / n, wait_ms / n, encode_ms / n);
     Ok((encode, report))

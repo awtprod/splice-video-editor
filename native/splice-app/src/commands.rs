@@ -118,12 +118,26 @@ pub enum Command {
     TrackHide(TrackRef, bool),
     TrackMute(u16, bool),
     TrackSolo(u16, bool),
+    /// An audio track's fader gain in percent (0-200).
+    TrackGain(u16, f64),
+    /// An audio track's pan (-100 to 100).
+    TrackPan(u16, f64),
     AddTrack(TrackKind),
     RemoveTrack(TrackKind),
     SetLook(ClipId, ClipLook),
     SetSpeed(ClipId, f64),
     SetEnabled(ClipId, bool),
     MatchFrameOf(ClipId),
+    /// Open sequence or timeline `index` of a Premiere or Resolve project (read only).
+    OpenForeign(PathBuf, i64),
+    /// File > Save back to Premiere (asks first).
+    SavePremiere,
+    /// Save back to Premiere without asking (the confirmation's button, tests).
+    SavePremiereNow,
+    /// Start an export.
+    Export(Box<crate::export::ExportSettings>),
+    /// Start an AAF turnover.
+    Turnover(Box<crate::interchange::AafSettings>),
 }
 
 impl SpliceApp {
@@ -320,11 +334,28 @@ impl SpliceApp {
             }
             Command::TrackHide(t, on) => self.track_state(t, TrackPatch { hidden: Some(on), ..Default::default() })?,
             Command::TrackMute(n, on) => {
-                self.edit(|p, c, _| po::set_track_mix(p, n, MixPatch { mute: Some(on), solo: None }, c))?;
+                self.edit(|p, c, _| po::set_track_mix(p, n, MixPatch { mute: Some(on), ..Default::default() }, c))?;
             }
             Command::TrackSolo(n, on) => {
-                self.edit(|p, c, _| po::set_track_mix(p, n, MixPatch { mute: None, solo: Some(on) }, c))?;
+                self.edit(|p, c, _| po::set_track_mix(p, n, MixPatch { solo: Some(on), ..Default::default() }, c))?;
             }
+            Command::TrackGain(n, g) => {
+                self.mix_preview = None;
+                self.edit(|p, c, _| po::set_track_mix(p, n, MixPatch { gain: Some(g), ..Default::default() }, c))?;
+            }
+            Command::TrackPan(n, x) => {
+                self.mix_preview = None;
+                self.edit(|p, c, _| po::set_track_mix(p, n, MixPatch { pan: Some(x), ..Default::default() }, c))?;
+            }
+            Command::OpenForeign(path, index) => self.open_foreign(path, index)?,
+            Command::SavePremiere => {
+                let foreign = self.doc.foreign.clone().filter(|_| self.doc.premiere_original().is_some());
+                let f = foreign.ok_or("This project was not opened from a Premiere project.")?;
+                self.dialog = Some(crate::dialogs::Dialog::ConfirmPremiereSave(f.path));
+            }
+            Command::SavePremiereNow => self.save_premiere_now()?,
+            Command::Export(s) => self.start_export(*s)?,
+            Command::Turnover(s) => self.start_turnover(*s)?,
             Command::AddTrack(kind) => {
                 let n = po::track_count(self.doc.project(), kind) + 1;
                 self.edit(|p, c, _| po::set_track_count(p, kind, n, c))?;
