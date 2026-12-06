@@ -42,6 +42,7 @@ A cargo workspace in this repository, under `native/`:
 | `splice-render` | GPU compositor in 16-bit float: transforms, transitions, titles, colour grade, LUTs, tone mapping, effects, scopes | `gl-preview.js`, `color-grade.*`, `effects.*`, the filter-graph builders in `render_movie.py` |
 | `splice-audio` | Mix graph, dynamics, EQ, loudness, time-stretch, resampling, device output | `audio-dsp.*`, `audio_loudness.py`, the audio half of `render_movie.py` |
 | `splice-interchange` | FCPXML, FCP 7 XML, EDL, OTIO, AAF, Premiere projects, Resolve projects | `interchange/`, `resolve/`, `premiere.py`, vendored py-premiere |
+| `splice-nleprojects` | Premiere and Resolve projects (`.prproj`, `.drp`, Resolve libraries), split out of `splice-interchange` | `resolve/`, `premiere.py`, `premiere_effects.py`, vendored py-premiere |
 | `splice-cli` | Headless: validate, render, probe, convert. Used by tests and CI | `server.py` as a test surface |
 | `splice-app` | The application: timeline, monitors, inspector, bins, panels | `workspace.js` and every other UI file |
 
@@ -142,6 +143,37 @@ The reference's sound tests run against `splice-audio` through a renderer-under-
 | Source layouts other than mono, stereo and FFmpeg's named surround layouts | Any layout FFmpeg's resampler can fold | Front, centre, LFE, back, side, back-centre and left/right-of-centre speakers, folded with FFmpeg's default coefficients (measured); any other speaker is refused with an error | Refusing beats a silent wrong fold; top and wide speakers are rare in editing sources |
 
 Not ported yet: multicam sound, selecting or mixing several audio streams of one file (`splice-media` opens the default stream), waveform/timecode sync, AAC delivery (encoder slice), AAF consolidation (interchange).
+
+### Premiere and Resolve projects: `splice-nleprojects` (2026-12-06)
+
+The reference's Premiere and Resolve tests run against `splice-nleprojects` through a switch
+(`SPLICE_NLE_PROJECTS`; `tests/nle_projects.py`, run by `tests/nle_conformance.py`). Of
+`test_premiere.py` and `test_resolve.py` (103 tests), 75 call the binary; 93 pass, 2 skip as
+reference internals (a patched `os.stat` in the snapshot copy, the standard-library zstd backend)
+and 8 fail as listed below, each matched by test id and exception. The other 28 test the
+reference's Python internals directly (its blob codecs, snapshot reaping, media probing, server
+routes) and do not reach the binary; their passing is not evidence for the native code.
+`test_resolve_write.py` (library saves) is not ported. `tests/nle_premiere_parity.py`: every
+opening of the 22 Adobe projects (45 sequences) gives the reference's project exactly, values and
+JSON number types; saving each sequence unedited and with 12 kinds of edit gives the reference's
+XML byte for byte in 513 of 585 cases and the same reopened project in 56 (new marker GUIDs; one
+title's payload hash), 13 refused by native only (below), 3 refused by both, none different.
+
+| Case | Reference | splice-nleprojects | Why |
+|---|---|---|---|
+| Saving a project not opened from a `.prproj` (8 of `test_premiere`'s 11 tests), or a `.prproj` without a sequence | Builds the project, sequence, media objects and placements (py-premiere's builders and media parsers) | Refuses: not ported yet | The builders are the larger half of py-premiere; this slice ports reading and editing in place |
+| Other unported edits: new clips, titles, captions, transitions; caption text/style; title style payload rewrites; relinks and bin moves; retimed fades; subclips | Writes them | Refuses with a message naming the edit | Never dropped silently |
+| An unchanged title font in a save | Re-stores the styled-text payload under a new content-derived `BinaryHash` | Leaves the payload and its hash as they were | Same project on reopening |
+| zstd | Standard library, `zstandard`, `pyzstd` or its own pure-Python decoder | `ruzstd` behind the reference's frame checks (one frame, no dictionary, block walk, declared size, checksum) and a 64 MB window bound | One decoder (`ruzstd` ≥ 0.9.1, which bounds each block's output at 128 KiB: RUSTSEC-2026-0344); refusals use the reference's words where the cause is the one it names |
+| Fields the writer does not write (a clip's new media, unknown clip settings, colour/transform/title/keyframe settings Premiere is not given, media renames and bin moves, track counts, extra mixer and caption settings) | Saved, and silently dropped | Refused, naming the field | No edit is lost without a message |
+| Malformed project JSON (`clips` missing, null or not a list of objects; lists and maps of the wrong kind) | Fails or saves an empty timeline depending on the field | Refused: "Invalid project: ..." | Malformed input is never an empty timeline |
+| Text XML 1.0 cannot carry (control characters) in a saved name | Refused by its serializer | Refused naming the character; every saved project is parsed again before it is handed out | |
+| A `.drp`'s XML nesting | No depth limit | 512 levels (Premiere: 256) | Bounded recursion |
+| Premiere bins that form a cycle | Recursion error | Refused: "Premiere bins form a cycle" | |
+| Resolve media linking (`link_media`) | A Python callback probing files | The binary reports the paths and takes the callback's results | Probing is `splice-media`'s; the format logic stays here |
+
+`test_original_stays_out_of_the_model` is timing-dependent in both: the fixture builds the `.drp`
+twice and the zip records the time, so a run that crosses a two-second boundary differs.
 
 ### Sanitizers on the pinned stable compiler
 

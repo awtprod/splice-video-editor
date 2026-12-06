@@ -13,6 +13,17 @@ on:
       # The reference's sound tests, which run against splice-audio.
       - 'tests/*audio*.py'
       - 'tests/test_effects_ramp_sound.py'
+      # The reference's Premiere and Resolve tests, which run against splice-nleprojects.
+      - 'tests/test_premiere.py'
+      - 'tests/test_resolve.py'
+      - 'tests/nle_*.py'
+      - 'tests/resolve_fixtures.py'
+      - 'tests/fixtures/**'
+      - 'premiere.py'
+      - 'premiere_effects.py'
+      - 'resolve/**'
+      - 'vendor/py_premiere/**'
+      - 'vendor/splice-effects/**'
   push:
     branches: [dev, main]
     paths:
@@ -22,6 +33,17 @@ on:
       # The reference's sound tests, which run against splice-audio.
       - 'tests/*audio*.py'
       - 'tests/test_effects_ramp_sound.py'
+      # The reference's Premiere and Resolve tests, which run against splice-nleprojects.
+      - 'tests/test_premiere.py'
+      - 'tests/test_resolve.py'
+      - 'tests/nle_*.py'
+      - 'tests/resolve_fixtures.py'
+      - 'tests/fixtures/**'
+      - 'premiere.py'
+      - 'premiere_effects.py'
+      - 'resolve/**'
+      - 'vendor/py_premiere/**'
+      - 'vendor/splice-effects/**'
   workflow_dispatch:
 
 permissions:
@@ -86,6 +108,50 @@ jobs:
       - name: Replay with the gate's self-test (release)
         working-directory: native
         run: cargo test --locked --release -p splice-model --test conformance -- --nocapture
+
+  # splice-nleprojects reads and writes Premiere and Resolve projects: pure data (no FFmpeg, no
+  # GPU; SQLite is compiled in). Its own job builds and tests it on both platforms and, on Linux,
+  # runs the reference's Premiere and Resolve tests against the release binary
+  # (tests/nle_conformance.py: unexpected failures, or listed ones that now pass, fail the job).
+  nleprojects:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Rust toolchain (pinned in native/rust-toolchain.toml)
+        working-directory: native
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal -c rustfmt,clippy
+          rustc --version
+          test "$(rustc --version | cut -d' ' -f2)" = "$channel"
+      - name: Format
+        working-directory: native
+        run: cargo fmt -p splice-nleprojects --check
+      - name: Clippy
+        working-directory: native
+        run: cargo clippy --locked -p splice-nleprojects --all-targets -- -D warnings
+      - name: Test
+        working-directory: native
+        run: cargo test --locked -p splice-nleprojects -- --nocapture
+      - name: Release build
+        working-directory: native
+        run: cargo build --locked --release -p splice-nleprojects
+      - name: Reference Premiere and Resolve tests against splice-nleprojects
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q && sudo apt-get install -y -q ffmpeg
+          export SPLICE_DATA_DIR="$RUNNER_TEMP/splice-nle-data"
+          python3 tests/nle_conformance.py native/target/release/splice-nleprojects --summary "$RUNNER_TEMP/nle-conformance.json" 2>&1 | tee "$RUNNER_TEMP/nle-conformance.log"
+          python3 tests/nle_premiere_parity.py native/target/release/splice-nleprojects 2>&1 | tee "$RUNNER_TEMP/nle-premiere-parity.log"
 
   linux:
     runs-on: ubuntu-latest
