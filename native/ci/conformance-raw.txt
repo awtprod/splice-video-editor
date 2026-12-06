@@ -8,7 +8,10 @@ tests.test_camera_raw.TestCinemaDNGBayer.test_white_balance_kelvin_tint_and_high
 tests.test_camera_raw.TestRawDecodePipeline.test_container_sound_feeds_waveforms_and_an_attached_proxy_exports_without_a_decoder
 tests.test_camera_raw.TestRawDecodePipeline.test_ffmpeg_unpacked_dng_matches_the_builtin_unpacker
 tests.test_camera_raw.TestRawDecodePipeline.test_hostile_headers_are_bounded
-tests.test_camera_raw.TestRawInterchangeAndResolveDisclosure.test_interchange_preserves_raw_paths_reel_tc_and_discloses_overrides
+# Unix: on Windows the reference's FCP 7 XML writer (Python, not native) writes a drive as
+# file://localhost/C%3a/..., which this test's own needle (from as_uri) does not expect; native
+# splice-interchange writes the same as the reference (splice-interchange/tests/media.rs).
+unix: tests.test_camera_raw.TestRawInterchangeAndResolveDisclosure.test_interchange_preserves_raw_paths_reel_tc_and_discloses_overrides
 tests.test_camera_raw.TestRawServerSecurityAndValidation.test_malformed_and_truncated_raw_headers_fail_safely
 unix: tests.test_camera_raw.TestTier2ContainersAndAdapterContract.test_mock_tier2_cli_adapter_contract_proxy_and_full_res_exports
 tests.test_camera_raw_hardening.TestDngHeaderBombs.test_ifd_chains_and_strip_tables_are_bounded

@@ -17,7 +17,10 @@ import json
 import multiprocessing
 import os
 import re
-import resource
+try:
+    import resource  # noqa: F401  (Unix only; the memory checks run in a child that imports it itself)
+except ImportError:  # Windows
+    resource = None
 import socket
 import struct
 import subprocess
