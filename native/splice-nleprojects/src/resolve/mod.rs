@@ -1,1 +1,52 @@
-//! DaVinci Resolve projects: `.drp` archives and disk-library `Project.db` files.
+//! DaVinci Resolve projects: `.drp` archives and disk-library `Project.db` files
+//! (`resolve/__init__.py`).
+
+pub mod blobs;
+pub mod importer;
+pub mod limits;
+pub mod source;
+pub mod zstd;
+
+use std::path::Path;
+
+use serde_json::{Map, Value as Json};
+
+use crate::Result;
+
+pub use source::{Source, list_library};
+
+/// Which timeline to open.
+#[derive(Debug, Clone, Copy)]
+pub enum Pick<'a> {
+    /// By position.
+    Index(i64),
+    /// By Resolve id.
+    Id(&'a str),
+}
+
+fn open(model: &mut importer::Model, pick: Pick, link: Option<importer::LinkMedia>, source_ref: Map<String, Json>) -> Result<Json> {
+    let index = match pick {
+        Pick::Index(i) => i,
+        Pick::Id(id) => importer::timeline_index(model, id)? as i64,
+    };
+    importer::to_splice(model, index, link, source_ref)
+}
+
+/// Splice's project for one timeline of a `.drp`.
+pub fn open_drp(data: &[u8], pick: Pick, link: Option<importer::LinkMedia>) -> Result<Json> {
+    let src = source::load_drp(data)?;
+    let mut model = importer::read(&src)?;
+    let mut r = Map::new();
+    r.insert("format".into(), Json::from("drp"));
+    open(&mut model, pick, link, r)
+}
+
+/// Splice's project for one timeline of a library `Project.db` (read via a private snapshot).
+pub fn open_library_project(path: &Path, pick: Pick, link: Option<importer::LinkMedia>, scratch: Option<&Path>) -> Result<Json> {
+    let src = source::load_library(path, scratch, None)?;
+    let mut model = importer::read(&src)?;
+    let mut r = Map::new();
+    r.insert("format".into(), Json::from("library"));
+    r.insert("path".into(), Json::from(path.to_string_lossy().into_owned()));
+    open(&mut model, pick, link, r)
+}

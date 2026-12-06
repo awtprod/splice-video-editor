@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use splice_nleprojects::cli;
 
-const USAGE: &str = "usage: splice-nleprojects <command> [options]\n  inspect <file>\n  import <file> <out.splice.json> [--index N | --timeline-id ID]\n  premiere-open [--index N] [--media-root DIR] [--assets-root DIR]   (stdin .prproj)\n  premiere-save [--media-root DIR] [--assets-root DIR]               (stdin project JSON)\n  drp-open [--index N | --timeline-id ID]                             (stdin .drp)\n  library-open <Project.db> [--index N | --timeline-id ID]\n  library-list <folder>";
+const USAGE: &str = "usage: splice-nleprojects <command> [options]\n  inspect <file>\n  import <file> <out.splice.json> [--index N | --timeline-id ID]\n  premiere-open [--index N] [--media-root DIR] [--assets-root DIR]   (stdin .prproj)\n  premiere-save [--media-root DIR] [--assets-root DIR]               (stdin project JSON)\n  drp-open [--index N | --timeline-id ID]                             (stdin .drp)\n  library-open <Project.db> [--index N | --timeline-id ID]\n  library-list <folder>\n  zstd-decompress --index MAX_BYTES                                   (stdin frame)";
 
 fn stdin_bytes(limit: u64) -> Result<Vec<u8>, splice_nleprojects::Error> {
     let mut out = Vec::new();
@@ -32,15 +32,75 @@ fn main() -> ExitCode {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
     };
-    let options = match cli::parse_options(rest) {
+    let mut options = match cli::parse_options(rest) {
         Ok(o) => o,
         Err(e) => {
             eprintln!("{e}\n{USAGE}");
             return ExitCode::from(2);
         }
     };
+    let link = match cli::linking(&mut options) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    let first = options.positional.first().cloned();
+    let need = |what: &str| -> Result<std::path::PathBuf, ExitCode> {
+        first.clone().map(std::path::PathBuf::from).ok_or_else(|| {
+            eprintln!("{what} needs a path\n{USAGE}");
+            ExitCode::from(2)
+        })
+    };
     let result = match command.as_str() {
         "premiere-open" => stdin_bytes(256 << 20).and_then(|data| cli::premiere_open(&data, &options)).map(Some),
+        "drp-open" => stdin_bytes(300 << 20).and_then(|data| cli::drp_open(&data, &options, &link)).map(Some),
+        "library-open" => {
+            let path = match need("library-open") {
+                Ok(p) => p,
+                Err(c) => return c,
+            };
+            let scratch = options.positional.get(1).map(std::path::PathBuf::from);
+            cli::library_open(&path, &options, &link, scratch.as_deref()).map(Some)
+        }
+        "library-list" => match need("library-list") {
+            Ok(p) => cli::library_list(&p).map(Some),
+            Err(c) => return c,
+        },
+        "zstd-decompress" => {
+            let max = options.index.max(0) as usize;
+            match stdin_bytes(300 << 20).and_then(|frame| splice_nleprojects::resolve::zstd::decompress(&frame, max).map_err(|e| splice_nleprojects::Error::invalid(e.0))) {
+                Ok(bytes) => {
+                    let mut out = std::io::stdout().lock();
+                    return if out.write_all(&bytes).is_ok() { ExitCode::SUCCESS } else { ExitCode::from(2) };
+                }
+                Err(e) => Err(e),
+            }
+        }
+        "inspect" => match need("inspect") {
+            Ok(p) => cli::inspect(&p, &options).map(Some),
+            Err(c) => return c,
+        },
+        "import" => {
+            let (Some(input), Some(output)) = (options.positional.first().cloned(), options.positional.get(1).cloned()) else {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            };
+            match cli::import(std::path::Path::new(&input), &options) {
+                Ok((text, notes)) => {
+                    for n in notes {
+                        println!("{n}");
+                    }
+                    if let Err(e) = std::fs::write(&output, text) {
+                        eprintln!("cannot write {output}: {e}");
+                        return ExitCode::from(2);
+                    }
+                    Ok(None)
+                }
+                Err(e) => Err(e),
+            }
+        }
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);

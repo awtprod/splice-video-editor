@@ -21,6 +21,12 @@ import resolve  # noqa: E402
 import resolve_fixtures as F  # noqa: E402
 from resolve import blobs, importer, source, zstd  # noqa: E402
 from resolve.media import link_local  # noqa: E402
+import nle_projects  # noqa: E402
+from nle_projects import native_skip  # noqa: E402
+
+# The readers under test: the reference's, or the native binary's (SPLICE_NLE_PROJECTS).
+resolve = nle_projects.resolve_under_test
+zstd = nle_projects.zstd_under_test(zstd)
 
 FRAMES = json.loads((ROOT / 'tests/fixtures/resolve/zstd-frames.json').read_text())
 
@@ -220,6 +226,7 @@ class LibraryTests(Scratch):
         self.assertEqual(projects[0]['error'], 'Resolve is saving this project')
 
     def test_project_changing_during_copy_is_retried(self):
+        native_skip('patches os.stat inside the reference snapshot copy')
         db = self.library()
         real = os.stat
         calls = {'n': 0}
@@ -854,6 +861,8 @@ class ZstdBoundaryTests(unittest.TestCase):
             block = (len(body) << 3 | 2 << 1 | 1).to_bytes(3, 'little') + body
             with self.subTest(body=body.hex()), self.assertRaises(zstd.ZstdError):
                 zstd.decompress_python(_frame(block), 1 << 20)
+        if nle_projects.native():
+            return  # the rest patches the pure-Python decoder's internals
         with mock.patch.object(zstd, '_Frame', side_effect=IndexError('slip')):
             with self.assertRaisesRegex(zstd.ZstdError, 'damaged'):
                 zstd.decompress_python(_frame(_raw_block(b'x')), 10)
@@ -876,6 +885,8 @@ class ZstdBoundaryTests(unittest.TestCase):
                     zstd.decompress(frame[:cut], 1 << 20)
                 with self.assertRaises(zstd.ZstdError):
                     zstd.decompress_python(frame[:cut], 1 << 20)
+        if nle_projects.native():
+            return  # the rest patches the reference's choice of zstd library
 
         class Partial:
             """A library decoder that hands back partial output for a cut frame, as some do."""
@@ -908,6 +919,7 @@ class ZstdBoundaryTests(unittest.TestCase):
     @unittest.skipUnless(importlib.util.find_spec('compression') and importlib.util.find_spec('compression.zstd'),
                          'needs the standard-library zstd module')
     def test_standard_library_output_is_bounded_while_decoding(self):
+        native_skip('patches the standard-library zstd decoder the reference may use')
         from compression import zstd as real
         seen = []
 
@@ -1032,7 +1044,8 @@ class BoundsTests(Scratch):
         by_name = {p['folder']: p for p in projects}
         self.assertEqual(by_name['Broken']['error'], 'Not a Resolve project database')
         self.assertEqual(by_name['Harbor Lights']['error'], None)
-        self.assertEqual(connected.call_count, 1)
+        if not nle_projects.native():  # counts calls of the reference's own connect()
+            self.assertEqual(connected.call_count, 1)
         with mock.patch.object(source, 'MAX_DB_BYTES', 50):
             projects, _ = resolve.list_library(self.dir / 'library')
         self.assertTrue(all(p['error'].startswith('Larger than') for p in projects))

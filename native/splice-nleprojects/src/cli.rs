@@ -113,6 +113,8 @@ pub struct Options {
     pub timeline_id: Option<String>,
     /// Media roots.
     pub roots: Roots,
+    /// Reading-limit overrides (`--limit NAME=VALUE`).
+    pub limits: std::collections::HashMap<String, i64>,
     /// Positional arguments.
     pub positional: Vec<String>,
 }
@@ -136,6 +138,13 @@ pub fn parse_options(args: &[String]) -> Result<Options> {
                 o.roots.media = Some(PathBuf::from(value(i)?));
                 i += 1;
             }
+            "--limit" => {
+                let v = value(i)?;
+                let (name, n) = v.split_once('=').ok_or_else(|| Error::invalid("--limit takes NAME=VALUE"))?;
+                let n: f64 = n.parse().map_err(|_| Error::invalid("--limit value must be a number"))?;
+                o.limits.insert(name.to_string(), n as i64);
+                i += 1;
+            }
             "--assets-root" => {
                 o.roots.assets = Some(PathBuf::from(value(i)?));
                 i += 1;
@@ -143,6 +152,9 @@ pub fn parse_options(args: &[String]) -> Result<Options> {
             other => o.positional.push(other.to_string()),
         }
         i += 1;
+    }
+    if !o.limits.is_empty() {
+        crate::resolve::limits::set(o.limits.clone()).map_err(Error::invalid)?;
     }
     Ok(o)
 }
@@ -163,4 +175,135 @@ pub fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
         return Err(Error::invalid("The project file is larger than Splice opens."));
     }
     Ok(out)
+}
+
+/// How a Resolve open links media.
+#[derive(Debug, Clone, Default)]
+pub enum Linking {
+    /// No linking (every file stays offline, with the reference's note).
+    #[default]
+    None,
+    /// Report the paths that would be linked instead of the project.
+    Pending,
+    /// The caller's results, one per pending path, in order.
+    Results(Vec<Json>),
+}
+
+/// Parse `--pending-media` / `--link-results FILE` from positionals.
+pub fn linking(o: &mut Options) -> Result<Linking> {
+    let mut out = Linking::None;
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < o.positional.len() {
+        match o.positional[i].as_str() {
+            "--pending-media" => out = Linking::Pending,
+            "--link-results" => {
+                let file = o.positional.get(i + 1).ok_or_else(|| Error::invalid("--link-results needs a file"))?;
+                let text = std::fs::read_to_string(file).map_err(|e| Error::invalid(format!("cannot read {file}: {e}")))?;
+                let v: Json = serde_json::from_str(&text).map_err(|e| Error::invalid(format!("{file} is not JSON: {e}")))?;
+                out = Linking::Results(v.as_array().cloned().ok_or_else(|| Error::invalid("--link-results must hold a list"))?);
+                i += 1;
+            }
+            other => rest.push(other.to_string()),
+        }
+        i += 1;
+    }
+    o.positional = rest;
+    Ok(out)
+}
+
+fn resolve_open(link: &Linking, open: &dyn Fn(Option<crate::resolve::importer::LinkMedia>) -> Result<Json>) -> Result<Json> {
+    match link {
+        Linking::None => open(None),
+        Linking::Results(results) => {
+            let r = results.clone();
+            open(Some(&move |_paths: &[String]| r.clone()))
+        }
+        Linking::Pending => {
+            let seen = std::cell::RefCell::new(Vec::<String>::new());
+            let record = |paths: &[String]| {
+                seen.borrow_mut().extend(paths.iter().cloned());
+                paths.iter().map(|_| serde_json::json!({"offline": "missing"})).collect()
+            };
+            open(Some(&record))?;
+            Ok(Json::Array(seen.into_inner().into_iter().map(Json::from).collect()))
+        }
+    }
+}
+
+fn pick(o: &Options) -> crate::resolve::Pick<'_> {
+    match &o.timeline_id {
+        Some(id) => crate::resolve::Pick::Id(id),
+        None => crate::resolve::Pick::Index(o.index),
+    }
+}
+
+/// `drp-open`: a `.drp` timeline as reference JSON (or the paths it would link).
+pub fn drp_open(data: &[u8], o: &Options, link: &Linking) -> Result<Json> {
+    resolve_open(link, &|l| crate::resolve::open_drp(data, pick(o), l))
+}
+
+/// `library-open`: a library project's timeline as reference JSON.
+pub fn library_open(path: &Path, o: &Options, link: &Linking, scratch: Option<&Path>) -> Result<Json> {
+    resolve_open(link, &|l| crate::resolve::open_library_project(path, pick(o), l, scratch))
+}
+
+/// `library-list`.
+pub fn library_list(root: &Path) -> Result<Json> {
+    let (projects, truncated) = crate::resolve::list_library(root)?;
+    Ok(serde_json::json!({"projects": projects, "truncated": truncated}))
+}
+
+/// The kind of project a file holds, from its first bytes.
+pub fn sniff(data: &[u8]) -> &'static str {
+    if data.starts_with(crate::resolve::source::SQLITE_MAGIC) {
+        "library"
+    } else if data.starts_with(b"PK") {
+        "drp"
+    } else {
+        "premiere"
+    }
+}
+
+/// Open any supported file as reference JSON (sequence/timeline `o.index`).
+pub fn open_any(path: &Path, o: &Options) -> Result<Json> {
+    let head = read_file(path, 600 << 20)?;
+    match sniff(&head) {
+        "library" => library_open(path, o, &Linking::None, None),
+        "drp" => drp_open(&head, o, &Linking::None),
+        _ => premiere_open(&head, o),
+    }
+}
+
+/// `inspect`: what a project holds and what Splice will warn about.
+pub fn inspect(path: &Path, o: &Options) -> Result<Json> {
+    let project = open_any(path, o)?;
+    let kind = sniff(&read_file(path, 600 << 20)?);
+    let count = |k: &str| project.get(k).and_then(Json::as_array).map(Vec::len).unwrap_or(0);
+    let names = project.get("premiereSequences").or_else(|| project.get("resolveTimelines")).cloned().unwrap_or(Json::Null);
+    Ok(serde_json::json!({
+        "format": kind, "name": project.get("name"), "sequences": names,
+        "width": project.get("width"), "height": project.get("height"), "fps": project.get("fps"),
+        "clips": count("clips"), "media": count("media"), "markers": count("markers"), "captions": count("captions"),
+        "warnings": project.get("compatibilityWarnings").cloned().unwrap_or(Json::Array(vec![])),
+    }))
+}
+
+/// `import`: the native, versioned project (`splice-model`) and the migration report.
+pub fn import(path: &Path, o: &Options) -> Result<(String, Vec<String>)> {
+    let project = open_any(path, o)?;
+    let mut notes: Vec<String> = project
+        .get("compatibilityWarnings")
+        .and_then(Json::as_array)
+        .map(|a| a.iter().filter_map(Json::as_str).map(|s| format!("warning: {s}")).collect())
+        .unwrap_or_default();
+    let imported = splice_model::migrate::import_reference(&project, splice_model::migrate::ImportOptions::default())
+        .map_err(|e| Error::invalid(format!("{} [{}]", e.message, e.code.as_str())))?;
+    for off in &imported.report.off_grid {
+        notes.push(format!("off-grid: {} was {} s; now {} s", off.path, off.seconds, off.snapped));
+    }
+    for n in &imported.report.notes {
+        notes.push(format!("note: {n}"));
+    }
+    Ok((splice_model::migrate::save_native(&imported.project), notes))
 }

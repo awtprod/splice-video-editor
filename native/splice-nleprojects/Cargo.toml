@@ -19,8 +19,8 @@ path = "src/bin/splice-nleprojects.rs"
 serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
 splice-model = { path = "../splice-model" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-ruzstd = { version = "0.8", default-features = false, features = ["std"] }
-rusqlite = { version = "0.37", features = ["bundled"] }
+ruzstd = { version = "0.8", default-features = false, features = ["std", "hash"] }
+rusqlite = { version = "0.37", features = ["bundled", "hooks", "limits"] }
 base64 = "0.22"
 sha2 = "0.10"
 

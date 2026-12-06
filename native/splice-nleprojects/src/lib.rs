@@ -19,6 +19,7 @@ pub mod premiere;
 pub mod py;
 pub mod resolve;
 pub mod xml;
+pub mod zip;
 
 use std::fmt;
 

@@ -6,7 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from premiere import MEDIA_ROOT, open_project, save_project
+from premiere import MEDIA_ROOT
+from nle_projects import open_project, save_project  # the reference, or SPLICE_NLE_PROJECTS
 
 FIXTURE = Path(__file__).parent / 'fixtures' / '10_audio_volume.prproj'
 TRACK_MUTE = Path(__file__).parent / 'fixtures' / '13_track_mute.prproj'

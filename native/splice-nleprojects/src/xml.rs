@@ -51,6 +51,8 @@ pub struct Element {
     pub tail: Option<String>,
     /// Child elements.
     pub children: Vec<Element>,
+    /// A binary value standing for `text` (a Resolve library column, where a `.drp` holds hex).
+    pub raw: Option<Vec<u8>>,
 }
 
 impl Element {
