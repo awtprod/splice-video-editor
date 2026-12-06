@@ -401,8 +401,10 @@ impl SpliceApp {
         // Only this run's own autosaves of the old document go (another run's recovered file
         // stays until saved or discarded).
         self.doc.discard_autosave();
-        // Work queued for the old document (imports, listings) must not land in the new one.
+        // Work queued for the old document (imports, listings) must not land in the new one,
+        // nor a frame of its picture.
         self.prober.cancel_all();
+        self.program.renderer.reset();
         self.generation += 1;
         // The old writer finishes what it was given; the new document gets its own.
         self.writer = crate::writer::Writer::new(self.write_hook.clone());
@@ -797,9 +799,10 @@ impl SpliceApp {
         let drawn = self.program.renderer.render(&gpu, &req, &mut self.program.view);
         let waiting = drawn == Drawn::Waiting;
         self.program.last = drawn;
-        if !waiting {
-            self.program.rendered = Some((t, p, size));
-        }
+        // While playing the picture on screen may be an earlier frame than `t` (the newest one
+        // finished): only a paused frame counts as drawn, so pausing, stepping or seeking keeps
+        // asking until the monitor shows the playhead's own frame.
+        self.program.rendered = (!waiting && playing.is_none()).then_some((t, p, size));
         waiting
     }
 

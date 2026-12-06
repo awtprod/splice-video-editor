@@ -63,32 +63,56 @@ pub enum Span {
     Selection,
 }
 
-/// The file's colour encoding.
+/// The file's colour: the programme `splice-engine` draws (SDR or an HDR master) and, for SDR,
+/// its encoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Colour {
+    /// An HDR master when the sources are one HDR colour space and the format carries HDR
+    /// (10-bit ProRes, DNxHR HQX/444, HEVC Main 10), else Rec. 709 (the reference's default).
+    Source,
+    /// SDR: HDR sources tone mapped.
     Rec709,
     Rec709Full,
     Rec601,
+    /// HDR masters (Rec. 2100): SDR sources conformed with 203 cd/m² as reference white.
+    Pq,
+    /// HLG sources only.
+    Hlg,
 }
 
 impl Colour {
-    pub const ALL: [(Colour, &'static str); 3] = [
+    pub const ALL: [(Colour, &'static str); 6] = [
+        (Colour::Source, "Same as the sources (HDR when they are)"),
         (Colour::Rec709, "Rec. 709 (video range)"),
         (Colour::Rec709Full, "Rec. 709 (full range)"),
         (Colour::Rec601, "Rec. 601 (video range)"),
+        (Colour::Pq, "Rec. 2100 PQ (HDR)"),
+        (Colour::Hlg, "Rec. 2100 HLG (HDR)"),
     ];
 
-    fn output(self) -> OutputColor {
+    /// The programme the engine draws.
+    pub fn space(self) -> splice_engine::export::ColorSpace {
+        use splice_engine::export::ColorSpace as S;
+        match self {
+            Colour::Source => S::Source,
+            Colour::Rec709 | Colour::Rec709Full | Colour::Rec601 => S::Rec709,
+            Colour::Pq => S::Pq,
+            Colour::Hlg => S::Hlg,
+        }
+    }
+
+    /// The SDR encoding asked for (`None`: the engine's for the programme).
+    fn output(self) -> Option<OutputColor> {
         let mut c = OutputColor::default();
         match self {
-            Colour::Rec709 => {}
             Colour::Rec709Full => c.range = splice_media::Range::Full,
             Colour::Rec601 => {
                 c.matrix = splice_media::Matrix::Bt601;
                 c.primaries = splice_media::Primaries::Smpte170m;
             }
+            _ => return None,
         }
-        c
+        Some(c)
     }
 }
 
@@ -148,7 +172,7 @@ impl ExportSettings {
             span: Span::Whole,
             size: None,
             rate: None,
-            colour: Colour::Rec709,
+            colour: Colour::Source,
             mixdown: Mixdown::Stereo,
             loudness: None,
             ceiling: Some(-1.0),
@@ -531,7 +555,8 @@ pub fn start(
                 };
                 let mut options = ExportOptions::new(codec);
                 options.range = range;
-                options.color = Some(settings.colour.output());
+                options.color = settings.colour.output();
+                options.color_space = settings.colour.space();
                 options.cancel = Some(cancel.clone());
                 let mut audio_report = None;
                 if settings.mixdown == Mixdown::None {

@@ -66,6 +66,13 @@ pub trait ProgramRenderer {
     }
     /// The interface to wake when a frame drawn elsewhere is ready.
     fn set_waker(&mut self, _ctx: &egui::Context) {}
+    /// Another document replaces the open one: nothing drawn or asked for it is shown.
+    fn reset(&mut self) {}
+    /// The frame on the monitor: the sequence time it was drawn for, and whether it was drawn
+    /// while playing (tests check a paused monitor shows the playhead's own frame).
+    fn shown(&self) -> Option<(Time, bool)> {
+        None
+    }
 }
 
 /// A renderer that draws nothing (no GPU).
@@ -119,6 +126,11 @@ pub trait AudioMonitor {
     /// The device's state for logs (callbacks, underruns, latency, health), one line.
     fn diagnostics(&self) -> String {
         String::new()
+    }
+    /// Mix changes handed to the sound engine, and the change the sound being heard comes from
+    /// (equal once a change is heard).
+    fn mix_generations(&self) -> Option<(u64, u64)> {
+        None
     }
 }
 

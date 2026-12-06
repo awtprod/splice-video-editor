@@ -381,11 +381,16 @@ impl AudioMonitor for MixAudio {
         self.engine.as_ref().map(Engine::clock_seconds)
     }
 
+    fn mix_generations(&self) -> Option<(u64, u64)> {
+        self.engine.as_ref().map(Engine::plan_generations)
+    }
+
     fn diagnostics(&self) -> String {
         let Some(e) = &self.engine else { return "no sound engine".into() };
         let s = e.stats();
+        let (asked, heard) = e.plan_generations();
         format!(
-            "{:?}, callbacks {}, underruns {}, blocks {}, worst block {} us, latency {:.1} ms",
+            "{:?}, mix asked {asked} heard {heard}, callbacks {}, underruns {}, blocks {}, worst block {} us, latency {:.1} ms",
             e.health(),
             s.callbacks,
             s.underruns,

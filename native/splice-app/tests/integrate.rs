@@ -45,10 +45,13 @@ fn cut(app: &mut SpliceApp, m: &common::Media, repeats: usize) {
     for _ in 0..repeats {
         app.run(Command::Place(PlaceMode::Append)).unwrap();
     }
-    app.run(Command::Seek(Time::ZERO)).unwrap();
+    // The tone along A2 for as long (each 2 s placement where the last ended).
     app.run(Command::OpenSource(tone)).unwrap();
     app.run(Command::SetTargets { picture: None, sound: SoundTarget::Track(2) }).unwrap();
-    app.run(Command::Place(PlaceMode::Overwrite)).unwrap();
+    for i in 0..repeats {
+        app.run(Command::Seek(rate().frames(48 * i as i64))).unwrap();
+        app.run(Command::Place(PlaceMode::Overwrite)).unwrap();
+    }
     app.run(Command::Seek(Time::ZERO)).unwrap();
 }
 
@@ -82,7 +85,9 @@ fn play_follows_the_sound_clock_with_meters_and_mute_is_heard_at_once() {
     let dir = common::scratch("int-play");
     let m = common::media(&dir);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
-    cut(&mut app, &m, 2);
+    // 12 s: long enough that playback is still running through the mute check, however slow
+    // the screenshots between the steps are (WARP).
+    cut(&mut app, &m, 6);
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
     step_until(&mut h, "the first engine frame", |a| a.program.last == Drawn::Picture);
     assert_eq!(h.state().program.renderer.name(), "render engine");
@@ -139,12 +144,46 @@ fn play_follows_the_sound_clock_with_meters_and_mute_is_heard_at_once() {
     assert!(levels.master.iter().any(|v| *v > 0.03), "master meter: {levels:?}");
     shoot(&mut h, "int-01-playing");
     // Mute A2 by its header button while playing: its meter falls, A1's keeps going.
+    let before = h.state().program.audio.mix_generations().map_or(0, |g| g.0);
     h.get_by_label("Mute A2").click();
     let muted = Instant::now();
+    let mut heard_after: Option<f64> = None;
+    let mut mute_log = Vec::new();
     while muted.elapsed() < Duration::from_millis(1300) {
         h.step();
+        let a = h.state();
+        let mix = a.doc.project().track_mix.as_ref().and_then(|m| m.get("-2")).and_then(|x| x.mute);
+        if heard_after.is_none()
+            && let Some((asked, heard)) = a.program.audio.mix_generations()
+            && asked > before
+            && heard == asked
+        {
+            heard_after = Some(muted.elapsed().as_secs_f64());
+        }
+        // (Reading the meters here would take the peaks from the application's own meters.)
+        let phases: Vec<String> = a.frame_stats.phases.iter().map(|(n, ms)| format!("{n} {ms:.1}")).collect();
+        mute_log.push(format!(
+            "{:6.3}s A2 muted in project {:?} | levels A1 {:.4} A2 {:.4} master {:?} | {} | frame: {}",
+            muted.elapsed().as_secs_f64(),
+            mix,
+            a.levels.tracks.get(&-1).copied().unwrap_or(0.0),
+            a.levels.tracks.get(&-2).copied().unwrap_or(0.0),
+            a.levels.master,
+            a.program.audio.diagnostics(),
+            phases.join(", ")
+        ));
     }
     let levels = h.state().levels.clone();
+    let a2_silent = levels.tracks.get(&-2).is_none_or(|v| *v < 0.02);
+    let a1_heard = levels.tracks.get(&-1).is_some_and(|v| *v > 0.03);
+    let playing = h.state().transport.rate != 0.0;
+    let prompt = heard_after.is_some_and(|t| t < 0.25);
+    println!("the mute was heard after {heard_after:?} s");
+    if !(a2_silent && a1_heard && playing && prompt) {
+        println!("after the mute, per frame:\n{}", mute_log.join("\n"));
+    }
+    assert!(playing, "playback was still running through the mute check");
+    assert!(prompt, "the mute was heard within 250 ms of the click: {heard_after:?}");
     assert!(levels.tracks.get(&-2).is_none_or(|v| *v < 0.02), "A2 silent once muted: {levels:?}");
     assert!(levels.tracks.get(&-1).is_some_and(|v| *v > 0.03), "A1 still heard: {levels:?}");
     h.state_mut().stop_program();
@@ -459,13 +498,17 @@ fn the_timeline_shows_thumbnails_waveforms_and_engine_notices() {
     let m = common::media(&dir);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
     cut(&mut app, &m, 2);
-    // A colour grade the engine does not render yet, on the first clip.
+    // A clip property the engine does not draw, on the first clip: keyframes on a parameter it
+    // has no use for (a name only this test uses, so the test does not depend on which effects
+    // the engine renders: colour landed after it was written).
     let first = app.doc.project().clips.iter().find(|c| c.kind == ClipKind::Video).unwrap().id.clone();
     let mut p = app.doc.project().to_project();
     let i = p.clips.position(&first).unwrap();
-    let mut graded_clip = (**p.clips.get(i).unwrap()).clone();
-    graded_clip.color = Some(serde_json::from_value(serde_json::json!({"exposure": 0.5})).unwrap());
-    p.clips.set(i, std::sync::Arc::new(graded_clip));
+    let mut v = serde_json::to_value(&**p.clips.get(i).unwrap()).unwrap();
+    let zero = serde_json::to_value(Time::ZERO).unwrap();
+    v["keyframes"] = serde_json::json!({"testOnly.neverRendered": [{"time": zero, "value": 1.0}]});
+    let marked: splice_model::schema::Clip = serde_json::from_value(v).unwrap();
+    p.clips.set(i, std::sync::Arc::new(marked));
     let graded = splice_model::ValidProject::check(p).unwrap();
     app.doc.editor.replace_current(graded);
     app.timeline.zoom_to_fit(app.doc.project().timeline_end());
@@ -479,7 +522,10 @@ fn the_timeline_shows_thumbnails_waveforms_and_engine_notices() {
     assert!(thumbs >= 2, "thumbnails made in the background: {thumbs}");
     assert!(wave_bytes > 0, "a waveform of the picture file's sound");
     let notes = h.state().timeline.notices.get(&first).cloned().unwrap_or_default();
-    assert!(notes.iter().any(|n| n.contains("not rendered yet")), "the graded clip is marked: {notes:?}");
+    assert!(
+        notes.iter().any(|n| n.contains("testOnly.neverRendered") && n.contains("not rendered yet")),
+        "the clip is marked: {notes:?}"
+    );
     // The program monitor's status line says so while that clip shows.
     h.state_mut().run(Command::Seek(rate().frames(5))).unwrap();
     step_until(&mut h, "the frame", |a| a.program.last == Drawn::Picture);
@@ -586,4 +632,185 @@ fn the_program_monitor_shows_what_the_export_holds() {
     println!("compared {compared} flat points; worst {:.1} codes {}", worst.0, worst.1);
     assert!(compared >= 30, "enough flat areas to compare: {compared}");
     assert!(worst.0 <= 2.0, "the monitor differs from the export by {:.1} codes {}", worst.0, worst.1);
+}
+
+#[test]
+fn an_hdr_source_plays_on_the_sdr_monitor_and_exports_as_chosen() {
+    let _serial = serial();
+    let dir = common::scratch("int-hdr");
+    let hdr = dir.join("pq.mov");
+    splice_testmedia::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=1280x720:r=24000/1001:d=1",
+        // FFmpeg's command line writes colour tags only when the frames carry them as well.
+        "-vf",
+        "setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv",
+        "-color_range",
+        "tv",
+        "-c:v",
+        "prores_ks",
+        "-profile:v",
+        "3",
+        "-pix_fmt",
+        "yuv422p10le",
+        "-color_primaries",
+        "bt2020",
+        "-color_trc",
+        "smpte2084",
+        "-colorspace",
+        "bt2020nc",
+        hdr.to_str().unwrap(),
+    ]);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let r = FrameRate::new(24000, 1001).unwrap();
+    app.run(Command::NewProject { name: "HDR".into(), width: 1280, height: 720, rate: r }).unwrap();
+    app.run(Command::Import(vec![hdr.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let id = common::media_id(&app, &hdr);
+    app.run(Command::OpenSource(id)).unwrap();
+    app.run(Command::Place(PlaceMode::Overwrite)).unwrap();
+    app.run(Command::Seek(r.frames(5))).unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    // The monitor is SDR: the HDR source is tone mapped and shown.
+    step_until(&mut h, "the HDR frame", |a| a.program.last == Drawn::Picture);
+    let tags = |file: &Path| -> (String, String) {
+        let v: serde_json::Value = serde_json::from_str(&splice_testmedia::ffprobe_json(&[
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_streams",
+            "-of",
+            "json",
+            file.to_str().unwrap(),
+        ]))
+        .unwrap();
+        let s = &v["streams"][0];
+        (s["color_transfer"].as_str().unwrap_or("").into(), s["color_primaries"].as_str().unwrap_or("").into())
+    };
+    for (colour, want) in [
+        (splice_app::export::Colour::Source, ("smpte2084", "bt2020")),
+        (splice_app::export::Colour::Rec709, ("bt709", "bt709")),
+    ] {
+        let out = dir.join(format!("{colour:?}.mov"));
+        let mut s = ExportSettings::new("hdr", &dir);
+        s.path = out.clone();
+        s.preset = "prores_hq".into();
+        s.mixdown = Mixdown::None;
+        s.colour = colour;
+        h.state_mut().run(Command::Export(Box::new(s))).unwrap();
+        step_until(&mut h, "the export", |a| a.export.is_none());
+        h.step();
+        if let Some(Dialog::ExportDone(text, _, ok)) = &h.state().dialog {
+            assert!(*ok, "{colour:?}: {text}");
+        }
+        let got = tags(&out);
+        assert_eq!((got.0.as_str(), got.1.as_str()), want, "{colour:?}");
+    }
+}
+
+/// Steps until the monitor has settled (not waiting), then says whether it shows the playhead's
+/// own frame, drawn paused.
+fn settles_on_the_playhead(h: &mut Harness<'_, SpliceApp>) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        h.step();
+        let a = h.state();
+        let t = a.doc.editor.time;
+        let shown = a.program.renderer.shown();
+        if a.program.last != Drawn::Waiting && shown == Some((t, false)) {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!("playhead {:.3}s, monitor shows {shown:?} ({:?})", t.as_secs_f64(), a.program.last));
+        }
+    }
+}
+
+#[test]
+fn after_pause_seek_or_step_the_monitor_shows_the_playheads_frame() {
+    let _serial = serial();
+    let dir = common::scratch("int-pause");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &m, 6);
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    step_until(&mut h, "the engine to warm", |a| a.program.last == Drawn::Picture && a.program.renderer.warmed());
+    let mut wrong = Vec::new();
+    for i in 0..24u64 {
+        h.state_mut().play_program(1.0);
+        let until = Instant::now() + Duration::from_millis(120 + (i * 37) % 260);
+        while Instant::now() < until {
+            h.step();
+        }
+        match i % 3 {
+            0 => h.state_mut().stop_program(),
+            1 => h.state_mut().run(Command::Seek(rate().frames(((i * 53) % 200) as i64))).unwrap(),
+            _ => h.state_mut().run(Command::Action(splice_app::keymap::Action::StepForward)).unwrap(),
+        }
+        if let Err(e) = settles_on_the_playhead(&mut h) {
+            wrong.push(format!("try {i}: {e}"));
+        }
+    }
+    assert!(wrong.is_empty(), "the monitor did not show the playhead's frame:\n{}", wrong.join("\n"));
+}
+
+#[test]
+fn a_clip_that_cannot_be_decoded_shows_black_never_an_older_picture() {
+    let _serial = serial();
+    let dir = common::scratch("int-broken");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    // The good clip, then a copy of it that will be damaged.
+    let broken = dir.join("broken.mov");
+    std::fs::copy(&m.prores, &broken).unwrap();
+    app.run(Command::NewProject { name: "Broken".into(), width: 1920, height: 1080, rate: rate() }).unwrap();
+    app.run(Command::Import(vec![m.prores.clone(), broken.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    for f in [&m.prores, &broken] {
+        let id = common::media_id(&app, f);
+        app.run(Command::OpenSource(id)).unwrap();
+        app.run(Command::Place(PlaceMode::Append)).unwrap();
+    }
+    // Damage it: the size is kept, the contents are not a movie any more.
+    let len = std::fs::metadata(&broken).unwrap().len() as usize;
+    std::fs::write(&broken, vec![0x5au8; len]).unwrap();
+    app.run(Command::Seek(rate().frames(10))).unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    step_until(&mut h, "the good clip", |a| a.program.last == Drawn::Picture);
+    let gpu = h.state().gpu.clone().unwrap();
+    let lit = |h: &Harness<'_, SpliceApp>| -> usize {
+        let (_, _, px) = h.state().program.view.read_display(&gpu).unwrap();
+        px.chunks(4).filter(|p| p[0] > 8 || p[1] > 8 || p[2] > 8).count()
+    };
+    assert!(lit(&h) > 1000, "the good clip is on the monitor");
+    // Several good frames, so every texture the monitor draws into holds an old picture.
+    for f in [11, 12, 13, 14, 15] {
+        h.state_mut().run(Command::Seek(rate().frames(f))).unwrap();
+        step_until(&mut h, "a good frame", |a| {
+            a.program.last == Drawn::Picture && a.program.renderer.shown().is_some_and(|s| s.0 == rate().frames(f))
+        });
+    }
+    // To the damaged clip (2 s on): nothing of the good picture may stay up.
+    h.state_mut().run(Command::Seek(rate().frames(60))).unwrap();
+    step_until(&mut h, "the damaged clip's frame", |a| {
+        a.program.last != Drawn::Waiting && a.program.renderer.shown().is_some_and(|s| s.0 == rate().frames(60))
+    });
+    h.step();
+    let left = lit(&h);
+    println!("damaged clip: {:?}, {left} lit pixels", h.state().program.last);
+    assert!(matches!(h.state().program.last, Drawn::Unavailable(_)), "{:?}", h.state().program.last);
+    assert_eq!(left, 0, "an older picture stayed on the monitor");
+    // A new project: none of the old project's picture.
+    h.state_mut().run(Command::Seek(rate().frames(10))).unwrap();
+    step_until(&mut h, "the good clip again", |a| a.program.last == Drawn::Picture);
+    assert!(lit(&h) > 1000);
+    h.state_mut().run(Command::NewProject { name: "Empty".into(), width: 1920, height: 1080, rate: rate() }).unwrap();
+    for _ in 0..30 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(lit(&h), 0, "the previous project's picture stayed on the monitor after New");
 }

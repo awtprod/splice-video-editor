@@ -53,11 +53,15 @@ struct Key {
     project: ValidProject,
     size: (u32, u32),
     playing: Option<f64>,
+    /// The document it was asked for ([`ProgramRenderer::reset`] starts a new one): a frame of
+    /// an earlier document is never shown.
+    epoch: u64,
 }
 
 impl Key {
     fn same(&self, other: &Key) -> bool {
         self.time == other.time
+            && self.epoch == other.epoch
             && ValidProject::ptr_eq(&self.project, &other.project)
             && self.size == other.size
             && self.playing.is_some() == other.playing.is_some()
@@ -116,6 +120,7 @@ pub struct EngineRenderer {
     /// The last frame asked for.
     asked: Option<Key>,
     notices: Vec<Notice>,
+    epoch: u64,
     /// Finds media files instead of the application's lookup (tests: a slow source).
     resolver: Option<splice_engine::MediaResolver>,
 }
@@ -147,6 +152,7 @@ impl EngineRenderer {
             shown: None,
             asked: None,
             notices: Vec::new(),
+            epoch: 0,
             resolver: None,
         }
     }
@@ -196,14 +202,22 @@ impl EngineRenderer {
         let Some(rx) = &self.done_rx else { return };
         let mut newest: Option<Done> = None;
         while let Ok(d) = rx.try_recv() {
-            if let Some(old) = newest.replace(d)
+            // A frame of an earlier document (asked before New or Open) is never shown.
+            let current = d.key.epoch == self.epoch;
+            let replaced = if current { newest.replace(d) } else { Some(d) };
+            if let Some(old) = replaced
                 && let Some(tx) = &self.recycle_tx
             {
                 let _ = tx.send(old.texture);
             }
         }
         let Some(done) = newest else { return };
-        view.present_from(ctx, &done.texture, done.ms);
+        match &done.report {
+            Ok(_) => view.present_from(ctx, &done.texture, done.ms),
+            // A failed render leaves an older frame in the reused texture: show black (its
+            // reason is in the status line), never stale pixels.
+            Err(_) => view.clear(ctx),
+        }
         self.notices = done.report.as_ref().map(|r| r.notices.clone()).unwrap_or_default();
         // The display pass that reads the old frame is submitted: its texture can be reused.
         if let Some(old) = self.shown.replace(done)
@@ -356,7 +370,7 @@ impl ProgramRenderer for EngineRenderer {
         self.start(ctx);
         self.take(ctx, view);
         let playing = req.playing.filter(|r| *r != 0.0 && r.is_finite());
-        let key = Key { time: req.time, project: req.project.clone(), size, playing };
+        let key = Key { time: req.time, project: req.project.clone(), size, playing, epoch: self.epoch };
         if !self.asked.as_ref().is_some_and(|k| k.same(&key)) {
             self.asked = Some(key.clone());
             self.ask(|a| a.frame = Some(key.clone()));
@@ -373,6 +387,25 @@ impl ProgramRenderer for EngineRenderer {
 
     fn stop(&mut self) {
         self.ask(|a| a.stop = true);
+    }
+
+    fn reset(&mut self) {
+        self.epoch += 1;
+        self.asked = None;
+        self.notices.clear();
+        if let Some(old) = self.shown.take()
+            && let Some(tx) = &self.recycle_tx
+        {
+            let _ = tx.send(old.texture);
+        }
+        self.ask(|a| {
+            a.frame = None;
+            a.stop = true;
+        });
+    }
+
+    fn shown(&self) -> Option<(Time, bool)> {
+        self.shown.as_ref().map(|d| (d.key.time, d.key.playing.is_some()))
     }
 
     fn forget(&mut self, _path: &Path) {
