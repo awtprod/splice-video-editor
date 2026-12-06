@@ -56,7 +56,15 @@ fn py_round(x: f64) -> f64 {
 #[derive(Debug, Clone)]
 enum Place {
     Constant(f64),
-    Ramp { pieces: Vec<RampPiece>, origin: f64, before: f64, base: f64, rate: f64 },
+    Ramp {
+        pieces: Vec<RampPiece>,
+        origin: f64,
+        before: f64,
+        base: f64,
+        rate: f64,
+    },
+    /// `c0 + c1·n + c2·n²` (tools and tests).
+    Poly([f64; 3]),
 }
 
 impl Place {
@@ -66,6 +74,7 @@ impl Place {
             Place::Ramp { pieces, origin, before, base, rate } => {
                 (origin + ramp_source(pieces, n / rate - before) - base) * rate
             }
+            Place::Poly([a, b, c]) => a + b * n + c * n * n,
         }
     }
 
@@ -73,6 +82,7 @@ impl Place {
         match self {
             Place::Constant(s) => *s,
             Place::Ramp { pieces, before, rate, .. } => ramp_speed(pieces, n / rate - before),
+            Place::Poly([_, b, c]) => b + 2.0 * c * n,
         }
     }
 }
@@ -110,6 +120,18 @@ impl Stretcher {
             }
         };
         Stretcher { place, kind }
+    }
+
+    /// A stretcher along `place(n) = c[0] + c[1]·n + c[2]·n²` source frames for output frame `n`
+    /// (non-decreasing over `0..count`), pitch kept (`varispeed` false) or not: the algorithms
+    /// alone, for tools and tests.
+    pub fn polynomial(c: [f64; 3], varispeed: bool, count: i64, rate: u32, channels: usize) -> Stretcher {
+        let kind = if varispeed {
+            Kind::Vari(Varispeed::new(rate))
+        } else {
+            Kind::Wsola(Box::new(Wsola::new(rate, channels, 0, count)))
+        };
+        Stretcher { place: Place::Poly(c), kind }
     }
 
     /// Output frames `k0..k0 + m` into `l` (and `r` for stereo). Calls must follow on.

@@ -42,11 +42,20 @@ pub struct MixSource {
     start: i64,
     end: i64,
     pos: i64,
+    /// Most frames one `read` pulls (`None`: as many as asked).
+    pull: Option<usize>,
 }
 
 impl MixSource {
     pub fn new(mixer: Mixer, start: i64, end: i64) -> MixSource {
-        MixSource { mixer, start, end: end.max(start), pos: start }
+        MixSource { mixer, start, end: end.max(start), pos: start, pull: None }
+    }
+
+    /// Pulls at most `frames` per read, whatever the consumer asks: the mix must not depend on
+    /// how it is read (tests vary it).
+    pub fn with_pull(mut self, frames: Option<usize>) -> MixSource {
+        self.pull = frames.filter(|f| *f > 0);
+        self
     }
 
     pub fn mixer(&self) -> &Mixer {
@@ -72,7 +81,7 @@ impl PcmSource for MixSource {
         Ok(())
     }
     fn read(&mut self, out: &mut [Vec<f32>]) -> Result<usize, Error> {
-        let want = out.first().map_or(0, |c| c.len());
+        let want = out.first().map_or(0, |c| c.len()).min(self.pull.unwrap_or(usize::MAX));
         let n = (want as i64).min(self.end - self.pos).max(0) as usize;
         if n == 0 {
             return Ok(0);
@@ -155,6 +164,8 @@ pub struct ExportOptions {
     pub format: SampleFormat,
     /// Seconds of mix run before a range that does not start at 0.
     pub preroll_seconds: f64,
+    /// Most frames each read of the mix pulls (`pullFrames`; `None`: the reader's block size).
+    pub pull_frames: Option<usize>,
 }
 
 impl Default for ExportOptions {
@@ -167,6 +178,7 @@ impl Default for ExportOptions {
             normalization: None,
             format: SampleFormat::Pcm24,
             preroll_seconds: 2.0,
+            pull_frames: None,
         }
     }
 }
@@ -198,6 +210,12 @@ impl ExportOptions {
         }
         if let Some(layout) = options.get("audioLayout").and_then(Value::as_str) {
             o.delivery = Delivery::parse(layout)?;
+        }
+        if let Some(v) = options.get("pullFrames").filter(|v| !v.is_null()) {
+            let f = v.as_u64().filter(|f| (1..=1 << 24).contains(f)).ok_or_else(|| {
+                Error::Invalid("Invalid pullFrames: use a whole number of frames from 1 to 16777216".into())
+            })?;
+            o.pull_frames = Some(f as usize);
         }
         if let Some(codec) = options.get("audioCodec").and_then(Value::as_str) {
             o.format = SampleFormat::parse(codec)
@@ -345,7 +363,7 @@ fn mix_source(
     let plan = if tracks.is_some() { Plan::new(project, &PlanOptions { tracks })? } else { full };
     let preroll = (opts.preroll_seconds * opts.rate as f64) as usize;
     let mixer = Mixer::new(Arc::new(plan), provider.clone(), opts.delivery.mixer(opts.rate, master, preroll));
-    Ok(MixSource::new(mixer, start, end))
+    Ok(MixSource::new(mixer, start, end).with_pull(opts.pull_frames))
 }
 
 /// What an export did.

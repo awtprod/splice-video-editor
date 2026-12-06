@@ -296,6 +296,102 @@ fn play_cmd(args: &[String]) -> Result<(), Error> {
     }
 }
 
+/// The DSP alone, for the reference's algorithm tests:
+///
+/// ```text
+/// splice-audio dsp validate FX_JSON                  validates effect settings (error: exit 1)
+/// splice-audio dsp eq-sections RATE FX_JSON          EQ sections [[b0, b1, b2, a1, a2], ...]
+/// splice-audio dsp impulse RATE FRAMES FX_JSON       the effects' impulse response, f32 LE on stdout
+/// splice-audio dsp stretch pitch|varispeed C0 C1 C2 COUNT IN.f32 OUT.f32
+///     plays mono f32 LE IN along place(n) = C0 + C1·n + C2·n² (48 kHz) into COUNT frames
+/// ```
+fn dsp_cmd(args: &[String]) -> Result<(), Error> {
+    use splice_audio::dsp::fx::{FxChain, FxSettings};
+    let fx = |text: &str| -> Result<FxSettings, Error> {
+        let value: Value =
+            serde_json::from_str(text).map_err(|e| Error::Invalid(format!("Invalid audio effects: {e}")))?;
+        let fx: splice_model::schema::AudioFx =
+            serde_json::from_value(value).map_err(|e| Error::Invalid(format!("Invalid audio effects: {e}")))?;
+        FxSettings::from_model(Some(&fx), false)
+    };
+    let usage = || Error::Invalid("usage: splice-audio dsp validate|eq-sections|impulse|stretch ...".into());
+    let num = |s: Option<&String>| -> Result<f64, Error> {
+        s.and_then(|v| v.parse::<f64>().ok()).filter(|v| v.is_finite()).ok_or_else(usage)
+    };
+    match args.first().map(String::as_str) {
+        Some("validate") => {
+            fx(args.get(1).ok_or_else(usage)?)?;
+            Ok(())
+        }
+        Some("eq-sections") => {
+            let rate = num(args.get(1))?;
+            let sections: Vec<[f64; 5]> = fx(args.get(2).ok_or_else(usage)?)?
+                .eq_sections(rate)
+                .iter()
+                .map(|c| [c.b0, c.b1, c.b2, c.a1, c.a2])
+                .collect();
+            println!("{}", json!(sections));
+            Ok(())
+        }
+        Some("impulse") => {
+            let rate = num(args.get(1))? as u32;
+            let frames = num(args.get(2))? as usize;
+            if rate == 0 || frames == 0 || frames > 1 << 24 {
+                return Err(usage());
+            }
+            let mut chain = FxChain::new(fx(args.get(3).ok_or_else(usage)?)?, rate, 1, frames);
+            let mut x = vec![0f32; frames];
+            x[0] = 1.0;
+            chain.process(&mut [&mut x[..]], frames);
+            use std::io::Write;
+            let bytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::io::stdout().write_all(&bytes)?;
+            Ok(())
+        }
+        Some("stretch") => {
+            let varispeed = match args.get(1).map(String::as_str) {
+                Some("pitch") => false,
+                Some("varispeed") => true,
+                _ => return Err(usage()),
+            };
+            let c = [num(args.get(2))?, num(args.get(3))?, num(args.get(4))?];
+            let count = num(args.get(5))? as i64;
+            let (input, output) = (args.get(6).ok_or_else(usage)?, args.get(7).ok_or_else(usage)?);
+            let bytes = std::fs::read(input)?;
+            let samples: Vec<f32> = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            let mut src = Mono(samples);
+            let mut st = splice_audio::dsp::stretch::Stretcher::polynomial(c, varispeed, count, 48000, 1);
+            let mut out = Vec::with_capacity(count.max(0) as usize * 4);
+            let (mut l, mut r) = (vec![0f32; 4800], vec![0f32; 4800]);
+            let mut k = 0i64;
+            while k < count {
+                let m = ((count - k) as usize).min(4800);
+                st.produce(&mut src, k, m, &mut l[..m], &mut r[..m])?;
+                out.extend(l[..m].iter().flat_map(|v| v.to_le_bytes()));
+                k += m as i64;
+            }
+            std::fs::write(output, out)?;
+            Ok(())
+        }
+        _ => Err(usage()),
+    }
+}
+
+/// A mono signal in memory as a stretch's input (silence outside it).
+struct Mono(Vec<f32>);
+
+impl splice_audio::dsp::stretch::StretchSource for Mono {
+    fn channels(&self) -> usize {
+        1
+    }
+    fn ensure(&mut self, _lo: i64, _hi: i64) -> Result<(), Error> {
+        Ok(())
+    }
+    fn frame(&self, i: i64, _c: usize) -> f32 {
+        usize::try_from(i).ok().and_then(|i| self.0.get(i)).copied().unwrap_or(0.0)
+    }
+}
+
 fn main() -> ExitCode {
     env_logger_init();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -307,6 +403,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         Some("play") => play_cmd(&args[1..]),
+        Some("dsp") => dsp_cmd(&args[1..]),
         _ => Err(Error::Invalid("usage: splice-audio render|measure|devices|play ... (see the crate docs)".into())),
     };
     match result {

@@ -22,6 +22,7 @@ import premiere  # noqa: E402
 import render_movie  # noqa: E402
 import effects_engine as E  # noqa: E402
 from test_effects import js, pcm  # noqa: E402
+import audio_renderer  # noqa: E402
 from audio_renderer import render_to_file  # noqa: E402
 
 RATE = 48000
@@ -72,7 +73,7 @@ def onsets(samples, gap=0.008):
 class StretchAlong(unittest.TestCase):
     """The grain stretcher alone, at constant speeds: exact length, clicks on time, a steady tone."""
     def stretch(self, source, speed, count):
-        return E._stretch_along(source, 1, len(source), count, RATE, lambda n: n*speed, lambda n: speed, lambda n: True)
+        return audio_renderer.stretch(source, count, (0, speed, 0))
 
     def test_clicks_land_on_the_curve_and_a_tone_stays_steady(self):
         clicks = array.array('f', bytes(4*2*RATE))
@@ -135,7 +136,7 @@ class StretchQuality(unittest.TestCase):
     puts it at slow motion, keeps pitch down to 45 Hz, stays clean at fast speeds and plays
     nothing of a click before it."""
     def stretch(self, source, speed, count, offset=0.0):
-        return E._stretch_along(source, 1, len(source), count, RATE, lambda n: offset+n*speed, lambda n: speed, lambda n: True)
+        return audio_renderer.stretch(source, count, (offset, speed, 0))
 
     def fresh_onsets(self, samples, at, peak, span=0.040):
         """Times (s) within ``span`` after ``at`` where the 1 ms envelope rises to half of ``peak``
@@ -220,25 +221,22 @@ def amplitude(samples, f):
 class Varispeed(unittest.TestCase):
     """Varispeed resamples along the curve band-limited to the new rate: content pushed above the
     output's Nyquist frequency is removed, not folded back as an audible alias."""
-    def play(self, source, place, speed, count):
-        blocks = []
-        E._varispeed(E._SourceReader(1, len(source), RATE, data=source), count, RATE, place, speed, blocks.append)
-        out = array.array('f')
-        for block in blocks:
-            out.extend(block)
+    def play(self, source, place, count):
+        """``place`` = (c0, c1, c2): output frame n reads source frame c0 + c1·n + c2·n²."""
+        out = audio_renderer.stretch(source, count, place, 'varispeed')
         self.assertEqual(len(out), count)
         return out
 
     def test_a_speed_up_does_not_alias(self):
         # 9 kHz at 4x is 36 kHz (above 24 kHz): linear interpolation folded it to a full-level 12 kHz.
         source = array.array('f', [0.25*math.sin(2*math.pi*9000*i/RATE)+0.25*math.sin(2*math.pi*1000*i/RATE) for i in range(4*RATE)])
-        out = self.play(source, lambda n: 4*n, lambda n: 4.0, int(0.8*RATE))
+        out = self.play(source, (0, 4, 0), int(0.8*RATE))
         window = out[RATE//10:RATE//10+RATE//2]
         self.assertLess(20*math.log10(amplitude(window, 12000)/0.25), -60, 'the 9 kHz tone aliases to 12 kHz')
         self.assertAlmostEqual(20*math.log10(amplitude(window, 4000)/0.25), 0, delta=0.5, msg='1 kHz plays as 4 kHz')
         # A ramp from 1x to 6x: everything above the moving cutoff goes, in-band stays.
-        ramp = lambda n: n+2.5*n*n/RATE      # speed 1+5n/RATE over one second
-        out = self.play(source, ramp, lambda n: 1+5*n/RATE, RATE)
+        ramp = (0, 1, 2.5/RATE)      # n + 2.5n²/RATE: speed 1+5n/RATE over one second
+        out = self.play(source, ramp, RATE)
         late = out[int(.7*RATE):int(.9*RATE)]   # 4.5x-5.5x: 9 kHz is 40-50 kHz, folding to 0-8 kHz
         spectrum = rms(late)
         tone = 0.25/math.sqrt(2)
@@ -260,6 +258,25 @@ print((resource.getrusage(resource.RUSAGE_SELF).ru_maxrss-base)/1024, Path(done[
 """
 
 
+# The same measurement for the native renderer: the splice-audio command renders the ramp, and
+# its peak memory (the child's maximum resident set) is reported.
+NATIVE_PEAK_SCRIPT = r"""
+import json, resource, subprocess, sys
+from pathlib import Path
+exe, mode, seconds, media, work = sys.argv[1], sys.argv[2], float(sys.argv[3]), sys.argv[4], Path(sys.argv[5])
+keys = [{'time': 0, 'value': 400}, {'time': 3600, 'value': 400}]
+project = {'name': 'r', 'width': 32, 'height': 18, 'fps': 25,
+           'media': [{'id': 'm', 'name': 'm', 'type': 'audio', 'duration': 100, 'src': media}],
+           'clips': [{'id': 'c', 'type': 'audio', 'mediaId': 'm', 'track': -1, 'start': 0, 'duration': seconds, 'in': 0,
+                      'keyframes': {'speed': keys}, 'effects': {'speedAudio': mode}}]}
+(work/f'{mode}.json').write_text(json.dumps(project))
+out = work/f'{mode}-{seconds:g}.wav'
+subprocess.run([exe, 'render', str(work/f'{mode}.json'), str(out), '--options',
+                json.dumps({'limiter': False, 'audioCodec': 'pcm32f'})], check=True)
+print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss/1024, out.stat().st_size)
+"""
+
+
 class RampSoundMemory(unittest.TestCase):
     """A ramp's sound is rendered a window at a time: peak memory does not grow with the clip
     (a minute at 8x held 1.2 GB once)."""
@@ -271,7 +288,9 @@ class RampSoundMemory(unittest.TestCase):
             for mode, short, long in (('pitch', 5, 24), ('varispeed', 3, 12)):
                 peaks = []
                 for seconds in (short, long):
-                    result = subprocess.run([sys.executable, '-c', PEAK_SCRIPT, str(ROOT), mode, str(seconds), str(media), temp],
+                    script, first = ((NATIVE_PEAK_SCRIPT, audio_renderer.native()) if audio_renderer.native()
+                                     else (PEAK_SCRIPT, str(ROOT)))
+                    result = subprocess.run([sys.executable, '-c', script, first, mode, str(seconds), str(media), temp],
                                             capture_output=True, text=True, timeout=300, check=True)
                     growth, size = result.stdout.split()
                     peaks.append(float(growth))

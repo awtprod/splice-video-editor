@@ -13,9 +13,11 @@ container (``h264``, ``prores``) its WAV is muxed with a black picture by FFmpeg
 reference's audio encoders (AAC 320 kb/s for H.264, 24-bit PCM for ProRes), so the tests that
 read sound back from those containers check the native mix through the same encoders.
 
-Tests that patch the reference's chunking (``chunk=``, ``events=``) get the same single-pass
-render: the native mixer has no chunks. Tests of the reference's internals skip themselves
-(``native_skip``).
+Tests that patch the reference's chunking (``chunk=``, ``events=``) read the native mix in
+blocks of that size instead (``pullFrames``), so "the result does not depend on chunking" is
+tested on the native side too. The algorithm tests (EQ design, effect validation, impulse
+response, the stretch and varispeed) go through ``splice-audio dsp``. Tests of the reference's
+internals skip themselves (``native_skip``) or keep the reference-only part behind it.
 """
 import json
 import os
@@ -39,15 +41,23 @@ def native_skip(reason):
     if native():
         raise unittest.SkipTest(f'reference internals ({reason}); not applicable to {ENV}')
 
+def pull_frames(chunk, events):
+    """The native read size standing for a reference chunking patch: the chunk length in
+    samples, or an odd small block for an event-count limit (block edges anywhere)."""
+    if chunk:
+        return round(chunk*48000)
+    return 997 if events else None
+
 
 def _media_root():
     from premiere import MEDIA_ROOT
     return MEDIA_ROOT
 
 
-def render_to_file(project, output, *, options=None, report=None):
+def render_to_file(project, output, *, options=None, report=None, chunk_frames=None):
     """Renders ``project`` to ``output`` with the renderer under test (same signature and
-    report as ``render_movie.render_to_file`` for sound deliveries)."""
+    report as ``render_movie.render_to_file`` for sound deliveries). ``chunk_frames``: the
+    native mix is read that many frames at a time (the reference's chunking tests)."""
     exe = native()
     options = dict(options or {})
     if not exe:
@@ -65,6 +75,9 @@ def render_to_file(project, output, *, options=None, report=None):
         project_file.write_text(json.dumps(body))
         target = {'stems': scratch/'stems', 'h264': scratch/'mix.wav', 'prores': scratch/'mix.wav'}.get(codec, output)
         native_options = dict(options)
+        if chunk_frames:
+            # The reference's chunking patches become different read sizes of the native mix.
+            native_options['pullFrames'] = chunk_frames
         if codec in ('h264', 'prores'):
             native_options['codec'] = 'wav'
             native_options['audioCodec'] = 'pcm32f'
@@ -93,3 +106,67 @@ def render_to_file(project, output, *, options=None, report=None):
         if report is not None:
             report['audio'] = audio
     return output
+
+
+# ---- The DSP alone (the algorithm tests), through the renderer under test ----
+
+def _dsp(*arguments):
+    run = subprocess.run([native(), 'dsp', *map(str, arguments)], capture_output=True, timeout=600)
+    if run.returncode:
+        raise ValueError(run.stderr.decode('utf-8', 'replace').strip())
+    return run.stdout
+
+
+def validate_fx(fx):
+    """Validated effect settings: ValueError with the reference's message when refused."""
+    if not native():
+        import audio_dsp
+        return audio_dsp.normalize(fx)
+    _dsp('validate', json.dumps(fx))
+
+
+def eq_sections(eq, rate):
+    """EQ biquad sections [(b0, b1, b2, a1, a2), ...] as the renderer under test designs them."""
+    if not native():
+        import audio_dsp
+        return audio_dsp.eq_sections(eq, rate)
+    return [tuple(section) for section in json.loads(_dsp('eq-sections', rate, json.dumps({'eq': eq})))]
+
+
+def impulse_response(fx, rate, length):
+    """The effects' impulse response (``length`` samples) as the renderer under test runs them."""
+    from array import array
+    if not native():
+        import audio_dsp
+        chain = ','.join(audio_dsp.ffmpeg_filters(audio_dsp.normalize(fx)))
+        return array('d', subprocess.check_output(
+            ['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', f"aevalsrc='if(eq(n,0),1,0)':s={rate}:d={length/rate}",
+             '-af', chain, '-f', 'f64le', '-c:a', 'pcm_f64le', '-'], timeout=60))[:length]
+    return array('d', array('f', _dsp('impulse', rate, length, json.dumps(fx))))[:length]
+
+
+def stretch(source, count, place, mode='pitch'):
+    """Mono ``source`` (float array, 48 kHz) played along ``place`` = (c0, c1, c2): output frame
+    n plays source frame c0 + c1·n + c2·n², pitch kept (``pitch``) or not (``varispeed``);
+    exactly ``count`` frames."""
+    from array import array
+    c0, c1, c2 = place
+    if not native():
+        import effects_engine as E
+        at = lambda n: c0+c1*n+c2*n*n          # noqa: E731
+        speed = lambda n: c1+2*c2*n            # noqa: E731
+        if mode == 'varispeed':
+            blocks = []
+            E._varispeed(E._SourceReader(1, len(source), 48000, data=source), count, 48000, at, speed, blocks.append)
+            out = array('f')
+            for block in blocks:
+                out.extend(block)
+            return out
+        return E._stretch_along(source, 1, len(source), count, 48000, at, speed, lambda n: True)
+    with tempfile.TemporaryDirectory() as scratch:
+        scratch = Path(scratch)
+        (scratch/'in.f32').write_bytes(array('f', source).tobytes())
+        _dsp('stretch', mode, repr(float(c0)), repr(float(c1)), repr(float(c2)), count, scratch/'in.f32', scratch/'out.f32')
+        out = array('f')
+        out.frombytes((scratch/'out.f32').read_bytes())
+        return out

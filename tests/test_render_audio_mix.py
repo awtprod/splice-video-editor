@@ -20,7 +20,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).parent))
 from premiere import MEDIA_ROOT  # noqa: E402
 import render_movie  # noqa: E402
-from audio_renderer import native_skip, render_to_file  # noqa: E402
+from audio_renderer import native, pull_frames, render_to_file  # noqa: E402
 
 AMPLITUDE = .25
 RATE = 48000
@@ -77,7 +77,7 @@ class ToneCase(unittest.TestCase):
         if events: patches['AUDIO_CHUNK_EVENTS'] = events
         with mock.patch.multiple(render_movie, **patches) if patches else contextlib.nullcontext():
             render_to_file(dict(width=32, height=18, fps=25, media=media, clips=clips), output,
-                           options={'codec': codec, 'limiter': False, **options})
+                           options={'codec': codec, 'limiter': False, **options}, chunk_frames=pull_frames(chunk, events))
         return left_channel(output)
 
     def assertLevels(self, samples, frequency, expected, tolerance=.012, block=.1):
@@ -153,7 +153,6 @@ class SpeedChangedSound(ToneCase):
         clips = [dict(type='audio', mediaId='a', track=1, start=.3, duration=7, speed=1.3, **{'in': 1}),
                  dict(type='audio', mediaId='c', track=3, start=6.9, duration=4, speed=.8, **{'in': 1})]
         clips += [dict(type='audio', mediaId='b', track=2, start=a, duration=b-a, **{'in': 1+a}) for a, b in spans]
-        native_skip('counts render_movie._render_audio_chunk calls')
         calls = []
         real = render_movie._render_audio_chunk
 
@@ -162,8 +161,11 @@ class SpeedChangedSound(ToneCase):
             return real(*arguments, **keywords)
         with mock.patch.object(render_movie, '_render_audio_chunk', counted):
             samples = self.render(clips, media)
-        self.assertEqual(len(calls), 2, 'the event limit did not split the chunk')
-        self.assertTrue(.3 < calls[1] < 6.9, f'split at {calls[1]} s')
+        if not native():
+            # How the reference splits its chunks (the native mixer has none); the levels
+            # below are checked on either renderer.
+            self.assertEqual(len(calls), 2, 'the event limit did not split the chunk')
+            self.assertTrue(.3 < calls[1] < 6.9, f'split at {calls[1]} s')
         self.assertLevels(samples, 375, inside((.3, 7.3)), block=.05)
         self.assertLevels(samples, 875, inside((6.9, 10.9)), block=.05)
         self.assertLevels(samples, 625, inside(*spans), block=.05)
