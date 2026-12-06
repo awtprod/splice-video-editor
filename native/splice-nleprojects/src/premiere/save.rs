@@ -1281,10 +1281,10 @@ fn write_clips(
         let id = m.get("id").map(json_str).unwrap_or_default();
         if let Some(&item) = s(m, "premiereItemUID").and_then(|u| existing_uid.get(u)) {
             // Found by its Premiere id: a bin move is still a bin move (refused, not dropped).
-            if let Some(bin) = m.get("bin") {
-                if json_str(bin) != ed.view().bin_path(item, "source.prproj") {
-                    return refuse("Moving Premiere media to another bin");
-                }
+            if let Some(bin) = m.get("bin")
+                && json_str(bin) != ed.view().bin_path(item, "source.prproj")
+            {
+                return refuse("Moving Premiere media to another bin");
             }
             available.insert(id, item);
             continue;

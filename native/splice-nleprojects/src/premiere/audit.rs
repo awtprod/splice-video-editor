@@ -217,10 +217,10 @@ pub fn check_unwritten(p: &Map<String, Json>, original: &Json) -> Result<()> {
             (uid.is_some() && x.get("premiereItemUID").and_then(Json::as_str) == uid)
                 || (uid.is_none() && path.is_some() && x.get("path").and_then(Json::as_str) == path)
         });
-        if let Some(x) = found {
-            if !same(m.get("name"), x.get("name")) {
-                return Err(unwritten("Renaming Premiere media"));
-            }
+        if let Some(x) = found
+            && !same(m.get("name"), x.get("name"))
+        {
+            return Err(unwritten("Renaming Premiere media"));
         }
     }
     // Original clips: every field the writer does not write reads as it did.
