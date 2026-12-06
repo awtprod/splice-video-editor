@@ -18,7 +18,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from test_effects_regressions import Fixture, W, H, FPS, TAGS, ffmpeg  # noqa: E402
-from render_movie import render_to_file  # noqa: E402
+from renderer_under_test import render_to_file  # noqa: E402
 
 GRADE = {'exposure': 0.3, 'saturation': 120}
 GRADIENT = f"nullsrc=s={W}x{H}:r={FPS}:d=0.2,format=gbrp,geq=r='40+180*X/W':g='200-150*Y/H':b='60+120*(X+Y)/(W+H)'"

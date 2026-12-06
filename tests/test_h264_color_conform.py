@@ -18,6 +18,7 @@ from unittest import mock
 import delivery
 from premiere import MEDIA_ROOT
 import render_movie
+import renderer_under_test  # noqa: F401  (SPLICE_RENDERER=native switches render_movie.render_to_file)
 from render_movie import render_to_file
 
 W, H, FPS = 128, 72, 25

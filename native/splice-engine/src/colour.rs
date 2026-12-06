@@ -1,0 +1,748 @@
+//! A clip's colour, evaluated: the reference's grade (`color_grade.py`, `color-grade.js`) as
+//! tables, its keyframes, input and look LUTs, the HDR source rules of `render_movie.py`
+//! (`_hdr_grade`, `_picture_grade`) and blend modes.
+//!
+//! [`plan`] (pure, per frame) says which control values a layer is graded with: the clip's
+//! colour at the grade keyframe before and after the frame (each evaluated as the reference does
+//! at the keyframe's own time) and the eased weight between them. [`build_chain`] turns that
+//! into [`splice_render::ColourChain`] tables, which the engine caches ([`ChainCache`]) because
+//! they only change when the controls do.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use splice_model::edit::curves::{self, Point};
+use splice_model::schema::{Clip, ClipColor, Grade, Lut as ModelLut, Media};
+use splice_render::colour::{self as rc, GradeTables, HUE_SAT_SIZE, TABLE};
+use splice_render::{BlendMode, ColourChain, HdrPrimaries, SignalCurve};
+
+/// An HDR program: what an HDR master is written in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Program {
+    /// PQ or HLG (BT.2020 primaries and matrix).
+    pub signal: SignalCurve,
+}
+
+/// The reference's refusals for an HDR master (`render_movie._picture_grade`,
+/// `_adjustment_layer`): wheels, curves, input LUTs and grade keyframes of HDR sources, any grade
+/// of an SDR clip (and its `colorMatrix` on a tagged source), adjustment clips.
+pub fn hdr_master_check(
+    seq: &splice_model::Project,
+    l: &crate::plan::LayerPlan,
+    hdr_source: bool,
+    matrix_tagged: bool,
+) -> Result<(), String> {
+    const SDR: &str = "Export this timeline as Rec. 709.";
+    if l.content == crate::plan::Content::Adjustment {
+        // A bypassed adjustment without an input LUT draws nothing: the reference exports the
+        // picture below it (`_adjustment_layer` returns before its HDR refusal).
+        let active = l.colour.as_ref().is_some_and(|c| !(c.bypassed() && c.input.is_none()));
+        if active {
+            return Err(format!("Adjustment clips are graded in Rec. 709 SDR. {SDR}"));
+        }
+        return Ok(());
+    }
+    let found = l.colour.as_ref().map(|c| c.clip.clone()).or_else(|| seq.clip(&l.clip).cloned());
+    let Some(clip) = found.as_deref() else { return Ok(()) };
+    let media = clip.media_id.as_deref().and_then(|id| seq.media_by_id(id));
+    let bypass = clip.color.as_ref().is_some_and(bypassed);
+    let input = l.colour.as_ref().is_some_and(|c| c.input.is_some());
+    if hdr_source {
+        let grade = clip.color.as_ref().and_then(|c| c.grade.as_ref());
+        if input || (!bypass && (grade_active(grade) || !key_times(clip).is_empty())) {
+            return Err(format!("Wheels, curves, input LUTs and grade keyframes are graded in Rec. 709 SDR. {SDR}"));
+        }
+        return Ok(());
+    }
+    let matrix = matrix_tagged && media.is_some_and(|m| m.color_matrix.is_some());
+    if (l.colour.is_some() && !(bypass && !input)) || matrix {
+        return Err(format!("Color grading of SDR clips in an HDR master is not supported. {SDR}"));
+    }
+    Ok(())
+}
+
+/// The legacy saturation matrix's luma weights (`color_grade.LUMA`).
+const LUMA: [f64; 3] = [0.213, 0.715, 0.072];
+/// Grade keyframe properties with their limits and defaults (`color_grade.ANIMATED`), in the
+/// order the reference looks for a segment's easing (`effects_engine.GRADE_KEYS`).
+pub const ANIMATED: [(&str, f64, f64, f64); 6] = [
+    ("exposure", -4.0, 4.0, 0.0),
+    ("temperature", -100.0, 100.0, 0.0),
+    ("tint", -100.0, 100.0, 0.0),
+    ("brightness", 0.0, 200.0, 100.0),
+    ("contrast", 0.0, 200.0, 100.0),
+    ("saturation", 0.0, 200.0, 100.0),
+];
+/// Distinct grade keyframe times a clip may have (`color_grade.MAX_KEY_TIMES`).
+pub const MAX_KEY_TIMES: usize = 16;
+
+/// What a layer is graded with at one frame.
+///
+/// Its `Debug` form (which a nested sequence's cache key hashes, through the plan) holds every
+/// control value at this frame, the keyframe mix, which controls are keyframed (that decides
+/// what an HDR source grades before its tone map) and each LUT as a digest of its content, not
+/// its samples.
+#[derive(Clone, PartialEq)]
+pub struct ColourPlan {
+    /// The clip graded (a multicam angle's clip is made by the planner, not found in the project).
+    pub clip: Arc<Clip>,
+    /// The controls at the grade keyframe at or before the frame (or the clip's own).
+    pub a: ClipColor,
+    /// The controls at the next keyframe and the eased weight of that side (grade keyframes).
+    pub b: Option<(ClipColor, f64)>,
+    /// The media item's technical input LUT.
+    pub input: Option<Arc<ModelLut>>,
+}
+
+impl ColourPlan {
+    pub fn bypassed(&self) -> bool {
+        bypassed(&self.a)
+    }
+}
+
+impl std::fmt::Debug for ColourPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let side = |c: &ClipColor| {
+            let lut = c.lut.as_ref().map(lut_digest);
+            format!("{:?} lut {lut:?}", ClipColor { lut: None, ..c.clone() })
+        };
+        let keyed: Vec<&str> = ANIMATED
+            .iter()
+            .map(|a| a.0)
+            .filter(|k| self.clip.keyframes.as_ref().is_some_and(|m| m.get(*k).is_some_and(|v| !v.is_empty())))
+            .collect();
+        f.debug_struct("ColourPlan")
+            .field("clip", &self.clip.id)
+            .field("keyed", &keyed)
+            .field("a", &side(&self.a))
+            .field("b", &self.b.as_ref().map(|(c, w)| (side(c), w)))
+            .field("input", &self.input.as_ref().map(lut_digest))
+            .finish()
+    }
+}
+
+/// A content digest of a project LUT (shape, domain, samples), computed once per shared LUT.
+pub fn lut_digest(l: &Arc<ModelLut>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    type Seen = HashMap<usize, (Arc<ModelLut>, u64)>;
+    static DIGESTS: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
+    let key = Arc::as_ptr(l) as usize;
+    let mut guard = DIGESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if let Some((_, d)) = map.get(&key) {
+        return *d;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (l.size, l.domain_min.map(|v| v.map(f64::to_bits)), l.domain_max.map(|v| v.map(f64::to_bits))).hash(&mut h);
+    for v in &l.data {
+        v.to_bits().hash(&mut h);
+    }
+    if let Some(c) = &l.curve {
+        c.size.hash(&mut h);
+        for v in &c.data {
+            v.to_bits().hash(&mut h);
+        }
+    }
+    let d = h.finish();
+    if map.len() >= 64 {
+        map.clear();
+    }
+    map.insert(key, (l.clone(), d));
+    d
+}
+
+fn bypassed(c: &ClipColor) -> bool {
+    c.grade.as_ref().is_some_and(|g| g.bypass == Some(true))
+}
+
+const WHEELS: [(&str, f64); 4] = [("lift", 0.0), ("gamma", 0.0), ("gain", 1.0), ("offset", 0.0)];
+
+fn wheel(g: Option<&Grade>, name: &str) -> [f64; 4] {
+    let d = WHEELS.iter().find(|w| w.0 == name).map_or(0.0, |w| w.1);
+    let v = g.and_then(|g| match name {
+        "lift" => g.lift,
+        "gamma" => g.gamma,
+        "gain" => g.gain,
+        _ => g.offset,
+    });
+    v.unwrap_or([d; 4])
+}
+
+fn identity_curve(points: Option<&Vec<[f64; 2]>>) -> bool {
+    match points {
+        None => true,
+        Some(p) => p.is_empty() || (p.len() == 2 && p[0] == [0.0, 0.0] && p[1] == [1.0, 1.0]),
+    }
+}
+
+/// `color_grade.grade_active`: whether the wheels, pivot, curves or hue/saturation do anything.
+pub fn grade_active(g: Option<&Grade>) -> bool {
+    let Some(g) = g else { return false };
+    if WHEELS.iter().any(|(name, d)| wheel(Some(g), name).iter().any(|v| v != d)) {
+        return true;
+    }
+    if g.pivot.unwrap_or(0.5) != 0.5 {
+        return true;
+    }
+    let curves = g.curves.as_ref();
+    if ["master", "red", "green", "blue"].iter().any(|k| !identity_curve(curves.and_then(|c| c.get(*k)))) {
+        return true;
+    }
+    g.hue_sat.as_ref().is_some_and(|h| h.iter().any(|p| p[1] != 1.0))
+}
+
+/// `color_grade.curve_function`: a monotone cubic (Fritsch–Carlson) through the points, flat
+/// beyond the ends. `None` for the identity.
+pub fn curve_function(points: Option<&Vec<[f64; 2]>>) -> Option<impl Fn(f64) -> f64> {
+    if identity_curve(points) {
+        return None;
+    }
+    let p = points?;
+    let x: Vec<f64> = p.iter().map(|q| q[0]).collect();
+    let y: Vec<f64> = p.iter().map(|q| q[1]).collect();
+    let n = x.len();
+    if n < 2 {
+        return None;
+    }
+    let delta: Vec<f64> = (0..n - 1).map(|i| (y[i + 1] - y[i]) / (x[i + 1] - x[i])).collect();
+    let mut slope = vec![0.0; n];
+    slope[0] = delta[0];
+    slope[n - 1] = delta[n - 2];
+    for i in 1..n - 1 {
+        slope[i] = if delta[i - 1] * delta[i] <= 0.0 { 0.0 } else { (delta[i - 1] + delta[i]) / 2.0 };
+    }
+    for i in 0..n - 1 {
+        if delta[i] == 0.0 {
+            slope[i] = 0.0;
+            slope[i + 1] = 0.0;
+            continue;
+        }
+        let a = slope[i] / delta[i];
+        let b = slope[i + 1] / delta[i];
+        let h = a * a + b * b;
+        if h > 9.0 {
+            let t = 3.0 / h.sqrt();
+            slope[i] = t * a * delta[i];
+            slope[i + 1] = t * b * delta[i];
+        }
+    }
+    Some(move |value: f64| {
+        if value <= x[0] {
+            return y[0];
+        }
+        if value >= x[n - 1] {
+            return y[n - 1];
+        }
+        let mut i = 0;
+        while value > x[i + 1] {
+            i += 1;
+        }
+        let h = x[i + 1] - x[i];
+        let t = (value - x[i]) / h;
+        let t2 = t * t;
+        let t3 = t2 * t;
+        (2.0 * t3 - 3.0 * t2 + 1.0) * y[i]
+            + (t3 - 2.0 * t2 + t) * h * slope[i]
+            + (-2.0 * t3 + 3.0 * t2) * y[i + 1]
+            + (t3 - t2) * h * slope[i + 1]
+    })
+}
+
+/// Exposure and white balance gains (`color_grade.gains`).
+pub fn gains(c: &ClipColor) -> [f64; 3] {
+    let v = |x: Option<f64>| x.filter(|v| v.is_finite()).unwrap_or(0.0);
+    let exposure = v(c.exposure).clamp(-4.0, 4.0);
+    let temperature = v(c.temperature).clamp(-100.0, 100.0) / 100.0;
+    let tint = v(c.tint).clamp(-100.0, 100.0) / 100.0;
+    let gain = 2f64.powf(exposure);
+    [
+        gain * (1.0 + 0.35 * temperature - 0.1 * tint),
+        gain * (1.0 + 0.2 * tint),
+        gain * (1.0 - 0.35 * temperature - 0.1 * tint),
+    ]
+}
+
+/// Brightness, contrast and saturation as factors, clamped to 0..3 (`color_grade._legacy`).
+pub fn legacy(c: &ClipColor) -> (f64, f64, f64) {
+    let v = |x: Option<f64>| (x.filter(|v| v.is_finite()).unwrap_or(100.0) / 100.0).clamp(0.0, 3.0);
+    (v(c.brightness), v(c.contrast), v(c.saturation))
+}
+
+/// `color_grade.hue_of`.
+pub fn hue_of(r: f64, g: f64, b: f64) -> f64 {
+    let high = r.max(g).max(b);
+    let low = r.min(g).min(b);
+    let d = high - low;
+    if d <= 0.0 {
+        return 0.0;
+    }
+    let h = if high == r {
+        (g - b) / d
+    } else if high == g {
+        2.0 + (b - r) / d
+    } else {
+        4.0 + (r - g) / d
+    } / 6.0;
+    if h < 0.0 { h + 1.0 } else { h }
+}
+
+fn hue_sat_function(points: Option<&Vec<[f64; 2]>>) -> Option<Box<dyn Fn(f64) -> f64>> {
+    let p = points?.clone();
+    if p.is_empty() || p.iter().all(|q| q[1] == 1.0) {
+        return None;
+    }
+    if p.len() == 1 {
+        let v = p[0][1];
+        return Some(Box::new(move |_| v));
+    }
+    Some(Box::new(move |hue: f64| {
+        let n = p.len();
+        for i in 0..n {
+            let a = p[i];
+            let b = p[(i + 1) % n];
+            let span = if i == n - 1 { b[0] + 1.0 - a[0] } else { b[0] - a[0] };
+            let mut offset = hue - a[0];
+            if offset < 0.0 {
+                offset += 1.0;
+            }
+            if offset <= span {
+                return a[1] + (b[1] - a[1]) * offset / span;
+            }
+        }
+        p[0][1]
+    }))
+}
+
+fn clamp01(v: f64) -> f64 {
+    v.clamp(0.0, 1.0)
+}
+
+fn table(f: impl Fn(f64) -> f64) -> Vec<f32> {
+    (0..TABLE).map(|i| f(i as f64 / (TABLE - 1) as f64) as f32).collect()
+}
+
+/// The reference's tables for one set of control values (`color_grade.tables`).
+pub fn grade_tables(c: &ClipColor) -> GradeTables {
+    // A bypassed grade's wheels and curves are off (the caller skips a bypassed clip's grade).
+    let grade = c.grade.as_ref().filter(|g| g.bypass != Some(true));
+    let (brightness, contrast, saturation) = legacy(c);
+    let pivot = grade.and_then(|g| g.pivot).unwrap_or(0.5);
+    let gain = gains(c);
+    let lift = wheel(grade, "lift");
+    let gamma = wheel(grade, "gamma");
+    let gain_wheel = wheel(grade, "gain");
+    let offset = wheel(grade, "offset");
+    let curves = grade.and_then(|g| g.curves.as_ref());
+    let curve = |k: &str| curve_function(curves.and_then(|c| c.get(k)));
+    let master = curve("master");
+    let channels = [curve("red"), curve("green"), curve("blue")];
+    let active = grade_active(grade);
+    let pre = ((brightness, contrast) != (1.0, 1.0))
+        .then(|| table(|v| clamp01((clamp01(v * brightness) - pivot) * contrast + pivot)));
+    let post_for = |ch: usize| -> Option<Vec<f32>> {
+        let g = gain[ch];
+        if !active && g == 1.0 {
+            return None;
+        }
+        let l = lift[ch] + lift[3];
+        let gm = 2f64.powf(-(gamma[ch] + gamma[3]));
+        let k = gain_wheel[ch] * gain_wheel[3];
+        let o = offset[ch] + offset[3];
+        let curve = channels[ch].as_ref();
+        let master = master.as_ref();
+        Some(table(|value| {
+            let mut v = clamp01(value * g);
+            if !active {
+                return v;
+            }
+            v = k * ((v + o) + l * (1.0 - (v + o)));
+            v = if v > 0.0 { v.powf(gm) } else { v };
+            v = clamp01(v);
+            if let Some(m) = master {
+                v = m(v);
+            }
+            if let Some(c) = curve {
+                v = c(v);
+            }
+            clamp01(v)
+        }))
+    };
+    let posts = [post_for(0), post_for(1), post_for(2)];
+    let post = if posts.iter().all(Option::is_none) {
+        None
+    } else {
+        let [r, g, b] = posts;
+        let ident = || table(clamp01);
+        Some([r.unwrap_or_else(ident), g.unwrap_or_else(ident), b.unwrap_or_else(ident)])
+    };
+    let matrix = (saturation != 1.0).then(|| saturation_matrix(saturation));
+    let hue_sat = hue_sat_function(grade.and_then(|g| g.hue_sat.as_ref())).map(|f| {
+        let n = HUE_SAT_SIZE as usize;
+        let mut out = Vec::with_capacity(n * n * n * 3);
+        for b in 0..n {
+            for g in 0..n {
+                for r in 0..n {
+                    let (rr, gg, bb) =
+                        (r as f64 / (n - 1) as f64, g as f64 / (n - 1) as f64, b as f64 / (n - 1) as f64);
+                    let y = 0.2126 * rr + 0.7152 * gg + 0.0722 * bb;
+                    let s = f(hue_of(rr, gg, bb));
+                    out.extend([rr, gg, bb].map(|v| clamp01(y + (v - y) * s) as f32));
+                }
+            }
+        }
+        out
+    });
+    GradeTables { pre, matrix, post, hue_sat }
+}
+
+fn saturation_matrix(s: f64) -> [[f32; 3]; 3] {
+    let mut m = [[0f32; 3]; 3];
+    for (r, row) in m.iter_mut().enumerate() {
+        for (c, v) in row.iter_mut().enumerate() {
+            *v = (s * f64::from(u8::from(r == c)) + (1.0 - s) * LUMA[c]) as f32;
+        }
+    }
+    m
+}
+
+/// A model LUT as the compositor reads it: a 1D file's full curve when it has one (the export
+/// applies the curve with `lut1d`, `color_grade.look_filter`), else its lattice.
+pub fn render_lut(l: &ModelLut) -> rc::Lut {
+    let dmin = l.domain_min.unwrap_or([0.0; 3]).map(|v| v as f32);
+    let dmax = l.domain_max.unwrap_or([1.0; 3]).map(|v| v as f32);
+    match &l.curve {
+        Some(c) => rc::Lut {
+            kind: rc::LutKind::Curve,
+            size: c.size,
+            data: c.data.iter().map(|&v| v as f32).collect(),
+            domain_min: dmin,
+            domain_max: dmax,
+        },
+        None => rc::Lut {
+            kind: rc::LutKind::Lattice,
+            size: l.size,
+            data: l.data.iter().map(|&v| v as f32).collect(),
+            domain_min: dmin,
+            domain_max: dmax,
+        },
+    }
+}
+
+/// Whether a clip's picture is graded at all (`render_movie._has_color_work`, with the input
+/// LUT of the media it reads through).
+pub fn has_colour_work(clip: &Clip, input: bool) -> bool {
+    let Some(c) = &clip.color else { return input || !key_times(clip).is_empty() };
+    let legacy = [c.brightness, c.contrast, c.saturation].iter().any(|v| v.is_some_and(|v| v != 100.0))
+        || [c.exposure, c.temperature, c.tint].iter().any(|v| v.is_some_and(|v| v != 0.0));
+    let look = c.lut.is_some() && c.lut_intensity.is_none_or(|i| i != 0.0);
+    legacy || look || grade_active(c.grade.as_ref()) || !key_times(clip).is_empty() || bypassed(c) || input
+}
+
+/// Clip-local times of the clip's grade keyframes (`color_grade.key_times`), sorted, distinct.
+pub fn key_times(clip: &Clip) -> Vec<f64> {
+    let Some(k) = &clip.keyframes else { return Vec::new() };
+    let mut times: Vec<f64> = ANIMATED
+        .iter()
+        .filter_map(|(name, ..)| k.get(*name))
+        .flatten()
+        .map(|p| p.time.as_secs_f64())
+        .filter(|t| t.is_finite())
+        .collect();
+    times.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
+    times.dedup();
+    times
+}
+
+fn ordered(clip: &Clip, name: &str) -> Vec<Point> {
+    clip.keyframes
+        .as_ref()
+        .and_then(|k| k.get(name))
+        .map(|v| curves::ordered(&v.iter().map(Point::of).collect::<Vec<_>>()))
+        .unwrap_or_default()
+}
+
+/// `color_grade._value_at`: linear between keys (the easing is in the mix, not here).
+fn value_at(points: &[Point], local: f64, base: f64) -> f64 {
+    let Some(first) = points.first() else { return base };
+    if local <= first.time {
+        return first.value;
+    }
+    for w in points.windows(2) {
+        if local <= w[1].time {
+            return w[0].value + (w[1].value - w[0].value) * (local - w[0].time) / (w[1].time - w[0].time);
+        }
+    }
+    points[points.len() - 1].value
+}
+
+/// The clip's controls at a keyframe time (`color_grade.color_at`).
+pub fn colour_at(clip: &Clip, local: f64) -> ClipColor {
+    let mut c = clip.color.clone().unwrap_or_default();
+    for (name, low, high, base) in ANIMATED {
+        let p = ordered(clip, name);
+        if p.is_empty() {
+            continue;
+        }
+        let field = match name {
+            "exposure" => &mut c.exposure,
+            "temperature" => &mut c.temperature,
+            "tint" => &mut c.tint,
+            "brightness" => &mut c.brightness,
+            "contrast" => &mut c.contrast,
+            _ => &mut c.saturation,
+        };
+        let own = field.filter(|v| v.is_finite()).unwrap_or(base);
+        *field = Some(value_at(&p, local, own).clamp(low, high));
+    }
+    c
+}
+
+/// The eased weight of a grade segment starting at key time `start` at fraction `u`: the easing
+/// of the first grade property with a key at `start` and one after it
+/// (`effects_engine.grade_segment_kind`), as the model's keyframe curves evaluate it.
+fn segment_weight(clip: &Clip, start: f64, u: f64) -> f64 {
+    for (name, ..) in ANIMATED {
+        let p = ordered(clip, name);
+        if let Some(i) = p.iter().position(|q| q.time == start)
+            && i + 1 < p.len()
+        {
+            let a = Point { time: 0.0, value: 0.0, ..p[i].clone() };
+            let b = Point { time: 1.0, value: 1.0, ..p[i + 1].clone() };
+            return curves::curve_value_ordered(&[a, b], u, 0.0);
+        }
+    }
+    u
+}
+
+/// What a clip is graded with at clip-local time `local` (`None`: no colour work). `media` is
+/// every item the clip reads through (the first input LUT found, from the item it names up to
+/// its root, is used).
+pub fn plan(clip: &Arc<Clip>, media: &[&Media], local: f64) -> Option<ColourPlan> {
+    let input = media.iter().find_map(|m| m.input_lut.clone());
+    if !has_colour_work(clip, input.is_some()) {
+        return None;
+    }
+    let own = clip.color.clone().unwrap_or_default();
+    if bypassed(&own) {
+        return Some(ColourPlan { clip: clip.clone(), a: own, b: None, input });
+    }
+    let times = key_times(clip);
+    let (a, b) = match times.as_slice() {
+        [] => (own, None),
+        [t] => (colour_at(clip, *t), None),
+        _ => {
+            if local <= times[0] {
+                (colour_at(clip, times[0]), None)
+            } else if let Some(i) = times.iter().position(|&t| local < t) {
+                let (ta, tb) = (times[i - 1], times[i]);
+                let u = (local - ta) / (tb - ta);
+                let w = segment_weight(clip, ta, u);
+                (colour_at(clip, ta), (w > 0.0).then(|| (colour_at(clip, tb), w)))
+            } else {
+                (colour_at(clip, times[times.len() - 1]), None)
+            }
+        }
+    };
+    Some(ColourPlan { clip: clip.clone(), a, b, input })
+}
+
+/// A clip's blend mode (`effects.blend`; effects bypassed: normal).
+pub fn blend_mode(clip: &Clip) -> BlendMode {
+    clip.effects
+        .as_ref()
+        .filter(|e| e.bypass != Some(true))
+        .and_then(|e| e.blend.as_deref())
+        .and_then(BlendMode::parse)
+        .unwrap_or_default()
+}
+
+/// The reference's primary grade of an HDR source before its tone map: its static (not
+/// keyframed) brightness, contrast, saturation, exposure and white balance
+/// (`render_movie._hdr_static_color`, `_hdr_grade` with an SDR delivery).
+pub fn hdr_primaries(clip: &Clip, c: &ClipColor) -> Option<HdrPrimaries> {
+    if bypassed(c) {
+        return None;
+    }
+    let keyed = |k: &str| clip.keyframes.as_ref().is_some_and(|m| m.get(k).is_some_and(|v| !v.is_empty()));
+    let pick = |k: &str, v: Option<f64>| if keyed(k) { None } else { v };
+    let s = ClipColor {
+        brightness: pick("brightness", c.brightness),
+        contrast: pick("contrast", c.contrast),
+        saturation: pick("saturation", c.saturation),
+        exposure: pick("exposure", c.exposure),
+        temperature: pick("temperature", c.temperature),
+        tint: pick("tint", c.tint),
+        ..Default::default()
+    };
+    let (b, k, sat) = legacy(&s);
+    let g = gains(&s);
+    if (b, k, sat) == (1.0, 1.0, 1.0) && g == [1.0; 3] {
+        return None;
+    }
+    let slope_offset = ((b, k) != (1.0, 1.0)).then_some([(b * k) as f32, ((1.0 - k) * 0.5) as f32]);
+    Some(HdrPrimaries {
+        slope_offset,
+        saturation: (sat != 1.0).then(|| saturation_matrix(sat)),
+        gains: g.map(|v| v as f32),
+    })
+}
+
+/// Removes the static primaries from an HDR source's grade (they run before the tone map; the
+/// keyframed ones run after it, with the rest of the grade).
+fn without_static_primaries(clip: &Clip, c: &ClipColor) -> ClipColor {
+    let keyed = |k: &str| clip.keyframes.as_ref().is_some_and(|m| m.get(k).is_some_and(|v| !v.is_empty()));
+    let keep = |k: &str, v: Option<f64>| if keyed(k) { v } else { None };
+    ClipColor {
+        brightness: keep("brightness", c.brightness),
+        contrast: keep("contrast", c.contrast),
+        saturation: keep("saturation", c.saturation),
+        exposure: keep("exposure", c.exposure),
+        temperature: keep("temperature", c.temperature),
+        tint: keep("tint", c.tint),
+        ..c.clone()
+    }
+}
+
+/// The compositor's chain for a plan. `hdr_source`: the layer is a PQ or HLG source tone mapped
+/// to SDR (its static primaries run before the tone map). LUTs are converted once per model LUT
+/// by `luts`.
+pub fn build_chain(clip: &Clip, p: &ColourPlan, hdr_source: bool, luts: &mut LutCache) -> Result<ColourChain, String> {
+    let input = p.input.as_ref().map(|l| luts.get(l)).transpose()?;
+    if p.bypassed() {
+        // The grade and the look are off; the input LUT still applies, then the clamp.
+        return Ok(ColourChain { clamp: input.is_some(), input, ..Default::default() });
+    }
+    let side = |c: &ClipColor| if hdr_source { without_static_primaries(clip, c) } else { c.clone() };
+    let a = side(&p.a);
+    let look = match (&a.lut, a.lut_intensity) {
+        (Some(l), i) => {
+            let i = i.unwrap_or(100.0);
+            if !(0.0..=100.0).contains(&i) {
+                return Err("Invalid LUT intensity".into());
+            }
+            (i > 0.0).then(|| luts.get(l).map(|l| (l, (i / 100.0) as f32))).transpose()?
+        }
+        _ => None,
+    };
+    let hdr = if hdr_source { hdr_primaries(clip, &p.a) } else { None };
+    let chain = ColourChain {
+        hdr,
+        input,
+        grade: grade_tables(&a),
+        next: p.b.as_ref().map(|(b, _)| grade_tables(&side(b))),
+        look,
+        clamp: true,
+    };
+    Ok(chain)
+}
+
+/// Model LUTs converted for the compositor, by identity of the model's shared LUT (the `Arc` is
+/// kept so its address is not reused while cached).
+#[derive(Default)]
+pub struct LutCache {
+    entries: HashMap<usize, (Arc<ModelLut>, Arc<rc::Lut>)>,
+}
+
+impl LutCache {
+    pub fn get(&mut self, l: &Arc<ModelLut>) -> Result<Arc<rc::Lut>, String> {
+        let key = Arc::as_ptr(l) as usize;
+        if let Some((_, r)) = self.entries.get(&key) {
+            return Ok(r.clone());
+        }
+        let r = render_lut(l);
+        if !r.valid() {
+            return Err("Invalid LUT".into());
+        }
+        if r.data.iter().any(|v| !(-4.0..=4.0).contains(v)) {
+            return Err("Invalid 3D LUT sample".into());
+        }
+        let r = Arc::new(r);
+        if self.entries.len() >= 32 {
+            self.entries.clear();
+        }
+        self.entries.insert(key, (l.clone(), r.clone()));
+        Ok(r)
+    }
+}
+
+/// Chains by what shapes them, so a grade's tables are built once.
+#[derive(Default)]
+pub struct ChainCache {
+    chains: HashMap<String, Arc<ColourChain>>,
+    pub luts: LutCache,
+}
+
+impl ChainCache {
+    /// The chain of a layer (built on first use).
+    pub fn chain(&mut self, clip: &Clip, p: &ColourPlan, hdr_source: bool) -> Result<Arc<ColourChain>, String> {
+        let key = signature(clip, p, hdr_source);
+        if let Some(c) = self.chains.get(&key) {
+            return Ok(c.clone());
+        }
+        let c = Arc::new(build_chain(clip, p, hdr_source, &mut self.luts)?);
+        if self.chains.len() >= 256 {
+            self.chains.clear();
+        }
+        self.chains.insert(key, c.clone());
+        Ok(c)
+    }
+
+    pub fn clear(&mut self) {
+        self.chains.clear();
+        self.luts = LutCache::default();
+    }
+
+    /// An HDR source's chain in an HDR master (`render_movie._hdr_grade` keeping HDR): its
+    /// static primaries in linear light and its LUT with the headroom kept; nothing else (the
+    /// rest is refused by [`hdr_master_check`]).
+    pub fn hdr_master_chain(&mut self, clip: &Clip, p: &ColourPlan) -> Result<Option<Arc<ColourChain>>, String> {
+        if p.bypassed() {
+            return Ok(None);
+        }
+        let key = format!("hdr-master#{}", signature(clip, p, true));
+        if let Some(c) = self.chains.get(&key) {
+            return Ok(Some(c.clone()));
+        }
+        let look = match (&p.a.lut, p.a.lut_intensity) {
+            (Some(l), i) => {
+                let i = i.unwrap_or(100.0);
+                (i > 0.0).then(|| self.luts.get(l).map(|l| (l, (i / 100.0) as f32))).transpose()?
+            }
+            _ => None,
+        };
+        let chain = ColourChain { hdr: hdr_primaries(clip, &p.a), look, clamp: false, ..Default::default() };
+        if chain.is_identity() {
+            return Ok(None);
+        }
+        let c = Arc::new(chain);
+        if self.chains.len() >= 256 {
+            self.chains.clear();
+        }
+        self.chains.insert(key, c.clone());
+        Ok(Some(c))
+    }
+}
+
+/// What shapes a chain: the control values (LUTs by identity, not content) and the HDR rule.
+fn signature(clip: &Clip, p: &ColourPlan, hdr: bool) -> String {
+    let strip = |c: &ClipColor| {
+        let lut = c.lut.as_ref().map_or(0, |l| Arc::as_ptr(l) as usize);
+        let c = ClipColor { lut: None, extra: Default::default(), ..c.clone() };
+        format!("{}|{lut}", serde_json::to_string(&c).unwrap_or_default())
+    };
+    let keyed: Vec<&str> = if hdr {
+        ANIMATED
+            .iter()
+            .map(|a| a.0)
+            .filter(|k| clip.keyframes.as_ref().is_some_and(|m| m.get(*k).is_some_and(|v| !v.is_empty())))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    format!(
+        "{}#{}#{}#{hdr}#{keyed:?}",
+        strip(&p.a),
+        p.b.as_ref().map(|(b, _)| strip(b)).unwrap_or_default(),
+        p.input.as_ref().map_or(0, |l| Arc::as_ptr(l) as usize)
+    )
+}

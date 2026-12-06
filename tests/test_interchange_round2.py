@@ -14,9 +14,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from interchange import api, media, project as project_module, xmeml, xmlsafe  # noqa: E402
+from interchange import project as project_module, xmlsafe  # noqa: E402
 from interchange.budget import Budget, BudgetExceeded  # noqa: E402
-from interchange.cut import build_cut  # noqa: E402
+# The implementation under test (the reference package, or the native port: tests/interchange_renderer.py).
+import interchange_renderer as impl  # noqa: E402
 from interchange_fixtures import DF, RATE, at, make_media, synthetic_project  # noqa: E402
 
 SEQUENCE = '<rate><timebase>25</timebase><ntsc>FALSE</ntsc></rate>'
@@ -59,7 +60,7 @@ class LinkedSound(unittest.TestCase):
     def test_linked_sound_on_an_audio_track_stays_a_sound_clip(self):
         picture = clipitem('v', 0, 100, links=('v', 'a'), definition=file_element())
         sound = clipitem('a', 0, 100, links=('v', 'a'), filters=levels(0.4, [(0, 0), (12, 0.4)]), channel=1)
-        result = xmeml.read(document(track(picture), track(sound, 'A2')))
+        result = impl.read('xmeml', document(track(picture), track(sound, 'A2')))
         kinds = sorted(c['type'] for c in result['clips'])
         self.assertEqual(kinds, ['audio', 'video'], 'the linked sound is not folded into the picture')
         audio = next(c for c in result['clips'] if c['type'] == 'audio')
@@ -73,7 +74,7 @@ class LinkedSound(unittest.TestCase):
         picture = clipitem('v', 0, 100, links=('v', 'l', 'r'), definition=file_element())
         left = clipitem('l', 0, 100, links=('v', 'l', 'r'), filters=levels(0.5), channel=1)
         right = clipitem('r', 0, 100, links=('v', 'l', 'r'), filters=levels(0.5), channel=2)
-        result = xmeml.read(document(track(picture, 'V1'), track(left, 'A1') + track(right, 'A1')))
+        result = impl.read('xmeml', document(track(picture, 'V1'), track(left, 'A1') + track(right, 'A1')))
         audio = [c for c in result['clips'] if c['type'] == 'audio']
         self.assertEqual(len(audio), 1, 'two channels of one stereo clip are one Splice clip')
         self.assertEqual(audio[0]['volume'], 50)
@@ -82,7 +83,7 @@ class LinkedSound(unittest.TestCase):
         picture = clipitem('v', 0, 100, links=('v', 'l', 'r'), definition=file_element())
         left = clipitem('l', 0, 100, links=('v', 'l', 'r'), filters=levels(0.7), channel=1)
         right = clipitem('r', 0, 100, links=('v', 'l', 'r'), filters=levels(0.7), channel=2)
-        result = xmeml.read(document(track(picture, 'V1'), track(left, 'V1 sound') + track(right, 'V1 sound')))
+        result = impl.read('xmeml', document(track(picture, 'V1'), track(left, 'V1 sound') + track(right, 'V1 sound')))
         self.assertEqual([c['type'] for c in result['clips']], ['video'])
         self.assertTrue(result['clips'][0]['embeddedAudio'])
         self.assertEqual(result['clips'][0]['volume'], 70, 'nothing is lost: the level moves to the picture clip')
@@ -93,7 +94,7 @@ class LinkedSound(unittest.TestCase):
                  '<value>TRUE</value></parameter></effect></filter>')
         picture = clipitem('v', 0, 100, filters=remap, definition=file_element())
         sound = clipitem('a', 0, 100, links=('a',), filters=remap + levels(1), channel=1)
-        result = xmeml.read(document(track(picture, 'V1'), track(sound, 'V1 sound')))
+        result = impl.read('xmeml', document(track(picture, 'V1'), track(sound, 'V1 sound')))
         self.assertEqual([(c['type'], c.get('reverse'), c.get('embeddedAudio')) for c in result['clips']],
                          [('video', True, True)])
 
@@ -109,13 +110,13 @@ class Media(unittest.TestCase):
         cls.temp.cleanup()
 
     def export(self, project, **options):
-        return xmeml.write(build_cut(project, options))
+        return impl.write('xmeml', project, options)
 
     def root(self, project, **options):
         return xmlsafe.parse(self.export(project, **options).encode())
 
     def report(self, project, **options):
-        return api.export_timeline(project, dict(options, formats=['xmeml'], package=False))['report']
+        return impl.export_timeline(project, dict(options, formats=['xmeml'], package=False))['report']
 
 
 class LinkIndices(Media):
@@ -151,9 +152,9 @@ class Bounds(unittest.TestCase):
     def test_inf_in_start_is_a_value_error(self):
         data = document(track(clipitem('v', 0, 100, definition=file_element()))).replace(b'<start>0</start>', b'<start>inf</start>')
         with self.assertRaisesRegex(ValueError, 'not a number'):
-            xmeml.read(data)
+            impl.read('xmeml', data)
         with self.assertRaises(ValueError):
-            api.handle('import', {'filename': 'x.xml', 'text': data.decode()})
+            impl.handle('import', {'filename': 'x.xml', 'text': data.decode()})
 
     def test_enormous_clips_are_skipped_in_every_importer(self):
         rate = Fraction(25)
@@ -161,7 +162,7 @@ class Bounds(unittest.TestCase):
         clips = [{'kind': 'video', 'media': 'k', 'name': 'huge', 'start': 4e13, 'duration': 10, 'in': 0, 'track': 1},
                  {'kind': 'video', 'media': 'k', 'name': 'deep', 'start': 0, 'duration': 10, 'in': 4e13, 'track': 1},
                  {'kind': 'video', 'media': 'k', 'name': 'fine', 'start': 20, 'duration': 10, 'in': 0, 'track': 1}]
-        result = project_module.build_project('T', rate, 1920, 1080, records, clips, [], [])
+        result = impl.build_project('T', rate, 1920, 1080, records, clips, [], [])
         self.assertEqual([c['start'] for c in result['clips']], [20])
         self.assertTrue(any('huge' in w and '24 hours' in w for w in result['compatibilityWarnings']))
         self.assertTrue(any('deep' in w for w in result['compatibilityWarnings']))
@@ -180,7 +181,7 @@ class ReverseAndLevels(Media):
         # a 29.97 source in a 23.976 sequence: the clipitem <duration> is a rounded count of sequence frames
         clip = {'id': 'r', 'mediaId': 'drop', 'type': 'video', 'track': 1, 'start': at(10), 'duration': at(37) - at(10),
                 'in': float(Fraction(41) / DF), 'reverse': True, 'speed': .75, 'volume': 100}
-        back = xmeml.read(self.export(self.project(clip)).encode())['clips'][0]
+        back = impl.read('xmeml', self.export(self.project(clip)).encode())['clips'][0]
         self.assertTrue(back['reverse'])
         self.assertEqual(round(Fraction(repr(back['in'])) * DF), 41)
 
@@ -195,7 +196,7 @@ class ReverseAndLevels(Media):
             p['clips'] = [{'id': 'r', 'mediaId': 'long', 'type': 'video', 'track': 1, 'start': at(10), 'duration': at(34) - at(10),
                            'in': at(825), 'reverse': True, 'speed': speed, 'volume': 100}]
             with self.subTest(speed=speed):
-                back = xmeml.read(self.export(p).encode())['clips'][0]
+                back = impl.read('xmeml', self.export(p).encode())['clips'][0]
                 self.assertEqual(round(Fraction(repr(back['in'])) * RATE), 825)
 
     def test_reversed_clip_with_a_dissolve_at_its_head(self):
@@ -205,7 +206,7 @@ class ReverseAndLevels(Media):
             {'id': 'b', 'mediaId': 'camera_b', 'type': 'video', 'track': 1, 'start': at(48), 'duration': at(96) - at(48),
              'in': at(30), 'reverse': True, 'volume': 100, 'transition': 'dissolve', 'transitionDuration': at(12),
              'transitionBefore': at(6)}]
-        clips = sorted(xmeml.read(self.export(p).encode())['clips'], key=lambda c: c['start'])
+        clips = sorted(impl.read('xmeml', self.export(p).encode())['clips'], key=lambda c: c['start'])
         self.assertEqual([round(Fraction(repr(c['in'])) * RATE) for c in clips], [10, 30])
         self.assertEqual([round(Fraction(repr(c['start'])) * RATE) for c in clips], [0, 48])
         self.assertEqual(round(Fraction(repr(clips[1]['transitionBefore'])) * RATE), 6)
@@ -218,7 +219,7 @@ class ReverseAndLevels(Media):
         level = root.find(".//clipitem/filter/effect[effectid='audiolevels']/parameter")
         self.assertEqual([(k.findtext('when'), k.findtext('value')) for k in level.iterfind('keyframe')],
                          [('0', '0.7'), ('24', '0.7'), ('48', '0.35'), ('120', '0.35')])
-        back = xmeml.read(self.export(p).encode())['clips'][0]
+        back = impl.read('xmeml', self.export(p).encode())['clips'][0]
         keys = [(round(Fraction(repr(k['time'])) * RATE), k['value']) for k in back['keyframes']['volume']]
         self.assertEqual(keys, [(0, 70), (24, 70), (48, 35), (120, 35)])
 
@@ -227,32 +228,32 @@ class PathMapping(unittest.TestCase):
     """C: the most specific rule wins; names Windows cannot hold are reported."""
 
     def rules(self, *pairs):
-        return media.path_rules([{'from': a, 'to': b} for a, b in pairs])
+        return impl.path_rules([{'from': a, 'to': b} for a, b in pairs])
 
     def test_longest_prefix_wins_in_any_order(self):
         for order in ((('/mnt', 'Y:\\'), ('/mnt/media', 'X:\\M')), (('/mnt/media', 'X:\\M'), ('/mnt', 'Y:\\'))):
-            path, _rule = media.map_path('/mnt/media/day1/a.mov', self.rules(*order))
+            path, _rule = impl.map_path('/mnt/media/day1/a.mov', self.rules(*order))
             self.assertEqual(path, 'X:\\M\\day1\\a.mov')
-        self.assertEqual(media.map_path('/mnt/other/a.mov', self.rules(('/mnt', 'Y:\\'), ('/mnt/media', 'X:\\M')))[0],
+        self.assertEqual(impl.map_path('/mnt/other/a.mov', self.rules(('/mnt', 'Y:\\'), ('/mnt/media', 'X:\\M')))[0],
                          'Y:\\other\\a.mov')
 
     def test_whole_components_only(self):
         rules = self.rules(('/mnt/media', 'X:\\M'))
-        self.assertEqual(media.map_path('/mnt/media2/a.mov', rules), ('/mnt/media2/a.mov', None))
-        self.assertEqual(media.map_path('/mnt/media/a.mov', rules), ('X:\\M\\a.mov', 0))
+        self.assertEqual(impl.map_path('/mnt/media2/a.mov', rules), ('/mnt/media2/a.mov', None))
+        self.assertEqual(impl.map_path('/mnt/media/a.mov', rules), ('X:\\M\\a.mov', 0))
 
     def test_windows_prefixes_ignore_case_and_slash(self):
         rules = self.rules(('X:\\Media', '/Volumes/RAID/Media'))
-        self.assertEqual(media.map_path('x:/MEDIA/Day1/a.mov', rules), ('/Volumes/RAID/Media/Day1/a.mov', 0))
-        self.assertEqual(media.map_path('/Volumes/MEDIA/a.mov', self.rules(('/Volumes/Media', 'X:\\M')))[1], None,
+        self.assertEqual(impl.map_path('x:/MEDIA/Day1/a.mov', rules), ('/Volumes/RAID/Media/Day1/a.mov', 0))
+        self.assertEqual(impl.map_path('/Volumes/MEDIA/a.mov', self.rules(('/Volumes/Media', 'X:\\M')))[1], None,
                          'POSIX paths compare case-sensitively')
 
     def test_names_windows_refuses_are_reported(self):
         rule = ('/mnt/media', 'X:\\M')
-        self.assertIn(':', media.invalid_on_target('/mnt/media/take:1?.mov', rule))
-        self.assertIsNone(media.invalid_on_target('/mnt/media/take 1.mov', rule))
-        self.assertIsNone(media.invalid_on_target('/mnt/media/take:1.mov', ('/mnt/media', '/Volumes/M')))
-        self.assertIsNone(media.invalid_on_target('/mnt:x/media/a.mov', ('/mnt:x/media', 'X:\\M')),
+        self.assertIn(':', impl.invalid_on_target('/mnt/media/take:1?.mov', rule))
+        self.assertIsNone(impl.invalid_on_target('/mnt/media/take 1.mov', rule))
+        self.assertIsNone(impl.invalid_on_target('/mnt/media/take:1.mov', ('/mnt/media', '/Volumes/M')))
+        self.assertIsNone(impl.invalid_on_target('/mnt:x/media/a.mov', ('/mnt:x/media', 'X:\\M')),
                           'only the part carried over is checked')
 
 
@@ -274,6 +275,7 @@ class LinkBudget(unittest.TestCase):
     """B1 and B2: what an import links is listed, and path checks share one deadline."""
 
     def setUp(self):
+        impl.native_skip('project.link_local_media / build_project / _playable and the reference Budget')
         self.temp = tempfile.TemporaryDirectory(prefix='splice-r2-link-')
         self.root = Path(self.temp.name)
 
@@ -376,7 +378,7 @@ class BasicMotion(Media):
     def test_media_smaller_than_the_sequence(self):
         p = self.one(960, 540, transform={'x': 10, 'y': -5, 'scale': 80, 'rotation': 0})
         self.assertEqual(self.motion(self.root(p)), ('160', '0.2', '-0.1'))
-        back = xmeml.read(self.export(p).encode())['clips'][0]['transform']
+        back = impl.read('xmeml', self.export(p).encode())['clips'][0]['transform']
         self.assertEqual((back['scale'], back['x'], back['y']), (80, 10, -5))
 
     def test_fitted_media_without_a_transform_still_fills_the_frame(self):
@@ -390,7 +392,7 @@ class BasicMotion(Media):
         p = self.one(3840, 2160, transform={'x': -25, 'y': 20, 'scale': 150, 'rotation': 0})
         # 25 % left = -480 px of 3840; 20 % down = 216 px of 2160
         self.assertEqual(self.motion(self.root(p)), ('75', '-0.125', '0.1'))
-        back = xmeml.read(self.export(p).encode())['clips'][0]['transform']
+        back = impl.read('xmeml', self.export(p).encode())['clips'][0]['transform']
         self.assertEqual((back['scale'], back['x'], back['y']), (150, -25, 20))
 
     def test_named_non_square_pixels(self):
@@ -415,7 +417,7 @@ class BasicMotion(Media):
 
     def reader(self, filters, width=960, height=540, extra=''):
         item = clipitem('v', 0, 100, filters=filters, definition=file_element(width=width, height=height, extra=extra))
-        result = xmeml.read(document(track(item)))
+        result = impl.read('xmeml', document(track(item)))
         return result['clips'][0].get('transform'), result['compatibilityWarnings']
 
     def test_reader_inverts_the_rule(self):
@@ -470,7 +472,7 @@ class PremiereGraphics(unittest.TestCase):
         definition = (f'<file id="g"><name>Graphic</name><mediaSource>GraphicAndType</mediaSource>{SEQUENCE}'
                       f'<media><video/></media></file>')
         item = clipitem('t', 10, 60, filters=effect, definition=definition)
-        return xmeml.read(document(track(item, 'V4')))
+        return impl.read('xmeml', document(track(item, 'V4')))
 
     def test_text_is_read(self):
         result = self.graphic(source_text('Hello, Night 3'))

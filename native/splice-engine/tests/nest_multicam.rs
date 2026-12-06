@@ -232,8 +232,10 @@ fn nests_refuse_a_fifth_level_and_themselves_and_report_what_inside_cannot_draw(
     let red = flat(&dir, "red.mov", "0xff0000", 64, 32);
     let leaf = json!({"name": "leaf", "width": 64, "height": 32, "fps": 25, "media": [media("r", &red, 8.0)],
         "clips": [{"id": "x", "mediaId": "r", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0,
-                   "color": {"brightness": 120}}]});
-    // Four levels are drawn; the leaf's colour controls are reported on the top clip, naming where it is.
+                   "color": {"brightness": 120},
+                   "effects": {"masks": [{"shape": "ellipse", "x": 50, "y": 50, "width": 400, "height": 400}]}}]});
+    // Four levels are drawn; the leaf's mask (not drawn yet) is reported on the top clip, naming
+    // where it is. Its colour controls are drawn (phase 3a), so they are not reported.
     let mut seq = leaf;
     for level in 0..4 {
         seq = json!({"name": format!("L{level}"), "width": 64, "height": 32, "fps": 25,
@@ -246,14 +248,15 @@ fn nests_refuse_a_fifth_level_and_themselves_and_report_what_inside_cannot_draw(
     let lut = plan
         .notices
         .iter()
-        .find(|n| matches!(&n.kind, NoticeKind::NotRenderedYet(w) if w.starts_with("colour controls")))
+        .find(|n| matches!(&n.kind, NoticeKind::NotRenderedYet(w) if w.starts_with("masks")))
         .expect("notice");
+    assert!(!plan.notices.iter().any(|n| n.to_string().contains("colour")), "{:?}", plan.notices);
     assert_eq!(lut.clip.as_deref(), Some("c3"));
     assert!(lut.to_string().contains("in nested sequence \"m3\""), "{lut}");
     let mut e = Engine::new(&gpu, EngineOptions::default());
     let (w, _, px, report) = render(&mut e, &gpu, &four, 0);
     assert!(pixel(&px, w, 32, 16)[0] > 0.98);
-    assert!(report.notices.iter().any(|n| n.to_string().contains("colour controls")));
+    assert!(report.notices.iter().any(|n| n.to_string().contains("masks")));
     // A fifth level, made in code (the model refuses it when a project is opened).
     let mut five = four.clone();
     let wrapper = splice_model::migrate::open_any(&json!({"name": "top", "width": 64, "height": 32, "fps": 25,

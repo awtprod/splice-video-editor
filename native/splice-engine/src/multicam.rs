@@ -137,6 +137,10 @@ impl Engine {
                         gain: 1.0,
                         crop: None,
                         wipe: None,
+                        // The viewer shows each angle's source; the multicam clip's grade is the
+                        // program's (its angle clips carry it, see `plan`).
+                        colour: None,
+                        mode: splice_render::BlendMode::Normal,
                     };
                     let before = frame_report.sources.len();
                     let p = self.picture_for(gpu, seq, &frame_plan, &layer, &mut frame_report)?;

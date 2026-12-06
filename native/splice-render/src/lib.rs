@@ -13,6 +13,7 @@
 //! two- and four-channel forms), converted in 32-bit float, and stored as `Rgba16Float`.
 
 pub mod canvas;
+pub mod colour;
 pub mod composite;
 mod convert;
 /// Zero-copy DMA-BUF import (Linux, Vulkan). Behind the off-by-default `zero-copy` feature:
@@ -21,15 +22,20 @@ mod convert;
 pub mod dmabuf;
 mod gpu;
 mod present;
+pub mod scopes;
 pub mod text;
 mod timer;
 pub mod upload;
 
 pub use canvas::{Canvas, Encoding, PendingPlanes, PlaneFormat, Planes};
-pub use composite::{Affine, Blend, BlendSpace, ComposeSettings, Compositor, EdgeMask, Layer, OutputMode, Rect};
+pub use colour::{BlendMode, ColourChain, GradeTables, HdrPrimaries, LayerColour, Lut, LutKind, ToneMap};
+pub use composite::{
+    Affine, Blend, BlendSpace, ComposeSettings, Compositor, EdgeMask, Layer, OutputMode, Rect, SignalCurve,
+};
 pub use convert::{ConvertSettings, ConvertTimings, Converter, Linearize, MAX_PIXELS, Output, read_texture};
 pub use gpu::{AdapterSummary, Gpu, GpuOptions};
 pub use present::{PresentStats, Presenter};
+pub use scopes::{ScopeData, ScopeSettings, Scopes};
 pub use timer::GpuTimer;
 pub use upload::{GpuFrame, UploadCounters, UploadTimings, Uploader};
 
