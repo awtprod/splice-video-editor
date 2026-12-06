@@ -88,7 +88,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let t = textureLoad(src, vec2<i32>(i32(x), i32(y)), 0);
     var rgb = t.rgb;
     if (p.a.w == 0u) { rgb = vec3<f32>(bt709_oetf(rgb.r), bt709_oetf(rgb.g), bt709_oetf(rgb.b)); }
-    if (p.a.w == 2u) { rgb = sign(rgb) * pow(abs(rgb), vec3<f32>(1.0 / 2.4)); }
+    // Signal and display-referred signal already hold the R'G'B' signal: counted as they are.
     let columns = p.a.x;
     let levels = p.a.y;
     let cells = p.a.z;

@@ -134,40 +134,29 @@ pub fn choose_program(
 
 /// The (transfer, primaries, matrix, fully tagged) of each video source that draws in timeline
 /// frames `[first, stop)` (stills and generators excluded, as the reference collects them).
+///
+/// A clip counts only where the picture planner draws it inside the range: its own frames, and
+/// the lead or tail frames of a dissolve or wipe only where [`plan::plan_frame`] shows it there
+/// (a clip after a cut or a dip to black contributes nothing before its start).
 pub fn range_profiles(
     engine: &mut Engine,
     seq: &Project,
     first: i64,
     stop: i64,
 ) -> Result<Vec<(splice_media::Transfer, splice_media::Primaries, splice_media::Matrix, bool)>> {
-    use splice_model::schema::ClipKind;
+    use splice_model::schema::{ClipKind, Transition};
     let rate = seq.frame_rate;
-    let (from, to) = (rate.frames(first), rate.frames(stop));
+    let mut plans: std::collections::HashMap<i64, plan::FramePlan> = std::collections::HashMap::new();
+    let mut drawn_at = |frame: i64, id: &splice_model::ClipId| -> Result<bool> {
+        if let std::collections::hash_map::Entry::Vacant(e) = plans.entry(frame) {
+            e.insert(plan::plan_frame(seq, frame, Strictness::Monitor)?);
+        }
+        Ok(plans[&frame].layers().any(|l| &l.clip == id && matches!(l.content, plan::Content::Video { .. })))
+    };
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for clip in seq.clips.iter() {
         if clip.kind != ClipKind::Video || seq.track_hidden(&clip.kind, clip.track) || !clip.is_enabled() {
-            continue;
-        }
-        let before = clip.transition_before.unwrap_or(Time::ZERO).max(Time::ZERO);
-        // A clip before a dissolve or wipe plays on past its end for the transition's tail.
-        let tail = seq
-            .clips
-            .iter()
-            .filter(|n| {
-                n.track == clip.track && n.id != clip.id && rate.frame_round(n.start) == rate.frame_round(clip.end())
-            })
-            .filter(|n| {
-                use splice_model::schema::Transition;
-                matches!(n.transition_kind(), Transition::Dissolve | Transition::Wipe | Transition::Native)
-            })
-            .map(|n| {
-                let before = n.transition_before.unwrap_or(Time::ZERO).max(Time::ZERO);
-                (n.transition_duration.unwrap_or(plan::DEFAULT_TRANSITION) - before).max(Time::ZERO)
-            })
-            .max()
-            .unwrap_or(Time::ZERO);
-        if !(clip.start - before < to && clip.end() + tail > from) {
             continue;
         }
         let Some(m) = clip.media_id.as_deref().and_then(|id| seq.media_by_id(id)) else { continue };
@@ -178,6 +167,42 @@ pub fn range_profiles(
             || root.multicam.is_some()
             || root.adjustment == Some(true)
         {
+            continue;
+        }
+        // Its own frames.
+        let (own_a, own_b) = (rate.frame_ceil(clip.start), rate.frame_ceil(clip.end()));
+        let mut contributes = own_a.max(first) < own_b.min(stop);
+        if !contributes {
+            // A dissolve's or wipe's lead before its start, and its tail past its end for the
+            // next clip's transition: asked of the planner, frame by frame (a few frames).
+            let lead = match clip.transition_kind() {
+                Transition::Dissolve | Transition::Wipe | Transition::Native => {
+                    clip.transition_before.unwrap_or(Time::ZERO).max(Time::ZERO)
+                }
+                _ => Time::ZERO,
+            };
+            let tail = seq
+                .clips
+                .iter()
+                .filter(|n| {
+                    n.track == clip.track
+                        && n.id != clip.id
+                        && rate.frame_round(n.start) == rate.frame_round(clip.end())
+                })
+                .filter(|n| matches!(n.transition_kind(), Transition::Dissolve | Transition::Wipe | Transition::Native))
+                .map(|n| n.transition_duration.unwrap_or(plan::DEFAULT_TRANSITION))
+                .max()
+                .unwrap_or(Time::ZERO);
+            let candidates = (rate.frame_floor(clip.start - lead).max(first)..own_a.min(stop))
+                .chain(own_b.max(first)..(rate.frame_ceil(clip.end() + tail) + 1).min(stop));
+            for f in candidates {
+                if drawn_at(f, &clip.id)? {
+                    contributes = true;
+                    break;
+                }
+            }
+        }
+        if !contributes {
             continue;
         }
         let Some(path) = engine.resolve(root) else { continue };

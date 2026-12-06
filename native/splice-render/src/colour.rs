@@ -851,17 +851,21 @@ impl ColourCache {
     }
 
     /// A LUT's buffer key (0: none), uploading it when not cached.
-    fn lut_buffer(&mut self, gpu: &Gpu, l: Option<&Arc<Lut>>, now: u64) -> u64 {
-        let Some(l) = l else { return 0 };
+    /// Its shape is checked once, when it is uploaded (not on every frame).
+    fn lut_buffer(&mut self, gpu: &Gpu, l: Option<&Arc<Lut>>, now: u64) -> Result<u64> {
+        let Some(l) = l else { return Ok(0) };
         let f = self.lut_fingerprint(l);
         match self.luts.get_mut(&f) {
             Some(e) => e.1 = now,
             None => {
+                if !l.valid() {
+                    return Err(crate::Error::Unsupported("a LUT of an invalid shape".into()));
+                }
                 let b = Self::upload(gpu, "lut", &l.data);
                 self.luts.insert(f, (b, now));
             }
         }
-        f
+        Ok(f)
     }
 
     /// The bind group of a chain (uploading what is not cached yet).
@@ -869,18 +873,8 @@ impl ColourCache {
         let id = self.chain_id(chain);
         self.clock += 1;
         let now = self.clock;
-        if let Some(l) = &chain.input
-            && !l.valid()
-        {
-            return Err(crate::Error::Unsupported("an input LUT of an invalid shape".into()));
-        }
-        if let Some((l, _)) = &chain.look
-            && !l.valid()
-        {
-            return Err(crate::Error::Unsupported("a LUT of an invalid shape".into()));
-        }
-        let input = self.lut_buffer(gpu, chain.input.as_ref(), now);
-        let look = self.lut_buffer(gpu, chain.look.as_ref().map(|(l, _)| l), now);
+        let input = self.lut_buffer(gpu, chain.input.as_ref(), now)?;
+        let look = self.lut_buffer(gpu, chain.look.as_ref().map(|(l, _)| l), now)?;
         match self.tables.get_mut(&id) {
             Some(e) => e.1 = now,
             None => {

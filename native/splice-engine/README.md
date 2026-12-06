@@ -107,9 +107,10 @@ in each layer's own draw on the GPU in f32, after the layer is resampled, the sa
 monitor and the export (`splice-render` `colour`).
 
 - **Working space**: Rec. 709 R'G'B', the signal the timeline blends on. Each layer is brought
-  into it from its own matrix, range, primaries and transfer; R'G'B' pictures (PNG, TIFF) of a
-  reference project are read as that signal, as the reference reads them
-  (`colorTransferOverride`, written by the import rule).
+  into it from its own matrix, range, primaries and transfer. A picture file (PNG, TIFF, JPEG)
+  whose transfer is not tagged is read as the reference reads pictures: its code values are the
+  signal (`Layer::graphic`); in an HDR master it is sRGB light. Tagged transfers and video are
+  read as tagged.
 - **The grade**, in the reference's order and with its own tables: input LUT (the media's
   `inputLut`, full strength) → brightness and contrast about the pivot (4,096-entry table) →
   saturation about Rec. 709 luma → exposure, temperature/tint, offset, lift, gamma, gain and the
@@ -137,7 +138,7 @@ monitor and the export (`splice-render` `colour`).
   curves, LUTs) in the SDR working space.
 - **HDR programs** (exports with `--color-space pq|hlg`, or `source` with one HDR source in a
   10-bit ProRes, DNxHR HQX/444 or HEVC): BT.2020, PQ or HLG; every layer brought in with 203
-  cd/m² as reference white (SDR as BT.1886 light; into HLG through BT.2100's inverse OOTF on
+  cd/m² as reference white (SDR video as BT.1886 light, pictures as sRGB light; into HLG through BT.2100's inverse OOTF on
   luminance, as the reference converts graphics), blended on the PQ or HLG signal; HLG sources
   pass into HLG untouched. An HDR source keeps its static primaries (linear light) and its LUT
   with the headroom kept; the reference's refusals apply (wheels, curves, input LUTs and grade

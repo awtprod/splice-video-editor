@@ -34,7 +34,10 @@ pub fn hdr_master_check(
 ) -> Result<(), String> {
     const SDR: &str = "Export this timeline as Rec. 709.";
     if l.content == crate::plan::Content::Adjustment {
-        if l.colour.is_some() {
+        // A bypassed adjustment without an input LUT draws nothing: the reference exports the
+        // picture below it (`_adjustment_layer` returns before its HDR refusal).
+        let active = l.colour.as_ref().is_some_and(|c| !(c.bypassed() && c.input.is_none()));
+        if active {
             return Err(format!("Adjustment clips are graded in Rec. 709 SDR. {SDR}"));
         }
         return Ok(());
@@ -653,6 +656,9 @@ impl ChainCache {
             return Ok(None);
         }
         let c = Arc::new(chain);
+        if self.chains.len() >= 256 {
+            self.chains.clear();
+        }
         self.chains.insert(key, c.clone());
         Ok(Some(c))
     }

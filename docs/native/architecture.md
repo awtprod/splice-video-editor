@@ -85,7 +85,7 @@ Recorded so that a test that differs from the reference app is read as intended,
 - **Reference app:** every untagged source is BT.601 unless `media.colorMatrix` overrides it (`color_grade.py:316` `source_matrix`, `color-grade.js:322`), whatever its size. It also maps sources tagged SMPTE 240M or FCC to BT.601; the native engine uses those matrices' own H.273 coefficients (240M: Kr 0.212, Kb 0.087; FCC: Kr 0.30, Kb 0.11).
 - **Size of the difference:** up to 232 10-bit codes on saturated patches of untagged HD material (validation of PR #32).
 - **Mechanism:** `VideoOptions::color` (`ColorOverride`) overrides matrix, range, primaries and transfer per source, replacing tag and guess alike (`ColorInfo::overridden` records it).
-- **Importing a reference-app project must keep its look:** R'G'B' sources (PNG, TIFF) are read as the Rec. 709 signal (`colorTransferOverride: "bt709"`, phase 3a); for every source with no matrix tag and no `media.colorMatrix`, set the override to `Matrix::Bt601`; for every source with a `media.colorMatrix`, set that matrix; for sources tagged 240M or FCC, set `Matrix::Bt601`. New projects use the engine's defaults. Done (2026-12-06) in `splice_engine::reference::apply_reference_colour_rule`, which `splice convert` and every `splice` command opening a reference project run: an untagged Y'CbCr source without `colorMatrix` gets `colorMatrix: "bt601"`, a 240M- or FCC-tagged one gets `colorMatrixOverride: "bt601"` (which replaces the tag); explicit settings and other tags are kept. On untagged 720p (Y'CbCr 110/90/180) the reference exports 192/81/31 opaque and 94/39/16 at half opacity, and so does the engine now (it gave 201/88/27 and 100/44/12 before).
+- **Importing a reference-app project must keep its look:** for every source with no matrix tag and no `media.colorMatrix`, set the override to `Matrix::Bt601`; for every source with a `media.colorMatrix`, set that matrix; for sources tagged 240M or FCC, set `Matrix::Bt601`. New projects use the engine's defaults. Done (2026-12-06) in `splice_engine::reference::apply_reference_colour_rule`, which `splice convert` and every `splice` command opening a reference project run: an untagged Y'CbCr source without `colorMatrix` gets `colorMatrix: "bt601"`, a 240M- or FCC-tagged one gets `colorMatrixOverride: "bt601"` (which replaces the tag); explicit settings and other tags are kept. On untagged 720p (Y'CbCr 110/90/180) the reference exports 192/81/31 opaque and 94/39/16 at half opacity, and so does the engine now (it gave 201/88/27 and 100/44/12 before).
 - **Tests:** `splice-media` `color::tests` (the height rule at 576/719/720/1080 lines, tags beat guesses, the override, 240M/FCC coefficients), `tests/robustness.rs` `untagged_colour_follows_the_height_rule_and_the_override` (decoded FFV1 at 720×576, 1280×536, 1280×720), `splice-render/tests/siting_and_limits.rs` (240M and FCC converted on the GPU with their coefficients).
 
 ### FFmpeg for releases: Splice's own minimal LGPL v2.1 build (decided 2026-11-29)
@@ -135,11 +135,12 @@ Each is intended; the conformance list names the reference tests they affect.
 | A clip whose only colour setting is its media's `colorMatrix` | routed through the grade, so clamped to 0..1 | not clamped (super-whites kept); the import rule writes `colorMatrix` for every untagged reference source, and clamping them all would change pictures the reference leaves alone |
 | HLG to linear light | zimg: the OOTF per channel (γ 1.2 at 1,000 cd/m²) | the same, so tone-mapped and HDR-master HLG match the reference to the code; BT.2100's luminance OOTF would desaturate (189, 125, 60 became 182, 129, 72) |
 | SDR material in HDR | zimg, display-referred: BT.1886 (γ 2.4), 203 cd/m² white; into HLG through the luminance inverse OOTF (graphics) | the same |
-| R'G'B' pictures (PNG, TIFF) | their code values are the Rec. 709 signal | a reference project's R'G'B' sources get `colorTransferOverride: "bt709"` on import (`apply_reference_colour_rule`) and match; in a native project an untagged SD R'G'B' picture is read as sRGB (the engine's guess: a 128 grey shows as 115) |
+| Picture files (PNG, TIFF, JPEG) | their code values are the Rec. 709 signal on an SDR programme; sRGB light (203 cd/m² white) in an HDR master (`_hdr_still_filter`) | the same for a picture whose file tags no transfer, in every project (a 128 grey stays 128; grey 64 in a PQ master is 10-bit luma 327 against the reference's 329); a tagged transfer is read as tagged, and video (tagged or not) is never read this way. Phase 3a's first round wrote a transfer override for every R'G'B' source of a reference project, which also rewrote tagged R'G'B' PQ video; that rule is gone |
 | Blend modes over a transparent backdrop | the monitor's `b + (mixed − b)·α` (not normalised by the result's alpha) | W3C compositing with premultiplied alpha; identical over an opaque backdrop, which is what the reference's tests use |
 | Blend modes with `BlendSpace::Linear` | – | the formulas on linear light (an option; signal blending is the default) |
 | `colorMatrix` on an SDR clip in an HDR master | refused | refused when the source tags its matrix (where the setting is the user's); not when the import rule wrote it for an untagged source |
-| H.264 / HEVC stand-in (`SPLICE_NATIVE_H264=prores_hq`) | an 8-bit H.264 export cannot carry HDR, so `source` gives Rec. 709 | the test adapter passes `--color-space rec709` for H.264 and 8-bit HEVC requests, so ProRes standing in makes the same choice |
+| H.264 / HEVC stand-in (`SPLICE_NATIVE_H264=prores_hq`) | H.264 never carries HDR; HEVC does at Main 10, its default profile | the test adapter decides the programme for the requested format and profile (`requested_hdr_capable`, from the reference's own codec table) before ProRes is substituted: `source` becomes `rec709` for a format that cannot carry HDR, and an explicit PQ or HLG request for one (which the reference refuses) is not run (`NotImplementedError`); `tests/test_renderer_under_test.py` |
+| Colour tags only in the container | FFmpeg 8.0 gives frames the container's tags | FFmpeg 8.1's ProRes decoder tags frames from the frame header only, so `splice-media` fills each tag a frame leaves unspecified from the stream (`colr` atom, codec parameters) |
 
 ### Sound: what `splice-audio` does differently from the reference (2026-12-06)
 
@@ -306,26 +307,40 @@ test wrote `"image"`, which the editor's validator refuses; `src: ""` for a gene
 
 The colour class (render tests whose point is a grade, LUT, HDR conversion, blend mode or
 adjustment layer, in the modules below): **37 tests, 18 pass natively** with independent
-expectations, **11 of them in parity mode** (each native render also matched against the reference export's mean difference per frame
-at most 2 codes). All 18 are in `native/ci/conformance-picture.txt` (CI on Linux and Windows,
-software GPUs); the list has 58 entries in all. Logs: the evidence folder, `native/colour/conf`.
+expectations (review round 1, 2026-12-06). 17 are in `native/ci/conformance-picture.txt` (CI on Linux and Windows,
+software GPUs), 9 of them in parity mode (each native render also matched against the reference export: mean difference per frame
+at most 2 codes); the list has 58 entries in all, with `test_renderer_under_test` (the adapter's
+own decisions, no render). The 18th, `test_sdr_program_in_hevc_main10_has_no_hdr10_metadata`,
+checks HEVC Main 10 output and is not in CI, where ProRes stands in for HEVC: it passes against
+the real VAAPI HEVC encoder on the UHD 630. Of the CI entries, five ask for H.264 and run as
+ProRes on CI (`test_untagged_and_rec601_sources`, `test_graded_over_ungraded_untagged_stack`,
+`test_hdr_animated_primaries_in_rec709_export`, `test_ordinary_tv_and_pc_ranges_and_internal_key_stripping`,
+`test_hdr_mp4_tone_maps_and_sets_rec709_signaling`): their native H.264 output is verified only
+on the UHD 630 with VAAPI, where all five pass without the stand-in. Logs: the evidence folder,
+`native/colour/conf` (`ci-list-gpl81.log`: the CI list with CI's FFmpeg; `vaapi.log`).
+
+**FFmpeg 8.1 and parity.** CI makes fixtures and runs the reference export with FFmpeg 8.1.3.
+There the reference fails two of these tests' own expectations: every blend mode except normal
+(`test_every_blend_mode_matches_the_shared_formula`: screen 148.9 for the formula's 176.5) and
+a half-transparent still in an HDR master (446 for 318.5). With FFmpeg 8.0.1 the reference
+passes both. Both run plain in CI (their expectations, the shared blend formula and BT.2408
+codes, do not depend on the reference) and pass in parity with FFmpeg 8.0.
 
 | Module | Colour tests | Pass | Not yet, and why |
 |---|---:|---:|---|
 | test_color_grade (render) | 6 | 6 | |
 | test_h264_color_conform | 3 | 2 | `test_sdr_composite_stays_untagged_until_the_delivery_conform` inspects the reference's filter graph |
 | test_effects, test_effects_regressions | 4 | 2 | `test_crop_masks_and_a_masked_adjustment_clip` needs masks (effects slice); `test_grade_and_effects_keep_sixteen_bits` writes TIFF |
-| test_effects_color_tags | 4 | 0 | each has TIFF or PNG deliveries (image sequences not built); one needs masks. Their ProRes and H.264 subcases pass |
+| test_effects_color_tags | 4 | 0 | each has TIFF or PNG deliveries (image sequences not built); one needs masks. Their ProRes and H.264 subcases pass, except the masked ProRes and ProRes 4444 subcases of `test_a_graded_clips_crop_and_mask_still_cut_the_picture` (masks) |
 | test_delivery | 6 | 5 | `test_hdr_master_title_matches_graphics_reference_white_and_red`: white and red titles land on the reference's codes, but its red-pixel count reads 4:2:2 chroma at glyph edges, where the native output filter and the title rasteriser differ (Phase 2 divergences); 0 pixels reach the threshold |
 | test_delivery_hdr_timecode (HDR) | 8 | 3 | HDR10 metadata and light-level measurement (`report['lightLevels']`, mastering display): 3; burn-ins 1; AV1 1 |
 | test_color_signaling | 5 | 0 | SDR program colour spaces (a BT.601, BT.2020 or P3 source exported in its own colour space) and image sequences are not built; the HDR tone-map test also writes DPX, PNG and EXR |
 | test_disabled_render | 1 | 0 | its grade now renders; it fails on the disabled clip's sound (audio slice) |
 
-Parity is not used for the three tests where ProRes stands in for H.264 or HEVC and the
-reference's lossy encode alone moves a 64×36 frame by 2.4–2.6 codes (`test_hdr_animated_primaries_in_rec709_export`,
-`test_sdr_program_in_hevc_main10_has_no_hdr10_metadata`, `test_hdr_mp4_tone_maps_and_sets_rec709_signaling`);
-`test_ordinary_tv_and_pc_ranges_and_internal_key_stripping`, `test_hlg_passthrough_is_tagged_hlg` and
-`test_hlg_output_refuses_material_it_would_have_to_convert` also passed in parity locally and are listed plain.
+Parity is not used where ProRes stands in for H.264 and the reference's lossy encode alone moves
+a 64×36 frame by 2.4–2.6 codes (`test_hdr_animated_primaries_in_rec709_export`,
+`test_hdr_mp4_tone_maps_and_sets_rec709_signaling`). `test_ordinary_tv_and_pc_ranges_and_internal_key_stripping`
+only checks that the picture is bright enough, a weak check of range scaling.
 `tests/test_lut.py` runs the reference's own filter builders, not a renderer; the native LUT
 maths is covered by `splice-render` unit tests, `tests/colour.rs` (3D and 1D LUTs, custom
 domains, partial intensity, against the CPU chain) and the parity tests above.

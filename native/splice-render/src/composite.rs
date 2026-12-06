@@ -222,6 +222,11 @@ pub struct Layer<'a> {
     pub colour: Option<LayerColour>,
     /// How the layer combines with what is below (in the blend space).
     pub mode: BlendMode,
+    /// A picture file whose transfer the file does not tag (PNG, TIFF, JPEG), read as the
+    /// reference and most editors read pictures: on an SDR timeline its code values are the
+    /// working signal; in an HDR program it is sRGB light with 203 cd/m² as white
+    /// (`render_movie._hdr_still_filter`). A tagged transfer is read as tagged.
+    pub graphic: bool,
 }
 
 impl<'a> Layer<'a> {
@@ -237,6 +242,7 @@ impl<'a> Layer<'a> {
             blend: Blend::Over,
             colour: None,
             mode: BlendMode::Normal,
+            graphic: false,
         }
     }
 }
@@ -347,13 +353,19 @@ pub(crate) struct ShaderKey {
     tone_map: bool,
     mode: BlendMode,
     signal: SignalCurve,
+    /// See [`Layer::graphic`].
+    graphic: bool,
 }
 
 impl ShaderKey {
     /// Takes the working-signal path (colour, tone map or a blend mode).
     fn working(&self) -> bool {
         self.output == OutputMode::Linear
-            && (self.colour || self.tone_map || self.mode != BlendMode::Normal || self.signal != SignalCurve::Sdr)
+            && (self.colour
+                || self.tone_map
+                || self.mode != BlendMode::Normal
+                || self.signal != SignalCurve::Sdr
+                || self.graphic)
     }
 
     fn of(layer: &Layer<'_>, settings: &ComposeSettings) -> Result<ShaderKey> {
@@ -432,6 +444,7 @@ impl ShaderKey {
                 && matches!(color.transfer, Transfer::Pq | Transfer::Hlg),
             mode: layer.mode,
             signal: settings.signal,
+            graphic: layer.graphic && !matches!(color.transfer, Transfer::Pq | Transfer::Hlg),
         })
     }
 }
@@ -1028,8 +1041,14 @@ fn working_body(s: &mut String, key: &ShaderKey) {
         *s = s.replace("HDR_IS_PQ", if key.transfer == Transfer::Pq { "true" } else { "false" });
         if hdr_source {
             s.push_str("    var lin = hdr_linear(rgb);\n");
-        } else {
+        } else if key.graphic || key.transfer == Transfer::Srgb {
+            // Pictures: sRGB light (zimg's reading of the reference's still graphics).
+            s.push_str("    var lin = vec3<f32>(sgn(rgb.r) * srgb_eotf(abs(rgb.r)), sgn(rgb.g) * srgb_eotf(abs(rgb.g)), sgn(rgb.b) * srgb_eotf(abs(rgb.b)));\n");
+        } else if matches!(key.transfer, Transfer::Bt709 | Transfer::Smpte240m) {
+            // SDR video: BT.1886 display light (zimg, display-referred).
             s.push_str("    var lin = sign(rgb) * pow(abs(rgb), vec3<f32>(2.4));\n");
+        } else {
+            s.push_str("    var lin = vec3<f32>(linearize(rgb.r), linearize(rgb.g), linearize(rgb.b));\n");
         }
         s.push_str("    lin = vec3<f32>(dot(l.prim[0].xyz, lin), dot(l.prim[1].xyz, lin), dot(l.prim[2].xyz, lin));\n");
         if key.colour {
@@ -1066,6 +1085,9 @@ fn working_body(s: &mut String, key: &ShaderKey) {
 "#;
         *s = s.replace("HDR_IS_PQ", pq);
         s.push_str(body);
+    } else if key.graphic {
+        // An untagged picture on an SDR timeline: its code values are the signal.
+        s.push_str("    var w = rgb;\n");
     } else {
         s.push_str("    var lin = vec3<f32>(linearize(rgb.r), linearize(rgb.g), linearize(rgb.b));\n");
         if key.transfer == Transfer::Hlg && key.display {

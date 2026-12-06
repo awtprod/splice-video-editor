@@ -69,8 +69,10 @@ test_delivery_hdr_timecode.Timecode.test_timecode_track_can_be_left_out
 # Colour (phase 3a): the grade and its keyframes, LUTs (input and look), adjustment layers, blend
 # modes, HDR tone mapping, HDR masters (PQ and HLG, SDR conformed to PQ) and their refusals. The
 # reasons the others in these modules do not pass yet are in docs/native/architecture.md
-# ("Phase 3a conformance"). Parity where both renderers write the same codec; not where the test
-# asks for H.264 or HEVC and ProRes stands in (the reference then encodes H.264 or HEVC).
+# ("Phase 3a conformance"). Parity where the native and reference encodes are comparable. Where a
+# test asks for H.264 or HEVC, CI writes ProRes instead (no hardware encoder on the runners) with
+# the colour programme of the requested format (tests/renderer_under_test.py); those tests are
+# also run against the real VAAPI encoders on a GPU host (the architecture document).
 parity: test_color_grade.ColorRenderParityTests.test_adjustment_clip_input_lut_export
 parity: test_color_grade.ColorRenderParityTests.test_bypassed_sdr_grade_in_pq_master
 parity: test_color_grade.ColorRenderParityTests.test_hdr_bypass_preserves_tone_mapping
@@ -79,13 +81,19 @@ test_color_grade.ColorRenderParityTests.test_hdr_animated_primaries_in_rec709_ex
 test_color_grade.ColorRenderParityTests.test_ordinary_tv_and_pc_ranges_and_internal_key_stripping
 parity: test_h264_color_conform.H264MatchesProRes.test_untagged_and_rec601_sources
 parity: test_h264_color_conform.H264MatchesProRes.test_graded_over_ungraded_untagged_stack
-parity: test_effects.EffectRenders.test_every_blend_mode_matches_the_shared_formula
 parity: test_effects_regressions.AlphaDelivery.test_blend_modes_keep_their_precision_with_alpha
 test_delivery.MovieDelivery.test_graded_outgoing_handle_keeps_its_grade
 test_delivery.MovieDelivery.test_hdr_mp4_tone_maps_and_sets_rec709_signaling
-parity: test_delivery.MovieDelivery.test_hdr_master_preserves_still_alpha_and_graphics_white
 parity: test_delivery.MovieDelivery.test_pq_master_exposure_and_combined_grades_round_trip
 parity: test_delivery.MovieDelivery.test_prores_preserves_ungraded_ten_bit_luma
 test_delivery_hdr_timecode.HDR.test_hlg_passthrough_is_tagged_hlg
 test_delivery_hdr_timecode.HDR.test_hlg_output_refuses_material_it_would_have_to_convert
-test_delivery_hdr_timecode.HDR.test_sdr_program_in_hevc_main10_has_no_hdr10_metadata
+# Plain, not parity: with CI's FFmpeg (8.1.3) the reference export fails these tests' own
+# expectations (its blend expressions; a still's half alpha in an HDR master: 446 for 318.5), so
+# parity would compare with a wrong picture. They pass in parity with FFmpeg 8.0; their own
+# expectations (the shared blend formula, BT.2408 codes) are independent of the reference.
+test_effects.EffectRenders.test_every_blend_mode_matches_the_shared_formula
+test_delivery.MovieDelivery.test_hdr_master_preserves_still_alpha_and_graphics_white
+
+# The adapter's own colour decisions for the stand-in (no render).
+test_renderer_under_test.StandInColour

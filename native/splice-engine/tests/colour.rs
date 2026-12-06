@@ -356,3 +356,297 @@ fn colour_is_no_longer_reported_but_masks_and_keys_still_are() {
     assert_eq!(l.mode, BlendMode::Screen);
     assert!(l.colour.as_ref().is_some_and(|c| c.input.is_some()));
 }
+
+// ---- Review round 1 regressions ----
+
+fn pq_oetf(y: f64) -> f64 {
+    let (m1, m2) = (2610.0 / 16384.0, 2523.0 / 4096.0 * 128.0);
+    let (c1, c2, c3) = (3424.0 / 4096.0, 2413.0 / 4096.0 * 32.0, 2392.0 / 4096.0 * 32.0);
+    let p = y.clamp(0.0, 1.0).powf(m1);
+    ((c1 + c2 * p) / (1.0 + c3 * p)).powf(m2)
+}
+
+fn srgb_eotf(e: f64) -> f64 {
+    if e <= 0.04045 { e / 12.92 } else { ((e + 0.055) / 1.055).powf(2.4) }
+}
+
+fn pq_program() -> Option<splice_engine::colour::Program> {
+    Some(splice_engine::colour::Program { signal: splice_render::SignalCurve::Pq })
+}
+
+/// A reference (Electron) project, opened with the reference colour rule as `splice` opens it.
+fn reference_project(value: Value) -> Project {
+    let resolve = |m: &splice_model::schema::Media| Some(PathBuf::from(&m.src));
+    splice_engine::reference::open_project(&value.to_string(), &resolve).expect("opens").imported.project
+}
+
+#[test]
+fn a_tagged_rgb_pq_movie_in_a_reference_project_keeps_its_pq() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("colour-rgb-pq");
+    let path = dir.join("rgb-pq.mov");
+    tm::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "nullsrc=s=64x36:r=25:d=0.2,format=gbrp10le,geq=r=768:g=768:b=768",
+        "-c:v",
+        "libx264rgb",
+        "-qp",
+        "0",
+        "-pix_fmt",
+        "rgb24",
+        "-movflags",
+        "+write_colr",
+        "-x264-params",
+        "colorprim=bt2020:transfer=smpte2084:colormatrix=GBR",
+        "-colorspace",
+        "rgb",
+        "-color_primaries",
+        "bt2020",
+        "-color_trc",
+        "smpte2084",
+        "-color_range",
+        "pc",
+        &s(&path),
+    ]);
+    let p = reference_project(json!({
+        "name": "rgb pq", "width": 64, "height": 36, "fps": 25,
+        "media": [{"id": "m", "name": "rgb-pq.mov", "src": s(&path), "type": "video", "duration": 0.2}],
+        "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 0.2, "in": 0}]
+    }));
+    assert!(p.media[0].extra.keys().all(|k| !k.to_ascii_lowercase().contains("transfer")), "{:?}", p.media[0].extra);
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    // libx264rgb stores 8 bits: 768 of 1023 became 192 of 255.
+    let code = 192.0 / 255.0;
+    // Rec. 709: the reference's tone map of that PQ grey.
+    let tone = splice_render::ToneMap::default();
+    let lin = pq_eotf(code) / tone.ref_white as f64;
+    let sdr = (splice_render::colour::mobius([lin as f32; 3], tone.param, tone.peak)[0] as f64).powf(1.0 / 2.4);
+    let got = at(&render(&mut e, &gpu, &p, 0), 64, 32, 18)[1] as f64;
+    assert!((got - sdr).abs() < 2.0 / 1023.0, "Rec. 709: {got} vs {sdr}");
+    // A PQ master: the PQ code as it is.
+    e.set_program(pq_program()).unwrap();
+    let got = at(&render(&mut e, &gpu, &p, 0), 64, 32, 18)[1] as f64;
+    assert!((got - code).abs() < 2.0 / 1023.0, "PQ: {got} vs {code}");
+}
+
+fn block(k: u32) -> u32 {
+    if k == 31 { 255 } else { k * 8 }
+}
+
+/// A 256×8 grey ramp PNG in flat blocks: columns 8k..8k+8 are grey 8k (and the last block 255).
+fn grey_ramp(dir: &Path) -> PathBuf {
+    let path = dir.join("ramp.png");
+    let raw = dir.join("ramp.rgb");
+    let row: Vec<u8> = (0..256u32).flat_map(|x| [block(x / 8) as u8; 3]).collect();
+    std::fs::write(&raw, row.repeat(8)).unwrap();
+    tm::ffmpeg(&[
+        "-f",
+        "rawvideo",
+        "-pixel_format",
+        "rgb24",
+        "-video_size",
+        "256x8",
+        "-i",
+        &s(&raw),
+        "-frames:v",
+        "1",
+        &s(&path),
+    ]);
+    path
+}
+
+#[test]
+fn untagged_pictures_read_as_the_signal_in_sdr_and_as_srgb_light_in_pq() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("colour-grey-ramp");
+    let png = grey_ramp(&dir);
+    let p = project(json!({
+        "name": "ramp", "width": 256, "height": 8, "fps": 25,
+        "media": [{"id": "g", "name": "ramp.png", "src": s(&png), "type": "video", "duration": 1, "still": true}],
+        "clips": [{"id": "c", "mediaId": "g", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]
+    }));
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let sdr = render(&mut e, &gpu, &p, 0);
+    e.set_program(pq_program()).unwrap();
+    let pq = render(&mut e, &gpu, &p, 0);
+    for k in 0..32u32 {
+        let x = 8 * k + 4;
+        let v = block(k) as f64 / 255.0;
+        let got = at(&sdr, 256, x, 4)[0] as f64;
+        assert!((got - v).abs() < 0.6 / 1023.0, "SDR grey {}: {got} vs {v}", block(k));
+        let want = pq_oetf(srgb_eotf(v) * 203.0 / 10000.0);
+        let got = at(&pq, 256, x, 4)[0] as f64;
+        assert!((got - want).abs() < 1.0 / 1023.0, "PQ grey {}: {got} vs {want}", block(k));
+    }
+    // The review's case: grey 64 in a PQ master is about 10-bit luma 327 (the reference wrote 329).
+    let y10 = 64.0 + 876.0 * at(&pq, 256, 8 * 8 + 4, 4)[0] as f64;
+    assert!((y10 - 328.0).abs() < 2.5, "{y10}");
+}
+
+/// A PQ (BT.2020, 10-bit 4:2:2 ProRes) grey.
+fn pq_clip(dir: &Path) -> PathBuf {
+    let path = dir.join("pq.mov");
+    tm::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=gray:s=64x36:r=25:d=1,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc:range=tv",
+        "-c:v",
+        "prores_ks",
+        "-profile:v",
+        "3",
+        "-pix_fmt",
+        "yuv422p10le",
+        "-movflags",
+        "+write_colr",
+        &s(&path),
+    ]);
+    path
+}
+
+#[test]
+fn only_clips_drawn_inside_the_range_decide_the_program() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("colour-range-program");
+    let pq = pq_clip(&dir);
+    let sdr = dir.join("sdr.mov");
+    tm::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=gray:s=64x36:r=25:d=1",
+        "-c:v",
+        "prores_ks",
+        "-profile:v",
+        "3",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        "-colorspace",
+        "bt709",
+        "-movflags",
+        "+write_colr",
+        &s(&sdr),
+    ]);
+    let clips = |transition: &str| {
+        json!([
+            {"id": "a", "mediaId": "p", "type": "video", "track": 1, "start": 0, "duration": 0.12, "in": 0},
+            {"id": "b", "mediaId": "s", "type": "video", "track": 1, "start": 0.12, "duration": 0.4, "in": 0.08,
+             "transition": transition, "transitionBefore": 0.08, "transitionDuration": 0.12}
+        ])
+    };
+    let make = |transition: &str| {
+        project(json!({
+            "name": "range", "width": 64, "height": 36, "fps": 25,
+            "media": [{"id": "p", "name": "p", "src": s(&pq), "type": "video", "duration": 1},
+                      {"id": "s", "name": "s", "src": s(&sdr), "type": "video", "duration": 1}],
+            "clips": clips(transition)
+        }))
+    };
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let codec = splice_media::encode::VideoCodec::parse("prores_hq").unwrap();
+    let program = |e: &mut Engine, p: &Project, first, stop| {
+        let profiles = splice_engine::export::range_profiles(e, p, first, stop).unwrap();
+        splice_engine::export::choose_program(splice_engine::ColorSpace::Source, codec, &profiles)
+    };
+    // A dip to black: the SDR clip draws nothing before its start, so [0, 3) is a PQ master.
+    let dip = make("fade");
+    assert_eq!(program(&mut e, &dip, 0, 3).unwrap(), pq_program());
+    // Past the cut it is mixed HDR and SDR: refused, as the reference refuses.
+    assert!(program(&mut e, &dip, 0, 6).is_err());
+    // A dissolve draws the SDR clip in its lead (frames 1 and 2): mixed, refused.
+    let dissolve = make("dissolve");
+    assert!(program(&mut e, &dissolve, 0, 3).is_err());
+}
+
+#[test]
+fn a_bypassed_adjustment_layer_does_not_stop_an_hdr_master() {
+    let p = |color: Value| {
+        project(json!({
+            "name": "adjust", "width": 64, "height": 36, "fps": 25,
+            "media": [{"id": "m", "name": "m", "src": "/nowhere/pq.mov", "type": "video", "duration": 1},
+                      {"id": "adj", "name": "Adjustment", "src": "", "type": "video", "duration": 3600,
+                       "nativeGenerator": 1414680150, "adjustment": true}],
+            "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0},
+                      {"id": "a", "mediaId": "adj", "type": "video", "track": 2, "start": 0, "duration": 1, "in": 0,
+                       "color": color}]
+        }))
+    };
+    let check = |p: &Project| {
+        let plan = plan_frame(p, 0, Strictness::Export).unwrap();
+        let adj = plan.layers().find(|l| l.content == Content::Adjustment).unwrap().clone();
+        splice_engine::colour::hdr_master_check(p, &adj, false, false)
+    };
+    assert!(check(&p(json!({"exposure": 2, "grade": {"bypass": true}}))).is_ok());
+    assert!(check(&p(json!({"exposure": 2}))).unwrap_err().contains("Adjustment clips"));
+}
+
+#[test]
+fn scopes_count_signal_and_display_referred_signal_as_they_are() {
+    let Some(gpu) = common::gpu() else { return };
+    let tex = splice_render::Compositor::target(&gpu, 32, 32).unwrap();
+    let half = |v: f32| half::f16::from_f32(v).to_le_bytes();
+    let px: Vec<u8> = (0..32 * 32).flat_map(|_| [half(0.5), half(0.5), half(0.5), half(1.0)].concat()).collect();
+    gpu.queue.write_texture(
+        tex.as_image_copy(),
+        &px,
+        splice_render::wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(32 * 8), rows_per_image: Some(32) },
+        splice_render::wgpu::Extent3d { width: 32, height: 32, depth_or_array_layers: 1 },
+    );
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let peak = |d: &splice_render::ScopeData| (0..256).max_by_key(|&i| d.histogram[3][i]).unwrap();
+    for enc in [Encoding::Signal, Encoding::SignalDisplay] {
+        let d = e.scopes(&gpu, &tex, enc, ScopeSettings::default()).unwrap();
+        assert_eq!(peak(&d), 128, "{enc:?}");
+        assert_eq!(d.parade[0][..256].iter().position(|&n| n > 0), Some(128), "{enc:?}");
+    }
+    // Linear light 0.5 is the BT.709 signal 0.7055: level 180.
+    let d = e.scopes(&gpu, &tex, Encoding::Linear, ScopeSettings::default()).unwrap();
+    assert_eq!(peak(&d), 180);
+}
+
+#[test]
+fn colour_tags_in_the_container_only_are_read() {
+    // ProRes whose own header is untagged, tagged afterwards in the MOV `colr` atom: FFmpeg 8.1's
+    // decoder leaves such frames untagged; the stream's tags fill in (an HLG master needs them).
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("colour-container-tags");
+    let plain = dir.join("plain.mov");
+    let tagged = dir.join("tagged.mov");
+    tm::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "nullsrc=s=64x36:r=25,format=yuv422p10le,geq=lum=100+3*X:cb=512:cr=512",
+        "-t",
+        "0.2",
+        "-c:v",
+        "prores_ks",
+        "-profile:v",
+        "3",
+        &s(&plain),
+    ]);
+    tm::ffmpeg(&[
+        "-i",
+        &s(&plain),
+        "-c:v",
+        "copy",
+        "-color_primaries",
+        "bt2020",
+        "-color_trc",
+        "arib-std-b67",
+        "-colorspace",
+        "bt2020nc",
+        "-movflags",
+        "+write_colr",
+        &s(&tagged),
+    ]);
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let c = e.source_colour(&tagged).unwrap();
+    assert_eq!(c.transfer, splice_media::Transfer::Hlg, "{c:?}");
+    assert_eq!(c.primaries, splice_media::Primaries::Bt2020, "{c:?}");
+    assert!(!c.guessed.transfer && !c.guessed.primaries && !c.guessed.matrix, "{c:?}");
+}

@@ -525,6 +525,8 @@ impl Engine {
         };
         let mut layer = Layer::new(frame, transform);
         layer.mode = l.mode;
+        // A picture file with no transfer tag is read as the reference reads pictures.
+        layer.graphic = matches!(l.content, Content::Still { .. }) && frame.color.guessed.transfer;
         layer.opacity = l.opacity as f32;
         layer.gain = l.gain as f32;
         if let Some(c) = &l.crop {
@@ -802,10 +804,9 @@ pub fn color_interpretation(media: &splice_model::schema::Media) -> ColorOverrid
     }
 }
 
-/// A matrix or transfer that replaces the stream's own (`colorMatrixOverride`,
-/// `colorTransferOverride`, written by [`crate::reference::apply_reference_colour_rule`] for
-/// 240M- and FCC-tagged sources of reference projects, which the reference reads as BT.601, and
-/// for their R'G'B' sources, which it reads as the Rec. 709 signal).
+/// A matrix that replaces the stream's own tag (`colorMatrixOverride`, written by
+/// [`crate::reference::apply_reference_colour_rule`] for 240M- and FCC-tagged sources of
+/// reference projects, which the reference reads as BT.601).
 pub fn forced_interpretation(media: &splice_model::schema::Media) -> ColorOverride {
     let matrix = match media
         .extra
@@ -818,20 +819,7 @@ pub fn forced_interpretation(media: &splice_model::schema::Media) -> ColorOverri
         Some("bt709") => Some(splice_media::Matrix::Bt709),
         _ => None,
     };
-    // `colorTransferOverride`: R'G'B' sources of reference projects are read as the Rec. 709
-    // signal, as the reference reads their code values.
-    let transfer = match media
-        .extra
-        .get(crate::reference::TRANSFER_OVERRIDE_FIELD)
-        .and_then(|v| v.as_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("bt709") => Some(splice_media::Transfer::Bt709),
-        Some("srgb" | "iec61966-2-1") => Some(splice_media::Transfer::Srgb),
-        _ => None,
-    };
-    ColorOverride { matrix, transfer, ..Default::default() }
+    ColorOverride { matrix, ..Default::default() }
 }
 
 /// Applies an interpretation to the values the stream did not tag (a tag wins, as in the
