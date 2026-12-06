@@ -11,7 +11,6 @@ use splice_model::{ClipId, MediaId, Time};
 
 use crate::app::{Focus, SpliceApp};
 use crate::commands::{Command, SoundTarget};
-use crate::document::media_file;
 use crate::keymap::Action;
 use crate::program::Drawn;
 use crate::theme;
@@ -311,7 +310,9 @@ impl SpliceApp {
             for i in range {
                 let m = items[i].clone();
                 let info = self.probed.get(&m.id).cloned();
-                let offline = media_file(&m).is_none() && m.nested_project.is_none() && m.multicam.is_none();
+                let resolved = self.resolve_media(&m);
+                let offline = resolved.is_none() && m.nested_project.is_none() && m.multicam.is_none();
+                let proxy = resolved.is_some_and(|f| f.proxy);
                 let selected = self.bins.selected.contains(&m.id);
                 let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
                 if selected {
@@ -338,8 +339,14 @@ impl SpliceApp {
                     icon,
                     theme::MUTED,
                 );
-                let name = if offline { format!("{} (offline)", m.name) } else { m.name.clone() };
-                text(ui, x + 20.0, name_w - 24.0, name, if offline { theme::WARN } else { theme::TEXT });
+                let name = if offline {
+                    format!("{} (offline)", m.name)
+                } else if proxy {
+                    format!("{} (proxy: original missing)", m.name)
+                } else {
+                    m.name.clone()
+                };
+                text(ui, x + 20.0, name_w - 24.0, name, if offline || proxy { theme::WARN } else { theme::TEXT });
                 x += name_w;
                 for (_, key, w) in &cols {
                     let value = match key {
@@ -405,7 +412,10 @@ impl SpliceApp {
                                 theme::MUTED,
                             );
                         }
-                        let offline = media_file(m).is_none() && m.nested_project.is_none() && m.multicam.is_none();
+                        let resolved = self.resolve_media(m);
+                        let offline = (resolved.is_none() || resolved.is_some_and(|f| f.proxy))
+                            && m.nested_project.is_none()
+                            && m.multicam.is_none();
                         let name_rect = egui::Rect::from_min_size(
                             egui::pos2(rect.min.x + 5.0, pic.max.y + 3.0),
                             vec2(cell.x - 10.0, 20.0),
@@ -449,8 +459,11 @@ impl SpliceApp {
         }
     }
 
-    fn monitor_image(&mut self, ui: &mut Ui, program: bool, aspect: f32) -> egui::Response {
-        let avail = ui.available_size() - vec2(0.0, 64.0);
+    /// The monitor picture, sized to leave `rows` rows of controls (and a scrub bar) below it.
+    fn monitor_image(&mut self, ui: &mut Ui, program: bool, aspect: f32, rows: f32) -> egui::Response {
+        let row = ui.spacing().interact_size.y + ui.spacing().item_spacing.y + 2.0;
+        let reserve = 14.0 + ui.spacing().item_spacing.y + rows * row;
+        let avail = ui.available_size() - vec2(0.0, reserve);
         let avail = vec2(avail.x.max(32.0), avail.y.max(32.0));
         let size = fit(avail, aspect);
         let ppp = ui.ctx().pixels_per_point();
@@ -465,8 +478,16 @@ impl SpliceApp {
             }
         }
         let view = if program { &self.program.view } else { &self.source.view };
-        let (outer, r) = ui.allocate_exact_size(vec2(ui.available_width(), size.y), Sense::click());
+        let sense = if program { Sense::click() } else { Sense::click_and_drag() };
+        let (outer, r) = ui.allocate_exact_size(vec2(ui.available_width(), size.y), sense);
+        if !program && let Some(id) = self.source.media.clone() {
+            // Drag the source picture onto a timeline track to place it there.
+            r.dnd_set_drag_payload(crate::timeline::SourceDrag(id));
+        }
         let rect = egui::Rect::from_center_size(outer.center(), size);
+        if !program {
+            self.source_rect = Some(rect);
+        }
         ui.painter().rect_filled(outer, 0.0, Color32::BLACK);
         if let Some(id) = view.texture_id {
             ui.painter().image(
@@ -527,7 +548,9 @@ impl SpliceApp {
 
     /// The source monitor.
     pub fn source_ui(&mut self, ui: &mut Ui) {
-        let title = if self.source.media.is_some() {
+        let title = if self.source.media.is_some() && self.source.proxy {
+            format!("{} (proxy: original missing)", self.source.name)
+        } else if self.source.media.is_some() {
             self.source.name.clone()
         } else {
             "No source: double-click a clip in a bin".into()
@@ -549,7 +572,8 @@ impl SpliceApp {
             .and_then(|m| self.probed.get(m))
             .filter(|i| i.width > 0 && i.height > 0)
             .map_or(16.0 / 9.0, |i| i.width as f32 / i.height as f32);
-        let r = self.monitor_image(ui, false, aspect);
+        // Scrub bar, transport, marks, targets (which may wrap) and the edit buttons.
+        let r = self.monitor_image(ui, false, aspect, 5.0);
         if r.clicked() {
             self.focus = Focus::Source;
         }
@@ -657,7 +681,7 @@ impl SpliceApp {
             });
         });
         let aspect = p.width as f32 / p.height.max(1) as f32;
-        let r = self.monitor_image(ui, true, aspect);
+        let r = self.monitor_image(ui, true, aspect, 2.0);
         if r.clicked() {
             self.focus = Focus::Program;
         }

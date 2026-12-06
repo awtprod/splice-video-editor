@@ -197,3 +197,27 @@ fn a_blocked_session_refuses_them() {
     assert_eq!(po::add_media(&p, vec![media("n", "N")], blocked).unwrap_err().code, Code::Refused);
     assert_eq!(po::set_track_count(&p, TrackKind::Video, 5, blocked).unwrap_err().code, Code::Refused);
 }
+
+#[test]
+fn source_marks_are_stored_on_the_media_item_and_checked() {
+    use splice_model::schema::SourceMarks;
+    let p = open(&base());
+    let marks = |i: f64, o: f64| SourceMarks {
+        mark_in: Some(Time::from_secs_f64(i).unwrap()),
+        mark_out: Some(Time::from_secs_f64(o).unwrap()),
+        extra: Default::default(),
+    };
+    let patch = MediaPatch { source_marks: Some(Some(marks(1.0, 2.0))), ..Default::default() };
+    let marked = po::update_media(&p, &[MediaId::from("m")], &patch, ctx()).unwrap().unwrap();
+    assert_eq!(marked.media[0].source_marks.as_ref().unwrap().mark_in, Some(Time::from_secs(1)));
+    reopens(&marked);
+    // Out before In, or past the item's 60 s, is refused.
+    let bad = MediaPatch { source_marks: Some(Some(marks(2.0, 1.0))), ..Default::default() };
+    assert_eq!(po::update_media(&p, &[MediaId::from("m")], &bad, ctx()).unwrap_err().code, Code::InvalidMedia);
+    let bad = MediaPatch { source_marks: Some(Some(marks(1.0, 61.0))), ..Default::default() };
+    assert_eq!(po::update_media(&p, &[MediaId::from("m")], &bad, ctx()).unwrap_err().code, Code::InvalidMedia);
+    // Clearing removes them.
+    let clear = MediaPatch { source_marks: Some(None), ..Default::default() };
+    let cleared = po::update_media(&marked, &[MediaId::from("m")], &clear, ctx()).unwrap().unwrap();
+    assert!(cleared.media[0].source_marks.is_none());
+}

@@ -377,6 +377,11 @@ impl Stream {
         self.wanted = None;
     }
 
+    /// Whether a picture has been asked for and not handed out yet, or it is playing.
+    pub fn is_waiting(&self) -> bool {
+        self.wanted.is_some() || self.playing.is_some()
+    }
+
     /// Whether it is playing.
     pub fn is_playing(&self) -> bool {
         self.playing.is_some()

@@ -13,7 +13,7 @@ use splice_model::{ClipId, FrameRate, MediaId, Time};
 
 use crate::commands::Command;
 use crate::dialogs::Dialog;
-use crate::document::{Document, RecoveryEntry, media_file};
+use crate::document::{Document, RecoveryEntry};
 use crate::keymap::{Action, Keymap};
 use crate::monitor::{GpuContext, MonitorView, color_override};
 use crate::panels::{BinsView, InspectorState};
@@ -146,6 +146,16 @@ pub struct SpliceApp {
     pub program_force: bool,
     /// Where each panel was drawn last frame (tests crop screenshots with them).
     pub panel_rects: HashMap<Tab, egui::Rect>,
+    /// Where the source picture was drawn last frame.
+    pub source_rect: Option<egui::Rect>,
+    /// Saves, autosaves and folder listings running off the interface thread.
+    pub background: crate::background::Background,
+    /// Counts documents: work started for an earlier one is ignored.
+    pub generation: u64,
+    /// The user chose "Don't save" before quitting: the autosave goes at exit.
+    pub discard_on_exit: bool,
+    /// The window title last sent.
+    title: String,
 }
 
 /// How the application starts.
@@ -216,7 +226,13 @@ impl SpliceApp {
             close_now: false,
             program_force: true,
             panel_rects: HashMap::new(),
+            source_rect: None,
+            background: Default::default(),
+            generation: 0,
+            discard_on_exit: false,
+            title: String::new(),
         };
+        app.program.audio.set_enabled(app.prefs.audio);
         app.doc.autosave_dir = app.config_dir.join("autosave");
         if !startup.no_recovery {
             app.recoveries = crate::document::find_recoveries(&app.doc.autosave_dir);
@@ -265,6 +281,9 @@ impl SpliceApp {
         if !matches!(self.doc.origin, crate::document::Origin::Recovered) {
             self.doc.discard_autosave();
         }
+        // Work queued for the old document (imports, listings) must not land in the new one.
+        self.prober.cancel_all();
+        self.generation += 1;
         let autosave_dir = self.config_dir.join("autosave");
         self.doc = d;
         if self.doc.origin != crate::document::Origin::Recovered {
@@ -278,8 +297,13 @@ impl SpliceApp {
         self.probed.clear();
         self.thumbs.clear();
         self.program.rendered = None;
-        let media: Vec<(MediaId, PathBuf)> =
-            self.doc.project().media.iter().filter_map(|m| media_file(m).map(|f| (m.id.clone(), f))).collect();
+        let media: Vec<(MediaId, PathBuf)> = self
+            .doc
+            .project()
+            .media
+            .iter()
+            .filter_map(|m| self.resolve_media(m).map(|f| (m.id.clone(), f.path)))
+            .collect();
         for (id, f) in media {
             self.prober.probe(f, Some(id));
         }
@@ -297,9 +321,11 @@ impl SpliceApp {
         let p = self.doc.project().clone();
         let m = p.media_by_id(id).ok_or("Media is unavailable.")?;
         // A subclip plays from its root file (positions are the root's own time).
-        let (item, _shift) = splice_model::edit::resolve_subclip(&p, Some(m));
+        let (item, shift) = splice_model::edit::resolve_subclip(&p, Some(m));
         let item = item.unwrap_or(m);
-        let file = media_file(item);
+        let resolved = self.resolve_media(item);
+        let proxy = resolved.as_ref().is_some_and(|f| f.proxy);
+        let file = resolved.map(|f| f.path);
         let info = self.probed.get(&item.id).or_else(|| self.probed.get(id));
         let rate = info
             .and_then(|i| i.frame_rate)
@@ -309,7 +335,8 @@ impl SpliceApp {
         let video = m.kind == MediaKind::Video && item.still != Some(true) || info.is_some_and(|i| i.video);
         let duration = if item.duration > Time::ZERO { item.duration } else { info.map_or(Time::ZERO, |i| i.duration) };
         let keep = self.source.media.as_ref() == Some(id);
-        let at = at.unwrap_or(if keep { self.source.pos } else { Time::ZERO });
+        // `at` is in the item's own time; the monitor runs in its playable file's time.
+        let at = at.map(|t| t + shift).unwrap_or(if keep { self.source.pos } else { shift });
         self.source.open(
             id.clone(),
             file,
@@ -320,10 +347,123 @@ impl SpliceApp {
             color_override(item.color_matrix.as_deref()),
             at,
         );
-        if self.source.picture_target.is_none() && m.kind == MediaKind::Video {
-            self.source.picture_target = Some(1);
-        }
+        self.source.shift = shift;
+        self.source.proxy = proxy;
+        self.frame_sync();
         Ok(())
+    }
+
+    /// Waits until every probe and background job has finished and been taken in (tests, and
+    /// the final save at exit).
+    pub fn wait_background(&mut self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.take_probes(None);
+            self.take_background();
+            if (self.prober.pending() == 0 && self.background.pending == 0) || Instant::now() > deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Starts saving to `path` (or the document's own file) on a worker; `then` runs after it
+    /// succeeds. Refuses the reference project the document was migrated from.
+    pub fn start_save(&mut self, path: Option<PathBuf>, then: Option<crate::dialogs::Then>) -> Result<(), String> {
+        let target = self.doc.save_target(path.as_deref())?;
+        let project = self.doc.project().clone();
+        let generation = self.generation;
+        self.notify(format!("Saving {}…", target.display()));
+        self.background.spawn("save", move || {
+            let result = crate::document::write_project(&target, &project);
+            crate::background::Done::Saved { generation, path: target, project, result, then }
+        });
+        Ok(())
+    }
+
+    /// Takes in finished background jobs.
+    pub fn take_background(&mut self) {
+        use crate::background::{Done, Listing};
+        for done in self.background.drain() {
+            match done {
+                Done::Saved { generation, path, project, result, then } => {
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match result {
+                        Ok(()) => {
+                            self.doc.saved_as(&path, project);
+                            self.prefs.add_recent(&path);
+                            self.save_prefs();
+                            self.notify(format!("Saved {}", path.display()));
+                            if let Some(then) = then {
+                                self.continue_with(then);
+                            }
+                        }
+                        Err(e) => self.notify_error(e),
+                    }
+                }
+                Done::Autosaved { generation, project, result } => {
+                    if generation == self.generation
+                        && let Err(e) = result
+                    {
+                        log::warn!("{e}");
+                        self.doc.autosave_failed(&project);
+                    }
+                }
+                Done::Listed { generation, purpose, dir, files } => {
+                    if generation != self.generation {
+                        continue;
+                    }
+                    match purpose {
+                        Listing::Import if files.is_empty() => {
+                            self.notify_error(format!("No media files in {}", dir.display()))
+                        }
+                        Listing::Import => self.import(files),
+                        Listing::Relink => self.relink_from(&files),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Lists a folder's media files on a worker, then imports or relinks them.
+    pub fn list_folder(&mut self, dir: PathBuf, purpose: crate::background::Listing) {
+        let generation = self.generation;
+        self.background.spawn("list", move || {
+            let files = crate::probe::media_in_folder(&dir);
+            crate::background::Done::Listed { generation, purpose, dir, files }
+        });
+    }
+
+    /// Asks before quitting with unsaved changes; quits otherwise.
+    pub fn request_quit(&mut self) {
+        if self.doc.dirty() {
+            self.dialog = Some(Dialog::Unsaved(crate::dialogs::Then::Quit));
+        } else {
+            self.close_now = true;
+        }
+    }
+
+    /// Brings per-frame state in line with the project: the source monitor shows its item's
+    /// stored In and Out (they change with marking, undo and redo).
+    pub fn frame_sync(&mut self) {
+        let Some(id) = self.source.media.clone() else { return };
+        let marks = self.doc.project().media_by_id(&id).and_then(|m| m.source_marks.clone()).unwrap_or_default();
+        let shift = self.source.shift;
+        self.source.mark_in = marks.mark_in.map(|t| t + shift);
+        self.source.mark_out = marks.mark_out.map(|t| t + shift);
+    }
+
+    /// Where a media item plays from (originals before proxies; relative paths against the
+    /// project's folder).
+    pub fn resolve_media(&self, m: &Media) -> Option<crate::document::MediaFile> {
+        crate::document::resolve_media(m, self.doc.base_dir())
+    }
+
+    /// Where the source monitor's picture is (for dragging it to the timeline).
+    pub fn source_picture_rect(&self) -> Option<egui::Rect> {
+        self.source_rect
     }
 
     /// Plays the program at `rate` (0 stops).
@@ -353,10 +493,14 @@ impl SpliceApp {
     }
 
     /// Advances the program playhead during playback.
-    fn tick_transport(&mut self) {
+    pub fn tick_transport(&mut self) {
         let Some((at, from)) = self.transport.anchor else { return };
         let p = self.doc.project().clone();
-        let secs = from.as_secs_f64() + at.elapsed().as_secs_f64() * self.transport.rate;
+        // The sound device's clock leads when the audio monitor has one; else the wall clock.
+        let secs = match self.program.audio.clock() {
+            Some(t) => t.as_secs_f64(),
+            None => from.as_secs_f64() + at.elapsed().as_secs_f64() * self.transport.rate,
+        };
         let end = p.timeline_end();
         let t = Time::from_secs_f64(secs.max(0.0)).unwrap_or(Time::ZERO);
         let t = p.frame_rate.frames(p.frame_rate.frame_floor(t));
@@ -369,7 +513,9 @@ impl SpliceApp {
         if self.timeline.follow {
             self.timeline.reveal(t);
         }
-        self.program.audio.play(&p, t, self.transport.rate);
+        let base = self.doc.base_dir().map(Path::to_path_buf);
+        let req = RenderRequest { project: &p, time: t, playing: Some(self.transport.rate), base: base.as_deref() };
+        self.program.audio.play(&req);
     }
 
     /// Draws the program picture if the time, project or size changed.
@@ -388,7 +534,8 @@ impl SpliceApp {
         }
         self.program_force = false;
         let playing = (self.transport.rate != 0.0).then_some(self.transport.rate);
-        let req = RenderRequest { project: &p, time: t, playing };
+        let base = self.doc.base_dir().map(Path::to_path_buf);
+        let req = RenderRequest { project: &p, time: t, playing, base: base.as_deref() };
         let drawn = self.program.renderer.render(&gpu, &req, &mut self.program.view);
         let waiting = drawn == Drawn::Waiting;
         self.program.last = drawn;
@@ -457,8 +604,10 @@ impl SpliceApp {
             self.frame_stats.intervals_ms.push(last.elapsed().as_secs_f64() * 1e3);
         }
         self.take_probes(Some(&ctx));
+        self.take_background();
         self.handle_keys(&ctx);
         self.run_pending();
+        self.frame_sync();
         self.tick_transport();
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
@@ -480,24 +629,32 @@ impl SpliceApp {
         let mut busy = self.transport.rate != 0.0;
         busy |= self.update_program();
         busy |= self.source.update(self.gpu.as_ref());
-        busy |= self.prober.pending > 0;
+        busy |= self.prober.pending() > 0 || self.background.pending > 0;
         if busy {
             ctx.request_repaint();
-        } else if self.status.as_ref().is_some_and(|s| s.at.elapsed() < Duration::from_secs(8)) {
-            ctx.request_repaint_after(Duration::from_millis(500));
         }
         if ctx.input(|i| i.pointer.any_released()) {
             self.save_layout();
         }
         let every = Duration::from_secs(u64::from(self.prefs.autosave_seconds));
-        if let Some(f) = self.doc.autosave_if_due(every) {
-            log::info!("autosaved to {}", f.display());
+        if self.doc.autosave_due(every)
+            && let Some(job) = self.doc.take_autosave()
+        {
+            let generation = self.generation;
+            self.background.spawn("autosave", move || {
+                let result = job.write();
+                crate::background::Done::Autosaved { generation, project: job.project, result }
+            });
         }
         if self.prefs.autosave_seconds != 0 && self.doc.dirty() {
             ctx.request_repaint_after(every);
         }
         self.handle_close(&ctx);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{} — Splice", self.doc.title())));
+        let title = format!("{} — Splice", self.doc.title());
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
         self.frame_stats.ui_ms.push(started.elapsed().as_secs_f64() * 1e3);
     }
 
@@ -520,9 +677,11 @@ impl SpliceApp {
 
     /// Clean exit: preferences, layout, keymap; the autosave goes when nothing is unsaved.
     pub fn on_exit(&mut self) {
+        // Saves still being written finish first.
+        self.wait_background(Duration::from_secs(20));
         self.save_prefs();
         self.save_layout();
-        if !self.doc.dirty() {
+        if !self.doc.dirty() || self.discard_on_exit {
             self.doc.discard_autosave();
         }
     }
@@ -597,7 +756,7 @@ impl SpliceApp {
                 }
                 ui.separator();
                 if ui.button("Quit").clicked() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.request_quit();
                     ui.close();
                 }
             });
@@ -716,9 +875,9 @@ impl SpliceApp {
                     .color(crate::theme::MUTED)
                     .small(),
                 );
-                if self.prober.pending > 0 {
+                if self.prober.pending() > 0 {
                     ui.spinner();
-                    ui.label(format!("probing {}", self.prober.pending));
+                    ui.label(format!("probing {}", self.prober.pending()));
                 }
             });
         });

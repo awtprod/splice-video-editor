@@ -15,7 +15,6 @@ use splice_model::schema::{Clip, ClipKind, Project};
 use splice_model::{Time, ValidProject};
 use splice_render::{Affine, Compositor, Layer, wgpu};
 
-use crate::document::media_file;
 use crate::monitor::{GpuContext, MonitorView, StreamState, Streams, color_override};
 
 /// What the program monitor asks for.
@@ -25,6 +24,8 @@ pub struct RenderRequest<'a> {
     pub time: Time,
     /// Playback rate (sequence seconds per second), `None` when paused.
     pub playing: Option<f64>,
+    /// The project's folder, for media stored with relative paths.
+    pub base: Option<&'a std::path::Path>,
 }
 
 /// What a render did.
@@ -62,11 +63,17 @@ pub fn picture_at(project: &Project, t: Time) -> Option<&std::sync::Arc<Clip>> {
     splice_model::edit::clip_at(project, &ClipKind::Video, t)
 }
 
-/// Where a clip reads from at sequence time `t`: the playable file and the time in it.
-pub fn source_point(project: &ValidProject, clip: &Clip, t: Time) -> Option<(PathBuf, Time, Option<String>)> {
+/// Where a clip reads from at sequence time `t`: the playable file (the original before a proxy,
+/// relative paths against `base`) and the time in it.
+pub fn source_point(
+    project: &ValidProject,
+    clip: &Clip,
+    t: Time,
+    base: Option<&std::path::Path>,
+) -> Option<(PathBuf, Time, Option<String>)> {
     let r = resolve(project, clip);
     let item = r.item?;
-    let file = media_file(item)?;
+    let file = crate::document::resolve_media(item, base)?.path;
     let local = (t - clip.start).max(Time::ZERO);
     let at = ops::source_at(project, clip, local) + r.in_shift;
     Some((file, at.max(Time::ZERO), item.color_matrix.clone()))
@@ -122,7 +129,7 @@ impl ProgramRenderer for TopmostRenderer {
             self.playing = None;
             return Drawn::Black;
         };
-        let Some((file, at, matrix)) = source_point(req.project, clip, req.time) else {
+        let Some((file, at, matrix)) = source_point(req.project, clip, req.time, req.base) else {
             let name = req.project.media_of(clip).map(|m| m.name.clone()).unwrap_or_default();
             if self.shown.take().is_some() {
                 let _ = view.show(ctx, comp, &[]);
@@ -200,15 +207,32 @@ impl ProgramRenderer for NullRenderer {
     }
 }
 
-/// Plays the sequence's sound.
+/// Plays the sequence's sound: the transport contract between the program monitor and an
+/// audio engine.
+///
+/// * The application calls [`AudioMonitor::play`] every frame while the program plays, with the
+///   sequence time it shows and the rate; [`AudioMonitor::seek`] when the playhead is moved
+///   while paused (a scrub); [`AudioMonitor::stop`] when playback stops.
+/// * An engine with a device clock returns the sequence time it is sounding from
+///   [`AudioMonitor::clock`]; while it does, the program's playhead follows that clock instead of
+///   the wall clock (the sound is the playback master, as in an editor). `None` (the default)
+///   leaves the wall clock in charge.
+/// * [`AudioMonitor::set_enabled`] carries the Sound preference.
 pub trait AudioMonitor {
     /// Device and state, for the status line.
     fn status(&self) -> String;
-    /// Playback is running at `rate` with the playhead at `at`: start or follow it (called
-    /// every frame while playing).
-    fn play(&mut self, project: &ValidProject, at: Time, rate: f64);
+    /// Playback is running: start or follow `req.time` at `req.playing`'s rate.
+    fn play(&mut self, req: &RenderRequest<'_>);
+    /// The playhead was moved while paused (scrubbing).
+    fn seek(&mut self, _req: &RenderRequest<'_>) {}
     /// Playback stopped.
     fn stop(&mut self);
+    /// The sequence time the device is sounding now, if this engine is the playback master.
+    fn clock(&self) -> Option<Time> {
+        None
+    }
+    /// Sound on or off (the Sound preference).
+    fn set_enabled(&mut self, _on: bool) {}
 }
 
 /// The sound clip heard at a time: the topmost enabled sound clip on an audible track (muted
@@ -234,11 +258,12 @@ pub struct PlayerAudio {
     status: String,
     /// The device could not be opened: do not retry every frame.
     failed: Option<String>,
+    enabled: bool,
 }
 
 impl Default for PlayerAudio {
     fn default() -> PlayerAudio {
-        PlayerAudio { out: None, status: "sound: stopped".into(), failed: None }
+        PlayerAudio { out: None, status: "sound: stopped".into(), failed: None, enabled: true }
     }
 }
 
@@ -247,7 +272,23 @@ impl AudioMonitor for PlayerAudio {
         self.status.clone()
     }
 
-    fn play(&mut self, project: &ValidProject, at: Time, rate: f64) {
+    fn set_enabled(&mut self, on: bool) {
+        self.enabled = on;
+        if !on {
+            self.out = None;
+            self.status = "sound: off (Preferences)".into();
+        } else if self.status.contains("off") {
+            self.status = "sound: stopped".into();
+        }
+    }
+
+    // One source at a time through a device queue is not a dependable master clock: the
+    // program keeps the wall clock (`clock` stays `None`) until the mixer lands.
+    fn play(&mut self, req: &RenderRequest<'_>) {
+        let (project, at, rate) = (req.project, req.time, req.playing.unwrap_or(0.0));
+        if !self.enabled {
+            return;
+        }
         if rate != 1.0 {
             // Shuttling is silent until the mixer can time-stretch.
             self.stop();
@@ -260,7 +301,7 @@ impl AudioMonitor for PlayerAudio {
             self.status = "sound: silence here".into();
             return;
         };
-        let Some((file, source, _)) = source_point(project, clip, at) else { return };
+        let Some((file, source, _)) = source_point(project, clip, at, req.base) else { return };
         if self.out.as_ref().is_some_and(|(id, _)| id == clip.id.as_str()) {
             return;
         }
@@ -288,7 +329,9 @@ impl AudioMonitor for PlayerAudio {
 
     fn stop(&mut self) {
         self.out = None;
-        self.status = "sound: stopped".into();
+        if self.enabled {
+            self.status = "sound: stopped".into();
+        }
     }
 }
 

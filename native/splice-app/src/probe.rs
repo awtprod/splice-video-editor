@@ -4,6 +4,7 @@
 //! drains every frame.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
@@ -60,20 +61,25 @@ pub struct ProbeResult {
     /// The media item the probe was for (`None`: a new import).
     pub media: Option<MediaId>,
     pub path: PathBuf,
+    /// The document generation the probe was queued for (see [`Prober::cancel_all`]).
+    pub generation: u64,
     pub result: Result<ProbeInfo, String>,
 }
 
 struct Job {
     media: Option<MediaId>,
     path: PathBuf,
+    generation: u64,
 }
 
-/// The probe workers.
+/// The probe workers. Every job carries the generation of the document it was queued for;
+/// [`Prober::cancel_all`] starts a new generation, so queued jobs of the old one are skipped and
+/// results of the old one are dropped.
 pub struct Prober {
     jobs: Sender<Job>,
     results: Receiver<ProbeResult>,
-    /// Jobs sent and not yet received.
-    pub pending: usize,
+    pending: Arc<AtomicUsize>,
+    generation: Arc<AtomicU64>,
 }
 
 /// Peaks per second of sound.
@@ -85,9 +91,12 @@ impl Prober {
         let (jobs, job_rx) = channel::<Job>();
         let (result_tx, results) = channel::<ProbeResult>();
         let job_rx = Arc::new(Mutex::new(job_rx));
+        let pending = Arc::new(AtomicUsize::new(0));
+        let generation = Arc::new(AtomicU64::new(0));
         for i in 0..workers.max(1) {
             let rx = job_rx.clone();
             let tx = result_tx.clone();
+            let (pending, current) = (pending.clone(), generation.clone());
             let _ = std::thread::Builder::new().name(format!("splice-probe-{i}")).spawn(move || {
                 loop {
                     let job = match rx.lock() {
@@ -95,38 +104,48 @@ impl Prober {
                         Err(_) => return,
                     };
                     let Ok(job) = job else { return };
+                    if job.generation != current.load(Ordering::Acquire) {
+                        // Queued for a document that has since been closed.
+                        pending.fetch_sub(1, Ordering::AcqRel);
+                        continue;
+                    }
                     let result = std::panic::catch_unwind(|| probe(&job.path))
                         .unwrap_or_else(|_| Err("the probe failed unexpectedly".into()));
-                    if tx.send(ProbeResult { media: job.media, path: job.path, result }).is_err() {
+                    let r = ProbeResult { media: job.media, path: job.path, generation: job.generation, result };
+                    if tx.send(r).is_err() {
                         return;
                     }
                 }
             });
         }
-        Prober { jobs, results, pending: 0 }
+        Prober { jobs, results, pending, generation }
     }
 
-    /// Queues a file.
+    /// Queues a file for the current document.
     pub fn probe(&mut self, path: PathBuf, media: Option<MediaId>) {
-        if self.jobs.send(Job { media, path }).is_ok() {
-            self.pending += 1;
+        let generation = self.generation.load(Ordering::Acquire);
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        if self.jobs.send(Job { media, path, generation }).is_err() {
+            self.pending.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
-    /// Finished probes, without waiting.
+    /// Jobs queued and not yet taken in.
+    pub fn pending(&self) -> usize {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    /// The document changed: skip every queued job and drop every result still to come.
+    pub fn cancel_all(&mut self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Finished probes of the current document, without waiting (stale ones are dropped).
     pub fn drain(&mut self) -> Vec<ProbeResult> {
+        let current = self.generation.load(Ordering::Acquire);
         let out: Vec<ProbeResult> = self.results.try_iter().collect();
-        self.pending = self.pending.saturating_sub(out.len());
-        out
-    }
-
-    /// Waits for one result (tests).
-    pub fn wait(&mut self, timeout: std::time::Duration) -> Option<ProbeResult> {
-        let r = self.results.recv_timeout(timeout).ok();
-        if r.is_some() {
-            self.pending = self.pending.saturating_sub(1);
-        }
-        r
+        self.pending.fetch_sub(out.len(), Ordering::AcqRel);
+        out.into_iter().filter(|r| r.generation == current).collect()
     }
 }
 

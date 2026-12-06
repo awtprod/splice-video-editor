@@ -89,15 +89,18 @@ pub fn app_with(dir: &Path, gpu: Option<GpuContext>) -> SpliceApp {
 /// Waits until every queued probe has come back and been taken in.
 pub fn wait_probes(app: &mut SpliceApp) {
     let deadline = Instant::now() + Duration::from_secs(60);
-    while app.prober.pending > 0 {
-        assert!(Instant::now() < deadline, "probes did not finish");
-        std::thread::sleep(Duration::from_millis(10));
-        app.take_probes(None);
-    }
+    app.wait_background(Duration::from_secs(60));
+    assert!(Instant::now() < deadline && app.prober.pending() == 0, "probes did not finish");
 }
 
 /// The media item whose file is `path`.
 pub fn media_id(app: &SpliceApp, path: &Path) -> splice_model::MediaId {
     let src = path.to_string_lossy();
     app.doc.project().media.iter().find(|m| m.src == src).map(|m| m.id.clone()).expect("imported")
+}
+
+/// Waits for every piece of background work the application started (probes, saves, folder
+/// listings) and takes in the results.
+pub fn settle(app: &mut SpliceApp) {
+    app.wait_background(Duration::from_secs(60));
 }

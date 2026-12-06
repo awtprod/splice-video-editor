@@ -45,6 +45,8 @@ pub struct Document {
     pub origin: Origin,
     /// Notes from migration (off-grid values snapped, a literal rate read exactly).
     pub notes: Vec<String>,
+    /// The reference project this was migrated from (never written to).
+    pub source_path: Option<PathBuf>,
     saved: ValidProject,
     /// Media whose colour rule is still to be applied (reference imports, until probed).
     pub colour_pending: HashSet<MediaId>,
@@ -87,6 +89,7 @@ impl Document {
             editor,
             origin,
             notes,
+            source_path: None,
             saved: project,
             colour_pending: HashSet::new(),
             autosave_key: key,
@@ -118,6 +121,7 @@ impl Document {
                 .collect();
             let mut d = Document::from_project(project, None, Origin::Reference, notes);
             d.colour_pending = pending;
+            d.source_path = Some(path.to_path_buf());
             // A reference project has no native file yet: it counts as changed.
             d.saved = ValidProject::check(Project::new("", 16, 16, FrameRate::whole(25).expect("25"))).expect("valid");
             Ok(d)
@@ -146,9 +150,16 @@ impl Document {
         format!("{}{name}", if self.dirty() { "• " } else { "" })
     }
 
-    /// Saves to `path` (or the document's own path) in the native format, atomically. A path
-    /// without an extension gets `.splice`.
-    pub fn save(&mut self, path: Option<&Path>) -> Result<PathBuf, String> {
+    /// The folder relative media paths resolve against: the project file's, or the reference
+    /// project's it was migrated from.
+    pub fn base_dir(&self) -> Option<&Path> {
+        self.path.as_deref().or(self.source_path.as_deref()).and_then(Path::parent)
+    }
+
+    /// Where a save would write: `path`, or the document's own file; a path without an
+    /// extension gets `.splice`. Refuses the reference project the document was migrated from:
+    /// Splice never writes the native format over the original.
+    pub fn save_target(&self, path: Option<&Path>) -> Result<PathBuf, String> {
         let mut path = match path.or(self.path.as_deref()) {
             Some(p) => p.to_path_buf(),
             None => return Err("Choose where to save the project.".into()),
@@ -156,57 +167,96 @@ impl Document {
         if path.extension().is_none() {
             path.set_extension(EXTENSION);
         }
-        let text = save_native(self.project());
-        write_atomic(&path, text.as_bytes()).map_err(|e| format!("Could not save {}: {e}", path.display()))?;
-        let old_key = std::mem::replace(&mut self.autosave_key, autosave_key(Some(&path)));
-        remove_autosave(&self.autosave_dir, &old_key);
-        remove_autosave(&self.autosave_dir, &self.autosave_key);
-        self.saved = self.project().clone();
-        self.path = Some(path.clone());
-        if self.origin != Origin::Native {
-            self.origin = Origin::Native;
+        if let Some(source) = &self.source_path
+            && same_file(source, &path)
+        {
+            return Err(format!(
+                "{} is the reference project this was opened from; Splice does not write over it. Choose another name.",
+                path.display()
+            ));
         }
         Ok(path)
     }
 
-    /// Writes an autosave if the project changed since the last save or autosave and `every`
-    /// has passed. Returns the file written.
-    pub fn autosave_if_due(&mut self, every: Duration) -> Option<PathBuf> {
-        if every.is_zero() || self.last_autosave.elapsed() < every {
-            return None;
-        }
-        self.autosave_now()
+    /// The default file name for Save As: the project file's, or the reference project's with
+    /// the native extension (never the reference file itself).
+    pub fn suggested_name(&self) -> String {
+        let from = self.path.as_deref().or(self.source_path.as_deref());
+        let stem = from
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .map(|n| n.trim_end_matches(".json").trim_end_matches(&format!(".{EXTENSION}")).to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if self.project().name.is_empty() { "Untitled".into() } else { self.project().name.clone() }
+            });
+        format!("{stem}.{EXTENSION}")
     }
 
-    /// Writes an autosave now if there are unsaved changes not yet autosaved.
-    pub fn autosave_now(&mut self) -> Option<PathBuf> {
+    /// Saves synchronously (tests and tools; the application saves on a worker with
+    /// [`write_project`] and [`Document::saved_as`]).
+    pub fn save(&mut self, path: Option<&Path>) -> Result<PathBuf, String> {
+        let path = self.save_target(path)?;
+        let project = self.project().clone();
+        write_project(&path, &project)?;
+        self.saved_as(&path, project);
+        Ok(path)
+    }
+
+    /// Records a finished save of `project` (a snapshot taken when the save started) to `path`:
+    /// the document is clean if nothing changed since, its autosave goes, and it now belongs to
+    /// that file.
+    pub fn saved_as(&mut self, path: &Path, project: ValidProject) {
+        let old_key = std::mem::replace(&mut self.autosave_key, autosave_key(Some(path)));
+        remove_autosave(&self.autosave_dir, &old_key);
+        remove_autosave(&self.autosave_dir, &self.autosave_key);
+        // The autosave files are gone: whatever state they held must be written again.
+        self.autosaved = None;
+        self.saved = project;
+        self.path = Some(path.to_path_buf());
+        self.origin = Origin::Native;
+    }
+
+    /// Whether an autosave is due (`every` passed with unsaved, not yet autosaved changes).
+    pub fn autosave_due(&self, every: Duration) -> bool {
+        !every.is_zero() && self.last_autosave.elapsed() >= every && self.needs_autosave()
+    }
+
+    fn needs_autosave(&self) -> bool {
+        self.dirty() && !self.autosaved.as_ref().is_some_and(|a| ValidProject::ptr_eq(a, self.project()))
+    }
+
+    /// The autosave to write now, if one is needed: its file, the project snapshot and the
+    /// recovery marker. Marks it as written ([`Document::autosave_failed`] undoes that).
+    pub fn take_autosave(&mut self) -> Option<AutosaveJob> {
         self.last_autosave = Instant::now();
-        if !self.dirty() || self.autosaved.as_ref().is_some_and(|a| ValidProject::ptr_eq(a, self.project())) {
+        if !self.needs_autosave() {
             return None;
         }
-        let dir = self.autosave_dir.clone();
-        let file = dir.join(format!("{}.{EXTENSION}", self.autosave_key));
+        let file = self.autosave_dir.join(format!("{}.{EXTENSION}", self.autosave_key));
         let marker = Recovery { project: self.path.clone(), saved_at: unix_now(), name: self.project().name.clone() };
-        let ok = write_atomic(&file, save_native(self.project()).as_bytes())
-            .and_then(|()| {
-                write_atomic(
-                    &file.with_extension("json"),
-                    serde_json::to_string(&marker).unwrap_or_default().as_bytes(),
-                )
-            })
-            .is_ok();
-        if ok {
-            self.autosaved = Some(self.project().clone());
-            Some(file)
-        } else {
-            log::warn!("autosave to {} failed", file.display());
-            None
+        self.autosaved = Some(self.project().clone());
+        Some(AutosaveJob { file, project: self.project().clone(), marker })
+    }
+
+    /// An autosave could not be written: try again next time.
+    pub fn autosave_failed(&mut self, project: &ValidProject) {
+        if self.autosaved.as_ref().is_some_and(|a| ValidProject::ptr_eq(a, project)) {
+            self.autosaved = None;
         }
     }
 
-    /// Treats `current` as saved: the user chose to discard the changes.
-    pub fn mark_clean_for_discard(&mut self, current: ValidProject) {
-        self.saved = current;
+    /// Writes an autosave now, synchronously, if there are unsaved changes not yet autosaved.
+    pub fn autosave_now(&mut self) -> Option<PathBuf> {
+        let job = self.take_autosave()?;
+        match job.write() {
+            Ok(()) => Some(job.file),
+            Err(e) => {
+                log::warn!("autosave: {e}");
+                self.autosave_failed(&job.project);
+                None
+            }
+        }
     }
 
     /// Removes this document's autosave (on a clean close).
@@ -246,6 +296,41 @@ impl Document {
             }
             _ => false,
         }
+    }
+}
+
+/// An autosave to write (on a worker).
+pub struct AutosaveJob {
+    pub file: PathBuf,
+    pub project: ValidProject,
+    pub marker: Recovery,
+}
+
+impl AutosaveJob {
+    /// Writes the project and its marker.
+    pub fn write(&self) -> Result<(), String> {
+        write_atomic(&self.file, save_native(&self.project).as_bytes())
+            .and_then(|()| {
+                write_atomic(
+                    &self.file.with_extension("json"),
+                    serde_json::to_string(&self.marker).unwrap_or_default().as_bytes(),
+                )
+            })
+            .map_err(|e| format!("autosave to {}: {e}", self.file.display()))
+    }
+}
+
+/// Serialises and writes a project atomically (run on a worker thread).
+pub fn write_project(path: &Path, project: &ValidProject) -> Result<(), String> {
+    let text = save_native(project);
+    write_atomic(path, text.as_bytes()).map_err(|e| format!("Could not save {}: {e}", path.display()))
+}
+
+/// Whether two paths name the same file (by canonical path when both exist).
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
     }
 }
 
@@ -321,15 +406,42 @@ fn autosave_key(path: Option<&Path>) -> String {
     format!("autosave-{:016x}", h.finish())
 }
 
-/// The file a media item plays from: its `path` when that exists, else its `src` when that is
-/// a local path (`file://` URLs included). `None` when neither is a file here (offline).
-pub fn media_file(m: &splice_model::schema::Media) -> Option<PathBuf> {
-    let candidates = [m.path.as_deref(), Some(m.src.as_str()), m.original_src.as_deref()];
-    candidates.into_iter().flatten().filter(|s| !s.is_empty()).find_map(|s| {
+/// A resolved media file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaFile {
+    pub path: PathBuf,
+    /// A proxy is playing because the original is missing.
+    pub proxy: bool,
+}
+
+/// The file a media item plays from. The original comes first: the reference application
+/// keeps the original in `originalSrc` and a playback proxy in `src` (`ingest.js`), and native
+/// imports keep it in `src` and `path`. Relative paths resolve against `base` (the project's
+/// folder); `file://` URLs are read as paths. When only the proxy exists it is used and marked
+/// as a fallback. `None` when no candidate is a file here (offline).
+pub fn resolve_media(m: &splice_model::schema::Media, base: Option<&Path>) -> Option<MediaFile> {
+    let as_file = |s: &str| -> Option<PathBuf> {
         let s = s.strip_prefix("file://").unwrap_or(s);
+        if s.is_empty() || s.starts_with("/media/") && !Path::new(s).is_file() {
+            return None;
+        }
         let p = PathBuf::from(s);
-        (p.is_absolute() && p.is_file()).then_some(p)
-    })
+        let p = if p.is_absolute() { p } else { base?.join(p) };
+        p.is_file().then_some(p)
+    };
+    let original = m.original_src.as_deref().filter(|o| !o.is_empty() && *o != m.src);
+    if let Some(p) = original.and_then(as_file) {
+        return Some(MediaFile { path: p, proxy: false });
+    }
+    if let Some(p) = m.path.as_deref().and_then(as_file) {
+        return Some(MediaFile { path: p, proxy: false });
+    }
+    as_file(&m.src).map(|path| MediaFile { path, proxy: original.is_some() })
+}
+
+/// [`resolve_media`] without a project folder (absolute paths only).
+pub fn media_file(m: &splice_model::schema::Media) -> Option<PathBuf> {
+    resolve_media(m, None).map(|f| f.path)
 }
 
 /// A generated sequence for measurements and tests: `clips` clips as linked picture and sound

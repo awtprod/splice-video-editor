@@ -3,7 +3,7 @@
 //! validated and is one undo step; a refused edit leaves the project unchanged and says why in
 //! the status bar. Tests and the edit fuzzer drive the application through this same layer.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use splice_model::edit::ops::{self, Ctx, Move, Outcome, PlaceMode, Placement, TrackPatch};
 use splice_model::edit::project_ops::{self as po, ClipLook, MediaPatch, MixPatch};
@@ -74,6 +74,13 @@ pub enum Command {
         sound: SoundTarget,
     },
     Place(PlaceMode),
+    /// The source monitor's picture dropped on a timeline track at a time (overwrite; `insert`
+    /// with Ctrl).
+    PlaceAt {
+        lane: TrackRef,
+        at: Time,
+        insert: bool,
+    },
     Seek(Time),
     Select(Vec<ClipId>, SelectMode),
     MoveClips(Vec<Move>),
@@ -194,21 +201,15 @@ impl SpliceApp {
                 }
             }
             Command::Save => {
+                // A new or migrated project has no native file yet: ask where (never the
+                // reference project it came from).
                 if self.doc.path.is_none() {
                     self.open_save_dialog();
                     return Ok(());
                 }
-                let path = self.doc.save(None)?;
-                self.prefs.add_recent(&path);
-                self.save_prefs();
-                self.notify(format!("Saved {}", path.display()));
+                self.start_save(None, None)?;
             }
-            Command::SaveAs(path) => {
-                let path = self.doc.save(Some(&path))?;
-                self.prefs.add_recent(&path);
-                self.save_prefs();
-                self.notify(format!("Saved {}", path.display()));
-            }
+            Command::SaveAs(path) => self.start_save(Some(path), None)?,
             Command::Recover(i) => {
                 let entry = self.recoveries.get(i).cloned().ok_or("That autosave is gone.")?;
                 let d = Document::recover(&entry)?;
@@ -223,11 +224,8 @@ impl SpliceApp {
             }
             Command::Import(paths) => self.import(paths),
             Command::ImportFolder(dir) => {
-                let files = crate::probe::media_in_folder(&dir);
-                if files.is_empty() {
-                    return Err(format!("No media files in {}", dir.display()));
-                }
-                self.import(files);
+                self.notify(format!("Looking for media in {}…", dir.display()));
+                self.list_folder(dir, crate::background::Listing::Import);
             }
             Command::AddBin(name) => {
                 let full = match &self.bins.current {
@@ -261,28 +259,8 @@ impl SpliceApp {
                 self.prober.probe(path, Some(id));
             }
             Command::RelinkFolder(dir) => {
-                let files = crate::probe::media_in_folder(&dir);
-                let offline: Vec<(MediaId, String)> = self
-                    .doc
-                    .project()
-                    .media
-                    .iter()
-                    .filter(|m| {
-                        crate::document::media_file(m).is_none() && m.nested_project.is_none() && m.multicam.is_none()
-                    })
-                    .map(|m| (m.id.clone(), file_name_of(m)))
-                    .collect();
-                let mut relinked = 0;
-                for (id, name) in offline {
-                    if let Some(f) = files.iter().find(|f| f.file_name().is_some_and(|n| n.to_string_lossy() == name)) {
-                        let patch = MediaPatch { src: Some(f.to_string_lossy().into_owned()), ..Default::default() };
-                        if self.edit(|p, c, _| po::update_media(p, std::slice::from_ref(&id), &patch, c)).is_ok() {
-                            relinked += 1;
-                            self.prober.probe(f.clone(), Some(id));
-                        }
-                    }
-                }
-                self.notify(format!("Relinked {relinked} item{}.", if relinked == 1 { "" } else { "s" }));
+                self.notify(format!("Looking for offline media in {}…", dir.display()));
+                self.list_folder(dir, crate::background::Listing::Relink);
             }
             Command::RemoveMedia(ids) => {
                 self.edit(|p, c, _| po::remove_media(p, &ids, c))?;
@@ -295,10 +273,8 @@ impl SpliceApp {
                 self.focus = Focus::Source;
             }
             Command::SourceSeek(t) => self.source.seek(t),
-            Command::SourceMark(edge, at) => match edge {
-                Edge::Start => self.source.mark_in = at,
-                Edge::End => self.source.mark_out = at,
-            },
+            Command::SourceMark(edge, at) => self.set_source_mark(edge, at)?,
+            Command::PlaceAt { lane, at, insert } => self.place_at(lane, at, insert)?,
             Command::SetTargets { picture, sound } => {
                 self.source.picture_target = picture;
                 self.source.sound_target = sound;
@@ -445,7 +421,7 @@ impl SpliceApp {
                 let rate = self.transport.rate;
                 let next = match dir {
                     0 => 0.0,
-                    d if (d > 0) == (rate > 0.0) && rate != 0.0 => (rate * 2.0).clamp(-8.0, 8.0),
+                    d if (d > 0) == (rate > 0.0) && rate != 0.0 => (rate * 2.0).clamp(-4.0, 4.0),
                     d => d as f64,
                 };
                 self.play_program(next);
@@ -481,7 +457,8 @@ impl SpliceApp {
             Action::StepBack5 => self.step(-5),
             Action::StepForward5 => self.step(5),
             Action::PrevEdit | Action::NextEdit => {
-                self.timeline.refresh(&p);
+                let base = self.doc.base_dir().map(Path::to_path_buf);
+                self.timeline.refresh(&p, base.as_deref());
                 if let Some(t) = self.timeline.index.edit_from(self.doc.editor.time, a == Action::NextEdit) {
                     self.seek(t);
                 }
@@ -492,11 +469,7 @@ impl SpliceApp {
             Action::GoEnd => self.seek(p.timeline_end()),
             Action::MarkIn | Action::MarkOut if source_focus => {
                 let edge = if a == Action::MarkIn { Edge::Start } else { Edge::End };
-                let at = if a == Action::MarkIn {
-                    self.source.position()
-                } else {
-                    self.source.position() + self.source.frame()
-                };
+                let at = if a == Action::MarkIn { self.source.position() } else { self.source.out_point() };
                 self.run(Command::SourceMark(edge, Some(at)))?;
             }
             Action::MarkIn | Action::MarkOut => {
@@ -525,10 +498,7 @@ impl SpliceApp {
             Action::MarkClip => {
                 self.edit(|p, c, _| ops::mark_clip(p, c))?;
             }
-            Action::ClearMarks if source_focus => {
-                self.source.mark_in = None;
-                self.source.mark_out = None;
-            }
+            Action::ClearMarks if source_focus => self.store_source_marks(None)?,
             Action::ClearMarks => {
                 self.edit(|p, c, _| ops::clear_marks(p, c))?;
             }
@@ -715,14 +685,22 @@ impl SpliceApp {
                 (picture, sound)
             }
         };
-        let marks =
-            SourceMarks { mark_in: self.source.mark_in, mark_out: self.source.mark_out, extra: Default::default() };
-        let how = Placement { mode, track, audio_track, marks: Some(marks), at: None };
-        let before = p.clips.len();
-        self.edit(|p, c, i| ops::place_source(p, &id, &how, c, i))?;
+        // The marks are the item's own (`sourceMarks`, written by the monitor): the model reads
+        // them, as the reference does.
+        let how = Placement { mode, track, audio_track, marks: None, at: None };
+        self.place_with(&id, mode, &how)
+    }
+
+    /// Runs a placement and selects what it made: the clips whose ids were not in the project
+    /// before (an overwrite can remove as many clips as it adds).
+    fn place_with(&mut self, id: &MediaId, mode: PlaceMode, how: &Placement) -> Result<(), String> {
+        let p = self.doc.project().clone();
+        let item = p.media_by_id(id).ok_or("Media is unavailable.")?.clone();
+        let before: std::collections::HashSet<ClipId> = p.clips.iter().map(|c| c.id.clone()).collect();
+        self.edit(|p, c, i| ops::place_source(p, id, how, c, i))?;
         let after = self.doc.project().clone();
         // Select what was placed and move the playhead to its end, ready for the next edit.
-        let new: Vec<ClipId> = after.clips.iter().skip(before).map(|c| c.id.clone()).collect();
+        let new: Vec<ClipId> = after.clips.iter().filter(|c| !before.contains(&c.id)).map(|c| c.id.clone()).collect();
         if let Some(end) = new.iter().filter_map(|i| after.clip(i)).map(|c| c.end()).max()
             && mode != PlaceMode::Append
         {
@@ -752,13 +730,132 @@ impl SpliceApp {
         let local = (t - clip.start).clamp_to(Time::ZERO, clip.duration);
         let at = ops::source_at(&p, &clip, local);
         self.open_source(&media, Some(at))?;
-        self.source.mark_in = Some(clip.source_in);
-        self.source.mark_out = Some(clip.source_in + splice_model::edit::scale(clip.duration, clip.speed()));
+        let marks = SourceMarks {
+            mark_in: Some(clip.source_in),
+            mark_out: Some(clip.source_in + splice_model::edit::scale(clip.duration, clip.speed())),
+            extra: Default::default(),
+        };
+        self.store_source_marks(Some(marks))?;
         self.focus = Focus::Source;
         Ok(())
     }
 
-    fn import(&mut self, paths: Vec<PathBuf>) {
+    /// Sets the source monitor's In or Out (`at` in the monitor's time; `None` clears it) with
+    /// the reference's rules: an In after the Out (or an Out before the In) drops the other.
+    /// Stored on the media item (`sourceMarks`), one undo step, as the reference does.
+    pub fn set_source_mark(&mut self, edge: Edge, at: Option<Time>) -> Result<(), String> {
+        let id = self.source.media.clone().ok_or("Open a clip in the source monitor first.")?;
+        let p = self.doc.project().clone();
+        let item = p.media_by_id(&id).ok_or("Media is unavailable.")?;
+        let mut marks = item.source_marks.clone().unwrap_or_default();
+        let shift = self.source.shift;
+        let frame = self.source.frame();
+        let limit = (item.duration > Time::ZERO).then_some(item.duration);
+        let at = at.map(|t| (t - shift).max(Time::ZERO)).map(|t| limit.map_or(t, |l| t.min(l)));
+        match edge {
+            Edge::Start => {
+                marks.mark_in = at;
+                if let (Some(i), Some(o)) = (marks.mark_in, marks.mark_out)
+                    && o < i + frame
+                {
+                    marks.mark_out = None;
+                }
+            }
+            Edge::End => {
+                marks.mark_out = at;
+                if let (Some(i), Some(o)) = (marks.mark_in, marks.mark_out)
+                    && i > o - frame
+                {
+                    marks.mark_in = None;
+                }
+            }
+        }
+        self.store_source_marks(Some(marks))
+    }
+
+    /// Writes the source monitor's item marks (`None` clears them).
+    pub fn store_source_marks(&mut self, marks: Option<SourceMarks>) -> Result<(), String> {
+        let Some(id) = self.source.media.clone() else { return Ok(()) };
+        let marks = marks.filter(|m| m.mark_in.is_some() || m.mark_out.is_some());
+        let patch = MediaPatch { source_marks: Some(marks), ..Default::default() };
+        self.edit(|p, c, _| po::update_media(p, std::slice::from_ref(&id), &patch, c))?;
+        self.frame_sync();
+        Ok(())
+    }
+
+    /// The source dropped on a timeline track: overwrite there (Ctrl: insert), as the reference's
+    /// drop does. On a picture track the sound follows the audio target; on a sound track only
+    /// the sound is placed.
+    pub fn place_at(&mut self, lane: TrackRef, at: Time, insert: bool) -> Result<(), String> {
+        let id = self.source.media.clone().ok_or("Open a clip in the source monitor first.")?;
+        let p = self.doc.project().clone();
+        let item = p.media_by_id(&id).ok_or("Media is unavailable.")?;
+        let n = i64::from(lane.index());
+        let (track, audio_track) = match (item.kind == MediaKind::Audio, lane.is_audio()) {
+            (true, false) => return Err("Drop sound on an audio track.".into()),
+            (true, true) => (Some(-n), None),
+            (false, true) => (None, Some(-n)),
+            (false, false) => {
+                let sound = match self.source.sound_target {
+                    SoundTarget::WithPicture => Some(-n),
+                    SoundTarget::Track(a) => Some(-i64::from(a)),
+                    SoundTarget::None => None,
+                };
+                (Some(n), sound)
+            }
+        };
+        let mode = if insert { PlaceMode::Insert } else { PlaceMode::Overwrite };
+        let how = Placement { mode, track, audio_track, marks: None, at: Some(at) };
+        self.place_with(&id, mode, &how)
+    }
+
+    /// Relinks offline media to files found in a folder. A candidate must have the item's file
+    /// name; among those, the one sharing the most trailing folders with the item's old path
+    /// wins (`A/C0001.mp4` over `B/C0001.mp4` for an item that was in `A`). Items whose best
+    /// candidates tie are not guessed: they are offered for a choice.
+    pub fn relink_from(&mut self, files: &[PathBuf]) {
+        let p = self.doc.project().clone();
+        let mut relinked = 0;
+        let mut ask = Vec::new();
+        for m in p.media.iter() {
+            if self.resolve_media(m).is_some() || m.nested_project.is_some() || m.multicam.is_some() {
+                continue;
+            }
+            let old = old_path_of(m);
+            let name = old.last().cloned().unwrap_or_else(|| m.name.clone());
+            let mut scored: Vec<(usize, &PathBuf)> = files
+                .iter()
+                .filter(|f| f.file_name().is_some_and(|n| n.to_string_lossy() == name))
+                .map(|f| (trailing_match(&old, f), f))
+                .collect();
+            if scored.is_empty() {
+                continue;
+            }
+            scored.sort_by_key(|s| std::cmp::Reverse(s.0));
+            let best = scored[0].0;
+            let top: Vec<PathBuf> = scored.iter().filter(|(s, _)| *s == best).map(|(_, f)| (*f).clone()).collect();
+            if top.len() == 1 {
+                if self.run(Command::Relink(m.id.clone(), top[0].clone())).is_ok() {
+                    relinked += 1;
+                }
+            } else {
+                ask.push(crate::dialogs::RelinkChoice {
+                    media: m.id.clone(),
+                    name: m.name.clone(),
+                    candidates: top,
+                    chosen: 0,
+                });
+            }
+        }
+        let mut text = format!("Relinked {relinked} item{}.", if relinked == 1 { "" } else { "s" });
+        if !ask.is_empty() {
+            text.push_str(&format!(" {} need a choice.", ask.len()));
+            self.dialog = Some(crate::dialogs::Dialog::RelinkChoices(ask));
+        }
+        self.notify(text);
+    }
+
+    pub(crate) fn import(&mut self, paths: Vec<PathBuf>) {
         let mut queued = 0;
         for path in paths {
             if !path.is_file() {
@@ -774,8 +871,19 @@ impl SpliceApp {
     }
 }
 
-fn file_name_of(m: &splice_model::schema::Media) -> String {
-    let s = m.path.as_deref().filter(|s| !s.is_empty()).unwrap_or(&m.src);
-    let s = s.rsplit(['/', '\\']).next().unwrap_or(s);
-    if s.is_empty() { m.name.clone() } else { s.to_string() }
+/// The components of an offline item's last known path (the original's first).
+fn old_path_of(m: &splice_model::schema::Media) -> Vec<String> {
+    let s = [m.original_src.as_deref(), m.path.as_deref(), Some(m.src.as_str())]
+        .into_iter()
+        .flatten()
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+    let s = s.strip_prefix("file://").unwrap_or(s);
+    s.split(['/', '\\']).filter(|c| !c.is_empty()).map(str::to_string).collect()
+}
+
+/// How many trailing path components `candidate` shares with `old` (the file name included).
+fn trailing_match(old: &[String], candidate: &Path) -> usize {
+    let cand: Vec<String> = candidate.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    old.iter().rev().zip(cand.iter().rev()).take_while(|(a, b)| a == b).count()
 }

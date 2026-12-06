@@ -41,7 +41,63 @@ fn env(name: &str, default: u64) -> u64 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
-fn random_command(app: &splice_app::SpliceApp, rng: &mut Rng) -> Command {
+/// Puts the editor in a state where a keyboard action can do something (a selected clip with
+/// the playhead inside it; In and Out marks for lift and extract), as an editor would before
+/// pressing the key. These steps are ordinary commands too.
+fn prepare(app: &mut splice_app::SpliceApp, rng: &mut Rng, a: Action) {
+    let p = app.doc.project().clone();
+    let Some(c) = p.clips.get(rng.below(p.clips.len().max(1) as u64) as usize).cloned() else { return };
+    let rate = p.frame_rate;
+    let inside = c.start + rate.frames(rate.frame_round(c.duration) / 2);
+    match a {
+        Action::Lift | Action::Extract => {
+            let _ = app.run(Command::Seek(c.start));
+            let _ = app.run(Command::Action(Action::MarkIn));
+            let _ = app.run(Command::Seek(inside));
+            let _ = app.run(Command::Action(Action::MarkOut));
+        }
+        Action::DefaultTransition => {
+            let _ = app.run(Command::Select(vec![c.id.clone()], SelectMode::Replace));
+            let _ = app.run(Command::Seek(c.start));
+        }
+        Action::MarkIn | Action::MarkOut | Action::ClearMarks | Action::AddMarker | Action::AddEditAll => {
+            let _ = app.run(Command::Seek(inside));
+        }
+        _ => {
+            let _ = app.run(Command::Select(vec![c.id.clone()], SelectMode::Replace));
+            let _ = app.run(Command::Seek(inside));
+        }
+    }
+}
+
+fn random_command(app: &mut splice_app::SpliceApp, rng: &mut Rng) -> Command {
+    if rng.below(5) == 0 {
+        let actions = [
+            Action::AddEdit,
+            Action::AddEditAll,
+            Action::MarkIn,
+            Action::MarkOut,
+            Action::Lift,
+            Action::Extract,
+            Action::RippleTrimStart,
+            Action::RippleTrimEnd,
+            Action::Nudge1Back,
+            Action::Nudge5Forward,
+            Action::SlipForward,
+            Action::SlideBack,
+            Action::ToggleEnabled,
+            Action::ToggleLink,
+            Action::AddMarker,
+            Action::DefaultTransition,
+            Action::MarkClip,
+            Action::ClearMarks,
+            Action::SelectForward,
+            Action::Delete,
+        ];
+        let a = actions[rng.below(actions.len() as u64) as usize];
+        prepare(app, rng, a);
+        return Command::Action(a);
+    }
     let p = app.doc.project();
     let rate = p.frame_rate;
     let n = p.clips.len();
@@ -118,31 +174,7 @@ fn random_command(app: &splice_app::SpliceApp, rng: &mut Rng) -> Command {
             Command::Select(ids, if rng.below(2) == 0 { SelectMode::Replace } else { SelectMode::Toggle })
         }
         17 => Command::Seek(rate.frames(rng.below(rate.frame_round(p.timeline_end()).max(1) as u64 + 24) as i64)),
-        18 => {
-            let actions = [
-                Action::AddEdit,
-                Action::AddEditAll,
-                Action::MarkIn,
-                Action::MarkOut,
-                Action::Lift,
-                Action::Extract,
-                Action::RippleTrimStart,
-                Action::RippleTrimEnd,
-                Action::Nudge1Back,
-                Action::Nudge5Forward,
-                Action::SlipForward,
-                Action::SlideBack,
-                Action::ToggleEnabled,
-                Action::ToggleLink,
-                Action::AddMarker,
-                Action::DefaultTransition,
-                Action::MarkClip,
-                Action::ClearMarks,
-                Action::SelectForward,
-                Action::Delete,
-            ];
-            Command::Action(actions[rng.below(actions.len() as u64) as usize])
-        }
+        18 => Command::Action(Action::Undo),
         19 => {
             let t = if rng.below(2) == 0 {
                 TrackRef::video(1 + rng.below(4) as i64)
@@ -192,9 +224,10 @@ fn random_edits_through_the_command_layer_keep_the_project_valid_and_undoable() 
     app.replace_document(splice_app::document::Document::from_valid(splice_app::document::bench_project(240, None)));
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let (mut accepted, mut refused, mut unchanged) = (0u32, 0u32, 0u32);
-    let mut by_kind: std::collections::BTreeMap<String, (u32, u32)> = Default::default();
+    // Per kind: (changed the project, accepted without a change, refused).
+    let mut by_kind: std::collections::BTreeMap<String, (u32, u32, u32)> = Default::default();
     for step in 0..steps {
-        let cmd = random_command(&app, &mut rng);
+        let cmd = random_command(&mut app, &mut rng);
         let kind = format!("{cmd:?}").split(['(', ' ', '{']).next().unwrap_or("").to_string()
             + &match &cmd {
                 Command::Action(a) => format!(":{}", a.name()),
@@ -215,7 +248,7 @@ fn random_edits_through_the_command_layer_keep_the_project_valid_and_undoable() 
         match result {
             Err(_) => {
                 refused += 1;
-                entry.1 += 1;
+                entry.2 += 1;
                 assert_eq!(&after, &before, "step {step}: a refused {cmd:?} changed the project");
             }
             Ok(()) if !is_history && !ValidProject::ptr_eq(&before, &after) && after != before => {
@@ -235,7 +268,7 @@ fn random_edits_through_the_command_layer_keep_the_project_valid_and_undoable() 
             }
             Ok(()) => {
                 unchanged += 1;
-                entry.0 += 1;
+                entry.1 += 1;
             }
         }
         if step % 25 == 0 {
@@ -245,8 +278,52 @@ fn random_edits_through_the_command_layer_keep_the_project_valid_and_undoable() 
         }
     }
     eprintln!("seed {seed}: {steps} commands, {accepted} accepted ({unchanged} without a change), {refused} refused");
-    for (k, (ok, no)) in &by_kind {
-        eprintln!("  {k:<40} accepted {ok:>4}  refused {no:>4}");
+    for (k, (changed, ok, no)) in &by_kind {
+        eprintln!("  {k:<40} changed {changed:>4}  unchanged {ok:>4}  refused {no:>4}");
+    }
+    // Every kind of edit must land at least once: an operation that is always refused (or
+    // never changes anything) would otherwise hide behind the totals.
+    let must_change = [
+        "MoveClips",
+        "Trim",
+        "Roll",
+        "Slip",
+        "Slide",
+        "Razor",
+        "Delete",
+        "TrackLock",
+        "TrackSync",
+        "TrackHide",
+        "TrackMute",
+        "AddTrack",
+        "RemoveTrack",
+        "SetLook",
+        "SetSpeed",
+        "SetEnabled",
+        "Action:add-edit",
+        "Action:add-edit-all",
+        "Action:mark-in",
+        "Action:mark-out",
+        "Action:lift",
+        "Action:extract",
+        "Action:ripple-trim-start",
+        "Action:ripple-trim-end",
+        "Action:nudge-back",
+        "Action:nudge-forward-5",
+        "Action:slip-forward",
+        "Action:slide-back",
+        "Action:toggle-enabled",
+        "Action:toggle-link",
+        "Action:add-marker",
+        "Action:default-transition",
+        "Action:mark-clip",
+        "Action:clear-marks",
+        "Action:delete",
+    ];
+    let never: Vec<&str> = must_change.iter().copied().filter(|k| by_kind.get(*k).is_none_or(|e| e.0 == 0)).collect();
+    assert!(never.is_empty(), "these never changed the project: {never:?}");
+    for k in ["Action:undo", "Action:redo", "Action:select-forward", "Select", "Seek"] {
+        assert!(by_kind.get(k).is_some_and(|e| e.0 + e.1 > 0), "{k} was never accepted");
     }
     assert!(accepted > steps as u32 / 4, "most commands should land ({accepted} of {steps})");
     assert!(!app.doc.project().clips.is_empty());

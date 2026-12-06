@@ -38,6 +38,8 @@ env:
   SPLICE_REQUIRE_LGPL_FFMPEG: '1'
   SPLICE_TEST_REQUIRE_ALL: '1'
   SPLICE_GPU: software
+  # splice-app's GPU interface tests fail (instead of skipping) when the software adapter is missing.
+  SPLICE_TEST_REQUIRE_GPU: '1'
 
 defaults:
   run:
@@ -200,13 +202,16 @@ jobs:
           timeout 300 xvfb-run -a -s '-screen 0 1600x960x24' "$app" --config "$RUNNER_TEMP/app-config" --size 1600x960 \
             --bench-timeline 10000 --bench-out "$RUNNER_TEMP/screens/timeline-10000.json" > /dev/null
           cat "$RUNNER_TEMP/screens/timeline-10000.json"
+          # The scripted drag must have landed as an edit, and every step must have run.
+          python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['edits'] >= 1, d['status']; assert all(v['frames'] > 0 for v in d['steps'].values()), d['steps']" \
+            "$RUNNER_TEMP/screens/timeline-10000.json"
       - name: Upload editor screenshots
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: splice-app-screens-linux
           path: ${{ runner.temp }}/screens
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 14
       - name: Player smoke tests (headless and windowed under Xvfb, no audio device)
         working-directory: native
@@ -331,7 +336,7 @@ jobs:
         with:
           name: splice-app-screens-windows
           path: ${{ runner.temp }}/screens
-          if-no-files-found: ignore
+          if-no-files-found: error
           retention-days: 14
       - name: Player smoke test (headless, WARP)
         working-directory: native

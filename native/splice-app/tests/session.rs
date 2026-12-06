@@ -91,6 +91,7 @@ fn an_edit_session_saves_and_reopens_equal() {
     assert!(app.doc.dirty());
     let path = dir.join("cut.splice");
     app.run(Command::SaveAs(path.clone())).unwrap();
+    common::settle(&mut app);
     assert!(!app.doc.dirty());
     let saved = app.doc.project().clone();
     let mut again = common::app(&dir);
@@ -130,6 +131,7 @@ fn a_reference_project_keeps_its_look_through_the_colour_rule() {
     // Saving writes the native format, which reopens equal.
     let native = dir.join("old.splice");
     app.run(Command::SaveAs(native.clone())).unwrap();
+    common::settle(&mut app);
     let text = std::fs::read_to_string(&native).unwrap();
     assert!(text.contains("schemaVersion"));
     let mut again = common::app(&dir);
@@ -145,6 +147,7 @@ fn autosave_survives_a_crash_and_is_recovered() {
     {
         let mut app = common::app(&dir);
         app.run(Command::SaveAs(path.clone())).unwrap();
+        common::settle(&mut app);
         app.run(Command::AddTrack(TrackKind::Video)).unwrap();
         assert!(app.doc.dirty());
         let file = app.doc.autosave_now().expect("an autosave is written");
@@ -161,6 +164,7 @@ fn autosave_survives_a_crash_and_is_recovered() {
     assert_eq!(splice_model::edit::project_ops::track_count(app.doc.project(), TrackKind::Video), 5);
     assert!(app.doc.dirty(), "recovered work is unsaved until saved");
     app.run(Command::Save).unwrap();
+    common::settle(&mut app);
     assert!(splice_app::document::find_recoveries(&autosaves).is_empty(), "saving clears the autosave");
 }
 
@@ -177,6 +181,7 @@ fn offline_media_is_relinked_from_a_folder() {
     std::fs::rename(&m.h264, moved.join("camera-b.mp4")).unwrap();
     assert!(splice_app::document::media_file(app.doc.project().media_by_id(&id).unwrap()).is_none(), "offline");
     app.run(Command::RelinkFolder(dir.clone())).unwrap();
+    common::settle(&mut app);
     let item = app.doc.project().media_by_id(&id).unwrap().clone();
     assert_eq!(std::path::Path::new(&item.src), moved.join("camera-b.mp4"));
     assert!(splice_app::document::media_file(&item).is_some());

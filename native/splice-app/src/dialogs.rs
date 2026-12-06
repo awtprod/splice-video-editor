@@ -73,6 +73,8 @@ pub struct FileBrowser {
     pub error: Option<String>,
     /// What to do after a successful save.
     pub then: Option<Then>,
+    /// Save As chose an existing file: replace it only after the user says so.
+    pub confirm_replace: Option<PathBuf>,
 }
 
 impl FileBrowser {
@@ -87,6 +89,7 @@ impl FileBrowser {
             selected: BTreeSet::new(),
             error: None,
             then: None,
+            confirm_replace: None,
         };
         b.refresh();
         b
@@ -124,8 +127,18 @@ impl FileBrowser {
     }
 }
 
+/// An offline item with several equally good replacements.
+#[derive(Clone, Debug)]
+pub struct RelinkChoice {
+    pub media: MediaId,
+    pub name: String,
+    pub candidates: Vec<PathBuf>,
+    pub chosen: usize,
+}
+
 /// An open dialog.
 pub enum Dialog {
+    RelinkChoices(Vec<RelinkChoice>),
     Recover,
     Unsaved(Then),
     NewProject { name: String, width: u32, height: u32, rate: usize },
@@ -148,23 +161,25 @@ pub const RATES: &[(&str, u32, u32)] = &[
 ];
 
 impl SpliceApp {
-    fn start_dir(&self) -> PathBuf {
-        self.prefs
-            .last_folder
-            .clone()
-            .filter(|d| d.is_dir())
-            .or_else(|| self.doc.path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)))
+    /// Projects open and save beside the current project (or the reference project it was
+    /// migrated from); media browsing starts where it last was.
+    fn start_dir_for(&self, purpose: &Purpose) -> PathBuf {
+        let project_dir = self.doc.base_dir().map(Path::to_path_buf).filter(|d| d.is_dir());
+        let last = self.prefs.last_folder.clone().filter(|d| d.is_dir());
+        let (first, second) =
+            if matches!(purpose, Purpose::Open | Purpose::SaveAs) { (project_dir, last) } else { (last, project_dir) };
+        first
+            .or(second)
             .or_else(|| std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("."))
     }
 
     /// The file browser for a purpose.
     pub fn open_file_dialog(&mut self, purpose: Purpose) {
-        let mut b = FileBrowser::new(purpose, self.start_dir());
+        let dir = self.start_dir_for(&purpose);
+        let mut b = FileBrowser::new(purpose, dir);
         if b.purpose == Purpose::SaveAs {
-            let base = self.doc.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned());
-            b.name =
-                format!("{}.{}", base.unwrap_or_else(|| self.doc.project().name.clone()), crate::document::EXTENSION);
+            b.name = self.doc.suggested_name();
         }
         self.dialog = Some(Dialog::File(Box::new(b)));
     }
@@ -234,13 +249,23 @@ impl SpliceApp {
                     b.error = Some("Type a file name.".into());
                     return false;
                 }
-                let path = b.dir.join(name);
-                if let Err(e) = self.run(Command::SaveAs(path)) {
-                    b.error = Some(e);
+                let target = match self.doc.save_target(Some(&b.dir.join(name))) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        b.error = Some(e);
+                        b.confirm_replace = None;
+                        return false;
+                    }
+                };
+                // An existing file is replaced only after the user confirms it.
+                if target.exists() && b.confirm_replace.as_ref() != Some(&target) {
+                    b.confirm_replace = Some(target);
+                    b.error = None;
                     return false;
                 }
-                if let Some(then) = b.then.take() {
-                    self.continue_with(then);
+                if let Err(e) = self.start_save(Some(target), b.then.take()) {
+                    b.error = Some(e);
+                    return false;
                 }
             }
             Purpose::Import => {
@@ -275,6 +300,44 @@ impl SpliceApp {
         let Some(dialog) = self.dialog.take() else { return };
         let mut keep = true;
         let dialog = match dialog {
+            Dialog::RelinkChoices(mut choices) => {
+                egui::Modal::new(Id::unique("relink-choices")).show(ctx, |ui| {
+                    ui.set_width(640.0);
+                    ui.heading("Choose the files to relink");
+                    ui.label("These offline items match more than one file equally well. Choose each one's file:");
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        for c in choices.iter_mut() {
+                            ui.horizontal(|ui| {
+                                ui.label(&c.name);
+                                let shown =
+                                    c.candidates.get(c.chosen).map(|p| p.display().to_string()).unwrap_or_default();
+                                egui::ComboBox::from_id_salt(("relink", c.media.as_str()))
+                                    .selected_text(shown)
+                                    .show_ui(ui, |ui| {
+                                        for (i, p) in c.candidates.iter().enumerate() {
+                                            ui.selectable_value(&mut c.chosen, i, p.display().to_string());
+                                        }
+                                        ui.selectable_value(&mut c.chosen, usize::MAX, "Leave offline");
+                                    });
+                            });
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Relink").clicked() {
+                            for c in &choices {
+                                if let Some(p) = c.candidates.get(c.chosen) {
+                                    self.pending.push(Command::Relink(c.media.clone(), p.clone()));
+                                }
+                            }
+                            keep = false;
+                        }
+                        if ui.button("Leave them offline").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                });
+                Dialog::RelinkChoices(choices)
+            }
             Dialog::File(mut b) => {
                 egui::Modal::new(Id::unique("file-browser")).show(ctx, |ui| {
                     ui.set_width(640.0);
@@ -323,6 +386,7 @@ impl SpliceApp {
                                 if !dir && b.purpose == Purpose::SaveAs {
                                     b.name = name.clone();
                                     b.selected.clear();
+                                    b.confirm_replace = None;
                                 }
                             }
                             if r.double_clicked() {
@@ -347,6 +411,18 @@ impl SpliceApp {
                     }
                     if let Some(e) = &b.error {
                         ui.colored_label(theme::WARN, e);
+                    }
+                    if let Some(target) = b.confirm_replace.clone() {
+                        ui.horizontal(|ui| {
+                            let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            ui.colored_label(theme::WARN, format!("{name} already exists. Replace it?"));
+                            if ui.button("Replace").clicked() {
+                                confirm = true;
+                            }
+                            if ui.button("Don't replace").clicked() {
+                                b.confirm_replace = None;
+                            }
+                        });
                     }
                     ui.horizontal(|ui| {
                         let ok = match b.purpose {
@@ -378,13 +454,13 @@ impl SpliceApp {
                         if ui.button("Save").clicked() {
                             keep = false;
                             if self.doc.path.is_some() {
-                                match self.run(Command::Save) {
-                                    Ok(()) => self.continue_with(then.clone()),
-                                    Err(e) => self.notify_error(e),
+                                // The next step runs once the save has been written.
+                                if let Err(e) = self.start_save(None, Some(then.clone())) {
+                                    self.notify_error(e);
                                 }
                             } else {
-                                let mut b = FileBrowser::new(Purpose::SaveAs, self.start_dir());
-                                b.name = format!("{}.{}", self.doc.project().name, crate::document::EXTENSION);
+                                let mut b = FileBrowser::new(Purpose::SaveAs, self.start_dir_for(&Purpose::SaveAs));
+                                b.name = self.doc.suggested_name();
                                 b.then = Some(then.clone());
                                 self.dialog = Some(Dialog::File(Box::new(b)));
                                 return;
@@ -392,10 +468,11 @@ impl SpliceApp {
                         }
                         if ui.button("Don't save").clicked() {
                             keep = false;
-                            self.doc.discard_autosave();
-                            let saved = self.doc.project().clone();
-                            // Treat the current state as dealt with so the next step does not ask again.
-                            self.doc.mark_clean_for_discard(saved);
+                            // Nothing is discarded yet: the work stays protected (and autosaved)
+                            // until the replacement or the quit actually happens.
+                            if then == Then::Quit {
+                                self.discard_on_exit = true;
+                            }
                             self.continue_with(then.clone());
                         }
                         if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {

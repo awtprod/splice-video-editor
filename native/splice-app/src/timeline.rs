@@ -96,6 +96,10 @@ impl LaneIndex {
     }
 }
 
+/// The source monitor's picture being dragged (an egui drag-and-drop payload).
+#[derive(Clone, Debug)]
+pub struct SourceDrag(pub splice_model::MediaId);
+
 /// Finds the row and clip under a panel position.
 type HitTest<'a> = dyn Fn(&TimelineView, egui::Vec2) -> Option<(usize, Option<Entry>)> + 'a;
 
@@ -134,6 +138,9 @@ pub struct TimelineView {
     pub drawn: usize,
     /// Follow the playhead during playback.
     pub follow: bool,
+    /// Media with no playable original (missing, or only a proxy), checked when the project
+    /// changes rather than on every frame.
+    pub offline: std::collections::HashSet<splice_model::MediaId>,
 }
 
 impl Default for TimelineView {
@@ -150,6 +157,7 @@ impl Default for TimelineView {
             snap_x: None,
             drawn: 0,
             follow: true,
+            offline: Default::default(),
         }
     }
 }
@@ -165,11 +173,20 @@ pub fn rows(p: &Project) -> Vec<TrackRef> {
 
 impl TimelineView {
     /// Rebuilds the lane index if the project changed.
-    pub fn refresh(&mut self, p: &splice_model::ValidProject) {
+    pub fn refresh(&mut self, p: &splice_model::ValidProject, base: Option<&std::path::Path>) {
         if self.index_for.as_ref().is_some_and(|q| splice_model::ValidProject::ptr_eq(q, p)) {
             return;
         }
         self.index = LaneIndex::build(p);
+        self.offline = p
+            .media
+            .iter()
+            .filter(|m| {
+                m.nested_project.is_none() && m.multicam.is_none() && !m.src.is_empty() || m.offline == Some(true)
+            })
+            .filter(|m| crate::document::resolve_media(m, base).is_none_or(|f| f.proxy))
+            .map(|m| m.id.clone())
+            .collect();
         self.index_for = Some(p.clone());
     }
 
@@ -293,7 +310,8 @@ impl SpliceApp {
     pub fn timeline_ui(&mut self, ui: &mut Ui) {
         self.timeline_toolbar(ui);
         let project = self.doc.project().clone();
-        self.timeline.refresh(&project);
+        let base = self.doc.base_dir().map(std::path::Path::to_path_buf);
+        self.timeline.refresh(&project, base.as_deref());
         let (rect, resp) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         self.timeline.rect = rect;
         let rows = rows(&project);
@@ -390,8 +408,32 @@ impl SpliceApp {
                 ui.ctx().set_cursor_icon(icon);
             }
         }
-        if resp.hovered() || self.timeline.drag.is_some() {
+        // Repaint continuously only while dragging (egui repaints on input anyway).
+        if self.timeline.drag.is_some() {
             ui.ctx().request_repaint();
+        }
+        // The source monitor's picture dropped here: place it on that track at that time.
+        let drop_at = |view: &TimelineView, l: egui::Vec2| -> Option<(TrackRef, Time)> {
+            if l.y < RULER_H || l.x < HEADER_W {
+                return None;
+            }
+            let r = tops.iter().zip(&rows).position(|(top, lane)| l.y >= *top && l.y < top + view.height(*lane))?;
+            Some((rows[r], view.time_at(l.x)))
+        };
+        if resp.dnd_hover_payload::<SourceDrag>().is_some()
+            && let Some((lane, _)) = local.and_then(|l| drop_at(&self.timeline, l))
+            && let Some(r) = rows.iter().position(|x| *x == lane)
+        {
+            let row =
+                Rect::from_min_size(pos2(HEADER_W, tops[r]), vec2(rect.width() - HEADER_W, self.timeline.height(lane)));
+            ui.painter().rect_stroke(row.translate(o), 0.0, Stroke::new(2.0, theme::ACCENT), StrokeKind::Inside);
+        }
+        if resp.dnd_release_payload::<SourceDrag>().is_some()
+            && let Some((lane, t)) = local.and_then(|l| drop_at(&self.timeline, l))
+        {
+            let at = self.snap_time(t, &project, &[]);
+            self.timeline.snap_x = None;
+            self.pending.push(Command::PlaceAt { lane, at, insert: mods.command || mods.ctrl });
         }
 
         // Keep some of the sequence in view.
@@ -466,9 +508,7 @@ impl SpliceApp {
                     continue;
                 }
                 lp.rect_filled(body, 2.0, fill.gamma_multiply(0.85));
-                let offline = media.is_some_and(|m| {
-                    crate::document::media_file(m).is_none() && !m.src.is_empty() || m.offline == Some(true)
-                });
+                let offline = c.media_id.as_ref().is_some_and(|m| self.timeline.offline.contains(m));
                 if selected {
                     lp.rect_stroke(body, 2.0, Stroke::new(2.0, theme::ACCENT), StrokeKind::Inside);
                 } else {

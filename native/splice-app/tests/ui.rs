@@ -32,6 +32,11 @@ fn gpu_app(dir: &Path) -> Option<(SpliceApp, egui_wgpu::RenderState)> {
     let gpu = match Gpu::new(&GpuOptions { software: true, ..Default::default() }) {
         Ok(g) => Arc::new(g),
         Err(e) => {
+            // CI sets SPLICE_TEST_REQUIRE_GPU: there the software adapter must be present and a
+            // test that cannot render fails instead of passing silently.
+            if std::env::var_os("SPLICE_TEST_REQUIRE_GPU").is_some_and(|v| v == "1") {
+                panic!("no software GPU, and SPLICE_TEST_REQUIRE_GPU=1: {e}");
+            }
             eprintln!("no software GPU, skipped: {e}");
             return None;
         }
@@ -80,7 +85,13 @@ fn shoot(h: &mut Harness<'_, SpliceApp>, name: &str) {
             }
             eprintln!("wrote {}", out.display());
         }
-        Err(e) => eprintln!("render failed ({e}); no screenshot"),
+        Err(e) => {
+            assert!(
+                !std::env::var_os("SPLICE_TEST_REQUIRE_GPU").is_some_and(|v| v == "1"),
+                "render failed with SPLICE_TEST_REQUIRE_GPU=1: {e}"
+            );
+            eprintln!("render failed ({e}); no screenshot");
+        }
     }
 }
 
@@ -181,7 +192,7 @@ fn scripted_session_open_import_edit_undo_save_reopen() {
     h.step();
     h.get_by_label("Import").click();
     h.step();
-    step_until(&mut h, "the probes", |a| a.prober.pending == 0 && a.doc.project().media.len() == 2);
+    step_until(&mut h, "the probes", |a| a.prober.pending() == 0 && a.doc.project().media.len() == 2);
     assert!(h.state().dialog.is_none());
     for _ in 0..10 {
         h.step();
@@ -245,6 +256,7 @@ fn scripted_session_open_import_edit_undo_save_reopen() {
     // Save with Ctrl+S and reopen in a fresh application: equal.
     assert!(h.state().doc.dirty());
     press(&mut h, Modifiers::COMMAND, Key::S);
+    wait_settled(&mut h);
     assert!(!h.state().doc.dirty(), "saved");
     let saved = h.state().doc.project().clone();
     let mut again = common::app(&dir);
@@ -307,18 +319,63 @@ fn timeline_mouse_edits_trim_roll_slip_razor_marquee() {
     assert_eq!(h.state().doc.project().clips.len(), n + 2, "the razor cut the picture and its linked sound");
     press(&mut h, Modifiers::NONE, Key::V);
     press(&mut h, Modifiers::COMMAND, Key::Z);
-    // A marquee over empty space before the first clip on a track... select by rectangle from the ruler-free area.
-    let left = Pos2::new(tl.min.x + splice_app::timeline::HEADER_W + 2.0, y - 4.0);
+    // Shift+drag on the cut between two adjacent V1 clips rolls it: one edge out, the other in.
+    let v1: Vec<_> = {
+        let mut v: Vec<_> =
+            p.clips.iter().filter(|c| c.kind == ClipKind::Video && c.track.index() == 1).cloned().collect();
+        v.sort_by_key(|c| c.start);
+        v
+    };
+    let (left, right) = v1
+        .windows(2)
+        .map(|w| (w[0].clone(), w[1].clone()))
+        .find(|(a, b)| a.end() == b.start)
+        .expect("two adjacent clips");
+    let cut = Pos2::new(x_of(&h, left.end()) - 2.0, y);
+    let target = left.end() - p.frame_rate.frames(6);
+    let to = Pos2::new(x_of(&h, target), y);
+    drag(&mut h, cut, to, Modifiers::SHIFT);
+    let now = h.state().doc.project().clone();
+    let (l2, r2) = (now.clip(&left.id).unwrap(), now.clip(&right.id).unwrap());
+    assert!(l2.end() < left.end(), "the outgoing clip got shorter: {:?} ({:?})", l2.end(), h.state().status);
+    assert_eq!(l2.end(), r2.start, "the cut moved as one: a roll");
+    assert_eq!(r2.end(), right.end(), "the incoming clip's end stayed");
+    press(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(h.state().doc.project().clip(&left.id).unwrap().end(), left.end());
+    // A marquee from the empty space after the last clip back over V1 selects V1's clips.
     h.state_mut().select(Vec::new(), splice_app::commands::SelectMode::Replace);
-    drag(&mut h, Pos2::new(tl.max.x - 4.0, tl.max.y - 4.0), left, Modifiers::NONE);
-    let _ = left;
-    // Ctrl+wheel zooms around the pointer; the wheel scrolls tracks.
+    let last_end = p.timeline_end();
+    let from = Pos2::new(x_of(&h, last_end) + 30.0, y + 8.0);
+    assert!(from.x < tl.max.x - 10.0, "empty space is in view");
+    let to = Pos2::new(x_of(&h, c.start) + 4.0, y - 8.0);
+    drag(&mut h, from, to, Modifiers::NONE);
+    let selected = h.state().selection.clone();
+    for clip in &v1 {
+        assert!(selected.contains(&clip.id), "{} is inside the rectangle", clip.id.as_str());
+    }
+    assert!(
+        selected.iter().all(|id| h.state().doc.project().clip(id).is_some_and(|c| c.track.index() == 1)),
+        "only V1/A1 clips: {selected:?}"
+    );
+    // Ctrl+wheel zooms around the pointer.
     let before = h.state().timeline.pps;
-    h.event(Event::PointerMoved(mid));
-    h.event(Event::Zoom(1.5));
+    h.event_modifiers(Event::PointerMoved(mid), Modifiers::COMMAND);
     h.step();
+    for _ in 0..4 {
+        h.event_modifiers(
+            Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, 2.0),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+                modifiers: Modifiers::COMMAND,
+            },
+            Modifiers::COMMAND,
+        );
+        h.step();
+    }
     h.step();
-    assert!(h.state().timeline.pps > before, "zoomed in");
+    assert!(h.state().timeline.pps > before, "Ctrl+wheel zoomed in: {before} → {}", h.state().timeline.pps);
     // Shuttle and stop on the program.
     press(&mut h, Modifiers::NONE, Key::L);
     assert_eq!(h.state().transport.rate, 1.0);
@@ -463,5 +520,203 @@ fn every_panel_renders_with_thumbnails_and_a_reference_project() {
     // Kept for running the real window on the same project.
     let saved = dir.join("panels.splice");
     h.state_mut().run(splice_app::Command::SaveAs(saved.clone())).unwrap();
+    h.state_mut().wait_background(Duration::from_secs(30));
     eprintln!("saved {}", saved.display());
+}
+
+fn reference_project(dir: &Path, media: &Path) -> PathBuf {
+    let orig = dir.join("old.splice.json");
+    let v = serde_json::json!({"name": "Old", "width": 1920, "height": 1080, "fps": 25,
+        "media": [{"id": "a", "name": "A", "src": media, "type": "video", "duration": 2.002}], "clips": []});
+    std::fs::write(&orig, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    orig
+}
+
+fn wait_settled(h: &mut Harness<'_, SpliceApp>) {
+    for _ in 0..4 {
+        h.step();
+    }
+    h.state_mut().wait_background(Duration::from_secs(30));
+    for _ in 0..4 {
+        h.step();
+    }
+}
+
+#[test]
+fn save_as_asks_before_replacing_and_never_replaces_the_reference_original() {
+    let dir = common::scratch("ui-save-as");
+    let m = common::media(&dir);
+    let orig = reference_project(&dir, &m.prores);
+    let other = dir.join("other.splice");
+    splice_app::document::Document::new("Other", 1280, 720, FrameRate::whole(25).unwrap()).save(Some(&other)).unwrap();
+    let (orig_bytes, other_bytes) = (std::fs::read(&orig).unwrap(), std::fs::read(&other).unwrap());
+    let mut app = common::app(&dir);
+    app.run(splice_app::Command::Open(orig.clone())).unwrap();
+    let mut h = harness(app, None, [1400.0, 900.0]);
+    press(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::S);
+    h.step();
+    match &h.state().dialog {
+        Some(splice_app::dialogs::Dialog::File(b)) => {
+            assert_eq!(b.dir, dir, "Save As starts beside the reference project");
+            assert_ne!(dir.join(&b.name), orig, "the default name is not the original");
+        }
+        _ => panic!("Save As opened"),
+    }
+    browse_to(&mut h, &dir);
+    // Choosing the original itself: refused, the file is untouched.
+    h.get_by_label("old.splice.json").click();
+    h.step();
+    h.get_by_label("Save").click();
+    wait_settled(&mut h);
+    assert_eq!(std::fs::read(&orig).unwrap(), orig_bytes, "the reference original is never replaced");
+    assert!(h.state().dialog.is_some(), "the dialog stays open and says why");
+    // Choosing another existing project asks first; Cancel keeps it.
+    h.get_by_label("other.splice").click();
+    h.step();
+    h.get_by_label("Save").click();
+    for _ in 0..4 {
+        h.step();
+    }
+    assert_eq!(std::fs::read(&other).unwrap(), other_bytes, "nothing written before the answer");
+    h.get_by_label("Replace").click();
+    wait_settled(&mut h);
+    let written = std::fs::read_to_string(&other).unwrap();
+    let state = match &h.state().dialog {
+        Some(splice_app::dialogs::Dialog::File(b)) => format!("dialog open: {:?} {:?}", b.error, b.confirm_replace),
+        _ => "no dialog".into(),
+    };
+    assert!(
+        written.contains("schemaVersion") && written.contains("\"Old\""),
+        "replaced after confirmation ({state}; {:?})",
+        h.state().status
+    );
+    assert_eq!(h.state().doc.path.as_deref(), Some(other.as_path()));
+}
+
+#[test]
+fn dont_save_then_cancel_keeps_unsaved_work_protected() {
+    let dir = common::scratch("ui-discard");
+    let mut app = common::app(&dir);
+    app.run(splice_app::Command::AddTrack(splice_model::schema::TrackKind::Video)).unwrap();
+    let autosave = app.doc.autosave_now().expect("autosaved");
+    app.wait_background(Duration::from_secs(10));
+    assert!(autosave.exists());
+    let mut h = harness(app, None, [1400.0, 900.0]);
+    let menu = |h: &mut Harness<'_, SpliceApp>, item: &str| {
+        h.get_by_label("File").click();
+        h.step();
+        h.step();
+        h.get_by_label(item).click();
+        h.step();
+        h.step();
+        h.step();
+    };
+    // New → Don't save → Escape in the new-project dialog.
+    menu(&mut h, "New project… Ctrl+Alt+N");
+    h.get_by_label("Don't save").click();
+    h.step();
+    h.step();
+    assert!(matches!(h.state().dialog, Some(splice_app::dialogs::Dialog::NewProject { .. })));
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    assert!(h.state().dialog.is_none());
+    assert!(h.state().doc.dirty(), "cancelling keeps the work unsaved");
+    assert!(autosave.exists(), "and keeps its autosave");
+    menu(&mut h, "New project… Ctrl+Alt+N");
+    assert!(matches!(h.state().dialog, Some(splice_app::dialogs::Dialog::Unsaved(_))), "New asks again");
+    h.get_by_label("Cancel").click();
+    h.step();
+    // Open → Don't save → cancel the browser → Quit still asks.
+    menu(&mut h, "Open project… Ctrl+O");
+    h.get_by_label("Don't save").click();
+    for _ in 0..4 {
+        h.step();
+    }
+    h.get_by_label("Cancel").click();
+    h.step();
+    assert!(h.state().doc.dirty());
+    menu(&mut h, "Quit");
+    assert!(
+        matches!(h.state().dialog, Some(splice_app::dialogs::Dialog::Unsaved(splice_app::dialogs::Then::Quit))),
+        "Quit asks"
+    );
+    assert!(!h.state().close_now && !h.state().allow_close);
+    assert!(autosave.exists());
+}
+
+#[test]
+fn an_idle_window_stops_repainting_once_the_monitors_show_their_frames() {
+    let dir = common::scratch("ui-idle");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    app.prefs.autosave_seconds = 0;
+    app.run(splice_app::Command::Import(vec![m.prores.clone()])).unwrap();
+    app.wait_background(Duration::from_secs(30));
+    let a = common::media_id(&app, &m.prores);
+    app.run(splice_app::Command::OpenSource(a)).unwrap();
+    app.run(splice_app::Command::Place(splice_model::edit::ops::PlaceMode::Append)).unwrap();
+    app.run(splice_app::Command::Seek(Time::from_secs_f64(0.5).unwrap())).unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    step_until(&mut h, "both pictures", |a| {
+        a.program.last == splice_app::program::Drawn::Picture && a.source.view.presented > 0
+    });
+    h.state_mut().status = None;
+    // Nothing is playing or loading: the application must stop asking for frames.
+    let settled = h.run_ok();
+    assert!(settled.is_some(), "an idle window kept repainting");
+}
+
+#[test]
+fn the_source_patch_controls_fit_at_1400_by_900() {
+    let dir = common::scratch("ui-1400");
+    let m = common::media(&dir);
+    let mut app = common::app(&dir);
+    app.run(splice_app::Command::Import(vec![m.prores.clone()])).unwrap();
+    app.wait_background(Duration::from_secs(30));
+    let a = common::media_id(&app, &m.prores);
+    app.run(splice_app::Command::OpenSource(a)).unwrap();
+    let mut h = harness(app, None, [1400.0, 900.0]);
+    for _ in 0..4 {
+        h.step();
+    }
+    let panel = h.state().panel_rects[&Tab::Source];
+    for label in ["Insert", "Overwrite", "Append", "Picture", "Sound"] {
+        let r = h.get_by_label(label).rect();
+        assert!(r.max.y <= panel.max.y + 0.5, "{label} at {r:?} is outside the source panel {panel:?}");
+    }
+}
+
+#[test]
+fn dragging_the_source_picture_onto_a_track_places_it_there() {
+    let dir = common::scratch("ui-drop");
+    let m = common::media(&dir);
+    let mut app = common::app(&dir);
+    app.prefs.snapping = false;
+    app.run(splice_app::Command::Import(vec![m.prores.clone()])).unwrap();
+    app.wait_background(Duration::from_secs(30));
+    let a = common::media_id(&app, &m.prores);
+    app.run(splice_app::Command::OpenSource(a.clone())).unwrap();
+    let mut h = harness(app, None, [1600.0, 960.0]);
+    for _ in 0..4 {
+        h.step();
+    }
+    {
+        let s = h.state_mut();
+        s.timeline.pps = 60.0;
+        s.timeline.left = 0.0;
+        s.timeline.top = 0.0;
+    }
+    h.step();
+    let from = h.state().source_picture_rect().expect("the source picture").center();
+    let p = h.state().doc.project().clone();
+    let rows = splice_app::timeline::rows(&p);
+    let tops = h.state().timeline.row_tops(&rows);
+    let v2 = rows.iter().position(|l| *l == splice_model::schema::TrackRef::video(2).unwrap()).unwrap();
+    let tl = h.state().timeline.rect;
+    let to = Pos2::new(tl.min.x + h.state().timeline.x_of(Time::from_secs(1)), tl.min.y + tops[v2] + 10.0);
+    drag(&mut h, from, to, Modifiers::NONE);
+    let p = h.state().doc.project().clone();
+    let v = p.clips.iter().find(|c| c.kind == ClipKind::Video).expect("placed by the drop");
+    assert_eq!(v.track, splice_model::schema::TrackRef::video(2).unwrap(), "on the track it was dropped on");
+    assert!((v.start.as_secs_f64() - 1.0).abs() < 0.05, "at the drop time: {:?}", v.start);
+    assert!(p.clips.iter().any(|c| c.kind == ClipKind::Audio && c.track.index() == 2), "its sound follows to A2");
 }

@@ -48,6 +48,11 @@ pub struct SourceMonitor {
     current: Option<splice_render::GpuFrame>,
     /// The monitor was resized (or reopened): draw `current` again.
     pub redraw: bool,
+    /// How far the item's own time is from its playable file's (a subclip's In in its parent).
+    pub shift: Time,
+    /// The original is missing and its proxy is playing.
+    pub proxy: bool,
+    audio_failed: bool,
 }
 
 impl SourceMonitor {
@@ -78,6 +83,9 @@ impl SourceMonitor {
             audio_enabled: true,
             current: None,
             redraw: false,
+            shift: Time::ZERO,
+            proxy: false,
+            audio_failed: false,
         }
     }
 
@@ -111,6 +119,7 @@ impl SourceMonitor {
         self.color = color;
         self.shown = None;
         self.current = None;
+        self.audio_failed = false;
         self.pos = at.clamp_to(Time::ZERO, duration.max(Time::ZERO));
     }
 
@@ -124,7 +133,20 @@ impl SourceMonitor {
         self.current = None;
     }
 
-    /// One frame of the source.
+    /// Whether the decoder is open (it opens in the background).
+    pub fn stream_ready(&mut self) -> bool {
+        self.stream().is_some()
+    }
+
+    fn stream(&mut self) -> Option<&mut crate::monitor::Stream> {
+        let f = self.file.clone().filter(|_| self.video)?;
+        match self.streams.get(&f, self.color) {
+            StreamState::Ready(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// One frame of the source at its nominal rate.
     pub fn frame(&self) -> Time {
         self.frame_rate.frame()
     }
@@ -134,25 +156,62 @@ impl SourceMonitor {
         self.pos
     }
 
-    /// Moves to a source time (pauses).
+    /// Where an Out mark at the current picture goes: the start of the next picture (the Out
+    /// includes the picture under the playhead), from the file's own timestamps when it is open.
+    pub fn out_point(&mut self) -> Time {
+        let pos = self.pos;
+        let fallback = pos + self.frame();
+        let duration = self.duration;
+        match self.stream() {
+            Some(s) => {
+                let n = s.frame_at(pos);
+                if n + 1 < s.frame_count() {
+                    s.time_of(n + 1)
+                } else if duration > pos {
+                    duration
+                } else {
+                    fallback
+                }
+            }
+            None => fallback,
+        }
+    }
+
+    /// Moves to a source time (pauses): the start of the picture shown then.
     pub fn seek(&mut self, t: Time) {
         self.set_rate(0.0);
+        let t = t.max(Time::ZERO);
+        if let Some(s) = self.stream() {
+            let n = s.frame_at(t);
+            self.pos = s.time_of(n);
+            return;
+        }
         let last = if self.duration > Time::ZERO { self.duration - self.frame() } else { t };
         self.pos = self.frame_rate.snap(t).clamp_to(Time::ZERO, last.max(Time::ZERO));
     }
 
-    /// Steps whole source frames.
+    /// Steps whole pictures: to the next or previous presentation time in the file's index (on
+    /// variable frame rate media pictures are not evenly spaced), else by the nominal rate.
     pub fn step(&mut self, frames: i64) {
+        self.set_rate(0.0);
+        let pos = self.pos;
+        if let Some(s) = self.stream() {
+            let last = s.frame_count().saturating_sub(1) as i64;
+            let n = (s.frame_at(pos) as i64 + frames).clamp(0, last.max(0));
+            self.pos = s.time_of(n as u64);
+            return;
+        }
         let t = self.pos + self.frame_rate.frames(frames);
         self.seek(t.max(Time::ZERO));
     }
 
-    /// J/K/L: -1 reverse, 0 stop, 1 forward; repeating doubles the speed up to 8×.
+    /// J/K/L: -1 reverse, 0 stop, 1 forward; repeating doubles the speed up to 4× (as the
+    /// reference's source monitor).
     pub fn shuttle(&mut self, dir: i32) {
         let rate = self.rate;
         let next = match dir {
             0 => 0.0,
-            d if (d > 0) == (rate > 0.0) && rate != 0.0 => (rate * 2.0).clamp(-8.0, 8.0),
+            d if (d > 0) == (rate > 0.0) && rate != 0.0 => (rate * 2.0).clamp(-4.0, 4.0),
             d => d as f64,
         };
         self.set_rate(next);
@@ -212,7 +271,9 @@ impl SourceMonitor {
         }
         let frame = stream.take();
         let count = stream.frame_count();
-        let waiting = frame.is_none();
+        // Waiting only while a picture is actually being decoded (an idle monitor already
+        // showing its picture asks for no more frames).
+        let waiting = frame.is_none() && stream.is_waiting();
         if let Some(f) = &frame {
             self.shown = Some(f.frame_number);
             if self.rate != 0.0 {
@@ -264,7 +325,7 @@ impl SourceMonitor {
     }
 
     fn play_sound_from(&mut self, file: &std::path::Path, origin: splice_media::Timestamp) {
-        if !self.audio_enabled || self.audio.is_some() {
+        if !self.audio_enabled || self.audio_failed || self.audio.is_some() {
             return;
         }
         match splice_player::audio_out::AudioOut::open(file.to_path_buf(), origin) {
@@ -274,8 +335,9 @@ impl SourceMonitor {
                 self.audio = Some(a);
             }
             Err(e) => {
-                // No device (or no sound in the file): play silently and stop retrying.
-                self.audio_enabled = !e.contains("device");
+                // No device (or no sound in the file): play silently and stop retrying for this
+                // source (the preference itself is left alone).
+                self.audio_failed = true;
                 log::debug!("source sound: {e}");
             }
         }

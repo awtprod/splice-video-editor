@@ -77,6 +77,9 @@ pub struct MediaPatch {
     pub color_matrix: Option<Option<String>>,
     /// Display name.
     pub name: Option<String>,
+    /// The source monitor's In and Out for this item (`sourceMarks`), source seconds; `Some(None)`
+    /// clears them. In must come before Out, and neither may pass the item's length.
+    pub source_marks: Option<Option<crate::schema::SourceMarks>>,
 }
 
 /// Change media items' pool fields (relink, file into a bin, colour override, rename).
@@ -85,6 +88,22 @@ pub fn update_media(p: &ValidProject, ids: &[MediaId], patch: &MediaPatch, ctx: 
         && !p.bins.iter().flatten().any(|b| b == bin)
     {
         return fail(Code::InvalidBins, format!("There is no bin named {bin}."));
+    }
+    if let Some(Some(marks)) = &patch.source_marks {
+        for item in p.media.iter().filter(|m| ids.contains(&m.id)) {
+            let limit = (item.duration > crate::time::Time::ZERO && item.still != Some(true)).then_some(item.duration);
+            let bad = |t: Option<crate::time::Time>| {
+                t.is_some_and(|t| t < crate::time::Time::ZERO || limit.is_some_and(|l| t > l))
+            };
+            if bad(marks.mark_in) || bad(marks.mark_out) {
+                return fail(Code::InvalidMedia, format!("The marks of {} must lie inside its length.", item.name));
+            }
+            if let (Some(i), Some(o)) = (marks.mark_in, marks.mark_out)
+                && o <= i
+            {
+                return fail(Code::InvalidMedia, format!("The Out mark of {} must come after its In mark.", item.name));
+            }
+        }
     }
     if patch.name.as_deref().is_some_and(|n| n.trim().is_empty()) {
         return fail(Code::InvalidMedia, "A media item needs a name.");
@@ -107,6 +126,10 @@ pub fn update_media(p: &ValidProject, ids: &[MediaId], patch: &MediaPatch, ctx: 
         }
         if let Some(matrix) = &patch.color_matrix {
             m.color_matrix = matrix.clone();
+        }
+        if let Some(marks) = &patch.source_marks {
+            m.source_marks =
+                marks.clone().filter(|k| k.mark_in.is_some() || k.mark_out.is_some() || !k.extra.is_empty());
         }
         if let Some(name) = &patch.name {
             m.name = name.trim().to_owned();

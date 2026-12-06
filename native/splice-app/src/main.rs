@@ -5,6 +5,7 @@
 //!   --size WxH                     window size
 //!   --config DIR                   settings folder (default: the user's configuration folder)
 //!   --no-recovery                  do not offer to recover autosaves
+//!   --open-source NAME             open the media item NAME in the source monitor
 //!   --bench-timeline N             frame-time measurement: N clips, scripted zoom/scroll/drag
 //!   --bench-out FILE               write the measurement as JSON
 //!   --screenshot FILE              save a PNG of the window after --screenshot-after frames, then quit
@@ -30,6 +31,7 @@ struct Args {
     bench_out: Option<PathBuf>,
     screenshot: Option<PathBuf>,
     screenshot_after: u32,
+    open_source: Option<String>,
 }
 
 fn parse() -> Result<Args, String> {
@@ -42,6 +44,7 @@ fn parse() -> Result<Args, String> {
         bench_out: None,
         screenshot: None,
         screenshot_after: 30,
+        open_source: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -54,6 +57,7 @@ fn parse() -> Result<Args, String> {
             }
             "--config" => a.config = Some(PathBuf::from(value("--config")?)),
             "--no-recovery" => a.no_recovery = true,
+            "--open-source" => a.open_source = Some(value("--open-source")?),
             "--bench-timeline" => {
                 a.bench_clips = Some(value("--bench-timeline")?.parse().map_err(|_| "bad clip count")?)
             }
@@ -179,6 +183,15 @@ fn main() {
                 no_recovery: args.no_recovery || args.bench_clips.is_some(),
             };
             let mut app = SpliceApp::new(startup, Some(ctx));
+            if let Some(name) = &args.open_source {
+                let id = app.doc.project().media.iter().find(|m| &m.name == name).map(|m| m.id.clone());
+                match id {
+                    Some(id) => {
+                        let _ = app.run(splice_app::Command::OpenSource(id));
+                    }
+                    None => eprintln!("splice-app: no media named {name:?}"),
+                }
+            }
             let bench = args.bench_clips.map(|n| bench::Driver::new(&mut app, n, args.bench_out.clone()));
             let screenshot = args.screenshot.clone().map(|p| (p, args.screenshot_after));
             Ok(Box::new(App { app, bench, frames: 0, screenshot, shot: Default::default() }))
