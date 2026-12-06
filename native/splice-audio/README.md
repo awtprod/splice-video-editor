@@ -172,6 +172,21 @@ SPLICE_AUDIO_RENDERER=native/target/release/splice-audio python3 -m unittest tes
 - **Not on the switch**: `test_audio_sync` (waveform sync is not ported), `test_audio_turnover`
   (interchange report text), the AAF tests (`aaf.consolidated` is interchange, phase 6:
   extraction of source channels to BWF is not a mix).
+- **Delivery reports**: a normalization that cannot converge under its ceiling keeps the last
+  gain, envelope and measurement that were verified together (or fails the export if none held
+  the ceiling); the report is then measured from the WAV as written, and a file over its
+  ceiling is removed with an error. Tested at reachable and unreachable targets, in both modes,
+  with ceilings from 0 to −24 dBTP (`loudness::tests::the_returned_gain_envelope_and_measurement_belong_together`,
+  `export::the_report_describes_the_file_written_even_when_the_target_cannot_be_reached`).
+- **Loudness by speaker**: channels are weighted by their speakers (BS.1770: LFE not measured,
+  surrounds 1.41) from the program's layout or a WAV's channel mask, with FFmpeg's defaults for
+  unlabelled files (three channels are 2.1); a labelled 2.1 file measures −35.0 LUFS and the same
+  samples as 3.0 −15.0, as FFmpeg. Incomplete WAVs (data shorter than the header, or ending inside
+  a frame) are errors.
+- **Read sizes**: every native report records the largest read of the mix and how many reads were
+  made; the test harness fails a patched render whose reads were not the asked size (1,300,
+  2,300, 900 and 1,370 frames against 4,800/8,192 unpatched), and a Rust test checks the mix with
+  effects and a stretch is sample-identical at five read patterns.
 - **Rust tests**: placement to the sample at a sub-sample start and In point, linked picture and
   sound on the same samples, linear fades, linear and constant-power crossfades, exact reverse,
   routes and fold-downs, the mono pan law, stems summing to the mix (residual < 1e-6), mute and
@@ -190,7 +205,10 @@ SPLICE_AUDIO_RENDERER=native/target/release/splice-audio python3 -m unittest tes
   jump) and play resumes from it; a stalled device stops the clock within one period and is
   reported, as is a lost one; a feeder failure is reported; seek, 2× reverse, 4× forward and
   scrub move the clock as expected (a few underruns, at the transport changes); a 5.1 program on
-  6 and on 2 device channels.
+  6 and on 2 device channels. One callback pops at most the ring's capacity plus two blocks: with a
+  thread refilling the ring with stale blocks as fast as it can, no callback dropped more than 4
+  (the previous code dropped 280 in one call). Devices with more than 64 channels are refused at
+  start; a 64-channel 16-bit device plays without allocating.
   Through `cpal` on ALSA's `null` PCM the stream opens and runs; that PCM is not paced (it asks
   for samples as fast as it can), so its underrun count means nothing; the feeder rendered about
   46× real time for one clip there.
