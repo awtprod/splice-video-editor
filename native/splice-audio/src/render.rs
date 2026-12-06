@@ -44,11 +44,14 @@ pub struct MixSource {
     pos: i64,
     /// Most frames one `read` pulls (`None`: as many as asked).
     pull: Option<usize>,
+    /// The largest read made and how many (the tests check that read sizes really vary).
+    largest_read: usize,
+    reads: u64,
 }
 
 impl MixSource {
     pub fn new(mixer: Mixer, start: i64, end: i64) -> MixSource {
-        MixSource { mixer, start, end: end.max(start), pos: start, pull: None }
+        MixSource { mixer, start, end: end.max(start), pos: start, pull: None, largest_read: 0, reads: 0 }
     }
 
     /// Pulls at most `frames` per read, whatever the consumer asks: the mix must not depend on
@@ -60,6 +63,11 @@ impl MixSource {
 
     pub fn mixer(&self) -> &Mixer {
         &self.mixer
+    }
+
+    /// The largest number of frames one read has pulled so far, and the number of reads.
+    pub fn reads(&self) -> (usize, u64) {
+        (self.largest_read, self.reads)
     }
 }
 
@@ -87,6 +95,8 @@ impl PcmSource for MixSource {
             return Ok(0);
         }
         self.mixer.render(self.pos, out, n)?;
+        self.largest_read = self.largest_read.max(n);
+        self.reads += 1;
         self.pos += n as i64;
         Ok(n)
     }
@@ -410,6 +420,8 @@ pub fn export_wav(
     }
     finish.report.delivered(opts.normalization, &delivered);
     let mut report = report_json(&finish, opts);
+    let (largest, reads) = mix.reads();
+    report["reads"] = json!({"pullFrames": opts.pull_frames, "largestRead": largest, "count": reads});
     report["warnings"] = json!(warnings.iter().chain(mix.mixer().plan().notes.iter()).collect::<Vec<_>>());
     Ok(Exported { frames, finish, report, warnings })
 }

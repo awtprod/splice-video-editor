@@ -42,10 +42,13 @@ def native_skip(reason):
         raise unittest.SkipTest(f'reference internals ({reason}); not applicable to {ENV}')
 
 def pull_frames(chunk, events):
-    """The native read size standing for a reference chunking patch: the chunk length in
-    samples, or an odd small block for an event-count limit (block edges anywhere)."""
+    """The native read size standing for a reference chunking patch: the chunk's length in
+    milliseconds as frames (1.3 s → 1,300 frames), or an odd 997 for an event-count limit.
+    Every value is smaller than the native readers' own blocks (4,800 frames measuring, 8,192
+    writing), so a patched render really reads the mix differently from an unpatched one; the
+    report's ``reads`` proves it."""
     if chunk:
-        return round(chunk*48000)
+        return max(1, round(chunk*1000))
     return 997 if events else None
 
 
@@ -89,6 +92,14 @@ def render_to_file(project, output, *, options=None, report=None, chunk_frames=N
             # The reference raises ValueError for refused settings; keep that contract.
             raise ValueError(run.stderr.strip() or f'{exe} failed ({run.returncode})')
         audio = json.loads(report_file.read_text())
+        reads = audio.get('reads') or {}
+        if chunk_frames and reads.get('largestRead') != chunk_frames:
+            raise AssertionError(f'the native mix was read {reads} frames at a time, not {chunk_frames}')
+        if not chunk_frames and reads.get('largestRead', 0) and reads['largestRead'] <= 4096:
+            raise AssertionError(f'an unpatched render read the mix only {reads} frames at a time')
+        if os.environ.get('SPLICE_AUDIO_PULL_LOG'):
+            with open(os.environ['SPLICE_AUDIO_PULL_LOG'], 'a') as log:
+                log.write(json.dumps({'output': output.name, 'reads': reads}) + '\n')
         if codec == 'stems':
             with zipfile.ZipFile(output, 'w', zipfile.ZIP_STORED) as archive:
                 for path in sorted(target.iterdir()):

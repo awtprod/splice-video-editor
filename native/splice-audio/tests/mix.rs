@@ -273,3 +273,38 @@ fn constant_speed_keeps_length_and_level() {
     assert!(mid.iter().all(|v| (v - 0.5).abs() < 1e-3), "a stretched DC stays at its level");
     assert!(out[0][2 * 48000..].iter().all(|v| *v == 0.0), "and stops at the clip's end");
 }
+
+#[test]
+fn the_mix_does_not_depend_on_how_it_is_read() {
+    use splice_audio::render::{MixSource, PcmSource};
+    let fx = json!({"eq": {"bands": [{"type": "peak", "freq": 40, "q": 12, "gain": 9}]},
+                    "comp": {"threshold": -30, "ratio": 4, "attack": 5, "release": 300}});
+    let p = project(
+        json!([
+            {"id": "a", "type": "audio", "mediaId": "count", "track": -1, "start": 0, "duration": 3, "in": 0, "audioFx": fx},
+            {"id": "b", "type": "audio", "mediaId": "count", "track": -2, "start": 0.37, "duration": 2, "in": 0.5, "speed": 0.7}
+        ]),
+        json!({"trackMix": {"-2": {"fx": {"comp": {"threshold": -26, "ratio": 6, "attack": 2, "release": 400}}}}}),
+    );
+    let read_all = |pull: Option<usize>, block: usize| {
+        let plan = Arc::new(Plan::new(&p, &PlanOptions::default()).unwrap());
+        let mixer = Mixer::new(plan, provider(), MixerOptions::default());
+        let mut src = MixSource::new(mixer, 0, 3 * 48000).with_pull(pull);
+        let mut out = vec![Vec::new(); 2];
+        let mut buf = vec![vec![0f32; block]; 2];
+        loop {
+            let n = src.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            for c in 0..2 {
+                out[c].extend_from_slice(&buf[c][..n]);
+            }
+        }
+        out
+    };
+    let whole = read_all(None, 8192);
+    for (pull, block) in [(Some(1300), 8192), (Some(997), 4800), (None, 333), (Some(1), 64)] {
+        assert_eq!(read_all(pull, block), whole, "pull {pull:?} block {block}");
+    }
+}
