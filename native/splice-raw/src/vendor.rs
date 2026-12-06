@@ -1,0 +1,1213 @@
+//! Camera RAW formats other than CinemaDNG, as the reference handles them today
+//! (`raw_decode.py`): detected by extension and container, decoded by the vendor's own program
+//! in a separate process — REDline, ARRI Reference Tool's `art-cmd`, LibRaw's `dcraw_emu`, or
+//! any bridge speaking the Splice RAW decoder contract — never by vendor code linked into
+//! Splice. Discovery (saved path, environment, `PATH`, the vendors' install folders),
+//! validation, arguments, capabilities and messages are the reference's.
+//!
+//! The contract (any program not named like a vendor tool):
+//!
+//! ```text
+//! DECODER --input FILE --pix-fmt rgb48le --width W --height H --start-frame N --frames N
+//!         --decode-using camera|clip --iso ISO --exposure EV --kelvin K --tint T
+//!         --colorspace NAME --gamma NAME --highlight-recovery 0|1
+//!         --quality full|half|quarter|eighth --output -
+//! ```
+//!
+//! writing exactly `--frames` frames of W × H 16-bit little-endian RGB to standard output.
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::settings::{RawFormat, RawSettings};
+use crate::{Error, Result};
+
+pub const RAW_EXTENSIONS: [&str; 14] =
+    [".dng", ".braw", ".r3d", ".ari", ".arx", ".crm", ".nev", ".cr3", ".cr2", ".nef", ".arw", ".raf", ".orf", ".rw2"];
+pub const STILL_RAW_EXTENSIONS: [&str; 7] = [".cr3", ".cr2", ".nef", ".arw", ".raf", ".orf", ".rw2"];
+pub const PRORES_RAW_TAGS: [&str; 2] = ["aprn", "aprh"];
+pub const BRAW_CODEC_TAGS: [&str; 9] = ["brhq", "brq0", "brq1", "brq2", "brq3", "brq4", "brq5", "br51", "braw"];
+pub const XOCN_MARKERS: [&str; 5] = ["x-ocn", "xocn", "sony raw", "f65raw", "f55raw"];
+pub const ARRI_MXF_MARKERS: [&str; 3] = ["arriraw", "arri raw", "arri_raw"];
+
+/// One decoder backend (`RAW_BACKEND_SPECS`).
+pub struct Backend {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub configurable: bool,
+    pub env_var: Option<&'static str>,
+    pub cli_names: &'static [&'static str],
+    pub standard_paths: &'static [&'static str],
+    pub install_hint: &'static str,
+}
+
+pub const BACKENDS: [Backend; 9] = [
+    Backend {
+        id: "prores_raw",
+        label: "Apple ProRes RAW",
+        configurable: false,
+        env_var: None,
+        cli_names: &[],
+        standard_paths: &[],
+        install_hint: "Built in: FFmpeg 8 or later decodes it (prores_raw).",
+    },
+    Backend {
+        id: "cinemadng",
+        label: "CinemaDNG",
+        configurable: false,
+        env_var: None,
+        cli_names: &[],
+        standard_paths: &[],
+        install_hint: "Built in: uncompressed 8-16-bit Bayer frames and sequences with a sidecar WAV; lossless-JPEG DNG through FFmpeg.",
+    },
+    Backend {
+        id: "libraw",
+        label: "LibRaw / dcraw_emu (Compressed DNG & Still RAW)",
+        configurable: true,
+        env_var: Some("SPLICE_LIBRAW"),
+        cli_names: &["dcraw_emu"],
+        standard_paths: &[
+            "/usr/bin/dcraw_emu",
+            "/usr/local/bin/dcraw_emu",
+            "/opt/homebrew/bin/dcraw_emu",
+            "/usr/lib/x86_64-linux-gnu/libraw.so",
+            "/usr/lib/libraw.so",
+            "/opt/homebrew/lib/libraw.dylib",
+        ],
+        install_hint: "Install LibRaw's dcraw_emu (apt install libraw-bin, brew install libraw) and set its path here.",
+    },
+    Backend {
+        id: "canon_crm",
+        label: "Canon Cinema RAW Light",
+        configurable: true,
+        env_var: Some("SPLICE_CRM_CMD"),
+        cli_names: &["crm-decode", "canon-raw-cli"],
+        standard_paths: &[],
+        install_hint: "Canon publishes Cinema RAW Development as a desktop app, not a command-line decoder. Point Splice at a command-line bridge that speaks the Splice RAW decoder contract, or attach a proxy.",
+    },
+    Backend {
+        id: "braw",
+        label: "Blackmagic RAW (BRAW)",
+        configurable: true,
+        env_var: Some("SPLICE_BRAW_SDK"),
+        cli_names: &["braw-decode"],
+        standard_paths: &[
+            "/usr/lib/blackmagic/BlackmagicRAWSDK/Linux/Libraries/libBlackmagicRawAPI.so",
+            "/usr/local/lib/libBlackmagicRawAPI.so",
+            "/Applications/Blackmagic RAW/Blackmagic RAW SDK/Mac/Libraries/BlackmagicRawAPI.framework/BlackmagicRawAPI",
+            "/Library/Application Support/Blackmagic Design/Blackmagic RAW/BlackmagicRawAPI.framework/BlackmagicRawAPI",
+            r"C:\Program Files\Blackmagic Design\Blackmagic RAW\Blackmagic RAW SDK\Win\Libraries\BlackmagicRawAPI.dll",
+        ],
+        install_hint: "Download the free Blackmagic RAW SDK (blackmagicdesign.com) and a command-line bridge built on it (braw-decode, or any program speaking the Splice RAW decoder contract); set the bridge's path here.",
+    },
+    Backend {
+        id: "r3d",
+        label: "RED RAW (R3D)",
+        configurable: true,
+        env_var: Some("SPLICE_REDLINE"),
+        cli_names: &["REDline", "redline"],
+        standard_paths: &[
+            "/usr/local/bin/REDline",
+            "/opt/red/bin/REDline",
+            "/Applications/REDCINE-X PRO/REDCINE-X PRO.app/Contents/MacOS/REDline",
+            r"C:\Program Files\REDCINE-X PRO 64-bit\REDline.exe",
+        ],
+        install_hint: "Install the free REDCINE-X PRO (red.com), which includes the REDline command-line tool, and set REDline's path here.",
+    },
+    Backend {
+        id: "arriraw",
+        label: "ARRIRAW / HDE",
+        configurable: true,
+        env_var: Some("SPLICE_ARRI_CMD"),
+        cli_names: &["art-cmd", "arri-raw-decode"],
+        standard_paths: &[
+            "/usr/local/bin/art-cmd",
+            "/opt/arri/bin/art-cmd",
+            "/Applications/ARRI Reference Tool.app/Contents/MacOS/art-cmd",
+            r"C:\Program Files\ARRI\ARRI Reference Tool\art-cmd.exe",
+        ],
+        install_hint: "Install the free ARRI Reference Tool (arri.com), which includes art-cmd, and set art-cmd's path here.",
+    },
+    Backend {
+        id: "nraw",
+        label: "Nikon N-RAW",
+        configurable: true,
+        env_var: Some("SPLICE_NRAW_CMD"),
+        cli_names: &["nraw-decode", "ticoraw-decode"],
+        standard_paths: &[],
+        install_hint: "Nikon publishes no command-line N-RAW decoder: set a bridge that speaks the Splice RAW decoder contract, or attach a proxy.",
+    },
+    Backend {
+        id: "xocn",
+        label: "Sony X-OCN",
+        configurable: true,
+        env_var: Some("SPLICE_XOCN_CMD"),
+        cli_names: &["xocn-decode", "sony-raw-cli"],
+        standard_paths: &[],
+        install_hint: "Sony RAW Viewer is a desktop app: set a command-line bridge that speaks the Splice RAW decoder contract, or attach a proxy.",
+    },
+];
+
+pub fn backend(id: &str) -> Option<&'static Backend> {
+    BACKENDS.iter().find(|b| b.id == id)
+}
+
+/// The backend that decodes a format (still RAW goes to LibRaw).
+pub fn backend_for(format: RawFormat) -> &'static Backend {
+    let id = if format == RawFormat::StillRaw { "libraw" } else { format.id() };
+    backend(id).unwrap_or(&BACKENDS[1])
+}
+
+/// The reference's `FORMAT_LABELS` (messages).
+pub fn format_label(format: RawFormat) -> &'static str {
+    match format {
+        RawFormat::ProresRaw => "Apple ProRes RAW",
+        RawFormat::Cinemadng => "CinemaDNG",
+        RawFormat::StillRaw => "Camera RAW Still",
+        RawFormat::CanonCrm => "Canon Cinema RAW Light",
+        RawFormat::Braw => "Blackmagic RAW",
+        RawFormat::R3d => "REDCODE RAW",
+        RawFormat::Arriraw => "ARRIRAW",
+        RawFormat::Nraw => "Nikon N-RAW",
+        RawFormat::Xocn => "Sony X-OCN",
+    }
+}
+
+/// "… no decoder for its picture is installed …" (`_missing_decoder_message`).
+pub fn missing_decoder_message(format: RawFormat, name: &str) -> String {
+    let hint = backend_for(format).install_hint;
+    format!(
+        "{name} is {} (camera RAW). Its metadata and sound were imported, but no decoder for its picture is installed. {}. Open File > RAW Decoders… to set its path, or attach a ProRes/DNxHR proxy in the Inspector (export keeps pointing at the original).",
+        format_label(format),
+        hint.trim_end_matches('.')
+    )
+}
+
+fn ext_of(path: &Path) -> String {
+    path.extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())).unwrap_or_default()
+}
+
+pub fn is_raw_extension(path: &Path) -> bool {
+    RAW_EXTENSIONS.contains(&ext_of(path).as_str())
+}
+
+/// The format of a RAW file by its extension, or (`.mov`) its QuickTime video sample entry.
+/// `.mxf` needs the stream's codec, which [`mxf_format`] reads from what FFmpeg reports.
+pub fn detect(path: &Path) -> Option<RawFormat> {
+    Some(match ext_of(path).as_str() {
+        ".dng" => RawFormat::Cinemadng,
+        ".braw" => RawFormat::Braw,
+        ".r3d" => RawFormat::R3d,
+        ".ari" | ".arx" => RawFormat::Arriraw,
+        ".crm" => RawFormat::CanonCrm,
+        ".nev" => RawFormat::Nraw,
+        e if STILL_RAW_EXTENSIONS.contains(&e) => RawFormat::StillRaw,
+        ".mov" => {
+            let tag = quicktime_video_tag(path)?;
+            if PRORES_RAW_TAGS.contains(&tag.as_str()) {
+                RawFormat::ProresRaw
+            } else if BRAW_CODEC_TAGS.contains(&tag.as_str()) {
+                RawFormat::Braw
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    })
+}
+
+/// An MXF video stream FFmpeg cannot decode (`codec_name` none/unknown), by the markers in its
+/// codec strings and tags.
+pub fn mxf_format(codec_unknown: bool, text: &str) -> Option<RawFormat> {
+    if !codec_unknown {
+        return None;
+    }
+    let t = text.to_lowercase();
+    if XOCN_MARKERS.iter().any(|m| t.contains(m)) {
+        Some(RawFormat::Xocn)
+    } else if ARRI_MXF_MARKERS.iter().any(|m| t.contains(m)) {
+        Some(RawFormat::Arriraw)
+    } else {
+        None
+    }
+}
+
+/// The first video sample entry's FourCC of a QuickTime file (bounded box walk: 8 levels, 2048
+/// boxes per level, a `moov` of at most 64 MiB).
+pub fn quicktime_video_tag(path: &Path) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut pos = 0u64;
+    let mut moov = None;
+    for _ in 0..4096 {
+        if pos + 8 > len {
+            break;
+        }
+        f.seek(SeekFrom::Start(pos)).ok()?;
+        let mut h = [0u8; 16];
+        f.read_exact(&mut h[..8]).ok()?;
+        let mut size = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as u64;
+        let mut hdr = 8;
+        if size == 1 {
+            f.read_exact(&mut h[8..16]).ok()?;
+            size = u64::from_be_bytes(h[8..16].try_into().ok()?);
+            hdr = 16;
+        } else if size == 0 {
+            size = len - pos;
+        }
+        if size < hdr || pos + size > len {
+            break;
+        }
+        if &h[4..8] == b"moov" {
+            moov = Some((pos + hdr, size - hdr));
+            break;
+        }
+        pos += size;
+    }
+    let (start, size) = moov?;
+    if size > 64 << 20 {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    f.seek(SeekFrom::Start(start)).ok()?;
+    f.read_exact(&mut buf).ok()?;
+    find_video_entry(&buf, 0)
+}
+
+fn boxes(buf: &[u8]) -> Vec<([u8; 4], &[u8])> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 8 <= buf.len() && out.len() < 2048 {
+        let mut size = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
+        let kind: [u8; 4] = buf[pos + 4..pos + 8].try_into().unwrap_or_default();
+        let mut hdr = 8;
+        if size == 1 {
+            let Some(b) = buf.get(pos + 8..pos + 16) else { break };
+            size = u64::from_be_bytes(b.try_into().unwrap_or_default()).min(usize::MAX as u64) as usize;
+            hdr = 16;
+        } else if size == 0 {
+            size = buf.len() - pos;
+        }
+        if size < hdr || pos.saturating_add(size) > buf.len() {
+            break;
+        }
+        out.push((kind, &buf[pos + hdr..pos + size]));
+        pos += size;
+    }
+    out
+}
+
+fn find_video_entry(buf: &[u8], depth: usize) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    for (kind, body) in boxes(buf) {
+        match &kind {
+            b"trak" => {
+                // Only a video track's sample entry counts.
+                let is_video = find_handler(body, 0).is_some_and(|h| &h == b"vide");
+                if is_video && let Some(t) = find_video_entry(body, depth + 1) {
+                    return Some(t);
+                }
+            }
+            b"mdia" | b"minf" | b"stbl" => {
+                if let Some(t) = find_video_entry(body, depth + 1) {
+                    return Some(t);
+                }
+            }
+            b"stsd" => {
+                // version/flags (4), entry count (4), then the first entry: size (4), format (4).
+                let tag = body.get(12..16)?;
+                return Some(String::from_utf8_lossy(tag).to_lowercase());
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn find_handler(buf: &[u8], depth: usize) -> Option<[u8; 4]> {
+    if depth > 8 {
+        return None;
+    }
+    for (kind, body) in boxes(buf) {
+        match &kind {
+            b"mdia" => {
+                if let Some(h) = find_handler(body, depth + 1) {
+                    return Some(h);
+                }
+            }
+            b"hdlr" => return body.get(8..12).and_then(|b| b.try_into().ok()),
+            _ => {}
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------------------------
+// Decoder discovery and validation
+// ---------------------------------------------------------------------------------------------
+
+fn shell_meta(s: &str) -> bool {
+    s.chars().any(|c| ";&|$`<>{}[]*?~\r\n\0".contains(c))
+}
+
+/// General interpreters and shells, never RAW decoders (`_INTERPRETER`).
+fn interpreter(name: &str) -> bool {
+    let n = name.to_lowercase();
+    let n = n.strip_suffix(".exe").unwrap_or(&n);
+    let digits_dots = |rest: &str| rest.chars().all(|c| c.is_ascii_digit() || c == '.');
+    let prefixed = |p: &str, allow_w: bool| {
+        n.strip_prefix(p).is_some_and(|rest| {
+            let rest = if allow_w { rest.strip_suffix('w').unwrap_or(rest) } else { rest };
+            digits_dots(rest)
+        })
+    };
+    if prefixed("python", true) {
+        return true;
+    }
+    for p in ["pypy", "perl", "ruby", "php", "lua", "tclsh", "wish"] {
+        if prefixed(p, false) {
+            return true;
+        }
+    }
+    matches!(
+        n,
+        "node" | "nodejs" | "deno" | "bun" | "luajit" | "java" | "javaw" | "osascript" | "bash" | "bsh" | "sh"
+            | "dash" | "zsh" | "ksh" | "mksh" | "csh" | "tcsh" | "fish" | "busybox" | "env" | "cmd" | "powershell"
+            | "pwsh" | "wscript" | "cscript" | "mshta" | "rundll32" | "gawk" | "mawk" | "awk" | "sed"
+    )
+}
+
+fn not_a_decoder(value: &str, resolved: &Path) -> bool {
+    for c in [value.to_owned(), resolved.display().to_string()] {
+        if ["/proc/", "/sys/", "/dev/"].iter().any(|r| c.starts_with(r)) {
+            return true;
+        }
+    }
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    interpreter(&name(resolved)) || interpreter(&name(Path::new(value)))
+}
+
+fn is_library(p: &Path) -> bool {
+    let n = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+    n.ends_with(".dylib") || n.ends_with(".dll") || n.ends_with(".so") || n.contains(".so.") || p.to_string_lossy().contains(".framework/")
+}
+
+#[cfg(unix)]
+fn executable(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
+}
+#[cfg(not(unix))]
+fn executable(_: &Path) -> bool {
+    true
+}
+
+fn resolve_path(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// Validates a decoder path the user saves (`validate_decoder_path`): `Ok(None)` clears it.
+pub fn validate_decoder_path(id: &str, value: &str) -> Result<Option<PathBuf>> {
+    let bad = |m: String| Error::Unsupported(m);
+    if !backend(id).is_some_and(|b| b.configurable) {
+        return Err(bad(format!("Unknown or built-in RAW decoder: '{id}'")));
+    }
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if value.len() > 4096 {
+        return Err(bad("Decoder path is too long".into()));
+    }
+    if shell_meta(value) {
+        return Err(bad("Decoder path contains disallowed characters".into()));
+    }
+    let p = Path::new(value);
+    if !p.is_absolute() {
+        return Err(bad("Decoder path must be an absolute path".into()));
+    }
+    if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(bad("Decoder path cannot contain parent directory traversal (..)".into()));
+    }
+    let resolved = resolve_path(p);
+    if not_a_decoder(value, &resolved) {
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        return Err(bad(format!("{name} is a system program or interpreter, not a RAW decoder: {value}")));
+    }
+    if !resolved.is_file() {
+        return Err(bad(format!("Decoder path does not point to a regular file: {value}")));
+    }
+    if is_library(&resolved) {
+        if std::fs::File::open(&resolved).is_err() {
+            return Err(bad(format!("Decoder library is not readable: {value}")));
+        }
+    } else if !executable(&resolved) {
+        return Err(bad(format!("Decoder executable does not have execute permission: {value}")));
+    }
+    Ok(Some(resolved))
+}
+
+/// The per-user data folder (`SPLICE_DATA_DIR`, else the platform's), as the reference's.
+pub fn data_directory() -> PathBuf {
+    if let Some(d) = std::env::var_os("SPLICE_DATA_DIR").filter(|d| !d.is_empty()) {
+        return resolve_path(Path::new(&d));
+    }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
+    if cfg!(windows) {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| home.join("AppData").join("Local")).join("Splice")
+    } else if cfg!(target_os = "macos") {
+        home.join("Library").join("Application Support").join("Splice")
+    } else {
+        home.join(".local").join("share").join("splice")
+    }
+}
+
+/// Saved decoder paths (`raw-decoders.json`).
+pub fn load_config() -> BTreeMap<String, String> {
+    let path = data_directory().join("raw-decoders.json");
+    let Ok(text) = std::fs::read_to_string(path) else { return BTreeMap::new() };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return BTreeMap::new() };
+    let map = v.get("decoders").filter(|d| d.is_object()).unwrap_or(&v);
+    map.as_object()
+        .map(|o| {
+            o.iter()
+                .filter(|(k, _)| backend(k).is_some())
+                .filter_map(|(k, v)| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| (k.clone(), s.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Decoder paths from `SPLICE_RAW_DECODERS` (JSON) and the per-decoder variables.
+pub fn env_decoders() -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    if let Ok(blob) = std::env::var("SPLICE_RAW_DECODERS")
+        && let Ok(serde_json::Value::Object(o)) = serde_json::from_str::<serde_json::Value>(&blob)
+    {
+        for (k, v) in o {
+            if backend(&k).is_some()
+                && let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty())
+            {
+                out.insert(k, s.to_owned());
+            }
+        }
+    }
+    for b in &BACKENDS {
+        if let Some(var) = b.env_var
+            && let Ok(v) = std::env::var(var)
+            && !v.trim().is_empty()
+        {
+            out.insert(b.id.to_owned(), v.trim().to_owned());
+        }
+    }
+    out
+}
+
+fn which(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let exts: Vec<String> = if cfg!(windows) { vec![String::new(), ".exe".into()] } else { vec![String::new()] };
+    for dir in std::env::split_paths(&path) {
+        for e in &exts {
+            let p = dir.join(format!("{name}{e}"));
+            if p.is_file() && executable(&p) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// `(usable, is a library)` for one candidate (`_is_usable_candidate`).
+fn usable(candidate: &str) -> Option<(PathBuf, bool)> {
+    if candidate.is_empty() || shell_meta(candidate) {
+        return None;
+    }
+    let p = Path::new(candidate);
+    if p.is_absolute() {
+        if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+            return None;
+        }
+        let r = resolve_path(p);
+        if not_a_decoder(candidate, &r) || !r.is_file() {
+            return None;
+        }
+        if is_library(&r) {
+            return std::fs::File::open(&r).is_ok().then_some((r, true));
+        }
+        return executable(&r).then_some((r, false));
+    }
+    let found = which(candidate)?;
+    let r = resolve_path(&found);
+    (!not_a_decoder(&found.display().to_string(), &r)).then_some((r, false))
+}
+
+/// Where this machine's decoder for a backend is.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Resolved {
+    pub id: String,
+    pub label: String,
+    pub available: bool,
+    /// `builtin`, `ffmpeg` or `cli`.
+    pub active_backend: Option<String>,
+    pub path: Option<PathBuf>,
+    pub configured_path: Option<String>,
+    /// A vendor SDK library found on its own (reported, not used).
+    pub sdk_path: Option<PathBuf>,
+    pub guidance: Option<String>,
+}
+
+/// Resolves a backend: saved path, environment, `PATH`, then the vendor's install folders. A
+/// library alone is reported but not available (Splice drives command-line programs).
+pub fn resolve(id: &str) -> Resolved {
+    let b = backend(id).unwrap_or(&BACKENDS[1]);
+    let base = |available: bool, active: Option<&str>| Resolved {
+        id: b.id.into(),
+        label: b.label.into(),
+        available,
+        active_backend: active.map(str::to_owned),
+        path: None,
+        configured_path: None,
+        sdk_path: None,
+        guidance: None,
+    };
+    if b.id == "cinemadng" {
+        return base(true, Some("builtin"));
+    }
+    if b.id == "prores_raw" {
+        // Splice's own FFmpeg build includes the prores_raw decoder.
+        return base(true, Some("ffmpeg"));
+    }
+    let configured = load_config().get(b.id).cloned();
+    let env = env_decoders().get(b.id).cloned();
+    let mut candidates: Vec<String> = configured.iter().chain(env.iter()).cloned().collect();
+    candidates.extend(b.cli_names.iter().filter_map(|c| which(c)).map(|p| resolve_path(&p).display().to_string()));
+    candidates.extend(b.standard_paths.iter().map(|s| s.to_string()));
+    let (mut cli, mut sdk) = (None, None);
+    for c in &candidates {
+        match usable(c) {
+            Some((p, false)) if cli.is_none() => cli = Some(p),
+            Some((p, true)) if sdk.is_none() => sdk = Some(p),
+            _ => {}
+        }
+    }
+    let guidance = cli.is_none().then(|| match &sdk {
+        Some(s) => format!(
+            "{} is installed, but Splice decodes through a command-line bridge. {}",
+            s.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            b.install_hint
+        ),
+        None => b.install_hint.to_owned(),
+    });
+    Resolved {
+        available: cli.is_some(),
+        active_backend: cli.as_ref().map(|_| "cli".into()),
+        path: cli,
+        configured_path: configured,
+        sdk_path: sdk,
+        guidance,
+        ..base(false, None)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tools, capabilities, arguments
+// ---------------------------------------------------------------------------------------------
+
+/// How a decoder program is driven.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    RedLine,
+    ArtCmd,
+    DcrawEmu,
+    /// The Splice RAW decoder contract.
+    Contract,
+}
+
+impl Tool {
+    pub fn of(exe: &Path) -> Tool {
+        let n = exe.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+        match n.strip_suffix(".exe").unwrap_or(&n) {
+            "redline" => Tool::RedLine,
+            "art-cmd" => Tool::ArtCmd,
+            "dcraw_emu" => Tool::DcrawEmu,
+            _ => Tool::Contract,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Tool::RedLine => "REDline",
+            Tool::ArtCmd => "art-cmd",
+            Tool::DcrawEmu => "dcraw_emu",
+            Tool::Contract => "The decoder",
+        }
+    }
+}
+
+const REDLINE_COLOR_SPACES: [(&str, &str); 4] = [("linear", "1"), ("rec2020", "24"), ("rec709", "1"), ("red_wide_gamut", "25")];
+const REDLINE_GAMMAS: [(&str, &str); 3] = [("linear", "-1"), ("log3g10", "34"), ("rec709", "1")];
+const ARTCMD_TARGETS: [((&str, &str), &str); 5] = [
+    (("arri_wide_gamut_4", "arri_logc4"), "AWG4/D65/LogC4"),
+    (("arri_wide_gamut_3", "arri_logc3"), "AWG3/D65/LogC3"),
+    (("rec709", "rec709"), "Rec.709/D65/BT.1886"),
+    (("linear", "rec709"), "Rec.709/D65/BT.1886"),
+    (("rec2020", "rec709"), "Rec.2020/D65/BT.1886"),
+];
+const DCRAW_COLOR_SPACES: [(&str, &str); 3] = [("linear", "1"), ("rec2020", "8"), ("rec709", "1")];
+
+fn lookup<'a>(table: &[(&str, &'a str)], key: &str) -> Option<&'a str> {
+    table.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+}
+
+/// The settings a clip asked for that its tool cannot apply (`unapplied_settings`), by the
+/// reference's key names. `clip`: the clip's own (raw) settings keys that are present.
+pub fn unapplied(tool: Tool, s: &RawSettings, present: &[&str]) -> Vec<&'static str> {
+    let (allowed, spaces, gammas): (&[&str], Vec<&str>, Vec<&str>) = match tool {
+        Tool::Contract => return Vec::new(),
+        Tool::RedLine => (
+            &["iso", "exposure", "kelvin", "tint", "colorSpace", "gamma", "debayer"],
+            REDLINE_COLOR_SPACES.iter().map(|x| x.0).collect(),
+            REDLINE_GAMMAS.iter().map(|x| x.0).collect(),
+        ),
+        Tool::ArtCmd => (
+            &["iso", "kelvin", "tint", "colorSpace", "gamma", "debayer"],
+            ARTCMD_TARGETS.iter().map(|x| x.0.0).collect(),
+            ARTCMD_TARGETS.iter().map(|x| x.0.1).collect(),
+        ),
+        Tool::DcrawEmu => (
+            &["iso", "exposure", "colorSpace", "gamma", "highlightRecovery", "debayer"],
+            DCRAW_COLOR_SPACES.iter().map(|x| x.0).collect(),
+            vec!["linear", "rec709"],
+        ),
+    };
+    let mut out = Vec::new();
+    for key in ["iso", "exposure", "kelvin", "tint", "colorSpace", "gamma", "highlightRecovery", "debayer"] {
+        if !present.contains(&key) {
+            continue;
+        }
+        if !allowed.contains(&key)
+            || (key == "colorSpace" && !spaces.contains(&s.color_space.as_str()))
+            || (key == "gamma" && !gammas.contains(&s.gamma.as_str()))
+        {
+            out.push(key);
+        }
+    }
+    if tool == Tool::ArtCmd
+        && !out.contains(&"colorSpace")
+        && !out.contains(&"gamma")
+        && !ARTCMD_TARGETS.iter().any(|((c, g), _)| *c == s.color_space && *g == s.gamma)
+    {
+        out.extend(["colorSpace", "gamma"]);
+    }
+    out
+}
+
+/// One decode job: a window of a source's frames.
+#[derive(Clone, Debug)]
+pub struct Job {
+    pub exe: PathBuf,
+    pub source: PathBuf,
+    /// What `art-cmd` reads (a printf pattern for an `.ari` sequence); defaults to `source`.
+    pub art_input: Option<String>,
+    pub settings: RawSettings,
+    /// `full` for export; the clip's debayer otherwise.
+    pub quality: crate::settings::Debayer,
+    pub start: u64,
+    pub count: u64,
+    /// Output size (the source size, or scaled for previews).
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The documented command line of a tool (`vendor_argv`, and the contract's argv).
+pub fn argv(tool: Tool, job: &Job, staging: &Path) -> Vec<String> {
+    let s = &job.settings;
+    let clip = s.decode_using_clip;
+    let exe = job.exe.display().to_string();
+    let source = job.source.display().to_string();
+    let q = job.quality.name();
+    match tool {
+        Tool::RedLine => {
+            let res = match q {
+                "full" => "1",
+                "quarter" => "4",
+                "eighth" => "8",
+                _ => "2",
+            };
+            let mut a = vec![exe, "--i".into(), source, "--outDir".into(), staging.display().to_string(), "--o".into(), "frame".into()];
+            a.extend(["--format".into(), "1".into(), "--res".into(), res.into()]);
+            a.extend(["--start".into(), job.start.to_string(), "--frameCount".into(), job.count.to_string()]);
+            if let Some(v) = lookup(&REDLINE_COLOR_SPACES, &s.color_space) {
+                a.extend(["--colorSpace".into(), v.into()]);
+            }
+            if let Some(v) = lookup(&REDLINE_GAMMAS, &s.gamma) {
+                a.extend(["--gammaCurve".into(), v.into()]);
+            }
+            if clip {
+                a.extend(["--iso".into(), s.iso.to_string(), "--kelvin".into(), s.kelvin.to_string()]);
+                a.extend(["--tint".into(), format!("{:.2}", s.tint), "--exposure".into(), format!("{:.3}", s.exposure)]);
+            }
+            a
+        }
+        Tool::ArtCmd => {
+            let input = job.art_input.clone().unwrap_or(source);
+            let mut a = vec![exe, "process".into(), "--input".into(), input, "--output".into()];
+            a.push(staging.join("frame.%07d.tif").display().to_string());
+            a.extend(["--start".into(), job.start.to_string(), "--duration".into(), job.count.to_string()]);
+            if let Some((_, t)) = ARTCMD_TARGETS.iter().find(|((c, g), _)| *c == s.color_space && *g == s.gamma) {
+                a.extend(["--target-colorspace".into(), (*t).into()]);
+            }
+            if q != "full" {
+                a.extend(["--output-width".into(), job.width.to_string(), "--output-height".into(), job.height.to_string()]);
+            }
+            if clip {
+                let params = staging.join("splice-parameters.json");
+                let body = serde_json::json!({
+                    "exposureIndexOverride": s.iso,
+                    "colorTemperatureOverride": s.kelvin,
+                    "tintOverride": s.tint,
+                });
+                let _ = std::fs::write(&params, body.to_string());
+                a.extend(["--parameters".into(), params.display().to_string()]);
+            }
+            a
+        }
+        Tool::DcrawEmu => {
+            let gain = if clip { 2f64.powf(s.exposure) * ((s.iso as f64).max(50.0) / 800.0) } else { 1.0 };
+            let (g0, g1) = if s.gamma == "linear" { ("1", "1") } else { ("2.222", "4.5") };
+            let mut a = vec![exe, "-6".into(), "-T".into(), "-W".into(), "-w".into(), "-b".into(), format!("{gain:.6}")];
+            a.extend(["-o".into(), lookup(&DCRAW_COLOR_SPACES, &s.color_space).unwrap_or("1").into()]);
+            a.extend(["-g".into(), g0.into(), g1.into(), "-H".into(), if s.highlight_recovery { "2" } else { "0" }.into()]);
+            if q != "full" {
+                a.push("-h".into());
+            }
+            a.extend(["-Z".into(), staging.join("frame.tiff").display().to_string(), source]);
+            a
+        }
+        Tool::Contract => vec![
+            exe,
+            "--input".into(),
+            source,
+            "--pix-fmt".into(),
+            "rgb48le".into(),
+            "--width".into(),
+            job.width.to_string(),
+            "--height".into(),
+            job.height.to_string(),
+            "--start-frame".into(),
+            job.start.to_string(),
+            "--frames".into(),
+            job.count.to_string(),
+            "--decode-using".into(),
+            if clip { "clip" } else { "camera" }.into(),
+            "--iso".into(),
+            s.iso.to_string(),
+            "--exposure".into(),
+            format!("{:.4}", s.exposure),
+            "--kelvin".into(),
+            s.kelvin.to_string(),
+            "--tint".into(),
+            format!("{:.2}", s.tint),
+            "--colorspace".into(),
+            s.color_space.clone(),
+            "--gamma".into(),
+            s.gamma.clone(),
+            "--highlight-recovery".into(),
+            if s.highlight_recovery { "1" } else { "0" }.into(),
+            "--quality".into(),
+            q.into(),
+            "--output".into(),
+            "-".into(),
+        ],
+    }
+}
+
+/// A frame of 16-bit RGB.
+#[derive(Clone, Debug)]
+pub struct RgbFrame {
+    pub width: u32,
+    pub height: u32,
+    /// `width × height × 3` samples.
+    pub rgb: Vec<u16>,
+}
+
+/// Cancels a running decoder.
+pub type Cancel = Arc<AtomicBool>;
+
+fn failure(label: &str, status: std::process::ExitStatus, detail: &str) -> Error {
+    let code = status.code().map(|c| c.to_string()).unwrap_or_else(|| "a signal".into());
+    let detail = detail.trim();
+    if detail.is_empty() {
+        Error::Decoder(format!("{label} failed (exit {code})"))
+    } else {
+        Error::Decoder(format!("{label} failed (exit {code}): {detail}"))
+    }
+}
+
+fn kill(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // The tool runs in its own process group: take everything it started with it.
+        let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", child.id())]).stderr(Stdio::null()).status();
+    }
+    let _ = child.kill();
+}
+
+/// Runs a decoder to completion, polling `cancel`; returns its standard output when `capture`.
+fn run(argv: &[String], label: &str, timeout: Duration, cancel: &Cancel, stdout_frames: Option<(usize, u64)>) -> Result<Vec<RgbFrame>> {
+    let Some((exe, args)) = argv.split_first() else { return Err(Error::Decoder("no decoder".into())) };
+    let errors_path = std::env::temp_dir().join(format!("splice-raw-stderr-{}-{}", std::process::id(), crate::fnv1a(0, label.as_bytes())));
+    let errors = std::fs::File::create(&errors_path).map_err(|e| Error::Decoder(format!("Could not start {label}: {e}")))?;
+    let mut cmd = Command::new(exe);
+    cmd.args(args).stdin(Stdio::null()).stderr(errors).stdout(if stdout_frames.is_some() { Stdio::piped() } else { Stdio::null() });
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(|e| Error::Decoder(format!("Could not start {label}: {e}")))?;
+    let deadline = Instant::now() + timeout;
+    let mut frames = Vec::new();
+    let mut outcome: Result<()> = Ok(());
+    if let Some((frame_bytes, count)) = stdout_frames {
+        // Read on another thread so cancelling and the deadline are checked while it blocks.
+        let mut out = child.stdout.take().expect("piped");
+        let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(2);
+        let reader = std::thread::spawn(move || {
+            for _ in 0..count {
+                let mut buf = vec![0u8; frame_bytes];
+                let mut got = 0;
+                while got < frame_bytes {
+                    match out.read(&mut buf[got..]) {
+                        Ok(0) => break,
+                        Ok(n) => got += n,
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            return;
+                        }
+                    }
+                }
+                buf.truncate(got);
+                let short = got < frame_bytes;
+                if tx.send(Ok(buf)).is_err() || short {
+                    return;
+                }
+            }
+        });
+        let mut i = 0u64;
+        while i < count {
+            if cancel.load(Ordering::Relaxed) {
+                outcome = Err(Error::Cancelled);
+                break;
+            }
+            if Instant::now() > deadline {
+                outcome = Err(Error::Decoder(format!("{label} did not finish within {} s", timeout.as_secs())));
+                break;
+            }
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(Ok(buf)) if buf.len() == frame_bytes => {
+                    let rgb = buf.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                    frames.push(rgb);
+                    i += 1;
+                }
+                Ok(Ok(buf)) => {
+                    outcome = Err(Error::Decoder(format!(
+                        "{label} delivered {i} of {count} frames (frame {i} was {} of {frame_bytes} bytes)",
+                        buf.len()
+                    )));
+                    break;
+                }
+                Ok(Err(e)) => {
+                    outcome = Err(Error::Decoder(format!("{label}: {e}")));
+                    break;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    outcome = Err(Error::Decoder(format!(
+                        "{label} delivered {i} of {count} frames (frame {i} was 0 of {frame_bytes} bytes)"
+                    )));
+                    break;
+                }
+            }
+        }
+        drop(rx);
+        if outcome.is_err() {
+            kill(&mut child);
+        }
+        let _ = reader.join();
+    }
+    let status = loop {
+        if outcome.is_err() {
+            break child.wait().ok();
+        }
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) => {}
+            Err(_) => break None,
+        }
+        if cancel.load(Ordering::Relaxed) {
+            outcome = Err(Error::Cancelled);
+            kill(&mut child);
+            continue;
+        }
+        if Instant::now() > deadline {
+            outcome = Err(Error::Decoder(format!("{label} did not finish within {} s", timeout.as_secs())));
+            kill(&mut child);
+            continue;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    #[cfg(unix)]
+    {
+        // Anything the tool left running in its group goes too.
+        let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", child.id())]).stderr(Stdio::null()).status();
+    }
+    let detail = std::fs::read(&errors_path).map(|b| {
+        let tail = &b[b.len().saturating_sub(400)..];
+        String::from_utf8_lossy(tail).into_owned()
+    });
+    let _ = std::fs::remove_file(&errors_path);
+    outcome?;
+    if let Some(s) = status
+        && !s.success()
+    {
+        return Err(failure(label, s, &detail.unwrap_or_default()));
+    }
+    Ok(frames.into_iter().map(|rgb| RgbFrame { width: 0, height: 0, rgb }).collect())
+}
+
+/// Decodes a job's frames (`count` of them; a still is decoded once and held by the caller).
+/// `frame_paths`: the files of a compressed-DNG sequence's window, which `dcraw_emu` develops
+/// one by one. `staging` is a private folder for the tool's TIFFs (emptied afterwards).
+pub fn decode(job: &Job, staging: &Path, total: u64, still: bool, frame_paths: Option<&[PathBuf]>, cancel: &Cancel) -> Result<Vec<RgbFrame>> {
+    let tool = Tool::of(&job.exe);
+    let label = match tool {
+        Tool::Contract => format!("RAW decoder {}", job.exe.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
+        _ => job.exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+    };
+    let timeout = Duration::from_secs(600.max(job.count / 24 * 60));
+    if tool == Tool::Contract {
+        let frame_bytes = job.width as usize * job.height as usize * 6;
+        let frames = run(&argv(tool, job, staging), &label, timeout, cancel, Some((frame_bytes, job.count)))?;
+        return Ok(frames.into_iter().map(|f| RgbFrame { width: job.width, height: job.height, rgb: f.rgb }).collect());
+    }
+    let _ = std::fs::remove_dir_all(staging);
+    std::fs::create_dir_all(staging).map_err(|e| Error::Decoder(format!("Cannot make {}: {e}", staging.display())))?;
+    let result = (|| {
+        let hold = (tool == Tool::DcrawEmu && frame_paths.is_none()) || (still && frame_paths.is_none());
+        if let Some(paths) = frame_paths.filter(|_| tool == Tool::DcrawEmu) {
+            for (i, frame) in paths.iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(Error::Cancelled);
+                }
+                let one = Job { source: resolve_path(frame), start: 0, count: 1, ..job.clone() };
+                let mut a = argv(tool, &one, staging);
+                if let Some(z) = a.iter().position(|x| x == "-Z") {
+                    a[z + 1] = staging.join(format!("frame.{i:07}.tiff")).display().to_string();
+                }
+                run(&a, &label, timeout, cancel, None)?;
+            }
+        } else {
+            let (start, count) = if hold { (0, 1) } else { (job.start, job.count) };
+            run(&argv(tool, &Job { start, count, ..job.clone() }, staging), &label, timeout, cancel, None)?;
+        }
+        let mut files = staged_frames(staging);
+        let exe = job.exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if let Some(paths) = frame_paths.filter(|_| tool == Tool::DcrawEmu)
+            && files.len() != paths.len()
+        {
+            return Err(Error::Decoder(format!("{exe} developed {} of {} frames", files.len(), paths.len())));
+        }
+        if hold {
+            files.truncate(1);
+        } else if frame_paths.is_none() || tool != Tool::DcrawEmu {
+            let (start, count) = (job.start as usize, job.count as usize);
+            if files.len() == count {
+            } else if files.len() as u64 >= total && start + count <= files.len() {
+                files = files[start..start + count].to_vec();
+            } else {
+                return Err(Error::Decoder(format!(
+                    "{exe} wrote {} frames; the export needs source frames {}-{} of {total}",
+                    files.len(),
+                    start,
+                    start + count - 1
+                )));
+            }
+        }
+        if files.is_empty() {
+            return Err(Error::Decoder("The RAW decoder produced no frames".into()));
+        }
+        files.iter().map(|f| read_rgb_tiff(f)).collect()
+    })();
+    let _ = std::fs::remove_dir_all(staging);
+    result
+}
+
+/// The frame files a tool wrote, in name order (`_staged_frames`).
+pub fn staged_frames(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.is_file() && [".tif", ".tiff", ".dpx", ".png"].contains(&ext_of(&p).as_str()) {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+struct RgbTags;
+impl crate::tiff::TagPolicy for RgbTags {
+    fn limit(&self, tag: u16) -> Option<usize> {
+        match tag {
+            256 | 257 | 258 | 259 | 262 | 277 | 278 | 284 | 339 => Some(64),
+            273 | 279 => Some(65536),
+            _ => None,
+        }
+    }
+}
+
+/// Reads an uncompressed 8- or 16-bit RGB TIFF (what REDline, art-cmd and dcraw_emu stage).
+pub fn read_rgb_tiff(path: &Path) -> Result<RgbFrame> {
+    use crate::tiff::{int_list, scalar_int};
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    if size > 2 << 30 {
+        return Err(Error::Unsupported(format!("{name} is larger than Splice reads")));
+    }
+    if crate::vendor::ext_of(path) != ".tif" && crate::vendor::ext_of(path) != ".tiff" {
+        return Err(Error::Unsupported(format!("{name}: Splice reads a RAW decoder's TIFF frames, not {}", ext_of(path))));
+    }
+    let data = std::fs::read(path).map_err(|e| Error::Io(path.to_path_buf(), e.kind()))?;
+    let mut r = crate::tiff::Reader::new(&data, &name, RgbTags)?;
+    let (ifd, _) = r.read_ifd(r.first_ifd)?;
+    let w = scalar_int(&ifd, 256, &name, false)?.unwrap_or(0);
+    let h = scalar_int(&ifd, 257, &name, false)?.unwrap_or(0);
+    let bits = scalar_int(&ifd, 258, &name, true)?.unwrap_or(8);
+    let compression = scalar_int(&ifd, 259, &name, false)?.unwrap_or(1);
+    let spp = scalar_int(&ifd, 277, &name, false)?.unwrap_or(1);
+    let planar = scalar_int(&ifd, 284, &name, false)?.unwrap_or(1);
+    if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) || w * h > 64_000_000 {
+        return Err(Error::Malformed(format!("{name} has unsupported dimensions ({w}x{h})")));
+    }
+    if compression != 1 || !(spp == 3 || spp == 4) || !(bits == 8 || bits == 16) || planar != 1 {
+        return Err(Error::Unsupported(format!(
+            "{name}: Splice reads uncompressed 8- or 16-bit RGB TIFF frames (this one: compression {compression}, {spp} samples of {bits} bits)"
+        )));
+    }
+    let offsets = int_list(&ifd, 273, &name)?;
+    let counts = int_list(&ifd, 279, &name)?;
+    let rps = scalar_int(&ifd, 278, &name, false)?.filter(|v| *v > 0).unwrap_or(h);
+    let bps = (bits / 8) as usize;
+    let row = w as usize * spp as usize * bps;
+    let mut bytes = Vec::with_capacity(row * h as usize);
+    let mut rows_left = h as usize;
+    for (i, &off) in offsets.iter().enumerate() {
+        let rows = (rps as usize).min(rows_left);
+        let len = counts.get(i).copied().unwrap_or((rows * row) as i64).min((rows * row) as i64);
+        let seg = data
+            .get(off.max(0) as usize..(off.max(0) + len.max(0)) as usize)
+            .filter(|_| off >= 0 && len >= 0)
+            .ok_or_else(|| Error::Malformed(format!("{name}: strip offset out of bounds")))?;
+        bytes.extend_from_slice(seg);
+        rows_left -= rows;
+        if rows_left == 0 {
+            break;
+        }
+    }
+    if bytes.len() < row * h as usize {
+        return Err(Error::Malformed(format!("{name} holds less picture than its size")));
+    }
+    let little = r.endian == crate::tiff::Endian::Little;
+    let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
+    for px in bytes.chunks_exact(spp as usize * bps).take(w as usize * h as usize) {
+        for c in 0..3 {
+            rgb.push(if bps == 1 {
+                px[c] as u16 * 257
+            } else if little {
+                u16::from_le_bytes([px[2 * c], px[2 * c + 1]])
+            } else {
+                u16::from_be_bytes([px[2 * c], px[2 * c + 1]])
+            });
+        }
+    }
+    Ok(RgbFrame { width: w as u32, height: h as u32, rgb })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validation_refuses_interpreters_metacharacters_and_relative_paths() {
+        let err = |id: &str, v: &str| validate_decoder_path(id, v).unwrap_err().to_string();
+        assert!(err("r3d", "REDline").contains("absolute"));
+        assert!(err("r3d", "/usr/bin/a;b").contains("disallowed characters"));
+        assert!(err("r3d", "/usr/bin/../bin/x").contains("traversal"));
+        assert!(err("r3d", "/usr/bin/python3").contains("not a RAW decoder"));
+        assert!(err("r3d", "/proc/self/exe").contains("not a RAW decoder"));
+        assert!(err("cinemadng", "/x").contains("Unknown or built-in"));
+        assert_eq!(validate_decoder_path("r3d", "  ").unwrap(), None);
+        assert!(interpreter("python3.12w") && interpreter("BASH.EXE") && !interpreter("REDline"));
+    }
+
+    #[test]
+    fn argv_matches_the_reference() {
+        let s = RawSettings::normalize(
+            Some(&crate::settings::RawSettingsInput { decode_using: Some("clip".into()), iso: Some(1600.0), exposure: Some(1.0), ..Default::default() }),
+            RawFormat::R3d,
+            None,
+        )
+        .unwrap();
+        let job = Job {
+            exe: "/opt/red/bin/REDline".into(),
+            source: "/clips/A001.R3D".into(),
+            art_input: None,
+            settings: s.clone(),
+            quality: crate::settings::Debayer::Full,
+            start: 12,
+            count: 6,
+            width: 64,
+            height: 48,
+        };
+        let a = argv(Tool::RedLine, &job, Path::new("/stage"));
+        let tail: Vec<&str> = a[1..].iter().map(String::as_str).collect();
+        assert_eq!(
+            tail,
+            [
+                "--i", "/clips/A001.R3D", "--outDir", "/stage", "--o", "frame", "--format", "1", "--res", "1", "--start", "12",
+                "--frameCount", "6", "--colorSpace", "25", "--gammaCurve", "34", "--iso", "1600", "--kelvin", "5600", "--tint",
+                "0.00", "--exposure", "1.000"
+            ]
+        );
+        let d = argv(Tool::DcrawEmu, &Job { exe: "/usr/bin/dcraw_emu".into(), ..job.clone() }, Path::new("/s"));
+        assert_eq!(&d[1..8], ["-6", "-T", "-W", "-w", "-b", "4.000000", "-o"]);
+        assert_eq!(unapplied(Tool::DcrawEmu, &s, &["kelvin", "iso"]), ["kelvin"]);
+    }
+
+    #[test]
+    fn rgb_tiffs_round_trip() {
+        let dir = crate::fixtures::scratch_dir("rgbtiff");
+        let rgb: Vec<u16> = (0..4 * 3 * 3).map(|i| i as u16 * 1000).collect();
+        let p = dir.join("frame.0000001.tif");
+        std::fs::write(&p, crate::fixtures::rgb_tiff(4, 3, &rgb, 16)).unwrap();
+        let f = read_rgb_tiff(&p).unwrap();
+        assert_eq!((f.width, f.height), (4, 3));
+        assert_eq!(f.rgb, rgb);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

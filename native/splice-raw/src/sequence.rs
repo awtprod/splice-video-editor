@@ -1,0 +1,228 @@
+//! Numbered frame sequences (CinemaDNG; ARRIRAW `.ari`/`.arx` use the same rules without gap
+//! filling) and their sidecar WAV, as the reference's `detect_dng_sequence` after its fix for
+//! missing frame numbers: in a DNG sequence each missing number holds the previous picture, so
+//! every later frame keeps its time against the recorder's sound.
+//!
+//! [`Sequence::fingerprint`] covers every member's name, size and modification time (and the
+//! WAV's), so replacing or repairing any frame changes it (the reference's other fix: its
+//! fingerprint covered only the count and the first and last files).
+
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use crate::{Error, Result};
+
+pub const MAX_SEQUENCE_FRAMES: usize = 500_000;
+
+/// `name` ends in at least two digits before its extension: `(prefix, digits, lowercase ext)`.
+pub fn sequence_pattern(name: &str) -> Option<(&str, &str, String)> {
+    let dot = name.rfind('.')?;
+    let (stem, ext) = (&name[..dot], &name[dot..]);
+    if ext.len() < 2 {
+        return None;
+    }
+    let digits_start = stem.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    let digits = &stem[digits_start..];
+    if digits.len() < 2 {
+        return None;
+    }
+    Some((&stem[..digits_start], digits, ext.to_lowercase()))
+}
+
+/// A sequence (or a single frame).
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Sequence {
+    /// One entry per frame of the timeline (a held frame repeats the previous file).
+    pub frames: Vec<PathBuf>,
+    /// The files themselves, in number order.
+    pub members: Vec<PathBuf>,
+    pub is_sequence: bool,
+    pub prefix: String,
+    pub audio_path: Option<PathBuf>,
+    /// Frame numbers absent between the first and last frame.
+    pub missing_frames: i64,
+    /// The missing numbers as text (`4`, `4–6`, joined by `, `).
+    pub missing_frame_ranges: String,
+    pub audio_warning: Option<String>,
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Size and modification time of a file (the identity a fingerprint covers).
+pub fn stamp(path: &Path) -> Option<(u64, i128)> {
+    let m = std::fs::metadata(path).ok()?;
+    let t = m.modified().ok()?;
+    let ns = match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as i128,
+        Err(e) => -(e.duration().as_nanos() as i128),
+    };
+    Some((m.len(), ns))
+}
+
+impl Sequence {
+    /// The sequence `path` belongs to.
+    pub fn detect(path: &Path) -> Result<Sequence> {
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let name = file_name(path);
+        let mut frames = vec![path.to_path_buf()];
+        let mut members = frames.clone();
+        let mut missing = 0i64;
+        let mut ranges: Vec<String> = Vec::new();
+        let mut prefix = Path::new(&name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        if let Some((pfx, _, ext)) = sequence_pattern(&name)
+            && parent.is_dir()
+        {
+            let trimmed = pfx.trim_end_matches(['_', '-', ' ', '.']);
+            prefix = if trimmed.is_empty() { pfx.to_owned() } else { trimmed.to_owned() };
+            let mut found: Vec<(u128, PathBuf, String)> = Vec::new();
+            if let Ok(listing) = std::fs::read_dir(parent) {
+                for entry in listing.flatten() {
+                    if !entry.file_type().is_ok_and(|t| t.is_file() || t.is_symlink()) || !entry.path().is_file() {
+                        continue;
+                    }
+                    let en = entry.file_name().to_string_lossy().into_owned();
+                    if let Some((p2, d2, e2)) = sequence_pattern(&en)
+                        && p2 == pfx
+                        && e2 == ext
+                        && let Ok(n) = d2.parse::<u128>()
+                    {
+                        found.push((n, entry.path(), en));
+                        if found.len() > MAX_SEQUENCE_FRAMES {
+                            return Err(Error::Unsupported("Camera RAW sequence exceeds the frame limit".into()));
+                        }
+                    }
+                }
+            }
+            if found.len() > 1 {
+                found.sort_by(|a, b| (a.0, &a.2).cmp(&(b.0, &b.2)));
+                members = found.iter().map(|f| f.1.clone()).collect();
+                frames = members.clone();
+                let mut unique: Vec<u128> = found.iter().map(|f| f.0).collect();
+                unique.dedup();
+                let (lo, hi) = (found[0].0, found[found.len() - 1].0);
+                missing = (hi - lo + 1).saturating_sub(unique.len() as u128).min(i64::MAX as u128) as i64;
+                if missing > 0 && ext == ".dng" {
+                    if hi - lo >= MAX_SEQUENCE_FRAMES as u128 {
+                        return Err(Error::Unsupported("CinemaDNG frame-number span exceeds the sequence limit".into()));
+                    }
+                    frames = Vec::new();
+                    let mut previous = lo as i128 - 1;
+                    for (number, frame, _) in &found {
+                        let number = *number as i128;
+                        let gap = number - previous - 1;
+                        if gap > 0 {
+                            ranges.push(if gap == 1 {
+                                format!("{}", previous + 1)
+                            } else {
+                                format!("{}–{}", previous + 1, number - 1)
+                            });
+                            let last = frames.last().cloned().unwrap_or_else(|| frame.clone());
+                            frames.extend(std::iter::repeat_n(last, gap as usize));
+                        }
+                        if number > previous {
+                            frames.push(frame.clone());
+                        }
+                        previous = number;
+                    }
+                }
+            }
+        }
+        let (audio_path, audio_warning) = if frames.len() > 1 { sidecar_wav(parent, &prefix) } else { (None, None) };
+        Ok(Sequence {
+            is_sequence: frames.len() > 1,
+            frames,
+            members,
+            prefix,
+            audio_path,
+            missing_frames: missing,
+            missing_frame_ranges: ranges.join(", "),
+            audio_warning,
+        })
+    }
+
+    pub fn first_frame(&self) -> &Path {
+        &self.frames[0]
+    }
+
+    /// Every member's (and the WAV's) name, size and modification time, hashed. `None` when a
+    /// member cannot be read any more.
+    pub fn fingerprint(&self) -> Option<u64> {
+        let mut h = 0u64;
+        let wav = self.audio_path.iter().map(|p| p.as_path());
+        for member in self.members.iter().map(|p| p.as_path()).chain(wav) {
+            let (size, mtime) = stamp(member)?;
+            h = crate::fnv1a(h, file_name(member).as_bytes());
+            h = crate::fnv1a(h, &[0]);
+            h = crate::fnv1a(h, format!("{size}:{mtime};").as_bytes());
+        }
+        Some(h)
+    }
+}
+
+/// The sound recorded with a sequence: a WAV named like it (an exact name wins; ties go to the
+/// first in name order, with a warning), else the only WAV in the folder.
+fn sidecar_wav(dir: &Path, prefix: &str) -> (Option<PathBuf>, Option<String>) {
+    let Ok(listing) = std::fs::read_dir(dir) else { return (None, None) };
+    let wavs: Vec<PathBuf> = listing
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav")))
+        .collect();
+    if wavs.is_empty() {
+        return (None, None);
+    }
+    let low = prefix.to_lowercase();
+    let stem = |p: &PathBuf| p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let exact: Vec<&PathBuf> = wavs.iter().filter(|w| stem(w) == low).collect();
+    let matching: Vec<&PathBuf> =
+        if !exact.is_empty() { exact } else { wavs.iter().filter(|w| stem(w).starts_with(&low)).collect() };
+    if let Some(pick) = matching.iter().min_by_key(|w| (file_name(w).to_lowercase(), file_name(w))) {
+        let warning =
+            (matching.len() > 1).then(|| format!("Multiple matching sidecar WAVs. Using {}.", file_name(pick)));
+        return (Some((*pick).clone()), warning);
+    }
+    if wavs.len() == 1 {
+        return (Some(wavs[0].clone()), None);
+    }
+    (None, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn patterns() {
+        assert_eq!(sequence_pattern("A001_000004.dng"), Some(("A001_", "000004", ".dng".into())));
+        assert_eq!(sequence_pattern("frame7.dng"), None);
+        assert_eq!(sequence_pattern("noext"), None);
+    }
+
+    #[test]
+    fn gaps_hold_the_previous_frame_and_fingerprints_see_every_member() {
+        let dir = crate::fixtures::scratch_dir("seq-gaps");
+        for n in [1, 2, 3, 5, 6, 9] {
+            std::fs::write(dir.join(format!("A003_{n:06}.dng")), [n as u8; 32]).unwrap();
+        }
+        std::fs::write(dir.join("A003.wav"), b"x").unwrap();
+        std::fs::write(dir.join("A003-b.wav"), b"x").unwrap();
+        let s = Sequence::detect(&dir.join("A003_000005.dng")).unwrap();
+        assert_eq!(s.frames.len(), 9);
+        assert_eq!(s.members.len(), 6);
+        assert_eq!(s.missing_frames, 3);
+        assert_eq!(s.missing_frame_ranges, "4, 7–8");
+        let names: Vec<String> = s.frames.iter().map(|p| file_name(p)[5..11].to_owned()).collect();
+        assert_eq!(names, ["000001", "000002", "000003", "000003", "000005", "000006", "000006", "000006", "000009"]);
+        assert_eq!(s.audio_path.as_deref().map(file_name).as_deref(), Some("A003.wav"));
+        assert_eq!(s.audio_warning, None);
+        let before = s.fingerprint().unwrap();
+        // Repair a middle frame: same name, same count, first and last untouched.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(dir.join("A003_000003.dng"), [99u8; 40]).unwrap();
+        assert_ne!(Sequence::detect(&dir.join("A003_000001.dng")).unwrap().fingerprint().unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

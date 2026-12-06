@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["splice-media", "splice-render", "splice-player", "splice-testmedia", "splice-model", "splice-audio", "splice-engine", "splice-cli", "splice-nleprojects", "splice-aaf", "splice-app"]
+members = ["splice-media", "splice-render", "splice-player", "splice-testmedia", "splice-model", "splice-audio", "splice-engine", "splice-cli", "splice-nleprojects", "splice-aaf", "splice-app", "splice-raw"]
 
 [workspace.package]
 version = "0.1.0"
@@ -26,6 +26,7 @@ splice-render = { path = "splice-render" }
 splice-testmedia = { path = "splice-testmedia" }
 splice-model = { path = "splice-model" }
 splice-engine = { path = "splice-engine" }
+splice-raw = { path = "splice-raw" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
