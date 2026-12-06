@@ -125,7 +125,7 @@ fn a_refused_or_failed_premiere_save_leaves_the_destination_as_it_was() {
     let dest = dir.join("Edit.prproj");
     std::fs::write(&dest, &fixture).unwrap();
     // Refused: a new project (not ported), a malformed clip list, an XML-invalid name.
-    let new = br#"{"name": "New", "fps": 25, "media": [], "clips": []}"#.to_vec();
+    let new = br#"{"name": "New", "fps": 12, "media": [], "clips": []}"#.to_vec();
     let mut bad_name = opened(&fixture);
     bad_name["name"] = serde_json::json!("Edited\u{1}cut");
     let mut null_clips = opened(&fixture);

@@ -97,15 +97,27 @@ fn premiere_edits_round_trip_through_the_original() {
 
 #[test]
 fn premiere_writes_what_it_cannot_carry_as_a_refusal() {
-    let new = json!({"name": "New", "fps": 25, "media": [], "clips": []});
-    let e = save_project(&new, &Roots::default()).unwrap_err();
-    assert!(e.message.contains("not ported"), "{e}");
+    let odd_rate = json!({"name": "New", "fps": 12, "media": [], "clips": []});
+    let e = save_project(&odd_rate, &Roots::default()).unwrap_err();
+    assert!(e.message.contains("Premiere export supports"), "{e}");
     let mut p = open(&fixture("07_transitions.prproj"), 0);
-    p["clips"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!({"type": "title", "title": "New", "start": 0, "duration": 1, "track": 2}));
+    p["captions"] = json!([{"start": 0, "duration": 1, "text": "New caption"}]);
     assert!(save_project(&p, &Roots::default()).unwrap_err().message.contains("not ported"));
+}
+
+#[test]
+fn a_new_project_saves_and_reopens() {
+    let new = json!({"name": "New", "fps": 25, "media": [], "clips": [{"type": "title", "title": "Hello", "start": 0.5, "duration": 1, "track": 2}],
+        "startTimecode": 90000, "markers": [{"id": "m", "name": "Mark", "time": 1.0}]});
+    let p = open(&save_project(&new, &Roots::default()).unwrap(), 0);
+    assert_eq!(
+        (p["name"].as_str(), p["fps"].as_f64(), p["startTimecode"].as_i64()),
+        (Some("New"), Some(25.0), Some(90000))
+    );
+    assert_eq!(p["clips"][0]["title"], "Hello");
+    assert_eq!(p["clips"][0]["titleStyle"]["fontFamily"], "DM Sans");
+    assert_eq!(p["markers"][0]["name"], "Mark");
+    assert_eq!(p["trackCounts"]["video"], 4);
 }
 
 fn without_source(mut v: Value) -> Value {

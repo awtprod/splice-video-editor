@@ -38,12 +38,16 @@ redirect it onto an existing project, since the shell empties the file before th
 |---|---|---|---|
 | Import | Every sequence: tracks, clips (video, audio, titles, nested sequences, generators as placeholders), in/out, speed and reverse, time-remap flag, Clip > Enable, links, transitions (dissolve, dip to black, wipe, sound crossfades; others kept as `native` with their match name), Lumetri and Splice brightness, volume and its fades or keyframes, Motion (position, scale, rotation and their keyframes), opacity and keyframes, title text/position/size/font/colours/outline/alignment, sequence markers (note, duration, colour), captions (text, timing, font, size, fill), track lock/sync lock/hidden, audio track gain/pan/mute, start timecode and drop-frame display, bins, media paths, unused media and generators in bins | Timelines (and compound/multicam clips as ordinary tracks), tracks and their names, clips, generators and Fusion titles as placeholders, in points, speed/reverse from the retime map, transform (position x measured; y and zoom approximate), opacity, clip volume in dB, disabled clips, locked/hidden/muted tracks, links, cross dissolves and sound crossfades, timeline markers, media pool entries a timeline uses, bins, frame rate, resolution, start timecode (drop-frame inferred only from a drop-frame hour) | The same as `.drp`, read through a private snapshot (opening never reads the library in place; listing reads each `Project.db` in place, read-only and immutable, after its size, header and sidecar checks) |
 | Warned, not imported | Track solo, volume keys outside the trim, generators (no preview), anything the reference warns about | Every unsupported item with its timeline, track and timecode (grouped per kind): grades, Fusion compositions, Fairlight clip effects and mixer, other Inspector effects, clip markers, unknown flags, offline or foreign media | Same as `.drp` |
-| Export | Into the project it came from (`premiereOriginal`): see below | Not exported by the reference | The reference saves into libraries (`resolve/save.py`); not ported here, and refused (see below) |
+| Export | Into the project it came from (`premiereOriginal`), or a new project: see below | Not exported by the reference | The reference saves into libraries (`resolve/save.py`); not ported here, and refused (see below) |
 
 ### Premiere export (`premiere-save`)
 
-The original object graph is edited in place, so everything Splice does not represent stays as
-Premiere wrote it. Ported: sequence name, start timecode and drop-frame display, track
+A project opened from a `.prproj` is saved by editing its original object graph in place, so
+everything Splice does not represent stays as Premiere wrote it. A new project (or a `.prproj`
+without a sequence) is built the way py-premiere builds one: an empty project, a sequence from the
+1080p25 preset at Splice's rate and size, MP4/MOV media imported from the file's own `moov` box,
+clips, linked camera sound on a free audio track, Type-tool titles and transitions. Ported: new clips, titles (text, position, size, font, alignment, outline width) and
+transitions (added, replaced, removed), sequence name, start timecode and drop-frame display, track
 lock/sync lock/hidden, audio track gain/pan/mute, markers (add, edit, remove, colour), caption
 timing and removal, clip start/end/in/out, moving clips between tracks, speed and reverse,
 Clip > Enable, deleting clips (and their transitions), links (kept, removed or made), and every
@@ -61,10 +65,10 @@ a picture clip, a caption moved to another track, and any change to a transition
 not author: Premiere's own, read as `native`, or a style it does not know), where the reference
 silently drops them.
 
-Refused with a message (the reference writes these; the native writer does not yet): a project
-not opened from a `.prproj` (new sequences, media import and placement), new clips, titles and
-captions, new or changed transitions, caption text and style edits, title style edits that
-rewrite the styled-text payload, media relinks and bin moves, retimed fades and dips, subclips.
+Refused with a message (the reference writes these; the native writer does not yet): new
+captions and caption text or style edits, title colour and outline-colour edits, media relinks and
+bin moves, importing media other than MP4 and MOV movies, one sound stream of a multi-stream file,
+retimed fades and dips, subclips.
 
 ## Untrusted input
 

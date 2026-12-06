@@ -23,17 +23,7 @@ MODULES = ('tests.test_premiere', 'tests.test_resolve')
 
 # Each listed failure: the test id, and the exception its traceback must end with (class, and
 # text it contains). Any other failure, or a listed test failing another way, fails the run.
-NEW_PREMIERE = ('ValueError', 'Saving a new Premiere project (one not opened from a .prproj) is not ported to the native Premiere writer yet')
-EXPECTED = {
-    'test_premiere.PremiereRoundTrip.test_wipe_alignment_resize_and_style_survive_native_save': NEW_PREMIERE,
-    'test_premiere.PremiereRoundTrip.test_color_titles_and_dissolve': NEW_PREMIERE,
-    'test_premiere.PremiereRoundTrip.test_new_project_saves_hidden_video_track': NEW_PREMIERE,
-    'test_premiere.PremiereRoundTrip.test_sequence_start_timecode_and_drop_frame_round_trip': NEW_PREMIERE,
-    'test_premiere.PremiereRoundTrip.test_title_and_video_lanes_save_as_one_track': NEW_PREMIERE,
-    'test_premiere.PremiereRoundTrip.test_disabled_clips_save_as_disabled_track_items_and_reopen': NEW_PREMIERE,
-    'test_premiere.PremiereRoundTrip.test_disabled_camera_clip_disables_its_placed_sound': NEW_PREMIERE,
-    'test_premiere.PremiereRoundTrip.test_split_camera_sound_saves_linked_and_out_of_sync': NEW_PREMIERE,
-}
+EXPECTED = {}
 # The only skips allowed under the switch, with text their reason contains.
 SKIPS = {
     'test_resolve.LibraryTests.test_project_changing_during_copy_is_retried': 'patches os.stat inside the reference snapshot copy',
