@@ -14,12 +14,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from interchange import edl, fcpxml, otio, xmlsafe  # noqa: E402
-from interchange.api import import_timeline  # noqa: E402
-from interchange.cut import InterchangeError, build_cut  # noqa: E402
-from interchange.media import file_url, path_from_url  # noqa: E402
-from interchange.timecode import (fcpxml_time, frames_timecode, parse_fcpxml_time, snap_rate,  # noqa: E402
-                                  timecode_frames)
+# The implementation under test (the reference package, or the native port: tests/interchange_renderer.py).
+import interchange_renderer as impl  # noqa: E402
+from interchange import xmlsafe  # noqa: E402  (reads exported documents back for inspection; MAX_XML_BYTES)
+from interchange.cut import InterchangeError  # noqa: E402
+# The reference's arithmetic as the checker of exported values and of expected cut lists.
+from interchange.timecode import fcpxml_time, parse_fcpxml_time, snap_rate, timecode_frames  # noqa: E402
 from interchange_fixtures import DF, RATE, alpine_project, make_media, synthetic_project  # noqa: E402
 import fcpxml_dtd_rules  # noqa: E402
 
@@ -47,60 +47,60 @@ class TimecodeArithmetic(unittest.TestCase):
     def test_golden_labels_both_ways(self):
         for label, rate, drop, frames in self.GOLDEN:
             with self.subTest(label=label, rate=str(rate)):
-                self.assertEqual(timecode_frames(label, rate), frames)
-                self.assertEqual(frames_timecode(frames, rate, drop), label)
+                self.assertEqual(impl.timecode_frames(label, rate), frames)
+                self.assertEqual(impl.frames_timecode(frames, rate, drop), label)
 
     def test_drop_frame_round_trips_every_frame_of_the_first_eleven_minutes(self):
         for rate in (NTSC30, NTSC60):
-            labels = [frames_timecode(n, rate, True) for n in range(int(rate * 660))]
+            labels = impl.frames_timecodes(range(int(rate * 660)), rate, True)
             self.assertEqual(len(set(labels)), len(labels))
-            self.assertEqual([timecode_frames(label, rate) for label in labels], list(range(len(labels))))
+            self.assertEqual(impl.timecodes_frames(labels, rate), list(range(len(labels))))
 
     def test_drop_frame_refuses_skipped_labels_and_wrong_rates(self):
         for bad in ('00:01:00;00', '00:01:00;01', '00:02:00;01'):
             with self.assertRaises(ValueError):
-                timecode_frames(bad, NTSC30)
+                impl.timecode_frames(bad, NTSC30)
         with self.assertRaises(ValueError):
-            timecode_frames('00:01:00;03', NTSC60)
-        self.assertEqual(timecode_frames('00:10:00;00', NTSC30), 17982)  # tenth minute keeps 00 and 01
+            impl.timecode_frames('00:01:00;03', NTSC60)
+        self.assertEqual(impl.timecode_frames('00:10:00;00', NTSC30), 17982)  # tenth minute keeps 00 and 01
         with self.assertRaises(ValueError):
-            timecode_frames('01:00:00;00', Fraction(25))
+            impl.timecode_frames('01:00:00;00', Fraction(25))
         with self.assertRaises(ValueError):
-            frames_timecode(10, NTSC24, True)
+            impl.frames_timecode(10, NTSC24, True)
 
     def test_malformed_and_out_of_range_labels(self):
         for bad in ('1:00:00:00', '24:00:00:00', '00:60:00:00', '00:00:60:00', '00:00:00:24', 'aa:bb:cc:dd', '', '00:00:00'):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                timecode_frames(bad, NTSC24)
+                impl.timecode_frames(bad, NTSC24)
         with self.assertRaises(ValueError):
-            frames_timecode(24 * 86400, Fraction(24))
+            impl.frames_timecode(24 * 86400, Fraction(24))
         with self.assertRaises(ValueError):
-            frames_timecode(-1, Fraction(24))
+            impl.frames_timecode(-1, Fraction(24))
 
     def test_rates_snap_to_standard_rationals(self):
-        self.assertEqual(snap_rate('2953125/98536'), NTSC30)
-        self.assertEqual(snap_rate(23.976), NTSC24)
-        self.assertEqual(snap_rate('2997/100'), NTSC30)
-        self.assertEqual(snap_rate(25.0), Fraction(25))
-        self.assertIsNone(snap_rate(12.5))
-        self.assertIsNone(snap_rate('120'))
-        self.assertIsNone(snap_rate('x/0'))
+        self.assertEqual(impl.snap_rate('2953125/98536'), NTSC30)
+        self.assertEqual(impl.snap_rate(23.976), NTSC24)
+        self.assertEqual(impl.snap_rate('2997/100'), NTSC30)
+        self.assertEqual(impl.snap_rate(25.0), Fraction(25))
+        self.assertIsNone(impl.snap_rate(12.5))
+        self.assertIsNone(impl.snap_rate('120'))
+        self.assertIsNone(impl.snap_rate('x/0'))
 
     def test_fcpxml_rational_time_strings(self):
-        self.assertEqual(fcpxml_time(Fraction(1001, 24000), NTSC24), '1001/24000s')
-        self.assertEqual(fcpxml_time(Fraction(24) / NTSC24, NTSC24), '24024/24000s')
-        self.assertEqual(fcpxml_time(Fraction(86400) / NTSC24, NTSC24), '86486400/24000s')
-        self.assertEqual(fcpxml_time(Fraction(107892) / NTSC30, NTSC30), '107999892/30000s')
-        self.assertEqual(fcpxml_time(Fraction(3600), Fraction(25)), '3600s')
-        self.assertEqual(fcpxml_time(Fraction(12, 25), Fraction(25)), '12/25s')
-        self.assertEqual(fcpxml_time(Fraction(1, 48000), NTSC24), '1/48000s')
-        self.assertEqual(parse_fcpxml_time('1001/24000s'), Fraction(1001, 24000))
-        self.assertEqual(parse_fcpxml_time('3600s'), Fraction(3600))
+        self.assertEqual(impl.fcpxml_time(Fraction(1001, 24000), NTSC24), '1001/24000s')
+        self.assertEqual(impl.fcpxml_time(Fraction(24) / NTSC24, NTSC24), '24024/24000s')
+        self.assertEqual(impl.fcpxml_time(Fraction(86400) / NTSC24, NTSC24), '86486400/24000s')
+        self.assertEqual(impl.fcpxml_time(Fraction(107892) / NTSC30, NTSC30), '107999892/30000s')
+        self.assertEqual(impl.fcpxml_time(Fraction(3600), Fraction(25)), '3600s')
+        self.assertEqual(impl.fcpxml_time(Fraction(12, 25), Fraction(25)), '12/25s')
+        self.assertEqual(impl.fcpxml_time(Fraction(1, 48000), NTSC24), '1/48000s')
+        self.assertEqual(impl.parse_fcpxml_time('1001/24000s'), Fraction(1001, 24000))
+        self.assertEqual(impl.parse_fcpxml_time('3600s'), Fraction(3600))
         for bad in ('0.0417s', '1/0s', '1001/24000', 's', '99999999999999999999999s'):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                parse_fcpxml_time(bad)
+                impl.parse_fcpxml_time(bad)
         with self.assertRaises(ValueError):
-            fcpxml_time(Fraction(-1))
+            impl.fcpxml_time(Fraction(-1))
 
 
 class MediaReferences(unittest.TestCase):
@@ -113,13 +113,13 @@ class MediaReferences(unittest.TestCase):
         }
         for path, url in cases.items():
             with self.subTest(path=path):
-                self.assertEqual(file_url(path), url)
-                self.assertEqual(path_from_url(url), path)
-        self.assertEqual(path_from_url('file://localhost/Users/x/a%20b.mov'), '/Users/x/a b.mov')
-        self.assertEqual(path_from_url('file:/Users/x/a.mov'), '/Users/x/a.mov')
+                self.assertEqual(impl.file_url(path), url)
+                self.assertEqual(impl.path_from_url(url), path)
+        self.assertEqual(impl.path_from_url('file://localhost/Users/x/a%20b.mov'), '/Users/x/a b.mov')
+        self.assertEqual(impl.path_from_url('file:/Users/x/a.mov'), '/Users/x/a.mov')
         for bad in ('http://example.invalid/a.mov', 'file:///a%00b.mov', ''):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                path_from_url(bad)
+                impl.path_from_url(bad)
 
 
 class InterchangeCase(unittest.TestCase):
@@ -160,14 +160,14 @@ class InterchangeCase(unittest.TestCase):
 
 class FcpxmlExport(InterchangeCase):
     def export(self, project=None, **options):
-        return fcpxml.write(build_cut(project or self.project(), options))
+        return impl.write('fcpxml', project or self.project(), options)
 
     def test_color_finishing_loss_report(self):
         project = self.project()
         clip = next(c for c in project['clips'] if c['type'] == 'video')
         clip['color'] = {'grade': {'gain': [1.2, 1, 1, 1], 'pivot': .4, 'bypass': True}}
         clip['keyframes'] = {'exposure': [{'time': 0, 'value': 1}]}
-        notes = ' '.join(build_cut(project, {}).report.general)
+        notes = ' '.join(impl.build_cut(project, {}).report.general)
         for phrase in ('colour wheels', 'contrast pivot', 'Export .cube', 'grade keyframes', 'bypassed'):
             self.assertIn(phrase, notes)
 
@@ -246,10 +246,10 @@ class FcpxmlExport(InterchangeCase):
         project = self.project()
         project['media'][0]['sourcePath'] = '/nonexistent/A001_C001_tc1h.mov'
         with self.assertRaisesRegex(InterchangeError, 'Start timecode could not be read for A001_C001_tc1h.mov'):
-            build_cut(project, {})
-        cut = build_cut(project, {'unknownTimecode': 'zero'})
+            impl.build_cut(project, {})
+        cut = impl.build_cut(project, {'unknownTimecode': 'zero'})
         self.assertTrue(any('written as 00:00:00:00 by choice' in line for line in cut.report.general))
-        self.assertIn('start="0s"', fcpxml.write(cut))
+        self.assertIn('start="0s"', impl.write('fcpxml', project, {'unknownTimecode': 'zero'}))
 
     def test_clip_level_features_in_the_document(self):
         root = xmlsafe.parse(self.export().encode())
@@ -287,7 +287,7 @@ class FcpxmlExport(InterchangeCase):
 
     def test_round_trip_keeps_the_cut_list(self):
         original = self.project()
-        imported = fcpxml.read(self.export(original).encode())
+        imported = impl.read('fcpxml', self.export(original).encode())
         self.assertEqual(self.cut_list(imported), self.cut_list(original))
         links = {c['linkGroup'] for c in imported['clips'] if c.get('linkGroup')}
         self.assertEqual(links, {'jcut'})
@@ -304,30 +304,31 @@ class FcpxmlExport(InterchangeCase):
 
     def test_range_export_trims_to_in_and_out(self):
         project = self.project()
-        cut = build_cut(project, {'range': {'start': float(Fraction(60) / RATE), 'end': float(Fraction(180) / RATE)}})
+        options = {'range': {'start': float(Fraction(60) / RATE), 'end': float(Fraction(180) / RATE)}}
+        cut = impl.build_cut(project, options)
         self.assertEqual(cut.frames, 120)
         first = min((e for e in cut.events if e.kind == 'video' and e.track == 1), key=lambda e: e.record_in)
         self.assertEqual((first.record_in, first.name), (0, 'A001_C002_tc2h.mov'))
         self.assertEqual(first.source_in, Fraction(24 + 12) / RATE)
-        imported = fcpxml.read(fcpxml.write(cut).encode())
+        imported = impl.read('fcpxml', impl.write('fcpxml', project, options).encode())
         self.assertEqual(max(c['start'] + c['duration'] for c in imported['clips']), float(Fraction(120) / RATE))
         self.assertTrue(all(c['start'] >= 0 for c in imported['clips']))
         with self.assertRaises(InterchangeError):
-            build_cut(project, {'range': {'start': 5, 'end': 5}})
+            impl.build_cut(project, {'range': {'start': 5, 'end': 5}})
 
     def test_alpine_passage(self):
         project = alpine_project(ROOT)
         text = self.export(project)
         self.assertIn('FFVideoFormat1080p25', text)
-        imported = fcpxml.read(text.encode())
+        imported = impl.read('fcpxml', text.encode())
         self.assertEqual(len([c for c in imported['clips'] if c.get('transition') == 'dissolve']), 3)
         self.assertTrue(all(m['src'].startswith('/assets/') for m in imported['media']), 'bundled media relinks by path')
 
 
 class EdlExport(InterchangeCase):
     def files(self, project=None, **options):
-        cut = build_cut(project or self.project(), options)
-        return dict(edl.write(cut, audio=True)), cut
+        text, cut = impl.write_with_cut('edl', project or self.project(), options, audio=True)
+        return dict(text), cut
 
     def test_layout_reels_dissolves_speed_and_comments(self):
         files, cut = self.files()
@@ -380,7 +381,7 @@ class EdlExport(InterchangeCase):
                                                      ('V3', 3, 'video', None, 1), ('A1', -1, 'audio', None, -1),
                                                      ('A2', -2, 'audio', None, -1), ('V1-sound', 1, 'video', 'audio', -1)):
             with self.subTest(edl=name):
-                imported = edl.read(files[name].encode(), {'fps': '24000/1001'})
+                imported = impl.read('edl', files[name].encode(), None, {'fps': '24000/1001'})
                 expected = self.normalized(original, track, kind, as_kind, as_track)
                 got = self.cut_list(imported)[0]
                 want = [tuple(row[:6]) + (row[6], row[7], True) for row in self.cut_list(expected)[0]]
@@ -397,7 +398,7 @@ class EdlExport(InterchangeCase):
         lines = files['V1'].splitlines()
         self.assertIn('FCM: DROP FRAME', lines)
         self.assertTrue(any(line.endswith('00:00:59;28 00:01:00;04') for line in lines), files['V1'])
-        imported = edl.read(files['V1'].encode(), {'fps': '30000/1001'})
+        imported = impl.read('edl', files['V1'].encode(), None, {'fps': '30000/1001'})
         self.assertEqual(round(Fraction(repr(imported['clips'][0]['start'])) * DF), 1798)
 
     def test_reel_names_shorten_uniquely(self):
@@ -409,7 +410,7 @@ class EdlExport(InterchangeCase):
 
 class OtioExport(InterchangeCase):
     def document(self, project=None):
-        return json.loads(otio.write(build_cut(project or self.project(), {})))
+        return json.loads(impl.write('otio', project or self.project(), {}))
 
     def test_schema_names_and_fields(self):
         doc = self.document()
@@ -446,13 +447,13 @@ class OtioExport(InterchangeCase):
 
     def test_round_trip(self):
         original = self.project()
-        imported = otio.read(otio.write(build_cut(original, {})).encode())
+        imported = impl.read('otio', impl.write('otio', original, {}).encode())
         self.assertEqual(self.cut_list(imported), self.cut_list(original))
 
     @unittest.skipUnless(__import__('importlib').util.find_spec('opentimelineio'), 'opentimelineio is not installed')
     def test_opentimelineio_reads_it(self):
         import opentimelineio
-        timeline = opentimelineio.adapters.read_from_string(otio.write(build_cut(self.project(), {})), 'otio_json')
+        timeline = opentimelineio.adapters.read_from_string(impl.write('otio', self.project(), {}), 'otio_json')
         self.assertEqual(len(timeline.tracks), 7)
 
 
@@ -465,20 +466,20 @@ class HostileInput(unittest.TestCase):
     def test_entities_and_external_dtds_are_refused(self):
         for name in ('LAUGHS', 'EXTERNAL', 'DTD', 'PARAMETER'):
             with self.subTest(name), self.assertRaises(xmlsafe.UnsafeXML):
-                xmlsafe.parse(getattr(self, name))
-        self.assertEqual(xmlsafe.parse(b'<!DOCTYPE fcpxml><fcpxml version="1.10"/>').tag, 'fcpxml')
+                impl.xml_parse(getattr(self, name))
+        self.assertEqual(impl.xml_parse(b'<!DOCTYPE fcpxml><fcpxml version="1.10"/>'), 'fcpxml')
 
     def test_limits(self):
         many = b'<fcpxml>' + b'<a/>' * 1001 + b'</fcpxml>'
         with self.assertRaises(xmlsafe.UnsafeXML):
-            xmlsafe.parse(many, max_elements=1000)
+            impl.xml_parse(many, max_elements=1000)
         deep = b'<a>' * 100 + b'</a>' * 100
         with self.assertRaises(xmlsafe.UnsafeXML):
-            xmlsafe.parse(deep)
+            impl.xml_parse(deep)
         with self.assertRaises(ValueError):
-            xmlsafe.parse(b'<fcpxml><unclosed></fcpxml>')
+            impl.xml_parse(b'<fcpxml><unclosed></fcpxml>')
         with self.assertRaises(xmlsafe.UnsafeXML):
-            xmlsafe.parse(b' ' * (xmlsafe.MAX_XML_BYTES + 1))
+            impl.xml_parse(b' ' * (xmlsafe.MAX_XML_BYTES + 1))
 
     def wrap(self, spine, resources=''):
         return (f'<!DOCTYPE fcpxml><fcpxml version="1.10"><resources><format id="r1" frameDuration="1/25s" width="1920" height="1080"/>'
@@ -491,48 +492,48 @@ class HostileInput(unittest.TestCase):
                  '<asset id="a1" name="x" start="0s" duration="5s" hasVideo="1" format="r1"><media-rep kind="original-media" src="file:///x.mov"/></asset>')
         data = self.wrap('<ref-clip ref="m1" offset="0s" duration="5s" name="outer"/><asset-clip ref="nope" offset="5s" duration="1s" name="ghost"/>'
                          '<asset-clip ref="a1" offset="6s" duration="1s" start="0s" name="real"/>', media)
-        project = fcpxml.read(data)
+        project = impl.read('fcpxml', data)
         self.assertEqual([c['start'] for c in project['clips']], [6.0])
         warnings = ' '.join(project['compatibilityWarnings'])
         self.assertIn('refers to itself', warnings)
         self.assertIn('ghost refers to a missing asset', warnings)
         with self.assertRaisesRegex(ValueError, 'defined twice'):
-            fcpxml.read(self.wrap('', '<format id="r1"/>'))
+            impl.read('fcpxml', self.wrap('', '<format id="r1"/>'))
 
     def test_malformed_times_and_counts(self):
         asset = '<asset id="a1" name="x" start="0s" duration="5s" hasVideo="1" format="r1"><media-rep kind="original-media" src="file:///x.mov"/></asset>'
         with self.assertRaises(ValueError):
-            fcpxml.read(self.wrap('<asset-clip ref="a1" offset="1.5s" duration="1s" name="x"/>', asset))
+            impl.read('fcpxml', self.wrap('<asset-clip ref="a1" offset="1.5s" duration="1s" name="x"/>', asset))
         with self.assertRaises(ValueError):
-            fcpxml.read(self.wrap('<asset-clip ref="a1" offset="0s" duration="1s" name="x" lane="x"/>', asset))
+            impl.read('fcpxml', self.wrap('<asset-clip ref="a1" offset="0s" duration="1s" name="x" lane="x"/>', asset))
         crowd = ''.join(f'<asset-clip ref="a1" offset="{i}s" duration="1s" start="0s" name="c" lane="1"/>' for i in range(20002))
         with self.assertRaises(ValueError):
-            fcpxml.read(self.wrap(f'<gap offset="0s" duration="30000s">{crowd}</gap>', asset))
+            impl.read('fcpxml', self.wrap(f'<gap offset="0s" duration="30000s">{crowd}</gap>', asset))
         with self.assertRaises(ValueError):
-            fcpxml.read(b'<?xml version="1.0"?><notfcpxml/>')
+            impl.read('fcpxml', b'<?xml version="1.0"?><notfcpxml/>')
 
     def test_edl_rejects_malformed_timecode_and_binary(self):
         good = '001  AX       V     C        00:00:00:00 00:00:01:00 01:00:00:00 01:00:01:00\n'
-        self.assertEqual(len(edl.read(('TITLE: t\nFCM: NON-DROP FRAME\n' + good).encode())['clips']), 1)
+        self.assertEqual(len(impl.read('edl', ('TITLE: t\nFCM: NON-DROP FRAME\n' + good).encode())['clips']), 1)
         for bad in ('001  AX  V  C  00:00:00:00 00:00:01:00 25:00:00:00 25:00:01:00',
                     '001  AX  V  C  00:00:00:00 00:00:99:00 01:00:00:00 01:00:01:00',
                     '001  AX  V  C  00:00:00:00 00:00:01:00 01:00:00:30 01:00:01:00'):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
-                edl.read(bad.encode(), {'fps': '25'})
+                impl.read('edl', bad.encode(), None, {'fps': '25'})
         with self.assertRaises(ValueError):
-            edl.read(b'\x00\x01binary')
+            impl.read('edl', b'\x00\x01binary')
         with self.assertRaises(ValueError):
-            edl.read(b'TITLE: nothing\n')
-        garbage = edl.read(('TITLE: t\n' + good + 'this is not an event\n').encode())
+            impl.read('edl', b'TITLE: nothing\n')
+        garbage = impl.read('edl', ('TITLE: t\n' + good + 'this is not an event\n').encode())
         self.assertTrue(any('could not be read' in w for w in garbage['compatibilityWarnings']))
         with self.assertRaises(ValueError):
-            edl.read(('TITLE: t\n' + good * 20002).encode())
+            impl.read('edl', ('TITLE: t\n' + good * 20002).encode())
 
     def test_otio_hostile_json(self):
         for bad in (b'[' * 100000, b'{"OTIO_SCHEMA": "Timeline.1"}', b'not json',
                     b'{"OTIO_SCHEMA":"Timeline.1","tracks":{"children":[{"OTIO_SCHEMA":"Track.1","children":[{"OTIO_SCHEMA":"Clip.1","source_range":{"start_time":{"OTIO_SCHEMA":"RationalTime.1","rate":0,"value":1}}}]}]}}'):
             with self.subTest(bad=bad[:30]), self.assertRaises(ValueError):
-                import_timeline('hostile.otio', bad.decode())
+                impl.import_timeline('hostile.otio', bad.decode())
 
 
 class ImportBoundary(InterchangeCase):
@@ -545,7 +546,7 @@ class ImportBoundary(InterchangeCase):
                                         'keyframes': {'x': [{'time': 'soon', 'value': 1}, {'time': 0, 'value': 5}], 'evil': [1]}}}}
         doc = {'OTIO_SCHEMA': 'Timeline.1', 'name': 'n', 'tracks': {'OTIO_SCHEMA': 'Stack.1', 'children': [
             {'OTIO_SCHEMA': 'Track.1', 'name': 'V1', 'kind': 'Video', 'children': [clip]}]}}
-        project = otio.read(json.dumps(doc).encode())
+        project = impl.read('otio', json.dumps(doc).encode())
         imported = project['clips'][0]
         self.assertEqual(imported['volume'], 100)
         self.assertEqual(imported['opacity'], 100)
@@ -560,7 +561,7 @@ class ImportBoundary(InterchangeCase):
         project = self.project()
         project['clips'][-1]['title'] = 'TITLE\x00\x1bWITH\x07CONTROLS'
         project['markers'][0]['name'] = 'mark\x0b'
-        text = fcpxml.write(build_cut(project, {}))
+        text = impl.write('fcpxml', project, {})
         root = xmlsafe.parse(text.encode())
         self.assertEqual(root.find('.//title/text/text-style').text, 'TITLEWITHCONTROLS')
 

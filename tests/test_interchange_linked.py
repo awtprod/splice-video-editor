@@ -24,6 +24,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from interchange.media import file_url  # noqa: E402
 from interchange.xmeml import pathurl  # noqa: E402
 from test_media_server import ServerProcess  # noqa: E402
+# The implementation under test (tests/interchange_renderer.py). The other tests here drive the
+# running server, whose exports and imports are the reference's (with its link-in-place registry).
+from interchange_renderer import native_skip  # noqa: E402
 
 FORMATS = ['fcpxml', 'xmeml', 'edl', 'otio']
 
@@ -162,6 +165,7 @@ class LinkedMediaInterchange(unittest.TestCase):
     def test_present_metadata_is_not_probed_again(self):
         """The stored describe() fields are enough: an in-process export with ffprobe disabled
         writes the same timeline files as the server."""
+        native_skip('patches media.probe_file and the media_links registry globals')
         import interchange.media as media
         import media_links
         import premiere

@@ -18,9 +18,11 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from interchange import api, budget, cut as cut_module, edl, fcpxml, media, otio, xmlsafe  # noqa: E402
+from interchange import api, budget, cut as cut_module, media, xmlsafe  # noqa: E402
 from interchange.cut import InterchangeError, build_cut  # noqa: E402
-from interchange.timecode import frames_timecode, snap_rate, timecode_frames  # noqa: E402
+from interchange.timecode import frames_timecode, timecode_frames  # noqa: E402  (checks written labels)
+# The implementation under test (the reference package, or the native port: tests/interchange_renderer.py).
+import interchange_renderer as impl  # noqa: E402
 from interchange_fixtures import DF, RATE, alpine_project, at, make_media, synthetic_project  # noqa: E402
 import fcpxml_dtd_rules  # noqa: E402
 
@@ -78,7 +80,7 @@ class FcpxmlDtd(Media):
     def test_exports_follow_the_dtd_rules(self):
         for p in self.variety():
             with self.subTest(timeline=p['name']):
-                root = xmlsafe.parse(fcpxml.write(build_cut(p, {'unknownTimecode': 'zero'})).encode())
+                root = xmlsafe.parse(impl.write('fcpxml', p, {'unknownTimecode': 'zero'}).encode())
                 self.assertEqual(fcpxml_dtd_rules.problems(root), [])
                 for asset in root.iter('asset'):
                     self.assertIsNone(asset.get('tcFormat'), 'tcFormat is not an asset attribute in FCPXML 1.10')
@@ -105,14 +107,14 @@ class FcpxmlDtd(Media):
     def test_drop_frame_comes_from_the_clip_as_final_cut_pro_writes_it(self):
         spine = '<asset-clip ref="r2" offset="0s" duration="5s" start="107892/30s" name="df" tcFormat="DF"/>'
         data = fcpxml_doc(spine, rate='1001/30000s').replace(b'start="0s" duration="3600s"', b'start="3596400/1000s" duration="3600s"')
-        project_ = fcpxml.read(data)
+        project_ = impl.read('fcpxml', data)
         record = project_['media'][0]
         self.assertTrue(record['dropFrame'])
         self.assertIn(';', record['timecode'])
         # and an asset-level tcFormat (not in the DTD) is not what decides it
         legacy = fcpxml_doc('<asset-clip ref="r2" offset="0s" duration="5s" name="x"/>', rate='1001/30000s').replace(
             b'hasVideo="1"', b'hasVideo="1" tcFormat="DF"')
-        self.assertFalse(fcpxml.read(legacy)['media'][0]['dropFrame'])
+        self.assertFalse(impl.read('fcpxml', legacy)['media'][0]['dropFrame'])
 
 
 # -- A.2 media metadata contract -------------------------------------------------------------------
@@ -120,8 +122,8 @@ class FcpxmlDtd(Media):
 class MediaContract(Media):
     def asset(self, item_, options=None):
         p = project([item_], [clip('c1', item_['id'], 0, 1)])
-        cut = build_cut(p, dict(options or {}, unknownTimecode='zero'))
-        root = xmlsafe.parse(fcpxml.write(cut).encode())
+        text, cut = impl.write_with_cut('fcpxml', p, dict(options or {}, unknownTimecode='zero'))
+        root = xmlsafe.parse(text.encode())
         return root.find('resources/asset'), cut
 
     def test_integer_audio_stream_count_offline(self):
@@ -138,6 +140,7 @@ class MediaContract(Media):
         self.assertIsNone(asset.get('hasAudio'))
 
     def test_complete_metadata_is_not_probed_again(self):
+        impl.native_skip('patches media.probe_file')
         path = str(self.paths['camera_a'])
         details = [{'index': 0, 'channels': 2, 'layout': 'stereo', 'codec': 'pcm_s16le'}]
         full = item(sourcePath=path, rate='24000/1001', audioStreams=1, audioStreamDetails=details,
@@ -148,6 +151,10 @@ class MediaContract(Media):
         self.assertEqual(probe.call_count, 0)
 
     def test_missing_fields_are_probed(self):
+        if impl.native():
+            asset, _ = self.asset({'id': 'm1', 'name': 'a.mov', 'type': 'video', 'sourcePath': str(self.paths['camera_a'])})
+            self.assertEqual(asset.get('start'), '86486400/24000s')
+        impl.native_skip('patches media.probe_file to count the probes')
         calls = []
         real = media.probe_file
         with mock.patch.object(media, 'probe_file', side_effect=lambda p, *a: calls.append(p) or real(p, *a)):
@@ -156,6 +163,13 @@ class MediaContract(Media):
         self.assertEqual(asset.get('start'), '86486400/24000s')
 
     def test_probing_has_a_total_time_budget(self):
+        if impl.native():  # the report line without the reference's probe_file patch
+            items = [{'id': f'm{i}', 'name': f'f{i}.mov', 'type': 'video', 'sourcePath': str(self.paths['camera_a'])} for i in range(3)]
+            p = project(items, [clip(f'c{i}', f'm{i}', i, 1) for i in range(3)])
+            cut = impl.build_cut(p, {'unknownTimecode': 'zero', 'probeSeconds': 0})
+            line = next(line for line in cut.report.general if line.startswith('Probing stopped'))
+            self.assertIn('f0.mov, f1.mov, f2.mov', line)
+        impl.native_skip('media.ProbeBudget and a media.probe_file patch')
         budget_ = media.ProbeBudget(count=500, seconds=0)
         self.assertIsNone(budget_.take())
         items = [{'id': f'm{i}', 'name': f'f{i}.mov', 'type': 'video', 'sourcePath': str(self.paths['camera_a'])} for i in range(3)]
@@ -166,6 +180,7 @@ class MediaContract(Media):
         self.assertIn('f0.mov, f1.mov, f2.mov', line)
 
     def test_each_probe_gets_only_the_time_left(self):
+        impl.native_skip('patches media.probe_file to see its timeout')
         seen = []
         with mock.patch.object(media, 'probe_file', side_effect=lambda p, timeout: seen.append(timeout) or media.Probe()):
             build_cut(project([{'id': 'm1', 'name': 'a.mov', 'type': 'video', 'sourcePath': str(self.paths['camera_a'])}],
@@ -191,7 +206,7 @@ class ImportBudget(unittest.TestCase):
                          + '</spine></sequence></media>' for k in range(1, 7))
         media_ += '<media id="m7"><sequence format="r1" duration="10s" tcStart="0s"><spine><asset-clip ref="r2" offset="0s" duration="1s"/></spine></sequence></media>'
         started = time.monotonic()
-        project_ = fcpxml.read(fcpxml_doc('<ref-clip ref="m1" offset="0s" duration="10s"/>', media_))
+        project_ = impl.read('fcpxml', fcpxml_doc('<ref-clip ref="m1" offset="0s" duration="10s"/>', media_))
         self.assertLess(time.monotonic() - started, 2.0)
         self.assertEqual(len(project_['clips']), 10)
 
@@ -199,10 +214,11 @@ class ImportBudget(unittest.TestCase):
         data = fan_out(7, 10, '<gap offset="0s" duration="10s"/>')   # 10^6 gaps, all visible, no clips
         started = time.monotonic()
         with self.assertRaisesRegex(budget.BudgetExceeded, 'compound clips are used so many times'):
-            fcpxml.read(data)
+            impl.read('fcpxml', data)
         self.assertLess(time.monotonic() - started, 10.0)
 
     def test_time_budget(self):
+        impl.native_skip('the reference Budget object')
         slow = budget.Budget(seconds=0.0, visits=10 ** 9)
         time.sleep(0.01)
         with self.assertRaisesRegex(budget.BudgetExceeded, 'took longer'):
@@ -210,6 +226,7 @@ class ImportBudget(unittest.TestCase):
                 slow.tick()
 
     def test_cancel_stops_a_running_import(self):
+        impl.native_skip('patches budget.IMPORT_VISITS/IMPORT_SECONDS and cancels the reference Budget across threads')
         data = fan_out(7, 10, '<gap offset="0s" duration="10s"/>')
         outcome = {}
 
@@ -239,7 +256,7 @@ class SyncClip(unittest.TestCase):
                '<media-rep kind="original-media" src="file:///m/m.wav"/></asset>')
         spine = ('<sync-clip offset="0s" duration="5s" name="s"><spine><asset-clip ref="r2" offset="0s" duration="5s" name="v"/>'
                  '</spine><asset-clip ref="r4" lane="-1" offset="0s" duration="5s" name="aud"/></sync-clip>')
-        clips = fcpxml.read(fcpxml_doc(spine, res))['clips']
+        clips = impl.read('fcpxml', fcpxml_doc(spine, res))['clips']
         self.assertEqual(sorted((c['type'], c['track']) for c in clips), [('audio', -1), ('video', 1)])
 
 
@@ -268,7 +285,7 @@ class EdlRule(Media):
         return project([drop, pal], clips, fps=float(RATE))
 
     def test_source_timecode_counts_at_the_list_rate(self):
-        files = dict(edl.write(build_cut(self.mixed(), {})))
+        files = dict(impl.write('edl', self.mixed(), {}))
         for line in files['V1'].splitlines():
             if line[:3].isdigit():
                 for label in line.split()[-4:]:
@@ -278,8 +295,8 @@ class EdlRule(Media):
         self.assertTrue(files['V1'].splitlines()[3].startswith('001  DROP     V     C        01:00:01:01 01:00:03:01'), files['V1'])
 
     def test_offline_mixed_rate_import_does_not_raise(self):
-        text = dict(edl.write(build_cut(self.mixed(), {})))['V1']
-        imported = api.import_timeline('mixed.edl', text, {'fps': '24000/1001'})
+        text = dict(impl.write('edl', self.mixed(), {}))['V1']
+        imported = impl.import_timeline('mixed.edl', text, {'fps': '24000/1001'})
         self.assertEqual(len(imported['clips']), 3)
         speeds = sorted(c.get('speed', 1) for c in imported['clips'])
         self.assertEqual(speeds[0], 0.75, 'the M2 rate, not the source span, sets the speed')
@@ -289,7 +306,7 @@ class EdlRule(Media):
         df = item('d', 'df.mov', rate='30000/1001', timecode='01:00:00;00', dropFrame=True, audioStreams=0)
         fps = float(DF)
         clips = [clip('a', 'n', 0, 2, 0), clip('b', 'd', 2, 2, 0, speed=2), clip('c', 'n', 4, 2, 0)]
-        text = dict(edl.write(build_cut(project([ndf, df], clips, fps=fps), {'dropFrame': True})))['V1']
+        text = dict(impl.write('edl', project([ndf, df], clips, fps=fps), {'dropFrame': True}))['V1']
         lines = [l for l in text.splitlines() if l]
         self.assertEqual(lines[1], 'FCM: DROP FRAME')
         events = [i for i, l in enumerate(lines) if l[:3].isdigit()]
@@ -300,26 +317,26 @@ class EdlRule(Media):
         for line in lines:
             if line.startswith('M2'):
                 self.assertNotIn(';', line, 'the reference parser reads M2 timecode with colons only')
-        imported = edl.read(text.encode(), {'fps': '30000/1001'})
+        imported = impl.read('edl', text.encode(), None, {'fps': '30000/1001'})
         self.assertEqual([round(c['start'] * fps) for c in imported['clips']], [0, 60, 120])
 
     def test_reel_map_sits_inside_events(self):
-        for name, text in edl.write(build_cut(synthetic_project(self.paths), {}), audio=True):
+        for name, text in impl.write('edl', synthetic_project(self.paths), {}, audio=True):
             with self.subTest(edl=name):
                 self.assertTrue(otio_cmx_header_ok(text), text[:300])
                 self.assertIn('* REEL', text) if name == 'V1' else None
 
     def test_disabled_track_writes_no_empty_list(self):
         p = project([item()], [clip('a', 'm1', 0, 1), clip('b', 'm1', 0, 1, track=2, enabled=False)])
-        files = dict(edl.write(build_cut(p, {})))
+        files = dict(impl.write('edl', p, {}))
         self.assertEqual(sorted(files), ['V1'])
 
     def test_fade_in_that_opens_a_list_gets_black_first(self):
         p = project([item()], [clip('a', 'm1', 1, 2, 1, transition='dissolve', transitionDuration=.4)])
-        text = dict(edl.write(build_cut(p, {})))['V1']
+        text = dict(impl.write('edl', p, {}))['V1']
         first = next(l for l in text.splitlines() if l[:3].isdigit())
         self.assertTrue(first.startswith('001  BL') and not first.endswith('01:00:01:00 01:00:01:00'), text)
-        self.assertEqual(round(edl.read(text.encode(), {'fps': 25})['clips'][0]['start'] * 25), 25)
+        self.assertEqual(round(impl.read('edl', text.encode(), None, {'fps': 25})['clips'][0]['start'] * 25), 25)
 
 
 # -- A.7 end-aligned dissolve ---------------------------------------------------------------------
@@ -328,7 +345,7 @@ class EndAlignedDissolve(unittest.TestCase):
     def test_dissolve_ending_on_the_cut_survives_a_round_trip(self):
         p = project([item()], [clip('a', 'm1', 0, 2, 1), clip('b', 'm1', 2, 2, 5, transition='dissolve',
                                                                transitionDuration=.4, transitionBefore=.4)])
-        imported = fcpxml.read(fcpxml.write(build_cut(p, {})).encode())
+        imported = impl.read('fcpxml', impl.write('fcpxml', p, {}).encode())
         second = next(c for c in imported['clips'] if c['start'] == 2)
         self.assertEqual((second['transition'], second['transitionDuration'], second['transitionBefore']), ('dissolve', .4, .4))
         self.assertFalse([w for w in imported['compatibilityWarnings'] if 'does not lead into a clip' in w])
@@ -340,7 +357,7 @@ class DisabledDissolve(unittest.TestCase):
     def test_outgoing_clip_keeps_its_frames_when_the_dissolve_clip_is_disabled(self):
         p = project([item()], [clip('a', 'm1', 0, 2, 1), clip('b', 'm1', 2, 2, 5, transition='dissolve', transitionDuration=.4,
                                                                transitionBefore=.2, enabled=False)])
-        text = dict(edl.write(build_cut(p, {})))['V1']
+        text = dict(impl.write('edl', p, {}))['V1']
         event = next(l for l in text.splitlines() if l.startswith('001'))
         self.assertTrue(event.endswith('01:00:00:00 01:00:02:00'), event)
 
@@ -353,39 +370,39 @@ class SmallerFindings(Media):
                 '001  AX       V     C        00:00:10:00 00:00:10:18 01:00:00:00 01:00:01:00\n'
                 'M2   AX              018.0                00:00:10:00\n'
                 '002  AX       V     K    010 00:00:20:00 00:00:21:00 01:00:01:00 01:00:02:00\n')
-        clips = edl.read(text.encode(), {'fps': 24})['clips']
+        clips = impl.read('edl', text.encode(), None, {'fps': 24})['clips']
         self.assertEqual(clips[0]['speed'], 0.75)
         self.assertEqual(clips[1]['transition'], 'none', 'a key imported as a cut has no dissolve')
 
     def test_api_needs_the_edl_rate_and_object_options(self):
         good = 'TITLE: t\nFCM: NON-DROP FRAME\n001  AX       V     C        00:00:00:00 00:00:01:00 01:00:00:00 01:00:01:00\n'
         with self.assertRaisesRegex(InterchangeError, 'frame rate'):
-            api.import_timeline('a.edl', good, {})
+            impl.import_timeline('a.edl', good, {})
         with self.assertRaisesRegex(InterchangeError, 'options must be an object'):
-            api.import_timeline('a.edl', good, ['fps'])
+            impl.import_timeline('a.edl', good, ['fps'])
         with self.assertRaisesRegex(InterchangeError, 'options must be an object'):
-            api.handle('export', {'project': project([item()], [clip('a', 'm1', 0, 1)]), 'options': 'x'})
+            impl.handle('export', {'project': project([item()], [clip('a', 'm1', 0, 1)]), 'options': 'x'})
         with self.assertRaisesRegex(InterchangeError, "Frame size 'x'"):
-            api.import_timeline('a.edl', good, {'fps': 25, 'width': 'x'})
-        self.assertEqual(api.import_timeline('a.edl', good, {'fps': 25, 'width': '1280'})['width'], 1280)
+            impl.import_timeline('a.edl', good, {'fps': 25, 'width': 'x'})
+        self.assertEqual(impl.import_timeline('a.edl', good, {'fps': 25, 'width': '1280'})['width'], 1280)
 
     def test_each_multicam_clip_is_named(self):
         spine = ('<mc-clip ref="r9" offset="0s" duration="2s" name="Interview"/>'
                  '<asset-clip ref="r2" offset="2s" duration="1s" name="v"/>')
-        warnings = fcpxml.read(fcpxml_doc(spine))['compatibilityWarnings']
+        warnings = impl.read('fcpxml', fcpxml_doc(spine))['compatibilityWarnings']
         self.assertTrue(any('Multicam clip "Interview" at 0.00 s' in w for w in warnings), warnings)
 
     def test_silent_losses_get_report_lines(self):
         p = project([item()], [clip('a', 'm1', 0, 1, nativeVolumeOutsideTrim=True), clip('b', 'm1', 1, 1, speed=40),
                                clip('c', 'm1', 2, 1, speed=.05)])
-        general = ' | '.join(build_cut(p, {}).report.general)
+        general = ' | '.join(impl.build_cut(p, {}).report.general)
         self.assertIn('volume keyframes outside the trimmed part', general)
         self.assertIn('speed 40x is outside', general)
         self.assertIn('speed 0.05x is outside', general)
 
     def test_linked_sound_with_the_picture_range_comes_back_as_its_own_clip(self):
         clips = [clip('v', 'm1', 0, 2, 1, embeddedAudio=False, linkGroup='g'), clip('s', 'm1', 0, 2, 1, track=-1, kind='audio', linkGroup='g')]
-        imported = fcpxml.read(fcpxml.write(build_cut(project([item(audioStreams=1)], clips), {})).encode())
+        imported = impl.read('fcpxml', impl.write('fcpxml', project([item(audioStreams=1)], clips), {}).encode())
         self.assertEqual(sorted((c['type'], c['track'], c.get('linkGroup')) for c in imported['clips']),
                          [('audio', -1, 'g'), ('video', 1, 'g')])
 
@@ -396,14 +413,14 @@ class RealApplications(Media):
     def test_resolve_fcpxml_title_name_and_track_compaction(self):
         p = alpine_project(ROOT)
         p['clips'][4]['title'] = 'ALPINE PASSAGE\nA SECOND LINE ' + 'X' * 300
-        result = api.export_timeline(p, {'formats': ['fcpxml'], 'unknownTimecode': 'zero'})
+        result = impl.export_timeline(p, {'formats': ['fcpxml'], 'unknownTimecode': 'zero'})
         root = xmlsafe.parse(result['files'][0]['content'].encode())
         self.assertEqual(root.find('.//title').get('name'), 'ALPINE PASSAGE')
         self.assertIn('DaVinci Resolve drops empty video tracks when it imports FCPXML, so tracks move down: V4 -> V2.', result['report'])
         self.assertIn('Text generator named "Text"', result['report'])
 
     def test_resolve_edl_conform_warnings(self):
-        report = api.export_timeline(alpine_project(ROOT), {'formats': ['edl'], 'audioEdl': True})['report']
+        report = impl.export_timeline(alpine_project(ROOT), {'formats': ['edl'], 'audioEdl': True})['report']
         warning = next(line for line in report.splitlines() if 'no embedded timecode and no reel name' in line)
         for name in ('The Ridge', 'Into the Valley', 'Forest Light', 'The Lake'):
             self.assertIn(name, warning)
@@ -414,12 +431,12 @@ class RealApplications(Media):
     def test_sources_with_timecode_and_reels_draw_no_conform_warning(self):
         items = [item('a', 'a.mov', reel='A001', timecode='01:00:00:00', duration=10),
                  item('b', 'b.mov', reel='B001', timecode='02:00:00:00', duration=10)]
-        report = api.export_timeline(project(items, [clip('1', 'a', 0, 1), clip('2', 'b', 1, 1)]), {'formats': ['edl']})['report']
+        report = impl.export_timeline(project(items, [clip('1', 'a', 0, 1), clip('2', 'b', 1, 1)]), {'formats': ['edl']})['report']
         self.assertNotIn('CONFORM WARNING', report)
 
     def test_premiere_otio_sequence_name_titles_and_metadata_report(self):
         p = synthetic_project(self.paths)
-        result = api.export_timeline(p, {'formats': ['otio']})
+        result = impl.export_timeline(p, {'formats': ['otio']})
         doc = json.loads(result['files'][0]['content'])
         self.assertEqual(doc['tracks']['name'], p['name'], 'Premiere names the sequence after the top-level stack')
         title = next(c for t in doc['tracks']['children'] for c in t['children'] if c['OTIO_SCHEMA'] == 'Clip.2'
@@ -454,7 +471,7 @@ OTIO_018 = {  # field order of OpenTimelineIO 0.18.1's serializer, recorded from
 
 class OtioStructure(Media):
     def test_every_object_matches_the_serializer_of_opentimelineio_018(self):
-        text = otio.write(build_cut(synthetic_project(self.paths), {}))
+        text = impl.write('otio', synthetic_project(self.paths), {})
         self.assertFalse(text.endswith('\n'), 'OTIO writes no trailing newline')
         seen = set()
 
@@ -484,7 +501,7 @@ class OtioStructure(Media):
     def test_opentimelineio_round_trips_it_unchanged(self):
         import opentimelineio
         for p in (synthetic_project(self.paths), alpine_project(ROOT)):
-            text = otio.write(build_cut(p, {'unknownTimecode': 'zero'}))
+            text = impl.write('otio', p, {'unknownTimecode': 'zero'})
             again = opentimelineio.adapters.write_to_string(opentimelineio.adapters.read_from_string(text, 'otio_json'), 'otio_json')
             self.assertEqual(json.loads(again), json.loads(text))
 
@@ -493,13 +510,13 @@ class OtioStructure(Media):
 
 class PinnedArithmetic(unittest.TestCase):
     def event(self, p, options=None, index=0):
-        return sorted(build_cut(p, options or {}).events, key=lambda e: e.id)[index]
+        return sorted(impl.build_cut(p, options or {}).events, key=lambda e: e.id)[index]
 
     def test_snap_tolerance_is_a_tenth_of_a_percent(self):
-        self.assertEqual(snap_rate(24.02), Fraction(24))
+        self.assertEqual(impl.snap_rate(24.02), Fraction(24))
         for off in (24.5, 25.6, 23.5, 29.0):
             with self.subTest(rate=off):
-                self.assertIsNone(snap_rate(off))
+                self.assertIsNone(impl.snap_rate(off))
 
     def test_source_in_rounds_to_the_nearest_frame(self):
         e = self.event(project([item()], [clip('a', 'm1', 0, 1, 0.07)]))   # 1.75 frames at 25
@@ -532,8 +549,8 @@ class PinnedArithmetic(unittest.TestCase):
 
     def test_edl_event_numbers_widen_past_999(self):
         p = project([item()], [clip(f'c{i}', 'm1', i * .08, .08, 1) for i in range(1001)])
-        cut = build_cut(p, {})
-        lines = [l for l in dict(edl.write(cut))['V1'].splitlines() if l[:1].isdigit()]
+        text, cut = impl.write_with_cut('edl', p, {})
+        lines = [l for l in dict(text)['V1'].splitlines() if l[:1].isdigit()]
         self.assertTrue(lines[0].startswith('001  '))
         self.assertTrue(lines[998].startswith('999  '))
         self.assertTrue(lines[999].startswith('1000  '))
@@ -542,14 +559,13 @@ class PinnedArithmetic(unittest.TestCase):
     def test_edl_zero_length_event_is_skipped(self):
         text = ('TITLE: t\nFCM: NON-DROP FRAME\n001  AX       V     C        00:00:00:00 00:00:00:00 01:00:00:00 01:00:00:00\n'
                 '002  AX       V     C        00:00:00:00 00:00:01:00 01:00:00:00 01:00:01:00\n')
-        imported = edl.read(text.encode(), {'fps': 25})
+        imported = impl.read('edl', text.encode(), None, {'fps': 25})
         self.assertEqual(len(imported['clips']), 1)
         self.assertTrue(any('Event 1 has no record length' in w for w in imported['compatibilityWarnings']))
 
     def test_fcpxml_does_not_merge_a_linked_pair_that_drifts(self):
         clips = [clip('v', 'm1', 0, 2, 1, embeddedAudio=False, linkGroup='g'), clip('s', 'm1', 0, 2, 1.4, track=-1, kind='audio', linkGroup='g')]
-        cut = build_cut(project([item(audioStreams=1)], clips), {})
-        text = fcpxml.write(cut)
+        text, cut = impl.write_with_cut('fcpxml', project([item(audioStreams=1)], clips), {})
         self.assertNotIn('audioStart', text)
         self.assertIn('srcEnable="audio"', text)
         self.assertFalse(any('linked to its picture' in line for line in cut.report.by_format['FCPXML']))

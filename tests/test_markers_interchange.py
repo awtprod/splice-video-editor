@@ -12,8 +12,9 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from interchange.api import export_timeline, import_timeline  # noqa: E402
-from interchange.timecode import parse_fcpxml_time  # noqa: E402
+from interchange.timecode import parse_fcpxml_time  # noqa: E402  (checks exported times)
+# The implementation under test (the reference package, or the native port: tests/interchange_renderer.py).
+from interchange_renderer import export_timeline, import_timeline  # noqa: E402
 from interchange_fixtures import RATE, at, make_media, synthetic_project  # noqa: E402
 
 NOTE = 'Check the eyeline\nbefore lock'
