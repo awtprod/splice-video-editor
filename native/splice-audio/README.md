@@ -1,0 +1,239 @@
+# splice-audio
+
+Phase 4 of the native rewrite (`docs/native/architecture.md`): Splice's sound. It mixes a
+`splice-model` sequence sample-exactly at any position, renders it offline for export (the
+program, stems, track isolations, loudness analysis) and plays it in real time through an audio
+device. It replaces `audio-dsp.*`, `audio_loudness.py` and the audio half of `render_movie.py`.
+
+```sh
+cargo test -p splice-audio                       # unit, mix, realtime tests (no FFmpeg needed for these)
+cargo build --release -p splice-audio            # the splice-audio command
+splice-audio render project.splice.json out.wav --options '{"normalize": -23}' --report report.json
+splice-audio render project.splice.json stems/ --options '{"codec": "stems", "isoTracks": true}'
+splice-audio render project.splice.json analysis.json --options '{"codec": "loudness"}'
+splice-audio measure out.wav                     # BS.1770 measurements
+splice-audio devices                             # output devices of every audio host
+splice-audio play project.splice.json --device <name> --seconds 10 [--from 30] [--rate -2] [--layout 5.1]
+```
+
+`render` takes the reference's project files (float seconds) and native ones, and the reference's
+export options: `codec` (`wav`, `stems`, `loudness`), `limiter`, `limiterCeiling`, `normalize`,
+`normalizeMode`, `audioLayout` (`stereo`, `5.1`, `5.1-downmix`, `mono`), `range`, `isoTracks`,
+`audioCodec` (`pcm16`, `pcm24`, `pcm32f`). Media files are found by a media item's `path`, by
+`src` under `--media-root` (or `$SPLICE_DATA_DIR/media`), or by `src` itself.
+
+## What it does
+
+| Module | Does |
+|---|---|
+| `plan` | The sequence as events, one per audible clip (`render_movie._audio_events`): placement, static level, envelope (clip volume keyframes, track volume automation, fades, retimed fades, crossfade and dip legs, picture dips), pan (static or automated), channel map, mono tracks, speed, clip effects, nested output stages. Track plans (fader, pan, automation, mute, solo, effects, 5.1 route, stem). Split pieces of a speed-changed clip join into one event, so a stretch never restarts at a cut. |
+| `mixer` | Pulls output samples for any range, block by block: events → track buses (track effects on each track's sum) → master (EQ, compressor) → output layout. Sequential reads continue every state; any other position resets and pre-rolls. |
+| `dsp` | `biquad` (RBJ cookbook, direct form I in `f64`), `dynamics` (feed-forward compressor and gate after Giannoulis, Massberg and Reiss 2012, linked peak detection), `denoise` (three complementary bands), `fx` (validation with the reference's bounds and messages; chain order de-noise, gate, EQ, compressor), `stretch` (the reference's WSOLA with transient heads, and its windowed-sinc varispeed, as streams), `truepeak` (4× oversampled peak). |
+| `loudness` | BS.1770-4 / EBU R128 measurement (integrated, range, momentary and short-term maxima, true peak), normalization to a target (linear, or linear then limiting), and the reference's true-peak limiter (0.25 ms windows, held, lookahead, 1.5 ms attack, 60 ms release; bit-exact where it does not act; verified and retried). |
+| `render` | `PcmSource`, the pull API for encoders; WAV export of the finished program, stems, isolations and Analyze program, with the reference's report (`report['audio']`). |
+| `realtime` | `Engine`: device playback with a lock-free, allocation-free device callback, a feeder thread that renders ahead, a clock with output-latency compensation, seek, pause, shuttle (J/K/L rates), scrub, meters, a `Device` trait with `cpal` and null implementations. |
+| `source` | `SourceProvider`/`SourceReader`: where source samples come from. `MediaProvider` decodes through `splice-media` (`AudioReader`: exact at the source rate, `rubato` at the exact rational ratio otherwise); `MemoryProvider` serves in-memory signals; `WithNested` mixes nested sequences from their own projects. |
+| `layout` | Mono, stereo, 5.1 (SMPTE `L R C LFE Ls Rs`); every channel rule (below). |
+| `wav` | WAV writer (16/24-bit PCM, 32-bit float, extensible header with channel mask) and reader. |
+
+### Placement and gain, exactly
+
+- An event's first output sample is its timeline start × rate, rounded to nearest, ties to even
+  (`round` in the reference), from exact `Time` ticks. Sample `k` of the event reads source
+  sample `round(source × rate) + k` (forward) at the output rate. Linked picture and sound at the
+  same start land on the same samples.
+- Envelope factors are evaluated at event-local `k / rate`, as the reference's `aeval` does:
+  fades and incoming transition legs on that sample clock, keyframes and outgoing crossfade legs
+  against the unrounded timeline start.
+- Clip volume keyframes replace the clip's static volume, track volume automation the track
+  fader; the static level is rounded to 6 decimals as the reference's `volume` filter is given it.
+- Pan is the Web Audio `StereoPannerNode` law: a mono signal at `(p + 1)·π/4` (−3 dB a side in
+  the centre), a stereo signal balanced (unity in the centre). Clip pan plus track pan (or the
+  track's pan automation), clamped.
+- Transitions: dissolve and wipe crossfade (the incoming clip pre-rolled by the part before the
+  cut, the outgoing one playing on under it), a dip fades out before the cut and in after it;
+  `audioTransition` overrides. Linear (constant gain) or `sin(π·x/2)` (constant power).
+- Mute, solo (any solo mutes every unsoloed track), disabled clips, `embeddedAudio: false`,
+  `renderOptions.mutedTracks.audio`.
+
+### Channels
+
+Stated in `layout.rs`, nowhere else:
+
+- A source to the clip's signal, by speaker (the decoded channel layout, `SourceLayout`): a
+  one-channel source stays mono (placed by the pan law); front left/right and left/right of
+  centre to their side at 1; centre to both sides at 0.7071; back and side surrounds to their
+  side at 0.7071; back centre to both at 0.5; LFE dropped; no normalization. These are FFmpeg's
+  default fold coefficients, measured, which the reference relies on (a 3.0 centre at 0.25 gives
+  0.176777 a side in both). Any other speaker (top, wide, ...) and channel counts whose speakers
+  are unknown are refused with an error, never partly dropped. Channel maps `left`, `right`,
+  `mono`, `swap`; a mono track sums `0.5·L + 0.5·R`.
+- A track into 5.1: front `L R`; centre and LFE `0.7071·(L + R)`; surround `Ls Rs`.
+- 5.1 to stereo (`5.1-downmix`, BS.775 without LFE), stereo to mono `0.7071·(L + R)`.
+- A program on a device: in order when the device has the channels; 5.1 folded on a stereo
+  device; stereo folded on a mono one; mono on both sides of a stereo one; extra channels silent.
+
+### Offline render and the engine
+
+`render::PcmSource` is the pull API: `rate()`, `layout()`, `frames()`, `seek(frame)`, and
+`read(&mut [Vec<f32>]) -> frames` (planar `f32`, any block size). `MixSource` implements it for a
+sample range of a mixer at any rate and layout. To deliver the finished program, measure first
+and wrap: `let f = loudness::finish(&mut mix, ceiling, normalization)?;` then read
+`loudness::Finished::new(&mut mix, f.runs, f.gain_db)` (it is a `loudness::Program`). The
+integrator's `AudioSource` (in `splice-engine`, being written in parallel) plugs in by forwarding
+its read to `PcmSource::read` and its sample format and layout to `rate()`/`layout()`; the
+encoder pulls as fast as it likes. `export_span` gives the sample range of a timeline range
+snapped to frames as the reference does.
+
+### Realtime
+
+- **Device callback** (`realtime::Callback::fill`/`fill_as`): pops ready blocks (256 frames, up
+  to 8 channels, a fixed-size `Copy` struct) from an `rtrb` ring, drops blocks of a stale
+  generation, maps channels, converts to 16-bit, unsigned 16-bit or 32-bit devices through a
+  4,096-sample buffer allocated with the callback (whole frames at a time, whatever the
+  request), counts underruns, meters (peak via `fetch_max` on `f32` bits, 300 ms RMS) per device
+  channel, and publishes the clock. It is the clock's only writer and never reads shared state
+  that another thread can hold: no allocation, lock, wait or system call.
+- **Feeder** thread: owns the `Mixer`, takes transport commands from a channel and keeps the ring
+  full. Play at rate 1 renders sequentially. Shuttle (any rate from −16 to 16, J/K/L) reads the
+  timeline at the rate from quarter-second chunks rendered forward (pitch follows the rate, as a
+  tape shuttle does). Scrub plays a 60 ms grain with 2 ms ramps; the device stops when it has
+  played the grain's last block. A seek bumps the generation; the first block of the new
+  position is heard within one block of rendering. A seek while paused reaches the clock
+  through two atomics the callback reads.
+- **Clock**: each block carries its first frame's timeline position and step; the callback adds
+  the device's output latency (cpal's playback minus callback instant), so `Engine::clock()` is
+  the sample being heard now, and the picture follows it. It never runs past the last frame
+  handed to the device (when callbacks stop, the clock stops within that much), and on pause it
+  holds the position being heard at that moment.
+- **Health**: `Engine::health()` reports `Stalled` (playing, no callback for 250 ms),
+  `DeviceLost` and `StreamError` (from cpal's error callback, atomics only);
+  `Engine::error()` reports why the feeder stopped (a source failed, a position out of range).
+  `splice-audio play` exits non-zero on either.
+- **Devices**: `CpalDevice` (WASAPI on Windows, ALSA on Linux; PipeWire and JACK through ALSA,
+  or cpal's `pipewire`/`jack` features, not enabled; ASIO needs cpal's `asio` feature and the SDK,
+  not enabled), `NullDevice` (a paced clock for tests and machines without sound, in `f32`, `i16`
+  or `u16`, with controls to stall it or lose it). `realtime::devices()` lists every host's
+  outputs with their channel counts and default rates.
+
+### Where each algorithm comes from
+
+| Algorithm | Source of the maths |
+|---|---|
+| EQ (`dsp::biquad`) | R. Bristow-Johnson, *Cookbook formulae for audio EQ biquad filter coefficients* (the RBJ "Audio EQ Cookbook"), as the reference designs its bands; direct form I |
+| Compressor and gate (`dsp::dynamics`) | D. Giannoulis, M. Massberg, J. D. Reiss, "Digital Dynamic Range Compressor Design — A Tutorial and Analysis", JAES 60(6), 2012: log-domain gain computer with a quadratic soft knee, smooth branching peak detector; written from the paper, not from FFmpeg's or the reference's code |
+| De-noise (`dsp::denoise`) | The reference's own design (`audio_dsp.noise_filter`): complementary one-pole bands with power subtraction |
+| Pitch-kept stretch (`dsp::stretch`, WSOLA) | The reference's own algorithm (`effects_engine._stretch_along`), after W. Verhelst and M. Roelands, "An overlap-add technique based on waveform similarity (WSOLA)", ICASSP 1993 |
+| Varispeed (`dsp::stretch`) | The reference's own windowed-sinc resampler (`effects_engine._varispeed`; Blackman window, cutoff following the speed), after J. O. Smith's bandlimited interpolation |
+| True peak (`dsp::truepeak`) | ITU-R BS.1770-4 annex 2 (4× oversampling); Kaiser-windowed sinc interpolator (J. F. Kaiser, 1974) |
+| Loudness (`loudness`) | ITU-R BS.1770-4, EBU Tech 3341 and 3342, through the `ebur128` crate (MIT) |
+| True-peak limiter and normalization (`loudness`) | The reference's own algorithm (`audio_loudness.py`) |
+| Pan law (`plan`) | The W3C Web Audio API's `StereoPannerNode` equal-power formulas, which the reference uses |
+| Fold-downs (`layout`) | ITU-R BS.775 coefficients; FFmpeg's default stereo fold measured as an oracle (not its code) |
+| Sample-rate conversion | `rubato` (MIT/Apache) through `splice-media`'s `AudioReader` |
+
+## Verified
+
+To run the reference's sound tests against the native mixer (from the repository root, with
+`ffmpeg` on `PATH`):
+
+```sh
+cargo build --release --manifest-path native/Cargo.toml -p splice-audio
+SPLICE_AUDIO_RENDERER=native/target/release/splice-audio python3 -m unittest tests.test_audio_mixing \
+  tests.test_audio_effects tests.test_audio_loudness tests.test_audio_defects tests.test_render_audio_mix \
+  tests.test_effects_ramp_sound
+```
+
+- **Reference conformance**: the reference's sound tests run against this crate through a
+  renderer-under-test switch (`SPLICE_AUDIO_RENDERER`, `tests/audio_renderer.py`), with the same
+  expectations and tolerances. Renders go through `splice-audio render`; the algorithm tests
+  (EQ design, effect validation, impulse response, stretch, varispeed, memory) through
+  `splice-audio dsp` and `render`; the chunking tests read the native mix in blocks of the
+  patched size (`pullFrames`). Each test was run on its own with a wrapper that records whether
+  it started the Rust binary. In CI (Linux job, "Sound conformance"):
+
+  | Module | Tests | Native: pass (all start Rust) | Native: reference-only skip | Reference: pass |
+  |---|---:|---:|---:|---:|
+  | `test_audio_mixing` (automation to 2e-6, channel maps, 5.1, downmix, stems, isos, nested balance) | 15 | 15 | 0 | 15 |
+  | `test_audio_effects` (EQ design and curves, validation, compressor curve and timing, gate, de-noise, bus, chunk independence) | 10 | 10 | 0 | 10 |
+  | `test_audio_loudness` (targets within 0.2 LU, ceilings, limiter incl. the last sample, analysis, silence) | 14 | 13 | 1 | 14 |
+  | `test_audio_defects` (speed-changed crossfades, phase continuity, placement, sound under transitions) | 6 | 6 | 0 | 6 |
+  | `test_render_audio_mix` (tone levels of speed changes, crossfades, fades, ranges, dips, read sizes) | 7 | 7 | 0 | 7 |
+  | `test_effects_ramp_sound` (stretch quality, varispeed aliasing, ramp memory, presets, freezes, split ramps) | 10 | 10 | 0 | 10 |
+  | **Total** | **62** | **61** | **1** | **62** |
+
+  Reference-only: `test_limiter_release_ends_at_the_last_program_sample` checks the reference's
+  gain-stream generator (`audio_loudness._envelope_bytes`) and skips itself under the switch.
+  `test_speed_changed_clips_around_the_events_per_chunk_split` keeps its call-count check of the
+  reference's chunker reference-only; its tone-level checks run on both. Some tests also check
+  the reference's Python and JavaScript (the EQ coefficient test compares all three). Picture
+  containers (`h264`, `prores`): the native WAV is muxed by FFmpeg with the reference's audio
+  encoders, so those subtests check the native mix through the same encoders.
+- **Not on the switch**: `test_audio_sync` (waveform sync is not ported), `test_audio_turnover`
+  (interchange report text), the AAF tests (`aaf.consolidated` is interchange, phase 6:
+  extraction of source channels to BWF is not a mix).
+- **Delivery reports**: a normalization that cannot converge under its ceiling keeps the last
+  gain, envelope and measurement that were verified together (or fails the export if none held
+  the ceiling); the report is then measured from the WAV as written, and a file over its
+  ceiling is removed with an error. Tested at reachable and unreachable targets, in both modes,
+  with ceilings from 0 to −24 dBTP (`loudness::tests::the_returned_gain_envelope_and_measurement_belong_together`,
+  `export::the_report_describes_the_file_written_even_when_the_target_cannot_be_reached`).
+- **Loudness by speaker**: channels are weighted by their speakers (BS.1770: LFE not measured,
+  surrounds 1.41) from the program's layout or a WAV's channel mask, with FFmpeg's defaults for
+  unlabelled files (three channels are 2.1); a labelled 2.1 file measures −35.0 LUFS and the same
+  samples as 3.0 −15.0, as FFmpeg. Incomplete WAVs (data shorter than the header, or ending inside
+  a frame) are errors.
+- **Read sizes**: every native report records the largest read of the mix and how many reads were
+  made; the test harness fails a patched render whose reads were not the asked size (1,300,
+  2,300, 900 and 1,370 frames against 4,800/8,192 unpatched), and a Rust test checks the mix with
+  effects and a stretch is sample-identical at five read patterns.
+- **Rust tests**: placement to the sample at a sub-sample start and In point, linked picture and
+  sound on the same samples, linear fades, linear and constant-power crossfades, exact reverse,
+  routes and fold-downs, the mono pan law, stems summing to the mix (residual < 1e-6), mute and
+  solo, seeks equal to playing through, stretch level and length, compressor and gate curves and
+  timing, biquad responses, true-peak interpolator response per phase and at off-grid phases,
+  loudness of a −18 dBFS sine and of mono (one channel, or dual mono when asked),
+  normalize-and-limit, a full-scale last sample held under the ceiling in the delivered file,
+  3.0/quad/4.0 files folded as the reference and unknown layouts refused, missing media inside
+  a nested sequence failing an export, positions out of range and malformed WAVs as errors,
+  bounded source memory over 60 s of 2× pitch-kept sound, WAV round trips.
+- **Realtime** (`tests/realtime.rs`, a counting global allocator that counts the device thread
+  only, on `NullDevice`): 0 allocations in the callback, for `f32`, for a 6-channel 16-bit device
+  asking 4,096 frames at a time and for unsigned 16-bit; 0–1 underruns in 1.5 s of steady play,
+  282 callbacks; clock within 15 ms of the wall clock; meters 0.354 peak / 0.249 RMS for a centred
+  0.5 sine; with 120 ms of output latency, pause holds the position heard at that moment (no
+  jump) and play resumes from it; a stalled device stops the clock within one period and is
+  reported, as is a lost one; a feeder failure is reported; seek, 2× reverse, 4× forward and
+  scrub move the clock as expected (a few underruns, at the transport changes); a 5.1 program on
+  6 and on 2 device channels. One callback pops at most the ring's capacity plus two blocks: with a
+  thread refilling the ring with stale blocks as fast as it can, no callback dropped more than 4
+  (the previous code dropped 280 in one call). Devices with more than 64 channels are refused at
+  start; a 64-channel 16-bit device plays without allocating.
+  Through `cpal` on ALSA's `null` PCM the stream opens and runs; that PCM is not paced (it asks
+  for samples as fast as it can), so its underrun count means nothing; the feeder rendered about
+  46× real time for one clip there.
+- **Speed**: 60 s of an 8-track program with fades, per-track EQ and compressor and master EQ
+  and compressor mixes in about 3 s per pass on a loaded 20-thread host (load 14), about 20× real
+  time; a program pass of measurement is 0.6 s per minute of stereo; peak memory 31 MB.
+
+## Not done yet, and not verified
+
+- **Not verified on real devices**: no sound hardware on the development host (WASAPI,
+  PipeWire, JACK, multichannel interfaces, latency figures on hardware, ASIO). Windows is
+  built and its tests run in CI only.
+- **Multi-stream sources**: `splice-media` opens a file's default audio stream only, so
+  `audioStream` selection and the reference's mixing of several streams are not done (a warning is
+  logged).
+- **Multicam** sound is not mixed (reported in the plan's notes). Nested sequences mix without
+  the child limiter the reference applies.
+- **Speaker layouts** beyond front, centre, LFE, back, side, back-centre and left/right of centre
+  are refused rather than folded.
+- **WAV** files over 4 GiB (RF64) are neither written nor read: an export that would pass the
+  limit stops with an error naming it.
+- **Sync** (waveform and timecode double-system sync, `audio_sync.py`) is not ported.
+- **AAC delivery** and its peak-safe re-encode belong to the encoder slice.
+- **Seeks inside a stateful event**: effects and stretches restart at the pre-roll point, so a
+  seek into a stretched clip or a compressor's release can differ from playing through by the
+  state the pre-roll did not rebuild (within the tone-level tolerances; not sample-identical).
+- **Performance work**: per-event pan and envelope maths are per sample; decoding is single
+  threaded per source.
