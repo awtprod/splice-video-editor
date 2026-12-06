@@ -59,12 +59,6 @@ impl EngineRenderer {
         }
     }
 
-    /// Source frames decoded ahead in time and frames that had to be decoded when asked, in the
-    /// current playback session.
-    pub fn playback_stats(&self) -> Option<splice_engine::PlaybackStats> {
-        self.session.as_ref().map(PlaybackSession::stats)
-    }
-
     fn engine(&mut self, ctx: &GpuContext) -> &mut Engine {
         let base = self.base.clone();
         let cache_bytes = self.cache_bytes;
@@ -149,5 +143,9 @@ impl ProgramRenderer for EngineRenderer {
 
     fn notices(&self) -> &[Notice] {
         &self.notices
+    }
+
+    fn playback_stats(&self) -> Option<splice_engine::PlaybackStats> {
+        self.session.as_ref().map(PlaybackSession::stats)
     }
 }

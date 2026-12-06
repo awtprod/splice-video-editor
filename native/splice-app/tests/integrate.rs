@@ -220,7 +220,7 @@ fn export_dialog_cancel_leaves_the_file_then_an_export_ffprobe_reads() {
         "48000",
         "-",
     ]);
-    let samples: Vec<f32> = pcm.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let samples: Vec<f32> = pcm.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
     let peak = samples.iter().fold(0f32, |m, x| m.max(x.abs()));
     assert!(peak > 0.05 && peak < 0.9, "normalized sound under the ceiling: peak {peak}");
     // H.264 and HEVC: an encoder, or a clear message.

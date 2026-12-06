@@ -54,6 +54,11 @@ pub trait ProgramRenderer {
     fn notices(&self) -> &[splice_engine::Notice] {
         &[]
     }
+    /// Decode-ahead statistics of the playback in progress (frames ready in time, and decoded
+    /// when asked), if the renderer keeps them.
+    fn playback_stats(&self) -> Option<splice_engine::PlaybackStats> {
+        None
+    }
 }
 
 /// A renderer that draws nothing (no GPU).

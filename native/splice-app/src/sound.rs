@@ -315,9 +315,7 @@ impl AudioMonitor for MixAudio {
     }
 
     fn clock(&self) -> Option<Time> {
-        if self.playing.is_none() {
-            return None;
-        }
+        self.playing?;
         self.judge().and_then(|s| Time::from_secs_f64(s.max(0.0)))
     }
 

@@ -32,6 +32,9 @@ pub const THUMB_HEIGHT: u32 = 54;
 /// Peaks per second in a waveform.
 pub const PEAKS_PER_SECOND: u32 = crate::probe::PEAKS_PER_SECOND;
 
+/// A waveform: peak level (0-1) per 1/100 s.
+pub type Peaks = Arc<Vec<f32>>;
+
 /// A thumbnail: a file at a source time (milliseconds, on the grid the timeline asked for).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ThumbKey {
@@ -63,7 +66,7 @@ pub struct Strips {
     pending: HashSet<ThumbKey>,
     pending_waves: HashSet<PathBuf>,
     thumbs: HashMap<ThumbKey, (Option<egui::TextureHandle>, u64)>,
-    waves: HashMap<PathBuf, (Option<Arc<Vec<f32>>>, u64)>,
+    waves: HashMap<PathBuf, (Option<Peaks>, u64)>,
     wave_bytes: usize,
     /// Use counter (least recently drawn goes first).
     tick: u64,
