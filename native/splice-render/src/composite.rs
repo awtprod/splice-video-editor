@@ -153,6 +153,32 @@ pub enum Blend {
     Replace,
 }
 
+/// Where layers are blended (opacity, "over", dissolves).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum BlendSpace {
+    /// In linear light, in the target's primaries ([`WORKING_SPACE`]). The target holds
+    /// premultiplied linear light.
+    #[default]
+    Linear,
+    /// On the gamma-encoded signal (R'G'B' with the target's transfer: the inverse of the curve
+    /// each layer was linearised with, so an SDR BT.709 layer is blended on its own R'G'B'
+    /// values). This is how the reference application, and most editors' Rec.709 timelines,
+    /// mix: a 50 % dissolve of black and white is code 50 %, not 50 % light. The target then
+    /// holds premultiplied **signal**, not linear light; see `splice-engine`, which converts it
+    /// for presentation.
+    Signal,
+}
+
+/// A hard or soft straight edge, in output pixels: the layer is kept where
+/// `normal · centre < offset` (pixel centres at +0.5), faded over `softness` pixels when that is
+/// positive. A wipe is one moving edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeMask {
+    pub normal: [f64; 2],
+    pub offset: f64,
+    pub softness: f64,
+}
+
 /// What a composite writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OutputMode {
@@ -181,12 +207,30 @@ pub struct Layer<'a> {
     pub opacity: f32,
     /// The part of the source shown; `None` for all of it.
     pub crop: Option<Rect>,
+    /// Softens the crop: alpha ramps from 0 at the crop line to 1 at this distance inside it,
+    /// in units of the picture's height (horizontal edges scaled by the display aspect, so the
+    /// ramp is the same number of pixels on every side). 0: a hard crop.
+    pub crop_feather: f32,
+    /// Multiplies the layer's R'G'B' signal before it is linearised: 1 leaves it, 0 is black. A
+    /// dip to black is a gain on the layer's own picture (it does not reveal what is below).
+    pub gain: f32,
+    /// Keeps only one side of a straight edge (wipes).
+    pub edge: Option<EdgeMask>,
     pub blend: Blend,
 }
 
 impl<'a> Layer<'a> {
     pub fn new(frame: &'a GpuFrame, transform: Affine) -> Layer<'a> {
-        Layer { frame, transform, opacity: 1.0, crop: None, blend: Blend::Over }
+        Layer {
+            frame,
+            transform,
+            opacity: 1.0,
+            crop: None,
+            crop_feather: 0.0,
+            gain: 1.0,
+            edge: None,
+            blend: Blend::Over,
+        }
     }
 }
 
@@ -204,6 +248,8 @@ pub struct ComposeSettings {
     /// The target's primaries: every layer is converted into them in linear light before it is
     /// blended (see [`WORKING_SPACE`]).
     pub target_primaries: Primaries,
+    /// Where layers blend: linear light (default) or the gamma-encoded signal.
+    pub blend_space: BlendSpace,
 }
 
 /// Where the compositor does what, in one place:
@@ -227,6 +273,7 @@ impl Default for ComposeSettings {
             background: [0.0, 0.0, 0.0, 1.0],
             output: OutputMode::Linear,
             target_primaries: Primaries::Bt709,
+            blend_space: BlendSpace::Linear,
         }
     }
 }
@@ -267,6 +314,7 @@ pub(crate) struct ShaderKey {
     display: bool,
     output: OutputMode,
     blend: Blend,
+    blend_space: BlendSpace,
 }
 
 impl ShaderKey {
@@ -338,6 +386,7 @@ impl ShaderKey {
             display: settings.linearize == Linearize::Display,
             output: settings.output,
             blend,
+            blend_space: settings.blend_space,
         })
     }
 }
@@ -367,7 +416,12 @@ struct LayerParams {
     opacity: f32,
     hlg_lw: f32,
     ref_white: f32,
-    _pad: [f32; 3],
+    gain: f32,
+    _pad: [f32; 2],
+    /// Edge mask: normal x, normal y, offset, softness (normal (0, 0): none).
+    edge: [f32; 4],
+    /// Soft crop: feather (0: none), display aspect of the picture.
+    soft: [f32; 4],
 }
 
 const PARAM_STRIDE: u64 = 512;
@@ -396,8 +450,16 @@ fn params(layer: &Layer<'_>, out_w: u32, out_h: u32, settings: &ComposeSettings)
         opacity: layer.opacity.clamp(0.0, 1.0),
         hlg_lw: settings.hlg_peak,
         ref_white: settings.ref_white,
+        gain: if layer.gain.is_finite() { layer.gain.max(0.0) } else { 1.0 },
         ..Default::default()
     };
+    if let Some(e) = layer.edge {
+        p.edge = [e.normal[0] as f32, e.normal[1] as f32, e.offset as f32, e.softness.max(0.0) as f32];
+    }
+    if layer.crop_feather > 0.0 && layer.crop_feather.is_finite() {
+        let par = frame.sample_aspect_ratio.map_or(1.0, |r| r.to_f64()).clamp(0.01, 100.0);
+        p.soft = [layer.crop_feather, (w * par / h) as f32, 0.0, 0.0];
+    }
     for (i, (pl, tex)) in layout.planes.iter().zip(&frame.planes).enumerate().take(4) {
         let pw = frame.width.div_ceil(1 << pl.log2_w) as f32;
         let ph = frame.height.div_ceil(1 << pl.log2_h) as f32;
@@ -445,7 +507,11 @@ fn params(layer: &Layer<'_>, out_w: u32, out_h: u32, settings: &ComposeSettings)
     }
     let (sx, sy) = color.chroma_location.offsets();
     p.siting = [sx, sy];
-    let m = color.primaries.conversion_to(settings.target_primaries);
+    // Primaries the stream does not tag are not converted: a guess (BT.601 for SD) is the
+    // working space's own primaries, as in the reference and most editors; tagged primaries
+    // (BT.2020, P3, a tagged BT.601 source) are converted.
+    let source_primaries = if color.guessed.primaries { settings.target_primaries } else { color.primaries };
+    let m = source_primaries.conversion_to(settings.target_primaries);
     p.prim = m.map(|r| [r[0] as f32, r[1] as f32, r[2] as f32, 0.0]);
     Ok(p)
 }
@@ -534,6 +600,9 @@ pub(crate) fn generate(key: &ShaderKey) -> String {
     opacity: f32,
     hlg_lw: f32,
     ref_white: f32,
+    gain: f32,
+    edge: vec4<f32>,
+    soft: vec4<f32>,
 }
 @group(0) @binding(0) var p0: texture_2d<u32>;
 @group(0) @binding(1) var p1: texture_2d<u32>;
@@ -556,6 +625,15 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     if key.output == OutputMode::Linear {
         s.push_str(TRANSFER_FNS);
         let _ = writeln!(s, "fn linearize(e: f32) -> f32 {{ {} }}", linearize_body(key.transfer, key.display));
+        if key.blend_space == BlendSpace::Signal {
+            // Back to the signal with the curve SDR layers were linearised with: BT.709's OETF
+            // (scene-referred) or BT.1886's inverse (display-referred).
+            s.push_str(if key.display {
+                "fn encode(l: f32) -> f32 { return sgn(l) * pow(abs(l), 1.0 / 2.4); }\n"
+            } else {
+                "fn encode(l: f32) -> f32 { let a = abs(l); if (a < 0.018) { return l * 4.5; } return sgn(l) * (1.099 * pow(a, 0.45) - 0.099); }\n"
+            });
+        }
     }
     s.push_str(
         r#"
@@ -565,6 +643,23 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     // Source luma pixel position (centres at +0.5).
     let s = vec2<f32>(dot(l.inv0.xyz, o), dot(l.inv1.xyz, o));
     if (s.x < l.crop.x || s.y < l.crop.y || s.x >= l.crop.z || s.y >= l.crop.w) { discard; }
+    // Coverage: the edge mask (wipes) and the soft crop.
+    var cov = 1.0;
+    if (l.edge.x != 0.0 || l.edge.y != 0.0) {
+        let e = dot(l.edge.xy, pos.xy);
+        if (l.edge.w > 0.0) {
+            cov = clamp((l.edge.z - e) / l.edge.w + 0.5, 0.0, 1.0);
+        } else {
+            cov = select(0.0, 1.0, e < l.edge.z);
+        }
+    }
+    if (l.soft.x > 0.0) {
+        let fw = l.plane_size[0].z;
+        let fh = l.plane_size[0].w;
+        let d = min(min((s.x - l.crop.x) / fw * l.soft.y, (l.crop.z - s.x) / fw * l.soft.y),
+                    min((s.y - l.crop.y) / fh, (l.crop.w - s.y) / fh));
+        cov = cov * clamp(d / l.soft.x, 0.0, 1.0);
+    }
     // Sample-index coordinates: sample i sits at q = i.
     let q = s - vec2<f32>(0.5);
 "#,
@@ -728,10 +823,11 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
         _ => s.push_str("    var rgb = vec3<f32>(c0, c0, c0);\n"),
     }
     if key.slots[3].is_some() {
-        s.push_str("    let alpha = c3;\n");
+        s.push_str("    let alpha = c3 * cov;\n");
     } else {
-        s.push_str("    let alpha = 1.0;\n");
+        s.push_str("    let alpha = cov;\n");
     }
+    s.push_str("    rgb = rgb * l.gain;\n");
     if key.premultiplied {
         s.push_str("    if (alpha > 0.0) { rgb = rgb / alpha; }\n");
     }
@@ -752,6 +848,9 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             s.push_str(
                 "    lin = vec3<f32>(dot(l.prim[0].xyz, lin), dot(l.prim[1].xyz, lin), dot(l.prim[2].xyz, lin));\n",
             );
+            if key.blend_space == BlendSpace::Signal {
+                s.push_str("    lin = vec3<f32>(encode(lin.r), encode(lin.g), encode(lin.b));\n");
+            }
             match key.blend {
                 Blend::Over => s.push_str("    let a = alpha * l.opacity;\n    return vec4<f32>(lin * a, a);\n}\n"),
                 Blend::Replace => s.push_str("    return vec4<f32>(lin, alpha * l.opacity);\n}\n"),
@@ -887,7 +986,8 @@ impl Compositor {
             format: TARGET_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::TEXTURE_BINDING
-                | wgpu::TextureUsages::COPY_SRC,
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         }))
     }
@@ -899,6 +999,26 @@ impl Compositor {
         gpu: &Gpu,
         target: &wgpu::Texture,
         layers: &[Layer<'_>],
+    ) -> Result<wgpu::SubmissionIndex> {
+        self.draw_layers(gpu, target, layers, true)
+    }
+
+    /// Draws `layers` (bottom first) over what `target` already holds (no clear).
+    pub fn compose_over(
+        &mut self,
+        gpu: &Gpu,
+        target: &wgpu::Texture,
+        layers: &[Layer<'_>],
+    ) -> Result<wgpu::SubmissionIndex> {
+        self.draw_layers(gpu, target, layers, false)
+    }
+
+    fn draw_layers(
+        &mut self,
+        gpu: &Gpu,
+        target: &wgpu::Texture,
+        layers: &[Layer<'_>],
+        clear: bool,
     ) -> Result<wgpu::SubmissionIndex> {
         if target.format() != TARGET_FORMAT {
             return Err(Error::Unsupported(format!("composite target must be {TARGET_FORMAT:?}")));
@@ -940,7 +1060,11 @@ impl Compositor {
                         depth_slice: None,
                         resolve_target: None,
                         ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a }),
+                            load: if clear {
+                                wgpu::LoadOp::Clear(wgpu::Color { r, g, b, a })
+                            } else {
+                                wgpu::LoadOp::Load
+                            },
                             store: wgpu::StoreOp::Store,
                         },
                     })],

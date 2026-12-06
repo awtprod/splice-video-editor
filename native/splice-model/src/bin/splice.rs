@@ -1,9 +1,10 @@
-//! `splice`: the command-line seed of the native editor.
+//! `splice-model`: the project model's own commands (no media, no GPU). The `splice` command
+//! (`splice-cli`) renders and exports; its `validate` and `convert` do what these do.
 //!
 //! ```text
-//! splice validate <project>        check a project as the reference app does
-//! splice migrate <in> <out>        open a reference .splice.json, write the native format
-//! splice export <in> <out>         write a project in the reference JSON shape
+//! splice-model validate <project>        check a project as the reference app does
+//! splice-model migrate <in> <out>        open a reference .splice.json, write the native format
+//! splice-model export <in> <out>         write a project in the reference JSON shape
 //! ```
 //!
 //! Exit status: 0 valid / written, 1 refused (with the reason), 2 usage or I/O error.
@@ -13,20 +14,22 @@ use std::process::ExitCode;
 use splice_model::migrate;
 
 fn usage() -> ExitCode {
-    eprintln!("usage:\n  splice validate <project>\n  splice migrate <in> <out>\n  splice export <in> <out>");
+    eprintln!(
+        "usage:\n  splice-model validate <project>\n  splice-model migrate <in> <out>\n  splice-model export <in> <out>"
+    );
     ExitCode::from(2)
 }
 
 fn read(path: &str) -> Result<String, ExitCode> {
     std::fs::read_to_string(path).map_err(|e| {
-        eprintln!("splice: cannot read {path}: {e}");
+        eprintln!("splice-model: cannot read {path}: {e}");
         ExitCode::from(2)
     })
 }
 
 fn write(path: &str, text: &str) -> Result<(), ExitCode> {
     std::fs::write(path, text).map_err(|e| {
-        eprintln!("splice: cannot write {path}: {e}");
+        eprintln!("splice-model: cannot write {path}: {e}");
         ExitCode::from(2)
     })
 }

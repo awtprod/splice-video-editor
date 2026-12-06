@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["splice-media", "splice-render", "splice-player", "splice-testmedia", "splice-model", "splice-audio", "splice-aaf"]
+members = ["splice-media", "splice-render", "splice-player", "splice-testmedia", "splice-model", "splice-audio", "splice-engine", "splice-cli", "splice-aaf"]
 
 [workspace.package]
 version = "0.1.0"
@@ -24,6 +24,8 @@ env_logger = { version = "0.11", default-features = false, features = ["auto-col
 splice-media = { path = "splice-media" }
 splice-render = { path = "splice-render" }
 splice-testmedia = { path = "splice-testmedia" }
+splice-model = { path = "splice-model" }
+splice-engine = { path = "splice-engine" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

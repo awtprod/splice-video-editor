@@ -113,15 +113,53 @@ impl Gpu {
             dmabuf_import: options.want_dmabuf && dmabuf,
         };
         let frame_layout = crate::composite::frame_bind_layout(&device);
-        let nearest = device.create_sampler(&wgpu::SamplerDescriptor {
+        let nearest = Self::nearest_sampler(&device);
+        Ok(Gpu { instance, adapter, device, queue, summary, frame_layout, nearest })
+    }
+
+    /// Wraps a device someone else made (the application's window toolkit), so the engine
+    /// renders on the same device and its textures can be shown without a copy. The device
+    /// should have been created with `Limits::default().using_resolution(adapter.limits())` or
+    /// larger.
+    pub fn from_device(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+    ) -> Gpu {
+        let info = adapter.get_info();
+        let summary = AdapterSummary {
+            name: info.name.clone(),
+            backend: format!("{:?}", info.backend),
+            device_type: format!("{:?}", info.device_type),
+            driver: info.driver.clone(),
+            driver_info: info.driver_info.clone(),
+            software: info.device_type == wgpu::DeviceType::Cpu,
+            dmabuf_import: device.features().contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF),
+        };
+        let frame_layout = crate::composite::frame_bind_layout(&device);
+        let nearest = Self::nearest_sampler(&device);
+        Gpu { instance, adapter, device, queue, summary, frame_layout, nearest }
+    }
+
+    fn nearest_sampler(device: &wgpu::Device) -> wgpu::Sampler {
+        device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("nearest clamp"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Nearest,
             min_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
-        });
-        Ok(Gpu { instance, adapter, device, queue, summary, frame_layout, nearest })
+        })
+    }
+
+    /// Blocks until `submission` (and everything before it) is done; a lost device or a poll
+    /// that cannot finish is an error.
+    pub fn wait_for(&self, submission: &wgpu::SubmissionIndex) -> Result<()> {
+        self.device
+            .poll(wgpu::PollType::Wait { submission_index: Some(submission.clone()), timeout: None })
+            .map(|_| ())
+            .map_err(|e| Error::Device(format!("waiting for the GPU: {e}")))
     }
 
     /// Blocks until all submitted GPU work is done.

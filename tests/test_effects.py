@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import render_movie  # noqa: E402
 import premiere  # noqa: E402
 import effects_engine as E  # noqa: E402
-from render_movie import render_to_file  # noqa: E402
+from renderer_under_test import render_to_file  # noqa: E402
 from interchange.api import export_timeline  # noqa: E402
 
 W, H, FPS = 160, 96, 25

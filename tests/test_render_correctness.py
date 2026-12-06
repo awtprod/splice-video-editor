@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 from premiere import MEDIA_ROOT
-from render_movie import render_to_file
+from renderer_under_test import render_to_file
 
 
 def ffmpeg(*arguments, timeout=60):

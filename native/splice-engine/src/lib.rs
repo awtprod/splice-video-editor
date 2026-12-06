@@ -1,0 +1,205 @@
+//! Splice's render engine: one render graph for the monitor and the export.
+//!
+//! [`Engine`] evaluates a `splice-model` sequence at a time ([`plan::plan_frame`]: which
+//! layers, which source frames, transforms, opacity, crops, transitions, titles, speed) and
+//! draws it through `splice-render`'s compositor on the caller's `wgpu` device, decoding through
+//! `splice-media`'s [`splice_media::DecoderPool`]. The monitor calls [`Engine::render`] (or a
+//! [`PlaybackSession`], which decodes ahead of the playhead); the export ([`export`]) renders the
+//! same frames at sequence size and hands them to `splice-media`'s encoder. See the crate README
+//! for the API and for what is not rendered yet.
+
+pub mod export;
+pub mod geometry;
+pub mod plan;
+mod playback;
+pub mod reference;
+mod render;
+pub mod title;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+pub use export::{ExportControl, ExportOptions, ExportReport, export};
+pub use plan::{FramePlan, SequenceId, Strictness, plan_frame};
+pub use playback::{PlaybackSession, PlaybackStats};
+pub use render::{
+    Engine, FrameReport, FrameTimings, MAX_OPEN_SOURCES, MAX_TARGET_SIZES, apply_interpretation, color_interpretation,
+};
+pub use splice_media::{Time, encode};
+pub use splice_model::ClipId;
+pub use splice_render::BlendSpace;
+
+/// Something the engine could not draw as the project asks, reported with each frame (and
+/// logged once per clip and feature).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
+pub enum NoticeKind {
+    /// A feature of a later phase (colour grade, LUT, key, mask, effect, nesting, multicam,
+    /// RAW): the clip is drawn without it, and its settings are kept untouched in the project.
+    NotRenderedYet(String),
+    /// Drawn differently from what was asked (a font fallback, an offline file on the monitor).
+    Warning(String),
+}
+
+/// A notice about one clip (or the sequence).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
+pub struct Notice {
+    pub clip: Option<ClipId>,
+    pub kind: NoticeKind,
+}
+
+impl std::fmt::Display for Notice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let clip = self.clip.as_deref().map(|c| format!("clip {c}: ")).unwrap_or_default();
+        match &self.kind {
+            NoticeKind::NotRenderedYet(what) => write!(f, "{clip}{what} is not rendered yet"),
+            NoticeKind::Warning(what) => write!(f, "{clip}{what}"),
+        }
+    }
+}
+
+/// Engine errors.
+#[derive(Debug)]
+pub enum EngineError {
+    /// The project cannot be drawn as asked (the reference export's refusals, a missing media
+    /// item, an unknown sequence).
+    Plan(String),
+    /// A media file could not be found, opened or decoded.
+    Media(String, splice_media::Error),
+    /// A file's path could not be resolved from its media item.
+    Unresolved(String),
+    Render(splice_render::Error),
+    Encode(splice_media::Error),
+    Io(std::io::Error),
+    /// The export was cancelled (a progress callback returned `Stop`, or the cancel flag was
+    /// set); nothing was written at the destination.
+    Cancelled,
+}
+
+impl std::fmt::Display for EngineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EngineError::Plan(s) => f.write_str(s),
+            EngineError::Media(path, e) => write!(f, "{path}: {e}"),
+            EngineError::Unresolved(s) => write!(f, "cannot find the file for media {s}"),
+            EngineError::Render(e) => write!(f, "render: {e}"),
+            EngineError::Encode(e) => write!(f, "encode: {e}"),
+            EngineError::Io(e) => write!(f, "{e}"),
+            EngineError::Cancelled => f.write_str("The export was cancelled."),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+impl From<splice_render::Error> for EngineError {
+    fn from(e: splice_render::Error) -> Self {
+        EngineError::Render(e)
+    }
+}
+
+impl From<std::io::Error> for EngineError {
+    fn from(e: std::io::Error) -> Self {
+        EngineError::Io(e)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, EngineError>;
+
+/// Maps a media item to the file it plays.
+pub type MediaResolver = Arc<dyn Fn(&splice_model::schema::Media) -> Option<PathBuf> + Send + Sync>;
+
+/// How the engine finds media, blends and caches.
+#[derive(Clone)]
+pub struct EngineOptions {
+    /// Where the reference application's `/media/...` URLs point (its `SPLICE_DATA_DIR/media`).
+    pub media_root: Option<PathBuf>,
+    /// Replaces the default lookup (`path`, then `src` as a file path or `file://` URL, then
+    /// `/media/...` under `media_root`).
+    pub resolver: Option<MediaResolver>,
+    /// Where layers blend. `Signal` (the default) mixes the gamma-encoded picture as the
+    /// reference and most editors' Rec.709 timelines do; `Linear` mixes light.
+    pub blend: BlendSpace,
+    /// Decoder pool settings (threads, open decoders).
+    pub pool: splice_media::PoolConfig,
+    /// RAM for decoded frames.
+    pub cache_bytes: usize,
+    /// Uploaded frames kept on the GPU for reuse (held frames, slow motion, scrubbing).
+    pub gpu_frames: usize,
+}
+
+impl Default for EngineOptions {
+    fn default() -> Self {
+        EngineOptions {
+            media_root: None,
+            resolver: None,
+            blend: BlendSpace::Signal,
+            pool: splice_media::PoolConfig { streams: 4, ..Default::default() },
+            cache_bytes: 512 << 20,
+            gpu_frames: 24,
+        }
+    }
+}
+
+impl std::fmt::Debug for EngineOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineOptions")
+            .field("media_root", &self.media_root)
+            .field("resolver", &self.resolver.is_some())
+            .field("blend", &self.blend)
+            .field("cache_bytes", &self.cache_bytes)
+            .field("gpu_frames", &self.gpu_frames)
+            .finish()
+    }
+}
+
+/// The default media lookup: `path`, `src` as a path or `file://` URL, `/media/...` under
+/// `media_root`.
+pub fn resolve_media(media: &splice_model::schema::Media, media_root: Option<&std::path::Path>) -> Option<PathBuf> {
+    let exists = |p: &std::path::Path| p.is_file().then(|| p.to_path_buf());
+    if let Some(p) = media.path.as_deref().filter(|p| !p.is_empty())
+        && let Some(found) = exists(std::path::Path::new(p))
+    {
+        return Some(found);
+    }
+    for src in [media.original_src.as_deref(), Some(media.src.as_str())].into_iter().flatten() {
+        if src.is_empty() {
+            continue;
+        }
+        let decoded = percent_decode(src.split('?').next().unwrap_or(src));
+        if let Some(rest) = decoded.strip_prefix("file://") {
+            if let Some(found) = exists(std::path::Path::new(rest)) {
+                return Some(found);
+            }
+        } else if let (Some(rest), Some(root)) = (decoded.strip_prefix("/media/"), media_root) {
+            let joined = root.join(rest);
+            // Stay inside the media root.
+            if !rest.split('/').any(|c| c == "..")
+                && let Some(found) = exists(&joined)
+            {
+                return Some(found);
+            }
+        } else if let Some(found) = exists(std::path::Path::new(&decoded)) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
