@@ -823,7 +823,7 @@ fn layer(
         wipe: None,
         colour: crate::colour::plan(clip, &chain, local).map(Box::new),
         mode: crate::colour::blend_mode(clip),
-        fx: crate::effects::effects_at(clip, local).map(Box::new),
+        fx: crate::effects::effects_at(clip, local, rate.frame().as_secs_f64()).map(Box::new),
     }))
 }
 

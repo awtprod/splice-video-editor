@@ -281,3 +281,160 @@ fn stabilisation_steadies_a_shaky_clip_and_refuses_what_the_reference_refuses() 
     let again = shake(&mut fresh, &clip(json!({"stabilize": {"analysis": id, "smoothing": 30}}), 0.6));
     assert!((again - steady).abs() < 1e-9);
 }
+
+/// A frozen test pattern (`shake`: cropped at random places each frame, else at one place), FFV1.
+fn pattern(dir: &Path, name: &str, shake: bool, seconds: u32) -> PathBuf {
+    let path = dir.join(name);
+    let crop =
+        if shake { "crop=320:192:x='80+36*(random(1)-0.5)':y='48+24*(random(2)-0.5)'" } else { "crop=320:192:80:48" };
+    tm::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        &format!("testsrc2=s=480x288:r=25:d={seconds}"),
+        "-vf",
+        &format!(
+            "trim=start_frame=30:end_frame=31,loop=loop={}:size=1:start=0,setpts=N/25/TB,{crop},format=yuv420p",
+            seconds * 25
+        ),
+        "-c:v",
+        "ffv1",
+        "-colorspace",
+        "bt709",
+        "-color_primaries",
+        "bt709",
+        "-color_trc",
+        "bt709",
+        &s(&path),
+    ]);
+    path
+}
+
+fn one_clip(path: &Path, effects: Value) -> Project {
+    project(json!({"name": "s", "width": 320, "height": 192, "fps": 25,
+        "media": [{"id": "m", "name": "m", "src": s(path), "type": "video", "duration": 3}],
+        "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 0.9, "in": 0.6,
+                   "effects": effects}]}))
+}
+
+/// Review item 1: a clip relinked to another file keeps its analysis id; the analysis is of the
+/// first file, so it is never applied to the second, in a warm engine or a fresh one. A file
+/// replaced at the same path is not drawn with the old motion either.
+#[test]
+fn a_relinked_or_replaced_clip_never_uses_another_files_stabilisation() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("fx-stabilize-relink");
+    let shaky = pattern(&dir, "a.mkv", true, 3);
+    let still = pattern(&dir, "b.mkv", false, 3);
+    let store_dir = dir.join("store");
+    let stabilizer = Stabilizer::new(Store::new(&store_dir));
+    let id = stabilizer.start(&shaky, 0.4, 1.6).expect("starts");
+    assert!(matches!(stabilizer.wait(&id), Status::Done { .. }));
+    let options = EngineOptions { stabilize_store: Some(store_dir.clone()), ..Default::default() };
+    let fx = json!({"stabilize": {"analysis": id, "tripod": true}});
+    let mut warm = Engine::new(&gpu, options.clone());
+    // Drawn from its own file: stabilised.
+    warm.render_frame(&gpu, &one_clip(&shaky, fx.clone()), 3, 320, 192, Strictness::Export).expect("its own file");
+    for engine in [&mut warm, &mut Engine::new(&gpu, options.clone())] {
+        let relinked = one_clip(&still, fx.clone());
+        let err = engine.render_frame(&gpu, &relinked, 3, 320, 192, Strictness::Export).expect_err("refused");
+        assert_eq!(err.to_string(), splice_engine::stabilize::OTHER_FILE);
+        // The monitor shows the relinked file as shot, and says why.
+        let (tex, _, report) = engine.render_frame(&gpu, &relinked, 3, 320, 192, Strictness::Monitor).unwrap();
+        let px = splice_render::read_texture(&gpu, &tex).unwrap().2;
+        let plain = render(engine, &gpu, &one_clip(&still, json!({})), 3);
+        assert_eq!(px, plain, "the relinked clip is drawn unstabilised");
+        assert!(report.notices.iter().any(|n| n.to_string().contains("another file")), "{:?}", report.notices);
+    }
+    // The analysed file replaced at its path (same name, other pictures): the analysis is not
+    // used, in the engine that drew it before.
+    std::fs::copy(&still, &shaky).unwrap();
+    let err = warm.render_frame(&gpu, &one_clip(&shaky, fx), 3, 320, 192, Strictness::Export).expect_err("refused");
+    assert_eq!(err.to_string(), splice_engine::stabilize::MISSING);
+}
+
+/// Review item 4: the nest cache never hands the export what only the monitor draws (the matte
+/// view, a stabilised clip drawn as shot because its analysis is missing), and switching the
+/// matte off on the same frame draws the picture again.
+#[test]
+fn cached_nest_frames_keep_monitor_only_drawing_out_of_the_export() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("fx-nest-matte");
+    let red = flat(&dir, "r.mkv", "0xff2020", 64, 32);
+    let nest = |effects: Value| {
+        let child = json!({"name": "child", "width": 64, "height": 32, "fps": 24, "media": [media("r", &red)],
+            "clips": [{"id": "k", "mediaId": "r", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0, "effects": effects}]});
+        project(json!({"name": "top", "width": 64, "height": 32, "fps": 24,
+            "media": [{"id": "n", "name": "n", "src": "", "type": "video", "duration": 1, "nestedSequence": "s-n", "nestedProject": child}],
+            "clips": [{"id": "c", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]}))
+    };
+    let masked = nest(json!({"masks": [{"shape": "rectangle", "x": 25, "y": 50, "width": 50, "height": 100}]}));
+    let export = |e: &mut Engine, p: &Project| {
+        let (tex, _, _) = e.render_frame(&gpu, p, 0, 64, 32, Strictness::Export).expect("export");
+        splice_render::read_texture(&gpu, &tex).unwrap().2
+    };
+    let truth = export(&mut Engine::new(&gpu, EngineOptions::default()), &masked);
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    e.set_matte_view(Some("k".into()));
+    let matte = render(&mut e, &gpu, &masked, 0);
+    assert!(at(&matte, 64, 54, 16)[3] > 0.999 && at(&matte, 64, 54, 16)[0] < 0.01, "the monitor shows the matte");
+    assert_eq!(export(&mut e, &masked), truth, "the export draws the picture, not the cached matte");
+    e.set_matte_view(None);
+    let picture = render(&mut e, &gpu, &masked, 0);
+    assert!(at(&picture, 64, 10, 16)[0] > 0.9 && at(&picture, 64, 10, 16)[1] < 0.3, "matte off: the picture again");
+    // A stabilised clip inside a nest whose analysis is missing: the monitor draws it as shot
+    // (and caches that); the export still refuses.
+    let store = dir.join("store");
+    let unknown = nest(json!({"stabilize": {"analysis": "0123456789abcdef0123456789abcdef"}}));
+    let mut e = Engine::new(&gpu, EngineOptions { stabilize_store: Some(store), ..Default::default() });
+    render(&mut e, &gpu, &unknown, 0);
+    let err = e.render_frame(&gpu, &unknown, 0, 64, 32, Strictness::Export).expect_err("refused");
+    assert_eq!(err.to_string(), splice_engine::stabilize::MISSING);
+}
+
+/// Review item 6: in the matte view, what a hard crop removes is opaque black within the
+/// picture (`gl-preview.js`), never the track below.
+#[test]
+fn the_matte_view_of_a_cropped_clip_is_black_where_the_crop_removes_it() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("fx-matte-crop");
+    let blue = flat(&dir, "b.mkv", "0x2020ff", 64, 32);
+    let red = flat(&dir, "r.mkv", "0xff2020", 64, 32);
+    let p = project(
+        json!({"name": "crop", "width": 64, "height": 32, "fps": 24, "media": [media("b", &blue), media("r", &red)],
+        "clips": [{"id": "below", "mediaId": "b", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0},
+                  {"id": "c", "mediaId": "r", "type": "video", "track": 2, "start": 0, "duration": 1, "in": 0,
+                   "effects": {"crop": {"left": 50}}}]}),
+    );
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    e.set_matte_view(Some("c".into()));
+    let px = render(&mut e, &gpu, &p, 0);
+    let cut = at(&px, 64, 10, 16);
+    let kept = at(&px, 64, 54, 16);
+    assert!(cut[..3].iter().all(|v| v.abs() < 0.01) && cut[3] > 0.999, "cropped away: black, not blue {cut:?}");
+    assert!(kept[..3].iter().all(|v| (v - 1.0).abs() < 0.01), "kept: white {kept:?}");
+}
+
+/// Review item 5: a cancel while another caller waits ends both with the same outcome
+/// (the waiter held the only join handle, and the cancel came back `Running`).
+#[test]
+fn cancelling_while_another_caller_waits_ends_both_alike() {
+    let dir = tm::scratch("fx-stabilize-cancel");
+    let long = pattern(&dir, "long.mkv", true, 12);
+    let stabilizer = Stabilizer::new(Store::new(dir.join("store")));
+    let id = stabilizer.start(&long, 0.0, 11.9).expect("starts");
+    let waiter = {
+        let (s, id) = (stabilizer.clone(), id.clone());
+        std::thread::spawn(move || s.wait(&id))
+    };
+    // Once the analysis is under way (and the waiter waiting).
+    let started = std::time::Instant::now();
+    while !matches!(stabilizer.status(&id), Status::Running { progress } if progress > 0.0) {
+        assert!(started.elapsed().as_secs() < 120, "the analysis never started");
+        std::thread::yield_now();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    assert_eq!(stabilizer.cancel(&id), Status::Cancelled);
+    assert_eq!(waiter.join().unwrap(), Status::Cancelled);
+    assert_eq!(stabilizer.wait(&id), Status::Cancelled);
+}

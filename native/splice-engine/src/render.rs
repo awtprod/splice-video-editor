@@ -69,6 +69,9 @@ pub const MAX_NEST_SIZES: usize = 4;
 /// A stabilisation ready to draw: the first analysed frame, one transform per analysed frame, and
 /// the source range analysed.
 type StabEntry = (u64, Vec<splice_render::Affine>, [f64; 2]);
+/// What a stabilisation is drawn from: the analysis, the settings, the picture size and the file
+/// the clip resolves to (a relinked or replaced file never reuses another file's transforms).
+type StabKey = (String, String, u32, u32, crate::stabilize::FileIdentity);
 
 /// Source frames a frame showed: (clip id, file, frame number).
 type Sources = Vec<(String, String, u64)>;
@@ -184,17 +187,19 @@ fn nest_key(
 struct Picture {
     frame: Arc<GpuFrame>,
     origin: (f64, f64),
-    /// The source frame number it shows (files only; stabilisation looks its transform up).
+    /// The file and source frame number it shows (files only; stabilisation looks its
+    /// transform up, for that file).
     number: Option<u64>,
+    path: Option<PathBuf>,
 }
 
 impl Picture {
     fn at(frame: Arc<GpuFrame>) -> Picture {
-        Picture { frame, origin: (0.0, 0.0), number: None }
+        Picture { frame, origin: (0.0, 0.0), number: None, path: None }
     }
 
-    fn source(frame: Arc<GpuFrame>, number: u64) -> Picture {
-        Picture { frame, origin: (0.0, 0.0), number: Some(number) }
+    fn source(frame: Arc<GpuFrame>, number: u64, path: &Path) -> Picture {
+        Picture { frame, origin: (0.0, 0.0), number: Some(number), path: Some(path.to_path_buf()) }
     }
 }
 
@@ -255,7 +260,7 @@ pub struct Engine {
     stabilizer: Option<Arc<crate::stabilize::Stabilizer>>,
     /// Per-frame stabilising transforms by (analysis, settings, picture size): the first analysed
     /// frame, one transform per analysed frame, and the source range analysed.
-    stab: HashMap<(String, String, u32, u32), Arc<StabEntry>>,
+    stab: HashMap<StabKey, Arc<StabEntry>>,
     /// Analyses loaded (for the nest cache key: a nest drawn before its analysis was ready is
     /// drawn again once it is).
     stab_ready: HashSet<String>,
@@ -625,9 +630,22 @@ impl Engine {
             let mut h = std::collections::hash_map::DefaultHasher::new();
             key.hash(&mut h);
             stabilised_layers(plan, &mut |id| ready(id).hash(&mut h));
+            // What the monitor draws and the export does not: the matte view, and a
+            // stabilised clip drawn as shot (with a notice) where the export refuses.
+            format!(
+                "{:?}|{:?}",
+                self.drawing,
+                self.matte_view.as_ref().filter(|_| self.drawing == Strictness::Monitor)
+            )
+            .hash(&mut h);
             key = h.finish();
         }
-        if let Some(hit) = self.nests.get(key) {
+        // The export checks every stabilisation it draws (the analysis may have gone or its file
+        // changed since the nest frame was drawn): a stabilised nest is drawn again, not reused.
+        let mut stabilised = false;
+        stabilised_layers(plan, &mut |_| stabilised = true);
+        let cacheable = !(stabilised && self.drawing == Strictness::Export);
+        if let Some(hit) = if cacheable { self.nests.get(key) } else { None } {
             report.sources.extend(prefix(&hit.sources));
             // The draw's notices again, on the clip showing it now.
             for n in &hit.notices {
@@ -674,7 +692,9 @@ impl Engine {
         report.timings.composite_ms += sub.timings.composite_ms;
         report.dissolves += sub.dissolves;
         report.sources.extend(prefix(&sub.sources));
-        self.nests.put(key, NestEntry { frame: frame.clone(), sources: sub.sources, notices: sub.notices });
+        if cacheable {
+            self.nests.put(key, NestEntry { frame: frame.clone(), sources: sub.sources, notices: sub.notices });
+        }
         Ok(Some(Picture::at(frame)))
     }
 
@@ -887,65 +907,90 @@ impl Engine {
             fx.key = Some(crate::effects::render_key(k, matrix));
         }
         if let Some(s) = &plan.stabilize
-            && let Some(n) = p.number
+            && let (Some(n), Some(path)) = (p.number, p.path.as_deref())
         {
             fx.stabilised = self
-                .stabilised(seq, l, s, n, p.frame.width, p.frame.height, report)?
+                .stabilised(seq, l, s, (path, n), p.frame.width, p.frame.height, report)?
                 .map(|inner| splice_render::Stabilised { inner });
         }
         Ok((!fx.is_empty()).then_some(fx))
     }
 
-    /// The stabilising transform of source frame `n` (`None`: drawn as it is, with a notice on
-    /// the monitor when the analysis is missing or still running).
+    /// The stabilising transform of frame `n` of `path` (`None`: drawn as it is, with a notice on
+    /// the monitor when the analysis is missing, still running or made from another file; the
+    /// export refuses those).
     #[allow(clippy::too_many_arguments)]
     fn stabilised(
         &mut self,
         seq: &Project,
         l: &LayerPlan,
         s: &crate::effects::StabilizePlan,
-        n: u64,
+        (path, n): (&Path, u64),
         w: u32,
         h: u32,
         report: &mut FrameReport,
     ) -> Result<Option<splice_render::Affine>> {
         use crate::stabilize as st;
         let export = self.drawing == Strictness::Export;
-        let warn = |engine: &mut Engine, report: &mut FrameReport, what: String| {
-            let notice = Notice { clip: Some(l.clip.clone()), kind: NoticeKind::Warning(what) };
+        let warn = |engine: &mut Engine, report: &mut FrameReport, what: &str| {
+            let notice = Notice { clip: Some(l.clip.clone()), kind: NoticeKind::Warning(what.to_owned()) };
             engine.note(std::slice::from_ref(&notice));
             report.notices.push(notice);
         };
-        let Some(stabilizer) = self.stabilizer.clone() else {
+        // Refused on export; on the monitor, drawn as shot with the reason.
+        let refuse = |engine: &mut Engine, report: &mut FrameReport, what: &str| {
             if export {
-                return Err(EngineError::Plan(st::MISSING.into()));
+                return Err(EngineError::Plan(what.to_owned()));
             }
-            warn(self, report, "stabilization needs the project's media folder".into());
-            return Ok(None);
+            warn(engine, report, what);
+            Ok(None)
         };
-        let key = (s.analysis.clone(), s.settings.key(), w, h);
+        let Some(stabilizer) = self.stabilizer.clone() else {
+            return refuse(
+                self,
+                report,
+                if export { st::MISSING } else { "stabilization needs the project's media folder" },
+            );
+        };
+        let identity = st::FileIdentity::of(path).map_err(EngineError::Io)?;
+        let key = (s.analysis.clone(), s.settings.key(), w, h, identity.clone());
         let entry = match self.stab.get(&key) {
             Some(e) => e.clone(),
             None => {
                 let store = stabilizer.store();
-                let mut motion = store.load(&s.analysis).map_err(EngineError::Plan)?;
-                if motion.is_none() {
-                    let reference = store.reference(&s.analysis).map_err(EngineError::Plan)?;
-                    if reference.is_none() && !matches!(stabilizer.status(&s.analysis), st::Status::Running { .. }) {
-                        if export {
-                            return Err(EngineError::Plan(st::MISSING.into()));
-                        }
-                        warn(self, report, st::MISSING.into());
-                        return Ok(None);
+                // The reference's record of the analysis applies only to the file it names.
+                let reference = store.reference(&s.analysis).map_err(EngineError::Plan)?;
+                let reference_state = reference.as_ref().map(|r| {
+                    if r.version.as_deref() != Some(st::REFERENCE_VERSION) {
+                        Err(st::OUTDATED)
+                    } else if st::FileIdentity::of(Path::new(&r.path)).ok().as_ref() != Some(&identity) {
+                        Err(st::OTHER_FILE)
+                    } else {
+                        Ok(())
                     }
-                    if reference.is_some() {
-                        stabilizer.start_reference(&s.analysis).map_err(EngineError::Plan)?;
+                });
+                let mut motion = store.load(&s.analysis).map_err(EngineError::Plan)?;
+                if motion.as_ref().is_some_and(|m| m.file != identity) {
+                    // An analysis of another file (a relink): analysed again only when the
+                    // reference's record names this clip's file.
+                    if reference_state != Some(Ok(())) {
+                        return refuse(self, report, st::OTHER_FILE);
+                    }
+                    store.forget(&s.analysis).map_err(EngineError::Plan)?;
+                    motion = None;
+                }
+                if motion.is_none() {
+                    match reference_state {
+                        Some(Err(why)) => return refuse(self, report, why),
+                        Some(Ok(())) => stabilizer.start_reference(&s.analysis).map_err(EngineError::Plan)?,
+                        None if matches!(stabilizer.status(&s.analysis), st::Status::Running { .. }) => {}
+                        None => return refuse(self, report, st::MISSING),
                     }
                     if !export {
                         warn(
                             self,
                             report,
-                            "stabilization is being analyzed; the clip is shown as shot until it is ready".into(),
+                            "stabilization is being analyzed; the clip is shown as shot until it is ready",
                         );
                         return Ok(None);
                     }
@@ -957,7 +1002,10 @@ impl Engine {
                     }
                     motion = store.load(&s.analysis).map_err(EngineError::Plan)?;
                 }
-                let Some(m) = motion else { return Err(EngineError::Plan(st::MISSING.into())) };
+                let Some(m) = motion else { return refuse(self, report, st::MISSING) };
+                if m.file != identity {
+                    return refuse(self, report, st::OTHER_FILE);
+                }
                 log::info!(
                     "stabilization {}: {} frames from frame {} ({})",
                     s.analysis,
@@ -1051,6 +1099,7 @@ impl Engine {
                             frame: Arc::new(self.uploader.upload(gpu, &f)?),
                             origin: (img.x as f64, img.y as f64),
                             number: None,
+                            path: None,
                         })
                     }
                     None => None,
@@ -1097,7 +1146,7 @@ impl Engine {
             let forced = forced_interpretation(m);
             let id = SourceId::with_color(SourceId::with_color(id, &interpretation), &forced);
             if let Some(g) = self.gpu_frames.get((id, n)) {
-                return Ok(Some(Picture::source(g, n)));
+                return Ok(Some(Picture::source(g, n, &path)));
             }
             let mut frame = frame;
             if !forced.is_empty() {
@@ -1108,7 +1157,7 @@ impl Engine {
             let g = Arc::new(self.uploader.upload(gpu, &frame)?);
             report.timings.upload_ms += t2.elapsed().as_secs_f64() * 1e3;
             self.gpu_frames.put((id, n), g.clone());
-            Ok(Some(Picture::source(g, n)))
+            Ok(Some(Picture::source(g, n, &path)))
         }
     }
 

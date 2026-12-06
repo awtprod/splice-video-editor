@@ -46,7 +46,10 @@ use splice_media::{Rational, VideoDecoder, VideoFrame, VideoOptions};
 use splice_render::Affine;
 
 /// The native analysis format's version.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
+/// The reference analyser's format version (`effects_engine.STABILIZE_VERSION`): older records
+/// are outdated there too.
+pub const REFERENCE_VERSION: &str = "vidstab-4";
 /// Where analyses live under the media root (the reference's `.effects/stabilize`).
 pub const STORE_DIR: &str = ".effects/stabilize";
 const MOTION_FILE: &str = "native-motion.json";
@@ -61,6 +64,8 @@ pub const TRIMMED: &str = "A stabilized clip was trimmed past its analyzed range
 pub const TOO_SHORT: &str = "The stabilized range holds fewer than two frames";
 pub const TOO_LONG: &str = "Stabilize a range of up to three hours";
 pub const CANCELLED: &str = "Analysis cancelled: analyze the clip again";
+pub const OUTDATED: &str = "This clip's stabilization analysis is outdated: analyze the clip again";
+pub const OTHER_FILE: &str = "This clip's stabilization analysis was made from another file: analyze the clip again";
 
 /// A clip's stabilisation settings (`effects_engine.STABILIZE_PROPS`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -84,46 +89,68 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// The settings as the transform uses them, quantised as the reference passes them to
+    /// vidstab (`stabilize_transform_args`: whole frames of smoothing and pixels of shift, zoom to
+    /// a thousandth of a percent), so equal keys always mean equal transforms.
     pub fn of(s: &splice_model::schema::Stabilize) -> Settings {
         let d = Settings::default();
         let v = |x: Option<f64>, d: f64| x.filter(|v| v.is_finite()).unwrap_or(d);
         Settings {
-            smoothing: v(s.smoothing, d.smoothing).clamp(1.0, 120.0),
-            max_shift: v(s.max_shift, d.max_shift).clamp(-1.0, 500.0),
-            zoom: v(s.zoom, d.zoom).clamp(-50.0, 100.0),
+            smoothing: v(s.smoothing, d.smoothing).clamp(1.0, 120.0).round(),
+            max_shift: v(s.max_shift, d.max_shift).clamp(-1.0, 500.0).round(),
+            zoom: (v(s.zoom, d.zoom).clamp(-50.0, 100.0) * 1000.0).round() / 1000.0,
             auto_zoom: s.auto_zoom.unwrap_or(d.auto_zoom).clamp(0, 2),
             tripod: s.tripod == Some(true),
         }
     }
 
-    /// As the reference keys its rendered settings (`_settings_key`): what changes the picture.
+    /// Every value the transform reads, as it reads them.
     pub fn key(&self) -> String {
-        format!(
-            "{}-{}-{:.1}-{}-{}",
-            self.smoothing.round() as i64,
-            self.max_shift.round() as i64,
-            self.zoom,
-            self.auto_zoom,
-            u8::from(self.tripod)
-        )
+        format!("{}-{}-{:.3}-{}-{}", self.smoothing, self.max_shift, self.zoom, self.auto_zoom, u8::from(self.tripod))
     }
 }
 
-/// The file an analysis was made from.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The file an analysis was made from: its real path (links resolved), size, modification time
+/// and change time (Unix `ctime`; Windows, the creation time), so a relinked clip, or a file
+/// replaced at the same path, is never drawn with another picture's motion.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FileIdentity {
     pub path: String,
     pub size: u64,
     pub modified_ns: u128,
+    pub changed_ns: u128,
 }
 
 impl FileIdentity {
     pub fn of(path: &Path) -> std::io::Result<FileIdentity> {
-        let meta = std::fs::metadata(path)?;
+        let real = std::fs::canonicalize(path)?;
+        let meta = std::fs::metadata(&real)?;
         let modified_ns =
             meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
-        Ok(FileIdentity { path: path.display().to_string(), size: meta.len(), modified_ns })
+        Ok(FileIdentity {
+            path: real.display().to_string(),
+            size: meta.len(),
+            modified_ns,
+            changed_ns: changed_ns(&meta),
+        })
     }
+}
+
+#[cfg(unix)]
+fn changed_ns(meta: &std::fs::Metadata) -> u128 {
+    use std::os::unix::fs::MetadataExt;
+    (meta.ctime().max(0) as u128) * 1_000_000_000 + meta.ctime_nsec().max(0) as u128
+}
+
+#[cfg(windows)]
+fn changed_ns(meta: &std::fs::Metadata) -> u128 {
+    use std::os::windows::fs::MetadataExt;
+    meta.creation_time() as u128 * 100
+}
+
+#[cfg(not(any(unix, windows)))]
+fn changed_ns(_: &std::fs::Metadata) -> u128 {
+    0
 }
 
 /// One analysed range.
@@ -154,11 +181,29 @@ impl Motion {
     pub fn frames(&self) -> usize {
         self.steps.len()
     }
+
+    /// Whether the record is whole: at least two frames, one tripod measurement per frame, a
+    /// picture size, a range, and finite numbers throughout (a damaged or hand-edited file is
+    /// treated as missing, never drawn).
+    pub fn is_whole(&self) -> bool {
+        let finite = |v: &[f64; 3]| v.iter().all(|x| x.is_finite());
+        self.steps.len() >= 2
+            && self.tripod.len() == self.steps.len()
+            && self.width > 0
+            && self.height > 0
+            && self.source.iter().all(|x| x.is_finite())
+            && self.source[0] < self.source[1]
+            && self.offset.is_finite()
+            && self.steps.iter().all(finite)
+            && self.tripod.iter().all(finite)
+    }
 }
 
-/// A reference analysis (`analysis.json`): its file and range.
+/// A reference analysis (`analysis.json`): its format, file and range.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct ReferenceMeta {
+    #[serde(default)]
+    pub version: Option<String>,
     pub path: String,
     pub source: [f64; 2],
     pub frames: u64,
@@ -168,8 +213,8 @@ pub struct ReferenceMeta {
 /// A 32-hex-digit analysis id for a file and range (FNV-1a, 128 bits).
 pub fn analysis_id(file: &FileIdentity, source_in: f64, source_out: f64) -> String {
     let text = format!(
-        "splice-stabilize-{VERSION}|{}|{}|{}|{source_in:.6}|{source_out:.6}",
-        file.path, file.size, file.modified_ns
+        "splice-stabilize-{VERSION}|{}|{}|{}|{}|{source_in:.6}|{source_out:.6}",
+        file.path, file.size, file.modified_ns, file.changed_ns
     );
     let mut h: u128 = 0x6c62272e07bb014262b821756295c58d;
     for b in text.bytes() {
@@ -218,7 +263,7 @@ impl Store {
             Ok(m) => m,
             Err(_) => return Ok(None),
         };
-        if motion.version != VERSION {
+        if motion.version != VERSION || !motion.is_whole() {
             return Ok(None);
         }
         match FileIdentity::of(Path::new(&motion.file.path)) {
@@ -232,6 +277,15 @@ impl Store {
         let path = self.dir(id)?.join(REFERENCE_META);
         let Ok(text) = std::fs::read_to_string(&path) else { return Ok(None) };
         Ok(serde_json::from_str(&text).ok())
+    }
+
+    /// Removes the native analysis of `id` (one made from a file the clip no longer reads).
+    pub fn forget(&self, id: &str) -> Result<(), String> {
+        let path = self.dir(id)?.join(MOTION_FILE);
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", path.display())),
+            _ => Ok(()),
+        }
     }
 
     /// Writes an analysis (atomically: a partial file never replaces a finished one).
@@ -799,6 +853,9 @@ fn gaussian(values: &[f64], s: f64) -> Vec<f64> {
 /// The transform of each analysed frame: stabilised picture pixels → source pixels, for a
 /// `width`×`height` picture (the motion's own size, or another one: a proxy, scaled).
 pub fn transforms(m: &Motion, s: &Settings, width: u32, height: u32) -> Vec<Affine> {
+    if m.steps.is_empty() || m.width == 0 || m.height == 0 {
+        return Vec::new();
+    }
     let (kx, ky) = (width as f64 / m.width.max(1) as f64, height as f64 / m.height.max(1) as f64);
     let (w, h) = (m.width as f64, m.height as f64);
     let c = (w / 2.0, h / 2.0);
@@ -881,7 +938,12 @@ pub fn transforms(m: &Motion, s: &Settings, width: u32, height: u32) -> Vec<Affi
         hi
     };
     let n = path.len();
-    let extra = 1.0 + s.zoom / 100.0;
+    // vidstab's zoom: percent added to the automatic zoom (itself a percent), the source read at
+    // 1 − zoom/100 of its size about the centre: +50 % magnifies twice, −50 % to two thirds.
+    let magnify = |automatic: f64| {
+        let percent = 100.0 * (1.0 - 1.0 / automatic.max(1e-6)) + s.zoom;
+        1.0 / (1.0 - percent / 100.0).max(0.01)
+    };
     let zooms: Vec<f64> = match s.auto_zoom {
         1 => {
             let mut needs: Vec<f64> = (0..n).map(need).collect();
@@ -901,7 +963,7 @@ pub fn transforms(m: &Motion, s: &Settings, width: u32, height: u32) -> Vec<Affi
     };
     let to = Affine::scale(1.0 / kx, 1.0 / ky);
     let back = Affine::scale(kx, ky);
-    (0..n).map(|i| to.then(inner(i, zooms[i] * extra)).then(back)).collect()
+    (0..n).map(|i| to.then(inner(i, magnify(zooms[i]))).then(back)).collect()
 }
 
 // ------------------------------------------------------------------------------- jobs
@@ -928,8 +990,20 @@ struct Job {
     cancel: AtomicBool,
     /// `f64` bits of the progress, 0..1.
     progress: AtomicU64,
+    /// Set once, when the analysis thread has finished everything (saved, or removed what it
+    /// wrote); `ended` wakes every caller waiting for it.
     outcome: Mutex<Option<Result<(), String>>>,
-    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    ended: std::sync::Condvar,
+}
+
+impl Job {
+    /// Blocks until the analysis has ended (every caller sees the same outcome).
+    fn wait(&self) {
+        let mut outcome = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        while outcome.is_none() {
+            outcome = self.ended.wait(outcome).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 /// Background analyses (one per analysis id), for the application: start, ask, cancel.
@@ -971,12 +1045,13 @@ impl Stabilizer {
 
     fn spawn(self: &Arc<Self>, id: &str, path: PathBuf, source_in: f64, source_out: f64) -> Result<(), String> {
         let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(j) = jobs.get(id) {
-            let done = j.outcome.lock().unwrap_or_else(|e| e.into_inner());
-            if done.is_none() || matches!(*done, Some(Ok(()))) {
-                return Ok(());
-            }
+        if let Some(j) = jobs.get(id)
+            && j.outcome.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+        {
+            return Ok(());
         }
+        // A finished analysis is used while its record is whole and its file unchanged; one
+        // that has gone (deleted, the file replaced) is analysed again.
         if self.store.load(id)?.is_some() {
             return Ok(());
         }
@@ -984,22 +1059,24 @@ impl Stabilizer {
             cancel: AtomicBool::new(false),
             progress: AtomicU64::new(0f64.to_bits()),
             outcome: Mutex::new(None),
-            thread: Mutex::new(None),
+            ended: std::sync::Condvar::new(),
         });
         jobs.insert(id.to_owned(), job.clone());
         let (store, id2, j) = (self.store.clone(), id.to_owned(), job.clone());
-        let handle = std::thread::Builder::new()
-            .name("splice-stabilize".into())
-            .spawn(move || {
-                let mut report = |done: usize, total: usize| {
-                    j.progress.store((done as f64 / total.max(1) as f64).min(0.99).to_bits(), Ordering::Relaxed);
-                    !j.cancel.load(Ordering::Relaxed)
-                };
-                let result = analyze(&path, source_in, source_out, &mut report).and_then(|m| store.save(&id2, &m));
-                *j.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
-            })
-            .map_err(|e| e.to_string())?;
-        *job.thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        let handle = std::thread::Builder::new().name("splice-stabilize".into()).spawn(move || {
+            let mut report = |done: usize, total: usize| {
+                j.progress.store((done as f64 / total.max(1) as f64).min(0.99).to_bits(), Ordering::Relaxed);
+                !j.cancel.load(Ordering::Relaxed)
+            };
+            let result = analyze(&path, source_in, source_out, &mut report).and_then(|m| store.save(&id2, &m));
+            *j.outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+            j.ended.notify_all();
+        });
+        if let Err(e) = handle {
+            // Nothing runs: no job is left waiting for an outcome that never comes.
+            jobs.remove(id);
+            return Err(format!("Motion analysis could not start: {e}"));
+        }
         Ok(())
     }
 
@@ -1026,28 +1103,22 @@ impl Stabilizer {
         }
     }
 
-    /// Stops a running analysis and waits until its thread has ended (nothing it wrote is left).
-    /// A finished analysis is kept.
+    /// Stops a running analysis and waits until it has ended (nothing it wrote is left). A
+    /// finished analysis is kept. Every caller, cancelling or waiting, sees the same outcome.
     pub fn cancel(&self, id: &str) -> Status {
         let job = self.jobs.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned();
         if let Some(j) = job {
             j.cancel.store(true, Ordering::Relaxed);
-            let handle = j.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(h) = handle {
-                let _ = h.join();
-            }
+            j.wait();
         }
         self.status(id)
     }
 
-    /// Waits for an analysis to end.
+    /// Waits for an analysis to end (any number of callers at once).
     pub fn wait(&self, id: &str) -> Status {
         let job = self.jobs.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned();
         if let Some(j) = job {
-            let handle = j.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(h) = handle {
-                let _ = h.join();
-            }
+            j.wait();
         }
         self.status(id)
     }
@@ -1060,7 +1131,7 @@ mod tests {
     fn motion(steps: Vec<[f64; 3]>) -> Motion {
         Motion {
             version: VERSION,
-            file: FileIdentity { path: String::new(), size: 0, modified_ns: 0 },
+            file: FileIdentity { path: String::new(), size: 0, modified_ns: 0, changed_ns: 0 },
             width: 320,
             height: 192,
             first: 0,
@@ -1070,6 +1141,81 @@ mod tests {
             steps,
             shake: 0.0,
         }
+    }
+
+    /// The review's case: a stationary 320×192 clip with a bright stripe at x 180–195, no
+    /// automatic zoom. vidstab reads the source at 1 − zoom/100 of its size about the centre:
+    /// +50 % shows the stripe at 200–231 (the reference export's own measurement); the earlier
+    /// 1/(1 + zoom/100) showed it at 190–213. −50 % shows it at 173–183 here and 174–183 in the
+    /// reference (its bicubic at a quarter-pixel boundary).
+    #[test]
+    fn manual_zoom_is_vidstabs() {
+        let m = Motion { tripod: vec![[0.0; 3]; 10], ..motion(vec![[0.0; 3]; 10]) };
+        let stripe = |zoom: f64| {
+            let t = transforms(&m, &Settings { zoom, auto_zoom: 0, ..Default::default() }, 320, 192)[5];
+            let bright: Vec<u32> = (0..320)
+                .filter(|&x| {
+                    let (sx, _) = t.apply(x as f64 + 0.5, 96.5);
+                    (180.0..196.0).contains(&sx)
+                })
+                .collect();
+            (bright[0], *bright.last().unwrap())
+        };
+        assert_eq!(stripe(0.0), (180, 195));
+        assert_eq!(stripe(50.0), (200, 231));
+        assert_eq!(stripe(-50.0), (173, 183));
+    }
+
+    /// A record with no frames (damaged or hand-edited) is not whole, is not loaded, and the
+    /// transform of one returns nothing rather than panicking.
+    #[test]
+    fn empty_or_damaged_motion_is_refused_not_drawn() {
+        let empty = Motion { steps: Vec::new(), tripod: Vec::new(), ..motion(Vec::new()) };
+        assert!(!empty.is_whole());
+        for auto_zoom in 0..=2 {
+            assert!(transforms(&empty, &Settings { auto_zoom, ..Default::default() }, 320, 192).is_empty());
+        }
+        let dir = std::env::temp_dir().join(format!("splice-stab-unit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("clip.bin");
+        std::fs::write(&file, b"frames").unwrap();
+        let store = Store::new(dir.join("store"));
+        let id = "00112233445566778899aabbccddeeff";
+        let whole =
+            Motion { file: FileIdentity::of(&file).unwrap(), tripod: vec![[0.0; 3]; 3], ..motion(vec![[0.0; 3]; 3]) };
+        store.save(id, &whole).unwrap();
+        assert!(store.load(id).unwrap().is_some());
+        for broken in [
+            Motion { steps: Vec::new(), tripod: Vec::new(), ..whole.clone() },
+            Motion { tripod: vec![[0.0; 3]; 2], ..whole.clone() },
+            Motion { width: 0, ..whole.clone() },
+            Motion { source: [1.0, 1.0], ..whole.clone() },
+        ] {
+            store.save(id, &broken).unwrap();
+            assert!(store.load(id).unwrap().is_none(), "{broken:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Settings are quantised as the reference passes them to vidstab, so one key is one
+    /// transform (the review: a largest shift of 0.01 and of 0.49 shared a key, not a transform).
+    #[test]
+    fn equal_settings_keys_mean_equal_transforms() {
+        let of = |max_shift: f64, zoom: f64| {
+            Settings::of(&splice_model::schema::Stabilize {
+                max_shift: Some(max_shift),
+                zoom: Some(zoom),
+                ..Default::default()
+            })
+        };
+        let m = Motion {
+            tripod: vec![[0.0; 3]; 40],
+            ..motion((0..40).map(|i| [if i % 2 == 0 { 0.4 } else { -0.4 }, 0.0, 0.0]).collect())
+        };
+        let (a, b) = (of(0.01, 1.0001), of(0.49, 1.0004));
+        assert_eq!(a.key(), b.key());
+        assert_eq!(transforms(&m, &a, 320, 192), transforms(&m, &b, 320, 192));
+        assert_ne!(of(0.49, 1.0).key(), of(0.51, 1.0).key());
     }
 
     #[test]
@@ -1103,7 +1249,7 @@ mod tests {
 
     #[test]
     fn ids_are_stable_hex() {
-        let f = FileIdentity { path: "/a/b.mov".into(), size: 10, modified_ns: 5 };
+        let f = FileIdentity { path: "/a/b.mov".into(), size: 10, modified_ns: 5, changed_ns: 7 };
         let id = analysis_id(&f, 1.0, 2.0);
         assert!(valid_id(&id), "{id}");
         assert_eq!(id, analysis_id(&f, 1.0, 2.0));

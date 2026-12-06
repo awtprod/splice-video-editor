@@ -538,10 +538,14 @@ fn params(layer: &Layer<'_>, out_w: u32, out_h: u32, settings: &ComposeSettings)
     let crop = Rect { x0: crop.x0.max(0.0), y0: crop.y0.max(0.0), x1: crop.x1.min(w), y1: crop.y1.min(h) };
     let ndc = |(x, y): (f64, f64)| [(2.0 * x / out_w as f64 - 1.0) as f32, (1.0 - 2.0 * y / out_h as f64) as f32];
     let t = &layer.transform;
-    let c0 = ndc(t.apply(crop.x0, crop.y0));
-    let c1 = ndc(t.apply(crop.x1, crop.y0));
-    let c2 = ndc(t.apply(crop.x0, crop.y1));
-    let c3 = ndc(t.apply(crop.x1, crop.y1));
+    // The matte view draws the whole picture: what the crop removes is opaque black there (as
+    // `gl-preview.js`), not the layers below.
+    let matte = layer.fx.as_ref().is_some_and(|f| f.matte_view) && settings.output == OutputMode::Linear;
+    let quad = if matte { Rect { x0: 0.0, y0: 0.0, x1: w, y1: h } } else { crop };
+    let c0 = ndc(t.apply(quad.x0, quad.y0));
+    let c1 = ndc(t.apply(quad.x1, quad.y0));
+    let c2 = ndc(t.apply(quad.x0, quad.y1));
+    let c3 = ndc(t.apply(quad.x1, quad.y1));
     let gbr = layout.family == Family::Yuv && color.matrix == Matrix::Rgb;
     let as_rgb = layout.family == Family::Rgb || gbr;
     let mut p = LayerParams {
@@ -809,6 +813,7 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
             }
         }
     }
+    let _ = writeln!(s, "const MATTE_VIEW: bool = {};", key.fx_matte);
     s.push_str(
         r#"
 @fragment
@@ -816,9 +821,10 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let o = vec3<f32>(pos.xy, 1.0);
     // The picture's pixel position (centres at +0.5): the source's, or a stabilised picture's.
     let sp = vec2<f32>(dot(l.inv0.xyz, o), dot(l.inv1.xyz, o));
-    if (sp.x < l.crop.x || sp.y < l.crop.y || sp.x >= l.crop.z || sp.y >= l.crop.w) { discard; }
+    let cropped = sp.x < l.crop.x || sp.y < l.crop.y || sp.x >= l.crop.z || sp.y >= l.crop.w;
+    if (cropped && !MATTE_VIEW) { discard; }
     // Coverage: the edge mask (wipes) and the soft crop.
-    var cov = 1.0;
+    var cov = select(1.0, 0.0, cropped);
     if (l.edge.x != 0.0 || l.edge.y != 0.0) {
         let e = dot(l.edge.xy, pos.xy);
         if (l.edge.w > 0.0) {

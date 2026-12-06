@@ -64,16 +64,16 @@ impl EffectsPlan {
     }
 }
 
-/// Defaults (`effects_engine.MASK_PROPS`, `KEY_PROPS`).
-const MASK_DEFAULTS: [(&str, f64); 8] = [
-    ("x", 50.0),
-    ("y", 50.0),
-    ("width", 50.0),
-    ("height", 50.0),
-    ("rotation", 0.0),
-    ("feather", 0.0),
-    ("expansion", 0.0),
-    ("opacity", 100.0),
+/// Mask properties: (name, low, high, default) (`effects_engine.MASK_PROPS`).
+const MASK_PROPS: [(&str, f64, f64, f64); 8] = [
+    ("x", -100.0, 200.0, 50.0),
+    ("y", -100.0, 200.0, 50.0),
+    ("width", 0.0, 400.0, 50.0),
+    ("height", 0.0, 400.0, 50.0),
+    ("rotation", -360.0, 360.0, 0.0),
+    ("feather", 0.0, 100.0, 0.0),
+    ("expansion", -100.0, 100.0, 0.0),
+    ("opacity", 0.0, 100.0, 100.0),
 ];
 
 fn points(clip: &Clip, key: &str) -> Option<Vec<Point>> {
@@ -81,9 +81,14 @@ fn points(clip: &Clip, key: &str) -> Option<Vec<Point>> {
     (!keys.is_empty()).then(|| curves::ordered(&keys.iter().map(Point::of).collect::<Vec<_>>()))
 }
 
-fn animated(clip: &Clip, key: &str, local: f64, base: f64) -> f64 {
+/// An effect property's value at `local`, as the reference export animates it
+/// (`effects_engine._animated`, `keyframe_expr`): straight lines through knots that sample eased
+/// segments every `step` seconds, every knot clamped to the property's bounds. (A bezier handle
+/// may overshoot: a 0°→360° rotation with steep handles passes 855° in the model's exact curve;
+/// the export holds it at 360°.)
+fn animated(clip: &Clip, key: &str, local: f64, base: f64, step: f64, (low, high): (f64, f64)) -> f64 {
     match points(clip, key) {
-        Some(p) => curves::curve_value(&p, local, base),
+        Some(p) => curves::knots_value(&curves::export_knots(&p, step, low, high), local).unwrap_or(base),
         None => base,
     }
 }
@@ -102,8 +107,9 @@ fn mask_value(m: &ModelMask, name: &str) -> Option<f64> {
     }
 }
 
-/// A clip's switched-on masks at clip-local `local` seconds, with their keyframes.
-pub fn masks_at(clip: &Clip, local: f64) -> Vec<MaskPlan> {
+/// A clip's switched-on masks at clip-local `local` seconds, with their keyframes; `step` is the
+/// sequence's frame duration (the export's sampling grid for eased keys).
+pub fn masks_at(clip: &Clip, local: f64, step: f64) -> Vec<MaskPlan> {
     let Some(effects) = clip.effects.as_ref().filter(|e| e.bypass != Some(true)) else { return Vec::new() };
     let Some(masks) = &effects.masks else { return Vec::new() };
     masks
@@ -112,9 +118,10 @@ pub fn masks_at(clip: &Clip, local: f64) -> Vec<MaskPlan> {
         .filter(|(_, m)| m.enabled != Some(false))
         .map(|(index, m)| {
             let v = |name: &str| {
-                let default = MASK_DEFAULTS.iter().find(|d| d.0 == name).map_or(0.0, |d| d.1);
+                let (_, low, high, default) =
+                    MASK_PROPS.iter().copied().find(|d| d.0 == name).unwrap_or((name, f64::MIN, f64::MAX, 0.0));
                 let base = mask_value(m, name).filter(|v| v.is_finite()).unwrap_or(default);
-                animated(clip, &format!("mask.{index}.{name}"), local, base)
+                animated(clip, &format!("mask.{index}.{name}"), local, base, step, (low, high))
             };
             MaskPlan {
                 shape: m.shape.clone(),
@@ -143,7 +150,7 @@ fn hex(text: Option<&str>) -> [u8; 3] {
 }
 
 /// A clip's effects at clip-local `local` seconds (`None` when none draws).
-pub fn effects_at(clip: &Clip, local: f64) -> Option<EffectsPlan> {
+pub fn effects_at(clip: &Clip, local: f64, step: f64) -> Option<EffectsPlan> {
     let effects = clip.effects.as_ref().filter(|e| e.bypass != Some(true))?;
     let key = effects.key.as_ref().filter(|k| k.enabled != Some(false)).map(|k| {
         let v = |x: Option<f64>, d: f64| x.filter(|v| v.is_finite()).unwrap_or(d);
@@ -160,7 +167,7 @@ pub fn effects_at(clip: &Clip, local: f64) -> Option<EffectsPlan> {
     let stabilize = effects.stabilize.as_ref().filter(|s| s.enabled != Some(false)).and_then(|s| {
         Some(StabilizePlan { analysis: s.analysis.clone()?, settings: crate::stabilize::Settings::of(s) })
     });
-    let plan = EffectsPlan { masks: masks_at(clip, local), key, stabilize };
+    let plan = EffectsPlan { masks: masks_at(clip, local, step), key, stabilize };
     (!plan.is_empty()).then_some(plan)
 }
 
@@ -235,15 +242,40 @@ mod tests {
             "keyframes": {"mask.1.x": [{"time": 0, "value": 10}, {"time": 1, "value": 30}],
                           "mask.0.y": [{"time": 0, "value": 90}]}
         }));
-        let m = masks_at(&c, 0.5);
+        // At 0.25 s the second mask's x is a quarter of the way (its base, 20, is not used).
+        let m = masks_at(&c, 0.25, 1.0 / 24.0);
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].shape, "rectangle");
-        assert!((m[0].x - 20.0).abs() < 1e-9, "{}", m[0].x);
+        assert!((m[0].x - 15.0).abs() < 1e-9, "{}", m[0].x);
         assert_eq!((m[0].y, m[0].width, m[0].opacity), (50.0, 50.0, 100.0));
         let bypassed = clip(serde_json::json!({
             "id": "c", "type": "video", "mediaId": "m", "track": 1, "start": 0, "duration": 2, "in": 0,
             "effects": {"bypass": true, "masks": [{"shape": "ellipse"}], "key": {"color": "#00ff00"}}
         }));
-        assert!(effects_at(&bypassed, 0.0).is_none());
+        assert!(effects_at(&bypassed, 0.0, 1.0 / 24.0).is_none());
+    }
+
+    /// The review's case: a 0°→360° rotation over a second with steep bezier handles
+    /// (out [1/3, 3], in [2/3, 3]). The model's exact curve passes 855° at 0.5 s; the reference
+    /// export's knot there is clamped to 360° (`effects_engine.linear_knots`), and so is this.
+    #[test]
+    fn overshooting_mask_keys_are_clamped_as_the_export_clamps_them() {
+        let c = clip(serde_json::json!({
+            "id": "c", "type": "video", "mediaId": "m", "track": 1, "start": 0, "duration": 2, "in": 0,
+            "effects": {"masks": [{"shape": "rectangle", "width": 80, "height": 10}]},
+            "keyframes": {"mask.0.rotation": [
+                {"time": 0, "value": 0, "interp": "bezier", "outHandle": [0.3333333333333333, 3]},
+                {"time": 1, "value": 360, "inHandle": [0.6666666666666666, 3]}]}
+        }));
+        let exact = {
+            let p = points(&c, "mask.0.rotation").unwrap();
+            curves::curve_value(&p, 0.5, 0.0)
+        };
+        assert!(exact > 800.0, "the exact curve overshoots: {exact}");
+        let m = masks_at(&c, 0.5, 1.0 / 24.0);
+        assert_eq!(m[0].rotation, 360.0);
+        // Between two knots of an eased segment: a straight line, inside the bounds.
+        let between = masks_at(&c, 0.5 + 0.5 / 24.0, 1.0 / 24.0)[0].rotation;
+        assert!((-360.0..=360.0).contains(&between), "{between}");
     }
 }

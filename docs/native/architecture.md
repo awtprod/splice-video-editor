@@ -473,11 +473,11 @@ before; this phase draws the rest (details in `native/splice-engine/README.md`, 
 
 | Feature | Where | How |
 |---|---|---|
-| Masks | `splice-render` `fx`, `splice-engine` `effects.rs` | Rectangle, ellipse, polygon (3–16 corners, straight edges: the reference has no bezier masks); feather, expansion, opacity, invert; up to 8, added as `1 − Π(1 − coverage)`; `mask.N.*` keyframes with the reference's mask numbering; in the picture's own coordinates, after the crop, in the layer's pass |
+| Masks | `splice-render` `fx`, `splice-engine` `effects.rs` | Rectangle, ellipse, polygon (3–16 corners, straight edges: the reference has no bezier masks); feather, expansion, opacity, invert; up to 8, added as `1 − Π(1 − coverage)`; `mask.N.*` keyframes with the reference's mask numbering, evaluated as the export does (`linear_knots`: eased segments sampled at the frame grid from each segment's start, every knot clamped to the property's bounds, so an overshooting bezier rotation holds at 360°); in the picture's own coordinates, after the crop, in the layer's pass |
 | Chroma key | the same | Similarity, smoothness, spill suppression, choke, matte feather, invert; on the sampled Cb/Cr in the reference's units, the key colour through the source's matrix; despilled chroma before the grade |
-| Matte view | `Engine::set_matte_view` | The layer's alpha as opaque grey, monitor only (`effects-ui.js`) |
+| Matte view | `Engine::set_matte_view` | The layer's alpha as opaque grey over the whole picture (what a crop removes is black, not the track below), monitor only (`effects-ui.js`); the nest cache keys monitor-only drawing apart from the export's, and the export never reuses a cached stabilised nest |
 | Adjustment-clip windows | `Compositor::adjust_in` | Crop and masks in frame coordinates scale the grade's mix (`adjustment_alpha`) |
-| Stabilisation | `splice-engine` `stabilize.rs`, `splice stabilize` | Splice's own analysis (below), kept per analysis id under the media root's `.effects/stabilize`, keyed by file path, size, modification time and range; a per-frame transform drawn in the layer's pass; background jobs with progress and cancel for the app |
+| Stabilisation | `splice-engine` `stabilize.rs`, `splice stabilize` | Splice's own analysis (below), kept per analysis id under the media root's `.effects/stabilize` with the identity of the file it was made from (real path, size, modification and change times) and its range; drawn only for a clip whose file is that file (the disk record and the engine's cache both check the file the clip resolves to: a relinked clip is refused on export and shown as shot on the monitor, a file replaced at its path is analysed again or refused); a damaged record (no frames, mismatched lengths) counts as missing; a per-frame transform drawn in the layer's pass; background jobs with progress and cancel for the app, every waiter seeing the same outcome |
 | Nests, multicam | unchanged paths | Effects inside a nest draw as flat; the nest cache key holds every effect value at the frame and whether each analysis was ready; a multicam clip's effects reach its angle clips |
 
 **Stabilisation is not libvidstab.** The reference analyses with libvidstab (`vidstabdetect`, then
@@ -497,7 +497,12 @@ LGPL, so the engine has its own analysis with the reference's settings and contr
   smoothing / 2), or held at the first frame (tripod); the correction's shift limited to
   `maxShift`; zoom `autoZoom` 1: one zoom, the 90th percentile of what the frames need to show no
   black (vidstab's static zoom also lets the strongest movements show borders), 2: each frame's
-  own need (largest in its neighbourhood, smoothed), 0: none; plus `zoom` percent; black outside.
+  own need (largest in its neighbourhood, smoothed), 0: none; `zoom` as vidstab applies it,
+  percent added to the automatic zoom's and the source read at 1 − zoom/100 of its size about the
+  centre (+50 % magnifies twice: a stationary stripe at 180–195 shows at 200–231, as the
+  reference renders it; at −50 % at 173–183 against the reference's 174–183, a quarter-pixel edge
+  under vidstab's bicubic); black outside. Settings are quantised as the reference passes them to
+  vidstab (whole frames and pixels, zoom to 0.001 %), so one settings key is one transform.
 - No intermediate file: every stabilised frame is the plain clip's frame at that time (the
   reference needed its frame-exactness fixes for variable frame rate, long-GOP MPEG-TS and MXF;
   here they follow from drawing the source frame the plain clip shows). Bilinear resampling, the
@@ -554,8 +559,11 @@ wrapper that logs each native call; logs in the project's evidence folder, `nati
   Windows, software GPUs): 4 of the new ones in parity with the reference export, 3 with the sound
   mixed by `splice-audio`. The chroma-key test and the nested one run plain (divergence above; the
   reference renders a nest's intermediate through the switched module, which parity cannot run).
-- The 3 that start Rust and fail ask for TIFF or PNG image-sequence deliveries, not built yet; every
-  ProRes and H.264 subcase in them passes now, the masked ones included.
+- The 3 that start Rust and fail do so on their TIFF image-sequence subcases (not built yet); every
+  ProRes subcase in them passes, the masked ones included. Their H.264 subcases pass as run here,
+  which is ProRes HQ written in their place by the stand-in (`SPLICE_NATIVE_H264=prores_hq`, as
+  on CI): no real H.264 output of these tests was checked. The PNG test fails before any native
+  call.
 - The 14 that start no native binary test the reference's shared maths, validator, interchange
   disclosure, stabilize server routes and analysis jobs, and its own stabilised render.
 - The 4 that start none and fail: the render queue (`test_render_queue_deliveries_carry_effects`:
