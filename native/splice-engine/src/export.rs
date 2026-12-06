@@ -49,6 +49,146 @@ pub struct ExportOptions {
     /// Set from anywhere (another thread, a signal handler) to cancel the export before its
     /// next frame.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// The program's colour space (the reference's `colorSpace`).
+    pub color_space: ColorSpace,
+}
+
+/// What an export's picture is written in (`delivery.py` `COLOR_SPACES`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub enum ColorSpace {
+    /// A single HDR source's own transfer (PQ or HLG) when the format carries HDR; otherwise
+    /// Rec. 709 (HDR sources tone mapped).
+    #[default]
+    Source,
+    /// Rec. 709: HDR sources tone mapped.
+    Rec709,
+    /// Rec. 2100 PQ: SDR sources conformed with 203 cd/m² as reference white.
+    Pq,
+    /// Rec. 2100 HLG: HLG sources only.
+    Hlg,
+}
+
+impl ColorSpace {
+    pub fn parse(text: &str) -> Option<ColorSpace> {
+        Some(match text {
+            "source" => ColorSpace::Source,
+            "rec709" => ColorSpace::Rec709,
+            "pq" => ColorSpace::Pq,
+            "hlg" => ColorSpace::Hlg,
+            _ => return None,
+        })
+    }
+}
+
+/// Whether a format can carry HDR (`delivery.py`: HEVC, ProRes and DNxHR at 10 bits or more).
+pub fn hdr_capable(codec: VideoCodec) -> bool {
+    let deep = codec.planar().depth >= 10;
+    deep && matches!(codec, VideoCodec::ProRes(_) | VideoCodec::DnxHr(_) | VideoCodec::Hevc { .. })
+}
+
+/// The program an export writes (`render_movie._render_delivery`): `None` for Rec. 709.
+/// `profiles`: the (transfer, fully tagged) of every video source drawn in the range.
+pub fn choose_program(
+    space: ColorSpace,
+    codec: VideoCodec,
+    profiles: &[(splice_media::Transfer, splice_media::Primaries, splice_media::Matrix, bool)],
+) -> Result<Option<crate::colour::Program>> {
+    use splice_media::Transfer;
+    use splice_render::SignalCurve;
+    let capable = hdr_capable(codec);
+    let mut distinct: Vec<_> = profiles.to_vec();
+    distinct.sort_by_key(|p| format!("{p:?}"));
+    distinct.dedup();
+    let hdr = distinct.iter().any(|p| matches!(p.0, Transfer::Pq | Transfer::Hlg));
+    let label = format!("{codec:?}");
+    if matches!(space, ColorSpace::Pq | ColorSpace::Hlg) && !capable {
+        return Err(EngineError::Plan(format!(
+            "{label} cannot carry HDR: choose a 10-bit HEVC, AV1, ProRes or DNxHR HQX/444 format, or Rec. 709"
+        )));
+    }
+    if hdr && capable && distinct.len() != 1 && space == ColorSpace::Source {
+        return Err(EngineError::Plan(format!(
+            "A {label} HDR master needs one HDR color space. Select Rec. 2100 PQ or Rec. 709 to combine HDR and SDR sources."
+        )));
+    }
+    let single = (distinct.len() == 1 && distinct[0].3).then(|| distinct[0]);
+    let hlg_source = single.is_some_and(|p| p.0 == Transfer::Hlg);
+    Ok(match space {
+        ColorSpace::Rec709 => None,
+        ColorSpace::Pq => Some(crate::colour::Program { signal: SignalCurve::Pq }),
+        ColorSpace::Hlg if hlg_source => Some(crate::colour::Program { signal: SignalCurve::Hlg }),
+        ColorSpace::Hlg => {
+            return Err(EngineError::Plan(
+                "An HLG delivery keeps HLG sources as they are; this range has no single HLG source. \
+                 Splice does not convert other material to HLG: choose Rec. 2100 PQ or Rec. 709."
+                    .into(),
+            ));
+        }
+        ColorSpace::Source => match single {
+            Some(p) if capable && p.0 == Transfer::Pq => Some(crate::colour::Program { signal: SignalCurve::Pq }),
+            Some(p) if capable && p.0 == Transfer::Hlg => Some(crate::colour::Program { signal: SignalCurve::Hlg }),
+            _ => None,
+        },
+    })
+}
+
+/// The (transfer, primaries, matrix, fully tagged) of each video source that draws in timeline
+/// frames `[first, stop)` (stills and generators excluded, as the reference collects them).
+pub fn range_profiles(
+    engine: &mut Engine,
+    seq: &Project,
+    first: i64,
+    stop: i64,
+) -> Result<Vec<(splice_media::Transfer, splice_media::Primaries, splice_media::Matrix, bool)>> {
+    use splice_model::schema::ClipKind;
+    let rate = seq.frame_rate;
+    let (from, to) = (rate.frames(first), rate.frames(stop));
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for clip in seq.clips.iter() {
+        if clip.kind != ClipKind::Video || seq.track_hidden(&clip.kind, clip.track) || !clip.is_enabled() {
+            continue;
+        }
+        let before = clip.transition_before.unwrap_or(Time::ZERO).max(Time::ZERO);
+        // A clip before a dissolve or wipe plays on past its end for the transition's tail.
+        let tail = seq
+            .clips
+            .iter()
+            .filter(|n| {
+                n.track == clip.track && n.id != clip.id && rate.frame_round(n.start) == rate.frame_round(clip.end())
+            })
+            .filter(|n| {
+                use splice_model::schema::Transition;
+                matches!(n.transition_kind(), Transition::Dissolve | Transition::Wipe | Transition::Native)
+            })
+            .map(|n| {
+                let before = n.transition_before.unwrap_or(Time::ZERO).max(Time::ZERO);
+                (n.transition_duration.unwrap_or(plan::DEFAULT_TRANSITION) - before).max(Time::ZERO)
+            })
+            .max()
+            .unwrap_or(Time::ZERO);
+        if !(clip.start - before < to && clip.end() + tail > from) {
+            continue;
+        }
+        let Some(m) = clip.media_id.as_deref().and_then(|id| seq.media_by_id(id)) else { continue };
+        let (root, _) = plan::root_media(seq, m)?;
+        if plan::is_still(root)
+            || root.native_generator.is_some()
+            || root.nested_project.is_some()
+            || root.multicam.is_some()
+            || root.adjustment == Some(true)
+        {
+            continue;
+        }
+        let Some(path) = engine.resolve(root) else { continue };
+        if !seen.insert(path.clone()) {
+            continue;
+        }
+        let c = engine.source_colour(&path)?;
+        let tagged = !(c.guessed.matrix || c.guessed.primaries || c.guessed.transfer);
+        out.push((c.transfer, c.primaries, c.matrix, tagged));
+    }
+    Ok(out)
 }
 
 /// What a progress callback asks for.
@@ -74,6 +214,7 @@ impl ExportOptions {
             timecode: true,
             progress: None,
             cancel: None,
+            color_space: ColorSpace::Source,
         }
     }
 }
@@ -326,12 +467,28 @@ pub fn export(
             options.codec
         )));
     }
+    let profiles = range_profiles(engine, seq, first, stop)?;
+    let program = choose_program(options.color_space, options.codec, &profiles)?;
+    if program.is_some() {
+        settings.color = splice_media::encode::OutputColor {
+            matrix: splice_media::Matrix::Bt2020Ncl,
+            range: splice_media::Range::Limited,
+            primaries: splice_media::Primaries::Bt2020,
+            transfer: match program.map(|p| p.signal) {
+                Some(splice_render::SignalCurve::Hlg) => splice_media::Transfer::Hlg,
+                _ => splice_media::Transfer::Pq,
+            },
+        };
+    }
     let encoder = Encoder::create(path, settings, audio).map_err(EngineError::Encode)?;
     let previous = engine.transparent_background();
+    let previous_program = engine.program();
     engine.set_transparent_background(options.alpha);
-    let result = encode_frames(engine, gpu, seq, encoder, first, stop, &mut options);
+    let result =
+        engine.set_program(program).and_then(|()| encode_frames(engine, gpu, seq, encoder, first, stop, &mut options));
     // Back as it was, whatever happened.
     engine.set_transparent_background(previous);
+    let _ = engine.set_program(previous_program);
     let (encode, mut report) = result?;
     report.timecode = timecode;
     report.encode = encode;

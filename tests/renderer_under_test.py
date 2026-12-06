@@ -46,8 +46,9 @@ _DNXHR = {'lb': 'dnxhr_lb', 'sq': 'dnxhr_sq', 'hq': 'dnxhr_hq', 'hqx': 'dnxhr_hq
 # The audio limiter only shapes sound, which the native export does not mix yet (it writes
 # silence): it is passed by, and a test's audio assertions fail on their own.
 _TUNING = {'crf', 'preset', 'speed', 'rateControl', 'videoBitrate', 'level', 'title', 'comment', 'reel',
-           'colorSpace', 'audioBitrate', 'audioCodec', 'timecode', 'limiter', 'limiterCeiling'}
-_UNSUPPORTED = {'outputSize', 'fit', 'burnIn', 'burnIns', 'loudness', 'stems', 'captions', 'subtitleLanguage'}
+           'audioBitrate', 'audioCodec', 'timecode', 'limiter', 'limiterCeiling'}
+# HDR10 static metadata (mastering display, light levels) is not written yet.
+_UNSUPPORTED = {'outputSize', 'fit', 'burnIn', 'burnIns', 'loudness', 'stems', 'captions', 'subtitleLanguage', 'hdr'}
 
 
 def native_cli():
@@ -99,6 +100,8 @@ def _resolved(project):
     def fix(p):
         p.setdefault('name', 'Export')
         for item in p.get('media') or []:
+            if 'src' not in item and item.get('nativeGenerator') is not None:
+                item['src'] = ''  # a generator (adjustment layer, black video) has no file
             src = item.get('src') or ''
             path = item.get('path')
             if src and not path:
@@ -108,6 +111,11 @@ def _resolved(project):
                 except Exception:
                     path = None
             item.setdefault('name', Path(src).name if src else str(item.get('id')))
+            if item.get('type') == 'image':
+                # The editor keeps a picture file as a video item (its validator refuses
+                # 'image'); the reference export reads either the same way.
+                item['type'] = 'video'
+                item.setdefault('still', True)
             if 'type' not in item:
                 item['type'] = 'audio' if Path(src).suffix.lower() in _AUDIO else 'video'
             if 'duration' not in item:
@@ -150,6 +158,12 @@ def native_render(project, output_path, options=None):
         args += ['--alpha']
     if options.get('timecode') is False:
         args += ['--no-timecode']
+    if options.get('colorSpace') is not None:
+        args += ['--color-space', str(options['colorSpace'])]
+    elif os.environ.get('SPLICE_NATIVE_H264') and (options.get('codec') or 'h264').lower() in ('h264', 'hevc') \
+            and str(options.get('profile') or '').lower() != 'main10':
+        # The stand-in carries HDR where 8-bit H.264 cannot: keep the requested format's choice.
+        args += ['--color-space', 'rec709']
     rng = options.get('range')
     if rng:
         args += ['--range', f'{float(rng["start"])!r}:{float(rng["end"])!r}']

@@ -8,6 +8,7 @@
 //! same frames at sequence size and hands them to `splice-media`'s encoder. See the crate README
 //! for the API and for what is not rendered yet.
 
+pub mod colour;
 pub mod export;
 pub mod geometry;
 pub mod plan;
@@ -19,7 +20,7 @@ pub mod title;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-pub use export::{ExportControl, ExportOptions, ExportReport, export};
+pub use export::{ColorSpace, ExportControl, ExportOptions, ExportReport, export};
 pub use plan::{FramePlan, SequenceId, Strictness, plan_frame};
 pub use playback::{PlaybackSession, PlaybackStats};
 pub use render::{

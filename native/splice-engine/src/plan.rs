@@ -112,6 +112,8 @@ pub enum Content {
     Title(Arc<TitleStyle>),
     /// Opaque black the size of the frame (Premiere's black video generator).
     Black,
+    /// An adjustment layer: grades what is below it (its `colour`), mixed in by its opacity.
+    Adjustment,
 }
 
 /// Position, size and rotation of a layer (the reference's `transform`, evaluated).
@@ -164,9 +166,15 @@ pub struct LayerPlan {
     pub gain: f64,
     pub crop: Option<CropValues>,
     pub wipe: Option<Wipe>,
+    /// The grade, LUTs and their keyframes at this frame (`None`: the picture as it is).
+    pub colour: Option<Box<crate::colour::ColourPlan>>,
+    /// How the layer combines with what is below.
+    pub mode: splice_render::BlendMode,
 }
 
 /// One step of a composite, bottom first.
+// A dissolve holds two layers; plans are short-lived, so they are not boxed.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Op {
     /// Draw a layer over what is there.
@@ -346,19 +354,8 @@ fn unrendered(project: &Project, clip: &Clip, media: &[&Media], out: &mut Vec<No
     let mut note = |feature: &str| {
         out.push(Notice { clip: Some(clip.id.clone()), kind: NoticeKind::NotRenderedYet(feature.to_owned()) })
     };
-    if let Some(c) = &clip.color {
-        if [c.brightness, c.contrast, c.saturation].iter().any(|v| v.is_some_and(|v| v != 100.0))
-            || [c.exposure, c.temperature, c.tint].iter().any(|v| v.is_some_and(|v| v != 0.0))
-        {
-            note("colour controls");
-        }
-        if c.grade.as_ref().is_some_and(|g| g.bypass != Some(true)) {
-            note("colour grade");
-        }
-        if c.lut.is_some() {
-            note("LUT");
-        }
-    }
+    // Colour controls, the grade, LUTs (look and input), grade keyframes and blend modes are
+    // drawn (`crate::colour`). Titles are not graded, as in the reference.
     if let Some(k) = &clip.keyframes {
         const PICTURE: [&str; 5] = ["opacity", "x", "y", "scale", "rotation"];
         for key in k.keys() {
@@ -366,7 +363,8 @@ fn unrendered(project: &Project, clip: &Clip, media: &[&Media], out: &mut Vec<No
                 || key == "speed"
                 || key == "volume"
                 || key == "pan"
-                || key.starts_with("crop.");
+                || key.starts_with("crop.")
+                || crate::colour::ANIMATED.iter().any(|a| a.0 == key);
             if !handled {
                 note(&format!("keyframes on {key}"));
             }
@@ -381,7 +379,7 @@ fn unrendered(project: &Project, clip: &Clip, media: &[&Media], out: &mut Vec<No
         if e.key.as_ref().is_some_and(|k| k.enabled != Some(false)) {
             note("chroma key");
         }
-        if e.blend.as_deref().is_some_and(|b| b != "normal") {
+        if e.blend.as_deref().is_some_and(|b| splice_render::BlendMode::parse(b).is_none()) {
             note("blend mode");
         }
         if e.stabilize.as_ref().is_some_and(|s| s.enabled != Some(false)) {
@@ -396,9 +394,6 @@ fn unrendered(project: &Project, clip: &Clip, media: &[&Media], out: &mut Vec<No
     }
     if clip.native_time_remap.is_some() {
         note("Premiere time remapping");
-    }
-    if media.iter().any(|m| m.input_lut.is_some()) {
-        note("input LUT");
     }
     if media.iter().any(|m| m.raw == Some(true)) {
         note("camera RAW decoding");
@@ -546,6 +541,8 @@ pub fn plan_frame(project: &Project, frame: i64, strict: Strictness) -> Result<F
                 gain: 1.0,
                 crop: None,
                 wipe: None,
+                colour: None,
+                mode: splice_render::BlendMode::Normal,
             }));
         }
     }
@@ -738,13 +735,7 @@ fn layer(
     let content = if let Some(generator) = root.native_generator {
         match generator {
             GENERATOR_BLACK => Content::Black,
-            GENERATOR_ADJUSTMENT => {
-                notices.push(Notice {
-                    clip: Some(clip.id.clone()),
-                    kind: NoticeKind::NotRenderedYet("adjustment layer".into()),
-                });
-                return Ok(None);
-            }
+            GENERATOR_ADJUSTMENT => Content::Adjustment,
             other => {
                 notices.push(Notice {
                     clip: Some(clip.id.clone()),
@@ -761,9 +752,7 @@ fn layer(
         notices.push(Notice { clip: Some(clip.id.clone()), kind: NoticeKind::NotRenderedYet("multicam clip".into()) });
         return Ok(None);
     } else if root.adjustment == Some(true) {
-        notices
-            .push(Notice { clip: Some(clip.id.clone()), kind: NoticeKind::NotRenderedYet("adjustment layer".into()) });
-        return Ok(None);
+        Content::Adjustment
     } else if root.offline == Some(true) {
         if strict == Strictness::Export {
             return Err(EngineError::Plan(format!("Relink {} before exporting.", root.name)));
@@ -809,6 +798,8 @@ fn layer(
         gain,
         crop: crop_at(clip, local),
         wipe: None,
+        colour: crate::colour::plan(clip, &chain, local).map(Box::new),
+        mode: crate::colour::blend_mode(clip),
     }))
 }
 

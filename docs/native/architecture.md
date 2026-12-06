@@ -85,7 +85,7 @@ Recorded so that a test that differs from the reference app is read as intended,
 - **Reference app:** every untagged source is BT.601 unless `media.colorMatrix` overrides it (`color_grade.py:316` `source_matrix`, `color-grade.js:322`), whatever its size. It also maps sources tagged SMPTE 240M or FCC to BT.601; the native engine uses those matrices' own H.273 coefficients (240M: Kr 0.212, Kb 0.087; FCC: Kr 0.30, Kb 0.11).
 - **Size of the difference:** up to 232 10-bit codes on saturated patches of untagged HD material (validation of PR #32).
 - **Mechanism:** `VideoOptions::color` (`ColorOverride`) overrides matrix, range, primaries and transfer per source, replacing tag and guess alike (`ColorInfo::overridden` records it).
-- **Importing a reference-app project must keep its look:** for every source with no matrix tag and no `media.colorMatrix`, set the override to `Matrix::Bt601`; for every source with a `media.colorMatrix`, set that matrix; for sources tagged 240M or FCC, set `Matrix::Bt601`. New projects use the engine's defaults. Done (2026-12-06) in `splice_engine::reference::apply_reference_colour_rule`, which `splice convert` and every `splice` command opening a reference project run: an untagged Y'CbCr source without `colorMatrix` gets `colorMatrix: "bt601"`, a 240M- or FCC-tagged one gets `colorMatrixOverride: "bt601"` (which replaces the tag); explicit settings and other tags are kept. On untagged 720p (Y'CbCr 110/90/180) the reference exports 192/81/31 opaque and 94/39/16 at half opacity, and so does the engine now (it gave 201/88/27 and 100/44/12 before).
+- **Importing a reference-app project must keep its look:** R'G'B' sources (PNG, TIFF) are read as the Rec. 709 signal (`colorTransferOverride: "bt709"`, phase 3a); for every source with no matrix tag and no `media.colorMatrix`, set the override to `Matrix::Bt601`; for every source with a `media.colorMatrix`, set that matrix; for sources tagged 240M or FCC, set `Matrix::Bt601`. New projects use the engine's defaults. Done (2026-12-06) in `splice_engine::reference::apply_reference_colour_rule`, which `splice convert` and every `splice` command opening a reference project run: an untagged Y'CbCr source without `colorMatrix` gets `colorMatrix: "bt601"`, a 240M- or FCC-tagged one gets `colorMatrixOverride: "bt601"` (which replaces the tag); explicit settings and other tags are kept. On untagged 720p (Y'CbCr 110/90/180) the reference exports 192/81/31 opaque and 94/39/16 at half opacity, and so does the engine now (it gave 201/88/27 and 100/44/12 before).
 - **Tests:** `splice-media` `color::tests` (the height rule at 576/719/720/1080 lines, tags beat guesses, the override, 240M/FCC coefficients), `tests/robustness.rs` `untagged_colour_follows_the_height_rule_and_the_override` (decoded FFV1 at 720×576, 1280×536, 1280×720), `splice-render/tests/siting_and_limits.rs` (240M and FCC converted on the GPU with their coefficients).
 
 ### FFmpeg for releases: Splice's own minimal LGPL v2.1 build (decided 2026-11-29)
@@ -122,6 +122,24 @@ Each is intended; the conformance list names the reference tests they affect.
 | Sound clips on positive tracks | rendered | refused on import (splice-model's track rule) |
 | H.264 / HEVC | x264 / x265 (GPL), CRF 20 / 22 by default | hardware encoders only (VAAPI, NVENC, AMF, Media Foundation); constant quality maps the reference's `crf`, with the same defaults when no bit rate is asked for |
 | Source colour interpretation | `media.colorMatrix` reads an untagged source (a tag wins); without one an untagged source is read as BT.601, and 240M/FCC tags as BT.601 | `media.colorMatrix` (and `colorRange`, `colorPrimaries`, `colorTransfer` when present) reads what the stream leaves untagged; a tag wins. A reference project gets the import rule above when it is opened or converted (`splice_engine::reference::apply_reference_colour_rule`), so it keeps the reference's look; a new native project uses the industry convention (BT.709 from 720 lines, BT.601 below) |
+
+### Phase 3a colour divergences (2026-12-06)
+
+Each is intended; the conformance list names the reference tests they affect.
+
+| Case | Reference | Native engine |
+|---|---|---|
+| Where the grade is computed | FFmpeg filters on float R'G'B' after its bicubic fit, with the tables `color_grade.py` writes | the same tables (4,096-entry 1D, 33³ hue vs saturation, the LUT itself) read in f32 in each layer's draw after its one bilinear resample; GPU against the CPU chain within 0.5 10-bit codes (`splice-engine/tests/colour.rs`), tables against the reference's within 2·10⁻⁶ (`colour_tables.rs`) |
+| Brightness, contrast, saturation, exposure, white balance without wheels or curves | `lutrgb` and `colorchannelmixer` on 8- or 10-bit R'G'B': each stage rounds to an integer | the grade's tables in float (the monitor's maths), no rounding between stages |
+| Grade keyframe easing | eased mix sampled at 201 knots into straight lines | the model's exact curve (as Phase 2's keyframes) |
+| A clip whose only colour setting is its media's `colorMatrix` | routed through the grade, so clamped to 0..1 | not clamped (super-whites kept); the import rule writes `colorMatrix` for every untagged reference source, and clamping them all would change pictures the reference leaves alone |
+| HLG to linear light | zimg: the OOTF per channel (γ 1.2 at 1,000 cd/m²) | the same, so tone-mapped and HDR-master HLG match the reference to the code; BT.2100's luminance OOTF would desaturate (189, 125, 60 became 182, 129, 72) |
+| SDR material in HDR | zimg, display-referred: BT.1886 (γ 2.4), 203 cd/m² white; into HLG through the luminance inverse OOTF (graphics) | the same |
+| R'G'B' pictures (PNG, TIFF) | their code values are the Rec. 709 signal | a reference project's R'G'B' sources get `colorTransferOverride: "bt709"` on import (`apply_reference_colour_rule`) and match; in a native project an untagged SD R'G'B' picture is read as sRGB (the engine's guess: a 128 grey shows as 115) |
+| Blend modes over a transparent backdrop | the monitor's `b + (mixed − b)·α` (not normalised by the result's alpha) | W3C compositing with premultiplied alpha; identical over an opaque backdrop, which is what the reference's tests use |
+| Blend modes with `BlendSpace::Linear` | – | the formulas on linear light (an option; signal blending is the default) |
+| `colorMatrix` on an SDR clip in an HDR master | refused | refused when the source tags its matrix (where the setting is the user's); not when the import rule wrote it for an untagged source |
+| H.264 / HEVC stand-in (`SPLICE_NATIVE_H264=prores_hq`) | an 8-bit H.264 export cannot carry HDR, so `source` gives Rec. 709 | the test adapter passes `--color-space rec709` for H.264 and 8-bit HEVC requests, so ProRes standing in makes the same choice |
 
 ### Sound: what `splice-audio` does differently from the reference (2026-12-06)
 
@@ -277,6 +295,41 @@ Other classes, run the same way: the **colour and effects** tests (grades, LUTs,
 
 Colour: where both draw the same thing, values match within the stated tolerance (opacity over a transparent background in ProRes 4444 within 1 code at 8 bits; dissolves, dips and wipes in the engine's own tests within 1.5 10-bit codes of `A·(1 − p) + B·p`).
 
+### Phase 3a conformance: colour (2026-12-06)
+
+Routed through `splice` the same way: `test_color_grade`, `test_effects_color_tags` and
+`test_h264_color_conform` now import `render_to_file` from `tests/renderer_under_test.py` (they
+imported the reference export directly), the adapter maps `colorSpace` to `--color-space` (it
+was ignored as tuning), refuses `hdr` (HDR10 metadata) with `NotImplementedError`, and fills two
+fields the editor always writes (a picture file's media `type: "video"` with `still`, where a
+test wrote `"image"`, which the editor's validator refuses; `src: ""` for a generator).
+
+The colour class (render tests whose point is a grade, LUT, HDR conversion, blend mode or
+adjustment layer, in the modules below): **37 tests, 18 pass natively** with independent
+expectations, **11 of them in parity mode** (each native render also matched against the reference export's mean difference per frame
+at most 2 codes). All 18 are in `native/ci/conformance-picture.txt` (CI on Linux and Windows,
+software GPUs); the list has 58 entries in all. Logs: the evidence folder, `native/colour/conf`.
+
+| Module | Colour tests | Pass | Not yet, and why |
+|---|---:|---:|---|
+| test_color_grade (render) | 6 | 6 | |
+| test_h264_color_conform | 3 | 2 | `test_sdr_composite_stays_untagged_until_the_delivery_conform` inspects the reference's filter graph |
+| test_effects, test_effects_regressions | 4 | 2 | `test_crop_masks_and_a_masked_adjustment_clip` needs masks (effects slice); `test_grade_and_effects_keep_sixteen_bits` writes TIFF |
+| test_effects_color_tags | 4 | 0 | each has TIFF or PNG deliveries (image sequences not built); one needs masks. Their ProRes and H.264 subcases pass |
+| test_delivery | 6 | 5 | `test_hdr_master_title_matches_graphics_reference_white_and_red`: white and red titles land on the reference's codes, but its red-pixel count reads 4:2:2 chroma at glyph edges, where the native output filter and the title rasteriser differ (Phase 2 divergences); 0 pixels reach the threshold |
+| test_delivery_hdr_timecode (HDR) | 8 | 3 | HDR10 metadata and light-level measurement (`report['lightLevels']`, mastering display): 3; burn-ins 1; AV1 1 |
+| test_color_signaling | 5 | 0 | SDR program colour spaces (a BT.601, BT.2020 or P3 source exported in its own colour space) and image sequences are not built; the HDR tone-map test also writes DPX, PNG and EXR |
+| test_disabled_render | 1 | 0 | its grade now renders; it fails on the disabled clip's sound (audio slice) |
+
+Parity is not used for the three tests where ProRes stands in for H.264 or HEVC and the
+reference's lossy encode alone moves a 64×36 frame by 2.4–2.6 codes (`test_hdr_animated_primaries_in_rec709_export`,
+`test_sdr_program_in_hevc_main10_has_no_hdr10_metadata`, `test_hdr_mp4_tone_maps_and_sets_rec709_signaling`);
+`test_ordinary_tv_and_pc_ranges_and_internal_key_stripping`, `test_hlg_passthrough_is_tagged_hlg` and
+`test_hlg_output_refuses_material_it_would_have_to_convert` also passed in parity locally and are listed plain.
+`tests/test_lut.py` runs the reference's own filter builders, not a renderer; the native LUT
+maths is covered by `splice-render` unit tests, `tests/colour.rs` (3D and 1D LUTs, custom
+domains, partial intensity, against the CPU chain) and the parity tests above.
+
 ## Phases
 
 | Phase | Delivers | Proves |
@@ -291,6 +344,8 @@ Colour: where both draw the same thing, values match within the stated tolerance
 | 7. Release | Installers for Windows and Linux, signing, licence files | |
 
 Phase 2 status (2026-12-06): `splice-engine` (one render graph for the monitor and the export: cuts, track stacking, enable/disable, source In/Out, fit, scale, rotation, position, crop, opacity, keyframes, cross dissolves, dips, wipes, titles, constant speed, reverse, ramps and freezes, sequence size and rate), the export encoders in `splice-media` (ProRes, DNxHR, FFV1, hardware H.264/HEVC; MOV, MP4, MXF, MKV) and the `splice` command (`splice-cli`). Results, performance and what is not rendered yet: "Phase 2 conformance" above, `native/README.md` and `native/splice-engine/README.md`.
+
+Phase 3a status (2026-12-06): colour in `splice-render` and `splice-engine`: the grade (every control, keyframes), input and look LUTs, adjustment layers, blend modes, HDR tone mapping, HDR masters (PQ, HLG; SDR conformed to PQ) and their refusals, GPU scopes for the app. Not built: SDR program colour spaces, HDR10 metadata, HDR on the monitor. Results: "Phase 3a conformance" above.
 
 Phases 0 to 4 are well defined because the tests say what is right. Phase 5 is the long one. Reaching what the reference app does today is months of work.
 

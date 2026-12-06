@@ -9,7 +9,10 @@
 //!
 //! * an untagged Y'CbCr source with no `colorMatrix` gets `colorMatrix: "bt601"` (which the
 //!   engine applies to what the stream leaves untagged, as the reference does);
-//! * a source tagged 240M or FCC gets `colorMatrixOverride: "bt601"`, which replaces the tag.
+//! * a source tagged 240M or FCC gets `colorMatrixOverride: "bt601"`, which replaces the tag;
+//! * an R'G'B' source (a PNG, a TIFF) gets `colorTransferOverride: "bt709"`: the reference
+//!   grades and composites its code values as the Rec. 709 signal, whatever its transfer, where
+//!   the engine would otherwise read an untagged SD picture as sRGB (a 128 grey became 115).
 //!
 //! Projects in the native format are left alone: new projects use the engine's defaults. The
 //! rule needs each source's tags, so it takes a probe ([`probe_colour`] opens the file and
@@ -39,6 +42,8 @@ pub struct ColourRuleReport {
     pub untagged_bt601: Vec<String>,
     /// 240M- or FCC-tagged sources given `colorMatrixOverride: "bt601"`.
     pub forced_bt601: Vec<String>,
+    /// R'G'B' sources given `colorTransferOverride: "bt709"`.
+    pub rgb_signal: Vec<String>,
     /// Sources that could not be probed (missing, unreadable), with why: the engine's default
     /// applies to them until the project is opened again with the file present.
     pub unprobed: Vec<(String, String)>,
@@ -46,6 +51,8 @@ pub struct ColourRuleReport {
 
 /// The forced matrix written for 240M/FCC sources.
 pub const MATRIX_OVERRIDE_FIELD: &str = "colorMatrixOverride";
+/// The forced transfer written for R'G'B' sources.
+pub const TRANSFER_OVERRIDE_FIELD: &str = "colorTransferOverride";
 
 /// Opens a source and reads its first picture's colour tags.
 pub fn probe_colour(path: &Path) -> Result<ProbedColour, String> {
@@ -66,7 +73,7 @@ pub fn probe_colour(path: &Path) -> Result<ProbedColour, String> {
 
 fn decide(media: &Media, probed: ProbedColour) -> Option<(&'static str, &'static str)> {
     if !probed.ycbcr {
-        return None;
+        return (!media.extra.contains_key(TRANSFER_OVERRIDE_FIELD)).then_some((TRANSFER_OVERRIDE_FIELD, "bt709"));
     }
     match probed.tagged {
         None if media.color_matrix.is_none() => Some(("colorMatrix", "bt601")),
@@ -113,6 +120,9 @@ fn apply(
                     if field == "colorMatrix" {
                         item.color_matrix = Some(value.into());
                         report.untagged_bt601.push(id);
+                    } else if field == TRANSFER_OVERRIDE_FIELD {
+                        item.extra.insert(field.into(), serde_json::Value::from(value));
+                        report.rgb_signal.push(id);
                     } else {
                         item.extra.insert(field.into(), serde_json::Value::from(value));
                         report.forced_bt601.push(id);
@@ -189,6 +199,8 @@ mod tests {
         assert_eq!(get(&p, "smpte240").extra.get(MATRIX_OVERRIDE_FIELD).and_then(|v| v.as_str()), Some("bt601"));
         assert_eq!(get(&p, "explicit").color_matrix.as_deref(), Some("bt709"));
         assert_eq!(get(&p, "rgb").color_matrix, None);
+        assert_eq!(get(&p, "rgb").extra.get(TRANSFER_OVERRIDE_FIELD).and_then(|v| v.as_str()), Some("bt709"));
+        assert_eq!(report.rgb_signal, ["rgb"]);
         let inner = get(&p, "nest").nested_project.clone().unwrap();
         assert_eq!(inner.media_by_id("inner").unwrap().color_matrix.as_deref(), Some("bt601"));
         assert_eq!(report.untagged_bt601, ["untagged", "inner"]);

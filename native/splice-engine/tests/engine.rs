@@ -365,9 +365,8 @@ fn titles_draw_their_text_and_later_phase_features_are_reported() {
             _ => None,
         })
         .collect();
-    for feature in ["colour controls", "colour grade", "masks", "blend mode"] {
-        assert!(not_yet.iter().any(|f| f == feature), "{feature} reported: {not_yet:?}");
-    }
+    // Colour and blend modes are drawn now (phase 3a); masks are still reported.
+    assert_eq!(not_yet, ["masks"], "{not_yet:?}");
     // The grade and masks are kept in the project, untouched, and the picture is still drawn.
     assert!(p.clip("pic").unwrap().color.as_ref().unwrap().grade.is_some());
     let mut e = engine(&gpu);

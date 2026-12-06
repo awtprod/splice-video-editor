@@ -120,6 +120,11 @@ pub struct Engine {
     warned: HashSet<Notice>,
     /// Frames supplied by a playback session's read-ahead (source path, frame number).
     pub(crate) prefetched: HashMap<(PathBuf, u64), VideoFrame>,
+    /// Colour chains (grade tables, converted LUTs) by what shapes them.
+    chains: crate::colour::ChainCache,
+    scopes: Option<splice_render::Scopes>,
+    /// An HDR program being exported (`None`: SDR BT.709, HDR sources tone mapped).
+    program: Option<crate::colour::Program>,
 }
 
 impl Engine {
@@ -129,6 +134,8 @@ impl Engine {
         let cache = FrameCache::new(options.cache_bytes);
         let mut compositor = Compositor::new(gpu);
         compositor.settings.blend_space = options.blend;
+        // Sequences are SDR BT.709: PQ and HLG sources are tone mapped as the reference does.
+        compositor.settings.tone_map = Some(splice_render::ToneMap::default());
         Engine {
             gpu_frames: GpuCache { capacity: options.gpu_frames, entries: VecDeque::new() },
             options,
@@ -144,6 +151,9 @@ impl Engine {
             uses: 0,
             warned: HashSet::new(),
             prefetched: HashMap::new(),
+            chains: Default::default(),
+            scopes: None,
+            program: None,
         }
     }
 
@@ -159,6 +169,42 @@ impl Engine {
 
     pub fn set_transparent_background(&mut self, transparent: bool) {
         self.compositor.settings.background = if transparent { [0.0; 4] } else { [0.0, 0.0, 0.0, 1.0] };
+    }
+
+    /// Renders an HDR program (PQ or HLG in BT.2020, every layer brought into it with
+    /// 203 cd/m² as reference white, as the reference's HDR masters are made), or with `None`
+    /// SDR BT.709 again (HDR sources tone mapped). The export sets this for the frames it
+    /// writes; HDR programs blend on the signal.
+    pub fn set_program(&mut self, program: Option<crate::colour::Program>) -> Result<()> {
+        if program.is_some() && self.options.blend != BlendSpace::Signal {
+            return Err(EngineError::Plan("HDR exports blend on the signal (use --blend signal)".into()));
+        }
+        let s = &mut self.compositor.settings;
+        match program {
+            Some(p) => {
+                s.target_primaries = splice_media::Primaries::Bt2020;
+                s.signal = p.signal;
+            }
+            None => {
+                s.target_primaries = splice_media::Primaries::Bt709;
+                s.signal = splice_render::SignalCurve::Sdr;
+            }
+        }
+        if self.program != program {
+            self.chains.clear();
+        }
+        self.program = program;
+        Ok(())
+    }
+
+    pub fn program(&self) -> Option<crate::colour::Program> {
+        self.program
+    }
+
+    /// The colour a source's first picture carries (tags, and what was guessed), as decoded.
+    pub fn source_colour(&mut self, path: &Path) -> Result<ColorInfo> {
+        let (frame, _, _) = self.source_frame(path, Time::ZERO, Pick::First)?;
+        Ok(frame.color)
     }
 
     /// The file a media item plays.
@@ -177,6 +223,8 @@ impl Engine {
         self.gpu_frames.entries.clear();
         self.titles.clear();
         self.prefetched.clear();
+        self.chains.clear();
+        self.compositor.release_colour();
         self.cache.clear();
         self.pool.clear_idle();
     }
@@ -216,7 +264,11 @@ impl Engine {
         let (w, h) = (target.width(), target.height());
         match self.options.blend {
             BlendSpace::Linear => {
-                let (report, result) = self.render_frame_into(gpu, seq, frame, Strictness::Monitor, target)?;
+                // Blend modes copy the target under a layer: a caller's texture without copy
+                // usage is drawn into a working texture first.
+                let direct = target.usage().contains(wgpu::TextureUsages::COPY_SRC);
+                let into = if direct { target.clone() } else { self.scratch(gpu, w, h)?[0].clone() };
+                let (report, result) = self.render_frame_into(gpu, seq, frame, Strictness::Monitor, &into)?;
                 if result != *target {
                     self.canvas.copy(gpu, target, &result)?;
                 }
@@ -276,6 +328,21 @@ impl Engine {
         Ok(self.canvas.to_planes_submit(gpu, texture, encoding, color.matrix, color.range, format)?)
     }
 
+    /// Waveform, parade, vectorscope and histograms of a composite, computed on the GPU from
+    /// its signal (what the export writes), for the app's scopes. `texture` is a monitor target
+    /// ([`Engine::render`]: `Encoding::Linear`) or [`Engine::render_frame`]'s result with its
+    /// encoding. Waits for the GPU.
+    pub fn scopes(
+        &mut self,
+        gpu: &Gpu,
+        texture: &wgpu::Texture,
+        encoding: Encoding,
+        settings: splice_render::ScopeSettings,
+    ) -> Result<splice_render::ScopeData> {
+        let scopes = self.scopes.get_or_insert_with(|| splice_render::Scopes::new(gpu));
+        Ok(scopes.measure(gpu, texture, encoding, settings)?)
+    }
+
     /// Converts a composite into premultiplied linear light in `dst`.
     pub fn to_linear(&self, gpu: &Gpu, src: &wgpu::Texture, dst: &wgpu::Texture, encoding: Encoding) -> Result<()> {
         self.canvas.to_linear(gpu, src, dst, encoding)?;
@@ -314,7 +381,7 @@ impl Engine {
         }
         report.layers = pictures.iter().filter(|p| p.is_some()).count();
         let t2 = Instant::now();
-        let result = self.draw(gpu, &plan, &pictures, target, &mut report)?;
+        let result = self.draw(gpu, seq, &plan, &pictures, target, &mut report)?;
         report.timings.composite_ms = t2.elapsed().as_secs_f64() * 1e3;
         Ok((report, result))
     }
@@ -324,6 +391,7 @@ impl Engine {
     fn draw(
         &mut self,
         gpu: &Gpu,
+        seq: &Project,
         plan: &FramePlan,
         pictures: &[Option<Picture>],
         target: &wgpu::Texture,
@@ -354,13 +422,13 @@ impl Engine {
                     // nothing below, both start from the background and nothing is copied.
                     let below = cleared || !pending.is_empty();
                     if below {
-                        self.flush(gpu, plan, &cur, &mut pending, &mut cleared, ow, oh)?;
+                        self.flush(gpu, seq, plan, &cur, &mut pending, &mut cleared, ow, oh)?;
                         self.canvas.copy(gpu, &other, &cur)?;
                     }
                     let (mut a, mut b): (Vec<_>, Vec<_>) = (o.into_iter().collect(), i.into_iter().collect());
                     let (mut ca, mut cb) = (below, below);
-                    self.flush(gpu, plan, &cur, &mut a, &mut ca, ow, oh)?;
-                    self.flush(gpu, plan, &other, &mut b, &mut cb, ow, oh)?;
+                    self.flush(gpu, seq, plan, &cur, &mut a, &mut ca, ow, oh)?;
+                    self.flush(gpu, seq, plan, &other, &mut b, &mut cb, ow, oh)?;
                     self.canvas.mix(gpu, &other, &cur, 1.0 - progress)?;
                     std::mem::swap(&mut cur, &mut other);
                     cleared = true;
@@ -368,7 +436,7 @@ impl Engine {
                 }
             }
         }
-        self.flush(gpu, plan, &cur, &mut pending, &mut cleared, ow, oh)?;
+        self.flush(gpu, seq, plan, &cur, &mut pending, &mut cleared, ow, oh)?;
         if !cleared {
             self.compositor.compose(gpu, &cur, &[])?;
         }
@@ -379,6 +447,7 @@ impl Engine {
     fn flush(
         &mut self,
         gpu: &Gpu,
+        seq: &Project,
         plan: &FramePlan,
         target: &wgpu::Texture,
         pending: &mut Vec<(LayerPlan, Picture)>,
@@ -389,8 +458,34 @@ impl Engine {
         if pending.is_empty() && *cleared {
             return Ok(());
         }
-        let layers: Vec<Layer<'_>> =
-            pending.iter().map(|(l, p)| self.layer(plan, l, &p.frame, p.origin, ow, oh)).collect();
+        // An adjustment layer grades what is drawn below it: the layers before it are drawn
+        // first, then the target is graded in place.
+        if let Some(i) = pending.iter().position(|(l, _)| l.content == Content::Adjustment) {
+            let mut rest = pending.split_off(i + 1);
+            let (adj, frame) = pending.pop().expect("found");
+            self.flush(gpu, seq, plan, target, pending, cleared, ow, oh)?;
+            if !*cleared {
+                self.compositor.compose(gpu, target, &[])?;
+                *cleared = true;
+            }
+            if let Some(colour) = self.colour(seq, &adj, &frame.frame)?
+                && adj.opacity > 0.0
+            {
+                self.compositor.adjust(gpu, target, &colour, adj.opacity as f32)?;
+            }
+            self.flush(gpu, seq, plan, target, &mut rest, cleared, ow, oh)?;
+            pending.clear();
+            return Ok(());
+        }
+        let mut colours = Vec::with_capacity(pending.len());
+        for (l, p) in pending.iter() {
+            colours.push(self.colour(seq, l, &p.frame)?);
+        }
+        let layers: Vec<Layer<'_>> = pending
+            .iter()
+            .zip(colours)
+            .map(|((l, p), colour)| Layer { colour, ..self.layer(plan, l, &p.frame, p.origin, ow, oh) })
+            .collect();
         if *cleared {
             self.compositor.compose_over(gpu, target, &layers)?;
         } else {
@@ -429,6 +524,7 @@ impl Engine {
             }
         };
         let mut layer = Layer::new(frame, transform);
+        layer.mode = l.mode;
         layer.opacity = l.opacity as f32;
         layer.gain = l.gain as f32;
         if let Some(c) = &l.crop {
@@ -448,6 +544,30 @@ impl Engine {
         layer
     }
 
+    /// A layer's colour chain at this frame (built on first use).
+    fn colour(&mut self, seq: &Project, l: &LayerPlan, frame: &GpuFrame) -> Result<Option<splice_render::LayerColour>> {
+        let hdr_source = matches!(frame.color.transfer, splice_media::Transfer::Pq | splice_media::Transfer::Hlg);
+        if self.program.is_some() {
+            crate::colour::hdr_master_check(seq, l, hdr_source, !frame.color.guessed.matrix)
+                .map_err(EngineError::Plan)?;
+        }
+        let Some(p) = &l.colour else { return Ok(None) };
+        let Some(clip) = seq.clips.iter().find(|c| c.id == l.clip) else { return Ok(None) };
+        let chain = if self.program.is_some() {
+            if !hdr_source {
+                return Ok(None);
+            }
+            match self.chains.hdr_master_chain(clip, p).map_err(EngineError::Plan)? {
+                Some(c) => c,
+                None => return Ok(None),
+            }
+        } else {
+            let hdr = self.compositor.settings.tone_map.is_some() && hdr_source;
+            self.chains.chain(clip, p, hdr).map_err(EngineError::Plan)?
+        };
+        Ok(Some(splice_render::LayerColour { chain, mix: p.b.as_ref().map_or(0.0, |b| b.1 as f32) }))
+    }
+
     /// The uploaded picture for a layer.
     fn picture(
         &mut self,
@@ -459,7 +579,7 @@ impl Engine {
         report: &mut FrameReport,
     ) -> Result<Option<Picture>> {
         let (media, time, pick) = match &layer.content {
-            Content::Black => {
+            Content::Black | Content::Adjustment => {
                 if self.black.is_none() {
                     let f = solid(2, 2, [0, 0, 0, 255]);
                     self.black = Some(Arc::new(self.uploader.upload(gpu, &f)?));
@@ -682,9 +802,10 @@ pub fn color_interpretation(media: &splice_model::schema::Media) -> ColorOverrid
     }
 }
 
-/// A matrix that replaces the stream's own tag (`colorMatrixOverride`, written by
-/// [`crate::reference::apply_reference_colour_rule`] for 240M- and FCC-tagged sources of
-/// reference projects, which the reference reads as BT.601).
+/// A matrix or transfer that replaces the stream's own (`colorMatrixOverride`,
+/// `colorTransferOverride`, written by [`crate::reference::apply_reference_colour_rule`] for
+/// 240M- and FCC-tagged sources of reference projects, which the reference reads as BT.601, and
+/// for their R'G'B' sources, which it reads as the Rec. 709 signal).
 pub fn forced_interpretation(media: &splice_model::schema::Media) -> ColorOverride {
     let matrix = match media
         .extra
@@ -697,7 +818,20 @@ pub fn forced_interpretation(media: &splice_model::schema::Media) -> ColorOverri
         Some("bt709") => Some(splice_media::Matrix::Bt709),
         _ => None,
     };
-    ColorOverride { matrix, ..Default::default() }
+    // `colorTransferOverride`: R'G'B' sources of reference projects are read as the Rec. 709
+    // signal, as the reference reads their code values.
+    let transfer = match media
+        .extra
+        .get(crate::reference::TRANSFER_OVERRIDE_FIELD)
+        .and_then(|v| v.as_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("bt709") => Some(splice_media::Transfer::Bt709),
+        Some("srgb" | "iec61966-2-1") => Some(splice_media::Transfer::Srgb),
+        _ => None,
+    };
+    ColorOverride { matrix, transfer, ..Default::default() }
 }
 
 /// Applies an interpretation to the values the stream did not tag (a tag wins, as in the
