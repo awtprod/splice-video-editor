@@ -207,6 +207,13 @@ impl SpliceApp {
             Outcome::Inspected(Err(e)) | Outcome::Opened(Err(e)) | Outcome::PremiereSaved(Err(e)) => {
                 self.notify_error(e)
             }
+            Outcome::Failed(e) => {
+                self.doc.editor.edit_block = None;
+                if matches!(self.dialog, Some(Dialog::Busy(_))) {
+                    self.dialog = None;
+                }
+                self.notify_error(e);
+            }
             Outcome::Turnover(Err(e)) => {
                 self.notify_error(format!("AAF turnover: {e}"));
                 self.dialog = Some(Dialog::TurnoverDone(format!("The turnover was not written.\n\n{e}")));

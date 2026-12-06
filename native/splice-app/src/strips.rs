@@ -126,12 +126,26 @@ impl Strips {
         (self.thumbs.len(), self.wave_bytes)
     }
 
-    fn push(&self, job: Job) {
-        let Ok(mut q) = self.queue.jobs.lock() else { return };
-        q.0.push_front(job);
-        q.0.truncate(QUEUE_LIMIT);
-        drop(q);
+    /// Queues a job, newest first. Jobs pushed off the end of a full queue are forgotten
+    /// (their keys can be asked for again the next time they are drawn).
+    fn push(&mut self, job: Job) {
+        let dropped: Vec<Job> = {
+            let Ok(mut q) = self.queue.jobs.lock() else { return };
+            q.0.push_front(job);
+            let keep = q.0.len().min(QUEUE_LIMIT);
+            q.0.drain(keep..).collect()
+        };
         self.queue.ready.notify_one();
+        for j in dropped {
+            match j {
+                Job::Thumb(k) => {
+                    self.pending.remove(&k);
+                }
+                Job::Wave(p) => {
+                    self.pending_waves.remove(&p);
+                }
+            }
+        }
     }
 
     /// Takes in finished work (call once per frame, before drawing); true when something new
@@ -171,14 +185,6 @@ impl Strips {
         if any {
             self.evict();
         }
-        // Requests dropped from the queue are asked again when drawn: forget them.
-        if let Ok(q) = self.queue.jobs.lock()
-            && q.0.is_empty()
-            && self.pending.len() + self.pending_waves.len() > 2 * QUEUE_LIMIT
-        {
-            self.pending.clear();
-            self.pending_waves.clear();
-        }
         any
     }
 
@@ -195,12 +201,30 @@ impl Strips {
         }
     }
 
-    /// The thumbnail of `path` at source time `at` on a grid of `step` (asks for it if it is
-    /// not made yet; `None` until it is, or when the file has no picture there).
-    pub fn thumb(&mut self, path: &Path, at: Time, step: Time) -> Option<egui::TextureHandle> {
-        let step_ms = (step.as_secs_f64() * 1000.0).round().max(1.0) as i64;
-        let ms = (at.as_secs_f64() * 1000.0 / step_ms as f64).floor() as i64 * step_ms;
-        let key = ThumbKey { path: path.to_path_buf(), ms: ms.max(0) };
+    /// The key of the thumbnail of `path` at source time `at`: on a grid of `step` (so nearby
+    /// times share one), or exactly `at` when `step` is `None`.
+    pub fn key(path: &Path, at: Time, step: Option<Time>) -> ThumbKey {
+        let at_ms = (at.as_secs_f64() * 1000.0).round().max(0.0) as i64;
+        let ms = match step {
+            Some(step) => {
+                let step_ms = (step.as_secs_f64() * 1000.0).round().max(1.0) as i64;
+                (at_ms / step_ms) * step_ms
+            }
+            None => at_ms,
+        };
+        ThumbKey { path: path.to_path_buf(), ms }
+    }
+
+    /// Every thumbnail asked for (made or waiting), for tests.
+    pub fn keys(&self) -> Vec<ThumbKey> {
+        self.thumbs.keys().chain(self.pending.iter()).cloned().collect()
+    }
+
+    /// The thumbnail of `path` at source time `at` (on a grid of `step`, see
+    /// [`Strips::key`]); asks for it if it is not made yet (`None` until it is, or when the
+    /// file has no picture there).
+    pub fn thumb(&mut self, path: &Path, at: Time, step: Option<Time>) -> Option<egui::TextureHandle> {
+        let key = Strips::key(path, at, step);
         self.tick += 1;
         if let Some((tex, used)) = self.thumbs.get_mut(&key) {
             *used = self.tick;
@@ -295,7 +319,8 @@ fn thumbnail(decoders: &mut Vec<(PathBuf, VideoDecoder)>, key: &ThumbKey) -> Opt
     let (path, mut dec) = entry;
     let still = dec.info().frame_count <= 1;
     let at = if still { Time::ZERO } else { Time::from_ratio_round(i128::from(key.ms), 1000).unwrap_or(Time::ZERO) };
-    let frame = dec.seek_model_time(at).or_else(|_| dec.seek_frame(0)).ok();
+    // A time the file cannot show gives no thumbnail (not its first picture).
+    let frame = if still { dec.seek_frame(0).ok() } else { dec.seek_model_time(at).ok() };
     decoders.push((path, dec));
     let f = frame?;
     let aspect = f.width.max(1) as f64 / f.height.max(1) as f64;

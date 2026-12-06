@@ -914,6 +914,14 @@ impl SpliceApp {
 
     /// Clean exit: preferences, layout, keymap; the autosave goes when nothing is unsaved.
     pub fn on_exit(&mut self) {
+        // An export still running is stopped: its temporary file is removed and the destination
+        // is left as it was.
+        if let Some(job) = self.export.take() {
+            job.cancel();
+            if job.wait(Duration::from_secs(60)).is_none() {
+                log::warn!("the export did not stop within a minute");
+            }
+        }
         // Saves still being written finish first.
         self.wait_background(Duration::from_secs(20));
         self.save_prefs();

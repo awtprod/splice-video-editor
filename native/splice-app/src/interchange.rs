@@ -72,6 +72,8 @@ pub enum Outcome {
     Opened(Result<Opened, String>),
     PremiereSaved(Result<PathBuf, String>),
     Turnover(Result<TurnoverReport, String>),
+    /// The worker stopped without a result (it could not start, or it failed).
+    Failed(String),
 }
 
 /// A job running on a worker.
@@ -86,20 +88,35 @@ impl Job {
     pub fn spawn(what: impl Into<String>, f: impl FnOnce() -> Outcome + Send + 'static) -> Job {
         let (tx, rx) = channel();
         let what = what.into();
-        let _ = std::thread::Builder::new().name("splice-interchange".into()).spawn(move || {
+        // If the thread cannot start, `tx` goes with the closure and the job reports failure.
+        if let Err(e) = std::thread::Builder::new().name("splice-interchange".into()).spawn(move || {
             let _ = tx.send(f());
-        });
+        }) {
+            log::error!("could not start a worker: {e}");
+        }
         Job { what, rx }
     }
 
-    /// The outcome, once finished.
+    /// The outcome, once finished (a worker that stopped without one is reported as failed).
     pub fn take(&self) -> Option<Outcome> {
-        self.rx.try_recv().ok()
+        match self.rx.try_recv() {
+            Ok(o) => Some(o),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(self.failed()),
+        }
     }
 
     /// Waits for the outcome (tests).
     pub fn wait(&self, timeout: std::time::Duration) -> Option<Outcome> {
-        self.rx.recv_timeout(timeout).ok()
+        match self.rx.recv_timeout(timeout) {
+            Ok(o) => Some(o),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Some(self.failed()),
+        }
+    }
+
+    fn failed(&self) -> Outcome {
+        Outcome::Failed(format!("{}: the work stopped without finishing (see the log).", self.what))
     }
 }
 

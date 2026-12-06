@@ -236,3 +236,32 @@ fn no_edit_is_taken_while_a_confirmed_open_replaces_the_document() {
     assert!(app.doc.editor.edit_block.is_none());
     app.run(Command::TrackGain(1, 50.0)).unwrap();
 }
+
+#[test]
+fn quitting_during_an_export_stops_it_and_leaves_no_partial_file() {
+    let dir = common::scratch("safety-quit");
+    let m = common::media(&dir);
+    let Some((mut app, _rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &m);
+    for _ in 0..5 {
+        app.run(Command::Place(PlaceMode::Append)).unwrap();
+    }
+    let out = dir.join("long.mov");
+    let mut s = ExportSettings::new("long", &dir);
+    s.path = out.clone();
+    s.mixdown = splice_app::export::Mixdown::Stereo;
+    s.loudness = Some(-23.0);
+    app.run(Command::Export(Box::new(s))).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let t = std::time::Instant::now();
+    app.on_exit();
+    assert!(t.elapsed() < Duration::from_secs(20), "quit waited {:?}", t.elapsed());
+    assert!(app.export.is_none(), "the export was stopped and settled");
+    let left: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains("partial") || n == "long.mov")
+        .collect();
+    assert!(left.is_empty(), "files left by the export: {left:?}");
+}

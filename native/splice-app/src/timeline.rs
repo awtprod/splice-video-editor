@@ -1326,11 +1326,19 @@ fn draw_filmstrip(
     let step = Time::from_secs_f64((slot as f64 / view.pps * c.speed()).max(1e-3)).unwrap_or(Time::from_secs(1));
     let mut x = inner.min.x + first * slot;
     while x < visible.max.x {
+        let first_tile = x <= inner.min.x + 0.5;
         let t_seq = view.left + (x - ox - HEADER_W) as f64 / view.pps;
-        let local = Time::from_secs_f64((t_seq - c.start.as_secs_f64()).max(0.0)).unwrap_or(Time::ZERO);
+        let local = if first_tile {
+            Time::ZERO
+        } else {
+            Time::from_secs_f64((t_seq - c.start.as_secs_f64()).max(0.0)).unwrap_or(Time::ZERO)
+        };
         let src = splice_model::edit::ops::source_at(project, c, local) + shift;
         let r = Rect::from_min_size(pos2(x, inner.min.y + 14.0), vec2(slot - 1.0, h));
-        if let Some(tex) = strips.thumb(path, src.max(Time::ZERO), step) {
+        // The clip's first tile is its In point exactly; the rest sit on a grid that scrolling
+        // and zooming reuse.
+        let grid = (!first_tile).then_some(step);
+        if let Some(tex) = strips.thumb(path, src.max(Time::ZERO), grid) {
             let [tw, th] = tex.size();
             let w = (h * tw as f32 / th.max(1) as f32).min(slot - 1.0);
             let img = Rect::from_min_size(r.min, vec2(w, h));

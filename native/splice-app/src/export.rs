@@ -232,14 +232,26 @@ impl ExportJob {
         self.cancel.load(Ordering::Acquire)
     }
 
-    /// The result, once it has finished.
+    /// The result, once it has finished (a worker that stopped without one is a failure).
     pub fn result(&self) -> Option<Result<ExportOutcome, String>> {
-        self.rx.try_recv().ok()
+        match self.rx.try_recv() {
+            Ok(r) => Some(r),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some(Err("The export stopped without finishing (see the log).".into()))
+            }
+        }
     }
 
-    /// Waits for the result (tests).
+    /// Waits for the result.
     pub fn wait(&self, timeout: std::time::Duration) -> Option<Result<ExportOutcome, String>> {
-        self.rx.recv_timeout(timeout).ok()
+        match self.rx.recv_timeout(timeout) {
+            Ok(r) => Some(r),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Some(Err("The export stopped without finishing (see the log).".into()))
+            }
+        }
     }
 }
 
@@ -396,6 +408,36 @@ impl AudioSource for MixAudio {
     }
 }
 
+/// A program read for measuring that stops (with an error) once the export is cancelled.
+struct Stoppable<'a> {
+    mix: &'a mut MixSource,
+    stop: &'a AtomicBool,
+}
+
+impl splice_audio::loudness::Program for Stoppable<'_> {
+    fn channels(&self) -> usize {
+        splice_audio::loudness::Program::channels(self.mix)
+    }
+    fn rate(&self) -> u32 {
+        splice_audio::loudness::Program::rate(self.mix)
+    }
+    fn frames(&self) -> u64 {
+        splice_audio::loudness::Program::frames(self.mix)
+    }
+    fn speakers(&self) -> Option<u64> {
+        splice_audio::loudness::Program::speakers(self.mix)
+    }
+    fn rewind(&mut self) -> Result<(), splice_audio::Error> {
+        splice_audio::loudness::Program::rewind(self.mix)
+    }
+    fn read(&mut self, out: &mut [Vec<f32>]) -> Result<usize, splice_audio::Error> {
+        if self.stop.load(Ordering::Acquire) {
+            return Err(splice_audio::Error::Invalid(splice_engine::EngineError::Cancelled.to_string()));
+        }
+        splice_audio::loudness::Program::read(self.mix, out)
+    }
+}
+
 /// The mix of `seq` for exported frames `[first, stop)`, measured and finished as asked.
 fn sound(
     seq: &ValidProject,
@@ -404,6 +446,7 @@ fn sound(
     s: &ExportSettings,
     provider: Arc<dyn splice_audio::source::SourceProvider>,
     stage: &Mutex<String>,
+    cancel: &AtomicBool,
 ) -> Result<(Box<dyn AudioSource>, Option<serde_json::Value>), String> {
     use splice_audio::mixer::{Mixer, MixerOptions};
     let rate = 48_000u32;
@@ -431,7 +474,10 @@ fn sound(
         *st = "Measuring the sound…".into();
     }
     let normalization = s.loudness.map(|target| Normalization { target, limit: false });
-    let finish = splice_audio::loudness::finish(&mut mix, s.ceiling, normalization).map_err(|e| e.to_string())?;
+    let mut stoppable = Stoppable { mix: &mut mix, stop: cancel };
+    let finish = splice_audio::loudness::finish(&mut stoppable, s.ceiling, normalization).map_err(|e| {
+        if cancel.load(Ordering::Acquire) { splice_engine::EngineError::Cancelled.to_string() } else { e.to_string() }
+    })?;
     let report = serde_json::to_value(&finish.report).ok();
     let mix = MixSource::new(Mixer::new(plan, provider, opts), a, b);
     Ok((Box::new(MixAudio::new(mix, finish.gain_db, finish.runs)), report))
@@ -488,7 +534,7 @@ pub fn start(
                 if settings.mixdown == Mixdown::None {
                     options.picture_only = true;
                 } else {
-                    let (a, r) = sound(&seq, first, stop, &settings, provider, &stage)?;
+                    let (a, r) = sound(&seq, first, stop, &settings, provider, &stage, &cancel)?;
                     options.audio = Some(a);
                     audio_report = r;
                 }

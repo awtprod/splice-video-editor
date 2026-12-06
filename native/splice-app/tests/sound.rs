@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 
 use splice_app::app::SpliceApp;
 use splice_app::commands::{Command, SoundTarget};
-use splice_app::program::AudioMonitor;
 use splice_app::sound::MixAudio;
 use splice_audio::realtime::{Device, NullControl, NullDevice};
 use splice_model::edit::ops::PlaceMode;
