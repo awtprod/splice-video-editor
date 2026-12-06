@@ -142,7 +142,27 @@ The reference's sound tests run against `splice-audio` through a renderer-under-
 | Mono programs and devices | None | Stereo folds to mono as `0.7071·(L + R)` | New; a centred mono source comes back at unity |
 | Source layouts other than mono, stereo and FFmpeg's named surround layouts | Any layout FFmpeg's resampler can fold | Front, centre, LFE, back, side, back-centre and left/right-of-centre speakers, folded with FFmpeg's default coefficients (measured); any other speaker is refused with an error | Refusing beats a silent wrong fold; top and wide speakers are rare in editing sources |
 
-Not ported yet: multicam sound, selecting or mixing several audio streams of one file (`splice-media` opens the default stream), waveform/timecode sync, AAC delivery (encoder slice), AAF consolidation (interchange).
+Not ported yet: multicam sound, selecting or mixing several audio streams of one file (`splice-media` opens the default stream), waveform/timecode sync, AAC delivery (encoder slice). AAF consolidation is `splice-aaf`'s, through `splice-audio`'s source readers (below).
+
+### AAF turnover: what `splice-aaf` does differently from the reference (2026-12-06)
+
+The reference's AAF tests run against `splice-aaf` through a writer-under-test switch (`SPLICE_AAF_WRITER`, `tests/aaf_under_test.py`; see `native/splice-aaf/README.md`): 28 of 29 in CI, the 29th (a 470 MB file, opt-in for the reference too) run once by hand, all starting the binary, expectations unchanged. Where the native writer still differs, on purpose:
+
+| Case | Reference | splice-aaf | Why |
+|---|---|---|---|
+| Probing a source for missing fields | `ffprobe` | FFmpeg's libraries in-process (the same container duration in microseconds, stream layout, timecode and `time_reference` tags) | No subprocess; the same values |
+| Consolidating a source at another sample rate | FFmpeg `aresample` (soxr when built in) | `splice-audio`'s source reader: `rubato` FFT resampler at the exact ratio | One resampler for mix and turnover; equal rates are bit-exact in both |
+| A clip on an audio stream other than the one FFmpeg decodes by default, consolidated | Extracted from that stream | Refused before any file is written (linked AAF unaffected) | `splice-media` decodes the file's best (default) audio stream only |
+| Constant-power crossfade | A linear dissolve, 3 dB low at the middle, not reported | The linear dissolve plus compensating clip gain under it (Splice's level within 0.2 dB), and a report line | AS-01 dissolves are linear; a DAW that rebuilds crossfades with its own curve plays it linear |
+| Consolidating into a folder that holds an earlier turnover | Writes over its files; a failure part way removes what this run wrote, which can be the earlier turnover's | Stages everything and publishes all or nothing, restoring the earlier files on failure | An existing AAF must never lose its media |
+| `bext` origination date and time | Local time | UTC | The writer does not know the host's zone |
+| Product version in the Identification | `1.0` | The crate version | |
+| Media linked in place (`/media/linked/...`) | Resolved through the server's link registry | Named by the item's `sourcePath`/`path`; `src` resolved under `--media-root` | No server |
+| Cut notes for picture (camera RAW decode overrides, named Splice effects) | In the report | Not written | Not sound; the shared cut builder is `splice-interchange`'s to port |
+| Eased volume keys inside a trimmed nested clip | Windowed keeping the ease | Windowed linearly | Rare; the clip-gain envelope is linear anyway |
+| Reading AAF | None (writer only) | `inspect` and `import` into a `splice-model` project | New |
+
+The AAF plan builds its own copy of the reference's cut (`splice-aaf/src/cut.rs`, the subset the AAF reads). When `splice-interchange` lands its cut builder, the AAF plan should take that one instead.
 
 ### Interchange: what `splice-interchange` does differently from the reference (2026-12-06)
 

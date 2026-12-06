@@ -16,6 +16,9 @@ on:
       # The reference's interchange and its tests, which run against splice-interchange.
       - 'interchange/**'
       - 'tests/*interchange*.py'
+      # The reference's AAF tests and writer, which splice-aaf is checked against.
+      - 'tests/*aaf*'
+      - 'interchange/aaf/**'
       # The reference's Premiere and Resolve tests, which run against splice-nleprojects.
       - 'tests/test_premiere.py'
       - 'tests/test_resolve.py'
@@ -39,6 +42,9 @@ on:
       # The reference's interchange and its tests, which run against splice-interchange.
       - 'interchange/**'
       - 'tests/*interchange*.py'
+      # The reference's AAF tests and writer, which splice-aaf is checked against.
+      - 'tests/*aaf*'
+      - 'interchange/aaf/**'
       # The reference's Premiere and Resolve tests, which run against splice-nleprojects.
       - 'tests/test_premiere.py'
       - 'tests/test_resolve.py'
@@ -315,6 +321,25 @@ jobs:
           python tests/interchange_conformance.py "$exe" --json "$RUNNER_TEMP/interchange-conformance.json" 2>&1 \
             | tee "$RUNNER_TEMP/interchange-conformance.log"
           python tests/interchange_native_diff.py "$exe" 200 1 | tail -40
+      - name: AAF conformance (the reference's AAF tests against splice-aaf)
+        env:
+          LD_LIBRARY_PATH: ${{ runner.temp }}/lgpl/lib
+        run: |
+          set -euo pipefail
+          (cd native && cargo build --locked --release -p splice-aaf)
+          # pyaaf2 and olefile (test-only, pinned by hash) read back every AAF the binary writes.
+          python -m venv "$RUNNER_TEMP/aaf-venv"
+          "$RUNNER_TEMP/aaf-venv/bin/pip" install --require-hashes -r tests/aaf-test-requirements.txt
+          # The tests make their media with the GPL ffmpeg; the fade test's mix is splice-audio's.
+          export PATH="$RUNNER_TEMP/gpl/bin:$PATH" SPLICE_DATA_DIR="$RUNNER_TEMP/splice-aaf-data"
+          export SPLICE_AUDIO_RENDERER="$PWD/native/target/release/splice-audio"
+          export SPLICE_AAF_WRITER="$PWD/native/target/release/splice-aaf"
+          # One test at a time, counting the binary's runs per test. The gate fails on a missing
+          # reader, a missing or unexpected test, any failure, any skip but the opt-in 470 MB test,
+          # and a pass that did not start the binary.
+          python native/splice-aaf/tools/conformance.py --self-test
+          "$RUNNER_TEMP/aaf-venv/bin/python" native/splice-aaf/tools/conformance.py "$RUNNER_TEMP/aaf-conformance.jsonl" \
+            2>&1 | tee "$RUNNER_TEMP/aaf-conformance.log"
       - name: Package
         if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
         run: |
