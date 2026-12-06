@@ -79,7 +79,7 @@ Stated in `layout.rs`, nowhere else:
 `read(&mut [Vec<f32>]) -> frames` (planar `f32`, any block size). `MixSource` implements it for a
 sample range of a mixer at any rate and layout. To deliver the finished program, measure first
 and wrap: `let f = loudness::finish(&mut mix, ceiling, normalization)?;` then read
-`loudness::Finished::new(&mut mix, f.runs, f.gain_db)` (it is a `loudness::Program`). The
+`loudness::Finished::new(&mut mix, f.runs, f.gain_db)` (it is a `loudness::Program`). `loudness::finished_gain(runs, gain, n)` is the same gain per sample for a caller that owns its program (`splice-app`'s export does). The
 integrator's `AudioSource` (in `splice-engine`, being written in parallel) plugs in by forwarding
 its read to `PcmSource::read` and its sample format and layout to `rate()`/`layout()`; the
 encoder pulls as fast as it likes. `export_span` gives the sample range of a timeline range
@@ -106,6 +106,7 @@ snapped to frames as the reference does.
   the sample being heard now, and the picture follows it. It never runs past the last frame
   handed to the device (when callbacks stop, the clock stops within that much), and on pause it
   holds the position being heard at that moment.
+- **Track meters**: the feeder takes each track's peak (after its effects) from the mixer with every block it renders (`Mixer::take_track_peaks`, no allocation) and the block carries it; the callback publishes it when it plays that block, so `Engine::track_meters()` shows what is heard, by track key (up to `METER_TRACKS`, 32).
 - **Health**: `Engine::health()` reports `Stalled` (playing, no callback for 250 ms),
   `DeviceLost` and `StreamError` (from cpal's error callback, atomics only);
   `Engine::error()` reports why the feeder stopped (a source failed, a position out of range).

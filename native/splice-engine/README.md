@@ -50,6 +50,7 @@ let report = splice_engine::export(&mut engine, &gpu, &project, Path::new("out.m
 | `color_interpretation(media)` | How a media item reads its source's untagged colour (`colorMatrix`, and `colorRange`/`colorPrimaries`/`colorTransfer` when present). A tag in the stream wins, as in the reference. Uploaded frames are cached per interpretation, so two media items on one file can read it differently; decoders and decoded frames are shared per file (decoding does not depend on it). |
 | `reference::open_project(text, resolve)`, `reference::apply_reference_colour_rule(&mut project, probe)` | Opening a reference (Electron) project so it keeps its look: every untagged Y'CbCr source without `colorMatrix` is read as BT.601 (`colorMatrix: "bt601"` written into the project) and every 240M- or FCC-tagged source as BT.601 (`colorMatrixOverride`), as the reference does; native projects are left alone. `probe_colour(path)` reads a file's tags from its first picture. `splice convert` and every `splice` command use `open_project`. splice-app (PR #41) applies this rule itself while it probes media; it should call `apply_reference_colour_rule` with its own probe (or `probe_colour`) when it opens a reference project, so there is one rule. |
 | `Engine::release()`, `held()` | Closes every source and drops cached frames and working textures. At most `MAX_OPEN_SOURCES` (16) sources stay open (least recently used goes back to the pool) and working textures for `MAX_TARGET_SIZES` (2) output sizes. |
+| `ExportOptions::color` | The file's colour encoding (`splice_media::encode::OutputColor`: matrix, range, primaries, transfer); `None` is BT.709 limited range. The planes are converted to it, not only labelled. |
 | `EngineOptions` | `media_root` (the reference's `/media/...` URLs), `resolver` (any media → file mapping), `blend` (`Signal`, default, or `Linear`), decoder pool, RAM cache and GPU frame cache sizes. |
 
 ## What it draws
@@ -114,7 +115,7 @@ Sound is not mixed here (the `splice-audio` slice): exports carry silence from a
 
 ## Plugging in the application and the audio engine
 
-Notes for whoever joins this crate with `splice-app` (PR #41) and `splice-audio` (PR #40); neither is integrated here.
+Notes for joining this crate with `splice-app` and `splice-audio`. `splice-app` follows them: `splice-app/src/engine.rs` (the program monitor) and `splice-app/src/export.rs` (the export dialog and the mix as `AudioSource`).
 
 **`splice-app`'s `ProgramRenderer`** (`render(&mut self, ctx: &GpuContext, req: &RenderRequest, view: &mut MonitorView) -> Drawn`, plus `stop`, `dropped`, `forget`). An adapter type holding an `Engine` and an `Option<PlaybackSession>`:
 
