@@ -90,8 +90,11 @@ impl Drop for Strips {
 impl Strips {
     /// Caches with `workers` decoding threads.
     pub fn new(workers: usize) -> Strips {
-        let queue =
-            Arc::new(Queue { jobs: Mutex::new((VecDeque::new(), false)), ready: Condvar::new(), repaint: Mutex::new(None) });
+        let queue = Arc::new(Queue {
+            jobs: Mutex::new((VecDeque::new(), false)),
+            ready: Condvar::new(),
+            repaint: Mutex::new(None),
+        });
         let (tx, rx) = channel();
         for i in 0..workers.max(1) {
             let (q, tx) = (queue.clone(), tx.clone());
@@ -145,8 +148,13 @@ impl Strips {
                 Done::Thumb(key, thumb) => {
                     self.pending.remove(&key);
                     let tex = thumb.map(|t| {
-                        let img = egui::ColorImage::from_rgba_unmultiplied([t.width as usize, t.height as usize], &t.rgba);
-                        ctx.load_texture(format!("strip-{}-{}", key.path.display(), key.ms), img, egui::TextureOptions::LINEAR)
+                        let img =
+                            egui::ColorImage::from_rgba_unmultiplied([t.width as usize, t.height as usize], &t.rgba);
+                        ctx.load_texture(
+                            format!("strip-{}-{}", key.path.display(), key.ms),
+                            img,
+                            egui::TextureOptions::LINEAR,
+                        )
                     });
                     self.thumbs.insert(key, (tex, self.tick));
                 }

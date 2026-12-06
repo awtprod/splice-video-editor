@@ -11,7 +11,6 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use splice_model::edit::project_ops::{self, MediaPatch};
 use splice_model::edit::session::Editor;
 use splice_model::migrate::{open_any, save_native};
 use splice_model::schema::{MediaKind, Project};
@@ -67,18 +66,14 @@ pub struct Document {
     /// The state of the last save asked for, until it fails: an autosave of that same state
     /// would only duplicate it.
     saving: Option<ValidProject>,
+    /// The Premiere or Resolve project this was opened from (read only; a Premiere project can
+    /// be saved back into, see [`crate::interchange`]).
+    pub foreign: Option<crate::interchange::Foreign>,
 }
 
-/// What [`Document::apply_colour_rule`] needs to know about a probed source.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MatrixTag {
-    /// The stream names no matrix.
-    Untagged,
-    /// SMPTE 240M or FCC (the reference reads these as BT.601).
-    Legacy,
-    /// Any other tag.
-    Tagged,
-}
+/// What [`Document::apply_colour_rule`] needs to know about a probed source: the engine's
+/// reading of its first picture.
+pub use splice_engine::reference::ProbedColour;
 
 impl Document {
     /// A new, empty project.
@@ -114,6 +109,7 @@ impl Document {
             recovery_files: Vec::new(),
             adopted: Vec::new(),
             saving: None,
+            foreign: None,
         }
     }
 
@@ -131,21 +127,27 @@ impl Document {
         let project = ValidProject::check(imported.project)
             .map_err(|e| format!("Could not open {}: {}", path.display(), e.message))?;
         if reference {
-            let pending = project
-                .media
-                .iter()
-                .filter(|m| m.kind == MediaKind::Video && m.color_matrix.is_none() && m.still != Some(true))
-                .map(|m| m.id.clone())
-                .collect();
-            let mut d = Document::from_project(project, None, Origin::Reference, notes);
-            d.colour_pending = pending;
-            d.source_path = Some(path.to_path_buf());
-            // A reference project has no native file yet: it counts as changed.
-            d.saved = ValidProject::check(Project::new("", 16, 16, FrameRate::whole(25).expect("25"))).expect("valid");
-            Ok(d)
+            Ok(Document::migrated(project, path, notes))
         } else {
             Ok(Document::from_project(project, Some(path.to_path_buf()), Origin::Native, notes))
         }
+    }
+
+    /// A project migrated from another format (`path`, which is never written): unsaved, its
+    /// picture sources queued for the reference colour rule.
+    pub fn migrated(project: ValidProject, path: &Path, notes: Vec<String>) -> Document {
+        let pending = project
+            .media
+            .iter()
+            .filter(|m| m.kind == MediaKind::Video && m.still != Some(true))
+            .map(|m| m.id.clone())
+            .collect();
+        let mut d = Document::from_project(project, None, Origin::Reference, notes);
+        d.colour_pending = pending;
+        d.source_path = Some(path.to_path_buf());
+        // It has no native file yet: it counts as changed.
+        d.saved = ValidProject::check(Project::new("", 16, 16, FrameRate::whole(25).expect("25"))).expect("valid");
+        d
     }
 
     /// The current project.
@@ -447,27 +449,43 @@ impl Document {
         &self.adopted
     }
 
+    /// The original Premiere project carried in the project (`premiereOriginal`), when it was
+    /// opened from one: what "Save back to Premiere" edits.
+    pub fn premiere_original(&self) -> Option<&str> {
+        self.foreign.as_ref().filter(|f| f.kind == crate::interchange::Kind::Premiere)?;
+        self.project().extra.get("premiereOriginal").and_then(serde_json::Value::as_str).filter(|s| !s.is_empty())
+    }
+
     /// Whether the recovery file holds the current state (an autosave of exactly this state
     /// was written, or is queued and has not failed).
     pub fn recovery_holds_current(&self) -> bool {
         self.autosaved.as_ref().is_some_and(|a| ValidProject::ptr_eq(a, self.project()))
     }
 
-    /// Applies the reference colour rule to a probed source (reference imports only): sets
-    /// `colorMatrix: bt601` when the stream has no matrix tag or a 240M/FCC tag. Not an undo
-    /// step: it is part of opening the project.
-    pub fn apply_colour_rule(&mut self, media: &MediaId, tag: MatrixTag) -> bool {
-        if !self.colour_pending.remove(media) || tag == MatrixTag::Tagged {
+    /// Applies the reference colour rule to a probed source (reference imports only), through
+    /// `splice-engine`'s one rule ([`splice_engine::reference::apply_reference_colour_rule`]): an
+    /// untagged Y'CbCr source without `colorMatrix` gets `colorMatrix: bt601`, a 240M- or
+    /// FCC-tagged one `colorMatrixOverride: bt601`. Not an undo step: it is part of opening the
+    /// project.
+    pub fn apply_colour_rule(&mut self, media: &MediaId, probed: ProbedColour) -> bool {
+        if !self.colour_pending.remove(media) {
             return false;
         }
-        let patch = MediaPatch { color_matrix: Some(Some("bt601".into())), ..Default::default() };
-        let ctx = splice_model::edit::ops::Ctx { time: self.editor.time, selected: None, linking: true, block: None };
-        match project_ops::update_media(self.project(), std::slice::from_ref(media), &patch, ctx) {
-            Ok(Some(next)) => {
-                self.editor.replace_current(next);
+        let mut next = self.project().to_project();
+        let mut probe = |m: &splice_model::schema::Media| Ok(if m.id == *media { Some(probed) } else { None });
+        let report = splice_engine::reference::apply_reference_colour_rule(&mut next, &mut probe);
+        if report.untagged_bt601.is_empty() && report.forced_bt601.is_empty() {
+            return false;
+        }
+        match ValidProject::check(next) {
+            Ok(v) => {
+                self.editor.replace_current(v);
                 true
             }
-            _ => false,
+            Err(e) => {
+                log::warn!("colour rule: {}", e.message);
+                false
+            }
         }
     }
 }
@@ -750,7 +768,9 @@ mod tests {
         assert_eq!(d.title(), "Cut");
         let changed = d
             .editor
-            .apply(|p, c, _| project_ops::set_track_count(p, splice_model::schema::TrackKind::Video, 5, c))
+            .apply(|p, c, _| {
+                splice_model::edit::project_ops::set_track_count(p, splice_model::schema::TrackKind::Video, 5, c)
+            })
             .unwrap();
         assert!(changed && d.dirty());
         assert!(d.title().starts_with('•'));

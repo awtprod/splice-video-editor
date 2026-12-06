@@ -1,0 +1,505 @@
+//! The delivery and interchange flows: export, AAF turnover, opening Premiere and Resolve
+//! projects and saving back to Premiere. Each runs on a worker ([`crate::export`],
+//! [`crate::interchange`]); these methods start them, take in their results and draw their
+//! dialogs.
+
+use std::path::{Path, PathBuf};
+
+use egui::{Id, RichText};
+
+use crate::app::SpliceApp;
+use crate::commands::Command;
+use crate::dialogs::Dialog;
+use crate::export::{Colour, ExportSettings, Mixdown, PRESETS, Span};
+use crate::interchange::{AafSettings, Fades, Outcome};
+use crate::theme;
+
+impl SpliceApp {
+    /// Where exports and turnovers go by default: the project's folder, the last folder, home.
+    fn delivery_folder(&self) -> PathBuf {
+        self.doc
+            .base_dir()
+            .map(Path::to_path_buf)
+            .filter(|d| d.is_dir())
+            .or_else(|| self.prefs.last_folder.clone().filter(|d| d.is_dir()))
+            .or_else(|| std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    /// File > Export…
+    pub fn open_export_dialog(&mut self) {
+        let name = self.doc.project().name.clone();
+        let s = ExportSettings::new(&name, &self.delivery_folder());
+        self.dialog = Some(Dialog::Export(Box::new(s), None));
+    }
+
+    /// File > AAF turnover for sound…
+    pub fn open_aaf_dialog(&mut self) {
+        let p = self.doc.project();
+        let s = AafSettings::new(&p.name.clone(), &self.delivery_folder(), p.frame_rate);
+        self.dialog = Some(Dialog::Aaf(Box::new(s), None));
+    }
+
+    /// File > Open Premiere project… / Open Resolve project or library…
+    pub fn request_foreign_open(&mut self, purpose: crate::dialogs::Purpose) {
+        self.open_file_dialog(purpose);
+    }
+
+    /// Reads what a Premiere or Resolve project holds (on a worker), then offers its sequences.
+    pub fn inspect_foreign(&mut self, path: PathBuf) {
+        self.notify(format!("Reading {}…", path.display()));
+        let shown = path.display().to_string();
+        self.interchange = Some(crate::interchange::Job::spawn(format!("Reading {shown}"), move || {
+            Outcome::Inspected(crate::interchange::inspect(&path))
+        }));
+    }
+
+    /// Starts an export (the dialog's Export button, and tests).
+    pub fn start_export(&mut self, settings: ExportSettings) -> Result<(), String> {
+        if self.export.is_some() {
+            return Err("An export is already running.".into());
+        }
+        let gpu = self.gpu.as_ref().map(|g| g.gpu.clone()).ok_or("Exporting needs a GPU (none was found).")?;
+        let selection: Vec<_> = self.selection.iter().cloned().collect();
+        let base = self.doc.base_dir().map(Path::to_path_buf);
+        let job = crate::export::start(gpu, self.doc.project(), base, &selection, settings)?;
+        self.notify(format!("Exporting {}…", job.settings.path.display()));
+        self.export = Some(job);
+        self.dialog = Some(Dialog::ExportRunning);
+        Ok(())
+    }
+
+    /// Takes in a finished export.
+    pub fn take_export(&mut self) {
+        let Some(result) = self.export.as_ref().and_then(|j| j.result()) else { return };
+        self.export = None;
+        let show = !matches!(self.dialog, Some(Dialog::Export(..)) | Some(Dialog::Aaf(..)));
+        let done = match result {
+            Ok(outcome) => {
+                self.notify(format!("Exported {}", outcome.path.display()));
+                Dialog::ExportDone(outcome.summary(), outcome.warnings, true)
+            }
+            Err(e) => {
+                self.notify_error(format!("Export: {e}"));
+                Dialog::ExportDone(e, Vec::new(), false)
+            }
+        };
+        if show {
+            self.dialog = Some(done);
+        }
+    }
+
+    /// Starts an AAF turnover (the dialog's button, and tests).
+    pub fn start_turnover(&mut self, settings: AafSettings) -> Result<(), String> {
+        if self.interchange.is_some() {
+            return Err("A turnover or project conversion is already running.".into());
+        }
+        if settings.path.as_os_str().is_empty() {
+            return Err("Choose where to write the AAF.".into());
+        }
+        let project = self.doc.project().clone();
+        let base = self.doc.base_dir().map(Path::to_path_buf);
+        let shown = settings.path.display().to_string();
+        self.interchange = Some(crate::interchange::Job::spawn(format!("Writing {shown}"), move || {
+            Outcome::Turnover(crate::interchange::turnover(&project, base.as_deref(), &settings))
+        }));
+        self.notify(format!("Writing {shown}…"));
+        Ok(())
+    }
+
+    /// Opens sequence or timeline `index` of a Premiere or Resolve project (on a worker).
+    pub fn open_foreign(&mut self, path: PathBuf, index: i64) -> Result<(), String> {
+        if self.interchange.is_some() {
+            return Err("A turnover or project conversion is already running.".into());
+        }
+        let shown = path.display().to_string();
+        self.interchange = Some(crate::interchange::Job::spawn(format!("Opening {shown}"), move || {
+            Outcome::Opened(crate::interchange::open(&path, index))
+        }));
+        self.notify(format!("Opening {shown}…"));
+        Ok(())
+    }
+
+    /// Saves the project back into the Premiere project it was opened from (on a worker).
+    pub fn save_premiere_now(&mut self) -> Result<(), String> {
+        let foreign = self.doc.foreign.clone().ok_or("This project was not opened from a Premiere project.")?;
+        if self.doc.premiere_original().is_none() {
+            return Err("This project was not opened from a Premiere project.".into());
+        }
+        if self.interchange.is_some() {
+            return Err("A turnover or project conversion is already running.".into());
+        }
+        let project = self.doc.project().clone();
+        let shown = foreign.path.display().to_string();
+        self.interchange = Some(crate::interchange::Job::spawn(format!("Saving {shown}"), move || {
+            Outcome::PremiereSaved(crate::interchange::save_premiere(&project, &foreign.path, foreign.index))
+        }));
+        self.notify(format!("Saving back to {shown}…"));
+        Ok(())
+    }
+
+    /// Takes in a finished interchange job.
+    pub fn take_interchange(&mut self) {
+        let Some(outcome) = self.interchange.as_ref().and_then(|j| j.take()) else { return };
+        self.interchange = None;
+        match outcome {
+            Outcome::Inspected(Ok(found)) => {
+                self.notify(format!(
+                    "{}: {} {}",
+                    found.path.display(),
+                    found.sequences.len(),
+                    if found.kind == crate::interchange::Kind::Premiere { "sequences" } else { "timelines" }
+                ));
+                self.dialog = Some(Dialog::ForeignPick(Box::new(found), 0));
+            }
+            Outcome::Opened(Ok(opened)) => {
+                let mut d =
+                    crate::document::Document::migrated(opened.project, &opened.foreign.path, opened.notes.clone());
+                let name = opened.foreign.path.display().to_string();
+                let kind = opened.foreign.kind;
+                d.foreign = Some(opened.foreign);
+                self.replace_document(d);
+                self.notify(format!("Opened {name} ({}, read only: save to keep it as a Splice project)", kind.name()));
+                if !opened.notes.is_empty() {
+                    self.dialog =
+                        Some(Dialog::Notes(format!("What did not carry over from {}", kind.name()), opened.notes));
+                }
+            }
+            Outcome::PremiereSaved(Ok(path)) => self.notify(format!(
+                "Saved back to {} (the project as it was is kept as {})",
+                path.display(),
+                crate::interchange::premiere_backup(&path).display()
+            )),
+            Outcome::Turnover(Ok(report)) => {
+                self.notify(format!("Wrote {}", report.aaf.display()));
+                self.dialog = Some(Dialog::TurnoverDone(report.text));
+            }
+            Outcome::Inspected(Err(e)) | Outcome::Opened(Err(e)) | Outcome::PremiereSaved(Err(e)) => {
+                self.notify_error(e)
+            }
+            Outcome::Turnover(Err(e)) => {
+                self.notify_error(format!("AAF turnover: {e}"));
+                self.dialog = Some(Dialog::TurnoverDone(format!("The turnover was not written.\n\n{e}")));
+            }
+        }
+    }
+
+    /// Draws the delivery and interchange dialogs (from [`SpliceApp::show_dialog`]).
+    pub fn delivery_dialog(&mut self, ctx: &egui::Context, dialog: Dialog, keep: &mut bool) -> Dialog {
+        match dialog {
+            Dialog::ForeignPick(found, mut chosen) => {
+                egui::Modal::new(Id::unique("foreign-pick")).show(ctx, |ui| {
+                    ui.set_width(560.0);
+                    let what = if found.kind == crate::interchange::Kind::Premiere { "sequence" } else { "timeline" };
+                    ui.heading(format!("Open from {}", found.kind.name()));
+                    ui.label(found.path.display().to_string());
+                    ui.label(format!("Choose the {what} to open (the file is only read):"));
+                    egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                        for (i, name) in found.sequences.iter().enumerate() {
+                            ui.radio_value(&mut chosen, i, name);
+                        }
+                        if found.sequences.is_empty() {
+                            ui.label(RichText::new(format!("No {what} names found; the first will open.")).small());
+                        }
+                    });
+                    if !found.warnings.is_empty() {
+                        ui.collapsing(format!("{} things will not carry over", found.warnings.len()), |ui| {
+                            egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                                for w in &found.warnings {
+                                    ui.label(RichText::new(w).small());
+                                }
+                            });
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Open").clicked() {
+                            let then = crate::dialogs::Then::OpenForeign(found.path.clone(), chosen as i64);
+                            if self.doc.dirty() {
+                                self.dialog = Some(Dialog::Unsaved(then));
+                            } else {
+                                self.continue_with(then);
+                            }
+                            *keep = false;
+                        }
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            *keep = false;
+                        }
+                    });
+                });
+                Dialog::ForeignPick(found, chosen)
+            }
+            Dialog::Notes(title, lines) => {
+                egui::Modal::new(Id::unique("notes")).show(ctx, |ui| {
+                    ui.set_width(620.0);
+                    ui.heading(&title);
+                    egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                        for l in &lines {
+                            ui.label(RichText::new(l).small());
+                        }
+                    });
+                    if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        *keep = false;
+                    }
+                });
+                Dialog::Notes(title, lines)
+            }
+            Dialog::Export(mut s, mut error) => {
+                egui::Modal::new(Id::unique("export")).show(ctx, |ui| {
+                    ui.set_width(620.0);
+                    ui.heading("Export");
+                    egui::Grid::new("export-grid").num_columns(2).show(ui, |ui| {
+                        ui.label("Format");
+                        let label = PRESETS.iter().find(|(p, _)| *p == s.preset).map_or(s.preset.as_str(), |(_, l)| l);
+                        egui::ComboBox::from_id_salt("export-preset").selected_text(label).width(320.0).show_ui(
+                            ui,
+                            |ui| {
+                                for (p, l) in PRESETS {
+                                    if ui.selectable_label(s.preset == *p, *l).clicked() {
+                                        s.preset = (*p).to_string();
+                                        s.with_extension();
+                                    }
+                                }
+                            },
+                        );
+                        ui.end_row();
+                        ui.label("");
+                        if let Some(note) = crate::export::hardware_note(&s.preset) {
+                            ui.label(RichText::new(note).small().color(theme::WARN));
+                        } else {
+                            ui.label("");
+                        }
+                        ui.end_row();
+                        ui.label("File");
+                        let mut text = s.path.display().to_string();
+                        if ui.add(egui::TextEdit::singleline(&mut text).desired_width(440.0)).changed() {
+                            s.path = PathBuf::from(text);
+                        }
+                        ui.end_row();
+                        ui.label("Range");
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut s.span, Span::Whole, "Whole sequence");
+                            ui.radio_value(&mut s.span, Span::InOut, "In to Out");
+                            ui.radio_value(&mut s.span, Span::Selection, "Selected clips");
+                        });
+                        ui.end_row();
+                        let p = self.doc.project();
+                        let (mut w, mut h) = s.size.unwrap_or((p.width, p.height));
+                        let mut own_size = s.size.is_some();
+                        ui.label("Size");
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut own_size, "Other than the sequence's");
+                            ui.add_enabled(own_size, egui::DragValue::new(&mut w).range(16..=8192));
+                            ui.label("×");
+                            ui.add_enabled(own_size, egui::DragValue::new(&mut h).range(16..=8192));
+                        });
+                        s.size = own_size.then_some((w & !1, h & !1));
+                        ui.end_row();
+                        ui.label("Frame rate");
+                        let shown = s.rate.map_or_else(
+                            || format!("{:.3} (the sequence's)", p.frame_rate.as_f64()),
+                            |r| format!("{:.3}", r.as_f64()),
+                        );
+                        egui::ComboBox::from_id_salt("export-rate").selected_text(shown).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut s.rate, None, "The sequence's");
+                            for (name, n, d) in crate::dialogs::RATES {
+                                if let Some(r) = splice_model::FrameRate::new(*n, *d) {
+                                    ui.selectable_value(&mut s.rate, Some(r), *name);
+                                }
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Colour");
+                        egui::ComboBox::from_id_salt("export-colour")
+                            .selected_text(Colour::ALL.iter().find(|(c, _)| *c == s.colour).map_or("", |(_, l)| l))
+                            .show_ui(ui, |ui| {
+                                for (c, l) in Colour::ALL {
+                                    ui.selectable_value(&mut s.colour, c, l);
+                                }
+                            });
+                        ui.end_row();
+                        ui.label("Sound");
+                        egui::ComboBox::from_id_salt("export-mixdown")
+                            .selected_text(Mixdown::ALL.iter().find(|(m, _)| *m == s.mixdown).map_or("", |(_, l)| l))
+                            .show_ui(ui, |ui| {
+                                for (m, l) in Mixdown::ALL {
+                                    ui.selectable_value(&mut s.mixdown, m, l);
+                                }
+                            });
+                        ui.end_row();
+                        ui.label("Loudness");
+                        ui.horizontal(|ui| {
+                            let mut on = s.loudness.is_some();
+                            let mut v = s.loudness.unwrap_or(-23.0);
+                            ui.checkbox(&mut on, "Normalize to");
+                            ui.add_enabled(
+                                on,
+                                egui::DragValue::new(&mut v).range(-36.0..=-8.0).speed(0.1).suffix(" LUFS"),
+                            );
+                            s.loudness = on.then_some(v);
+                            let mut cap = s.ceiling.is_some();
+                            let mut c = s.ceiling.unwrap_or(-1.0);
+                            ui.checkbox(&mut cap, "True-peak ceiling");
+                            ui.add_enabled(
+                                cap,
+                                egui::DragValue::new(&mut c).range(-24.0..=0.0).speed(0.1).suffix(" dBTP"),
+                            );
+                            s.ceiling = cap.then_some(c);
+                        });
+                        ui.end_row();
+                    });
+                    if let Some(e) = &error {
+                        ui.colored_label(theme::WARN, e);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Export").clicked() {
+                            match self.start_export((*s).clone()) {
+                                Ok(()) => *keep = false,
+                                Err(e) => error = Some(e),
+                            }
+                        }
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            *keep = false;
+                        }
+                    });
+                });
+                if !*keep && matches!(self.dialog, Some(Dialog::ExportRunning)) {
+                    // The export started: its progress dialog replaces this one.
+                }
+                Dialog::Export(s, error)
+            }
+            Dialog::ExportRunning => {
+                egui::Modal::new(Id::unique("export-running")).show(ctx, |ui| {
+                    ui.set_width(480.0);
+                    match &self.export {
+                        Some(job) => {
+                            let (done, total) = job.progress();
+                            ui.heading("Exporting");
+                            ui.label(job.settings.path.display().to_string());
+                            ui.label(job.stage());
+                            let f = if total > 0 { done as f32 / total as f32 } else { 0.0 };
+                            ui.add(egui::ProgressBar::new(f).text(format!("{done} of {total} frames")));
+                            let cancel = ui.add_enabled(!job.cancelled(), egui::Button::new("Cancel"));
+                            if cancel.clicked() {
+                                job.cancel();
+                            }
+                        }
+                        None => *keep = false,
+                    }
+                });
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                Dialog::ExportRunning
+            }
+            Dialog::ExportDone(summary, warnings, ok) => {
+                egui::Modal::new(Id::unique("export-done")).show(ctx, |ui| {
+                    ui.set_width(560.0);
+                    ui.heading(if ok { "Export finished" } else { "Export did not finish" });
+                    ui.label(&summary);
+                    if !warnings.is_empty() {
+                        ui.label(RichText::new(format!("{} warnings:", warnings.len())).color(theme::WARN));
+                        egui::ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
+                            for w in &warnings {
+                                ui.label(RichText::new(w).small());
+                            }
+                        });
+                    }
+                    if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        *keep = false;
+                    }
+                });
+                Dialog::ExportDone(summary, warnings, ok)
+            }
+            Dialog::Aaf(mut s, mut error) => {
+                egui::Modal::new(Id::unique("aaf")).show(ctx, |ui| {
+                    ui.set_width(600.0);
+                    ui.heading("AAF turnover for sound");
+                    egui::Grid::new("aaf-grid").num_columns(2).show(ui, |ui| {
+                        ui.label("AAF file");
+                        let mut text = s.path.display().to_string();
+                        if ui.add(egui::TextEdit::singleline(&mut text).desired_width(420.0)).changed() {
+                            s.path = PathBuf::from(text);
+                        }
+                        ui.end_row();
+                        ui.label("Media");
+                        ui.vertical(|ui| {
+                            ui.radio_value(&mut s.consolidate, false, "Linked: point at the original files");
+                            ui.radio_value(&mut s.consolidate, true, "Consolidated: mono Broadcast WAVs with handles");
+                        });
+                        ui.end_row();
+                        ui.label("Handles");
+                        ui.add_enabled(
+                            s.consolidate,
+                            egui::DragValue::new(&mut s.handle_frames).range(0..=3600).suffix(" frames"),
+                        );
+                        ui.end_row();
+                        ui.label("Media folder");
+                        ui.add_enabled(s.consolidate, egui::TextEdit::singleline(&mut s.media_folder));
+                        ui.end_row();
+                        ui.label("Fades");
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut s.fades, Fades::Transition, "As transitions");
+                            ui.radio_value(&mut s.fades, Fades::Gain, "In the clip gain");
+                        });
+                        ui.end_row();
+                        ui.label("Sample rate");
+                        ui.horizontal(|ui| {
+                            ui.radio_value(&mut s.sample_rate, 48_000, "48 kHz");
+                            ui.radio_value(&mut s.sample_rate, 96_000, "96 kHz");
+                        });
+                        ui.end_row();
+                    });
+                    ui.label(RichText::new(splice_aaf::turnover::TESTED_IN).small().color(theme::MUTED));
+                    if let Some(e) = &error {
+                        ui.colored_label(theme::WARN, e);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Write AAF").clicked() {
+                            match self.start_turnover((*s).clone()) {
+                                Ok(()) => *keep = false,
+                                Err(e) => error = Some(e),
+                            }
+                        }
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            *keep = false;
+                        }
+                    });
+                });
+                Dialog::Aaf(s, error)
+            }
+            Dialog::TurnoverDone(text) => {
+                egui::Modal::new(Id::unique("turnover-done")).show(ctx, |ui| {
+                    ui.set_width(640.0);
+                    ui.heading("AAF turnover");
+                    egui::ScrollArea::vertical().max_height(380.0).show(ui, |ui| {
+                        ui.label(RichText::new(&text).monospace().small());
+                    });
+                    if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        *keep = false;
+                    }
+                });
+                Dialog::TurnoverDone(text)
+            }
+            Dialog::ConfirmPremiereSave(path) => {
+                egui::Modal::new(Id::unique("premiere-save")).show(ctx, |ui| {
+                    ui.set_width(520.0);
+                    ui.heading("Save back to Premiere?");
+                    ui.label(format!("This replaces {} with the project as it is now.", path.display()));
+                    ui.label(format!(
+                        "The first time, the file as it was is kept as {}.",
+                        crate::interchange::premiere_backup(&path).display()
+                    ));
+                    ui.horizontal(|ui| {
+                        if ui.button("Save back").clicked() {
+                            self.pending.push(Command::SavePremiereNow);
+                            *keep = false;
+                        }
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            *keep = false;
+                        }
+                    });
+                });
+                Dialog::ConfirmPremiereSave(path)
+            }
+            other => other,
+        }
+    }
+}

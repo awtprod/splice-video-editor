@@ -186,6 +186,8 @@ pub struct SpliceApp {
     pub mix_preview: Option<(u16, splice_model::edit::project_ops::MixPatch, splice_model::ValidProject)>,
     /// The playhead time the sound last heard while paused (a change scrubs).
     scrubbed: Option<Time>,
+    /// Sound output devices (listed when the preferences are first opened).
+    pub audio_devices: Option<Vec<(String, String)>>,
     /// The export running in the background, if any.
     pub export: Option<crate::export::ExportJob>,
     /// A turnover or project conversion running in the background, if any.
@@ -304,6 +306,7 @@ impl SpliceApp {
             strips: crate::strips::Strips::default(),
             mix_preview: None,
             scrubbed: None,
+            audio_devices: None,
             export: None,
             interchange: None,
             source,
@@ -449,7 +452,7 @@ impl SpliceApp {
             video,
             duration,
             rate,
-            color_override(item.color_matrix.as_deref()),
+            color_override(crate::monitor::media_matrix(item)),
             at,
         );
         self.source.shift = shift;
@@ -466,7 +469,11 @@ impl SpliceApp {
             self.take_probes(None);
             self.take_background();
             self.take_writes();
-            let idle = self.prober.pending() == 0 && self.background.pending == 0 && self.writer.pending == 0;
+            self.take_interchange();
+            let idle = self.prober.pending() == 0
+                && self.background.pending == 0
+                && self.writer.pending == 0
+                && self.interchange.is_none();
             if idle || Instant::now() > deadline {
                 return;
             }
@@ -703,6 +710,23 @@ impl SpliceApp {
         self.scrubbed = Some(t);
     }
 
+    /// A track fader or pan is being dragged: the sound plays the project with `patch` applied
+    /// to track `n` until the drag ends (when it becomes one edit).
+    pub fn preview_mix(&mut self, n: u16, patch: splice_model::edit::project_ops::MixPatch) {
+        let mut merged = self.mix_preview.as_ref().filter(|(t, _, _)| *t == n).map(|(_, p, _)| *p).unwrap_or_default();
+        if patch.gain.is_some() {
+            merged.gain = patch.gain;
+        }
+        if patch.pan.is_some() {
+            merged.pan = patch.pan;
+        }
+        let ctx =
+            splice_model::edit::ops::Ctx { time: self.doc.editor.time, selected: None, linking: true, block: None };
+        if let Ok(Some(next)) = splice_model::edit::project_ops::set_track_mix(self.doc.project(), n, merged, ctx) {
+            self.mix_preview = Some((n, merged, next));
+        }
+    }
+
     /// A playhead moved while paused plays a short grain of the sound there (scrubbing).
     fn scrub_sound(&mut self) {
         if self.transport.rate != 0.0 {
@@ -759,8 +783,9 @@ impl SpliceApp {
                 Ok(info) => {
                     let id = match r.media {
                         Some(id) => {
-                            let tag = info.matrix;
-                            if self.doc.apply_colour_rule(&id, tag) {
+                            if let Some(colour) = info.colour
+                                && self.doc.apply_colour_rule(&id, colour)
+                            {
                                 self.program.rendered = None;
                             }
                             id
@@ -969,12 +994,16 @@ impl SpliceApp {
                     self.open_export_dialog();
                     ui.close();
                 }
-                if ui.add_enabled(self.interchange.is_none(), egui::Button::new("AAF turnover for sound…")).clicked() {
+                if ui.add_enabled(self.interchange.is_none(), egui::Button::new("AAF turnover for sound…")).clicked()
+                {
                     self.open_aaf_dialog();
                     ui.close();
                 }
                 ui.separator();
                 if ui.button("Preferences…").clicked() {
+                    if self.audio_devices.is_none() {
+                        self.audio_devices = Some(crate::sound::devices());
+                    }
                     self.dialog = Some(Dialog::Preferences(Box::new(self.prefs.clone())));
                     ui.close();
                 }

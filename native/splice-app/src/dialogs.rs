@@ -25,6 +25,8 @@ pub enum Then {
     NewProject,
     /// Recover the offered recovery file at this index.
     Recover(usize),
+    /// Open sequence or timeline `index` of a Premiere or Resolve project.
+    OpenForeign(PathBuf, i64),
 }
 
 /// What a file browser is choosing.
@@ -36,6 +38,10 @@ pub enum Purpose {
     ImportFolder,
     RelinkFolder,
     Relink(MediaId),
+    /// A Premiere project (`.prproj`).
+    OpenPremiere,
+    /// A Resolve project (`.drp`) or a library's `Project.db`.
+    OpenResolve,
 }
 
 impl Purpose {
@@ -47,6 +53,8 @@ impl Purpose {
             Purpose::ImportFolder => "Import a folder",
             Purpose::RelinkFolder => "Relink offline media from a folder",
             Purpose::Relink(_) => "Relink media",
+            Purpose::OpenPremiere => "Open a Premiere project",
+            Purpose::OpenResolve => "Open a Resolve project or library",
         }
     }
     fn folders_only(&self) -> bool {
@@ -59,6 +67,11 @@ impl Purpose {
             }
             Purpose::Import | Purpose::Relink(_) => crate::probe::is_media_file(path),
             Purpose::ImportFolder | Purpose::RelinkFolder => false,
+            Purpose::OpenPremiere => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("prproj")),
+            Purpose::OpenResolve => {
+                path.extension().is_some_and(|e| e.eq_ignore_ascii_case("drp"))
+                    || path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("project.db"))
+            }
         }
     }
 }
@@ -155,6 +168,22 @@ pub enum Dialog {
     Keymap(String, Option<String>),
     About,
     File(Box<FileBrowser>),
+    /// A Premiere or Resolve project inspected: choose the sequence or timeline to open.
+    ForeignPick(Box<crate::interchange::Inspected>, usize),
+    /// A list to read (title, lines): what did not carry over, an export's warnings.
+    Notes(String, Vec<String>),
+    /// The export settings (and why the last start was refused).
+    Export(Box<crate::export::ExportSettings>, Option<String>),
+    /// An export running: progress and Cancel.
+    ExportRunning,
+    /// An export finished (summary, warnings, whether it succeeded).
+    ExportDone(String, Vec<String>, bool),
+    /// The AAF turnover settings (and why the last start was refused).
+    Aaf(Box<crate::interchange::AafSettings>, Option<String>),
+    /// A turnover finished: its report text.
+    TurnoverDone(String),
+    /// Save back into this Premiere project?
+    ConfirmPremiereSave(PathBuf),
 }
 
 /// The frame rates offered for new projects.
@@ -229,6 +258,7 @@ impl SpliceApp {
             Then::Open(p) => self.pending.push(Command::Open(p)),
             Then::OpenDialog => self.open_file_dialog(Purpose::Open),
             Then::Recover(i) => self.pending.push(Command::Recover(i)),
+            Then::OpenForeign(p, i) => self.pending.push(Command::OpenForeign(p, i)),
             Then::NewProject => {
                 let p = self.doc.project();
                 let rate = RATES.iter().position(|(_, n, d)| FrameRate::new(*n, *d) == Some(p.frame_rate)).unwrap_or(0);
@@ -302,6 +332,13 @@ impl SpliceApp {
                 };
                 self.pending.push(Command::Relink(id.clone(), p));
             }
+            Purpose::OpenPremiere | Purpose::OpenResolve => {
+                let Some(p) = chosen.into_iter().find(|p| p.is_file()) else {
+                    b.error = Some("Choose a project file.".into());
+                    return false;
+                };
+                self.inspect_foreign(p);
+            }
         }
         true
     }
@@ -311,6 +348,14 @@ impl SpliceApp {
         let Some(dialog) = self.dialog.take() else { return };
         let mut keep = true;
         let dialog = match dialog {
+            d @ (Dialog::ForeignPick(..)
+            | Dialog::Notes(..)
+            | Dialog::Export(..)
+            | Dialog::ExportRunning
+            | Dialog::ExportDone(..)
+            | Dialog::Aaf(..)
+            | Dialog::TurnoverDone(..)
+            | Dialog::ConfirmPremiereSave(..)) => self.delivery_dialog(ctx, d, &mut keep),
             Dialog::Saving(path) => {
                 egui::Modal::new(Id::unique("saving")).show(ctx, |ui| {
                     ui.horizontal(|ui| {
@@ -455,6 +500,7 @@ impl SpliceApp {
                             Purpose::RelinkFolder => "Search this folder",
                             Purpose::Relink(_) => "Relink",
                             Purpose::Import => "Import",
+                            Purpose::OpenPremiere | Purpose::OpenResolve => "Read",
                         };
                         if ui.button(ok).clicked() {
                             confirm = true;
@@ -558,7 +604,19 @@ impl SpliceApp {
                         ui.add(egui::DragValue::new(&mut p.cache_mib).range(128..=16384).suffix(" MiB"));
                         ui.end_row();
                         ui.label("Sound");
-                        ui.checkbox(&mut p.audio, "Play through the default output device");
+                        ui.checkbox(&mut p.audio, "Play the program's sound");
+                        ui.end_row();
+                        ui.label("Output device");
+                        let shown = p.audio_device.clone().unwrap_or_else(|| "Default".into());
+                        egui::ComboBox::from_id_salt("audio-device").selected_text(shown).width(320.0).show_ui(
+                            ui,
+                            |ui| {
+                                ui.selectable_value(&mut p.audio_device, None, "Default");
+                                for (name, desc) in self.audio_devices.clone().unwrap_or_default() {
+                                    ui.selectable_value(&mut p.audio_device, Some(name), desc);
+                                }
+                            },
+                        );
                         ui.end_row();
                         ui.label("Timeline");
                         ui.vertical(|ui| {
@@ -578,6 +636,8 @@ impl SpliceApp {
                             let recent = std::mem::take(&mut self.prefs.recent);
                             self.prefs = Prefs { recent, ..(*p).clone() };
                             self.source.audio_enabled = self.prefs.audio;
+                            self.program.audio.set_enabled(self.prefs.audio);
+                            self.program.audio.set_device(self.prefs.audio_device.clone());
                             self.save_prefs();
                             keep = false;
                         }

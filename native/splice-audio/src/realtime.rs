@@ -717,7 +717,18 @@ impl Engine {
                 .map_err(Error::Io)?
         };
         device.start(callback)?;
-        Ok(Engine { shared, tx, feeder: Some(feeder), device, stats, error, rate, layout, device_channels, track_order })
+        Ok(Engine {
+            shared,
+            tx,
+            feeder: Some(feeder),
+            device,
+            stats,
+            error,
+            rate,
+            layout,
+            device_channels,
+            track_order,
+        })
     }
 
     pub fn rate(&self) -> u32 {

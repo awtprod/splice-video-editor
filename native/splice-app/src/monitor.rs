@@ -216,6 +216,14 @@ impl MonitorView {
         Ok(())
     }
 
+    /// Encodes the target for display after something else drew into it (the render engine),
+    /// counting the picture and the time since `started`.
+    pub fn present(&mut self, ctx: &GpuContext, started: Instant) {
+        self.encode(ctx);
+        self.presented += 1;
+        self.last_ms = started.elapsed().as_secs_f64() * 1e3;
+    }
+
     /// Black.
     pub fn clear(&mut self, ctx: &GpuContext) {
         let Some(target) = &self.target else { return };
@@ -308,6 +316,15 @@ impl MonitorView {
 }
 
 /// The colour override for a media item's `colorMatrix`.
+/// The matrix a media item asks for: the forced reading (`colorMatrixOverride`, which the colour
+/// rule writes for 240M/FCC-tagged sources) before `colorMatrix`.
+pub fn media_matrix(m: &splice_model::schema::Media) -> Option<&str> {
+    m.extra
+        .get(splice_engine::reference::MATRIX_OVERRIDE_FIELD)
+        .and_then(serde_json::Value::as_str)
+        .or(m.color_matrix.as_deref())
+}
+
 pub fn color_override(matrix: Option<&str>) -> ColorOverride {
     ColorOverride {
         matrix: match matrix {

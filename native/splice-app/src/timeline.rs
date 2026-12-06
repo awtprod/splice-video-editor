@@ -551,9 +551,15 @@ impl SpliceApp {
                                 theme::WARN,
                                 Stroke::NONE,
                             ));
-                            lp.text(mark.center() + vec2(0.0, 1.5), Align2::CENTER_CENTER, "!", small.clone(), theme::BG);
+                            lp.text(
+                                mark.center() + vec2(0.0, 1.5),
+                                Align2::CENTER_CENTER,
+                                "!",
+                                small.clone(),
+                                theme::BG,
+                            );
                             let text = notes.join("\n");
-                            ui.interact(mark, egui::Id::new(("clip-notice", c.id.as_str())), Sense::hover())
+                            ui.interact(mark, egui::Id::unique(("clip-notice", c.id.as_str())), Sense::hover())
                                 .on_hover_text(text);
                         }
                     }
@@ -710,6 +716,22 @@ impl SpliceApp {
             FontId::monospace(12.0),
             theme::ACCENT,
         );
+        // The master meter: one bar per output channel at the header's right.
+        let master = self.levels.master.clone();
+        let n = master.len().max(2);
+        for (i, v) in (0..n).map(|i| (i, master.get(i).copied().unwrap_or(0.0))) {
+            let bar = Rect::from_min_size(
+                rect.min + vec2(HEADER_W - 8.0 - 5.0 * (n - i) as f32, 3.0),
+                vec2(4.0, RULER_H - 6.0),
+            );
+            draw_meter(&painter, bar, v);
+        }
+        let master_rect =
+            Rect::from_min_size(rect.min + vec2(HEADER_W - 8.0 - 5.0 * n as f32, 0.0), vec2(5.0 * n as f32, RULER_H));
+        let peak = master.iter().fold(0f32, |m, v| m.max(*v));
+        ui.interact(master_rect, egui::Id::unique("master-meter"), Sense::hover())
+            .on_hover_text(format!("Master: {}", meter_text(peak)))
+            .widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, "Master meter"));
         for (r, lane) in rows.iter().enumerate() {
             let h = self.timeline.height(*lane);
             let head = Rect::from_min_size(pos2(0.0, tops[r]), vec2(HEADER_W, h)).translate(o);
@@ -778,6 +800,57 @@ impl SpliceApp {
                 !hidden,
                 Command::TrackHide(lane, !hidden),
             ));
+        }
+        // This track's level (what is heard of it), at the header's right edge.
+        let key = if lane.is_audio() { -i32::from(lane.index()) } else { i32::from(lane.index()) };
+        let level = self.levels.tracks.get(&key).copied().unwrap_or(0.0);
+        let bar =
+            Rect::from_min_max(pos2(head.max.x - 7.0, head.min.y + 3.0), pos2(head.max.x - 3.0, head.max.y - 3.0));
+        if bar.intersects(visible) {
+            draw_meter(&painter, bar, level);
+            ui.interact(bar.intersect(visible), egui::Id::unique(("track-meter", lane)), Sense::hover())
+                .on_hover_text(format!("{name}: {}", meter_text(level)));
+        }
+        // Fader and pan of a sound track (a drag is heard at once and is one undo step).
+        if lane.is_audio() && head.height() >= 38.0 {
+            let n = lane.index();
+            let preview = self.mix_preview.as_ref().filter(|(t, _, _)| *t == n).map(|(_, patch, _)| *patch);
+            let mut gain = preview.and_then(|p| p.gain).unwrap_or(mix.gain.unwrap_or(100.0));
+            let mut pan = preview.and_then(|p| p.pan).unwrap_or(mix.pan.unwrap_or(0.0));
+            let gr = Rect::from_min_size(pos2(head.min.x + 36.0, head.min.y + 22.0), vec2(56.0, 16.0));
+            let pr = Rect::from_min_size(pos2(head.min.x + 96.0, head.min.y + 22.0), vec2(44.0, 16.0));
+            if gr.max.y <= visible.max.y && gr.min.y >= visible.min.y {
+                let g = ui
+                    .put(gr, egui::DragValue::new(&mut gain).range(0.0..=200.0).speed(0.5).max_decimals(0).suffix("%"))
+                    .on_hover_text(format!("{name} volume (100% is unity)"));
+                let p = ui
+                    .put(
+                        pr,
+                        egui::DragValue::new(&mut pan)
+                            .range(-100.0..=100.0)
+                            .speed(0.5)
+                            .max_decimals(0)
+                            .custom_formatter(|v, _| match v {
+                                v if v < -0.5 => format!("L{:.0}", -v),
+                                v if v > 0.5 => format!("R{v:.0}"),
+                                _ => "C".into(),
+                            }),
+                    )
+                    .on_hover_text(format!("{name} pan"));
+                use splice_model::edit::project_ops::MixPatch;
+                if g.changed() {
+                    self.preview_mix(n, MixPatch { gain: Some(gain), ..Default::default() });
+                }
+                if p.changed() {
+                    self.preview_mix(n, MixPatch { pan: Some(pan), ..Default::default() });
+                }
+                if g.drag_stopped() || (g.changed() && !g.dragged()) {
+                    self.pending.push(Command::TrackGain(n, gain));
+                }
+                if p.drag_stopped() || (p.changed() && !p.dragged()) {
+                    self.pending.push(Command::TrackPan(n, pan));
+                }
+            }
         }
         let mut x = head.min.x + 36.0;
         let y = head.min.y + 4.0;
@@ -1273,6 +1346,30 @@ fn draw_filmstrip(
     }
 }
 
+/// A level meter bar (bottom up): green to -18 dBFS, yellow to -6, red above.
+fn draw_meter(p: &egui::Painter, bar: Rect, level: f32) {
+    p.rect_filled(bar, 1.0, Color32::from_black_alpha(120));
+    let db = if level > 0.0 { 20.0 * level.log10() } else { -120.0 };
+    let f = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+    if f <= 0.0 {
+        return;
+    }
+    let lit = Rect::from_min_max(pos2(bar.min.x, bar.max.y - bar.height() * f), bar.max);
+    let color = if db > -6.0 {
+        Color32::from_rgb(0xe0, 0x50, 0x40)
+    } else if db > -18.0 {
+        Color32::from_rgb(0xe0, 0xc0, 0x40)
+    } else {
+        Color32::from_rgb(0x50, 0xc0, 0x60)
+    };
+    p.rect_filled(lit, 1.0, color);
+}
+
+/// A level in words for hover text.
+fn meter_text(level: f32) -> String {
+    if level <= 0.0 { "silent".into() } else { format!("peak {:.1} dBFS", 20.0 * level.log10()) }
+}
+
 /// What the render engine's frame plan says it cannot draw as asked, per clip: each clip's
 /// first frame is planned (one plan covers every clip at that frame).
 pub fn clip_notices(p: &splice_model::ValidProject) -> std::collections::HashMap<ClipId, Vec<String>> {
@@ -1293,7 +1390,10 @@ pub fn clip_notices(p: &splice_model::ValidProject) -> std::collections::HashMap
         let Ok(plan) = splice_engine::plan_frame(p, frame, splice_engine::Strictness::Monitor) else { continue };
         for n in plan.notices {
             if let Some(id) = n.clip.clone() {
-                let text = n.to_string();
+                let text = match &n.kind {
+                    splice_engine::NoticeKind::NotRenderedYet(what) => format!("{what}: not rendered yet"),
+                    splice_engine::NoticeKind::Warning(what) => what.clone(),
+                };
                 let list = out.entry(id).or_default();
                 if !list.contains(&text) {
                     list.push(text);

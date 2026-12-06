@@ -34,7 +34,9 @@ pub type DeviceOpener = Box<dyn Fn(Option<&str>) -> Result<Box<dyn Device>, Stri
 
 /// The default opener: the named (or default) device through `cpal`.
 pub fn cpal_opener() -> DeviceOpener {
-    Box::new(|name| CpalDevice::open(name, None, None).map(|d| Box::new(d) as Box<dyn Device>).map_err(|e| e.to_string()))
+    Box::new(|name| {
+        CpalDevice::open(name, None, None).map(|d| Box::new(d) as Box<dyn Device>).map_err(|e| e.to_string())
+    })
 }
 
 /// An opener for a paced null device (tests, machines without sound).
@@ -132,6 +134,15 @@ impl MixAudio {
         (t.as_secs_f64() * rate as f64).round() as i64
     }
 
+    /// Where relative media paths are found from.
+    fn set_base(&self, base: Option<&std::path::Path>) {
+        if let Ok(mut b) = self.base.write()
+            && b.as_deref() != base
+        {
+            *b = base.map(std::path::Path::to_path_buf);
+        }
+    }
+
     /// Starts the engine for `project`, or hands it a plan of `project` if that changed.
     fn ensure(&mut self, project: &ValidProject) -> bool {
         if self.error.is_some() && self.planned.as_ref().is_some_and(|p| ValidProject::ptr_eq(p, project)) {
@@ -166,7 +177,12 @@ impl MixAudio {
                 Box::new(NullDevice::new(48_000, 2, 512))
             }
         };
-        match Engine::start(plan, self.provider.clone(), device, EngineOptions { layout: Layout::Stereo, ring_blocks: 16 }) {
+        match Engine::start(
+            plan,
+            self.provider.clone(),
+            device,
+            EngineOptions { layout: Layout::Stereo, ring_blocks: 16 },
+        ) {
             Ok(e) => {
                 self.engine = Some(e);
                 true
@@ -257,6 +273,7 @@ impl AudioMonitor for MixAudio {
 
     fn play(&mut self, req: &RenderRequest<'_>) {
         let rate = req.playing.unwrap_or(0.0);
+        self.set_base(req.base);
         if !self.enabled || rate == 0.0 || !self.ensure(req.project) {
             return;
         }
@@ -279,6 +296,7 @@ impl AudioMonitor for MixAudio {
     }
 
     fn seek(&mut self, req: &RenderRequest<'_>) {
+        self.set_base(req.base);
         if !self.enabled || self.playing.is_some() || !self.ensure(req.project) {
             return;
         }
