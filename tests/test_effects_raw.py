@@ -16,6 +16,7 @@ import media_proxy  # noqa: E402
 import render_movie  # noqa: E402
 import effects_engine as E  # noqa: E402
 from tests import raw_fixtures  # noqa: E402
+from tests import raw_under_test  # noqa: F401,E402  SPLICE_RAW_DECODER and SPLICE_RENDERER switches
 from tests.test_camera_raw import _IsolatedDataDirMixin, _extract_rgb_frame  # noqa: E402
 
 W, H, FPS = 256, 96, 24

@@ -16,6 +16,8 @@ pub mod canvas;
 pub mod colour;
 pub mod composite;
 mod convert;
+/// Camera RAW develop on the GPU (Bayer plane → 16-bit R'G'B').
+pub mod debayer;
 /// Zero-copy DMA-BUF import (Linux, Vulkan). Behind the off-by-default `zero-copy` feature:
 /// see the module documentation for what is not sound yet.
 #[cfg(all(target_os = "linux", feature = "zero-copy"))]
@@ -33,6 +35,7 @@ pub use composite::{
     Affine, Blend, BlendSpace, ComposeSettings, Compositor, EdgeMask, Layer, OutputMode, Rect, SignalCurve,
 };
 pub use convert::{ConvertSettings, ConvertTimings, Converter, Linearize, MAX_PIXELS, Output, read_texture};
+pub use debayer::{Debayer, DebayerTimings};
 pub use gpu::{AdapterSummary, Gpu, GpuOptions};
 pub use present::{PresentStats, Presenter};
 pub use scopes::{ScopeData, ScopeSettings, Scopes};
