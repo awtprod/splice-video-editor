@@ -151,6 +151,21 @@ fn parse_time(text: &str, seq: &Project) -> Result<Time, Fail> {
     Time::from_secs_f64(s).ok_or_else(|| usage(&format!("bad time {text}")))
 }
 
+/// `START:END` (seconds), `HH:MM:SS:FF-HH:MM:SS:FF` (timecodes), `f:N-f:M` or `f:N:f:M`
+/// (frames): the two ends of a `--range`.
+fn split_range(r: &str) -> Result<(&str, &str), Fail> {
+    if let Some(pair) = r.split_once('-') {
+        return Ok(pair);
+    }
+    if let Some(i) = r.find(":f:") {
+        return Ok((&r[..i], &r[i + 1..]));
+    }
+    if r.matches(':').count() == 1 {
+        return Ok(r.split_once(':').expect("one colon"));
+    }
+    Err(usage(&format!("--range {r}: START:END in seconds, or START-END for timecodes and f:N frames")))
+}
+
 fn sequence_of(args: &Args) -> SequenceId {
     args.get("sequence").map(SequenceId::parse).unwrap_or(SequenceId::Main)
 }
@@ -201,6 +216,44 @@ fn validate(args: &Args) -> Result<ExitCode, Fail> {
     }
     if let Some(r) = refusal {
         println!("export: {r}");
+        return Ok(ExitCode::from(1));
+    }
+    // What `splice export` checks before it renders: the range (an empty sequence, the frame
+    // size, the 12-hour limit), every picture file it would read (present and decodable), and
+    // the footage each clip and transition needs.
+    let refusal = (|| -> Result<(), splice_engine::EngineError> {
+        let (first, stop) = splice_engine::export::export_range(seq, None)?;
+        let root = media_root(args);
+        let resolve = |m: &splice_model::schema::Media| splice_engine::resolve_media(m, root.as_deref());
+        let mut lengths = std::collections::HashMap::new();
+        let mut length = |path: &Path| -> Result<(u64, Time), splice_engine::EngineError> {
+            if let Some(l) = lengths.get(path) {
+                return Ok(*l);
+            }
+            let l = splice_engine::export::probe_length(path)?;
+            lengths.insert(path.to_path_buf(), l);
+            Ok(l)
+        };
+        for clip in seq.clips.iter().filter(|c| c.kind == splice_model::schema::ClipKind::Video) {
+            let Some(m) = clip.media_id.as_deref().and_then(|id| seq.media_by_id(id)) else { continue };
+            let (m, _) = splice_engine::plan::root_media(seq, m)?;
+            if m.native_generator.is_some() || m.nested_project.is_some() || m.multicam.is_some() {
+                continue;
+            }
+            match resolve(m) {
+                Some(path) => {
+                    length(&path)?;
+                }
+                None if m.offline == Some(true) => {
+                    return Err(splice_engine::EngineError::Plan(format!("Relink {} before exporting.", m.name)));
+                }
+                None => return Err(splice_engine::EngineError::Plan("Media file is unavailable".into())),
+            }
+        }
+        splice_engine::export::check_footage_with(seq, first, stop, &resolve, &mut length)
+    })();
+    if let Err(e) = refusal {
+        println!("export: {e}");
         return Ok(ExitCode::from(1));
     }
     Ok(ExitCode::SUCCESS)
@@ -323,13 +376,7 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
     let mut options = ExportOptions::new(codec);
     options.sequence = sequence;
     if let Some(r) = args.get("range") {
-        let (a, b) = r.split_once(':').filter(|_| !r.contains("::")).map_or_else(
-            || {
-                // A timecode range uses "-" between its two labels.
-                r.split_once('-').ok_or_else(|| usage("--range START:END"))
-            },
-            Ok,
-        )?;
+        let (a, b) = split_range(r)?;
         options.range = Some((parse_time(a, seq)?, parse_time(b, seq)?));
     }
     options.bitrate = args.get("bitrate").map(|b| b.parse()).transpose().map_err(|_| usage("--bitrate BPS"))?;
@@ -344,9 +391,24 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
                 .ok_or_else(|| usage(&format!("--container {c}: mov, mp4, mxf or mkv")))?,
         );
     }
+    // Ctrl-C cancels: the export stops before its next frame, removes its partial file and
+    // leaves the destination as it was; a second Ctrl-C exits at once.
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = cancel.clone();
+    let _ = ctrlc::set_handler(move || {
+        if flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            std::process::exit(130);
+        }
+    });
+    options.cancel = Some(cancel);
     let gpu = gpu()?;
     let mut engine = Engine::new(&gpu, engine_options(args)?);
-    let report = splice_engine::export(&mut engine, &gpu, project, Path::new(out), options)?;
+    let report = match splice_engine::export(&mut engine, &gpu, project, Path::new(out), options) {
+        Err(splice_engine::EngineError::Cancelled) => {
+            return Err(Fail(130, "export cancelled; nothing was written".into()));
+        }
+        other => other?,
+    };
     if let Some(file) = args.get("report") {
         std::fs::write(file, serde_json::to_string_pretty(&report).unwrap_or_default())
             .map_err(|e| Fail(2, format!("{file}: {e}")))?;

@@ -30,6 +30,13 @@ import tempfile
 import render_movie
 
 NATIVE = os.environ.get('SPLICE_RENDERER', 'reference') == 'native'
+# The reference export itself, kept before the switch below replaces the module attribute.
+_REFERENCE = render_movie.render_to_file
+# With SPLICE_PARITY=1 every native render is also rendered by the reference, and the two
+# decoded pictures must agree frame for frame (same count, mean difference per frame at most
+# PARITY_CODES 8-bit codes per channel). Tests that only compare two native renders with each
+# other (the reference's window-seam tests) get an independent expectation this way.
+PARITY_CODES = 2.0
 
 _PRORES = {'proxy': 'prores_proxy', 'lt': 'prores_lt', 'standard': 'prores', '422': 'prores', 'hq': 'prores_hq',
            '4444': 'prores_4444', '4444xq': 'prores_4444xq'}
@@ -161,6 +168,30 @@ def native_render(project, output_path, options=None):
     return {'output': str(output_path), 'native': True}
 
 
+def _decoded(path):
+    probe = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height',
+                            '-of', 'csv=p=0', str(path)], capture_output=True, text=True, check=True).stdout.strip()
+    width, height = (int(v) for v in probe.split(',')[:2])
+    raw = subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-i', str(path), '-fps_mode', 'passthrough',
+                          '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'], capture_output=True, check=True).stdout
+    size = width * height * 3
+    return [raw[i:i + size] for i in range(0, len(raw) - size + 1, size)]
+
+
+def _parity(project, output_path, options):
+    """Renders `project` with the reference beside the native output and compares them."""
+    with tempfile.TemporaryDirectory() as tmp:
+        reference = Path(tmp) / ('reference' + Path(output_path).suffix)
+        _REFERENCE(copy.deepcopy(project), reference, options=dict(options or {}))
+        ours, theirs = _decoded(output_path), _decoded(reference)
+    if len(ours) != len(theirs):
+        raise AssertionError(f'parity: {len(ours)} native frames, {len(theirs)} reference frames')
+    for number, (a, b) in enumerate(zip(ours, theirs)):
+        mean = sum(abs(x - y) for x, y in zip(a, b)) / max(1, len(a))
+        if mean > PARITY_CODES:
+            raise AssertionError(f'parity: frame {number} differs from the reference by {mean:.2f} codes on average')
+
+
 def render_to_file(project, output_path, *, options=None, progress=None, cancelled=None, heartbeat=None,
                    work_directory=None, report=None, **kwargs):
     if not NATIVE:
@@ -173,6 +204,8 @@ def render_to_file(project, output_path, *, options=None, progress=None, cancell
     if progress:
         progress(0.0)
     result = native_render(project, output_path, options)
+    if os.environ.get('SPLICE_PARITY') == '1':
+        _parity(project, output_path, options)
     if progress:
         progress(1.0)
     return result

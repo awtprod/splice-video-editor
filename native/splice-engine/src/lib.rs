@@ -18,10 +18,12 @@ pub mod title;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-pub use export::{ExportOptions, ExportReport, export};
+pub use export::{ExportControl, ExportOptions, ExportReport, export};
 pub use plan::{FramePlan, SequenceId, Strictness, plan_frame};
 pub use playback::{PlaybackSession, PlaybackStats};
-pub use render::{Engine, FrameReport, FrameTimings};
+pub use render::{
+    Engine, FrameReport, FrameTimings, MAX_OPEN_SOURCES, MAX_TARGET_SIZES, apply_interpretation, color_interpretation,
+};
 pub use splice_media::{Time, encode};
 pub use splice_model::ClipId;
 pub use splice_render::BlendSpace;
@@ -67,6 +69,9 @@ pub enum EngineError {
     Render(splice_render::Error),
     Encode(splice_media::Error),
     Io(std::io::Error),
+    /// The export was cancelled (a progress callback returned `Stop`, or the cancel flag was
+    /// set); nothing was written at the destination.
+    Cancelled,
 }
 
 impl std::fmt::Display for EngineError {
@@ -78,6 +83,7 @@ impl std::fmt::Display for EngineError {
             EngineError::Render(e) => write!(f, "render: {e}"),
             EngineError::Encode(e) => write!(f, "encode: {e}"),
             EngineError::Io(e) => write!(f, "{e}"),
+            EngineError::Cancelled => f.write_str("The export was cancelled."),
         }
     }
 }

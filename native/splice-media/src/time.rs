@@ -110,17 +110,34 @@ impl Rational {
         Self::checked_reduce(clamp_i64(ticks) as i128, TICKS_PER_SECOND as i128).unwrap_or(Rational::ZERO)
     }
 
-    /// `self + o`, `None` when the exact result does not fit.
-    pub fn checked_add(self, o: Rational) -> Option<Rational> {
-        Self::checked_reduce(
-            self.num as i128 * o.den as i128 + o.num as i128 * self.den as i128,
-            self.den as i128 * o.den as i128,
-        )
+    /// `self ± o` when it does not fit exactly: each term to the nearest tick, then summed
+    /// (saturating at `Time`'s range), with the module's one-time warning.
+    fn rounded_sum(self, o: Rational, subtract: bool) -> Rational {
+        let ticks = |r: Rational| div_round(r.num as i128 * TICKS_PER_SECOND as i128, r.den.max(1) as i128);
+        let (a, b) = (ticks(self), ticks(o));
+        let sum = if subtract { a.saturating_sub(b) } else { a.saturating_add(b) };
+        Self::reduce(sum, TICKS_PER_SECOND as i128)
     }
 
-    /// `self − o`, `None` when the exact result does not fit.
+    /// The unreduced `self ± o` in `i128` (`None` only past `i128`, which reduction may bring
+    /// back into range): no operand is negated, so `i64::MIN` operands are fine.
+    fn sum_parts(self, o: Rational, subtract: bool) -> Option<(i128, i128)> {
+        let a = self.num as i128 * o.den as i128;
+        let b = o.num as i128 * self.den as i128;
+        let num = if subtract { a.checked_sub(b)? } else { a.checked_add(b)? };
+        Some((num, self.den as i128 * o.den as i128))
+    }
+
+    /// `self + o`, `None` when the exact result does not fit.
+    pub fn checked_add(self, o: Rational) -> Option<Rational> {
+        let (n, d) = self.sum_parts(o, false)?;
+        Self::checked_reduce(n, d)
+    }
+
+    /// `self − o`, `None` when the exact result does not fit (`MIN − MIN` is 0).
     pub fn checked_sub(self, o: Rational) -> Option<Rational> {
-        self.checked_add(Rational { num: o.num.checked_neg()?, den: o.den })
+        let (n, d) = self.sum_parts(o, true)?;
+        Self::checked_reduce(n, d)
     }
 
     /// `self × o`, `None` when the exact result does not fit.
@@ -213,17 +230,14 @@ impl Rational {
 impl std::ops::Add for Rational {
     type Output = Rational;
     fn add(self, o: Rational) -> Rational {
-        Rational::reduce(
-            self.num as i128 * o.den as i128 + o.num as i128 * self.den as i128,
-            self.den as i128 * o.den as i128,
-        )
+        self.checked_add(o).unwrap_or_else(|| self.rounded_sum(o, false))
     }
 }
 
 impl std::ops::Sub for Rational {
     type Output = Rational;
     fn sub(self, o: Rational) -> Rational {
-        self + Rational { num: -o.num, den: o.den }
+        self.checked_sub(o).unwrap_or_else(|| self.rounded_sum(o, true))
     }
 }
 
@@ -271,27 +285,81 @@ impl fmt::Display for InexactTime {
 
 impl std::error::Error for InexactTime {}
 
-/// Rescales `v` from time base `from` to time base `to`, rounding to nearest (halves away
-/// from zero), like `av_rescale_q_rnd(.., AV_ROUND_NEAR_INF)`.
-pub fn rescale(v: i64, from: Rational, to: Rational) -> i64 {
+/// `|a| × |b|` as a 256-bit number (high, low).
+fn mul_wide(a: u128, b: u128) -> (u128, u128) {
+    let (a1, a0) = (a >> 64, a & u64::MAX as u128);
+    let (b1, b0) = (b >> 64, b & u64::MAX as u128);
+    let (p00, p01, p10, p11) = (a0 * b0, a0 * b1, a1 * b0, a1 * b1);
+    let mid = (p00 >> 64) + (p01 & u64::MAX as u128) + (p10 & u64::MAX as u128);
+    let lo = (p00 & u64::MAX as u128) | (mid << 64);
+    let hi = p11 + (p01 >> 64) + (p10 >> 64) + (mid >> 64);
+    (hi, lo)
+}
+
+/// `(hi, lo) / d` and the remainder, for `d > 0` (bit by bit; only the rare wide case uses it).
+fn div_wide(hi: u128, lo: u128, d: u128) -> ((u128, u128), u128) {
+    let (mut qh, mut ql, mut r) = (0u128, 0u128, 0u128);
+    for i in (0..256).rev() {
+        let bit = if i >= 128 { (hi >> (i - 128)) & 1 } else { (lo >> i) & 1 };
+        let carry = r >> 127;
+        r = (r << 1) | bit;
+        if carry == 1 || r >= d {
+            r = r.wrapping_sub(d);
+            if i >= 128 {
+                qh |= 1 << (i - 128);
+            } else {
+                ql |= 1 << i;
+            }
+        }
+    }
+    ((qh, ql), r)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Round {
+    Nearest,
+    Floor,
+}
+
+/// `v × from / to` exactly in 256 bits, rounded as asked, clamped to `i64`. Never panics.
+fn rescale_with(v: i64, from: Rational, to: Rational, round: Round) -> i64 {
     // v × from / to = v × from.num × to.den / (from.den × to.num)
-    let n = v as i128 * from.num as i128 * to.den as i128;
     let d = from.den as i128 * to.num as i128;
     if d == 0 {
         return 0;
     }
-    if d < 0 { clamp_i64(div_round(-n, -d)) } else { clamp_i64(div_round(n, d)) }
+    let negative = (v < 0) ^ (from.num < 0) ^ (to.den < 0) ^ (d < 0);
+    let m1 = v.unsigned_abs() as u128 * from.num.unsigned_abs() as u128;
+    let (hi, lo) = mul_wide(m1, to.den.unsigned_abs() as u128);
+    let ud = d.unsigned_abs();
+    let ((qh, ql), r) = div_wide(hi, lo, ud);
+    if v == 0 || (hi == 0 && lo == 0) {
+        return 0;
+    }
+    // The magnitude, saturated past i64.
+    let limit = if negative { i64::MIN.unsigned_abs() as u128 } else { i64::MAX as u128 };
+    let mut q = if qh != 0 { u128::MAX } else { ql };
+    let up = match round {
+        Round::Nearest => r >= ud - r,
+        Round::Floor => negative && r != 0,
+    };
+    if up && q != u128::MAX {
+        q += 1;
+    }
+    let q = q.min(limit);
+    if negative { (q as i128).wrapping_neg() as i64 } else { q as i64 }
+}
+
+/// Rescales `v` from time base `from` to time base `to`, rounding to nearest (halves away
+/// from zero), like `av_rescale_q_rnd(.., AV_ROUND_NEAR_INF)`. Exact for every input (256-bit
+/// intermediate); results beyond `i64` saturate.
+pub fn rescale(v: i64, from: Rational, to: Rational) -> i64 {
+    rescale_with(v, from, to, Round::Nearest)
 }
 
 /// Like [`rescale`] but rounding down (towards −∞).
 pub fn rescale_floor(v: i64, from: Rational, to: Rational) -> i64 {
-    let n = v as i128 * from.num as i128 * to.den as i128;
-    let d = from.den as i128 * to.num as i128;
-    if d == 0 {
-        return 0;
-    }
-    let (n, d) = if d < 0 { (-n, -d) } else { (n, d) };
-    clamp_i64(n.div_euclid(d))
+    rescale_with(v, from, to, Round::Floor)
 }
 
 /// A presentation timestamp in a time base: the exact instant `pts × time_base` seconds on the
@@ -340,9 +408,34 @@ impl Timestamp {
             .map_or(Err(InexactTime { exact: self.time(), nearest: None }), Rational::to_time)
     }
 
-    /// `self − origin` as an exact project [`Time`]; see [`Rational::to_time`].
+    /// `self − origin` as an exact project [`Time`]; see [`Rational::to_time`]. Exactness is
+    /// decided on the exact difference, never on a rounded one: in one time base the difference
+    /// of the timestamps is converted; across time bases each instant must be exact.
     pub fn since_time(self, origin: Timestamp) -> std::result::Result<Time, InexactTime> {
-        self.since(origin).to_time()
+        if self.time_base == origin.time_base {
+            let delta = self.pts as i128 - origin.pts as i128;
+            let tb = self.time_base;
+            let n = delta * tb.num as i128;
+            let exact = Rational::checked_reduce(n, tb.den as i128);
+            let ticks_num = n.checked_mul(TICKS_PER_SECOND as i128);
+            let inexact = |nearest| InexactTime { exact: exact.unwrap_or_else(|| self.since(origin)), nearest };
+            let Some(tn) = ticks_num else { return Err(inexact(None)) };
+            let d = tb.den as i128;
+            if d != 0 && tn % d == 0 {
+                return i64::try_from(tn / d).ok().and_then(Time::checked_from_ticks).ok_or_else(|| inexact(None));
+            }
+            let nearest =
+                if d > 0 { i64::try_from(div_round(tn, d)).ok().and_then(Time::checked_from_ticks) } else { None };
+            return Err(inexact(nearest));
+        }
+        match (self.to_time(), origin.to_time()) {
+            (Ok(a), Ok(b)) => a.checked_sub(b).ok_or(InexactTime { exact: self.since(origin), nearest: None }),
+            (a, b) => {
+                let near = |r: std::result::Result<Time, InexactTime>| r.map_or_else(|e| e.nearest, Some);
+                let nearest = near(a).zip(near(b)).and_then(|(a, b)| a.checked_sub(b));
+                Err(InexactTime { exact: self.since(origin), nearest })
+            }
+        }
     }
 
     /// The last timestamp in `time_base` at or before `t` (a seek: the frame shown at `t`).
@@ -423,6 +516,41 @@ mod tests {
         assert_eq!(r(30000, 1001).to_frame_rate(), Some(FrameRate::FPS_29_97));
         assert_eq!(Rational::from_frame_rate(FrameRate::FPS_23_976), r(24000, 1001));
         assert_eq!(r(-25, 1).to_frame_rate(), None);
+    }
+
+    #[test]
+    fn extreme_operands_neither_panic_nor_flip_sign() {
+        let min = Rational::from_int(i64::MIN);
+        assert_eq!(min.checked_sub(min), Some(Rational::ZERO));
+        assert_eq!(min - min, Rational::ZERO);
+        assert_eq!(min.checked_add(min), None);
+        let max = Rational::from_int(i64::MAX);
+        // 4 × MAX / (1/MAX) is far past i64: saturates, positive.
+        assert_eq!(rescale(4, max, r(1, i64::MAX)), i64::MAX);
+        assert_eq!(rescale(-4, max, r(1, i64::MAX)), i64::MIN);
+        assert_eq!(rescale_floor(4, max, r(1, i64::MAX)), i64::MAX);
+        // Wide but in range: 2^62 × (2^62/3) / (2^62) = 2^62/3, exactly rounded.
+        let big = 1i64 << 62;
+        assert_eq!(
+            rescale(big, r(big, 3), r(big, 1)),
+            (big as i128 / 3 + if (big as i128 % 3) * 2 >= 3 { 1 } else { 0 }) as i64
+        );
+        assert_eq!(rescale_floor(-7, r(1, 2), r(1, 1)), -4);
+        assert_eq!(rescale(-7, r(1, 2), r(1, 1)), -4);
+        assert_eq!(rescale(7, r(1, 2), r(1, 1)), 4);
+    }
+
+    #[test]
+    fn since_time_decides_exactness_on_the_exact_difference() {
+        // 1/11 s steps: neither instant is a whole tick, but 11 of them are a whole second.
+        let a = Timestamp::new(22, r(1, 11));
+        let b = Timestamp::new(11, r(1, 11));
+        assert_eq!(a.since_time(b), Ok(Time::from_secs(1)));
+        assert!(Timestamp::new(12, r(1, 11)).since_time(b).is_err());
+        // Extreme pts in one time base: no overflow.
+        let far = Timestamp::new(i64::MAX, r(1, 90000));
+        let near = Timestamp::new(i64::MAX - 90000, r(1, 90000));
+        assert_eq!(far.since_time(near), Ok(Time::from_secs(1)));
     }
 
     #[test]

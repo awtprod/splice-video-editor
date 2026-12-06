@@ -23,6 +23,8 @@ png.workspace = true
 half.workspace = true
 log.workspace = true
 env_logger.workspace = true
+# Ctrl-C cancels an export cleanly (MIT OR Apache-2.0).
+ctrlc = "3"
 
 [dev-dependencies]
 splice-testmedia.workspace = true

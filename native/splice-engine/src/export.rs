@@ -8,6 +8,8 @@
 //! sequence's plus `first`.
 
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use splice_media::encode::{AudioSource, Container, EncodeReport, EncodeSettings, Encoder, Silence, VideoCodec};
@@ -41,8 +43,19 @@ pub struct ExportOptions {
     pub alpha: bool,
     /// Write the start timecode (a timecode track in MOV/MP4, MXF's material timecode).
     pub timecode: bool,
-    /// Called after each frame with (frames done, frames in all).
-    pub progress: Option<Box<dyn FnMut(u64, u64)>>,
+    /// Called after each frame with (frames done, frames in all); returning
+    /// [`ExportControl::Stop`] cancels the export.
+    pub progress: Option<Box<dyn FnMut(u64, u64) -> ExportControl>>,
+    /// Set from anywhere (another thread, a signal handler) to cancel the export before its
+    /// next frame.
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+/// What a progress callback asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportControl {
+    Continue,
+    Stop,
 }
 
 impl ExportOptions {
@@ -60,6 +73,7 @@ impl ExportOptions {
             alpha: false,
             timecode: true,
             progress: None,
+            cancel: None,
         }
     }
 }
@@ -76,8 +90,11 @@ pub struct ExportReport {
     pub encode: EncodeReport,
     pub notices: Vec<Notice>,
     pub seconds: f64,
-    /// Mean milliseconds per frame: render (plan, decode, upload, composite submitted), planes
-    /// (GPU conversion and read-back), encode (hand-over and encoding).
+    /// Frames written per second of wall time.
+    pub fps: f64,
+    /// Mean milliseconds per frame: render (plan, decode, upload, composite and plane conversion
+    /// submitted), planes (waiting for a frame's read-back, which overlaps the next frame's
+    /// render), encode (hand-over and encoding).
     pub render_ms: f64,
     pub planes_ms: f64,
     pub encode_ms: f64,
@@ -126,9 +143,32 @@ pub fn check_sequence(seq: &Project) -> Result<()> {
 /// read more than 50 ms past its source's end ("ends before this clip's out point"), and the
 /// clip before a dissolve or wipe must have the footage its tail plays ("needs ... of unused
 /// outgoing footage").
-pub fn check_footage(engine: &mut Engine, seq: &Project) -> Result<()> {
+///
+/// Only clips (and transition tails) that draw in timeline frames `[first, stop)` are checked:
+/// a broken file elsewhere in the sequence does not stop a range that does not use it.
+pub fn check_footage(engine: &mut Engine, seq: &Project, first: i64, stop: i64) -> Result<()> {
+    let resolver = engine.options.resolver.clone();
+    let root = engine.options.media_root.clone();
+    let resolve = move |m: &splice_model::schema::Media| match &resolver {
+        Some(r) => r(m),
+        None => crate::resolve_media(m, root.as_deref()),
+    };
+    check_footage_with(seq, first, stop, &resolve, &mut |path| engine.source_length(path))
+}
+
+/// [`check_footage`] with the media lookup and the source lengths supplied (`splice validate`
+/// runs it without a GPU).
+pub fn check_footage_with(
+    seq: &Project,
+    first: i64,
+    stop: i64,
+    resolve: &dyn Fn(&splice_model::schema::Media) -> Option<std::path::PathBuf>,
+    source_length: &mut dyn FnMut(&Path) -> Result<(u64, Time)>,
+) -> Result<()> {
     use splice_model::schema::{ClipKind, Transition};
     let rate = seq.frame_rate;
+    let (from, to) = (rate.frames(first), rate.frames(stop));
+    let overlaps = |a: Time, b: Time| a < to && b > from;
     let frame = rate.frame().as_secs_f64();
     let picture: Vec<_> =
         seq.clips.iter().filter(|c| c.kind == ClipKind::Video && !seq.track_hidden(&c.kind, c.track)).collect();
@@ -142,11 +182,23 @@ pub fn check_footage(engine: &mut Engine, seq: &Project) -> Result<()> {
         {
             return Ok(None);
         }
-        let Some(path) = engine.resolve(root) else { return Ok(None) };
-        let (_, end) = engine.source_length(&path)?;
+        let Some(path) = resolve(root) else { return Ok(None) };
+        let (_, end) = source_length(&path)?;
         Ok(Some((end.as_secs_f64(), root.name.clone(), sub_in.as_secs_f64())))
     };
     for clip in &picture {
+        let before_time = match clip.transition_kind() {
+            Transition::Dissolve | Transition::Wipe | Transition::Native => {
+                clip.transition_before.unwrap_or(Time::ZERO).max(Time::ZERO).min(clip.start.max(Time::ZERO))
+            }
+            _ => Time::ZERO,
+        };
+        let incoming_tail = clip.transition_duration.unwrap_or(plan::DEFAULT_TRANSITION);
+        if !overlaps(clip.start - before_time, clip.end())
+            && !overlaps(clip.start - before_time, clip.start + incoming_tail)
+        {
+            continue;
+        }
         let Some((actual, name, sub_in)) = length(clip)? else { continue };
         let speed = clip.speed();
         let before = clip.transition_before.unwrap_or(Time::ZERO).as_secs_f64();
@@ -169,6 +221,11 @@ pub fn check_footage(engine: &mut Engine, seq: &Project) -> Result<()> {
             .as_secs_f64()
             .min(clip.duration.as_secs_f64() + before);
         let tail = (duration - before).max(0.0);
+        // The tail plays from the cut for `tail` seconds; skip it when the range does not.
+        let cut = clip.start;
+        if !overlaps(cut, cut + Time::from_secs_f64(tail).unwrap_or(Time::ZERO)) {
+            continue;
+        }
         let start = rate.frame_round(clip.start);
         let Some(prior) =
             picture.iter().find(|o| o.track == clip.track && o.id != clip.id && rate.frame_round(o.end()) == start)
@@ -209,7 +266,33 @@ pub fn export_range(seq: &Project, range: Option<(Time, Time)>) -> Result<(i64, 
     Ok((first, stop))
 }
 
+/// The length of a source on its container's clock (one decoder, opened and closed): for
+/// checks made without an engine.
+pub fn probe_length(path: &Path) -> Result<(u64, Time)> {
+    let err = |e| EngineError::Media(path.display().to_string(), e);
+    let d = splice_media::VideoDecoder::open(path, &splice_media::VideoOptions::default()).map_err(err)?;
+    let index = d.index();
+    let last = index.pts.last().copied().unwrap_or(0);
+    let end = index.time_of_model(last).unwrap_or_else(|e| e.nearest.unwrap_or(Time::ZERO));
+    let start = d.info().start_offset.to_time_nearest().unwrap_or(Time::ZERO);
+    let one = d.info().model_frame_rate().map(|r| r.frame()).unwrap_or(Time::ZERO);
+    Ok((d.info().frame_count as u64, start + end + one))
+}
+
+/// The file's start timecode: the sequence's start plus `first`, wrapped at the end of the day
+/// (a range starting one frame after 23:59:59:59 starts at 00:00:00:00).
+pub fn start_timecode(seq: &Project, first: i64) -> Result<String> {
+    let tc = seq.timecode();
+    let frames = splice_model::timecode::wrap_day(tc.start + first, seq.frame_rate, tc.drop_frame);
+    splice_model::timecode::format_smpte(frames, seq.frame_rate, tc.drop_frame)
+        .map_err(|e| EngineError::Plan(format!("The start timecode cannot be written: {e:?}")))
+}
+
 /// Exports a sequence of `project` to `path`.
+///
+/// The file is written beside `path` under a temporary name and moved over `path` only when it
+/// is complete: an error or a cancellation leaves an existing file at `path` untouched and
+/// removes the partial one.
 pub fn export(
     engine: &mut Engine,
     gpu: &Gpu,
@@ -220,7 +303,7 @@ pub fn export(
     let started = Instant::now();
     let seq = plan::sequence(project, &options.sequence)?;
     let (first, stop) = export_range(seq, options.range)?;
-    check_footage(engine, seq)?;
+    check_footage(engine, seq, first, stop)?;
     let container = options.container.or_else(|| Container::of_path(path)).ok_or_else(|| {
         EngineError::Plan(format!("{}: unknown container (use .mov, .mp4, .mxf or .mkv)", path.display()))
     })?;
@@ -228,9 +311,8 @@ pub fn export(
     settings.bitrate = options.bitrate;
     settings.quality = options.quality;
     settings.hw_device = options.hw_device.clone();
-    let tc = seq.timecode();
-    let timecode = splice_model::timecode::format_smpte(tc.start + first, seq.frame_rate, tc.drop_frame).ok();
-    settings.timecode = if options.timecode { timecode.clone() } else { None };
+    let timecode = if options.timecode { Some(start_timecode(seq, first)?) } else { None };
+    settings.timecode = timecode.clone();
     if options.picture_only {
         settings.audio = None;
     }
@@ -245,8 +327,32 @@ pub fn export(
             options.codec
         )));
     }
-    let mut encoder = Encoder::create(path, settings, audio).map_err(EngineError::Encode)?;
+    let encoder = Encoder::create(path, settings, audio).map_err(EngineError::Encode)?;
+    let previous = engine.transparent_background();
     engine.set_transparent_background(options.alpha);
+    let result = encode_frames(engine, gpu, seq, encoder, first, stop, &mut options);
+    // Back as it was, whatever happened.
+    engine.set_transparent_background(previous);
+    let (encode, mut report) = result?;
+    report.timecode = timecode;
+    report.encode = encode;
+    report.frames = report.encode.frames;
+    report.seconds = started.elapsed().as_secs_f64();
+    report.fps = report.frames as f64 / report.seconds.max(1e-9);
+    Ok(report)
+}
+
+/// Renders and encodes `[first, stop)`. Read-back is double-buffered: frame N's planes are
+/// converted and copied on the GPU while the CPU renders frame N + 1, and N is encoded after.
+fn encode_frames(
+    engine: &mut Engine,
+    gpu: &Gpu,
+    seq: &Project,
+    mut encoder: Encoder,
+    first: i64,
+    stop: i64,
+    options: &mut ExportOptions,
+) -> Result<(EncodeReport, ExportReport)> {
     let planar = encoder.planar();
     let format = PlaneFormat {
         log2_chroma_w: planar.log2_chroma_w,
@@ -261,39 +367,59 @@ pub fn export(
         width: seq.width,
         height: seq.height,
         rate: seq.frame_rate.to_string(),
-        timecode,
         ..Default::default()
     };
-    let (mut render_ms, mut planes_ms, mut encode_ms) = (0.0, 0.0, 0.0);
-    for (i, frame) in (first..stop).enumerate() {
-        let t0 = Instant::now();
-        let (texture, encoding, r) = engine.render_frame(gpu, seq, frame, seq.width, seq.height, Strictness::Export)?;
-        for n in r.notices {
-            if !report.notices.contains(&n) {
-                report.notices.push(n);
-            }
-        }
-        let t1 = Instant::now();
-        let planes = engine.planes(gpu, &texture, encoding, color, format)?;
-        let t2 = Instant::now();
+    let (mut render_ms, mut wait_ms, mut encode_ms) = (0.0, 0.0, 0.0);
+    let mut pending: Option<splice_render::PendingPlanes> = None;
+    let mut done = 0u64;
+    let emit = |planes: splice_render::Planes, encoder: &mut Encoder, encode_ms: &mut f64| -> Result<()> {
+        let t = Instant::now();
         let mut out = encoder.frame().map_err(EngineError::Encode)?;
         write_planes(&planes, &mut out);
         encoder.write(out).map_err(EngineError::Encode)?;
-        let t3 = Instant::now();
-        render_ms += (t1 - t0).as_secs_f64() * 1e3;
-        planes_ms += (t2 - t1).as_secs_f64() * 1e3;
-        encode_ms += (t3 - t2).as_secs_f64() * 1e3;
-        if let Some(p) = options.progress.as_mut() {
-            p(i as u64 + 1, total);
+        *encode_ms += t.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    };
+    for frame in first..=stop {
+        if frame < stop {
+            if options.cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(EngineError::Cancelled);
+            }
+            let t0 = Instant::now();
+            let (texture, encoding, r) =
+                engine.render_frame(gpu, seq, frame, seq.width, seq.height, Strictness::Export)?;
+            for n in r.notices {
+                if !report.notices.contains(&n) {
+                    report.notices.push(n);
+                }
+            }
+            let next = engine.planes_submit(gpu, &texture, encoding, color, format)?;
+            render_ms += t0.elapsed().as_secs_f64() * 1e3;
+            if let Some(previous) = pending.replace(next) {
+                let t1 = Instant::now();
+                let planes = previous.wait(gpu)?;
+                wait_ms += t1.elapsed().as_secs_f64() * 1e3;
+                emit(planes, &mut encoder, &mut encode_ms)?;
+                done += 1;
+            }
+        } else if let Some(last) = pending.take() {
+            let t1 = Instant::now();
+            let planes = last.wait(gpu)?;
+            wait_ms += t1.elapsed().as_secs_f64() * 1e3;
+            emit(planes, &mut encoder, &mut encode_ms)?;
+            done += 1;
+        }
+        if frame > first
+            && let Some(p) = options.progress.as_mut()
+            && p(done, total) == ExportControl::Stop
+        {
+            return Err(EngineError::Cancelled);
         }
     }
-    engine.set_transparent_background(false);
-    report.encode = encoder.finish().map_err(EngineError::Encode)?;
-    report.frames = report.encode.frames;
-    report.seconds = started.elapsed().as_secs_f64();
+    let encode = encoder.finish().map_err(EngineError::Encode)?;
     let n = total.max(1) as f64;
-    (report.render_ms, report.planes_ms, report.encode_ms) = (render_ms / n, planes_ms / n, encode_ms / n);
-    Ok(report)
+    (report.render_ms, report.planes_ms, report.encode_ms) = (render_ms / n, wait_ms / n, encode_ms / n);
+    Ok((encode, report))
 }
 
 /// Copies read-back codes into an encoder's planes (8-bit samples as bytes, deeper ones as

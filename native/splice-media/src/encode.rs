@@ -355,12 +355,12 @@ pub struct EncodeSettings {
     pub color: OutputColor,
     /// Pixel aspect ratio written to the stream (`None`: square).
     pub sample_aspect_ratio: Option<Rational>,
-    /// Bits per second for H.264 / HEVC (`None`: about 0.12 bits per pixel per frame, 1080p30
-    /// ≈ 7.5 Mb/s ×2).
+    /// Bits per second for H.264 / HEVC. `None`: constant quality (see `quality`).
     pub bitrate: Option<u64>,
     /// Constant quality for H.264 / HEVC instead of a bit rate: a quantizer like x264's CRF
     /// (lower is better; 14–23 typical). VAAPI and NVENC use it as a constant QP, AMF as CQP,
-    /// Media Foundation as its 0–100 quality.
+    /// Media Foundation as its 0–100 quality. With neither this nor a bit rate, 20 (H.264) or
+    /// 22 (HEVC), the reference's defaults.
     pub quality: Option<u32>,
     /// Start timecode written to the file (`"01:00:00:00"`, `;` for drop-frame).
     pub timecode: Option<String>,
@@ -473,7 +473,40 @@ pub struct Encoder {
     audio: Option<AudioOut>,
     frames: u64,
     report: EncodeReport,
-    path: PathBuf,
+    /// The file being written; after `output` so it is removed only once the file is closed.
+    partial: Partial,
+}
+
+/// The temporary file an export writes before it is complete. The destination is only replaced
+/// when [`Encoder::finish`] has written the trailer and closed the file; dropping an unfinished
+/// encoder (an error, a cancelled export, a panic unwinding) removes the temporary file and
+/// leaves whatever was at the destination untouched.
+struct Partial {
+    temp: PathBuf,
+    dest: PathBuf,
+    published: bool,
+}
+
+impl Partial {
+    fn new(dest: &Path) -> Partial {
+        let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "export".into());
+        let temp = dest.with_file_name(format!(".{name}.{}.splice-partial", std::process::id()));
+        Partial { temp, dest: dest.to_path_buf(), published: false }
+    }
+
+    fn publish(&mut self) -> Result<()> {
+        std::fs::rename(&self.temp, &self.dest).map_err(|e| Error::Io(self.dest.clone(), e.kind()))?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = std::fs::remove_file(&self.temp);
+        }
+    }
 }
 
 fn color_tags(
@@ -579,11 +612,18 @@ fn opened_video(
         VideoCodec::H264(_) | VideoCodec::Hevc { .. } => {
             let pixels = settings.width as u64 * settings.height as u64;
             let fps = settings.rate.as_f64();
-            let bitrate =
-                settings.bitrate.unwrap_or(((pixels as f64 * fps * 0.12) as u64).clamp(2_000_000, 200_000_000));
+            // Without a bit rate, constant quality at the reference's defaults (CRF 20 for
+            // H.264, 22 for HEVC). A bit-rate default quantised small pictures coarsely enough
+            // on VAAPI to change burned-in frame codes (`native/README.md`, "Render engine").
+            let default_quality = if matches!(settings.codec, VideoCodec::H264(_)) { 20 } else { 22 };
+            let quality = settings.quality.or(settings.bitrate.is_none().then_some(default_quality));
+            let bitrate = settings
+                .bitrate
+                .unwrap_or(((pixels as f64 * fps * 0.12) as u64).clamp(2_000_000, 200_000_000))
+                .clamp(100_000, i32::MAX as u64);
             let mut enc = ctx;
             enc.set_bit_rate(bitrate as usize);
-            enc.set_max_bit_rate((bitrate * 3 / 2) as usize);
+            enc.set_max_bit_rate(bitrate.saturating_mul(3) as usize / 2);
             // One second GOP, no more than two B-frames.
             enc.set_gop(settings.rate.nominal().max(1));
             enc.set_max_b_frames(if name.ends_with("_mf") { 0 } else { 2 });
@@ -593,23 +633,23 @@ fn opened_video(
             if let VideoCodec::Hevc { ten_bit: true, .. } = settings.codec {
                 opts.set("profile", "main10");
             }
-            match settings.quality {
+            match quality {
                 Some(q) => {
-                    let q = q.clamp(0, 51).to_string();
+                    let qp = q.clamp(0, 51).to_string();
                     if name.ends_with("_vaapi") {
                         opts.set("rc_mode", "CQP");
-                        opts.set("qp", &q);
+                        opts.set("qp", &qp);
                     } else if name.ends_with("_nvenc") {
                         opts.set("rc", "constqp");
-                        opts.set("qp", &q);
+                        opts.set("qp", &qp);
                     } else if name.ends_with("_amf") {
                         opts.set("rc", "cqp");
-                        opts.set("qp_i", &q);
-                        opts.set("qp_p", &q);
-                        opts.set("qp_b", &q);
+                        opts.set("qp_i", &qp);
+                        opts.set("qp_p", &qp);
+                        opts.set("qp_b", &qp);
                     } else if name.ends_with("_mf") {
                         opts.set("rate_control", "quality");
-                        let mf = (100u32.saturating_sub(settings.quality.unwrap_or(23) * 2)).to_string();
+                        let mf = 100u32.saturating_sub(q.clamp(0, 51) * 2).to_string();
                         opts.set("quality", &mf);
                     }
                 }
@@ -647,7 +687,9 @@ impl Encoder {
         let planar = settings.codec.planar();
         let planar_pixel =
             planar.pixel().ok_or_else(|| Error::Unsupported(format!("no pixel format for {planar:?}")))?;
-        let mut output = ff::format::output_as(&path, settings.container.muxer()).map_err(Error::Ffmpeg)?;
+        // Declared before `output`, so on an early return the file is closed before it is removed.
+        let partial = Partial::new(&path);
+        let mut output = ff::format::output_as(&partial.temp, settings.container.muxer()).map_err(Error::Ffmpeg)?;
         let global_header = output.format().flags().contains(ff::format::Flags::GLOBAL_HEADER);
 
         let mut report = EncodeReport::default();
@@ -794,7 +836,7 @@ impl Encoder {
             frames: 0,
             report,
             settings,
-            path,
+            partial,
         })
     }
 
@@ -959,7 +1001,8 @@ impl Encoder {
         }
     }
 
-    /// Flushes the encoders and finishes the file.
+    /// Flushes the encoders, finishes the file and moves it to its destination (replacing what
+    /// was there). Until this returns `Ok`, the destination is untouched.
     pub fn finish(mut self) -> Result<EncodeReport> {
         self.video.send_eof().map_err(Error::Ffmpeg)?;
         self.drain_video()?;
@@ -970,9 +1013,13 @@ impl Encoder {
             self.report.audio_samples = audio.written;
         }
         self.output.write_trailer().map_err(Error::Ffmpeg)?;
-        self.report.frames = self.frames;
-        self.report.bytes = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
-        Ok(self.report)
+        let Encoder { output, mut partial, mut report, frames, .. } = self;
+        // Close the file, then put it in place of the destination.
+        drop(output);
+        partial.publish()?;
+        report.frames = frames;
+        report.bytes = std::fs::metadata(&partial.dest).map(|m| m.len()).unwrap_or(0);
+        Ok(report)
     }
 }
 

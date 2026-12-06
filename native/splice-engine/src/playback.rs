@@ -47,7 +47,9 @@ pub struct PlaybackSession {
     pub lookahead: Time,
     /// Frames each worker keeps queued.
     pub depth: usize,
-    /// How long to wait for a decode-ahead frame before decoding it here.
+    /// The longest the frame being shown waits, in all, for its sources' decode-ahead frames
+    /// before they are decoded here; never more than one frame slot at the play rate. Sources
+    /// that are only being prepared (look-ahead) are never waited for.
     pub wait: Duration,
     workers: HashMap<PathBuf, Worker>,
     stats: PlaybackStats,
@@ -98,7 +100,8 @@ impl PlaybackSession {
         // What is needed now, and what will be needed `lookahead` from now.
         let ahead_frames = (rate.frame_round(self.lookahead) as f64 * self.rate.abs()).round().max(1.0) as i64;
         let ahead = frame + if self.rate < 0.0 { -ahead_frames } else { ahead_frames };
-        let mut wanted: Vec<(PathBuf, u64, u64, bool)> = Vec::new();
+        // (source, frame number, step, backwards, needed for the frame shown now)
+        let mut wanted: Vec<(PathBuf, u64, u64, bool, bool)> = Vec::new();
         for (f, current) in [(frame, true), (ahead, false)] {
             if f < 0 {
                 continue;
@@ -115,12 +118,12 @@ impl PlaybackSession {
                     let step = (speed * self.rate.abs()).round().max(1.0) as u64;
                     let backwards = reverse != (self.rate < 0.0);
                     if current || !wanted.iter().any(|w| w.0 == path) {
-                        wanted.push((path, n, step, backwards));
+                        wanted.push((path, n, step, backwards, current));
                     }
                 }
             }
         }
-        for (path, n, step, backwards) in &wanted {
+        for (path, n, step, backwards, _) in &wanted {
             let direction = if *backwards { Direction::Reverse } else { Direction::Forward };
             let restart = match self.workers.get(path) {
                 Some(w) => w.direction != direction || w.step != *step || n.abs_diff(w.next) > 2 * *step + 2,
@@ -145,11 +148,18 @@ impl PlaybackSession {
                 );
             }
         }
-        // Take the frames needed now out of the queues (the cache keeps them for the render).
-        for (path, n, step, backwards) in &wanted {
+        // Take the frames needed now out of the queues (the cache keeps them for the render),
+        // waiting at most one frame slot in all; sources being prepared are left to decode.
+        let slot = Duration::from_secs_f64(1.0 / (rate.as_f64() * self.rate.abs()).max(1e-3));
+        let deadline = now + self.wait.min(slot);
+        for (path, n, step, backwards, current) in &wanted {
             let Some(w) = self.workers.get_mut(path) else { continue };
             w.last_used = now;
-            let got = w.ahead.take(w.generation, *n).or_else(|| w.ahead.wait(w.generation, *n, self.wait));
+            if !current {
+                continue;
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            let got = w.ahead.take(w.generation, *n).or_else(|| w.ahead.wait(w.generation, *n, left));
             if let Some(f) = got {
                 self.stats.ready += 1;
                 engine.prefetched.insert((path.clone(), *n), f);

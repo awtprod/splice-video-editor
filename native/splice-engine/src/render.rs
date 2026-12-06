@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use splice_media::{
-    ColorInfo, DecoderPool, FrameCache, Pixel, PooledDecoder, SourceId, Time, VideoFrame,
+    ColorInfo, ColorOverride, DecoderPool, FrameCache, Pixel, PooledDecoder, SourceId, Time, VideoFrame,
     frame::{Plane, layout_of},
 };
 use splice_model::Project;
@@ -53,7 +53,15 @@ struct Source {
     start_offset: Time,
     frames: u64,
     last: Option<u64>,
+    /// When it was last used (the engine's use counter), for evicting the oldest.
+    used: u64,
 }
+
+/// Sources kept open at once; the least recently used goes back to the decoder pool (whose own
+/// budget closes idle decoders).
+pub const MAX_OPEN_SOURCES: usize = 16;
+/// Output sizes whose working textures are kept (a monitor and an export, say).
+pub const MAX_TARGET_SIZES: usize = 2;
 
 /// An uploaded picture and where its top-left goes in sequence pixels (titles; 0 for sources,
 /// which are placed by their transform).
@@ -106,7 +114,9 @@ pub struct Engine {
     titles: HashMap<String, Option<Picture>>,
     black: Option<Arc<GpuFrame>>,
     /// Scratch composites by size: [working, dissolve side].
-    scratch: HashMap<(u32, u32), [wgpu::Texture; 2]>,
+    /// Working textures by size, most recently used last (at most [`MAX_TARGET_SIZES`]).
+    scratch: Vec<((u32, u32), [wgpu::Texture; 2])>,
+    uses: u64,
     warned: HashSet<Notice>,
     /// Frames supplied by a playback session's read-ahead (source path, frame number).
     pub(crate) prefetched: HashMap<(PathBuf, u64), VideoFrame>,
@@ -130,7 +140,8 @@ impl Engine {
             sources: HashMap::new(),
             titles: HashMap::new(),
             black: None,
-            scratch: HashMap::new(),
+            scratch: Vec::new(),
+            uses: 0,
             warned: HashSet::new(),
             prefetched: HashMap::new(),
         }
@@ -142,6 +153,10 @@ impl Engine {
 
     /// Draws gaps (and everything under the lowest layer) transparent instead of opaque black:
     /// exports with alpha (ProRes 4444, FFV1 with alpha) store the straight colour and the alpha.
+    pub fn transparent_background(&self) -> bool {
+        self.compositor.settings.background[3] == 0.0
+    }
+
     pub fn set_transparent_background(&mut self, transparent: bool) {
         self.compositor.settings.background = if transparent { [0.0; 4] } else { [0.0, 0.0, 0.0, 1.0] };
     }
@@ -157,6 +172,8 @@ impl Engine {
     /// Closes decoders and drops cached frames (after media changed on disk, or to free memory).
     pub fn release(&mut self) {
         self.sources.clear();
+        self.scratch.clear();
+        self.black = None;
         self.gpu_frames.entries.clear();
         self.titles.clear();
         self.prefetched.clear();
@@ -165,11 +182,17 @@ impl Engine {
     }
 
     fn scratch(&mut self, gpu: &Gpu, w: u32, h: u32) -> Result<[wgpu::Texture; 2]> {
-        if let Some(pair) = self.scratch.get(&(w, h)) {
-            return Ok(pair.clone());
+        if let Some(i) = self.scratch.iter().position(|(size, _)| *size == (w, h)) {
+            let entry = self.scratch.remove(i);
+            let pair = entry.1.clone();
+            self.scratch.push(entry);
+            return Ok(pair);
         }
         let pair = [splice_render::Compositor::target(gpu, w, h)?, splice_render::Compositor::target(gpu, w, h)?];
-        self.scratch.insert((w, h), pair.clone());
+        self.scratch.push(((w, h), pair.clone()));
+        while self.scratch.len() > MAX_TARGET_SIZES {
+            self.scratch.remove(0);
+        }
         Ok(pair)
     }
 
@@ -241,6 +264,18 @@ impl Engine {
         Ok(self.canvas.to_planes(gpu, texture, encoding, color.matrix, color.range, format)?)
     }
 
+    /// As [`Engine::planes`], without waiting (see `splice_render::Canvas::to_planes_submit`).
+    pub fn planes_submit(
+        &mut self,
+        gpu: &Gpu,
+        texture: &wgpu::Texture,
+        encoding: Encoding,
+        color: splice_media::encode::OutputColor,
+        format: splice_render::PlaneFormat,
+    ) -> Result<splice_render::PendingPlanes> {
+        Ok(self.canvas.to_planes_submit(gpu, texture, encoding, color.matrix, color.range, format)?)
+    }
+
     /// Converts a composite into premultiplied linear light in `dst`.
     pub fn to_linear(&self, gpu: &Gpu, src: &wgpu::Texture, dst: &wgpu::Texture, encoding: Encoding) -> Result<()> {
         self.canvas.to_linear(gpu, src, dst, encoding)?;
@@ -277,6 +312,7 @@ impl Engine {
             let p = self.picture(gpu, seq, &plan, layer, strict, &mut report)?;
             pictures.push(p);
         }
+        report.layers = pictures.iter().filter(|p| p.is_some()).count();
         let t2 = Instant::now();
         let result = self.draw(gpu, &plan, &pictures, target, &mut report)?;
         report.timings.composite_ms = t2.elapsed().as_secs_f64() * 1e3;
@@ -486,9 +522,16 @@ impl Engine {
             let (frame, id, n) = self.source_frame(&path, time, pick)?;
             report.timings.decode_ms += t1.elapsed().as_secs_f64() * 1e3;
             report.sources.push((layer.clip.to_string(), path.display().to_string(), n));
+            // The media item's reading of what the stream leaves untagged. Decoding does not
+            // depend on it, so decoders and decoded frames are shared per file; uploaded frames
+            // carry the colour they are converted with and are kept per interpretation, so two
+            // media items reading one file differently never share one.
+            let interpretation = color_interpretation(m);
+            let id = SourceId::with_color(id, &interpretation);
             if let Some(g) = self.gpu_frames.get((id, n)) {
                 return Ok(Some(Picture::at(g)));
             }
+            let frame = apply_interpretation(frame, &interpretation);
             let t2 = Instant::now();
             let g = Arc::new(self.uploader.upload(gpu, &frame)?);
             report.timings.upload_ms += t2.elapsed().as_secs_f64() * 1e3;
@@ -511,16 +554,35 @@ impl Engine {
         Ok((src.id, n.min(src.frames.saturating_sub(1))))
     }
 
+    /// Open sources and target sizes held (tests and diagnostics).
+    pub fn held(&self) -> (usize, usize) {
+        (self.sources.len(), self.scratch.len())
+    }
+
     fn open(&mut self, path: &Path) -> Result<&mut Source> {
+        self.uses += 1;
+        let uses = self.uses;
         if !self.sources.contains_key(path) {
+            while self.sources.len() >= MAX_OPEN_SOURCES {
+                let oldest = self.sources.iter().min_by_key(|(_, s)| s.used).map(|(p, _)| p.clone());
+                match oldest {
+                    Some(p) => {
+                        self.sources.remove(&p);
+                    }
+                    None => break,
+                }
+            }
             let decoder = self.pool.checkout(path).map_err(|e| EngineError::Media(path.display().to_string(), e))?;
             let info = decoder.info();
             let start_offset = info.start_offset.to_time_nearest().unwrap_or(Time::ZERO);
             let frames = info.frame_count as u64;
             let id = decoder.source_id().unwrap_or_else(|| SourceId::for_path(path).unwrap_or(SourceId(0)));
-            self.sources.insert(path.to_path_buf(), Source { decoder, id, start_offset, frames, last: None });
+            self.sources
+                .insert(path.to_path_buf(), Source { decoder, id, start_offset, frames, last: None, used: uses });
         }
-        Ok(self.sources.get_mut(path).expect("inserted"))
+        let src = self.sources.get_mut(path).expect("inserted");
+        src.used = uses;
+        Ok(src)
     }
 
     /// Decodes (or finds) the frame of `path` shown at source `time`.
@@ -576,6 +638,59 @@ impl Engine {
         let one = rate.map(|r| r.frame()).unwrap_or(Time::ZERO);
         Ok((src.frames, src.start_offset + end + one))
     }
+}
+
+/// How a media item asks for its source's untagged colour to be read: `colorMatrix`
+/// (`bt709` or `bt601`, the reference's field), and `colorRange` (`tv`/`limited`, `pc`/`full`),
+/// `colorPrimaries` and `colorTransfer` (FFmpeg's names) when a project carries them.
+pub fn color_interpretation(media: &splice_model::schema::Media) -> ColorOverride {
+    use splice_media::{Matrix, Primaries, Range, Transfer};
+    let text = |k: &str| media.extra.get(k).and_then(|v| v.as_str()).map(str::to_ascii_lowercase);
+    ColorOverride {
+        matrix: match media.color_matrix.as_deref().map(str::to_ascii_lowercase).as_deref() {
+            Some("bt709") => Some(Matrix::Bt709),
+            Some("bt601" | "smpte170m" | "bt470bg") => Some(Matrix::Bt601),
+            Some("bt2020" | "bt2020nc") => Some(Matrix::Bt2020Ncl),
+            _ => None,
+        },
+        range: match text("colorRange").as_deref() {
+            Some("tv" | "limited" | "mpeg") => Some(Range::Limited),
+            Some("pc" | "full" | "jpeg") => Some(Range::Full),
+            _ => None,
+        },
+        primaries: match text("colorPrimaries").as_deref() {
+            Some("bt709") => Some(Primaries::Bt709),
+            Some("smpte170m") => Some(Primaries::Smpte170m),
+            Some("bt470bg") => Some(Primaries::Bt470bg),
+            Some("bt2020") => Some(Primaries::Bt2020),
+            Some("smpte432" | "p3") => Some(Primaries::DisplayP3),
+            _ => None,
+        },
+        transfer: match text("colorTransfer").as_deref() {
+            Some("bt709" | "smpte170m" | "bt2020-10" | "bt2020-12") => Some(Transfer::Bt709),
+            Some("iec61966-2-1" | "srgb") => Some(Transfer::Srgb),
+            Some("smpte2084" | "pq") => Some(Transfer::Pq),
+            Some("arib-std-b67" | "hlg") => Some(Transfer::Hlg),
+            Some("linear") => Some(Transfer::Linear),
+            _ => None,
+        },
+    }
+}
+
+/// Applies an interpretation to the values the stream did not tag (a tag wins, as in the
+/// reference's `source_matrix`).
+pub fn apply_interpretation(mut frame: VideoFrame, o: &ColorOverride) -> VideoFrame {
+    let g = frame.color.guessed;
+    let only_guessed = ColorOverride {
+        matrix: o.matrix.filter(|_| g.matrix),
+        range: o.range.filter(|_| g.range),
+        primaries: o.primaries.filter(|_| g.primaries),
+        transfer: o.transfer.filter(|_| g.transfer),
+    };
+    if !only_guessed.is_empty() {
+        frame.color = frame.color.with_override(&only_guessed);
+    }
+    frame
 }
 
 /// A picture of one colour.

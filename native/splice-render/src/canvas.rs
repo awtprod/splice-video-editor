@@ -422,6 +422,23 @@ fn q(v: f32) -> u32 {{ return u32(clamp(round(v), 0.0, e.m.x)); }}"
         range: Range,
         format: PlaneFormat,
     ) -> Result<Planes> {
+        self.to_planes_submit(gpu, src, encoding, matrix, range, format)?.wait(gpu)
+    }
+
+    /// As [`Canvas::to_planes`], without waiting: the conversion and the copy into a read-back
+    /// buffer are submitted, and [`PendingPlanes::wait`] collects the planes later. An export
+    /// submits frame N's planes, renders frame N + 1, and only then waits for N, so the GPU's
+    /// conversion and the copy overlap the CPU's work on the next frame. `src` may be drawn
+    /// into again straight away: the GPU runs submissions in order.
+    pub fn to_planes_submit(
+        &mut self,
+        gpu: &Gpu,
+        src: &wgpu::Texture,
+        encoding: Encoding,
+        matrix: Matrix,
+        range: Range,
+        format: PlaneFormat,
+    ) -> Result<PendingPlanes> {
         let (kr, kb) =
             matrix.coefficients().ok_or_else(|| Error::Unsupported(format!("encoding to the {matrix:?} matrix")))?;
         let kg = 1.0 - kr - kb;
@@ -448,7 +465,7 @@ fn q(v: f32) -> u32 {{ return u32(clamp(round(v), 0.0, e.m.x)); }}"
             m: [max as f32, w as f32, h as f32, mode],
         };
         let scopes = crate::convert::Scopes::push(gpu);
-        let result = (|| {
+        let result = {
             let uniform = gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("canvas encode"),
                 size: std::mem::size_of::<EncodeParams>() as u64,
@@ -482,16 +499,11 @@ fn q(v: f32) -> u32 {{ return u32(clamp(round(v), 0.0, e.m.x)); }}"
             let p = self.encode_pipeline(gpu, format.alpha, format.log2_chroma_w, format.log2_chroma_h, true).clone();
             Self::pass(gpu, &cc, &p, &[&sbind, &ubind], None, false);
             // Both read back with one copy submission and one wait.
-            let read = read_rg16_pair(gpu, &ya, &cc)?;
-            let n = (w * h) as usize;
-            let (mut y, mut a) = (vec![0u16; n], vec![0u16; if format.alpha { n } else { 0 }]);
-            let (mut cb, mut cr) = (vec![0u16; (cw * ch) as usize], vec![0u16; (cw * ch) as usize]);
-            split(&read.0, &mut y, format.alpha.then_some(&mut a[..]));
-            split2(&read.1, &mut cb, &mut cr);
-            Ok(Planes { width: w, height: h, format, y, cb, cr, a })
-        })();
+            let read = submit_rg16_pair(gpu, &ya, &cc);
+            PendingPlanes { read, width: w, height: h, format }
+        };
         scopes.pop()?;
-        result
+        Ok(result)
     }
 }
 
@@ -523,8 +535,62 @@ fn split2(pairs: &[u16], first: &mut [u16], second: &mut [u16]) {
     split(pairs, first, Some(second));
 }
 
-/// Reads two `Rg16Uint` textures back with one submission and one wait.
-fn read_rg16_pair(gpu: &Gpu, a: &wgpu::Texture, b: &wgpu::Texture) -> Result<(Vec<u16>, Vec<u16>)> {
+/// Planes being converted and copied for read-back ([`Canvas::to_planes_submit`]).
+pub struct PendingPlanes {
+    read: PendingPair,
+    width: u32,
+    height: u32,
+    format: PlaneFormat,
+}
+
+impl PendingPlanes {
+    /// Waits for the GPU and returns the planes.
+    pub fn wait(self, gpu: &Gpu) -> Result<Planes> {
+        let (w, h, format) = (self.width, self.height, self.format);
+        let (cw, ch) = (w.div_ceil(1 << format.log2_chroma_w), h.div_ceil(1 << format.log2_chroma_h));
+        let read = self.read.wait(gpu)?;
+        let n = (w * h) as usize;
+        let (mut y, mut a) = (vec![0u16; n], vec![0u16; if format.alpha { n } else { 0 }]);
+        let (mut cb, mut cr) = (vec![0u16; (cw * ch) as usize], vec![0u16; (cw * ch) as usize]);
+        split(&read.0, &mut y, format.alpha.then_some(&mut a[..]));
+        split2(&read.1, &mut cb, &mut cr);
+        Ok(Planes { width: w, height: h, format, y, cb, cr, a })
+    }
+}
+
+/// Two `Rg16Uint` textures being copied into one mapped buffer.
+struct PendingPair {
+    buffer: wgpu::Buffer,
+    submission: wgpu::SubmissionIndex,
+    rx: std::sync::mpsc::Receiver<std::result::Result<(), wgpu::BufferAsyncError>>,
+    /// (width, height, offset, bytes per row) of each texture in the buffer.
+    parts: [(u32, u32, u64, u64); 2],
+}
+
+impl PendingPair {
+    fn wait(self, gpu: &Gpu) -> Result<(Vec<u16>, Vec<u16>)> {
+        gpu.wait_for(&self.submission)?;
+        self.rx.recv().map_err(|e| Error::Map(e.to_string()))?.map_err(|e| Error::Map(e.to_string()))?;
+        let slice = self.buffer.slice(..);
+        let data = slice.get_mapped_range().map_err(|e| Error::Map(format!("{e:?}")))?;
+        let unpack = |(w, h, offset, row): (u32, u32, u64, u64)| {
+            let (w, h) = (w as usize, h as usize);
+            let mut out = Vec::with_capacity(w * h * 2);
+            for y in 0..h {
+                let start = offset as usize + y * row as usize;
+                out.extend(data[start..start + w * 4].as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)));
+            }
+            out
+        };
+        let result = (unpack(self.parts[0]), unpack(self.parts[1]));
+        drop(data);
+        self.buffer.unmap();
+        Ok(result)
+    }
+}
+
+/// Copies two `Rg16Uint` textures into one buffer and asks for it to be mapped.
+fn submit_rg16_pair(gpu: &Gpu, a: &wgpu::Texture, b: &wgpu::Texture) -> PendingPair {
     let layout = |t: &wgpu::Texture| ((t.width() as u64 * 4).div_ceil(256) * 256, t.height() as u64);
     let (ra, ha) = layout(a);
     let (rb, hb) = layout(b);
@@ -549,65 +615,15 @@ fn read_rg16_pair(gpu: &Gpu, a: &wgpu::Texture, b: &wgpu::Texture) -> Result<(Ve
             wgpu::Extent3d { width: tex.width(), height: tex.height(), depth_or_array_layers: 1 },
         );
     }
-    gpu.queue.submit([encoder.finish()]);
-    let slice = buffer.slice(..);
+    let submission = gpu.queue.submit([encoder.finish()]);
     let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |r| {
+    buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
         let _ = tx.send(r);
     });
-    gpu.wait();
-    rx.recv().map_err(|e| Error::Map(e.to_string()))?.map_err(|e| Error::Map(e.to_string()))?;
-    let data = slice.get_mapped_range().map_err(|e| Error::Map(format!("{e:?}")))?;
-    let unpack = |tex: &wgpu::Texture, offset: u64, row: u64| {
-        let (w, h) = (tex.width() as usize, tex.height() as usize);
-        let mut out = Vec::with_capacity(w * h * 2);
-        for y in 0..h {
-            let start = offset as usize + y * row as usize;
-            out.extend(data[start..start + w * 4].as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)));
-        }
-        out
-    };
-    let result = (unpack(a, 0, ra), unpack(b, ra * ha, rb));
-    drop(data);
-    buffer.unmap();
-    Ok(result)
-}
-
-/// Reads an `Rg16Uint` texture back (waits for the GPU).
-#[allow(dead_code)]
-fn read_rg16(gpu: &Gpu, tex: &wgpu::Texture) -> Result<Vec<u16>> {
-    let (w, h) = (tex.width(), tex.height());
-    let row = (w as u64 * 4).div_ceil(256) * 256;
-    let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("planes readback"),
-        size: row * h as u64,
-        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    let mut encoder = gpu.device.create_command_encoder(&Default::default());
-    encoder.copy_texture_to_buffer(
-        tex.as_image_copy(),
-        wgpu::TexelCopyBufferInfo {
-            buffer: &buffer,
-            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row as u32), rows_per_image: Some(h) },
-        },
-        wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-    );
-    gpu.queue.submit([encoder.finish()]);
-    let slice = buffer.slice(..);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |r| {
-        let _ = tx.send(r);
-    });
-    gpu.wait();
-    rx.recv().map_err(|e| Error::Map(e.to_string()))?.map_err(|e| Error::Map(e.to_string()))?;
-    let data = slice.get_mapped_range().map_err(|e| Error::Map(format!("{e:?}")))?;
-    let mut out = Vec::with_capacity((w * h * 2) as usize);
-    for y in 0..h as usize {
-        let line = &data[y * row as usize..y * row as usize + w as usize * 4];
-        out.extend(line.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)));
+    PendingPair {
+        buffer,
+        submission,
+        rx,
+        parts: [(a.width(), a.height(), 0, ra), (b.width(), b.height(), ra * ha, rb)],
     }
-    drop(data);
-    buffer.unmap();
-    Ok(out)
 }

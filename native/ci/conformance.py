@@ -19,11 +19,24 @@ sys.path[:0] = [str(root / 'tests'), str(root)]
 os.environ.setdefault('SPLICE_RENDERER', 'native')
 os.chdir(root)
 
-names = sys.argv[1:] or [
+entries = sys.argv[1:] or [
     line.split('#')[0].strip()
     for line in (here / 'conformance-picture.txt').read_text().splitlines()
     if line.split('#')[0].strip()
 ]
-suite = unittest.defaultTestLoader.loadTestsFromNames(names)
-result = unittest.TextTestRunner(verbosity=2).run(suite)
-sys.exit(0 if result.wasSuccessful() else 1)
+# "parity: <test id>" runs the test with SPLICE_PARITY=1: every native render is also rendered
+# by the reference and must match it (tests/renderer_under_test.py).
+plain = [e for e in entries if not e.startswith('parity:')]
+parity = [e.split(':', 1)[1].strip() for e in entries if e.startswith('parity:')]
+if os.environ.get('SPLICE_NATIVE_H264'):
+    print(f"NOTE: H.264/HEVC requests are encoded as {os.environ['SPLICE_NATIVE_H264']} "
+          '(no hardware encoder here); test names that say H.264 are checking ProRes output.', flush=True)
+ok = True
+for names, mode in ((plain, '0'), (parity, '1')):
+    if not names:
+        continue
+    os.environ['SPLICE_PARITY'] = mode
+    print(f'== {len(names)} tests' + (' compared with the reference export (parity)' if mode == '1' else ''), flush=True)
+    suite = unittest.defaultTestLoader.loadTestsFromNames(names)
+    ok &= unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful()
+sys.exit(0 if ok else 1)

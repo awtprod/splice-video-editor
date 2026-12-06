@@ -225,6 +225,21 @@ pub fn root_media<'a>(project: &'a Project, media: &'a Media) -> Result<(&'a Med
     Ok((m, offset))
 }
 
+/// A media item and its subclip parents, nearest first (stops at a missing parent or a cycle;
+/// [`root_media`] reports those).
+fn media_chain<'a>(project: &'a Project, media: &'a Media) -> Vec<&'a Media> {
+    let mut chain = vec![media];
+    let mut m = media;
+    while let Some(parent) = m.parent_media_id.as_deref().and_then(|id| project.media_by_id(id)) {
+        if chain.len() > 64 {
+            break;
+        }
+        m = parent;
+        chain.push(m);
+    }
+    chain
+}
+
 /// A still image, by the reference's rule (file extension) or the media's own flag.
 pub fn is_still(media: &Media) -> bool {
     if media.still == Some(true) {
@@ -325,7 +340,9 @@ pub fn title_style(clip: &Clip) -> TitleStyle {
 
 /// The features a clip carries that this phase does not draw: each is reported once per frame
 /// plan as [`NoticeKind::NotRenderedYet`], and the clip is drawn without it.
-fn unrendered(project: &Project, clip: &Clip, media: Option<&Media>, out: &mut Vec<Notice>) {
+/// `media` is every media item the clip reads through: the item it names and, for a subclip,
+/// each parent up to the file's root (a RAW or input-LUT root is reported through its subclips).
+fn unrendered(project: &Project, clip: &Clip, media: &[&Media], out: &mut Vec<Notice>) {
     let mut note = |feature: &str| {
         out.push(Notice { clip: Some(clip.id.clone()), kind: NoticeKind::NotRenderedYet(feature.to_owned()) })
     };
@@ -380,13 +397,11 @@ fn unrendered(project: &Project, clip: &Clip, media: Option<&Media>, out: &mut V
     if clip.native_time_remap.is_some() {
         note("Premiere time remapping");
     }
-    if let Some(m) = media {
-        if m.input_lut.is_some() {
-            note("input LUT");
-        }
-        if m.raw == Some(true) {
-            note("camera RAW decoding");
-        }
+    if media.iter().any(|m| m.input_lut.is_some()) {
+        note("input LUT");
+    }
+    if media.iter().any(|m| m.raw == Some(true)) {
+        note("camera RAW decoding");
     }
     let _ = project;
 }
@@ -519,7 +534,7 @@ pub fn plan_frame(project: &Project, frame: i64, strict: Strictness) -> Result<F
                 continue;
             }
             let local = (time - clip.start).as_secs_f64();
-            unrendered(project, clip, None, &mut notices);
+            unrendered(project, clip, &[], &mut notices);
             let mut style = title_style(clip);
             style.text = style.text.chars().take(500).collect();
             ops.push(Op::Layer(LayerPlan {
@@ -709,7 +724,9 @@ fn layer(
         ),
         None => None,
     };
-    unrendered(project, clip, media.map(|m| &**m), notices);
+    // The whole subclip chain, so a parent's RAW or input LUT is reported through its subclips.
+    let chain = media.map(|m| media_chain(project, m)).unwrap_or_default();
+    unrendered(project, clip, &chain, notices);
     let Some(media) = media else {
         notices.push(Notice {
             clip: Some(clip.id.clone()),

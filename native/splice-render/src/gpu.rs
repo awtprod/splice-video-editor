@@ -153,6 +153,15 @@ impl Gpu {
         })
     }
 
+    /// Blocks until `submission` (and everything before it) is done; a lost device or a poll
+    /// that cannot finish is an error.
+    pub fn wait_for(&self, submission: &wgpu::SubmissionIndex) -> Result<()> {
+        self.device
+            .poll(wgpu::PollType::Wait { submission_index: Some(submission.clone()), timeout: None })
+            .map(|_| ())
+            .map_err(|e| Error::Device(format!("waiting for the GPU: {e}")))
+    }
+
     /// Blocks until all submitted GPU work is done.
     pub fn wait(&self) {
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
