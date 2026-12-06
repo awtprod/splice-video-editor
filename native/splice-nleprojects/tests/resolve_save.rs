@@ -222,6 +222,12 @@ fn path_of(report: &Json) -> PathBuf {
     PathBuf::from(report["project"]["path"].as_str().unwrap())
 }
 
+/// The platform's "disk full" (ENOSPC on Unix, ERROR_DISK_FULL on Windows, where 28 is "out of
+/// paper").
+fn disk_full() -> std::io::Error {
+    std::io::Error::from_raw_os_error(if cfg!(windows) { 112 } else { 28 })
+}
+
 // --------------------------------------------------------------------------- SafetyTests
 
 #[test]
@@ -237,7 +243,7 @@ fn a_failure_at_apply_copy_or_read_back_leaves_nothing_in_the_library() {
     assert_eq!((e.class, e.message.as_str()), ("WriteError", "injected"));
     assert_eq!(fx.tree(), before);
     let copy = |step: Step, _: &Path, _: Option<&Connection>| {
-        if step == Step::CopySeed { Err(SaveError::os(&std::io::Error::from_raw_os_error(28))) } else { Ok(()) }
+        if step == Step::CopySeed { Err(SaveError::os(&disk_full())) } else { Ok(()) }
     };
     assert!(fx.save(&payload, Hooks { at: Some(&copy), ..Default::default() }).is_err());
     assert_eq!(fx.tree(), before);
@@ -258,7 +264,7 @@ fn a_full_disk_while_copying_the_seed_is_a_clean_refusal() {
     let full = |step: Step, target: &Path, _: Option<&Connection>| {
         if step == Step::CopySeed {
             std::fs::write(target, b"partial").unwrap();
-            return Err(SaveError::os(&std::io::Error::from_raw_os_error(28)));
+            return Err(SaveError::os(&disk_full()));
         }
         Ok(())
     };
@@ -266,7 +272,7 @@ fn a_full_disk_while_copying_the_seed_is_a_clean_refusal() {
         fx.save(&fx.payload(&project, "Full disk", true), Hooks { at: Some(&full), ..Default::default() }).unwrap_err();
     assert_eq!(e.class, "ResolveError");
     assert!(
-        e.message.contains("could not copy the seed project into the library (No space left on device")
+        e.message.contains("could not copy the seed project into the library (")
             && e.message.contains("nothing was placed"),
         "{}",
         e.message
