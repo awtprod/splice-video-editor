@@ -20,11 +20,12 @@ import wave
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+# the AAF writer under test: the reference, or the native binary with SPLICE_AAF_WRITER set
+import aaf_under_test as aaf  # noqa: E402
 from aaf_fixtures import clip, media_item, project, write_wav  # noqa: E402
+from aaf_under_test import export_timeline  # noqa: E402
 
-from interchange import aaf  # noqa: E402
-from interchange.aaf import bwf, cfb  # noqa: E402
-from interchange.api import export_timeline  # noqa: E402
+cfb, bwf = aaf.cfb_module(), aaf.bwf_module()
 
 FREE, END, FATSECT, DIFSECT = 0xFFFFFFFF, 0xFFFFFFFE, 0xFFFFFFFD, 0xFFFFFFFC
 

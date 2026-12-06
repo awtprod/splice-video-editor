@@ -175,8 +175,9 @@ SPLICE_AUDIO_RENDERER=native/target/release/splice-audio python3 -m unittest tes
   `native/ci/conformance-picture.txt`, in CI on Linux and Windows). See the architecture
   document's "Phase 3b".
 - **Not on the switch**: `test_audio_sync` (waveform sync is not ported), `test_audio_turnover`
-  (interchange report text), the AAF tests (`aaf.consolidated` is interchange, phase 6:
-  extraction of source channels to BWF is not a mix).
+  (interchange report text). The AAF tests run against `splice-aaf` (its own switch,
+  `SPLICE_AAF_WRITER`), which reads source channels through this crate's `MediaProvider`; their
+  fade test compares with this mixer when both switches are set.
 - **Delivery reports**: a normalization that cannot converge under its ceiling keeps the last
   gain, envelope and measurement that were verified together (or fails the export if none held
   the ceiling); the report is then measured from the WAV as written, and a file over its

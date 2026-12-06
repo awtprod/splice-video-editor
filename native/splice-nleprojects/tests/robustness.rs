@@ -1,0 +1,237 @@
+//! Hostile input: bombs, deep nesting, entities, truncation and random damage are refused with
+//! an error, never a panic or unbounded memory.
+
+use std::io::Write;
+use std::path::Path;
+
+use splice_nleprojects::premiere::{OpenOptions, open_project};
+use splice_nleprojects::resolve::{Pick, open_drp, zstd};
+use splice_nleprojects::{xml, zip};
+
+fn gzip(data: &[u8]) -> Vec<u8> {
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    e.write_all(data).unwrap();
+    e.finish().unwrap()
+}
+
+/// A small deterministic generator (xorshift) so damage is reproducible.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+}
+
+#[test]
+fn gzip_bomb_is_refused_without_expanding_it() {
+    // 300 MB of zeros compresses to about 300 KB; the reader stops at 250 MB + 1.
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    let block = vec![b' '; 1 << 20];
+    for _ in 0..300 {
+        e.write_all(&block).unwrap();
+    }
+    let bomb = e.finish().unwrap();
+    assert!(bomb.len() < 1_000_000);
+    let err = open_project(&bomb, 0, &OpenOptions::default()).unwrap_err();
+    assert!(err.message.contains("expands beyond"), "{err}");
+}
+
+#[test]
+fn entities_doctype_and_deep_nesting_are_refused() {
+    let laughs = b"<?xml version=\"1.0\"?><!DOCTYPE l [<!ENTITY a \"aaaa\"><!ENTITY b \"&a;&a;&a;\">]><PremiereData>&b;</PremiereData>";
+    assert!(open_project(&gzip(laughs), 0, &OpenOptions::default()).is_err());
+    let deep = format!("<PremiereData>{}{}</PremiereData>", "<a>".repeat(10_000), "</a>".repeat(10_000));
+    assert!(open_project(&gzip(deep.as_bytes()), 0, &OpenOptions::default()).is_err());
+    assert!(xml::parse(b"<a>&undefined;</a>", xml::Limits::default()).is_err());
+}
+
+#[test]
+fn damaged_premiere_projects_never_panic() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let mut rng = Rng(0x5eed_1234_abcd_0001);
+    let mut refused = 0;
+    for name in ["07_transitions.prproj", "29_captions.prproj", "66_eg_text.prproj", "74_subsequence.prproj"] {
+        let original = std::fs::read(dir.join(name)).unwrap();
+        let xml_bytes = {
+            use std::io::Read;
+            let mut d = flate2::read::GzDecoder::new(&original[..]);
+            let mut v = Vec::new();
+            d.read_to_end(&mut v).unwrap();
+            v
+        };
+        for _ in 0..150 {
+            // Damage the XML (so it still decompresses) and the compressed bytes.
+            let mut x = xml_bytes.clone();
+            for _ in 0..1 + rng.next() % 8 {
+                let at = (rng.next() as usize) % x.len();
+                x[at] = (rng.next() & 0xff) as u8;
+            }
+            if open_project(&gzip(&x), (rng.next() % 3) as i64, &OpenOptions::default()).is_err() {
+                refused += 1;
+            }
+            let mut g = original.clone();
+            let at = (rng.next() as usize) % g.len();
+            g[at] ^= 0x5a;
+            let _ = open_project(&g, 0, &OpenOptions::default());
+            let cut = (rng.next() as usize) % original.len();
+            assert!(open_project(&original[..cut], 0, &OpenOptions::default()).is_err() || cut == 0);
+        }
+    }
+    assert!(refused > 0);
+}
+
+#[test]
+fn damaged_drp_archives_never_panic() {
+    let drp = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/sample.drp")).unwrap();
+    let mut rng = Rng(0x0dd_ba11_cafe);
+    for _ in 0..600 {
+        let mut d = drp.clone();
+        for _ in 0..1 + rng.next() % 6 {
+            let at = (rng.next() as usize) % d.len();
+            d[at] = (rng.next() & 0xff) as u8;
+        }
+        let _ = open_drp(&d, Pick::Index((rng.next() % 2) as i64), None);
+        let cut = (rng.next() as usize) % drp.len();
+        assert!(open_drp(&drp[..cut], Pick::Index(0), None).is_err());
+    }
+}
+
+#[test]
+fn zip_bomb_member_is_bounded() {
+    let big = vec![b' '; 50_000_000];
+    let mut body = b"<SM_Project>".to_vec();
+    body.extend(&big);
+    body.extend(b"</SM_Project>");
+    let archive = zip::write(&[("project.xml", &body)]);
+    assert!(archive.len() < 200_000);
+    let m = zip::members(&archive, 10).unwrap();
+    assert_eq!(zip::read(&archive, &m[0], 1_000_000).unwrap().len(), 1_000_001);
+}
+
+#[test]
+fn zstd_frames_are_bounded_and_checked() {
+    // A frame declaring 1 GB is refused before decoding.
+    let mut frame = zstd::MAGIC.to_vec();
+    frame.push(0xE0);
+    frame.extend((1_000_000_000u64).to_le_bytes());
+    frame.extend([1, 0, 0]);
+    assert!(zstd::decompress(&frame, 64 << 20).unwrap_err().0.contains("declares"));
+    // An RLE block bigger than a block is refused.
+    let mut rle = zstd::MAGIC.to_vec();
+    rle.extend([0x00, 0x70]);
+    let h: u32 = (200_000 << 3) | (1 << 1) | 1;
+    rle.extend(&h.to_le_bytes()[..3]);
+    rle.push(b'A');
+    assert!(zstd::decompress(&rle, 1 << 30).is_err());
+    // Dictionaries are refused; random damage never panics.
+    let mut dict = zstd::MAGIC.to_vec();
+    dict.extend([0x21, 0x07, 0x03]);
+    assert!(zstd::decompress(&dict, 100).unwrap_err().0.contains("dictionary"));
+    let good = zstd::raw_frame(&vec![7u8; 1000]).unwrap();
+    let mut rng = Rng(77);
+    for _ in 0..2000 {
+        let mut d = good.clone();
+        let at = 4 + (rng.next() as usize) % (d.len() - 4);
+        d[at] = (rng.next() & 0xff) as u8;
+        if let Ok(out) = zstd::decompress(&d, 2000) {
+            assert!(out.len() <= 2000);
+        }
+    }
+}
+
+/// A zstd backward bitstream whose reads, in order, return `reads` (value, width): the
+/// reference's `_bits` (tests/test_resolve.py).
+fn bits(reads: &[(u64, u32)]) -> Vec<u8> {
+    let total: u32 = reads.iter().map(|r| r.1).sum();
+    let mut out = vec![0u8; (total as usize + 8) / 8];
+    let mut at = total; // bit position of the next read's top bit + 1
+    for &(value, width) in reads {
+        at -= width;
+        for b in 0..width {
+            if value >> b & 1 == 1 {
+                let p = (at + b) as usize;
+                out[p / 8] |= 1 << (p % 8);
+            }
+        }
+    }
+    let p = total as usize;
+    out[p / 8] |= 1 << (p % 8);
+    out
+}
+
+/// One compressed block: `n` raw literals `A`, then `n` sequences coded with RLE tables
+/// (literal length 1, offset 1, match length code 52 with its 16 extra bits all set: 131,074).
+fn bomb_block(n: usize) -> Vec<u8> {
+    let mut body = Vec::new();
+    // Raw literals section, 20-bit size format.
+    let h = (n << 4) | (3 << 2);
+    body.extend([(h & 0xff) as u8, ((h >> 8) & 0xff) as u8, ((h >> 16) & 0xff) as u8]);
+    body.extend(std::iter::repeat_n(b'A', n));
+    if n < 128 {
+        body.push(n as u8);
+    } else {
+        body.extend([((n >> 8) + 128) as u8, (n & 0xff) as u8]);
+    }
+    body.extend([0x54, 1, 2, 52]);
+    let reads: Vec<(u64, u32)> = (0..n).flat_map(|_| [(0u64, 2u32), (65535, 16)]).collect();
+    body.extend(bits(&reads));
+    let h = (body.len() << 3) | (2 << 1) | 1;
+    let mut block = vec![(h & 0xff) as u8, ((h >> 8) & 0xff) as u8, ((h >> 16) & 0xff) as u8];
+    block.extend(body);
+    block
+}
+
+fn peak_rss_kib() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status.lines().find(|l| l.starts_with("VmHWM:"))?.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[test]
+fn a_block_decompressing_past_the_block_maximum_is_refused_without_allocating_it() {
+    // RUSTSEC-2026-0344: one compressed block whose sequences expand far past
+    // Block_Maximum_Size (128 KiB). 20,000 sequences of 131,075 bytes each would be 2.6 GB from
+    // a frame of about 65 KB; it must be refused, quickly and without the allocation.
+    let mut frame = zstd::MAGIC.to_vec();
+    frame.extend([0x00, 0x70]);
+    frame.extend(bomb_block(20_000));
+    assert!(frame.len() < 128 * 1024);
+    let before = peak_rss_kib();
+    let started = std::time::Instant::now();
+    assert!(zstd::decompress(&frame, 1 << 30).is_err());
+    assert!(zstd::decompress(&frame, 64 << 20).is_err());
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    if let (Some(a), Some(b)) = (before, peak_rss_kib()) {
+        assert!(b.saturating_sub(a) < 300 * 1024, "peak memory grew by {} KiB", b - a);
+    }
+    // The reference's own case: the first of two sequences already passes the block maximum.
+    let mut small = zstd::MAGIC.to_vec();
+    small.extend([0x00, 0x70]);
+    small.extend(bomb_block(2));
+    assert!(zstd::decompress(&small, 1 << 30).is_err());
+    // A legal block decodes: a valid sequence well under the maximum.
+    let mut ok = zstd::MAGIC.to_vec();
+    ok.extend([0x20, 4]);
+    let mut body = vec![1 << 3, b'A', 1, 0x54, 1, 2, 0];
+    body.extend(bits(&[(0, 2)]));
+    let h = (body.len() << 3) | (2 << 1) | 1;
+    ok.extend([(h & 0xff) as u8, ((h >> 8) & 0xff) as u8, ((h >> 16) & 0xff) as u8]);
+    ok.extend(body);
+    assert_eq!(zstd::decompress(&ok, 100).unwrap(), b"AAAA");
+}
+
+#[test]
+fn refusals_name_the_cause_as_the_reference_does() {
+    // A frame declaring fewer bytes than its block holds, and one declaring more.
+    for size in [2u8, 4] {
+        let mut f = zstd::MAGIC.to_vec();
+        f.extend([0x20, size]);
+        let h: u32 = (3 << 3) | 1;
+        f.extend(&h.to_le_bytes()[..3]);
+        f.extend(b"abc");
+        assert!(zstd::decompress(&f, 100).unwrap_err().0.contains("does not match"), "size {size}");
+    }
+}
