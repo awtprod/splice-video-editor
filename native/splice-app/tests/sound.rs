@@ -42,6 +42,24 @@ fn tone_app(name: &str) -> (SpliceApp, NullControl) {
     (app, control)
 }
 
+/// Sources that take `delay` to open (a slow disk, a slow decoder start).
+struct Slow {
+    inner: std::sync::Arc<dyn splice_audio::source::SourceProvider>,
+    delay: Duration,
+}
+
+impl splice_audio::source::SourceProvider for Slow {
+    fn open(
+        &self,
+        media: &splice_model::schema::Media,
+        stream: Option<usize>,
+        rate: u32,
+    ) -> Result<Option<Box<dyn splice_audio::source::SourceReader>>, splice_audio::Error> {
+        std::thread::sleep(self.delay);
+        self.inner.open(media, stream, rate)
+    }
+}
+
 fn run_for(app: &mut SpliceApp, d: Duration) {
     let until = Instant::now() + d;
     while Instant::now() < until {
@@ -104,4 +122,43 @@ fn a_playhead_moved_while_paused_plays_a_grain_there() {
     assert!(grain.master.iter().any(|(p, _)| *p > 0.05), "a grain was heard: {grain:?}");
     let at = app.program.audio.position().expect("the sound engine's position");
     assert!((at - 5.0).abs() < 0.2, "the grain played at the new playhead: {at}");
+}
+
+#[test]
+fn while_the_sound_starts_slowly_the_picture_waits_for_it() {
+    let (mut app, _control) = tone_app("snd-slow-start");
+    let base: splice_app::engine::SharedBase = Default::default();
+    let resolve = splice_app::engine::resolver(base.clone());
+    let media = std::sync::Arc::new(splice_audio::source::MediaProvider::new(move |m| resolve(m)));
+    let slow = std::sync::Arc::new(Slow { inner: media, delay: Duration::from_millis(700) });
+    app.program.audio = Box::new(MixAudio::with_provider(base, splice_app::sound::null_opener(48_000, 2), slow));
+    app.play_program(1.0);
+    let started = Instant::now();
+    let frame = rate().frame().as_secs_f64();
+    let mut log = Vec::new();
+    let mut bad = 0;
+    while started.elapsed() < Duration::from_millis(2500) {
+        app.tick_transport();
+        let shown = app.doc.editor.time.as_secs_f64();
+        let heard = app.program.audio.position().unwrap_or(0.0);
+        let clock = app.program.audio.clock();
+        let status = app.program.audio.status();
+        // The picture never runs ahead of what is heard (nor far behind it), and never falls
+        // back to the wall clock because the sound took a moment to start.
+        if shown > heard + frame + 0.02 || heard > shown + 0.2 || status.contains("wall clock") {
+            bad += 1;
+        }
+        log.push(format!(
+            "{:6.3}s playhead {shown:6.3} heard {heard:6.3} clock {:?} | {status}",
+            started.elapsed().as_secs_f64(),
+            clock.map(|c| c.as_secs_f64())
+        ));
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    if bad > 0 {
+        println!("per tick:\n{}", log.join("\n"));
+    }
+    assert_eq!(bad, 0, "the picture ran apart from the sound while it started");
+    let t = app.doc.editor.time.as_secs_f64();
+    assert!(t > 1.2, "playback went on once the sound started: {t}");
 }

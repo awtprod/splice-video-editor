@@ -109,6 +109,10 @@ pub trait AudioMonitor {
     fn position(&self) -> Option<f64> {
         None
     }
+    /// The device's state for logs (callbacks, underruns, latency, health), one line.
+    fn diagnostics(&self) -> String {
+        String::new()
+    }
 }
 
 /// Levels heard since the last read.

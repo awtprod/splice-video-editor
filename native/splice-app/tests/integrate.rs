@@ -81,12 +81,24 @@ fn play_follows_the_sound_clock_with_meters_and_mute_is_heard_at_once() {
     h.state_mut().play_program(1.0);
     let started = Instant::now();
     let (mut followed, mut ticks) = (0, 0);
+    // Per interface frame: when, the playhead, the clock the picture followed, where the
+    // sound engine is, and the device's counters (printed if the check fails).
+    let mut log = Vec::new();
     while started.elapsed() < Duration::from_millis(1500) {
         h.step();
         let a = h.state();
+        let now = started.elapsed().as_secs_f64();
+        let clock = a.program.audio.clock();
+        log.push(format!(
+            "{now:6.3}s playhead {:6.3} clock {:>7} heard {:>7} | {}",
+            a.doc.editor.time.as_secs_f64(),
+            clock.map_or("wall".to_string(), |c| format!("{:.3}", c.as_secs_f64())),
+            a.program.audio.position().map_or("-".to_string(), |p| format!("{p:.3}")),
+            a.program.audio.diagnostics()
+        ));
         if started.elapsed() > Duration::from_millis(400) {
             ticks += 1;
-            if let Some(clock) = a.program.audio.clock() {
+            if let Some(clock) = clock {
                 // The playhead is what was heard when the frame began (this reading comes one
                 // frame of the interface later: lavapipe frames take tens of milliseconds).
                 let behind = clock.as_secs_f64() - a.doc.editor.time.as_secs_f64();
@@ -98,6 +110,9 @@ fn play_follows_the_sound_clock_with_meters_and_mute_is_heard_at_once() {
     }
     let status = h.state().program.audio.status();
     println!("followed {followed} of {ticks} ticks; {status}");
+    if !(ticks > 5 && followed * 10 >= ticks * 8) {
+        println!("per frame:\n{}", log.join("\n"));
+    }
     assert!(ticks > 5 && followed * 10 >= ticks * 8, "the picture follows the sound clock: {followed}/{ticks}");
     assert!(!status.contains("wall clock"), "{status}");
     let t = h.state().doc.editor.time.as_secs_f64();

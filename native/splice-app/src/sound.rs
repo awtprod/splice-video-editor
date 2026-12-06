@@ -63,10 +63,14 @@ pub fn devices() -> Vec<(String, String)> {
 
 /// The furthest the device clock may be from the wall clock (at the play rate) and still lead.
 const CLOCK_TOLERANCE: f64 = 0.5;
+/// How long the picture waits at the start for the sound to be heard (building the mix,
+/// opening and seeking its sources) before it plays on by the wall clock.
+const STARTUP_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// Playback in progress, for judging the device clock.
 #[derive(Clone, Copy)]
 struct Run {
+    /// When play (or a resync) was asked for.
     since: Instant,
     from: f64,
     rate: f64,
@@ -92,6 +96,10 @@ pub struct MixAudio {
     clock_note: Cell<Option<&'static str>>,
     /// When the sound was last moved back to the picture after the device lost time.
     resynced: Option<Instant>,
+    /// When the sound was first heard moving after play or a resync, and where it was then:
+    /// the clock is judged against the wall clock from that moment, not from the request (a
+    /// sound takes a moment to start).
+    sounding: Cell<Option<(Instant, f64)>>,
     error: Option<String>,
 }
 
@@ -100,6 +108,11 @@ impl MixAudio {
     pub fn new(base: SharedBase, open: DeviceOpener) -> MixAudio {
         let resolve = crate::engine::resolver(base.clone());
         let provider: Arc<dyn SourceProvider> = Arc::new(MediaProvider::new(move |m| resolve(m)));
+        MixAudio::with_provider(base, open, provider)
+    }
+
+    /// Sound reading its sources through `provider` (tests: slow or failing sources).
+    pub fn with_provider(base: SharedBase, open: DeviceOpener, provider: Arc<dyn SourceProvider>) -> MixAudio {
         MixAudio {
             engine: None,
             planned: None,
@@ -113,6 +126,7 @@ impl MixAudio {
             run: None,
             clock_note: Cell::new(None),
             resynced: None,
+            sounding: Cell::new(None),
             error: None,
         }
     }
@@ -222,6 +236,7 @@ impl MixAudio {
         }
         self.playing = Some(rate);
         self.run = Some(Run { since: Instant::now(), from: at.as_secs_f64(), rate });
+        self.sounding.set(None);
         self.clock_note.set(None);
     }
 
@@ -248,12 +263,26 @@ impl MixAudio {
             }
         }
         let heard = engine.clock_seconds();
-        let expected = run.from + run.since.elapsed().as_secs_f64() * run.rate;
-        if (heard - expected).abs() > CLOCK_TOLERANCE {
-            // Not sounding from the playhead yet (just started), or not paced in real time.
-            if run.since.elapsed().as_secs_f64() > 1.0 {
-                self.clock_note.set(Some("the device clock does not keep time"));
+        let Some((t0, h0)) = self.sounding.get() else {
+            // Starting: the picture holds where playback starts until the sound is heard
+            // moving from there in the play direction (then both go together).
+            let moved = (heard - run.from) * run.rate.signum();
+            if moved > 0.002 && moved < CLOCK_TOLERANCE {
+                self.sounding.set(Some((Instant::now(), heard)));
+                self.clock_note.set(None);
+                return Some(heard);
             }
+            if run.since.elapsed() < STARTUP_GRACE {
+                self.clock_note.set(None);
+                return Some(run.from);
+            }
+            self.clock_note.set(Some("the sound did not start"));
+            return None;
+        };
+        let expected = h0 + t0.elapsed().as_secs_f64() * run.rate;
+        if (heard - expected).abs() > CLOCK_TOLERANCE {
+            // Not paced in real time (or it lost time): the wall clock leads.
+            self.clock_note.set(Some("the device clock does not keep time"));
             return None;
         }
         self.clock_note.set(None);
@@ -350,5 +379,19 @@ impl AudioMonitor for MixAudio {
 
     fn position(&self) -> Option<f64> {
         self.engine.as_ref().map(Engine::clock_seconds)
+    }
+
+    fn diagnostics(&self) -> String {
+        let Some(e) = &self.engine else { return "no sound engine".into() };
+        let s = e.stats();
+        format!(
+            "{:?}, callbacks {}, underruns {}, blocks {}, worst block {} us, latency {:.1} ms",
+            e.health(),
+            s.callbacks,
+            s.underruns,
+            s.blocks_rendered,
+            s.worst_block_us,
+            s.output_latency_ms
+        )
     }
 }
