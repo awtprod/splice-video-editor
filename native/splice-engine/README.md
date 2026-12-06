@@ -106,8 +106,21 @@ Passed through untouched in the project, drawn without, and reported as
 | Masks, chroma key, blend modes, stabilization, other effects, mask keyframes | 3 |
 | Adjustment layers, other Premiere generators (bars, mattes) | 3 |
 | Nested sequences used as clips, multicam clips | 3 (a nested sequence renders on its own through `SequenceId::Nested`) |
-| Camera RAW decoding and settings, Premiere time remapping | 3 |
+| Premiere time remapping | 3 |
 | Transition kinds the model does not know | as a cut |
+
+## Camera RAW
+
+RAW media render like any other source, before the colour chain (`src/raw.rs`): CinemaDNG
+sequences and single DNGs are read and unpacked on decode-ahead threads and developed on the
+GPU with each clip's `rawSettings` (`splice-render`'s `Debayer`: Malvar-He-Cutler at full
+resolution, superpixels at the preview debayer); Apple ProRes RAW goes through FFmpeg's
+`prores_raw` decoder and the same GPU develop; Blackmagic RAW, RED, ARRIRAW, Canon, Nikon,
+Sony and still RAW go through the vendor's program (`splice_raw::vendor`). The monitor develops
+at the clip's debayer quality, the export at full resolution. A missing decoder refuses the
+export with the reference's message (an attached proxy plays instead when the media item has
+one) and slates the monitor with a warning. A changed setting, a repaired frame or a filled gap
+changes the cache key, so nothing stale is shown.
 
 Sound is not mixed here (the `splice-audio` slice): exports carry silence from an
 [`AudioSource`](../splice-media/src/encode.rs) until the mix is plugged in.
