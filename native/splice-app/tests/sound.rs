@@ -69,10 +69,10 @@ fn after_the_device_stalls_and_recovers_sound_and_picture_are_together_again() {
         app.tick_transport();
         let shown = app.doc.editor.time.as_secs_f64();
         let heard = app.program.audio.clock().map(|t| t.as_secs_f64());
-        if let Some(h) = heard {
-            if (h - shown).abs() <= rate().frame().as_secs_f64() {
-                together += 1;
-            }
+        if let Some(h) = heard
+            && (h - shown).abs() <= rate().frame().as_secs_f64()
+        {
+            together += 1;
         }
         samples.push((shown, heard));
         std::thread::sleep(Duration::from_millis(10));
