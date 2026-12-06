@@ -1,0 +1,253 @@
+//! The edit fuzzer, driven through the application's command layer: random mouse-style edits
+//! (moves across tracks, trims, rolls, slips, slides, razor cuts, deletes), keyboard actions,
+//! track controls, inspector writes, undo and redo, on a generated sequence. After every
+//! command:
+//!
+//! * the project validates in full (`ValidProject::check` on a copy agrees it is valid);
+//! * a refused command left the project exactly as it was;
+//! * an accepted edit is one undo step: undo returns the state before it, redo the state after;
+//! * the selection names only clips that exist;
+//! * every 25 commands, the project round-trips through the native file format unchanged.
+//!
+//! `SPLICE_APP_FUZZ_SEED` and `SPLICE_APP_FUZZ_STEPS` change the run (default seed 7, 1500 steps).
+
+mod common;
+
+use splice_app::commands::{Command, SelectMode};
+use splice_app::keymap::Action;
+use splice_model::edit::Edge;
+use splice_model::edit::ops::Move;
+use splice_model::edit::project_ops::ClipLook;
+use splice_model::schema::{TrackKind, TrackRef};
+use splice_model::{Time, ValidProject};
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n.max(1)
+    }
+    fn signed(&mut self, n: i64) -> i64 {
+        self.below((2 * n + 1) as u64) as i64 - n
+    }
+}
+
+fn env(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+fn random_command(app: &splice_app::SpliceApp, rng: &mut Rng) -> Command {
+    let p = app.doc.project();
+    let rate = p.frame_rate;
+    let n = p.clips.len();
+    let pick = |rng: &mut Rng| p.clips.get(rng.below(n as u64) as usize).cloned();
+    let frames = |rng: &mut Rng, k: i64| rate.frames(rng.signed(k));
+    match rng.below(26) {
+        0..=3 => {
+            let Some(c) = pick(rng) else { return Command::Action(Action::Undo) };
+            let dt = frames(rng, 48);
+            let dtrack = if rng.below(3) == 0 { rng.signed(1) as i32 } else { 0 };
+            let mut moves = vec![Move {
+                id: c.id.clone(),
+                start: (c.start + dt).max(Time::ZERO),
+                track: c.track.signed() + if c.track.is_audio() { -dtrack } else { dtrack },
+            }];
+            if app.prefs.linked_selection
+                && let Some(g) = &c.link_group
+            {
+                for o in p.clips.in_group(g).filter(|o| o.id != c.id) {
+                    moves.push(Move {
+                        id: o.id.clone(),
+                        start: (o.start + dt).max(Time::ZERO),
+                        track: o.track.signed(),
+                    });
+                }
+            }
+            Command::MoveClips(moves)
+        }
+        4..=6 => {
+            let Some(c) = pick(rng) else { return Command::Action(Action::Redo) };
+            let edge = if rng.below(2) == 0 { Edge::Start } else { Edge::End };
+            let base = if edge == Edge::Start { c.start } else { c.end() };
+            Command::Trim {
+                id: c.id.clone(),
+                edge,
+                at: (base + frames(rng, 24)).max(Time::ZERO),
+                ripple: rng.below(3) == 0,
+                linked: rng.below(4) != 0,
+            }
+        }
+        7 => {
+            // A roll at a cut between two clips on one track, if there is one near.
+            let Some(c) = pick(rng) else { return Command::Action(Action::Undo) };
+            match p.clips.iter().find(|o| o.track == c.track && o.start == c.end()) {
+                Some(right) => {
+                    Command::Roll { left: c.id.clone(), right: right.id.clone(), at: c.end() + frames(rng, 12) }
+                }
+                None => Command::Slip { id: c.id.clone(), delta: frames(rng, 10) },
+            }
+        }
+        8 => match pick(rng) {
+            Some(c) => Command::Slip { id: c.id.clone(), delta: frames(rng, 20) },
+            None => Command::Action(Action::Undo),
+        },
+        9 => match pick(rng) {
+            Some(c) => Command::Slide { id: c.id.clone(), delta: frames(rng, 6) },
+            None => Command::Action(Action::Undo),
+        },
+        10..=11 => match pick(rng) {
+            Some(c) => Command::Razor {
+                id: c.id.clone(),
+                at: c.start + rate.frames(rng.below(rate.frame_round(c.duration).max(1) as u64) as i64),
+                linked: rng.below(3) != 0,
+            },
+            None => Command::Action(Action::Undo),
+        },
+        12 => {
+            let ids: Vec<_> = (0..1 + rng.below(3)).filter_map(|_| pick(rng)).map(|c| c.id.clone()).collect();
+            Command::Delete { ids, ripple: rng.below(2) == 0 }
+        }
+        13..=15 => Command::Action(if rng.below(3) == 0 { Action::Redo } else { Action::Undo }),
+        16 => {
+            let ids: Vec<_> = (0..1 + rng.below(4)).filter_map(|_| pick(rng)).map(|c| c.id.clone()).collect();
+            Command::Select(ids, if rng.below(2) == 0 { SelectMode::Replace } else { SelectMode::Toggle })
+        }
+        17 => Command::Seek(rate.frames(rng.below(rate.frame_round(p.timeline_end()).max(1) as u64 + 24) as i64)),
+        18 => {
+            let actions = [
+                Action::AddEdit,
+                Action::AddEditAll,
+                Action::MarkIn,
+                Action::MarkOut,
+                Action::Lift,
+                Action::Extract,
+                Action::RippleTrimStart,
+                Action::RippleTrimEnd,
+                Action::Nudge1Back,
+                Action::Nudge5Forward,
+                Action::SlipForward,
+                Action::SlideBack,
+                Action::ToggleEnabled,
+                Action::ToggleLink,
+                Action::AddMarker,
+                Action::DefaultTransition,
+                Action::MarkClip,
+                Action::ClearMarks,
+                Action::SelectForward,
+                Action::Delete,
+            ];
+            Command::Action(actions[rng.below(actions.len() as u64) as usize])
+        }
+        19 => {
+            let t = if rng.below(2) == 0 {
+                TrackRef::video(1 + rng.below(4) as i64)
+            } else {
+                TrackRef::audio(1 + rng.below(4) as i64)
+            };
+            let t = t.expect("in range");
+            match rng.below(3) {
+                0 => Command::TrackLock(t, rng.below(4) == 0),
+                1 => Command::TrackSync(t, rng.below(2) == 0),
+                _ if !t.is_audio() => Command::TrackHide(t, rng.below(3) == 0),
+                _ => Command::TrackMute(t.index(), rng.below(2) == 0),
+            }
+        }
+        20 => Command::AddTrack(if rng.below(2) == 0 { TrackKind::Video } else { TrackKind::Audio }),
+        21 => Command::RemoveTrack(if rng.below(2) == 0 { TrackKind::Video } else { TrackKind::Audio }),
+        22 => match pick(rng) {
+            Some(c) => Command::SetLook(
+                c.id.clone(),
+                ClipLook {
+                    opacity: Some(rng.below(101) as f64),
+                    x: Some(rng.signed(100) as f64),
+                    rotation: Some(rng.signed(180) as f64),
+                    ..Default::default()
+                },
+            ),
+            None => Command::Action(Action::Undo),
+        },
+        23 => match pick(rng) {
+            Some(c) => Command::SetSpeed(c.id.clone(), [0.5, 1.0, 2.0, 0.25, 4.0][rng.below(5) as usize]),
+            None => Command::Action(Action::Undo),
+        },
+        24 => match pick(rng) {
+            Some(c) => Command::SetEnabled(c.id.clone(), rng.below(2) == 0),
+            None => Command::Action(Action::Undo),
+        },
+        _ => Command::Action(Action::ToggleLinkedSelection),
+    }
+}
+
+#[test]
+fn random_edits_through_the_command_layer_keep_the_project_valid_and_undoable() {
+    let seed = env("SPLICE_APP_FUZZ_SEED", 7);
+    let steps = env("SPLICE_APP_FUZZ_STEPS", 1500);
+    let dir = common::scratch("fuzz");
+    let mut app = common::app(&dir);
+    app.replace_document(splice_app::document::Document::from_valid(splice_app::document::bench_project(240, None)));
+    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+    let (mut accepted, mut refused, mut unchanged) = (0u32, 0u32, 0u32);
+    let mut by_kind: std::collections::BTreeMap<String, (u32, u32)> = Default::default();
+    for step in 0..steps {
+        let cmd = random_command(&app, &mut rng);
+        let kind = format!("{cmd:?}").split(['(', ' ', '{']).next().unwrap_or("").to_string()
+            + &match &cmd {
+                Command::Action(a) => format!(":{}", a.name()),
+                _ => String::new(),
+            };
+        let before: ValidProject = app.doc.project().clone();
+        let depth = app.doc.editor.undo_depth();
+        let is_history = matches!(cmd, Command::Action(Action::Undo) | Command::Action(Action::Redo));
+        let result = app.run(cmd.clone());
+        let after = app.doc.project().clone();
+        // Always valid.
+        if let Err(e) = ValidProject::check(after.to_project()) {
+            panic!("step {step} ({cmd:?}) left an invalid project: {}", e.message);
+        }
+        // The selection only names clips that exist.
+        assert!(app.selection.iter().all(|id| after.clip(id).is_some()), "step {step}: stale selection");
+        let entry = by_kind.entry(kind).or_default();
+        match result {
+            Err(_) => {
+                refused += 1;
+                entry.1 += 1;
+                assert_eq!(&after, &before, "step {step}: a refused {cmd:?} changed the project");
+            }
+            Ok(()) if !is_history && !ValidProject::ptr_eq(&before, &after) && after != before => {
+                accepted += 1;
+                entry.0 += 1;
+                // One undo step: undo gives the state before, redo the state after.
+                assert_eq!(
+                    app.doc.editor.undo_depth(),
+                    (depth + 1).min(splice_model::edit::session::HISTORY_LIMIT),
+                    "step {step}: {cmd:?}"
+                );
+                assert!(app.doc.editor.undo(), "step {step}");
+                assert_eq!(app.doc.project(), &before, "step {step}: undo of {cmd:?}");
+                assert!(app.doc.editor.redo(), "step {step}");
+                assert!(ValidProject::ptr_eq(app.doc.project(), &after), "step {step}: redo of {cmd:?}");
+                app.after_change();
+            }
+            Ok(()) => {
+                unchanged += 1;
+                entry.0 += 1;
+            }
+        }
+        if step % 25 == 0 {
+            let text = splice_model::migrate::save_native(&after);
+            let back = splice_model::migrate::open_native(&text).expect("reopens");
+            assert_eq!(&back, after.project(), "step {step}: native round trip");
+        }
+    }
+    eprintln!("seed {seed}: {steps} commands, {accepted} accepted ({unchanged} without a change), {refused} refused");
+    for (k, (ok, no)) in &by_kind {
+        eprintln!("  {k:<40} accepted {ok:>4}  refused {no:>4}");
+    }
+    assert!(accepted > steps as u32 / 4, "most commands should land ({accepted} of {steps})");
+    assert!(!app.doc.project().clips.is_empty());
+}

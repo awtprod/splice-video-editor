@@ -1,0 +1,801 @@
+//! The application: docked panels, menus, the frame loop, playback of the program, probing
+//! results, status messages and the keyboard.
+
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use egui::{Id, Ui, WidgetText};
+use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
+use serde::{Deserialize, Serialize};
+use splice_model::schema::{Media, MediaKind};
+use splice_model::{ClipId, FrameRate, MediaId, Time};
+
+use crate::commands::Command;
+use crate::dialogs::Dialog;
+use crate::document::{Document, RecoveryEntry, media_file};
+use crate::keymap::{Action, Keymap};
+use crate::monitor::{GpuContext, MonitorView, color_override};
+use crate::panels::{BinsView, InspectorState};
+use crate::prefs::Prefs;
+use crate::probe::{ProbeInfo, Prober};
+use crate::program::{AudioMonitor, Drawn, NullRenderer, PlayerAudio, ProgramRenderer, RenderRequest, TopmostRenderer};
+use crate::source::SourceMonitor;
+use crate::timeline::TimelineView;
+
+/// The docked panels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Tab {
+    Bins,
+    Source,
+    Program,
+    Timeline,
+    Inspector,
+}
+
+impl Tab {
+    /// Every panel.
+    pub const ALL: [Tab; 5] = [Tab::Bins, Tab::Source, Tab::Program, Tab::Timeline, Tab::Inspector];
+    /// The panel's title.
+    pub fn title(self) -> &'static str {
+        match self {
+            Tab::Bins => "Bins",
+            Tab::Source => "Source",
+            Tab::Program => "Program",
+            Tab::Timeline => "Timeline",
+            Tab::Inspector => "Inspector",
+        }
+    }
+}
+
+/// The default layout: source and program monitors side by side with the inspector, bins and
+/// timeline below.
+pub fn default_layout() -> DockState<Tab> {
+    let mut d = DockState::new(vec![Tab::Source]);
+    let s = d.main_surface_mut();
+    let [top, bottom] = s.split_below(NodeIndex::root(), 0.52, vec![Tab::Timeline]);
+    let [source, right] = s.split_right(top, 0.40, vec![Tab::Program]);
+    let _ = source;
+    s.split_right(right, 0.68, vec![Tab::Inspector]);
+    s.split_left(bottom, 0.26, vec![Tab::Bins]);
+    d
+}
+
+/// The timeline tool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    Select,
+    Razor,
+}
+
+/// Which monitor the transport keys drive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Focus {
+    Source,
+    Program,
+}
+
+/// Program playback.
+#[derive(Default)]
+pub struct Transport {
+    /// 0 paused; otherwise sequence seconds per second (±1, 2, 4, 8).
+    pub rate: f64,
+    anchor: Option<(Instant, Time)>,
+}
+
+/// The program monitor.
+pub struct ProgramMonitor {
+    pub view: MonitorView,
+    pub renderer: Box<dyn ProgramRenderer>,
+    pub audio: Box<dyn AudioMonitor>,
+    pub last: Drawn,
+    rendered: Option<(Time, splice_model::ValidProject, (u32, u32))>,
+}
+
+/// A status-bar message.
+#[derive(Clone, Debug)]
+pub struct Status {
+    pub text: String,
+    pub error: bool,
+    pub at: Instant,
+}
+
+/// Frame-time samples of the interface (ms), for the frame-time measurements.
+#[derive(Default)]
+pub struct FrameStats {
+    pub ui_ms: Vec<f64>,
+    last: Option<Instant>,
+    pub intervals_ms: Vec<f64>,
+}
+
+/// The editor application.
+pub struct SpliceApp {
+    pub doc: Document,
+    pub prefs: Prefs,
+    pub config_dir: PathBuf,
+    pub keymap: Keymap,
+    pub keymap_text: String,
+    pub dock: DockState<Tab>,
+    pub gpu: Option<GpuContext>,
+    pub prober: Prober,
+    /// What probing found, by media item.
+    pub probed: HashMap<MediaId, ProbeInfo>,
+    pub thumbs: HashMap<MediaId, egui::TextureHandle>,
+    pub selection: BTreeSet<ClipId>,
+    pub timeline: TimelineView,
+    pub last_grab: Option<ClipId>,
+    pub transport: Transport,
+    pub program: ProgramMonitor,
+    pub source: SourceMonitor,
+    pub bins: BinsView,
+    pub inspector: InspectorState,
+    pub dialog: Option<Dialog>,
+    pub status: Option<Status>,
+    pub tool: Tool,
+    pub focus: Focus,
+    pub recoveries: Vec<RecoveryEntry>,
+    /// Commands queued by panels this frame.
+    pub pending: Vec<Command>,
+    pub frame_stats: FrameStats,
+    saved_layout: Option<String>,
+    /// Set when the window may close (after the unsaved-changes prompt).
+    pub allow_close: bool,
+    /// Close the window at the end of this frame.
+    pub close_now: bool,
+    /// Draw the program picture again on the next update.
+    pub program_force: bool,
+    /// Where each panel was drawn last frame (tests crop screenshots with them).
+    pub panel_rects: HashMap<Tab, egui::Rect>,
+}
+
+/// How the application starts.
+#[derive(Default)]
+pub struct Startup {
+    /// A project to open.
+    pub project: Option<PathBuf>,
+    /// Settings folder (default: [`crate::prefs::config_dir`]).
+    pub config_dir: Option<PathBuf>,
+    /// Do not look for autosaves to recover.
+    pub no_recovery: bool,
+}
+
+impl SpliceApp {
+    /// The application, with or without a GPU (without one, the monitors show nothing).
+    pub fn new(startup: Startup, gpu: Option<GpuContext>) -> SpliceApp {
+        let config_dir = startup.config_dir.unwrap_or_else(crate::prefs::config_dir);
+        let _ = std::fs::create_dir_all(&config_dir);
+        let prefs = Prefs::load(&config_dir);
+        let keymap_text = std::fs::read_to_string(config_dir.join("keymap.txt"))
+            .ok()
+            .filter(|t| Keymap::parse(t).is_ok())
+            .unwrap_or_else(|| crate::keymap::DEFAULT_KEYMAP.to_string());
+        let keymap = Keymap::parse(&keymap_text).unwrap_or_default();
+        let dock = std::fs::read_to_string(config_dir.join("layout.ron"))
+            .ok()
+            .and_then(|t| ron::from_str::<DockState<Tab>>(&t).ok())
+            .filter(|d| Tab::ALL.iter().all(|t| d.find_tab(t).is_some()))
+            .unwrap_or_else(default_layout);
+        let renderer: Box<dyn ProgramRenderer> =
+            if gpu.is_some() { Box::new(TopmostRenderer::new(prefs.cache_mib / 2)) } else { Box::new(NullRenderer) };
+        let mut source = SourceMonitor::new(prefs.cache_mib);
+        source.audio_enabled = prefs.audio;
+        let mut app = SpliceApp {
+            doc: Document::new("Untitled", 1920, 1080, FrameRate::new(24000, 1001).expect("23.976")),
+            prefs,
+            config_dir,
+            keymap,
+            keymap_text,
+            dock,
+            gpu,
+            prober: Prober::new(2),
+            probed: HashMap::new(),
+            thumbs: HashMap::new(),
+            selection: BTreeSet::new(),
+            timeline: TimelineView::default(),
+            last_grab: None,
+            transport: Transport::default(),
+            program: ProgramMonitor {
+                view: MonitorView::default(),
+                renderer,
+                audio: Box::new(PlayerAudio::default()),
+                last: Drawn::Black,
+                rendered: None,
+            },
+            source,
+            bins: BinsView::default(),
+            inspector: InspectorState::default(),
+            dialog: None,
+            status: None,
+            tool: Tool::Select,
+            focus: Focus::Program,
+            recoveries: Vec::new(),
+            pending: Vec::new(),
+            frame_stats: FrameStats::default(),
+            saved_layout: None,
+            allow_close: false,
+            close_now: false,
+            program_force: true,
+            panel_rects: HashMap::new(),
+        };
+        app.doc.autosave_dir = app.config_dir.join("autosave");
+        if !startup.no_recovery {
+            app.recoveries = crate::document::find_recoveries(&app.doc.autosave_dir);
+            if !app.recoveries.is_empty() {
+                app.dialog = Some(Dialog::Recover);
+            }
+        }
+        if let Some(p) = startup.project
+            && let Err(e) = app.run(Command::Open(p))
+        {
+            app.notify_error(e);
+        }
+        app
+    }
+
+    /// Shows a message in the status bar.
+    pub fn notify(&mut self, text: impl Into<String>) {
+        self.status = Some(Status { text: text.into(), error: false, at: Instant::now() });
+    }
+
+    /// Shows a refusal or failure in the status bar.
+    pub fn notify_error(&mut self, text: impl Into<String>) {
+        self.status = Some(Status { text: text.into(), error: true, at: Instant::now() });
+    }
+
+    /// Writes the preferences.
+    pub fn save_prefs(&mut self) {
+        if let Err(e) = self.prefs.save(&self.config_dir) {
+            log::warn!("preferences: {e}");
+        }
+    }
+
+    /// Writes the layout and keymap if they changed.
+    pub fn save_layout(&mut self) {
+        if let Ok(t) = ron::to_string(&self.dock)
+            && self.saved_layout.as_deref() != Some(t.as_str())
+        {
+            let _ = crate::prefs::write_atomic(&self.config_dir.join("layout.ron"), t.as_bytes());
+            self.saved_layout = Some(t);
+        }
+    }
+
+    /// Makes `d` the open document (the caller has dealt with unsaved changes).
+    pub fn replace_document(&mut self, d: Document) {
+        self.stop_program();
+        if !matches!(self.doc.origin, crate::document::Origin::Recovered) {
+            self.doc.discard_autosave();
+        }
+        let autosave_dir = self.config_dir.join("autosave");
+        self.doc = d;
+        if self.doc.origin != crate::document::Origin::Recovered {
+            self.doc.autosave_dir = autosave_dir;
+        }
+        self.selection.clear();
+        self.source.close();
+        self.timeline = TimelineView::default();
+        self.inspector = InspectorState::default();
+        self.bins = BinsView::default();
+        self.probed.clear();
+        self.thumbs.clear();
+        self.program.rendered = None;
+        let media: Vec<(MediaId, PathBuf)> =
+            self.doc.project().media.iter().filter_map(|m| media_file(m).map(|f| (m.id.clone(), f))).collect();
+        for (id, f) in media {
+            self.prober.probe(f, Some(id));
+        }
+        self.timeline.zoom_to_fit(self.doc.project().timeline_end());
+    }
+
+    /// A media file changed: forget decoders opened from it.
+    pub fn forget_media(&mut self, path: &Path) {
+        self.program.renderer.forget(path);
+        self.program.rendered = None;
+    }
+
+    /// Opens a media item in the source monitor (at `at`, or where it was).
+    pub fn open_source(&mut self, id: &MediaId, at: Option<Time>) -> Result<(), String> {
+        let p = self.doc.project().clone();
+        let m = p.media_by_id(id).ok_or("Media is unavailable.")?;
+        // A subclip plays from its root file (positions are the root's own time).
+        let (item, _shift) = splice_model::edit::resolve_subclip(&p, Some(m));
+        let item = item.unwrap_or(m);
+        let file = media_file(item);
+        let info = self.probed.get(&item.id).or_else(|| self.probed.get(id));
+        let rate = info
+            .and_then(|i| i.frame_rate)
+            .and_then(|(n, d)| FrameRate::new(u32::try_from(n).ok()?, u32::try_from(d).ok()?))
+            .or_else(|| item.fps.and_then(FrameRate::from_fps))
+            .or(Some(p.frame_rate));
+        let video = m.kind == MediaKind::Video && item.still != Some(true) || info.is_some_and(|i| i.video);
+        let duration = if item.duration > Time::ZERO { item.duration } else { info.map_or(Time::ZERO, |i| i.duration) };
+        let keep = self.source.media.as_ref() == Some(id);
+        let at = at.unwrap_or(if keep { self.source.pos } else { Time::ZERO });
+        self.source.open(
+            id.clone(),
+            file,
+            m.name.clone(),
+            video,
+            duration,
+            rate,
+            color_override(item.color_matrix.as_deref()),
+            at,
+        );
+        if self.source.picture_target.is_none() && m.kind == MediaKind::Video {
+            self.source.picture_target = Some(1);
+        }
+        Ok(())
+    }
+
+    /// Plays the program at `rate` (0 stops).
+    pub fn play_program(&mut self, rate: f64) {
+        if rate == 0.0 {
+            self.stop_program();
+            return;
+        }
+        let p = self.doc.project();
+        let end = p.timeline_end();
+        if rate > 0.0 && self.doc.editor.time >= end {
+            self.doc.editor.time = Time::ZERO;
+        }
+        self.transport.rate = rate;
+        self.transport.anchor = Some((Instant::now(), self.doc.editor.time));
+        self.focus = Focus::Program;
+    }
+
+    /// Stops program playback.
+    pub fn stop_program(&mut self) {
+        if self.transport.rate != 0.0 {
+            self.transport.rate = 0.0;
+            self.transport.anchor = None;
+            self.program.renderer.stop();
+            self.program.audio.stop();
+        }
+    }
+
+    /// Advances the program playhead during playback.
+    fn tick_transport(&mut self) {
+        let Some((at, from)) = self.transport.anchor else { return };
+        let p = self.doc.project().clone();
+        let secs = from.as_secs_f64() + at.elapsed().as_secs_f64() * self.transport.rate;
+        let end = p.timeline_end();
+        let t = Time::from_secs_f64(secs.max(0.0)).unwrap_or(Time::ZERO);
+        let t = p.frame_rate.frames(p.frame_rate.frame_floor(t));
+        if (self.transport.rate > 0.0 && t >= end) || (self.transport.rate < 0.0 && secs <= 0.0) {
+            self.doc.editor.time = if self.transport.rate > 0.0 { end } else { Time::ZERO };
+            self.stop_program();
+            return;
+        }
+        self.doc.editor.time = t;
+        if self.timeline.follow {
+            self.timeline.reveal(t);
+        }
+        self.program.audio.play(&p, t, self.transport.rate);
+    }
+
+    /// Draws the program picture if the time, project or size changed.
+    pub fn update_program(&mut self) -> bool {
+        let Some(gpu) = self.gpu.clone() else { return false };
+        let Some(size) = self.program.view.size() else { return false };
+        let p = self.doc.project().clone();
+        let t = self.doc.editor.time;
+        let same = self
+            .program
+            .rendered
+            .as_ref()
+            .is_some_and(|(rt, rp, rs)| *rt == t && splice_model::ValidProject::ptr_eq(rp, &p) && *rs == size);
+        if same && !self.program_force && self.transport.rate == 0.0 && self.program.last != Drawn::Waiting {
+            return false;
+        }
+        self.program_force = false;
+        let playing = (self.transport.rate != 0.0).then_some(self.transport.rate);
+        let req = RenderRequest { project: &p, time: t, playing };
+        let drawn = self.program.renderer.render(&gpu, &req, &mut self.program.view);
+        let waiting = drawn == Drawn::Waiting;
+        self.program.last = drawn;
+        if !waiting {
+            self.program.rendered = Some((t, p, size));
+        }
+        waiting
+    }
+
+    /// Takes in finished probes: new imports become media items (one undo step per batch),
+    /// known items get thumbnails, metadata and the reference colour rule.
+    pub fn take_probes(&mut self, _ctx: Option<&egui::Context>) {
+        let results = self.prober.drain();
+        if results.is_empty() {
+            return;
+        }
+        let mut new_items: Vec<Media> = Vec::new();
+        let mut failures = Vec::new();
+        for r in results {
+            match r.result {
+                Ok(info) => {
+                    let id = match r.media {
+                        Some(id) => {
+                            let tag = info.matrix;
+                            if self.doc.apply_colour_rule(&id, tag) {
+                                self.program.rendered = None;
+                            }
+                            id
+                        }
+                        None => {
+                            let id: MediaId = self.doc.editor.ids.fresh();
+                            new_items.push(media_item(&id, &info, self.bins.current.clone()));
+                            id
+                        }
+                    };
+                    self.probed.insert(id, info);
+                }
+                Err(e) => failures.push(format!("{}: {e}", r.path.display())),
+            }
+        }
+        if !new_items.is_empty() {
+            let n = new_items.len();
+            let ids: Vec<MediaId> = new_items.iter().map(|m| m.id.clone()).collect();
+            match self.edit(|p, c, _| splice_model::edit::project_ops::add_media(p, new_items, c)) {
+                Ok(_) => {
+                    self.notify(format!("Imported {n} item{}", if n == 1 { "" } else { "s" }));
+                    if self.source.media.is_none()
+                        && let Some(first) = ids.first()
+                    {
+                        let _ = self.open_source(first, None);
+                    }
+                }
+                Err(e) => failures.push(e),
+            }
+        }
+        if !failures.is_empty() {
+            self.notify_error(failures.join("; "));
+        }
+    }
+
+    /// One frame of the interface.
+    pub fn frame(&mut self, ui: &mut Ui) {
+        let started = Instant::now();
+        let ctx = ui.ctx().clone();
+        if let Some(last) = self.frame_stats.last.replace(started) {
+            self.frame_stats.intervals_ms.push(last.elapsed().as_secs_f64() * 1e3);
+        }
+        self.take_probes(Some(&ctx));
+        self.handle_keys(&ctx);
+        self.run_pending();
+        self.tick_transport();
+
+        egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
+        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            let mut dock = std::mem::replace(&mut self.dock, DockState::new(vec![]));
+            DockArea::new(&mut dock)
+                .style(Style::from_egui(ui.style().as_ref()))
+                .show_close_buttons(false)
+                .show_leaf_close_all_buttons(false)
+                .show_leaf_collapse_buttons(false)
+                .show_inside(ui, &mut Tabs { app: self });
+            self.dock = dock;
+        });
+        self.show_dialog(&ctx);
+        self.run_pending();
+
+        // Monitors: decode and draw after the panels have sized them.
+        let mut busy = self.transport.rate != 0.0;
+        busy |= self.update_program();
+        busy |= self.source.update(self.gpu.as_ref());
+        busy |= self.prober.pending > 0;
+        if busy {
+            ctx.request_repaint();
+        } else if self.status.as_ref().is_some_and(|s| s.at.elapsed() < Duration::from_secs(8)) {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+        if ctx.input(|i| i.pointer.any_released()) {
+            self.save_layout();
+        }
+        let every = Duration::from_secs(u64::from(self.prefs.autosave_seconds));
+        if let Some(f) = self.doc.autosave_if_due(every) {
+            log::info!("autosaved to {}", f.display());
+        }
+        if self.prefs.autosave_seconds != 0 && self.doc.dirty() {
+            ctx.request_repaint_after(every);
+        }
+        self.handle_close(&ctx);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{} — Splice", self.doc.title())));
+        self.frame_stats.ui_ms.push(started.elapsed().as_secs_f64() * 1e3);
+    }
+
+    fn handle_close(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
+            if self.doc.dirty() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.dialog = Some(Dialog::Unsaved(crate::dialogs::Then::Quit));
+            } else {
+                self.on_exit();
+            }
+        }
+        if self.close_now {
+            self.close_now = false;
+            self.allow_close = true;
+            self.on_exit();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    /// Clean exit: preferences, layout, keymap; the autosave goes when nothing is unsaved.
+    pub fn on_exit(&mut self) {
+        self.save_prefs();
+        self.save_layout();
+        if !self.doc.dirty() {
+            self.doc.discard_autosave();
+        }
+    }
+
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let typing = ctx.egui_wants_keyboard_input();
+        let presses: Vec<(egui::Key, Option<egui::Key>, egui::Modifiers)> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
+                        Some((*key, *physical_key, *modifiers))
+                    }
+                    _ => None,
+                })
+                .collect()
+        });
+        for (key, physical, mods) in presses {
+            let Some(action) = self.keymap.lookup(key, physical, mods) else { continue };
+            // While a text field has focus only the project commands with Ctrl work.
+            let anywhere = matches!(
+                action,
+                Action::SaveProject | Action::SaveProjectAs | Action::OpenProject | Action::NewProject
+            );
+            if typing && !anywhere {
+                continue;
+            }
+            self.pending.push(Command::Action(action));
+        }
+    }
+
+    fn menu_bar(&mut self, ui: &mut Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                self.menu_item(ui, "New project…", Action::NewProject);
+                self.menu_item(ui, "Open project…", Action::OpenProject);
+                ui.menu_button("Open recent", |ui| {
+                    if self.prefs.recent.is_empty() {
+                        ui.label("No recent projects");
+                    }
+                    for p in self.prefs.recent.clone() {
+                        if ui.button(p.display().to_string()).clicked() {
+                            self.request_open(Some(p));
+                            ui.close();
+                        }
+                    }
+                });
+                ui.separator();
+                self.menu_item(ui, "Save", Action::SaveProject);
+                self.menu_item(ui, "Save as…", Action::SaveProjectAs);
+                ui.separator();
+                self.menu_item(ui, "Import media…", Action::Import);
+                if ui.button("Import folder…").clicked() {
+                    self.open_folder_dialog(crate::dialogs::Purpose::ImportFolder);
+                    ui.close();
+                }
+                if ui.button("Relink offline media from a folder…").clicked() {
+                    self.open_folder_dialog(crate::dialogs::Purpose::RelinkFolder);
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Preferences…").clicked() {
+                    self.dialog = Some(Dialog::Preferences(Box::new(self.prefs.clone())));
+                    ui.close();
+                }
+                if ui.button("Keyboard shortcuts…").clicked() {
+                    self.dialog = Some(Dialog::Keymap(self.keymap_text.clone(), None));
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Quit").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    ui.close();
+                }
+            });
+            ui.menu_button("Edit", |ui| {
+                self.menu_item(ui, "Undo", Action::Undo);
+                self.menu_item(ui, "Redo", Action::Redo);
+                ui.separator();
+                self.menu_item(ui, "Delete", Action::Delete);
+                self.menu_item(ui, "Ripple delete", Action::RippleDelete);
+                self.menu_item(ui, "Select all", Action::SelectAll);
+                self.menu_item(ui, "Deselect", Action::Deselect);
+                ui.separator();
+                self.menu_item(ui, "Link / unlink", Action::ToggleLink);
+                self.menu_item(ui, "Enable / disable", Action::ToggleEnabled);
+                self.menu_item(ui, "Add edit", Action::AddEdit);
+                self.menu_item(ui, "Add edit on all tracks", Action::AddEditAll);
+                self.menu_item(ui, "Lift", Action::Lift);
+                self.menu_item(ui, "Extract", Action::Extract);
+                self.menu_item(ui, "Add default transition", Action::DefaultTransition);
+            });
+            ui.menu_button("Sequence", |ui| {
+                self.menu_item(ui, "Insert", Action::Insert);
+                self.menu_item(ui, "Overwrite", Action::Overwrite);
+                self.menu_item(ui, "Append", Action::Append);
+                ui.separator();
+                self.menu_item(ui, "Mark In", Action::MarkIn);
+                self.menu_item(ui, "Mark Out", Action::MarkOut);
+                self.menu_item(ui, "Mark clip", Action::MarkClip);
+                self.menu_item(ui, "Clear In and Out", Action::ClearMarks);
+                self.menu_item(ui, "Add marker", Action::AddMarker);
+                self.menu_item(ui, "Match frame", Action::MatchFrame);
+                ui.separator();
+                for (label, cmd) in [
+                    ("Add video track", Command::AddTrack(splice_model::schema::TrackKind::Video)),
+                    ("Remove top video track", Command::RemoveTrack(splice_model::schema::TrackKind::Video)),
+                    ("Add audio track", Command::AddTrack(splice_model::schema::TrackKind::Audio)),
+                    ("Remove bottom audio track", Command::RemoveTrack(splice_model::schema::TrackKind::Audio)),
+                ] {
+                    if ui.button(label).clicked() {
+                        self.pending.push(cmd);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                let mut snap = self.prefs.snapping;
+                if ui.checkbox(&mut snap, "Snapping").changed() {
+                    self.prefs.snapping = snap;
+                }
+                let mut ripple = self.prefs.ripple;
+                if ui.checkbox(&mut ripple, "Ripple").changed() {
+                    self.prefs.ripple = ripple;
+                }
+                let mut linked = self.prefs.linked_selection;
+                if ui.checkbox(&mut linked, "Linked selection").changed() {
+                    self.prefs.linked_selection = linked;
+                }
+            });
+            ui.menu_button("Window", |ui| {
+                for tab in Tab::ALL {
+                    if ui.button(format!("Show {}", tab.title())).clicked() {
+                        if let Some(found) = self.dock.find_tab(&tab) {
+                            let _ = self.dock.set_active_tab(found);
+                        }
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui.button("Reset layout").clicked() {
+                    self.dock = default_layout();
+                    self.save_layout();
+                    ui.close();
+                }
+                self.menu_item(ui, "Zoom in", Action::ZoomIn);
+                self.menu_item(ui, "Zoom out", Action::ZoomOut);
+                self.menu_item(ui, "Zoom to fit", Action::ZoomFit);
+            });
+            ui.menu_button("Help", |ui| {
+                if ui.button("Keyboard shortcuts…").clicked() {
+                    self.dialog = Some(Dialog::Keymap(self.keymap_text.clone(), None));
+                    ui.close();
+                }
+                if ui.button("About Splice").clicked() {
+                    self.dialog = Some(Dialog::About);
+                    ui.close();
+                }
+            });
+        });
+    }
+
+    fn menu_item(&mut self, ui: &mut Ui, label: &str, action: Action) {
+        let keys = self.keymap.keys_of(action);
+        let b = egui::Button::new(label).shortcut_text(keys);
+        if ui.add(b).clicked() {
+            self.pending.push(Command::Action(action));
+            ui.close();
+        }
+    }
+
+    fn status_bar(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            if let Some(s) = &self.status {
+                let color = if s.error { crate::theme::WARN } else { crate::theme::MUTED };
+                ui.label(egui::RichText::new(&s.text).color(color));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let p = self.doc.project();
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}×{} · {:.3} fps · {} clips · undo {}",
+                        p.width,
+                        p.height,
+                        p.frame_rate.as_f64(),
+                        p.clips.len(),
+                        self.doc.editor.undo_depth()
+                    ))
+                    .color(crate::theme::MUTED)
+                    .small(),
+                );
+                if self.prober.pending > 0 {
+                    ui.spinner();
+                    ui.label(format!("probing {}", self.prober.pending));
+                }
+            });
+        });
+    }
+
+    /// Asks before replacing unsaved work, then opens `path` (or the open dialog).
+    pub fn request_open(&mut self, path: Option<PathBuf>) {
+        let then = match path {
+            Some(p) => crate::dialogs::Then::Open(p),
+            None => crate::dialogs::Then::OpenDialog,
+        };
+        if self.doc.dirty() {
+            self.dialog = Some(Dialog::Unsaved(then));
+        } else {
+            self.continue_with(then);
+        }
+    }
+}
+
+/// A media item for a probed file.
+pub fn media_item(id: &MediaId, info: &ProbeInfo, bin: Option<String>) -> Media {
+    let src = info.path.to_string_lossy().into_owned();
+    let value = serde_json::json!({
+        "id": id.as_str(),
+        "name": info.name,
+        "src": src,
+        "path": src,
+        "type": if info.video { "video" } else { "audio" },
+        "duration": time_text(info.duration),
+    });
+    let mut m: Media = serde_json::from_value(value).expect("a well-formed media item");
+    if info.still {
+        m.still = Some(true);
+    }
+    if info.audio_channels > 0 {
+        m.audio_channels = Some(info.audio_channels);
+    }
+    m.fps = info.fps();
+    m.bin = bin;
+    m
+}
+
+fn time_text(t: Time) -> String {
+    let (n, d) = t.as_ratio();
+    if d == 1 { n.to_string() } else { format!("{n}/{d}") }
+}
+
+struct Tabs<'a> {
+    app: &'a mut SpliceApp,
+}
+
+impl TabViewer for Tabs<'_> {
+    type Tab = Tab;
+
+    fn id(&mut self, tab: &mut Tab) -> Id {
+        Id::unique(("splice-tab", *tab))
+    }
+
+    fn title(&mut self, tab: &mut Tab) -> WidgetText {
+        tab.title().into()
+    }
+
+    fn scroll_bars(&self, tab: &Tab) -> [bool; 2] {
+        match tab {
+            Tab::Inspector => [false, true],
+            _ => [false, false],
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, tab: &mut Tab) {
+        self.app.panel_rects.insert(*tab, ui.max_rect());
+        match tab {
+            Tab::Bins => self.app.bins_ui(ui),
+            Tab::Source => self.app.source_ui(ui),
+            Tab::Program => self.app.program_ui(ui),
+            Tab::Timeline => self.app.timeline_ui(ui),
+            Tab::Inspector => self.app.inspector_ui(ui),
+        }
+    }
+}

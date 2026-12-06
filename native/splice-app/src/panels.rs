@@ -1,0 +1,843 @@
+//! The bins, source monitor, program monitor and inspector panels.
+
+use std::collections::BTreeSet;
+
+use egui::{Align, Color32, Layout, RichText, Sense, Ui, vec2};
+use splice_model::edit::Edge;
+use splice_model::edit::ops::PlaceMode;
+use splice_model::edit::project_ops::{ClipLook, track_count};
+use splice_model::schema::{ClipKind, Media, MediaKind, TrackKind};
+use splice_model::{ClipId, MediaId, Time};
+
+use crate::app::{Focus, SpliceApp};
+use crate::commands::{Command, SoundTarget};
+use crate::document::media_file;
+use crate::keymap::Action;
+use crate::program::Drawn;
+use crate::theme;
+
+/// Columns the bin list sorts by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SortBy {
+    #[default]
+    Name,
+    Kind,
+    Duration,
+    Rate,
+    Size,
+    Codec,
+}
+
+/// The bins panel's state.
+#[derive(Default)]
+pub struct BinsView {
+    /// The open bin (`None`: the top of the pool).
+    pub current: Option<String>,
+    pub filter: String,
+    pub selected: BTreeSet<MediaId>,
+    pub sort: SortBy,
+    pub descending: bool,
+    pub new_bin: String,
+    pub renaming: Option<(MediaId, String)>,
+}
+
+/// The inspector's edit buffer for the selected clip.
+#[derive(Default)]
+pub struct InspectorState {
+    /// The clip the buffer holds.
+    pub clip: Option<ClipId>,
+    pub name: String,
+    pub opacity: f64,
+    pub scale: f64,
+    pub x: f64,
+    pub y: f64,
+    pub rotation: f64,
+    pub speed: f64,
+}
+
+fn duration_text(t: Time, rate: splice_model::FrameRate) -> String {
+    splice_model::timecode::format(rate.frame_round(t), rate, rate.is_drop_frame_rate())
+}
+
+/// Fits an image of `aspect` into `avail`.
+fn fit(avail: egui::Vec2, aspect: f32) -> egui::Vec2 {
+    if avail.x / avail.y.max(1.0) > aspect { vec2(avail.y * aspect, avail.y) } else { vec2(avail.x, avail.x / aspect) }
+}
+
+impl SpliceApp {
+    fn visible_media(&self) -> Vec<std::sync::Arc<Media>> {
+        let p = self.doc.project();
+        let q = self.bins.filter.to_lowercase();
+        let mut items: Vec<std::sync::Arc<Media>> = p
+            .media
+            .iter()
+            .filter(|m| if q.is_empty() { m.bin == self.bins.current } else { m.name.to_lowercase().contains(&q) })
+            .cloned()
+            .collect();
+        let probed = &self.probed;
+        let key = |m: &Media| -> (String, f64) {
+            let i = probed.get(&m.id);
+            match self.bins.sort {
+                SortBy::Name => (m.name.to_lowercase(), 0.0),
+                SortBy::Kind => (m.kind.as_str().to_string(), 0.0),
+                SortBy::Duration => (String::new(), m.duration.as_secs_f64()),
+                SortBy::Rate => (String::new(), i.and_then(|i| i.fps()).or(m.fps).unwrap_or(0.0)),
+                SortBy::Size => (String::new(), i.map_or(0.0, |i| f64::from(i.width) * f64::from(i.height))),
+                SortBy::Codec => (i.map(|i| i.codec.clone()).unwrap_or_default(), 0.0),
+            }
+        };
+        items.sort_by(|a, b| {
+            let (ka, kb) = (key(a), key(b));
+            ka.0.cmp(&kb.0).then(ka.1.total_cmp(&kb.1))
+        });
+        if self.bins.descending {
+            items.reverse();
+        }
+        items
+    }
+
+    /// Makes textures for probed thumbnails that have none yet.
+    pub fn load_thumbnails(&mut self, ctx: &egui::Context) {
+        for (id, info) in &self.probed {
+            if self.thumbs.contains_key(id) {
+                continue;
+            }
+            if let Some(t) = &info.thumb {
+                let img = egui::ColorImage::from_rgba_unmultiplied([t.width as usize, t.height as usize], &t.rgba);
+                self.thumbs.insert(
+                    id.clone(),
+                    ctx.load_texture(format!("thumb-{}", id.as_str()), img, egui::TextureOptions::LINEAR),
+                );
+            }
+        }
+    }
+
+    /// The bins panel.
+    pub fn bins_ui(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Import…").on_hover_text("Import media files (Ctrl+I)").clicked() {
+                self.pending.push(Command::Action(Action::Import));
+            }
+            if ui.button("Import folder…").clicked() {
+                self.open_folder_dialog(crate::dialogs::Purpose::ImportFolder);
+            }
+            ui.separator();
+            let list = !self.prefs.bin_thumbnails;
+            if ui.selectable_label(list, "List").clicked() {
+                self.prefs.bin_thumbnails = false;
+            }
+            if ui.selectable_label(!list, "Thumbnails").clicked() {
+                self.prefs.bin_thumbnails = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            let l = ui.label("Search");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.bins.filter)
+                    .hint_text("names in every bin")
+                    .desired_width(f32::INFINITY),
+            )
+            .labelled_by(l.id);
+        });
+        // Bins: a breadcrumb and the bins inside the current one.
+        let bins: Vec<String> = self.doc.project().bins.clone().unwrap_or_default();
+        ui.horizontal_wrapped(|ui| {
+            if ui.selectable_label(self.bins.current.is_none(), "All media").clicked() {
+                self.bins.current = None;
+            }
+            let mut path = String::new();
+            if let Some(cur) = self.bins.current.clone() {
+                for part in cur.split('/') {
+                    if !path.is_empty() {
+                        path.push('/');
+                    }
+                    path.push_str(part);
+                    ui.label("›");
+                    if ui.selectable_label(self.bins.current.as_deref() == Some(path.as_str()), part).clicked() {
+                        self.bins.current = Some(path.clone());
+                    }
+                }
+            }
+        });
+        let children: Vec<String> = bins
+            .iter()
+            .filter(|b| match &self.bins.current {
+                None => !b.contains('/'),
+                Some(c) => b.strip_prefix(&format!("{c}/")).is_some_and(|rest| !rest.contains('/')),
+            })
+            .cloned()
+            .collect();
+        ui.horizontal_wrapped(|ui| {
+            for b in &children {
+                let short = b.rsplit('/').next().unwrap_or(b);
+                let r = ui.button(format!("[{short}]")).on_hover_text("Open this bin");
+                if r.clicked() {
+                    self.bins.current = Some(b.clone());
+                }
+                r.context_menu(|ui| {
+                    if ui.button("Move selected media here").clicked() {
+                        let ids: Vec<MediaId> = self.bins.selected.iter().cloned().collect();
+                        self.pending.push(Command::FileMedia(ids, Some(b.clone())));
+                        ui.close();
+                    }
+                    if ui.button("Delete bin (its media go to the top)").clicked() {
+                        self.pending.push(Command::RemoveBin(b.clone()));
+                        ui.close();
+                    }
+                });
+            }
+            let r = ui.add(egui::TextEdit::singleline(&mut self.bins.new_bin).hint_text("New bin").desired_width(90.0));
+            if (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) || ui.small_button("+").clicked())
+                && !self.bins.new_bin.trim().is_empty()
+            {
+                self.pending.push(Command::AddBin(std::mem::take(&mut self.bins.new_bin)));
+            }
+        });
+        ui.separator();
+        self.load_thumbnails(ui.ctx());
+        let items = self.visible_media();
+        if items.is_empty() {
+            ui.add_space(20.0);
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("No media here. Import files or a folder.").color(theme::MUTED));
+            });
+            return;
+        }
+        if self.prefs.bin_thumbnails {
+            self.bin_thumbnails(ui, &items);
+        } else {
+            self.bin_list(ui, &items);
+        }
+    }
+
+    fn media_menu(&mut self, ui: &mut Ui, m: &Media) {
+        if ui.button("Open in source monitor").clicked() {
+            self.pending.push(Command::OpenSource(m.id.clone()));
+            ui.close();
+        }
+        if ui.button("Rename").clicked() {
+            self.bins.renaming = Some((m.id.clone(), m.name.clone()));
+            ui.close();
+        }
+        if ui.button("Relink…").clicked() {
+            self.open_file_dialog(crate::dialogs::Purpose::Relink(m.id.clone()));
+            ui.close();
+        }
+        ui.menu_button("Move to bin", |ui| {
+            let ids: Vec<MediaId> = if self.bins.selected.contains(&m.id) {
+                self.bins.selected.iter().cloned().collect()
+            } else {
+                vec![m.id.clone()]
+            };
+            if ui.button("Top of the pool").clicked() {
+                self.pending.push(Command::FileMedia(ids.clone(), None));
+                ui.close();
+            }
+            for b in self.doc.project().bins.clone().unwrap_or_default() {
+                if ui.button(&b).clicked() {
+                    self.pending.push(Command::FileMedia(ids.clone(), Some(b.clone())));
+                    ui.close();
+                }
+            }
+        });
+        if ui.button("Remove from project").clicked() {
+            let ids: Vec<MediaId> = if self.bins.selected.contains(&m.id) {
+                self.bins.selected.iter().cloned().collect()
+            } else {
+                vec![m.id.clone()]
+            };
+            self.pending.push(Command::RemoveMedia(ids));
+            ui.close();
+        }
+    }
+
+    fn click_media(&mut self, ui: &Ui, m: &Media, r: &egui::Response) {
+        if r.clicked() {
+            let mods = ui.input(|i| i.modifiers);
+            if mods.command || mods.ctrl {
+                if !self.bins.selected.remove(&m.id) {
+                    self.bins.selected.insert(m.id.clone());
+                }
+            } else {
+                self.bins.selected.clear();
+                self.bins.selected.insert(m.id.clone());
+            }
+        }
+        if r.double_clicked() {
+            self.pending.push(Command::OpenSource(m.id.clone()));
+        }
+    }
+
+    fn bin_list(&mut self, ui: &mut Ui, items: &[std::sync::Arc<Media>]) {
+        let rate = self.doc.project().frame_rate;
+        let row_h = 20.0;
+        // Columns after the name, in the order they are dropped when the panel is narrow.
+        let all: [(&str, SortBy, f32); 5] = [
+            ("Duration", SortBy::Duration, 84.0),
+            ("Type", SortBy::Kind, 46.0),
+            ("Rate", SortBy::Rate, 52.0),
+            ("Size", SortBy::Size, 80.0),
+            ("Codec", SortBy::Codec, 72.0),
+        ];
+        let avail = ui.available_width() - 16.0;
+        let mut cols: Vec<(&str, SortBy, f32)> = Vec::new();
+        let mut used = 0.0;
+        for c in all {
+            if avail - used - c.2 >= 140.0 {
+                used += c.2;
+                cols.push(c);
+            }
+        }
+        let name_w = avail - used;
+        let header = std::iter::once(("Name", SortBy::Name, name_w)).chain(cols.iter().copied());
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            for (label, key, w) in header {
+                let arrow =
+                    if self.bins.sort == key { if self.bins.descending { " (desc)" } else { " (asc)" } } else { "" };
+                let text = RichText::new(format!("{label}{arrow}")).small().color(theme::MUTED);
+                let r = ui.add_sized([w, row_h], egui::Button::new(text).frame(false));
+                if r.clicked() {
+                    if self.bins.sort == key {
+                        self.bins.descending = !self.bins.descending;
+                    } else {
+                        self.bins.sort = key;
+                        self.bins.descending = false;
+                    }
+                }
+            }
+        });
+        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, row_h, items.len(), |ui, range| {
+            for i in range {
+                let m = items[i].clone();
+                let info = self.probed.get(&m.id).cloned();
+                let offline = media_file(&m).is_none() && m.nested_project.is_none() && m.multicam.is_none();
+                let selected = self.bins.selected.contains(&m.id);
+                let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                if selected {
+                    ui.painter().rect_filled(rect, 2.0, theme::ACCENT_DARK);
+                } else if r.hovered() {
+                    ui.painter().rect_filled(rect, 2.0, theme::PANEL2);
+                }
+                let text = |ui: &Ui, x: f32, w: f32, s: String, c: Color32| {
+                    let r = egui::Rect::from_min_size(egui::pos2(x, rect.min.y), vec2(w - 6.0, row_h));
+                    ui.painter().with_clip_rect(r).text(
+                        r.left_center(),
+                        egui::Align2::LEFT_CENTER,
+                        s,
+                        egui::FontId::proportional(12.0),
+                        c,
+                    );
+                };
+                let mut x = rect.min.x + 4.0;
+                let icon =
+                    if m.kind == MediaKind::Audio { crate::icons::Icon::Sound } else { crate::icons::Icon::Picture };
+                crate::icons::paint(
+                    ui.painter(),
+                    egui::Rect::from_min_size(egui::pos2(x, rect.min.y + 2.0), vec2(16.0, 16.0)),
+                    icon,
+                    theme::MUTED,
+                );
+                let name = if offline { format!("{} (offline)", m.name) } else { m.name.clone() };
+                text(ui, x + 20.0, name_w - 24.0, name, if offline { theme::WARN } else { theme::TEXT });
+                x += name_w;
+                for (_, key, w) in &cols {
+                    let value = match key {
+                        SortBy::Duration if m.still == Some(true) => "still".to_string(),
+                        SortBy::Duration => duration_text(m.duration, rate),
+                        SortBy::Kind => m.kind.as_str().to_string(),
+                        SortBy::Rate => {
+                            info.as_ref().and_then(|i| i.fps()).or(m.fps).map(|f| format!("{f:.3}")).unwrap_or_default()
+                        }
+                        SortBy::Size => info
+                            .as_ref()
+                            .filter(|i| i.width > 0)
+                            .map(|i| format!("{}×{}", i.width, i.height))
+                            .unwrap_or_default(),
+                        SortBy::Codec => info.as_ref().map(|i| i.codec.clone()).unwrap_or_default(),
+                        SortBy::Name => String::new(),
+                    };
+                    text(ui, x, *w, value, theme::MUTED);
+                    x += w;
+                }
+                let label = format!("{} {}", m.kind.as_str(), m.name);
+                r.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, &label));
+                self.click_media(ui, &m, &r);
+                r.context_menu(|ui| self.media_menu(ui, &m));
+            }
+        });
+        self.rename_prompt(ui);
+    }
+
+    fn bin_thumbnails(&mut self, ui: &mut Ui, items: &[std::sync::Arc<Media>]) {
+        let cell = vec2(150.0, 112.0);
+        let per_row = ((ui.available_width() / (cell.x + 6.0)).floor() as usize).max(1);
+        let rows = items.len().div_ceil(per_row);
+        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, cell.y + 6.0, rows, |ui, range| {
+            for row in range {
+                ui.horizontal(|ui| {
+                    for m in items.iter().skip(row * per_row).take(per_row) {
+                        let (rect, r) = ui.allocate_exact_size(cell, Sense::click());
+                        let selected = self.bins.selected.contains(&m.id);
+                        ui.painter().rect_filled(rect, 3.0, if selected { theme::ACCENT_DARK } else { theme::PANEL2 });
+                        let pic =
+                            egui::Rect::from_min_size(rect.min + vec2(5.0, 5.0), vec2(cell.x - 10.0, cell.y - 30.0));
+                        ui.painter().rect_filled(pic, 2.0, theme::BG);
+                        if let Some(t) = self.thumbs.get(&m.id) {
+                            let s = fit(pic.size(), t.aspect_ratio());
+                            let r2 = egui::Rect::from_center_size(pic.center(), s);
+                            ui.painter().image(
+                                t.id(),
+                                r2,
+                                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        } else {
+                            let icon = if m.kind == MediaKind::Audio {
+                                crate::icons::Icon::Sound
+                            } else {
+                                crate::icons::Icon::Picture
+                            };
+                            crate::icons::paint(
+                                ui.painter(),
+                                egui::Rect::from_center_size(pic.center(), vec2(40.0, 40.0)),
+                                icon,
+                                theme::MUTED,
+                            );
+                        }
+                        let offline = media_file(m).is_none() && m.nested_project.is_none() && m.multicam.is_none();
+                        let name_rect = egui::Rect::from_min_size(
+                            egui::pos2(rect.min.x + 5.0, pic.max.y + 3.0),
+                            vec2(cell.x - 10.0, 20.0),
+                        );
+                        ui.painter().with_clip_rect(name_rect).text(
+                            name_rect.left_center(),
+                            egui::Align2::LEFT_CENTER,
+                            &m.name,
+                            egui::FontId::proportional(12.0),
+                            if offline { theme::WARN } else { theme::TEXT },
+                        );
+                        let label = m.name.clone();
+                        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, &label));
+                        self.click_media(ui, m, &r);
+                        r.context_menu(|ui| self.media_menu(ui, m));
+                    }
+                });
+            }
+        });
+        self.rename_prompt(ui);
+    }
+
+    fn rename_prompt(&mut self, ui: &mut Ui) {
+        let Some((id, mut name)) = self.bins.renaming.take() else { return };
+        let mut keep = true;
+        egui::Window::new("Rename media").collapsible(false).resizable(false).show(ui.ctx(), |ui| {
+            let r = ui.text_edit_singleline(&mut name);
+            r.request_focus();
+            ui.horizontal(|ui| {
+                if ui.button("Rename").clicked() || ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    self.pending.push(Command::RenameMedia(id.clone(), name.clone()));
+                    keep = false;
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    keep = false;
+                }
+            });
+        });
+        if keep {
+            self.bins.renaming = Some((id, name));
+        }
+    }
+
+    fn monitor_image(&mut self, ui: &mut Ui, program: bool, aspect: f32) -> egui::Response {
+        let avail = ui.available_size() - vec2(0.0, 64.0);
+        let avail = vec2(avail.x.max(32.0), avail.y.max(32.0));
+        let size = fit(avail, aspect);
+        let ppp = ui.ctx().pixels_per_point();
+        let (w, h) = ((size.x * ppp).round() as u32, (size.y * ppp).round() as u32);
+        if let Some(gpu) = self.gpu.clone() {
+            let view = if program { &mut self.program.view } else { &mut self.source.view };
+            match view.ensure(&gpu, w, h) {
+                Ok(true) if program => self.program_resized(),
+                Ok(true) => self.source.redraw = true,
+                Ok(false) => {}
+                Err(e) => self.notify_error(e),
+            }
+        }
+        let view = if program { &self.program.view } else { &self.source.view };
+        let (outer, r) = ui.allocate_exact_size(vec2(ui.available_width(), size.y), Sense::click());
+        let rect = egui::Rect::from_center_size(outer.center(), size);
+        ui.painter().rect_filled(outer, 0.0, Color32::BLACK);
+        if let Some(id) = view.texture_id {
+            ui.painter().image(
+                id,
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+        }
+        let focused = (self.focus == Focus::Program) == program;
+        if focused {
+            ui.painter().rect_stroke(outer, 0.0, egui::Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
+        }
+        r
+    }
+
+    fn program_resized(&mut self) {
+        self.program_rerender();
+    }
+
+    /// Forces the program picture to be drawn again.
+    pub fn program_rerender(&mut self) {
+        // Dropping the record makes the next update render.
+        self.program_force = true;
+    }
+
+    fn transport(&mut self, ui: &mut Ui, program: bool) {
+        use crate::icons::{Icon, button};
+        ui.horizontal(|ui| {
+            let focus = if program { Focus::Program } else { Focus::Source };
+            let playing = if program { self.transport.rate != 0.0 } else { self.source.rate != 0.0 };
+            let buttons = [
+                (Icon::GoIn, "Go to In (Shift+I)", Action::GoIn),
+                (Icon::StepBack, "Step back one frame (Left)", Action::StepBack),
+                (Icon::Reverse, "Play reverse, repeat to speed up (J)", Action::ShuttleReverse),
+                (if playing { Icon::Pause } else { Icon::Play }, "Play / pause (Space)", Action::PlayPause),
+                (Icon::Forward, "Play forward, repeat to speed up (L)", Action::ShuttleForward),
+                (Icon::StepForward, "Step forward one frame (Right)", Action::StepForward),
+                (Icon::GoOut, "Go to Out (Shift+O)", Action::GoOut),
+            ];
+            for (icon, tip, a) in buttons {
+                if button(ui, icon, tip, false).clicked() {
+                    self.focus = focus;
+                    self.pending.push(Command::Action(a));
+                }
+            }
+            ui.separator();
+            for (icon, tip, a) in
+                [(Icon::MarkIn, "Mark In (I)", Action::MarkIn), (Icon::MarkOut, "Mark Out (O)", Action::MarkOut)]
+            {
+                if button(ui, icon, tip, false).clicked() {
+                    self.focus = focus;
+                    self.pending.push(Command::Action(a));
+                }
+            }
+        });
+    }
+
+    /// The source monitor.
+    pub fn source_ui(&mut self, ui: &mut Ui) {
+        let title = if self.source.media.is_some() {
+            self.source.name.clone()
+        } else {
+            "No source: double-click a clip in a bin".into()
+        };
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(title).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let tc = self.source.timecode(self.source.pos);
+                ui.label(RichText::new(tc).monospace().color(theme::ACCENT));
+                if self.source.rate != 0.0 && self.source.rate != 1.0 {
+                    ui.label(RichText::new(format!("{:+.0}×", self.source.rate)).color(theme::MUTED));
+                }
+            });
+        });
+        let aspect = self
+            .source
+            .media
+            .as_ref()
+            .and_then(|m| self.probed.get(m))
+            .filter(|i| i.width > 0 && i.height > 0)
+            .map_or(16.0 / 9.0, |i| i.width as f32 / i.height as f32);
+        let r = self.monitor_image(ui, false, aspect);
+        if r.clicked() {
+            self.focus = Focus::Source;
+        }
+        if !self.source.video && self.source.media.is_some() {
+            ui.painter().text(
+                r.rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Sound only",
+                egui::FontId::proportional(18.0),
+                theme::MUTED,
+            );
+        }
+        // The scrub bar with the marked range.
+        let (bar, br) = ui.allocate_exact_size(vec2(ui.available_width(), 14.0), Sense::click_and_drag());
+        ui.painter().rect_filled(bar, 2.0, theme::PANEL2);
+        let d = self.source.duration.as_secs_f64().max(1e-6);
+        let x_of = |t: Time| bar.min.x + (t.as_secs_f64() / d) as f32 * bar.width();
+        if self.source.mark_in.is_some() || self.source.mark_out.is_some() {
+            let a = x_of(self.source.mark_in.unwrap_or(Time::ZERO));
+            let b = x_of(self.source.mark_out.unwrap_or(self.source.duration));
+            ui.painter().rect_filled(egui::Rect::from_x_y_ranges(a..=b, bar.y_range()), 2.0, theme::ACCENT_DARK);
+        }
+        let px = x_of(self.source.pos);
+        ui.painter().line_segment(
+            [egui::pos2(px, bar.min.y), egui::pos2(px, bar.max.y)],
+            egui::Stroke::new(2.0, theme::ACCENT),
+        );
+        if (br.dragged() || br.clicked())
+            && let Some(p) = br.interact_pointer_pos()
+        {
+            let f = ((p.x - bar.min.x) / bar.width()).clamp(0.0, 1.0) as f64;
+            self.focus = Focus::Source;
+            self.pending.push(Command::SourceSeek(Time::from_secs_f64(f * d).unwrap_or(Time::ZERO)));
+        }
+        self.transport(ui, false);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(self.source.marks_text()).small().color(theme::MUTED));
+        });
+        // Targets and the edit buttons.
+        let p = self.doc.project().clone();
+        let vcount = track_count(&p, TrackKind::Video) as u16;
+        let acount = track_count(&p, TrackKind::Audio) as u16 + 1;
+        let is_audio =
+            self.source.media.as_ref().and_then(|m| p.media_by_id(m)).is_some_and(|m| m.kind == MediaKind::Audio);
+        ui.horizontal_wrapped(|ui| {
+            let mut picture = self.source.picture_target;
+            let mut sound = self.source.sound_target;
+            if !is_audio {
+                let text = picture.map_or("None".to_string(), |n| format!("V{n}"));
+                egui::ComboBox::from_label("Picture").selected_text(text).show_ui(ui, |ui| {
+                    for n in 1..=vcount.max(1) + 1 {
+                        ui.selectable_value(&mut picture, Some(n), format!("V{n}"));
+                    }
+                    ui.selectable_value(&mut picture, None, "None (sound only)");
+                });
+            }
+            let text = match sound {
+                SoundTarget::WithPicture if !is_audio => "With picture".to_string(),
+                SoundTarget::WithPicture => "A1".to_string(),
+                SoundTarget::Track(n) => format!("A{n}"),
+                SoundTarget::None => "In picture clip".to_string(),
+            };
+            egui::ComboBox::from_label("Sound").selected_text(text).show_ui(ui, |ui| {
+                if !is_audio {
+                    ui.selectable_value(&mut sound, SoundTarget::WithPicture, "With picture (V2 → A2)");
+                }
+                for n in 1..=acount.max(1) {
+                    ui.selectable_value(&mut sound, SoundTarget::Track(n), format!("A{n}"));
+                }
+                if !is_audio {
+                    ui.selectable_value(&mut sound, SoundTarget::None, "In picture clip");
+                }
+            });
+            if picture != self.source.picture_target || sound != self.source.sound_target {
+                self.pending.push(Command::SetTargets { picture, sound });
+            }
+        });
+        ui.horizontal(|ui| {
+            for (label, tip, mode) in [
+                ("Insert", "Insert at the playhead or timeline In (,)", PlaceMode::Insert),
+                ("Overwrite", "Overwrite at the playhead or timeline In (.)", PlaceMode::Overwrite),
+                ("Append", "Append after the last clip (Shift+.)", PlaceMode::Append),
+            ] {
+                if ui.add_enabled(self.source.media.is_some(), egui::Button::new(label)).on_hover_text(tip).clicked() {
+                    self.pending.push(Command::Place(mode));
+                }
+            }
+            if !self.source.status.is_empty() {
+                ui.label(RichText::new(&self.source.status).small().color(theme::WARN));
+            }
+        });
+    }
+
+    /// The program monitor.
+    pub fn program_ui(&mut self, ui: &mut Ui) {
+        let p = self.doc.project().clone();
+        let tc = p.timecode();
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&p.name).strong());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new(tc.label(self.doc.editor.time)).monospace().color(theme::ACCENT));
+                if self.transport.rate != 0.0 && self.transport.rate != 1.0 {
+                    ui.label(RichText::new(format!("{:+.0}×", self.transport.rate)).color(theme::MUTED));
+                }
+            });
+        });
+        let aspect = p.width as f32 / p.height.max(1) as f32;
+        let r = self.monitor_image(ui, true, aspect);
+        if r.clicked() {
+            self.focus = Focus::Program;
+        }
+        // A scrub bar over the sequence.
+        let (bar, br) = ui.allocate_exact_size(vec2(ui.available_width(), 14.0), Sense::click_and_drag());
+        ui.painter().rect_filled(bar, 2.0, theme::PANEL2);
+        let d = p.timeline_end().as_secs_f64().max(1.0);
+        let x_of = |t: Time| bar.min.x + (t.as_secs_f64() / d).min(1.0) as f32 * bar.width();
+        if let Some(m) = &p.marks
+            && (m.mark_in.is_some() || m.mark_out.is_some())
+        {
+            let a = x_of(m.mark_in.unwrap_or(Time::ZERO));
+            let b = x_of(m.mark_out.map_or(p.timeline_end(), |o| o + p.frame_rate.frame()));
+            ui.painter().rect_filled(egui::Rect::from_x_y_ranges(a..=b, bar.y_range()), 2.0, theme::ACCENT_DARK);
+        }
+        let px = x_of(self.doc.editor.time);
+        ui.painter().line_segment(
+            [egui::pos2(px, bar.min.y), egui::pos2(px, bar.max.y)],
+            egui::Stroke::new(2.0, theme::ACCENT),
+        );
+        if (br.dragged() || br.clicked())
+            && let Some(pos) = br.interact_pointer_pos()
+        {
+            let f = ((pos.x - bar.min.x) / bar.width()).clamp(0.0, 1.0) as f64;
+            self.focus = Focus::Program;
+            self.pending.push(Command::Seek(Time::from_secs_f64(f * d).unwrap_or(Time::ZERO)));
+        }
+        self.transport(ui, true);
+        let state = match &self.program.last {
+            Drawn::Unavailable(e) => e.clone(),
+            Drawn::Waiting => "decoding…".into(),
+            _ => String::new(),
+        };
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{} · {} · {:.1} ms",
+                    self.program.renderer.name(),
+                    self.program.audio.status(),
+                    self.program.view.last_ms
+                ))
+                .small()
+                .color(theme::MUTED),
+            );
+            if !state.is_empty() {
+                ui.label(RichText::new(state).small().color(theme::WARN));
+            }
+        });
+    }
+
+    /// The inspector: the selected clip's properties, edited through the model.
+    pub fn inspector_ui(&mut self, ui: &mut Ui) {
+        let p = self.doc.project().clone();
+        let Some(id) = self.doc.editor.selected.clone().filter(|i| self.selection.contains(i)) else {
+            ui.label(RichText::new("Select a clip to see its properties.").color(theme::MUTED));
+            return;
+        };
+        let Some(clip) = p.clip(&id).cloned() else { return };
+        let media = p.media_of(&clip).cloned();
+        if self.inspector.clip.as_ref() != Some(&id) {
+            let t = clip.transform.clone();
+            self.inspector = InspectorState {
+                clip: Some(id.clone()),
+                name: clip.title.clone().unwrap_or_default(),
+                opacity: clip.opacity.unwrap_or(100.0),
+                scale: t.as_ref().and_then(|t| t.scale).unwrap_or(100.0),
+                x: t.as_ref().and_then(|t| t.x).unwrap_or(0.0),
+                y: t.as_ref().and_then(|t| t.y).unwrap_or(0.0),
+                rotation: t.as_ref().and_then(|t| t.rotation).unwrap_or(0.0),
+                speed: clip.speed() * 100.0,
+            };
+        }
+        let tc = p.timecode();
+        let rate = p.frame_rate;
+        ui.heading(
+            clip.title
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .or(media.as_ref().map(|m| m.name.as_str()))
+                .unwrap_or("Clip"),
+        );
+        let mut look = ClipLook::default();
+        let mut speed_change = None;
+        let mut enable_change = None;
+        egui::Grid::new("inspector").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            let l = ui.label("Name");
+            let r = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.inspector.name)
+                        .hint_text(media.as_ref().map_or("", |m| m.name.as_str())),
+                )
+                .labelled_by(l.id);
+            if r.lost_focus() && self.inspector.name != clip.title.clone().unwrap_or_default() {
+                look.name = Some(self.inspector.name.clone());
+            }
+            ui.end_row();
+            ui.label("Source");
+            ui.label(media.as_ref().map_or("—".to_string(), |m| m.name.clone()));
+            ui.end_row();
+            ui.label("Track");
+            ui.label(format!("{}{}", if clip.track.is_audio() { "A" } else { "V" }, clip.track.index()));
+            ui.end_row();
+            ui.label("Start");
+            ui.label(RichText::new(tc.label(clip.start)).monospace());
+            ui.end_row();
+            ui.label("Duration");
+            ui.label(RichText::new(duration_text(clip.duration, rate)).monospace());
+            ui.end_row();
+            ui.label("Source In");
+            ui.label(RichText::new(format!("{:.3} s", clip.source_in.as_secs_f64())).monospace());
+            ui.end_row();
+            ui.label("Source Out");
+            let out = clip.source_in + splice_model::edit::scale(clip.duration, clip.speed());
+            ui.label(RichText::new(format!("{:.3} s", out.as_secs_f64())).monospace());
+            ui.end_row();
+            let l = ui.label("Enabled");
+            let mut on = clip.is_enabled();
+            if ui.checkbox(&mut on, "").labelled_by(l.id).changed() {
+                enable_change = Some(on);
+            }
+            ui.end_row();
+            let l = ui.label("Speed");
+            let r = ui
+                .add(egui::DragValue::new(&mut self.inspector.speed).range(10.0..=1600.0).suffix(" %").speed(1.0))
+                .labelled_by(l.id);
+            if (r.drag_stopped() || r.lost_focus()) && (self.inspector.speed - clip.speed() * 100.0).abs() > 1e-6 {
+                speed_change = Some(self.inspector.speed / 100.0);
+            }
+            ui.end_row();
+            if clip.kind != ClipKind::Audio {
+                let field = |ui: &mut Ui,
+                             label: &str,
+                             v: &mut f64,
+                             range: std::ops::RangeInclusive<f64>,
+                             suffix: &str|
+                 -> bool {
+                    let l = ui.label(label);
+                    let r = ui.add(egui::DragValue::new(v).range(range).suffix(suffix).speed(0.5)).labelled_by(l.id);
+                    ui.end_row();
+                    r.drag_stopped() || (r.lost_focus() && !r.dragged()) || (r.changed() && !r.dragged())
+                };
+                if field(ui, "Opacity", &mut self.inspector.opacity, 0.0..=100.0, " %") {
+                    look.opacity = Some(self.inspector.opacity);
+                }
+                if field(ui, "Scale", &mut self.inspector.scale, 10.0..=400.0, " %") {
+                    look.scale = Some(self.inspector.scale);
+                }
+                if field(ui, "Horizontal", &mut self.inspector.x, -100.0..=100.0, " %") {
+                    look.x = Some(self.inspector.x);
+                }
+                if field(ui, "Vertical", &mut self.inspector.y, -100.0..=100.0, " %") {
+                    look.y = Some(self.inspector.y);
+                }
+                if field(ui, "Rotation", &mut self.inspector.rotation, -180.0..=180.0, "°") {
+                    look.rotation = Some(self.inspector.rotation);
+                }
+            }
+        });
+        if ui.button("Reset position").clicked() {
+            look = ClipLook {
+                scale: Some(100.0),
+                x: Some(0.0),
+                y: Some(0.0),
+                rotation: Some(0.0),
+                opacity: Some(100.0),
+                ..Default::default()
+            };
+            self.inspector.clip = None;
+        }
+        if look != ClipLook::default() {
+            self.pending.push(Command::SetLook(id.clone(), look));
+            self.inspector.clip = None;
+        }
+        if let Some(s) = speed_change {
+            self.pending.push(Command::SetSpeed(id.clone(), s));
+            self.inspector.clip = None;
+        }
+        if let Some(on) = enable_change {
+            self.pending.push(Command::SetEnabled(id.clone(), on));
+        }
+        let _ = Edge::Start;
+    }
+}

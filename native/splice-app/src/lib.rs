@@ -1,0 +1,27 @@
+//! # splice-app
+//!
+//! The Splice editor (phase 5 of `docs/native/architecture.md`): docked bins, source and program
+//! monitors, a GPU-drawn timeline and an inspector, in egui on the `wgpu` device that
+//! `splice-render` composites with. Projects, edits and undo are `splice-model`'s; decoding is
+//! `splice-media`'s; the monitors draw through `splice-render`.
+//!
+//! Everything the interface changes goes through [`commands::Command`], which the interface
+//! tests and the edit fuzzer drive directly.
+
+pub mod app;
+pub mod commands;
+pub mod dialogs;
+pub mod document;
+pub mod icons;
+pub mod keymap;
+pub mod monitor;
+pub mod panels;
+pub mod prefs;
+pub mod probe;
+pub mod program;
+pub mod source;
+pub mod theme;
+pub mod timeline;
+
+pub use app::{SpliceApp, Startup};
+pub use commands::Command;
