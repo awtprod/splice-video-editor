@@ -1,0 +1,364 @@
+//! Operations the native application needs that the reference performs outside `Editor`'s edit
+//! gate (the media pool, bins, track mixing and counts) or through the inspector's own writes
+//! (a clip's name, opacity and transform). Each goes through [`commit`] (or the header check for
+//! header-only changes), so it is validated like every other edit and is one undo step.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use super::commit;
+use super::ops::{Ctx, Outcome, ensure_unblocked};
+use crate::error::{Code, Result, fail};
+use crate::ids::{ClipId, MediaId};
+use crate::schema::{ClipKind, Media, Project, TrackCounts, TrackKind, TrackMix, Transform};
+use crate::valid::ValidProject;
+
+/// The largest track count the project format allows per kind (`trackCounts`, 1-64).
+pub const MAX_TRACK_COUNT: u32 = 64;
+
+fn header_only(before: &ValidProject, next: Project, ctx: Ctx) -> Outcome {
+    ensure_unblocked(&ctx)?;
+    super::checks::validate_header(&next)?;
+    if super::checks::header_eq(before, &next) {
+        return Ok(None);
+    }
+    Ok(Some(ValidProject::checked_edit(next)))
+}
+
+/// Add media items to the pool (an import). Items whose id is already in the pool are refused;
+/// an empty list changes nothing.
+pub fn add_media(p: &ValidProject, items: Vec<Media>, ctx: Ctx) -> Outcome {
+    if items.is_empty() {
+        return Ok(None);
+    }
+    for (i, item) in items.iter().enumerate() {
+        if p.media_by_id(&item.id).is_some() || items[..i].iter().any(|o| o.id == item.id) {
+            return fail(Code::InvalidMedia, format!("Media id {} is already in the project.", item.id.as_str()));
+        }
+    }
+    ensure_unblocked(&ctx)?;
+    let mut next = p.to_project();
+    next.media.extend(items.into_iter().map(Arc::new));
+    commit(p, next, ctx)
+}
+
+/// Remove media items that no clip uses. A used item is refused, naming it.
+pub fn remove_media(p: &ValidProject, ids: &[MediaId], ctx: Ctx) -> Outcome {
+    for id in ids {
+        if let Some(item) = p.media_by_id(id) {
+            if p.clips.iter().any(|c| c.media_id.as_ref() == Some(id)) {
+                return fail(Code::Refused, format!("{} is used in the timeline; delete its clips first.", item.name));
+            }
+            if p.media.iter().any(|m| m.parent_media_id.as_ref() == Some(id)) {
+                return fail(Code::Refused, format!("{} has subclips; delete them first.", item.name));
+            }
+        }
+    }
+    ensure_unblocked(&ctx)?;
+    let mut next = p.to_project();
+    let before = next.media.len();
+    next.media.retain(|m| !ids.contains(&m.id));
+    if next.media.len() == before {
+        return Ok(None);
+    }
+    commit(p, next, ctx)
+}
+
+/// A change to a media item's pool fields: `Some` fields are set (`Some(None)` clears).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MediaPatch {
+    /// A new file (relinking). Also clears `offline`.
+    pub src: Option<String>,
+    /// Offline (the file is missing).
+    pub offline: Option<bool>,
+    /// The bin it is filed in.
+    pub bin: Option<Option<String>>,
+    /// The decoder's colour-matrix override (`bt601`, `bt709`, ...).
+    pub color_matrix: Option<Option<String>>,
+    /// Display name.
+    pub name: Option<String>,
+    /// The source monitor's In and Out for this item (`sourceMarks`), source seconds; `Some(None)`
+    /// clears them. In must come before Out, and neither may pass the item's length.
+    pub source_marks: Option<Option<crate::schema::SourceMarks>>,
+}
+
+/// Change media items' pool fields (relink, file into a bin, colour override, rename).
+pub fn update_media(p: &ValidProject, ids: &[MediaId], patch: &MediaPatch, ctx: Ctx) -> Outcome {
+    if let Some(Some(bin)) = &patch.bin
+        && !p.bins.iter().flatten().any(|b| b == bin)
+    {
+        return fail(Code::InvalidBins, format!("There is no bin named {bin}."));
+    }
+    if let Some(Some(marks)) = &patch.source_marks {
+        for item in p.media.iter().filter(|m| ids.contains(&m.id)) {
+            let limit = (item.duration > crate::time::Time::ZERO && item.still != Some(true)).then_some(item.duration);
+            let bad = |t: Option<crate::time::Time>| {
+                t.is_some_and(|t| t < crate::time::Time::ZERO || limit.is_some_and(|l| t > l))
+            };
+            if bad(marks.mark_in) || bad(marks.mark_out) {
+                return fail(Code::InvalidMedia, format!("The marks of {} must lie inside its length.", item.name));
+            }
+            if let (Some(i), Some(o)) = (marks.mark_in, marks.mark_out)
+                && o <= i
+            {
+                return fail(Code::InvalidMedia, format!("The Out mark of {} must come after its In mark.", item.name));
+            }
+        }
+    }
+    if patch.name.as_deref().is_some_and(|n| n.trim().is_empty()) {
+        return fail(Code::InvalidMedia, "A media item needs a name.");
+    }
+    ensure_unblocked(&ctx)?;
+    let mut next = p.to_project();
+    let mut changed = false;
+    for item in next.media.iter_mut().filter(|m| ids.contains(&m.id)) {
+        let mut m = (**item).clone();
+        if let Some(src) = &patch.src {
+            m.src = src.clone();
+            m.path = None;
+            m.offline = None;
+        }
+        if let Some(offline) = patch.offline {
+            m.offline = offline.then_some(true);
+        }
+        if let Some(bin) = &patch.bin {
+            m.bin = bin.clone();
+        }
+        if let Some(matrix) = &patch.color_matrix {
+            m.color_matrix = matrix.clone();
+        }
+        if let Some(marks) = &patch.source_marks {
+            m.source_marks =
+                marks.clone().filter(|k| k.mark_in.is_some() || k.mark_out.is_some() || !k.extra.is_empty());
+        }
+        if let Some(name) = &patch.name {
+            m.name = name.trim().to_owned();
+        }
+        if m != **item {
+            *item = Arc::new(m);
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    commit(p, next, ctx)
+}
+
+/// Add a bin (a folder in the media pool). Names are unique; a nested bin is written
+/// `Parent/Child`.
+pub fn add_bin(p: &ValidProject, name: &str, ctx: Ctx) -> Outcome {
+    let name = name.trim();
+    if name.is_empty() || name.split('/').any(|part| part.trim().is_empty()) {
+        return fail(Code::InvalidBins, "Name the bin.");
+    }
+    if p.bins.iter().flatten().any(|b| b == name) {
+        return Ok(None);
+    }
+    let mut next = p.to_project();
+    next.bins.get_or_insert_with(Vec::new).push(name.to_owned());
+    commit_media_header(p, next, ctx)
+}
+
+/// Remove a bin; its media (and its nested bins' media) go back to the top of the pool.
+pub fn remove_bin(p: &ValidProject, name: &str, ctx: Ctx) -> Outcome {
+    let inside = |b: &str| b == name || b.starts_with(&format!("{name}/"));
+    if !p.bins.iter().flatten().any(|b| inside(b)) {
+        return Ok(None);
+    }
+    let mut next = p.to_project();
+    if let Some(bins) = next.bins.as_mut() {
+        bins.retain(|b| !inside(b));
+    }
+    for item in next.media.iter_mut() {
+        if item.bin.as_deref().is_some_and(inside) {
+            let mut m = (**item).clone();
+            m.bin = None;
+            *item = Arc::new(m);
+        }
+    }
+    commit_media_header(p, next, ctx)
+}
+
+fn commit_media_header(p: &ValidProject, next: Project, ctx: Ctx) -> Outcome {
+    // Bins are validated with the project header; media changes go through the full check.
+    ensure_unblocked(&ctx)?;
+    commit(p, next, ctx)
+}
+
+/// What the inspector changes on a clip: its name, opacity and transform. `Some` fields are set;
+/// a transform field set to its default (scale 100, x/y/rotation 0) is written as absent.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ClipLook {
+    /// The clip's own name (`title`); an empty name shows the media's name.
+    pub name: Option<String>,
+    /// Opacity, 0-100 percent.
+    pub opacity: Option<f64>,
+    /// Scale, 10-400 percent.
+    pub scale: Option<f64>,
+    /// Horizontal position, -100 to 100 percent of the width.
+    pub x: Option<f64>,
+    /// Vertical position, -100 to 100 percent of the height.
+    pub y: Option<f64>,
+    /// Rotation, -180 to 180 degrees.
+    pub rotation: Option<f64>,
+}
+
+/// Set a clip's name, opacity and transform (the inspector's writes). A picture or title
+/// property on a sound clip is refused; values outside the inspector's ranges are refused with
+/// the range.
+pub fn set_clip_look(p: &ValidProject, id: &str, look: &ClipLook, ctx: Ctx) -> Outcome {
+    let Some(clip) = p.clip(id) else { return Ok(None) };
+    let picture = look.opacity.is_some()
+        || look.scale.is_some()
+        || look.x.is_some()
+        || look.y.is_some()
+        || look.rotation.is_some();
+    if picture && clip.kind == ClipKind::Audio {
+        return fail(Code::InvalidArgument, "Sound clips have no picture to position.");
+    }
+    let check = |v: Option<f64>, lo: f64, hi: f64, what: &str| -> Result<()> {
+        match v {
+            Some(x) if !x.is_finite() || x < lo || x > hi => {
+                fail(Code::InvalidArgument, format!("Choose {what} between {lo} and {hi}."))
+            }
+            _ => Ok(()),
+        }
+    };
+    check(look.opacity, 0.0, 100.0, "an opacity")?;
+    check(look.scale, 10.0, 400.0, "a scale")?;
+    check(look.x, -100.0, 100.0, "a horizontal position")?;
+    check(look.y, -100.0, 100.0, "a vertical position")?;
+    check(look.rotation, -180.0, 180.0, "a rotation")?;
+    if p.track_locked(&clip.kind, clip.track) {
+        return fail(
+            Code::TrackLocked,
+            format!("Unlock {} track {} before editing.", clip.kind.as_str(), clip.track.index()),
+        );
+    }
+    ensure_unblocked(&ctx)?;
+    let mut next = p.to_project();
+    let i = next.clips.position(id).expect("found above");
+    {
+        let mut c = next.clips.make_mut(i);
+        if let Some(name) = &look.name {
+            c.title = Some(name.trim().to_owned());
+        }
+        if let Some(o) = look.opacity {
+            c.opacity = if (o - 100.0).abs() < 1e-9 && c.opacity.is_none() { None } else { Some(o) };
+        }
+        if look.scale.is_some() || look.x.is_some() || look.y.is_some() || look.rotation.is_some() {
+            let mut t = c.transform.clone().unwrap_or(Transform {
+                scale: None,
+                x: None,
+                y: None,
+                rotation: None,
+                extra: Default::default(),
+            });
+            let keep = |v: Option<f64>, default: f64, old: Option<f64>| match v {
+                Some(x) if (x - default).abs() < 1e-9 && old.is_none() => None,
+                Some(x) => Some(x),
+                None => old,
+            };
+            t.scale = keep(look.scale, 100.0, t.scale);
+            t.x = keep(look.x, 0.0, t.x);
+            t.y = keep(look.y, 0.0, t.y);
+            t.rotation = keep(look.rotation, 0.0, t.rotation);
+            let empty =
+                t.scale.is_none() && t.x.is_none() && t.y.is_none() && t.rotation.is_none() && t.extra.is_empty();
+            c.transform = (!empty).then_some(t);
+        }
+    }
+    commit(p, next, ctx)
+}
+
+/// A change to an audio track's mixer controls.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MixPatch {
+    /// Mute.
+    pub mute: Option<bool>,
+    /// Solo.
+    pub solo: Option<bool>,
+}
+
+/// `Editor.updateTrackMix(track, patch)` for mute and solo: `track` is the audio track number
+/// (1 for A1). Stored under the reference's key (`"-1"` for A1).
+pub fn set_track_mix(p: &ValidProject, track: u16, patch: MixPatch, ctx: Ctx) -> Outcome {
+    if track == 0 || u32::from(track) > MAX_TRACK_COUNT {
+        return fail(Code::InvalidArgument, "Choose a valid timeline track.");
+    }
+    let key = format!("-{track}");
+    let current = p.track_mix.as_ref().and_then(|m| m.get(&key)).cloned().unwrap_or_default();
+    let mut mix: TrackMix = current.clone();
+    if let Some(m) = patch.mute {
+        mix.mute = m.then_some(true);
+    }
+    if let Some(s) = patch.solo {
+        mix.solo = s.then_some(true);
+    }
+    if mix == current {
+        return Ok(None);
+    }
+    let mut next = p.to_project();
+    let map = next.track_mix.get_or_insert_with(BTreeMap::new);
+    if mix == TrackMix::default() {
+        map.remove(&key);
+    } else {
+        map.insert(key, mix);
+    }
+    if map.is_empty() {
+        next.track_mix = None;
+    }
+    header_only(p, next, ctx)
+}
+
+/// The number of tracks of a kind shown (`trackCounts`), at least every track a clip uses.
+pub fn track_count(p: &Project, kind: TrackKind) -> u32 {
+    let stored = p.track_counts.as_ref().map(|c| if kind == TrackKind::Audio { c.audio } else { c.video });
+    let used = p.clips.iter().filter(|c| c.track.kind() == kind).map(|c| u32::from(c.track.index())).max().unwrap_or(0);
+    stored.unwrap_or(if kind == TrackKind::Audio { 3 } else { 4 }).max(used).max(1)
+}
+
+/// Show `count` tracks of a kind (add or remove tracks at the top of the stack). Removing a
+/// track a clip is on is refused, naming it; a removed track's lock, sync and mix settings go
+/// with it.
+pub fn set_track_count(p: &ValidProject, kind: TrackKind, count: u32, ctx: Ctx) -> Outcome {
+    if !(1..=MAX_TRACK_COUNT).contains(&count) {
+        return fail(Code::InvalidTrackCounts, format!("A sequence has 1 to {MAX_TRACK_COUNT} tracks of each kind."));
+    }
+    if let Some(c) = p.clips.iter().find(|c| c.track.kind() == kind && u32::from(c.track.index()) > count) {
+        let letter = if kind == TrackKind::Audio { "A" } else { "V" };
+        return fail(Code::Refused, format!("Track {letter}{} has clips; move or delete them first.", c.track.index()));
+    }
+    let (video, audio) = (track_count(p, TrackKind::Video), track_count(p, TrackKind::Audio));
+    let (video, audio) = if kind == TrackKind::Audio { (video, count) } else { (count, audio) };
+    let mut next = p.to_project();
+    let extra = next.track_counts.as_ref().map(|c| c.extra.clone()).unwrap_or_default();
+    next.track_counts = Some(TrackCounts { video, audio, extra });
+    let gone = |signed: i64| match kind {
+        TrackKind::Audio => signed < 0 && signed.unsigned_abs() > u64::from(count),
+        TrackKind::Video => signed > 0 && signed as u64 > u64::from(count),
+    };
+    if let Some(states) = next.track_state.as_mut() {
+        states.retain(|key, _| key.rsplit(':').next().and_then(|n| n.parse::<i64>().ok()).is_none_or(|n| !gone(n)));
+        if states.is_empty() {
+            next.track_state = None;
+        }
+    }
+    if kind == TrackKind::Audio
+        && let Some(mix) = next.track_mix.as_mut()
+    {
+        mix.retain(|key, _| key.parse::<i64>().ok().is_none_or(|n| !gone(n)));
+        if mix.is_empty() {
+            next.track_mix = None;
+        }
+    }
+    header_only(p, next, ctx)
+}
+
+/// Clips whose ids are in `ids`, in timeline order (a convenience for callers holding a
+/// selection).
+pub fn clips_in<'a>(p: &'a Project, ids: &[ClipId]) -> Vec<&'a Arc<crate::schema::Clip>> {
+    let positions = p.clips.positions_of(&ids.iter().map(|i| i.as_str()).collect::<Vec<_>>());
+    positions.into_iter().filter_map(|i| p.clips.get(i)).collect()
+}
