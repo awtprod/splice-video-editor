@@ -1,0 +1,402 @@
+//! Sound through `splice-audio`: the sequence's full mix played by the realtime engine, which is
+//! the program's playback master clock.
+//!
+//! * [`MixAudio`] implements [`AudioMonitor`]. The first `play` starts a
+//!   [`splice_audio::realtime::Engine`] on the chosen output device with a plan of the project;
+//!   a changed project (an edit, mute, solo, a fader or pan move) is handed over with
+//!   `set_plan`, which the feeder picks up at the position being heard, so it is heard at once.
+//! * Play at 1× plays; any other rate shuttles (J/K/L, pitch following the rate); a playhead
+//!   moved while paused plays a 60 ms scrub grain.
+//! * [`MixAudio::clock`] is the timeline time being heard now: the engine adds the device's
+//!   output latency, so the picture follows the sound. It is only offered while it is
+//!   believable: once the device sounds from where playback started and while it keeps within
+//!   half a second of the wall clock at the play rate. A device that does not pace itself (some
+//!   virtual devices ask for samples as fast as they can), a stalled or lost one, or a feeder
+//!   that failed hands the playhead back to the wall clock, and the status line says why.
+//! * When no output device can be opened the engine runs on a paced null device: playback,
+//!   meters and the clock work, silently, and the status line says so.
+
+use std::cell::Cell;
+use std::sync::Arc;
+use std::time::Instant;
+
+use splice_audio::Layout;
+use splice_audio::plan::{Plan, PlanOptions, TrackKey};
+use splice_audio::realtime::{CpalDevice, Device, Engine, EngineOptions, Health, NullDevice};
+use splice_audio::source::{MediaProvider, SourceProvider};
+use splice_model::{Time, ValidProject};
+
+use crate::engine::SharedBase;
+use crate::program::{AudioMonitor, Meters, RenderRequest};
+
+/// Opens the output device named in the preferences (`None`: the default).
+pub type DeviceOpener = Box<dyn Fn(Option<&str>) -> Result<Box<dyn Device>, String>>;
+
+/// The default opener: the named (or default) device through `cpal`.
+pub fn cpal_opener() -> DeviceOpener {
+    Box::new(|name| {
+        CpalDevice::open(name, None, None).map(|d| Box::new(d) as Box<dyn Device>).map_err(|e| e.to_string())
+    })
+}
+
+/// An opener for a paced null device (tests, machines without sound).
+pub fn null_opener(rate: u32, channels: usize) -> DeviceOpener {
+    Box::new(move |_| Ok(Box::new(NullDevice::new(rate, channels, 512)) as Box<dyn Device>))
+}
+
+/// Output devices for the preferences: (name, description).
+pub fn devices() -> Vec<(String, String)> {
+    splice_audio::realtime::devices()
+        .into_iter()
+        .map(|d| {
+            let desc = format!(
+                "{} ({}, {} ch{})",
+                d.name,
+                d.host,
+                d.max_channels,
+                d.default_rate.map(|r| format!(", {r} Hz")).unwrap_or_default()
+            );
+            (d.name, desc)
+        })
+        .collect()
+}
+
+/// The furthest the device clock may be from the wall clock (at the play rate) and still lead.
+const CLOCK_TOLERANCE: f64 = 0.5;
+/// How long the picture waits at the start for the sound to be heard (building the mix,
+/// opening and seeking its sources) before it plays on by the wall clock.
+const STARTUP_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Playback in progress, for judging the device clock.
+#[derive(Clone, Copy)]
+struct Run {
+    /// When play (or a resync) was asked for.
+    since: Instant,
+    from: f64,
+    rate: f64,
+}
+
+/// The realtime mixer as the program's sound (see the module documentation).
+pub struct MixAudio {
+    engine: Option<Engine>,
+    /// The project the engine's plan was made from.
+    planned: Option<ValidProject>,
+    provider: Arc<dyn SourceProvider>,
+    base: SharedBase,
+    open: DeviceOpener,
+    /// The output device chosen in the preferences.
+    device: Option<String>,
+    /// The engine runs on the silent null device (no output device opened).
+    silent: Option<String>,
+    enabled: bool,
+    /// The rate the engine was last told while playing.
+    playing: Option<f64>,
+    run: Option<Run>,
+    /// Why the device clock is not followed (set when it is judged).
+    clock_note: Cell<Option<&'static str>>,
+    /// When the sound was last moved back to the picture after the device lost time.
+    resynced: Option<Instant>,
+    /// When the sound was first heard moving after play or a resync, and where it was then:
+    /// the clock is judged against the wall clock from that moment, not from the request (a
+    /// sound takes a moment to start).
+    sounding: Cell<Option<(Instant, f64)>>,
+    error: Option<String>,
+}
+
+impl MixAudio {
+    /// Sound on the device `open` makes; media resolved against the project folder in `base`.
+    pub fn new(base: SharedBase, open: DeviceOpener) -> MixAudio {
+        let resolve = crate::engine::resolver(base.clone());
+        let provider: Arc<dyn SourceProvider> = Arc::new(MediaProvider::new(move |m| resolve(m)));
+        MixAudio::with_provider(base, open, provider)
+    }
+
+    /// Sound reading its sources through `provider` (tests: slow or failing sources).
+    pub fn with_provider(base: SharedBase, open: DeviceOpener, provider: Arc<dyn SourceProvider>) -> MixAudio {
+        MixAudio {
+            engine: None,
+            planned: None,
+            provider,
+            base,
+            open,
+            device: None,
+            silent: None,
+            enabled: true,
+            playing: None,
+            run: None,
+            clock_note: Cell::new(None),
+            resynced: None,
+            sounding: Cell::new(None),
+            error: None,
+        }
+    }
+
+    /// The project folder the media resolver uses.
+    pub fn base(&self) -> &SharedBase {
+        &self.base
+    }
+
+    /// The device and rate in use.
+    pub fn device_name(&self) -> Option<String> {
+        self.engine.as_ref().map(|e| format!("{} at {} Hz", e.device_name(), e.rate()))
+    }
+
+    /// The engine (tests and measurements).
+    pub fn engine(&self) -> Option<&Engine> {
+        self.engine.as_ref()
+    }
+
+    fn sample(&self, t: Time) -> i64 {
+        let rate = self.engine.as_ref().map_or(48_000, Engine::rate);
+        (t.as_secs_f64() * rate as f64).round() as i64
+    }
+
+    /// Where relative media paths are found from.
+    fn set_base(&self, base: Option<&std::path::Path>) {
+        if let Ok(mut b) = self.base.write()
+            && b.as_deref() != base
+        {
+            *b = base.map(std::path::Path::to_path_buf);
+        }
+    }
+
+    /// Starts the engine for `project`, or hands it a plan of `project` if that changed.
+    fn ensure(&mut self, project: &ValidProject) -> bool {
+        if self.error.is_some() && self.planned.as_ref().is_some_and(|p| ValidProject::ptr_eq(p, project)) {
+            return false;
+        }
+        if let Some(e) = &self.engine
+            && self.planned.as_ref().is_some_and(|p| ValidProject::ptr_eq(p, project))
+        {
+            return e.error().is_none();
+        }
+        self.planned = Some(project.clone());
+        let plan = match Plan::new(project, &PlanOptions::default()) {
+            Ok(p) => Arc::new(p),
+            Err(e) => {
+                self.error = Some(e.to_string());
+                return false;
+            }
+        };
+        self.error = None;
+        if let Some(e) = &self.engine {
+            e.set_plan(plan);
+            return true;
+        }
+        let device = match (self.open)(self.device.as_deref()) {
+            Ok(d) => {
+                self.silent = None;
+                d
+            }
+            Err(e) => {
+                log::warn!("no sound device: {e}");
+                self.silent = Some(e);
+                Box::new(NullDevice::new(48_000, 2, 512))
+            }
+        };
+        match Engine::start(
+            plan,
+            self.provider.clone(),
+            device,
+            EngineOptions { layout: Layout::Stereo, ring_blocks: 16 },
+        ) {
+            Ok(e) => {
+                self.engine = Some(e);
+                true
+            }
+            Err(e) => {
+                self.error = Some(e.to_string());
+                false
+            }
+        }
+    }
+
+    /// Chooses the output device (`None`: the default); takes effect from the next play.
+    pub fn set_device(&mut self, name: Option<String>) {
+        if self.device != name {
+            self.device = name;
+            self.engine = None;
+            self.planned = None;
+            self.playing = None;
+            self.run = None;
+        }
+    }
+
+    /// Plays from `at` at `rate`: the sound is stopped, moved there, and started again (the
+    /// position is kept through a rate change).
+    fn restart(&mut self, at: Time, rate: f64) {
+        let sample = self.sample(at);
+        let Some(engine) = &self.engine else { return };
+        engine.pause();
+        engine.seek(sample);
+        if rate == 1.0 {
+            engine.play();
+        } else {
+            engine.set_rate(rate);
+        }
+        self.playing = Some(rate);
+        self.run = Some(Run { since: Instant::now(), from: at.as_secs_f64(), rate });
+        self.sounding.set(None);
+        self.clock_note.set(None);
+    }
+
+    fn judge(&self) -> Option<f64> {
+        let engine = self.engine.as_ref()?;
+        let run = self.run?;
+        if engine.error().is_some() {
+            self.clock_note.set(Some("playback stopped"));
+            return None;
+        }
+        match engine.health() {
+            Health::Ok => {}
+            Health::Stalled => {
+                self.clock_note.set(Some("the device stopped asking for sound"));
+                return None;
+            }
+            Health::DeviceLost => {
+                self.clock_note.set(Some("the device went away"));
+                return None;
+            }
+            Health::StreamError => {
+                self.clock_note.set(Some("the device reported an error"));
+                return None;
+            }
+        }
+        let heard = engine.clock_seconds();
+        let Some((t0, h0)) = self.sounding.get() else {
+            // Starting: the picture holds where playback starts until the sound is heard
+            // moving from there in the play direction (then both go together).
+            let moved = (heard - run.from) * run.rate.signum();
+            if moved > 0.002 && moved < CLOCK_TOLERANCE {
+                self.sounding.set(Some((Instant::now(), heard)));
+                self.clock_note.set(None);
+                return Some(heard);
+            }
+            if run.since.elapsed() < STARTUP_GRACE {
+                self.clock_note.set(None);
+                return Some(run.from);
+            }
+            self.clock_note.set(Some("the sound did not start"));
+            return None;
+        };
+        let expected = h0 + t0.elapsed().as_secs_f64() * run.rate;
+        if (heard - expected).abs() > CLOCK_TOLERANCE {
+            // Not paced in real time (or it lost time): the wall clock leads.
+            self.clock_note.set(Some("the device clock does not keep time"));
+            return None;
+        }
+        self.clock_note.set(None);
+        Some(heard)
+    }
+}
+
+impl AudioMonitor for MixAudio {
+    fn status(&self) -> String {
+        if !self.enabled {
+            return "sound: off (Preferences)".into();
+        }
+        if let Some(e) = self.error.as_ref().or(self.engine.as_ref().and_then(|e| e.error()).as_ref()) {
+            return format!("sound: {e}");
+        }
+        let device = match (&self.engine, &self.silent) {
+            (Some(_), Some(_)) => "no output device: silent".to_string(),
+            (Some(e), None) => format!("{} Hz on {}", e.rate(), e.device_name()),
+            (None, _) => return "sound: stopped".into(),
+        };
+        match (self.playing, self.clock_note.get()) {
+            (Some(_), Some(why)) => format!("sound: {device}; picture on the wall clock ({why})"),
+            (Some(r), None) if r != 1.0 => format!("sound: {device}, shuttle {r}×"),
+            _ => format!("sound: {device}"),
+        }
+    }
+
+    fn set_enabled(&mut self, on: bool) {
+        self.enabled = on;
+        if !on {
+            self.engine = None;
+            self.planned = None;
+            self.playing = None;
+            self.run = None;
+        }
+    }
+
+    fn play(&mut self, req: &RenderRequest<'_>) {
+        let rate = req.playing.unwrap_or(0.0);
+        self.set_base(req.base);
+        if !self.enabled || rate == 0.0 || !self.ensure(req.project) {
+            return;
+        }
+        if self.playing == Some(rate) {
+            // The picture went on by the wall clock (the device stalled, or lost time): once the
+            // device is healthy again, the sound is moved to where the picture is, and only from
+            // then is its clock followed again. At most once a second, so a device that cannot
+            // keep time does not make the sound jump on every frame.
+            let healthy = self.engine.as_ref().is_some_and(|e| e.health() == Health::Ok && e.error().is_none());
+            let due = self.resynced.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(1));
+            if self.clock_note.get().is_some() && healthy && due {
+                self.restart(req.time, rate);
+                self.resynced = Some(Instant::now());
+            }
+            return;
+        }
+        self.restart(req.time, rate);
+        self.resynced = None;
+    }
+
+    fn seek(&mut self, req: &RenderRequest<'_>) {
+        self.set_base(req.base);
+        if !self.enabled || self.playing.is_some() || !self.ensure(req.project) {
+            return;
+        }
+        let sample = self.sample(req.time);
+        if let Some(e) = &self.engine {
+            e.scrub(sample);
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(e) = &self.engine {
+            e.pause();
+        }
+        self.playing = None;
+        self.run = None;
+    }
+
+    fn clock(&self) -> Option<Time> {
+        self.playing?;
+        self.judge().and_then(|s| Time::from_secs_f64(s.max(0.0)))
+    }
+
+    fn meters(&self) -> Option<Meters> {
+        let e = self.engine.as_ref()?;
+        let tracks: Vec<(TrackKey, f32)> = e.track_meters();
+        Some(Meters { master: e.meters(), tracks })
+    }
+
+    fn set_device(&mut self, name: Option<String>) {
+        MixAudio::set_device(self, name);
+    }
+
+    fn position(&self) -> Option<f64> {
+        self.engine.as_ref().map(Engine::clock_seconds)
+    }
+
+    fn mix_generations(&self) -> Option<(u64, u64)> {
+        self.engine.as_ref().map(Engine::plan_generations)
+    }
+
+    fn diagnostics(&self) -> String {
+        let Some(e) = &self.engine else { return "no sound engine".into() };
+        let s = e.stats();
+        let (asked, heard) = e.plan_generations();
+        format!(
+            "{:?}, mix asked {asked} heard {heard}, callbacks {}, underruns {}, blocks {}, worst block {} us, latency {:.1} ms",
+            e.health(),
+            s.callbacks,
+            s.underruns,
+            s.blocks_rendered,
+            s.worst_block_us,
+            s.output_latency_ms
+        )
+    }
+}

@@ -279,10 +279,15 @@ pub struct MixPatch {
     pub mute: Option<bool>,
     /// Solo.
     pub solo: Option<bool>,
+    /// Fader gain in percent, 0 to 200 (100 is unity and is stored as absent).
+    pub gain: Option<f64>,
+    /// Pan, -100 (left) to 100 (right) (0 is stored as absent).
+    pub pan: Option<f64>,
 }
 
-/// `Editor.updateTrackMix(track, patch)` for mute and solo: `track` is the audio track number
-/// (1 for A1). Stored under the reference's key (`"-1"` for A1).
+/// `Editor.updateTrackMix(track, patch)` for mute, solo, fader gain and pan: `track` is the
+/// audio track number (1 for A1). Stored under the reference's key (`"-1"` for A1). A gain
+/// outside 0-200 % or a pan outside -100 to 100 is refused.
 pub fn set_track_mix(p: &ValidProject, track: u16, patch: MixPatch, ctx: Ctx) -> Outcome {
     if track == 0 || u32::from(track) > MAX_TRACK_COUNT {
         return fail(Code::InvalidArgument, "Choose a valid timeline track.");
@@ -295,6 +300,18 @@ pub fn set_track_mix(p: &ValidProject, track: u16, patch: MixPatch, ctx: Ctx) ->
     }
     if let Some(s) = patch.solo {
         mix.solo = s.then_some(true);
+    }
+    if let Some(g) = patch.gain {
+        if !(g.is_finite() && (0.0..=200.0).contains(&g)) {
+            return fail(Code::InvalidArgument, "Track gain is 0 to 200 %.");
+        }
+        mix.gain = (g != 100.0).then_some(g);
+    }
+    if let Some(x) = patch.pan {
+        if !(x.is_finite() && (-100.0..=100.0).contains(&x)) {
+            return fail(Code::InvalidArgument, "Track pan is -100 to 100.");
+        }
+        mix.pan = (x != 0.0).then_some(x);
     }
     if mix == current {
         return Ok(None);

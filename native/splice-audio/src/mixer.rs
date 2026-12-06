@@ -245,6 +245,9 @@ struct TrackBus {
     route: Route,
     fx: FxChain,
     buf: [Vec<f32>; 2],
+    /// The largest absolute sample of the track's sum (after its effects) since
+    /// [`Mixer::take_track_peaks`] last read it.
+    peak: f32,
 }
 
 /// Renders the mix of a [`Plan`].
@@ -285,6 +288,7 @@ impl Mixer {
                     route: t.route,
                     fx: FxChain::new(t.fx.clone(), rate, 2, BLOCK),
                     buf: [vec![0.0; BLOCK], vec![0.0; BLOCK]],
+                    peak: 0.0,
                 },
             );
         }
@@ -312,6 +316,21 @@ impl Mixer {
 
     pub fn plan(&self) -> &Arc<Plan> {
         &self.plan
+    }
+
+    /// The tracks [`Mixer::take_track_peaks`] reports, in its order (ascending key).
+    pub fn track_order(&self) -> Vec<TrackKey> {
+        self.tracks.keys().copied().collect()
+    }
+
+    /// Writes each track's peak since the last call (in [`Mixer::track_order`], as many as fit
+    /// in `out`; the rest of `out` is zeroed) and starts new ones. Does not allocate.
+    pub fn take_track_peaks(&mut self, out: &mut [f32]) {
+        out.fill(0.0);
+        for (slot, bus) in out.iter_mut().zip(self.tracks.values_mut()) {
+            *slot = bus.peak;
+            bus.peak = 0.0;
+        }
     }
 
     pub fn options(&self) -> &MixerOptions {
@@ -452,6 +471,8 @@ impl Mixer {
                 // A track's effects run on its sum (silence included: a compressor releases).
                 bus.fx.process(&mut chans, n);
             }
+            let peak = bus.buf[0][..n].iter().chain(&bus.buf[1][..n]).fold(0f32, |m, x| m.max(x.abs()));
+            bus.peak = bus.peak.max(peak);
             if self.mix_layout == Layout::Stereo {
                 for i in 0..n {
                     self.program[0][i] += bus.buf[0][i];

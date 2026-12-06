@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use crate::Error;
 use crate::layout::{DeviceMap, Layout};
 use crate::mixer::{Mixer, MixerOptions};
-use crate::plan::Plan;
+use crate::plan::{Plan, TrackKey};
 use crate::source::SourceProvider;
 
 /// Frames per ring block.
@@ -44,6 +44,8 @@ pub const BLOCK_FRAMES: usize = 256;
 pub const MAX_CHANNELS: usize = 8;
 /// Most device channels the meters report.
 pub const METER_CHANNELS: usize = 16;
+/// Tracks metered (the first this many of the mixer's `Mixer::track_order`).
+pub const METER_TRACKS: usize = 32;
 /// Samples (all channels) converted per pass for devices that do not take `f32`.
 pub const CONVERT_SAMPLES: usize = 4096;
 /// Most device channels the engine drives (the conversion buffer holds 64 frames of them).
@@ -61,6 +63,11 @@ pub struct Block {
     frames: usize,
     /// Playback stops once this block has played (the end of a scrub grain).
     end: bool,
+    /// Each track's peak over the audio rendered for this block (in the mixer's track order),
+    /// published when the block is played so the meters show what is heard.
+    tracks: [f32; METER_TRACKS],
+    /// The plan (mix) this block was rendered from: [`Engine::set_plan`] calls so far.
+    plan: u64,
     data: [f32; BLOCK_FRAMES * MAX_CHANNELS],
 }
 
@@ -72,6 +79,8 @@ impl Default for Block {
             step: 1.0,
             frames: 0,
             end: false,
+            tracks: [0.0; METER_TRACKS],
+            plan: 0,
             data: [0.0; BLOCK_FRAMES * MAX_CHANNELS],
         }
     }
@@ -143,6 +152,11 @@ pub struct Shared {
     /// Peak (f32 bits, ≥ 0) since the last read, and a 300 ms RMS, per device channel.
     peak: [AtomicU32; METER_CHANNELS],
     rms: [AtomicU32; METER_CHANNELS],
+    /// Peak (f32 bits) of each track since the last read, from the blocks played.
+    track_peak: [AtomicU32; METER_TRACKS],
+    /// Plans handed to the engine, and the plan of the block being heard.
+    plan_asked: AtomicU64,
+    plan_heard: AtomicU64,
     /// Output latency the device reports, nanoseconds.
     latency_ns: AtomicU64,
     /// 0 none, 1 device lost, 2 another stream error.
@@ -173,6 +187,9 @@ impl Shared {
             clock_end: AtomicU64::new(0f64.to_bits()),
             peak: std::array::from_fn(|_| AtomicU32::new(0)),
             rms: std::array::from_fn(|_| AtomicU32::new(0)),
+            track_peak: std::array::from_fn(|_| AtomicU32::new(0)),
+            plan_asked: AtomicU64::new(0),
+            plan_heard: AtomicU64::new(0),
             latency_ns: AtomicU64::new(0),
             device_error: AtomicU32::new(0),
             last_read: Mutex::new(None),
@@ -380,6 +397,12 @@ impl Callback {
                         self.used = 0;
                         self.have = true;
                         found = true;
+                        shared.plan_heard.store(b.plan, Ordering::Relaxed);
+                        for (meter, peak) in shared.track_peak.iter().zip(b.tracks) {
+                            if peak > 0.0 {
+                                meter.fetch_max(peak.to_bits(), Ordering::Relaxed);
+                            }
+                        }
                         break;
                     }
                     shared.stale_dropped.fetch_add(1, Ordering::Relaxed);
@@ -624,6 +647,8 @@ pub struct Engine {
     rate: u32,
     layout: Layout,
     device_channels: usize,
+    /// The tracks [`Engine::track_meters`] reports, in the order the feeder sends them.
+    track_order: Mutex<Vec<TrackKey>>,
 }
 
 /// How the engine plays.
@@ -690,6 +715,7 @@ impl Engine {
         let error = Arc::new(Mutex::new(None));
         let opts = MixerOptions { rate, layout, preroll: rate as usize / 4, ..Default::default() };
         let mixer = Mixer::new(plan, provider.clone(), opts);
+        let track_order = Mutex::new(mixer.track_order());
         let feeder = {
             let shared = shared.clone();
             let stats = stats.clone();
@@ -700,7 +726,18 @@ impl Engine {
                 .map_err(Error::Io)?
         };
         device.start(callback)?;
-        Ok(Engine { shared, tx, feeder: Some(feeder), device, stats, error, rate, layout, device_channels })
+        Ok(Engine {
+            shared,
+            tx,
+            feeder: Some(feeder),
+            device,
+            stats,
+            error,
+            rate,
+            layout,
+            device_channels,
+            track_order,
+        })
     }
 
     pub fn rate(&self) -> u32 {
@@ -738,8 +775,32 @@ impl Engine {
         let _ = self.tx.send(Command::Scrub(sample));
     }
     /// Swaps in an edited plan at the current position.
+    /// Plans handed over with [`Engine::set_plan`], and the plan the block being heard was
+    /// rendered from (the same once a change is heard).
+    pub fn plan_generations(&self) -> (u64, u64) {
+        (self.shared.plan_asked.load(Ordering::Relaxed), self.shared.plan_heard.load(Ordering::Relaxed))
+    }
+
     pub fn set_plan(&self, plan: Arc<Plan>) {
+        self.shared.plan_asked.fetch_add(1, Ordering::Relaxed);
+        let mut order: Vec<TrackKey> = plan.tracks.keys().copied().collect();
+        order.sort_unstable();
+        if let Ok(mut o) = self.track_order.lock() {
+            *o = order;
+        }
         let _ = self.tx.send(Command::Plan(plan));
+    }
+
+    /// Each track's peak (linear) in what was heard since the last call, by track key; at most
+    /// [`METER_TRACKS`] tracks (the lowest keys). Just after a plan change the first blocks may
+    /// still be the old plan's.
+    pub fn track_meters(&self) -> Vec<(TrackKey, f32)> {
+        let order = self.track_order.lock().map(|o| o.clone()).unwrap_or_default();
+        order
+            .into_iter()
+            .zip(self.shared.track_peak.iter())
+            .map(|(k, m)| (k, f32::from_bits(m.swap(0, Ordering::Relaxed))))
+            .collect()
     }
 
     /// The timeline position being heard now, in output-rate samples (the picture follows it).
@@ -818,6 +879,11 @@ fn feed(
 ) {
     let ch = mixer.output_layout().channels();
     let mut generation = 0u64;
+    let mut plan_gen = 0u64;
+    // A mix change waiting for its first block, and how far ahead (seconds) such a block is
+    // rendered (learned from previous switches).
+    let mut switching = false;
+    let mut switch_lead = 0.03f64;
     let mut playing = false;
     let mut rate = 1.0f64;
     let mut pos = 0f64; // timeline sample of the next block's first frame
@@ -850,6 +916,8 @@ fn feed(
             Ok(cmd) => {
                 match cmd {
                     Command::Play => {
+                        // A transport change starts a generation of its own.
+                        switching = false;
                         if !sought {
                             pos = shared.heard_now().round();
                         }
@@ -860,6 +928,8 @@ fn feed(
                         shared.playing.store(true, Ordering::Release);
                     }
                     Command::Pause => {
+                        // A transport change starts a generation of its own.
+                        switching = false;
                         playing = false;
                         scrub = None;
                         sought = false;
@@ -867,6 +937,8 @@ fn feed(
                         bump(&mut generation, &shared);
                     }
                     Command::Seek(s) => {
+                        // A transport change starts a generation of its own.
+                        switching = false;
                         pos = s as f64;
                         sought = true;
                         bump(&mut generation, &shared);
@@ -874,6 +946,8 @@ fn feed(
                         shared.seek_gen.store(generation, Ordering::Release);
                     }
                     Command::Rate(r) => {
+                        // A transport change starts a generation of its own.
+                        switching = false;
                         if playing || !sought {
                             // Continue from what is heard, not from what was queued.
                             pos = shared.heard_now().round();
@@ -890,6 +964,8 @@ fn feed(
                         bump(&mut generation, &shared);
                     }
                     Command::Scrub(s) => {
+                        // A transport change starts a generation of its own.
+                        switching = false;
                         playing = false;
                         rate = 1.0;
                         pos = s as f64;
@@ -899,13 +975,19 @@ fn feed(
                         shared.playing.store(true, Ordering::Release);
                     }
                     Command::Plan(p) => {
+                        plan_gen += 1;
                         let opts = mixer.options().clone();
                         mixer = Mixer::new(p, provider.clone(), opts);
                         chunk_start = i64::MIN;
                         if playing {
-                            pos = shared.heard_now().round();
+                            // Gapless: the blocks already queued keep playing while the new
+                            // mix's first block is rendered at what will be heard by then; the
+                            // switch happens when it is pushed (see `switching` below).
+                            switching = true;
+                            pos = (shared.heard_now() + switch_lead * mixer.rate() as f64 * rate).round();
+                        } else {
+                            bump(&mut generation, &shared);
                         }
-                        bump(&mut generation, &shared);
                     }
                     Command::Stop => return,
                 }
@@ -923,7 +1005,10 @@ fn feed(
         }
         let t0 = Instant::now();
         let n = BLOCK_FRAMES;
-        block.generation = generation;
+        // A mix switch's first block belongs to the next generation; the callback is told to
+        // take it (dropping the old mix's queued blocks) only once it is ready.
+        block.generation = if switching { generation + 1 } else { generation };
+        block.plan = plan_gen;
         block.frames = n;
         block.position = pos;
         block.end = false;
@@ -996,6 +1081,14 @@ fn feed(
             }
             block.step = rate;
             pos += n as f64 * rate;
+        }
+        mixer.take_track_peaks(&mut block.tracks);
+        if switching {
+            switching = false;
+            bump(&mut generation, &shared);
+            // How far ahead the next switch starts: about as long as this one took to render.
+            let took = t0.elapsed().as_secs_f64();
+            switch_lead = (0.5 * switch_lead + 0.5 * took * 1.5).clamp(0.005, 0.5);
         }
         let us = t0.elapsed().as_micros() as u64;
         worst = worst.max(us);

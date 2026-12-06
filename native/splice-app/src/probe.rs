@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use splice_media::{AudioDecoder, Family, HwPreference, Matrix, Range, VideoDecoder, VideoFrame, VideoOptions};
 use splice_model::{MediaId, Time};
 
-use crate::document::MatrixTag;
+use crate::document::ProbedColour;
 
 /// A small RGBA picture.
 #[derive(Clone, Debug, PartialEq)]
@@ -42,7 +42,8 @@ pub struct ProbeInfo {
     pub audio_channels: u32,
     pub audio_rate: u32,
     pub timecode: Option<String>,
-    pub matrix: MatrixTag,
+    /// The first picture's colour reading (for the reference colour rule); `None` for sound.
+    pub colour: Option<ProbedColour>,
     pub thumb: Option<Thumb>,
     /// Peak level per 1/100 s (sound files), 0-1.
     pub peaks: Option<Arc<Vec<f32>>>,
@@ -205,7 +206,7 @@ pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
             };
             let pick = if still { 0 } else { (info.frame_count as u64 / 10).min(240) };
             let frame = dec.seek_frame(pick).or_else(|_| dec.seek_frame(0)).ok();
-            let matrix = frame.as_ref().map_or(MatrixTag::Untagged, matrix_tag);
+            let colour = frame.as_ref().map(probed_colour);
             let thumb = frame.as_ref().and_then(|f| thumbnail(f, 160));
             drop(dec);
             let (audio_channels, audio_rate) = if still {
@@ -228,7 +229,7 @@ pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
                 audio_channels,
                 audio_rate,
                 timecode: info.timecode.as_ref().map(|t| t.text.clone()),
-                matrix,
+                colour,
                 thumb,
                 peaks: None,
             })
@@ -281,7 +282,7 @@ pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
                 audio_channels: u32::from(channels),
                 audio_rate: rate,
                 timecode: None,
-                matrix: MatrixTag::Tagged,
+                colour: None,
                 thumb: None,
                 peaks: Some(Arc::new(peaks)),
             })
@@ -289,18 +290,10 @@ pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
     }
 }
 
-/// Which matrix tag a frame's stream had (for the reference colour rule).
-pub fn matrix_tag(f: &VideoFrame) -> MatrixTag {
-    if f.layout.family != Family::Yuv || f.color.overridden.matrix {
-        return MatrixTag::Tagged;
-    }
-    if f.color.guessed.matrix {
-        return MatrixTag::Untagged;
-    }
-    match f.color.matrix {
-        Matrix::Smpte240m | Matrix::Fcc => MatrixTag::Legacy,
-        _ => MatrixTag::Tagged,
-    }
+/// A frame's colour reading for the reference colour rule, as `splice-engine` reads it
+/// (`reference::probe_colour`): Y'CbCr or not, and the matrix the stream tags, if any.
+pub fn probed_colour(f: &VideoFrame) -> ProbedColour {
+    ProbedColour { ycbcr: f.layout.family == Family::Yuv, tagged: (!f.color.guessed.matrix).then_some(f.color.matrix) }
 }
 
 /// A thumbnail `width` pixels wide, converted on the CPU (point-sampled; BT.601/709 by the

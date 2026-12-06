@@ -683,6 +683,14 @@ class Handler(BaseHTTPRequestHandler):
     # reply with headers, the security headers included, instead of a bare HTTP/0.9 body.
     default_request_version = 'HTTP/1.0'
 
+    def handle_one_request(self):
+        """A client that went away (a reload or a cancelled fetch; Windows reports it as
+        ConnectionAbortedError) has nobody left to answer, so it is not a server error."""
+        try:
+            super().handle_one_request()
+        except ConnectionError:
+            self.close_connection = True
+
     def end_headers(self):
         """Every response, errors included, carries the anti-framing and no-sniff headers."""
         for name, value in SECURITY_HEADERS:
@@ -813,7 +821,7 @@ class Handler(BaseHTTPRequestHandler):
         if route:
             try:
                 route(self, query)
-            except (BrokenPipeError, ConnectionResetError):
+            except ConnectionError:
                 return
             except (ValueError, OSError, TimeoutError, RuntimeError, subprocess.SubprocessError) as error:
                 self._json(422, {'error': str(error)})
@@ -949,7 +957,7 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 self.wfile.write(chunk)
                 remaining -= len(chunk)
-        except (BrokenPipeError, ConnectionResetError):
+        except ConnectionError:
             return  # Browsers cancel range reads during seeks.
 
     def do_POST(self):
@@ -998,6 +1006,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class StudioServer(ThreadingHTTPServer):
+    # Each request is its own connection, and a page load asks for dozens of files at once.
+    # socketserver's default backlog of 5 can overflow then, and Windows refuses the extra
+    # connections: the page loads with some of its scripts missing.
+    request_queue_size = 128
+
     # On Windows SO_REUSEADDR lets a second socket bind the same address and port, even from
     # another user account, and connections then go to either one. Splice's desktop port is
     # fixed, so it binds exclusively there: another program on the port makes Splice exit with

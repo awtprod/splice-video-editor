@@ -140,6 +140,21 @@ pub struct EngineOptions {
     /// Where stabilisation analyses are kept (`None`: `<media_root>/.effects/stabilize`, the
     /// reference's store; without a media root either, stabilisation is not drawn).
     pub stabilize_store: Option<PathBuf>,
+    /// How [`Engine::render`] turns the composite into light for a monitor (blending on the
+    /// signal): the camera curve undone (scene light, the default), or a BT.1886 display's
+    /// light (gamma 2.4), the SDR viewing rule an editor's monitor and a display conversion of
+    /// the export follow. Exports are not affected.
+    pub monitor: MonitorLight,
+}
+
+/// See [`EngineOptions::monitor`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MonitorLight {
+    /// Scene light: the BT.709 camera curve undone.
+    #[default]
+    Scene,
+    /// Display light: what a BT.1886 reference display emits for the signal.
+    Display,
 }
 
 impl Default for EngineOptions {
@@ -153,6 +168,7 @@ impl Default for EngineOptions {
             gpu_frames: 24,
             nest_frames: 8,
             stabilize_store: None,
+            monitor: MonitorLight::Scene,
         }
     }
 }
@@ -167,6 +183,7 @@ impl std::fmt::Debug for EngineOptions {
             .field("gpu_frames", &self.gpu_frames)
             .field("nest_frames", &self.nest_frames)
             .field("stabilize_store", &self.stabilize_store)
+            .field("monitor", &self.monitor)
             .finish()
     }
 }

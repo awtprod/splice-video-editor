@@ -137,6 +137,31 @@ impl DisplayEncoder {
     }
 }
 
+/// Encodes the texture bound in `bind` into `display` (sRGB-encoded 8-bit for egui).
+fn encode_pass(ctx: &GpuContext, display: &wgpu::Texture, bind: &wgpu::BindGroup) {
+    let view = display.create_view(&Default::default());
+    let mut enc = ctx.gpu.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("monitor encode"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&ctx.encoder.pipeline);
+        pass.set_bind_group(0, bind, &[]);
+        pass.draw(0..3, 0..1);
+    }
+    ctx.gpu.queue.submit([enc.finish()]);
+}
+
 /// A monitor's textures.
 pub struct MonitorView {
     /// The composite target: `Rgba16Float`, linear display light.
@@ -216,6 +241,34 @@ impl MonitorView {
         Ok(())
     }
 
+    /// Encodes `source` (a linear-light texture of the target's size, drawn elsewhere: the
+    /// render engine's thread) for display, counting the picture.
+    pub fn present_from(&mut self, ctx: &GpuContext, source: &wgpu::Texture, ms: f64) {
+        let Some(display) = &self.display else { return };
+        if Some((source.width(), source.height())) != self.size() {
+            return;
+        }
+        let bind = ctx.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("monitor encode (engine frame)"),
+            layout: &ctx.encoder.layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(&source.create_view(&Default::default())),
+            }],
+        });
+        encode_pass(ctx, display, &bind);
+        self.presented += 1;
+        self.last_ms = ms;
+    }
+
+    /// Encodes the target for display after something else drew into it (the render engine),
+    /// counting the picture and the time since `started`.
+    pub fn present(&mut self, ctx: &GpuContext, started: Instant) {
+        self.encode(ctx);
+        self.presented += 1;
+        self.last_ms = started.elapsed().as_secs_f64() * 1e3;
+    }
+
     /// Black.
     pub fn clear(&mut self, ctx: &GpuContext) {
         let Some(target) = &self.target else { return };
@@ -245,30 +298,7 @@ impl MonitorView {
 
     fn encode(&self, ctx: &GpuContext) {
         let (Some(display), Some(bind)) = (&self.display, &self.bind) else { return };
-        let view = display.create_view(&Default::default());
-        let mut enc = ctx.gpu.device.create_command_encoder(&Default::default());
-        {
-            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("monitor encode"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            pass.set_pipeline(&ctx.encoder.pipeline);
-            pass.set_bind_group(0, bind, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        ctx.gpu.queue.submit([enc.finish()]);
+        encode_pass(ctx, display, bind);
     }
 
     /// Reads the display texture back (tests): RGBA8, row-major.
@@ -308,6 +338,15 @@ impl MonitorView {
 }
 
 /// The colour override for a media item's `colorMatrix`.
+/// The matrix a media item asks for: the forced reading (`colorMatrixOverride`, which the colour
+/// rule writes for 240M/FCC-tagged sources) before `colorMatrix`.
+pub fn media_matrix(m: &splice_model::schema::Media) -> Option<&str> {
+    m.extra
+        .get(splice_engine::reference::MATRIX_OVERRIDE_FIELD)
+        .and_then(serde_json::Value::as_str)
+        .or(m.color_matrix.as_deref())
+}
+
 pub fn color_override(matrix: Option<&str>) -> ColorOverride {
     ColorOverride {
         matrix: match matrix {

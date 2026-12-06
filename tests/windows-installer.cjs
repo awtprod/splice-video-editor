@@ -1,6 +1,7 @@
 const assert = require('node:assert/strict')
 const { execFileSync } = require('node:child_process')
 const { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } = require('node:fs')
+const { rm } = require('node:fs/promises')
 const { tmpdir } = require('node:os')
 const path = require('node:path')
 const { _electron: electron } = require('playwright-core')
@@ -44,19 +45,30 @@ async function windowForEditor(userFolders = []) {
     app.on('console', message => { if (message.type() === 'error') console.error(message.text()) })
     page = await app.firstWindow()
     page.setDefaultTimeout(20000)
+    // A script or style that never arrived explains a later "undefined" in the page. Only the
+    // path is printed: media URLs carry a signature. (A reload aborts requests; that is normal.)
+    page.on('requestfailed', request => {
+      const reason = request.failure()?.errorText
+      if (reason !== 'net::ERR_ABORTED') console.error(`Request failed: ${new URL(request.url()).pathname} ${reason}`)
+    })
     // The server refuses a window that did not arrive through the one-time launch link,
     // so a launcher that loses the token fails here at once, not on a timeout.
     const refusal = 'Open Splice from its launch link'
     await page.waitForFunction(text => !!window.SpliceSession || document.body?.textContent.includes(text), refusal)
     const refused = await page.evaluate(text => !window.SpliceSession && document.body.textContent.includes(text), refusal)
     assert.ok(!refused, `The editor server refused the launcher's window (${page.url()}): the launch link did not reach it.`)
+    // SpliceSession exists as soon as recovery.js has run, with later scripts still loading.
+    await page.waitForLoadState('load')
     await page.evaluate(() => SpliceSession.ready)
     page.on('pageerror', error => console.error(error))
     await app.evaluate(({session}, directory) => {
       const { join } = process.getBuiltinModule('path')
+      globalThis.spliceTestDownloads = []
       session.defaultSession.on('will-download', (event, item) => {
         const ext = item.getFilename().endsWith('.prproj') ? 'prproj' : 'mp4'
-        item.setSavePath(join(directory, `Windows Installer.${ext}`))
+        const file = join(directory, `Windows Installer.${ext}`)
+        item.setSavePath(file)
+        item.once('done', (event, state) => globalThis.spliceTestDownloads.push({ file, state }))
       })
     }, proof)
     await page.evaluate(() => { window.showSaveFilePicker = undefined })
@@ -67,9 +79,15 @@ async function windowForEditor(userFolders = []) {
   return { app, page }
 }
 
-async function waitForFile(file) {
+// The file is there, partly written and held open, long before the download is done: wait for
+// Electron to say it finished. Each finished download is taken once.
+async function waitForDownload(app, file) {
   for (let attempt = 0; attempt < 250; attempt++) {
-    if (existsSync(file) && !existsSync(file + '.crdownload')) return
+    const state = await app.evaluate((electronModule, file) => {
+      const index = globalThis.spliceTestDownloads.findIndex(download => download.file === file)
+      return index < 0 ? null : globalThis.spliceTestDownloads.splice(index, 1)[0].state
+    }, file)
+    if (state) return assert.equal(state, 'completed', `Download ${state}: ${file}`)
     await new Promise(resolve => setTimeout(resolve, 100))
   }
   throw new Error(`Download did not complete: ${file}`)
@@ -108,7 +126,7 @@ async function main() {
     await page.waitForFunction(() => Editor.get().video.readyState >= 2)
     await page.screenshot({ path: path.join(proof, 'Windows-editor.png') })
     await page.locator('#save-project').click()
-    await waitForFile(native)
+    await waitForDownload(app, native)
     assert.equal(readFileSync(native).readUInt16BE(), 0x1f8b)
     await page.waitForFunction(() => document.getElementById('save-status').hidden)
     await page.locator('#project-input').setInputFiles(native)
@@ -122,8 +140,9 @@ async function main() {
       null, { timeout: 25000 })
     const firstStatus = await page.locator('.render-state').textContent()
     assert.ok(firstStatus.startsWith('MP4 exported'), firstStatus)
-    await waitForFile(rendered)
-    require('node:fs').unlinkSync(rendered)
+    await waitForDownload(app, rendered)
+    // Windows (a virus scan of the new file) can hold it a moment longer; retry the delete.
+    await rm(rendered, { recursive: true, maxRetries: 10, retryDelay: 100 })
     console.log('First export passed. Checking cancel and retry.')
     await page.locator('.studio-dialog [type=submit]').click()
     await page.waitForFunction(() => document.querySelector('.studio-dialog [data-cancel]')?.textContent === 'Cancel render')
@@ -136,7 +155,7 @@ async function main() {
     }, null, { timeout: 45000 })
     const status = await page.locator('.render-state').textContent()
     assert.ok(status.startsWith('MP4 exported'), status)
-    await waitForFile(rendered)
+    await waitForDownload(app, rendered)
     const { streams } = JSON.parse(execFileSync(ffprobe, [
       '-v', 'error', '-show_entries', 'stream=codec_name,nb_frames,width,height', '-of', 'json', rendered
     ], { encoding: 'utf8', timeout: 10000 }))

@@ -729,6 +729,24 @@ impl SpliceApp {
             if !state.is_empty() {
                 ui.label(RichText::new(state).small().color(theme::WARN));
             }
+            let notices = self.program.renderer.notices();
+            if let Some(first) = notices.first() {
+                let more = if notices.len() > 1 { format!(" (+{} more)", notices.len() - 1) } else { String::new() };
+                let all: Vec<String> = notices.iter().map(ToString::to_string).collect();
+                ui.label(RichText::new(format!("{first}{more}")).small().color(theme::WARN))
+                    .on_hover_text(all.join("\n"));
+            }
+            if self.transport.rate != 0.0 && self.transport.dropped > 0 {
+                ui.label(
+                    RichText::new(format!(
+                        "{} of {} frames dropped",
+                        self.transport.dropped,
+                        self.transport.shown + self.transport.dropped
+                    ))
+                    .small()
+                    .color(theme::MUTED),
+                );
+            }
         });
     }
 

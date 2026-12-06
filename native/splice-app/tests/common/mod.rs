@@ -3,6 +3,8 @@
 
 #![allow(dead_code)]
 
+pub mod gui;
+
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -83,7 +85,15 @@ pub fn app(dir: &Path) -> SpliceApp {
 /// An application with its own settings folder and an optional GPU.
 pub fn app_with(dir: &Path, gpu: Option<GpuContext>) -> SpliceApp {
     let config = dir.join("config");
-    SpliceApp::new(Startup { project: None, config_dir: Some(config), no_recovery: true }, gpu)
+    SpliceApp::new(
+        Startup {
+            project: None,
+            config_dir: Some(config),
+            no_recovery: true,
+            audio: Some(splice_app::sound::null_opener(48_000, 2)),
+        },
+        gpu,
+    )
 }
 
 /// Waits until every queued probe has come back and been taken in.
