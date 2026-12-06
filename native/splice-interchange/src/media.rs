@@ -577,8 +577,8 @@ impl MediaRoots {
         } else {
             return Err("Media must be an uploaded file or bundled asset".into());
         };
-        let base = base.canonicalize().map_err(|_| "Media file is unavailable")?;
-        let resolved = base.join(rest).canonicalize().map_err(|_| "Media file is unavailable")?;
+        let base = resolve(&base).ok_or("").map_err(|_| "Media file is unavailable")?;
+        let resolved = resolve(&base.join(rest)).ok_or("").map_err(|_| "Media file is unavailable")?;
         if !resolved.is_file() || !resolved.starts_with(&base) {
             return Err("Media file is unavailable".into());
         }
@@ -588,9 +588,9 @@ impl MediaRoots {
     /// A file the server derived (edit proxy, nested preview) rather than a user's media: its
     /// folder in the managed media folder carries the `.splice-derived` marker.
     fn is_proxy(&self, path: &Path) -> bool {
-        let Some(media) = self.media_root.as_ref().and_then(|m| m.canonicalize().ok()) else { return false };
+        let Some(media) = self.media_root.as_ref().and_then(|m| resolve(m)) else { return false };
         let Some(directory) = path.parent() else { return false };
-        let in_media = directory.parent().and_then(|p| p.canonicalize().ok()).is_some_and(|p| p == media);
+        let in_media = directory.parent().and_then(resolve).is_some_and(|p| p == media);
         in_media && !directory.join(".splice-import").exists() && directory.join(".splice-derived").exists()
     }
 
@@ -622,8 +622,7 @@ impl MediaRoots {
                 proxy_only = true;
                 continue;
             }
-            let managed =
-                self.media_root.as_ref().and_then(|m| m.canonicalize().ok()).is_some_and(|m| resolved.starts_with(m));
+            let managed = self.media_root.as_ref().and_then(|m| resolve(m)).is_some_and(|m| resolved.starts_with(m));
             return Reference {
                 path: Some(resolved.to_string_lossy().into_owned()),
                 local: Some(resolved),
@@ -674,8 +673,8 @@ impl MediaRoots {
             if !normal.starts_with(&format!("{base_text}{}", std::path::MAIN_SEPARATOR)) {
                 continue;
             }
-            let Ok(resolved) = Path::new(path).canonicalize() else { continue };
-            let Ok(root) = base.canonicalize() else { continue };
+            let Some(resolved) = resolve(Path::new(path)) else { continue };
+            let Some(root) = resolve(&base) else { continue };
             if resolved.is_file()
                 && let Ok(relative) = resolved.strip_prefix(&root)
             {
@@ -686,6 +685,21 @@ impl MediaRoots {
         }
         String::new()
     }
+}
+
+/// `Path.resolve(strict=True)`: the absolute path with links followed, in the plain form Python
+/// gives (`D:\x`, `\\server\share\x`), not the verbatim `\\?\` form Windows'
+/// `canonicalize` returns.
+fn resolve(path: &Path) -> Option<PathBuf> {
+    let resolved = path.canonicalize().ok()?;
+    let text = resolved.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return Some(PathBuf::from(format!(r"\\{rest}")));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return Some(PathBuf::from(rest));
+    }
+    Some(resolved)
 }
 
 #[cfg(unix)]

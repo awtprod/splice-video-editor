@@ -78,6 +78,10 @@ are skipped (16 that patch the reference's internals or its link registry, AAF, 
 the `opentimelineio` package); none fail. The differential check finds no difference in 1,336
 comparisons each for seeds 1-3 (300 mutants per format) and in 4,136 for seed 4 (1,000).
 
+On Windows (CI), where the reference's interchange suites had never run, four tests fail on the
+reference itself (POSIX path assumptions in the tests); the runner's `--baseline` mode fails only
+for tests the reference passes and the port does not.
+
 Intended differences from the reference are listed in `docs/native/architecture.md` (Interchange).
 
 ## Tests
