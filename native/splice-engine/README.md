@@ -1,6 +1,6 @@
 # splice-engine
 
-Phase 2 of the native rewrite ("Picture", `docs/native/architecture.md`): one render graph for
+Phases 2 and 3a of the native rewrite ("Picture", "Colour", `docs/native/architecture.md`): one render graph for
 the monitor and the export. The engine evaluates a `splice-model` sequence at a time and draws it
 through `splice-render`'s compositor on the caller's `wgpu` device, decoding through
 `splice-media`'s decoder pool and decode-ahead workers. The export renders the same frames at
@@ -54,6 +54,9 @@ let report = splice_engine::export(&mut engine, &gpu, &project, Path::new("out.m
 | `reference::open_project(text, resolve)`, `reference::apply_reference_colour_rule(&mut project, probe)` | Opening a reference (Electron) project so it keeps its look: every untagged Y'CbCr source without `colorMatrix` is read as BT.601 (`colorMatrix: "bt601"` written into the project) and every 240M- or FCC-tagged source as BT.601 (`colorMatrixOverride`), as the reference does; native projects are left alone. `probe_colour(path)` reads a file's tags from its first picture. `splice convert` and every `splice` command use `open_project`. splice-app (PR #41) applies this rule itself while it probes media; it should call `apply_reference_colour_rule` with its own probe (or `probe_colour`) when it opens a reference project, so there is one rule. |
 | `Engine::release()`, `held()` | Closes every source and drops cached frames and working textures. At most `MAX_OPEN_SOURCES` (16) sources stay open (least recently used goes back to the pool) and working textures for `MAX_TARGET_SIZES` (2) output sizes. |
 | `EngineOptions` | `media_root` (the reference's `/media/...` URLs), `resolver` (any media → file mapping), `blend` (`Signal`, default, or `Linear`), decoder pool, RAM cache and GPU frame cache sizes. |
+| `Engine::scopes(gpu, texture, encoding, settings)` | Waveform, RGB parade, vectorscope and R/G/B/luma histograms counted on the GPU from a composite's **signal** (what the export writes, 16-bit float, not the display): a monitor target (`Encoding::Linear`) or `render_frame`'s result. `ScopeSettings` (columns 480, levels 256, 128 vector cells, at most 960 × 540 samples, as the reference's `scopes.js`) → `ScopeData` (counts, plus samples above 1 and below 0 per channel). For splice-app to draw. |
+| `ExportOptions::color_space` | `ColorSpace::Source` (default: a single HDR source's PQ or HLG when the format carries HDR, else Rec. 709), `Rec709`, `Pq` (SDR conformed with 203 cd/m² as reference white), `Hlg` (HLG sources only). `splice export --color-space`. |
+| `Engine::set_program(Some(Program))`, `colour::*` | The HDR program an export renders (BT.2020 PQ or HLG; the export sets it for its frames). `colour::plan`, `build_chain`, `ChainCache`: a clip's grade as the compositor's tables (see "Colour"). |
 
 ## What it draws
 
@@ -109,10 +112,13 @@ architecture document's evidence (`docs/native/architecture.md`, "Phase 2").
   sequence inside itself (`nestedSequence` id), is refused with the reference's messages (the
   model already refuses both when a project opens). What the child cannot draw is reported on
   the parent clip ("... in nested sequence "Name", clip c3"), in the frame report and the
-  export's notices. Drawn nest frames are cached by the fingerprint of their plan (every layer,
-  source time, transform and transition, nests inside, size, blending, background and the media
-  items' colour reading): a held, slowed or repeated nest frame, or a redraw, is not drawn
-  again; any edit inside the nest changes the plan and draws it again. Playback decodes ahead
+  export's notices. The child's layers are graded, LUT'd, blended and adjusted exactly as at the
+  top level (see "Colour"); in an HDR master the nest is drawn in the programme's PQ or HLG.
+  Drawn nest frames are cached by the fingerprint of their plan (every layer, source time,
+  transform and transition, each layer's grade values and keyframe mix, LUT content digests,
+  blend mode and adjustment layers, nests inside, size, blending, background, the programme and
+  the media items' colour reading): a held, slowed or repeated nest frame, or a redraw, is not
+  drawn again; any edit inside the nest, a grade or LUT edit included, draws it again. Playback decodes ahead
   for the sources inside nests too. The export checks a nest's own clips (footage, handles) over
   its whole length, as the reference's intermediate render does.
 - **Multicam clips**: planned as the plain clips of their angles, as the reference export does
@@ -126,6 +132,54 @@ architecture document's evidence (`docs/native/architecture.md`, "Phase 2").
 - **Blending**: on the gamma-encoded signal by default (`BlendSpace::Signal`, as the reference
   and most editors' Rec.709 timelines do), or in linear light (`BlendSpace::Linear`).
 
+### Colour (phase 3a)
+
+Rules are the reference's (`color_grade.py`, `color-grade.js`, `lut.py`, `render_movie.py`
+`_hdr_grade`, `_picture_grade`, `_adjustment_layer`, `effects_engine.blend_channel`); the
+differences are in the architecture document ("Phase 3a colour divergences"). Everything runs
+in each layer's own draw on the GPU in f32, after the layer is resampled, the same for the
+monitor and the export (`splice-render` `colour`).
+
+- **Working space**: Rec. 709 R'G'B', the signal the timeline blends on. Each layer is brought
+  into it from its own matrix, range, primaries and transfer. A picture file (PNG, TIFF, JPEG)
+  whose transfer is not tagged is read as the reference reads pictures: its code values are the
+  signal (`Layer::graphic`); in an HDR master it is sRGB light. An R'G'B' movie of a reference
+  project with no transfer tag is read as the Rec. 709 signal too (the import rule writes
+  `colorTransfer: "bt709"`). Tagged transfers are read as tagged.
+- **The grade**, in the reference's order and with its own tables: input LUT (the media's
+  `inputLut`, full strength) → brightness and contrast about the pivot (4,096-entry table) →
+  saturation about Rec. 709 luma → exposure, temperature/tint, offset, lift, gamma, gain and the
+  master and R/G/B curves (Fritsch–Carlson; 4,096-entry tables per channel) → hue vs saturation
+  (33³ lattice) → look LUT at its intensity → clamp to 0..1. `grade.bypass` keeps only the input
+  LUT. Clips without colour work are not touched (no clamp).
+- **LUTs**: 3D (2–65 points) read trilinearly, 1D files through their full curve (up to 65,536
+  entries), each with its `domainMin`/`domainMax` mapped onto the table and the intensity mixed
+  after the lookup, so the dry part keeps what lies outside the domain (the reference's custom
+  domain fix); trilinear, as the reference (no tetrahedral).
+- **Grade keyframes** (`exposure`, `temperature`, `tint`, `brightness`, `contrast`,
+  `saturation`): the grade at the keyframe before and after the frame, each at its key's
+  values (other properties linear between their own keys), mixed by the segment's easing (the
+  model's curve), as the reference mixes the two graded pictures.
+- **Adjustment layers** (`adjustment` media, Premiere's adjustment generator): the composite
+  below graded with the clip's colour and its media's input LUT, mixed in by its opacity (and
+  opacity keyframes).
+- **Blend modes** (`effects.blend`): normal, multiply, screen, overlay, add, darken, lighten,
+  soft light, hard light, difference, with the reference's formulas, in the blend space (the
+  signal by default), at the layer's alpha and opacity over a copy of what is below.
+- **HDR sources on a Rec. 709 program**: linear light with 203 cd/m² at 1.0 (HLG through its
+  OOTF as zimg applies it), BT.709 primaries, the static brightness, contrast and saturation on
+  BT.1886-encoded light and exposure and white balance as linear gains, FFmpeg's Möbius tone map
+  (0.78, peak 1000 cd/m²), BT.1886; then the rest of the grade (keyframed primaries, wheels,
+  curves, LUTs) in the SDR working space.
+- **HDR programs** (exports with `--color-space pq|hlg`, or `source` with one HDR source in a
+  10-bit ProRes, DNxHR HQX/444 or HEVC): BT.2020, PQ or HLG; every layer brought in with 203
+  cd/m² as reference white (SDR video as BT.1886 light, pictures as sRGB light; into HLG through BT.2100's inverse OOTF on
+  luminance, as the reference converts graphics), blended on the PQ or HLG signal; HLG sources
+  pass into HLG untouched. An HDR source keeps its static primaries (linear light) and its LUT
+  with the headroom kept; the reference's refusals apply (wheels, curves, input LUTs and grade
+  keyframes on HDR sources, SDR grades, adjustment clips: "Export this timeline as Rec. 709").
+  The monitor stays Rec. 709.
+
 ## Not rendered yet
 
 Passed through untouched in the project, drawn without, and reported as
@@ -133,12 +187,16 @@ Passed through untouched in the project, drawn without, and reported as
 
 | Feature | Phase |
 |---|---|
-| Colour controls, primary grade, LUTs (`color`), input LUTs, grade keyframes | 3 |
-| Masks, chroma key, blend modes, stabilization, other effects, mask keyframes | 3 |
-| Adjustment layers, other Premiere generators (bars, mattes) | 3 |
+| Masks (also on adjustment layers), chroma key, stabilization, other effects, mask keyframes | 3 (effects) |
+| Other Premiere generators (bars, mattes) | 3 |
 | A subclip whose parent is a multicam clip (the editor never makes one) | 3 |
 | Camera RAW decoding and settings, Premiere time remapping | 3 |
 | Transition kinds the model does not know | as a cut |
+
+Not built in the export yet, and not per-clip notices: SDR program colour spaces (a single
+BT.601, BT.2020 or P3 source exported in its own colour space: exported as Rec. 709), HDR10 static
+metadata (mastering display, MaxCLL/MaxFALL), image sequences. HDR output on the monitor is not
+built (the monitor shows Rec. 709).
 
 Sound is not mixed here (the `splice-audio` slice): exports carry silence from an
 [`AudioSource`](../splice-media/src/encode.rs) until the mix is plugged in.

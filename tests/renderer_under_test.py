@@ -54,8 +54,9 @@ _DNXHR = {'lb': 'dnxhr_lb', 'sq': 'dnxhr_sq', 'hq': 'dnxhr_hq', 'hqx': 'dnxhr_hq
 # The audio limiter only shapes sound, which the native export does not mix yet (it writes
 # silence): it is passed by, and a test's audio assertions fail on their own.
 _TUNING = {'crf', 'preset', 'speed', 'rateControl', 'videoBitrate', 'level', 'title', 'comment', 'reel',
-           'colorSpace', 'audioBitrate', 'audioCodec', 'timecode', 'limiter', 'limiterCeiling'}
-_UNSUPPORTED = {'outputSize', 'fit', 'burnIn', 'burnIns', 'loudness', 'stems', 'captions', 'subtitleLanguage'}
+           'audioBitrate', 'audioCodec', 'timecode', 'limiter', 'limiterCeiling'}
+# HDR10 static metadata (mastering display, light levels) is not written yet.
+_UNSUPPORTED = {'outputSize', 'fit', 'burnIn', 'burnIns', 'loudness', 'stems', 'captions', 'subtitleLanguage', 'hdr'}
 
 
 def native_cli():
@@ -74,11 +75,42 @@ def _preset(options):
         if override:
             return override
         if codec == 'hevc':
-            return 'hevc_10bit' if profile == 'main10' else 'hevc'
+            # The reference's HEVC default profile is Main 10.
+            return 'hevc' if profile == 'main' else 'hevc_10bit'
         return 'h264'
     if codec == 'ffv1':
         return 'ffv1'
     raise NotImplementedError(f'native export: {codec} output is not built yet')
+
+
+def requested_hdr_capable(options):
+    """Whether the format a test asks for can carry HDR, as the reference decides it
+    (`delivery.normalize`: an HDR-capable codec at 10 bits or more, with the codec's default
+    profile when none is given); None for a codec the reference does not know."""
+    import delivery
+    codec = str(options.get('codec') or 'h264').lower()
+    info = delivery.VIDEO_CODECS.get(codec)
+    if info is None:
+        return None
+    profiles = info.get('profiles') or {}
+    profile = str(options.get('profile') or info.get('default_profile') or '').lower()
+    return bool(info.get('hdr')) and (profiles.get(profile) or {}).get('depth', 0) >= 10
+
+
+def colour_space_args(options, stand_in):
+    """The `--color-space` arguments for a request. With `stand_in` (ProRes encoding an H.264 or
+    HEVC request), the programme is decided for the format the test asked for, not for ProRes:
+    a format that cannot carry HDR gets Rec. 709 where the reference would keep a source's HDR,
+    and an explicit PQ or HLG request for it, which the reference refuses, is not run."""
+    space = options.get('colorSpace')
+    if not stand_in:
+        return [] if space is None else ['--color-space', str(space)]
+    capable = requested_hdr_capable(options)
+    if space in (None, 'source'):
+        return ['--color-space', 'source' if capable else 'rec709']
+    if space in ('pq', 'hlg') and not capable:
+        raise NotImplementedError(f'native export: the ProRes stand-in cannot give {options.get("codec")}\'s HDR refusal')
+    return ['--color-space', str(space)]
 
 
 def _fail(what):
@@ -99,8 +131,10 @@ def _probe_duration(path):
 
 def _resolved(project):
     """A copy in the shape the editor saves (the test fixtures leave out fields the editor
-    always writes: a name, clip ids, media names, types and durations), with every media item's
-    file path filled in through the reference's resolver. Nothing a test sets is changed."""
+    always writes: a name, clip ids, media names, types and durations, a generator's empty
+    `src`), with every media item's file path filled in through the reference's resolver. One
+    field a test sets is changed: a picture item's `type: "image"`, which the editor's validator
+    refuses, becomes `"video"` with `still` (the reference export reads either the same way)."""
     import premiere
     project = copy.deepcopy(project)
 
@@ -118,6 +152,11 @@ def _resolved(project):
                 except Exception:
                     path = None
             item.setdefault('name', Path(src).name if src else str(item.get('id')))
+            if item.get('type') == 'image':
+                # The editor keeps a picture file as a video item (its validator refuses
+                # 'image'); the reference export reads either the same way.
+                item['type'] = 'video'
+                item.setdefault('still', True)
             if 'type' not in item:
                 item['type'] = 'audio' if Path(src).suffix.lower() in _AUDIO else 'video'
             if 'duration' not in item:
@@ -198,6 +237,8 @@ def native_render(project, output_path, options=None):
         args += ['--alpha']
     if options.get('timecode') is False:
         args += ['--no-timecode']
+    stand_in = bool(os.environ.get('SPLICE_NATIVE_H264')) and (options.get('codec') or 'h264').lower() in ('h264', 'hevc')
+    args += colour_space_args(options, stand_in)
     rng = options.get('range')
     if rng:
         args += ['--range', f'{float(rng["start"])!r}:{float(rng["end"])!r}']

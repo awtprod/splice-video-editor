@@ -9,7 +9,11 @@
 //!
 //! * an untagged Y'CbCr source with no `colorMatrix` gets `colorMatrix: "bt601"` (which the
 //!   engine applies to what the stream leaves untagged, as the reference does);
-//! * a source tagged 240M or FCC gets `colorMatrixOverride: "bt601"`, which replaces the tag.
+//! * a source tagged 240M or FCC gets `colorMatrixOverride: "bt601"`, which replaces the tag;
+//! * an R'G'B' movie (QuickTime Animation, an R'G'B' screen recording) with no `colorTransfer`
+//!   gets `colorTransfer: "bt709"`: the reference reads its code values as the Rec. 709 signal,
+//!   where the engine would guess sRGB below 720 lines (a 128 grey read as 115). A transfer the
+//!   stream tags still wins; picture files are read the reference's way by the compositor.
 //!
 //! Projects in the native format are left alone: new projects use the engine's defaults. The
 //! rule needs each source's tags, so it takes a probe ([`probe_colour`] opens the file and
@@ -39,6 +43,8 @@ pub struct ColourRuleReport {
     pub untagged_bt601: Vec<String>,
     /// 240M- or FCC-tagged sources given `colorMatrixOverride: "bt601"`.
     pub forced_bt601: Vec<String>,
+    /// R'G'B' movies given `colorTransfer: "bt709"` (applied only where the stream tags none).
+    pub rgb_bt709: Vec<String>,
     /// Sources that could not be probed (missing, unreadable), with why: the engine's default
     /// applies to them until the project is opened again with the file present.
     pub unprobed: Vec<(String, String)>,
@@ -66,7 +72,8 @@ pub fn probe_colour(path: &Path) -> Result<ProbedColour, String> {
 
 fn decide(media: &Media, probed: ProbedColour) -> Option<(&'static str, &'static str)> {
     if !probed.ycbcr {
-        return None;
+        let movie = !crate::plan::is_still(media);
+        return (movie && !media.extra.contains_key("colorTransfer")).then_some(("colorTransfer", "bt709"));
     }
     match probed.tagged {
         None if media.color_matrix.is_none() => Some(("colorMatrix", "bt601")),
@@ -113,6 +120,9 @@ fn apply(
                     if field == "colorMatrix" {
                         item.color_matrix = Some(value.into());
                         report.untagged_bt601.push(id);
+                    } else if field == "colorTransfer" {
+                        item.extra.insert(field.into(), serde_json::Value::from(value));
+                        report.rgb_bt709.push(id);
                     } else {
                         item.extra.insert(field.into(), serde_json::Value::from(value));
                         report.forced_bt601.push(id);
@@ -163,12 +173,13 @@ mod tests {
         let nested = r#"{"name": "n", "width": 64, "height": 36, "fps": 25,
             "media": [{"id": "inner", "name": "inner", "src": "/x/inner.mov", "type": "video", "duration": 1}], "clips": []}"#;
         let text = format!(
-            r#"{{"name": "p", "width": 64, "height": 36, "fps": 25, "clips": [], "media": [{}, {}, {}, {}, {}, {}, {}]}}"#,
+            r#"{{"name": "p", "width": 64, "height": 36, "fps": 25, "clips": [], "media": [{}, {}, {}, {}, {}, {}, {}, {}]}}"#,
             media("untagged", ""),
             media("tagged709", ""),
             media("smpte240", ""),
             media("explicit", r#", "colorMatrix": "bt709""#),
             media("rgb", ""),
+            media("rgbstill", r#", "still": true"#),
             media("gone", ""),
             media("nest", &format!(r#", "nestedProject": {nested}"#)),
         );
@@ -178,7 +189,7 @@ mod tests {
             Ok(Some(match id {
                 "tagged709" => ProbedColour { ycbcr: true, tagged: Some(Matrix::Bt709) },
                 "smpte240" => ProbedColour { ycbcr: true, tagged: Some(Matrix::Smpte240m) },
-                "rgb" => ProbedColour { ycbcr: false, tagged: None },
+                "rgb" | "rgbstill" => ProbedColour { ycbcr: false, tagged: None },
                 "gone" => return Err("missing".into()),
                 _ => ProbedColour { ycbcr: true, tagged: None },
             }))
@@ -189,6 +200,11 @@ mod tests {
         assert_eq!(get(&p, "smpte240").extra.get(MATRIX_OVERRIDE_FIELD).and_then(|v| v.as_str()), Some("bt601"));
         assert_eq!(get(&p, "explicit").color_matrix.as_deref(), Some("bt709"));
         assert_eq!(get(&p, "rgb").color_matrix, None);
+        // An R'G'B' movie is read as the Rec. 709 signal where its stream tags no transfer (a tag
+        // still wins); a picture file is left to the compositor.
+        assert_eq!(get(&p, "rgb").extra.get("colorTransfer").and_then(|v| v.as_str()), Some("bt709"));
+        assert!(get(&p, "rgbstill").extra.keys().all(|k| !k.to_ascii_lowercase().contains("transfer")));
+        assert_eq!(report.rgb_bt709, ["rgb"]);
         let inner = get(&p, "nest").nested_project.clone().unwrap();
         assert_eq!(inner.media_by_id("inner").unwrap().color_matrix.as_deref(), Some("bt601"));
         assert_eq!(report.untagged_bt601, ["untagged", "inner"]);
