@@ -39,6 +39,7 @@ import server
 from interchange.api import handle as interchange_handle
 from interchange.media import probe_file
 from tests import raw_fixtures
+from tests import raw_under_test  # noqa: F401,E402  SPLICE_RAW_DECODER and SPLICE_RENDERER switches
 from tests.test_camera_raw import _IsolatedDataDirMixin, _children_of_this_process
 
 ROOT = Path(__file__).resolve().parent.parent

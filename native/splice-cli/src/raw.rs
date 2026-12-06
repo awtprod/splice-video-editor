@@ -4,6 +4,7 @@
 //! splice raw probe <file>                                  what the file records, and its decoder (JSON)
 //! splice raw develop <dng> <out.rgb48> [--settings JSON] [--format ID] [--defaults JSON] [--scale 1|2|4|8] [--cpu]
 //!                                                          one frame developed (GPU unless --cpu) as 16-bit RGB, little-endian
+//! splice raw meta <dng>                                    one frame's metadata, as the reference's parse_dng (JSON)
 //! splice raw decoders                                      where each vendor decoder is (JSON)
 //! splice raw bench <dng> [--frames N] [--scale 1|2|4|8]   a sequence's decode and debayer time per frame (GPU waited for)
 //! ```
@@ -49,6 +50,25 @@ pub fn run(args: &Args) -> Result<ExitCode, Fail> {
             let file = args.positional.get(2).ok_or_else(|| usage("raw probe needs a file"))?;
             let p = splice_raw::probe::probe(Path::new(file), None).map_err(raw_err)?;
             println!("{}", serde_json::to_string_pretty(&p).unwrap_or_default());
+            Ok(ExitCode::SUCCESS)
+        }
+        Some("meta") => {
+            // One frame's metadata in the shape of the reference's `parse_dng`.
+            let file = args.positional.get(2).ok_or_else(|| usage("raw meta needs a DNG"))?;
+            let (_, meta) = dng::read(Path::new(file)).map_err(raw_err)?;
+            let mut v = serde_json::to_value(&meta).unwrap_or_default();
+            let l = &meta.layout;
+            if let Some(o) = v.as_object_mut() {
+                o.insert("endian".into(), if meta.endian == splice_raw::tiff::Endian::Little { "<" } else { ">" }.into());
+                o.insert("stripOffsets".into(), serde_json::json!(l.strip_offsets));
+                o.insert("stripByteCounts".into(), serde_json::json!(l.strip_byte_counts));
+                o.insert("rowsPerStrip".into(), l.rows_per_strip.into());
+                o.insert("tileWidth".into(), l.tile_width.into());
+                o.insert("tileLength".into(), l.tile_length.into());
+                o.insert("tileOffsets".into(), serde_json::json!(l.tile_offsets));
+                o.insert("tileByteCounts".into(), serde_json::json!(l.tile_byte_counts));
+            }
+            println!("{v}");
             Ok(ExitCode::SUCCESS)
         }
         Some("decoders") => {

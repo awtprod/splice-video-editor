@@ -107,6 +107,12 @@ def _resolved(project):
                     item['path'] = path
                 except Exception:
                     path = None
+            proxy = item.get('rawAttachedProxy')
+            if isinstance(proxy, str) and proxy.startswith('/media/'):
+                try:
+                    item['rawAttachedProxy'] = str(premiere._media_path(proxy))
+                except Exception:
+                    pass
             item.setdefault('name', Path(src).name if src else str(item.get('id')))
             if 'type' not in item:
                 item['type'] = 'audio' if Path(src).suffix.lower() in _AUDIO else 'video'
@@ -131,7 +137,30 @@ def _resolved(project):
     return project
 
 
-def native_render(project, output_path, options=None):
+def _run_cancellable(args, cancelled):
+    """Runs ``splice export``; setting ``cancelled`` interrupts it as Ctrl-C does (the export
+    stops, with any RAW decoder it started)."""
+    if cancelled is None:
+        return subprocess.run(args, capture_output=True, text=True, timeout=1800)
+    import signal
+    import time
+    with tempfile.TemporaryFile('w+') as err:
+        proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=err, text=True)
+        deadline = time.monotonic() + 1800
+        while proc.poll() is None:
+            if cancelled.is_set():
+                proc.send_signal(signal.SIGINT if os.name != 'nt' else signal.CTRL_BREAK_EVENT)
+                proc.wait(30)
+                break
+            if time.monotonic() > deadline:
+                proc.kill()
+                break
+            time.sleep(0.01)
+        err.seek(0)
+        return subprocess.CompletedProcess(args, proc.wait(), '', err.read())
+
+
+def native_render(project, output_path, options=None, cancelled=None):
     options = dict(options or {})
     unsupported = sorted(set(options) & _UNSUPPORTED)
     if unsupported:
@@ -159,7 +188,9 @@ def native_render(project, output_path, options=None):
         path = Path(tmp) / 'project.splice.json'
         path.write_text(json.dumps(_resolved(project)))
         args[2] = str(path)
-        result = subprocess.run(args, capture_output=True, text=True, timeout=1800)
+        result = _run_cancellable(args, cancelled)
+    if cancelled is not None and cancelled.is_set():
+        raise InterruptedError('Export cancelled')
     if result.returncode == 1:
         message = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else 'refused'
         raise ValueError(message.removeprefix('splice: '))
@@ -205,7 +236,7 @@ def render_to_file(project, output_path, *, options=None, progress=None, cancell
         raise NotImplementedError(f'native export: {", ".join(ignored)}')
     if progress:
         progress(0.0)
-    result = native_render(project, output_path, options)
+    result = native_render(project, output_path, options, cancelled)
     if os.environ.get('SPLICE_PARITY') == '1':
         _parity(project, output_path, options)
     if progress:
