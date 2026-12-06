@@ -157,6 +157,26 @@ pub struct FrameStats {
     pub ui_ms: Vec<f64>,
     last: Option<Instant>,
     pub intervals_ms: Vec<f64>,
+    /// Where the last frame's time went (phase, ms), and the slowest frame's.
+    pub phases: Vec<(&'static str, f64)>,
+    pub slowest: (f64, Vec<(&'static str, f64)>),
+}
+
+/// Times the phases of one frame.
+struct Phases {
+    at: Instant,
+    out: Vec<(&'static str, f64)>,
+}
+
+impl Phases {
+    fn new() -> Phases {
+        Phases { at: Instant::now(), out: Vec::with_capacity(8) }
+    }
+    fn mark(&mut self, name: &'static str) {
+        let now = Instant::now();
+        self.out.push((name, (now - self.at).as_secs_f64() * 1e3));
+        self.at = now;
+    }
 }
 
 /// The editor application.
@@ -842,18 +862,24 @@ impl SpliceApp {
         if let Some(last) = self.frame_stats.last.replace(started) {
             self.frame_stats.intervals_ms.push(last.elapsed().as_secs_f64() * 1e3);
         }
+        let mut phases = Phases::new();
         self.take_probes(Some(&ctx));
+        phases.mark("probes");
         self.take_background();
         self.take_writes();
-        self.strips.take(&ctx);
         self.take_export();
         self.take_interchange();
+        phases.mark("background results");
+        self.strips.take(&ctx);
+        phases.mark("thumbnails and waveforms");
         self.handle_keys(&ctx);
         self.run_pending();
         self.frame_sync();
+        phases.mark("input and commands");
         self.tick_transport();
         self.scrub_sound();
         let metering = self.levels.update(self.program.audio.meters());
+        phases.mark("transport and sound");
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
@@ -867,14 +893,19 @@ impl SpliceApp {
                 .show_inside(ui, &mut Tabs { app: self });
             self.dock = dock;
         });
+        phases.mark("panels");
         self.show_dialog(&ctx);
         self.run_pending();
+        phases.mark("dialogs");
 
         // Monitors: decode and draw after the panels have sized them.
         let mut busy = self.transport.rate != 0.0 || metering;
         busy |= self.export.is_some() || self.interchange.is_some();
+        self.program.renderer.set_waker(&ctx);
         busy |= self.update_program();
+        phases.mark("program monitor");
         busy |= self.source.update(self.gpu.as_ref());
+        phases.mark("source monitor");
         busy |= self.prober.pending() > 0 || self.background.pending > 0 || self.writer.pending > 0;
         if busy {
             ctx.request_repaint();
@@ -895,7 +926,13 @@ impl SpliceApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
         }
-        self.frame_stats.ui_ms.push(started.elapsed().as_secs_f64() * 1e3);
+        phases.mark("end of frame");
+        let total = started.elapsed().as_secs_f64() * 1e3;
+        self.frame_stats.ui_ms.push(total);
+        if total > self.frame_stats.slowest.0 {
+            self.frame_stats.slowest = (total, phases.out.clone());
+        }
+        self.frame_stats.phases = phases.out;
     }
 
     fn handle_close(&mut self, ctx: &egui::Context) {

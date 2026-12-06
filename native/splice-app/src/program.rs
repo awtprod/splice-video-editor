@@ -59,6 +59,13 @@ pub trait ProgramRenderer {
     fn playback_stats(&self) -> Option<splice_engine::PlaybackStats> {
         None
     }
+    /// Whether the first frame and the playback path have been drawn once (a renderer that
+    /// draws elsewhere warms up off the interface thread).
+    fn warmed(&self) -> bool {
+        true
+    }
+    /// The interface to wake when a frame drawn elsewhere is ready.
+    fn set_waker(&mut self, _ctx: &egui::Context) {}
 }
 
 /// A renderer that draws nothing (no GPU).

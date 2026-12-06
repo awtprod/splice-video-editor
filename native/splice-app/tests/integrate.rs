@@ -78,6 +78,9 @@ fn play_follows_the_sound_clock_with_meters_and_mute_is_heard_at_once() {
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
     step_until(&mut h, "the first engine frame", |a| a.program.last == Drawn::Picture);
     assert_eq!(h.state().program.renderer.name(), "render engine");
+    // A cold first compile of the engine's pipelines is not what this measures (see
+    // `the_interface_never_waits_for_the_first_play` for that): wait until it has warmed.
+    step_until(&mut h, "the engine to warm", |a| a.program.renderer.warmed());
     h.state_mut().play_program(1.0);
     let started = Instant::now();
     let (mut followed, mut ticks) = (0, 0);
@@ -89,12 +92,14 @@ fn play_follows_the_sound_clock_with_meters_and_mute_is_heard_at_once() {
         let a = h.state();
         let now = started.elapsed().as_secs_f64();
         let clock = a.program.audio.clock();
+        let phases: Vec<String> = a.frame_stats.phases.iter().map(|(n, ms)| format!("{n} {ms:.1}")).collect();
         log.push(format!(
-            "{now:6.3}s playhead {:6.3} clock {:>7} heard {:>7} | {}",
+            "{now:6.3}s playhead {:6.3} clock {:>7} heard {:>7} | {} | frame: {}",
             a.doc.editor.time.as_secs_f64(),
             clock.map_or("wall".to_string(), |c| format!("{:.3}", c.as_secs_f64())),
             a.program.audio.position().map_or("-".to_string(), |p| format!("{p:.3}")),
-            a.program.audio.diagnostics()
+            a.program.audio.diagnostics(),
+            phases.join(", ")
         ));
         if started.elapsed() > Duration::from_millis(400) {
             ticks += 1;
@@ -137,6 +142,74 @@ fn play_follows_the_sound_clock_with_meters_and_mute_is_heard_at_once() {
     h.state_mut().stop_program();
     // Scrubbing (a grain at the moved playhead) is checked in `tests/sound.rs`.
     shoot(&mut h, "int-02-stopped-meters");
+}
+
+#[test]
+fn the_interface_never_waits_for_the_first_play() {
+    let dir = common::scratch("int-first-play");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &m, 2);
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    // Cold: the first play starts as soon as there is a picture, before the engine has warmed.
+    step_until(&mut h, "the first engine frame", |a| a.program.last == Drawn::Picture);
+    h.state_mut().play_program(1.0);
+    let started = Instant::now();
+    let mut worst = (0.0f64, String::new());
+    let mut frames = 0;
+    while started.elapsed() < Duration::from_millis(1500) {
+        let t = Instant::now();
+        h.step();
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        frames += 1;
+        if ms > worst.0 {
+            let a = h.state();
+            let phases: Vec<String> = a.frame_stats.phases.iter().map(|(n, ms)| format!("{n} {ms:.1}")).collect();
+            worst = (ms, format!("at {:.3}s: {}", started.elapsed().as_secs_f64(), phases.join(", ")));
+        }
+    }
+    println!("{frames} frames in the first play; slowest {:.1} ms {}", worst.0, worst.1);
+    assert!(frames > 5, "the interface kept drawing: {frames} frames");
+    assert!(worst.0 < 250.0, "an interface frame took {:.0} ms during the first play ({})", worst.0, worst.1);
+    assert!(h.state().doc.editor.time > Time::ZERO, "it played");
+}
+
+#[test]
+fn a_slow_source_never_stalls_the_interface() {
+    let dir = common::scratch("int-slow-source");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &m, 2);
+    // Once playing, the engine's first look-up of a file takes a second (a slow disk, a slow
+    // first open: what the first play met on the Windows runner).
+    let inner = splice_app::engine::resolver(Default::default());
+    let armed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let trigger = armed.clone();
+    let slow: splice_engine::MediaResolver = std::sync::Arc::new(move |media| {
+        if trigger.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        inner(media)
+    });
+    app.program.renderer = Box::new(splice_app::engine::EngineRenderer::with_resolver(256, slow));
+    app.program_force = true;
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    let started = Instant::now();
+    let mut worst = 0.0f64;
+    let mut frames = 0;
+    while started.elapsed() < Duration::from_millis(2500) {
+        let t = Instant::now();
+        h.step();
+        worst = worst.max(t.elapsed().as_secs_f64() * 1e3);
+        frames += 1;
+        if frames == 10 {
+            armed.store(true, std::sync::atomic::Ordering::Release);
+            h.state_mut().play_program(1.0);
+        }
+    }
+    println!("{frames} frames; slowest {worst:.1} ms; picture {:?}", h.state().program.last);
+    assert!(worst < 250.0, "the interface waited {worst:.0} ms for the program monitor");
+    assert_eq!(h.state().program.last, Drawn::Picture, "the picture came once the source was found");
 }
 
 #[test]
