@@ -14,9 +14,6 @@ splice-media = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
-# Sample-rate conversion at exact ratios (MIT OR Apache-2.0).
-rubato = { version = "5.1", default-features = false, features = ["fft_resampler"] }
-audioadapter-buffers = "5.1"
 # BS.1770 / EBU R128 loudness (MIT).
 ebur128 = "0.1"
 # Lock-free single-producer single-consumer ring for the device thread (MIT OR Apache-2.0).

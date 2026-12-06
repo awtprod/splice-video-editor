@@ -2219,12 +2219,10 @@ dependencies = [
 name = "splice-audio"
 version = "0.1.0"
 dependencies = [
- "audioadapter-buffers",
  "cpal",
  "ebur128",
  "log",
  "rtrb",
- "rubato",
  "serde",
  "serde_json",
  "splice-media",

@@ -10,7 +10,9 @@
 //! [`MemoryProvider`] serves in-memory signals (tests, generated sound).
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+#[cfg(feature = "media")]
+use std::sync::Mutex;
 
 use splice_model::schema::Media;
 
