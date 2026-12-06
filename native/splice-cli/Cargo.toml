@@ -17,6 +17,7 @@ splice-model.workspace = true
 splice-media.workspace = true
 splice-render.workspace = true
 splice-engine.workspace = true
+splice-raw.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 png.workspace = true

@@ -37,6 +37,7 @@ import server
 from interchange.api import handle as interchange_handle
 from interchange.cut import build_cut
 from tests import raw_fixtures
+from tests import raw_under_test  # noqa: F401,E402  SPLICE_RAW_DECODER and SPLICE_RENDERER switches
 
 
 def _extract_rgb_frame(media_path: Path, *, frame_index: int = 0) -> tuple[int, int, bytes]:

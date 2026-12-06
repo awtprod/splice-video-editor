@@ -53,7 +53,7 @@ Key design choices:
 - **GPU through `wgpu`** (currently 30.x): Direct3D 12 on Windows, Vulkan on Linux. Version 30 added HDR surface colour spaces and importing decoded frames from Direct3D and DMA-BUF without a copy.
 - **Decode through FFmpeg's libraries, linked in-process.** Hardware decode by D3D11VA/D3D12VA on Windows and VAAPI, Vulkan Video or NVDEC on Linux. ProRes and DNxHR have no hardware decoders on these systems; they are decoded on the CPU, across threads, and uploaded.
 - **Audio through `cpal`** (WASAPI and ASIO on Windows; ALSA, PipeWire and JACK on Linux), `rubato` for resampling, `ebur128` for loudness. The time-stretch and dynamics are ports of the algorithms the reference app already verified.
-- **Vendor RAW** (Blackmagic, RED, ARRI) links the vendors' SDKs directly where their licences allow, replacing the command-line tools.
+- **Vendor RAW** (Blackmagic, RED, ARRI) links the vendors' SDKs directly where their licences allow, replacing the command-line tools. Until then (Phase 3d, 2026-12-06) the engine does what the reference does: it runs the vendor's own program in a separate process. What linking each SDK would take is under "Vendor SDKs" in the Phase 3d section.
 
 ## Interface toolkit (*open*, decided by a spike)
 
@@ -343,6 +343,93 @@ Other classes, run the same way: the **colour and effects** tests (grades, LUTs,
 
 Colour: where both draw the same thing, values match within the stated tolerance (opacity over a transparent background in ProRes 4444 within 1 code at 8 bits; dissolves, dips and wipes in the engine's own tests within 1.5 10-bit codes of `A·(1 − p) + B·p`).
 
+### Phase 3d: camera RAW (2026-12-06)
+
+`splice-raw` (parsing, unpacking, colour science, sequences, vendor programs), `splice-render`'s `Debayer` and `splice-engine/src/raw.rs` play and export camera RAW natively. Nothing from a vendor is linked or vendored; no new dependency (cargo-deny unchanged).
+
+| Format | Decode | Settings | Engine (monitor and export) |
+|---|---|---|---|
+| CinemaDNG and single DNG, uncompressed 8/10/12/14/16-bit, strips or tiles, either byte order | Native (`splice-raw`), bounded parser | All the reference's, live, per clip | GPU develop with decode-ahead; monitor at the clip's debayer, export at full |
+| CinemaDNG, lossless JPEG (compression 7) | Native lossless JPEG decoder (the reference uses FFmpeg's TIFF decoder) | All | As above |
+| DNG, other compressions (lossy JPEG 34892, …) | LibRaw `dcraw_emu`, one frame per run, as the reference | Those `dcraw_emu` takes; the others are named in a warning | Through the vendor path; without it, the reference's refusal |
+| Apple ProRes RAW | FFmpeg `prores_raw` (in Splice's LGPL build) to a Bayer plane | Exposure, ISO, white balance relative to 5600 K, curve (`linear`, `cinemadng_log`, else Rec.709); no camera matrix, as the reference | GPU develop (Malvar-He-Cutler) |
+| Blackmagic RAW, RED R3D, ARRIRAW (`.ari`/`.arx`, MXF), Canon CRM, Nikon N-RAW, Sony X-OCN, still RAW | The vendor's program in a separate process: REDline, `art-cmd`, `dcraw_emu` with their documented options, anything else through the Splice RAW decoder contract (`rgb48le` on standard output); the reference's discovery (saved path, `SPLICE_*` variables, `PATH`, install folders) and validation | Those the tool takes (the reference's capability lists); the rest named in "can't apply … — exported with camera values" | Windows of 12 (monitor) or 24 (export) frames per run; a tool that writes the whole clip is trimmed; an export cancel kills the tool and what it started. No decoder: export refused with the reference's message, an attached proxy plays instead, the monitor shows the dark slate and says why |
+
+**Develop.** Per sample: black level per CFA position, white − black span, white balance × exposure gains (2^(EV + BaselineExposure) × ISO/800), clamp; demosaic; highlight recovery; the camera → working-gamut matrix (ColorMatrix1/2 interpolated in mireds by CalibrationIlluminant, AsShotNeutral or Kelvin/tint, Bradford to D65, rows normalised so neutral stays neutral); the output curve through the reference's 65,536-entry table. **Demosaic: Malvar-He-Cutler (2004) 5×5 gradient-corrected filters at full resolution, bilinear on the two-pixel border; one 2×2 superpixel per output pixel at half, quarter and eighth** — the reference's own algorithms, so "at least as good" is "the same". On the GPU it is two fragment passes at full resolution (linearise into `R32Float`, then the 13-tap filter, highlights, matrix and curve) and one below it, in 32-bit float, into `Rgba16Uint` tagged full-range BT.709 R'G'B' (what the reference's developer hands its encoder). The CPU port in `splice-raw` matches `raw_bayer.decode_dng_frame` within 1 16-bit code on four sensor layouts × eight settings families × three scales (`splice-raw/tests/dng.rs`, run against the Python reference); the GPU matches the CPU port within 2 codes (`splice-render/tests/debayer.rs`, tolerance 4).
+
+**Colour.** RAW develops before the colour chain: the developed frame is the clip's source, and its grade, LUTs and blend mode apply after it as for any source (flat, inside nests at either level, on multicam angles; `splice-engine/tests/raw.rs`). For the export's programme (`range_profiles`), a developed RAW source counts as tagged BT.709 SDR, as the reference counts the BT.709 intermediate it develops RAW into before choosing; a clip with no decoder counts as its attached proxy. So a `source` export of RAW is Rec. 709, a PQ master conforms it as SDR, and an HLG master refuses it.
+
+**Nests and multicam.** A nested sequence draws its child plan through the same RAW path, with the child clip's settings, and a RAW multicam angle is an ordinary clip of the angle's media after the expansion; the nest cache key includes every RAW layer's settings, its sequence fingerprint (re-checked for the frame shown) and the debayer scale, so a nest drawn for the monitor at half resolution is never reused by the export, and a changed setting or repaired frame inside a nest shows at once.
+
+**Sequences and caches.** Frame `n` of a sequence is at `n / rate` (FrameRate tag, else the media item's rate, else 24). Missing frame numbers hold the previous picture, so later frames keep their time against the sound, and every member's name, size and time is in the sequence's fingerprint — the two fixes of reference commit 00554de (on `fix/reference-sync-and-dng`, not yet on `dev`), which are this slice's conformance cases (`splice-raw` sequence tests, `splice-engine/tests/raw.rs`: a deleted frame holds, a repaired middle frame shows at once in the same engine). The developed frame's GPU cache key is the fingerprint, the settings and the debayer scale; each frame file is checked (one `stat`) before its cached picture is used, the folder before a source is reused.
+
+**Source identity.** A sequence's fingerprint starts with the folder's real path and covers each member's name, size, modification time and the file system's own identity of it (device, inode and change time on Unix; volume serial number, 64-bit file index and change time on Windows, read from the open file); a vendor clip or ProRes RAW file is identified by its real path and the same stamp. A folder's stamp (on Windows opened with backup semantics) shows a missing frame copied back or a frame appended, and a stamp that cannot be read counts as changed. Two cards' same-named `shot.dng` of the same size and time are two sources (`splice-engine/tests/raw.rs`), and a clip repaired in place — its time kept — reopens: every decoded and developed cache (Bayer planes, vendor frames, ProRes RAW pictures, GPU frames, nests) is keyed on that identity.
+
+**Untrusted files.** The reference's limits (256 MiB files read through one handle at most limit + 1 bytes, 16384-pixel sides, 64 Mpixel images and tiles, 1024 entries per IFD, 64 IFDs, each IFD read once — a next-IFD chain that loops ends there and the image already read is the frame, as in the reference — per-tag count caps, one million decoded values per file, strips ≤ rows, tiles ≤ the grid, every offset checked) and lossless JPEG streams bounded by their tile (a marker inside a scan is an error, never decoded as the zeros read past it). Truncations at every 37th byte and 800 seeded mutations of plain and lossless-JPEG DNGs, IFD loops, 100 000-pixel sides and million-value tags fail cleanly in `splice-raw/tests/dng.rs`; the reference's header-bomb, fuzz-repro and 1 028-mutation tests pass against `splice raw` (below).
+
+#### Phase 3d conformance
+
+The reference's RAW tests import `tests/raw_under_test.py`: with `SPLICE_RAW_DECODER=native`, `raw_bayer.decode_dng_frame`/`decode_dng_bytes` run `splice raw develop` (the GPU) and `parse_dng`/`parse_dng_bytes` run `splice raw meta`, so the ingest probe, the preview proxies and the reference's own developer all use Rust; with `SPLICE_RENDERER=native` exports are `splice export` (`renderer_under_test.py`, which now also passes the cancel event as Ctrl-C and resolves an attached proxy's `/media/` URL). `native/ci/conformance_raw.py` counts, per test, the native calls it made; a listed test that passes without calling Rust fails the job.
+
+Results (2026-12-06, lavapipe; logs in the evidence folder, `native/raw/conformance`). The four RAW modules hold **52 tests**. With both switches on, **42 pass; 27 of those call the native command**, and **23** are in CI (`native/ci/conformance-raw.txt`, Linux and Windows; 7 are Unix-only: 6 drive mock decoders that are Python scripts run as programs, and `test_interchange_preserves_raw_paths_reel_tc_and_discloses_overrides`, whose FCP 7 XML part is the reference's own Python writer: on Windows it writes a drive as `file://localhost/C%3a/...` while the test expects `C:`, so the reference fails it there too; native `splice-interchange` writes the reference's forms, pinned in `splice-interchange/tests/media.rs`). The four passing-with-Rust tests left out: `test_a_sequence_with_a_missing_frame_number_says_so` (asserts the Python detector's pre-00554de count), `test_cancel_during_a_long_decode_stops_every_child_process` (the reference's own contract runner), `test_compressed_dng_routes_to_ffmpeg_and_unknown_compression_explains_itself` (mocks the Python parser), `test_1024_tags_of_a_million_doubles_sharing_one_blob_stay_small_and_fast` (measures a Python child's memory). **15 pass without reaching Rust** (decoder discovery and path validation, the server's endpoints, interchange and Resolve reports, the ProRes RAW chain on its `input_args` stand-in) and are not counted. **10 fail** (after merging nests and multicam, #46):
+
+| Test | Why |
+|---|---|
+| `test_sequence_detection_preview_export_parity_and_frame_accuracy` | Preview (the reference's proxy) against native export: 2.72 codes on the clipped-red patch against a limit of 2. Two causes, measured on that patch. (1) About 1 code: FFmpeg's swscale converts 16-bit RGB to limited-range Y'CbCr with a gain of 65535/65280 (0.39 %; a grey of 26805/65535 becomes Y16 27117 where BT.709 gives 27027, with or without `accurate_rnd`), which every reference RAW picture passes through (the proxy writes the patch at Y8 208), plus the proxy's 8-bit rounding: converted exactly, the preview's red is 255.83 and the native export's (Y10 827) 254.82. (2) The rest: the test decodes both with FFmpeg's default 8-bit Y'CbCr → RGB conversion, which brings the 10-bit export down to 252 and the preview to 255 (3 codes on that pixel, 2.72 over the patch). Also, the native export's luma is 0.6 of a code below the exact value there (827 for 827.6), not explained yet. Not copied (an FFmpeg quirk, per the rule above); the tolerance is kept |
+| `test_export_decodes_only_the_frames_the_cut_reads_and_stays_frame_accurate`, `test_h264_raw_export_is_not_conformed_twice`, `test_subclip_of_raw_media_exports_from_its_original_with_its_raw_settings`, `test_raw_clip_inside_a_nested_sequence_exports_with_its_raw_settings`, `test_raw_multicam_angle_exports_with_its_raw_settings` | Spy on the reference's `decode_to_intermediate`, which the native export does not have (it develops each frame as it is drawn); the nested and multicam exports themselves now run natively (RAW inside nests and as angles is tested in `splice-engine/tests/raw.rs`) |
+| `test_dcraw_emu_develops_each_frame_of_a_compressed_dng_window` | Mocks the Python parser to call an uncompressed file compressed; the native parser reads the real file and develops it itself |
+| `test_free_space_is_checked_before_tiff_staging_and_intermediates` | Its first assertion expects the refusal for a full-resolution 16-bit intermediate, which the native export never writes, and the free space is mocked in Python (`shutil.disk_usage`), which the native process cannot see. The native check the reference makes where native does write — before staging a vendor tool's TIFFs, with the reference's wording and margin — is tested in `splice-raw/tests/vendor_process.rs` |
+| `test_settings_the_decoder_cannot_take_are_named_in_the_export_warnings` | Goes through the server's export job (`nested_prefix`), which `renderer_under_test` does not map |
+| `test_key_masks_and_blend_composite_over_the_developed_frame` | Masks, keys and blend modes (phase 3, colour and effects) |
+
+#### Phase 3d divergences
+
+| Case | Reference | Native |
+|---|---|---|
+| Missing DNG frame numbers | `dev`: skipped (later frames play early); 00554de: previous picture held | Held (00554de); the export reports "missing frames N (previous picture held)" |
+| Sequence fingerprint | `dev`: count, first and last file; 00554de: every member | Every member (00554de) |
+| Linearisation table | Ignored for uncompressed DNG (FFmpeg applies it to lossless JPEG) | Applied to both |
+| Lossless-JPEG DNG | FFmpeg's TIFF decoder, plane scaled to 16 bits | Own decoder on the file's levels: within 14 16-bit codes (0.05 of an 8-bit code) of the reference's route; the reference's own route-vs-builtin test allows 257 |
+| A developed picture's Y'CbCr | swscale's 16-bit RGB conversion, 65535/65280 too bright (grey 422.3 written as 424 in 10 bits) in the proxy and the intermediate | BT.709 without that gain (grey 422; the clipped-red patch 827 for 827.6, 0.6 low, cause not found yet) |
+| Opcode lists (defective pixels, lens corrections) | Not applied | Not applied; reported in `splice raw probe` (`opcodeListsIgnored`) |
+| Preview | A proxy (H.264 4:2:0) developed at the debayer quality | The GPU develops the original at the debayer quality; no proxy |
+| Export | Develops the cut's window into a 16-bit FFV1 intermediate first, after a free-space check | Develops each frame as it is drawn (full resolution), no intermediate, no free-space check |
+| ProRes RAW demosaic | swscale's Bayer conversion, then the gains | The gains, then Malvar-He-Cutler (sharper edges; flat fields equal) |
+| Vendor metadata at import | ffprobe, R3D header, `.RMD`, `.sidecar` | The engine reads the media record the reference's ingest wrote; `splice raw probe` reads DNG and the ARRIRAW header only (the app's ingest is `native/app-integrate`'s) |
+| Vendor tool processes | `killpg`; stderr to a temporary file | Unix: its own process group; Windows: a job object that kills every process in it when closed (a descendant holding the output pipe cannot keep an export waiting); helper threads joined with a deadline; standard error drained into a 4 KiB tail; the staging folder measured while the tool runs and the tool stopped past its frames' size; the reference's free-space check before staging; a new private staging folder per decode. Windows decoders must be `.exe` programs (a `.bat`/`.cmd` would run through `cmd.exe`) |
+| Saving decoder paths | `raw-decoders.json`, written by the server | Read (same file, same variables); writing it is the application's |
+| A RAW multicam angle with no sound file | Refused: "… ends before this clip's out point" (its sound-only stand-in has no length; a quirk of the expansion, not a rule) | Exported: the angle's picture is the developed RAW, and an angle without sound is silence, as for any angle |
+| Decoder path checks | `os.path.isabs` and `Path.parts` of the running system | Absolute per platform (Windows: a drive or UNC path, never `\x` or `C:x`); `..` refused as a parent component and between either separator; Windows device and verbatim forms (`\\?\`, `\\.\`, `\??\`, either slash) refused on every platform before anything else; interpreter names read with either separator; `canonicalize`'s verbatim answer on Windows turned back into the ordinary path |
+
+#### Performance (UHD 630, Linux, Vulkan; 4096×2160 12-bit uncompressed sequence, 48 frames read from the page cache)
+
+| | Full resolution | Half (the monitor's default) |
+|---|---|---|
+| Read (one file) | 7.4 ms | 6.2 ms |
+| Unpack (one thread; each decode-ahead worker does this) | 9.9 ms | 7.0 ms |
+| GPU debayer, upload included (`splice raw bench`) | 23.7 ms (83.5 ms in one pass before the split) | 9.1 ms |
+| Engine playback into a 1920×1080 monitor (`splice bench --mode playback`), fresh release build, three runs at host load 12.7–14.5 on 20 threads | **24.3, 23.7, 16.0 fps**; mean 36.5–48.0 ms, p95 93–105 ms, 7 of 48 frames over the 41.7 ms slot each run | **46.1, 43.5, 28.4 fps**; mean 19.0–21.1 ms, p95 21–41 ms, 1–2 over the slot |
+
+Decode-ahead keeps read and unpack off the frame (the engine's own decode time per frame is under 0.05 ms), so playback is GPU-bound and shares the iGPU and CPU with whatever else runs: on a loaded host half-resolution 4K 12-bit plays in real time (28–46 fps for a 24 fps sequence), full resolution averages about 24 fps without margin and drops to 16 under more load (the export always develops at full resolution). An earlier figure of 65.9 fps at half resolution was measured on a quieter host with its load not recorded; it was not reproduced (an independent review measured 36–46 fps on a fresh build) and is withdrawn. Not measured: reading from disk rather than the page cache, and the synthetic frames compress well on this file system.
+
+#### Vendor SDKs: what linking them would need (researched 2026-12-06; not legal advice)
+
+| SDK | How it is obtained | Linking it into Splice |
+|---|---|---|
+| Blackmagic RAW SDK | Free download after registration; Windows, Linux, macOS | The Developer License Agreement appears to allow redistributing the API libraries with an application (clause 1.3, "Permitted Use"); whether its headers may sit in a public repository is unconfirmed. C++ COM-style interfaces: hand-written Rust bindings. Needs the current agreement read in full |
+| RED R3D SDK (also Nikon N-RAW since Nikon bought RED) | Click-through download; Windows, macOS, Linux | Libraries redistributable only unmodified, in a private folder, as part of your program, which must ship under an end-user licence with RED's required terms; source, samples and **headers may not be redistributed**. Hard to reconcile with an open repository: a separately distributed plug-in is the likely shape |
+| ARRI Image SDK; ARRI Reference Tool (ART) and its command line, ART CMD | The SDK through the ARRI Partner Program (application); ART and ART CMD are published by ARRI with a command-line manual (arri.com, ARRI Reference Tool) | The SDK's partner terms were not established; ART CMD is what `art-cmd` drives today |
+| Apple ProRes RAW | No SDK for Windows or Linux found | FFmpeg's `prores_raw` (LGPL, since FFmpeg 8.0) is what Splice uses |
+| Canon Cinema RAW Light | Canon lists a Cinema RAW Movie SDK in its developer catalogue (developercommunity.usa.canon.com) | Its terms were not established; being listed does not by itself grant redistribution. Keep the bridge contract until they are read |
+| Sony X-OCN | No third-party SDK found (RAW Viewer is a desktop app) | Keep the bridge contract |
+| LibRaw | Open source, LGPL-2.1 or CDDL-1.0 | Linking dynamically is allowed under LGPL-2.1 (as with FFmpeg); it would replace `dcraw_emu` for compressed DNG and still RAW |
+
+Sources: blackmagicdesign.com developer pages, red.com R3D SDK licence agreement, arri.com partner programme, ffmpeg.org (8.0 release, `prores_raw.c`), github.com/LibRaw. Nothing here was downloaded.
+
+#### Not verified
+
+No real camera file was run (none may be used in this public repository): CinemaDNG and lossless JPEG were tested on synthetic frames whose lossless JPEG FFmpeg's TIFF decoder reads identically; ProRes RAW on a Bayer `rawvideo` stand-in (NUT; Splice's minimal FFmpeg build has no NUT demuxer, so that engine test runs where FFmpeg has one); vendor tools on mock programs only, as the reference's. The Windows vendor-tool path (no process group) and Windows WARP results come from CI only.
+
 ### Phase 3a conformance: colour (2026-12-06)
 
 Routed through `splice` the same way: `test_color_grade`, `test_effects_color_tags` and
@@ -479,6 +566,8 @@ H.264 plays live with room to spare; four ProRes 422 HQ 1080p59.94 angles miss r
 Phase 3b status (2026-12-06): nested sequences, multicam clips (picture, sound, angle switching, the multi-angle viewer) and subclip sound; see "Phase 3b" above.
 
 Phase 2 status (2026-12-06): `splice-engine` (one render graph for the monitor and the export: cuts, track stacking, enable/disable, source In/Out, fit, scale, rotation, position, crop, opacity, keyframes, cross dissolves, dips, wipes, titles, constant speed, reverse, ramps and freezes, sequence size and rate), the export encoders in `splice-media` (ProRes, DNxHR, FFV1, hardware H.264/HEVC; MOV, MP4, MXF, MKV) and the `splice` command (`splice-cli`). Results, performance and what is not rendered yet: "Phase 2 conformance" above, `native/README.md` and `native/splice-engine/README.md`.
+
+Phase 3d status (2026-12-06): camera RAW (above, "Phase 3d").
 
 Phase 3a status (2026-12-06): colour in `splice-render` and `splice-engine`: the grade (every control, keyframes), input and look LUTs, adjustment layers, blend modes, HDR tone mapping, HDR masters (PQ, HLG; SDR conformed to PQ) and their refusals, GPU scopes for the app. Not built: SDR program colour spaces, HDR10 metadata, HDR on the monitor. Results: "Phase 3a conformance" above.
 

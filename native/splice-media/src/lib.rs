@@ -27,6 +27,7 @@
 
 pub mod audio;
 pub mod audio_reader;
+pub mod bayer;
 pub mod cache;
 pub mod color;
 pub mod encode;

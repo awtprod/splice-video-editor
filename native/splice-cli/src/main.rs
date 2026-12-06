@@ -10,6 +10,7 @@
 //! splice plan <project> --at <time>                 the frame plan as JSON (tests, debugging)
 //! splice codecs                                     export presets and which encoders this build has
 //! splice bench <project> [--frames N] [--mode playback|seek]   time per frame, GPU waited for
+//! splice raw probe|develop|decoders|bench ...       camera RAW without a project (see `raw.rs`)
 //! ```
 //!
 //! Common options: `--sequence <main|media id>`, `--media-root <dir>` (where the reference's
@@ -24,6 +25,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+mod raw;
 
 use splice_engine::encode::VideoCodec;
 use splice_engine::{Engine, EngineOptions, ExportOptions, SequenceId, Strictness};
@@ -40,6 +43,9 @@ const USAGE: &str = "usage:
   splice plan <project> --at <time>
   splice codecs
   splice bench <project> [--frames N] [--at TIME] [--size WxH] [--mode playback|seek]
+  splice raw probe <file> | raw decoders
+  splice raw develop <dng> <out.rgb48> [--settings JSON] [--defaults JSON] [--format ID] [--scale 1|2|4|8] [--cpu] [--json]
+  splice raw bench <dng> [--frames N] [--scale 1|2|4|8] [--settings JSON]
 options: --sequence ID, --media-root DIR, --blend signal|linear, --json, --report FILE";
 
 struct Fail(u8, String);
@@ -63,7 +69,7 @@ struct Args {
     options: Vec<(String, Option<String>)>,
 }
 
-const FLAGS: &[&str] = &["--json", "--no-audio", "--alpha", "--no-timecode"];
+const FLAGS: &[&str] = &["--json", "--no-audio", "--alpha", "--no-timecode", "--cpu"];
 
 impl Args {
     fn parse(raw: &[String]) -> Result<Args, Fail> {
@@ -241,14 +247,15 @@ fn validate(args: &Args) -> Result<ExitCode, Fail> {
         let root = media_root(args);
         let resolve = |m: &splice_model::schema::Media| splice_engine::resolve_media(m, root.as_deref());
         let mut lengths = std::collections::HashMap::new();
-        let mut length = |path: &Path| -> Result<(u64, Time), splice_engine::EngineError> {
-            if let Some(l) = lengths.get(path) {
-                return Ok(*l);
-            }
-            let l = splice_engine::export::probe_length(path)?;
-            lengths.insert(path.to_path_buf(), l);
-            Ok(l)
-        };
+        let mut length =
+            |m: &splice_model::schema::Media, path: &Path| -> Result<(u64, Time), splice_engine::EngineError> {
+                if let Some(l) = lengths.get(path) {
+                    return Ok(*l);
+                }
+                let l = splice_engine::export::probe_media_length(m, path)?;
+                lengths.insert(path.to_path_buf(), l);
+                Ok(l)
+            };
         for clip in seq.clips.iter().filter(|c| c.kind == splice_model::schema::ClipKind::Video) {
             let Some(m) = clip.media_id.as_deref().and_then(|id| seq.media_by_id(id)) else { continue };
             let (m, _) = splice_engine::plan::root_media(seq, m)?;
@@ -257,7 +264,7 @@ fn validate(args: &Args) -> Result<ExitCode, Fail> {
             }
             match resolve(m) {
                 Some(path) => {
-                    length(&path)?;
+                    length(m, &path)?;
                 }
                 None if m.offline == Some(true) => {
                     return Err(splice_engine::EngineError::Plan(format!("Relink {} before exporting.", m.name)));
@@ -589,6 +596,7 @@ fn run(raw: &[String]) -> Result<ExitCode, Fail> {
         Some("plan") => plan(&args),
         Some("codecs") => codecs(),
         Some("bench") => bench(&args),
+        Some("raw") => raw::run(&args),
         _ => Err(usage("")),
     }
 }
