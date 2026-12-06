@@ -59,8 +59,11 @@ pub struct Document {
     pub saved_generation: u64,
     /// The generation of the last autosave asked for.
     pub autosaved_generation: u64,
-    /// Every recovery file this document has written.
+    /// Every recovery file this document has written (all named for this run).
     recovery_files: Vec<PathBuf>,
+    /// Recovery files of another run whose work this document recovered: deleted only once
+    /// that work has been saved.
+    adopted: Vec<PathBuf>,
     /// The state of the last save asked for, until it fails: an autosave of that same state
     /// would only duplicate it.
     saving: Option<ValidProject>,
@@ -109,6 +112,7 @@ impl Document {
             saved_generation: 0,
             autosaved_generation: 0,
             recovery_files: Vec::new(),
+            adopted: Vec::new(),
             saving: None,
         }
     }
@@ -235,7 +239,7 @@ impl Document {
         recovery.dedup();
         let record = self.autosave_dir.join(format!("{key}.saved.json"));
         crate::writer::WriteJob {
-            kind: crate::writer::JobKind::Save { then, recovery, record },
+            kind: crate::writer::JobKind::Save { then, recovery, adopted: self.adopted.clone(), record },
             path: target,
             generation,
             project,
@@ -274,6 +278,8 @@ impl Document {
             self.editor.replace_current(rebased);
         }
         self.autosave_key = autosave_key(Some(path));
+        // The recovered work is saved: the writer removed the other run's recovery files.
+        self.adopted.clear();
         // The writer removed recovery files not newer than this save: an autosave of a state at
         // or before it must be written again if that state comes back (redo).
         if self.autosaved_generation <= generation {
@@ -351,7 +357,9 @@ impl Document {
         }
     }
 
-    /// Removes this document's autosaves (on a clean close or an explicit discard).
+    /// Removes this document's own autosaves (on a clean close or an explicit discard). Never
+    /// touches another run's recovery files, recovered ones included: those stay until the
+    /// recovered work is saved or the user discards them.
     pub fn discard_autosave(&self) {
         remove_autosave(&self.autosave_dir, &self.autosave_key);
         // The saved record only serves recovery files; with none left it is not needed.
@@ -376,8 +384,11 @@ impl Document {
         }
         d.source_path = entry.info.protected_original.clone();
         d.saved = ValidProject::check(Project::new("", 16, 16, FrameRate::whole(25).expect("25"))).expect("valid");
-        d.autosave_key = entry.file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or(d.autosave_key);
-        d.recovery_files.push(entry.file.clone());
+        // Autosaves go to a file of this run's own; the recovered file is kept as it is until
+        // the recovered work has been saved.
+        if !is_own(&entry.file) {
+            d.adopted.push(entry.file.clone());
+        }
         Ok(d)
     }
 
@@ -428,6 +439,12 @@ impl Document {
             return None;
         }
         ValidProject::check(next).map_err(|e| log::warn!("could not rebase media paths: {}", e.message)).ok()
+    }
+
+    /// The recovery files of another run whose work this document recovered (deleted once
+    /// that work is saved).
+    pub fn adopted(&self) -> &[PathBuf] {
+        &self.adopted
     }
 
     /// Whether the recovery file holds the current state (an autosave of exactly this state
@@ -601,6 +618,11 @@ pub fn find_recoveries(dir: &Path) -> Vec<RecoveryEntry> {
     out
 }
 
+/// Whether a recovery file was written by this run (its name carries this run's tag).
+pub fn is_own(file: &Path) -> bool {
+    file.file_stem().is_some_and(|s| s.to_string_lossy().ends_with(&format!("-{}", session_tag())))
+}
+
 /// Deletes an autosave and its marker.
 pub fn remove_recovery(entry: &RecoveryEntry) {
     let _ = std::fs::remove_file(&entry.file);
@@ -617,8 +639,14 @@ fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
-/// A file name for a document's autosave: from its path when it has one (so reopening finds
-/// it), else unique to this session.
+/// This run's tag in recovery file names (file-name safe).
+pub fn session_tag() -> String {
+    session_id().chars().filter(char::is_ascii_alphanumeric).collect()
+}
+
+/// A file name for a document's autosave, always ending in this run's tag so that this run's
+/// autosave, clean-up and discard can only ever touch its own files: from the project's path
+/// when it has one (reopening it in this run finds it), else unique.
 fn autosave_key(path: Option<&Path>) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -626,7 +654,7 @@ fn autosave_key(path: Option<&Path>) -> String {
         Some(p) => std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).hash(&mut h),
         None => (std::process::id(), unix_now(), Instant::now()).hash(&mut h),
     }
-    format!("autosave-{:016x}", h.finish())
+    format!("autosave-{:016x}-{}", h.finish(), session_tag())
 }
 
 /// A resolved media file.

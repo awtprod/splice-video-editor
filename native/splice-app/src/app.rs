@@ -293,9 +293,9 @@ impl SpliceApp {
     /// Makes `d` the open document (the caller has dealt with unsaved changes).
     pub fn replace_document(&mut self, d: Document) {
         self.stop_program();
-        if !matches!(self.doc.origin, crate::document::Origin::Recovered) {
-            self.doc.discard_autosave();
-        }
+        // Only this run's own autosaves of the old document go (another run's recovered file
+        // stays until saved or discarded).
+        self.doc.discard_autosave();
         // Work queued for the old document (imports, listings) must not land in the new one.
         self.prober.cancel_all();
         self.generation += 1;
@@ -505,6 +505,21 @@ impl SpliceApp {
             let files = crate::probe::media_in_folder(&dir);
             crate::background::Done::Listed { generation, purpose, dir, files }
         });
+    }
+
+    /// File > Recover unsaved work…: offers the recovery files of other runs again (those left
+    /// with "Decide later"), except one already recovered into the open document.
+    pub fn offer_recoveries(&mut self) {
+        let adopted = self.doc.adopted().to_vec();
+        self.recoveries = crate::document::find_recoveries(&self.doc.autosave_dir)
+            .into_iter()
+            .filter(|r| !crate::document::is_own(&r.file) && !adopted.contains(&r.file))
+            .collect();
+        if self.recoveries.is_empty() {
+            self.notify("There is no unsaved work from another session to recover.");
+        } else {
+            self.dialog = Some(Dialog::Recover);
+        }
     }
 
     /// Asks before quitting with unsaved changes; quits otherwise.
@@ -801,6 +816,10 @@ impl SpliceApp {
                 ui.separator();
                 self.menu_item(ui, "Save", Action::SaveProject);
                 self.menu_item(ui, "Save as…", Action::SaveProjectAs);
+                if ui.button("Recover unsaved work…").clicked() {
+                    self.offer_recoveries();
+                    ui.close();
+                }
                 ui.separator();
                 self.menu_item(ui, "Import media…", Action::Import);
                 if ui.button("Import folder…").clicked() {

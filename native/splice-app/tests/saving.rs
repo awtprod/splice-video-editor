@@ -282,7 +282,7 @@ fn job(path: &Path, generation: u64, extra_tracks: u32) -> splice_app::writer::W
     let project = splice_model::ValidProject::check(p).unwrap();
     let record = path.with_extension("saved.json");
     splice_app::writer::WriteJob {
-        kind: splice_app::writer::JobKind::Save { then: None, recovery: Vec::new(), record },
+        kind: splice_app::writer::JobKind::Save { then: None, recovery: Vec::new(), adopted: Vec::new(), record },
         path: path.to_path_buf(),
         generation,
         project,

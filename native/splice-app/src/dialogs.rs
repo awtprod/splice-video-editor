@@ -23,6 +23,8 @@ pub enum Then {
     Open(PathBuf),
     OpenDialog,
     NewProject,
+    /// Recover the offered recovery file at this index.
+    Recover(usize),
 }
 
 /// What a file browser is choosing.
@@ -226,6 +228,7 @@ impl SpliceApp {
             Then::Quit => self.close_now = true,
             Then::Open(p) => self.pending.push(Command::Open(p)),
             Then::OpenDialog => self.open_file_dialog(Purpose::Open),
+            Then::Recover(i) => self.pending.push(Command::Recover(i)),
             Then::NewProject => {
                 let p = self.doc.project();
                 let rate = RATES.iter().position(|(_, n, d)| FrameRate::new(*n, *d) == Some(p.frame_rate)).unwrap_or(0);
@@ -636,6 +639,7 @@ impl SpliceApp {
                 egui::Modal::new(Id::unique("recover")).show(ctx, |ui| {
                     ui.heading("Recover unsaved work?");
                     ui.label("Splice did not close cleanly. These autosaves have changes that were not saved:");
+                    ui.label("\"Decide later\" keeps them: they are offered at the next start and from File > Recover unsaved work….");
                     let mut chosen = None;
                     for (i, r) in self.recoveries.iter().enumerate() {
                         let name = if r.info.name.is_empty() { "Untitled".to_string() } else { r.info.name.clone() };
@@ -650,7 +654,11 @@ impl SpliceApp {
                         }
                     }
                     if let Some(i) = chosen {
-                        self.pending.push(Command::Recover(i));
+                        if self.doc.dirty() {
+                            self.dialog = Some(Dialog::Unsaved(Then::Recover(i)));
+                        } else {
+                            self.pending.push(Command::Recover(i));
+                        }
                         keep = false;
                     }
                     ui.horizontal(|ui| {

@@ -12,8 +12,9 @@
 //!   is synced, then renamed over the destination; on Unix the folder is synced after the
 //!   rename. Two writes can never share a temporary file.
 //! * After a manual save is renamed into place, the writer records the saved generation next to
-//!   the document's recovery files (before deleting any) and then deletes recovery files that
-//!   are not newer. Because the
+//!   the document's recovery files (before deleting any) and then deletes this run's recovery
+//!   files that are not newer, and the other run's files whose work the user recovered. A
+//!   recovery file of another run is never deleted otherwise. Because the
 //!   same thread writes autosaves, an autosave queued before a save has been published (and is
 //!   then removed) by the time the save completes; one queued after it is newer and is kept.
 
@@ -36,8 +37,12 @@ pub enum JobKind {
     /// The project file; `then` continues an unsaved-changes prompt once it is written.
     Save {
         then: Option<Then>,
-        /// Recovery files (autosaves and their markers) to delete when no newer than this save.
+        /// This run's recovery files (autosaves and their markers) to delete when no newer than
+        /// this save. Files of other runs in the list are left alone.
         recovery: Vec<PathBuf>,
+        /// Another run's recovery files whose work this save holds (the user recovered it):
+        /// deleted once it is written.
+        adopted: Vec<PathBuf>,
         /// Where to record the saved generation (read at startup to ignore stale recoveries).
         record: PathBuf,
     },
@@ -201,7 +206,7 @@ fn run(jobs: Receiver<Envelope>) {
             let bytes = save_native(&job.project);
             let result = write_file(&job.path, bytes.as_bytes(), job.generation, hook.as_ref());
             match job.kind {
-                JobKind::Save { then, recovery, record } => {
+                JobKind::Save { then, recovery, adopted, record } => {
                     if result.is_ok() {
                         last.insert(job.path.clone(), job.generation);
                         // The record first, then the clean-up: a crash between them leaves
@@ -220,6 +225,10 @@ fn run(jobs: Receiver<Envelope>) {
                         }
                         for file in recovery {
                             remove_recovery_if_not_newer(&file, job.generation);
+                        }
+                        for file in adopted {
+                            let _ = std::fs::remove_file(&file);
+                            let _ = std::fs::remove_file(file.with_extension("json"));
                         }
                     }
                     let then = then.or_else(|| carried.remove(&key));
@@ -253,14 +262,18 @@ fn run(jobs: Receiver<Envelope>) {
     }
 }
 
-/// Deletes a recovery file and its marker unless the marker says it holds a newer generation.
+/// Deletes one of this run's recovery files and its marker unless the marker says it holds a
+/// newer generation. Another run's file (by name or by marker) is never deleted here.
 fn remove_recovery_if_not_newer(file: &Path, saved: u64) {
+    if !crate::document::is_own(file) {
+        return;
+    }
     let marker = file.with_extension("json");
-    let newer = std::fs::read_to_string(&marker)
+    let keep = std::fs::read_to_string(&marker)
         .ok()
         .and_then(|t| serde_json::from_str::<Recovery>(&t).ok())
-        .is_some_and(|m| m.session == crate::document::session_id() && m.generation > saved);
-    if !newer {
+        .is_some_and(|m| m.session != crate::document::session_id() || m.generation > saved);
+    if !keep {
         let _ = std::fs::remove_file(file);
         let _ = std::fs::remove_file(marker);
     }
