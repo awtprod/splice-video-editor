@@ -310,7 +310,8 @@ pub fn span_range(
         Span::Whole => Ok(None),
         Span::InOut => {
             let m = project.marks.clone().unwrap_or_default();
-            let (a, b) = (m.mark_in.unwrap_or(Time::ZERO), m.mark_out.map(|o| o + project.frame_rate.frame()));
+            // The Out mark is stored as the end of the frame it marks (exclusive).
+            let (a, b) = (m.mark_in.unwrap_or(Time::ZERO), m.mark_out);
             let b = b.unwrap_or_else(|| project.timeline_end());
             if m.mark_in.is_none() && m.mark_out.is_none() {
                 return Err("Set an In or Out point first (I and O).".into());

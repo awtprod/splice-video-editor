@@ -6,105 +6,17 @@
 
 mod common;
 
+use common::gui::{browse_to, gpu_app, harness, press, shoot, step_until, type_text};
+
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 use splice_app::app::{SpliceApp, Tab};
-use splice_app::monitor::GpuContext;
 use splice_model::schema::ClipKind;
 use splice_model::{FrameRate, Time};
-use splice_render::{Gpu, GpuOptions};
-
-fn screens() -> PathBuf {
-    let d = std::env::var_os("SPLICE_SCREENS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| Path::new(env!("CARGO_TARGET_TMPDIR")).join("screens"));
-    std::fs::create_dir_all(&d).expect("screens folder");
-    d
-}
-
-/// The software GPU and an application using it, or `None` (with a note) when there is none.
-fn gpu_app(dir: &Path) -> Option<(SpliceApp, egui_wgpu::RenderState)> {
-    let gpu = match Gpu::new(&GpuOptions { software: true, ..Default::default() }) {
-        Ok(g) => Arc::new(g),
-        Err(e) => {
-            // CI sets SPLICE_TEST_REQUIRE_GPU: there the software adapter must be present and a
-            // test that cannot render fails instead of passing silently.
-            if std::env::var_os("SPLICE_TEST_REQUIRE_GPU").is_some_and(|v| v == "1") {
-                panic!("no software GPU, and SPLICE_TEST_REQUIRE_GPU=1: {e}");
-            }
-            eprintln!("no software GPU, skipped: {e}");
-            return None;
-        }
-    };
-    let rs =
-        egui_kittest::wgpu::create_render_state(GpuContext::wgpu_setup(&gpu), egui_wgpu::RendererOptions::PREDICTABLE);
-    let ctx = GpuContext::new(gpu, rs.clone());
-    Some((common::app_with(dir, Some(ctx)), rs))
-}
-
-fn harness(app: SpliceApp, rs: Option<egui_wgpu::RenderState>, size: [f32; 2]) -> Harness<'static, SpliceApp> {
-    let mut b = Harness::builder().with_size(size).with_accessibility_check(false).with_max_steps(400);
-    if let Some(rs) = rs {
-        b = b.renderer(egui_kittest::wgpu::WgpuTestRenderer::from_render_state(rs));
-    }
-    let mut h = b.build_ui_state(|ui, app: &mut SpliceApp| app.frame(ui), app);
-    splice_app::theme::apply(&h.ctx);
-    h.step();
-    h
-}
-
-/// Steps frames until `done` holds (the application works in the background between frames).
-fn step_until(h: &mut Harness<'_, SpliceApp>, what: &str, mut done: impl FnMut(&SpliceApp) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while !done(h.state()) {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        h.step();
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-fn shoot(h: &mut Harness<'_, SpliceApp>, name: &str) {
-    match h.render() {
-        Ok(img) => {
-            let out = screens().join(format!("{name}.png"));
-            img.save(&out).expect("write screenshot");
-            for (tab, r) in h.state().panel_rects.clone() {
-                let ppp = h.ctx.pixels_per_point();
-                let (x, y) = ((r.min.x * ppp) as u32, (r.min.y * ppp) as u32);
-                let (w, hh) = ((r.width() * ppp) as u32, (r.height() * ppp) as u32);
-                if w > 4 && hh > 4 && x + w <= img.width() && y + hh <= img.height() {
-                    let crop = image::imageops::crop_imm(&img, x, y, w, hh).to_image();
-                    crop.save(screens().join(format!("{name}-{}.png", tab.title().to_lowercase())))
-                        .expect("write crop");
-                }
-            }
-            eprintln!("wrote {}", out.display());
-        }
-        Err(e) => {
-            assert!(
-                !std::env::var_os("SPLICE_TEST_REQUIRE_GPU").is_some_and(|v| v == "1"),
-                "render failed with SPLICE_TEST_REQUIRE_GPU=1: {e}"
-            );
-            eprintln!("render failed ({e}); no screenshot");
-        }
-    }
-}
-
-fn press(h: &mut Harness<'_, SpliceApp>, mods: Modifiers, key: Key) {
-    h.key_press_modifiers(mods, key);
-    h.step();
-    h.step();
-}
-
-fn type_text(h: &mut Harness<'_, SpliceApp>, text: &str) {
-    h.event(Event::Text(text.into()));
-    h.step();
-}
 
 fn click_at(h: &mut Harness<'_, SpliceApp>, pos: Pos2, mods: Modifiers) {
     h.event_modifiers(Event::PointerMoved(pos), mods);
@@ -142,18 +54,6 @@ fn drag(h: &mut Harness<'_, SpliceApp>, from: Pos2, to: Pos2, mods: Modifiers) {
     );
     h.step();
     h.step();
-}
-
-/// Types a path into the file browser's Folder field and presses Enter.
-fn browse_to(h: &mut Harness<'_, SpliceApp>, path: &Path) {
-    // A new modal sizes itself invisibly on its first frame.
-    h.step();
-    h.step();
-    h.get_by_label("Folder").click();
-    h.step();
-    press(h, Modifiers::COMMAND, Key::A);
-    type_text(h, &path.to_string_lossy());
-    press(h, Modifiers::NONE, Key::Enter);
 }
 
 #[test]

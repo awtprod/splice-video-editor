@@ -1,0 +1,391 @@
+//! The application on the merged engines, through scripted interface sessions on the software
+//! GPU (lavapipe/WARP): the program monitor through `splice-engine` with `splice-audio` as the
+//! playback clock and meters, the export dialog (Cancel, then a file `ffprobe` reads), the AAF
+//! turnover dialog, opening Premiere and Resolve projects and saving back to Premiere, and the
+//! timeline's thumbnails, waveforms and engine notices.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use common::gui::{browse_to, gpu_app, harness, shoot, step_until};
+use egui::Role;
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable as _;
+use splice_app::app::SpliceApp;
+use splice_app::commands::{Command, SoundTarget};
+use splice_app::dialogs::Dialog;
+use splice_app::export::{ExportSettings, Mixdown, Span};
+use splice_app::program::Drawn;
+use splice_model::edit::ops::PlaceMode;
+use splice_model::schema::ClipKind;
+use splice_model::{FrameRate, Time};
+
+fn rate() -> FrameRate {
+    FrameRate::new(24000, 1001).unwrap()
+}
+
+/// A sequence: the 1080p ProRes clip (picture and sound) `repeats` times on V1/A1, and the
+/// tone on A2 from the start.
+fn cut(app: &mut SpliceApp, m: &common::Media, repeats: usize) {
+    app.run(Command::NewProject { name: "Integrate".into(), width: 1920, height: 1080, rate: rate() }).unwrap();
+    app.run(Command::Import(vec![m.prores.clone(), m.tone.clone()])).unwrap();
+    common::wait_probes(app);
+    let a = common::media_id(app, &m.prores);
+    let tone = common::media_id(app, &m.tone);
+    app.run(Command::OpenSource(a)).unwrap();
+    for _ in 0..repeats {
+        app.run(Command::Place(PlaceMode::Append)).unwrap();
+    }
+    app.run(Command::Seek(Time::ZERO)).unwrap();
+    app.run(Command::OpenSource(tone)).unwrap();
+    app.run(Command::SetTargets { picture: None, sound: SoundTarget::Track(2) }).unwrap();
+    app.run(Command::Place(PlaceMode::Overwrite)).unwrap();
+    app.run(Command::Seek(Time::ZERO)).unwrap();
+}
+
+fn click_menu(h: &mut Harness<'_, SpliceApp>, item: &str) {
+    h.get_by_label("File").click();
+    h.step();
+    h.step();
+    h.get_by_label(item).click();
+    h.step();
+    h.step();
+}
+
+fn click_button(h: &mut Harness<'_, SpliceApp>, label: &str) {
+    // A new modal sizes itself invisibly on its first frame.
+    h.step();
+    h.step();
+    h.get_by_role_and_label(Role::Button, label).click();
+    h.step();
+    h.step();
+}
+
+fn wait_app(h: &mut Harness<'_, SpliceApp>) {
+    h.state_mut().wait_background(Duration::from_secs(120));
+    h.step();
+    h.step();
+}
+
+#[test]
+fn play_follows_the_sound_clock_with_meters_and_mute_is_heard_at_once() {
+    let dir = common::scratch("int-play");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &m, 2);
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    step_until(&mut h, "the first engine frame", |a| a.program.last == Drawn::Picture);
+    assert_eq!(h.state().program.renderer.name(), "render engine");
+    h.state_mut().play_program(1.0);
+    let started = Instant::now();
+    let (mut followed, mut ticks) = (0, 0);
+    while started.elapsed() < Duration::from_millis(1500) {
+        h.step();
+        let a = h.state();
+        if started.elapsed() > Duration::from_millis(400) {
+            ticks += 1;
+            if let Some(clock) = a.program.audio.clock() {
+                // The playhead is what was heard when the frame began (this reading comes one
+                // frame of the interface later: lavapipe frames take tens of milliseconds).
+                let behind = clock.as_secs_f64() - a.doc.editor.time.as_secs_f64();
+                if (-0.01..0.15).contains(&behind) {
+                    followed += 1;
+                }
+            }
+        }
+    }
+    let status = h.state().program.audio.status();
+    println!("followed {followed} of {ticks} ticks; {status}");
+    assert!(ticks > 5 && followed * 10 >= ticks * 8, "the picture follows the sound clock: {followed}/{ticks}");
+    assert!(!status.contains("wall clock"), "{status}");
+    let t = h.state().doc.editor.time.as_secs_f64();
+    assert!((0.9..2.2).contains(&t), "about 1.5 s played: {t}");
+    assert_eq!(h.state().program.last, Drawn::Picture);
+    // Meters: both tracks and the master move.
+    let levels = h.state().levels.clone();
+    println!("levels {levels:?}");
+    assert!(levels.tracks.get(&-1).is_some_and(|v| *v > 0.03), "A1 meter: {levels:?}");
+    assert!(levels.tracks.get(&-2).is_some_and(|v| *v > 0.03), "A2 meter: {levels:?}");
+    assert!(levels.master.iter().any(|v| *v > 0.03), "master meter: {levels:?}");
+    shoot(&mut h, "int-01-playing");
+    // Mute A2 by its header button while playing: its meter falls, A1's keeps going.
+    h.get_by_label("Mute A2").click();
+    let muted = Instant::now();
+    while muted.elapsed() < Duration::from_millis(1300) {
+        h.step();
+    }
+    let levels = h.state().levels.clone();
+    assert!(levels.tracks.get(&-2).is_none_or(|v| *v < 0.02), "A2 silent once muted: {levels:?}");
+    assert!(levels.tracks.get(&-1).is_some_and(|v| *v > 0.03), "A1 still heard: {levels:?}");
+    h.state_mut().stop_program();
+    // A playhead moved while paused plays a scrub grain there: the sound's clock goes there.
+    h.state_mut().run(Command::Seek(Time::from_secs(1))).unwrap();
+    h.step();
+    std::thread::sleep(Duration::from_millis(200));
+    h.step();
+    let mix = h.state().program.audio.meters();
+    assert!(mix.is_some(), "the sound engine runs");
+    shoot(&mut h, "int-02-stopped-meters");
+}
+
+#[test]
+fn export_dialog_cancel_leaves_the_file_then_an_export_ffprobe_reads() {
+    let dir = common::scratch("int-export");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &m, 6);
+    let out = dir.join("cut.mov");
+    std::fs::write(&out, b"an earlier export").unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    click_menu(&mut h, "Export…");
+    let Some(Dialog::Export(s, _)) = h.state_mut().dialog.take() else { panic!("the export dialog opens") };
+    let mut s = *s;
+    s.path = out.clone();
+    s.preset = "prores_hq".into();
+    h.state_mut().dialog = Some(Dialog::Export(Box::new(s), None));
+    h.step();
+    h.step();
+    shoot(&mut h, "int-03-export-dialog");
+    click_button(&mut h, "Export");
+    assert!(matches!(h.state().dialog, Some(Dialog::ExportRunning)), "progress shows");
+    click_button(&mut h, "Cancel");
+    step_until(&mut h, "the cancelled export", |a| a.export.is_none());
+    h.step();
+    match &h.state().dialog {
+        Some(Dialog::ExportDone(text, _, ok)) => {
+            assert!(!ok && text.contains("cancelled"), "{text}");
+        }
+        _ => panic!("the end of the export is shown"),
+    }
+    assert_eq!(std::fs::read(&out).unwrap(), b"an earlier export", "a cancelled export leaves the file as it was");
+    shoot(&mut h, "int-04-export-cancelled");
+    h.state_mut().dialog = None;
+    // One second (In to Out), ProRes Proxy, normalized to -23 LUFS under -1 dBTP, stereo.
+    h.state_mut().focus = splice_app::app::Focus::Program;
+    h.state_mut().run(Command::Seek(Time::ZERO)).unwrap();
+    h.state_mut().run(Command::Action(splice_app::keymap::Action::MarkIn)).unwrap();
+    h.state_mut().run(Command::Seek(rate().frames(23))).unwrap();
+    h.state_mut().run(Command::Action(splice_app::keymap::Action::MarkOut)).unwrap();
+    let mut s = ExportSettings::new("cut", &dir);
+    s.preset = "prores_proxy".into();
+    s.path = out.clone();
+    s.span = Span::InOut;
+    s.loudness = Some(-23.0);
+    s.ceiling = Some(-1.0);
+    s.mixdown = Mixdown::Stereo;
+    h.state_mut().run(Command::Export(Box::new(s))).unwrap();
+    step_until(&mut h, "the export", |a| a.export.is_none());
+    h.step();
+    let (summary, warnings) = match &h.state().dialog {
+        Some(Dialog::ExportDone(text, w, true)) => (text.clone(), w.clone()),
+        Some(Dialog::ExportDone(text, _, false)) => panic!("the export failed: {text}"),
+        _ => panic!("the export's report is shown"),
+    };
+    println!("{summary}\nwarnings: {warnings:?}");
+    assert!(summary.contains("24 frames") && summary.contains("LUFS"), "{summary}");
+    shoot(&mut h, "int-05-export-done");
+    let probe = splice_testmedia::ffprobe_json(&[
+        "-v",
+        "error",
+        "-count_frames",
+        "-show_streams",
+        "-of",
+        "json",
+        out.to_str().unwrap(),
+    ]);
+    let v: serde_json::Value = serde_json::from_str(&probe).unwrap();
+    let streams = v["streams"].as_array().unwrap();
+    let video = streams.iter().find(|s| s["codec_type"] == "video").expect("a picture stream");
+    assert_eq!(video["codec_name"], "prores");
+    assert_eq!((video["width"].as_u64(), video["height"].as_u64()), (Some(1920), Some(1080)));
+    assert_eq!(video["nb_read_frames"].as_str(), Some("24"));
+    assert_eq!(video["color_space"].as_str(), Some("bt709"));
+    let audio = streams.iter().find(|s| s["codec_type"] == "audio").expect("a sound stream");
+    assert_eq!((audio["sample_rate"].as_str(), audio["channels"].as_u64()), (Some("48000"), Some(2)));
+    // The sound is the mix, not silence: its level is what the report says.
+    let pcm = splice_testmedia::ffmpeg_output(&[
+        "-v",
+        "error",
+        "-i",
+        out.to_str().unwrap(),
+        "-map",
+        "0:a",
+        "-f",
+        "f32le",
+        "-ac",
+        "2",
+        "-ar",
+        "48000",
+        "-",
+    ]);
+    let samples: Vec<f32> = pcm.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let peak = samples.iter().fold(0f32, |m, x| m.max(x.abs()));
+    assert!(peak > 0.05 && peak < 0.9, "normalized sound under the ceiling: peak {peak}");
+    // H.264 and HEVC: an encoder, or a clear message.
+    match splice_app::export::hardware_note("h264") {
+        None => println!("an H.264 hardware encoder is available here"),
+        Some(note) => {
+            println!("{note}");
+            assert!(note.contains("hardware encoder") && note.contains("ProRes"), "{note}");
+        }
+    }
+}
+
+#[test]
+fn aaf_turnover_from_the_dialog_linked_and_consolidated() {
+    let dir = common::scratch("int-aaf");
+    let m = common::media(&dir);
+    let mut app = common::app(&dir);
+    cut(&mut app, &m, 1);
+    let aaf = dir.join("turnover.aaf");
+    let mut h = Harness::builder()
+        .with_size([1400.0, 900.0])
+        .with_accessibility_check(false)
+        .build_ui_state(|ui, app: &mut SpliceApp| app.frame(ui), app);
+    h.step();
+    click_menu(&mut h, "AAF turnover for sound…");
+    let Some(Dialog::Aaf(s, _)) = h.state_mut().dialog.take() else { panic!("the AAF dialog opens") };
+    let mut s = *s;
+    s.path = aaf.clone();
+    h.state_mut().dialog = Some(Dialog::Aaf(Box::new(s.clone()), None));
+    h.step();
+    h.step();
+    click_button(&mut h, "Write AAF");
+    wait_app(&mut h);
+    let Some(Dialog::TurnoverDone(text)) = h.state().dialog.as_ref() else { panic!("the turnover report is shown") };
+    let text = text.clone();
+    println!("{text}");
+    assert!(text.contains("turnover report"), "{text}");
+    let data = std::fs::read(&aaf).unwrap();
+    let file = splice_aaf::reader::Aaf::read(&data).expect("an AAF that reads back");
+    let comp = splice_aaf::inspect::composition(&file).expect("its composition");
+    let json = splice_aaf::inspect::to_json(&comp);
+    let tracks = json["tracks"].as_array().map_or(0, Vec::len);
+    assert!(tracks >= 2, "sound tracks in the AAF: {json}");
+    // Consolidated with handles: mono WAVs beside it.
+    h.state_mut().dialog = None;
+    s.consolidate = true;
+    s.handle_frames = 12;
+    s.path = dir.join("consolidated").join("turnover.aaf");
+    std::fs::create_dir_all(dir.join("consolidated")).unwrap();
+    h.state_mut().run(Command::Turnover(Box::new(s))).unwrap();
+    wait_app(&mut h);
+    let wavs: Vec<PathBuf> = std::fs::read_dir(dir.join("consolidated").join("Audio Files"))
+        .map(|r| r.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    assert!(!wavs.is_empty() && wavs.iter().all(|w| w.extension().is_some_and(|e| e == "wav")), "{wavs:?}");
+    assert!(dir.join("consolidated").join("turnover.aaf").is_file());
+}
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures").join(name)
+}
+
+#[test]
+fn a_premiere_project_opens_read_only_and_saves_back_and_a_resolve_one_opens() {
+    let dir = common::scratch("int-premiere");
+    let prproj = dir.join("muting.prproj");
+    std::fs::copy(fixture("13_track_mute.prproj"), &prproj).unwrap();
+    let original = std::fs::read(&prproj).unwrap();
+    let mut h = Harness::builder()
+        .with_size([1400.0, 900.0])
+        .with_accessibility_check(false)
+        .build_ui_state(|ui, app: &mut SpliceApp| app.frame(ui), common::app(&dir));
+    // Text from the file (warnings naming Premiere's own items) may hold characters the bundled
+    // font lacks: the application draws a box for them, as it does in use.
+    h.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+    h.step();
+    click_menu(&mut h, "Open Premiere project…");
+    browse_to(&mut h, &dir);
+    h.step();
+    h.get_by_label("muting.prproj").click();
+    h.step();
+    click_button(&mut h, "Read");
+    wait_app(&mut h);
+    let Some(Dialog::ForeignPick(found, _)) = h.state().dialog.as_ref() else { panic!("its sequences are offered") };
+    assert!(!found.sequences.is_empty(), "{found:?}");
+    click_button(&mut h, "Open");
+    wait_app(&mut h);
+    let foreign = h.state().doc.foreign.clone().expect("opened from Premiere");
+    assert_eq!(foreign.kind, splice_app::interchange::Kind::Premiere);
+    assert!(h.state().doc.premiere_original().is_some());
+    assert!(!h.state().doc.project().clips.is_empty());
+    assert!(h.state().doc.path.is_none(), "read only: Save asks for a Splice file");
+    assert!(h.state().doc.save_target(Some(&prproj)).is_err(), "Save never writes the Premiere project");
+    if matches!(h.state().dialog, Some(Dialog::Notes(..))) {
+        h.state_mut().dialog = None;
+    }
+    // Mute A1 and save back into the .prproj.
+    let a1 = h.state().doc.project().track_mix.as_ref().and_then(|m| m.get("-1")).and_then(|x| x.mute) == Some(true);
+    h.state_mut().run(Command::TrackMute(1, !a1)).unwrap();
+    h.state_mut().run(Command::SavePremiere).unwrap();
+    h.step();
+    h.step();
+    click_button(&mut h, "Save back");
+    wait_app(&mut h);
+    let status = h.state().status.clone().map(|s| (s.text, s.error)).unwrap_or_default();
+    assert!(!status.1, "saved back: {}", status.0);
+    assert_eq!(
+        std::fs::read(splice_app::interchange::premiere_backup(&prproj)).unwrap(),
+        original,
+        "the original is kept"
+    );
+    assert_ne!(std::fs::read(&prproj).unwrap(), original);
+    let reopened = splice_app::interchange::open(&prproj, foreign.index).unwrap();
+    let muted = reopened.project.track_mix.as_ref().and_then(|m| m.get("-1")).and_then(|x| x.mute) == Some(true);
+    assert_eq!(muted, !a1, "the mute reached the Premiere project");
+    // A Resolve project opens too (read only; there is no saving back to Resolve).
+    let drp = Path::new(env!("CARGO_MANIFEST_DIR")).join("../splice-nleprojects/tests/data/sample.drp");
+    let copy = dir.join("sample.drp");
+    std::fs::copy(&drp, &copy).unwrap();
+    h.state_mut().run(Command::OpenForeign(copy.clone(), 0)).unwrap();
+    wait_app(&mut h);
+    let f = h.state().doc.foreign.clone().expect("opened from Resolve");
+    assert_eq!(f.kind, splice_app::interchange::Kind::Resolve);
+    assert!(h.state().doc.project().clips.iter().any(|c| c.kind == ClipKind::Video || c.kind == ClipKind::Audio));
+    assert!(h.state_mut().run(Command::SavePremiere).is_err(), "not a Premiere project");
+    assert_eq!(std::fs::read(&copy).unwrap(), std::fs::read(&drp).unwrap(), "the .drp is only read");
+}
+
+#[test]
+fn the_timeline_shows_thumbnails_waveforms_and_engine_notices() {
+    let dir = common::scratch("int-strips");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &m, 2);
+    // A colour grade the engine does not render yet, on the first clip.
+    let first = app.doc.project().clips.iter().find(|c| c.kind == ClipKind::Video).unwrap().id.clone();
+    let mut p = app.doc.project().to_project();
+    let i = p.clips.position(&first).unwrap();
+    let mut graded_clip = (**p.clips.get(i).unwrap()).clone();
+    graded_clip.color = Some(serde_json::from_value(serde_json::json!({"exposure": 0.5})).unwrap());
+    p.clips.set(i, std::sync::Arc::new(graded_clip));
+    let graded = splice_model::ValidProject::check(p).unwrap();
+    app.doc.editor.replace_current(graded);
+    app.timeline.zoom_to_fit(app.doc.project().timeline_end());
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    step_until(&mut h, "thumbnails and a waveform", |a| a.strips.results >= 4 && a.strips.pending() == 0);
+    for _ in 0..4 {
+        h.step();
+    }
+    let (thumbs, wave_bytes) = h.state().strips.held();
+    println!("thumbnails {thumbs}, waveform bytes {wave_bytes}");
+    assert!(thumbs >= 2, "thumbnails made in the background: {thumbs}");
+    assert!(wave_bytes > 0, "a waveform of the picture file's sound");
+    let notes = h.state().timeline.notices.get(&first).cloned().unwrap_or_default();
+    assert!(notes.iter().any(|n| n.contains("not rendered yet")), "the graded clip is marked: {notes:?}");
+    // The program monitor's status line says so while that clip shows.
+    h.state_mut().run(Command::Seek(rate().frames(5))).unwrap();
+    step_until(&mut h, "the frame", |a| a.program.last == Drawn::Picture);
+    h.step();
+    assert!(!h.state().program.renderer.notices().is_empty(), "the frame's notices");
+    // Idle: nothing more to draw once the strips are in.
+    let results = h.state().strips.results;
+    for _ in 0..10 {
+        h.step();
+    }
+    assert_eq!(h.state().strips.results, results, "no work while idle");
+    shoot(&mut h, "int-06-thumbnails-waveforms-notices");
+}

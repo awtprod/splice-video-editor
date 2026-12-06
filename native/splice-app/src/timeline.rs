@@ -476,7 +476,8 @@ impl SpliceApp {
         }
         if let Some(m) = &project.marks {
             let a = m.mark_in.map_or(HEADER_W, |t| self.timeline.x_of(t));
-            let b = m.mark_out.map_or(rect.width(), |t| self.timeline.x_of(t + rate.frame()));
+            // The Out mark is stored as the end of its frame.
+            let b = m.mark_out.map_or(rect.width(), |t| self.timeline.x_of(t));
             if m.mark_in.is_some() || m.mark_out.is_some() {
                 lp.rect_filled(
                     Rect::from_x_y_ranges(a..=b, RULER_H..=rect.height()).translate(o),
