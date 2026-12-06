@@ -109,8 +109,9 @@ monitor and the export (`splice-render` `colour`).
 - **Working space**: Rec. 709 R'G'B', the signal the timeline blends on. Each layer is brought
   into it from its own matrix, range, primaries and transfer. A picture file (PNG, TIFF, JPEG)
   whose transfer is not tagged is read as the reference reads pictures: its code values are the
-  signal (`Layer::graphic`); in an HDR master it is sRGB light. Tagged transfers and video are
-  read as tagged.
+  signal (`Layer::graphic`); in an HDR master it is sRGB light. An R'G'B' movie of a reference
+  project with no transfer tag is read as the Rec. 709 signal too (the import rule writes
+  `colorTransfer: "bt709"`). Tagged transfers are read as tagged.
 - **The grade**, in the reference's order and with its own tables: input LUT (the media's
   `inputLut`, full strength) → brightness and contrast about the pivot (4,096-entry table) →
   saturation about Rec. 709 luma → exposure, temperature/tint, offset, lift, gamma, gain and the

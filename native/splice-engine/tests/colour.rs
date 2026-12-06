@@ -415,7 +415,13 @@ fn a_tagged_rgb_pq_movie_in_a_reference_project_keeps_its_pq() {
         "media": [{"id": "m", "name": "rgb-pq.mov", "src": s(&path), "type": "video", "duration": 0.2}],
         "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 0.2, "in": 0}]
     }));
-    assert!(p.media[0].extra.keys().all(|k| !k.to_ascii_lowercase().contains("transfer")), "{:?}", p.media[0].extra);
+    // The rule may mark an R'G'B' movie's untagged transfer as BT.709; the stream's PQ tag wins.
+    assert!(
+        p.media[0].extra.get("colorTransfer").is_none_or(|v| v == "bt709")
+            && !p.media[0].extra.keys().any(|k| k.to_ascii_lowercase().contains("override")),
+        "{:?}",
+        p.media[0].extra
+    );
     let mut e = Engine::new(&gpu, EngineOptions::default());
     // libx264rgb stores 8 bits: 768 of 1023 became 192 of 255.
     let code = 192.0 / 255.0;
@@ -649,4 +655,44 @@ fn colour_tags_in_the_container_only_are_read() {
     assert_eq!(c.transfer, splice_media::Transfer::Hlg, "{c:?}");
     assert_eq!(c.primaries, splice_media::Primaries::Bt2020, "{c:?}");
     assert!(!c.guessed.transfer && !c.guessed.primaries && !c.guessed.matrix, "{c:?}");
+}
+
+#[test]
+fn untagged_sd_rgb_video_in_a_reference_project_reads_as_the_rec709_signal() {
+    // QuickTime Animation lower thirds, SD screen recordings: untagged R'G'B' movies under 720
+    // lines. The reference reads their code values as the Rec. 709 signal (grey 128 is 10-bit luma
+    // 504 in Rec. 709, 429 in a PQ master); the engine's own guess for them is sRGB.
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("colour-sd-rgb-video");
+    for (w, h) in [(640u32, 480u32), (1280, 300)] {
+        let path = dir.join(format!("anim-{w}x{h}.mov"));
+        tm::ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c=0x808080:s={w}x{h}:r=25:d=0.2"),
+            "-c:v",
+            "qtrle",
+            "-pix_fmt",
+            "rgb24",
+            &s(&path),
+        ]);
+        let p = reference_project(json!({
+            "name": "sd rgb", "width": w, "height": h, "fps": 25,
+            "media": [{"id": "m", "name": "anim.mov", "src": s(&path), "type": "video", "duration": 0.2}],
+            "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 0.2, "in": 0}]
+        }));
+        let v = 128.0 / 255.0;
+        let mut e = Engine::new(&gpu, EngineOptions::default());
+        let sdr = at(&render(&mut e, &gpu, &p, 0), w, w / 2, h / 2)[1] as f64;
+        assert!((sdr - v).abs() < 0.6 / 1023.0, "{w}x{h} Rec. 709: {sdr} vs {v}");
+        let y10 = 64.0 + 876.0 * sdr;
+        assert!((y10 - 504.0).abs() <= 2.0, "{w}x{h} Rec. 709 luma {y10}");
+        e.set_program(pq_program()).unwrap();
+        let pq = at(&render(&mut e, &gpu, &p, 0), w, w / 2, h / 2)[1] as f64;
+        let want = pq_oetf(v.powf(2.4) * 203.0 / 10000.0);
+        assert!((pq - want).abs() < 1.0 / 1023.0, "{w}x{h} PQ: {pq} vs {want}");
+        let y10 = 64.0 + 876.0 * pq;
+        assert!((y10 - 429.0).abs() <= 2.0, "{w}x{h} PQ luma {y10}");
+    }
 }
