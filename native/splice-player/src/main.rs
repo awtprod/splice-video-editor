@@ -10,7 +10,7 @@
 //! ```
 
 mod alloc_count;
-mod audio_out;
+use splice_player::audio_out;
 mod bench;
 mod breakdown;
 mod headless;

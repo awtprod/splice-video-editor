@@ -124,7 +124,7 @@ fn settings_eq(a: &Project, b: &Project) -> bool {
 }
 
 /// Every project field but the clip list and media pool is the same.
-fn header_eq(a: &Project, b: &Project) -> bool {
+pub(crate) fn header_eq(a: &Project, b: &Project) -> bool {
     a.schema_version == b.schema_version
         && a.name == b.name
         && a.width == b.width

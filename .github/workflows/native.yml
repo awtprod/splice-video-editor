@@ -2,7 +2,8 @@ name: Native
 
 # The Rust rewrite under native/ (see docs/native/architecture.md). Builds, lints and tests it on
 # Linux and Windows against pinned LGPL shared builds of FFmpeg's libraries, on a software GPU
-# (lavapipe on Linux, WARP on Windows), and uploads splice-player for pushes to this repository.
+# (lavapipe on Linux, WARP on Windows), including splice-app's off-screen interface tests, and
+# uploads splice-player for pushes to this repository.
 
 on:
   pull_request:
@@ -77,6 +78,8 @@ env:
   SPLICE_REQUIRE_LGPL_FFMPEG: '1'
   SPLICE_TEST_REQUIRE_ALL: '1'
   SPLICE_GPU: software
+  # splice-app's GPU interface tests fail (instead of skipping) when the software adapter is missing.
+  SPLICE_TEST_REQUIRE_GPU: '1'
 
 defaults:
   run:
@@ -245,6 +248,8 @@ jobs:
       - name: Test
         env:
           LD_LIBRARY_PATH: ${{ runner.temp }}/lgpl/lib
+          # splice-app's off-screen interface tests render on lavapipe and keep their screenshots.
+          SPLICE_SCREENS: ${{ runner.temp }}/screens
         working-directory: native
         run: cargo test --locked -- --nocapture 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: Leak check (AddressSanitizer + LeakSanitizer on the decode tests)
@@ -269,7 +274,32 @@ jobs:
         env:
           # The shipped binary finds the FFmpeg libraries in lib/ beside it.
           RUSTFLAGS: -C link-arg=-Wl,-rpath,$ORIGIN/lib
-        run: cargo build --locked --release -p splice-player -p splice-cli
+        run: cargo build --locked --release -p splice-player -p splice-cli -p splice-app
+      - name: Editor smoke test (window under Xvfb on lavapipe; 10,000-clip timeline frame times)
+        working-directory: native
+        env:
+          LD_LIBRARY_PATH: ${{ runner.temp }}/lgpl/lib
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/screens"
+          app=target/release/splice-app
+          timeout 120 xvfb-run -a -s '-screen 0 1600x960x24' "$app" --config "$RUNNER_TEMP/app-config" --no-recovery \
+            --size 1600x960 --screenshot "$RUNNER_TEMP/screens/window.png" --screenshot-after 20
+          test -s "$RUNNER_TEMP/screens/window.png"
+          timeout 300 xvfb-run -a -s '-screen 0 1600x960x24' "$app" --config "$RUNNER_TEMP/app-config" --size 1600x960 \
+            --bench-timeline 10000 --bench-out "$RUNNER_TEMP/screens/timeline-10000.json" > /dev/null
+          cat "$RUNNER_TEMP/screens/timeline-10000.json"
+          # The scripted drag must have landed as an edit, and every step must have run.
+          python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['edits'] >= 1, d['status']; assert all(v['frames'] > 0 for v in d['steps'].values()), d['steps']" \
+            "$RUNNER_TEMP/screens/timeline-10000.json"
+      - name: Upload editor screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: splice-app-screens-linux
+          path: ${{ runner.temp }}/screens
+          if-no-files-found: error
+          retention-days: 14
       - name: Player smoke tests (headless and windowed under Xvfb, no audio device)
         working-directory: native
         run: |
@@ -434,10 +464,21 @@ jobs:
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - name: Test
         working-directory: native
+        env:
+          # splice-app's off-screen interface tests render on WARP and keep their screenshots.
+          SPLICE_SCREENS: ${{ runner.temp }}/screens
         run: cargo test --locked -- --nocapture 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: Release build
         working-directory: native
-        run: cargo build --locked --release -p splice-player -p splice-cli
+        run: cargo build --locked --release -p splice-player -p splice-cli -p splice-app
+      - name: Upload editor screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: splice-app-screens-windows
+          path: ${{ runner.temp }}/screens
+          if-no-files-found: error
+          retention-days: 14
       - name: Player smoke test (headless, WARP)
         working-directory: native
         run: |
