@@ -358,9 +358,14 @@ struct F {
 }
 "#;
 
-/// The mask and key functions. They read `fx()` (the caller defines it: the layer's or the
-/// adjustment pass's parameters).
-pub(crate) const FX_FNS: &str = r#"
+/// The mask and key functions, reading the parameters at `params` (`l.fx` in a layer's pass,
+/// `adj.fx` in an adjustment pass). Fields are read in place: a function returning the whole
+/// block by value made a masked layer take seconds per frame on Intel's driver.
+pub(crate) fn fx_fns(params: &str) -> String {
+    FX_FNS.replace("fx().", &format!("{params}."))
+}
+
+const FX_FNS: &str = r#"
 fn fx_box(q: vec2<f32>, h: vec2<f32>) -> f32 {
     let d = abs(q) - h;
     return length(max(d, vec2<f32>(0.0))) + min(max(d.x, d.y), 0.0);

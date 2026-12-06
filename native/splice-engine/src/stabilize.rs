@@ -438,20 +438,31 @@ fn step(a: &[Grey], b: &[Grey], guesses: &[(f64, f64)]) -> ([f64; 3], bool) {
     // Where to look: the guesses (the tripod pass: where the steps put the frame, and where the
     // last frame was), and a search from scratch.
     let mut starts: Vec<(i32, i32)> = guesses.iter().map(|g| (g.0.round() as i32, g.1.round() as i32)).collect();
-    if let Some(c) = coarse(a, b) {
-        starts.push(c);
-    }
     starts.dedup();
-    let Some(&fallback) = starts.last() else { return ([0.0; 3], false) };
     let reach_extra = if guesses.is_empty() { 0 } else { 4 };
     let mut best: Option<([f64; 3], usize)> = None;
-    for &(x, y) in &starts {
-        if let Some((p, votes)) = attempt(&a[0], &b[0], (x, y), reach_extra)
+    let mut searched = false;
+    let mut i = 0;
+    loop {
+        if i == starts.len() {
+            // From scratch, unless a start already has a clear majority of the blocks.
+            if searched || best.is_some_and(|(_, v)| v >= 50) {
+                break;
+            }
+            searched = true;
+            match coarse(a, b) {
+                Some(c) if !starts.contains(&c) => starts.push(c),
+                _ => break,
+            }
+        }
+        if let Some((p, votes)) = attempt(a, b, starts[i], reach_extra)
             && best.is_none_or(|(_, v)| votes > v)
         {
             best = Some((p, votes));
         }
+        i += 1;
     }
+    let Some(&fallback) = starts.last() else { return ([0.0; 3], false) };
     match best {
         Some((p, _)) => (p, true),
         None => ([fallback.0 as f64, fallback.1 as f64, 0.0], false),
@@ -459,7 +470,9 @@ fn step(a: &[Grey], b: &[Grey], guesses: &[(f64, f64)]) -> ([f64; 3], bool) {
 }
 
 /// Blocks matched around `(x, y)`, and the motion most of them agree with (and how many do).
-fn attempt(a0: &Grey, b0: &Grey, (x, y): (i32, i32), reach_extra: i32) -> Option<([f64; 3], usize)> {
+fn attempt(a: &[Grey], b: &[Grey], (x, y): (i32, i32), reach_extra: i32) -> Option<([f64; 3], usize)> {
+    let (a0, b0) = (&a[0], &b[0]);
+    let half_size = a.get(1).zip(b.get(1));
     let (w, h) = (a0.w as i32, a0.h as i32);
     let half = (w.min(h) / 22).max(6);
     let reach = (w.min(h) / 24).max(6) + reach_extra;
@@ -471,7 +484,7 @@ fn attempt(a0: &Grey, b0: &Grey, (x, y): (i32, i32), reach_extra: i32) -> Option
             for i in 0..nx {
                 let cx = margin + (w - 2 * margin) * (2 * i + 1) / (2 * nx);
                 let cy = margin + (h - 2 * margin) * (2 * j + 1) / (2 * ny);
-                if let Some(f) = field(a0, b0, (cx, cy), half, (x, y), reach) {
+                if let Some(f) = field(a0, b0, half_size, (cx, cy), half, (x, y), reach) {
                     fields.push(f);
                 }
             }
@@ -514,9 +527,26 @@ struct Field {
 }
 
 /// Matches the block of half-size `half` at `c` within `reach` of `around`.
-fn field(a: &Grey, b: &Grey, c: (i32, i32), half: i32, around: (i32, i32), reach: i32) -> Option<Field> {
+/// The search runs at half size first (when there is a half-size level) and is refined by ±2
+/// pixels at full size.
+fn field(
+    a: &Grey,
+    b: &Grey,
+    half_size: Option<(&Grey, &Grey)>,
+    c: (i32, i32),
+    half: i32,
+    around: (i32, i32),
+    reach: i32,
+) -> Option<Field> {
     let rect = (c.0 - half, c.1 - half, c.0 + half, c.1 + half);
-    let ((bx, by), _) = search(a, b, around.0, around.1, reach, rect, 2)?;
+    let ((bx, by), _) = match half_size {
+        Some((a1, b1)) => {
+            let r1 = (rect.0 / 2, rect.1 / 2, rect.2 / 2, rect.3 / 2);
+            let ((hx, hy), _) = search(a1, b1, around.0 / 2, around.1 / 2, reach / 2 + 1, r1, 1)?;
+            search(a, b, hx * 2, hy * 2, 2, rect, 2)?
+        }
+        None => search(a, b, around.0, around.1, reach, rect, 2)?,
+    };
     let ((fx, fy), c0) = search(a, b, bx, by, 1, rect, 1)?;
     let cost_at =
         |dx: i32, dy: i32| cost(a, b, fx + dx, fy + dy, rect.0, rect.1, rect.2, rect.3, 1).unwrap_or(c0) as f64;

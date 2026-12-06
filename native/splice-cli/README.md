@@ -13,6 +13,7 @@ uses. Tests and CI drive it; the reference application's render tests run agains
 | `splice convert <reference.splice.json> <out.json>` | A reference project in the native, versioned format (writes only a file that opens again). |
 | `splice plan <project> --at <time>` | The frame plan, for debugging. |
 | `splice bench <project> [--frames N] [--at T] [--size WxH] [--mode playback\|seek]` | Monitor rendering timed per frame with the GPU waited for: mean, p95, frames over the slot. |
+| `splice stabilize <media> --in S --out S [--store DIR]`, `splice stabilize --analysis ID` | A stabilisation analysis of a source range (or of the range a reference project's analysis names) into the store (`--store`, else `<media root>/.effects/stabilize`); prints the analysis id, frames, offset and shake as JSON, progress on stderr. The id is what a clip's `effects.stabilize.analysis` holds. |
 
 Common options: `--sequence <main|media id>`, `--media-root <dir>` (the reference's `/media/...`
 URLs; default `$SPLICE_MEDIA_ROOT`, then `$SPLICE_DATA_DIR/media`), `--blend signal|linear`.

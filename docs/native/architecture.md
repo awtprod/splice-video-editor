@@ -463,6 +463,126 @@ Performance, multi-angle viewer plus program monitor (`splice-engine` example `m
 
 H.264 plays live with room to spare; four ProRes 422 HQ 1080p59.94 angles miss real time by about 5 % on this iGPU: decoding is off the render thread, and the time is uploads (about 6.8 ms for the grid's four 10-bit 4:2:2 frames) and composites. Without decode-ahead (stepping), the same sets take 15.3 and 22.6 ms. lavapipe (CPU): 32 ms per frame for the H.264 set, unpaced.
 
+### Phase 3c: effects (2026-12-06)
+
+What the reference renders as clip effects is crop, masks, chroma key, blend modes, stabilisation
+and speed ramps (`effects_engine.py`, `effects.js`); it has no blur, sharpen, glow, noise,
+vignette or distortion filters, and `premiere_effects.py` brings in only Lumetri, motion,
+opacity, volume and text, which earlier phases draw. Crop, blend modes and ramps were drawn
+before; this phase draws the rest (details in `native/splice-engine/README.md`, "Effects").
+
+| Feature | Where | How |
+|---|---|---|
+| Masks | `splice-render` `fx`, `splice-engine` `effects.rs` | Rectangle, ellipse, polygon (3–16 corners, straight edges: the reference has no bezier masks); feather, expansion, opacity, invert; up to 8, added as `1 − Π(1 − coverage)`; `mask.N.*` keyframes with the reference's mask numbering; in the picture's own coordinates, after the crop, in the layer's pass |
+| Chroma key | the same | Similarity, smoothness, spill suppression, choke, matte feather, invert; on the sampled Cb/Cr in the reference's units, the key colour through the source's matrix; despilled chroma before the grade |
+| Matte view | `Engine::set_matte_view` | The layer's alpha as opaque grey, monitor only (`effects-ui.js`) |
+| Adjustment-clip windows | `Compositor::adjust_in` | Crop and masks in frame coordinates scale the grade's mix (`adjustment_alpha`) |
+| Stabilisation | `splice-engine` `stabilize.rs`, `splice stabilize` | Splice's own analysis (below), kept per analysis id under the media root's `.effects/stabilize`, keyed by file path, size, modification time and range; a per-frame transform drawn in the layer's pass; background jobs with progress and cancel for the app |
+| Nests, multicam | unchanged paths | Effects inside a nest draw as flat; the nest cache key holds every effect value at the frame and whether each analysis was ready; a multicam clip's effects reach its angle clips |
+
+**Stabilisation is not libvidstab.** The reference analyses with libvidstab (`vidstabdetect`, then
+`vidstabtransform` into an intermediate file). libvidstab is GPL and Splice's FFmpeg build is
+LGPL, so the engine has its own analysis with the reference's settings and contract:
+
+- Each frame's luma (pictures under 480 pixels across enlarged twice, over 960 reduced) is
+  matched with the previous one: the whole-pixel shift coarse to fine over a fixed central region,
+  then a 14 × 9 grid of blocks around it. A block whose match is unique in both directions votes
+  with its motion; a block on a straight edge (a vertical bar) votes only across the edge. The
+  motion most blocks agree with within a pixel is the camera's (objects moving on their own lose
+  the vote), refitted as translation plus rotation about the centre to the blocks that agree.
+- A second measurement compares every frame with the first analysed frame (vidstab's tripod pass),
+  started from where the steps put it, from the frame before, and from scratch; the best-supported
+  start wins. Tripod mode uses it, so errors do not add up along the clip.
+- The transform: the summed path smoothed with a Gaussian over `smoothing` frames each side (σ =
+  smoothing / 2), or held at the first frame (tripod); the correction's shift limited to
+  `maxShift`; zoom `autoZoom` 1: one zoom, the 90th percentile of what the frames need to show no
+  black (vidstab's static zoom also lets the strongest movements show borders), 2: each frame's
+  own need (largest in its neighbourhood, smoothed), 0: none; plus `zoom` percent; black outside.
+- No intermediate file: every stabilised frame is the plain clip's frame at that time (the
+  reference needed its frame-exactness fixes for variable frame rate, long-GOP MPEG-TS and MXF;
+  here they follow from drawing the source frame the plain clip shows). Bilinear resampling, the
+  engine's one resample, where vidstab uses bicubic.
+- On the reference's test (`test_stabilization_reduces_shake_and_honours_the_trim`, its own
+  measure, pixels per frame at 160 across): shake 9.84 becomes 2.49 smoothed (30 frames) and
+  2.49 tripod; the reference's vidstab gives 9.86, 4.57 and 5.98. On a still pattern shaken at
+  random (`splice-engine/tests/effects.rs`): 20.9 becomes 0.05 and 0.00 on lavapipe, 0.00 and 0.00
+  on the UHD 630.
+- Speed: about 100 ms per frame for a 320 × 192 clip (analysed at twice its size) and 207 ms per
+  frame for UHD ProRes 422 HQ (decode included; analysed at 960 across), on one CPU thread: an
+  analysis is several times slower than real time, as vidstab's is. It runs in the background
+  (`Stabilizer`), once per range.
+- **Known limit**: a large textured object moving on its own across most of a small picture can
+  win the vote. testsrc2's diagonal band scrolls 6 pixels a frame; from 0.4 s into a 320 × 192
+  crop of it the steps follow the band in y for about 16 frames, and tripod mode then follows it
+  too (shake 21.4 plain, 2.9 smoothed, 18.5 tripod); from 1.0 s, the reference test's range,
+  every step is right. At 160 × 96 the band dominates more often.
+- Reference projects: an analysis made by the reference (its `analysis.json`, the file and range)
+  is analysed again natively from that range the first time it is drawn (the export waits; the
+  monitor shows the clip as shot with a notice meanwhile) and kept beside it. Its `.trf` files are
+  not read.
+
+Divergences (each intended):
+
+| Case | Reference | Native engine |
+|---|---|---|
+| Key on 4:2:0 / 4:2:2 sources | keys the chroma after swscale's upsampling (bicubic) | keys the bilinear-interpolated chroma at the layer's sample position; interiors match to the code, matte edges differ (the key test's frames differ from the reference by 2.27 codes on average, over the parity limit, so it runs plain) |
+| Key on full-range chroma | keys the stored codes as video-range codes / 255 | keys the chroma value (normalised by its range), so a full-range and a limited-range copy of a picture key alike |
+| Key on R'G'B' pictures | swscale converts to Y'CbCr with BT.601, the key colour with the source matrix rule | the same matrix rule (BT.601 unless the media says BT.709) applied in the shader |
+| Key on a nested sequence | keys the nest's intermediate (Y'CbCr, BT.709) | keys the nest's frame with BT.709, its straight colour (the frame is premultiplied) |
+| Mask and key maths | FFmpeg `geq` in double precision on the fitted picture | the same formulas in f32 per output pixel at the picture's coordinates (GPU against the CPU formulas within f16 precision, `splice-render/tests/fx.rs`) |
+| Stabilisation | libvidstab, rendered into an FFV1 intermediate, bicubic | Splice's analysis and transform (above), no intermediate, bilinear |
+| A premultiplied source with a soft crop or wipe edge | – | its colour is divided by its own alpha (before this phase it was divided by the edge's coverage too, which brightened a nest's soft-cropped edge) |
+| Refusal wording | the export raises the validator's message | the model refuses on opening, with the editor's wording around it ("This project file has invalid effects: ..."); the test adapter unwraps it |
+
+Conformance (lavapipe, release `splice` and `splice-audio`; every test run on its own through a
+wrapper that logs each native call; logs in the project's evidence folder, `native/effects/conf`:
+`modules/summary.tsv` for the three modules, `full1/summary.tsv` for the whole CI list,
+`final2/summary.tsv` for the new entries with the final build). The three effects modules
+(`test_effects`, `test_effects_regressions`, `test_effects_color_tags`; camera RAW's
+`test_effects_raw` is the RAW slice's):
+
+| | Tests | Start Rust and pass | Start Rust, fail | Start no native binary, pass | Start no native binary, fail |
+|---|---:|---:|---:|---:|---:|
+| test_effects | 19 | 9 | 0 | 9 | 1 |
+| test_effects_regressions | 19 | 13 | 0 | 4 | 2 |
+| test_effects_color_tags | 5 | 0 | 3 | 1 | 1 |
+| **Total** | **43** | **22** | **3** | **14** | **4** |
+
+- Of the 22, 15 are new to this phase (masks, keys, refusal wording, stabilisation, the stabilised
+  clip's sound, and a ramp's sound in `sound:` mode); 7 passed before (ramps, blend modes, disabled
+  clips, opacity, a multicam crop). All 22 are in `native/ci/conformance-picture.txt` (Linux and
+  Windows, software GPUs): 4 of the new ones in parity with the reference export, 3 with the sound
+  mixed by `splice-audio`. The chroma-key test and the nested one run plain (divergence above; the
+  reference renders a nest's intermediate through the switched module, which parity cannot run).
+- The 3 that start Rust and fail ask for TIFF or PNG image-sequence deliveries, not built yet; every
+  ProRes and H.264 subcase in them passes now, the masked ones included.
+- The 14 that start no native binary test the reference's shared maths, validator, interchange
+  disclosure, stabilize server routes and analysis jobs, and its own stabilised render.
+- The 4 that start none and fail: the render queue (`test_render_queue_deliveries_carry_effects`:
+  its job runner starts a process that re-imports the test runner, which conformance.py cannot be,
+  and the child would run the reference anyway, as `test_delivery_formats` does), a 16-bit TIFF
+  delivery and a PNG one (image sequences, refused before a native call), and
+  `test_renders_leave_no_partial_files_and_may_run_together` (the reference's stabilised renders
+  with its private nest arguments).
+- The stabilisation tests make their analysis with the reference's analyser (vidstab); they skip
+  where FFmpeg has no libvidstab. Natively the range it names is analysed again.
+- The whole CI list (86 entries: 52 plain, 18 parity, 16 `sound:`) passes locally.
+
+Performance on the Intel UHD 630 (Mesa 26.0.8 ANV; `splice bench`, 1920 × 1080 monitor target,
+GPU waited each frame, 90 frames; host load average 6–10; JSON in the evidence folder's
+`native/effects/perf`): a UHD ProRes 422 HQ 29.97 layer of green screen with a moving subject,
+with an eight-corner polygon mask (feather 10 %, rotated) and the chroma key (spill, choke, matte
+feather). The reference has no blur, so none is measured.
+
+| ms per frame, mean of three runs (mean of each run's mean) | Plain | Mask + key |
+|---|---:|---:|
+| Stepping (`--mode seek`, the clip at speed 0) | 15.1 | 16.3 |
+| Playback (decode ahead) | 14.1 | 14.5 |
+
+The effects add about 1–2 ms a frame; playback stays inside the 33.4 ms slot (2 late frames of 85
+with effects, the first after start). Before the shader read its parameters in place, the same
+frame took 2.6 s on this driver (a WGSL function that returned the whole effects block by value).
+
 ## Phases
 
 | Phase | Delivers | Proves |
@@ -475,6 +595,8 @@ H.264 plays live with room to spare; four ProRes 422 HQ 1080p59.94 angles miss r
 | 5. Application | Timeline, monitors, inspector, bins, markers, trim mode, export and turnover dialogs | An editor can cut a short end to end. Starts once phase 1 and the toolkit decision are done, alongside 2–4 |
 | 6. Interchange | Rust ports of every format. Until then the application calls the existing Python interchange as a bundled helper, not a server | Round-trip and corpus tests pass |
 | 7. Release | Installers for Windows and Linux, signing, licence files | |
+
+Phase 3c status (2026-12-06): effects in `splice-render` (`fx`) and `splice-engine` (`effects.rs`, `stabilize.rs`): masks (every shape, feather, expansion, opacity, invert, keyframes, on adjustment clips), the chroma key with every control, the monitor's matte view, and stabilisation (Splice's own analysis, cached on disk, background jobs with progress and cancel); in nests and multicam angles too. Not built: image-sequence deliveries. Results: "Phase 3c" above.
 
 Phase 3b status (2026-12-06): nested sequences, multicam clips (picture, sound, angle switching, the multi-angle viewer) and subclip sound; see "Phase 3b" above.
 

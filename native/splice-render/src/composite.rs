@@ -757,8 +757,7 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 "#,
     );
     if key.fx_key != 0 || key.fx_masks {
-        s.push_str("fn fx() -> F { return l.fx; }\n");
-        s.push_str(crate::fx::FX_FNS);
+        s.push_str(&crate::fx::fx_fns("l.fx"));
     }
     if key.output == OutputMode::Linear {
         s.push_str(TRANSFER_FNS);
@@ -1279,8 +1278,7 @@ fn adjust_shader(space: BlendSpace, display: bool, windowed: bool) -> String {
     s.push_str(crate::fx::FX_STRUCT);
     // The window (crop and masks in frame coordinates): 1 without one.
     let window = if windowed {
-        s.push_str("fn fx() -> F { return adj.fx; }\n");
-        s.push_str(crate::fx::FX_FNS);
+        s.push_str(&crate::fx::fx_fns("adj.fx"));
         r#"    let fp = vec2<f32>(dot(adj.t0.xyz, vec3<f32>(pos.xy, 1.0)), dot(adj.t1.xyz, vec3<f32>(pos.xy, 1.0)));
     let uv = fp / adj.frame.xy;
     var win = fx_masks(uv);
