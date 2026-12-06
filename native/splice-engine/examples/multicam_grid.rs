@@ -40,6 +40,10 @@ fn main() {
     };
     assert!(!files.is_empty() && files.len() <= 9, "give 1-9 files");
     let frames: i64 = flag("--frames").map_or(120, |f| f.parse().expect("--frames N"));
+    if frames < 1 {
+        eprintln!("multicam_grid: --frames must be at least 1");
+        std::process::exit(2);
+    }
     let (mw, mh) = flag("--size")
         .map(|s| {
             let (w, h) = s.split_once('x').expect("--size WxH");
@@ -108,8 +112,13 @@ fn main() {
         let tm = |x: &splice_engine::FrameTimings| [x.decode_ms, x.upload_ms, x.composite_ms];
         samples.push((wall, tm(&a.timings), tm(&g.timings)));
     }
-    // Skip the first second (decoder start, shader compilation).
-    let steady: Vec<_> = samples.iter().skip(fps.round() as usize).collect();
+    // Skip the first second (decoder start, shader compilation) when at least as many frames
+    // follow it; a shorter run times every frame, warm-up included (`warm_up_skipped` says so).
+    let (skip, steady) = timed(&samples, fps);
+    if steady.is_empty() {
+        eprintln!("multicam_grid: too few frames to time (--frames {frames})");
+        std::process::exit(2);
+    }
     let mean = |v: &dyn Fn(&Sample) -> f64| steady.iter().map(|s| v(s)).sum::<f64>() / steady.len() as f64;
     let mut walls: Vec<f64> = steady.iter().map(|s| s.0).collect();
     walls.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -117,7 +126,7 @@ fn main() {
     let out = serde_json::json!({
         "adapter": format!("{:?}", gpu.summary),
         "angles": files.len(), "source": format!("{}x{} @ {fps:.3}", info.width, info.height),
-        "monitor": format!("{mw}x{mh}"), "frames_timed": steady.len(), "decode_ahead": session.is_some(),
+        "monitor": format!("{mw}x{mh}"), "frames_timed": steady.len(), "decode_ahead": session.is_some(), "warm_up_skipped": skip,
         "wall_ms_per_frame": {"mean": mean(&|s| s.0), "p50": pct(0.5), "p95": pct(0.95), "max": pct(1.0)},
         "program_ms": {"decode": mean(&|s| s.1[0]), "upload": mean(&|s| s.1[1]), "composite": mean(&|s| s.1[2])},
         "grid_ms": {"decode": mean(&|s| s.2[0]), "upload": mean(&|s| s.2[1]), "composite": mean(&|s| s.2[2])},
@@ -127,5 +136,28 @@ fn main() {
     println!("{}", serde_json::to_string_pretty(&out).unwrap());
     if let Some(path) = flag("--json") {
         std::fs::write(path, serde_json::to_string_pretty(&out).unwrap()).unwrap();
+    }
+}
+
+/// The samples to time and how many were skipped: the first second is warm-up (decoder start,
+/// shader compilation) and is left out when at least as many frames follow it.
+fn timed(samples: &[Sample], fps: f64) -> (usize, Vec<&Sample>) {
+    let warm_up = (fps.round() as usize).max(1);
+    let skip = if samples.len() >= 2 * warm_up { warm_up } else { 0 };
+    (skip, samples.iter().skip(skip).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_runs_time_every_frame_and_long_runs_skip_the_first_second() {
+        let s = |n: usize| vec![(1.0, [0.0; 3], [0.0; 3]); n];
+        assert_eq!(timed(&s(1), 23.976).0, 0);
+        assert_eq!(timed(&s(1), 23.976).1.len(), 1);
+        assert_eq!(timed(&s(30), 23.976).1.len(), 30);
+        assert_eq!(timed(&s(120), 23.976), (24, s(120)[24..].iter().collect()));
+        assert!(timed(&[], 25.0).1.is_empty());
     }
 }

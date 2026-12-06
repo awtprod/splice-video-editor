@@ -161,11 +161,18 @@ pub struct MulticamPosition {
     pub active: usize,
     /// The number of angles.
     pub angles: usize,
+    /// The clip plays backwards: frames are picked as a reversed clip's are (the last frame
+    /// starting before the time).
+    pub reverse: bool,
 }
 
 /// The multicam clip at sequence time `t` (the selected one if it covers `t`, else the highest
-/// multicam picture clip there, as the reference's viewer chooses), and its own time there.
+/// multicam picture clip there, as the reference's viewer chooses), and its own time at the
+/// start of the frame shown at `t` (the instant the program samples).
 pub fn multicam_at(seq: &Project, selected: Option<&str>, t: Time) -> Option<MulticamPosition> {
+    // The frame the program shows at `t` starts at its frame boundary; the viewer samples there
+    // too, so both pick the same source frame.
+    let t = seq.frame_rate.frames(seq.frame_rate.frame_floor(t));
     let clip = splice_model::edit::multicam::active_multicam_clip(seq, selected, t)?;
     let media = seq.media_of(clip)?;
     let mc = media.multicam.as_ref()?;
@@ -179,5 +186,6 @@ pub fn multicam_at(seq: &Project, selected: Option<&str>, t: Time) -> Option<Mul
         time,
         active: clip.multicam_angle.map_or(0, usize::from).min(mc.angles.len().saturating_sub(1)),
         angles: mc.angles.len(),
+        reverse: clip.is_reverse(),
     })
 }

@@ -157,13 +157,16 @@ impl PlaybackSession {
         if let Some(media) = seq.media_by_id(&position.media) {
             for i in 0..position.angles {
                 let Ok((item, span)) = splice_model::editorial::angle(seq, media, i) else { continue };
-                let Some(t) = span.source_at(position.time) else { continue };
+                if span.source_at(position.time).is_none() {
+                    continue;
+                }
+                let (t, pick) = crate::multicam::angle_time(&span, position);
                 let Ok((root, sub_in)) = plan::root_media(seq, item) else { continue };
                 if root.nested_project.is_some() || plan::is_still(root) || root.native_generator.is_some() {
                     continue;
                 }
                 let Some(path) = engine.resolve(root) else { continue };
-                let Ok((_, n)) = engine.locate(&path, t + sub_in, plan::Pick::AtOrBefore) else { continue };
+                let Ok((_, n)) = engine.locate(&path, t + sub_in, pick) else { continue };
                 if !wanted.iter().any(|w| w.0 == path) {
                     wanted.push((path, n, step, backwards, true));
                 }

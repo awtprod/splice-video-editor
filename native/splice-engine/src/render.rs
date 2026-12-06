@@ -69,33 +69,42 @@ pub const MAX_NEST_SIZES: usize = 4;
 /// Source frames a frame showed: (clip id, file, frame number).
 type Sources = Vec<(String, String, u64)>;
 
+/// A drawn nest frame, the source frames it showed and what its drawing could not do (an
+/// offline file, a font), replayed on every frame that reuses it.
+#[derive(Clone)]
+struct NestEntry {
+    frame: Arc<GpuFrame>,
+    sources: Sources,
+    notices: Vec<Notice>,
+}
+
 /// Rendered nest frames by fingerprint (see [`nest_key`]), most recently used last, with the
 /// source frames they showed.
 struct NestCache {
     capacity: usize,
-    entries: VecDeque<(u64, Arc<GpuFrame>, Sources)>,
+    entries: VecDeque<(u64, NestEntry)>,
     hits: u64,
     misses: u64,
 }
 
 impl NestCache {
-    fn get(&mut self, key: u64) -> Option<(Arc<GpuFrame>, Sources)> {
+    fn get(&mut self, key: u64) -> Option<NestEntry> {
         let Some(i) = self.entries.iter().position(|e| e.0 == key) else {
             self.misses += 1;
             return None;
         };
         self.hits += 1;
         let e = self.entries.remove(i)?;
-        let out = (e.1.clone(), e.2.clone());
+        let out = e.1.clone();
         self.entries.push_back(e);
         Some(out)
     }
-    fn put(&mut self, key: u64, frame: Arc<GpuFrame>, sources: Sources) {
+    fn put(&mut self, key: u64, entry: NestEntry) {
         if self.capacity == 0 {
             return;
         }
         self.entries.retain(|e| e.0 != key);
-        self.entries.push_back((key, frame, sources));
+        self.entries.push_back((key, entry));
         while self.entries.len() > self.capacity {
             self.entries.pop_front();
         }
@@ -103,33 +112,51 @@ impl NestCache {
 }
 
 /// What makes a nest frame look as it does: its plan (every layer, source time, transform,
-/// transition, and the plans of nests inside it), its size, how the engine blends and its
-/// background, and how each media item it reads interprets its colour. Two frames with the same
-/// key draw the same picture (while the files on disk are unchanged; `Engine::release` forgets
-/// them).
-fn nest_key(child: &Project, plan: &FramePlan, blend: BlendSpace, transparent: bool) -> u64 {
+/// transition, and the plans of nests inside it, recursively), its size and rate, how the
+/// engine blends and its background, and for every source it reads, the file it resolves to
+/// (through the engine's resolver: `path`, `originalSrc`, `src`, the media root) with the whole
+/// media item (its colour reading, overrides and every other field). Ids alone are not enough:
+/// two nests may hold the same ids for different files, and a relink may keep the ids. Two
+/// frames with the same key draw the same picture while the files on disk are unchanged
+/// (`Engine::release` forgets them).
+fn nest_key(
+    child: &Project,
+    plan: &FramePlan,
+    blend: BlendSpace,
+    transparent: bool,
+    resolve: &dyn Fn(&splice_model::schema::Media) -> Option<PathBuf>,
+) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
+    type H = std::collections::hash_map::DefaultHasher;
+    let mut h = H::new();
     format!("{plan:?}").hash(&mut h);
-    (plan.width, plan.height, format!("{blend:?}"), transparent).hash(&mut h);
-    fn media_colour(seq: &Project, plan: &FramePlan, h: &mut std::collections::hash_map::DefaultHasher) {
+    (plan.width, plan.height, plan.rate.num(), plan.rate.den(), format!("{blend:?}"), transparent).hash(&mut h);
+    fn sources(
+        seq: &Project,
+        plan: &FramePlan,
+        h: &mut H,
+        resolve: &dyn Fn(&splice_model::schema::Media) -> Option<PathBuf>,
+    ) {
         for l in plan.layers() {
             match &l.content {
-                Content::Video { media, .. } | Content::Still { media, .. } => {
-                    if let Some(m) = seq.media_by_id(media) {
-                        format!("{:?}{:?}{:?}", m.id, color_interpretation(m), forced_interpretation(m)).hash(h);
+                Content::Video { media, .. } | Content::Still { media, .. } => match seq.media_by_id(media) {
+                    Some(m) => {
+                        format!("{:?}|{:?}|{:?}|{m:?}", resolve(m), color_interpretation(m), forced_interpretation(m))
+                            .hash(h);
                     }
-                }
+                    None => format!("missing {media:?}").hash(h),
+                },
                 Content::Nested { media, plan } => {
                     if let Some(c) = seq.media_by_id(media).and_then(|m| m.nested_project.as_deref()) {
-                        media_colour(c, plan, h);
+                        "nest".hash(h);
+                        sources(c, plan, h, resolve);
                     }
                 }
                 _ => {}
             }
         }
     }
-    media_colour(child, plan, &mut h);
+    sources(child, plan, &mut h, resolve);
     h.finish()
 }
 
@@ -450,10 +477,20 @@ impl Engine {
         let prefix = |sources: &[(String, String, u64)]| {
             sources.iter().map(|(c, f, n)| (format!("{}/{c}", layer.clip), f.clone(), *n)).collect::<Vec<_>>()
         };
-        let key = nest_key(child, plan, self.options.blend, self.transparent_background());
-        if let Some((frame, sources)) = self.nests.get(key) {
-            report.sources.extend(prefix(&sources));
-            return Ok(Some(Picture::at(frame)));
+        let resolver = self.options.resolver.clone();
+        let root = self.options.media_root.clone();
+        let resolve = move |m: &splice_model::schema::Media| match &resolver {
+            Some(r) => r(m),
+            None => resolve_media(m, root.as_deref()),
+        };
+        let key = nest_key(child, plan, self.options.blend, self.transparent_background(), &resolve);
+        if let Some(hit) = self.nests.get(key) {
+            report.sources.extend(prefix(&hit.sources));
+            // The draw's notices again, on the clip showing it now.
+            for n in &hit.notices {
+                report.notices.push(crate::nest::from_nest(n, m, &layer.clip));
+            }
+            return Ok(Some(Picture::at(hit.frame)));
         }
         let mut sub = FrameReport { frame: plan.frame, ..Default::default() };
         let mut pictures: Vec<Option<Picture>> = Vec::new();
@@ -482,7 +519,7 @@ impl Engine {
         report.timings.composite_ms += sub.timings.composite_ms;
         report.dissolves += sub.dissolves;
         report.sources.extend(prefix(&sub.sources));
-        self.nests.put(key, frame.clone(), sub.sources);
+        self.nests.put(key, NestEntry { frame: frame.clone(), sources: sub.sources, notices: sub.notices });
         Ok(Some(Picture::at(frame)))
     }
 

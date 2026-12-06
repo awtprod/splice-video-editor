@@ -115,10 +115,7 @@ impl Engine {
         for (i, rect) in rects.iter().enumerate() {
             let (item, span) = splice_model::editorial::angle(seq, media, i).map_err(EngineError::Plan)?;
             let in_range = span.source_at(position.time).is_some();
-            // Out of range: the nearest frame the angle has, dimmed.
-            let last = span.duration.map(|d| span.offset + d - seq.frame_rate.frame());
-            let clamped = position.time.max(span.offset).min(last.unwrap_or(position.time).max(span.offset));
-            let t = clamped - span.offset + span.source_in;
+            let (t, pick) = angle_time(&span, position);
             let name = media.multicam.as_ref().and_then(|m| m.angles[i].extra.get("name")).and_then(|v| v.as_str());
             let mut tile = GridTile {
                 angle: i,
@@ -128,7 +125,7 @@ impl Engine {
                 name: name.unwrap_or(&item.name).to_owned(),
                 source: None,
             };
-            let content = angle_content(seq, item, t, &position.clip, &mut notices)?;
+            let content = angle_content(seq, item, t, pick, &position.clip, &mut notices)?;
             let picture = match content {
                 Some(content) => {
                     let layer = LayerPlan {
@@ -204,12 +201,31 @@ impl Engine {
     }
 }
 
+/// The source time an angle shows at the multicam's time, and how its frame is picked: inside
+/// the angle, exactly the program's choice (the multicam time less the angle's offset plus its
+/// `in`, picked forward, or as a reversed clip picks when the clip plays backwards); before the
+/// angle starts, its first frame; after it ends, its last (dimmed by the caller).
+pub(crate) fn angle_time(
+    span: &splice_model::editorial::AngleSpan,
+    position: &MulticamPosition,
+) -> (splice_model::Time, Pick) {
+    if span.source_at(position.time).is_some() {
+        let t = position.time - span.offset + span.source_in;
+        return (t, if position.reverse { Pick::Before } else { Pick::AtOrBefore });
+    }
+    match span.duration {
+        Some(d) if position.time >= span.offset => (span.source_in + d, Pick::Before),
+        _ => (span.source_in, Pick::AtOrBefore),
+    }
+}
+
 /// What an angle's media shows at its source time `t`: a source frame, a still, a nested
 /// sequence's frame or a black generator; `None` (with a notice) for what has no picture.
 fn angle_content(
     seq: &Project,
     item: &splice_model::schema::Media,
     t: splice_model::Time,
+    pick: Pick,
     clip: &splice_model::ClipId,
     notices: &mut Vec<Notice>,
 ) -> Result<Option<Content>> {
@@ -222,7 +238,7 @@ fn angle_content(
             root,
             child,
             t + sub_in,
-            Pick::AtOrBefore,
+            pick,
             Strictness::Monitor,
             &Nesting::ROOT,
             clip,
@@ -245,10 +261,5 @@ fn angle_content(
     if plan::is_still(root) {
         return Ok(Some(Content::Still { media: root.id.clone(), path: root.path.clone() }));
     }
-    Ok(Some(Content::Video {
-        media: root.id.clone(),
-        path: root.path.clone(),
-        time: t + sub_in,
-        pick: Pick::AtOrBefore,
-    }))
+    Ok(Some(Content::Video { media: root.id.clone(), path: root.path.clone(), time: t + sub_in, pick }))
 }

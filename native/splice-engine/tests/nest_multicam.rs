@@ -411,3 +411,107 @@ fn the_multicam_viewer_shows_every_angle_at_the_multicam_time() {
     let red = border(&px, &report.tiles[2]);
     assert!(red[0] > 0.7 && red[1] < 0.1, "{red:?}");
 }
+
+/// Two nests whose children have the same clip and media ids, size, timing and colour but read
+/// different files (the review's case): the second must not be served the first's frames.
+#[test]
+fn nests_with_the_same_ids_for_different_files_show_their_own_files() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("nest-same-ids");
+    let red = flat(&dir, "red.mov", "0xff0000", 64, 32);
+    let blue = flat(&dir, "blue.mov", "0x0000ff", 64, 32);
+    let child = |file: &Path| {
+        json!({"name": "c", "width": 64, "height": 32, "fps": 25, "media": [media("m", file, 8.0)],
+        "clips": [{"id": "x", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 0.2, "in": 0}]})
+    };
+    let p = project(json!({"name": "p", "width": 64, "height": 32, "fps": 25,
+    "media": [nest("na", "s", child(&red), 0.2), nest("nb", "s2", child(&blue), 0.2)],
+    "clips": [
+        {"id": "a", "mediaId": "na", "type": "video", "track": 1, "start": 0, "duration": 0.2, "in": 0},
+        {"id": "b", "mediaId": "nb", "type": "video", "track": 1, "start": 0.2, "duration": 0.2, "in": 0}
+    ]}));
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let shown: Vec<&str> = (0..10).map(|f| dominant(pixel(&render(&mut e, &gpu, &p, f).2, 64, 32, 16))).collect();
+    assert_eq!(shown, ["red", "red", "red", "red", "red", "blue", "blue", "blue", "blue", "blue"]);
+    // The export (the same engine and cache) writes the same.
+    let out = dir.join("cut.mkv");
+    let o = splice_engine::ExportOptions::new(splice_media::encode::VideoCodec::parse("ffv1_444").unwrap());
+    splice_engine::export(&mut e, &gpu, &p, &out, o).expect("export");
+    let mut d = splice_media::VideoDecoder::open(&out, &Default::default()).expect("open");
+    let mut colours = Vec::new();
+    while let Some(f) = d.next_frame().expect("decode") {
+        // Y' of red (BT.709, limited) is about 63, of blue about 32.
+        let y = f.sample(0, 32, 16) as f64 / (1u32 << (f.layout.components[0].depth - 8)) as f64;
+        colours.push(if y > 48.0 { "red" } else { "blue" });
+    }
+    assert_eq!(colours, ["red", "red", "red", "red", "red", "blue", "blue", "blue", "blue", "blue"]);
+}
+
+/// A relink inside a nest that keeps every id (only the file changes) draws the new file with
+/// the same engine; a draw-time notice from inside the nest is reported on every frame that
+/// reuses the cached nest frame, not only the first.
+#[test]
+fn a_relink_inside_a_nest_draws_again_and_cached_frames_keep_their_notices() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("nest-relink");
+    let red = flat(&dir, "red.mov", "0xff0000", 64, 32);
+    let blue = flat(&dir, "blue.mov", "0x0000ff", 64, 32);
+    let p = |file: &Path| {
+        let child = json!({"name": "c", "width": 64, "height": 32, "fps": 25, "media": [media("m", file, 8.0)],
+            "clips": [{"id": "x", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0}]});
+        project(json!({"name": "p", "width": 64, "height": 32, "fps": 25, "media": [nest("n", "s", child, 2.0)],
+            "clips": [{"id": "c", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0}]}))
+    };
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    assert_eq!(dominant(pixel(&render(&mut e, &gpu, &p(&red), 3).2, 64, 32, 16)), "red");
+    assert_eq!(dominant(pixel(&render(&mut e, &gpu, &p(&blue), 3).2, 64, 32, 16)), "blue", "relinked file");
+    // An offline file inside the nest: a warning on the parent clip, each time the frame shows.
+    let missing = dir.join("gone.mov");
+    let offline = p(&missing);
+    for pass in 0..3 {
+        let (_, _, _, report) = render(&mut e, &gpu, &offline, 5);
+        assert!(
+            report.notices.iter().any(|n| n.clip.as_deref() == Some("c") && n.to_string().contains("offline")),
+            "pass {pass}: {:?}",
+            report.notices
+        );
+    }
+    assert!(e.nest_cache_stats().0 >= 2, "the offline frame was reused from the cache");
+}
+
+/// The viewer's active angle shows the frame the program shows, at other rates and speeds and
+/// reversed (a 50 fps camera at half speed in a 25 fps sequence needs camera frame 49 at the
+/// sequence's frame 49; the viewer used to clamp it to 48).
+#[test]
+fn the_viewer_shows_the_programs_frame_at_other_rates_speeds_and_reversed() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("multicam-grid-frames");
+    let n50 = numbered(&dir, "n50.mov", "50", 1.0);
+    let n24 = numbered(&dir, "n24.mov", "24000/1001", 4.0);
+    for (case, speed, reverse, angle, length) in [
+        ("half", 0.5, false, 0, 2.0),
+        ("fast", 1.5, false, 1, 2.0),
+        ("back", 0.5, true, 0, 2.0),
+        ("back-ntsc", 1.0, true, 1, 3.0),
+    ] {
+        let p = project(json!({"name": "mc", "width": 256, "height": 128, "fps": 25,
+            "media": [media("a", &n50, 1.0), media("b", &n24, 4.0),
+                {"id": "mc", "name": "MC", "src": "", "type": "video", "duration": 4,
+                 "multicam": {"angles": [{"mediaId": "a"}, {"mediaId": "b", "offset": 0.0}]}}],
+            "clips": [{"id": "c", "mediaId": "mc", "type": "video", "track": 1, "start": 0, "duration": length, "in": 0,
+                       "speed": speed, "reverse": reverse, "multicamAngle": angle}]}));
+        let mut e = Engine::new(&gpu, EngineOptions::default());
+        let target = splice_render::Compositor::target(&gpu, 320, 180).unwrap();
+        let frames = (length * 25.0) as i64;
+        for f in 0..frames {
+            let t = p.frame_rate.frames(f);
+            let (_, _, _, program) = render(&mut e, &gpu, &p, f);
+            let at = splice_engine::multicam_at(&p, None, t).expect("on the clip");
+            let grid = e.render_multicam(&gpu, &p, &SequenceId::Main, &at, false, &target).expect("grid");
+            let shown = program.sources.first().map(|s| s.2);
+            let tile = grid.tiles[angle].source.as_ref().map(|s| s.1);
+            assert!(shown.is_some(), "{case}: frame {f} shows nothing");
+            assert_eq!(tile, shown, "{case}: timeline frame {f}: the viewer's active tile and the program differ");
+        }
+    }
+}

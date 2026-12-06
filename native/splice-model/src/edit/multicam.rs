@@ -150,6 +150,27 @@ pub fn switch_angle(p: &ValidProject, angle: usize, cut: bool, ctx: Ctx, ids: &m
     Ok(commit(p, next, ctx)?.map(|project| AngleSwitch { project, clip: selected, cut: should_cut }))
 }
 
+impl super::session::Editor {
+    /// [`switch_angle`] at the playhead, as one undo step; the clip now showing the angle becomes
+    /// the selection. Returns whether the clip was cut (`None`: nothing changed).
+    pub fn switch_angle(&mut self, angle: usize, cut: bool) -> Result<Option<bool>> {
+        let mut made = None;
+        let changed = self.apply(|p, ctx, ids| {
+            Ok(switch_angle(p, angle, cut, ctx, ids)?.map(|s| {
+                made = Some((s.clip, s.cut));
+                s.project
+            }))
+        })?;
+        match made {
+            Some((clip, was_cut)) if changed => {
+                self.selected = Some(clip);
+                Ok(Some(was_cut))
+            }
+            _ => Ok(None),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,5 +227,42 @@ mod tests {
         assert!(err.to_string().contains("does not exist"), "{err}");
         let err = switch_angle(&p, 1, false, ctx(6.0), &mut ids).unwrap_err();
         assert!(err.to_string().contains("Park the playhead"), "{err}");
+    }
+
+    #[test]
+    fn a_switch_with_linked_automation_fades_and_a_transition_undoes_and_redoes_exactly() {
+        let json = serde_json::json!({"name": "s", "width": 64, "height": 36, "fps": 25,
+            "media": [
+                {"id": "a", "name": "a", "src": "/media/a.mov", "type": "video", "duration": 8, "audioChannels": 2},
+                {"id": "b", "name": "b", "src": "/media/b.mov", "type": "video", "duration": 8, "audioChannels": 2},
+                {"id": "mc", "name": "MC", "src": "", "type": "video", "duration": 8,
+                 "multicam": {"angles": [{"mediaId": "a"}, {"mediaId": "b"}], "audioMode": "follow"}}],
+            "clips": [
+                {"id": "pre", "type": "video", "mediaId": "a", "track": 1, "start": 0, "duration": 1, "in": 0},
+                {"id": "v", "type": "video", "mediaId": "mc", "track": 1, "start": 1, "duration": 4, "in": 1, "linkGroup": "g",
+                 "embeddedAudio": false, "transition": "dissolve", "transitionDuration": 0.4, "transitionBefore": 0.2,
+                 "keyframes": {"opacity": [{"time": 0, "value": 100}, {"time": 4, "value": 20}]}},
+                {"id": "x", "type": "audio", "mediaId": "mc", "track": -1, "start": 1, "duration": 4, "in": 1, "linkGroup": "g",
+                 "fadeIn": 0.5, "fadeOut": 1, "keyframes": {"volume": [{"time": 0, "value": 100}, {"time": 4, "value": 50}]}}]});
+        let p = crate::migrate::open_any(&json.to_string()).unwrap().valid().unwrap();
+        let mut ed = super::super::session::Editor::new(p.clone());
+        ed.time = Time::from_secs(3);
+        assert_eq!(ed.switch_angle(1, true).unwrap(), Some(true));
+        let switched = ed.project().clone();
+        assert_eq!(switched.clips.len(), 5);
+        let right = switched.clip(ed.selected.as_deref().unwrap()).unwrap();
+        assert_eq!((right.start, right.multicam_angle), (Time::from_secs(3), Some(1)));
+        // The sound's fades keep their timing across the cut (a fade clock on both pieces).
+        let sound: Vec<_> = switched.clips.iter().filter(|c| c.kind == ClipKind::Audio).collect();
+        assert!(sound.iter().all(|c| c.fade_clock.is_some()), "{sound:?}");
+        assert_eq!(sound.iter().filter(|c| c.multicam_angle == Some(1)).count(), 1);
+        // The left piece keeps the dissolve from the clip before; the right piece starts on a cut.
+        let left = switched.clip("v").unwrap();
+        assert_eq!(left.transition_kind(), crate::schema::Transition::Dissolve);
+        assert_eq!(right.transition_kind(), crate::schema::Transition::None);
+        assert!(ed.undo());
+        assert_eq!(**ed.project(), *p, "undo restores the project exactly");
+        assert!(ed.redo());
+        assert_eq!(**ed.project(), *switched, "redo restores the switch exactly");
     }
 }
