@@ -130,8 +130,10 @@ pub struct ExportSettings {
     pub loudness: Option<f64>,
     /// Hold true peaks under this (dBTP).
     pub ceiling: Option<f64>,
-    /// The user confirmed replacing the existing file at `path`.
-    pub replace: bool,
+    /// The existing file the user confirmed replacing (it must be `path`'s file).
+    pub replace: Option<PathBuf>,
+    /// The existing file the dialog last asked about: its Replace button confirms that one.
+    pub asked: Option<PathBuf>,
 }
 
 impl ExportSettings {
@@ -150,7 +152,8 @@ impl ExportSettings {
             mixdown: Mixdown::Stereo,
             loudness: None,
             ceiling: Some(-1.0),
-            replace: false,
+            replace: None,
+            asked: None,
         }
     }
 

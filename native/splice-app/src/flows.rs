@@ -56,19 +56,27 @@ impl SpliceApp {
 
     /// The write rule ([`crate::guard`]) for a delivery to `path`: refused over anything the
     /// project reads or was opened from; another existing file only once `replace` confirms it.
-    pub fn confirmed_destination(&self, path: &Path, replace: bool) -> Result<(), String> {
+    /// Returns the file to write: the destination as the system resolves it.
+    pub fn confirmed_destination(&self, path: &Path, replace: Option<&Path>) -> Result<PathBuf, String> {
         match self.guard().check(path, None)? {
-            crate::guard::Dest::Replaces(p) if !replace => Err(format!("{} already exists. Replace it?", p.display())),
-            _ => Ok(()),
+            crate::guard::Dest::New(p) => Ok(p),
+            crate::guard::Dest::Replaces(p) => {
+                // Consent counts only for the very file it was given for.
+                if replace.is_some_and(|r| crate::guard::same_file(r, &p)) {
+                    Ok(p)
+                } else {
+                    Err(format!("{} already exists. Replace it?", p.display()))
+                }
+            }
         }
     }
 
     /// Starts an export (the dialog's Export button, and tests).
-    pub fn start_export(&mut self, settings: ExportSettings) -> Result<(), String> {
+    pub fn start_export(&mut self, mut settings: ExportSettings) -> Result<(), String> {
         if self.export.is_some() {
             return Err("An export is already running.".into());
         }
-        self.confirmed_destination(&settings.path, settings.replace)?;
+        settings.path = self.confirmed_destination(&settings.path, settings.replace.as_deref())?;
         let gpu = self.gpu.as_ref().map(|g| g.gpu.clone()).ok_or("Exporting needs a GPU (none was found).")?;
         let selection: Vec<_> = self.selection.iter().cloned().collect();
         let base = self.doc.base_dir().map(Path::to_path_buf);
@@ -107,10 +115,20 @@ impl SpliceApp {
         if settings.path.as_os_str().is_empty() {
             return Err("Choose where to write the AAF.".into());
         }
-        self.confirmed_destination(&settings.path, settings.replace)?;
+        let mut settings = settings;
+        settings.path = self.confirmed_destination(&settings.path, settings.replace.as_deref())?;
         if settings.consolidate {
+            // A folder beside the AAF, by name: the AAF names its files relative to it.
+            let name = Path::new(&settings.media_folder);
+            let plain = matches!(name.components().collect::<Vec<_>>().as_slice(), [std::path::Component::Normal(_)]);
+            if !plain {
+                return Err(format!(
+                    "The media folder is a folder name beside the AAF (not a path): \"{}\".",
+                    settings.media_folder
+                ));
+            }
             let folder = settings.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-            self.guard().check_folder(&folder.join(&settings.media_folder))?;
+            self.guard().check_folder(&folder.join(name))?;
         }
         let project = self.doc.project().clone();
         let base = self.doc.base_dir().map(Path::to_path_buf);
@@ -310,6 +328,9 @@ impl SpliceApp {
                         let mut text = s.path.display().to_string();
                         if ui.add(egui::TextEdit::singleline(&mut text).desired_width(440.0)).changed() {
                             s.path = PathBuf::from(text);
+                            // A question about another file no longer applies.
+                            s.asked = None;
+                            error = None;
                         }
                         ui.end_row();
                         ui.label("Range");
@@ -389,16 +410,18 @@ impl SpliceApp {
                     }
                     ui.horizontal(|ui| {
                         if ui.button("Export").clicked() {
-                            s.replace = false;
+                            s.replace = None;
                             match self.start_export((*s).clone()) {
                                 Ok(()) => *keep = false,
-                                Err(e) => error = Some(e),
+                                Err(e) => {
+                                    // Remember which file was asked about: Replace confirms it.
+                                    s.asked = e.ends_with("already exists. Replace it?").then(|| s.path.clone());
+                                    error = Some(e);
+                                }
                             }
                         }
-                        if error.as_ref().is_some_and(|e| e.ends_with("already exists. Replace it?"))
-                            && ui.button("Replace").clicked()
-                        {
-                            s.replace = true;
+                        if s.asked.as_ref() == Some(&s.path) && ui.button("Replace").clicked() {
+                            s.replace = s.asked.clone();
                             match self.start_export((*s).clone()) {
                                 Ok(()) => *keep = false,
                                 Err(e) => error = Some(e),
@@ -464,6 +487,8 @@ impl SpliceApp {
                         let mut text = s.path.display().to_string();
                         if ui.add(egui::TextEdit::singleline(&mut text).desired_width(420.0)).changed() {
                             s.path = PathBuf::from(text);
+                            s.asked = None;
+                            error = None;
                         }
                         ui.end_row();
                         ui.label("Media");
@@ -500,16 +525,18 @@ impl SpliceApp {
                     }
                     ui.horizontal(|ui| {
                         if ui.button("Write AAF").clicked() {
-                            s.replace = false;
+                            s.replace = None;
                             match self.start_turnover((*s).clone()) {
                                 Ok(()) => *keep = false,
-                                Err(e) => error = Some(e),
+                                Err(e) => {
+                                    // Remember which file was asked about: Replace confirms it.
+                                    s.asked = e.ends_with("already exists. Replace it?").then(|| s.path.clone());
+                                    error = Some(e);
+                                }
                             }
                         }
-                        if error.as_ref().is_some_and(|e| e.ends_with("already exists. Replace it?"))
-                            && ui.button("Replace").clicked()
-                        {
-                            s.replace = true;
+                        if s.asked.as_ref() == Some(&s.path) && ui.button("Replace").clicked() {
+                            s.replace = s.asked.clone();
                             match self.start_turnover((*s).clone()) {
                                 Ok(()) => *keep = false,
                                 Err(e) => error = Some(e),

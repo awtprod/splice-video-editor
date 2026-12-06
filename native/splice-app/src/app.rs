@@ -488,8 +488,11 @@ impl SpliceApp {
     /// done, and the final state also goes to the recovery file in case the save fails.
     pub fn start_save(&mut self, path: Option<PathBuf>, then: Option<crate::dialogs::Then>) -> Result<(), String> {
         let target = self.doc.save_target(path.as_deref())?;
-        // Never over a file the project reads or was opened from (its own file is its own).
-        self.guard().check(&target, self.doc.path.as_deref())?;
+        // Never over a file the project reads or was opened from (its own file is its own), and
+        // written as the file the system resolves the path to.
+        let target = match self.guard().check(&target, self.doc.path.as_deref())? {
+            crate::guard::Dest::New(p) | crate::guard::Dest::Replaces(p) => p,
+        };
         if then.is_some() {
             self.doc.editor.edit_block = Some("Saving before continuing…".into());
             self.start_autosave();

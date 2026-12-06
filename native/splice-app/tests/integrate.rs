@@ -191,7 +191,7 @@ fn export_dialog_cancel_leaves_the_file_then_an_export_ffprobe_reads() {
     s.loudness = Some(-23.0);
     s.ceiling = Some(-1.0);
     s.mixdown = Mixdown::Stereo;
-    s.replace = true;
+    s.replace = Some(out.clone());
     h.state_mut().run(Command::Export(Box::new(s))).unwrap();
     step_until(&mut h, "the export", |a| a.export.is_none());
     h.step();

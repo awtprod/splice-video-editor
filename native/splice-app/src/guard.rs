@@ -23,8 +23,8 @@ use splice_model::schema::Project;
 /// What a write may replace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Dest {
-    /// Nothing is there.
-    New,
+    /// Nothing is there: the file to write (the path as the operating system resolves it).
+    New(PathBuf),
     /// Another file is there: replace it only after the user confirms.
     Replaces(PathBuf),
 }
@@ -40,27 +40,52 @@ fn is_library_name(name: &str) -> bool {
     n == "project.db" || n.ends_with("-wal") || n.ends_with("-shm") || n.ends_with("-journal")
 }
 
-/// `p` made absolute (against the current folder) with `.` and `..` folded away, and its
-/// existing folder resolved through links: a path for files that may not exist yet.
-fn normal(p: &Path) -> PathBuf {
+/// The file the operating system will write for `p`: every component that exists is resolved
+/// as the system resolves it (symbolic links followed, `..` taken from the real folder), and
+/// the rest appended as written. A `..` after a component that does not exist is refused: its
+/// meaning depends on folders a writer would create, which is how a path could reach a file
+/// other than the one checked.
+pub fn resolve(p: &Path) -> Result<PathBuf, String> {
+    use std::path::Component;
     let abs = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().unwrap_or_default().join(p) };
-    if let Ok(c) = std::fs::canonicalize(&abs) {
-        return c;
-    }
     let mut out = PathBuf::new();
+    let mut missing = false;
     for c in abs.components() {
         match c {
-            std::path::Component::ParentDir => {
+            Component::Prefix(_) | Component::RootDir => out.push(c.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if missing {
+                    return Err(format!(
+                        "{} goes up (\"..\") from a folder that does not exist: write the path without it.",
+                        p.display()
+                    ));
+                }
                 out.pop();
             }
-            std::path::Component::CurDir => {}
-            other => out.push(other),
+            Component::Normal(name) => {
+                let next = out.join(name);
+                if missing {
+                    out = next;
+                    continue;
+                }
+                match next.symlink_metadata() {
+                    Ok(meta) => match std::fs::canonicalize(&next) {
+                        Ok(real) => out = real,
+                        Err(_) if meta.file_type().is_symlink() => {
+                            return Err(format!("{} is a link to something that does not exist.", next.display()));
+                        }
+                        Err(_) => out = next,
+                    },
+                    Err(_) => {
+                        missing = true;
+                        out = next;
+                    }
+                }
+            }
         }
     }
-    match (out.parent().and_then(|d| std::fs::canonicalize(d).ok()), out.file_name()) {
-        (Some(dir), Some(name)) => dir.join(name),
-        _ => out,
-    }
+    Ok(out)
 }
 
 fn same_name(a: &Path, b: &Path) -> bool {
@@ -71,12 +96,16 @@ fn same_name(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Whether two paths name one file: by identity when both exist, else by their normal paths.
+/// Whether two paths name one file: by identity when both exist, else by the paths the system
+/// resolves them to.
 pub fn same_file(a: &Path, b: &Path) -> bool {
     if a.exists() && b.exists() {
         return same_file::is_same_file(a, b).unwrap_or(false);
     }
-    same_name(&normal(a), &normal(b))
+    match (resolve(a), resolve(b)) {
+        (Ok(x), Ok(y)) => same_name(&x, &y),
+        _ => false,
+    }
 }
 
 impl Guard {
@@ -112,38 +141,52 @@ impl Guard {
         }
     }
 
-    /// Checks a destination. `own` is the file this operation is meant to write (allowed).
+    /// Checks a destination, as the file the system will write for it ([`resolve`]): every
+    /// check and the returned path are that file. `own` is the file this operation is meant to
+    /// write (allowed).
     pub fn check(&self, dest: &Path, own: Option<&Path>) -> Result<Dest, String> {
-        let shown = dest.display();
+        let real = resolve(dest)?;
+        let shown = if real == dest {
+            dest.display().to_string()
+        } else {
+            format!("{} (that is {})", dest.display(), real.display())
+        };
         let name =
-            dest.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or(format!("{shown} names no file"))?;
-        if dest.is_dir() {
+            real.file_name().map(|n| n.to_string_lossy().into_owned()).ok_or(format!("{shown} names no file"))?;
+        if real.is_dir() {
             return Err(format!("{shown} is a folder, not a file to write."));
         }
-        let folder = normal(dest).parent().map(Path::to_path_buf);
-        if is_library_name(&name) || folder.as_ref().is_some_and(|d| d.join("Project.db").exists()) {
+        let in_library = real.ancestors().skip(1).any(|d| d.join("Project.db").exists());
+        if is_library_name(&name) || in_library {
             return Err(format!("{shown} is part of a Resolve library, which Splice never writes."));
         }
-        let mine = own.is_some_and(|o| same_file(dest, o));
+        let mine = own.is_some_and(|o| same_file(&real, o));
         if !mine {
             for (p, what) in &self.protected {
-                if same_file(dest, p) {
+                if same_file(&real, p) {
                     return Err(format!("{shown} is {what}: choose another file, Splice will not write over it."));
                 }
             }
         }
-        if dest.exists() && !mine { Ok(Dest::Replaces(dest.to_path_buf())) } else { Ok(Dest::New) }
+        if real.exists() && !mine { Ok(Dest::Replaces(real)) } else { Ok(Dest::New(real)) }
     }
 
-    /// Checks a folder that new files are published into (a consolidated AAF's media folder):
-    /// refused when it holds a file the project reads or is a Resolve library's.
-    pub fn check_folder(&self, folder: &Path) -> Result<(), String> {
-        let f = normal(folder);
-        if f.join("Project.db").exists() {
+    /// Checks a folder that new files are published into (a consolidated AAF's media folder),
+    /// as the folder the system will use ([`resolve`]): refused when it holds a file the project
+    /// reads or is in a Resolve library. Returns that folder.
+    pub fn check_folder(&self, folder: &Path) -> Result<PathBuf, String> {
+        let f = resolve(folder)?;
+        if f.ancestors().any(|d| d.join("Project.db").exists()) {
             return Err(format!("{} is part of a Resolve library, which Splice never writes.", folder.display()));
         }
         for (p, what) in &self.protected {
-            if normal(p).parent().is_some_and(|d| same_name(d, &f)) {
+            let Some(dir) = resolve(p).ok().and_then(|r| r.parent().map(Path::to_path_buf)) else { continue };
+            let same = if dir.exists() && f.exists() {
+                same_file::is_same_file(&dir, &f).unwrap_or(false)
+            } else {
+                same_name(&dir, &f)
+            };
+            if same {
                 return Err(format!(
                     "{} holds {what} ({}): choose another media folder, Splice will not write files beside the media it reads.",
                     folder.display(),
@@ -151,7 +194,7 @@ impl Guard {
                 ));
             }
         }
-        Ok(())
+        Ok(f)
     }
 }
 

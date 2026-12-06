@@ -35,7 +35,7 @@ fn export_to(app: &mut SpliceApp, dir: &Path, path: &Path, replace: bool) -> Res
     s.path = path.to_path_buf();
     s.preset = "prores_proxy".into();
     s.mixdown = Mixdown::None;
-    s.replace = replace;
+    s.replace = replace.then(|| path.to_path_buf());
     app.run(Command::Export(Box::new(s)))?;
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     while app.export.is_some() && std::time::Instant::now() < deadline {
@@ -48,7 +48,7 @@ fn export_to(app: &mut SpliceApp, dir: &Path, path: &Path, replace: bool) -> Res
 fn turnover_to(app: &mut SpliceApp, dir: &Path, path: &Path, replace: bool) -> Result<(), String> {
     let mut s = AafSettings::new("t", dir, rate());
     s.path = path.to_path_buf();
-    s.replace = replace;
+    s.replace = replace.then(|| path.to_path_buf());
     app.run(Command::Turnover(Box::new(s)))?;
     app.wait_background(Duration::from_secs(60));
     Ok(())
@@ -264,4 +264,179 @@ fn quitting_during_an_export_stops_it_and_leaves_no_partial_file() {
         .filter(|n| n.contains("partial") || n == "long.mov")
         .collect();
     assert!(left.is_empty(), "files left by the export: {left:?}");
+}
+
+/// `<dir>/media` holds the source footage, `<dir>/link` points to `<dir>/media/sub`, and
+/// `nonexist` does not exist: `<dir>/link/../nonexist/../NAME` is, to the operating system,
+/// `<dir>/media/NAME` (once a writer creates the missing folder).
+#[cfg(unix)]
+fn through_link(dir: &Path, name: &str) -> PathBuf {
+    let media = dir.join("media");
+    std::fs::create_dir_all(media.join("sub")).unwrap();
+    let link = dir.join("link");
+    if link.symlink_metadata().is_err() {
+        std::os::unix::fs::symlink(media.join("sub"), &link).unwrap();
+    }
+    dir.join("link").join("..").join("nonexist").join("..").join(name)
+}
+
+/// A sequence of a copy of the ProRes clip kept in `<dir>/media`.
+#[cfg(unix)]
+fn cut_in_media(app: &mut SpliceApp, dir: &Path, m: &common::Media) -> PathBuf {
+    std::fs::create_dir_all(dir.join("media")).unwrap();
+    let clip = dir.join("media").join("clip.mov");
+    std::fs::copy(&m.prores, &clip).unwrap();
+    app.run(Command::NewProject { name: "Link".into(), width: 1920, height: 1080, rate: rate() }).unwrap();
+    app.run(Command::Import(vec![clip.clone()])).unwrap();
+    common::wait_probes(app);
+    let id = common::media_id(app, &clip);
+    app.run(Command::OpenSource(id)).unwrap();
+    app.run(Command::Place(PlaceMode::Overwrite)).unwrap();
+    clip
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_folder_and_dot_dot_past_a_missing_folder_cannot_reach_the_source() {
+    let dir = common::scratch("safety-link");
+    let m = common::media(&dir);
+    let Some((mut app, _rs)) = gpu_app(&dir) else { return };
+    let clip = cut_in_media(&mut app, &dir, &m);
+    let before = std::fs::read(&clip).unwrap();
+    let spelled = through_link(&dir, "clip.mov");
+    // Export, linked AAF, Save As: each aimed at the source through that path.
+    let r = export_to(&mut app, &dir, &spelled, true);
+    assert!(r.as_ref().is_err(), "export: {r:?}");
+    let r = turnover_to(&mut app, &dir, &spelled, true);
+    assert!(r.as_ref().is_err(), "linked AAF: {r:?}");
+    let r = app.run(Command::SaveAs(spelled.clone()));
+    app.wait_background(Duration::from_secs(30));
+    assert!(r.as_ref().is_err(), "Save As: {r:?}");
+    assert_eq!(std::fs::read(&clip).unwrap(), before, "the source footage was replaced");
+    // A consolidated turnover whose media folder is spelled that way (it is `<dir>/media`).
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = AafSettings::new("t", &out, rate());
+    s.path = out.join("t.aaf");
+    s.consolidate = true;
+    s.media_folder = "../link/../nonexist/..".into();
+    let r = app.run(Command::Turnover(Box::new(s)));
+    app.wait_background(Duration::from_secs(60));
+    assert!(r.as_ref().is_err_and(|e| e.contains("media folder") || e.contains("does not exist")), "{r:?}");
+    assert_eq!(std::fs::read(&clip).unwrap(), before);
+    assert!(!dir.join("nonexist").exists() && !dir.join("media").join("nonexist").exists(), "no folder was made");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_open_premiere_project_cannot_be_reached_through_a_linked_folder() {
+    let dir = common::scratch("safety-link-prproj");
+    std::fs::create_dir_all(dir.join("media")).unwrap();
+    let prproj = dir.join("media").join("cut.prproj");
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/13_track_mute.prproj"), &prproj)
+        .unwrap();
+    let before = std::fs::read(&prproj).unwrap();
+    let mut app = common::app(&dir);
+    app.run(Command::OpenForeign(prproj.clone(), 0)).unwrap();
+    app.wait_background(Duration::from_secs(60));
+    assert!(app.doc.foreign.is_some());
+    let spelled = through_link(&dir, "cut.prproj");
+    let r = app.run(Command::SaveAs(spelled.clone()));
+    app.wait_background(Duration::from_secs(30));
+    assert!(r.as_ref().is_err(), "Save As over the open Premiere project: {r:?}");
+    assert_eq!(std::fs::read(&prproj).unwrap(), before);
+    // Save back's checks: that spelling is refused even as the project's own file (".." after a
+    // missing folder is ambiguous); through the link alone it is the project itself, its own
+    // file for save back and refused for any other write.
+    let guard = app.guard();
+    assert!(guard.check(&spelled, Some(&prproj)).is_err(), "the ambiguous spelling is refused");
+    let linked = dir.join("link").join("..").join("cut.prproj");
+    assert_eq!(
+        guard.check(&linked, Some(&prproj)).unwrap(),
+        splice_app::guard::Dest::New(prproj.canonicalize().unwrap()),
+        "through the link it is the project itself"
+    );
+    assert!(guard.check(&linked, None).is_err(), "and refused for any other write");
+    let r = app.run(Command::SavePremiereNow);
+    app.wait_background(Duration::from_secs(60));
+    assert!(
+        r.is_ok() && app.status.as_ref().is_some_and(|s| !s.error),
+        "{:?}",
+        app.status.as_ref().map(|s| s.text.clone())
+    );
+    assert_eq!(std::fs::read(splice_app::interchange::premiere_backup(&prproj)).unwrap(), before);
+}
+
+#[test]
+fn a_replace_confirmed_for_one_file_does_not_replace_another() {
+    let dir = common::scratch("safety-consent");
+    let m = common::media(&dir);
+    let Some((mut app, _rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &m);
+    let (a, b) = (dir.join("aaaa.mov"), dir.join("bbbb.mov"));
+    std::fs::write(&a, b"a").unwrap();
+    std::fs::write(&b, b"b").unwrap();
+    // Consent given for aaaa.mov, then the destination changed to bbbb.mov.
+    let mut s = ExportSettings::new("x", &dir);
+    s.path = b.clone();
+    s.mixdown = Mixdown::None;
+    s.replace = Some(a.clone());
+    let r = app.run(Command::Export(Box::new(s)));
+    assert!(r.as_ref().is_err_and(|e| e.contains("already exists")), "{r:?}");
+    assert_eq!(std::fs::read(&b).unwrap(), b"b", "bbbb.mov was replaced on consent given for aaaa.mov");
+    let mut t = AafSettings::new("t", &dir, rate());
+    let (c, d) = (dir.join("cccc.aaf"), dir.join("dddd.aaf"));
+    std::fs::write(&c, b"c").unwrap();
+    std::fs::write(&d, b"d").unwrap();
+    t.path = d.clone();
+    t.replace = Some(c);
+    let r = app.run(Command::Turnover(Box::new(t)));
+    app.wait_background(Duration::from_secs(30));
+    assert!(r.as_ref().is_err_and(|e| e.contains("already exists")), "{r:?}");
+    assert_eq!(std::fs::read(&d).unwrap(), b"d");
+}
+
+#[test]
+fn the_export_dialogs_replace_button_confirms_only_the_file_it_asked_about() {
+    use egui::Role;
+    use egui_kittest::kittest::Queryable as _;
+    let dir = common::scratch("safety-dialog");
+    let m = common::media(&dir);
+    let mut app = common::app(&dir);
+    cut(&mut app, &m);
+    let (a, b) = (dir.join("aaaa.mov"), dir.join("bbbb.mov"));
+    std::fs::write(&a, b"a").unwrap();
+    std::fs::write(&b, b"b").unwrap();
+    // Going up from a folder that does not exist is refused, not resolved as text.
+    let r = app.run(Command::Turnover(Box::new({
+        let mut t = AafSettings::new("t", &dir, rate());
+        t.path = dir.join("nosuchdir").join("..").join("aaaa.mov");
+        t
+    })));
+    assert!(r.as_ref().is_err_and(|e| e.contains("does not exist")), "{r:?}");
+    let mut s = ExportSettings::new("x", &dir);
+    s.path = a.clone();
+    app.dialog = Some(splice_app::dialogs::Dialog::Export(Box::new(s), None));
+    let mut h = egui_kittest::Harness::builder()
+        .with_size([1400.0, 900.0])
+        .with_accessibility_check(false)
+        .build_ui_state(|ui, app: &mut SpliceApp| app.frame(ui), app);
+    for _ in 0..3 {
+        h.step();
+    }
+    h.get_by_role_and_label(Role::Button, "Export").click();
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.query_by_role_and_label(Role::Button, "Replace").is_some(), "asks about aaaa.mov");
+    // The destination is changed to bbbb.mov: the question about aaaa.mov no longer stands.
+    if let Some(splice_app::dialogs::Dialog::Export(s, _)) = h.state_mut().dialog.as_mut() {
+        s.path = b.clone();
+    }
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(h.query_by_role_and_label(Role::Button, "Replace").is_none(), "no Replace for a file it did not ask about");
+    assert_eq!(std::fs::read(&b).unwrap(), b"b");
+    assert_eq!(std::fs::read(&a).unwrap(), b"a");
 }

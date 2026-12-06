@@ -286,8 +286,10 @@ pub struct AafSettings {
     pub media_folder: String,
     /// Only `[start, end)` of the timeline.
     pub range: Option<(Time, Time)>,
-    /// The user confirmed replacing the existing AAF at `path`.
-    pub replace: bool,
+    /// The existing file the user confirmed replacing (it must be `path`'s file).
+    pub replace: Option<PathBuf>,
+    /// The existing file the dialog last asked about: its Replace button confirms that one.
+    pub asked: Option<PathBuf>,
 }
 
 impl AafSettings {
@@ -303,7 +305,8 @@ impl AafSettings {
             sample_rate: 48_000,
             media_folder: "Audio Files".into(),
             range: None,
-            replace: false,
+            replace: None,
+            asked: None,
         }
     }
 }
