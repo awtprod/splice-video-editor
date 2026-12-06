@@ -46,6 +46,8 @@ pub const MAX_CHANNELS: usize = 8;
 pub const METER_CHANNELS: usize = 16;
 /// Samples (all channels) converted per pass for devices that do not take `f32`.
 pub const CONVERT_SAMPLES: usize = 4096;
+/// Most device channels the engine drives (the conversion buffer holds 64 frames of them).
+pub const MAX_DEVICE_CHANNELS: usize = 64;
 /// A device that has not asked for audio for this long while playing is reported stalled.
 pub const STALL: Duration = Duration::from_millis(250);
 
@@ -124,6 +126,10 @@ pub struct Shared {
     seek_pos: AtomicU64,
     seek_gen: AtomicU64,
     underruns: AtomicU64,
+    /// Blocks of an old generation the callback dropped, and callbacks that hit the per-call
+    /// pop bound (a feeder refilling faster than a seek settles).
+    stale_dropped: AtomicU64,
+    pop_bound_hits: AtomicU64,
     /// Callbacks that ran (diagnostics), and when the last one started.
     callbacks: AtomicU64,
     last_callback: AtomicI64,
@@ -141,6 +147,8 @@ pub struct Shared {
     latency_ns: AtomicU64,
     /// 0 none, 1 device lost, 2 another stream error.
     device_error: AtomicU32,
+    /// The last complete clock snapshot a reader got (readers only; never the callback).
+    last_read: Mutex<Option<ClockPoint>>,
     epoch: Instant,
     rate: f64,
 }
@@ -153,6 +161,8 @@ impl Shared {
             seek_pos: AtomicU64::new(0f64.to_bits()),
             seek_gen: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
+            stale_dropped: AtomicU64::new(0),
+            pop_bound_hits: AtomicU64::new(0),
             callbacks: AtomicU64::new(0),
             last_callback: AtomicI64::new(0),
             clock_seq: AtomicU64::new(0),
@@ -165,6 +175,7 @@ impl Shared {
             rms: std::array::from_fn(|_| AtomicU32::new(0)),
             latency_ns: AtomicU64::new(0),
             device_error: AtomicU32::new(0),
+            last_read: Mutex::new(None),
             epoch: Instant::now(),
             rate: rate as f64,
         }
@@ -182,12 +193,11 @@ impl Shared {
     }
 
     /// The last publication. Readers are other threads; while the callback is writing they
-    /// retry a bounded number of times, then take what they read.
+    /// retry a bounded number of times, then take the last complete snapshot they had.
     fn read(&self) -> ClockPoint {
-        let mut c = ClockPoint::still(0.0, 0);
         for _ in 0..1000 {
             let s0 = self.clock_seq.load(Ordering::Acquire);
-            c = ClockPoint {
+            let c = ClockPoint {
                 pos: f64::from_bits(self.clock_pos.load(Ordering::Acquire)),
                 wall: self.clock_wall.load(Ordering::Acquire),
                 step: f64::from_bits(self.clock_step.load(Ordering::Acquire)),
@@ -195,11 +205,14 @@ impl Shared {
                 end: f64::from_bits(self.clock_end.load(Ordering::Acquire)),
             };
             if s0.is_multiple_of(2) && self.clock_seq.load(Ordering::Acquire) == s0 {
-                break;
+                if let Ok(mut last) = self.last_read.lock() {
+                    *last = Some(c);
+                }
+                return c;
             }
             std::hint::spin_loop();
         }
-        c
+        self.last_read.lock().ok().and_then(|l| *l).unwrap_or(ClockPoint::still(0.0, 0))
     }
 
     /// The position heard now.
@@ -278,6 +291,9 @@ pub struct Callback {
     clock_gen: u64,
     /// Conversion buffer for devices that do not take `f32`, allocated with the callback.
     scratch: Option<Box<[f32; CONVERT_SAMPLES]>>,
+    /// Most blocks one callback may pop: the ring's capacity and two more. Stale blocks past
+    /// that wait for the next callback, so a seek racing the feeder cannot stretch one call.
+    max_pops: usize,
 }
 
 impl Callback {
@@ -292,7 +308,12 @@ impl Callback {
     /// wait-free whatever the buffer's size or format.
     pub fn fill_as<T: DeviceSample>(&mut self, out: &mut [T], latency: Duration) {
         let dch = self.map.device_channels.max(1);
-        let chunk_frames = (CONVERT_SAMPLES / dch).max(1);
+        if dch > CONVERT_SAMPLES {
+            // Wider than a whole frame of the buffer (the engine refuses such devices at start).
+            out.fill(T::from_f32(0.0));
+            return;
+        }
+        let chunk_frames = CONVERT_SAMPLES / dch;
         let frame_ns = 1e9 / self.shared.rate;
         let Some(mut scratch) = self.scratch.take() else { return };
         for (k, chunk) in out.chunks_mut(chunk_frames * dch).enumerate() {
@@ -335,6 +356,7 @@ impl Callback {
             }
         }
         let mut first: Option<(f64, f64, u64)> = None;
+        let mut pops = 0usize;
         let mut heard_end = self.clock.end;
         let mut ended = false;
         let mut i = 0;
@@ -350,7 +372,9 @@ impl Callback {
             if !self.have || self.used >= self.current.frames || self.current.generation != accept {
                 // Next block of the accepted generation (stale ones are dropped).
                 let mut found = false;
-                while let Ok(b) = self.rx.pop() {
+                while pops < self.max_pops {
+                    let Ok(b) = self.rx.pop() else { break };
+                    pops += 1;
                     if b.generation == accept {
                         self.current = b;
                         self.used = 0;
@@ -358,6 +382,10 @@ impl Callback {
                         found = true;
                         break;
                     }
+                    shared.stale_dropped.fetch_add(1, Ordering::Relaxed);
+                }
+                if !found && pops >= self.max_pops {
+                    shared.pop_bound_hits.fetch_add(1, Ordering::Relaxed);
                 }
                 if !found {
                     self.have = false;
@@ -571,6 +599,10 @@ enum Command {
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
 pub struct Stats {
     pub underruns: u64,
+    /// Old-generation blocks the callback dropped after seeks.
+    pub stale_dropped: u64,
+    /// Callbacks that stopped popping at the per-call bound.
+    pub pop_bound_hits: u64,
     pub callbacks: u64,
     pub blocks_rendered: u64,
     /// Longest render of one block, microseconds.
@@ -625,8 +657,16 @@ impl Engine {
         if rate == 0 || device.channels() == 0 {
             return Err(Error::Device(format!("{} reports no channels or no rate", device.name())));
         }
+        if device.channels() > MAX_DEVICE_CHANNELS {
+            return Err(Error::Device(format!(
+                "{} has {} channels; Splice drives devices of up to {MAX_DEVICE_CHANNELS}",
+                device.name(),
+                device.channels()
+            )));
+        }
         let shared = Arc::new(Shared::new(rate));
-        let (prod, cons) = rtrb::RingBuffer::<Block>::new(options.ring_blocks.max(2));
+        let ring = options.ring_blocks.max(2);
+        let (prod, cons) = rtrb::RingBuffer::<Block>::new(ring);
         let device_channels = device.channels();
         let callback = Callback {
             rx: cons,
@@ -643,6 +683,7 @@ impl Engine {
             seek_seen: 0,
             clock_gen: u64::MAX,
             scratch: Some(Box::new([0.0; CONVERT_SAMPLES])),
+            max_pops: ring + 2,
         };
         let (tx, rx) = mpsc::channel();
         let stats = Arc::new(Mutex::new(Stats::default()));
@@ -747,6 +788,8 @@ impl Engine {
     pub fn stats(&self) -> Stats {
         let mut s = self.stats.lock().map(|s| *s).unwrap_or_default();
         s.underruns = self.shared.underruns.load(Ordering::Relaxed);
+        s.stale_dropped = self.shared.stale_dropped.load(Ordering::Relaxed);
+        s.pop_bound_hits = self.shared.pop_bound_hits.load(Ordering::Relaxed);
         s.callbacks = self.shared.callbacks.load(Ordering::Relaxed);
         s.output_latency_ms = self.shared.latency_ns.load(Ordering::Relaxed) as f64 / 1e6;
         s
@@ -1117,5 +1160,69 @@ impl Device for CpalDevice {
     }
     fn stop(&mut self) {
         self.stream = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn callback(ring: usize, device_channels: usize) -> (Callback, rtrb::Producer<Block>, Arc<Shared>) {
+        let shared = Arc::new(Shared::new(48000));
+        let (prod, cons) = rtrb::RingBuffer::<Block>::new(ring);
+        let cb = Callback {
+            rx: cons,
+            shared: shared.clone(),
+            map: DeviceMap { program: Layout::Stereo, device_channels },
+            program_channels: 2,
+            current: Block::default(),
+            used: 0,
+            have: false,
+            rms_state: [0.0; METER_CHANNELS],
+            rms_coeff: 0.001,
+            clock: ClockPoint::still(0.0, 0),
+            was_playing: false,
+            seek_seen: 0,
+            clock_gen: u64::MAX,
+            scratch: Some(Box::new([0.0; CONVERT_SAMPLES])),
+            max_pops: ring + 2,
+        };
+        (cb, prod, shared)
+    }
+
+    #[test]
+    fn one_callback_pops_a_bounded_number_of_stale_blocks_however_fast_they_come() {
+        // A feeder that keeps refilling the ring with blocks of an old generation (as after a
+        // seek it has not seen yet) while the callback runs.
+        let (mut cb, mut prod, shared) = callback(2, 2);
+        shared.accept.store(7, Ordering::Release);
+        shared.playing.store(true, Ordering::Release);
+        let stop = Arc::new(AtomicBool::new(false));
+        let s = stop.clone();
+        let pusher = std::thread::spawn(move || {
+            let stale = Block { generation: 6, frames: BLOCK_FRAMES, ..Block::default() };
+            while !s.load(Ordering::Acquire) {
+                let _ = prod.push(stale);
+            }
+        });
+        let mut out = vec![0f32; 512];
+        let mut most = 0;
+        for _ in 0..2000 {
+            let before = shared.stale_dropped.load(Ordering::Relaxed);
+            cb.fill(&mut out, Duration::ZERO);
+            most = most.max(shared.stale_dropped.load(Ordering::Relaxed) - before);
+        }
+        stop.store(true, Ordering::Release);
+        pusher.join().unwrap();
+        assert!(most <= 4, "one callback dropped {most} stale blocks (bound: ring 2 + 2)");
+        assert!(out.iter().all(|x| *x == 0.0), "stale audio is never played");
+    }
+
+    #[test]
+    fn a_frame_wider_than_the_conversion_buffer_is_silence_not_a_panic() {
+        let (mut cb, _prod, _shared) = callback(4, CONVERT_SAMPLES + 1);
+        let mut out = vec![1i16; CONVERT_SAMPLES + 1];
+        cb.fill_as(&mut out, Duration::ZERO);
+        assert!(out.iter().all(|x| *x == 0));
     }
 }

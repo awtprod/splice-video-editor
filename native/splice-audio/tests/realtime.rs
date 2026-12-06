@@ -245,3 +245,26 @@ fn a_feeder_failure_is_reported_not_swallowed() {
     assert!(e.contains("out of range"), "{e}");
     assert!(engine.clock_seconds().is_finite());
 }
+
+#[test]
+fn a_device_wider_than_the_engine_drives_is_refused_at_start() {
+    let mut device = NullDevice::new(RATE, 4097, 1);
+    device.format = NullFormat::I16;
+    let project = serde_json::json!({"name": "rt", "width": 32, "height": 18, "fps": 25, "media": [], "clips": []});
+    let options = splice_model::migrate::ImportOptions { validate: false, rate: None };
+    let project = splice_model::migrate::import_reference(&project, options).unwrap().project;
+    let plan = Arc::new(Plan::new(&project, &PlanOptions::default()).unwrap());
+    let err = Engine::start(plan, Arc::new(MemoryProvider::new()), Box::new(device), EngineOptions::default())
+        .err()
+        .expect("refused");
+    assert!(err.to_string().contains("4097 channels"), "{err}");
+    // The widest it drives plays, converted to 16 bits, without allocating.
+    let mut device = NullDevice::new(RATE, 64, 512);
+    device.format = NullFormat::I16;
+    let (engine, _) = start_on(Layout::Stereo, device);
+    engine.play();
+    wait(300);
+    assert!(engine.stats().callbacks > 5);
+    assert_eq!(DEVICE_ALLOCS.load(Ordering::Relaxed), 0);
+    assert!((engine.meters()[0].0 - 0.3536).abs() < 0.01);
+}
