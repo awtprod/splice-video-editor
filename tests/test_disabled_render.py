@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import premiere  # noqa: E402
-from render_movie import render_to_file  # noqa: E402
+from renderer_under_test import render_to_file  # noqa: E402
 
 FPS = 25
 

@@ -1,0 +1,27 @@
+[package]
+name = "splice-engine"
+description = "Splice's render engine: a splice-model sequence evaluated at a time and drawn through splice-render, for the monitor and the export."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# No licence field: Splice's licence has not been chosen yet.
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+splice-model.workspace = true
+splice-media.workspace = true
+splice-render.workspace = true
+wgpu.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+# Title glyphs from the bundled fonts (Apache-2.0).
+ab_glyph = "0.2"
+
+[dev-dependencies]
+splice-testmedia.workspace = true
+half.workspace = true
+
+[lints]
+workspace = true

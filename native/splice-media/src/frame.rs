@@ -654,6 +654,17 @@ impl VideoFrame {
     pub fn duration_time(&self) -> Rational {
         Rational::from_int(self.duration) * self.time_base
     }
+
+    /// [`VideoFrame::time`] (seconds from the first shown frame) as a project
+    /// [`crate::Time`], losslessly (see [`crate::time`]).
+    pub fn model_time(&self) -> std::result::Result<crate::Time, crate::InexactTime> {
+        self.time.to_time()
+    }
+
+    /// [`VideoFrame::duration_time`] as a project [`crate::Time`], losslessly.
+    pub fn model_duration(&self) -> std::result::Result<crate::Time, crate::InexactTime> {
+        self.duration_time().to_time()
+    }
 }
 
 /// Decoded audio as interleaved 32-bit float samples.

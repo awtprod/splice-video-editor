@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import effects_engine as E  # noqa: E402
 import render_movie  # noqa: E402
 import splice_platform  # noqa: E402
-from render_movie import render_to_file  # noqa: E402
+from renderer_under_test import render_to_file  # noqa: E402
 from test_effects_regressions import CODE_SIZE, Fixture, frame_codes, frame_times, long_source  # noqa: E402
 from test_effects import ffmpeg  # noqa: E402
 
