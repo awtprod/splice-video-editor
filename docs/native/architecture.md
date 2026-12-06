@@ -143,6 +143,26 @@ The reference's sound tests run against `splice-audio` through a renderer-under-
 
 Not ported yet: multicam sound, selecting or mixing several audio streams of one file (`splice-media` opens the default stream), waveform/timecode sync, AAC delivery (encoder slice), AAF consolidation (interchange).
 
+### Interchange: what `splice-interchange` does differently from the reference (2026-12-06)
+
+The reference's interchange suites run against `splice-interchange` through a switch (`SPLICE_INTERCHANGE_RENDERER`; see `native/splice-interchange/README.md`), and a differential fuzz (`tests/interchange_native_diff.py`) runs the same exports and the same damaged imports through both and requires the same files, projects and messages. Where the port differs, on purpose:
+
+| Case | Reference | splice-interchange | Why |
+|---|---|---|---|
+| A document that is not well-formed XML | expat's message, with line and column | the same first part ("The timeline file is not well-formed XML:"), then `quick-xml`'s wording, with a byte position | A different parser; the decision (refuse) and its first sentence are the same, and the differential check compares only that |
+| XML names | expat's (XML 1.0 fourth edition) | the same rule, approximated with Unicode letter and digit classes | Rejects what expat rejects in the fuzz corpus (a U+FFFD in a name) without carrying expat's tables |
+| A declared encoding other than UTF-8, US-ASCII and ISO-8859-1 | any single-byte Python codec (`cp437`, `koi8-r`, `mac-roman`, `iso-8859-15`, ...) | Latin-1 aliases, Windows-1252 and the escape codecs (read as Latin-1, as the reference does); other single-byte codecs refused with the reference's "declares a character encoding Splice cannot read" message; multi-byte and UTF-16 names refused with expat's messages | No codec tables; timeline files are UTF-8 in practice |
+| `encoding="idna"` | fails inside Python's codecs ("Unsupported error handling: replace") | refused as an unreadable encoding | The reference's message is an internal error |
+| JSON (OTIO) nested deeper than Python's C stack allows (about 40,000 levels in the fuzz) | `RecursionError`: "Stack overflow (used N kB) while decoding a JSON object" | parsed without recursion (an arena), then refused for the file's next fault or read; nesting is bounded only by the 30 MB limit, and nothing deeper than the reader needs is ever converted | The reference's limit is its interpreter's stack, not a rule |
+| A JSON string with a lone surrogate (`"\ud800"`) | kept | U+FFFD | Rust text cannot hold a lone surrogate; never seen in the fuzz |
+| Media of a camera RAW file with no metadata on record | probed with the RAW tooling (`raw_decode.probe_raw`) | probed through the `Prober` given (`ffprobe` in the command-line tool) | The RAW decoders are not part of this crate; RAW media normally carries its metadata on the item |
+| Proxy detection for `/media/...` folders | folder markers, then a content hash for unmarked folders from earlier versions | folder markers only (`.splice-derived`, `.splice-import`) | Unmarked folders predate the markers; the native app writes them |
+| `options.linkMedia` (the server's import) | links media found on this machine in place through `media_links` | not done here: imported media arrives offline with its recorded path; the application links it | The link registry is the application's, not the format library's |
+| Turnover package | deflated ZIP | stored (uncompressed) ZIP | No compression dependency; the same files |
+| `formats` with `aaf` | writes the AAF | refuses with a message naming `splice-aaf` | AAF is its own crate; refusing beats a turnover missing its AAF |
+| Frame counts past ±2^62 | Python integers, unbounded | saturate at ±2^62 | Only timelines over a billion years long differ |
+| A reader's own `ValueError` | `ValueError` | `InterchangeError` (a `ValueError` subclass in the test switch) | One error type; every test that expects a `ValueError` still gets one |
+
 ### Sanitizers on the pinned stable compiler
 
 CI's leak check uses `-Zsanitizer=address` on the pinned stable toolchain via `RUSTC_BOOTSTRAP=1` rather than a pinned nightly: the same compiler as the shipped build, no second toolchain to keep in step. If a future stable drops the flag, switch the one CI step to a nightly pinned by date.
