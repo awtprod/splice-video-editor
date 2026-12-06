@@ -91,6 +91,25 @@ Recorded so that a test that differs from the reference app is read as intended,
 
 The Windows and Linux builds use a checksum-pinned, signed release with autodetection disabled and file-only I/O. See the [build recipe and component policy](../../native/ffmpeg/README.md).
 
+### Sound: what `splice-audio` does differently from the reference (2026-12-06)
+
+The reference's sound tests run against `splice-audio` through a renderer-under-test switch (`SPLICE_AUDIO_RENDERER`; see `native/splice-audio/README.md`) and pass with their own tolerances. Where the native mixer still differs, on purpose:
+
+| Case | Reference | splice-audio | Why |
+|---|---|---|---|
+| Constant speed | FFmpeg `atempo` | The reference's own WSOLA (`effects_engine._stretch_along`, the ramp stretch), at a constant speed | One stretch for constant speeds and ramps; `atempo` is FFmpeg's LGPL code, not an algorithm the reference verified |
+| Sample-rate conversion of a source | FFmpeg's default resampler | `rubato` FFT resampler at the exact rational ratio, positions exact (`AudioReader`) | No FFmpeg filter graph; tone levels from 44.1 kHz sources pass the reference's tolerance |
+| True peak (measurement and limiter) | Measured with FFmpeg's resampler (64 taps) and `astats`; the limiter detects on the same | One detector for both: 4× polyphase, 32 Kaiser-windowed taps per phase, flat within 0.0005 dB to 18 kHz | The `ebur128` crate's 12-tap filter under-read a 12 kHz inter-sample peak by 0.08 dB and let it through the ceiling |
+| Loudness (integrated, range, momentary, short-term) | FFmpeg `ebur128` | The `ebur128` crate (libebur128) | Both implement BS.1770-4 / Tech 3342; agree within the tests' 0.06 LU / 0.11 LU |
+| Eased and bezier keyframes (clip volume, track automation with `interp`) | Linearized: knots every 10 ms | Evaluated exactly per sample (`splice_model::edit::curves`) | No chord error; the curve the picture side uses |
+| Track effects | EQ-only tracks: per clip; tracks with dynamics: on the track's sum, after its 5.1 route | Always on the track's sum, before the 5.1 route | EQ is linear (same result to rounding); a compressor on a centre/LFE-routed track detects the stereo sum instead of the routed one |
+| Range export | Track and master dynamics start at the range's first sample | The mix pre-rolls 2 s before the range | The range sounds like the same span of the full export |
+| Nested sequence | Rendered with its own limiter at −1 dBTP | Mixed live from its project, no limiter | Streaming source; the parent's limiter still applies |
+| Sound clips on picture track numbers (tests do this) | Played, keyed by the positive number | Moved to spare sound tracks (−501…) on import, with their mixer settings | `splice-model` refuses sound on picture tracks |
+| Mono programs and devices | None | Stereo folds to mono as `0.7071·(L + R)` | New; a centred mono source comes back at unity |
+
+Not ported yet: multicam sound, selecting or mixing several audio streams of one file (`splice-media` opens the default stream), waveform/timecode sync, AAC delivery (encoder slice), AAF consolidation (interchange).
+
 ### Sanitizers on the pinned stable compiler
 
 CI's leak check uses `-Zsanitizer=address` on the pinned stable toolchain via `RUSTC_BOOTSTRAP=1` rather than a pinned nightly: the same compiler as the shipped build, no second toolchain to keep in step. If a future stable drops the flag, switch the one CI step to a nightly pinned by date.
