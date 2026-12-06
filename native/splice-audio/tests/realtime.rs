@@ -117,6 +117,19 @@ fn plays_without_allocating_on_the_device_thread_or_underrunning() {
     // A centred mono tone at 0.5 is 0.354 a side; RMS of that sine 0.25.
     let (peak, rms) = meters[0];
     assert!((peak - 0.3536).abs() < 0.01 && (rms - 0.25).abs() < 0.01, "{meters:?}");
+    // The track meter (A1, key -1) carries the same level, from the blocks played (published
+    // by the callback, which still did not allocate).
+    let tracks = engine.track_meters();
+    assert_eq!(tracks.len(), 1, "{tracks:?}");
+    assert_eq!(tracks[0].0, -1);
+    assert!((tracks[0].1 - 0.3536).abs() < 0.01, "{tracks:?}");
+    // Read once: a pause leaves nothing new to show.
+    engine.pause();
+    wait(100);
+    let _ = engine.track_meters();
+    wait(100);
+    assert!(engine.track_meters()[0].1 == 0.0, "no blocks played while paused");
+    assert_eq!(DEVICE_ALLOCS.load(Ordering::Relaxed), 0, "the device callback allocated");
 }
 
 #[test]

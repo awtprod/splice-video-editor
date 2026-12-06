@@ -141,6 +141,11 @@ pub struct TimelineView {
     /// Media with no playable original (missing, or only a proxy), checked when the project
     /// changes rather than on every frame.
     pub offline: std::collections::HashSet<splice_model::MediaId>,
+    /// The file each media item plays from (checked when the project changes).
+    pub paths: std::collections::HashMap<splice_model::MediaId, std::path::PathBuf>,
+    /// What the render engine cannot draw as asked, per clip (features not rendered yet,
+    /// fallbacks), from its frame plan when the project changes.
+    pub notices: std::collections::HashMap<ClipId, Vec<String>>,
 }
 
 impl Default for TimelineView {
@@ -158,6 +163,8 @@ impl Default for TimelineView {
             drawn: 0,
             follow: true,
             offline: Default::default(),
+            paths: Default::default(),
+            notices: Default::default(),
         }
     }
 }
@@ -187,6 +194,12 @@ impl TimelineView {
             .filter(|m| crate::document::resolve_media(m, base).is_none_or(|f| f.proxy))
             .map(|m| m.id.clone())
             .collect();
+        self.paths = p
+            .media
+            .iter()
+            .filter_map(|m| crate::document::resolve_media(m, base).map(|f| (m.id.clone(), f.path)))
+            .collect();
+        self.notices = clip_notices(p);
         self.index_for = Some(p.clone());
     }
 
@@ -515,11 +528,34 @@ impl SpliceApp {
                     lp.rect_stroke(body, 2.0, Stroke::new(1.0, Color32::from_black_alpha(90)), StrokeKind::Inside);
                 }
                 if body.width() > 24.0 {
-                    if c.kind == ClipKind::Audio
-                        && let Some(peaks) =
-                            c.media_id.as_ref().and_then(|m| self.probed.get(m)).and_then(|i| i.peaks.clone())
+                    let source = clip_source(&project, c, &self.timeline.paths);
+                    if c.kind == ClipKind::Video
+                        && body.height() >= 24.0
+                        && let Some((path, shift)) = &source
                     {
-                        draw_waveform(&lp, body, c, &peaks, &self.timeline, o.x);
+                        draw_filmstrip(&lp, body, c, &project, path, *shift, &self.timeline, &mut self.strips, o.x);
+                    }
+                    if c.kind == ClipKind::Audio {
+                        let probed = c.media_id.as_ref().and_then(|m| self.probed.get(m)).and_then(|i| i.peaks.clone());
+                        let peaks = probed.or_else(|| source.as_ref().and_then(|(path, _)| self.strips.wave(path)));
+                        if let Some(peaks) = peaks {
+                            let shift = source.as_ref().map_or(Time::ZERO, |s| s.1);
+                            draw_waveform(&lp, body, c, &project, shift, &peaks, &self.timeline, o.x);
+                        }
+                    }
+                    if let Some(notes) = self.timeline.notices.get(&c.id) {
+                        let mark = Rect::from_min_size(pos2(body.max.x - 14.0, body.min.y + 2.0), vec2(12.0, 11.0));
+                        if mark.min.x > lanes_clip.min.x {
+                            lp.add(egui::Shape::convex_polygon(
+                                vec![pos2(mark.center().x, mark.min.y), mark.right_bottom(), mark.left_bottom()],
+                                theme::WARN,
+                                Stroke::NONE,
+                            ));
+                            lp.text(mark.center() + vec2(0.0, 1.5), Align2::CENTER_CENTER, "!", small.clone(), theme::BG);
+                            let text = notes.join("\n");
+                            ui.interact(mark, egui::Id::new(("clip-notice", c.id.as_str())), Sense::hover())
+                                .on_hover_text(text);
+                        }
                     }
                     let name = c
                         .title
@@ -1132,10 +1168,13 @@ fn shift_row(rows: &[TrackRef], r: usize, dr: i32, audio: bool) -> Option<usize>
     (lane.is_audio() == audio).then_some(nr as usize)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_waveform(
     p: &egui::Painter,
     body: Rect,
     c: &splice_model::schema::Clip,
+    project: &splice_model::ValidProject,
+    shift: Time,
     peaks: &[f32],
     view: &TimelineView,
     ox: f32,
@@ -1146,15 +1185,19 @@ fn draw_waveform(
     let x0 = clip_rect.min.x.max(p.clip_rect().min.x);
     let x1 = clip_rect.max.x.min(p.clip_rect().max.x);
     let per = crate::probe::PEAKS_PER_SECOND as f64;
-    let speed = c.speed();
     let mut x = x0;
     let mut shapes = Vec::new();
+    let px = 2.0;
     while x < x1 {
-        let t_seq = view.left + (x - ox - HEADER_W) as f64 / view.pps;
-        let local = t_seq - c.start.as_secs_f64();
-        let src = c.source_in.as_secs_f64() + local * speed;
-        let a = (src * per).max(0.0) as usize;
-        let b = ((src + speed / view.pps) * per).max(0.0) as usize;
+        // Source times of this column (speed, reverse and ramps through the model).
+        let at = |x: f32| {
+            let t_seq = view.left + (x - ox - HEADER_W) as f64 / view.pps;
+            let local = Time::from_secs_f64((t_seq - c.start.as_secs_f64()).max(0.0)).unwrap_or(Time::ZERO);
+            (splice_model::edit::ops::source_at(project, c, local) + shift).as_secs_f64()
+        };
+        let (sa, sb) = (at(x), at(x + px));
+        let a = (sa.min(sb) * per).max(0.0) as usize;
+        let b = (sa.max(sb) * per).max(0.0) as usize;
         let v = peaks
             .get(a..=b.min(peaks.len().saturating_sub(1)).max(a))
             .map_or(0.0, |s| s.iter().fold(0f32, |m, v| m.max(*v)));
@@ -1163,7 +1206,100 @@ fn draw_waveform(
             [pos2(x, mid - h), pos2(x, mid + h)],
             Stroke::new(1.0, Color32::from_white_alpha(110)),
         ));
-        x += 2.0;
+        x += px;
     }
     p.extend(shapes);
+}
+
+/// The file a clip plays and the shift from the clip's source times to that file's (a
+/// subclip's offset in its parent), or `None` for clips without a playable file.
+fn clip_source(
+    project: &splice_model::ValidProject,
+    c: &splice_model::schema::Clip,
+    paths: &std::collections::HashMap<splice_model::MediaId, std::path::PathBuf>,
+) -> Option<(std::path::PathBuf, Time)> {
+    let r = splice_model::edit::resolve(project, c);
+    let item = r.item?;
+    paths.get(&item.id).map(|p| (p.clone(), r.in_shift))
+}
+
+/// Thumbnails along a picture clip, one per slot of the track's height (16:9 slots), each the
+/// source picture at the slot's start on a grid of the slot's length (so scrolling reuses them).
+#[allow(clippy::too_many_arguments)]
+fn draw_filmstrip(
+    p: &egui::Painter,
+    body: Rect,
+    c: &splice_model::schema::Clip,
+    project: &splice_model::ValidProject,
+    path: &std::path::Path,
+    shift: Time,
+    view: &TimelineView,
+    strips: &mut crate::strips::Strips,
+    ox: f32,
+) {
+    let inner = body.shrink2(vec2(1.0, 1.0));
+    let h = inner.height() - 14.0;
+    if h < 12.0 {
+        return;
+    }
+    let slot = (h * 16.0 / 9.0).max(16.0);
+    let visible = inner.intersect(p.clip_rect());
+    if visible.width() <= 0.0 {
+        return;
+    }
+    // Slots are laid from the clip's start so they do not move as it scrolls.
+    let first = ((visible.min.x - inner.min.x) / slot).floor().max(0.0);
+    let step = Time::from_secs_f64((slot as f64 / view.pps * c.speed()).max(1e-3)).unwrap_or(Time::from_secs(1));
+    let mut x = inner.min.x + first * slot;
+    while x < visible.max.x {
+        let t_seq = view.left + (x - ox - HEADER_W) as f64 / view.pps;
+        let local = Time::from_secs_f64((t_seq - c.start.as_secs_f64()).max(0.0)).unwrap_or(Time::ZERO);
+        let src = splice_model::edit::ops::source_at(project, c, local) + shift;
+        let r = Rect::from_min_size(pos2(x, inner.min.y + 14.0), vec2(slot - 1.0, h));
+        if let Some(tex) = strips.thumb(path, src.max(Time::ZERO), step) {
+            let [tw, th] = tex.size();
+            let w = (h * tw as f32 / th.max(1) as f32).min(slot - 1.0);
+            let img = Rect::from_min_size(r.min, vec2(w, h));
+            p.with_clip_rect(inner.intersect(p.clip_rect())).image(
+                tex.id(),
+                img,
+                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                Color32::from_white_alpha(230),
+            );
+        } else {
+            p.rect_filled(r.intersect(inner), 1.0, Color32::from_black_alpha(40));
+        }
+        x += slot;
+    }
+}
+
+/// What the render engine's frame plan says it cannot draw as asked, per clip: each clip's
+/// first frame is planned (one plan covers every clip at that frame).
+pub fn clip_notices(p: &splice_model::ValidProject) -> std::collections::HashMap<ClipId, Vec<String>> {
+    let mut out: std::collections::HashMap<ClipId, Vec<String>> = Default::default();
+    let mut planned = std::collections::HashSet::new();
+    let rate = p.frame_rate;
+    for c in p.clips.iter().filter(|c| c.kind != ClipKind::Audio && c.is_enabled()) {
+        if planned.len() > 2000 {
+            break;
+        }
+        if out.contains_key(&c.id) {
+            continue;
+        }
+        let frame = rate.frame_ceil(c.start).max(0);
+        if !planned.insert(frame) {
+            continue;
+        }
+        let Ok(plan) = splice_engine::plan_frame(p, frame, splice_engine::Strictness::Monitor) else { continue };
+        for n in plan.notices {
+            if let Some(id) = n.clip.clone() {
+                let text = n.to_string();
+                let list = out.entry(id).or_default();
+                if !list.contains(&text) {
+                    list.push(text);
+                }
+            }
+        }
+    }
+    out
 }

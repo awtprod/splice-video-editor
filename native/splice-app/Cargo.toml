@@ -17,6 +17,11 @@ splice-model = { path = "../splice-model" }
 splice-media.workspace = true
 splice-render.workspace = true
 splice-player = { path = "../splice-player" }
+# The render graph (program monitor and export), the mixer and realtime sound, interchange.
+splice-engine = { path = "../splice-engine" }
+splice-audio = { path = "../splice-audio" }
+splice-aaf = { path = "../splice-aaf" }
+splice-nleprojects = { path = "../splice-nleprojects" }
 serde.workspace = true
 serde_json.workspace = true
 log.workspace = true

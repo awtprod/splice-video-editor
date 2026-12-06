@@ -43,6 +43,9 @@ pub struct ExportOptions {
     pub alpha: bool,
     /// Write the start timecode (a timecode track in MOV/MP4, MXF's material timecode).
     pub timecode: bool,
+    /// The file's colour encoding (matrix, range, primaries, transfer); `None`: BT.709 limited
+    /// range, the encoder's default.
+    pub color: Option<splice_media::encode::OutputColor>,
     /// Called after each frame with (frames done, frames in all); returning
     /// [`ExportControl::Stop`] cancels the export.
     pub progress: Option<Box<dyn FnMut(u64, u64) -> ExportControl>>,
@@ -72,6 +75,7 @@ impl ExportOptions {
             picture_only: false,
             alpha: false,
             timecode: true,
+            color: None,
             progress: None,
             cancel: None,
         }
@@ -310,6 +314,9 @@ pub fn export(
     settings.bitrate = options.bitrate;
     settings.quality = options.quality;
     settings.hw_device = options.hw_device.clone();
+    if let Some(color) = options.color {
+        settings.color = color;
+    }
     let timecode = if options.timecode { Some(start_timecode(seq, first)?) } else { None };
     settings.timecode = timecode.clone();
     if options.picture_only {

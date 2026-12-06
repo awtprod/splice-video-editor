@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use crate::Error;
 use crate::layout::{DeviceMap, Layout};
 use crate::mixer::{Mixer, MixerOptions};
-use crate::plan::Plan;
+use crate::plan::{Plan, TrackKey};
 use crate::source::SourceProvider;
 
 /// Frames per ring block.
@@ -44,6 +44,8 @@ pub const BLOCK_FRAMES: usize = 256;
 pub const MAX_CHANNELS: usize = 8;
 /// Most device channels the meters report.
 pub const METER_CHANNELS: usize = 16;
+/// Tracks metered (the first this many of the mixer's `Mixer::track_order`).
+pub const METER_TRACKS: usize = 32;
 /// Samples (all channels) converted per pass for devices that do not take `f32`.
 pub const CONVERT_SAMPLES: usize = 4096;
 /// Most device channels the engine drives (the conversion buffer holds 64 frames of them).
@@ -61,6 +63,9 @@ pub struct Block {
     frames: usize,
     /// Playback stops once this block has played (the end of a scrub grain).
     end: bool,
+    /// Each track's peak over the audio rendered for this block (in the mixer's track order),
+    /// published when the block is played so the meters show what is heard.
+    tracks: [f32; METER_TRACKS],
     data: [f32; BLOCK_FRAMES * MAX_CHANNELS],
 }
 
@@ -72,6 +77,7 @@ impl Default for Block {
             step: 1.0,
             frames: 0,
             end: false,
+            tracks: [0.0; METER_TRACKS],
             data: [0.0; BLOCK_FRAMES * MAX_CHANNELS],
         }
     }
@@ -143,6 +149,8 @@ pub struct Shared {
     /// Peak (f32 bits, ≥ 0) since the last read, and a 300 ms RMS, per device channel.
     peak: [AtomicU32; METER_CHANNELS],
     rms: [AtomicU32; METER_CHANNELS],
+    /// Peak (f32 bits) of each track since the last read, from the blocks played.
+    track_peak: [AtomicU32; METER_TRACKS],
     /// Output latency the device reports, nanoseconds.
     latency_ns: AtomicU64,
     /// 0 none, 1 device lost, 2 another stream error.
@@ -173,6 +181,7 @@ impl Shared {
             clock_end: AtomicU64::new(0f64.to_bits()),
             peak: std::array::from_fn(|_| AtomicU32::new(0)),
             rms: std::array::from_fn(|_| AtomicU32::new(0)),
+            track_peak: std::array::from_fn(|_| AtomicU32::new(0)),
             latency_ns: AtomicU64::new(0),
             device_error: AtomicU32::new(0),
             last_read: Mutex::new(None),
@@ -380,6 +389,11 @@ impl Callback {
                         self.used = 0;
                         self.have = true;
                         found = true;
+                        for (meter, peak) in shared.track_peak.iter().zip(b.tracks) {
+                            if peak > 0.0 {
+                                meter.fetch_max(peak.to_bits(), Ordering::Relaxed);
+                            }
+                        }
                         break;
                     }
                     shared.stale_dropped.fetch_add(1, Ordering::Relaxed);
@@ -624,6 +638,8 @@ pub struct Engine {
     rate: u32,
     layout: Layout,
     device_channels: usize,
+    /// The tracks [`Engine::track_meters`] reports, in the order the feeder sends them.
+    track_order: Mutex<Vec<TrackKey>>,
 }
 
 /// How the engine plays.
@@ -690,6 +706,7 @@ impl Engine {
         let error = Arc::new(Mutex::new(None));
         let opts = MixerOptions { rate, layout, preroll: rate as usize / 4, ..Default::default() };
         let mixer = Mixer::new(plan, provider.clone(), opts);
+        let track_order = Mutex::new(mixer.track_order());
         let feeder = {
             let shared = shared.clone();
             let stats = stats.clone();
@@ -700,7 +717,7 @@ impl Engine {
                 .map_err(Error::Io)?
         };
         device.start(callback)?;
-        Ok(Engine { shared, tx, feeder: Some(feeder), device, stats, error, rate, layout, device_channels })
+        Ok(Engine { shared, tx, feeder: Some(feeder), device, stats, error, rate, layout, device_channels, track_order })
     }
 
     pub fn rate(&self) -> u32 {
@@ -739,7 +756,24 @@ impl Engine {
     }
     /// Swaps in an edited plan at the current position.
     pub fn set_plan(&self, plan: Arc<Plan>) {
+        let mut order: Vec<TrackKey> = plan.tracks.keys().copied().collect();
+        order.sort_unstable();
+        if let Ok(mut o) = self.track_order.lock() {
+            *o = order;
+        }
         let _ = self.tx.send(Command::Plan(plan));
+    }
+
+    /// Each track's peak (linear) in what was heard since the last call, by track key; at most
+    /// [`METER_TRACKS`] tracks (the lowest keys). Just after a plan change the first blocks may
+    /// still be the old plan's.
+    pub fn track_meters(&self) -> Vec<(TrackKey, f32)> {
+        let order = self.track_order.lock().map(|o| o.clone()).unwrap_or_default();
+        order
+            .into_iter()
+            .zip(self.shared.track_peak.iter())
+            .map(|(k, m)| (k, f32::from_bits(m.swap(0, Ordering::Relaxed))))
+            .collect()
     }
 
     /// The timeline position being heard now, in output-rate samples (the picture follows it).
@@ -997,6 +1031,7 @@ fn feed(
             block.step = rate;
             pos += n as f64 * rate;
         }
+        mixer.take_track_peaks(&mut block.tracks);
         let us = t0.elapsed().as_micros() as u64;
         worst = worst.max(us);
         rendered += 1;

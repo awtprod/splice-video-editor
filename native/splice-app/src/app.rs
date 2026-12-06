@@ -19,7 +19,7 @@ use crate::monitor::{GpuContext, MonitorView, color_override};
 use crate::panels::{BinsView, InspectorState};
 use crate::prefs::Prefs;
 use crate::probe::{ProbeInfo, Prober};
-use crate::program::{AudioMonitor, Drawn, NullRenderer, PlayerAudio, ProgramRenderer, RenderRequest, TopmostRenderer};
+use crate::program::{AudioMonitor, Drawn, Meters, NullRenderer, ProgramRenderer, RenderRequest};
 use crate::source::SourceMonitor;
 use crate::timeline::TimelineView;
 
@@ -81,6 +81,57 @@ pub struct Transport {
     /// 0 paused; otherwise sequence seconds per second (±1, 2, 4, 8).
     pub rate: f64,
     anchor: Option<(Instant, Time)>,
+    /// The timeline frame shown last while playing.
+    last_frame: Option<i64>,
+    /// Pictures shown and timeline frames skipped at normal speed since playback started (the
+    /// interface could not draw every frame the clock passed).
+    pub shown: u64,
+    pub dropped: u64,
+}
+
+/// Meter levels as drawn: peaks held and falling back (about 20 dB per second).
+#[derive(Clone, Debug, Default)]
+pub struct Levels {
+    /// Per device channel, linear.
+    pub master: Vec<f32>,
+    /// Per track key (`-1` is A1), linear.
+    pub tracks: HashMap<i32, f32>,
+    last: Option<Instant>,
+}
+
+impl Levels {
+    /// Takes in new peaks; returns whether anything is still showing (to draw again).
+    pub fn update(&mut self, m: Option<Meters>) -> bool {
+        let now = Instant::now();
+        let dt = self.last.replace(now).map_or(0.0, |t| (now - t).as_secs_f32());
+        let fall = 10f32.powf(-dt);
+        for v in self.master.iter_mut() {
+            *v *= fall;
+        }
+        for v in self.tracks.values_mut() {
+            *v *= fall;
+        }
+        if let Some(m) = m {
+            if self.master.len() != m.master.len() {
+                self.master.resize(m.master.len(), 0.0);
+            }
+            for (v, (peak, _)) in self.master.iter_mut().zip(m.master) {
+                *v = v.max(peak);
+            }
+            for (k, peak) in m.tracks {
+                let v = self.tracks.entry(k).or_insert(0.0);
+                *v = v.max(peak);
+            }
+        }
+        let live = |v: &f32| *v > 0.001;
+        if !(self.master.iter().any(live) || self.tracks.values().any(live)) {
+            self.master.iter_mut().for_each(|v| *v = 0.0);
+            self.tracks.clear();
+            self.last = None;
+            return false;
+        }
+        true
+    }
 }
 
 /// The program monitor.
@@ -126,6 +177,19 @@ pub struct SpliceApp {
     pub last_grab: Option<ClipId>,
     pub transport: Transport,
     pub program: ProgramMonitor,
+    /// Meter levels as drawn (program sound).
+    pub levels: Levels,
+    /// Thumbnails and waveforms for the timeline.
+    pub strips: crate::strips::Strips,
+    /// A track fader or pan being dragged: the project with it applied, which the sound plays
+    /// until the drag ends and the change is made (one undo step).
+    pub mix_preview: Option<(u16, splice_model::edit::project_ops::MixPatch, splice_model::ValidProject)>,
+    /// The playhead time the sound last heard while paused (a change scrubs).
+    scrubbed: Option<Time>,
+    /// The export running in the background, if any.
+    pub export: Option<crate::export::ExportJob>,
+    /// A turnover or project conversion running in the background, if any.
+    pub interchange: Option<crate::interchange::Job>,
     pub source: SourceMonitor,
     pub bins: BinsView,
     pub inspector: InspectorState,
@@ -180,6 +244,9 @@ pub struct Startup {
     pub config_dir: Option<PathBuf>,
     /// Do not look for autosaves to recover.
     pub no_recovery: bool,
+    /// Opens the sound output (default: the device in the preferences through `cpal`; tests
+    /// use a paced null device).
+    pub audio: Option<crate::sound::DeviceOpener>,
 }
 
 impl SpliceApp {
@@ -198,8 +265,17 @@ impl SpliceApp {
             .and_then(|t| ron::from_str::<DockState<Tab>>(&t).ok())
             .filter(|d| Tab::ALL.iter().all(|t| d.find_tab(t).is_some()))
             .unwrap_or_else(default_layout);
-        let renderer: Box<dyn ProgramRenderer> =
-            if gpu.is_some() { Box::new(TopmostRenderer::new(prefs.cache_mib / 2)) } else { Box::new(NullRenderer) };
+        let renderer: Box<dyn ProgramRenderer> = if gpu.is_some() {
+            Box::new(crate::engine::EngineRenderer::new(prefs.cache_mib / 2))
+        } else {
+            Box::new(NullRenderer)
+        };
+        let opener = startup.audio.unwrap_or_else(|| match std::env::var("SPLICE_AUDIO_DEVICE").as_deref() {
+            Ok("null") => crate::sound::null_opener(48_000, 2),
+            _ => crate::sound::cpal_opener(),
+        });
+        let mut audio = crate::sound::MixAudio::new(std::sync::Arc::new(std::sync::RwLock::new(None)), opener);
+        audio.set_device(prefs.audio_device.clone());
         let mut source = SourceMonitor::new(prefs.cache_mib);
         source.audio_enabled = prefs.audio;
         let mut app = SpliceApp {
@@ -220,10 +296,16 @@ impl SpliceApp {
             program: ProgramMonitor {
                 view: MonitorView::default(),
                 renderer,
-                audio: Box::new(PlayerAudio::default()),
+                audio: Box::new(audio),
                 last: Drawn::Black,
                 rendered: None,
             },
+            levels: Levels::default(),
+            strips: crate::strips::Strips::default(),
+            mix_preview: None,
+            scrubbed: None,
+            export: None,
+            interchange: None,
             source,
             bins: BinsView::default(),
             inspector: InspectorState::default(),
@@ -335,6 +417,7 @@ impl SpliceApp {
     /// A media file changed: forget decoders opened from it.
     pub fn forget_media(&mut self, path: &Path) {
         self.program.renderer.forget(path);
+        self.strips.forget(path);
         self.program.rendered = None;
     }
 
@@ -563,6 +646,11 @@ impl SpliceApp {
         if rate > 0.0 && self.doc.editor.time >= end {
             self.doc.editor.time = Time::ZERO;
         }
+        if self.transport.rate == 0.0 {
+            self.transport.shown = 0;
+            self.transport.dropped = 0;
+            self.transport.last_frame = None;
+        }
         self.transport.rate = rate;
         self.transport.anchor = Some((Instant::now(), self.doc.editor.time));
         self.focus = Focus::Program;
@@ -599,9 +687,35 @@ impl SpliceApp {
         if self.timeline.follow {
             self.timeline.reveal(t);
         }
+        let frame = p.frame_rate.frame_floor(t);
+        if let Some(last) = self.transport.last_frame.replace(frame)
+            && last != frame
+        {
+            self.transport.shown += 1;
+            if self.transport.rate.abs() == 1.0 {
+                self.transport.dropped += (frame - last).unsigned_abs().saturating_sub(1);
+            }
+        }
         let base = self.doc.base_dir().map(Path::to_path_buf);
-        let req = RenderRequest { project: &p, time: t, playing: Some(self.transport.rate), base: base.as_deref() };
+        let sound = self.mix_preview.as_ref().map(|(_, _, q)| q.clone()).unwrap_or_else(|| p.clone());
+        let req = RenderRequest { project: &sound, time: t, playing: Some(self.transport.rate), base: base.as_deref() };
         self.program.audio.play(&req);
+        self.scrubbed = Some(t);
+    }
+
+    /// A playhead moved while paused plays a short grain of the sound there (scrubbing).
+    fn scrub_sound(&mut self) {
+        if self.transport.rate != 0.0 {
+            return;
+        }
+        let t = self.doc.editor.time;
+        if self.scrubbed.replace(t).is_none_or(|before| before == t) {
+            return;
+        }
+        let p = self.doc.project().clone();
+        let base = self.doc.base_dir().map(Path::to_path_buf);
+        let req = RenderRequest { project: &p, time: t, playing: None, base: base.as_deref() };
+        self.program.audio.seek(&req);
     }
 
     /// Draws the program picture if the time, project or size changed.
@@ -692,10 +806,15 @@ impl SpliceApp {
         self.take_probes(Some(&ctx));
         self.take_background();
         self.take_writes();
+        self.strips.take(&ctx);
+        self.take_export();
+        self.take_interchange();
         self.handle_keys(&ctx);
         self.run_pending();
         self.frame_sync();
         self.tick_transport();
+        self.scrub_sound();
+        let metering = self.levels.update(self.program.audio.meters());
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
@@ -713,7 +832,8 @@ impl SpliceApp {
         self.run_pending();
 
         // Monitors: decode and draw after the panels have sized them.
-        let mut busy = self.transport.rate != 0.0;
+        let mut busy = self.transport.rate != 0.0 || metering;
+        busy |= self.export.is_some() || self.interchange.is_some();
         busy |= self.update_program();
         busy |= self.source.update(self.gpu.as_ref());
         busy |= self.prober.pending() > 0 || self.background.pending > 0 || self.writer.pending > 0;
@@ -828,6 +948,29 @@ impl SpliceApp {
                 }
                 if ui.button("Relink offline media from a folder…").clicked() {
                     self.open_folder_dialog(crate::dialogs::Purpose::RelinkFolder);
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Open Premiere project…").clicked() {
+                    self.request_foreign_open(crate::dialogs::Purpose::OpenPremiere);
+                    ui.close();
+                }
+                if ui.button("Open Resolve project or library…").clicked() {
+                    self.request_foreign_open(crate::dialogs::Purpose::OpenResolve);
+                    ui.close();
+                }
+                let premiere = self.doc.premiere_original().is_some();
+                if ui.add_enabled(premiere, egui::Button::new("Save back to Premiere")).clicked() {
+                    self.pending.push(Command::SavePremiere);
+                    ui.close();
+                }
+                ui.separator();
+                if ui.add_enabled(self.export.is_none(), egui::Button::new("Export…")).clicked() {
+                    self.open_export_dialog();
+                    ui.close();
+                }
+                if ui.add_enabled(self.interchange.is_none(), egui::Button::new("AAF turnover for sound…")).clicked() {
+                    self.open_aaf_dialog();
                     ui.close();
                 }
                 ui.separator();

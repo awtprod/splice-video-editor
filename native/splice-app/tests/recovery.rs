@@ -50,7 +50,7 @@ fn a_clean_quit_keeps_another_runs_recovery() {
     let p = dir.join("p.splice");
     let rec = crashed_session(&dir, &p);
     let mut app = SpliceApp::new(
-        Startup { project: Some(p.clone()), config_dir: Some(dir.join("config")), no_recovery: false },
+        Startup { project: Some(p.clone()), config_dir: Some(dir.join("config")), no_recovery: false, ..Default::default() },
         None,
     );
     assert_eq!(app.recoveries.len(), 1, "offered");
@@ -107,12 +107,12 @@ fn decide_later_offers_it_again_and_the_menu_reaches_it() {
     let p = dir.join("p.splice");
     let rec = crashed_session(&dir, &p);
     let mut app =
-        SpliceApp::new(Startup { project: None, config_dir: Some(dir.join("config")), no_recovery: false }, None);
+        SpliceApp::new(Startup { project: None, config_dir: Some(dir.join("config")), no_recovery: false, ..Default::default() }, None);
     assert_eq!(app.recoveries.len(), 1);
     app.dialog = None; // Decide later
     app.on_exit();
     let mut again =
-        SpliceApp::new(Startup { project: None, config_dir: Some(dir.join("config")), no_recovery: false }, None);
+        SpliceApp::new(Startup { project: None, config_dir: Some(dir.join("config")), no_recovery: false, ..Default::default() }, None);
     assert_eq!(again.recoveries.len(), 1, "offered again at the next start");
     again.dialog = None;
     again.recoveries.clear();
@@ -128,7 +128,7 @@ fn recover_then_save_removes_it_and_discard_removes_it() {
     let p = dir.join("p.splice");
     let rec = crashed_session(&dir, &p);
     let mut app =
-        SpliceApp::new(Startup { project: None, config_dir: Some(dir.join("config")), no_recovery: false }, None);
+        SpliceApp::new(Startup { project: None, config_dir: Some(dir.join("config")), no_recovery: false, ..Default::default() }, None);
     app.run(Command::Recover(0)).unwrap();
     assert_eq!(splice_model::edit::project_ops::track_count(app.doc.project(), TrackKind::Video), 6);
     // Its own autosave does not write over the crashed run's file.
@@ -146,7 +146,7 @@ fn recover_then_save_removes_it_and_discard_removes_it() {
     let p2 = dir2.join("p.splice");
     let rec2 = crashed_session(&dir2, &p2);
     let mut app2 =
-        SpliceApp::new(Startup { project: None, config_dir: Some(dir2.join("config")), no_recovery: false }, None);
+        SpliceApp::new(Startup { project: None, config_dir: Some(dir2.join("config")), no_recovery: false, ..Default::default() }, None);
     app2.run(Command::DiscardRecoveries).unwrap();
     assert!(!rec2.exists(), "Discard removes it");
 }
