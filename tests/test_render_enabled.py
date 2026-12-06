@@ -17,6 +17,7 @@ from unittest import mock
 
 from premiere import MEDIA_ROOT
 import render_movie
+import renderer_under_test
 from renderer_under_test import render_to_file
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_render_audio_mix import AMPLITUDE, left_channel, tone_level  # noqa: E402
@@ -142,7 +143,10 @@ class DisabledClips(EnabledCase):
         real = render_movie._render_prepared
         with mock.patch.object(render_movie, '_render_prepared', lambda *a, **k: calls.append(a) or real(*a, **k)):
             render_to_file(project, movie, options={'codec': 'prores', 'limiter': False})
-        self.assertEqual(len(calls), 1)
+        if not renderer_under_test.NATIVE:
+            # The reference's internals: one render, no intermediate for the disabled nest (the
+            # native engine has no intermediates; a disabled clip is never planned).
+            self.assertEqual(len(calls), 1)
         self.assertTrue(all(mean_rgb(frame)[2] > 200 for frame in frames_rgb(movie)))
 
 

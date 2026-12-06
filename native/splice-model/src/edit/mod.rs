@@ -12,6 +12,7 @@
 
 pub mod checks;
 pub mod curves;
+pub mod multicam;
 pub mod ops;
 pub mod session;
 

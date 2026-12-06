@@ -26,7 +26,7 @@ export options: `codec` (`wav`, `stems`, `loudness`), `limiter`, `limiterCeiling
 
 | Module | Does |
 |---|---|
-| `plan` | The sequence as events, one per audible clip (`render_movie._audio_events`): placement, static level, envelope (clip volume keyframes, track volume automation, fades, retimed fades, crossfade and dip legs, picture dips), pan (static or automated), channel map, mono tracks, speed, clip effects, nested output stages. Track plans (fader, pan, automation, mute, solo, effects, 5.1 route, stem). Split pieces of a speed-changed clip join into one event, so a stretch never restarts at a cut. |
+| `plan` | The sequence as events, one per audible clip (`render_movie._audio_events`), after multicam clips become the clips of the angles they hear and subclips clips of their root media (`splice_model::editorial`, shared with the picture; the reference's `_expand_editorial_clips`): placement, static level, envelope (clip volume keyframes, track volume automation, fades, retimed fades, crossfade and dip legs, picture dips), pan (static or automated), channel map, mono tracks, speed, clip effects, nested output stages. Track plans (fader, pan, automation, mute, solo, effects, 5.1 route, stem). Split pieces of a speed-changed clip join into one event, so a stretch never restarts at a cut. |
 | `mixer` | Pulls output samples for any range, block by block: events → track buses (track effects on each track's sum) → master (EQ, compressor) → output layout. Sequential reads continue every state; any other position resets and pre-rolls. |
 | `dsp` | `biquad` (RBJ cookbook, direct form I in `f64`), `dynamics` (feed-forward compressor and gate after Giannoulis, Massberg and Reiss 2012, linked peak detection), `denoise` (three complementary bands), `fx` (validation with the reference's bounds and messages; chain order de-noise, gate, EQ, compressor), `stretch` (the reference's WSOLA with transient heads, and its windowed-sinc varispeed, as streams), `truepeak` (4× oversampled peak). |
 | `loudness` | BS.1770-4 / EBU R128 measurement (integrated, range, momentary and short-term maxima, true peak), normalization to a target (linear, or linear then limiting), and the reference's true-peak limiter (0.25 ms windows, held, lookahead, 1.5 ms attack, 60 ms release; bit-exact where it does not act; verified and retried). |
@@ -169,6 +169,11 @@ SPLICE_AUDIO_RENDERER=native/target/release/splice-audio python3 -m unittest tes
   the reference's Python and JavaScript (the EQ coefficient test compares all three). Picture
   containers (`h264`, `prores`): the native WAV is muxed by FFmpeg with the reference's audio
   encoders, so those subtests check the native mix through the same encoders.
+- **Nested sequences, multicam clips and subclips** (picture and sound together): 13 reference
+  tests run with the picture from `splice` and the sound from this crate
+  (`SPLICE_NATIVE_SOUND=1`, `tests/renderer_under_test.py`; the `sound:` entries of
+  `native/ci/conformance-picture.txt`, in CI on Linux and Windows). See the architecture
+  document's "Phase 3b".
 - **Not on the switch**: `test_audio_sync` (waveform sync is not ported), `test_audio_turnover`
   (interchange report text), the AAF tests (`aaf.consolidated` is interchange, phase 6:
   extraction of source channels to BWF is not a mix).
@@ -224,7 +229,7 @@ SPLICE_AUDIO_RENDERER=native/target/release/splice-audio python3 -m unittest tes
 - **Multi-stream sources**: `splice-media` opens a file's default audio stream only, so
   `audioStream` selection and the reference's mixing of several streams are not done (a warning is
   logged).
-- **Multicam** sound is not mixed (reported in the plan's notes). Nested sequences mix without
+- Nested sequences mix without
   the child limiter the reference applies.
 - **Speaker layouts** beyond front, centre, LFE, back, side, back-centre and left/right of centre
   are refused rather than folded.
