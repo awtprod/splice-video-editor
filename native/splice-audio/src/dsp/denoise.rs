@@ -1,7 +1,8 @@
 //! De-noise (`audio_dsp.noise_filter`, `audio-dsp.js` `NoiseReducer`): three complementary
 //! bands (one-pole low-passes at 350 Hz and 3.5 kHz) that sum to the dry signal; each band's
 //! power is tracked (8 ms) and the band is attenuated by the share of it a stationary noise floor
-//! explains, never below `-amount` dB. Per channel, in `f64` (FFmpeg's `aeval` runs in double).
+//! explains, never below `-amount` dB. Per channel, in `f64`. The design is the reference's own
+//! (it writes it as an expression for FFmpeg's `aeval` evaluator); no FFmpeg code is involved.
 
 /// De-noise settings in user units.
 #[derive(Debug, Clone, Copy, PartialEq)]

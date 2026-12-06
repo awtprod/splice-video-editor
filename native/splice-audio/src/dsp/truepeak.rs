@@ -4,10 +4,11 @@
 //!
 //! The interpolator is a polyphase windowed sinc, 32 input taps per phase (Kaiser, β = 8.6,
 //! cutoff 0.98 of Nyquist, each phase normalized to unity gain), flat to well above 20 kHz at
-//! 48 kHz. (BS.1770's 12-tap-per-phase example filter, which the `ebur128` crate implements,
-//! droops near Nyquist and under-reads inter-sample peaks of high tones by about 0.1 dB; the
-//! reference measures with FFmpeg's resampler at 64 taps.) The true peak also includes the
-//! samples themselves.
+//! 48 kHz. (The `ebur128` crate's shorter interpolator reads a steady 12 kHz tone 45° off the
+//! samples about 0.03 dB low, and a limiter detecting with it let that tone through a −1 dBTP
+//! ceiling, measured at −0.92 dBTP by an independent resampler; the reference detects with a
+//! 64-tap resampler.) The true peak also includes the samples themselves. A signal's end counts
+//! as silence after it ([`TruePeak::flush`]), so a peak on the last sample is seen.
 
 const HALF: usize = 16;
 const TAPS: usize = 2 * HALF;

@@ -9,8 +9,9 @@
 //!   channel mapping, speed, clip effects; track and master settings; mute and solo.
 //! - [`mixer`]: pulls the mix for any range of output samples, at any rate and in any
 //!   [`layout::Layout`], block by block, from [`source::SourceProvider`]s.
-//! - [`dsp`]: EQ (RBJ biquads), compressor and gate (FFmpeg `acompressor`/`agate`
-//!   algorithms), de-noise, and the reference's time-stretch (WSOLA) and varispeed.
+//! - [`dsp`]: EQ (RBJ cookbook biquads), compressor and gate (feed-forward, after Giannoulis,
+//!   Massberg and Reiss 2012), de-noise, and the reference's time-stretch (WSOLA) and
+//!   varispeed. Each module states where its maths comes from.
 //! - [`loudness`]: BS.1770 / EBU R128 measurement, normalization and the true-peak limiter.
 //! - [`render`]: offline render of a program, stems and track isolations to WAV, and the pull
 //!   API an encoder reads ([`render::PcmSource`]).
