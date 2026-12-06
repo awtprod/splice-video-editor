@@ -173,8 +173,8 @@ The reference's Premiere and Resolve tests run against `splice-nleprojects` thro
 in the snapshot copy, the standard-library zstd backend, and 13 save tests that inject a fault or
 a race by patching the reference writer's own functions (`Writer.apply`, `_transitions`,
 `first_overlap`, `items.media_view`, `place.move_no_replace`, `shutil.copyfile`), which a
-subprocess cannot see; the binary's lock, no-replace rename and stale clean-up have native tests,
-and every save runs its self-checks. None fail. The other 75 (90 do not reach the binary, 15 of
+subprocess cannot see; each has a native counterpart that injects the same fault at the same
+production step (`tests/resolve_save.rs`, mapping in its header). None fail. The other 75 (90 do not reach the binary, 15 of
 them the skips) test the reference's Python internals directly (its blob codecs, snapshot reaping, media probing, server routes, path
 mapping, staging clean-up, item and media rules) and do not reach the binary; their passing is
 not evidence for the native code. `tests/nle_premiere_parity.py`: every opening of the 22 Adobe
@@ -205,7 +205,10 @@ library open meanwhile; nothing it holds is touched.
 | Premiere bins that form a cycle | Recursion error | Refused: "Premiere bins form a cycle" | |
 | Resolve media linking (`link_media`) | A Python callback probing files | The binary reports the paths and takes the callback's results | Probing is `splice-media`'s; the format logic stays here |
 | Resolve save callbacks (`originals`, `resolve_media`, `remember`) | Python callbacks | Their answers are passed in the request (the kept original's path, each media URL's local file); remembering the library is the caller's | The server keeps the originals and the media folders |
-| Local time of a new media file's modification (Resolve's `Clip` field 3) | `time.localtime` | The system's zone data (`TZ`, `/etc/localtime`, its POSIX rule past the last transition); none on Windows, where new files are reported as not measured | No libc time zone in safe Rust |
+| Local time of a new media file's modification (Resolve's `Clip` field 3) | `time.localtime` | The system's zone data (`TZ`, `/etc/localtime`, its POSIX rule past the last transition); on Windows `SystemTimeToTzSpecificLocalTimeEx` with the dynamic zone | No libc time zone in safe Rust |
+| A new clip whose file cannot be measured (unknown time zone, no `ffprobe`, unlinked) | Reported, and the project is saved without it | A confirmed save is refused naming the clips; a check reports them | A placed project never lacks a clip the request holds |
+| A `.drp` seed when the caller says nothing about a converter | Refused (no converter) | Refused unless `drpSeed` is JSON `true` | |
+| The final move where `RENAME_NOREPLACE` is not available | A rename right after a fresh check | The name is claimed with an exclusive `mkdir` first | An empty folder appearing in between is never replaced |
 | Name folding for "a project of this name exists" | `casefold` after NFD | Unicode lower case (`ς` as `σ`) after NFD | Folds the same names for every case the tests and Windows' rules exercise |
 
 `test_original_stays_out_of_the_model` is timing-dependent in both: the fixture builds the `.drp`

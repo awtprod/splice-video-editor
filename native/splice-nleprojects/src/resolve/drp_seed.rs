@@ -401,7 +401,7 @@ fn write(conv: &mut Conversion, schema: &Schema, target: &Path) -> SResult<()> {
         conn.execute_batch("BEGIN")?;
         for (kind, _name, sql) in statements {
             if kind == "table" {
-                conn.execute_batch(sql)?;
+                conn.execute(sql, [])?;
             }
         }
         for (table, list) in carried {
@@ -439,7 +439,7 @@ fn write(conv: &mut Conversion, schema: &Schema, target: &Path) -> SResult<()> {
         }
         for (kind, _name, sql) in statements {
             if kind == "index" || kind == "trigger" {
-                conn.execute_batch(sql)?;
+                conn.execute(sql, [])?;
             }
         }
         conn.execute_batch("COMMIT")?;

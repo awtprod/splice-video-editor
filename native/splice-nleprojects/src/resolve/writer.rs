@@ -837,6 +837,8 @@ pub struct TransitionOut {
     pub seed: bool,
     /// `PrettyType`.
     pub pretty: Option<String>,
+    /// `video` or `audio`.
+    pub kind: &'static str,
 }
 
 /// What a written item should read back as.
@@ -870,6 +872,48 @@ pub struct Expected {
     pub name: String,
 }
 
+/// A step of a save where a test may inject a fault ([`Hooks::at`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Before the seed is copied into the staging folder (the copy's target).
+    CopySeed,
+    /// Before the writer applies its changes (the written copy, its connection).
+    Apply,
+    /// Right after the writer's transaction, before the self-checks.
+    AfterApply,
+    /// Right before the move into the library (the folder being moved).
+    Rename,
+}
+
+/// The save's step hook.
+pub type AtHook<'h> = &'h (dyn Fn(Step, &Path, Option<&Connection>) -> SResult<()> + Sync);
+/// Changes the transitions a timeline writes (and the rows to insert): rate, a fresh id.
+pub type TransitionsHook<'h> = &'h (dyn Fn(&mut Vec<TransitionOut>, &mut Vec<(String, Row)>, Frac, String) + Sync);
+/// Replaces the overlap check of new crossfades: the call number, the spans, the kept spans.
+pub type OverlapHook<'h> =
+    &'h (dyn Fn(usize, &[(String, (f64, f64))], &HashMap<String, Vec<(f64, f64, String)>>) -> Option<usize> + Sync);
+
+/// Replaces measuring a new file (`Some` result): the local file, the path Resolve sees.
+pub type MeasureHook<'h> = &'h (dyn Fn(&Path, &str) -> Option<mediapool::MResult<Facts>> + Sync);
+
+/// Fault injection for tests, at the production steps (the reference's tests patch its functions
+/// at the same places). Production callers pass `Hooks::default()`.
+#[derive(Default, Clone, Copy)]
+pub struct Hooks<'h> {
+    /// Called at each [`Step`]; an error stops the save there.
+    pub at: Option<AtHook<'h>>,
+    /// Adds differences to the read-back comparison.
+    pub read_back: Option<&'h (dyn Fn(&mut Vec<String>) + Sync)>,
+    /// Changes a timeline's transitions after the writer planned them.
+    pub transitions: Option<TransitionsHook<'h>>,
+    /// Replaces [`first_overlap`].
+    pub first_overlap: Option<OverlapHook<'h>>,
+    /// Changes what an item takes from its media clip.
+    pub media_view: Option<&'h (dyn Fn(&mut MediaView) + Sync)>,
+    /// Replaces measuring a new file (`Some` result).
+    pub measure: Option<MeasureHook<'h>>,
+}
+
 /// Facts of the files a save needs, measured once each (`save.Measurer`).
 pub trait FactsFor {
     /// `(facts or None, the local file or why it could not be measured)`.
@@ -886,6 +930,9 @@ pub struct Writer<'w, 's> {
     /// The report.
     pub report: &'w mut Report,
     facts_for: &'w mut dyn FactsFor,
+    hooks: Hooks<'w>,
+    /// New media that could not be measured: (where, why).
+    pub unmeasured: Vec<(String, String)>,
     allow_unverified: bool,
     allow_unproven: bool,
     /// Keep a template's media.
@@ -937,6 +984,7 @@ impl<'w, 's> Writer<'w, 's> {
         model: &'w mut Model<'s>,
         report: &'w mut Report,
         facts_for: &'w mut dyn FactsFor,
+        hooks: Hooks<'w>,
         allow_unverified: bool,
         allow_unproven: bool,
         keep_template_media: bool,
@@ -954,6 +1002,8 @@ impl<'w, 's> Writer<'w, 's> {
             model,
             report,
             facts_for,
+            hooks,
+            unmeasured: Vec::new(),
             allow_unverified,
             allow_unproven,
             keep_template_media,
@@ -1030,6 +1080,7 @@ impl<'w, 's> Writer<'w, 's> {
     fn author_media(&mut self, media: &Map<String, Json>, place: &str) -> SResult<Option<AuthoredClip>> {
         let (facts, local) = self.facts_for.facts(media, false);
         let Some(facts) = facts else {
+            self.unmeasured.push((place.to_string(), local.clone()));
             self.report.at(
                 NOT_WRITTEN,
                 "New media files that could not be measured (each file's reason is listed; link the file in Splice so it \
@@ -1349,7 +1400,11 @@ impl<'w, 's> Writer<'w, 's> {
         }
         self.links(&mut placed, &name);
         self.effects(&mut placed, &timeline, &name);
-        let transitions = self.transitions(&placed, &timeline, &name)?;
+        let mut transitions = self.transitions(&placed, &timeline, &name)?;
+        if let Some(h) = self.hooks.transitions {
+            let id = self.fresh();
+            h(&mut transitions, &mut self.inserts, timeline.rate, id);
+        }
         let unclaimed: Vec<(String, Row)> = timeline
             .items
             .iter()
@@ -1888,7 +1943,13 @@ impl<'w, 's> Writer<'w, 's> {
             let media_ref = rows::filled(&row, "MediaRef").map(str::to_string);
             let view = match (&media_ref, media_item) {
                 (Some(m), true) => match self.clip_rows(m) {
-                    Some(c) => Some(items::media_view(&c.clone())?),
+                    Some(c) => {
+                        let mut v = items::media_view(&c.clone())?;
+                        if let Some(h) = self.hooks.media_view {
+                            h(&mut v);
+                        }
+                        Some(v)
+                    }
                     None => None,
                 },
                 _ => None,
@@ -1942,7 +2003,12 @@ impl<'w, 's> Writer<'w, 's> {
         }
         let Some(clip_rows) = self.clip_for_media(&media, &place)? else { return Ok(None) };
         let view = match items::media_view(&clip_rows) {
-            Ok(v) => v,
+            Ok(mut v) => {
+                if let Some(h) = self.hooks.media_view {
+                    h(&mut v);
+                }
+                v
+            }
             Err(e) => {
                 let what = format!(
                     "Clips whose media-pool entry cannot be read ({})",
@@ -2620,7 +2686,7 @@ impl<'w, 's> Writer<'w, 's> {
         let delta = self.delta;
         macro_rules! keep {
             ($item:expr, $kind:expr, $track:expr, $row:expr, $s:expr, $d:expr) => {{
-                let (item_id, kind, track_id, row, s, d): (&String, &str, &String, &Row, f64, f64) =
+                let (item_id, kind, track_id, row, s, d): (&String, &'static str, &String, &Row, f64, f64) =
                     ($item, $kind, $track, $row, $s, $d);
                 kept.insert(item_id.clone());
                 out.push(TransitionOut {
@@ -2630,8 +2696,8 @@ impl<'w, 's> Writer<'w, 's> {
                     duration: json::round(d),
                     seed: true,
                     pretty: rows::text(row, "PrettyType").map(str::to_string),
+                    kind,
                 });
-                let _ = kind;
                 kept_spans.entry(track_id.clone()).or_default().push((s, s + d, item_id.clone()));
                 if delta != 0 {
                     self.shift(item_id, row)?;
@@ -2723,7 +2789,7 @@ impl<'w, 's> Writer<'w, 's> {
                 }
             }
             if meets && !removed {
-                keep!(item_id, kind, track_id, row, s.unwrap_or(0.0), d.unwrap_or(0.0));
+                keep!(item_id, *kind, track_id, row, s.unwrap_or(0.0), d.unwrap_or(0.0));
                 if carrier.is_none() && !rows::text(row, "PrettyType").is_some_and(|p| items::SOUND_PRETTY.contains(&p))
                 {
                     self.report.at(EXACT, "Resolve transitions Splice does not show, kept on their cut", place);
@@ -2825,7 +2891,7 @@ impl<'w, 's> Writer<'w, 's> {
                        why: &str|
          -> SResult<bool> {
             let Some(pos) = pending.iter().position(|(k, _)| k == clip_id) else { return Ok(false) };
-            let (_, (item_id, _kind, track_id, row, s, d, place)) = pending.remove(pos);
+            let (_, (item_id, kind, track_id, row, s, d, place)) = pending.remove(pos);
             kept.insert(item_id.clone());
             out.push(TransitionOut {
                 id: item_id.clone(),
@@ -2834,6 +2900,7 @@ impl<'w, 's> Writer<'w, 's> {
                 duration: json::round(d),
                 seed: true,
                 pretty: rows::text(&row, "PrettyType").map(str::to_string),
+                kind,
             });
             kept_spans.entry(track_id.clone()).or_default().push((s, s + d, item_id.clone()));
             if delta != 0 {
@@ -2861,9 +2928,16 @@ impl<'w, 's> Writer<'w, 's> {
             )?;
         }
         let mut accepted = candidates.clone();
+        let overlap_hook = self.hooks.first_overlap;
+        let mut calls = 0;
         loop {
             let spans: Vec<(String, (f64, f64))> = accepted.iter().map(|c| (c.track.clone(), c.span)).collect();
-            let Some(bad) = first_overlap(&spans, &kept_spans) else { break };
+            let found = match overlap_hook {
+                Some(h) => h(calls, &spans, &kept_spans),
+                None => first_overlap(&spans, &kept_spans),
+            };
+            calls += 1;
+            let Some(bad) = found else { break };
             let c = accepted.remove(bad);
             let cid = json::key(c.clip.get("id"));
             if !restore(
@@ -2897,6 +2971,7 @@ impl<'w, 's> Writer<'w, 's> {
                 duration: c.frames,
                 seed: false,
                 pretty: items::sound_kind(c.name).map(str::to_string),
+                kind: "audio",
             });
             self.operations.insert("add_sound_transitions".into());
             if replaced.contains(&json::key(c.clip.get("id"))) {

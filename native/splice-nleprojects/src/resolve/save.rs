@@ -28,6 +28,7 @@ use super::place::{self, Staging};
 use super::rows::{self, Row, Value};
 use super::source;
 use super::writer::{self, EXACT, Expected, FactsFor, Report, SResult, SaveError, Seed, Timeline, Writer, strerror};
+pub use super::writer::{Hooks, Step};
 
 pub const MAX_TIMELINES: usize = 64;
 pub const MAX_NEW_FILES: usize = 500;
@@ -504,7 +505,8 @@ impl Request {
 }
 
 /// Facts of the files the save needs, measured once each.
-pub struct Measurer {
+pub struct Measurer<'h> {
+    hook: Option<writer::MeasureHook<'h>>,
     mappings: Vec<(String, String)>,
     media_files: HashMap<String, PathBuf>,
     cache: HashMap<(String, String), (Option<Facts>, String)>,
@@ -513,8 +515,8 @@ pub struct Measurer {
     pub rules_used: BTreeMap<usize, Vec<(String, String)>>,
 }
 
-impl Measurer {
-    fn new(request: &Request, media_files: HashMap<String, PathBuf>) -> Measurer {
+impl<'h> Measurer<'h> {
+    fn new(request: &Request, media_files: HashMap<String, PathBuf>, hooks: Hooks<'h>) -> Measurer<'h> {
         let mut local_of = HashMap::new();
         for project in &request.timelines {
             for m in project.get("media").and_then(Json::as_array).into_iter().flatten() {
@@ -527,6 +529,7 @@ impl Measurer {
             }
         }
         Measurer {
+            hook: hooks.measure,
             mappings: request.mappings.clone(),
             media_files,
             cache: HashMap::new(),
@@ -541,7 +544,7 @@ impl Measurer {
     }
 }
 
-impl FactsFor for Measurer {
+impl FactsFor for Measurer<'_> {
     fn facts(&mut self, media: &Map<String, Json>, template: bool) -> (Option<Facts>, String) {
         let (local, resolve_path) = if template {
             let Some(entry) = self.local_of.get(&super::json::key(media.get("resolveMediaId"))).cloned() else {
@@ -576,7 +579,11 @@ impl FactsFor for Measurer {
             return (None, format!("more than {MAX_NEW_FILES} new files in one save"));
         }
         if !self.cache.contains_key(&key) {
-            let measured = match facts::measure(&local, &resolve_path) {
+            let measured = match self
+                .hook
+                .and_then(|h| h(&local, &resolve_path))
+                .unwrap_or_else(|| facts::measure(&local, &resolve_path))
+            {
                 Ok(f) => (Some(f), local.to_string_lossy().into_owned()),
                 Err(e) => (None, e.message),
             };
@@ -589,7 +596,7 @@ impl FactsFor for Measurer {
 // --------------------------------------------------------------------------- running a save
 
 /// What the caller holds: kept originals, Splice's private folder, the local files of media URLs.
-pub struct Context {
+pub struct Context<'h> {
     /// A kept `Project.db` copy of the seed (by its SHA-256), if any.
     pub original_library: Option<PathBuf>,
     /// A kept `.drp` of the seed, if any.
@@ -602,10 +609,15 @@ pub struct Context {
     pub drp_seed: bool,
     /// The time to stamp new media with (seconds since 1970).
     pub now: i64,
+    /// Fault injection for tests (production: `Hooks::default()`).
+    pub hooks: Hooks<'h>,
 }
 
-fn copy_seed(source: &Path, target: &Path) -> SResult<()> {
+fn copy_seed(source: &Path, target: &Path, hooks: Hooks) -> SResult<()> {
     let result = (|| -> std::io::Result<()> {
+        if let Some(at) = hooks.at {
+            at(Step::CopySeed, target, None).map_err(|e| std::io::Error::other(e.message))?;
+        }
         let mut from = std::fs::File::open(source)?;
         let mut to = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(target)?;
         std::io::copy(&mut from, &mut to)?;
@@ -649,7 +661,7 @@ impl Drop for Private {
 }
 
 /// Check (`confirm` false) or save one request; returns the report.
-pub fn run(payload: &Json, ctx: &Context) -> SResult<Json> {
+pub fn run(payload: &Json, ctx: &Context<'_>) -> SResult<Json> {
     let request = Request::parse(payload)?;
     let mut report = Report::default();
     let (library, _root, users) = place::library_users(&request.library)?;
@@ -682,7 +694,11 @@ pub fn run(payload: &Json, ctx: &Context) -> SResult<Json> {
                     s.cleaned.len()
                 )));
             }
-            let placed = s.finish()?;
+            let hooks = ctx.hooks;
+            let placed = s.finish_with(&|folder| match hooks.at {
+                Some(at) => at(Step::Rename, folder, None),
+                None => Ok(()),
+            })?;
             notes.extend(s.notes.iter().cloned().map(Json::from));
             result.insert("notes".into(), Json::Array(notes));
             result.insert("written".into(), Json::Bool(true));
@@ -702,7 +718,13 @@ pub fn run(payload: &Json, ctx: &Context) -> SResult<Json> {
     outcome
 }
 
-fn stage_seed(request: &Request, projects: &Path, target: &Path, ctx: &Context, report: &mut Report) -> SResult<Json> {
+fn stage_seed(
+    request: &Request,
+    projects: &Path,
+    target: &Path,
+    ctx: &Context<'_>,
+    report: &mut Report,
+) -> SResult<Json> {
     let kind = request.seed_kind();
     let label = |k: &str, default: &str| {
         let name = request
@@ -721,7 +743,7 @@ fn stage_seed(request: &Request, projects: &Path, target: &Path, ctx: &Context, 
         let folder = private_dir(&ctx.scratch)?;
         let _cleanup = Private(Some(folder.clone()));
         let (copy, _digest) = source::snapshot(&path, &folder, 6, std::time::Duration::from_millis(500))?;
-        copy_seed(&copy, target)?;
+        copy_seed(&copy, target, ctx.hooks)?;
         let name =
             path.parent().and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         return Ok(json!({"kind": "template", "name": name}));
@@ -734,7 +756,7 @@ fn stage_seed(request: &Request, projects: &Path, target: &Path, ctx: &Context, 
     }
     if kind == "library" {
         if let Some(kept) = &ctx.original_library {
-            copy_seed(kept, target)?;
+            copy_seed(kept, target, ctx.hooks)?;
             return Ok(label("library", "the original project"));
         }
         let live = request.seed.get("path").and_then(Json::as_str).filter(|s| !s.is_empty());
@@ -748,7 +770,7 @@ fn stage_seed(request: &Request, projects: &Path, target: &Path, ctx: &Context, 
                      version it opened. Open the project again from the library and redo the save.",
                 ));
             }
-            copy_seed(&copy, target)?;
+            copy_seed(&copy, target, ctx.hooks)?;
             return Ok(label("library", "the original project"));
         }
         return Err(SaveError::resolve("Splice no longer holds the original project; open it again from the library."));
@@ -794,13 +816,13 @@ fn pragma(conn: &Connection, name: &str) -> SResult<Value> {
     Ok(conn.query_row(&format!("PRAGMA {name}"), [], |r| r.get::<_, Value>(0))?)
 }
 
-fn write(request: &Request, target: &Path, ctx: &Context, report: &mut Report) -> SResult<Map<String, Json>> {
+fn write(request: &Request, target: &Path, ctx: &Context<'_>, report: &mut Report) -> SResult<Map<String, Json>> {
     let scratch = Some(ctx.scratch.as_path());
     let src = source::load_library(target, scratch, None)?;
     let mut model = importer::read(&src)?;
     let seed = Seed::open(target)?;
     let (page_size, encoding) = (seed.page_size, seed.encoding.clone());
-    let mut measurer = Measurer::new(request, ctx.media_files.clone());
+    let mut measurer = Measurer::new(request, ctx.media_files.clone(), ctx.hooks);
     let template = request.seed_kind() == "template";
     let (before, after, plan) = {
         let mut w = Writer::new(
@@ -808,6 +830,7 @@ fn write(request: &Request, target: &Path, ctx: &Context, report: &mut Report) -
             &mut model,
             report,
             &mut measurer,
+            ctx.hooks,
             request.allow_unverified,
             request.allow_unproven,
             request.keep_media,
@@ -842,8 +865,27 @@ fn write(request: &Request, target: &Path, ctx: &Context, report: &mut Report) -
         for (project, &index) in request.timelines.iter().zip(&entries) {
             w.write_timeline(project, index)?;
         }
+        if request.confirm && !w.unmeasured.is_empty() {
+            // A save never places a project that leaves out clips the request holds because a
+            // new file could not be measured here (an unknown time zone, a missing ffprobe, an
+            // unlinked file): the reference reports them and saves anyway.
+            let n = w.unmeasured.len();
+            let shown: Vec<String> =
+                w.unmeasured.iter().take(3).map(|(place, why)| format!("{place} ({why})")).collect();
+            return Err(SaveError::write(format!(
+                "{n} clip(s) would be left out because their new media could not be measured on this computer: {}. \
+                 Nothing was placed; link the files in Splice (or fix what is named) and save again.",
+                shown.join("; ")
+            )));
+        }
         let before = fingerprint(&seed.conn, &seed.project_id, None)?;
+        if let Some(at) = ctx.hooks.at {
+            at(Step::Apply, target, Some(&seed.conn))?;
+        }
         let new_id = w.apply(&request.name)?;
+        if let Some(at) = ctx.hooks.at {
+            at(Step::AfterApply, target, Some(&seed.conn))?;
+        }
         let after = fingerprint(&seed.conn, &seed.project_id, Some(&new_id))?;
         (before, after, Plan::of(&mut w))
     };
@@ -872,7 +914,10 @@ fn write(request: &Request, target: &Path, ctx: &Context, report: &mut Report) -
     if let Some(problem) = unchanged_rows(&before, &after, &plan) {
         return Err(SaveError::write(format!("Self-check failed: {problem}. Nothing was placed.")));
     }
-    let differences = read_back(target, &plan, scratch)?;
+    let mut differences = read_back(target, &plan, scratch)?;
+    if let Some(h) = ctx.hooks.read_back {
+        h(&mut differences);
+    }
     if !differences.is_empty() {
         return Err(SaveError::write(format!(
             "Self-check failed: the written project does not read back as meant: {}. Nothing was placed.",

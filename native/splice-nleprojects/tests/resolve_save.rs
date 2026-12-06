@@ -1,0 +1,647 @@
+//! The Resolve save's refusals, each with its fault injected at the production step it guards
+//! (`resolve::save::Hooks`). These are the native counterparts of the reference tests that
+//! patch its writer's own functions (`tests/test_resolve_write.py`; they skip under the native
+//! switch because a patch cannot reach a subprocess):
+//!
+//! | Reference test (skipped natively) | Here |
+//! |---|---|
+//! | `SafetyTests.test_a_failure_leaves_nothing_in_the_library` | `a_failure_at_apply_copy_or_read_back_leaves_nothing_in_the_library` |
+//! | `SafetyTests.test_a_full_disk_while_copying_the_seed_is_a_clean_refusal` | `a_full_disk_while_copying_the_seed_is_a_clean_refusal` |
+//! | `SafetyTests.test_the_project_is_staged_beside_and_moved_in_with_one_rename` | `the_project_is_staged_beside_and_moved_in_with_one_rename` |
+//! | `SafetyTests.test_two_saves_of_one_name_one_wins_the_other_fails_cleanly` | `two_saves_of_one_name_one_wins_the_other_fails_cleanly` |
+//! | `TransitionChangeTests.test_the_self_check_compares_transitions_per_cut` | `the_self_check_compares_transitions_per_cut` |
+//! | `TransitionChangeTests.test_a_replacement_refused_for_overlap_leaves_the_resolve_crossfade` | `a_replacement_refused_for_overlap_leaves_the_resolve_crossfade` |
+//! | `MediaStartSaveTests.test_inserts_from_media_with_two_starts_are_refused_and_reported_per_clip` | `inserts_from_media_with_two_starts_are_refused_and_reported_per_clip` |
+//! | `SelfCheckMutantTests.test_an_unmeant_row_change_fails_the_self_check` | `an_unmeant_row_change_fails_the_self_check` |
+//! | `SelfCheckMutantTests.test_an_item_read_back_elsewhere_than_meant_fails_the_self_check` | `an_item_read_back_elsewhere_than_meant_fails_the_self_check` |
+//! | `SelfCheckMutantTests.test_a_disabled_flag_read_back_otherwise_fails_the_self_check` | `a_disabled_flag_read_back_otherwise_fails_the_self_check` |
+//! | `SelfCheckMutantTests.test_a_lost_journal_mode_fails_the_self_check` | `a_lost_journal_mode_fails_the_self_check` |
+//! | `SelfCheckMutantTests.test_a_changed_page_size_fails_the_self_check` | `a_changed_page_size_fails_the_self_check` |
+//! | `SelfCheckMutantTests.test_a_sidecar_left_beside_the_project_fails_even_a_check` | `a_sidecar_left_beside_the_project_fails_even_a_check` |
+//!
+//! The seed library is the reference's synthetic fixture (`tests/resolve_fixtures.py show`,
+//! media made with FFmpeg). Without Python 3 and FFmpeg the tests are skipped, unless
+//! `SPLICE_REQUIRE_FIXTURES` is set (CI's Linux job), when that is a failure.
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Condvar, Mutex};
+
+use rusqlite::Connection;
+use serde_json::{Value as Json, json};
+use splice_nleprojects::resolve::items;
+use splice_nleprojects::resolve::rows::Row;
+use splice_nleprojects::resolve::save::{self, Context, Hooks, Step};
+use splice_nleprojects::resolve::writer::{self, SaveError, TransitionOut};
+
+const NOW: i64 = 1_780_000_000;
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+struct Fx {
+    dir: PathBuf,
+    library: PathBuf,
+    db: PathBuf,
+    kept: PathBuf,
+    drp: PathBuf,
+    pic: PathBuf,
+    snd: PathBuf,
+    ids: Json,
+}
+
+impl Drop for Fx {
+    fn drop(&mut self) {
+        // Folders a test made read-only must be writable again to be removed.
+        #[cfg(unix)]
+        for p in walk(&self.dir) {
+            use std::os::unix::fs::PermissionsExt;
+            if p.is_dir() {
+                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                out.extend(walk(&p));
+            }
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn fixture(tag: &str, grade: bool) -> Option<Fx> {
+    let dir = std::env::temp_dir().join(format!("splice-save-{tag}-{}", splice_nleprojects::resolve::uuid4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cmd = Command::new(if cfg!(windows) { "python" } else { "python3" });
+    cmd.arg(repo().join("tests/resolve_fixtures.py")).arg("show").arg(dir.join("library")).arg(dir.join("media"));
+    if grade {
+        cmd.arg("--grade");
+    }
+    let out = cmd.output();
+    let ok = out.as_ref().is_ok_and(|o| o.status.success());
+    if !ok {
+        let why = match &out {
+            Ok(o) => String::from_utf8_lossy(&o.stderr).into_owned(),
+            Err(e) => e.to_string(),
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::env::var_os("SPLICE_REQUIRE_FIXTURES").is_none(), "the seed fixture could not be made: {why}");
+        eprintln!("skipped: the seed fixture needs Python 3 and FFmpeg ({})", why.lines().last().unwrap_or(""));
+        return None;
+    }
+    let made: Json = serde_json::from_slice(&out.unwrap().stdout).unwrap();
+    let p = |k: &str| PathBuf::from(made[k].as_str().unwrap());
+    let kept = dir.join("kept.db");
+    std::fs::copy(p("db"), &kept).unwrap();
+    Some(Fx {
+        library: dir.join("library"),
+        db: p("db"),
+        kept,
+        drp: p("drp"),
+        pic: p("pic"),
+        snd: p("snd"),
+        ids: made["ids"].clone(),
+        dir,
+    })
+}
+
+impl Fx {
+    fn opened(&self, db: &Path) -> Json {
+        let mut project = splice_nleprojects::resolve::open_library_project(
+            db,
+            splice_nleprojects::resolve::Pick::Index(0),
+            None,
+            Some(&self.dir),
+        )
+        .unwrap();
+        for m in project["media"].as_array_mut().unwrap() {
+            let local = match m["path"].as_str() {
+                Some("E:\\Show\\pic.mov") => &self.pic,
+                Some("E:\\Show\\snd.wav") => &self.snd,
+                _ => continue,
+            };
+            m["src"] = json!(format!("file:{}", local.display()));
+            m["offline"] = json!(false);
+        }
+        project
+    }
+
+    fn project(&self) -> Json {
+        self.opened(&self.db)
+    }
+
+    fn payload(&self, project: &Json, name: &str, confirm: bool) -> Json {
+        json!({
+            "library": self.library.to_string_lossy(), "name": name, "timelines": [project],
+            "seed": {"kind": "library", "sha256": project["resolveSource"]["sha256"], "path": project["resolveSource"]["path"]},
+            "pathMap": [{"from": self.dir.to_string_lossy(), "to": "E:\\Show"}], "confirm": confirm,
+        })
+    }
+
+    fn context<'h>(&self, payload: &Json, hooks: Hooks<'h>) -> Context<'h> {
+        let mut media_files = HashMap::new();
+        for t in payload["timelines"].as_array().unwrap() {
+            for m in t["media"].as_array().unwrap() {
+                if let Some(src) = m["src"].as_str().and_then(|s| s.strip_prefix("file:")) {
+                    media_files.insert(format!("file:{src}"), PathBuf::from(src));
+                }
+            }
+        }
+        Context {
+            original_library: Some(self.kept.clone()),
+            original_drp: None,
+            scratch: self.dir.clone(),
+            media_files,
+            drp_seed: false,
+            now: NOW,
+            hooks,
+        }
+    }
+
+    fn save(&self, payload: &Json, hooks: Hooks) -> Result<Json, SaveError> {
+        save::run(payload, &self.context(payload, hooks))
+    }
+
+    fn projects(&self) -> PathBuf {
+        self.library.join("Resolve Projects/Users/guest/Projects")
+    }
+
+    fn names(&self) -> Vec<String> {
+        let mut n: Vec<String> = std::fs::read_dir(self.projects())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        n.sort();
+        n
+    }
+
+    fn tree(&self) -> BTreeMap<String, (bool, Vec<u8>)> {
+        walk(&self.library)
+            .into_iter()
+            .map(|p| {
+                let rel = p.strip_prefix(&self.library).unwrap().to_string_lossy().into_owned();
+                let content = if p.is_file() { std::fs::read(&p).unwrap() } else { Vec::new() };
+                (rel, (p.is_dir(), content))
+            })
+            .collect()
+    }
+
+    fn pictures(&self) -> Vec<String> {
+        self.ids["pictures"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect()
+    }
+}
+
+fn clips<'a>(project: &'a mut Json, kind: &str) -> Vec<&'a mut Json> {
+    project["clips"].as_array_mut().unwrap().iter_mut().filter(|c| c["type"] == kind).collect()
+}
+
+fn line<'a>(report: &'a Json, start: &str) -> Option<&'a Json> {
+    report["lines"].as_array().unwrap().iter().find(|l| l["what"].as_str().unwrap().starts_with(start))
+}
+
+fn transitions(db: &Path) -> Vec<(String, String, String)> {
+    let conn = Connection::open(db).unwrap();
+    let mut st = conn
+        .prepare("SELECT Start, Duration, PrettyType FROM Sm2TiItem WHERE DbType = 'Sm2TiTransition' ORDER BY Start")
+        .unwrap();
+    st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+}
+
+fn path_of(report: &Json) -> PathBuf {
+    PathBuf::from(report["project"]["path"].as_str().unwrap())
+}
+
+// --------------------------------------------------------------------------- SafetyTests
+
+#[test]
+fn a_failure_at_apply_copy_or_read_back_leaves_nothing_in_the_library() {
+    let Some(fx) = fixture("failure", false) else { return };
+    let before = fx.tree();
+    let project = fx.project();
+    let payload = fx.payload(&project, "Splice cut", true);
+    let apply = |step: Step, _: &Path, _: Option<&Connection>| {
+        if step == Step::Apply { Err(SaveError::write("injected")) } else { Ok(()) }
+    };
+    let e = fx.save(&payload, Hooks { at: Some(&apply), ..Default::default() }).unwrap_err();
+    assert_eq!((e.class, e.message.as_str()), ("WriteError", "injected"));
+    assert_eq!(fx.tree(), before);
+    let copy = |step: Step, _: &Path, _: Option<&Connection>| {
+        if step == Step::CopySeed { Err(SaveError::os(&std::io::Error::from_raw_os_error(28))) } else { Ok(()) }
+    };
+    assert!(fx.save(&payload, Hooks { at: Some(&copy), ..Default::default() }).is_err());
+    assert_eq!(fx.tree(), before);
+    let planted = |d: &mut Vec<String>| d.push("a planted difference".into());
+    let e = fx.save(&payload, Hooks { read_back: Some(&planted), ..Default::default() }).unwrap_err();
+    assert_eq!(e.class, "WriteError");
+    assert!(e.message.contains("a planted difference"), "{}", e.message);
+    assert_eq!(fx.tree(), before);
+    // The control: the same request without a fault is placed.
+    assert_eq!(fx.save(&payload, Hooks::default()).unwrap()["written"], json!(true));
+}
+
+#[test]
+fn a_full_disk_while_copying_the_seed_is_a_clean_refusal() {
+    let Some(fx) = fixture("full", false) else { return };
+    let before = fx.tree();
+    let project = fx.project();
+    let full = |step: Step, target: &Path, _: Option<&Connection>| {
+        if step == Step::CopySeed {
+            std::fs::write(target, b"partial").unwrap();
+            return Err(SaveError::os(&std::io::Error::from_raw_os_error(28)));
+        }
+        Ok(())
+    };
+    let e =
+        fx.save(&fx.payload(&project, "Full disk", true), Hooks { at: Some(&full), ..Default::default() }).unwrap_err();
+    assert_eq!(e.class, "ResolveError");
+    assert!(
+        e.message.contains("could not copy the seed project into the library (No space left on device")
+            && e.message.contains("nothing was placed"),
+        "{}",
+        e.message
+    );
+    assert_eq!(fx.tree(), before);
+}
+
+#[test]
+fn the_project_is_staged_beside_and_moved_in_with_one_rename() {
+    let Some(fx) = fixture("staged", false) else { return };
+    let moves = Mutex::new(Vec::new());
+    let spy = |step: Step, folder: &Path, _: Option<&Connection>| {
+        if step == Step::Rename {
+            assert!(folder.is_dir());
+            assert_eq!(folder.parent().unwrap().parent().unwrap().file_name().unwrap(), ".splice-staging");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                assert_eq!(std::fs::metadata(folder).unwrap().dev(), std::fs::metadata(fx.projects()).unwrap().dev());
+            }
+            moves.lock().unwrap().push(folder.to_path_buf());
+        }
+        Ok(())
+    };
+    let report = fx
+        .save(&fx.payload(&fx.project(), "Splice cut", true), Hooks { at: Some(&spy), ..Default::default() })
+        .unwrap();
+    assert_eq!(moves.lock().unwrap().len(), 1);
+    assert!(!fx.library.join("Resolve Projects/.splice-staging").exists());
+    assert!(path_of(&report).is_file());
+}
+
+#[test]
+fn two_saves_of_one_name_one_wins_the_other_fails_cleanly() {
+    let Some(fx) = fixture("race", false) else { return };
+    let project = fx.project();
+    let gate = (Mutex::new((false, false)), Condvar::new()); // (entered, released)
+    let slow = |step: Step, _: &Path, _: Option<&Connection>| {
+        if step == Step::Apply {
+            let (lock, cv) = &gate;
+            let mut g = lock.lock().unwrap();
+            g.0 = true;
+            cv.notify_all();
+            while !g.1 {
+                g = cv.wait(g).unwrap();
+            }
+        }
+        Ok(())
+    };
+    let first = std::thread::scope(|scope| {
+        let handle = scope
+            .spawn(|| fx.save(&fx.payload(&project, "Race", true), Hooks { at: Some(&slow), ..Default::default() }));
+        {
+            let (lock, cv) = &gate;
+            let mut g = lock.lock().unwrap();
+            while !g.0 {
+                g = cv.wait(g).unwrap();
+            }
+        }
+        let second = fx.save(&fx.payload(&project, "RACE", true), Hooks::default()).unwrap_err();
+        assert_eq!(second.class, "PlaceError");
+        assert!(second.message.contains("Another save"), "{}", second.message);
+        {
+            let (lock, cv) = &gate;
+            lock.lock().unwrap().1 = true;
+            cv.notify_all();
+        }
+        handle.join().unwrap()
+    });
+    assert_eq!(first.unwrap()["written"], json!(true));
+    assert_eq!(fx.names(), ["Race", "Seed project", "Template"]);
+    assert!(!fx.library.join("Resolve Projects/.splice-staging").exists());
+}
+
+// --------------------------------------------------------------------------- TransitionChangeTests
+
+#[test]
+fn the_self_check_compares_transitions_per_cut() {
+    let Some(fx) = fixture("doubled", false) else { return };
+    let before = fx.tree();
+    let project = fx.project();
+    // The writer's old fault: a second crossfade written on a cut that keeps one.
+    let doubled = |out: &mut Vec<TransitionOut>, inserts: &mut Vec<(String, Row)>, rate, id: String| {
+        let first = out.iter().find(|t| t.kind == "audio").cloned().unwrap();
+        let (row, _join) = items::author_transition(
+            "Cross Fade +3 dB",
+            &first.track,
+            0,
+            first.start + items::frames_before(4),
+            4,
+            rate,
+            &id,
+        )
+        .unwrap();
+        inserts.push(("Sm2TiItem".into(), row));
+        out.push(TransitionOut {
+            id,
+            track: first.track.clone(),
+            start: first.start,
+            duration: 4,
+            seed: false,
+            pretty: Some("Cross Fade +3DB".into()),
+            kind: "audio",
+        });
+    };
+    let e = fx
+        .save(&fx.payload(&project, "Doubled", true), Hooks { transitions: Some(&doubled), ..Default::default() })
+        .unwrap_err();
+    assert_eq!(e.class, "WriteError");
+    assert!(e.message.contains("overlap"), "{}", e.message);
+    assert_eq!(fx.tree(), before);
+}
+
+#[test]
+fn a_replacement_refused_for_overlap_leaves_the_resolve_crossfade() {
+    let Some(fx) = fixture("kept", false) else { return };
+    let mut project = fx.project();
+    let fps = project["fps"].as_f64().unwrap();
+    let seed = transitions(&fx.db);
+    for c in project["clips"].as_array_mut().unwrap() {
+        if c.get("resolveTransitionId").is_some_and(|v| !v.is_null()) {
+            c["transitionDuration"] = json!(12.0 / fps);
+            c["transitionBefore"] = json!(6.0 / fps);
+            break;
+        }
+    }
+    // As if another transition overlapped the changed one (no fixture has two seed ones).
+    let refuse = |call: usize, spans: &[(String, (f64, f64))], kept: &HashMap<String, Vec<(f64, f64, String)>>| {
+        if call == 0 && !spans.is_empty() { Some(0) } else { writer::first_overlap(spans, kept) }
+    };
+    let report = fx
+        .save(&fx.payload(&project, "Kept", true), Hooks { first_overlap: Some(&refuse), ..Default::default() })
+        .unwrap();
+    assert_eq!(transitions(&path_of(&report)), seed);
+    let l = line(&report, "Changes to Resolve transitions").unwrap();
+    assert!(l["what"].as_str().unwrap().contains("it would overlap another transition"));
+    assert!(line(&report, "Resolve sound crossfades changed").is_none());
+    // The control: without the refusal the changed crossfade is written anew.
+    let report = fx.save(&fx.payload(&project, "Written", true), Hooks::default()).unwrap();
+    assert_ne!(transitions(&path_of(&report)), seed);
+    assert!(line(&report, "Resolve sound crossfades changed").is_some());
+}
+
+// --------------------------------------------------------------------------- MediaStartSaveTests
+
+#[test]
+fn inserts_from_media_with_two_starts_are_refused_and_reported_per_clip() {
+    let Some(fx) = fixture("starts", false) else { return };
+    let mut project = fx.project();
+    let fps = project["fps"].as_f64().unwrap();
+    let pic = project["media"].as_array().unwrap().iter().find(|m| m["path"] == "E:\\Show\\pic.mov").cloned().unwrap();
+    let end = project["clips"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["start"].as_f64().unwrap() + c["duration"].as_f64().unwrap())
+        .fold(0.0, f64::max);
+    project["clips"].as_array_mut().unwrap().push(json!({"id": "ins", "type": "video", "track": 1, "start": end,
+        "duration": 4.0 / fps, "in": 0, "mediaId": pic["id"]}));
+    let two_starts = |v: &mut items::MediaView| {
+        if v.picture {
+            v.sound_start = Some(v.start_seconds + 2668.4);
+        }
+    };
+    let conn = Connection::open(&fx.kept).unwrap();
+    conn.execute(
+        "UPDATE Sm2TiItem SET MediaStartTime = MediaStartTime + 1.0 WHERE Sm2TiItem_id = ?",
+        [&fx.pictures()[0]],
+    )
+    .unwrap();
+    drop(conn);
+    let hooks = Hooks { media_view: Some(&two_starts), ..Default::default() };
+    let report = fx.save(&fx.payload(&project, "Splice cut", false), hooks).unwrap();
+    let l = line(&report, "New clips from media whose picture").unwrap();
+    assert_eq!((l["status"].as_str().unwrap(), l["count"].as_i64().unwrap()), ("not written", 1));
+    assert!(l["all"][0].as_str().unwrap().contains("different starts"));
+    // When the clip's items on the timeline agree, the new item takes their value.
+    std::fs::copy(&fx.db, &fx.kept).unwrap();
+    let report = fx.save(&fx.payload(&project, "Splice cut", true), hooks).unwrap();
+    let conn = Connection::open(path_of(&report)).unwrap();
+    let held: std::collections::BTreeSet<String> = conn
+        .prepare("SELECT MediaStartTime FROM Sm2TiItem WHERE DbType = 'Sm2TiVideoClip' AND MediaRef = ?")
+        .unwrap()
+        .query_map([pic["resolveMediaId"].as_str().unwrap()], |r| r.get::<_, f64>(0))
+        .unwrap()
+        .map(|v| v.unwrap().to_bits().to_string())
+        .collect();
+    assert_eq!(held.len(), 1);
+    // When they hold the sound start, nothing proves what a separately placed item gets.
+    let held_sound = |v: &mut items::MediaView| {
+        if v.picture {
+            v.sound_start = Some(v.start_seconds);
+            v.start_seconds += 2668.4;
+        }
+    };
+    let report = fx
+        .save(
+            &fx.payload(&project, "Splice cut 2", false),
+            Hooks { media_view: Some(&held_sound), ..Default::default() },
+        )
+        .unwrap();
+    let l = line(&report, "New clips from media whose picture").unwrap();
+    assert_eq!(l["count"].as_i64().unwrap(), 1);
+    assert!(l["all"][0].as_str().unwrap().contains("hold the sound start"));
+}
+
+// --------------------------------------------------------------------------- SelfCheckMutantTests
+
+type Fault = Box<dyn Fn(&Connection, &Path) + Sync>;
+
+/// A fault planted right after the writer's own changes must stop the save, and nothing is
+/// placed; the same request without the fault is placed (the control). None without a fixture.
+fn planted(tag: &str, fault: impl Fn(&Fx) -> Fault, confirm: bool, trim: bool) -> Option<String> {
+    let fx = fixture(tag, false)?;
+    let fault = fault(&fx);
+    let mut project = fx.project();
+    if trim {
+        let fps = project["fps"].as_f64().unwrap();
+        let mut v = clips(&mut project, "video");
+        let d = v[0]["duration"].as_f64().unwrap();
+        v[0]["duration"] = json!(d - 2.0 / fps);
+    }
+    let before = fx.tree();
+    let at = |step: Step, target: &Path, conn: Option<&Connection>| {
+        if step == Step::AfterApply {
+            fault(conn.unwrap(), target);
+        }
+        Ok(())
+    };
+    let e =
+        fx.save(&fx.payload(&project, "Planted", confirm), Hooks { at: Some(&at), ..Default::default() }).unwrap_err();
+    assert!(e.class == "WriteError" || e.class == "PlaceError", "{e:?}");
+    assert_eq!(fx.tree(), before);
+    assert_eq!(fx.save(&fx.payload(&project, "Control", confirm), Hooks::default()).unwrap()["ok"], json!(true));
+    Some(e.message)
+}
+
+#[test]
+fn an_unmeant_row_change_fails_the_self_check() {
+    let fault = |_: &Fx| -> Fault {
+        Box::new(|c: &Connection, _: &Path| {
+            c.execute("UPDATE Sm2MpFolder SET Name = 'Changed'", []).unwrap();
+        })
+    };
+    let Some(m) = planted("unmeant", fault, true, false) else { return };
+    assert!(m.contains("did not mean to change"), "{m}");
+}
+
+#[test]
+fn an_item_read_back_elsewhere_than_meant_fails_the_self_check() {
+    let fault = |fx: &Fx| -> Fault {
+        let item = fx.pictures()[0].clone();
+        Box::new(move |c: &Connection, _: &Path| {
+            c.execute("UPDATE Sm2TiItem SET Duration = CAST(Duration AS INTEGER) - 1 WHERE Sm2TiItem_id = ?", [&item])
+                .unwrap();
+        })
+    };
+    let Some(m) = planted("moved", fault, true, true) else { return };
+    assert!(m.contains("read back as"), "{m}");
+}
+
+#[test]
+fn a_disabled_flag_read_back_otherwise_fails_the_self_check() {
+    let fault = |fx: &Fx| -> Fault {
+        let item = fx.pictures()[0].clone();
+        Box::new(move |c: &Connection, _: &Path| {
+            c.execute("UPDATE Sm2TiItem SET Flags = Flags | 2 WHERE Sm2TiItem_id = ?", [&item]).unwrap();
+        })
+    };
+    let Some(m) = planted("flag", fault, true, true) else { return };
+    assert!(m.contains("disabled is True"), "{m}");
+}
+
+#[test]
+fn a_lost_journal_mode_fails_the_self_check() {
+    let fault = |_: &Fx| -> Fault {
+        Box::new(|c: &Connection, _: &Path| {
+            let _: String = c.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)).unwrap();
+        })
+    };
+    let Some(m) = planted("journal", fault, true, false) else { return };
+    assert!(m.contains("journal mode"), "{m}");
+}
+
+#[test]
+fn a_changed_page_size_fails_the_self_check() {
+    let fault = |_: &Fx| -> Fault {
+        Box::new(|c: &Connection, _: &Path| {
+            let size: i64 = c.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap();
+            c.execute_batch(&format!("PRAGMA page_size = {}; VACUUM;", if size != 8192 { 8192 } else { 4096 }))
+                .unwrap();
+        })
+    };
+    let Some(m) = planted("page", fault, true, false) else { return };
+    assert!(m.contains("page size"), "{m}");
+}
+
+#[test]
+fn a_sidecar_left_beside_the_project_fails_even_a_check() {
+    let fault = |_: &Fx| -> Fault {
+        Box::new(|_: &Connection, target: &Path| {
+            let mut side = target.as_os_str().to_owned();
+            side.push("-journal");
+            std::fs::write(side, b"").unwrap();
+        })
+    };
+    let Some(m) = planted("sidecar", fault, false, false) else { return };
+    assert!(m.contains("Project.db-journal"), "{m}");
+}
+
+// --------------------------------------------------------------------------- review findings
+
+/// A new clip whose file cannot be measured here (an unknown time zone, say) is never left out
+/// of a placed project: the save is refused and nothing is placed; a check still reports it.
+#[test]
+fn a_save_never_places_a_project_with_a_clip_left_out() {
+    let Some(fx) = fixture("unmeasured", false) else { return };
+    let mut project = fx.project();
+    let fps = project["fps"].as_f64().unwrap();
+    let new = fx.dir.join("new.wav");
+    std::fs::copy(&fx.snd, &new).unwrap();
+    project["media"].as_array_mut().unwrap().push(json!({"id": "mnew", "name": "new.wav",
+        "src": format!("file:{}", new.display()), "type": "audio"}));
+    project["clips"].as_array_mut().unwrap().push(json!({"id": "n1", "type": "audio", "track": -2, "start": 0.0,
+        "duration": 15.0 / fps, "in": 0, "mediaId": "mnew", "speed": 1}));
+    let before = fx.tree();
+    let zone = |_: &Path, _: &str| {
+        Some(Err(splice_nleprojects::resolve::mediapool::refuse(
+            "bad_facts",
+            "the time zone of this computer is not known",
+            "",
+        )))
+    };
+    let hooks = Hooks { measure: Some(&zone), ..Default::default() };
+    let e = fx.save(&fx.payload(&project, "Unmeasured", true), hooks).unwrap_err();
+    assert_eq!(e.class, "WriteError");
+    assert!(e.message.contains("1 clip(s) would be left out") && e.message.contains("time zone"), "{}", e.message);
+    assert_eq!(fx.tree(), before);
+    let check = fx.save(&fx.payload(&project, "Unmeasured", false), hooks).unwrap();
+    assert_eq!(check["written"], json!(false));
+    assert!(line(&check, "New media files that could not be measured").is_some());
+    // The control: measured, the clip is placed (seven clips read back).
+    let report = fx.save(&fx.payload(&project, "Measured", true), Hooks::default()).unwrap();
+    let again = fx.opened(&path_of(&report));
+    assert_eq!(again["clips"].as_array().unwrap().len(), project["clips"].as_array().unwrap().len());
+}
+
+/// A `.drp` seed needs the caller's converter, exactly as the reference's `drp_seed=None`
+/// default: an omitted or false `drpSeed` refuses even with "allow unproven changes".
+#[test]
+fn a_drp_seed_needs_the_callers_converter_as_the_reference_does() {
+    let Some(fx) = fixture("drp", false) else { return };
+    let mut project = fx.project();
+    use sha2::Digest;
+    let sha: String =
+        sha2::Sha256::digest(std::fs::read(&fx.drp).unwrap()).iter().map(|b| format!("{b:02x}")).collect();
+    project["resolveSource"]["sha256"] = json!(sha);
+    let mut payload = fx.payload(&project, "From drp", true);
+    payload["seed"] = json!({"kind": "drp", "sha256": sha});
+    payload["allow"] = json!({"unproven": true});
+    let request = |drp_seed: Option<Json>| {
+        let mut r = json!({"payload": payload, "originals": {"library": null, "drp": fx.drp.to_string_lossy()},
+            "scratch": fx.dir.to_string_lossy(), "media": {}});
+        if let Some(v) = drp_seed {
+            r["drpSeed"] = v;
+        }
+        r
+    };
+    let before = fx.tree();
+    for refused in [None, Some(json!(false)), Some(json!("true")), Some(json!(1))] {
+        let e = splice_nleprojects::cli::resolve_save(&request(refused.clone())).unwrap_err();
+        assert_eq!(e.class, "ResolveError", "{refused:?}");
+        assert!(e.message.contains("needs a Resolve 21 project"), "{}", e.message);
+        assert_eq!(fx.tree(), before);
+    }
+    let report = splice_nleprojects::cli::resolve_save(&request(Some(json!(true)))).unwrap();
+    assert_eq!(report["written"], json!(true));
+}

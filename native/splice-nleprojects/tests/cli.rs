@@ -185,3 +185,63 @@ fn a_replaced_output_keeps_its_mode_and_owner() {
     assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_replaced_output_keeps_its_set_group_id_bit() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("setgid");
+    let fixture = std::fs::read(repo().join("tests/fixtures/10_audio_volume.prproj")).unwrap();
+    let dest = dir.join("Edit.prproj");
+    std::fs::write(&dest, &fixture).unwrap();
+    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o2640)).unwrap();
+    let before = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o7777;
+    let mut edit = opened(&fixture);
+    edit["name"] = serde_json::json!("Kept bits");
+    let r = run(&["premiere-save", "--output", s(&dest)], &serde_json::to_vec(&edit).unwrap());
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    // The mode the file had (0o2640 where this user may set the bit, as on its own files).
+    assert_eq!(std::fs::metadata(&dest).unwrap().permissions().mode() & 0o7777, before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_temporary_copy_is_private_until_its_final_mode_is_set() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("private");
+    // The usual umask (022) would leave a plain new file readable by everyone.
+    let old = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o022));
+    let made = splice_nleprojects::cli::create_temp(&dir, "Edit.prproj");
+    rustix::process::umask(old);
+    let (f, temp) = made.unwrap();
+    drop(f);
+    // Whatever the umask: a write killed before its final mode leaves nothing others can read.
+    assert_eq!(std::fs::metadata(&temp).unwrap().permissions().mode() & 0o7777, 0o600);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn what_a_killed_write_left_is_removed_by_the_next_one() {
+    let dir = scratch("killed");
+    let fixture = std::fs::read(repo().join("tests/fixtures/10_audio_volume.prproj")).unwrap();
+    let dest = dir.join("Edit.prproj");
+    std::fs::write(&dest, &fixture).unwrap();
+    let mut child = Command::new("true").spawn().unwrap();
+    let gone = child.id();
+    child.wait().unwrap();
+    let left = dir.join(format!(".Edit.prproj.splice-{gone}-1a2b.tmp"));
+    let live = dir.join(format!(".Edit.prproj.splice-{}-1a2b.tmp", std::process::id()));
+    let other = dir.join(format!(".Other.prproj.splice-{gone}-1a2b.tmp"));
+    for p in [&left, &live, &other] {
+        std::fs::write(p, b"partial").unwrap();
+    }
+    let mut edit = opened(&fixture);
+    edit["name"] = serde_json::json!("After a kill");
+    let r = run(&["premiere-save", "--output", s(&dest)], &serde_json::to_vec(&edit).unwrap());
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    assert!(!left.exists(), "a dead process's temporary copy is removed");
+    assert!(live.exists() && other.exists(), "a live writer's and another file's are kept");
+    let _ = std::fs::remove_dir_all(&dir);
+}

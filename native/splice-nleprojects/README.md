@@ -98,7 +98,8 @@ exception class (`PlaceError`, `WriteError`, `ResolveError`, `MediaPoolError`, `
   normalization and case folding and one Windows and shares can hold. The project is built in
   `Resolve Projects/.splice-staging/build-*` on the projects' file system under an exclusive
   `flock`ed lock of its name, given the modes and owner of the library's projects and moved in
-  with one `renameat2(RENAME_NOREPLACE)` (elsewhere a rename right after a fresh check), so no
+  with one `renameat2(RENAME_NOREPLACE)` (Windows: `MoveFileExW` without
+  `MOVEFILE_REPLACE_EXISTING`; elsewhere the name is first claimed with an exclusive `mkdir`), so no
   existing project is ever replaced or changed; a second save of the same name fails cleanly;
   what killed saves left is removed by the next one (only Splice's own, marked entries, never a
   live save's). A check (`confirm` false) runs the same path in the private folder. The
@@ -111,8 +112,23 @@ exception class (`PlaceError`, `WriteError`, `ResolveError`, `MediaPoolError`, `
   (tracks, starts, durations, in points, links, disabled clips, transitions per cut). Any
   difference refuses the save and nothing is placed.
 - New media are measured on this computer: its local time zone comes from the system's zone
-  data (`TZ`, `/etc/localtime`); where none is found (Windows) new files are not measured and are
-  reported instead.
+  data (`TZ`, `/etc/localtime`; on Windows `GetDynamicTimeZoneInformation` and
+  `SystemTimeToTzSpecificLocalTimeEx`, the rules in force at the file's time). A confirmed save
+  never places a project that leaves out a clip because its new file could not be measured (an
+  unknown time zone, no `ffprobe`, a file that is not linked): it is refused, naming the clips,
+  where the reference reports them and saves anyway; a check still lists them.
+- `drpSeed` must be the JSON value `true` (the reference has no converter unless its caller passes
+  one); anything else refuses a `.drp` seed even with "allow unproven changes".
+- The crate's only `unsafe` code is `src/resolve/win.rs`: `MoveFileExW` without
+  `MOVEFILE_REPLACE_EXISTING` and the time-zone conversion, each with its safety argument
+  (`unsafe_code` is denied everywhere else).
+
+Its refusals are tested with the fault injected at the production step it guards
+(`resolve::save::Hooks`; `tests/resolve_save.rs`, whose header maps each of the 13 reference
+tests that skip under the native switch to its native counterpart). The `--output` writes go to a
+sibling created `0600` whatever the umask; the owner is set on the open file before the final
+mode (so set-group-id bits survive), and a temporary copy a killed write left is removed by the
+next write to the same file.
 
 ## Untrusted input
 

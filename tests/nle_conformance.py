@@ -29,9 +29,9 @@ SKIPS = {
     'test_resolve.LibraryTests.test_project_changing_during_copy_is_retried': 'patches os.stat inside the reference snapshot copy',
     'test_resolve.ZstdBoundaryTests.test_standard_library_output_is_bounded_while_decoding': 'patches the standard-library zstd decoder',
     # The save tests that inject faults or races by patching the reference writer's own functions
-    # (a patch cannot reach a subprocess). The binary's self-checks, lock and no-replace rename
-    # are tested natively (cargo test: resolve::place, resolve::save) and by every save, whose
-    # self-check must pass.
+    # (a patch cannot reach a subprocess). Each has a native counterpart injecting the same fault
+    # at the same production step: native/splice-nleprojects/tests/resolve_save.rs (mapping in its
+    # header).
     'test_resolve_write.SafetyTests.test_a_failure_leaves_nothing_in_the_library':
         'patches Writer.apply, save._copy_seed and save.read_back',
     'test_resolve_write.SafetyTests.test_the_project_is_staged_beside_and_moved_in_with_one_rename':

@@ -745,6 +745,11 @@ impl Staging {
 
     /// Give the project the library's modes and owner, then move it into `Projects`.
     pub fn finish(&mut self) -> SResult<PathBuf> {
+        self.finish_with(&|_| Ok(()))
+    }
+
+    /// [`Staging::finish`], calling `before_move` with the folder right before the move.
+    pub fn finish_with(&mut self, before_move: &dyn Fn(&Path) -> SResult<()>) -> SResult<PathBuf> {
         let db = self.db();
         for suffix in ["-journal", "-wal", "-shm"] {
             let mut side = db.clone().into_os_string();
@@ -789,6 +794,7 @@ impl Staging {
         library_users(&self.library.to_string_lossy())?;
         check_new(&self.projects, &self.name)?;
         let target = self.projects.join(&self.name);
+        before_move(&self.folder)?;
         match move_no_replace(&self.folder, &target) {
             Ok(()) => {}
             Err(MoveError::Exists) => {
