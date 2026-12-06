@@ -10,12 +10,18 @@ on:
       - 'native/**'
       - '.github/workflows/native.yml'
       - '.github/workflows/native-ffmpeg.yml'
+      # The reference's sound tests, which run against splice-audio.
+      - 'tests/*audio*.py'
+      - 'tests/test_effects_ramp_sound.py'
   push:
     branches: [dev, main]
     paths:
       - 'native/**'
       - '.github/workflows/native.yml'
       - '.github/workflows/native-ffmpeg.yml'
+      # The reference's sound tests, which run against splice-audio.
+      - 'tests/*audio*.py'
+      - 'tests/test_effects_ramp_sound.py'
   workflow_dispatch:
 
 permissions:
@@ -212,6 +218,21 @@ jobs:
           # stood in for by ProRes (no hardware encoder on the runner).
           PATH="$(dirname "$SPLICE_TEST_FFMPEG"):$PATH" SPLICE_NATIVE_CLI="$splice" SPLICE_NATIVE_H264=prores_hq \
             SPLICE_DATA_DIR="$RUNNER_TEMP/splice-data" python3 ci/conformance.py
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+      - name: Sound conformance (the reference's sound tests against splice-audio)
+        env:
+          LD_LIBRARY_PATH: ${{ runner.temp }}/lgpl/lib
+        run: |
+          set -euo pipefail
+          (cd native && cargo build --locked --release -p splice-audio)
+          # The tests make their media and read results with the GPL ffmpeg (x264, soxr).
+          export PATH="$RUNNER_TEMP/gpl/bin:$PATH" SPLICE_DATA_DIR="$RUNNER_TEMP/splice-audio-data"
+          export SPLICE_AUDIO_RENDERER="$PWD/native/target/release/splice-audio"
+          python -m unittest -v tests.test_audio_mixing tests.test_audio_effects tests.test_audio_loudness \
+            tests.test_audio_defects tests.test_render_audio_mix tests.test_effects_ramp_sound 2>&1 \
+            | tee "$RUNNER_TEMP/sound-conformance.log"
       - name: Package
         if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
         run: |

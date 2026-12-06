@@ -11,6 +11,7 @@ The start of the Rust rewrite planned in [`docs/native/architecture.md`](../docs
 | `splice-engine` | The render engine (Phase 2): a sequence evaluated at a time (cuts, speed, ramps, transforms, crops, opacity, keyframes, transitions, titles) and drawn through `splice-render` for the monitor and, at full size, for the export. See its README. |
 | `splice-cli` | The `splice` command: `validate`, `probe`, `render-frame` (PNG, EXR, raw), `export` (ProRes, DNxHR, FFV1, hardware H.264/HEVC in MOV, MP4, MXF, MKV), `convert`, `bench`. |
 | `splice-testmedia` | Test helpers that make synthetic media with the `ffmpeg` program at test time (nothing is committed). |
+| `splice-audio` | Sound (phase 4): the mix of a `splice-model` sequence to the sample, EQ and dynamics, the reference's time-stretch, BS.1770 loudness, normalization and the true-peak limiter, stems, offline render for export and real-time device playback (`cpal`) with an allocation-free callback. The reference's sound tests run against it. See [`splice-audio/README.md`](splice-audio/README.md). |
 
 ## Build
 
