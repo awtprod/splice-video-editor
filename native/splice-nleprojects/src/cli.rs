@@ -1,0 +1,421 @@
+//! The `splice-nleprojects` commands, as library functions the binary (and later the general
+//! `splice` command) call.
+//!
+//! ```text
+//! splice-nleprojects inspect <file>                       what a project holds, as JSON
+//! splice-nleprojects import <file> <out.splice.json>      the native project (versioned) and warnings
+//! splice-nleprojects premiere-open [--index N] [roots]    stdin .prproj -> reference project JSON
+//! splice-nleprojects premiere-save [roots]                stdin reference JSON -> .prproj bytes
+//! splice-nleprojects drp-open [--index N | --timeline-id ID]   stdin .drp -> reference JSON
+//! splice-nleprojects library-open <Project.db> [--index N | --timeline-id ID]
+//! splice-nleprojects library-list <folder>
+//! ```
+//!
+//! `roots` are `--media-root DIR` and `--assets-root DIR`: Splice's managed-media and bundled
+//! asset folders, which map file paths to playback URLs and back (`/media/...`, `/assets/...`).
+
+use std::path::{Path, PathBuf};
+
+use serde_json::Value as Json;
+
+use crate::{Error, Result};
+
+/// Splice's media folders.
+#[derive(Debug, Clone, Default)]
+pub struct Roots {
+    /// `/media/...` URLs live here.
+    pub media: Option<PathBuf>,
+    /// `/assets/...` URLs live here.
+    pub assets: Option<PathBuf>,
+}
+
+fn quote(path: &str) -> String {
+    let mut out = String::new();
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"_.-~/".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn unquote(path: &str) -> String {
+    let b = path.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 3 <= b.len()
+            && let Ok(v) = u8::from_str_radix(&path[i + 1..i + 3], 16)
+        {
+            out.push(v);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+impl Roots {
+    /// The reference's `_playback_url`: a path inside a root as its URL, else "".
+    pub fn playback_url(&self, path: &str) -> String {
+        let Ok(resolved) = std::fs::canonicalize(path) else { return String::new() };
+        for (prefix, base) in [("/assets/", &self.assets), ("/media/", &self.media)] {
+            let Some(base) = base else { continue };
+            let Ok(base) = std::fs::canonicalize(base) else { continue };
+            if let Ok(rel) = resolved.strip_prefix(&base)
+                && resolved.is_file()
+            {
+                return format!("{prefix}{}", quote(&rel.to_string_lossy().replace('\\', "/")));
+            }
+        }
+        String::new()
+    }
+
+    /// The reference's `managed_media_path`/`resolve_media` for Splice URLs: `/media/<id>/<name>`
+    /// or `/assets/...` as a local file inside its root.
+    pub fn media_path(&self, src: &str) -> Result<PathBuf> {
+        let without_query = src.split(['?', '#']).next().unwrap_or("");
+        let path_part = match without_query.find("://") {
+            Some(i) => without_query[i + 3..].find('/').map(|j| &without_query[i + 3 + j..]).unwrap_or(""),
+            None => without_query,
+        };
+        let mut path = unquote(path_part);
+        if path.starts_with("assets/") {
+            path = format!("/{path}");
+        }
+        let (base, rest) = if let Some(rest) = path.strip_prefix("/media/") {
+            (self.media.as_ref(), rest.to_string())
+        } else if let Some(rest) = path.strip_prefix("/assets/") {
+            (self.assets.as_ref(), rest.to_string())
+        } else {
+            return Err(Error::invalid("Media must be an uploaded file or bundled asset"));
+        };
+        let base = base.ok_or_else(|| Error::invalid("Media file is unavailable"))?;
+        let base = std::fs::canonicalize(base).map_err(|_| Error::invalid("Media file is unavailable"))?;
+        let resolved =
+            std::fs::canonicalize(base.join(&rest)).map_err(|_| Error::invalid("Media file is unavailable"))?;
+        if !resolved.is_file() || !resolved.starts_with(&base) {
+            return Err(Error::invalid("Media file is unavailable"));
+        }
+        Ok(resolved)
+    }
+}
+
+/// Parsed common options.
+#[derive(Debug, Default)]
+pub struct Options {
+    /// Sequence or timeline index.
+    pub index: i64,
+    /// Resolve timeline id.
+    pub timeline_id: Option<String>,
+    /// Media roots.
+    pub roots: Roots,
+    /// Reading-limit overrides (`--limit NAME=VALUE`).
+    pub limits: std::collections::HashMap<String, i64>,
+    /// Positional arguments.
+    pub positional: Vec<String>,
+}
+
+/// Parse `--index`, `--timeline-id`, `--media-root`, `--assets-root` and positionals.
+pub fn parse_options(args: &[String]) -> Result<Options> {
+    let mut o = Options::default();
+    let mut i = 0;
+    while i < args.len() {
+        let value =
+            |i: usize| args.get(i + 1).cloned().ok_or_else(|| Error::invalid(format!("{} needs a value", args[i])));
+        match args[i].as_str() {
+            "--index" => {
+                o.index = value(i)?.parse().map_err(|_| Error::invalid("--index must be an integer"))?;
+                i += 1;
+            }
+            "--timeline-id" => {
+                o.timeline_id = Some(value(i)?);
+                i += 1;
+            }
+            "--media-root" => {
+                o.roots.media = Some(PathBuf::from(value(i)?));
+                i += 1;
+            }
+            "--limit" => {
+                let v = value(i)?;
+                let (name, n) = v.split_once('=').ok_or_else(|| Error::invalid("--limit takes NAME=VALUE"))?;
+                let n: f64 = n.parse().map_err(|_| Error::invalid("--limit value must be a number"))?;
+                o.limits.insert(name.to_string(), n as i64);
+                i += 1;
+            }
+            "--assets-root" => {
+                o.roots.assets = Some(PathBuf::from(value(i)?));
+                i += 1;
+            }
+            other => o.positional.push(other.to_string()),
+        }
+        i += 1;
+    }
+    if !o.limits.is_empty() {
+        crate::resolve::limits::set(o.limits.clone()).map_err(Error::invalid)?;
+    }
+    Ok(o)
+}
+
+/// Open a Premiere project's sequence as reference JSON.
+pub fn premiere_open(data: &[u8], o: &Options) -> Result<Json> {
+    let url = |p: &str| o.roots.playback_url(p);
+    crate::premiere::open_project(data, o.index, &crate::premiere::OpenOptions { playback_url: &url })
+}
+
+/// Read a whole file, bounded.
+pub fn read_file(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let f = std::fs::File::open(path).map_err(|e| Error::invalid(format!("cannot read {}: {e}", path.display())))?;
+    let mut out = Vec::new();
+    f.take(limit + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| Error::invalid(format!("cannot read {}: {e}", path.display())))?;
+    if out.len() as u64 > limit {
+        return Err(Error::invalid("The project file is larger than Splice opens."));
+    }
+    Ok(out)
+}
+
+/// How a Resolve open links media.
+#[derive(Debug, Clone, Default)]
+pub enum Linking {
+    /// No linking (every file stays offline, with the reference's note).
+    #[default]
+    None,
+    /// Report the paths that would be linked instead of the project.
+    Pending,
+    /// The caller's results, one per pending path, in order.
+    Results(Vec<Json>),
+}
+
+/// Parse `--pending-media` / `--link-results FILE` from positionals.
+pub fn linking(o: &mut Options) -> Result<Linking> {
+    let mut out = Linking::None;
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < o.positional.len() {
+        match o.positional[i].as_str() {
+            "--pending-media" => out = Linking::Pending,
+            "--link-results" => {
+                let file = o.positional.get(i + 1).ok_or_else(|| Error::invalid("--link-results needs a file"))?;
+                let text =
+                    std::fs::read_to_string(file).map_err(|e| Error::invalid(format!("cannot read {file}: {e}")))?;
+                let v: Json =
+                    serde_json::from_str(&text).map_err(|e| Error::invalid(format!("{file} is not JSON: {e}")))?;
+                out = Linking::Results(
+                    v.as_array().cloned().ok_or_else(|| Error::invalid("--link-results must hold a list"))?,
+                );
+                i += 1;
+            }
+            other => rest.push(other.to_string()),
+        }
+        i += 1;
+    }
+    o.positional = rest;
+    Ok(out)
+}
+
+fn resolve_open(
+    link: &Linking,
+    open: &dyn Fn(Option<crate::resolve::importer::LinkMedia>) -> Result<Json>,
+) -> Result<Json> {
+    match link {
+        Linking::None => open(None),
+        Linking::Results(results) => {
+            let r = results.clone();
+            open(Some(&move |_paths: &[String]| r.clone()))
+        }
+        Linking::Pending => {
+            let seen = std::cell::RefCell::new(Vec::<String>::new());
+            let record = |paths: &[String]| {
+                seen.borrow_mut().extend(paths.iter().cloned());
+                paths.iter().map(|_| serde_json::json!({"offline": "missing"})).collect()
+            };
+            open(Some(&record))?;
+            Ok(Json::Array(seen.into_inner().into_iter().map(Json::from).collect()))
+        }
+    }
+}
+
+fn pick(o: &Options) -> crate::resolve::Pick<'_> {
+    match &o.timeline_id {
+        Some(id) => crate::resolve::Pick::Id(id),
+        None => crate::resolve::Pick::Index(o.index),
+    }
+}
+
+/// `drp-open`: a `.drp` timeline as reference JSON (or the paths it would link).
+pub fn drp_open(data: &[u8], o: &Options, link: &Linking) -> Result<Json> {
+    resolve_open(link, &|l| crate::resolve::open_drp(data, pick(o), l))
+}
+
+/// `library-open`: a library project's timeline as reference JSON.
+pub fn library_open(path: &Path, o: &Options, link: &Linking, scratch: Option<&Path>) -> Result<Json> {
+    resolve_open(link, &|l| crate::resolve::open_library_project(path, pick(o), l, scratch))
+}
+
+/// `library-list`.
+pub fn library_list(root: &Path) -> Result<Json> {
+    let (projects, truncated) = crate::resolve::list_library(root)?;
+    Ok(serde_json::json!({"projects": projects, "truncated": truncated}))
+}
+
+/// The kind of project a file holds, from its first bytes.
+pub fn sniff(data: &[u8]) -> &'static str {
+    if data.starts_with(crate::resolve::source::SQLITE_MAGIC) {
+        "library"
+    } else if data.starts_with(b"PK") {
+        "drp"
+    } else {
+        "premiere"
+    }
+}
+
+/// Open any supported file as reference JSON (sequence/timeline `o.index`).
+pub fn open_any(path: &Path, o: &Options) -> Result<Json> {
+    let head = read_file(path, 600 << 20)?;
+    match sniff(&head) {
+        "library" => library_open(path, o, &Linking::None, None),
+        "drp" => drp_open(&head, o, &Linking::None),
+        _ => premiere_open(&head, o),
+    }
+}
+
+/// `inspect`: what a project holds and what Splice will warn about.
+pub fn inspect(path: &Path, o: &Options) -> Result<Json> {
+    let project = open_any(path, o)?;
+    let kind = sniff(&read_file(path, 600 << 20)?);
+    let count = |k: &str| project.get(k).and_then(Json::as_array).map(Vec::len).unwrap_or(0);
+    let names =
+        project.get("premiereSequences").or_else(|| project.get("resolveTimelines")).cloned().unwrap_or(Json::Null);
+    Ok(serde_json::json!({
+        "format": kind, "name": project.get("name"), "sequences": names,
+        "width": project.get("width"), "height": project.get("height"), "fps": project.get("fps"),
+        "clips": count("clips"), "media": count("media"), "markers": count("markers"), "captions": count("captions"),
+        "warnings": project.get("compatibilityWarnings").cloned().unwrap_or(Json::Array(vec![])),
+    }))
+}
+
+/// `import`: the native, versioned project (`splice-model`) and the migration report.
+pub fn import(path: &Path, o: &Options) -> Result<(String, Vec<String>)> {
+    let project = open_any(path, o)?;
+    let mut notes: Vec<String> = project
+        .get("compatibilityWarnings")
+        .and_then(Json::as_array)
+        .map(|a| a.iter().filter_map(Json::as_str).map(|s| format!("warning: {s}")).collect())
+        .unwrap_or_default();
+    let imported = splice_model::migrate::import_reference(&project, splice_model::migrate::ImportOptions::default())
+        .map_err(|e| Error::invalid(format!("{} [{}]", e.message, e.code.as_str())))?;
+    for off in &imported.report.off_grid {
+        notes.push(format!("off-grid: {} was {} s; now {} s", off.path, off.seconds, off.snapped));
+    }
+    for n in &imported.report.notes {
+        notes.push(format!("note: {n}"));
+    }
+    Ok((splice_model::migrate::save_native(&imported.project), notes))
+}
+
+/// `premiere-save`: a reference-shaped project (JSON) back to `.prproj` bytes.
+pub fn premiere_save(json: &[u8], o: &Options) -> Result<Vec<u8>> {
+    let value: Json = serde_json::from_slice(json).map_err(|e| Error::invalid(format!("Invalid project ({e})")))?;
+    crate::premiere::save_project(&value, &o.roots)
+}
+
+/// What a command writes, to check the destination against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Output {
+    /// A Splice project (JSON).
+    SpliceJson,
+    /// A Premiere project.
+    Premiere,
+}
+
+fn is_library_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n == "project.db" || n.ends_with("-wal") || n.ends_with("-shm") || n.ends_with("-journal")
+}
+
+/// Write `bytes` to `dest` safely: refused when `dest` is (or resolves to, through a symbolic
+/// link, a hard link, `..` or letter case) any of `inputs`; refused for anything a Resolve library
+/// is made of (this crate never writes libraries) and for an existing file of another kind;
+/// `validate` runs first; the bytes go to a new file beside `dest`, flushed, and replace it with
+/// one rename, so a refusal or a failure leaves an existing `dest` exactly as it was.
+pub fn write_output(
+    dest: &Path,
+    bytes: &[u8],
+    inputs: &[&Path],
+    kind: Output,
+    validate: &dyn Fn(&[u8]) -> Result<()>,
+) -> Result<()> {
+    use std::io::Write;
+    let shown = dest.display();
+    if dest.is_dir() {
+        return Err(Error::invalid(format!("{shown} is a folder, not a file to write")));
+    }
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| Error::invalid(format!("{shown} names no file")))?;
+    if dest.exists() {
+        for input in inputs {
+            if same_file::is_same_file(dest, input).unwrap_or(true) {
+                return Err(Error::invalid(format!(
+                    "{shown} is the input file ({}); choose another output",
+                    input.display()
+                )));
+            }
+        }
+    }
+    if is_library_name(&name) {
+        return Err(Error::invalid(format!("{shown} is part of a Resolve library, which Splice does not write")));
+    }
+    if dest.exists() {
+        let mut head = [0u8; 16];
+        let n = std::fs::File::open(dest).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
+        let head = &head[..n];
+        let refused = head.starts_with(crate::resolve::source::SQLITE_MAGIC)
+            || head.starts_with(b"PK")
+            || (kind == Output::SpliceJson && head.starts_with(&[0x1f, 0x8b]))
+            || (kind == Output::Premiere
+                && !head.is_empty()
+                && !head.starts_with(&[0x1f, 0x8b])
+                && !head.starts_with(b"<?xml"));
+        if refused {
+            return Err(Error::invalid(format!(
+                "{shown} already holds another kind of file; Splice will not replace it"
+            )));
+        }
+    }
+    validate(bytes)?;
+    let dir = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let temp = dir.join(format!(".{name}.splice-{}-{nanos:x}.tmp", std::process::id()));
+    let result = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&temp, dest)
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&temp);
+        return Err(Error::invalid(format!("cannot write {shown}: {e}; nothing was changed")));
+    }
+    Ok(())
+}
+
+/// A saved Premiere project reads back.
+pub fn premiere_reads_back(bytes: &[u8]) -> Result<()> {
+    let mut doc = crate::premiere::document::Document::from_bytes(bytes)?;
+    crate::premiere::model::parse(&mut doc)?;
+    Ok(())
+}

@@ -1,0 +1,93 @@
+{
+ "captions": [],
+ "clips": [
+  {
+   "color": {},
+   "duration": 1.001,
+   "embeddedAudio": false,
+   "id": "c1",
+   "in": 0.0,
+   "mediaId": "m1",
+   "resolveFlags": 0,
+   "resolveFrames": [
+    0,
+    30,
+    0
+   ],
+   "resolveItemId": "i2-v1",
+   "reverse": true,
+   "speed": 1.0,
+   "start": 0.0,
+   "title": "A001.mp4",
+   "track": 1,
+   "transition": "none",
+   "type": "video",
+   "volume": 100
+  }
+ ],
+ "compatibilityDetails": {},
+ "compatibilityWarnings": [
+  "Harbor alt: Splice cannot read Resolve\u2019s drop-frame setting; this 29.97 fps timeline opens with non-drop timecode, Resolve\u2019s default. Change it in File \u2192 Sequence settings if Resolve shows drop-frame timecode (semicolons).",
+  "Harbor alt \u00b7 Video 1 \u00b7 A001.mp4 at 00:00:00:00: its speed (100 %, reversed) is approximate: it is read from Resolve\u2019s retime curve, which has not been measured against Resolve\u2019s own speed setting.",
+  "2 media file(s) are offline: Splice did not look for them on this computer. Relink them without copying with File \u2192 Link media in place \u2192 Relink offline from folder; Windows and Mac paths are matched by folder and file name."
+ ],
+ "dropFrame": false,
+ "duration": 1.001,
+ "fps": 29.97002997002997,
+ "frameRate": "30000/1001",
+ "height": 1080,
+ "markers": [],
+ "media": [
+  {
+   "bin": "Day 1",
+   "duration": 10.0,
+   "id": "m1",
+   "name": "A001.mp4",
+   "offline": true,
+   "path": "/footage/Day 1/A001.mp4",
+   "resolveMediaId": "m-video",
+   "src": "",
+   "thumb": "",
+   "type": "video"
+  },
+  {
+   "bin": "Day 1",
+   "duration": 10.0,
+   "id": "m2",
+   "name": "A002.wav",
+   "offline": true,
+   "path": "E:\\Shoot\\Day 1\\A002.wav",
+   "resolveAudioTracks": 1,
+   "resolveMediaId": "m-audio",
+   "src": "",
+   "thumb": "",
+   "type": "audio"
+  }
+ ],
+ "name": "Harbor alt",
+ "resolveTimeline": 1,
+ "resolveTimelineIds": [
+  "tl-1",
+  "tl-2"
+ ],
+ "resolveTimelines": [
+  "Harbor cut",
+  "Harbor alt"
+ ],
+ "resolveTrackFlags": {
+  "audio:-1": 0,
+  "video:1": 0
+ },
+ "startFrame": 0,
+ "startTimecode": 0,
+ "trackCounts": {
+  "audio": 1,
+  "video": 1
+ },
+ "trackNames": {
+  "audio:-1": "Audio 1",
+  "video:1": "Video 1"
+ },
+ "trackState": {},
+ "width": 1920
+}

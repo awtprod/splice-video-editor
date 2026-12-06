@@ -13,6 +13,7 @@ The start of the Rust rewrite planned in [`docs/native/architecture.md`](../docs
 | `splice-testmedia` | Test helpers that make synthetic media with the `ffmpeg` program at test time (nothing is committed). |
 | `splice-audio` | Sound (phase 4): the mix of a `splice-model` sequence to the sample, EQ and dynamics, the reference's time-stretch, BS.1770 loudness, normalization and the true-peak limiter, stems, offline render for export and real-time device playback (`cpal`) with an allocation-free callback. The reference's sound tests run against it. See [`splice-audio/README.md`](splice-audio/README.md). |
 | `splice-interchange` | Timeline exchange (phase 6, part 1): FCPXML, Final Cut Pro 7 XML, CMX 3600 EDL and OpenTimelineIO export and import with markers, ported from the reference's `interchange/` package; every loss reported; untrusted XML parsed with no DTD. The reference's interchange tests run against it (`SPLICE_INTERCHANGE_RENDERER`). See [its README](splice-interchange/README.md). |
+| `splice-nleprojects` | Premiere (`.prproj`) and Resolve (`.drp`, library `Project.db`) projects: read into the reference's project shape and `splice-model`, Premiere saved back into its original; bounded against hostile files. The reference's Premiere and Resolve tests run against it. See [`splice-nleprojects/README.md`](splice-nleprojects/README.md). |
 
 ## Build
 
