@@ -255,7 +255,12 @@ def native_render(project, output_path, options=None):
         # A project the model refuses on opening is printed "invalid: <message> [<code>]"; the
         # reference raises the message alone.
         refused = re.fullmatch(r'invalid: (.*) \[[a-z0-9.-]+\]', message)
-        raise ValueError(refused.group(1) if refused else message)
+        message = refused.group(1) if refused else message
+        # The model words an effects refusal as the editor does when it opens a project
+        # (engine.js: "This project file has invalid effects: <message>."); the reference export
+        # raises the validator's message alone.
+        wrapped = re.fullmatch(r'This project file has invalid effects: (.*)\.', message)
+        raise ValueError(wrapped.group(1) if wrapped else message)
     if result.returncode != 0:
         raise RuntimeError(f'splice export failed ({result.returncode}): {result.stderr.strip()}')
     if native_sound():

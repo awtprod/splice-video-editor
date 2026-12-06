@@ -226,7 +226,10 @@ mod tests {
     use super::*;
 
     fn clip(json: serde_json::Value) -> Clip {
-        serde_json::from_value(json).unwrap()
+        let p = serde_json::json!({"name": "t", "width": 64, "height": 64, "fps": 25,
+            "media": [{"id": "m", "name": "m", "src": "/m.mov", "type": "video", "duration": 4}], "clips": [json]});
+        let project = splice_model::migrate::open_any(&p.to_string()).expect("opens").project;
+        (*project.clips[0]).clone()
     }
 
     #[test]

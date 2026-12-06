@@ -947,6 +947,13 @@ impl Engine {
                     motion = store.load(&s.analysis).map_err(EngineError::Plan)?;
                 }
                 let Some(m) = motion else { return Err(EngineError::Plan(st::MISSING.into())) };
+                log::info!(
+                    "stabilization {}: {} frames from frame {} ({})",
+                    s.analysis,
+                    m.frames(),
+                    m.first,
+                    s.settings.key()
+                );
                 let e = Arc::new((m.first, st::transforms(&m, &s.settings, w, h), m.source));
                 self.stab_ready.insert(s.analysis.clone());
                 self.stab.insert(key, e.clone());
