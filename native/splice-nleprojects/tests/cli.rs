@@ -164,3 +164,24 @@ fn a_refused_or_failed_premiere_save_leaves_the_destination_as_it_was() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_replaced_output_keeps_its_mode_and_owner() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = scratch("mode");
+    let fixture = std::fs::read(repo().join("tests/fixtures/10_audio_volume.prproj")).unwrap();
+    let dest = dir.join("Edit.prproj");
+    std::fs::write(&dest, &fixture).unwrap();
+    std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o640)).unwrap();
+    let before = std::fs::metadata(&dest).unwrap();
+    let mut edit = opened(&fixture);
+    edit["name"] = serde_json::json!("Kept mode");
+    let r = run(&["premiere-save", "--output", s(&dest)], &serde_json::to_vec(&edit).unwrap());
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let after = std::fs::metadata(&dest).unwrap();
+    assert_ne!(before.ino(), after.ino(), "replaced by a rename");
+    assert_eq!(after.permissions().mode() & 0o7777, 0o640);
+    assert_eq!((after.uid(), after.gid()), (before.uid(), before.gid()));
+    let _ = std::fs::remove_dir_all(&dir);
+}

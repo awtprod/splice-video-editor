@@ -345,7 +345,8 @@ fn is_library_name(name: &str) -> bool {
 /// link, a hard link, `..` or letter case) any of `inputs`; refused for anything a Resolve library
 /// is made of (this crate never writes libraries) and for an existing file of another kind;
 /// `validate` runs first; the bytes go to a new file beside `dest`, flushed, and replace it with
-/// one rename, so a refusal or a failure leaves an existing `dest` exactly as it was.
+/// one rename, so a refusal or a failure leaves an existing `dest` exactly as it was. A replaced
+/// file keeps its mode (and owner and group where permitted).
 pub fn write_output(
     dest: &Path,
     bytes: &[u8],
@@ -399,11 +400,23 @@ pub fn write_output(
     };
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let temp = dir.join(format!(".{name}.splice-{}-{nanos:x}.tmp", std::process::id()));
+    let previous = std::fs::metadata(dest).ok();
     let result = (|| -> std::io::Result<()> {
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
+        // A replaced file keeps its mode, and its owner and group where this user may set them.
+        if let Some(old) = &previous {
+            std::fs::set_permissions(&temp, old.permissions())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if std::os::unix::fs::chown(&temp, Some(old.uid()), Some(old.gid())).is_err() {
+                    let _ = std::os::unix::fs::chown(&temp, None, Some(old.gid()));
+                }
+            }
+        }
         std::fs::rename(&temp, dest)
     })();
     if let Err(e) = result {

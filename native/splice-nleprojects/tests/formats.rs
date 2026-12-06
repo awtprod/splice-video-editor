@@ -359,3 +359,34 @@ fn number_types_are_the_references() {
     assert_eq!(muted["trackMix"]["-1"]["gain"], json!(100));
     assert!(muted["trackMix"]["-1"]["gain"].is_i64() && muted["trackMix"]["-1"]["pan"].is_f64());
 }
+
+#[test]
+fn edits_premiere_does_not_get_are_refused_not_saved_unapplied() {
+    // A transition the writer does not author (Premiere's own, read as `native`).
+    let t = open(&fixture("07_transitions.prproj"), 0);
+    let at = t["clips"].as_array().unwrap().iter().position(|c| c["transition"] == "native").unwrap();
+    let mut longer = t.clone();
+    longer["clips"][at]["transitionDuration"] = json!(t["clips"][at]["transitionDuration"].as_f64().unwrap() * 1.5);
+    refused(&longer, "transition the writer does not author");
+    let mut style = t.clone();
+    style["clips"][at]["transition"] = json!("iris");
+    refused(&style, "transition the writer does not author");
+    // Volume on a picture clip.
+    let mut loud = t.clone();
+    let pic = loud["clips"].as_array().unwrap().iter().position(|c| c["type"] == "video").unwrap();
+    loud["clips"][pic]["volume"] = json!(50);
+    refused(&loud, "volume of a Premiere picture clip");
+    // A caption moved to another track.
+    let c = open(&fixture("29_captions.prproj"), 0);
+    let mut moved = c.clone();
+    moved["captions"][0]["track"] = json!(1);
+    refused(&moved, "`track`");
+    // Unchanged, all three still save; removing the native transition is written.
+    for p in [&t, &c] {
+        save_project(p, &Roots::default()).unwrap();
+    }
+    let mut cut = t.clone();
+    cut["clips"][at]["transition"] = json!("none");
+    let again = open(&save_project(&cut, &Roots::default()).unwrap(), 0);
+    assert_eq!(again["clips"][at]["transition"], "none");
+}

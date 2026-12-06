@@ -26,7 +26,7 @@ Exit status: 0 done, 1 refused (the reason on stderr), 2 usage.
 Writing is safe by construction: `import` and `premiere-save --output` write a new file beside the
 destination, flush it, check it (the native project parses; the Premiere project reads back) and
 rename it into place, so a refusal or failure leaves an existing destination byte for byte as it
-was. An output that is the input (by any path: `..`, symbolic or hard link, letter case) is
+was; a replaced file keeps its mode, and its owner and group where permitted. An output that is the input (by any path: `..`, symbolic or hard link, letter case) is
 refused, and so is anything a Resolve library is made of (`Project.db`, `-wal`, `-shm`,
 `-journal`, an existing SQLite file): this crate never writes Resolve libraries. Without
 `--output`, `premiere-save` writes to standard output only after the whole save succeeded; do not
@@ -56,8 +56,10 @@ list is a real empty timeline). Text XML 1.0 cannot carry (control characters) i
 saved project is parsed again before it is handed out. Every field the writer does not write must
 still read as the original does; otherwise the save is refused naming it (a clip's new media, an
 unknown clip setting, a colour, transform, title or keyframe setting Premiere is not given, media
-renames, bin moves, track counts, mixer and caption settings Premiere does not store), where the
-reference silently drops them.
+renames, bin moves, track counts, mixer and caption settings Premiere does not store, volume on
+a picture clip, a caption moved to another track, and any change to a transition the writer does
+not author: Premiere's own, read as `native`, or a style it does not know), where the reference
+silently drops them.
 
 Refused with a message (the reference writes these; the native writer does not yet): a project
 not opened from a `.prproj` (new sequences, media import and placement), new clips, titles and
