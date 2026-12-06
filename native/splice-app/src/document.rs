@@ -209,8 +209,9 @@ impl Document {
 
     /// A snapshot of the current state with a new, higher generation.
     fn snapshot(&mut self) -> (u64, ValidProject) {
-        self.next_generation += 1;
-        (self.next_generation, self.project().clone())
+        let generation = crate::writer::next_generation();
+        self.next_generation = generation;
+        (generation, self.project().clone())
     }
 
     /// The writer job for a save of the current state to `target` (from [`Document::save_target`]):
@@ -219,6 +220,13 @@ impl Document {
     pub fn save_job(&mut self, target: PathBuf, then: Option<crate::dialogs::Then>) -> crate::writer::WriteJob {
         let (generation, project) = self.snapshot();
         self.saving = Some(project.clone());
+        // Saving into another folder: the copy written has its relative media paths rewritten
+        // to name the same files from there. The open document changes only once the write has
+        // succeeded (`saved_as`).
+        let project = match target.parent() {
+            Some(dir) => self.rebased(&project, dir).unwrap_or(project),
+            None => project,
+        };
         let key = autosave_key(Some(&target));
         let mut recovery = self.recovery_files.clone();
         recovery.push(self.autosave_dir.join(format!("{}.{EXTENSION}", self.autosave_key)));
@@ -258,6 +266,13 @@ impl Document {
             return;
         }
         self.saved_generation = generation;
+        // Now that the copy in the new folder exists, the open document takes its folder and
+        // the media paths that resolve from it.
+        if let Some(dir) = path.parent()
+            && let Some(rebased) = self.rebased(&self.project().clone(), dir)
+        {
+            self.editor.replace_current(rebased);
+        }
         self.autosave_key = autosave_key(Some(path));
         // The writer removed recovery files not newer than this save: an autosave of a state at
         // or before it must be written again if that state comes back (redo).
@@ -339,6 +354,8 @@ impl Document {
     /// Removes this document's autosaves (on a clean close or an explicit discard).
     pub fn discard_autosave(&self) {
         remove_autosave(&self.autosave_dir, &self.autosave_key);
+        // The saved record only serves recovery files; with none left it is not needed.
+        let _ = std::fs::remove_file(self.autosave_dir.join(format!("{}.saved.json", self.autosave_key)));
         for f in &self.recovery_files {
             let _ = std::fs::remove_file(f);
             let _ = std::fs::remove_file(f.with_extension("json"));
@@ -368,12 +385,12 @@ impl Document {
     /// current folder so they name the same files from the new folder (relative to it when the
     /// two share a root, absolute otherwise). A path is never re-resolved by file name. Not an
     /// undo step: it is part of the save.
-    pub fn rebase_media(&mut self, new_dir: &Path) {
-        let Some(old_dir) = self.base_dir().map(Path::to_path_buf) else { return };
+    fn rebased(&self, project: &ValidProject, new_dir: &Path) -> Option<ValidProject> {
+        let old_dir = self.base_dir().map(Path::to_path_buf)?;
         let canon = |d: &Path| std::fs::canonicalize(d).unwrap_or_else(|_| lexical(d));
         let (old_c, new_c) = (canon(&old_dir), canon(new_dir));
         if old_c == new_c {
-            return;
+            return None;
         }
         let rebase = |v: &str| -> Option<String> {
             let plain = v.strip_prefix("file://").unwrap_or(v);
@@ -388,7 +405,7 @@ impl Document {
             let out = relative_to(&new_c, &abs).unwrap_or(abs);
             Some(out.to_string_lossy().into_owned())
         };
-        let mut next = self.project().to_project();
+        let mut next = project.to_project();
         let mut changed = false;
         for item in next.media.iter_mut() {
             let mut m = (**item).clone();
@@ -408,12 +425,15 @@ impl Document {
             *item = std::sync::Arc::new(m);
         }
         if !changed {
-            return;
+            return None;
         }
-        match ValidProject::check(next) {
-            Ok(v) => self.editor.replace_current(v),
-            Err(e) => log::warn!("could not rebase media paths: {}", e.message),
-        }
+        ValidProject::check(next).map_err(|e| log::warn!("could not rebase media paths: {}", e.message)).ok()
+    }
+
+    /// Whether the recovery file holds the current state (an autosave of exactly this state
+    /// was written, or is queued and has not failed).
+    pub fn recovery_holds_current(&self) -> bool {
+        self.autosaved.as_ref().is_some_and(|a| ValidProject::ptr_eq(a, self.project()))
     }
 
     /// Applies the reference colour rule to a probed source (reference imports only): sets
@@ -525,6 +545,9 @@ pub struct RecoveryEntry {
     pub file: PathBuf,
     /// Its marker.
     pub info: Recovery,
+    /// The project file was saved from a newer state in the same run (a crash fell between
+    /// that save and the clean-up of this file): offered, but said so.
+    pub older_than_saved: bool,
 }
 
 /// Where autosaves go by default.
@@ -544,30 +567,36 @@ pub fn find_recoveries(dir: &Path) -> Vec<RecoveryEntry> {
                 .ok()
                 .and_then(|t| serde_json::from_str::<Recovery>(&t).ok())
                 .unwrap_or_default();
-            RecoveryEntry { file, info }
-        })
-        // A recovery file is offered only if it is newer than the project saved from the same
-        // run (a crash between a save's rename and its clean-up leaves a stale one).
-        .filter(|e| {
-            let record = e.file.with_extension("saved.json");
-            let saved = std::fs::read_to_string(&record)
+            let record = std::fs::read_to_string(file.with_extension("saved.json"))
                 .ok()
                 .and_then(|t| serde_json::from_str::<crate::writer::SavedRecord>(&t).ok());
-            let older = saved.is_some_and(|r| r.session == e.info.session && r.generation >= e.info.generation);
-            // A recovery file holding exactly what its project file holds offers nothing.
-            let same = e.info.project.as_ref().is_some_and(|p| {
-                let read = |f: &Path| {
-                    std::fs::read_to_string(f).ok().and_then(|t| splice_model::migrate::open_native(&t).ok())
-                };
-                matches!((read(p), read(&e.file)), (Some(a), Some(b)) if a == b)
+            let older_than_saved = record.is_some_and(|r| r.session == info.session && r.generation >= info.generation);
+            RecoveryEntry { file, info, older_than_saved }
+        })
+        // Nothing is deleted without asking unless it holds exactly what the project file on
+        // disk holds (byte for byte): then it offers nothing.
+        .filter(|e| {
+            let same = e.info.project.as_ref().is_some_and(|p| match (std::fs::read(p), std::fs::read(&e.file)) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => false,
             });
-            let stale = older || same;
-            if stale {
+            if same {
                 remove_recovery(e);
             }
-            !stale
+            !same
         })
         .collect();
+    // Saved records whose recovery files are gone are not needed any more.
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for record in rd.flatten().map(|e| e.path()) {
+            let name = record.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if let Some(stem) = name.strip_suffix(".saved.json")
+                && !dir.join(format!("{stem}.{EXTENSION}")).exists()
+            {
+                let _ = std::fs::remove_file(&record);
+            }
+        }
+    }
     out.sort_by_key(|e| std::cmp::Reverse(e.info.saved_at));
     out
 }

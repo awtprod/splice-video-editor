@@ -1,21 +1,26 @@
-//! The document's writer: one thread per open document that performs every write of it,
-//! manual saves and autosaves alike, in the order they were asked for.
+//! The writer: one thread for the whole process that performs every project write, manual saves
+//! and autosaves alike, of every document, in the order they were asked for (two documents
+//! saving the same file are ordered too).
 //!
-//! * Every job carries the document *generation* of its snapshot: a number that increases
-//!   with each snapshot the interface takes, so a higher generation is always a newer state.
-//! * Jobs queued for the same destination are coalesced, and a job older than the last one
-//!   written to its destination is dropped: newest wins, an older state is never published
-//!   over a newer one.
+//! * Every job carries the *generation* of its snapshot, from one counter for the whole process
+//!   ([`next_generation`]), so a higher generation is always a newer state of a file, whichever
+//!   document (new, opened, reopened) wrote it.
+//! * One document's jobs queued for the same destination are coalesced; jobs of different
+//!   documents are only ordered. A job older than the last one written to its destination is
+//!   dropped: newest wins, an older state is never published over a newer one.
 //! * Each write goes to its own temporary file in the destination's folder (unique per job),
 //!   is synced, then renamed over the destination; on Unix the folder is synced after the
 //!   rename. Two writes can never share a temporary file.
 //! * After a manual save is renamed into place, the writer records the saved generation next to
-//!   the document's recovery files and deletes recovery files that are not newer. Because the
+//!   the document's recovery files (before deleting any) and then deletes recovery files that
+//!   are not newer. Because the
 //!   same thread writes autosaves, an autosave queued before a save has been published (and is
 //!   then removed) by the time the save completes; one queued after it is newer and is kept.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -67,36 +72,69 @@ pub enum WriteDone {
     },
 }
 
-/// The writer thread of one document.
+/// A document's connection to the process-wide writer: its jobs go into the one queue, and its
+/// results come back on its own channel.
 pub struct Writer {
-    tx: Option<Sender<WriteJob>>,
+    id: u64,
+    reply: Sender<WriteDone>,
     rx: Receiver<WriteDone>,
+    hook: Option<WriteHook>,
     /// Jobs sent and not yet reported back.
     pub pending: usize,
 }
 
-/// The saved generation of a document, recorded beside its recovery files.
+/// The saved generation of a project file, recorded beside its recovery files.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct SavedRecord {
     pub session: String,
     pub generation: u64,
 }
 
+/// A job in the shared queue, with where its result goes.
+struct Envelope {
+    writer: u64,
+    reply: Sender<WriteDone>,
+    hook: Option<WriteHook>,
+    job: WriteJob,
+}
+
+/// The next generation: one counter for the whole process, so generations only ever increase
+/// for a path, whichever document (New, Open, reopened) writes it.
+pub fn next_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// The one writer thread of the process: every write of every document, in the order asked.
+fn queue() -> Option<&'static Sender<Envelope>> {
+    static QUEUE: OnceLock<Option<Sender<Envelope>>> = OnceLock::new();
+    QUEUE
+        .get_or_init(|| {
+            let (tx, rx) = channel::<Envelope>();
+            match std::thread::Builder::new().name("splice-writer".into()).spawn(move || run(rx)) {
+                Ok(_) => Some(tx),
+                Err(e) => {
+                    log::error!("could not start the project writer: {e}");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
 impl Writer {
-    /// Starts the thread. `hook` holds writes at chosen points (tests).
+    /// A connection to the writer. `hook` holds this connection's writes at chosen points
+    /// (tests).
     pub fn new(hook: Option<WriteHook>) -> Writer {
-        let (tx, jobs) = channel::<WriteJob>();
-        let (done_tx, rx) = channel::<WriteDone>();
-        let spawned = std::thread::Builder::new().name("splice-writer".into()).spawn(move || run(jobs, done_tx, hook));
-        if let Err(e) = spawned {
-            log::error!("could not start the project writer: {e}");
-        }
-        Writer { tx: Some(tx), rx, pending: 0 }
+        static IDS: AtomicU64 = AtomicU64::new(0);
+        let (reply, rx) = channel::<WriteDone>();
+        Writer { id: IDS.fetch_add(1, Ordering::AcqRel) + 1, reply, rx, hook, pending: 0 }
     }
 
     /// Queues a write.
     pub fn send(&mut self, job: WriteJob) {
-        let sent = self.tx.as_ref().is_some_and(|tx| tx.send(job).is_ok());
+        let env = Envelope { writer: self.id, reply: self.reply.clone(), hook: self.hook.clone(), job };
+        let sent = queue().is_some_and(|q| q.send(env).is_ok());
         if sent {
             self.pending += 1;
         } else {
@@ -121,36 +159,43 @@ impl Writer {
     }
 }
 
-impl Drop for Writer {
-    /// Closing the queue lets the thread finish what was asked of it, then end: a document
-    /// replaced while a save is being written still gets that save.
-    fn drop(&mut self) {
-        self.tx = None;
-    }
-}
-
-fn run(jobs: Receiver<WriteJob>, done: Sender<WriteDone>, hook: Option<WriteHook>) {
+fn run(jobs: Receiver<Envelope>) {
+    // The newest generation published to each destination, by any document.
     let mut last: HashMap<PathBuf, u64> = HashMap::new();
     while let Ok(first) = jobs.recv() {
-        // Take everything queued now; keep the newest job per destination, carrying the
-        // continuation of a superseded save forward to the save that replaces it.
+        // Take everything queued now. Within one document, keep only its newest job per
+        // destination (carrying a superseded save's continuation forward); jobs of different
+        // documents are never merged, only ordered.
         let mut batch = vec![first];
         batch.extend(jobs.try_iter());
-        batch.sort_by_key(|j| j.generation);
-        let mut newest: HashMap<PathBuf, u64> = HashMap::new();
-        for j in &batch {
-            newest.insert(j.path.clone(), j.generation);
+        batch.sort_by_key(|e| e.job.generation);
+        let mut newest: HashMap<(PathBuf, u64), u64> = HashMap::new();
+        for e in &batch {
+            newest.insert((e.job.path.clone(), e.writer), e.job.generation);
         }
-        let mut carried: HashMap<PathBuf, Then> = HashMap::new();
-        for job in batch {
-            let superseded = newest.get(&job.path).is_some_and(|g| *g > job.generation)
-                || last.get(&job.path).is_some_and(|g| *g >= job.generation);
-            if superseded {
-                // Report it so the interface's count stays right; its result is the newer job's.
+        let mut carried: HashMap<(PathBuf, u64), Then> = HashMap::new();
+        for Envelope { writer, reply, hook, job } in batch {
+            let key = (job.path.clone(), writer);
+            let superseded = newest.get(&key).is_some_and(|g| *g > job.generation);
+            let older_than_disk = last.get(&job.path).is_some_and(|g| *g >= job.generation);
+            if superseded || older_than_disk {
                 if let JobKind::Save { then: Some(t), .. } = job.kind {
-                    carried.insert(job.path.clone(), t);
+                    if superseded {
+                        carried.insert(key, t);
+                    } else {
+                        // A newer state of this file is already on disk: this one must not
+                        // replace it, and its continuation must not run as if it had saved.
+                        let _ = reply.send(WriteDone::Saved {
+                            path: job.path.clone(),
+                            generation: job.generation,
+                            project: job.project,
+                            result: Err(format!("A newer version of {} was saved first.", job.path.display())),
+                            then: Some(t),
+                        });
+                        continue;
+                    }
                 }
-                let _ = done.send(WriteDone::Superseded { generation: job.generation });
+                let _ = reply.send(WriteDone::Superseded { generation: job.generation });
                 continue;
             }
             let bytes = save_native(&job.project);
@@ -159,6 +204,8 @@ fn run(jobs: Receiver<WriteJob>, done: Sender<WriteDone>, hook: Option<WriteHook
                 JobKind::Save { then, recovery, record } => {
                     if result.is_ok() {
                         last.insert(job.path.clone(), job.generation);
+                        // The record first, then the clean-up: a crash between them leaves
+                        // recovery files that startup can label as older than the save.
                         let rec = SavedRecord {
                             session: crate::document::session_id().to_string(),
                             generation: job.generation,
@@ -175,9 +222,9 @@ fn run(jobs: Receiver<WriteJob>, done: Sender<WriteDone>, hook: Option<WriteHook
                             remove_recovery_if_not_newer(&file, job.generation);
                         }
                     }
-                    let then = then.or_else(|| carried.remove(&job.path));
+                    let then = then.or_else(|| carried.remove(&key));
                     let result = result.map_err(|e| format!("Could not save {}: {e}", job.path.display()));
-                    let _ = done.send(WriteDone::Saved {
+                    let _ = reply.send(WriteDone::Saved {
                         path: job.path,
                         generation: job.generation,
                         project: job.project,
@@ -199,7 +246,7 @@ fn run(jobs: Receiver<WriteJob>, done: Sender<WriteDone>, hook: Option<WriteHook
                         last.insert(job.path.clone(), job.generation);
                     }
                     let result = result.map_err(|e| format!("autosave to {}: {e}", job.path.display()));
-                    let _ = done.send(WriteDone::Autosaved { generation: job.generation, result });
+                    let _ = reply.send(WriteDone::Autosaved { generation: job.generation, result });
                 }
             }
         }

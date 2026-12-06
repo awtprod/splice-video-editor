@@ -640,6 +640,11 @@ impl SpliceApp {
                     for (i, r) in self.recoveries.iter().enumerate() {
                         let name = if r.info.name.is_empty() { "Untitled".to_string() } else { r.info.name.clone() };
                         let from = r.info.project.as_ref().map(|p| format!(" ({})", p.display())).unwrap_or_default();
+                        let from = if r.older_than_saved {
+                            format!("{from}: older than the project saved after it")
+                        } else {
+                            from
+                        };
                         if ui.button(format!("Recover {name}{from}")).clicked() {
                             chosen = Some(i);
                         }

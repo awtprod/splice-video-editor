@@ -393,14 +393,11 @@ impl SpliceApp {
 
     /// Starts saving to `path` (or the document's own file) through the document's writer;
     /// `then` runs after it succeeds. Refuses the reference project the document was migrated
-    /// from. Saving into another folder first rewrites relative media paths so they still name
-    /// the same files. With a continuation (quit, new, open) no edit is accepted until it is
+    /// from. Saving into another folder writes relative media paths rewritten to name the same
+    /// files (the open document takes them once the write succeeds). With a continuation (quit, new, open) no edit is accepted until it is
     /// done, and the final state also goes to the recovery file in case the save fails.
     pub fn start_save(&mut self, path: Option<PathBuf>, then: Option<crate::dialogs::Then>) -> Result<(), String> {
         let target = self.doc.save_target(path.as_deref())?;
-        if let Some(dir) = target.parent() {
-            self.doc.rebase_media(dir);
-        }
         if then.is_some() {
             self.doc.editor.edit_block = Some("Saving before continuing…".into());
             self.start_autosave();
@@ -454,9 +451,19 @@ impl SpliceApp {
                         if let Some(then) = then {
                             self.end_blocking_save();
                             if then == crate::dialogs::Then::Quit {
-                                // Quit anyway, reporting failure; the recovery file stays.
-                                EXIT_CODE.store(1, std::sync::atomic::Ordering::Release);
-                                self.close_now = true;
+                                if self.doc.recovery_holds_current() {
+                                    // Quit anyway, reporting failure; the recovery file keeps
+                                    // the work.
+                                    EXIT_CODE.store(1, std::sync::atomic::Ordering::Release);
+                                    self.close_now = true;
+                                } else {
+                                    // Neither the project nor its recovery copy could be
+                                    // written: closing would lose the work. Stay open.
+                                    self.notify_error(
+                                        "The project could not be saved and no recovery copy could be written. \
+                                         Splice stays open: save to another folder before quitting.",
+                                    );
+                                }
                             }
                         }
                     }

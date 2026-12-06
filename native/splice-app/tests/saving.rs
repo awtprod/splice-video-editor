@@ -163,3 +163,157 @@ fn an_autosave_of_the_state_being_saved_is_not_offered_afterwards() {
     let offered = splice_app::document::find_recoveries(&autosaves);
     assert!(offered.is_empty(), "nothing newer than the saved project: {offered:?}");
 }
+
+// ---------------------------------------------------------------- round 3
+
+#[test]
+fn a_reopened_project_keeps_its_recovery_across_a_crash() {
+    let dir = common::scratch("sv-reopen");
+    let autosaves = dir.join("config").join("autosave");
+    let path = dir.join("p.splice");
+    {
+        let mut app = common::app(&dir);
+        app.doc.save(Some(&path)).unwrap();
+        for _ in 0..3 {
+            app.run(Command::AddTrack(TrackKind::Video)).unwrap();
+            app.start_autosave();
+            common::settle(&mut app);
+            app.run(Command::Save).unwrap();
+            common::settle(&mut app);
+        }
+        // The same file opened again in this run (File > Open, Recent): a new document.
+        app.run(Command::Open(path.clone())).unwrap();
+        app.run(Command::AddTrack(TrackKind::Video)).unwrap();
+        app.start_autosave();
+        common::settle(&mut app);
+        std::mem::forget(app); // the process dies
+    }
+    let offered = splice_app::document::find_recoveries(&autosaves);
+    assert_eq!(offered.len(), 1, "the unsaved edit of the reopened project is offered");
+    let d = splice_app::document::Document::recover(&offered[0]).unwrap();
+    assert_eq!(video_tracks(d.project()), 8);
+}
+
+#[test]
+fn startup_only_cleans_a_recovery_identical_to_the_saved_file() {
+    let dir = common::scratch("sv-identical");
+    let autosaves = dir.join("config").join("autosave");
+    let path = dir.join("p.splice");
+    {
+        let mut app = common::app(&dir);
+        app.doc.save(Some(&path)).unwrap();
+        app.run(Command::AddTrack(TrackKind::Video)).unwrap();
+        app.start_autosave();
+        common::settle(&mut app);
+        std::mem::forget(app);
+    }
+    // The project file is then saved elsewhere with exactly the recovered content.
+    let found = splice_app::document::find_recoveries(&autosaves);
+    assert_eq!(found.len(), 1);
+    std::fs::copy(&found[0].file, &path).unwrap();
+    assert!(splice_app::document::find_recoveries(&autosaves).is_empty(), "identical content is not offered");
+    assert!(!found[0].file.exists(), "and is cleaned");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failed_save_as_leaves_the_open_document_unchanged() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = common::scratch("sv-failed-saveas");
+    let m = common::media(&dir);
+    let a = dir.join("A");
+    std::fs::create_dir_all(a.join("sub")).unwrap();
+    std::fs::copy(&m.prores, a.join("shot.mov")).unwrap();
+    let first = a.join("first.splice.json");
+    let v = serde_json::json!({"name": "First", "width": 1920, "height": 1080, "fps": 25,
+        "media": [{"id": "s", "name": "Shot", "src": "shot.mov", "type": "video", "duration": 2}], "clips": []});
+    std::fs::write(&first, serde_json::to_string(&v).unwrap()).unwrap();
+    let mut app = common::app(&dir);
+    app.run(Command::Open(first)).unwrap();
+    let native = a.join("first.splice");
+    app.run(Command::SaveAs(native.clone())).unwrap();
+    common::settle(&mut app);
+    let before = app.doc.project().clone();
+    let sub = a.join("sub");
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let _ = app.run(Command::SaveAs(sub.join("copy.splice")));
+    common::settle(&mut app);
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(app.doc.path.as_deref(), Some(native.as_path()), "still the same file");
+    assert_eq!(app.doc.project(), &before, "the failed Save As changed nothing in the document");
+    let live = app.resolve_media(app.doc.project().media_by_id("s").unwrap()).map(|f| f.path);
+    assert_eq!(live, Some(a.join("shot.mov")));
+    app.run(Command::AddTrack(TrackKind::Video)).unwrap();
+    app.run(Command::Save).unwrap();
+    common::settle(&mut app);
+    let on_disk = reopen(&native);
+    assert_eq!(on_disk.media[0].src, "shot.mov", "Ctrl+S writes the original paths");
+}
+
+#[test]
+fn two_documents_saving_one_file_publish_in_order() {
+    let dir = common::scratch("sv-two-docs");
+    let path = dir.join("p.splice");
+    let mut first = common::app(&dir);
+    first.doc.save(Some(&path)).unwrap();
+    let mut second = common::app(&dir);
+    second.run(Command::Open(path.clone())).unwrap();
+    // The first document's save is slow; the second saves a newer state meanwhile.
+    let target = path.clone();
+    let (gate, hook) = common::Gate::new(WriteStage::Write, move |p| p == target);
+    first.set_write_hook(hook);
+    first.run(Command::AddTrack(TrackKind::Video)).unwrap();
+    first.run(Command::Save).unwrap();
+    gate.wait_held();
+    for _ in 0..3 {
+        second.run(Command::AddTrack(TrackKind::Video)).unwrap();
+    }
+    second.run(Command::Save).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    gate.release();
+    common::settle(&mut first);
+    common::settle(&mut second);
+    assert_eq!(video_tracks(&reopen(&path)), 7, "the later save, from the other document, is what is on disk");
+}
+
+fn job(path: &Path, generation: u64, extra_tracks: u32) -> splice_app::writer::WriteJob {
+    let mut p = splice_model::Project::new("Order", 1920, 1080, splice_model::FrameRate::whole(25).unwrap());
+    p.track_counts.as_mut().unwrap().video += extra_tracks;
+    let project = splice_model::ValidProject::check(p).unwrap();
+    let record = path.with_extension("saved.json");
+    splice_app::writer::WriteJob {
+        kind: splice_app::writer::JobKind::Save { then: None, recovery: Vec::new(), record },
+        path: path.to_path_buf(),
+        generation,
+        project,
+    }
+}
+
+fn wait_all(w: &mut splice_app::writer::Writer) {
+    while w.pending > 0 {
+        assert!(w.wait(Duration::from_secs(30)).is_some(), "the writer stopped answering");
+    }
+}
+
+#[test]
+fn the_writer_publishes_in_order_and_never_older_over_newer() {
+    let dir = common::scratch("sv-writer-order");
+    let path = dir.join("o.splice");
+    // A slow first write, a newer one queued behind it: the newer one is on disk at the end.
+    let target = path.clone();
+    let (gate, hook) = common::Gate::new(WriteStage::Write, move |p| p == target);
+    let mut w = splice_app::writer::Writer::new(Some(hook));
+    w.send(job(&path, 1, 1));
+    gate.wait_held();
+    w.send(job(&path, 2, 2));
+    std::thread::sleep(Duration::from_millis(200));
+    gate.release();
+    wait_all(&mut w);
+    assert_eq!(video_tracks(&reopen(&path)), 6, "the newer write published last");
+    // A job older than what is already on disk is dropped, not published.
+    w.send(job(&path, 5, 5));
+    wait_all(&mut w);
+    w.send(job(&path, 4, 4));
+    wait_all(&mut w);
+    assert_eq!(video_tracks(&reopen(&path)), 9, "generation 5 stays; generation 4 is older");
+}
