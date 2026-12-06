@@ -69,7 +69,7 @@ type TextureKey = (wgpu::TextureFormat, u32, u32);
 
 /// Plane textures by format and size, waiting to be reused.
 #[derive(Default)]
-struct TexturePool {
+pub(crate) struct TexturePool {
     free: HashMap<TextureKey, Vec<wgpu::Texture>>,
     /// Textures created so far (diagnostics: flat in steady state).
     created: u64,
@@ -204,6 +204,71 @@ impl Drop for GpuFrame {
             }
             self.planes.clear();
             drop(keep);
+        }
+    }
+}
+
+/// A pooled texture that can be drawn into and read as a frame plane (frames the GPU renders:
+/// a composite turned back into a layer, [`crate::Canvas::to_frame`]). It goes back to `pool`
+/// when the frame holding it drops.
+pub(crate) fn render_texture(
+    gpu: &Gpu,
+    pool: &Arc<Mutex<TexturePool>>,
+    format: wgpu::TextureFormat,
+    width: u32,
+    height: u32,
+) -> PlaneTexture {
+    let key = (format, width, height);
+    let texture = {
+        let mut p = pool.lock().unwrap_or_else(|e| e.into_inner());
+        match p.free.get_mut(&key).and_then(|v| v.pop()) {
+            Some(t) => t,
+            None => {
+                p.created += 1;
+                gpu.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("rendered plane"),
+                    size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                })
+            }
+        }
+    };
+    PlaneTexture { texture, pool: Some(pool.clone()) }
+}
+
+impl GpuFrame {
+    /// A frame of one packed plane drawn on the GPU (see [`render_texture`]).
+    pub(crate) fn rendered(
+        gpu: &Gpu,
+        plane: PlaneTexture,
+        layout: PixelLayout,
+        color: ColorInfo,
+        alpha: AlphaMode,
+        written_by: wgpu::SubmissionIndex,
+    ) -> GpuFrame {
+        let (width, height) = (plane.texture.width(), plane.texture.height());
+        let bind = frame_bind_group(gpu, std::slice::from_ref(&plane.texture));
+        GpuFrame {
+            bind,
+            pack: vec![1],
+            planes: vec![plane],
+            layout,
+            color,
+            width,
+            height,
+            alpha,
+            sample_aspect_ratio: None,
+            frame_number: 0,
+            written_by: Some(written_by),
+            bytes: width as usize * height as usize * 8,
+            last_use: Mutex::new(None),
+            wait_device: None,
+            keepalive: None,
         }
     }
 }

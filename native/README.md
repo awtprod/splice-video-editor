@@ -251,7 +251,7 @@ Splice builds its own LGPL-2.1-or-later shared FFmpeg libraries for Linux and Wi
 - **Repeated, overlapping or reordered audio edits**, and edits with a rate other than 1 (dwell or speed edits), use FFmpeg’s packet-level edit handling. This preserves presentation order when the demuxer must seek back in the source. Video edit lists are FFmpeg's (exact to the picture).
 - **Index cache**: the same-size middle edit with a restored modification time on Windows and inode-less filesystems (see "Index cache and MXF").
 - **Zero-copy**: `VK_QUEUE_FAMILY_EXTERNAL`, not `FOREIGN` (unvalidated); D3D11 not built.
-- **Engine**: decoding and upload for an export run on the calling thread (only the GPU read-back overlaps); a wipe on a scaled or rotated layer differs from the reference's edge by a column or two; playback decode-ahead keys workers by source file, so two clips of one file play from one worker; no GPU frame cache across scrubs beyond the last 24 uploads; nested sequences render only on their own (`SequenceId::Nested`), not as clips.
+- **Engine**: decoding and upload for an export run on the calling thread (only the GPU read-back overlaps); a wipe on a scaled or rotated layer differs from the reference's edge by a column or two; playback decode-ahead keys workers by source file, so two clips of one file play from one worker; no GPU frame cache across scrubs beyond the last 24 uploads.
 - **Allocations**: about 170–300 small allocations per frame remain (command encoders, bind groups, per-frame metadata), none picture-sized; FFmpeg's and libc's own allocations are not counted by the benchmark.
 
 ## Next steps

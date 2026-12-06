@@ -142,7 +142,7 @@ The reference's sound tests run against `splice-audio` through a renderer-under-
 | Mono programs and devices | None | Stereo folds to mono as `0.7071·(L + R)` | New; a centred mono source comes back at unity |
 | Source layouts other than mono, stereo and FFmpeg's named surround layouts | Any layout FFmpeg's resampler can fold | Front, centre, LFE, back, side, back-centre and left/right-of-centre speakers, folded with FFmpeg's default coefficients (measured); any other speaker is refused with an error | Refusing beats a silent wrong fold; top and wide speakers are rare in editing sources |
 
-Not ported yet: multicam sound, selecting or mixing several audio streams of one file (`splice-media` opens the default stream), waveform/timecode sync, AAC delivery (encoder slice). AAF consolidation is `splice-aaf`'s, through `splice-audio`'s source readers (below).
+Not ported yet: selecting or mixing several audio streams of one file (`splice-media` opens the default stream), waveform/timecode sync, AAC delivery (encoder slice). AAF consolidation is `splice-aaf`'s, through `splice-audio`'s source readers (below).
 
 ### AAF turnover: what `splice-aaf` does differently from the reference (2026-12-06)
 
@@ -284,7 +284,7 @@ Results (2026-12-06, after review; `splice` release build, UHD 630 with VAAPI H.
 | test_render_enabled | 10 | 5 | three check sound (an audio-only `wav` export, or the mix); `test_disabled_picture_with_embedded_sound_next_to_its_enabled_linked_sound` puts a sound clip on track +2, which the model refuses on import (sound tracks are negative; the editor never writes such a clip, the reference export draws it); `test_disabled_clips_inside_nested_material` needs nested sequences (phase 3) |
 | test_render_scale | 3 | 1 | 8192×4320 H.264: no software H.264 encoder, and the UHD 630's VAAPI encoder stops at 4096; the feature-length test is skipped unless `SPLICE_SLOW_TESTS=1` (unmeasured) |
 | test_delivery | 12 | 8 | two need a colour grade (phase 3); `test_250_cuts_frame_count_and_selectable_subtitles` needs subtitle tracks; `test_fractional_video_origin_and_delayed_audio` checks the sound |
-| test_multicam_nested | 9 | 0 | `test_subclip_export_uses_parent_at_exact_offset` passes its parent-offset picture checks and fails on sound; the eight nested and multicam tests need phase 3 (their fixtures are also refused on import: `media.invalid`) |
+| test_multicam_nested | 9 | 0 | `test_subclip_export_uses_parent_at_exact_offset` passes its parent-offset picture checks and fails on sound; the eight nested and multicam tests need phase 3 (their fixtures are also refused on import: `media.invalid`). All pass since phase 3b (below) |
 | test_disabled_render | 1 | 0 | colour grade (phase 3) |
 | test_stream_seek, test_effects, test_effects_regressions, test_render_jobs | 4 | 4 | |
 
@@ -295,6 +295,56 @@ Frame 596 of `test_25p_clip_in_23976_sequence_uses_the_frame_a_player_shows` (it
 Other classes, run the same way: the **colour and effects** tests (grades, LUTs, keys, masks, blend modes, HDR, stabilization) fail as expected until phase 3, and the **audio** assertions until the audio slice supplies the mix (exports carry silence). Of the **encode** tests: colour tags (BT.709, limited), the start timecode at every broadcast rate (wrapped at midnight), and a file without a timecode track pass; not built yet are the reference's program colour profile (an SD 601, BT.2020 or P3 source exported in its own colour space instead of BT.709: all of `test_color_signaling`'s per-delivery cases), HDR passthrough and HDR10 metadata, image sequences (TIFF, DPX, EXR, PNG), AV1, burn-ins, subtitle tracks and the reference's software fallback for a failing hardware encoder. `test_delivery_formats` (18) goes through the reference's job runner, not `render_to_file`, and is not switched. Validation tests whose messages differ from the reference's wording (clip, media and caption counts) fail on the message, not on the refusal.
 
 Colour: where both draw the same thing, values match within the stated tolerance (opacity over a transparent background in ProRes 4444 within 1 code at 8 bits; dissolves, dips and wipes in the engine's own tests within 1.5 10-bit codes of `A·(1 − p) + B·p`).
+
+### Phase 3b: nested sequences and multicam, picture and sound (2026-12-06)
+
+What is built (details in `native/splice-engine/README.md`, "What it draws"):
+
+| Feature | Where | How |
+|---|---|---|
+| Nested sequence as a clip | `splice-engine` `nest.rs`, `render.rs` | The child's own frame plan at the child frame the clip's source time picks (child rate, In point, speed, ramps, reverse); drawn at the child's size, turned into a 16-bit frame (`splice_render::Canvas::to_frame`) and placed like a source (fit, transform, crop, opacity, dips, dissolves, wipes). Four levels at most; cycles refused; child notices reported on the parent clip; drawn frames cached by plan fingerprint (`EngineOptions::nest_frames`); decode-ahead follows sources inside nests; the export checks a nest's own footage over its whole length |
+| Multicam clip | `splice-model` `editorial.rs` (shared), engine and mixer | The reference's `_expand_editorial_clips`: angle on screen and angles heard as plain clips of the angles' media, cut to what each angle covers (offset, `in`, duration), keyframes sliced, retimed fades and dips advanced, transitions cut; the reference's refusals and messages |
+| Angle switch | `splice-model` `edit/multicam.rs` | `switch_angle`: cut at the playhead (with linked sound, which follows the angle when the multicam's sound follows the picture) or switch the whole clip, `multicam.js` `switchAngle` |
+| Multi-angle viewer | `splice-engine` `multicam.rs` | `multicam_at` + `Engine::render_multicam` (2×2 or 3×3 grid, live, active angle bordered); `PlaybackSession::render_multicam` decodes every angle ahead |
+| Multicam sound | `splice-audio` `plan.rs` | The same expansion: `camera1`, `follow`, `fixed`, `all`, a clip's `multicamAudioAngle`; camera sound on sound track 64 as the reference; an angle without sound is silence; angle switches land on the sample the cut lands on (adjacent clips, one placement rule) |
+| Subclip sound | `splice-audio` `plan.rs` | Clips of subclips play their root media from `in` + every generation's `subclipIn` (`editorial::subclip_root`); the picture already did |
+
+Conformance (lavapipe, `splice` and `splice-audio` release builds; every test run on its own through wrappers that log which binaries it started; logs in the project's evidence folder, `native/multicam/conformance`, `count-summary.tsv`). The reference tests that render nested, multicam or subclip material run with `SPLICE_NATIVE_SOUND=1` (`tests/renderer_under_test.py`): `splice export` writes the picture, `splice-audio render` mixes the same project, and FFmpeg puts the mix in place of the export's silent track with the reference's encoders; an audio-only `wav` delivery is the mix itself. In `native/ci/conformance-picture.txt` they are the `sound:` entries.
+
+| Module | Tests touching nests, multicam or subclips | Start Rust and pass | Do not start a native binary | Fail |
+|---|---:|---:|---:|---:|
+| test_multicam_nested | 18 | 11 | 7 | 0 |
+| test_render_enabled | 1 | 1 | 0 | 0 |
+| test_effects | 3 | 1 | 1 | 1 |
+| **Total** | **22** | **13** | **8** | **1** |
+
+- The 13 are in CI on Linux and Windows. The 8 that start no native binary test the reference's Premiere and Resolve writers, `_expand_editorial_clips` itself (`test_angle_window_advances_existing_effect_clocks`; the same expectations run in Rust as `editorial::tests::a_window_advances_the_clocks_and_slices_keyframes`) and the effects validator; they pass under the switch but count for nothing.
+- `test_effects.EffectRenders.test_nested_sequences_apply_outer_effects_to_the_composite` fails on its outer mask (masks are the colour and effects slice); its nest itself renders.
+- `test_effects_regressions.ExportRefusals.test_refusals_match_the_editor` (stabilizing a multicam clip) now gets the model's message as the reference words it (the harness unwraps the command's `invalid: <message> [<code>]`); it still fails on a mask-keyframe message, which is the effects slice's.
+- `test_render_enabled.test_disabled_clips_inside_nested_material` counts calls to the reference's `_render_prepared` to show a disabled nest is not rendered; that count is now reference-only (the native engine has no intermediate renders and never plans a disabled clip), as the audio slice did for its chunker count. Its picture and sound checks run on both.
+- Nothing else in the CI list regressed: 35 plain, 5 parity and 13 `sound:` entries pass locally.
+
+Divergences and changes found on the way:
+
+- **No intermediate.** The reference renders each nest into a ProRes or H.264 file (FFV1 for deep deliveries) and decodes it again; the engine draws the child into a 16-bit frame, so a nest costs no generation loss. Natively a plainly cut nest draws exactly the values its clips draw flat (asserted to the 16-bit float in `tests/nest_multicam.rs`); the reference's own nest-versus-flat tests pass on both.
+- **Super-white and below-black survive a nest** (to −7 % and +109 %, the 16-bit limited scale) as they do drawn flat; the reference's intermediate keeps what its codec keeps.
+- **The nest cache** keys a drawn nest frame on its whole resolved plan: every layer, source time, transform and transition, nests inside, size and rate, blending, background, and for each source the file it resolves to with its whole media item. Two nests with the same ids for different files, or a relink that keeps the ids, draw their own files (review of the first revision: the key held ids only and served one child's frames for another's). A cached frame replays its draw-time notices (an offline file) on every frame that reuses it.
+- **A nest past its end holds its last frame**; the export refuses a clip reading more than 50 ms past the nest's length (its media duration or last clip, whichever is later), as for files.
+- **Refused on opening.** The model refuses a fifth level of nesting and a sequence inside itself when a project opens, even in a nest no enabled clip uses; the reference refuses only nests it renders. Same messages' meaning ("more than four levels", "Circular nested sequence reference"); the engine keeps its own checks with the reference's exact words for projects made in code.
+- **Retimed dips without a dip transition** (`pictureDip` alone, as cuts, trims, multicam windows and the Premiere importer leave them) were ignored by the phase 2 engine; they now apply, as in the reference.
+- **Signal blending skips an identity.** On the gamma-encoded signal (`BlendSpace::Signal`, the default), a BT.709 layer already in the target's primaries is no longer linearised and encoded again (two `pow`s that are the identity in exact arithmetic). The old pair moved values by about one 16-bit float step in general and by up to four near the BT.709 curve's knee (about 0.081, where the shader's piecewise thresholds are rounded): input 0.08111572265625 came back as 0.08087158203125 (a formula check, not a GPU measurement). Every engine, render and conformance test passes unchanged.
+- **Sound of an angle with no sound stream** is silence, as the reference's optional angle sound; the mixer already silences any clip whose file has no sound, which the reference refuses for ordinary clips (unchanged, phase 4).
+- **Viewer decode-ahead** covers file angles; an angle that is itself a nested sequence is drawn but its sources are not decoded ahead, and angles reading one file at different times share one decode-ahead worker.
+- **Viewer look**: grid, gaps and border widths from `multicam.css` at a 540-line monitor, scaled; the 14 % white border is drawn as its colour over the tile; labels are the application's to draw (`GridTile::name`, `rect`).
+
+Performance, multi-angle viewer plus program monitor (`splice-engine` example `multicam_grid`, 1920×1080 monitor targets, playback paced at the sequence rate through `PlaybackSession`, GPU waited each frame; Intel UHD 630, Mesa 26.0.8 ANV; host load average 4–7 on 20 threads; JSON in the evidence folder's `perf`):
+
+| 4 angles | ms per displayed frame (mean / p95) | Budget | Late frames |
+|---|---:|---:|---:|
+| H.264 1080p 23.976 | 15.6 / 16.6 | 41.7 | 0 of 96 |
+| ProRes 422 HQ 1080p 59.94 | 17.5 / 18.0 | 16.7 | 138 of 140 |
+
+H.264 plays live with room to spare; four ProRes 422 HQ 1080p59.94 angles miss real time by about 5 % on this iGPU: decoding is off the render thread, and the time is uploads (about 6.8 ms for the grid's four 10-bit 4:2:2 frames) and composites. Without decode-ahead (stepping), the same sets take 15.3 and 22.6 ms. lavapipe (CPU): 32 ms per frame for the H.264 set, unpaced.
 
 ## Phases
 
@@ -308,6 +358,8 @@ Colour: where both draw the same thing, values match within the stated tolerance
 | 5. Application | Timeline, monitors, inspector, bins, markers, trim mode, export and turnover dialogs | An editor can cut a short end to end. Starts once phase 1 and the toolkit decision are done, alongside 2–4 |
 | 6. Interchange | Rust ports of every format. Until then the application calls the existing Python interchange as a bundled helper, not a server | Round-trip and corpus tests pass |
 | 7. Release | Installers for Windows and Linux, signing, licence files | |
+
+Phase 3b status (2026-12-06): nested sequences, multicam clips (picture, sound, angle switching, the multi-angle viewer) and subclip sound; see "Phase 3b" above.
 
 Phase 2 status (2026-12-06): `splice-engine` (one render graph for the monitor and the export: cuts, track stacking, enable/disable, source In/Out, fit, scale, rotation, position, crop, opacity, keyframes, cross dissolves, dips, wipes, titles, constant speed, reverse, ramps and freezes, sequence size and rate), the export encoders in `splice-media` (ProRes, DNxHR, FFV1, hardware H.264/HEVC; MOV, MP4, MXF, MKV) and the `splice` command (`splice-cli`). Results, performance and what is not rendered yet: "Phase 2 conformance" above, `native/README.md` and `native/splice-engine/README.md`.
 
