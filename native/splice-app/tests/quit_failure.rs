@@ -1,6 +1,8 @@
 //! Save and Quit when the save cannot be written: the application still quits, with a non-zero
 //! exit status, and the final state is kept in a recovery file. In its own test binary because
-//! the exit status is process-wide.
+//! the exit status is process-wide. Unix only: it makes a folder read-only, which does not stop
+//! file creation on Windows.
+#![cfg(unix)]
 
 mod common;
 
@@ -10,7 +12,6 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 use splice_app::app::SpliceApp;
 
-#[cfg(unix)]
 #[test]
 fn a_failed_save_on_quit_exits_non_zero_and_keeps_the_recovery_file() {
     use std::os::unix::fs::PermissionsExt;
