@@ -184,6 +184,33 @@ The reference's AAF tests run against `splice-aaf` through a writer-under-test s
 
 The AAF plan builds its own copy of the reference's cut (`splice-aaf/src/cut.rs`, the subset the AAF reads). When `splice-interchange` lands its cut builder, the AAF plan should take that one instead.
 
+### Interchange: what `splice-interchange` does differently from the reference (2026-12-06)
+
+The reference's interchange suites run against `splice-interchange` through a switch (`SPLICE_INTERCHANGE_RENDERER`; see `native/splice-interchange/README.md`), and a differential fuzz (`tests/interchange_native_diff.py`) runs the same exports and the same damaged imports through both and requires the same files, projects and messages. Where the port differs, on purpose:
+
+| Case | Reference | splice-interchange | Why |
+|---|---|---|---|
+| A document that is not well-formed XML | expat's message, with line and column | the same first part ("The timeline file is not well-formed XML:"), then `quick-xml`'s wording, with a byte position | A different parser; the decision (refuse) and its first sentence are the same, and the differential check compares only that |
+| An XML declaration whose `version` is not `1.` and digits (`version="1e308"`, `version=""`) | depends on the expat build: some refuse it ("XML declaration not well-formed"), some read on | refused, as the XML specification's `VersionNum` says | One rule on every platform; CI's reference refuses it too |
+| XML names | expat's (XML 1.0 fourth edition) | the same rule, approximated with Unicode letter and digit classes | Rejects what expat rejects in the fuzz corpus (a U+FFFD in a name) without carrying expat's tables |
+| A declared encoding other than UTF-8, US-ASCII and ISO-8859-1 | any single-byte Python codec (`cp437`, `koi8-r`, `mac-roman`, `iso-8859-15`, ...) | Latin-1 aliases, Windows-1252 and the escape codecs (read as Latin-1, as the reference does); other single-byte codecs refused with the reference's "declares a character encoding Splice cannot read" message; multi-byte and UTF-16 names refused with expat's messages | No codec tables; timeline files are UTF-8 in practice |
+| `encoding="idna"` | fails inside Python's codecs ("Unsupported error handling: replace") | refused as an unreadable encoding | The reference's message is an internal error |
+| JSON (OTIO) nested deeper than Python's C stack allows (about 40,000 levels in the fuzz) | `RecursionError`: "Stack overflow (used N kB) while decoding a JSON object" | parsed without recursion (an arena), then refused for the file's next fault or read; nesting is bounded only by the 30 MB limit, and nothing deeper than the reader needs is ever converted | The reference's limit is its interpreter's stack, not a rule |
+| A JSON string with a lone surrogate (`"\ud800"`) | kept | U+FFFD | Rust text cannot hold a lone surrogate; never seen in the fuzz |
+| Media of a camera RAW file with no metadata on record | probed with the RAW tooling (`raw_decode.probe_raw`) | probed through the `Prober` given (`ffprobe` in the command-line tool) | The RAW decoders are not part of this crate; RAW media normally carries its metadata on the item |
+| Proxy detection for `/media/...` folders | folder markers, then a content hash for unmarked folders from earlier versions | folder markers only (`.splice-derived`, `.splice-import`) | Unmarked folders predate the markers; the native app writes them |
+| `options.linkMedia` (the server's import) | links media found on this machine in place through `media_links` | not done here: imported media arrives offline with its recorded path; the application links it | The link registry is the application's, not the format library's |
+| Turnover package | deflated ZIP | stored (uncompressed) ZIP | No compression dependency; the same files |
+| `formats` with `aaf` | writes the AAF | refuses with a message naming `splice-aaf` | AAF is its own crate; refusing beats a turnover missing its AAF |
+| Frame counts past ±2^62 | Python integers, unbounded | saturate at ±2^62 | Only timelines over a billion years long differ |
+| A picture track hidden in Splice (`trackState["video:N"].hidden`) | ignored: the track is turned over as visible | the picture is exported disabled (FCPXML `enabled="0"`, FCP 7 XML and OTIO `enabled` on clip and track; an EDL leaves it out) and a clip's own camera sound, which a hidden track still plays in Splice, is written as its own enabled clip on a spare sound track, linked to the picture; the report names the track and the sound track | Hiding is picture only: the receiving app, and Splice reopening the file, show no picture and play the sound |
+| An EDL asked for with other formats when no clip is left to list (every picture hidden or disabled) | the whole export is refused ("The timeline has no clips an EDL can list") | the other formats are written and the report says no EDL was; an EDL asked for alone is still refused | One empty format should not cost the others |
+| A sequence start of `0` (or `0.0`) | falsy, so 01:00:00:00 | 00:00:00:00, the same as the label `"00:00:00:00"`; a whole float is a frame count like an integer; a fractional one is refused; only an absent, null or empty value means 01:00:00:00 | One start, whatever its spelling |
+| A source reel the EDL must shorten (`LONG_REEL_NAME` → `LONG_REE`) | the `* REEL` comment names only the file | the comment also names the whole reel (`* REEL LONG_REE = Source.mov (reel LONG_REEL_NAME)`) and the report lists each shortened reel | A conform by reel needs the original identifier |
+| More than 2,000 keys on one property | the rest dropped silently (on export and in every reader) | the same 2,000 kept; the rest reported with their count and times, on export and on import (the readers pass every key to the project builder, which reports) | Nothing is dropped silently |
+| A byte the declared encoding cannot hold, after a fault the parser refuses for safety | depends on the order expat meets them | the earlier fault in the document is reported, as expat streams | Same refusal as the reference |
+| A reader's own `ValueError` | `ValueError` | `InterchangeError` (a `ValueError` subclass in the test switch) | One error type; every test that expects a `ValueError` still gets one |
+
 ### Premiere and Resolve projects: `splice-nleprojects` (2026-12-06)
 
 The reference's Premiere and Resolve tests run against `splice-nleprojects` through a switch
