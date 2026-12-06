@@ -1,5 +1,6 @@
 //! Premiere Pro projects (`.prproj`): gzip-framed XML object graphs.
 
+pub mod audit;
 pub mod document;
 pub mod effects;
 pub mod effects_write;

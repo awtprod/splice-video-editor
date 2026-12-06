@@ -378,15 +378,50 @@ fn io_text(e: &std::io::Error) -> String {
     }
 }
 
-fn file_uri(path: &Path) -> String {
-    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let s = abs.to_string_lossy().replace('\\', "/");
-    let mut out = String::from("file:");
-    if !s.starts_with('/') {
+/// The SQLite URI (`file:`, empty authority, no query) of a database file: absolute, with a
+/// Windows verbatim prefix removed (`\\?\C:\` is `C:/`, `\\?\UNC\server\share\` and
+/// `\\server\share\` are `//server/share/`), and every byte but unreserved characters, `/` and
+/// a drive's `:` percent-encoded (so `?`, `#`, `%`, spaces and non-ASCII names survive).
+pub fn file_uri(path: &Path) -> String {
+    let abs = std::fs::canonicalize(path)
+        .unwrap_or_else(|_| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        abs.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(not(unix))]
+    let bytes = abs.to_string_lossy().into_owned().into_bytes();
+    sqlite_uri(&bytes, cfg!(windows))
+}
+
+/// [`file_uri`] of a path's bytes; `windows` reads `\` as a separator and handles drives,
+/// verbatim prefixes and UNC shares (elsewhere `\` is an ordinary file-name byte).
+pub fn sqlite_uri(path: &[u8], windows: bool) -> String {
+    let mut p: Vec<u8> = path.to_vec();
+    if windows {
+        for b in p.iter_mut() {
+            if *b == b'\\' {
+                *b = b'/';
+            }
+        }
+        // Verbatim and device prefixes: //?/UNC/server/share, //?/C:/, //./C:/.
+        let lower: Vec<u8> = p.iter().map(u8::to_ascii_lowercase).collect();
+        if lower.starts_with(b"//?/unc/") || lower.starts_with(b"//./unc/") {
+            p = [b"//".as_slice(), &p[8..]].concat();
+        } else if lower.starts_with(b"//?/") || lower.starts_with(b"//./") {
+            p = p[4..].to_vec();
+        }
+    }
+    let mut out = String::from("file://");
+    // The path after the (empty) authority starts with `/`: `/home/x`, `/C:/x`, `//server/share/x`.
+    if !p.starts_with(b"/") {
         out.push('/');
     }
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"/-_.~:".contains(&b) {
+    let drive = windows && p.len() >= 2 && p[0].is_ascii_alphabetic() && p[1] == b':';
+    for (i, &b) in p.iter().enumerate() {
+        let keep = b.is_ascii_alphanumeric() || b"/-_.~".contains(&b) || (drive && i == 1);
+        if keep {
             out.push(b as char);
         } else {
             out.push_str(&format!("%{b:02X}"));
@@ -397,8 +432,8 @@ fn file_uri(path: &Path) -> String {
 
 /// A read-only, immutable connection with a deadline (SQLite creates no journal, WAL or lock).
 pub fn connect(path: &Path, deadline: Instant) -> Result<Connection> {
-    let uri = file_uri(path) + "?mode=ro&immutable=1";
-    let conn = Connection::open_with_flags(
+    let uri = format!("{}?mode=ro&immutable=1", file_uri(path));
+    let mut conn = Connection::open_with_flags(
         uri,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
@@ -408,7 +443,8 @@ pub fn connect(path: &Path, deadline: Instant) -> Result<Connection> {
         super::limits::get("MAX_VALUE_BYTES", MAX_VALUE_BYTES as i64) as i32,
     )
     .map_err(|e| Error::invalid(format!("The project database cannot be read ({e}).")))?;
-    conn.progress_handler(10_000, Some(move || Instant::now() > deadline));
+    conn.progress_handler(10_000, Some(move || Instant::now() > deadline))
+        .map_err(|e| Error::invalid(format!("The project database cannot be read ({e}).")))?;
     conn.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA query_only = ON;")
         .map_err(|e| Error::invalid(format!("The project database cannot be read ({e}).")))?;
     Ok(conn)
@@ -503,7 +539,7 @@ impl<'c> Rows<'c> {
             return Err(Error::invalid("The project has more rows than Splice reads; it may be damaged."));
         }
         let mut stmt = self.conn.prepare(&format!("SELECT * FROM {}", q(table))).map_err(sql_err)?;
-        let columns: Vec<String> = stmt.column_names().iter().map(|s| s.to_string()).collect();
+        let columns: Vec<String> = stmt.column_names().map(|s| s.to_string()).collect();
         let mut rows = stmt.query([]).map_err(sql_err)?;
         let mut out = Vec::new();
         while let Some(r) = rows.next().map_err(sql_err)? {
@@ -973,4 +1009,36 @@ fn list_entry(path: &Path, deadline: Instant, expired: bool) -> serde_json::Valu
         ));
     }
     entry
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sqlite_uri;
+
+    #[test]
+    fn uris_for_windows_drives_unc_shares_and_verbatim_paths() {
+        let cases: [(&str, &str); 7] = [
+            (r"C:\Resolve Projects\Project.db", "file:///C:/Resolve%20Projects/Project.db"),
+            (r"\\?\C:\Resolve Projects\Project.db", "file:///C:/Resolve%20Projects/Project.db"),
+            (r"\\?\UNC\nas\media\Resolve Projects\Project.db", "file:////nas/media/Resolve%20Projects/Project.db"),
+            (r"\\nas\media\Project.db", "file:////nas/media/Project.db"),
+            (r"\\.\D:\x.db", "file:///D:/x.db"),
+            (r"C:\a#b\100% c\Project.db", "file:///C:/a%23b/100%25%20c/Project.db"),
+            ("C:\\Pr\u{f6}jekte\\\u{5f71}\\Project.db", "file:///C:/Pr%C3%B6jekte/%E5%BD%B1/Project.db"),
+        ];
+        for (path, uri) in cases {
+            assert_eq!(sqlite_uri(path.as_bytes(), true), uri, "{path}");
+        }
+    }
+
+    #[test]
+    fn uris_for_posix_paths() {
+        assert_eq!(sqlite_uri(b"/srv/Resolve Projects/Project.db", false), "file:///srv/Resolve%20Projects/Project.db");
+        assert_eq!(sqlite_uri(b"/a?b/c#d/100%/x.db", false), "file:///a%3Fb/c%23d/100%25/x.db");
+        assert_eq!(sqlite_uri("/m\u{e9}dia/\u{5f71}.db".as_bytes(), false), "file:///m%C3%A9dia/%E5%BD%B1.db");
+        // A backslash and a colon are ordinary name bytes outside Windows.
+        assert_eq!(sqlite_uri(b"/x\\y:z.db", false), "file:///x%5Cy%3Az.db");
+        // Not UTF-8: the bytes as they are.
+        assert_eq!(sqlite_uri(b"/x/\xff.db", false), "file:///x/%FF.db");
+    }
 }

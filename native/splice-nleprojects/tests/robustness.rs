@@ -142,3 +142,96 @@ fn zstd_frames_are_bounded_and_checked() {
         }
     }
 }
+
+/// A zstd backward bitstream whose reads, in order, return `reads` (value, width): the
+/// reference's `_bits` (tests/test_resolve.py).
+fn bits(reads: &[(u64, u32)]) -> Vec<u8> {
+    let total: u32 = reads.iter().map(|r| r.1).sum();
+    let mut out = vec![0u8; (total as usize + 8) / 8];
+    let mut at = total; // bit position of the next read's top bit + 1
+    for &(value, width) in reads {
+        at -= width;
+        for b in 0..width {
+            if value >> b & 1 == 1 {
+                let p = (at + b) as usize;
+                out[p / 8] |= 1 << (p % 8);
+            }
+        }
+    }
+    let p = total as usize;
+    out[p / 8] |= 1 << (p % 8);
+    out
+}
+
+/// One compressed block: `n` raw literals `A`, then `n` sequences coded with RLE tables
+/// (literal length 1, offset 1, match length code 52 with its 16 extra bits all set: 131,074).
+fn bomb_block(n: usize) -> Vec<u8> {
+    let mut body = Vec::new();
+    // Raw literals section, 20-bit size format.
+    let h = (n << 4) | (3 << 2);
+    body.extend([(h & 0xff) as u8, ((h >> 8) & 0xff) as u8, ((h >> 16) & 0xff) as u8]);
+    body.extend(std::iter::repeat_n(b'A', n));
+    if n < 128 {
+        body.push(n as u8);
+    } else {
+        body.extend([((n >> 8) + 128) as u8, (n & 0xff) as u8]);
+    }
+    body.extend([0x54, 1, 2, 52]);
+    let reads: Vec<(u64, u32)> = (0..n).flat_map(|_| [(0u64, 2u32), (65535, 16)]).collect();
+    body.extend(bits(&reads));
+    let h = (body.len() << 3) | (2 << 1) | 1;
+    let mut block = vec![(h & 0xff) as u8, ((h >> 8) & 0xff) as u8, ((h >> 16) & 0xff) as u8];
+    block.extend(body);
+    block
+}
+
+fn peak_rss_kib() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status.lines().find(|l| l.starts_with("VmHWM:"))?.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[test]
+fn a_block_decompressing_past_the_block_maximum_is_refused_without_allocating_it() {
+    // RUSTSEC-2026-0344: one compressed block whose sequences expand far past
+    // Block_Maximum_Size (128 KiB). 20,000 sequences of 131,075 bytes each would be 2.6 GB from
+    // a frame of about 65 KB; it must be refused, quickly and without the allocation.
+    let mut frame = zstd::MAGIC.to_vec();
+    frame.extend([0x00, 0x70]);
+    frame.extend(bomb_block(20_000));
+    assert!(frame.len() < 128 * 1024);
+    let before = peak_rss_kib();
+    let started = std::time::Instant::now();
+    assert!(zstd::decompress(&frame, 1 << 30).is_err());
+    assert!(zstd::decompress(&frame, 64 << 20).is_err());
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    if let (Some(a), Some(b)) = (before, peak_rss_kib()) {
+        assert!(b.saturating_sub(a) < 300 * 1024, "peak memory grew by {} KiB", b - a);
+    }
+    // The reference's own case: the first of two sequences already passes the block maximum.
+    let mut small = zstd::MAGIC.to_vec();
+    small.extend([0x00, 0x70]);
+    small.extend(bomb_block(2));
+    assert!(zstd::decompress(&small, 1 << 30).is_err());
+    // A legal block decodes: a valid sequence well under the maximum.
+    let mut ok = zstd::MAGIC.to_vec();
+    ok.extend([0x20, 4]);
+    let mut body = vec![1 << 3, b'A', 1, 0x54, 1, 2, 0];
+    body.extend(bits(&[(0, 2)]));
+    let h = (body.len() << 3) | (2 << 1) | 1;
+    ok.extend([(h & 0xff) as u8, ((h >> 8) & 0xff) as u8, ((h >> 16) & 0xff) as u8]);
+    ok.extend(body);
+    assert_eq!(zstd::decompress(&ok, 100).unwrap(), b"AAAA");
+}
+
+#[test]
+fn refusals_name_the_cause_as_the_reference_does() {
+    // A frame declaring fewer bytes than its block holds, and one declaring more.
+    for size in [2u8, 4] {
+        let mut f = zstd::MAGIC.to_vec();
+        f.extend([0x20, size]);
+        let h: u32 = (3 << 3) | 1;
+        f.extend(&h.to_le_bytes()[..3]);
+        f.extend(b"abc");
+        assert!(zstd::decompress(&f, 100).unwrap_err().0.contains("does not match"), "size {size}");
+    }
+}

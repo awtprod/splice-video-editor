@@ -1,0 +1,166 @@
+//! The binary never damages what it reads or replaces: an output that is an input (by any path)
+//! is refused, Resolve libraries are never written, and a refused or failed save leaves an existing
+//! destination byte for byte as it was.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+fn exe() -> &'static str {
+    env!("CARGO_BIN_EXE_splice-nleprojects")
+}
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn scratch(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("nle-cli-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn run(args: &[&str], stdin: &[u8]) -> Output {
+    let mut child = Command::new(exe())
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn s(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+fn library(dir: &Path) -> PathBuf {
+    let db = dir.join("Project.db");
+    std::fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/sample-library.db"), &db).unwrap();
+    db
+}
+
+fn files(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> =
+        std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn import_never_writes_over_its_input_by_any_path() {
+    let dir = scratch("alias");
+    let db = library(&dir);
+    let original = std::fs::read(&db).unwrap();
+    let dotted = dir.join("sub").join("..").join("Project.db");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let hard = dir.join("hard.json");
+    std::fs::hard_link(&db, &hard).unwrap();
+    let mut aliases = vec![db.clone(), dotted, hard];
+    #[cfg(unix)]
+    {
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&db, &link).unwrap();
+        aliases.push(link);
+    }
+    #[cfg(windows)]
+    aliases.push(PathBuf::from(s(&db).to_uppercase()));
+    for out in &aliases {
+        let r = run(&["import", s(&db), s(out)], b"");
+        assert_eq!(r.status.code(), Some(1), "{}: {}", out.display(), String::from_utf8_lossy(&r.stderr));
+        assert!(String::from_utf8_lossy(&r.stderr).contains("input file"), "{}", String::from_utf8_lossy(&r.stderr));
+        assert_eq!(std::fs::read(&db).unwrap(), original, "{}", out.display());
+    }
+    let mut expected = vec!["Project.db", "hard.json", "sub"];
+    if cfg!(unix) {
+        expected.insert(2, "link.json");
+    }
+    assert_eq!(files(&dir), expected);
+    // A separate output is written, and is the native project.
+    let out = dir.join("out.splice.json");
+    let r = run(&["import", s(&db), s(&out)], b"");
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert!(v.get("schemaVersion").is_some());
+    assert_eq!(std::fs::read(&db).unwrap(), original);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resolve_libraries_are_never_written() {
+    let dir = scratch("lib");
+    let db = library(&dir);
+    let other = dir.join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    let other_db = library(&other);
+    let before = std::fs::read(&other_db).unwrap();
+    for out in [other_db.clone(), other.join("Project.db-wal"), dir.join("x.json-journal"), other.join("PROJECT.DB")] {
+        let r = run(&["import", s(&db), s(&out)], b"");
+        assert_eq!(r.status.code(), Some(1), "{}", out.display());
+    }
+    assert_eq!(std::fs::read(&other_db).unwrap(), before);
+    assert_eq!(files(&other), vec!["Project.db"]);
+    // An existing SQLite file under another name is not replaced either.
+    let renamed = dir.join("backup.json");
+    std::fs::copy(&db, &renamed).unwrap();
+    let r = run(&["import", s(&db), s(&renamed)], b"");
+    assert_eq!(r.status.code(), Some(1));
+    assert_eq!(std::fs::read(&renamed).unwrap(), std::fs::read(&db).unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn opened(prproj: &[u8]) -> serde_json::Value {
+    let r = run(&["premiere-open"], prproj);
+    assert!(r.status.success());
+    serde_json::from_slice(&r.stdout).unwrap()
+}
+
+#[test]
+fn a_refused_or_failed_premiere_save_leaves_the_destination_as_it_was() {
+    let dir = scratch("save");
+    let fixture = std::fs::read(repo().join("tests/fixtures/10_audio_volume.prproj")).unwrap();
+    let dest = dir.join("Edit.prproj");
+    std::fs::write(&dest, &fixture).unwrap();
+    // Refused: a new project (not ported), a malformed clip list, an XML-invalid name.
+    let new = br#"{"name": "New", "fps": 25, "media": [], "clips": []}"#.to_vec();
+    let mut bad_name = opened(&fixture);
+    bad_name["name"] = serde_json::json!("Edited\u{1}cut");
+    let mut null_clips = opened(&fixture);
+    null_clips["clips"] = serde_json::Value::Null;
+    for body in [new, serde_json::to_vec(&bad_name).unwrap(), serde_json::to_vec(&null_clips).unwrap()] {
+        let r = run(&["premiere-save", "--output", s(&dest)], &body);
+        assert_eq!(r.status.code(), Some(1), "{}", String::from_utf8_lossy(&r.stderr));
+        assert!(r.stdout.is_empty());
+        assert_eq!(std::fs::read(&dest).unwrap(), fixture);
+    }
+    assert_eq!(files(&dir), vec!["Edit.prproj"]);
+    // Success replaces it with a project that reads back.
+    let mut edit = opened(&fixture);
+    edit["name"] = serde_json::json!("Edited cut");
+    let r = run(&["premiere-save", "--output", s(&dest)], &serde_json::to_vec(&edit).unwrap());
+    assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
+    assert_eq!(opened(&std::fs::read(&dest).unwrap())["name"], "Edited cut");
+    assert_eq!(files(&dir), vec!["Edit.prproj"]);
+    // A destination that cannot be written: the save fails and changes nothing.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let saved = std::fs::read(&dest).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let probe = std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join("probe"));
+        if probe.is_err() {
+            // (Skipped when running as root, which may write anywhere.)
+            let r = run(&["premiere-save", "--output", s(&dest)], &serde_json::to_vec(&edit).unwrap());
+            assert_eq!(r.status.code(), Some(1));
+            assert!(String::from_utf8_lossy(&r.stderr).contains("nothing was changed"));
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_file(dir.join("probe"));
+        assert_eq!(std::fs::read(&dest).unwrap(), saved);
+        assert_eq!(files(&dir), vec!["Edit.prproj"]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

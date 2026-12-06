@@ -581,7 +581,13 @@ pub fn parse(data: &[u8], limits: Limits) -> Result<Parsed, XmlError> {
     Ok(Parsed { root, elements: p.elements })
 }
 
-fn escape_into(out: &mut String, text: &str, attribute: bool) {
+/// Whether XML 1.0 can carry a character at all (`Char` production): not C0 controls other than
+/// tab, line feed and carriage return, not U+FFFE or U+FFFF.
+pub fn is_xml_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')
+}
+
+fn escape_into(out: &mut String, text: &str, attribute: bool) -> Result<(), XmlError> {
     for c in text.chars() {
         match c {
             '&' => out.push_str("&amp;"),
@@ -591,9 +597,17 @@ fn escape_into(out: &mut String, text: &str, attribute: bool) {
             '\n' => out.push_str("&#10;"),
             '"' if attribute => out.push_str("&quot;"),
             '\t' if attribute => out.push_str("&#9;"),
+            c if !is_xml_char(c) => {
+                return Err(XmlError(format!(
+                    "XML cannot hold the character U+{:04X} (in {:?}); remove it before saving",
+                    c as u32,
+                    text.chars().take(60).collect::<String>()
+                )));
+            }
             _ => out.push(c),
         }
     }
+    Ok(())
 }
 
 fn is_space(text: &str) -> bool {
@@ -617,7 +631,7 @@ fn write_premiere(out: &mut String, e: &Element) -> Result<(), XmlError> {
         out.push(' ');
         out.push_str(k);
         out.push_str("=\"");
-        escape_into(out, v, true);
+        escape_into(out, v, true)?;
         out.push('"');
     }
     let text = e.text.as_deref().unwrap_or("");
@@ -642,10 +656,10 @@ fn write_premiere(out: &mut String, e: &Element) -> Result<(), XmlError> {
                 cut -= 1;
             }
             if cut < bytes.len() && cut > 0 && bytes[cut - 1] == b'\n' {
-                escape_into(out, &text[..cut - 1], false);
+                escape_into(out, &text[..cut - 1], false)?;
                 out.push_str(&text[cut - 1..]);
             } else {
-                escape_into(out, text, false);
+                escape_into(out, text, false)?;
             }
         }
     }
@@ -686,6 +700,25 @@ mod tests {
         assert!(parse(deep.as_bytes(), Limits::default()).is_err());
         let many = format!("<r>{}</r>", "<b/>".repeat(20));
         assert!(parse(many.as_bytes(), Limits { max_elements: 10, ..Limits::default() }).is_err());
+    }
+
+    #[test]
+    fn characters_xml_cannot_hold_are_refused_not_written() {
+        for bad in ["Edited\u{1}cut", "a\u{1b}b", "x\u{fffe}"] {
+            let mut e = Element::new("Root");
+            e.children.push(Element::leaf("Name", bad));
+            assert!(serialize_premiere(&e).is_err(), "{bad:?}");
+            let mut a = Element::new("Root");
+            a.set("v", bad);
+            assert!(serialize_premiere(&a).is_err(), "{bad:?}");
+        }
+        let mut ok = Element::new("Root");
+        ok.children.push(Element::leaf("Name", "tab\tline\nreturn\r \u{e9} \u{1f3ac}"));
+        let bytes = serialize_premiere(&ok).unwrap();
+        assert_eq!(
+            parse(&bytes, Limits::default()).unwrap().root.children[0].text_str(),
+            "tab\tline\nreturn\r \u{e9} \u{1f3ac}"
+        );
     }
 
     #[test]

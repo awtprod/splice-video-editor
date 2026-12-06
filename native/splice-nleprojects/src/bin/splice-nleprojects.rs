@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use splice_nleprojects::cli;
 
-const USAGE: &str = "usage: splice-nleprojects <command> [options]\n  inspect <file>\n  import <file> <out.splice.json> [--index N | --timeline-id ID]\n  premiere-open [--index N] [--media-root DIR] [--assets-root DIR]   (stdin .prproj)\n  premiere-save [--media-root DIR] [--assets-root DIR]               (stdin project JSON)\n  drp-open [--index N | --timeline-id ID]                             (stdin .drp)\n  library-open <Project.db> [--index N | --timeline-id ID]\n  library-list <folder>\n  zstd-decompress --index MAX_BYTES                                   (stdin frame)";
+const USAGE: &str = "usage: splice-nleprojects <command> [options]\n  inspect <file>\n  import <file> <out.splice.json> [--index N | --timeline-id ID]\n  premiere-open [--index N] [--media-root DIR] [--assets-root DIR]   (stdin .prproj)\n  premiere-save [--output FILE] [--media-root DIR] [--assets-root DIR] (stdin project JSON)\n  drp-open [--index N | --timeline-id ID]                             (stdin .drp)\n  library-open <Project.db> [--index N | --timeline-id ID]\n  library-list <folder>\n  zstd-decompress --index MAX_BYTES                                   (stdin frame)";
 
 fn stdin_bytes(limit: u64) -> Result<Vec<u8>, splice_nleprojects::Error> {
     let mut out = Vec::new();
@@ -58,13 +58,33 @@ fn main() -> ExitCode {
     };
     let result = match command.as_str() {
         "premiere-open" => stdin_bytes(256 << 20).and_then(|data| cli::premiere_open(&data, &options)).map(Some),
-        "premiere-save" => match stdin_bytes(400 << 20).and_then(|data| cli::premiere_save(&data, &options)) {
-            Ok(bytes) => {
-                let mut out = std::io::stdout().lock();
-                return if out.write_all(&bytes).is_ok() { ExitCode::SUCCESS } else { ExitCode::from(2) };
+        "premiere-save" => {
+            // `--output FILE` (positional after the options): staged beside FILE and renamed into
+            // place only once the project has been written and read back. Without it the bytes go
+            // to standard output, only after the whole save succeeded.
+            let output =
+                options.positional.iter().position(|a| a == "--output").map(|i| options.positional.get(i + 1).cloned());
+            let saved = stdin_bytes(400 << 20).and_then(|data| cli::premiere_save(&data, &options));
+            match (saved, output) {
+                (Err(e), _) => Err(e),
+                (Ok(_), Some(None)) => {
+                    eprintln!("--output needs a file\n{USAGE}");
+                    return ExitCode::from(2);
+                }
+                (Ok(bytes), Some(Some(dest))) => cli::write_output(
+                    std::path::Path::new(&dest),
+                    &bytes,
+                    &[],
+                    cli::Output::Premiere,
+                    &cli::premiere_reads_back,
+                )
+                .map(|_| None),
+                (Ok(bytes), None) => {
+                    let mut out = std::io::stdout().lock();
+                    return if out.write_all(&bytes).is_ok() { ExitCode::SUCCESS } else { ExitCode::from(2) };
+                }
             }
-            Err(e) => Err(e),
-        },
+        }
         "drp-open" => stdin_bytes(300 << 20).and_then(|data| cli::drp_open(&data, &options, &link)).map(Some),
         "library-open" => {
             let path = match need("library-open") {
@@ -101,14 +121,25 @@ fn main() -> ExitCode {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
             };
-            match cli::import(std::path::Path::new(&input), &options) {
-                Ok((text, notes)) => {
+            let input = std::path::Path::new(&input);
+            match cli::import(input, &options).and_then(|(text, notes)| {
+                let json_ok = |b: &[u8]| -> Result<(), splice_nleprojects::Error> {
+                    serde_json::from_slice::<serde_json::Value>(b).map(|_| ()).map_err(|e| {
+                        splice_nleprojects::Error::invalid(format!("the native project is not JSON ({e})"))
+                    })
+                };
+                cli::write_output(
+                    std::path::Path::new(&output),
+                    text.as_bytes(),
+                    &[input],
+                    cli::Output::SpliceJson,
+                    &json_ok,
+                )?;
+                Ok(notes)
+            }) {
+                Ok(notes) => {
                     for n in notes {
                         println!("{n}");
-                    }
-                    if let Err(e) = std::fs::write(&output, text) {
-                        eprintln!("cannot write {output}: {e}");
-                        return ExitCode::from(2);
                     }
                     Ok(None)
                 }

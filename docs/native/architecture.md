@@ -148,22 +148,26 @@ Not ported yet: multicam sound, selecting or mixing several audio streams of one
 
 The reference's Premiere and Resolve tests run against `splice-nleprojects` through a switch
 (`SPLICE_NLE_PROJECTS`; `tests/nle_projects.py`, run by `tests/nle_conformance.py`). Of
-`test_premiere.py` and `test_resolve.py` (103 tests), 75 call the binary; 92 pass, 2 skip as
+`test_premiere.py` and `test_resolve.py` (103 tests), 75 call the binary; 93 pass, 2 skip as
 reference internals (a patched `os.stat` in the snapshot copy, the standard-library zstd backend)
-and 9 fail as listed below. The other 28 test the reference's Python internals directly (its blob
-codecs, snapshot reaping, media probing, server routes) and do not reach the binary.
-`test_resolve_write.py` (library saves) is not ported. Every opening of the 22 Adobe projects (45
-sequences) gives the reference's project exactly, values and number types; saving each sequence
-unedited and with 12 kinds of edit gives the reference's XML byte for byte in 513 of 585 cases and
-the same reopened project in the other 56 (new marker GUIDs; one title's payload hash), with 13
-refused (below) and none different.
+and 8 fail as listed below, each matched by test id and exception. The other 28 test the
+reference's Python internals directly (its blob codecs, snapshot reaping, media probing, server
+routes) and do not reach the binary; their passing is not evidence for the native code.
+`test_resolve_write.py` (library saves) is not ported. `tests/nle_premiere_parity.py`: every
+opening of the 22 Adobe projects (45 sequences) gives the reference's project exactly, values and
+JSON number types; saving each sequence unedited and with 12 kinds of edit gives the reference's
+XML byte for byte in 513 of 585 cases and the same reopened project in 56 (new marker GUIDs; one
+title's payload hash), 13 refused by native only (below), 3 refused by both, none different.
 
 | Case | Reference | splice-nleprojects | Why |
 |---|---|---|---|
 | Saving a project not opened from a `.prproj` (8 of `test_premiere`'s 11 tests), or a `.prproj` without a sequence | Builds the project, sequence, media objects and placements (py-premiere's builders and media parsers) | Refuses: not ported yet | The builders are the larger half of py-premiere; this slice ports reading and editing in place |
 | Other unported edits: new clips, titles, captions, transitions; caption text/style; title style payload rewrites; relinks and bin moves; retimed fades; subclips | Writes them | Refuses with a message naming the edit | Never dropped silently |
 | An unchanged title font in a save | Re-stores the styled-text payload under a new content-derived `BinaryHash` | Leaves the payload and its hash as they were | Same project on reopening |
-| zstd | Standard library, `zstandard`, `pyzstd` or its own pure-Python decoder | `ruzstd` behind the reference's frame checks (one frame, no dictionary, block walk, declared size, checksum) and a 64 MB window bound | One decoder; a refused frame's message is `ruzstd`'s where the cause differs (the hand-built frame of `test_block_output_is_bounded_while_matches_are_copied` is refused for a missing literal, not "block output too large") |
+| zstd | Standard library, `zstandard`, `pyzstd` or its own pure-Python decoder | `ruzstd` behind the reference's frame checks (one frame, no dictionary, block walk, declared size, checksum) and a 64 MB window bound | One decoder (`ruzstd` ≥ 0.9.1, which bounds each block's output at 128 KiB: RUSTSEC-2026-0344); refusals use the reference's words where the cause is the one it names |
+| Fields the writer does not write (a clip's new media, unknown clip settings, colour/transform/title/keyframe settings Premiere is not given, media renames and bin moves, track counts, extra mixer and caption settings) | Saved, and silently dropped | Refused, naming the field | No edit is lost without a message |
+| Malformed project JSON (`clips` missing, null or not a list of objects; lists and maps of the wrong kind) | Fails or saves an empty timeline depending on the field | Refused: "Invalid project: ..." | Malformed input is never an empty timeline |
+| Text XML 1.0 cannot carry (control characters) in a saved name | Refused by its serializer | Refused naming the character; every saved project is parsed again before it is handed out | |
 | A `.drp`'s XML nesting | No depth limit | 512 levels (Premiere: 256) | Bounded recursion |
 | Premiere bins that form a cycle | Recursion error | Refused: "Premiere bins form a cycle" | |
 | Resolve media linking (`link_media`) | A Python callback probing files | The binary reports the paths and takes the callback's results | Probing is `splice-media`'s; the format logic stays here |

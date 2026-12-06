@@ -423,6 +423,7 @@ fn uuid4() -> String {
 /// Save `data` (a reference-shaped project) to `.prproj` bytes.
 pub fn save_project(data: &Json, roots: &Roots) -> Result<Vec<u8>> {
     let Some(p) = data.as_object() else { return Err(Error::invalid("Invalid project")) };
+    super::audit::validate_shape(p)?;
     let empty = vec![];
     let media: &Vec<Json> = p.get("media").and_then(Json::as_array).unwrap_or(&empty);
     let clips: Vec<Map<String, Json>> = p
@@ -522,6 +523,9 @@ pub fn save_project(data: &Json, roots: &Roots) -> Result<Vec<u8>> {
     if index < 0 || index as usize >= g.sequences.len() {
         return Err(Error::invalid("Premiere sequence is unavailable"));
     }
+    // Every field the writer does not write must still read as the original does.
+    let original_project = super::read::open_parsed(&doc, &g, &raw, index, &[], &super::read::OpenOptions::default())?;
+    super::audit::check_unwritten(p, &original_project)?;
     let mut ed = Ed { doc, g, seq: index as usize };
     let timebase = ed.sequence().timebase.ok_or_else(|| Error::invalid("Premiere sequence has no frame rate"))?;
     {
@@ -551,7 +555,13 @@ pub fn save_project(data: &Json, roots: &Roots) -> Result<Vec<u8>> {
     write_markers(&mut ed, p)?;
     write_clips(&mut ed, p, &clips, &media_by_id, &camera_mix, roots, requested_fps)?;
     ed.doc.finish()?;
-    ed.doc.to_bytes()
+    let bytes = ed.doc.to_bytes()?;
+    // Never hand out a project that does not read back: parse it again, graph included.
+    let mut check = Document::from_bytes(&bytes)
+        .map_err(|e| Error::invalid(format!("The saved project does not read back ({e}); nothing was written.")))?;
+    model::parse(&mut check)
+        .map_err(|e| Error::invalid(format!("The saved project does not read back ({e}); nothing was written.")))?;
+    Ok(bytes)
 }
 
 fn json_str(v: &Json) -> String {
@@ -1270,6 +1280,12 @@ fn write_clips(
         }
         let id = m.get("id").map(json_str).unwrap_or_default();
         if let Some(&item) = s(m, "premiereItemUID").and_then(|u| existing_uid.get(u)) {
+            // Found by its Premiere id: a bin move is still a bin move (refused, not dropped).
+            if let Some(bin) = m.get("bin") {
+                if json_str(bin) != ed.view().bin_path(item, "source.prproj") {
+                    return refuse("Moving Premiere media to another bin");
+                }
+            }
             available.insert(id, item);
             continue;
         }

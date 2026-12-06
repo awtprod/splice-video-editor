@@ -326,3 +326,96 @@ pub fn premiere_save(json: &[u8], o: &Options) -> Result<Vec<u8>> {
     let value: Json = serde_json::from_slice(json).map_err(|e| Error::invalid(format!("Invalid project ({e})")))?;
     crate::premiere::save_project(&value, &o.roots)
 }
+
+/// What a command writes, to check the destination against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Output {
+    /// A Splice project (JSON).
+    SpliceJson,
+    /// A Premiere project.
+    Premiere,
+}
+
+fn is_library_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n == "project.db" || n.ends_with("-wal") || n.ends_with("-shm") || n.ends_with("-journal")
+}
+
+/// Write `bytes` to `dest` safely: refused when `dest` is (or resolves to, through a symbolic
+/// link, a hard link, `..` or letter case) any of `inputs`; refused for anything a Resolve library
+/// is made of (this crate never writes libraries) and for an existing file of another kind;
+/// `validate` runs first; the bytes go to a new file beside `dest`, flushed, and replace it with
+/// one rename, so a refusal or a failure leaves an existing `dest` exactly as it was.
+pub fn write_output(
+    dest: &Path,
+    bytes: &[u8],
+    inputs: &[&Path],
+    kind: Output,
+    validate: &dyn Fn(&[u8]) -> Result<()>,
+) -> Result<()> {
+    use std::io::Write;
+    let shown = dest.display();
+    if dest.is_dir() {
+        return Err(Error::invalid(format!("{shown} is a folder, not a file to write")));
+    }
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| Error::invalid(format!("{shown} names no file")))?;
+    if dest.exists() {
+        for input in inputs {
+            if same_file::is_same_file(dest, input).unwrap_or(true) {
+                return Err(Error::invalid(format!(
+                    "{shown} is the input file ({}); choose another output",
+                    input.display()
+                )));
+            }
+        }
+    }
+    if is_library_name(&name) {
+        return Err(Error::invalid(format!("{shown} is part of a Resolve library, which Splice does not write")));
+    }
+    if dest.exists() {
+        let mut head = [0u8; 16];
+        let n = std::fs::File::open(dest).and_then(|mut f| std::io::Read::read(&mut f, &mut head)).unwrap_or(0);
+        let head = &head[..n];
+        let refused = head.starts_with(crate::resolve::source::SQLITE_MAGIC)
+            || head.starts_with(b"PK")
+            || (kind == Output::SpliceJson && head.starts_with(&[0x1f, 0x8b]))
+            || (kind == Output::Premiere
+                && !head.is_empty()
+                && !head.starts_with(&[0x1f, 0x8b])
+                && !head.starts_with(b"<?xml"));
+        if refused {
+            return Err(Error::invalid(format!(
+                "{shown} already holds another kind of file; Splice will not replace it"
+            )));
+        }
+    }
+    validate(bytes)?;
+    let dir = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let temp = dir.join(format!(".{name}.splice-{}-{nanos:x}.tmp", std::process::id()));
+    let result = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&temp, dest)
+    })();
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&temp);
+        return Err(Error::invalid(format!("cannot write {shown}: {e}; nothing was changed")));
+    }
+    Ok(())
+}
+
+/// A saved Premiere project reads back.
+pub fn premiere_reads_back(bytes: &[u8]) -> Result<()> {
+    let mut doc = crate::premiere::document::Document::from_bytes(bytes)?;
+    crate::premiere::model::parse(&mut doc)?;
+    Ok(())
+}

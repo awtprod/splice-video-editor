@@ -476,15 +476,19 @@ impl Ctx<'_> {
         }
         let mut track_mix = Map::new();
         for (number, track) in sequence.audio.iter().enumerate() {
-            let volume = static_audio_value(v, v.audio_param(track, "Volume", true)?, 1.0)?;
+            let volume_param = v.audio_param(track, "Volume", true)?;
+            let stored_volume = stored_audio_value(v, volume_param)?;
+            let volume = stored_volume.unwrap_or(1.0);
             let balance = static_audio_value(v, v.audio_param(track, "Balance", true)?, 0.5)?;
             let gain = py::round(volume * 100.0, 4);
+            // Without a stored level the reference's default is the int 1, so the gain is int 100.
+            let gain_json = if stored_volume.is_none() { py::int(100) } else { py::num(gain) };
             let pan = py::round((balance - 0.5) * 200.0, 4);
             let mute = v.track_muted(track)?;
             if gain != 100.0 || pan != 0.0 || mute {
                 track_mix.insert(
                     (-(number as i64) - 1).to_string(),
-                    json!({"gain": gain, "pan": pan, "mute": mute, "solo": false}),
+                    json!({"gain": gain_json, "pan": pan, "mute": mute, "solo": false}),
                 );
             }
         }
@@ -565,7 +569,12 @@ fn bump_duration(m: &mut Map<String, Json>, value: f64) {
 
 /// `_static_audio_value`.
 pub fn static_audio_value(v: &View, param: Option<usize>, default: f64) -> Result<f64> {
-    let Some(p) = param else { return Ok(default) };
+    Ok(stored_audio_value(v, param)?.unwrap_or(default))
+}
+
+/// The stored static value of a mixer parameter, `None` when the reference would use its default.
+pub fn stored_audio_value(v: &View, param: Option<usize>) -> Result<Option<f64>> {
+    let Some(p) = param else { return Ok(None) };
     let e = v.obj(p);
     let raw = match e.find_text("CurrentValue") {
         Some(t) => Some(t.to_string()),
@@ -574,10 +583,7 @@ pub fn static_audio_value(v: &View, param: Option<usize>, default: f64) -> Resul
             if !s.is_empty() && parts.len() > 1 { Some(parts[1].to_string()) } else { None }
         }),
     };
-    match raw {
-        Some(r) => model::py_float(&r),
-        None => Ok(default),
-    }
+    raw.map(|r| model::py_float(&r)).transpose()
 }
 
 /// A sequence marker as Splice keeps it (`_marker_data`).

@@ -145,8 +145,12 @@ impl View<'_> {
         color.insert("saturation".into(), self.value(lumetri, "Saturation", N::I(100))?.json());
         color.insert("temperature".into(), self.value(lumetri, "Temperature", N::I(0))?.json());
         color.insert("tint".into(), self.value(lumetri, "Tint", N::I(0))?.json());
-        let level = self.value(volume, "Level", N::I(1))?.f();
-        Ok((color, py::num(py::round(100.0 * level, 5))))
+        // Python's round() keeps an int an int: the default level 1 gives the int 100.
+        let volume = match self.value(volume, "Level", N::I(1))? {
+            N::I(i) => py::int(100 * i),
+            N::F(f) => py::num(py::round(100.0 * f, 5)),
+        };
+        Ok((color, volume))
     }
 
     /// `premiere_effects.read_extended`.

@@ -115,7 +115,11 @@ pub fn frame_length(frame: &[u8]) -> Result<usize, ZstdError> {
 
 /// A decoder error in the reference's words where the cause is the same one it names.
 fn describe(debug: &str, display: &str) -> String {
-    let what = if debug.contains("ExtraBits") {
+    let what = if debug.contains("TooManyBytesGenerated") {
+        "block output too large"
+    } else if debug.contains("DecompressedSizeTooLarge") {
+        "frame size does not match its header"
+    } else if debug.contains("ExtraBits") {
         "the sequence bitstream is not fully consumed"
     } else if debug.contains("LiteralsSectionParseError") && debug.contains("NotEnoughBytes") {
         "truncated literals header"

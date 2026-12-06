@@ -64,7 +64,9 @@ class Scratch(unittest.TestCase):
 class DrpImportTests(Scratch):
     def setUp(self):
         super().setUp()
-        self.project = resolve.open_drp(F.drp_bytes(self.spec))
+        # Built once: the archive records the time, so two builds can differ by a second.
+        self.drp = F.drp_bytes(self.spec)
+        self.project = resolve.open_drp(self.drp)
 
     def test_timeline_settings(self):
         p = self.project
@@ -152,7 +154,7 @@ class DrpImportTests(Scratch):
     def test_original_stays_out_of_the_model(self):
         encoded = json.dumps(self.project)
         self.assertLess(len(encoded), 8000)
-        self.assertEqual(self.project['resolveSource']['sha256'], hashlib.sha256(F.drp_bytes(self.spec)).hexdigest())
+        self.assertEqual(self.project['resolveSource']['sha256'], hashlib.sha256(self.drp).hexdigest())
         self.assertEqual(self.project['resolveSource']['format'], 'drp')
 
 
