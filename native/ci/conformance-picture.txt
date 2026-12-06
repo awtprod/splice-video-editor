@@ -2,7 +2,8 @@
 # SPLICE_RENDERER=native). CI runs them with ci/conformance.py; the ones that cannot pass yet are
 # listed with their reasons in docs/native/architecture.md ("Phase 2 conformance").
 # "parity:" runs a test in parity mode; "unix:" skips it on Windows (test_render_scale imports
-# the Unix-only `resource` module).
+# the Unix-only `resource` module); "sound:" mixes the export's sound with splice-audio
+# (SPLICE_AUDIO_RENDERER), for tests that check picture and sound together.
 
 # Which source frame each timeline frame shows.
 test_render_exactness.FrameSampling.test_coarse_time_base_does_not_move_the_cut
@@ -65,3 +66,20 @@ test_effects_regressions.AlphaDelivery.test_opacity_alone_keeps_the_source_colou
 test_delivery_hdr_timecode.Timecode.test_start_timecode_at_every_broadcast_rate
 unix: test_render_scale.Limits.test_one_frame_range_from_a_large_long_timeline_reads_only_what_it_needs
 test_delivery_hdr_timecode.Timecode.test_timecode_track_can_be_left_out
+
+# Nested sequences, multicam clips and subclips, picture and sound (phase 3b). Each starts both
+# splice and splice-audio. The module's other tests check interchange and the reference's own
+# functions and never start a native binary; see docs/native/architecture.md ("Phase 3b").
+sound: test_multicam_nested.MulticamNestedExportTests.test_reversed_trimmed_dip_matches_decomposed_picture_and_pcm
+sound: test_multicam_nested.MulticamNestedExportTests.test_native_nested_sequence_trim_edit_and_disabled_clip
+sound: test_multicam_nested.MulticamNestedExportTests.test_shortened_nest_keeps_black_and_silence_through_parent_out
+sound: test_multicam_nested.MulticamNestedExportTests.test_depth_two_nesting_and_depth_limit_and_cycle_guard
+sound: test_multicam_nested.MulticamNestedExportTests.test_retimed_fades_reopen_as_native_automation
+sound: test_multicam_nested.MulticamNestedExportTests.test_late_angle_keeps_picture_and_sound_ramps
+sound: test_multicam_nested.MulticamNestedExportTests.test_linked_multicam_audio_can_select_a_silent_angle
+sound: test_multicam_nested.MulticamNestedExportTests.test_multicam_outlasts_selected_angle
+sound: test_multicam_nested.MulticamNestedExportTests.test_multicam_follow_vs_camera1_and_parity_with_flattened
+sound: test_multicam_nested.MulticamNestedExportTests.test_multicam_timecode_sync_offsets_and_validation
+sound: test_multicam_nested.MulticamNestedExportTests.test_subclip_export_uses_parent_at_exact_offset
+sound: test_render_enabled.DisabledClips.test_disabled_clips_inside_nested_material
+sound: test_effects.QueueAndMulticam.test_effects_on_a_multicam_clip_apply_to_the_shown_camera

@@ -281,3 +281,67 @@ fn prores_raw_develops_the_bayer_pictures_ffmpeg_decodes() {
     assert!((ratio - 2.0).abs() < 0.02, "{ratio}");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// RAW inside a nested sequence and as a multicam angle draws what it draws flat, with the
+/// clip's own settings; the nest cache sees the RAW settings, the sequence's files and the
+/// monitor's preview debayer (a nest drawn for the monitor is never reused by the export, a
+/// changed setting or a repaired frame is never served stale).
+#[test]
+fn raw_renders_inside_nests_and_multicam_angles_and_the_nest_cache_follows_it() {
+    let Some(gpu) = common::gpu() else { return };
+    let d = dir("nest");
+    let files = write_sequence(&d, "A001_", 8, &DngSpec::default()).unwrap();
+    let raw_media = json!({"id": "r", "name": "A001_000001.dng", "src": files[0].to_string_lossy(), "type": "video",
+                           "duration": 8.0 / 24.0, "raw": true, "fps": 24});
+    let bright = json!({"decodeUsing": "clip", "exposure": 1.0, "kelvin": 7200});
+    let flat = |settings: &Value| {
+        project(json!({"name": "flat", "width": 96, "height": 64, "fps": 24, "media": [raw_media.clone()],
+            "clips": [{"id": "c", "mediaId": "r", "type": "video", "track": 1, "start": 0, "duration": 0.25, "in": 0,
+                       "rawSettings": settings}]}))
+    };
+    let nested = |settings: &Value| {
+        let child = json!({"name": "child", "width": 96, "height": 64, "fps": 24, "media": [raw_media.clone()],
+            "clips": [{"id": "inner", "mediaId": "r", "type": "video", "track": 1, "start": 0, "duration": 0.25, "in": 0,
+                       "rawSettings": settings}]});
+        project(json!({"name": "parent", "width": 96, "height": 64, "fps": 24,
+            "media": [{"id": "n", "name": "child", "src": "", "type": "video", "duration": 0.25, "nestedSequence": "child",
+                       "nestedProject": child}],
+            "clips": [{"id": "outer", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 0.25, "in": 0}]}))
+    };
+    let same = |a: &[f32], b: &[f32], what: &str| {
+        let worst = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        assert!(worst < 1.0 / 1023.0, "{what}: differs by {worst}");
+    };
+    let mut e = engine(&gpu);
+    let (w, want, _) = render(&mut e, &gpu, &flat(&bright), 3, Strictness::Export);
+    // The monitor first (half debayer): the export must not reuse that nest frame.
+    let _ = render(&mut e, &gpu, &nested(&bright), 3, Strictness::Monitor);
+    let (_, got, notices) = render(&mut e, &gpu, &nested(&bright), 3, Strictness::Export);
+    assert!(notices.is_empty(), "{notices:?}");
+    same(&got, &want, "nested RAW against flat");
+    assert_eq!(marker(&got, w), 12);
+    // A changed setting inside the nest shows at once.
+    let camera = json!({"decodeUsing": "camera"});
+    let (_, plain_flat, _) = render(&mut e, &gpu, &flat(&camera), 3, Strictness::Export);
+    let (_, plain_nest, _) = render(&mut e, &gpu, &nested(&camera), 3, Strictness::Export);
+    same(&plain_nest, &plain_flat, "nested RAW after a settings change");
+    assert!(at(&got, w, 16, 16)[1] > at(&plain_nest, w, 16, 16)[1] + 0.1);
+    // A repaired frame in the sequence shows through the nest at once.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    splice_raw::fixtures::write_dng(&files[3], &DngSpec { frame_index: 7, ..Default::default() }).unwrap();
+    let (_, repaired, _) = render(&mut e, &gpu, &nested(&camera), 3, Strictness::Export);
+    assert_eq!(marker(&repaired, w), 28);
+
+    // A multicam clip whose angle is the RAW clip, with its RAW settings.
+    let mc = project(json!({"name": "mc", "width": 96, "height": 64, "fps": 24,
+        "media": [raw_media.clone(),
+                  {"id": "mc", "name": "MC", "src": "", "type": "video", "duration": 8.0 / 24.0,
+                   "multicam": {"angles": [{"mediaId": "r"}], "audioMode": "camera1"}}],
+        "clips": [{"id": "a", "mediaId": "mc", "type": "video", "track": 1, "start": 0, "duration": 0.25, "in": 0,
+                   "multicamAngle": 0, "rawSettings": bright}]}));
+    let (_, angle, notices) = render(&mut e, &gpu, &mc, 5, Strictness::Export);
+    assert!(notices.is_empty(), "{notices:?}");
+    let (_, flat5, _) = render(&mut e, &gpu, &flat(&bright), 5, Strictness::Export);
+    same(&angle, &flat5, "RAW multicam angle against flat");
+    let _ = std::fs::remove_dir_all(&d);
+}

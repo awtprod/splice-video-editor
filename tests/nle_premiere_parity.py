@@ -50,6 +50,18 @@ def same(a, b, path):
         return [x for i, (p, q) in enumerate(zip(a, b)) for x in same(p, q, f'{path}[{i}]')]
     return [] if a == b else [f'{path}: {a!r} != {b!r}'[:300]]
 
+def _camera():
+    """A 6 s camera file with sound (tiny), in Splice's media folder as /media/... ."""
+    folder = MEDIA_ROOT / 'nle-parity'
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / 'camera.mp4'
+    if not path.exists():
+        subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'color=c=blue:s=64x36:r=25:d=6', '-f', 'lavfi', '-i',
+                        'sine=frequency=440:sample_rate=48000:duration=6', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac',
+                        '-shortest', str(path)], check=True)
+    return '/media/' + str(path.relative_to(MEDIA_ROOT))
+
+
 def native(command, data, index=0):
     args = [EXE, command, *ROOTS] + (['--index', str(index)] if command == 'premiere-open' else [])
     run = subprocess.run(args, input=data, capture_output=True)
@@ -84,10 +96,63 @@ EDITS = {
   'speed': lambda p: [c.update(speed=2.0) for c in p['clips'] if c['type'] == 'video' and not c.get('nativeTimeRemap')][:1],
   'audio-mix': lambda p: p.setdefault('trackMix', {}).update({'-1': {'gain': 80, 'pan': 20, 'mute': True, 'solo': False}}),
   'fades': lambda p: [c.update(fadeIn=.25, fadeOut=.25) for c in p['clips'] if c['type'] == 'audio'][:1],
+  'add-title': lambda p: p['clips'].append(dict(type='title', title='Added', start=0.5, duration=1, track=3)),
+  'add-clip': lambda p: (p['media'].append(dict(id='new-ridge', src='assets/ridge.mp4')),
+                         p['clips'].append(dict(type='video', mediaId='new-ridge', start=30, duration=1, track=3, **{'in': 0}))),
+  'title-text': lambda p: [c.update(title='Retitled') for c in p['clips'] if c['type'] == 'title'][:1],
+  'dissolve-on-cut': lambda p: [c.update(transition='dissolve', transitionDuration=.2, transitionBefore=.1) for c in p['clips'][1:2] if c['type'] == 'video'],
 }
+
+def _new_projects(camera):
+    """New projects (no original): the reference's test shapes and a few more."""
+    media = [dict(id=n, src=f'assets/{n}.mp4') for n in ('ridge', 'valley')]
+    cam = [dict(id='camera', type='video', src=camera, duration=6)]
+    two = [dict(type='video', mediaId=m['id'], start=2 * i, duration=2, track=1, **{'in': 1}) for i, m in enumerate(media)]
+    yield 'wipe', dict(name='Wipe', fps=25, media=media, clips=[two[0], dict(two[1], transition='wipe', transitionDuration=.8)])
+    yield 'dissolve+title', dict(name='Cut', fps=25, media=media, clips=[dict(c, color={'saturation': 73}, transition='dissolve' if i else 'none') for i, c in enumerate(two)] + [dict(type='title', title='Test title', start=.4, duration=1, track=2)])
+    for fps, start, drop in ((30000 / 1001, 107892, True), (30000 / 1001, 108000, False), (25, 90000, None), (24000 / 1001, 0, None), (50, 0, None), (60000 / 1001, 0, False)):
+        yield f'rate {fps:.3f}', dict(name='Rate', fps=fps, media=media[:1], clips=[dict(two[0], start=0)], startTimecode=start, **({} if drop is None else {'dropFrame': drop}))
+    yield 'states', dict(name='States', fps=25, media=media, clips=[dict(two[0], track=2, enabled=False)], trackState={'video:2': {'locked': True, 'syncLocked': False, 'hidden': True}}, markers=[{'id': 'm', 'name': 'Mark', 'time': 1, 'note': 'n', 'duration': .5, 'color': 'red'}])
+    yield 'camera', dict(name='Camera', fps=25, media=cam, clips=[dict(type='video', mediaId='camera', start=0, duration=2, track=1, **{'in': 0}), dict(type='video', mediaId='camera', start=2, duration=2, track=1, transition='dissolve', transitionDuration=.4, **{'in': 2})])
+    yield 'split', dict(name='Split', fps=25, media=cam, clips=[
+        dict(id='v1', type='video', mediaId='camera', start=0, duration=2, track=1, embeddedAudio=False, linkGroup='a', **{'in': 1}),
+        dict(id='a1', type='audio', mediaId='camera', start=0, duration=3, track=-1, linkGroup='a', volume=50, fadeIn=.5, **{'in': 1}),
+        dict(id='v2', type='video', mediaId='camera', start=2, duration=2, track=1, embeddedAudio=False, linkGroup='b', opacity=50, transform={'x': 10, 'y': 0, 'scale': 110, 'rotation': 5}, **{'in': 3}),
+        dict(id='a2', type='audio', mediaId='camera', start=3, duration=1, track=-2, linkGroup='b', **{'in': 4})])
+
+
+def _normal(p):
+    p = strip(p)
+    for m in p.get('media', []):
+        m.pop('premiereItemUID', None)
+    for c in p.get('clips', []):
+        if c.get('linkGroup'):
+            c['linkGroup'] = 'linked'
+    return p
+
 
 def main():
     problems, opens, outcomes = [], 0, {}
+    camera = _camera()
+    for name, project in _new_projects(camera):
+        try:
+            r, r_err = save_project(copy.deepcopy(project)), None
+        except Exception as error:
+            r, r_err = None, error
+        try:
+            n, n_err = native('premiere-save', json.dumps(project).encode()), None
+        except ValueError as error:
+            n, n_err = None, str(error)
+        if r_err or n_err:
+            kind = 'new project: both refuse' if r_err and n_err else 'new project: DIFFERENT outcome'
+            if kind.endswith('DIFFERENT outcome'):
+                problems.append(f'new project {name}: reference {r_err!r}, native {n_err!r}')
+        else:
+            a, b = _normal(open_project(r)), _normal(open_project(n))
+            diffs = same(json.loads(json.dumps(a)), json.loads(json.dumps(b)), '')
+            kind = 'new project: same reopened project' if not diffs else 'new project: different'
+            problems += [f'new project {name}{d}' for d in diffs[:6]]
+        outcomes[kind] = outcomes.get(kind, 0) + 1
     for fixture in sorted((ROOT / 'tests/fixtures').glob('*.prproj')):
         data = fixture.read_bytes()
         count = max(1, len(open_project(data).get('premiereSequences') or []))

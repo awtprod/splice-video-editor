@@ -613,7 +613,18 @@ impl Plan {
     /// Plans `project` (validated by `splice-model`) for mixing.
     pub fn new(project: &Project, options: &PlanOptions) -> Result<Plan, Error> {
         let fps = project.frame_rate;
-        let clips: Vec<Arc<Clip>> = project.clips.iter().cloned().collect();
+        // Multicam clips play as the clips of the angles they hear, subclips as clips of their
+        // root media (the reference's `_expand_editorial_clips`, shared with the picture).
+        let expanded = splice_model::editorial::expand_multicam(project).map_err(Error::Invalid)?;
+        let clips: Vec<Arc<Clip>> = match expanded {
+            Some(e) => e.clips,
+            None => project.clips.iter().cloned().collect(),
+        };
+        let clips: Vec<Arc<Clip>> = clips
+            .iter()
+            .map(|c| splice_model::editorial::resolve_subclip_clip(project, c))
+            .collect::<Result<_, _>>()
+            .map_err(Error::Invalid)?;
         let media: BTreeMap<&str, &Arc<Media>> = project.media.iter().map(|m| (&*m.id, m)).collect();
         let master_fx = FxSettings::from_model(project.master_fx.as_ref(), true)
             .map_err(|e| Error::Invalid(e.to_string().replace("audio effects", "master effects")))?;
@@ -695,7 +706,8 @@ impl Plan {
                 continue;
             }
             if item.multicam.is_some() {
-                notes.push(format!("Clip {}: multicam sound is not mixed yet", clip.id));
+                // Only a subclip of a multicam item gets here (expansion replaced the rest).
+                notes.push(format!("Clip {}: the sound of a subclip of a multicam clip is not mixed", clip.id));
                 continue;
             }
             let parts: Vec<&Clip> = match pieces {

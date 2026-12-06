@@ -423,14 +423,34 @@ fn interpreter(name: &str) -> bool {
     )
 }
 
+/// Windows device and verbatim forms (`\\?\`, `\\.\`, `\??\`, either slash): they skip
+/// the parsing every check below relies on (a verbatim path's `..` is not a parent
+/// component), so they are refused on every platform.
+fn device_form(s: &str) -> bool {
+    let t = s.replace('/', "\\");
+    t.starts_with(r"\\?\") || t.starts_with(r"\\.\") || t.starts_with(r"\??\")
+}
+
+/// A `..` segment: as a parent component of this platform's paths, or between either separator
+/// (so `..\` counts on Unix too).
+fn traversal(s: &str) -> bool {
+    Path::new(s).components().any(|c| matches!(c, std::path::Component::ParentDir))
+        || s.split(['/', '\\']).any(|x| x == "..")
+}
+
+/// The last segment of a path written with either separator.
+fn file_name_any(s: &str) -> &str {
+    s.rsplit(['/', '\\']).next().unwrap_or(s)
+}
+
 fn not_a_decoder(value: &str, resolved: &Path) -> bool {
-    for c in [value.to_owned(), resolved.display().to_string()] {
-        if ["/proc/", "/sys/", "/dev/"].iter().any(|r| c.starts_with(r)) {
+    let resolved_text = resolved.display().to_string();
+    for c in [value, resolved_text.as_str()] {
+        if ["/proc/", "/sys/", "/dev/"].iter().any(|r| c.starts_with(r)) || device_form(c) {
             return true;
         }
     }
-    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    interpreter(&name(resolved)) || interpreter(&name(Path::new(value)))
+    interpreter(file_name_any(&resolved_text)) || interpreter(file_name_any(value))
 }
 
 fn is_library(p: &Path) -> bool {
@@ -452,8 +472,21 @@ fn executable(_: &Path) -> bool {
     true
 }
 
+/// The real path of a file (symbolic links resolved). On Windows `canonicalize` answers in the
+/// verbatim form (`\\?\C:\...`, `\\?\UNC\server\...`), which is turned back into the
+/// ordinary one so the checks above read it as they read what the user typed.
 fn resolve_path(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    let r = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if cfg!(windows) {
+        let text = r.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    r
 }
 
 /// Validates a decoder path the user saves (`validate_decoder_path`): `Ok(None)` clears it.
@@ -469,20 +502,27 @@ pub fn validate_decoder_path(id: &str, value: &str) -> Result<Option<PathBuf>> {
     if value.len() > 4096 {
         return Err(bad("Decoder path is too long".into()));
     }
+    // Before the metacharacters: a verbatim path's `?` would otherwise hide what it is.
+    if device_form(value) {
+        return Err(bad(format!("Decoder path must be an ordinary absolute path, not a device path: {value}")));
+    }
     if shell_meta(value) {
         return Err(bad("Decoder path contains disallowed characters".into()));
     }
     let p = Path::new(value);
+    // Windows: a drive (`C:\`) or UNC (`\\server\share`) path; `\x` and `C:x` are relative.
     if !p.is_absolute() {
         return Err(bad("Decoder path must be an absolute path".into()));
     }
-    if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+    if traversal(value) {
         return Err(bad("Decoder path cannot contain parent directory traversal (..)".into()));
     }
     let resolved = resolve_path(p);
     if not_a_decoder(value, &resolved) {
-        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        return Err(bad(format!("{name} is a system program or interpreter, not a RAW decoder: {value}")));
+        return Err(bad(format!(
+            "{} is a system program or interpreter, not a RAW decoder: {value}",
+            file_name_any(value)
+        )));
     }
     if !resolved.is_file() {
         return Err(bad(format!("Decoder path does not point to a regular file: {value}")));
@@ -575,12 +615,12 @@ fn which(name: &str) -> Option<PathBuf> {
 
 /// `(usable, is a library)` for one candidate (`_is_usable_candidate`).
 fn usable(candidate: &str) -> Option<(PathBuf, bool)> {
-    if candidate.is_empty() || shell_meta(candidate) {
+    if candidate.is_empty() || shell_meta(candidate) || device_form(candidate) {
         return None;
     }
     let p = Path::new(candidate);
     if p.is_absolute() {
-        if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        if traversal(candidate) {
             return None;
         }
         let r = resolve_path(p);
@@ -1255,15 +1295,44 @@ mod tests {
 
     #[test]
     fn validation_refuses_interpreters_metacharacters_and_relative_paths() {
-        let err = |id: &str, v: &str| validate_decoder_path(id, v).unwrap_err().to_string();
-        assert!(err("r3d", "REDline").contains("absolute"));
-        assert!(err("r3d", "/usr/bin/a;b").contains("disallowed characters"));
-        assert!(err("r3d", "/usr/bin/../bin/x").contains("traversal"));
-        assert!(err("r3d", "/usr/bin/python3").contains("not a RAW decoder"));
-        assert!(err("r3d", "/proc/self/exe").contains("not a RAW decoder"));
-        assert!(err("cinemadng", "/x").contains("Unknown or built-in"));
+        let err = |v: &str| validate_decoder_path("r3d", v).unwrap_err().to_string();
+        // Every platform.
+        assert!(err("REDline").contains("absolute"));
+        assert!(err("tools/../REDline").contains("absolute"));
+        assert!(err("a;b").contains("disallowed characters"));
+        for device in
+            [r"\\?\C:\tools\REDline.exe", r"\\.\pipe\x", "//?/C:/tools/REDline.exe", "//./C:/x.exe", r"\??\C:\x.exe"]
+        {
+            assert!(err(device).contains("device path"), "{device}: {}", err(device));
+        }
+        assert!(validate_decoder_path("cinemadng", "/x").unwrap_err().to_string().contains("Unknown or built-in"));
         assert_eq!(validate_decoder_path("r3d", "  ").unwrap(), None);
-        assert!(interpreter("python3.12w") && interpreter("BASH.EXE") && !interpreter("REDline"));
+        for name in ["python3.12w", "BASH.EXE", "pwsh.exe", "PowerShell.EXE", "cmd.exe", "node", "busybox"] {
+            assert!(interpreter(name), "{name}");
+        }
+        assert!(!interpreter("REDline") && !interpreter("art-cmd.exe") && !interpreter("dcraw_emu"));
+        assert!(traversal(r"/opt/red/..\REDline") && traversal("C:/tools/../x.exe") && !traversal("/opt/..red/x"));
+        assert_eq!(file_name_any(r"C:\Windows\System32\cmd.exe"), "cmd.exe");
+        if cfg!(windows) {
+            assert!(err(r"C:\tools\..\x.exe").contains("traversal"));
+            assert!(err("C:/tools/../x.exe").contains("traversal"));
+            assert!(err(r"\\server\share\..\x.exe").contains("traversal"));
+            assert!(err(r"\tools\REDline.exe").contains("absolute"), "root-relative");
+            assert!(err(r"C:tools\REDline.exe").contains("absolute"), "drive-relative");
+            assert!(err(r"C:\Windows\System32\cmd.exe").contains("not a RAW decoder"));
+            assert!(err("C:/Python312/python.exe").contains("not a RAW decoder"));
+            assert!(err(r"C:\tools\a&b.exe").contains("disallowed characters"));
+            // Parentheses are allowed ("Program Files (x86)"): this one fails only for not existing.
+            assert!(err(r"C:\Program Files (x86)\RED\REDline.exe").contains("regular file"));
+        } else {
+            assert!(err("/usr/bin/../bin/x").contains("traversal"));
+            assert!(err(r"/opt/red/..\REDline").contains("traversal"));
+            assert!(err("/usr/bin/python3").contains("not a RAW decoder"));
+            assert!(err("/proc/self/exe").contains("not a RAW decoder"));
+            assert!(err("/usr/bin/a;b").contains("disallowed characters"));
+            assert!(err(r"C:\tools\..\x.exe").contains("absolute"), "not absolute on Unix");
+            assert!(err("/opt/RED (x86)/REDline").contains("regular file"));
+        }
     }
 
     #[test]

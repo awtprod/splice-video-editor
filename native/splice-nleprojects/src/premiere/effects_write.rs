@@ -385,23 +385,30 @@ pub fn apply_extended(mut p: Parts, clip: &TrackItem, item: &Map<String, Json>) 
             }
         }
         if let Some(source) = param_of(&p, Some(&text), "Source Text") {
-            let v = view(&p);
-            let param = v.param(source);
-            let payload = param.payload();
-            if let Some(family) = style.get("fontFamily").filter(|f| py::truthy(Some(f))).and_then(Json::as_str)
-                && param.font_family()?.as_deref() != Some(family)
-            {
-                return Err(Error::invalid(format!("Changing a Premiere title's font {}.", super::save_not_ported())));
+            // The reference sets the family whenever the style names one (re-storing the payload
+            // under a content-derived hash even when it is unchanged).
+            if let Some(family) = style.get("fontFamily").filter(|f| py::truthy(Some(f))).and_then(Json::as_str) {
+                let raw = view(&p)
+                    .param(source)
+                    .payload()
+                    .ok_or_else(|| Error::invalid("parameter holds no text payload"))?;
+                if raw.get(8..12) != Some(&super::flatbuf::TEXT_MAGIC[..]) {
+                    return Err(Error::invalid(
+                        "only FormattedTextData payloads are writable; this one is a Motion Graphics template control",
+                    ));
+                }
+                let rewritten = super::flatbuf::write_font_family(&raw, family)?;
+                write_payload(p.doc, source, &rewritten)?;
             }
-            let payload = payload.unwrap_or_default();
-            if style.contains_key("align")
-                && !payload.is_empty()
-                && super::flatbuf::title_alignment(&payload)? != style.get("align").and_then(Json::as_str)
-            {
-                return Err(Error::invalid(format!(
-                    "Changing a Premiere title's alignment {}.",
-                    super::save_not_ported()
-                )));
+            let mut payload = view(&p).param(source).payload().unwrap_or_default();
+            let mut changed = false;
+            if let Some(align) = style.get("align") {
+                if payload.is_empty() {
+                    return Err(Error::invalid("This Premiere title has no editable paragraph data."));
+                }
+                let aligned = super::flatbuf::write_title_alignment(&payload, align.as_str().unwrap_or(""))?;
+                changed = aligned != payload;
+                payload = aligned;
             }
             for (key, slot, default) in [("color", 2, "#ffffff"), ("strokeColor", 4, "#000000")] {
                 let Some(value) = style.get(key).filter(|v| !v.is_null()) else { continue };
@@ -423,12 +430,24 @@ pub fn apply_extended(mut p: Parts, clip: &TrackItem, item: &Map<String, Json>) 
             if style.contains_key("strokeWidth") {
                 let width = num(style.get("strokeWidth"), 0.0)?;
                 let prior = if payload.is_empty() { None } else { super::flatbuf::read_style_float(&payload, 6)? };
-                if (width != 0.0 || prior.is_some()) && prior.is_none_or(|p| (width - p).abs() > 0.0001) {
-                    return Err(Error::invalid(format!(
-                        "Changing a Premiere title's outline {}.",
-                        super::save_not_ported()
-                    )));
+                if !width.is_finite() || !(0.0..=8.0).contains(&width) {
+                    return Err(Error::invalid("Invalid title outline width"));
                 }
+                if (width != 0.0 || prior.is_some()) && prior.is_none_or(|p| (width - p).abs() > 0.0001) {
+                    if super::flatbuf::text_run_count(&payload)? > 1 {
+                        return Err(Error::invalid(
+                            "Premiere export cannot change outlines on a title with multiple text styles. Save a Splice working copy to keep this edit.",
+                        ));
+                    }
+                    payload = super::flatbuf::write_style_float(&payload, 6, width)?;
+                    if width != 0.0 {
+                        payload = super::flatbuf::write_style_flag(&payload, 5)?;
+                    }
+                    changed = true;
+                }
+            }
+            if changed {
+                write_payload(p.doc, source, &payload)?;
             }
         }
     }
@@ -612,5 +631,33 @@ pub fn apply_extended(mut p: Parts, clip: &TrackItem, item: &Map<String, Json>) 
         apply_scalar_keys(&mut p, level, elem, &Json::Array(keys), &|v| v * 100.0, &|v| v / 100.0, 0.0, 200.0)?;
     }
     let _ = model::TICKS_PER_SECOND;
+    Ok(())
+}
+
+/// `write_payload_element`: store a rewritten payload on a parameter's `StartKeyframeValue`
+/// under a fresh content-derived hash (refused when it is the stored copy others reference).
+pub fn write_payload(doc: &mut super::document::Document, param: usize, payload: &[u8]) -> Result<()> {
+    use base64::Engine;
+    let element = doc.root.children[param]
+        .find("StartKeyframeValue")
+        .ok_or_else(|| Error::invalid("parameter holds no text payload"))?;
+    let old = element.get("BinaryHash").map(str::to_string);
+    if let Some(old) = old.filter(|_| !element.text_str().trim().is_empty()) {
+        let referenced = doc
+            .root
+            .iter()
+            .into_iter()
+            .filter(|e| e.get("BinaryHash") == Some(old.as_str()) && e.text_str().trim().is_empty())
+            .count();
+        if referenced > 0 {
+            return Err(Error::invalid(
+                "this element carries the stored payload others reference; rewriting it is not supported yet",
+            ));
+        }
+    }
+    let e = doc.root.children[param].find_mut("StartKeyframeValue").expect("found");
+    e.set("BinaryHash", &super::flatbuf::payload_hash(payload));
+    e.text = Some(format!("{}\n\t\t", base64::engine::general_purpose::STANDARD.encode(payload)));
+    doc.reset_payloads();
     Ok(())
 }

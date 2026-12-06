@@ -11,11 +11,13 @@
 //! - [`migrate`]: open a reference `.splice.json` (float seconds), snap it to exact time with a
 //!   report of anything off-grid, save the versioned format, export the reference shape again.
 //! - [`edit`]: edit operations as pure functions, the checks every edit passes, and undo.
+//! - [`editorial`]: multicam clips as the plain clips they play (shared by picture and sound).
 //!
 //! This crate is pure data and logic: no media I/O, no interface, no `unsafe`.
 
 pub mod clips;
 pub mod edit;
+pub mod editorial;
 pub mod error;
 pub mod ids;
 pub mod js;

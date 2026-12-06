@@ -24,5 +24,10 @@ ab_glyph = "0.2"
 splice-testmedia.workspace = true
 half.workspace = true
 
+# The bench's own unit tests run with the crate's (`cargo test`).
+[[example]]
+name = "multicam_grid"
+test = true
+
 [lints]
 workspace = true

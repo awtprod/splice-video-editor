@@ -47,6 +47,9 @@ let report = splice_engine::export(&mut engine, &gpu, &project, Path::new("out.m
 | `export(engine, gpu, project, path, options)` | Frames `[first, stop)` (whole timeline by default), start timecode = sequence start + `first` (wrapped at midnight), sound from `options.audio` (silence until the audio slice supplies it). The file is written under a temporary name beside `path` and moved over it only when complete: a failure or a cancellation leaves what was at `path` untouched. `options.progress` may return `ExportControl::Stop`; `options.cancel` is a flag any thread can set. Read-back is double-buffered (frame N's planes are converted and copied while N + 1 renders). Only clips and transition tails inside the range are checked and opened. |
 | `plan::plan_frame(sequence_project, frame, strictness)` | The pure evaluation (no GPU, no decoding): a `FramePlan` of layers and dissolves. `Strictness::Export` adds the reference export's refusals (offline media, missing handles). |
 | `SequenceId` | `Main`, or `Nested(media_id)`: the nested sequence a media item holds, rendered on its own. |
+| `multicam_at(sequence_project, selected, time)` | The multicam clip under the playhead (the selected one if it covers `time`, else the highest; the reference viewer's choice) as a `MulticamPosition`: clip, media, the multicam's own time there, the angle on screen, the angle count. |
+| `Engine::render_multicam(gpu, project, sequence, position, playing, target)` | The multi-angle viewer: every angle at the multicam's time in a 2×2 (up to four) or 3×3 grid, fitted in its tile, the active angle bordered yellow (red while `playing`), an angle that does not cover the time dimmed to 15 %. Same target rules as `render`; call once per displayed frame. `GridReport::tiles` has each tile's rectangle, name, range and source frame for labels and clicks. Choosing an angle is the model's edit `splice_model::edit::multicam::switch_angle` (cut at the playhead, or switch the whole clip). |
+| `Engine::nest_cache_stats()` | Nested-sequence frames reused and drawn (`EngineOptions::nest_frames`, default 8, are kept on the GPU). |
 | `color_interpretation(media)` | How a media item reads its source's untagged colour (`colorMatrix`, and `colorRange`/`colorPrimaries`/`colorTransfer` when present). A tag in the stream wins, as in the reference. Uploaded frames are cached per interpretation, so two media items on one file can read it differently; decoders and decoded frames are shared per file (decoding does not depend on it). |
 | `reference::open_project(text, resolve)`, `reference::apply_reference_colour_rule(&mut project, probe)` | Opening a reference (Electron) project so it keeps its look: every untagged Y'CbCr source without `colorMatrix` is read as BT.601 (`colorMatrix: "bt601"` written into the project) and every 240M- or FCC-tagged source as BT.601 (`colorMatrixOverride`), as the reference does; native projects are left alone. `probe_colour(path)` reads a file's tags from its first picture. `splice convert` and every `splice` command use `open_project`. splice-app (PR #41) applies this rule itself while it probes media; it should call `apply_reference_colour_rule` with its own probe (or `probe_colour`) when it opens a reference project, so there is one rule. |
 | `Engine::release()`, `held()` | Closes every source and drops cached frames and working textures. At most `MAX_OPEN_SOURCES` (16) sources stay open (least recently used goes back to the pool) and working textures for `MAX_TARGET_SIZES` (2) output sizes. |
@@ -92,6 +95,34 @@ architecture document's evidence (`docs/native/architecture.md`, "Phase 2").
   anchor and alignment, 1.2 line pitch, stroke, the reference's 3-pixel black shadow,
   keyframable opacity.
 - **Generators**: Premiere's black video.
+- **Nested sequences** (`nest.rs`): the reference renders a nest into an intermediate file at
+  the nest's own size and rate and cuts that file into the parent. The engine plans the nest's
+  frame as part of the parent's plan (`Content::Nested`, the child's own `FramePlan`): the
+  parent clip's source time (In point, speed, ramps, freezes, reverse, transition lead) picks
+  the child frame on the child's frame grid as it picks a source frame (last frame starting at
+  or before the time plus 1 µs), held at the nest's first and last frames; the nest is as long
+  as its media duration or its last clip, whichever is later. The child is drawn at its own size
+  into its own working textures, turned into a 16-bit premultiplied R'G'B'A frame
+  (`Canvas::to_frame`) and placed like a source: fitted (contain), transformed, cropped, faded,
+  dipped, dissolved and wiped as a whole. Its background is the export's (black, or transparent
+  with alpha), as the reference's intermediate is. Nests may be four levels deep; a fifth, or a
+  sequence inside itself (`nestedSequence` id), is refused with the reference's messages (the
+  model already refuses both when a project opens). What the child cannot draw is reported on
+  the parent clip ("... in nested sequence "Name", clip c3"), in the frame report and the
+  export's notices. Drawn nest frames are cached by the fingerprint of their plan (every layer,
+  source time, transform and transition, nests inside, size, blending, background and the media
+  items' colour reading): a held, slowed or repeated nest frame, or a redraw, is not drawn
+  again; any edit inside the nest changes the plan and draws it again. Playback decodes ahead
+  for the sources inside nests too. The export checks a nest's own clips (footage, handles) over
+  its whole length, as the reference's intermediate render does.
+- **Multicam clips**: planned as the plain clips of their angles, as the reference export does
+  (`splice_model::editorial::expand_multicam`, shared with `splice-audio`): the clip shows angle
+  `multicamAngle` at multicam time `in + (t − start) × speed`, from the angle's `offset` (sync
+  by start, timecode, marker or sound all store an offset) and `in`, for its `duration` or its
+  media's; where the angle does not cover the clip, black (the timeline keeps the clip's
+  length). Keyframes are sliced, retimed fades and dips advanced, and transitions cut, as the
+  reference's `angle_clip` does. Speed ramps on a multicam clip, angle indexes out of range and
+  multicam angles inside angles are refused with the reference's messages.
 - **Blending**: on the gamma-encoded signal by default (`BlendSpace::Signal`, as the reference
   and most editors' Rec.709 timelines do), or in linear light (`BlendSpace::Linear`).
 
@@ -105,7 +136,7 @@ Passed through untouched in the project, drawn without, and reported as
 | Colour controls, primary grade, LUTs (`color`), input LUTs, grade keyframes | 3 |
 | Masks, chroma key, blend modes, stabilization, other effects, mask keyframes | 3 |
 | Adjustment layers, other Premiere generators (bars, mattes) | 3 |
-| Nested sequences used as clips, multicam clips | 3 (a nested sequence renders on its own through `SequenceId::Nested`) |
+| A subclip whose parent is a multicam clip (the editor never makes one) | 3 |
 | Premiere time remapping | 3 |
 | Transition kinds the model does not know | as a cut |
 
