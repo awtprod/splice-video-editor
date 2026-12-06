@@ -654,6 +654,57 @@ impl Wsola {
         Ok(())
     }
 
+    /// The earliest source frame anything still to come can read: the next grains (around the
+    /// curve, minus the alignment search), the last grain played (the next one aligns to its
+    /// continuation), head grains not yet added and the transient not yet turned into one.
+    fn earliest_needed(&self, place: &Place) -> i64 {
+        let reach = self.reach + 2 * self.hop + 16;
+        // `as` saturates a huge place; the subtraction below saturates too.
+        let mut low = place.at(self.n.max(0) as f64) as i64;
+        low = low.saturating_sub(reach);
+        if let Some((_, start, _)) = self.previous {
+            low = low.min(start.saturating_sub(self.reach + 16));
+        }
+        if let Some((_, start, _, _)) = self.handover {
+            low = low.min(start.saturating_sub(self.reach + 16));
+        }
+        if let Some(h) = self.heads.get(self.next_head) {
+            low = low.min(h.onset - self.lead);
+        }
+        if let Some((_, onset, _)) = self.pending_mark {
+            low = low.min(onset - self.lead);
+        }
+        if let Some(&t) = self.transients.get(self.marked) {
+            low = low.min(t - self.lead);
+        }
+        low
+    }
+
+    /// Forgets transients and head grains that nothing to come can use: everything before the
+    /// one that sets the current grain's floor, and before the transient being marked.
+    fn retire(&mut self, place: &Place) {
+        self.heads.drain(..self.next_head);
+        self.next_head = 0;
+        let centre = place.at((self.n.max(0) as f64).min(self.last));
+        let k = self.transients.partition_point(|&t| (t as f64) <= centre);
+        let pending = self.pending_mark.map_or(self.marked, |(_, _, pk)| pk);
+        let d = k.saturating_sub(1).min(pending).min(self.marked);
+        if d > 0 {
+            self.transients.drain(..d);
+            self.floors.drain(..d);
+            self.marked -= d;
+            if let Some((_, _, pk)) = &mut self.pending_mark {
+                *pk -= d;
+            }
+        }
+    }
+
+    /// Source frames and transients held now (for tests of memory use).
+    #[cfg(test)]
+    fn held(&self) -> (usize, usize) {
+        (self.transients.len(), self.heads.len())
+    }
+
     fn produce(
         &mut self,
         place: &Place,
@@ -679,8 +730,8 @@ impl Wsola {
             self.make_heads(place);
             self.grain(place, src)?;
             self.acc.finish(self.n - margin, &mut self.ready);
-            let low = place.at((self.n - 2 * margin).max(0) as f64) as i64 - 2 * self.hop - 2 * self.reach - 512;
-            src.release(low.min(self.transients.last().copied().unwrap_or(i64::MAX) - self.lead));
+            src.release(self.earliest_needed(place));
+            self.retire(place);
         }
         // Drop anything before k0 (a restart's first block), then hand out m frames.
         while self.ready_at < k0 {
@@ -747,6 +798,56 @@ mod tests {
             }
             let lv = level(&out[4800..43200], 440.0, 48000.0);
             assert!((lv - 0.25).abs() < 0.012, "speed {speed}: level {lv}");
+        }
+    }
+
+    /// A sustained tone after silence (one onset at its start), tracking how much source the
+    /// stretch holds: the frames between the release point and the furthest ensured frame.
+    struct Held {
+        lo: i64,
+        hi: i64,
+        most: i64,
+    }
+    impl StretchSource for Held {
+        fn channels(&self) -> usize {
+            2
+        }
+        fn ensure(&mut self, lo: i64, hi: i64) -> Result<(), Error> {
+            if self.lo == i64::MIN {
+                self.lo = lo;
+            }
+            self.hi = self.hi.max(hi);
+            self.most = self.most.max(self.hi - self.lo);
+            Ok(())
+        }
+        fn frame(&self, i: i64, _c: usize) -> f32 {
+            if i < 4800 { 0.0 } else { (0.3 * (2.0 * std::f64::consts::PI * 220.0 * i as f64 / 48000.0).sin()) as f32 }
+        }
+        fn release(&mut self, at: i64) {
+            self.lo = self.lo.max(at);
+        }
+    }
+
+    #[test]
+    fn sustained_pitch_kept_playback_holds_a_bounded_window_of_source() {
+        // 60 s of output at 2× (two minutes of source), as the review's memory probe ran.
+        let count = 60 * 48000;
+        let mut st = Stretcher::new(&Speed::Constant(2.0), count, 48000, 2, 0, 0);
+        let mut src = Held { lo: i64::MIN, hi: 0, most: 0 };
+        let (mut l, mut r) = (vec![0f32; 4800], vec![0f32; 4800]);
+        let mut early = 0;
+        for b in 0..(count / 4800) {
+            st.produce(&mut src, b * 4800, 4800, &mut l, &mut r).unwrap();
+            if b == 50 {
+                early = src.most;
+            }
+        }
+        // Under a second of source at any time, and no growth after the first five seconds.
+        assert!(src.most < 48000, "held {} frames", src.most);
+        assert!(src.most <= early + 4800, "grew from {early} to {}", src.most);
+        if let Kind::Wsola(w) = &st.kind {
+            let (transients, heads) = w.held();
+            assert!(transients <= 2 && heads <= 1, "{transients} transients, {heads} heads kept");
         }
     }
 
