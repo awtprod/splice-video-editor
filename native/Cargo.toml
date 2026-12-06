@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["splice-media", "splice-render", "splice-player", "splice-testmedia", "splice-model", "splice-audio", "splice-engine", "splice-cli", "splice-aaf"]
+members = ["splice-media", "splice-render", "splice-player", "splice-testmedia", "splice-model", "splice-audio", "splice-engine", "splice-cli", "splice-nleprojects", "splice-aaf"]
 
 [workspace.package]
 version = "0.1.0"

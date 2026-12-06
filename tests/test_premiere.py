@@ -1,12 +1,16 @@
 """Guard edits that cross the native Premiere object graph boundary."""
 import gzip
 import subprocess
+import sys
 import xml.etree.ElementTree as ET
 import tempfile
 import unittest
 from pathlib import Path
 
-from premiere import MEDIA_ROOT, open_project, save_project
+sys.path.insert(0, str(Path(__file__).parent))
+
+from premiere import MEDIA_ROOT
+from nle_projects import open_project, save_project  # the reference, or SPLICE_NLE_PROJECTS
 
 FIXTURE = Path(__file__).parent / 'fixtures' / '10_audio_volume.prproj'
 TRACK_MUTE = Path(__file__).parent / 'fixtures' / '13_track_mute.prproj'
