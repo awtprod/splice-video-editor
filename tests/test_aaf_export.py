@@ -26,10 +26,11 @@ from urllib.parse import unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).parent))
 import aaf_reader  # noqa: E402
+# the AAF writer under test: the reference, or the native binary with SPLICE_AAF_WRITER set
+import aaf_under_test as aaf  # noqa: E402
 from aaf_fixtures import PERIOD, clip, decode, media_item, project, write_camera, write_wav  # noqa: E402
+from aaf_under_test import export_timeline  # noqa: E402
 
-from interchange import aaf  # noqa: E402
-from interchange.api import export_timeline  # noqa: E402
 from interchange.cut import InterchangeError  # noqa: E402
 
 HAVE_READERS = aaf_reader.available()
@@ -461,6 +462,7 @@ class QueueTurnover(AAFCase):
         self.addCleanup(shutil.rmtree, self.state, True)
         self.out = Path(tempfile.mkdtemp(prefix='aaf-queue-out-'))
         self.addCleanup(shutil.rmtree, self.out, True)
+        self.enterContext(aaf.queue_writer())
         self.jobs = ExportJobs()
         self.queue = RenderQueue(self.jobs, root=self.state)
         self.addCleanup(lambda: (self.queue.shutdown(), self.jobs.shutdown()))
@@ -735,7 +737,7 @@ class Fades(AAFCase):
         AAF (clip gain x fade transitions) follows it to within 0.2 dB wherever it is above -40 dB."""
         from array import array
         import subprocess
-        import render_movie
+        import audio_renderer       # the renderer under test (SPLICE_AUDIO_RENDERER), the reference by default
         from premiere import MEDIA_ROOT
         MEDIA_ROOT.mkdir(parents=True, exist_ok=True)
         work = Path(tempfile.mkdtemp(prefix='aaf-fades-', dir=MEDIA_ROOT))
@@ -746,7 +748,7 @@ class Fades(AAFCase):
         timeline = self.timeline(source)
         timeline['media'][0]['src'] = '/media/' + str(source.relative_to(MEDIA_ROOT))
         mix = work / 'mix.wav'
-        render_movie.render_to_file(dict(timeline, width=32, height=18), mix, options={'codec': 'wav', 'limiter': False})
+        audio_renderer.render_to_file(dict(timeline, width=32, height=18), mix, options={'codec': 'wav', 'limiter': False})
         rendered = array('f', subprocess.check_output(['ffmpeg', '-nostdin', '-v', 'error', '-i', str(mix), '-ac', '2', '-f', 'f32le',
                                                        '-c:a', 'pcm_f32le', 'pipe:1'], timeout=120))[0::2]
         for mode in ('transition', 'gain'):
@@ -795,31 +797,23 @@ class Pan(AAFCase):
 
 class Cleanup(AAFCase):
     def test_a_failure_part_way_leaves_no_wavs(self):
-        from unittest import mock
-        from interchange.aaf import consolidate
         fps = Fraction(25)
         media, clips = [], []
         for n in range(6):
             source = write_wav(self.dir / f'src{n}.wav', 10, 48000, 1)
             media.append(media_item(f'm{n}', source, 'audio', 10, **MONO))
             clips.append(clip(f'c{n}', f'm{n}', n * 60, 50, 1.0, fps))
-        real, calls = consolidate._decode, []
-
-        def failing(*args, **kwargs):
-            calls.append(args)
-            if len(calls) == 4:
-                raise InterchangeError('simulated FFmpeg failure on region 4')
-            return real(*args, **kwargs)
         package = self.dir / 'pkg'
         package.mkdir()
-        with mock.patch.object(consolidate, '_decode', failing), self.assertRaisesRegex(InterchangeError, 'region 4'):
+        # the fourth source decode fails (the reference's decoder is patched; the binary fails there)
+        with aaf.failing_decoder(4, 'simulated FFmpeg failure on region 4'), self.assertRaisesRegex(InterchangeError, 'region 4'):
             aaf.consolidated(project('Mid', fps, media, clips), {}, package, media_folder='Audio Files')
         self.assertEqual(sorted(package.rglob('*')), [], 'nothing of the failed run is left')
 
 
 class SmallSpecPoints(AAFCase):
     def test_relative_urls_are_percent_encoded(self):
-        from interchange.aaf.writer import _url
+        _url = aaf.url
         self.assertEqual(_url('relative/name with space #1%.wav'), 'relative/name%20with%20space%20%231%25.wav')
         self.assertEqual(_url('sub\\dir\\é.wav'), 'sub/dir/%C3%A9.wav')
 
