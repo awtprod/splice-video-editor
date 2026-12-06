@@ -3711,6 +3711,7 @@ dependencies = [
  "splice-engine",
  "splice-media",
  "splice-model",
+ "splice-raw",
  "splice-render",
  "splice-testmedia",
 ]
@@ -3726,6 +3727,7 @@ dependencies = [
  "serde_json",
  "splice-media",
  "splice-model",
+ "splice-raw",
  "splice-render",
  "splice-testmedia",
  "wgpu",

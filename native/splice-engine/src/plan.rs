@@ -391,17 +391,11 @@ fn unrendered(project: &Project, clip: &Clip, media: &[&Media], out: &mut Vec<No
             note("effects");
         }
     }
-    if clip.raw_settings.is_some() {
-        note("camera RAW settings");
-    }
     if clip.native_time_remap.is_some() {
         note("Premiere time remapping");
     }
     if media.iter().any(|m| m.input_lut.is_some()) {
         note("input LUT");
-    }
-    if media.iter().any(|m| m.raw == Some(true)) {
-        note("camera RAW decoding");
     }
     let _ = project;
 }

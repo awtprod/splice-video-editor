@@ -22,6 +22,7 @@ use std::sync::Arc;
 pub use export::{ExportControl, ExportOptions, ExportReport, export};
 pub use plan::{FramePlan, SequenceId, Strictness, plan_frame};
 pub use playback::{PlaybackSession, PlaybackStats};
+pub(crate) mod raw;
 pub use render::{
     Engine, FrameReport, FrameTimings, MAX_OPEN_SOURCES, MAX_TARGET_SIZES, apply_interpretation, color_interpretation,
 };

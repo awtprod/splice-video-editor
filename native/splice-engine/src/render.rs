@@ -120,10 +120,25 @@ pub struct Engine {
     warned: HashSet<Notice>,
     /// Frames supplied by a playback session's read-ahead (source path, frame number).
     pub(crate) prefetched: HashMap<(PathBuf, u64), VideoFrame>,
+    /// Camera RAW sources (decoded and developed outside the FFmpeg decoder pool).
+    pub(crate) raw: crate::raw::RawState,
+    /// Source frames a RAW source's decode-ahead reads after the one drawn (negative: reverse).
+    pub(crate) raw_step: i64,
 }
+
+/// What a RAW source gives a layer.
+enum RawPicture {
+    Drawn(Option<Picture>),
+    /// No decoder: the media item's attached proxy plays instead.
+    Proxy(PathBuf),
+}
+
+/// Frames of a DNG source read ahead of the one drawn.
+const RAW_AHEAD: i64 = 6;
 
 impl Engine {
     pub fn new(gpu: &Gpu, options: EngineOptions) -> Engine {
+        let cache_bytes = options.cache_bytes;
         splice_media::init();
         let pool = DecoderPool::new(options.pool.clone());
         let cache = FrameCache::new(options.cache_bytes);
@@ -144,6 +159,8 @@ impl Engine {
             uses: 0,
             warned: HashSet::new(),
             prefetched: HashMap::new(),
+            raw: crate::raw::RawState::new(cache_bytes),
+            raw_step: 1,
         }
     }
 
@@ -179,6 +196,7 @@ impl Engine {
         self.prefetched.clear();
         self.cache.clear();
         self.pool.clear_idle();
+        self.raw.release();
     }
 
     fn scratch(&mut self, gpu: &Gpu, w: u32, h: u32) -> Result<[wgpu::Texture; 2]> {
@@ -518,6 +536,13 @@ impl Engine {
                 report.notices.push(n);
                 return Ok(None);
             };
+            let mut path = path;
+            if let Some(format) = self.raw.format(m, &path) {
+                match self.raw_picture(gpu, seq, m, layer, &path, format, time, pick, strict, report)? {
+                    RawPicture::Drawn(p) => return Ok(p),
+                    RawPicture::Proxy(proxy) => path = proxy,
+                }
+            }
             let t1 = Instant::now();
             let (frame, id, n) = self.source_frame(&path, time, pick)?;
             report.timings.decode_ms += t1.elapsed().as_secs_f64() * 1e3;
@@ -543,6 +568,209 @@ impl Engine {
             self.gpu_frames.put((id, n), g.clone());
             Ok(Some(Picture::at(g)))
         }
+    }
+
+    /// A RAW layer's picture: developed on the GPU (CinemaDNG), decoded by its vendor program,
+    /// or the slate (monitor) / refusal (export) when no decoder is installed.
+    #[allow(clippy::too_many_arguments)]
+    fn raw_picture(
+        &mut self,
+        gpu: &Gpu,
+        seq: &Project,
+        m: &splice_model::schema::Media,
+        layer: &LayerPlan,
+        path: &Path,
+        format: splice_raw::RawFormat,
+        time: Time,
+        pick: Pick,
+        strict: Strictness,
+        report: &mut FrameReport,
+    ) -> Result<RawPicture> {
+        use crate::raw::{self, Kind};
+        let export = strict == Strictness::Export;
+        let clip = seq.clip(&layer.clip).map(|c| c.as_ref());
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let t0 = Instant::now();
+        let (missing, gaps, tool, identity, still, mut n) = {
+            let src = self.raw.open(m, path, format)?;
+            let missing = match &src.kind {
+                Kind::Missing(message) => Some(message.clone()),
+                _ => None,
+            };
+            let gaps = match &src.kind {
+                Kind::Dng { seq: s, .. } if s.missing_frames > 0 => Some(s.missing_frame_ranges.clone()),
+                _ => None,
+            };
+            let tool = match &src.kind {
+                Kind::Vendor { exe, .. } => Some(splice_raw::vendor::Tool::of(exe)),
+                _ => None,
+            };
+            (missing, gaps, tool, src.identity, src.still, raw::frame_at(src, time, pick))
+        };
+        if let Some(message) = missing {
+            if let Some(proxy) = m
+                .extra
+                .get("rawAttachedProxy")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .and_then(|s| {
+                    let mut stand_in = m.clone();
+                    stand_in.path = None;
+                    stand_in.original_src = None;
+                    stand_in.src = s.to_owned();
+                    self.resolve(&stand_in)
+                })
+            {
+                return Ok(RawPicture::Proxy(proxy));
+            }
+            if export {
+                return Err(EngineError::Plan(message));
+            }
+            let n = Notice { clip: Some(layer.clip.clone()), kind: NoticeKind::Warning(message) };
+            self.note(std::slice::from_ref(&n));
+            report.notices.push(n);
+            let key = (SourceId(identity ^ 0x51a7e), 0);
+            if let Some(g) = self.gpu_frames.get(key) {
+                return Ok(RawPicture::Drawn(Some(Picture::at(g))));
+            }
+            let g = Arc::new(self.uploader.upload(gpu, &raw::slate(m))?);
+            self.gpu_frames.put(key, g.clone());
+            return Ok(RawPicture::Drawn(Some(Picture::at(g))));
+        }
+        let settings = match raw::settings_for(clip, m, format) {
+            Ok(s) => s,
+            Err(e) if export => return Err(EngineError::Plan(format!("{}: {e}", m.name))),
+            Err(e) => {
+                let n = Notice { clip: Some(layer.clip.clone()), kind: NoticeKind::Warning(format!("{}: {e}", m.name)) };
+                self.note(std::slice::from_ref(&n));
+                report.notices.push(n);
+                splice_raw::RawSettings::normalize(None, format, None).map_err(|e| EngineError::Plan(e.to_string()))?
+            }
+        };
+        if let Some(ranges) = gaps {
+            let w = Notice {
+                clip: Some(layer.clip.clone()),
+                kind: NoticeKind::Warning(format!("{}: missing frames {ranges} (previous picture held)", m.name)),
+            };
+            self.note(std::slice::from_ref(&w));
+            report.notices.push(w);
+        }
+        if let Some(tool) = tool {
+            let ignored = splice_raw::vendor::unapplied(tool, &settings, &raw::present_keys(clip));
+            if settings.decode_using_clip && !ignored.is_empty() {
+                let names: Vec<&str> = ignored
+                    .iter()
+                    .map(|k| match *k {
+                        "iso" => "ISO",
+                        "kelvin" => "color temperature",
+                        "colorSpace" => "color space",
+                        "highlightRecovery" => "highlight recovery",
+                        "debayer" => "debayer quality",
+                        other => other,
+                    })
+                    .collect();
+                let who = clip
+                    .and_then(|c| c.extra.get("name").and_then(|v| v.as_str()).map(str::to_owned))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        Path::new(&m.name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+                    });
+                let w = Notice {
+                    clip: Some(layer.clip.clone()),
+                    kind: NoticeKind::Warning(format!(
+                        "{who}: {} can't apply {} — exported with camera values",
+                        tool.name(),
+                        names.join(", ")
+                    )),
+                };
+                self.note(std::slice::from_ref(&w));
+                report.notices.push(w);
+            }
+            let quality = if export { splice_raw::settings::Debayer::Full } else { settings.debayer };
+            let id = raw::source_id(identity ^ 0x7e4d, &settings, quality.scale());
+            if still {
+                n = 0;
+            }
+            report.sources.push((layer.clip.to_string(), path.display().to_string(), n));
+            if let Some(g) = self.gpu_frames.get((id, n)) {
+                return Ok(RawPicture::Drawn(Some(Picture::at(g))));
+            }
+            let frame = self.raw.vendor_frame(path, &settings, quality, n, if export { 24 } else { 12 })?;
+            report.timings.decode_ms += t0.elapsed().as_secs_f64() * 1e3;
+            let t2 = Instant::now();
+            let g = Arc::new(self.uploader.upload(gpu, &frame)?);
+            report.timings.upload_ms += t2.elapsed().as_secs_f64() * 1e3;
+            self.gpu_frames.put((id, n), g.clone());
+            return Ok(RawPicture::Drawn(Some(Picture::at(g))));
+        }
+        // CinemaDNG, decoded and developed here.
+        let step = if export { 1 } else { settings.debayer.scale() };
+        if self.raw.refresh_if_changed(m, path, n)? {
+            n = n.min(self.raw.source(path).map_or(0, |s| s.frames.saturating_sub(1)));
+        }
+        let src = self.raw.source(path).ok_or_else(|| EngineError::Plan("RAW source closed".into()))?;
+        let (identity, frames) = (src.identity, src.frames);
+        let id = raw::source_id(identity, &settings, step);
+        report.sources.push((layer.clip.to_string(), path.display().to_string(), n));
+        let ahead: Vec<u64> = (1..=RAW_AHEAD)
+            .map(|k| n as i64 + k * self.raw_step)
+            .filter(|&k| k >= 0 && (k as u64) < frames)
+            .map(|k| k as u64)
+            .collect();
+        if let Some(g) = self.gpu_frames.get((id, n)) {
+            self.raw.prefetch(path, &ahead);
+            return Ok(RawPicture::Drawn(Some(Picture::at(g))));
+        }
+        let decoded = self.raw.plane(path, n, &ahead)?;
+        let d = decoded.as_ref().as_ref().map_err(|e| EngineError::Plan(e.clone()))?;
+        report.timings.decode_ms += t0.elapsed().as_secs_f64() * 1e3;
+        if let Some(first) = self.raw.source(path).and_then(|s| s.size)
+            && (d.meta.width, d.meta.height) != first
+        {
+            return Err(EngineError::Plan(format!(
+                "CinemaDNG frame {name} is {}x{}, not {}x{}",
+                d.meta.width, d.meta.height, first.0, first.1
+            )));
+        }
+        let develop = raw::develop(d, &settings, step, &name)?;
+        let t2 = Instant::now();
+        if self.raw.debayer.is_none() {
+            self.raw.debayer = Some(splice_render::Debayer::new(gpu)?);
+        }
+        let debayer = self.raw.debayer.as_mut().expect("made");
+        let g = Arc::new(debayer.develop(gpu, &d.plane, &develop, n)?);
+        report.timings.upload_ms += t2.elapsed().as_secs_f64() * 1e3;
+        self.gpu_frames.put((id, n), g.clone());
+        Ok(RawPicture::Drawn(Some(Picture::at(g))))
+    }
+
+    /// Starts reading a RAW layer's frames ahead (playback); `None` for ordinary media.
+    pub(crate) fn raw_ahead(
+        &mut self,
+        m: &splice_model::schema::Media,
+        path: &Path,
+        time: Time,
+        pick: Pick,
+        step: i64,
+    ) -> Option<()> {
+        let format = self.raw.format(m, path)?;
+        self.raw_step = if step == 0 { 1 } else { step };
+        let Ok(src) = self.raw.open(m, path, format) else { return Some(()) };
+        let n = crate::raw::frame_at(src, time, pick) as i64;
+        let frames = src.frames as i64;
+        let ahead: Vec<u64> =
+            (0..=RAW_AHEAD).map(|k| n + k * self.raw_step).filter(|&k| k >= 0 && k < frames).map(|k| k as u64).collect();
+        self.raw.prefetch(path, &ahead);
+        Some(())
+    }
+
+    /// A source's frame count and length, RAW or not (the export's footage checks).
+    pub fn media_length(&mut self, m: &splice_model::schema::Media, path: &Path) -> Result<(u64, Time)> {
+        if let Some(format) = self.raw.format(m, path) {
+            let src = self.raw.open(m, path, format)?;
+            return Ok((src.frames, src.rate.frames(src.frames as i64)));
+        }
+        self.source_length(path)
     }
 
     /// The frame number a source time picks, and the source's identity.

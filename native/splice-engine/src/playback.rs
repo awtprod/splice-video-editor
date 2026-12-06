@@ -111,12 +111,17 @@ impl PlaybackSession {
                 if let Content::Video { media, time, pick, .. } = &layer.content {
                     let Some(m) = seq.media_by_id(media) else { continue };
                     let Some(path) = engine.resolve(m) else { continue };
-                    let Ok((_, n)) = engine.locate(&path, *time, *pick) else { continue };
                     let clip = seq.clip(&layer.clip);
                     let speed = clip.map_or(1.0, |c| c.speed());
                     let reverse = clip.is_some_and(|c| c.is_reverse());
                     let step = (speed * self.rate.abs()).round().max(1.0) as u64;
                     let backwards = reverse != (self.rate < 0.0);
+                    // Camera RAW reads ahead on its own workers (not the FFmpeg decoder pool).
+                    let signed = if backwards { -(step as i64) } else { step as i64 };
+                    if engine.raw_ahead(m, &path, *time, *pick, signed).is_some() {
+                        continue;
+                    }
+                    let Ok((_, n)) = engine.locate(&path, *time, *pick) else { continue };
                     if current || !wanted.iter().any(|w| w.0 == path) {
                         wanted.push((path, n, step, backwards, current));
                     }

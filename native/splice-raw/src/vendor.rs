@@ -188,6 +188,16 @@ pub fn missing_decoder_message(format: RawFormat, name: &str) -> String {
     )
 }
 
+/// The same message for a decoder chosen by backend rather than format (compressed DNG goes to
+/// LibRaw with the label "Camera RAW", as the reference's `_missing_decoder_message('libraw', …)`).
+pub fn missing_decoder_message_for(label: &str, backend_id: &str, name: &str) -> String {
+    let hint = backend(backend_id).map_or("Install the vendor SDK or CLI.", |b| b.install_hint);
+    format!(
+        "{name} is {label} (camera RAW). Its metadata and sound were imported, but no decoder for its picture is installed. {}. Open File > RAW Decoders… to set its path, or attach a ProRes/DNxHR proxy in the Inspector (export keeps pointing at the original).",
+        hint.trim_end_matches('.')
+    )
+}
+
 fn ext_of(path: &Path) -> String {
     path.extension().map(|e| format!(".{}", e.to_string_lossy().to_lowercase())).unwrap_or_default()
 }

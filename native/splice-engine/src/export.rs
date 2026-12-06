@@ -153,7 +153,7 @@ pub fn check_footage(engine: &mut Engine, seq: &Project, first: i64, stop: i64) 
         Some(r) => r(m),
         None => crate::resolve_media(m, root.as_deref()),
     };
-    check_footage_with(seq, first, stop, &resolve, &mut |path| engine.source_length(path))
+    check_footage_with(seq, first, stop, &resolve, &mut |m, path| engine.media_length(m, path))
 }
 
 /// [`check_footage`] with the media lookup and the source lengths supplied (`splice validate`
@@ -163,7 +163,7 @@ pub fn check_footage_with(
     first: i64,
     stop: i64,
     resolve: &dyn Fn(&splice_model::schema::Media) -> Option<std::path::PathBuf>,
-    source_length: &mut dyn FnMut(&Path) -> Result<(u64, Time)>,
+    source_length: &mut dyn FnMut(&splice_model::schema::Media, &Path) -> Result<(u64, Time)>,
 ) -> Result<()> {
     use splice_model::schema::{ClipKind, Transition};
     let rate = seq.frame_rate;
@@ -183,7 +183,7 @@ pub fn check_footage_with(
             return Ok(None);
         }
         let Some(path) = resolve(root) else { return Ok(None) };
-        let (_, end) = source_length(&path)?;
+        let (_, end) = source_length(root, &path)?;
         Ok(Some((end.as_secs_f64(), root.name.clone(), sub_in.as_secs_f64())))
     };
     for clip in &picture {
@@ -278,6 +278,17 @@ pub fn probe_length(path: &Path) -> Result<(u64, Time)> {
     Ok((d.info().frame_count as u64, start + end + one))
 }
 
+/// [`probe_length`] for a media item: a camera RAW source's length is its frames at its rate
+/// (no GPU needed).
+pub fn probe_media_length(m: &splice_model::schema::Media, path: &Path) -> Result<(u64, Time)> {
+    let mut raw = crate::raw::RawState::new(64 << 20);
+    if let Some(format) = raw.format(m, path) {
+        let src = raw.open(m, path, format)?;
+        return Ok((src.frames, src.rate.frames(src.frames as i64)));
+    }
+    probe_length(path)
+}
+
 /// The file's start timecode: the sequence's start plus `first`, wrapped at the end of the day
 /// (a range starting one frame after 23:59:59:59 starts at 00:00:00:00).
 pub fn start_timecode(seq: &Project, first: i64) -> Result<String> {
@@ -300,6 +311,8 @@ pub fn export(
     mut options: ExportOptions,
 ) -> Result<ExportReport> {
     let started = Instant::now();
+    // A vendor RAW decoder running for this export stops with it.
+    engine.raw.cancel = options.cancel.clone();
     let seq = plan::sequence(project, &options.sequence)?;
     let (first, stop) = export_range(seq, options.range)?;
     check_footage(engine, seq, first, stop)?;
