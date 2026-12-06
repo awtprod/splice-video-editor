@@ -13,6 +13,13 @@ Environment:
 - ``SPLICE_NATIVE_H264``: the preset used where a test asks for H.264 and HEVC (default
   ``h264``, which needs a hardware encoder; ``prores_hq`` writes ProRes into the same path, for
   machines without one).
+- ``SPLICE_NATIVE_SOUND=1`` (with ``SPLICE_AUDIO_RENDERER``, the ``splice-audio`` binary): the
+  sound is native too. ``splice export`` writes the picture (its sound track is silence until the
+  mix is plugged into the export), ``splice-audio render`` mixes the same project
+  (``tests/audio_renderer.py``), and FFmpeg replaces the silent track with the mix through the
+  reference's encoders (24-bit PCM in MOV, AAC 320 kb/s in MP4); an audio-only ``wav`` delivery
+  is the mix itself. Without it, ``wav`` raises ``NotImplementedError`` and picture exports carry
+  silence.
 
 Options the native export does not have yet (audio-only exports, image sequences, delivery
 resizing, burn-ins, loudness limiting) raise ``NotImplementedError``, so a test that needs them
@@ -22,6 +29,7 @@ fails with that reason rather than passing by accident.
 import copy
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -133,8 +141,8 @@ def _resolved(project):
     def fix(p):
         p.setdefault('name', 'Export')
         for item in p.get('media') or []:
-            if 'src' not in item and item.get('nativeGenerator') is not None:
-                item['src'] = ''  # a generator (adjustment layer, black video) has no file
+            # The editor writes `src` on every item ('' for nests and multicam clips).
+            item.setdefault('src', '')
             src = item.get('src') or ''
             path = item.get('path')
             if src and not path:
@@ -172,11 +180,49 @@ def _resolved(project):
     return project
 
 
+def native_sound():
+    """Whether the sound of native exports is native too (SPLICE_NATIVE_SOUND=1)."""
+    if os.environ.get('SPLICE_NATIVE_SOUND') != '1':
+        return False
+    if not os.environ.get('SPLICE_AUDIO_RENDERER'):
+        raise RuntimeError('SPLICE_NATIVE_SOUND=1 needs SPLICE_AUDIO_RENDERER (the splice-audio binary)')
+    return True
+
+
+def _native_mix(project, output_path, options):
+    """The native mix of `project` (splice-audio) as a 32-bit float WAV at `output_path`."""
+    import audio_renderer
+    sound = {key: value for key, value in options.items() if key not in ('codec', 'profile', 'alpha', 'container', 'crf')}
+    sound.update(codec='wav', audioCodec=sound.get('audioCodec') if options.get('codec') == 'wav' else 'pcm32f')
+    if sound['audioCodec'] is None:
+        sound.pop('audioCodec')
+    audio_renderer.render_to_file(_resolved(project), output_path, options=sound)
+
+
+def _mux_native_mix(project, output_path, options):
+    """Replaces the picture export's silent sound with the native mix."""
+    output_path = Path(output_path)
+    with tempfile.TemporaryDirectory(dir=output_path.parent) as tmp:
+        mix = Path(tmp) / 'mix.wav'
+        _native_mix(project, mix, options)
+        muxed = Path(tmp) / ('muxed' + output_path.suffix)
+        mp4 = output_path.suffix.lower() == '.mp4'
+        codec = ['-c:a', 'aac', '-b:a', '320k'] if mp4 else ['-c:a', 'pcm_s24le']
+        channels = 6 if options.get('audioLayout') == '5.1' else 2
+        subprocess.run(['ffmpeg', '-nostdin', '-y', '-v', 'error', '-i', str(output_path), '-i', str(mix),
+                        '-map', '0:v', '-map', '0:d?', '-map', '1:a', '-c:v', 'copy', '-c:d', 'copy', *codec,
+                        '-ac', str(channels), '-map_metadata', '0', str(muxed)], check=True, timeout=600)
+        os.replace(muxed, output_path)
+
+
 def native_render(project, output_path, options=None):
     options = dict(options or {})
     unsupported = sorted(set(options) & _UNSUPPORTED)
     if unsupported:
         raise NotImplementedError(f'native export: {", ".join(unsupported)} not built yet')
+    if (options.get('codec') or '').lower() == 'wav' and native_sound():
+        _native_mix(project, output_path, options)
+        return {'output': str(output_path), 'native': True}
     preset = _preset(options)
     output_path = Path(output_path)
     args = [native_cli(), 'export', None, str(output_path), '--codec', preset]
@@ -205,9 +251,15 @@ def native_render(project, output_path, options=None):
         result = subprocess.run(args, capture_output=True, text=True, timeout=1800)
     if result.returncode == 1:
         message = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else 'refused'
-        raise ValueError(message.removeprefix('splice: '))
+        message = message.removeprefix('splice: ')
+        # A project the model refuses on opening is printed "invalid: <message> [<code>]"; the
+        # reference raises the message alone.
+        refused = re.fullmatch(r'invalid: (.*) \[[a-z0-9.-]+\]', message)
+        raise ValueError(refused.group(1) if refused else message)
     if result.returncode != 0:
         raise RuntimeError(f'splice export failed ({result.returncode}): {result.stderr.strip()}')
+    if native_sound():
+        _mux_native_mix(project, output_path, options)
     return {'output': str(output_path), 'native': True}
 
 

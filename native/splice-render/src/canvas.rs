@@ -82,6 +82,10 @@ pub struct Canvas {
     /// Y'(A) and C'bC'r pipelines per (alpha, chroma subsampling) key.
     encode: std::collections::HashMap<(bool, u8, u8, bool), wgpu::RenderPipeline>,
     enc_pipeline_layout: wgpu::PipelineLayout,
+    /// Composite → 16-bit R'G'B'A frame, [from linear light, from the signal].
+    to_frame: [wgpu::RenderPipeline; 2],
+    /// Textures of frames made by [`Canvas::to_frame`], reused once those frames drop.
+    frames: std::sync::Arc<std::sync::Mutex<crate::upload::TexturePool>>,
 }
 
 fn full_screen(body: &str, uniforms: &str) -> String {
@@ -205,7 +209,56 @@ impl Canvas {
                 None,
             )
         };
+        let to_frame = |from_linear: bool| {
+            let code = full_screen(
+                &format!(
+                    "fn q(v: f32) -> u32 {{ return u32(clamp(ceil(4096.0 + v * 56064.0 + select(-0.001, 0.01, v > 0.0)), 0.0, 65535.0)); }}\nfn qa(v: f32) -> u32 {{ return u32(clamp(round(v * 65535.0), 0.0, 65535.0)); }}
+@fragment fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<u32> {{
+    let v = textureLoad(src, vec2<i32>(pos.xy), 0);
+    let a = clamp(v.a, 0.0, 1.0);
+    var c = v.rgb;
+    if ({from_linear}) {{
+        let s = select(v.rgb / v.a, vec3<f32>(0.0), v.a <= 0.0);
+        c = vec3<f32>(bt709_oetf(s.r), bt709_oetf(s.g), bt709_oetf(s.b)) * a;
+    }}
+    return vec4<u32>(q(c.r), q(c.g), q(c.b), qa(a));
+}}"
+                ),
+                "",
+            );
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("canvas to frame"),
+                source: wgpu::ShaderSource::Wgsl(code.into()),
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("canvas to frame"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba16Uint,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
         Canvas {
+            to_frame: [to_frame(true), to_frame(false)],
+            frames: Default::default(),
             mix,
             linear: [to_linear(false), to_linear(true)],
             tex_layout,
@@ -309,6 +362,93 @@ impl Canvas {
         let s = Self::pass(gpu, dst, pipeline, &[&bind], None, false);
         scopes.pop()?;
         Ok(s)
+    }
+
+    /// Turns a composite back into a frame the compositor draws like any source: 16-bit
+    /// premultiplied R'G'B'A, BT.709 (a nested sequence's picture placed in its parent). R'G'B'
+    /// use the 16-bit "limited" scale (0 at code 4096, 1 at 60160), so values below black and
+    /// above white (to −7 % and +109 %) pass through as they would drawn directly; alpha is full
+    /// range. A signal composite is stored as it is; a linear one is encoded with the BT.709
+    /// OETF. Codes above black are rounded strictly up (by at least 0.01 and at most 1.01 of a
+    /// code: the reader's f32 `1/56064` scale must not land a whole code, such as white's 60160,
+    /// just below its value); black and below are rounded up as they are (0 stays exactly 0),
+    /// so a frame drawn back on the signal lands on the same 16-bit float values as the composite
+    /// held (a float target keeps the value at or below what is written). The frame's texture comes
+    /// from a pool and goes back to it when the frame drops. Does not wait for the GPU.
+    pub fn to_frame(&self, gpu: &Gpu, src: &wgpu::Texture, encoding: Encoding) -> Result<crate::GpuFrame> {
+        self.to_frame_in(gpu, src, encoding, splice_media::Primaries::Bt709, splice_media::Transfer::Bt709)
+    }
+
+    /// As [`Canvas::to_frame`], for a signal composite in other primaries and with another
+    /// curve (an HDR programme's PQ or HLG in BT.2020): the frame is tagged with them, so drawn
+    /// back into that programme it passes through unchanged.
+    pub fn to_frame_in(
+        &self,
+        gpu: &Gpu,
+        src: &wgpu::Texture,
+        encoding: Encoding,
+        primaries: splice_media::Primaries,
+        transfer: splice_media::Transfer,
+    ) -> Result<crate::GpuFrame> {
+        if src.format() != TARGET_FORMAT {
+            return Err(Error::Unsupported("a composite must be Rgba16Float".into()));
+        }
+        let scopes = crate::convert::Scopes::push(gpu);
+        let plane = crate::upload::render_texture(
+            gpu,
+            &self.frames,
+            wgpu::TextureFormat::Rgba16Uint,
+            src.width(),
+            src.height(),
+        );
+        let bind = self.source(gpu, src);
+        let pipeline = &self.to_frame[(encoding != Encoding::Linear) as usize];
+        let submission = Self::pass_uint(gpu, &plane.texture, pipeline, &bind);
+        scopes.pop()?;
+        let layout = splice_media::frame::layout_of(splice_media::Pixel::RGBA64LE)
+            .ok_or_else(|| Error::Unsupported("no RGBA64 layout".into()))?;
+        let color = splice_media::ColorInfo {
+            matrix: Matrix::Rgb,
+            range: Range::Limited,
+            primaries,
+            transfer,
+            chroma_location: splice_media::ChromaLocation::Left,
+            guessed: Default::default(),
+            overridden: Default::default(),
+        };
+        Ok(crate::GpuFrame::rendered(gpu, plane, layout, color, splice_media::AlphaMode::Premultiplied, submission))
+    }
+
+    fn pass_uint(
+        gpu: &Gpu,
+        target: &wgpu::Texture,
+        pipeline: &wgpu::RenderPipeline,
+        bind: &wgpu::BindGroup,
+    ) -> wgpu::SubmissionIndex {
+        let view = target.create_view(&Default::default());
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("canvas") });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("canvas to frame"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        gpu.queue.submit([encoder.finish()])
     }
 
     fn encode_pipeline(&mut self, gpu: &Gpu, alpha: bool, lw: u8, lh: u8, chroma: bool) -> &wgpu::RenderPipeline {

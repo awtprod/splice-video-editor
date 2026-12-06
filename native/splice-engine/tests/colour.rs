@@ -112,13 +112,17 @@ fn lattice(n: usize, seed: u64) -> Vec<f64> {
 }
 
 fn grade_project(src: &Path) -> Project {
+    project(grade_project_json(src))
+}
+
+fn grade_project_json(src: &Path) -> Value {
     let curve: Vec<f64> = (0..17)
         .flat_map(|i| {
             let t = i as f64 / 16.0;
             [t.powf(0.8), t, t.powf(1.25)]
         })
         .collect();
-    project(json!({
+    json!({
         "name": "grade", "width": 64, "height": 64, "fps": 24,
         "media": [{"id": "r", "name": "r", "src": s(src), "type": "video", "duration": 2, "colorTransfer": "bt709", "colorPrimaries": "bt709",
                    "inputLut": {"size": 2, "data": lattice(2, 1),
@@ -135,7 +139,7 @@ fn grade_project(src: &Path) -> Project {
             },
             "keyframes": {"exposure": [{"time": 0, "value": -0.5, "interp": "easeIn"}, {"time": 1, "value": 0.75}]}
         }]
-    }))
+    })
 }
 
 #[test]
@@ -695,4 +699,191 @@ fn untagged_sd_rgb_video_in_a_reference_project_reads_as_the_rec709_signal() {
         let y10 = 64.0 + 876.0 * pq;
         assert!((y10 - 429.0).abs() <= 2.0, "{w}x{h} PQ luma {y10}");
     }
+}
+
+// ---- Colour inside nested sequences and multicam clips ----
+
+fn nest_item(id: &str, child: Value, d: f64) -> Value {
+    json!({"id": id, "name": id, "src": "", "type": "video", "duration": d, "nestedSequence": format!("s-{id}"), "nestedProject": child})
+}
+
+/// The grade test's sequence (every grade control, an input LUT, a 3D look at 60 % with a custom
+/// domain, eased grade keyframes) with a screen-blended layer and an adjustment layer above.
+fn graded_sequence(ramp_path: &Path, flat_path: &Path) -> Value {
+    let mut v = serde_json::to_value(grade_project_json(ramp_path)).unwrap();
+    v["media"].as_array_mut().unwrap().extend([
+        json!({"id": "f", "name": "f", "src": s(flat_path), "type": "video", "duration": 2,
+               "colorTransfer": "bt709", "colorPrimaries": "bt709"}),
+        json!({"id": "adj", "name": "Adjustment", "src": "", "type": "video", "duration": 3600,
+               "nativeGenerator": 1414680150, "adjustment": true}),
+    ]);
+    v["clips"].as_array_mut().unwrap().extend([
+        json!({"id": "screen", "mediaId": "f", "type": "video", "track": 2, "start": 0, "duration": 2, "in": 0,
+               "opacity": 70, "effects": {"blend": "screen"}, "transform": {"scale": 50}}),
+        json!({"id": "adjust", "mediaId": "adj", "type": "video", "track": 3, "start": 0, "duration": 2, "in": 0,
+               "opacity": 60, "color": {"saturation": 40, "temperature": 30}}),
+    ]);
+    v
+}
+
+#[test]
+fn grades_luts_blend_modes_and_adjustments_draw_the_same_inside_a_nest() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("colour-nest");
+    let src = ramp(&dir);
+    let fl = flat(&dir, "flat.mkv", "0x406080");
+    let child = graded_sequence(&src, &fl);
+    let flat_project = project(child.clone());
+    let nested = project(json!({
+        "name": "parent", "width": 64, "height": 64, "fps": 24,
+        "media": [nest_item("n", child, 2.0)],
+        "clips": [{"id": "nest", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0}]
+    }));
+    let plan = plan_frame(&nested, 0, Strictness::Monitor).unwrap();
+    assert!(!plan.notices.iter().any(|n| matches!(n.kind, NoticeKind::NotRenderedYet(_))), "{:?}", plan.notices);
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    for frame in [0i64, 12, 30] {
+        let a = render(&mut e, &gpu, &flat_project, frame);
+        let b = render(&mut e, &gpu, &nested, frame);
+        let worst = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        // The nest's 16-bit frame (limited scale, rounded up) and back: within a 16-bit step.
+        assert!(worst < 0.25 / 1023.0, "frame {frame}: nest vs flat {worst}");
+    }
+}
+
+#[test]
+fn a_graded_multicam_clip_grades_its_angle_as_a_plain_clip() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("colour-multicam");
+    let src = ramp(&dir);
+    let colour =
+        json!({"exposure": 0.5, "saturation": 60, "grade": {"lift": [0.05, 0, 0, 0], "gain": [1, 1.1, 0.9, 1]}});
+    let m = json!({"id": "r", "name": "r", "src": s(&src), "type": "video", "duration": 2,
+                   "colorTransfer": "bt709", "colorPrimaries": "bt709"});
+    let plain = project(json!({
+        "name": "plain", "width": 64, "height": 64, "fps": 24, "media": [m.clone()],
+        "clips": [{"id": "c", "mediaId": "r", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0, "color": colour}]
+    }));
+    let multicam = project(json!({
+        "name": "multicam", "width": 64, "height": 64, "fps": 24,
+        "media": [m, {"id": "mc", "name": "mc", "src": "", "type": "video", "duration": 2,
+                      "multicam": {"angles": [{"mediaId": "r"}]}}],
+        "clips": [{"id": "c", "mediaId": "mc", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0,
+                   "multicamAngle": 0, "color": colour}]
+    }));
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let a = render(&mut e, &gpu, &plain, 6);
+    let b = render(&mut e, &gpu, &multicam, 6);
+    let graded = render(
+        &mut e,
+        &gpu,
+        &project(json!({
+            "name": "ungraded", "width": 64, "height": 64, "fps": 24,
+            "media": [{"id": "r", "name": "r", "src": s(&src), "type": "video", "duration": 2, "colorTransfer": "bt709", "colorPrimaries": "bt709"}],
+            "clips": [{"id": "c", "mediaId": "r", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]
+        })),
+        6,
+    );
+    assert_eq!(a, b, "the multicam angle is graded as the plain clip");
+    assert!(a.iter().zip(&graded).any(|(x, y)| (x - y).abs() > 0.05), "the grade changed the picture");
+}
+
+#[test]
+fn editing_a_grade_or_a_lut_inside_a_nest_redraws_it() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("colour-nest-edit");
+    let src = ramp(&dir);
+    let child = |colour: Value| {
+        json!({"name": "child", "width": 64, "height": 64, "fps": 24,
+            "media": [{"id": "r", "name": "r", "src": s(&src), "type": "video", "duration": 2,
+                       "colorTransfer": "bt709", "colorPrimaries": "bt709"}],
+            "clips": [{"id": "c", "mediaId": "r", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0, "color": colour}]})
+    };
+    let parent = |c: Value| {
+        project(json!({"name": "parent", "width": 64, "height": 64, "fps": 24, "media": [nest_item("n", c, 2.0)],
+            "clips": [{"id": "nest", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0}]}))
+    };
+    let flat = |c: Value| project(c);
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let check = |e: &mut Engine, colour: Value, what: &str| {
+        let got = render(e, &gpu, &parent(child(colour.clone())), 3);
+        let want = render(e, &gpu, &flat(child(colour)), 3);
+        let worst = got.iter().zip(&want).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        assert!(worst < 0.25 / 1023.0, "{what}: nest shows {worst} off the flat picture");
+        got
+    };
+    let first = check(&mut e, json!({"exposure": 0.5}), "first grade");
+    // The same nest again: drawn from the cache.
+    let (hits, _) = e.nest_cache_stats();
+    check(&mut e, json!({"exposure": 0.5}), "same grade");
+    assert_eq!(e.nest_cache_stats().0, hits + 1, "an unchanged nest is reused");
+    // A grade edit inside the nest.
+    let edited = check(&mut e, json!({"exposure": -0.5}), "edited grade");
+    assert_ne!(first, edited);
+    // A wheel, a curve, a pivot: each redraws.
+    check(&mut e, json!({"exposure": -0.5, "grade": {"gamma": [0, 0, 0.2, 0]}}), "a wheel");
+    check(&mut e, json!({"exposure": -0.5, "grade": {"curves": {"master": [[0, 0], [0.5, 0.7], [1, 1]]}}}), "a curve");
+    // A LUT whose content changed (the same size and domain, as a re-imported .cube file is):
+    // the nest is drawn again with the new samples.
+    let lut = |gain: f64| json!({"size": 2, "data": [0,0,0, gain,0,0, 0,gain,0, gain,gain,0, 0,0,gain, gain,0,gain, 0,gain,gain, gain,gain,gain]});
+    let a = check(&mut e, json!({"lut": lut(1.0), "lutIntensity": 80}), "a LUT");
+    let b = check(&mut e, json!({"lut": lut(0.5), "lutIntensity": 80}), "the LUT's samples changed");
+    assert_ne!(a, b);
+    check(&mut e, json!({"lut": lut(0.5), "lutIntensity": 30}), "its intensity");
+}
+
+#[test]
+fn a_keyframed_grade_on_a_still_inside_a_nest_follows_its_keys() {
+    // A still shows the same source frame on every frame: only the grade's keyframe mix differs,
+    // so the nest's cache must tell the frames apart by it.
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("colour-nest-keys");
+    let png = grey_ramp(&dir);
+    let child = json!({"name": "child", "width": 256, "height": 8, "fps": 25,
+        "media": [{"id": "g", "name": "ramp.png", "src": s(&png), "type": "video", "duration": 1, "still": true}],
+        "clips": [{"id": "c", "mediaId": "g", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0,
+                   "keyframes": {"exposure": [{"time": 0, "value": -1}, {"time": 0.96, "value": 1, "interp": "easeIn"}]}}]});
+    let flat = project(child.clone());
+    let nested =
+        project(json!({"name": "parent", "width": 256, "height": 8, "fps": 25, "media": [nest_item("n", child, 1.0)],
+        "clips": [{"id": "nest", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]}));
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let mut previous = None;
+    for frame in [0i64, 6, 12, 18, 24] {
+        let a = render(&mut e, &gpu, &flat, frame);
+        let b = render(&mut e, &gpu, &nested, frame);
+        let worst = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+        assert!(worst < 0.25 / 1023.0, "frame {frame}: {worst}");
+        let v = at(&b, 256, 8 * 16 + 4, 4)[0];
+        if let Some(p) = previous {
+            assert!(v > p, "frame {frame}: the exposure ramp brightens ({p} then {v})");
+        }
+        previous = Some(v);
+    }
+}
+
+#[test]
+fn a_nest_in_an_hdr_master_carries_the_programmes_signal() {
+    // In a PQ master a nest's frame holds PQ in BT.2020 and passes into the parent as it is; a
+    // graded HDR source inside it keeps its primaries grade, as drawn flat.
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("colour-nest-hdr");
+    let pq = pq_clip(&dir);
+    let sdr = flat(&dir, "sdr.mkv", "0x806040");
+    let child = json!({"name": "child", "width": 64, "height": 36, "fps": 25,
+        "media": [{"id": "p", "name": "p", "src": s(&pq), "type": "video", "duration": 1},
+                  {"id": "s", "name": "s", "src": s(&sdr), "type": "video", "duration": 2, "colorTransfer": "bt709", "colorPrimaries": "bt709"}],
+        "clips": [{"id": "a", "mediaId": "p", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0, "color": {"exposure": 0.5}},
+                  {"id": "b", "mediaId": "s", "type": "video", "track": 2, "start": 0, "duration": 1, "in": 0,
+                   "transform": {"scale": 50}}]});
+    let flat_p = project(child.clone());
+    let nested =
+        project(json!({"name": "parent", "width": 64, "height": 36, "fps": 25, "media": [nest_item("n", child, 1.0)],
+        "clips": [{"id": "nest", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]}));
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    e.set_program(pq_program()).unwrap();
+    let a = render(&mut e, &gpu, &flat_p, 3);
+    let b = render(&mut e, &gpu, &nested, 3);
+    let worst = a.iter().zip(&b).map(|(x, y)| (x - y).abs()).fold(0f32, f32::max);
+    assert!(worst < 0.25 / 1023.0, "PQ nest vs flat: {worst}");
 }

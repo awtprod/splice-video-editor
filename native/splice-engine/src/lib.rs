@@ -11,6 +11,8 @@
 pub mod colour;
 pub mod export;
 pub mod geometry;
+pub mod multicam;
+pub mod nest;
 pub mod plan;
 mod playback;
 pub mod reference;
@@ -21,6 +23,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use export::{ColorSpace, ExportControl, ExportOptions, ExportReport, export};
+pub use multicam::{GridReport, GridTile, grid_layout};
+pub use nest::{MulticamPosition, multicam_at};
 pub use plan::{FramePlan, SequenceId, Strictness, plan_frame};
 pub use playback::{PlaybackSession, PlaybackStats};
 pub use render::{
@@ -126,6 +130,10 @@ pub struct EngineOptions {
     pub cache_bytes: usize,
     /// Uploaded frames kept on the GPU for reuse (held frames, slow motion, scrubbing).
     pub gpu_frames: usize,
+    /// Rendered nested-sequence frames kept on the GPU, so a nest frame shown again (a held
+    /// frame, slow motion, a redraw, the same nest twice) is not drawn again while its plan is
+    /// unchanged.
+    pub nest_frames: usize,
 }
 
 impl Default for EngineOptions {
@@ -137,6 +145,7 @@ impl Default for EngineOptions {
             pool: splice_media::PoolConfig { streams: 4, ..Default::default() },
             cache_bytes: 512 << 20,
             gpu_frames: 24,
+            nest_frames: 8,
         }
     }
 }
@@ -149,6 +158,7 @@ impl std::fmt::Debug for EngineOptions {
             .field("blend", &self.blend)
             .field("cache_bytes", &self.cache_bytes)
             .field("gpu_frames", &self.gpu_frames)
+            .field("nest_frames", &self.nest_frames)
             .finish()
     }
 }

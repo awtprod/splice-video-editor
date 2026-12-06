@@ -355,6 +355,13 @@ pub(crate) struct ShaderKey {
     signal: SignalCurve,
     /// See [`Layer::graphic`].
     graphic: bool,
+    /// The layer's primaries are the target's (tagged).
+    target_primaries: bool,
+    /// Blending on the signal, a BT.709-curve layer already in the target's primaries: linearising
+    /// and encoding again is the identity, so the layer's R'G'B' is used as it is (exactly, not
+    /// through two `pow`s, so a picture drawn twice, as a nested sequence is, lands on the same
+    /// 16-bit float values as drawn once).
+    passthrough: bool,
 }
 
 impl ShaderKey {
@@ -445,6 +452,12 @@ impl ShaderKey {
             mode: layer.mode,
             signal: settings.signal,
             graphic: layer.graphic && !matches!(color.transfer, Transfer::Pq | Transfer::Hlg),
+            target_primaries: !color.guessed.primaries && color.primaries == settings.target_primaries,
+            passthrough: settings.blend_space == BlendSpace::Signal
+                && settings.signal == SignalCurve::Sdr
+                && settings.output == OutputMode::Linear
+                && color.transfer == Transfer::Bt709
+                && (color.guessed.primaries || color.primaries == settings.target_primaries),
         })
     }
 }
@@ -959,7 +972,11 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     match key.output {
         OutputMode::Signal => s.push_str("    return vec4<f32>(rgb, alpha);\n}\n"),
         OutputMode::Linear => {
-            s.push_str("    var lin = vec3<f32>(linearize(rgb.r), linearize(rgb.g), linearize(rgb.b));\n");
+            if key.passthrough {
+                s.push_str("    var lin = rgb;\n");
+            } else {
+                s.push_str("    var lin = vec3<f32>(linearize(rgb.r), linearize(rgb.g), linearize(rgb.b));\n");
+            }
             if key.transfer == Transfer::Hlg && key.display {
                 s.push_str(
                     r#"    // BT.2100 HLG OOTF (gamma 1.2 at 1000 cd/m^2, extended for other peaks).
@@ -973,7 +990,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             s.push_str(
                 "    lin = vec3<f32>(dot(l.prim[0].xyz, lin), dot(l.prim[1].xyz, lin), dot(l.prim[2].xyz, lin));\n",
             );
-            if key.blend_space == BlendSpace::Signal {
+            if key.blend_space == BlendSpace::Signal && !key.passthrough {
                 s.push_str("    lin = vec3<f32>(encode(lin.r), encode(lin.g), encode(lin.b));\n");
             }
             match key.blend {
@@ -1064,10 +1081,13 @@ fn working_body(s: &mut String, key: &ShaderKey) {
 "#,
             );
         }
+        let same_curve =
+            matches!((key.signal, key.transfer), (SignalCurve::Hlg, Transfer::Hlg) | (SignalCurve::Pq, Transfer::Pq));
         if key.signal == SignalCurve::Hlg && !hdr_source {
             s.push_str("    var w = encode_hlg_sdr(lin);\n");
-        } else if key.signal == SignalCurve::Hlg && key.transfer == Transfer::Hlg && !key.colour {
-            // HLG into HLG: the code values as they are.
+        } else if same_curve && !key.colour && (key.signal == SignalCurve::Hlg || key.target_primaries) {
+            // HLG into HLG, PQ in the programme's primaries into PQ (a nested sequence's frame):
+            // the code values as they are.
             s.push_str("    var w = rgb;\n");
         } else {
             s.push_str("    var w = vec3<f32>(encode_w(lin.r), encode_w(lin.g), encode_w(lin.b));\n");
@@ -1085,8 +1105,10 @@ fn working_body(s: &mut String, key: &ShaderKey) {
 "#;
         *s = s.replace("HDR_IS_PQ", pq);
         s.push_str(body);
-    } else if key.graphic {
-        // An untagged picture on an SDR timeline: its code values are the signal.
+    } else if key.graphic || key.passthrough {
+        // An untagged picture on an SDR timeline, or a BT.709-curve layer in the target's
+        // primaries blended on the signal: its code values are the working signal, exactly
+        // (a nested sequence's picture, drawn again, lands on the same values).
         s.push_str("    var w = rgb;\n");
     } else {
         s.push_str("    var lin = vec3<f32>(linearize(rgb.r), linearize(rgb.g), linearize(rgb.b));\n");

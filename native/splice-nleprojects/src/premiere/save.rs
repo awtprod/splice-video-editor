@@ -398,7 +398,7 @@ impl Ed {
     }
 }
 
-fn uuid4() -> String {
+pub fn uuid4() -> String {
     use sha2::{Digest, Sha256};
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -422,6 +422,7 @@ fn uuid4() -> String {
 
 /// Save `data` (a reference-shaped project) to `.prproj` bytes.
 pub fn save_project(data: &Json, roots: &Roots) -> Result<Vec<u8>> {
+    // A new caption needs an SRT import into the project; refused until it is ported.
     let Some(p) = data.as_object() else { return Err(Error::invalid("Invalid project")) };
     super::audit::validate_shape(p)?;
     let empty = vec![];
@@ -499,38 +500,60 @@ pub fn save_project(data: &Json, roots: &Roots) -> Result<Vec<u8>> {
         ));
     }
     let original = s(p, "premiereOriginal").filter(|o| !o.is_empty());
-    let Some(original) = original else {
-        return refuse("Saving a new Premiere project (one not opened from a .prproj)");
-    };
-    if original.len() > 70 * 1024 * 1024 {
-        return Err(Error::invalid("Original Premiere project is too large"));
-    }
-    let raw = base64::engine::general_purpose::STANDARD
-        .decode(original.as_bytes())
-        .map_err(|_| Error::invalid("Invalid base64-encoded original Premiere project"))?;
-    let mut doc = Document::from_bytes(&raw)?;
-    let g = model::parse(&mut doc)?;
-    if g.sequences.is_empty() {
-        return refuse("Adding a sequence to a Premiere project");
-    }
     let requested_fps = num(p.get("fps"), 25.0)?;
     let width = num(p.get("width"), 1920.0)? as i64;
     let height = num(p.get("height"), 1080.0)? as i64;
     if !((16..=3840).contains(&width) && (16..=2160).contains(&height) && requested_fps.is_finite()) {
         return Err(Error::invalid("Unsupported sequence dimensions or frame rate"));
     }
-    let index = num(p.get("premiereSequence"), 0.0)? as i64;
-    if index < 0 || index as usize >= g.sequences.len() {
-        return Err(Error::invalid("Premiere sequence is unavailable"));
-    }
-    // Every field the writer does not write must still read as the original does.
-    let original_project = super::read::open_parsed(&doc, &g, &raw, index, &[], &super::read::OpenOptions::default())?;
-    super::audit::check_unwritten(p, &original_project)?;
-    let mut ed = Ed { doc, g, seq: index as usize };
-    let timebase = ed.sequence().timebase.ok_or_else(|| Error::invalid("Premiere sequence has no frame rate"))?;
-    {
-        let v = ed.view();
-        let current = v.sequence_name(ed.sequence());
+    const RATES: [(f64, i64, i64); 8] = [
+        (24000.0 / 1001.0, 10594584000, 110),
+        (24.0, 10584000000, 100),
+        (25.0, 10160640000, 101),
+        (30000.0 / 1001.0, 8475667200, 103),
+        (30.0, 8467200000, 104),
+        (50.0, 5080320000, 105),
+        (60000.0 / 1001.0, 4237833600, 107),
+        (60.0, 4233600000, 108),
+    ];
+    let chosen = RATES.iter().find(|r| (requested_fps - r.0).abs() < 0.001).map(|r| (r.1, r.2));
+    let unsupported_rate =
+        || Error::invalid("Premiere export supports 23.976, 24, 25, 29.97, 30, 50, 59.94, or 60 fps");
+    let (mut doc, g, raw) = match original {
+        Some(original) => {
+            if original.len() > 70 * 1024 * 1024 {
+                return Err(Error::invalid("Original Premiere project is too large"));
+            }
+            let raw = base64::engine::general_purpose::STANDARD
+                .decode(original.as_bytes())
+                .map_err(|_| Error::invalid("Invalid base64-encoded original Premiere project"))?;
+            let mut doc = Document::from_bytes(&raw)?;
+            let g = model::parse(&mut doc)?;
+            (doc, g, raw)
+        }
+        None => {
+            if chosen.is_none() {
+                return Err(unsupported_rate());
+            }
+            let mut doc =
+                Document::new(super::build::empty_project(), Some(super::document::Framing::default_header()))?;
+            let g = model::parse(&mut doc)?;
+            (doc, g, Vec::new())
+        }
+    };
+    let is_original = original.is_some();
+    let mut ed = if is_original && !g.sequences.is_empty() {
+        let index = num(p.get("premiereSequence"), 0.0)? as i64;
+        if index < 0 || index as usize >= g.sequences.len() {
+            return Err(Error::invalid("Premiere sequence is unavailable"));
+        }
+        // Every field the writer does not write must still read as the original does.
+        let original_project =
+            super::read::open_parsed(&doc, &g, &raw, index, &[], &super::read::OpenOptions::default())?;
+        super::audit::check_unwritten(p, &original_project)?;
+        let mut ed = Ed { doc, g, seq: index as usize };
+        let timebase = ed.sequence().timebase.ok_or_else(|| Error::invalid("Premiere sequence has no frame rate"))?;
+        let current = ed.view().sequence_name(ed.sequence());
         let name: String = match p.get("name") {
             Some(n) if py::truthy(Some(n)) => json_str(n),
             _ => current,
@@ -547,13 +570,46 @@ pub fn save_project(data: &Json, roots: &Roots) -> Result<Vec<u8>> {
         if (width, height) != (w, h) || (requested_fps - TICKS_PER_SECOND as f64 / timebase as f64).abs() > 0.001 {
             return Err(Error::invalid("Changing an existing Premiere sequence format is unsupported"));
         }
-    }
+        ed
+    } else {
+        // A new sequence, from the 1080p25 preset with Splice's rate, size and video tracks.
+        let (frame_rate, display) = chosen.ok_or_else(unsupported_rate)?;
+        let highest = clips
+            .iter()
+            .filter(|c| matches!(s(c, "type"), Some("video") | Some("title")))
+            .map(|c| num(c.get("track"), 1.0).map(|t| t as i64))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .fold(4, i64::max);
+        if highest > 64 {
+            return Err(Error::invalid("Unsupported video track number"));
+        }
+        let name: String = match p.get("name") {
+            Some(n) if py::truthy(Some(n)) => json_str(n),
+            _ => "Untitled".into(),
+        }
+        .chars()
+        .take(120)
+        .collect();
+        let fmt = super::build::SequenceFormat {
+            frame_rate,
+            width,
+            height,
+            time_display: display,
+            video_tracks: highest as usize,
+        };
+        super::build::add_sequence(&mut doc, &name, &fmt)?;
+        let g = model::parse(&mut doc)?;
+        let seq = g.sequences.len() - 1;
+        Ed { doc, g, seq }
+    };
+    let timebase = ed.sequence().timebase.ok_or_else(|| Error::invalid("Premiere sequence has no frame rate"))?;
     write_sequence_timecode(&mut ed, p, timebase)?;
     write_track_states(&mut ed, p)?;
     let camera_mix = write_track_mix(&mut ed, &mix)?;
     write_captions(&mut ed, p, timebase)?;
     write_markers(&mut ed, p)?;
-    write_clips(&mut ed, p, &clips, &media_by_id, &camera_mix, roots, requested_fps)?;
+    write_clips(&mut ed, p, &clips, &media_by_id, &camera_mix, roots, requested_fps, is_original)?;
     ed.doc.finish()?;
     let bytes = ed.doc.to_bytes()?;
     // Never hand out a project that does not read back: parse it again, graph included.
@@ -1168,6 +1224,21 @@ fn locate(ed: &Ed, elem: usize) -> Option<(bool, usize, usize)> {
     None
 }
 
+/// The media a clip plays: a panel item already in the project, or one imported now.
+fn imported_of(ed: &Ed, item: usize) -> Option<super::build::Imported> {
+    let it = &ed.g.items[item];
+    Some(super::build::Imported {
+        item: it.elem,
+        master: it.master?,
+        clips: it.clip_elements.clone(),
+        path: it.media_path.clone().unwrap_or_default(),
+    })
+}
+
+fn round_frames(seconds: f64, fps: f64) -> i64 {
+    model::round_half_even(seconds * fps) as i64
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_clips(
     ed: &mut Ed,
@@ -1177,7 +1248,11 @@ fn write_clips(
     camera_mix: &HashMap<i64, f64>,
     roots: &Roots,
     fps: f64,
+    is_original: bool,
 ) -> Result<()> {
+    use super::build::{self, Imported, TransitionSpec};
+    let seq = ed.seq;
+    let timebase = ed.sequence().timebase.ok_or_else(|| Error::invalid("Premiere sequence has no frame rate"))?;
     let managed: HashSet<(String, i64, i64)> = p
         .get("premiereManaged")
         .and_then(Json::as_array)
@@ -1190,95 +1265,105 @@ fn write_clips(
     // The original clips by (kind, track, index), as they were opened.
     let mut original: HashMap<(bool, i64, i64), TrackItem> = HashMap::new();
     let mut by_object: HashMap<String, (bool, i64, i64)> = HashMap::new();
-    for (audio, tracks) in [(false, ed.sequence().video.clone()), (true, ed.sequence().audio.clone())] {
-        for (t, track) in tracks.iter().enumerate() {
-            for (i, c) in track.clips.iter().enumerate() {
-                original.insert((audio, t as i64, i as i64), c.clone());
-                if let Some(id) = ed.doc.root.children[c.elem].get("ObjectID") {
-                    by_object.insert(id.to_string(), (audio, t as i64, i as i64));
+    if is_original {
+        for (audio, tracks) in [(false, ed.sequence().video.clone()), (true, ed.sequence().audio.clone())] {
+            for (t, track) in tracks.iter().enumerate() {
+                for (i, c) in track.clips.iter().enumerate() {
+                    original.insert((audio, t as i64, i as i64), c.clone());
+                    if let Some(id) = ed.doc.root.children[c.elem].get("ObjectID") {
+                        by_object.insert(id.to_string(), (audio, t as i64, i as i64));
+                    }
                 }
             }
         }
     }
+    let has_index = |c: &Map<String, Json>| c.contains_key("premiereIndex");
     let key_of = |c: &Map<String, Json>| -> Option<(bool, i64, i64)> {
         let index = c.get("premiereIndex").filter(|v| !v.is_null())?.as_i64()?;
         Some((s(c, "type") == Some("audio"), c.get("premiereTrack").and_then(Json::as_i64)?, index))
     };
+    let id_of = |c: &Map<String, Json>| c.get("id").map(json_str).unwrap_or_default();
     let incoming: HashMap<(bool, i64, i64), &Map<String, Json>> =
         clips.iter().filter_map(|c| key_of(c).map(|k| (k, c))).collect();
-    let mut groups: Vec<(String, Vec<&Map<String, Json>>)> = Vec::new();
-    for c in clips {
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    for (n, c) in clips.iter().enumerate() {
         if let Some(g) = s(c, "linkGroup").filter(|g| !g.is_empty()) {
             match groups.iter_mut().find(|(k, _)| k == g) {
-                Some(e) => e.1.push(c),
-                None => groups.push((g.to_string(), vec![c])),
+                Some(e) => e.1.push(n),
+                None => groups.push((g.to_string(), vec![n])),
             }
         }
     }
     // Native links: kept while Splice links exactly these clips; otherwise removed.
     let mut intact: HashSet<String> = HashSet::new();
-    let seq_elem = ed.sequence().elem;
-    let link_refs: Vec<(usize, Element)> =
-        match ed.doc.root.children[seq_elem].find("PersistentGroupContainer/LinkContainer/Links") {
-            Some(l) => l.children.iter().cloned().enumerate().collect(),
-            None => vec![],
-        };
-    let mut drop_refs: Vec<String> = Vec::new();
-    for (_, link_ref) in &link_refs {
-        let link_i = ed.doc.resolve_index(link_ref)?;
-        let keys: Vec<Option<(bool, i64, i64)>> = ed.doc.root.children[link_i]
-            .find_all("TrackItemGroup/TrackItems/TrackItem")
-            .iter()
-            .map(|r| r.get("ObjectRef").and_then(|id| by_object.get(id).copied()))
-            .collect();
-        if keys.iter().any(Option::is_none) {
-            continue;
-        }
-        let present: Vec<Option<&&Map<String, Json>>> =
-            keys.iter().map(|k| incoming.get(&k.expect("checked"))).collect();
-        let group = if present.iter().all(Option::is_some) {
-            present[0].and_then(|c| s(c, "linkGroup")).map(str::to_string)
-        } else {
-            None
-        };
-        if let Some(g) = group.filter(|g| !g.is_empty()) {
-            let members = groups.iter().find(|(k, _)| *k == g).map(|(_, m)| m.len()).unwrap_or(0);
-            if members == present.len() && present.iter().all(|c| c.and_then(|c| s(c, "linkGroup")) == Some(g.as_str()))
-            {
-                intact.insert(g);
+    if is_original {
+        let seq_elem = ed.sequence().elem;
+        let link_refs: Vec<Element> =
+            match ed.doc.root.children[seq_elem].find("PersistentGroupContainer/LinkContainer/Links") {
+                Some(l) => l.children.to_vec(),
+                None => vec![],
+            };
+        let mut drop_refs: Vec<String> = Vec::new();
+        for link_ref in &link_refs {
+            let link_i = ed.doc.resolve_index(link_ref)?;
+            let keys: Vec<Option<(bool, i64, i64)>> = ed.doc.root.children[link_i]
+                .find_all("TrackItemGroup/TrackItems/TrackItem")
+                .iter()
+                .map(|r| r.get("ObjectRef").and_then(|id| by_object.get(id).copied()))
+                .collect();
+            if keys.iter().any(Option::is_none) {
                 continue;
             }
+            let present: Vec<Option<&&Map<String, Json>>> =
+                keys.iter().map(|k| incoming.get(&k.expect("checked"))).collect();
+            let group = if present.iter().all(Option::is_some) {
+                present[0].and_then(|c| s(c, "linkGroup")).map(str::to_string)
+            } else {
+                None
+            };
+            if let Some(g) = group.filter(|g| !g.is_empty()) {
+                let members = groups.iter().find(|(k, _)| *k == g).map(|(_, m)| m.len()).unwrap_or(0);
+                if members == present.len()
+                    && present.iter().all(|c| c.and_then(|c| s(c, "linkGroup")) == Some(g.as_str()))
+                {
+                    intact.insert(g);
+                    continue;
+                }
+            }
+            drop_refs.push(link_ref.get("ObjectRef").unwrap_or("").to_string());
+            ed.remove_object(link_i)?;
         }
-        drop_refs.push(link_ref.get("ObjectRef").unwrap_or("").to_string());
-        ed.remove_object(link_i)?;
-    }
-    if !drop_refs.is_empty()
-        && let Some(links) = ed.obj(seq_elem).find_mut("PersistentGroupContainer/LinkContainer/Links")
-    {
-        for r in drop_refs {
-            if let Some(i) = links.children.iter().position(|e| e.get("ObjectRef") == Some(r.as_str())) {
-                links.remove_child_at(i);
+        if !drop_refs.is_empty()
+            && let Some(links) = ed.obj(seq_elem).find_mut("PersistentGroupContainer/LinkContainer/Links")
+        {
+            for r in drop_refs {
+                if let Some(i) = links.children.iter().position(|e| e.get("ObjectRef") == Some(r.as_str())) {
+                    links.remove_child_at(i);
+                }
             }
         }
     }
-    // Media: every item must already be in the project.
+    // Media: items already in the project, or imported now.
     let mut existing_path: HashMap<String, usize> = HashMap::new();
     let mut existing_uid: HashMap<String, usize> = HashMap::new();
-    for (i, it) in ed.g.items.iter().enumerate() {
-        if let Some(path) = &it.media_path {
-            existing_path.insert(path.clone(), i);
-        }
-        if let Some(uid) = ed.doc.root.children[it.elem].get("ObjectUID") {
-            existing_uid.insert(uid.to_string(), i);
+    if is_original {
+        for (i, it) in ed.g.items.iter().enumerate() {
+            if let Some(path) = &it.media_path {
+                existing_path.insert(path.clone(), i);
+            }
+            if let Some(uid) = ed.doc.root.children[it.elem].get("ObjectUID") {
+                existing_uid.insert(uid.to_string(), i);
+            }
         }
     }
-    let mut available: HashMap<String, usize> = HashMap::new();
+    let mut available: HashMap<String, Imported> = HashMap::new();
     let media_list = p.get("media").and_then(Json::as_array).cloned().unwrap_or_default();
     for m in media_list.iter().filter_map(Json::as_object) {
         if py::truthy(m.get("multicam")) {
             continue;
         }
         let id = m.get("id").map(json_str).unwrap_or_default();
+        let src = s(m, "src").unwrap_or("");
         if let Some(&item) = s(m, "premiereItemUID").and_then(|u| existing_uid.get(u)) {
             // Found by its Premiere id: a bin move is still a bin move (refused, not dropped).
             if let Some(bin) = m.get("bin")
@@ -1286,236 +1371,525 @@ fn write_clips(
             {
                 return refuse("Moving Premiere media to another bin");
             }
-            available.insert(id, item);
+            if let Some(i) = imported_of(ed, item) {
+                available.insert(id, i);
+            }
             continue;
         }
         if let Some(&item) = s(m, "path").and_then(|p| existing_path.get(p)) {
-            let src = s(m, "src").unwrap_or("");
             if src.starts_with("/media/") {
                 let updated = roots.media_path(src)?.to_string_lossy().into_owned();
                 if Some(updated.as_str()) != s(m, "path") {
                     return refuse("Relinking Premiere media to a new file");
                 }
             }
-            if let Some(bin) = m.get("bin") {
-                let current = ed.view().bin_path(item, "source.prproj");
-                if json_str(bin) != current {
-                    return refuse("Moving Premiere media to another bin");
-                }
+            if let Some(bin) = m.get("bin")
+                && json_str(bin) != ed.view().bin_path(item, "source.prproj")
+            {
+                return refuse("Moving Premiere media to another bin");
             }
-            available.insert(id, item);
+            if let Some(i) = imported_of(ed, item) {
+                available.insert(id, i);
+            }
             continue;
         }
-        if !s(m, "src").unwrap_or("").is_empty() {
-            return refuse("Adding new media to a Premiere project");
+        if src.is_empty() {
+            continue;
+        }
+        let path = roots.media_path(src)?;
+        let imported = build::import_movie(&mut ed.doc, &path)?;
+        if py::truthy(m.get("bin")) {
+            return refuse("Filing new media into a Premiere bin");
+        }
+        available.insert(id, imported);
+    }
+    let source_audio = |clip: &Map<String, Json>| -> Result<Option<Imported>> {
+        let identity = clip.get("mediaId").map(json_str).unwrap_or_default();
+        let item = media_by_id.get(&identity).copied();
+        let stream =
+            clip.get("audioStream").or_else(|| item.and_then(|m| m.get("audioStream"))).filter(|v| !v.is_null());
+        if let Some(st) = stream
+            && !st.is_i64()
+        {
+            return Err(Error::invalid("The selected source audio stream is unavailable"));
+        }
+        let streams = item.and_then(|m| m.get("audioStreams")).and_then(Json::as_i64);
+        if stream.is_none() && streams.is_none_or(|n| n <= 1) {
+            return Ok(available.get(&identity).cloned());
+        }
+        refuse("Saving one sound stream of a multi-stream file to Premiere")
+    };
+    let link = |ed: &mut Ed, elems: &[usize]| ed.link(elems);
+    // Places a picture and its sound (linked), the way Premiere places a linked clip.
+    let place_linked = |ed: &mut Ed,
+                        picture: &Map<String, Json>,
+                        sound: Option<&Map<String, Json>>,
+                        start: i64,
+                        vt: usize,
+                        at: usize|
+     -> Result<(TrackItem, TrackItem)> {
+        let video_source = available
+            .get(&picture.get("mediaId").map(json_str).unwrap_or_default())
+            .cloned()
+            .ok_or_else(|| Error::invalid("A clip has media that must be relinked before saving to Premiere"))?;
+        let audio_source = source_audio(sound.unwrap_or(picture))?
+            .ok_or_else(|| Error::invalid("Relink both sources before saving linked audio and video to Premiere"))?;
+        let v = build::add_clip(&mut ed.doc, &mut ed.g, seq, (false, vt), &video_source, start, timebase)?;
+        let a = build::add_clip(&mut ed.doc, &mut ed.g, seq, (true, at), &audio_source, start, timebase)?;
+        ed.grow_source_duration()?;
+        link(ed, &[v.elem, a.elem])?;
+        Ok((v, a))
+    };
+    // New in-sync picture/sound pairs are placed as one linked clip.
+    let mut linked_pairs: HashMap<String, (usize, usize)> = HashMap::new();
+    for (group, members) in &groups {
+        let video = members.iter().copied().find(|&n| s(&clips[n], "type") == Some("video"));
+        let audio = members.iter().copied().find(|&n| s(&clips[n], "type") == Some("audio"));
+        let (Some(v), Some(a)) = (video, audio) else { continue };
+        let same = ["start", "duration", "in"].iter().all(|k| {
+            (num(clips[v].get(*k), 0.0).unwrap_or(f64::NAN) - num(clips[a].get(*k), 0.0).unwrap_or(f64::NAN)).abs()
+                <= 0.001
+        });
+        if members.len() == 2 && !members.iter().any(|&n| has_index(&clips[n])) && same {
+            let vt = num(clips[v].get("track"), 1.0)? as i64 - 1;
+            let at = -(num(clips[a].get("track"), -1.0)? as i64) - 1;
+            if !(0..ed.sequence().video.len() as i64).contains(&vt)
+                || !(0..ed.sequence().audio.len() as i64).contains(&at)
+            {
+                return Err(Error::invalid("Native linked placement track is unavailable"));
+            }
+            if !available.contains_key(&clips[v].get("mediaId").map(json_str).unwrap_or_default())
+                || !available.contains_key(&clips[a].get("mediaId").map(json_str).unwrap_or_default())
+            {
+                return Err(Error::invalid("Relink both sources before saving linked audio and video to Premiere"));
+            }
+            linked_pairs.insert(group.clone(), (v, a));
         }
     }
-    let _ = media_by_id;
-    // Clips, originals first, by start.
-    let mut order: Vec<&Map<String, Json>> = clips.iter().collect();
-    order.sort_by(|a, b| {
-        let ka = (key_of(a).is_none(), num(a.get("start"), 0.0).unwrap_or(0.0));
-        let kb = (key_of(b).is_none(), num(b.get("start"), 0.0).unwrap_or(0.0));
-        ka.0.cmp(&kb.0).then(ka.1.partial_cmp(&kb.1).unwrap_or(std::cmp::Ordering::Equal))
+    let mut linked_placements: HashMap<usize, TrackItem> = HashMap::new();
+    // Camera sound goes on a free audio track beside the explicit sound clips.
+    let mut audio_regions: Vec<Vec<(f64, f64)>> = vec![Vec::new(); ed.sequence().audio.len()];
+    for c in clips {
+        if s(c, "type") == Some("audio") {
+            let t = -(num(c.get("track"), -1.0)? as i64) - 1;
+            if !(0..audio_regions.len() as i64).contains(&t) {
+                return Err(Error::invalid("Unsupported audio track"));
+            }
+            let start = num(c.get("start"), 0.0)?;
+            audio_regions[t as usize].push((start, start + num(c.get("duration"), 0.0)?));
+        }
+    }
+    let free = |regions: &[(f64, f64)], begin: f64, end: f64| regions.iter().all(|&(a, b)| !(a < end && b > begin));
+    let mut video_ends: HashMap<(String, i64), usize> = HashMap::new();
+    for (n, c) in clips.iter().enumerate() {
+        if s(c, "type") == Some("video") {
+            let end = num(c.get("start"), 0.0)? + num(c.get("duration"), 0.0)?;
+            video_ends.insert((c.get("track").map(|t| t.to_string()).unwrap_or_default(), round_frames(end, fps)), n);
+        }
+    }
+    let mut camera_audio: HashMap<usize, (usize, usize)> = HashMap::new();
+    struct Pending {
+        clip: usize,
+        item: Map<String, Json>,
+        match_name: String,
+        label: String,
+    }
+    let mut pending: Vec<Pending> = Vec::new();
+    let mut order: Vec<usize> = (0..clips.len()).collect();
+    order.sort_by(|&x, &y| {
+        let kx = (!has_index(&clips[x]), num(clips[x].get("start"), 0.0).unwrap_or(0.0));
+        let ky = (!has_index(&clips[y]), num(clips[y].get("start"), 0.0).unwrap_or(0.0));
+        kx.0.cmp(&ky.0).then(kx.1.partial_cmp(&ky.1).unwrap_or(std::cmp::Ordering::Equal))
     });
     let mut placed: HashMap<String, usize> = HashMap::new();
-    for item in order {
-        let audio = s(item, "type") == Some("audio");
+    for n in order {
+        let mut item = clips[n].clone();
+        let mut companion: Option<TrackItem> = None;
+        let source = available.get(&item.get("mediaId").map(json_str).unwrap_or_default()).cloned();
+        let audio = s(&item, "type") == Some("audio");
         let ui_track = num(item.get("track"), if audio { -1.0 } else { 1.0 })? as i64;
         let index = if audio { -ui_track - 1 } else { ui_track - 1 };
         let count = if audio { ed.sequence().audio.len() } else { ed.sequence().video.len() } as i64;
         if index < 0 || index >= count {
             return Err(Error::invalid("Unsupported track number"));
         }
-        let Some(key) = key_of(item) else {
-            return refuse(if s(item, "type") == Some("title") {
-                "Adding a title to a Premiere sequence"
-            } else {
-                "Adding a clip to a Premiere sequence"
-            });
-        };
-        if key.1 >= count {
-            return Err(Error::invalid("Premiere track is unavailable"));
-        }
-        let clip =
-            original.get(&key).cloned().ok_or_else(|| Error::invalid("Original Premiere clip is unavailable"))?;
-        let (_, cur_track, _) =
-            locate(ed, clip.elem).ok_or_else(|| Error::invalid("Original Premiere clip is unavailable"))?;
-        let start_now = secs(ed.view().start(&clip)?);
-        if index as usize != cur_track {
-            let end_now = secs(ed.view().end(&clip)?);
-            for t in ed.transitions_near((audio, cur_track), start_now, 0.05)?.into_iter().chain(ed.transitions_near(
-                (audio, cur_track),
-                end_now,
-                0.05,
-            )?) {
-                if ed.track((audio, cur_track)).transitions.contains(&t) {
-                    ed.remove_transition((audio, cur_track), t)?;
-                }
-            }
-            let id = ed.doc.root.children[clip.elem].get("ObjectID").unwrap_or("").to_string();
-            let from = ed.track((audio, cur_track)).elem;
-            let to = ed.track((audio, index as usize)).elem;
-            ed.detach_track_item_ref(from, &id, "ClipItems");
-            ed.add_track_item_ref(to, &id)?;
-            ed.track_mut((audio, cur_track)).clips.retain(|c| c.elem != clip.elem);
-            ed.track_mut((audio, index as usize)).clips.push(clip.clone());
-            ed.grow_source_duration()?;
-        }
         let pos = (audio, index as usize);
-        let want_start = num(item.get("start"), 0.0)?;
-        if s(item, "transition") == Some("none") || (want_start - start_now).abs() > 0.001 {
-            for t in ed.transitions_near(pos, start_now, 0.05)? {
-                ed.remove_transition(pos, t)?;
+        let pair = s(&item, "linkGroup").and_then(|g| linked_pairs.get(g)).copied();
+        if let Some((v, a)) = pair
+            && !linked_placements.contains_key(&n)
+        {
+            let vt = num(clips[v].get("track"), 1.0)? as usize - 1;
+            let at = (-(num(clips[a].get("track"), -1.0)? as i64) - 1) as usize;
+            let (pv, pa) =
+                place_linked(ed, &clips[v], Some(&clips[a]), ticks_of(num(clips[v].get("start"), 0.0)?)?, vt, at)?;
+            linked_placements.insert(v, pv);
+            linked_placements.insert(a, pa);
+        }
+        let clip = if let Some(c) = linked_placements.get(&n) {
+            c.clone()
+        } else if is_original && has_index(&item) {
+            let key = key_of(&item).ok_or_else(|| Error::invalid("Original Premiere clip is unavailable"))?;
+            if key.1 >= count {
+                return Err(Error::invalid("Premiere track is unavailable"));
             }
-        }
-        if start_now != want_start {
-            ed.set_clip_time(clip.elem, "Start", ticks_of(want_start)?)?;
-        }
-        if s(item, "type") == Some("title") {
-            let v = ed.view();
-            if let Some(text) = v.component(&clip, "AE.ADBE Text")
-                && let Some(param) = v.parameter(Some(text), "Source Text")
-            {
-                let current = v.param(param).text();
-                if current.as_deref() != Some(item.get("title").map(json_str).unwrap_or_default().as_str())
-                    && current.is_some()
-                {
-                    return refuse("Editing a Premiere title's text");
+            let clip =
+                original.get(&key).cloned().ok_or_else(|| Error::invalid("Original Premiere clip is unavailable"))?;
+            let (_, cur_track, _) =
+                locate(ed, clip.elem).ok_or_else(|| Error::invalid("Original Premiere clip is unavailable"))?;
+            if index as usize != cur_track {
+                let (s0, e0) = (secs(ed.view().start(&clip)?), secs(ed.view().end(&clip)?));
+                for t in ed.transitions_near((audio, cur_track), s0, 0.05)?.into_iter().chain(ed.transitions_near(
+                    (audio, cur_track),
+                    e0,
+                    0.05,
+                )?) {
+                    if ed.track((audio, cur_track)).transitions.contains(&t) {
+                        ed.remove_transition((audio, cur_track), t)?;
+                    }
+                }
+                let id = ed.doc.root.children[clip.elem].get("ObjectID").unwrap_or("").to_string();
+                let from = ed.track((audio, cur_track)).elem;
+                let to = ed.track(pos).elem;
+                ed.detach_track_item_ref(from, &id, "ClipItems");
+                ed.add_track_item_ref(to, &id)?;
+                ed.track_mut((audio, cur_track)).clips.retain(|c| c.elem != clip.elem);
+                ed.track_mut(pos).clips.push(clip.clone());
+                ed.grow_source_duration()?;
+            }
+            let start_now = secs(ed.view().start(&clip)?);
+            let want_start = num(item.get("start"), 0.0)?;
+            if s(&item, "transition") == Some("none") || (want_start - start_now).abs() > 0.001 {
+                for t in ed.transitions_near(pos, start_now, 0.05)? {
+                    ed.remove_transition(pos, t)?;
                 }
             }
-        }
+            if start_now != want_start {
+                ed.set_clip_time(clip.elem, "Start", ticks_of(want_start)?)?;
+            }
+            if s(&item, "type") == Some("title") {
+                let v = ed.view();
+                let source_text = v.component(&clip, "AE.ADBE Text").and_then(|t| v.parameter(Some(t), "Source Text"));
+                if let Some(param) = source_text {
+                    let current = v.param(param).text();
+                    let wanted = item.get("title").map(json_str).unwrap_or_default();
+                    if current.is_some() && current.as_deref() != Some(wanted.as_str()) {
+                        if wanted.is_empty() {
+                            return Err(Error::invalid("caption text cannot be empty"));
+                        }
+                        let raw = v
+                            .param(param)
+                            .payload()
+                            .ok_or_else(|| Error::invalid("parameter holds no text payload"))?;
+                        if raw.get(8..12) != Some(&super::flatbuf::TEXT_MAGIC[..]) {
+                            return Err(Error::invalid(
+                                "only FormattedTextData payloads are writable; this one is a Motion Graphics template control",
+                            ));
+                        }
+                        let rewritten = super::flatbuf::replace_payload_text(&raw, &wanted)?;
+                        super::effects_write::write_payload(&mut ed.doc, param, &rewritten)?;
+                    }
+                }
+            }
+            clip
+        } else {
+            if item.get("nestedSequence").is_some_and(|v| !v.is_null()) {
+                return Err(Error::invalid("Adding a nested Premiere sequence clip is unsupported"));
+            }
+            let start = ticks_of(num(item.get("start"), 0.0)?)?;
+            if s(&item, "type") == Some("title") {
+                let text = match item.get("title") {
+                    Some(t) if py::truthy(Some(t)) => json_str(t),
+                    _ => "Title".into(),
+                };
+                let duration = ticks_of(num(item.get("duration"), 1.0)?.max(0.001))?;
+                let frame = ed.sequence().frame_size.unwrap_or((0, 0));
+                let c = build::add_graphic(&mut ed.doc, &mut ed.g, seq, pos, &text, start, duration, timebase, frame)?;
+                ed.grow_source_duration()?;
+                // The Adobe graphic defaults to a font Linux lacks; new Splice titles use the
+                // bundled face, keeping any style Splice set.
+                let mut style = Map::new();
+                for (k, v) in [
+                    ("fontFamily", Json::from("DM Sans")),
+                    ("x", Json::from(50)),
+                    ("y", Json::from(78)),
+                    ("fontSize", Json::from(8)),
+                    ("strokeWidth", Json::from(0)),
+                    ("align", Json::from("center")),
+                ] {
+                    style.insert(k.into(), v);
+                }
+                if let Some(Json::Object(own)) = item.get("titleStyle") {
+                    for (k, v) in own {
+                        style.insert(k.clone(), v.clone());
+                    }
+                }
+                item.insert("titleStyle".into(), Json::Object(style));
+                c
+            } else {
+                let source = source.ok_or_else(|| {
+                    Error::invalid("A clip has media that must be relinked before saving to Premiere")
+                })?;
+                let has_audio = build::movie_has_audio(&ed.doc, &source);
+                let embedded = item.get("embeddedAudio").map(|v| py::truthy(Some(v))).unwrap_or(true);
+                if !audio && has_audio && embedded {
+                    let begin = num(item.get("start"), 0.0)?;
+                    let end = begin + num(item.get("duration"), 0.0)?;
+                    let style = s(&item, "transition").unwrap_or("");
+                    let previous = video_ends
+                        .get(&(item.get("track").map(|t| t.to_string()).unwrap_or_default(), round_frames(begin, fps)))
+                        .copied();
+                    let paired = if ["dissolve", "wipe"].contains(&style) {
+                        previous.and_then(|p| camera_audio.get(&p).copied())
+                    } else {
+                        None
+                    };
+                    let candidates: Vec<usize> = match paired {
+                        Some((_, f)) => vec![f],
+                        None => (0..audio_regions.len()).collect(),
+                    };
+                    let Some(track) = candidates.into_iter().find(|&i| free(&audio_regions[i], begin, end)) else {
+                        return Err(Error::invalid(if paired.is_some() {
+                            "Linked camera sound needs one free audio track across the crossfade"
+                        } else {
+                            "No free audio track for linked camera sound"
+                        }));
+                    };
+                    let (c, a) = place_linked(ed, &item, None, start, index as usize, track)?;
+                    audio_regions[track].push((begin, end));
+                    camera_audio.insert(n, (a.elem, track));
+                    if paired.is_some() || (previous.is_none() && ["dissolve", "wipe", "fade"].contains(&style)) {
+                        pending.push(Pending {
+                            clip: a.elem,
+                            item: item.clone(),
+                            match_name: "Constant Gain".into(),
+                            label: "Constant Gain".into(),
+                        });
+                    }
+                    companion = Some(a);
+                    c
+                } else {
+                    let half = if audio {
+                        source_audio(&item)?.ok_or_else(|| {
+                            Error::invalid("A clip has media that must be relinked before saving to Premiere")
+                        })?
+                    } else {
+                        source
+                    };
+                    let c = build::add_clip(&mut ed.doc, &mut ed.g, seq, pos, &half, start, timebase)?;
+                    ed.grow_source_duration()?;
+                    c
+                }
+            }
+        };
         let v = ed.view();
         let clip_speed = v.speed(&clip)?;
         let reversed = v.reversed(&clip);
         let speed = num(item.get("speed"), clip_speed)?;
-        if s(item, "type") != Some("title") && (speed - clip_speed).abs() > 0.000001 {
+        let title = s(&item, "type") == Some("title");
+        if !title && (speed - clip_speed).abs() > 0.000001 {
             if ed.doc.root.children[clip.clip].find("Clip/TimeRemapping").is_some() {
                 return Err(Error::invalid("Changing speed on a keyframed Premiere time remap is unsupported"));
             }
             set_clip_speed(ed, clip.clip, speed)?;
         }
         let reverse = item.get("reverse").map(|r| py::truthy(Some(r))).unwrap_or(reversed);
-        if s(item, "type") != Some("title") && reverse != reversed {
-            let core = ed.obj(clip.clip).find_mut("Clip").ok_or_else(|| Error::invalid("missing <Clip> element"))?;
-            if reverse {
-                match core.find_mut("PlayBackwards") {
-                    Some(b) => b.text = Some("true".into()),
-                    None => core.insert_leaf_before("OutPoint", "PlayBackwards", "true")?,
-                }
-            } else {
-                core.remove_named("PlayBackwards");
-            }
+        if !title {
+            set_reverse(ed, &clip, reverse)?;
         }
-        let start = num(item.get("in"), 0.0)?.max(0.0);
+        let in_secs = num(item.get("in"), 0.0)?.max(0.0);
         let duration = num(item.get("duration"), 1.0)?.max(0.001);
         let v = ed.view();
-        let in_now = secs(v.source_ticks(&clip, "InPoint")?);
-        let dur_now = secs(v.end(&clip)? - v.start(&clip)?);
-        let source_changed = (in_now - start).abs() > 1e-9;
-        let length_changed = (dur_now - duration).abs() > 1e-9;
+        let source_changed = (secs(v.source_ticks(&clip, "InPoint")?) - in_secs).abs() > 1e-9;
+        let length_changed = (secs(v.end(&clip)? - v.start(&clip)?) - duration).abs() > 1e-9;
         if source_changed {
-            ed.write_source_ticks(clip.clip, "InPoint", ticks_of(start)?, &["ClipID"])?;
+            ed.write_source_ticks(clip.clip, "InPoint", ticks_of(in_secs)?, &["ClipID"])?;
         }
-        if source_changed || length_changed {
-            ed.write_source_ticks(clip.clip, "OutPoint", ticks_of(start + duration * speed)?, &["InPoint", "ClipID"])?;
+        if source_changed || length_changed || !has_index(&item) {
+            ed.write_source_ticks(
+                clip.clip,
+                "OutPoint",
+                ticks_of(in_secs + duration * speed)?,
+                &["InPoint", "ClipID"],
+            )?;
             ed.set_clip_time(clip.elem, "End", ticks_of(num(item.get("start"), 0.0)? + duration)?)?;
         }
         if py::truthy(item.get("pictureDip")) || py::truthy(item.get("fadeClock")) {
             return refuse("A retimed fade or dip");
         }
+        if let Some(comp) = companion.clone() {
+            let cv = ed.view();
+            if (speed - cv.speed(&comp)?).abs() > 0.000001 {
+                set_clip_speed(ed, comp.clip, speed)?;
+            }
+            set_reverse(ed, &comp, reverse)?;
+            let v = ed.view();
+            let (cin, cout, cend) =
+                (v.source_ticks(&clip, "InPoint")?, v.source_ticks(&clip, "OutPoint")?, v.end(&clip)?);
+            ed.write_source_ticks(comp.clip, "InPoint", cin, &["ClipID"])?;
+            ed.write_source_ticks(comp.clip, "OutPoint", cout, &["InPoint", "ClipID"])?;
+            ed.set_clip_time(comp.elem, "End", cend)?;
+            let mut audio_item = Map::new();
+            for k in ["volume", "fadeIn", "fadeOut", "pan"] {
+                if let Some(v) = item.get(k) {
+                    audio_item.insert(k.into(), v.clone());
+                }
+            }
+            let mix_gain = camera_mix.get(&ui_track).copied().unwrap_or(1.0);
+            let vol = num(item.get("volume"), 100.0)? * mix_gain;
+            audio_item.insert("volume".into(), py::num(vol));
+            if let Some(points) =
+                item.get("keyframes").and_then(|k| k.get("volume")).and_then(Json::as_array).filter(|a| !a.is_empty())
+            {
+                let scaled: Vec<Json> = points
+                    .iter()
+                    .map(|pt| {
+                        let mut o = pt.as_object().cloned().unwrap_or_default();
+                        let value = num(o.get("value"), f64::NAN).unwrap_or(f64::NAN) * mix_gain;
+                        o.insert("value".into(), py::num(value));
+                        Json::Object(o)
+                    })
+                    .collect();
+                audio_item.insert("keyframes".into(), serde_json::json!({"volume": scaled}));
+            }
+            if vol > 200.0 {
+                return Err(Error::invalid(
+                    "Premiere export cannot combine this camera clip and track gain above 200%.",
+                ));
+            }
+            super::effects_write::apply(ed_parts(ed), &comp, &Map::new(), vol)?;
+            let comp_now = locate(ed, comp.elem).and_then(|(a, t, i)| find_clip(ed, a, t, i)).unwrap_or(comp.clone());
+            super::effects_write::apply_extended(ed_parts(ed), &comp_now, &audio_item)?;
+            item.insert("fadeIn".into(), Json::from(0));
+            item.insert("fadeOut".into(), Json::from(0));
+            item.insert("pan".into(), Json::from(0));
+            if let Some(Json::Object(k)) = item.get("keyframes").cloned() {
+                let rest: Map<String, Json> = k.into_iter().filter(|(key, _)| key != "volume").collect();
+                item.insert("keyframes".into(), Json::Object(rest));
+            }
+        }
+        placed.insert(id_of(&clips[n]), clip.elem);
         let disabled = item.get("enabled") == Some(&Json::Bool(false));
-        if ed.view().disabled(&clip) != disabled {
-            let cti = ed
-                .obj(clip.elem)
-                .find_mut("ClipTrackItem")
-                .ok_or_else(|| Error::invalid("track item has no ClipTrackItem"))?;
-            cti.set_elided_flag("IsMuted", disabled, "true");
+        for native in [Some(clip.clone()), companion.clone()].into_iter().flatten() {
+            if ed.view().disabled(&native) != disabled {
+                let cti = ed
+                    .obj(native.elem)
+                    .find_mut("ClipTrackItem")
+                    .ok_or_else(|| Error::invalid("track item has no ClipTrackItem"))?;
+                cti.set_elided_flag("IsMuted", disabled, "true");
+            }
         }
         let empty = Map::new();
         let color = item.get("color").and_then(Json::as_object).unwrap_or(&empty);
-        let _ = camera_mix;
         super::effects_write::apply(ed_parts(ed), &clip, color, num(item.get("volume"), 100.0)?)?;
         let clip_now = locate(ed, clip.elem).and_then(|(a, t, i)| find_clip(ed, a, t, i)).unwrap_or(clip.clone());
-        super::effects_write::apply_extended(ed_parts(ed), &clip_now, item)?;
-        placed.insert(item.get("id").map(json_str).unwrap_or_default(), clip.elem);
-        // Transitions: an existing one that matches is kept; anything else is not ported.
-        let style = s(item, "transition").unwrap_or("none");
-        let wants = (!audio && TRANSITIONS.iter().any(|(t, _, _)| *t == style)) || (audio && style == "dissolve");
-        if wants {
-            let match_name = if audio {
-                match s(item, "transitionMatchName") {
-                    Some(m @ ("Constant Gain" | "Constant Power")) => m.to_string(),
-                    _ => "Constant Gain".to_string(),
-                }
-            } else {
-                TRANSITIONS.iter().find(|(t, _, _)| *t == style).map(|(_, m, _)| m.to_string()).unwrap_or_default()
-            };
-            let length = num(item.get("transitionDuration"), 0.5)?;
-            let before = num(item.get("transitionBefore"), 0.0)?;
-            let start_secs = secs(ed.view().start(&clip_now)?);
-            let half = 0.5 / fps;
-            let near = ed.transitions_near(pos, start_secs, half)?;
-            let same = near.first().is_some_and(|&t| {
-                let e = &ed.doc.root.children[t];
-                let tick =
-                    |p: &str| e.find_text(p).filter(|x| !x.is_empty()).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
-                let dur = secs(tick("TransitionTrackItem/TrackItem/End") - tick("TransitionTrackItem/TrackItem/Start"));
-                e.find_text("TransitionTrackItem/MatchName") == Some(match_name.as_str())
-                    && (dur - secs(ticks_of(length).unwrap_or(0))).abs() < half
-                    && (secs(tick("TransitionTrackItem/Alignment")) - secs(ticks_of(before).unwrap_or(0))).abs() < half
+        super::effects_write::apply_extended(ed_parts(ed), &clip_now, &item)?;
+        let style = s(&item, "transition").unwrap_or("none");
+        if !audio && let Some((_, m, label)) = TRANSITIONS.iter().find(|(t, _, _)| *t == style) {
+            pending.push(Pending {
+                clip: clip.elem,
+                item: item.clone(),
+                match_name: m.to_string(),
+                label: label.to_string(),
             });
-            if !same {
-                return refuse("Adding or changing a Premiere transition");
-            }
+        } else if audio && style == "dissolve" {
+            let m = match s(&item, "transitionMatchName") {
+                Some(m @ ("Constant Gain" | "Constant Power")) => m.to_string(),
+                _ => "Constant Gain".to_string(),
+            };
+            pending.push(Pending { clip: clip.elem, item: item.clone(), match_name: m.clone(), label: m });
         }
     }
-    // New link groups.
+    // Every Splice link group that is not an untouched native link is linked again.
     for (group, members) in &groups {
-        if intact.contains(group) {
+        if intact.contains(group) || linked_pairs.contains_key(group) {
             continue;
         }
-        let elems: Vec<usize> = members
-            .iter()
-            .filter_map(|c| placed.get(&c.get("id").map(json_str).unwrap_or_default()).copied())
-            .collect();
+        let elems: Vec<usize> = members.iter().filter_map(|&m| placed.get(&id_of(&clips[m])).copied()).collect();
         if elems.len() >= 2 {
             ed.link(&elems)?;
         }
     }
     // Managed originals Splice deleted.
-    let retained: HashSet<(String, i64, i64)> = clips
-        .iter()
-        .filter_map(|c| {
-            let kind = match s(c, "type") {
-                Some("title") => "video".to_string(),
-                Some(t) => t.to_string(),
-                None => "None".to_string(),
-            };
-            Some((kind, c.get("premiereTrack")?.as_i64()?, c.get("premiereIndex").filter(|v| !v.is_null())?.as_i64()?))
-        })
-        .collect();
-    let mut gone: Vec<TrackItem> = Vec::new();
-    for ((audio, t, i), clip) in &original {
-        let key = (if *audio { "audio" } else { "video" }.to_string(), *t, *i);
-        if managed.contains(&key) && !retained.contains(&key) {
-            gone.push(clip.clone());
-        }
-    }
-    gone.sort_by_key(|c| c.elem);
-    for clip in gone {
-        let Some((audio, t, i)) = locate(ed, clip.elem) else { continue };
-        let v = ed.view();
-        let (cs, ce) = (secs(v.start(&clip)?), secs(v.end(&clip)?));
-        for tr in
-            ed.transitions_near((audio, t), cs, 0.05)?.into_iter().chain(ed.transitions_near((audio, t), ce, 0.05)?)
-        {
-            if ed.track((audio, t)).transitions.contains(&tr) {
-                ed.remove_transition((audio, t), tr)?;
+    if is_original {
+        let retained: HashSet<(String, i64, i64)> = clips
+            .iter()
+            .filter_map(|c| {
+                let kind = match s(c, "type") {
+                    Some("title") => "video".to_string(),
+                    Some(t) => t.to_string(),
+                    None => "None".to_string(),
+                };
+                Some((
+                    kind,
+                    c.get("premiereTrack")?.as_i64()?,
+                    c.get("premiereIndex").filter(|v| !v.is_null())?.as_i64()?,
+                ))
+            })
+            .collect();
+        let mut gone: Vec<TrackItem> = Vec::new();
+        for ((audio, t, i), clip) in &original {
+            let key = (if *audio { "audio" } else { "video" }.to_string(), *t, *i);
+            if managed.contains(&key) && !retained.contains(&key) {
+                gone.push(clip.clone());
             }
         }
-        ed.remove_clip((audio, t), i)?;
-        ed.track_mut((audio, t)).clips.remove(i);
+        gone.sort_by_key(|c| c.elem);
+        for clip in gone {
+            let Some((audio, t, i)) = locate(ed, clip.elem) else { continue };
+            let v = ed.view();
+            let (cs, ce) = (secs(v.start(&clip)?), secs(v.end(&clip)?));
+            for tr in ed.transitions_near((audio, t), cs, 0.05)?.into_iter().chain(ed.transitions_near(
+                (audio, t),
+                ce,
+                0.05,
+            )?) {
+                if ed.track((audio, t)).transitions.contains(&tr) {
+                    ed.remove_transition((audio, t), tr)?;
+                }
+            }
+            ed.remove_clip((audio, t), i)?;
+            ed.track_mut((audio, t)).clips.remove(i);
+        }
+    }
+    // Transitions: kept where one of the same kind, length and alignment is there; else written.
+    let half = 0.5 / fps;
+    for pt in pending {
+        let length = ticks_of(num(pt.item.get("transitionDuration"), 0.5)?)?;
+        let before = ticks_of(num(pt.item.get("transitionBefore"), 0.0)?)?;
+        let Some((a, t, i)) = locate(ed, pt.clip) else { continue };
+        let clip = find_clip(ed, a, t, i).expect("located");
+        let start = secs(ed.view().start(&clip)?);
+        if let Some(&existing) = ed.transitions_near((a, t), start, half)?.first() {
+            let e = &ed.doc.root.children[existing];
+            let tick =
+                |p: &str| e.find_text(p).filter(|x| !x.is_empty()).and_then(|x| x.parse::<i64>().ok()).unwrap_or(0);
+            let dur = tick("TransitionTrackItem/TrackItem/End") - tick("TransitionTrackItem/TrackItem/Start");
+            let same = e.find_text("TransitionTrackItem/MatchName") == Some(pt.match_name.as_str())
+                && (secs(dur) - secs(length)).abs() < half
+                && (secs(tick("TransitionTrackItem/Alignment")) - secs(before)).abs() < half;
+            if same {
+                continue;
+            }
+            ed.remove_transition((a, t), existing)?;
+        }
+        let spec = TransitionSpec { match_name: &pt.match_name, name: &pt.label, duration: length, cut_offset: before };
+        build::add_transition(&mut ed.doc, &mut ed.g, seq, (a, t), &clip, &spec, timebase)?;
+    }
+    Ok(())
+}
+
+fn set_reverse(ed: &mut Ed, clip: &TrackItem, reverse: bool) -> Result<()> {
+    if reverse == ed.view().reversed(clip) {
+        return Ok(());
+    }
+    let core = ed.obj(clip.clip).find_mut("Clip").ok_or_else(|| Error::invalid("missing <Clip> element"))?;
+    if reverse {
+        match core.find_mut("PlayBackwards") {
+            Some(b) => b.text = Some("true".into()),
+            None => core.insert_leaf_before("OutPoint", "PlayBackwards", "true")?,
+        }
+    } else {
+        core.remove_named("PlayBackwards");
     }
     Ok(())
 }

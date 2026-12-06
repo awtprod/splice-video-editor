@@ -20,6 +20,7 @@ on:
       # The reference's Premiere and Resolve tests, which run against splice-nleprojects.
       - 'tests/test_premiere.py'
       - 'tests/test_resolve.py'
+      - 'tests/test_resolve_write.py'
       - 'tests/nle_*.py'
       - 'tests/resolve_fixtures.py'
       - 'tests/fixtures/**'
@@ -43,6 +44,7 @@ on:
       # The reference's Premiere and Resolve tests, which run against splice-nleprojects.
       - 'tests/test_premiere.py'
       - 'tests/test_resolve.py'
+      - 'tests/test_resolve_write.py'
       - 'tests/nle_*.py'
       - 'tests/resolve_fixtures.py'
       - 'tests/fixtures/**'
@@ -118,10 +120,12 @@ jobs:
         working-directory: native
         run: cargo test --locked --release -p splice-model --test conformance -- --nocapture
 
-  # splice-nleprojects reads and writes Premiere and Resolve projects: pure data (no FFmpeg, no
-  # GPU; SQLite is compiled in). Its own job builds and tests it on both platforms and, on Linux,
-  # runs the reference's Premiere and Resolve tests against the release binary
-  # (tests/nle_conformance.py: unexpected failures, or listed ones that now pass, fail the job).
+  # splice-nleprojects reads and writes Premiere and Resolve projects: pure data (no FFmpeg
+  # libraries, no GPU; SQLite is compiled in; a Resolve save runs the ffprobe command to measure
+  # new media). Its own job builds and tests it on both platforms and, on Linux, runs the
+  # reference's Premiere and Resolve tests against the release binary (tests/nle_conformance.py:
+  # unexpected failures, or listed ones that now pass, fail the job) and compares its saves with
+  # the reference's (the parity scripts).
   nleprojects:
     strategy:
       fail-fast: false
@@ -147,8 +151,18 @@ jobs:
       - name: Clippy
         working-directory: native
         run: cargo clippy --locked -p splice-nleprojects --all-targets -- -D warnings
+      # The save tests make their synthetic seed library with tests/resolve_fixtures.py and FFmpeg
+      # (tests/resolve_save.rs); here a missing tool fails them instead of skipping them.
+      - name: FFmpeg for the save tests (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q ffmpeg
+      - name: FFmpeg for the save tests (Windows)
+        if: runner.os == 'Windows'
+        run: choco install ffmpeg -y --no-progress
       - name: Test
         working-directory: native
+        env:
+          SPLICE_REQUIRE_FIXTURES: '1'
         run: cargo test --locked -p splice-nleprojects -- --nocapture
       - name: Release build
         working-directory: native
@@ -157,10 +171,10 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
-          sudo apt-get update -q && sudo apt-get install -y -q ffmpeg
           export SPLICE_DATA_DIR="$RUNNER_TEMP/splice-nle-data"
           python3 tests/nle_conformance.py native/target/release/splice-nleprojects --summary "$RUNNER_TEMP/nle-conformance.json" 2>&1 | tee "$RUNNER_TEMP/nle-conformance.log"
           python3 tests/nle_premiere_parity.py native/target/release/splice-nleprojects 2>&1 | tee "$RUNNER_TEMP/nle-premiere-parity.log"
+          python3 tests/nle_resolve_write_parity.py native/target/release/splice-nleprojects 2>&1 | tee "$RUNNER_TEMP/nle-resolve-write-parity.log"
 
   linux:
     runs-on: ubuntu-latest
@@ -268,7 +282,7 @@ jobs:
         env:
           # The shipped binary finds the FFmpeg libraries in lib/ beside it.
           RUSTFLAGS: -C link-arg=-Wl,-rpath,$ORIGIN/lib
-        run: cargo build --locked --release -p splice-player -p splice-cli -p splice-app
+        run: cargo build --locked --release -p splice-player -p splice-cli -p splice-app -p splice-audio
       - name: Editor smoke test (window under Xvfb on lavapipe; 10,000-clip timeline frame times)
         working-directory: native
         env:
@@ -310,7 +324,7 @@ jobs:
             --stats-json "$media/window.json" "$media/clip.mov"
           cat "$media/window.json"
           python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['presented'] >= 24, d" "$media/window.json"
-      - name: Engine smoke test and the reference picture tests against splice (lavapipe; H.264/HEVC requests encoded as ProRes)
+      - name: Engine smoke test and the reference picture tests against splice and splice-audio (lavapipe; H.264/HEVC requests encoded as ProRes)
         working-directory: native
         run: |
           set -euo pipefail
@@ -318,7 +332,9 @@ jobs:
           ci/engine_smoke.sh "$splice" "$SPLICE_TEST_FFMPEG" "$RUNNER_TEMP/engine"
           # The reference's tests make media with `ffmpeg` and read it with `ffprobe`; H.264 is
           # stood in for by ProRes (no hardware encoder on the runner).
+          # "sound:" entries mix their sound with splice-audio (nested sequences, multicam, subclips).
           PATH="$(dirname "$SPLICE_TEST_FFMPEG"):$PATH" SPLICE_NATIVE_CLI="$splice" SPLICE_NATIVE_H264=prores_hq \
+            SPLICE_AUDIO_RENDERER="$PWD/target/release/splice-audio" \
             SPLICE_DATA_DIR="$RUNNER_TEMP/splice-data" python3 ci/conformance.py
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
@@ -454,7 +470,7 @@ jobs:
         run: cargo test --locked -- --nocapture 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: Release build
         working-directory: native
-        run: cargo build --locked --release -p splice-player -p splice-cli -p splice-app
+        run: cargo build --locked --release -p splice-player -p splice-cli -p splice-app -p splice-audio
       - name: Upload editor screenshots
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -474,13 +490,14 @@ jobs:
           "$player" --info "$(cygpath -w "$media/clip.mov")"
           "$player" --headless --frames 0,23,47 --out "$(cygpath -w "$media/headless")" "$(cygpath -w "$media/clip.mov")"
           ls -l "$media/headless"
-      - name: Engine smoke test and the reference picture tests against splice (WARP; H.264/HEVC requests encoded as ProRes)
+      - name: Engine smoke test and the reference picture tests against splice and splice-audio (WARP; H.264/HEVC requests encoded as ProRes)
         working-directory: native
         run: |
           set -euo pipefail
           ci/engine_smoke.sh target/release/splice.exe "$SPLICE_TEST_FFMPEG" "$RUNNER_TEMP/engine"
           gpl=$(dirname "$(cygpath -u "$SPLICE_TEST_FFMPEG")")
           PATH="$gpl:$PATH" SPLICE_NATIVE_CLI="$(cygpath -w "$PWD/target/release/splice.exe")" SPLICE_NATIVE_H264=prores_hq \
+            SPLICE_AUDIO_RENDERER="$(cygpath -w "$PWD/target/release/splice-audio.exe")" \
             SPLICE_DATA_DIR="$(cygpath -w "$RUNNER_TEMP/splice-data")" python ci/conformance.py
       - name: Package
         if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)

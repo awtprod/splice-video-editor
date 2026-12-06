@@ -35,7 +35,14 @@ struct Worker {
     step: u64,
     /// The frame expected next.
     next: u64,
+    /// The last frame handed to the engine (it is in the engine's frame cache now: the program
+    /// and the multicam viewer showing one angle take it once).
+    handed: Option<u64>,
     last_used: Instant,
+    /// When a shown frame last came from it: a source being prepared for a clip ahead
+    /// (look-ahead) does not move a worker that the frames on screen are still reading (the
+    /// program and the multicam viewer share workers).
+    shown_at: Option<Instant>,
 }
 
 /// Decodes ahead of a moving playhead.
@@ -107,14 +114,12 @@ impl PlaybackSession {
                 continue;
             }
             let plan = plan::plan_frame(seq, f, Strictness::Monitor)?;
-            for layer in plan.layers() {
+            // Sources inside nested sequences too, at the speed and direction through every level.
+            for (owner, layer, speed, reverse) in crate::nest::video_layers(seq, &plan) {
                 if let Content::Video { media, time, pick, .. } = &layer.content {
-                    let Some(m) = seq.media_by_id(media) else { continue };
+                    let Some(m) = owner.media_by_id(media) else { continue };
                     let Some(path) = engine.resolve(m) else { continue };
                     let Ok((_, n)) = engine.locate(&path, *time, *pick) else { continue };
-                    let clip = seq.clip(&layer.clip);
-                    let speed = clip.map_or(1.0, |c| c.speed());
-                    let reverse = clip.is_some_and(|c| c.is_reverse());
                     let step = (speed * self.rate.abs()).round().max(1.0) as u64;
                     let backwards = reverse != (self.rate < 0.0);
                     if current || !wanted.iter().any(|w| w.0 == path) {
@@ -123,9 +128,74 @@ impl PlaybackSession {
                 }
             }
         }
-        for (path, n, step, backwards, _) in &wanted {
+        self.feed(engine, &wanted, rate, now)?;
+        self.stats.frames += 1;
+        let report = engine.render(gpu, project, &self.sequence, time, target);
+        engine.prefetched.clear();
+        report
+    }
+
+    /// Draws the multi-angle viewer (as [`Engine::render_multicam`]) and keeps decoding every
+    /// angle ahead in the play direction, so a live grid plays from decoded-ahead frames. Call
+    /// it beside [`PlaybackSession::render`] once per displayed frame.
+    pub fn render_multicam(
+        &mut self,
+        engine: &mut Engine,
+        gpu: &Gpu,
+        project: &Project,
+        position: &crate::MulticamPosition,
+        target: &wgpu::Texture,
+    ) -> Result<crate::GridReport> {
+        let seq = plan::sequence(project, &self.sequence)?;
+        let rate = seq.frame_rate;
+        let now = Instant::now();
+        let clip = seq.clip(&position.clip);
+        let speed = clip.map_or(1.0, |c| c.speed());
+        let backwards = clip.is_some_and(|c| c.is_reverse()) != (self.rate < 0.0);
+        let step = (speed * self.rate.abs()).round().max(1.0) as u64;
+        let mut wanted: Vec<(PathBuf, u64, u64, bool, bool)> = Vec::new();
+        if let Some(media) = seq.media_by_id(&position.media) {
+            for i in 0..position.angles {
+                let Ok((item, span)) = splice_model::editorial::angle(seq, media, i) else { continue };
+                if span.source_at(position.time).is_none() {
+                    continue;
+                }
+                let (t, pick) = crate::multicam::angle_time(&span, position);
+                let Ok((root, sub_in)) = plan::root_media(seq, item) else { continue };
+                if root.nested_project.is_some() || plan::is_still(root) || root.native_generator.is_some() {
+                    continue;
+                }
+                let Some(path) = engine.resolve(root) else { continue };
+                let Ok((_, n)) = engine.locate(&path, t + sub_in, pick) else { continue };
+                if !wanted.iter().any(|w| w.0 == path) {
+                    wanted.push((path, n, step, backwards, true));
+                }
+            }
+        }
+        self.feed(engine, &wanted, rate, now)?;
+        let playing = true;
+        let report = engine.render_multicam(gpu, project, &self.sequence, position, playing, target);
+        engine.prefetched.clear();
+        report
+    }
+
+    /// Starts (or keeps) a worker per wanted source and takes the frames needed now out of the
+    /// queues into the engine.
+    fn feed(
+        &mut self,
+        engine: &mut Engine,
+        wanted: &[(PathBuf, u64, u64, bool, bool)],
+        rate: splice_model::FrameRate,
+        now: Instant,
+    ) -> Result<()> {
+        for (path, n, step, backwards, current) in wanted {
             let direction = if *backwards { Direction::Reverse } else { Direction::Forward };
             let restart = match self.workers.get(path) {
+                Some(w)
+                    if !current && w.shown_at.is_some_and(|t| now.duration_since(t) < Duration::from_millis(250)) =>
+                {
+                    false
+                }
                 Some(w) => w.direction != direction || w.step != *step || n.abs_diff(w.next) > 2 * *step + 2,
                 None => true,
             };
@@ -144,7 +214,16 @@ impl PlaybackSession {
                 self.stats.restarts += 1;
                 self.workers.insert(
                     path.clone(),
-                    Worker { ahead: worker, generation, direction, step: *step, next: *n, last_used: now },
+                    Worker {
+                        ahead: worker,
+                        generation,
+                        direction,
+                        step: *step,
+                        next: *n,
+                        handed: None,
+                        last_used: now,
+                        shown_at: None,
+                    },
                 );
             }
         }
@@ -152,16 +231,20 @@ impl PlaybackSession {
         // waiting at most one frame slot in all; sources being prepared are left to decode.
         let slot = Duration::from_secs_f64(1.0 / (rate.as_f64() * self.rate.abs()).max(1e-3));
         let deadline = now + self.wait.min(slot);
-        for (path, n, step, backwards, current) in &wanted {
+        for (path, n, step, backwards, current) in wanted {
             let Some(w) = self.workers.get_mut(path) else { continue };
             w.last_used = now;
-            if !current {
+            if *current {
+                w.shown_at = Some(now);
+            }
+            if !current || w.handed == Some(*n) {
                 continue;
             }
             let left = deadline.saturating_duration_since(Instant::now());
             let got = w.ahead.take(w.generation, *n).or_else(|| w.ahead.wait(w.generation, *n, left));
             if let Some(f) = got {
                 self.stats.ready += 1;
+                w.handed = Some(*n);
                 engine.prefetched.insert((path.clone(), *n), f);
             } else {
                 self.stats.missed += 1;
@@ -170,10 +253,7 @@ impl PlaybackSession {
         }
         // Workers for sources no longer near the playhead stop.
         self.workers.retain(|_, w| now.duration_since(w.last_used) < Duration::from_secs(2));
-        self.stats.frames += 1;
         let _ = self.direction();
-        let report = engine.render(gpu, project, &self.sequence, time, target);
-        engine.prefetched.clear();
-        report
+        Ok(())
     }
 }

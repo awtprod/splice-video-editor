@@ -162,7 +162,7 @@ The reference's sound tests run against `splice-audio` through a renderer-under-
 | Mono programs and devices | None | Stereo folds to mono as `0.7071·(L + R)` | New; a centred mono source comes back at unity |
 | Source layouts other than mono, stereo and FFmpeg's named surround layouts | Any layout FFmpeg's resampler can fold | Front, centre, LFE, back, side, back-centre and left/right-of-centre speakers, folded with FFmpeg's default coefficients (measured); any other speaker is refused with an error | Refusing beats a silent wrong fold; top and wide speakers are rare in editing sources |
 
-Not ported yet: multicam sound, selecting or mixing several audio streams of one file (`splice-media` opens the default stream), waveform/timecode sync, AAC delivery (encoder slice). AAF consolidation is `splice-aaf`'s, through `splice-audio`'s source readers (below).
+Not ported yet: selecting or mixing several audio streams of one file (`splice-media` opens the default stream), waveform/timecode sync, AAC delivery (encoder slice). AAF consolidation is `splice-aaf`'s, through `splice-audio`'s source readers (below).
 
 ### AAF turnover: what `splice-aaf` does differently from the reference (2026-12-06)
 
@@ -188,22 +188,35 @@ The AAF plan builds its own copy of the reference's cut (`splice-aaf/src/cut.rs`
 
 The reference's Premiere and Resolve tests run against `splice-nleprojects` through a switch
 (`SPLICE_NLE_PROJECTS`; `tests/nle_projects.py`, run by `tests/nle_conformance.py`). Of
-`test_premiere.py` and `test_resolve.py` (103 tests), 75 call the binary; 93 pass, 2 skip as
-reference internals (a patched `os.stat` in the snapshot copy, the standard-library zstd backend)
-and 8 fail as listed below, each matched by test id and exception. The other 28 test the
-reference's Python internals directly (its blob codecs, snapshot reaping, media probing, server
-routes) and do not reach the binary; their passing is not evidence for the native code.
-`test_resolve_write.py` (library saves) is not ported. `tests/nle_premiere_parity.py`: every
-opening of the 22 Adobe projects (45 sequences) gives the reference's project exactly, values and
-JSON number types; saving each sequence unedited and with 12 kinds of edit gives the reference's
-XML byte for byte in 513 of 585 cases and the same reopened project in 56 (new marker GUIDs; one
-title's payload hash), 13 refused by native only (below), 3 refused by both, none different.
+`test_premiere.py`, `test_resolve.py` and `test_resolve_write.py` (199 tests), 109 call the binary
+(75 open tests, 34 save tests); 184 pass and 15 skip as reference internals: a patched `os.stat`
+in the snapshot copy, the standard-library zstd backend, and 13 save tests that inject a fault or
+a race by patching the reference writer's own functions (`Writer.apply`, `_transitions`,
+`first_overlap`, `items.media_view`, `place.move_no_replace`, `shutil.copyfile`), which a
+subprocess cannot see; each has a native counterpart that injects the same fault at the same
+production step (`tests/resolve_save.rs`, mapping in its header). None fail. The other 75 (90 do not reach the binary, 15 of
+them the skips) test the reference's Python internals directly (its blob codecs, snapshot reaping, media probing, server routes, path
+mapping, staging clean-up, item and media rules) and do not reach the binary; their passing is
+not evidence for the native code. `tests/nle_premiere_parity.py`: every opening of the 22 Adobe
+projects (45 sequences) gives the reference's project exactly, values and JSON number types;
+saving each sequence unedited and with 16 kinds of edit (765 saves) gives the reference's XML byte
+for byte in 613 and the same reopened project in 148 (new objects' random identifiers), 4 refused
+by both; 11 new projects (rates, drop-frame, titles, transitions, linked and split camera sound,
+states and markers) reopen as the reference's do. `tests/nle_resolve_write_parity.py`: 12 saves
+of the synthetic seed library (untouched; trims, reorders, a linked insert, a new WAV and track
+switches; effects and unwritten edits; the same without the opt-in; a crossfade's length, kind and
+an out-of-evidence length; a deletion keeping a graded clip; a check; a template; a `.drp` seed
+with and without the opt-in) give the reference's report and the same rows in every table of the
+written project, random ids masked.
+
+Resolve saving never writes a `.drp` and never changes an existing project, in the reference and
+here alike: a save adds a new project folder to the library, built from a copy of the seed in the
+library's staging folder, verified, and moved in with one no-replace rename. Resolve may have the
+library open meanwhile; nothing it holds is touched.
 
 | Case | Reference | splice-nleprojects | Why |
 |---|---|---|---|
-| Saving a project not opened from a `.prproj` (8 of `test_premiere`'s 11 tests), or a `.prproj` without a sequence | Builds the project, sequence, media objects and placements (py-premiere's builders and media parsers) | Refuses: not ported yet | The builders are the larger half of py-premiere; this slice ports reading and editing in place |
-| Other unported edits: new clips, titles, captions, transitions; caption text/style; title style payload rewrites; relinks and bin moves; retimed fades; subclips | Writes them | Refuses with a message naming the edit | Never dropped silently |
-| An unchanged title font in a save | Re-stores the styled-text payload under a new content-derived `BinaryHash` | Leaves the payload and its hash as they were | Same project on reopening |
+| Edits not ported yet: new captions, caption text and style, title colours, relinks and bin moves, media other than MP4/MOV, one stream of a multi-stream file, retimed fades, subclips | Writes them | Refuses with a message naming the edit | Never dropped silently |
 | zstd | Standard library, `zstandard`, `pyzstd` or its own pure-Python decoder | `ruzstd` behind the reference's frame checks (one frame, no dictionary, block walk, declared size, checksum) and a 64 MB window bound | One decoder (`ruzstd` ≥ 0.9.1, which bounds each block's output at 128 KiB: RUSTSEC-2026-0344); refusals use the reference's words where the cause is the one it names |
 | Fields the writer does not write (a clip's new media, unknown clip settings, colour/transform/title/keyframe settings Premiere is not given, media renames and bin moves, track counts, extra mixer and caption settings) | Saved, and silently dropped | Refused, naming the field | No edit is lost without a message |
 | Malformed project JSON (`clips` missing, null or not a list of objects; lists and maps of the wrong kind) | Fails or saves an empty timeline depending on the field | Refused: "Invalid project: ..." | Malformed input is never an empty timeline |
@@ -211,6 +224,12 @@ title's payload hash), 13 refused by native only (below), 3 refused by both, non
 | A `.drp`'s XML nesting | No depth limit | 512 levels (Premiere: 256) | Bounded recursion |
 | Premiere bins that form a cycle | Recursion error | Refused: "Premiere bins form a cycle" | |
 | Resolve media linking (`link_media`) | A Python callback probing files | The binary reports the paths and takes the callback's results | Probing is `splice-media`'s; the format logic stays here |
+| Resolve save callbacks (`originals`, `resolve_media`, `remember`) | Python callbacks | Their answers are passed in the request (the kept original's path, each media URL's local file); remembering the library is the caller's | The server keeps the originals and the media folders |
+| Local time of a new media file's modification (Resolve's `Clip` field 3) | `time.localtime` | The system's zone data (`TZ`, `/etc/localtime`, its POSIX rule past the last transition); on Windows `SystemTimeToTzSpecificLocalTimeEx` with the dynamic zone | No libc time zone in safe Rust |
+| A new clip whose file cannot be measured (unknown time zone, no `ffprobe`, unlinked) | Reported, and the project is saved without it | A confirmed save is refused naming the clips; a check reports them | A placed project never lacks a clip the request holds |
+| A `.drp` seed when the caller says nothing about a converter | Refused (no converter) | Refused unless `drpSeed` is JSON `true` | |
+| The final move where `RENAME_NOREPLACE` is not available | A rename right after a fresh check | The name is claimed with an exclusive `mkdir` first | An empty folder appearing in between is never replaced |
+| Name folding for "a project of this name exists" | `casefold` after NFD | Unicode lower case (`ς` as `σ`) after NFD | Folds the same names for every case the tests and Windows' rules exercise |
 
 `test_original_stays_out_of_the_model` is timing-dependent in both: the fixture builds the `.drp`
 twice and the zip records the time, so a run that crosses a two-second boundary differs.
@@ -285,7 +304,7 @@ Results (2026-12-06, after review; `splice` release build, UHD 630 with VAAPI H.
 | test_render_enabled | 10 | 5 | three check sound (an audio-only `wav` export, or the mix); `test_disabled_picture_with_embedded_sound_next_to_its_enabled_linked_sound` puts a sound clip on track +2, which the model refuses on import (sound tracks are negative; the editor never writes such a clip, the reference export draws it); `test_disabled_clips_inside_nested_material` needs nested sequences (phase 3) |
 | test_render_scale | 3 | 1 | 8192×4320 H.264: no software H.264 encoder, and the UHD 630's VAAPI encoder stops at 4096; the feature-length test is skipped unless `SPLICE_SLOW_TESTS=1` (unmeasured) |
 | test_delivery | 12 | 8 | two need a colour grade (phase 3); `test_250_cuts_frame_count_and_selectable_subtitles` needs subtitle tracks; `test_fractional_video_origin_and_delayed_audio` checks the sound |
-| test_multicam_nested | 9 | 0 | `test_subclip_export_uses_parent_at_exact_offset` passes its parent-offset picture checks and fails on sound; the eight nested and multicam tests need phase 3 (their fixtures are also refused on import: `media.invalid`) |
+| test_multicam_nested | 9 | 0 | `test_subclip_export_uses_parent_at_exact_offset` passes its parent-offset picture checks and fails on sound; the eight nested and multicam tests need phase 3 (their fixtures are also refused on import: `media.invalid`). All pass since phase 3b (below) |
 | test_disabled_render | 1 | 0 | colour grade (phase 3) |
 | test_stream_seek, test_effects, test_effects_regressions, test_render_jobs | 4 | 4 | |
 
@@ -346,6 +365,71 @@ only checks that the picture is bright enough, a weak check of range scaling.
 maths is covered by `splice-render` unit tests, `tests/colour.rs` (3D and 1D LUTs, custom
 domains, partial intensity, against the CPU chain) and the parity tests above.
 
+**Colour inside nested sequences and multicam clips** (merge with phase 3b). A nest's child
+layers go through the same colour chain as top-level layers (the child is drawn with its own
+clips: grades, grade keyframes, input and look LUTs, blend modes, adjustment layers); a multicam
+clip's grade reaches the program through its angle clips, which carry the clip's colour. Each
+layer's colour plan holds its own clip (angle clips are made by the planner and are not in the
+project). The nest cache key covers every colour parameter that changes the nest's pixels: the
+control values and keyframe mix at that frame, which controls are keyframed, each LUT's content
+digest (shape, domain, samples; LUTs are embedded in the project, so a re-imported `.cube`
+file with new samples changes the key), the intensity, the blend mode, adjustment layers, each
+source's colour reading, and the programme (an HDR master draws its nests in PQ or HLG; the nest
+frame is tagged so and passes through). Natively a graded, LUT'd, blended and adjusted sequence
+draws the same nested as flat within a 16-bit step (`tests/colour.rs`), also in a PQ master. On
+the way: `Canvas::to_frame` rounds codes above black strictly up, so a graded white (exactly
+1.0) comes back as 1.0, not one half-float step below.
+
+### Phase 3b: nested sequences and multicam, picture and sound (2026-12-06)
+
+What is built (details in `native/splice-engine/README.md`, "What it draws"):
+
+| Feature | Where | How |
+|---|---|---|
+| Nested sequence as a clip | `splice-engine` `nest.rs`, `render.rs` | The child's own frame plan at the child frame the clip's source time picks (child rate, In point, speed, ramps, reverse); drawn at the child's size, turned into a 16-bit frame (`splice_render::Canvas::to_frame`) and placed like a source (fit, transform, crop, opacity, dips, dissolves, wipes). Four levels at most; cycles refused; child notices reported on the parent clip; drawn frames cached by plan fingerprint (`EngineOptions::nest_frames`); decode-ahead follows sources inside nests; the export checks a nest's own footage over its whole length |
+| Multicam clip | `splice-model` `editorial.rs` (shared), engine and mixer | The reference's `_expand_editorial_clips`: angle on screen and angles heard as plain clips of the angles' media, cut to what each angle covers (offset, `in`, duration), keyframes sliced, retimed fades and dips advanced, transitions cut; the reference's refusals and messages |
+| Angle switch | `splice-model` `edit/multicam.rs` | `switch_angle`: cut at the playhead (with linked sound, which follows the angle when the multicam's sound follows the picture) or switch the whole clip, `multicam.js` `switchAngle` |
+| Multi-angle viewer | `splice-engine` `multicam.rs` | `multicam_at` + `Engine::render_multicam` (2×2 or 3×3 grid, live, active angle bordered); `PlaybackSession::render_multicam` decodes every angle ahead |
+| Multicam sound | `splice-audio` `plan.rs` | The same expansion: `camera1`, `follow`, `fixed`, `all`, a clip's `multicamAudioAngle`; camera sound on sound track 64 as the reference; an angle without sound is silence; angle switches land on the sample the cut lands on (adjacent clips, one placement rule) |
+| Subclip sound | `splice-audio` `plan.rs` | Clips of subclips play their root media from `in` + every generation's `subclipIn` (`editorial::subclip_root`); the picture already did |
+
+Conformance (lavapipe, `splice` and `splice-audio` release builds; every test run on its own through wrappers that log which binaries it started; logs in the project's evidence folder, `native/multicam/conformance`, `count-summary.tsv`). The reference tests that render nested, multicam or subclip material run with `SPLICE_NATIVE_SOUND=1` (`tests/renderer_under_test.py`): `splice export` writes the picture, `splice-audio render` mixes the same project, and FFmpeg puts the mix in place of the export's silent track with the reference's encoders; an audio-only `wav` delivery is the mix itself. In `native/ci/conformance-picture.txt` they are the `sound:` entries.
+
+| Module | Tests touching nests, multicam or subclips | Start Rust and pass | Do not start a native binary | Fail |
+|---|---:|---:|---:|---:|
+| test_multicam_nested | 18 | 11 | 7 | 0 |
+| test_render_enabled | 1 | 1 | 0 | 0 |
+| test_effects | 3 | 1 | 1 | 1 |
+| **Total** | **22** | **13** | **8** | **1** |
+
+- The 13 are in CI on Linux and Windows. The 8 that start no native binary test the reference's Premiere and Resolve writers, `_expand_editorial_clips` itself (`test_angle_window_advances_existing_effect_clocks`; the same expectations run in Rust as `editorial::tests::a_window_advances_the_clocks_and_slices_keyframes`) and the effects validator; they pass under the switch but count for nothing.
+- `test_effects.EffectRenders.test_nested_sequences_apply_outer_effects_to_the_composite` fails on its outer mask (masks are the colour and effects slice); its nest itself renders.
+- `test_effects_regressions.ExportRefusals.test_refusals_match_the_editor` (stabilizing a multicam clip) now gets the model's message as the reference words it (the harness unwraps the command's `invalid: <message> [<code>]`); it still fails on a mask-keyframe message, which is the effects slice's.
+- `test_render_enabled.test_disabled_clips_inside_nested_material` counts calls to the reference's `_render_prepared` to show a disabled nest is not rendered; that count is now reference-only (the native engine has no intermediate renders and never plans a disabled clip), as the audio slice did for its chunker count. Its picture and sound checks run on both.
+- Nothing else in the CI list regressed: 35 plain, 5 parity and 13 `sound:` entries pass locally.
+
+Divergences and changes found on the way:
+
+- **No intermediate.** The reference renders each nest into a ProRes or H.264 file (FFV1 for deep deliveries) and decodes it again; the engine draws the child into a 16-bit frame, so a nest costs no generation loss. Natively a plainly cut nest draws exactly the values its clips draw flat (asserted to the 16-bit float in `tests/nest_multicam.rs`); the reference's own nest-versus-flat tests pass on both.
+- **Super-white and below-black survive a nest** (to −7 % and +109 %, the 16-bit limited scale) as they do drawn flat; the reference's intermediate keeps what its codec keeps.
+- **The nest cache** keys a drawn nest frame on its whole resolved plan: every layer, source time, transform and transition, nests inside, size and rate, blending, background, and for each source the file it resolves to with its whole media item. Two nests with the same ids for different files, or a relink that keeps the ids, draw their own files (review of the first revision: the key held ids only and served one child's frames for another's). A cached frame replays its draw-time notices (an offline file) on every frame that reuses it. With colour (phase 3a) the plan also carries each layer's grade, keyframe mix, LUT content digests, blend mode and adjustment layers, and the key the programme (Rec. 709, PQ or HLG).
+- **A nest past its end holds its last frame**; the export refuses a clip reading more than 50 ms past the nest's length (its media duration or last clip, whichever is later), as for files.
+- **Refused on opening.** The model refuses a fifth level of nesting and a sequence inside itself when a project opens, even in a nest no enabled clip uses; the reference refuses only nests it renders. Same messages' meaning ("more than four levels", "Circular nested sequence reference"); the engine keeps its own checks with the reference's exact words for projects made in code.
+- **Retimed dips without a dip transition** (`pictureDip` alone, as cuts, trims, multicam windows and the Premiere importer leave them) were ignored by the phase 2 engine; they now apply, as in the reference.
+- **Signal blending skips an identity.** On the gamma-encoded signal (`BlendSpace::Signal`, the default), a BT.709 layer already in the target's primaries is no longer linearised and encoded again (two `pow`s that are the identity in exact arithmetic). The old pair moved values by about one 16-bit float step in general and by up to four near the BT.709 curve's knee (about 0.081, where the shader's piecewise thresholds are rounded): input 0.08111572265625 came back as 0.08087158203125 (a formula check, not a GPU measurement). Every engine, render and conformance test passes unchanged.
+- **Sound of an angle with no sound stream** is silence, as the reference's optional angle sound; the mixer already silences any clip whose file has no sound, which the reference refuses for ordinary clips (unchanged, phase 4).
+- **Viewer decode-ahead** covers file angles; an angle that is itself a nested sequence is drawn but its sources are not decoded ahead, and angles reading one file at different times share one decode-ahead worker.
+- **Viewer look**: grid, gaps and border widths from `multicam.css` at a 540-line monitor, scaled; the 14 % white border is drawn as its colour over the tile; labels are the application's to draw (`GridTile::name`, `rect`).
+
+Performance, multi-angle viewer plus program monitor (`splice-engine` example `multicam_grid`, 1920×1080 monitor targets, playback paced at the sequence rate through `PlaybackSession`, GPU waited each frame; Intel UHD 630, Mesa 26.0.8 ANV; host load average 4–7 on 20 threads; JSON in the evidence folder's `perf`):
+
+| 4 angles | ms per displayed frame (mean / p95) | Budget | Late frames |
+|---|---:|---:|---:|
+| H.264 1080p 23.976 | 15.6 / 16.6 | 41.7 | 0 of 96 |
+| ProRes 422 HQ 1080p 59.94 | 17.5 / 18.0 | 16.7 | 138 of 140 |
+
+H.264 plays live with room to spare; four ProRes 422 HQ 1080p59.94 angles miss real time by about 5 % on this iGPU: decoding is off the render thread, and the time is uploads (about 6.8 ms for the grid's four 10-bit 4:2:2 frames) and composites. Without decode-ahead (stepping), the same sets take 15.3 and 22.6 ms. lavapipe (CPU): 32 ms per frame for the H.264 set, unpaced.
+
 ## Phases
 
 | Phase | Delivers | Proves |
@@ -358,6 +442,8 @@ domains, partial intensity, against the CPU chain) and the parity tests above.
 | 5. Application | Timeline, monitors, inspector, bins, markers, trim mode, export and turnover dialogs | An editor can cut a short end to end. Starts once phase 1 and the toolkit decision are done, alongside 2–4 |
 | 6. Interchange | Rust ports of every format. Until then the application calls the existing Python interchange as a bundled helper, not a server | Round-trip and corpus tests pass |
 | 7. Release | Installers for Windows and Linux, signing, licence files | |
+
+Phase 3b status (2026-12-06): nested sequences, multicam clips (picture, sound, angle switching, the multi-angle viewer) and subclip sound; see "Phase 3b" above.
 
 Phase 2 status (2026-12-06): `splice-engine` (one render graph for the monitor and the export: cuts, track stacking, enable/disable, source In/Out, fit, scale, rotation, position, crop, opacity, keyframes, cross dissolves, dips, wipes, titles, constant speed, reverse, ramps and freezes, sequence size and rate), the export encoders in `splice-media` (ProRes, DNxHR, FFV1, hardware H.264/HEVC; MOV, MP4, MXF, MKV) and the `splice` command (`splice-cli`). Results, performance and what is not rendered yet: "Phase 2 conformance" above, `native/README.md` and `native/splice-engine/README.md`.
 

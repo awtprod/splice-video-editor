@@ -158,12 +158,12 @@ const PROJECT_WRITTEN: [&str; 18] = [
     "premiereSequence",
     "premiereSequences",
 ];
-const CAPTION_WRITTEN: [&str; 10] = [
+/// A caption's `track` is not written: moving a caption to another track is refused.
+const CAPTION_WRITTEN: [&str; 9] = [
     "id",
     "start",
     "duration",
     "text",
-    "track",
     "fontFamily",
     "fontSize",
     "fillColor",
@@ -248,6 +248,29 @@ pub fn check_unwritten(p: &Map<String, Json>, original: &Json) -> Result<()> {
         for k in a.keys().chain(b.keys()) {
             if k != "mediaId" && !CLIP_WRITTEN.contains(&k.as_str()) && !same(a.get(k), b.get(k)) {
                 return Err(unwritten(&format!("A Premiere clip's `{k}`")));
+            }
+        }
+        // Volume is written to sound clips only (a picture clip's embedded sound has no volume
+        // component the writer sets).
+        if a.get("type").and_then(Json::as_str) != Some("audio") && !same(a.get("volume"), b.get("volume")) {
+            return Err(unwritten("The volume of a Premiere picture clip"));
+        }
+        // Transitions the writer does not author (Premiere's own, kept as `native`, or a style it
+        // does not know) must stay exactly as they are.
+        let style = a.get("transition").and_then(Json::as_str).unwrap_or("none");
+        let audio = a.get("type").and_then(Json::as_str) == Some("audio");
+        let authored = if audio {
+            ["none", "dissolve"].contains(&style)
+        } else {
+            ["none", "dissolve", "fade", "wipe"].contains(&style)
+        };
+        if !authored {
+            for k in ["transition", "transitionDuration", "transitionBefore", "transitionMatchName"] {
+                if !same(a.get(k), b.get(k)) {
+                    return Err(unwritten(&format!(
+                        "Changing a Premiere transition the writer does not author (`{k}`)"
+                    )));
+                }
             }
         }
         check_map("A Premiere clip's colour setting", a.get("color"), b.get("color"), &COLOR_WRITTEN)?;

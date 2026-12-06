@@ -42,7 +42,8 @@ pub fn hdr_master_check(
         }
         return Ok(());
     }
-    let Some(clip) = seq.clips.iter().find(|c| c.id == l.clip) else { return Ok(()) };
+    let found = l.colour.as_ref().map(|c| c.clip.clone()).or_else(|| seq.clip(&l.clip).cloned());
+    let Some(clip) = found.as_deref() else { return Ok(()) };
     let media = clip.media_id.as_deref().and_then(|id| seq.media_by_id(id));
     let bypass = clip.color.as_ref().is_some_and(bypassed);
     let input = l.colour.as_ref().is_some_and(|c| c.input.is_some());
@@ -76,8 +77,15 @@ pub const ANIMATED: [(&str, f64, f64, f64); 6] = [
 pub const MAX_KEY_TIMES: usize = 16;
 
 /// What a layer is graded with at one frame.
-#[derive(Clone, Debug, PartialEq)]
+///
+/// Its `Debug` form (which a nested sequence's cache key hashes, through the plan) holds every
+/// control value at this frame, the keyframe mix, which controls are keyframed (that decides
+/// what an HDR source grades before its tone map) and each LUT as a digest of its content, not
+/// its samples.
+#[derive(Clone, PartialEq)]
 pub struct ColourPlan {
+    /// The clip graded (a multicam angle's clip is made by the planner, not found in the project).
+    pub clip: Arc<Clip>,
     /// The controls at the grade keyframe at or before the frame (or the clip's own).
     pub a: ClipColor,
     /// The controls at the next keyframe and the eased weight of that side (grade keyframes).
@@ -90,6 +98,57 @@ impl ColourPlan {
     pub fn bypassed(&self) -> bool {
         bypassed(&self.a)
     }
+}
+
+impl std::fmt::Debug for ColourPlan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let side = |c: &ClipColor| {
+            let lut = c.lut.as_ref().map(lut_digest);
+            format!("{:?} lut {lut:?}", ClipColor { lut: None, ..c.clone() })
+        };
+        let keyed: Vec<&str> = ANIMATED
+            .iter()
+            .map(|a| a.0)
+            .filter(|k| self.clip.keyframes.as_ref().is_some_and(|m| m.get(*k).is_some_and(|v| !v.is_empty())))
+            .collect();
+        f.debug_struct("ColourPlan")
+            .field("clip", &self.clip.id)
+            .field("keyed", &keyed)
+            .field("a", &side(&self.a))
+            .field("b", &self.b.as_ref().map(|(c, w)| (side(c), w)))
+            .field("input", &self.input.as_ref().map(lut_digest))
+            .finish()
+    }
+}
+
+/// A content digest of a project LUT (shape, domain, samples), computed once per shared LUT.
+pub fn lut_digest(l: &Arc<ModelLut>) -> u64 {
+    use std::hash::{Hash, Hasher};
+    type Seen = HashMap<usize, (Arc<ModelLut>, u64)>;
+    static DIGESTS: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
+    let key = Arc::as_ptr(l) as usize;
+    let mut guard = DIGESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    if let Some((_, d)) = map.get(&key) {
+        return *d;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (l.size, l.domain_min.map(|v| v.map(f64::to_bits)), l.domain_max.map(|v| v.map(f64::to_bits))).hash(&mut h);
+    for v in &l.data {
+        v.to_bits().hash(&mut h);
+    }
+    if let Some(c) = &l.curve {
+        c.size.hash(&mut h);
+        for v in &c.data {
+            v.to_bits().hash(&mut h);
+        }
+    }
+    let d = h.finish();
+    if map.len() >= 64 {
+        map.clear();
+    }
+    map.insert(key, (l.clone(), d));
+    d
 }
 
 fn bypassed(c: &ClipColor) -> bool {
@@ -458,14 +517,14 @@ fn segment_weight(clip: &Clip, start: f64, u: f64) -> f64 {
 /// What a clip is graded with at clip-local time `local` (`None`: no colour work). `media` is
 /// every item the clip reads through (the first input LUT found, from the item it names up to
 /// its root, is used).
-pub fn plan(clip: &Clip, media: &[&Media], local: f64) -> Option<ColourPlan> {
+pub fn plan(clip: &Arc<Clip>, media: &[&Media], local: f64) -> Option<ColourPlan> {
     let input = media.iter().find_map(|m| m.input_lut.clone());
     if !has_colour_work(clip, input.is_some()) {
         return None;
     }
     let own = clip.color.clone().unwrap_or_default();
     if bypassed(&own) {
-        return Some(ColourPlan { a: own, b: None, input });
+        return Some(ColourPlan { clip: clip.clone(), a: own, b: None, input });
     }
     let times = key_times(clip);
     let (a, b) = match times.as_slice() {
@@ -484,7 +543,7 @@ pub fn plan(clip: &Clip, media: &[&Media], local: f64) -> Option<ColourPlan> {
             }
         }
     };
-    Some(ColourPlan { a, b, input })
+    Some(ColourPlan { clip: clip.clone(), a, b, input })
 }
 
 /// A clip's blend mode (`effects.blend`; effects bypassed: normal).
