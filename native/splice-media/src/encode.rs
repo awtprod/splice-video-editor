@@ -1018,7 +1018,14 @@ impl Encoder {
 
     /// Flushes the encoders, finishes the file and moves it to its destination (replacing what
     /// was there). Until this returns `Ok`, the destination is untouched.
-    pub fn finish(mut self) -> Result<EncodeReport> {
+    pub fn finish(self) -> Result<EncodeReport> {
+        self.finish_unless(|| false).map(|r| r.expect("not stopped"))
+    }
+
+    /// [`Encoder::finish`], unless `stop` says so when the file is complete and about to be put
+    /// in place (the last moment a cancellation can be honoured): then the temporary file is
+    /// removed, the destination is left as it was, and `Ok(None)` is returned.
+    pub fn finish_unless(mut self, stop: impl Fn() -> bool) -> Result<Option<EncodeReport>> {
         self.video.send_eof().map_err(Error::Ffmpeg)?;
         self.drain_video()?;
         self.flush_audio(true)?;
@@ -1031,10 +1038,14 @@ impl Encoder {
         let Encoder { output, mut partial, mut report, frames, .. } = self;
         // Close the file, then put it in place of the destination.
         drop(output);
+        if stop() {
+            // `partial` removes its file when dropped.
+            return Ok(None);
+        }
         partial.publish()?;
         report.frames = frames;
         report.bytes = std::fs::metadata(&partial.dest).map(|m| m.len()).unwrap_or(0);
-        Ok(report)
+        Ok(Some(report))
     }
 }
 

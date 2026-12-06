@@ -116,6 +116,36 @@ fn a_failed_or_cancelled_export_leaves_the_destination_untouched() {
 }
 
 #[test]
+fn a_cancel_up_to_the_last_frame_still_leaves_the_destination_untouched() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("review-late-cancel");
+    let src = codes(&dir, "a.mkv", 64, 36, 120, 128, 128);
+    let p = project(simple(&src, 0.5));
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let sentinel = b"an earlier delivery";
+    // The flag is set from the progress callback after the next-to-last and after the very last
+    // frame: both before the file is published, so both must leave the destination alone.
+    for late in [1u64, 0] {
+        let out = dir.join("out.mov");
+        std::fs::write(&out, sentinel).unwrap();
+        let flag = Arc::new(AtomicBool::new(false));
+        let set = flag.clone();
+        let mut o = ExportOptions::new(VideoCodec::parse("prores_hq").unwrap());
+        o.cancel = Some(flag);
+        o.progress = Some(Box::new(move |done, total| {
+            if done + late >= total {
+                set.store(true, std::sync::atomic::Ordering::Release);
+            }
+            ExportControl::Continue
+        }));
+        let r = splice_engine::export(&mut e, &gpu, &p, &out, o);
+        assert!(matches!(r, Err(EngineError::Cancelled)), "cancelled {late} frame(s) before the end: {r:?}");
+        assert_eq!(std::fs::read(&out).unwrap(), sentinel, "a late cancel replaced the destination");
+        no_partials(&dir);
+    }
+}
+
+#[test]
 fn each_media_item_reads_its_untagged_source_with_its_own_matrix() {
     let Some(gpu) = common::gpu() else { return };
     let dir = tm::scratch("review-matrix");

@@ -63,7 +63,16 @@ impl EngineRenderer {
         let base = self.base.clone();
         let cache_bytes = self.cache_bytes;
         self.engine.get_or_insert_with(|| {
-            Engine::new(&ctx.gpu, EngineOptions { resolver: Some(resolver(base)), cache_bytes, ..Default::default() })
+            Engine::new(
+                &ctx.gpu,
+                EngineOptions {
+                    resolver: Some(resolver(base)),
+                    cache_bytes,
+                    // The SDR viewing rule: the monitor shows what a display shows of the export.
+                    monitor: splice_engine::MonitorLight::Display,
+                    ..Default::default()
+                },
+            )
         })
     }
 }

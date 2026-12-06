@@ -125,6 +125,21 @@ pub struct EngineOptions {
     pub cache_bytes: usize,
     /// Uploaded frames kept on the GPU for reuse (held frames, slow motion, scrubbing).
     pub gpu_frames: usize,
+    /// How [`Engine::render`] turns the composite into light for a monitor (blending on the
+    /// signal): the camera curve undone (scene light, the default), or a BT.1886 display's
+    /// light (gamma 2.4), the SDR viewing rule an editor's monitor and a display conversion of
+    /// the export follow. Exports are not affected.
+    pub monitor: MonitorLight,
+}
+
+/// See [`EngineOptions::monitor`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MonitorLight {
+    /// Scene light: the BT.709 camera curve undone.
+    #[default]
+    Scene,
+    /// Display light: what a BT.1886 reference display emits for the signal.
+    Display,
 }
 
 impl Default for EngineOptions {
@@ -136,6 +151,7 @@ impl Default for EngineOptions {
             pool: splice_media::PoolConfig { streams: 4, ..Default::default() },
             cache_bytes: 512 << 20,
             gpu_frames: 24,
+            monitor: MonitorLight::Scene,
         }
     }
 }
@@ -148,6 +164,7 @@ impl std::fmt::Debug for EngineOptions {
             .field("blend", &self.blend)
             .field("cache_bytes", &self.cache_bytes)
             .field("gpu_frames", &self.gpu_frames)
+            .field("monitor", &self.monitor)
             .finish()
     }
 }

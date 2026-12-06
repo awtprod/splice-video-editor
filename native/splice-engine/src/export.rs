@@ -49,8 +49,8 @@ pub struct ExportOptions {
     /// Called after each frame with (frames done, frames in all); returning
     /// [`ExportControl::Stop`] cancels the export.
     pub progress: Option<Box<dyn FnMut(u64, u64) -> ExportControl>>,
-    /// Set from anywhere (another thread, a signal handler) to cancel the export before its
-    /// next frame.
+    /// Set from anywhere (another thread, a signal handler) to cancel the export: honoured
+    /// before each frame and once more just before the finished file is put in place.
     pub cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -422,7 +422,12 @@ fn encode_frames(
             return Err(EngineError::Cancelled);
         }
     }
-    let encode = encoder.finish().map_err(EngineError::Encode)?;
+    // A cancel is honoured until the moment the finished file would be put in place.
+    let cancel = options.cancel.clone();
+    let encode = encoder
+        .finish_unless(|| cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire)))
+        .map_err(EngineError::Encode)?
+        .ok_or(EngineError::Cancelled)?;
     let n = total.max(1) as f64;
     (report.render_ms, report.planes_ms, report.encode_ms) = (render_ms / n, wait_ms / n, encode_ms / n);
     Ok((encode, report))

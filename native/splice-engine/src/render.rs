@@ -225,7 +225,11 @@ impl Engine {
             BlendSpace::Signal => {
                 let [work, _] = self.scratch(gpu, w, h)?;
                 let (report, result) = self.render_frame_into(gpu, seq, frame, Strictness::Monitor, &work)?;
-                self.canvas.to_linear(gpu, &result, target, Encoding::Signal)?;
+                let encoding = match self.options.monitor {
+                    crate::MonitorLight::Scene => Encoding::Signal,
+                    crate::MonitorLight::Display => Encoding::SignalDisplay,
+                };
+                self.canvas.to_linear(gpu, &result, target, encoding)?;
                 Ok(report)
             }
         }

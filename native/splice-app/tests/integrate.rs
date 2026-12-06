@@ -389,3 +389,96 @@ fn the_timeline_shows_thumbnails_waveforms_and_engine_notices() {
     assert_eq!(h.state().strips.results, results, "no work while idle");
     shoot(&mut h, "int-06-thumbnails-waveforms-notices");
 }
+
+/// The display value of an 8-bit R'G'B' signal code under the SDR viewing rule: BT.1886
+/// (gamma 2.4) to light, then the sRGB curve a desktop display expects (zscale's 709 to sRGB).
+fn display_code(signal: u8) -> f64 {
+    let l = (signal as f64 / 255.0).powf(2.4);
+    let e = if l <= 0.0031308 { 12.92 * l } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+    e * 255.0
+}
+
+#[test]
+fn the_program_monitor_shows_what_the_export_holds() {
+    let dir = common::scratch("int-colour");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let r = FrameRate::new(24000, 1001).unwrap();
+    app.run(Command::NewProject { name: "Bars".into(), width: 1280, height: 720, rate: r }).unwrap();
+    app.run(Command::Import(vec![m.h264.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let bars = common::media_id(&app, &m.h264);
+    app.run(Command::OpenSource(bars)).unwrap();
+    app.run(Command::Place(PlaceMode::Overwrite)).unwrap();
+    app.focus = splice_app::app::Focus::Program;
+    app.run(Command::Seek(r.frames(5))).unwrap();
+    app.run(Command::Action(splice_app::keymap::Action::MarkIn)).unwrap();
+    app.run(Command::Action(splice_app::keymap::Action::MarkOut)).unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    step_until(&mut h, "the frame", |a| a.program.last == Drawn::Picture);
+    h.step();
+    let gpu = h.state().gpu.clone().unwrap();
+    let (mw, mh, monitor) = h.state().program.view.read_display(&gpu).expect("the monitor's picture");
+    // The same frame exported (10-bit ProRes, Rec. 709 video range), decoded to R'G'B' codes.
+    let out = dir.join("frame.mov");
+    let mut s = ExportSettings::new("frame", &dir);
+    s.path = out.clone();
+    s.span = Span::InOut;
+    s.mixdown = Mixdown::None;
+    h.state_mut().run(Command::Export(Box::new(s))).unwrap();
+    step_until(&mut h, "the export", |a| a.export.is_none());
+    let rgb = splice_testmedia::ffmpeg_output(&[
+        "-v",
+        "error",
+        "-i",
+        out.to_str().unwrap(),
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale=in_color_matrix=bt709:in_range=tv:out_range=pc:flags=accurate_rnd+full_chroma_int,format=rgb24",
+        "-f",
+        "rawvideo",
+        "-",
+    ]);
+    let (ew, eh) = (1280usize, 720usize);
+    assert_eq!(rgb.len(), ew * eh * 3);
+    // The monitor fits the sequence into its view.
+    let scale = (mw as f64 / ew as f64).min(mh as f64 / eh as f64);
+    let (ox, oy) = ((mw as f64 - ew as f64 * scale) / 2.0, (mh as f64 - eh as f64 * scale) / 2.0);
+    let ep = |x: usize, y: usize| -> [u8; 3] {
+        let i = (y * ew + x) * 3;
+        [rgb[i], rgb[i + 1], rgb[i + 2]]
+    };
+    let mp = |x: usize, y: usize| -> [u8; 3] {
+        let i = (y * mw as usize + x) * 4;
+        [monitor[i], monitor[i + 1], monitor[i + 2]]
+    };
+    let flat = |c: [u8; 3], others: &[[u8; 3]]| others.iter().all(|o| (0..3).all(|k| c[k].abs_diff(o[k]) <= 1));
+    let mut compared = 0;
+    let mut worst = (0.0f64, String::new());
+    for gy in 1..12 {
+        for gx in 1..20 {
+            let (x, y) = (gx * ew / 20, gy * eh / 12);
+            let e = ep(x, y);
+            if !flat(e, &[ep(x - 6, y), ep(x + 6, y), ep(x, y - 6), ep(x, y + 6)]) {
+                continue;
+            }
+            let (mx, my) = ((ox + (x as f64 + 0.5) * scale) as usize, (oy + (y as f64 + 0.5) * scale) as usize);
+            let mc = mp(mx, my);
+            if !flat(mc, &[mp(mx - 2, my), mp(mx + 2, my), mp(mx, my - 2), mp(mx, my + 2)]) {
+                continue;
+            }
+            compared += 1;
+            for k in 0..3 {
+                let want = display_code(e[k]);
+                let d = (mc[k] as f64 - want).abs();
+                if d > worst.0 {
+                    worst = (d, format!("at {x},{y}: monitor {mc:?}, export {e:?} -> display {:.1}", want));
+                }
+            }
+        }
+    }
+    println!("compared {compared} flat points; worst {:.1} codes {}", worst.0, worst.1);
+    assert!(compared >= 30, "enough flat areas to compare: {compared}");
+    assert!(worst.0 <= 2.0, "the monitor differs from the export by {:.1} codes {}", worst.0, worst.1);
+}
