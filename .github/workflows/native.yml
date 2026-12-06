@@ -13,6 +13,9 @@ on:
       # The reference's sound tests, which run against splice-audio.
       - 'tests/*audio*.py'
       - 'tests/test_effects_ramp_sound.py'
+      # The reference's interchange and its tests, which run against splice-interchange.
+      - 'interchange/**'
+      - 'tests/*interchange*.py'
   push:
     branches: [dev, main]
     paths:
@@ -22,6 +25,9 @@ on:
       # The reference's sound tests, which run against splice-audio.
       - 'tests/*audio*.py'
       - 'tests/test_effects_ramp_sound.py'
+      # The reference's interchange and its tests, which run against splice-interchange.
+      - 'interchange/**'
+      - 'tests/*interchange*.py'
   workflow_dispatch:
 
 permissions:
@@ -233,6 +239,16 @@ jobs:
           python -m unittest -v tests.test_audio_mixing tests.test_audio_effects tests.test_audio_loudness \
             tests.test_audio_defects tests.test_render_audio_mix tests.test_effects_ramp_sound 2>&1 \
             | tee "$RUNNER_TEMP/sound-conformance.log"
+      - name: Interchange conformance (the reference's interchange tests and a differential fuzz against splice-interchange)
+        run: |
+          set -euo pipefail
+          (cd native && cargo build --locked --release -p splice-interchange)
+          # The tests make their media with the GPL ffmpeg; both implementations probe it with ffprobe.
+          export PATH="$RUNNER_TEMP/gpl/bin:$PATH" SPLICE_DATA_DIR="$RUNNER_TEMP/splice-interchange-data"
+          exe="$PWD/native/target/release/splice-interchange"
+          python tests/interchange_conformance.py "$exe" --json "$RUNNER_TEMP/interchange-conformance.json" 2>&1 \
+            | tee "$RUNNER_TEMP/interchange-conformance.log"
+          python tests/interchange_native_diff.py "$exe" 200 1 | tail -40
       - name: Package
         if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
         run: |
@@ -350,6 +366,21 @@ jobs:
           gpl=$(dirname "$(cygpath -u "$SPLICE_TEST_FFMPEG")")
           PATH="$gpl:$PATH" SPLICE_NATIVE_CLI="$(cygpath -w "$PWD/target/release/splice.exe")" SPLICE_NATIVE_H264=prores_hq \
             SPLICE_DATA_DIR="$(cygpath -w "$RUNNER_TEMP/splice-data")" python ci/conformance.py
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.14'
+      - name: Interchange conformance (the reference's interchange tests and a differential fuzz against splice-interchange)
+        run: |
+          set -euo pipefail
+          (cd native && cargo build --locked --release -p splice-interchange)
+          export PATH="$RUNNER_TEMP/gpl-zip/$FFMPEG_BUILD-win64-gpl-8.1/bin:$PATH"
+          export SPLICE_DATA_DIR="$(cygpath -w "$RUNNER_TEMP/splice-interchange-data")"
+          # The reference's interchange suites never ran on Windows before: --baseline fails only for
+          # tests the reference passes here and the port does not.
+          exe="$(cygpath -w "$PWD/native/target/release/splice-interchange.exe")"
+          python tests/interchange_conformance.py "$exe" --baseline --json "$RUNNER_TEMP/interchange-conformance.json" 2>&1 \
+            | tee "$RUNNER_TEMP/interchange-conformance.log"
+          python tests/interchange_native_diff.py "$exe" 200 1 | tail -40
       - name: Package
         if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
         run: |

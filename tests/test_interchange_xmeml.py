@@ -9,9 +9,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from interchange import api, xmeml, xmlsafe  # noqa: E402
-from interchange.cut import build_cut  # noqa: E402
-from interchange.timecode import snap_rate  # noqa: E402
+from interchange import xmlsafe  # noqa: E402  (reads exported documents back for inspection)
+from interchange.timecode import snap_rate  # noqa: E402  (the expected cut list)
+# The implementation under test (the reference package, or the native port: tests/interchange_renderer.py).
+import interchange_renderer as impl  # noqa: E402
 from interchange_fixtures import DF, RATE, alpine_project, at, make_media, synthetic_project  # noqa: E402
 
 TICKS = 254_016_000_000
@@ -30,7 +31,7 @@ class XmemlCase(unittest.TestCase):
         cls.temp.cleanup()
 
     def export(self, project=None, **options):
-        return xmeml.write(build_cut(project or synthetic_project(self.paths), options))
+        return impl.write('xmeml', project or synthetic_project(self.paths), options)
 
     def root(self, project=None, **options):
         return xmlsafe.parse(self.export(project, **options).encode())
@@ -80,11 +81,11 @@ class Structure(XmemlCase):
         self.assertEqual(tone.findtext('timecode/frame'), '86400', 'Broadcast WAV time reference as the start')
 
     def test_pathurl_forms(self):
-        self.assertEqual(xmeml.pathurl('/Volumes/RAID/Day 1/a#1.mov'), 'file://localhost/Volumes/RAID/Day%201/a%231.mov')
-        self.assertEqual(xmeml.pathurl(r'C:\Media\Day 1\a.mov'), 'file://localhost/C%3a/Media/Day%201/a.mov')
-        self.assertEqual(xmeml.pathurl(r'\\nas\share\b.mxf'), 'file://nas/share/b.mxf')
+        self.assertEqual(impl.xmeml_pathurl('/Volumes/RAID/Day 1/a#1.mov'), 'file://localhost/Volumes/RAID/Day%201/a%231.mov')
+        self.assertEqual(impl.xmeml_pathurl(r'C:\Media\Day 1\a.mov'), 'file://localhost/C%3a/Media/Day%201/a.mov')
+        self.assertEqual(impl.xmeml_pathurl(r'\\nas\share\b.mxf'), 'file://nas/share/b.mxf')
         for path in ('/Volumes/RAID/Day 1/a#1.mov', r'C:\Media\Day 1\a.mov', r'\\nas\share\b.mxf'):
-            self.assertEqual(xmeml.path_from_pathurl(xmeml.pathurl(path)), path)
+            self.assertEqual(impl.xmeml_path_from_pathurl(impl.xmeml_pathurl(path)), path)
 
     def test_clip_timing_transitions_and_edges(self):
         root = self.root()
@@ -190,7 +191,7 @@ class RoundTrip(XmemlCase):
             if c['type'] == 'video' and c.get('embeddedAudio') is None:
                 # Splice's default: a picture clip plays its own sound, when its file has any
                 c['embeddedAudio'] = c['mediaId'] in ('camera_a', 'camera_b')
-        imported = xmeml.read(self.export(original).encode())
+        imported = impl.read('xmeml', self.export(original).encode())
         self.assertEqual(self.cut_list(imported), self.cut_list(original))
         tone = next(c for c in imported['clips'] if c['type'] == 'audio' and c['start'] == 0)
         self.assertAlmostEqual(tone['volume'], 70, places=3)
@@ -207,7 +208,7 @@ class RoundTrip(XmemlCase):
 
     def test_alpine_round_trip(self):
         original = alpine_project(ROOT)
-        imported = api.import_timeline('alpine.xml', api.export_timeline(original, {'formats': ['xmeml'], 'unknownTimecode': 'zero'})['files'][0]['content'])
+        imported = impl.import_timeline('alpine.xml', impl.export_timeline(original, {'formats': ['xmeml'], 'unknownTimecode': 'zero'})['files'][0]['content'])
         self.assertEqual(len([c for c in imported['clips'] if c.get('transition') == 'dissolve']), 3)
         self.assertEqual([c['title'] for c in imported['clips'] if c['type'] == 'title'], ['ALPINE PASSAGE'])
         self.assertTrue(all(m['src'].startswith('/assets/') for m in imported['media']), 'bundled media relinks by path')
@@ -216,9 +217,9 @@ class RoundTrip(XmemlCase):
         for bad, message in ((b'<fcpxml version="1.10"/>', 'FCPXML'), (b'<xmeml version="5"/>', 'no sequence'),
                              (b'<!DOCTYPE xmeml [<!ENTITY a "b">]><xmeml/>', 'entities')):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
-                xmeml.read(bad)
+                impl.read('xmeml', bad)
         with self.assertRaisesRegex(ValueError, 'not a number'):
-            xmeml.read(b'<xmeml version="5"><sequence><rate><timebase>25</timebase></rate><media><video><track>'
+            impl.read('xmeml', b'<xmeml version="5"><sequence><rate><timebase>25</timebase></rate><media><video><track>'
                        b'<clipitem><start>x</start></clipitem></track></video></media></sequence></xmeml>')
 
 
