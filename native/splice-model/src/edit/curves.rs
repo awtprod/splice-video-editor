@@ -162,6 +162,26 @@ pub fn curve_value(points: &[Point], local: f64, base: f64) -> f64 {
     o[o.len() - 1].value
 }
 
+/// [`curve_value`] over points already [`ordered`], without allocating: for evaluating a curve
+/// once per audio sample. Same value as `curve_value(points, local, base)`.
+pub fn curve_value_ordered(o: &[Point], local: f64, base: f64) -> f64 {
+    let Some(first) = o.first() else { return base };
+    if local <= first.time {
+        return first.value;
+    }
+    // The first key at or after `local` (`curve_value` scans for it in order).
+    let i = o.partition_point(|p| p.time < local);
+    if i >= o.len() {
+        return o[o.len() - 1].value;
+    }
+    let (a, b) = (&o[i - 1], &o[i]);
+    if local >= b.time && a.interp.as_deref() == Some("hold") {
+        return b.value;
+    }
+    let u = (local - a.time) / (b.time - a.time);
+    a.value + (b.value - a.value) * segment_fraction(segment_kind(a, b), u)
+}
+
 type P2 = [f64; 2];
 
 fn control_points(a: &Point, b: &Point, kind: Kind) -> [P2; 4] {
