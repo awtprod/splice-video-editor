@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 splice-media.workspace = true
+splice-raw.workspace = true
 wgpu.workspace = true
 pollster.workspace = true
 bytemuck.workspace = true
@@ -30,6 +31,7 @@ zero-copy = ["dep:ash"]
 [dev-dependencies]
 splice-testmedia.workspace = true
 ffmpeg-next.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

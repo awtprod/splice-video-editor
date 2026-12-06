@@ -810,6 +810,11 @@ pub fn analyze(path: &Path, source_in: f64, source_out: f64, progress: Progress<
     if source_out - source_in > MAX_RANGE_SECONDS {
         return Err(TOO_LONG.into());
     }
+    if splice_raw::vendor::detect(path).is_some() {
+        // Motion analysis reads the file as FFmpeg decodes it, not the developed RAW picture (the
+        // reference's refusal and words).
+        return Err(splice_model::validate::features::STABILIZE_RAW.into());
+    }
     let file = FileIdentity::of(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut dec = VideoDecoder::open(path, &VideoOptions::default()).map_err(|e| e.to_string())?;
     let start = dec.info().start_offset.to_f64();
