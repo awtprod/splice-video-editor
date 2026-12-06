@@ -106,7 +106,9 @@ impl Sequence {
                 missing = (hi - lo + 1).saturating_sub(unique.len() as u128).min(i64::MAX as u128) as i64;
                 if missing > 0 && ext == ".dng" {
                     if hi - lo >= MAX_SEQUENCE_FRAMES as u128 {
-                        return Err(Error::Unsupported("CinemaDNG frame-number span exceeds the sequence limit".into()));
+                        return Err(Error::Unsupported(
+                            "CinemaDNG frame-number span exceeds the sequence limit".into(),
+                        ));
                     }
                     frames = Vec::new();
                     let mut previous = lo as i128 - 1;

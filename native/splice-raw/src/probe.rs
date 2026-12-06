@@ -47,11 +47,20 @@ pub fn probe(path: &Path, format: Option<RawFormat>) -> Result<Probe> {
         .ok_or_else(|| Error::Unsupported(format!("{} is not a camera RAW file", name_of(path))))?;
     match format {
         RawFormat::Cinemadng => probe_dng(path),
-        RawFormat::Arriraw if matches!(path.extension().map(|e| e.to_string_lossy().to_lowercase()).as_deref(), Some("ari" | "arx")) => {
+        RawFormat::Arriraw
+            if matches!(
+                path.extension().map(|e| e.to_string_lossy().to_lowercase()).as_deref(),
+                Some("ari" | "arx")
+            ) =>
+        {
             probe_ari(path)
         }
         f => {
-            let mut p = Probe { raw_format: f.id().into(), raw_format_label: vendor::format_label(f).into(), ..Default::default() };
+            let mut p = Probe {
+                raw_format: f.id().into(),
+                raw_format_label: vendor::format_label(f).into(),
+                ..Default::default()
+            };
             decoder_state(&mut p, f, &name_of(path));
             p.still = f == RawFormat::StillRaw;
             Ok(p)
@@ -168,7 +177,14 @@ fn probe_ari(path: &Path) -> Result<Probe> {
     }
     let w = u32::from_le_bytes(head[20..24].try_into().unwrap_or_default());
     let h = u32::from_le_bytes(head[24..28].try_into().unwrap_or_default());
-    let model: String = head[668..732].split(|&b| b == 0).next().unwrap_or(&[]).iter().map(|&b| b as char).filter(|c| !c.is_control()).collect();
+    let model: String = head[668..732]
+        .split(|&b| b == 0)
+        .next()
+        .unwrap_or(&[])
+        .iter()
+        .map(|&b| b as char)
+        .filter(|c| !c.is_control())
+        .collect();
     let seq = Sequence::detect(path)?;
     let mut p = Probe {
         raw_format: "arriraw".into(),

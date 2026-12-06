@@ -123,7 +123,10 @@ fn vendor_decoders_get_the_reference_arguments_and_the_window_the_cut_reads() {
         [arg(a, "--start-frame"), arg(a, "--frames"), arg(a, "--quality"), arg(a, "--width"), arg(a, "--iso")],
         ["5", "19", "full", "64", "1600"]
     );
-    assert_eq!([arg(a, "--pix-fmt"), arg(a, "--decode-using"), arg(a, "--highlight-recovery"), arg(a, "--output")], ["rgb48le", "clip", "1", "-"]);
+    assert_eq!(
+        [arg(a, "--pix-fmt"), arg(a, "--decode-using"), arg(a, "--highlight-recovery"), arg(a, "--output")],
+        ["rgb48le", "clip", "1", "-"]
+    );
     // The next frames come from the same run.
     e.render_frame(&gpu, &p, 6, 64, 48, Strictness::Export).unwrap();
     assert!(logged(&log).is_empty());
@@ -142,10 +145,18 @@ fn vendor_decoders_get_the_reference_arguments_and_the_window_the_cut_reads() {
     assert!((px[((20 * w + 30) * 4) as usize] - 12.0 * 2048.0 / 65535.0).abs() < 1.0 / 1024.0);
     let a = &logged(&log)[0];
     assert_eq!(&a[..2], ["--i", r3d.canonicalize().unwrap().to_string_lossy().as_ref()]);
-    assert_eq!([arg(a, "--start"), arg(a, "--frameCount"), arg(a, "--res"), arg(a, "--format")], ["12", "12", "1", "1"]);
-    assert_eq!([arg(a, "--colorSpace"), arg(a, "--gammaCurve"), arg(a, "--iso"), arg(a, "--exposure")], ["25", "34", "1600", "-1.000"]);
+    assert_eq!(
+        [arg(a, "--start"), arg(a, "--frameCount"), arg(a, "--res"), arg(a, "--format")],
+        ["12", "12", "1", "1"]
+    );
+    assert_eq!(
+        [arg(a, "--colorSpace"), arg(a, "--gammaCurve"), arg(a, "--iso"), arg(a, "--exposure")],
+        ["25", "34", "1600", "-1.000"]
+    );
     assert!(
-        report.notices.iter().any(|n| n.to_string().contains("A001_C002: REDline can't apply highlight recovery — exported with camera values")),
+        report.notices.iter().any(|n| n
+            .to_string()
+            .contains("A001_C002: REDline can't apply highlight recovery — exported with camera values")),
         "{:?}",
         report.notices
     );
@@ -165,10 +176,11 @@ fn vendor_decoders_get_the_reference_arguments_and_the_window_the_cut_reads() {
     });
     let started = std::time::Instant::now();
     let out = d.join("out.mov");
-    let err = splice_engine::export(&mut e, &gpu, &p, &out, options).err().expect("cancelled");
+    let err = splice_engine::export(&mut e, &gpu, &p, &out, options).expect_err("cancelled");
     assert!(matches!(err, splice_engine::EngineError::Cancelled), "{err}");
     assert!(started.elapsed().as_secs() < 10);
-    let left = std::process::Command::new("pgrep").args(["-f", "sleep 30"]).output().map(|o| o.stdout).unwrap_or_default();
+    let left =
+        std::process::Command::new("pgrep").args(["-f", "sleep 30"]).output().map(|o| o.stdout).unwrap_or_default();
     assert!(left.is_empty(), "left running: {}", String::from_utf8_lossy(&left));
     let _ = std::fs::remove_dir_all(&d);
 }

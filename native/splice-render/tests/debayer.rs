@@ -31,7 +31,15 @@ fn gpu_debayer_matches_the_cpu_developer() {
     let mut debayer = Debayer::new(&gpu).unwrap();
     let specs = [
         DngSpec { width: 98, height: 66, ..Default::default() },
-        DngSpec { width: 64, height: 48, bit_depth: 16, cfa: [2, 1, 1, 0], black: 300, as_shot_neutral: [0.6, 1.0, 0.7], ..Default::default() },
+        DngSpec {
+            width: 64,
+            height: 48,
+            bit_depth: 16,
+            cfa: [2, 1, 1, 0],
+            black: 300,
+            as_shot_neutral: [0.6, 1.0, 0.7],
+            ..Default::default()
+        },
         DngSpec { width: 64, height: 48, cfa: [1, 0, 2, 1], ..Default::default() },
         DngSpec { width: 66, height: 50, cfa: [1, 2, 0, 1], baseline_exposure: 0.7, ..Default::default() },
     ];

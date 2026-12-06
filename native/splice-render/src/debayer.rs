@@ -1,7 +1,7 @@
 //! Camera RAW develop on the GPU: a Bayer plane in, 16-bit R'G'B' out, as a [`GpuFrame`] the
 //! compositor draws like any other source.
 //!
-//! One fragment pass per frame does the whole reference pipeline (`splice_raw::develop`) in
+//! Two fragment passes per frame (one below full resolution) do the whole reference pipeline (`splice_raw::develop`) in
 //! 32-bit float: black and white levels per CFA position, white balance × exposure gains,
 //! clamp, demosaic — **Malvar-He-Cutler (2004)** 5×5 gradient-corrected linear filters at full
 //! resolution (bilinear on the two-pixel border), or one 2×2 superpixel per output pixel at
@@ -39,6 +39,7 @@ struct P {
 @group(0) @binding(0) var bayer: texture_2d<u32>;
 @group(0) @binding(1) var lut: texture_2d<u32>;
 @group(0) @binding(2) var<uniform> p: P;
+@group(0) @binding(3) var linear: texture_2d<f32>;
 
 @vertex
 fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -49,12 +50,6 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 
 fn raw(x: i32, y: i32) -> f32 {
     return f32(textureLoad(bayer, vec2<i32>(x, y), 0).r);
-}
-
-// A photosite, linearised and white balanced (clamped at 0), by its CFA position.
-fn lin(x: i32, y: i32) -> f32 {
-    let k = u32((y & 1) * 2 + (x & 1));
-    return max((raw(x, y) - p.black[k]) * p.scale[k], 0.0);
 }
 
 fn site(k: u32, x0: i32, y0: i32) -> f32 {
@@ -84,21 +79,26 @@ fn encode(v_in: vec3<f32>) -> vec4<u32> {
     return vec4<u32>(r, g, b, 65535u);
 }
 
+// Pass 1 at full resolution: each photosite linearised and white balanced (clamped at 0).
 @fragment
-fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<u32> {
+fn fs_lin(@builtin(position) frag: vec4<f32>) -> @location(0) f32 {
+    let x = i32(frag.x);
+    let y = i32(frag.y);
+    let k = u32((y & 1) * 2 + (x & 1));
+    return max((raw(x, y) - p.black[k]) * p.scale[k], 0.0);
+}
+
+fn lin(x: i32, y: i32) -> f32 {
+    return textureLoad(linear, vec2<i32>(x, y), 0).r;
+}
+
+// Pass 2: Malvar-He-Cutler on the linear plane, then highlights, matrix and curve.
+@fragment
+fn fs_mhc(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<u32> {
     let x = i32(frag.x);
     let y = i32(frag.y);
     let w = i32(p.size.x);
     let h = i32(p.size.y);
-    let step = i32(p.size.z);
-    if (step > 1) {
-        let x0 = x * step;
-        let y0 = y * step;
-        let rv = site(p.pos.x, x0, y0) * p.scale[p.pos.x];
-        let gv = site(p.pos.y, x0, y0) * p.scale[p.pos.y] + site(p.pos.z, x0, y0) * p.scale[p.pos.z];
-        let bv = site(p.pos.w, x0, y0) * p.scale[p.pos.w];
-        return encode(vec3<f32>(rv, gv, bv));
-    }
     let kind = p.kinds[u32((y & 1) * 2 + (x & 1))];
     let c = lin(x, y);
     var rgb: vec3<f32>;
@@ -129,6 +129,18 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<u32> {
         else { rgb = vec3<f32>(vert, c, horiz); }
     }
     return encode(rgb);
+}
+
+// Half, quarter, eighth: one 2×2 superpixel per output pixel, straight from the plane.
+@fragment
+fn fs_super(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<u32> {
+    let step = i32(p.size.z);
+    let x0 = i32(frag.x) * step;
+    let y0 = i32(frag.y) * step;
+    let rv = site(p.pos.x, x0, y0) * p.scale[p.pos.x];
+    let gv = site(p.pos.y, x0, y0) * p.scale[p.pos.y] + site(p.pos.z, x0, y0) * p.scale[p.pos.z];
+    let bv = site(p.pos.w, x0, y0) * p.scale[p.pos.w];
+    return encode(vec3<f32>(rv, gv, bv));
 }
 "#;
 
@@ -188,8 +200,14 @@ pub struct DebayerTimings {
 
 /// The GPU developer. One per device.
 pub struct Debayer {
-    pipeline: wgpu::RenderPipeline,
+    /// Full resolution: linearise, then Malvar-He-Cutler.
+    lin: wgpu::RenderPipeline,
+    mhc: wgpu::RenderPipeline,
+    /// Below full resolution: superpixels.
+    sup: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
+    /// Bound as the linear plane where a pass does not read it.
+    dummy: wgpu::Texture,
     luts: HashMap<String, wgpu::Texture>,
     pool: Arc<Mutex<TexturePool>>,
     pub last: DebayerTimings,
@@ -227,6 +245,16 @@ impl Debayer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let pl = gpu.device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -234,33 +262,57 @@ impl Debayer {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("debayer"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba16Uint,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
+        let pipeline = |entry: &str, format: wgpu::TextureFormat| {
+            gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let lin = pipeline("fs_lin", wgpu::TextureFormat::R32Float);
+        let mhc = pipeline("fs_mhc", wgpu::TextureFormat::Rgba16Uint);
+        let sup = pipeline("fs_super", wgpu::TextureFormat::Rgba16Uint);
+        let dummy = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("debayer dummy"),
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
         });
         scopes.pop()?;
-        Ok(Debayer { pipeline, layout, luts: HashMap::new(), pool: Arc::default(), last: DebayerTimings::default() })
+        Ok(Debayer {
+            lin,
+            mhc,
+            sup,
+            layout,
+            dummy,
+            luts: HashMap::new(),
+            pool: Arc::default(),
+            last: DebayerTimings::default(),
+        })
     }
 
     fn lut(&mut self, gpu: &Gpu, d: &Develop) -> wgpu::Texture {
@@ -287,7 +339,14 @@ impl Debayer {
         t
     }
 
-    fn texture(&self, gpu: &Gpu, format: wgpu::TextureFormat, w: u32, h: u32, usage: wgpu::TextureUsages) -> PlaneTexture {
+    fn texture(
+        &self,
+        gpu: &Gpu,
+        format: wgpu::TextureFormat,
+        w: u32,
+        h: u32,
+        usage: wgpu::TextureUsages,
+    ) -> PlaneTexture {
         crate::upload::pooled_texture(&self.pool, gpu, (format, w, h), usage)
     }
 
@@ -295,7 +354,10 @@ impl Debayer {
     pub fn develop(&mut self, gpu: &Gpu, plane: &Plane, d: &Develop, frame_number: u64) -> Result<GpuFrame> {
         let (w, h) = (d.width, d.height);
         if plane.width != w || plane.height != h || plane.data.len() < (w * h) as usize {
-            return Err(Error::Unsupported(format!("a {}x{} Bayer plane for a {w}x{h} develop", plane.width, plane.height)));
+            return Err(Error::Unsupported(format!(
+                "a {}x{} Bayer plane for a {w}x{h} develop",
+                plane.width, plane.height
+            )));
         }
         crate::convert::check_size(gpu, w, h)?;
         crate::convert::check_size(gpu, d.out_width, d.out_height)?;
@@ -322,7 +384,9 @@ impl Debayer {
             wgpu::TextureFormat::Rgba16Uint,
             d.out_width,
             d.out_height,
-            wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC,
         );
         let uniform = wgpu::util::DeviceExt::create_buffer_init(
             &gpu.device,
@@ -334,34 +398,61 @@ impl Debayer {
         );
         let in_view = input.texture.create_view(&Default::default());
         let lut_view = lut.create_view(&Default::default());
-        let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("debayer"),
-            layout: &self.layout,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&in_view) },
-                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&lut_view) },
-                wgpu::BindGroupEntry { binding: 2, resource: uniform.as_entire_binding() },
-            ],
-        });
+        let bind = |linear: &wgpu::TextureView| {
+            gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("debayer"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&in_view) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&lut_view) },
+                    wgpu::BindGroupEntry { binding: 2, resource: uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(linear) },
+                ],
+            })
+        };
+        let dummy_view = self.dummy.create_view(&Default::default());
         let out_view = output.texture.create_view(&Default::default());
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("debayer") });
-        {
+        let draw = |encoder: &mut wgpu::CommandEncoder,
+                    view: &wgpu::TextureView,
+                    pipeline: &wgpu::RenderPipeline,
+                    group: &wgpu::BindGroup| {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("debayer"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &out_view,
+                    view,
                     depth_slice: None,
                     resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind, &[]);
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, group, &[]);
             pass.draw(0..3, 0..1);
+        };
+        // The linear plane lives as long as this develop (pooled).
+        let mut linear_plane = None;
+        if d.step > 1 {
+            draw(&mut encoder, &out_view, &self.sup, &bind(&dummy_view));
+        } else {
+            let plane_tex = self.texture(
+                gpu,
+                wgpu::TextureFormat::R32Float,
+                w,
+                h,
+                wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            );
+            let lin_view = plane_tex.texture.create_view(&Default::default());
+            draw(&mut encoder, &lin_view, &self.lin, &bind(&dummy_view));
+            draw(&mut encoder, &out_view, &self.mhc, &bind(&lin_view));
+            linear_plane = Some(plane_tex);
         }
         let submission = gpu.queue.submit([encoder.finish()]);
         scopes.pop()?;
@@ -369,8 +460,17 @@ impl Debayer {
         // The input goes back to the pool when dropped here; the queue orders a later reuse
         // after this pass.
         drop(input);
+        drop(linear_plane);
         let layout = layout_of(Pixel::RGBA64LE).ok_or(Error::Unsupported("RGBA64 layout".into()))?;
-        let mut frame = GpuFrame::from_planes(gpu, vec![output], layout, developed_color(), d.out_width, d.out_height, frame_number)?;
+        let mut frame = GpuFrame::from_planes(
+            gpu,
+            vec![output],
+            layout,
+            developed_color(),
+            d.out_width,
+            d.out_height,
+            frame_number,
+        )?;
         frame.written_by = Some(submission);
         frame.bytes = plane.data.len() * 2;
         Ok(frame)
@@ -427,7 +527,7 @@ pub fn read_developed(gpu: &Gpu, frame: &GpuFrame) -> Result<Vec<u16>> {
     let mut out = Vec::with_capacity((w * h * 3) as usize);
     for y in 0..h as usize {
         let line = &data[y * row as usize..y * row as usize + w as usize * 8];
-        for px in line.chunks_exact(8) {
+        for px in line.as_chunks::<8>().0.iter() {
             for c in 0..3 {
                 out.push(u16::from_le_bytes([px[2 * c], px[2 * c + 1]]));
             }

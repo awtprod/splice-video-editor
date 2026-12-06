@@ -267,7 +267,7 @@ pub struct SeekStats {
     pub software_fallback: bool,
 }
 
-fn open_decoder(
+pub(crate) fn open_decoder(
     input: &ff::format::context::Input,
     stream: usize,
     hw: Option<&HwDevice>,

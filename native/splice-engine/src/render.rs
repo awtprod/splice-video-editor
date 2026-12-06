@@ -608,12 +608,8 @@ impl Engine {
             (missing, gaps, tool, src.identity, src.still, raw::frame_at(src, time, pick))
         };
         if let Some(message) = missing {
-            if let Some(proxy) = m
-                .extra
-                .get("rawAttachedProxy")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .and_then(|s| {
+            if let Some(proxy) =
+                m.extra.get("rawAttachedProxy").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).and_then(|s| {
                     let mut stand_in = m.clone();
                     stand_in.path = None;
                     stand_in.original_src = None;
@@ -641,7 +637,8 @@ impl Engine {
             Ok(s) => s,
             Err(e) if export => return Err(EngineError::Plan(format!("{}: {e}", m.name))),
             Err(e) => {
-                let n = Notice { clip: Some(layer.clip.clone()), kind: NoticeKind::Warning(format!("{}: {e}", m.name)) };
+                let n =
+                    Notice { clip: Some(layer.clip.clone()), kind: NoticeKind::Warning(format!("{}: {e}", m.name)) };
                 self.note(std::slice::from_ref(&n));
                 report.notices.push(n);
                 splice_raw::RawSettings::normalize(None, format, None).map_err(|e| EngineError::Plan(e.to_string()))?
@@ -703,8 +700,29 @@ impl Engine {
             self.gpu_frames.put((id, n), g.clone());
             return Ok(RawPicture::Drawn(Some(Picture::at(g))));
         }
-        // CinemaDNG, decoded and developed here.
         let step = if export { 1 } else { settings.debayer.scale() };
+        if format == splice_raw::RawFormat::ProresRaw {
+            let id = raw::source_id(identity ^ 0x9e0, &settings, step);
+            report.sources.push((layer.clip.to_string(), path.display().to_string(), n));
+            if let Some(g) = self.gpu_frames.get((id, n)) {
+                return Ok(RawPicture::Drawn(Some(Picture::at(g))));
+            }
+            let f = self.raw.bayer_frame(path, n, if export { 24 } else { 12 })?;
+            report.timings.decode_ms += t0.elapsed().as_secs_f64() * 1e3;
+            let develop = splice_raw::Develop::prores_raw(f.width, f.height, f.cfa, &settings, step)
+                .map_err(|e| EngineError::Plan(e.to_string()))?;
+            let plane = splice_raw::Plane { width: f.width, height: f.height, data: f.data.clone() };
+            let t2 = Instant::now();
+            if self.raw.debayer.is_none() {
+                self.raw.debayer = Some(splice_render::Debayer::new(gpu)?);
+            }
+            let debayer = self.raw.debayer.as_mut().expect("made");
+            let g = Arc::new(debayer.develop(gpu, &plane, &develop, n)?);
+            report.timings.upload_ms += t2.elapsed().as_secs_f64() * 1e3;
+            self.gpu_frames.put((id, n), g.clone());
+            return Ok(RawPicture::Drawn(Some(Picture::at(g))));
+        }
+        // CinemaDNG, decoded and developed here.
         if self.raw.refresh_if_changed(m, path, n)? {
             n = n.min(self.raw.source(path).map_or(0, |s| s.frames.saturating_sub(1)));
         }
@@ -758,8 +776,11 @@ impl Engine {
         let Ok(src) = self.raw.open(m, path, format) else { return Some(()) };
         let n = crate::raw::frame_at(src, time, pick) as i64;
         let frames = src.frames as i64;
-        let ahead: Vec<u64> =
-            (0..=RAW_AHEAD).map(|k| n + k * self.raw_step).filter(|&k| k >= 0 && k < frames).map(|k| k as u64).collect();
+        let ahead: Vec<u64> = (0..=RAW_AHEAD)
+            .map(|k| n + k * self.raw_step)
+            .filter(|&k| k >= 0 && k < frames)
+            .map(|k| k as u64)
+            .collect();
         self.raw.prefetch(path, &ahead);
         Some(())
     }

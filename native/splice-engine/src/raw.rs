@@ -128,7 +128,12 @@ impl Ahead {
                 return d.clone();
             }
             if p.in_flight.contains(path) && Instant::now() < deadline {
-                p = self.shared.ready.wait_timeout(p, Duration::from_millis(50)).map(|r| r.0).unwrap_or_else(|e| e.into_inner().0);
+                p = self
+                    .shared
+                    .ready
+                    .wait_timeout(p, Duration::from_millis(50))
+                    .map(|r| r.0)
+                    .unwrap_or_else(|e| e.into_inner().0);
                 continue;
             }
             break;
@@ -217,6 +222,8 @@ pub(crate) enum Kind {
     /// A vendor program (or `dcraw_emu` for compressed DNG): its path, the frame files it
     /// develops one by one (compressed DNG), what `art-cmd` reads, the picture size.
     Vendor { exe: PathBuf, frame_paths: Option<Vec<PathBuf>>, art_input: Option<String>, size: Option<(u32, u32)> },
+    /// Apple ProRes RAW through FFmpeg's `prores_raw` decoder (Bayer pictures developed here).
+    Bayer,
     /// No decoder installed: the reference's message.
     Missing(String),
 }
@@ -244,6 +251,9 @@ pub(crate) struct RawState {
     /// Frames a vendor program decoded, by (file, settings, quality, frame).
     vendor_frames: HashMap<(PathBuf, u64, u32, u64), Arc<VideoFrame>>,
     vendor_order: VecDeque<(PathBuf, u64, u32, u64)>,
+    /// ProRes RAW pictures, by (file, frame).
+    bayer_frames: HashMap<(PathBuf, u64), Arc<splice_media::bayer::BayerFrame>>,
+    bayer_order: VecDeque<(PathBuf, u64)>,
     pub(crate) cancel: Option<Arc<AtomicBool>>,
     staging_serial: u64,
 }
@@ -260,6 +270,8 @@ impl RawState {
             debayer: None,
             vendor_frames: HashMap::new(),
             vendor_order: VecDeque::new(),
+            bayer_frames: HashMap::new(),
+            bayer_order: VecDeque::new(),
             cancel: None,
             staging_serial: 0,
         }
@@ -270,6 +282,8 @@ impl RawState {
         self.detected.clear();
         self.vendor_frames.clear();
         self.vendor_order.clear();
+        self.bayer_frames.clear();
+        self.bayer_order.clear();
         if let Some(a) = &self.ahead {
             a.clear();
         }
@@ -292,9 +306,9 @@ impl RawState {
         let from_record = media.extra.get("rawFormat").and_then(|v| v.as_str()).and_then(RawFormat::from_id);
         let f = vendor::detect(path).or(if media.raw == Some(true) { from_record } else { None }).or_else(|| {
             // `raw: true` without a format the extension or container shows.
-            (media.raw == Some(true)).then_some(RawFormat::Cinemadng).filter(|_| {
-                path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dng"))
-            })
+            (media.raw == Some(true))
+                .then_some(RawFormat::Cinemadng)
+                .filter(|_| path.extension().is_some_and(|e| e.eq_ignore_ascii_case("dng")))
         });
         self.detected.insert(path.to_path_buf(), (st, f));
         f
@@ -357,12 +371,40 @@ impl RawState {
     /// Queues frames of a DNG source for decode-ahead (playback).
     pub fn prefetch(&mut self, path: &Path, frames: &[u64]) {
         let files: Vec<PathBuf> = match self.sources.get(path).map(|s| &s.kind) {
-            Some(Kind::Dng { seq, .. }) => {
-                frames.iter().filter(|&&k| (k as usize) < seq.frames.len()).map(|&k| seq.frames[k as usize].clone()).collect()
-            }
+            Some(Kind::Dng { seq, .. }) => frames
+                .iter()
+                .filter(|&&k| (k as usize) < seq.frames.len())
+                .map(|&k| seq.frames[k as usize].clone())
+                .collect(),
             _ => return,
         };
         self.ahead().prefetch(files);
+    }
+
+    /// Frame `n` of a ProRes RAW source, decoding a window of pictures when needed.
+    pub fn bayer_frame(&mut self, path: &Path, n: u64, chunk: u64) -> Result<Arc<splice_media::bayer::BayerFrame>> {
+        if let Some(f) = self.bayer_frames.get(&(path.to_path_buf(), n)) {
+            return Ok(f.clone());
+        }
+        let name = path.display().to_string();
+        let frames =
+            splice_media::bayer::decode(path, n, chunk.max(1)).map_err(|e| EngineError::Media(name.clone(), e))?;
+        let mut wanted = None;
+        for f in frames {
+            let k = (path.to_path_buf(), f.frame_number);
+            let f = Arc::new(f);
+            if f.frame_number == n {
+                wanted = Some(f.clone());
+            }
+            self.bayer_frames.insert(k.clone(), f);
+            self.bayer_order.push_back(k);
+        }
+        while self.bayer_order.len() > 2 * chunk.max(1) as usize {
+            if let Some(old) = self.bayer_order.pop_front() {
+                self.bayer_frames.remove(&old);
+            }
+        }
+        wanted.ok_or_else(|| EngineError::Plan(format!("{name}: FFmpeg did not deliver ProRes RAW frame {n}")))
     }
 
     /// Frame `n` of a vendor source, decoding a window of frames from it when needed.
@@ -389,10 +431,13 @@ impl RawState {
         })?;
         let scale = quality.scale();
         let (ow, oh) = if scale > 1 { (((w / scale) & !1).max(2), ((h / scale) & !1).max(2)) } else { (w, h) };
-        let (start, count) = if src.still { (0, 1) } else { (n.min(src.frames - 1), chunk.min(src.frames - n.min(src.frames - 1)).max(1)) };
-        let window: Option<Vec<PathBuf>> = frame_paths.as_ref().map(|f| {
-            f.iter().skip(start as usize).take(count as usize).cloned().collect()
-        });
+        let (start, count) = if src.still {
+            (0, 1)
+        } else {
+            (n.min(src.frames - 1), chunk.min(src.frames - n.min(src.frames - 1)).max(1))
+        };
+        let window: Option<Vec<PathBuf>> =
+            frame_paths.as_ref().map(|f| f.iter().skip(start as usize).take(count as usize).cloned().collect());
         let job = vendor::Job {
             exe: exe.clone(),
             source: std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
@@ -436,7 +481,7 @@ impl RawState {
 pub(crate) fn rgb_frame(w: u32, h: u32, rgb: &[u16]) -> VideoFrame {
     let layout = splice_media::frame::layout_of(splice_media::Pixel::RGBA64LE).expect("RGBA64 layout");
     let mut data = Vec::with_capacity(w as usize * h as usize * 8);
-    for px in rgb.chunks_exact(3).take(w as usize * h as usize) {
+    for px in rgb.as_chunks::<3>().0.iter().take(w as usize * h as usize) {
         for v in [px[0], px[1], px[2], 65535] {
             data.extend_from_slice(&v.to_le_bytes());
         }
@@ -514,11 +559,25 @@ fn open_source(media: &Media, path: &Path, format: RawFormat, dir_stamp: Stamp) 
         .max(1);
     let size = media_size(media).or_else(|| Some((probe.as_ref()?.width?, probe.as_ref()?.height?)));
     let identity = splice_raw::sequence::stamp(path).map_or(0, |(s, t)| s ^ (t as u64).rotate_left(17));
-    let kind = if format == RawFormat::ProresRaw {
-        Kind::Missing(format!(
-            "{name} is Apple ProRes RAW: Splice's native engine does not decode ProRes RAW yet. Attach a ProRes/DNxHR proxy in the Inspector, or export with the reference renderer."
-        ))
-    } else {
+    if format == RawFormat::ProresRaw {
+        let info = splice_media::bayer::info(path).map_err(|e| EngineError::Media(name.clone(), e))?;
+        let rate = media_rate(media)
+            .or_else(|| FrameRate::new(u32::try_from(info.rate.0).ok()?, u32::try_from(info.rate.1).ok()?))
+            .unwrap_or(default_rate);
+        let frames = rate.frame_round(media.duration).max(1) as u64;
+        let frames = if media.duration > Time::ZERO { frames } else { info.frames.max(1) };
+        return Ok(Source {
+            format,
+            kind: Kind::Bayer,
+            rate,
+            frames,
+            still: false,
+            identity,
+            size: Some((info.width, info.height)),
+            dir_stamp,
+        });
+    }
+    let kind = {
         let r = vendor::resolve(vendor::backend_for(format).id);
         match r.path {
             Some(exe) if r.available => {
@@ -539,19 +598,28 @@ fn art_input(path: &Path, probe: Option<&splice_raw::probe::Probe>) -> Option<St
     if (ext == "ari" || ext == "arx") && is_seq {
         let (prefix, digits, _) = splice_raw::sequence::sequence_pattern(&name)?;
         let dir = std::fs::canonicalize(path.parent()?).ok()?;
-        return Some(dir.join(format!("{prefix}%0{}d.{}", digits.len(), path.extension()?.to_string_lossy())).display().to_string());
+        return Some(
+            dir.join(format!("{prefix}%0{}d.{}", digits.len(), path.extension()?.to_string_lossy()))
+                .display()
+                .to_string(),
+        );
     }
     None
 }
 
 /// The clip's settings for a media item (the media's recorded look under them), as the
 /// reference's `normalize_raw_settings(clip.rawSettings, format, media.rawDefaults)`.
-pub(crate) fn settings_for(clip: Option<&splice_model::schema::Clip>, media: &Media, format: RawFormat) -> std::result::Result<RawSettings, String> {
+pub(crate) fn settings_for(
+    clip: Option<&splice_model::schema::Clip>,
+    media: &Media,
+    format: RawFormat,
+) -> std::result::Result<RawSettings, String> {
     let input: Option<RawSettingsInput> = clip
         .and_then(|c| c.raw_settings.as_ref())
         .map(|s| serde_json::to_value(s).and_then(serde_json::from_value).map_err(|e| format!("RAW settings: {e}")))
         .transpose()?;
-    let defaults: Option<RawSettingsInput> = media.extra.get("rawDefaults").and_then(|v| serde_json::from_value(v.clone()).ok());
+    let defaults: Option<RawSettingsInput> =
+        media.extra.get("rawDefaults").and_then(|v| serde_json::from_value(v.clone()).ok());
     RawSettings::normalize(input.as_ref(), format, defaults.as_ref()).map_err(|e| e.to_string())
 }
 
@@ -618,9 +686,9 @@ pub(crate) fn frame_at(src: &Source, time: Time, pick: crate::plan::Pick) -> u64
 pub(crate) fn slate(media: &Media) -> VideoFrame {
     let (w, h) = media_size(media).unwrap_or((1920, 1080));
     let scale = (640.0 / w as f64).min(360.0 / h as f64).min(1.0);
-    let (sw, sh) = (((w as f64 * scale).round() as u32 / 2 * 2).max(64), ((h as f64 * scale).round() as u32 / 2 * 2).max(64));
+    let (sw, sh) =
+        (((w as f64 * scale).round() as u32 / 2 * 2).max(64), ((h as f64 * scale).round() as u32 / 2 * 2).max(64));
     let px = [0x1b * 257u16, 0x22 * 257, 0x1b * 257];
     let rgb: Vec<u16> = (0..sw * sh).flat_map(|_| px).collect();
     rgb_frame(sw, sh, &rgb)
 }
-

@@ -116,9 +116,11 @@ impl Develop {
             use_as_shot: !clip,
         })
         .ok_or_else(|| Error::Malformed("Singular color matrix in DNG metadata".into()))?;
-        let stops = (exposure + sensor.baseline_exposure).clamp(-2.0 * MAX_BASELINE_EXPOSURE, 2.0 * MAX_BASELINE_EXPOSURE);
+        let stops =
+            (exposure + sensor.baseline_exposure).clamp(-2.0 * MAX_BASELINE_EXPOSURE, 2.0 * MAX_BASELINE_EXPOSURE);
         let exp_gain = 2f64.powf(stops) * (iso.clamp(1.0, 1_000_000.0) / base_iso);
-        let usable = exp_gain.is_finite() && wb.iter().chain(matrix.iter().flatten()).all(|v| v.is_finite() && v.abs() < 1e6);
+        let usable =
+            exp_gain.is_finite() && wb.iter().chain(matrix.iter().flatten()).all(|v| v.is_finite() && v.abs() < 1e6);
         if !usable {
             return Err(Error::Malformed(format!("{name} has a colour matrix or white balance Splice cannot use")));
         }
@@ -166,6 +168,39 @@ impl Develop {
         })
     }
 
+    /// Apple ProRes RAW as the reference develops it (`raw_decode._decode_prores_raw`): FFmpeg
+    /// gives no camera colour matrix, so the picture stays camera-native; exposure × ISO and a
+    /// white balance relative to 5600 K (clip settings only) are gains in linear light, then
+    /// the curve (`linear`, `cinemadng_log`, else Rec.709). No highlight recovery.
+    pub fn prores_raw(width: u32, height: u32, cfa: [u8; 4], settings: &RawSettings, step: u32) -> Result<Develop> {
+        let gains = prores_raw_gains(settings);
+        let gamma = match settings.gamma.as_str() {
+            g @ ("linear" | "cinemadng_log") => g,
+            _ => "rec709",
+        };
+        let sensor = Sensor {
+            width,
+            height,
+            cfa,
+            black: [0.0; 4],
+            white: 65535.0,
+            cm1: None,
+            cm2: None,
+            illum1: 21,
+            illum2: 21,
+            as_shot_neutral: None,
+            baseline_exposure: 0.0,
+            kelvin: 5600.0,
+            tint: 0.0,
+        };
+        let neutral = RawSettings { decode_using_clip: false, gamma: gamma.into(), ..settings.clone() };
+        let mut d = Develop::new(&sensor, &neutral, step, "ProRes RAW")?;
+        d.gains = gains;
+        d.highlight = None;
+        d.matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        Ok(d)
+    }
+
     /// Positions (0-3, row-major in the 2×2 repeat) of R, the two Gs and B.
     pub fn positions(&self) -> (usize, usize, usize, usize) {
         let r = self.cfa.iter().position(|&c| c == 0).unwrap_or(0);
@@ -196,7 +231,13 @@ impl Develop {
             }
             for row in m {
                 let x = row[0] * r + row[1] * g + row[2] * b;
-                let i = if x <= 0.0 { 0 } else if x >= 1.0 { 65535 } else { (x * 65535.0 + 0.5) as usize };
+                let i = if x <= 0.0 {
+                    0
+                } else if x >= 1.0 {
+                    65535
+                } else {
+                    (x * 65535.0 + 0.5) as usize
+                };
                 out.push(lut[i]);
             }
         };
@@ -255,6 +296,22 @@ impl Develop {
         }
         k
     }
+}
+
+/// Exposure × ISO × white balance gains relative to a 5600 K neutral, for decoders that give
+/// camera-native RGB without a colour matrix (the reference's `_gains`).
+pub fn prores_raw_gains(s: &RawSettings) -> [f64; 3] {
+    use crate::color::{kelvin_tint_to_xyz, mat_vec, xyz_d65_to_gamut};
+    let clip = s.decode_using_clip;
+    let exposure = if clip { s.exposure } else { 0.0 };
+    let iso = if clip { s.iso as f64 } else { 800.0 };
+    let (kelvin, tint) = if clip { (s.kelvin as f64, s.tint) } else { (5600.0, 0.0) };
+    let gain = 2f64.powf(exposure) * (iso.max(50.0) / 800.0);
+    let to709 = xyz_d65_to_gamut("rec709");
+    let reference = mat_vec(&to709, kelvin_tint_to_xyz(5600.0, 0.0));
+    let current = mat_vec(&to709, kelvin_tint_to_xyz(kelvin, tint));
+    let ratio = |c: usize| (reference[c] / current[c].max(1e-4)) / (reference[1] / current[1].max(1e-4));
+    [ratio(0) * gain, gain, ratio(2) * gain]
 }
 
 /// Highlight recovery (`_highlight_recover_pixel`).

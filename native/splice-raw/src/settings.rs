@@ -286,9 +286,17 @@ mod tests {
     #[test]
     fn defaults_overlay_and_validation_match_the_reference() {
         let s = RawSettings::normalize(None, RawFormat::R3d, None).unwrap();
-        assert_eq!((s.color_space.as_str(), s.gamma.as_str(), s.iso, s.debayer), ("red_wide_gamut", "log3g10", 800, Debayer::Half));
+        assert_eq!(
+            (s.color_space.as_str(), s.gamma.as_str(), s.iso, s.debayer),
+            ("red_wide_gamut", "log3g10", 800, Debayer::Half)
+        );
         let d = RawSettingsInput { iso: Some(1600.0), kelvin: Some(4300.0), ..Default::default() };
-        let c = RawSettingsInput { decode_using: Some("clip".into()), exposure: Some(1.23456), debayer: Some("full".into()), ..Default::default() };
+        let c = RawSettingsInput {
+            decode_using: Some("clip".into()),
+            exposure: Some(1.23456),
+            debayer: Some("full".into()),
+            ..Default::default()
+        };
         let s = RawSettings::normalize(Some(&c), RawFormat::Cinemadng, Some(&d)).unwrap();
         assert!(s.decode_using_clip);
         assert_eq!((s.iso, s.kelvin, s.exposure, s.debayer), (1600, 4300, 1.2346, Debayer::Full));

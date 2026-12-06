@@ -167,7 +167,15 @@ impl<'a, P: TagPolicy> Reader<'a, P> {
             return Err(malformed(format!("{name} is not a standard TIFF/DNG file (version {version})")));
         }
         let first_ifd = endian.u32(data, 4).unwrap_or(0);
-        Ok(Reader { data, endian, first_ifd, policy, seen: Vec::new(), budget: MAX_DECODED_VALUES, present: Vec::new() })
+        Ok(Reader {
+            data,
+            endian,
+            first_ifd,
+            policy,
+            seen: Vec::new(),
+            budget: MAX_DECODED_VALUES,
+            present: Vec::new(),
+        })
     }
 
     pub fn seen(&self, offset: u32) -> bool {
@@ -280,17 +288,15 @@ pub fn scalar_int(ifd: &Ifd, tag: u16, name: &str, first_of_many: bool) -> Resul
     if v.len() != 1 && !first_of_many {
         return Err(malformed(format!("{name}: TIFF tag {tag} holds {} values where one is expected", v.len())));
     }
-    v.int(0)
-        .map(Some)
-        .ok_or_else(|| malformed(format!("{name}: TIFF tag {tag} is not an integer ({})", v.type_name())))
+    v.int(0).map(Some).ok_or_else(|| malformed(format!("{name}: TIFF tag {tag} is not an integer ({})", v.type_name())))
 }
 
 /// Every value of a tag as integers.
 pub fn int_list(ifd: &Ifd, tag: u16, name: &str) -> Result<Vec<i64>> {
     match ifd.get(&tag) {
         None => Ok(Vec::new()),
-        Some(v) => v
-            .ints()
-            .ok_or_else(|| malformed(format!("{name}: TIFF tag {tag} is not an integer ({})", v.type_name()))),
+        Some(v) => {
+            v.ints().ok_or_else(|| malformed(format!("{name}: TIFF tag {tag} is not an integer ({})", v.type_name())))
+        }
     }
 }

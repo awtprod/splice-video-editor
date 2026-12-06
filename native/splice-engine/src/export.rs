@@ -156,6 +156,9 @@ pub fn check_footage(engine: &mut Engine, seq: &Project, first: i64, stop: i64) 
     check_footage_with(seq, first, stop, &resolve, &mut |m, path| engine.media_length(m, path))
 }
 
+/// A source's frame count and length, by media item and file.
+pub type SourceLength<'a> = dyn FnMut(&splice_model::schema::Media, &Path) -> Result<(u64, Time)> + 'a;
+
 /// [`check_footage`] with the media lookup and the source lengths supplied (`splice validate`
 /// runs it without a GPU).
 pub fn check_footage_with(
@@ -163,7 +166,7 @@ pub fn check_footage_with(
     first: i64,
     stop: i64,
     resolve: &dyn Fn(&splice_model::schema::Media) -> Option<std::path::PathBuf>,
-    source_length: &mut dyn FnMut(&splice_model::schema::Media, &Path) -> Result<(u64, Time)>,
+    source_length: &mut SourceLength<'_>,
 ) -> Result<()> {
     use splice_model::schema::{ClipKind, Transition};
     let rate = seq.frame_rate;

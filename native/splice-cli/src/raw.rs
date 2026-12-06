@@ -59,7 +59,10 @@ pub fn run(args: &Args) -> Result<ExitCode, Fail> {
             let mut v = serde_json::to_value(&meta).unwrap_or_default();
             let l = &meta.layout;
             if let Some(o) = v.as_object_mut() {
-                o.insert("endian".into(), if meta.endian == splice_raw::tiff::Endian::Little { "<" } else { ">" }.into());
+                o.insert(
+                    "endian".into(),
+                    if meta.endian == splice_raw::tiff::Endian::Little { "<" } else { ">" }.into(),
+                );
                 o.insert("stripOffsets".into(), serde_json::json!(l.strip_offsets));
                 o.insert("stripByteCounts".into(), serde_json::json!(l.strip_byte_counts));
                 o.insert("rowsPerStrip".into(), l.rows_per_strip.into());

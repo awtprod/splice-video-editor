@@ -247,14 +247,15 @@ fn validate(args: &Args) -> Result<ExitCode, Fail> {
         let root = media_root(args);
         let resolve = |m: &splice_model::schema::Media| splice_engine::resolve_media(m, root.as_deref());
         let mut lengths = std::collections::HashMap::new();
-        let mut length = |m: &splice_model::schema::Media, path: &Path| -> Result<(u64, Time), splice_engine::EngineError> {
-            if let Some(l) = lengths.get(path) {
-                return Ok(*l);
-            }
-            let l = splice_engine::export::probe_media_length(m, path)?;
-            lengths.insert(path.to_path_buf(), l);
-            Ok(l)
-        };
+        let mut length =
+            |m: &splice_model::schema::Media, path: &Path| -> Result<(u64, Time), splice_engine::EngineError> {
+                if let Some(l) = lengths.get(path) {
+                    return Ok(*l);
+                }
+                let l = splice_engine::export::probe_media_length(m, path)?;
+                lengths.insert(path.to_path_buf(), l);
+                Ok(l)
+            };
         for clip in seq.clips.iter().filter(|c| c.kind == splice_model::schema::ClipKind::Video) {
             let Some(m) = clip.media_id.as_deref().and_then(|id| seq.media_by_id(id)) else { continue };
             let (m, _) = splice_engine::plan::root_media(seq, m)?;

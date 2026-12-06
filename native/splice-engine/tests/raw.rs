@@ -35,7 +35,13 @@ fn engine(gpu: &Gpu) -> Engine {
 }
 
 /// Straight R'G'B'A signal of a rendered frame.
-fn render(e: &mut Engine, gpu: &Gpu, p: &Project, frame: i64, strict: Strictness) -> (u32, Vec<f32>, Vec<splice_engine::Notice>) {
+fn render(
+    e: &mut Engine,
+    gpu: &Gpu,
+    p: &Project,
+    frame: i64,
+    strict: Strictness,
+) -> (u32, Vec<f32>, Vec<splice_engine::Notice>) {
     let (tex, enc, report) = e.render_frame(gpu, p, frame, p.width, p.height, strict).expect("render");
     assert_eq!(enc, Encoding::Signal);
     let (w, _h, px) = splice_render::read_texture(gpu, &tex).expect("read back");
@@ -64,7 +70,8 @@ fn sequence_project(first: &Path, settings: Value) -> Project {
 
 fn developed(path: &Path, settings: &str, step: u32) -> (u32, Vec<u16>) {
     let (bytes, meta) = splice_raw::dng::read(path).unwrap();
-    let plane = Plane { width: meta.width, height: meta.height, data: splice_raw::dng::bayer_plane(&bytes, &meta).unwrap() };
+    let plane =
+        Plane { width: meta.width, height: meta.height, data: splice_raw::dng::bayer_plane(&bytes, &meta).unwrap() };
     let input: RawSettingsInput = serde_json::from_str(settings).unwrap();
     let s = RawSettings::normalize(Some(&input), RawFormat::Cinemadng, None).unwrap();
     let d = Develop::new(&Sensor::from(&meta), &s, step, "f").unwrap();
@@ -89,7 +96,11 @@ fn dng_sequences_develop_each_frame_at_its_time_with_live_settings() {
             let got = at(&px, w, x, y);
             for c in 0..3 {
                 let expect = want[((y * dw + x) * 3) as usize + c] as f32 / 65535.0;
-                assert!((got[c] - expect).abs() < 1.5 / 1023.0, "frame {frame} ({x},{y}) channel {c}: {} vs {expect}", got[c]);
+                assert!(
+                    (got[c] - expect).abs() < 1.5 / 1023.0,
+                    "frame {frame} ({x},{y}) channel {c}: {} vs {expect}",
+                    got[c]
+                );
             }
         }
     }
@@ -121,7 +132,12 @@ fn missing_frame_numbers_hold_and_repaired_frames_show() {
     let shown: Vec<u32> = (0..8).map(|f| marker(&render(&mut e, &gpu, &p, f, Strictness::Export).1, 96) / 4).collect();
     assert_eq!(shown, [0, 1, 2, 2, 4, 5, 6, 7]);
     let (_, _, notices) = render(&mut e, &gpu, &p, 3, Strictness::Monitor);
-    assert!(notices.iter().any(|n| matches!(&n.kind, NoticeKind::Warning(w) if w.contains("missing frames 4 (previous picture held)"))), "{notices:?}");
+    assert!(
+        notices.iter().any(
+            |n| matches!(&n.kind, NoticeKind::Warning(w) if w.contains("missing frames 4 (previous picture held)"))
+        ),
+        "{notices:?}"
+    );
     // Repair frame 3 (file 000003) with frame 9's picture: the same engine shows it.
     std::thread::sleep(std::time::Duration::from_millis(20));
     splice_raw::fixtures::write_dng(&files[2], &DngSpec { frame_index: 9, ..Default::default() }).unwrap();
@@ -139,7 +155,15 @@ fn vendor_raw_without_a_decoder_is_refused_or_slated_or_proxied() {
     std::fs::write(&r3d, vec![0u8; 4096]).unwrap();
     let proxy = d.join("proxy.mov");
     splice_testmedia::ffmpeg(&[
-        "-f", "lavfi", "-i", "color=c=0xd0d0d0:s=96x64:r=24:d=1", "-c:v", "ffv1", "-pix_fmt", "yuv444p", &proxy.to_string_lossy(),
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0xd0d0d0:s=96x64:r=24:d=1",
+        "-c:v",
+        "ffv1",
+        "-pix_fmt",
+        "yuv444p",
+        &proxy.to_string_lossy(),
     ]);
     let media = |extra: Value| {
         let mut m = json!({"id": "r", "name": "A001_C002.R3D", "src": r3d.to_string_lossy(), "type": "video",
@@ -158,7 +182,7 @@ fn vendor_raw_without_a_decoder_is_refused_or_slated_or_proxied() {
     }
     let p = make(media(json!({})));
     let mut e = engine(&gpu);
-    let err = e.render_frame(&gpu, &p, 3, 96, 64, Strictness::Export).err().expect("refused").to_string();
+    let err = e.render_frame(&gpu, &p, 3, 96, 64, Strictness::Export).expect_err("refused").to_string();
     assert!(err.contains("REDCODE RAW") && err.contains("RAW Decoders"), "{err}");
     let (w, px, notices) = render(&mut e, &gpu, &p, 3, Strictness::Monitor);
     assert!(notices.iter().any(|n| matches!(&n.kind, NoticeKind::Warning(m) if m.contains("RAW Decoders"))));
@@ -167,5 +191,93 @@ fn vendor_raw_without_a_decoder_is_refused_or_slated_or_proxied() {
     let p = make(media(json!({"rawAttachedProxy": proxy.to_string_lossy()})));
     let (w, px, _) = render(&mut e, &gpu, &p, 3, Strictness::Export);
     assert!(at(&px, w, 48, 32)[0] > 0.75);
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Apple ProRes RAW goes through FFmpeg's `prores_raw` decoder to a Bayer plane, developed as
+/// the reference develops it (gains relative to 5600 K, no camera matrix, the chosen curve).
+/// No ProRes RAW encoder exists, so a Bayer `rawvideo` stand-in in NUT takes its place (as the
+/// reference's own test uses a Bayer stand-in); it needs an FFmpeg with the NUT demuxer (not
+/// Splice's minimal release build, so CI skips it and says so).
+#[test]
+fn prores_raw_develops_the_bayer_pictures_ffmpeg_decodes() {
+    let Some(gpu) = common::gpu() else { return };
+    let d = dir("prores-raw");
+    let (w, h) = (64u32, 48u32);
+    let mut raw = Vec::new();
+    for f in 0..6u32 {
+        for y in 0..h {
+            for x in 0..w {
+                let v: u16 = match ((y & 1) << 1) | (x & 1) {
+                    0 => 8000 + f as u16 * 1000,
+                    3 => 4000,
+                    _ => 16000,
+                };
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    let plane_path = d.join("plane.raw");
+    std::fs::write(&plane_path, &raw).unwrap();
+    let stand_in = d.join("A001.nut");
+    splice_testmedia::ffmpeg(&[
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "bayer_rggb16le",
+        "-s",
+        "64x48",
+        "-r",
+        "24",
+        "-i",
+        &plane_path.to_string_lossy(),
+        "-c:v",
+        "copy",
+        &stand_in.to_string_lossy(),
+    ]);
+    if splice_media::bayer::info(&stand_in).is_err() {
+        eprintln!("skipped: this FFmpeg cannot read the NUT stand-in");
+        return;
+    }
+    let make = |settings: Value| {
+        project(json!({"name": "pr", "width": 64, "height": 48, "fps": 24,
+            "media": [{"id": "r", "name": "A001.mov", "src": stand_in.to_string_lossy(), "type": "video", "duration": 0.25,
+                       "raw": true, "rawFormat": "prores_raw", "fps": 24}],
+            "clips": [{"id": "c", "mediaId": "r", "type": "video", "track": 1, "start": 0, "duration": 0.25, "in": 0,
+                       "rawSettings": settings}]}))
+    };
+    let mut e = engine(&gpu);
+    let expect = |frame: u32, settings: &str| {
+        let data: Vec<u16> = raw[(frame * w * h * 2) as usize..((frame + 1) * w * h * 2) as usize]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        let input: RawSettingsInput = serde_json::from_str(settings).unwrap();
+        let s = RawSettings::normalize(Some(&input), RawFormat::ProresRaw, None).unwrap();
+        let dev = Develop::prores_raw(w, h, [0, 1, 1, 2], &s, 1).unwrap();
+        dev.develop_cpu(&Plane { width: w, height: h, data }).unwrap()
+    };
+    for (settings, frame) in [(r#"{}"#, 3u32), (r#"{"decodeUsing":"clip","exposure":1.0,"kelvin":9000}"#, 4)] {
+        let p = make(serde_json::from_str(settings).unwrap());
+        let (pw, px, notices) = render(&mut e, &gpu, &p, frame as i64, Strictness::Export);
+        assert!(notices.is_empty(), "{notices:?}");
+        let want = expect(frame, settings);
+        let got = at(&px, pw, 32, 24);
+        for c in 0..3 {
+            let wv = want[((24 * w + 32) * 3) as usize + c] as f32 / 65535.0;
+            assert!((got[c] - wv).abs() < 1.5 / 1023.0, "{settings} frame {frame} channel {c}: {} vs {wv}", got[c]);
+        }
+    }
+    // +1 EV doubles linear light (the reference's own check on its stand-in).
+    let mut lin = |settings: &str| {
+        let p = make(serde_json::from_str(settings).unwrap());
+        let (pw, px, _) = render(&mut e, &gpu, &p, 2, Strictness::Export);
+        at(&px, pw, 32, 24)[1]
+    };
+    let ratio = lin(r#"{"decodeUsing":"clip","exposure":1.0,"gamma":"linear"}"#)
+        / lin(r#"{"decodeUsing":"clip","gamma":"linear"}"#);
+    assert!((ratio - 2.0).abs() < 0.02, "{ratio}");
     let _ = std::fs::remove_dir_all(&d);
 }

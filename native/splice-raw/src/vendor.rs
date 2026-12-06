@@ -389,9 +389,37 @@ fn interpreter(name: &str) -> bool {
     }
     matches!(
         n,
-        "node" | "nodejs" | "deno" | "bun" | "luajit" | "java" | "javaw" | "osascript" | "bash" | "bsh" | "sh"
-            | "dash" | "zsh" | "ksh" | "mksh" | "csh" | "tcsh" | "fish" | "busybox" | "env" | "cmd" | "powershell"
-            | "pwsh" | "wscript" | "cscript" | "mshta" | "rundll32" | "gawk" | "mawk" | "awk" | "sed"
+        "node"
+            | "nodejs"
+            | "deno"
+            | "bun"
+            | "luajit"
+            | "java"
+            | "javaw"
+            | "osascript"
+            | "bash"
+            | "bsh"
+            | "sh"
+            | "dash"
+            | "zsh"
+            | "ksh"
+            | "mksh"
+            | "csh"
+            | "tcsh"
+            | "fish"
+            | "busybox"
+            | "env"
+            | "cmd"
+            | "powershell"
+            | "pwsh"
+            | "wscript"
+            | "cscript"
+            | "mshta"
+            | "rundll32"
+            | "gawk"
+            | "mawk"
+            | "awk"
+            | "sed"
     )
 }
 
@@ -407,7 +435,11 @@ fn not_a_decoder(value: &str, resolved: &Path) -> bool {
 
 fn is_library(p: &Path) -> bool {
     let n = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
-    n.ends_with(".dylib") || n.ends_with(".dll") || n.ends_with(".so") || n.contains(".so.") || p.to_string_lossy().contains(".framework/")
+    n.ends_with(".dylib")
+        || n.ends_with(".dll")
+        || n.ends_with(".so")
+        || n.contains(".so.")
+        || p.to_string_lossy().contains(".framework/")
 }
 
 #[cfg(unix)]
@@ -470,9 +502,13 @@ pub fn data_directory() -> PathBuf {
     if let Some(d) = std::env::var_os("SPLICE_DATA_DIR").filter(|d| !d.is_empty()) {
         return resolve_path(Path::new(&d));
     }
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
+    let home =
+        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
     if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(|| home.join("AppData").join("Local")).join("Splice")
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join("AppData").join("Local"))
+            .join("Splice")
     } else if cfg!(target_os = "macos") {
         home.join("Library").join("Application Support").join("Splice")
     } else {
@@ -490,7 +526,9 @@ pub fn load_config() -> BTreeMap<String, String> {
         .map(|o| {
             o.iter()
                 .filter(|(k, _)| backend(k).is_some())
-                .filter_map(|(k, v)| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| (k.clone(), s.to_owned())))
+                .filter_map(|(k, v)| {
+                    v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(|s| (k.clone(), s.to_owned()))
+                })
                 .collect()
         })
         .unwrap_or_default()
@@ -662,7 +700,8 @@ impl Tool {
     }
 }
 
-const REDLINE_COLOR_SPACES: [(&str, &str); 4] = [("linear", "1"), ("rec2020", "24"), ("rec709", "1"), ("red_wide_gamut", "25")];
+const REDLINE_COLOR_SPACES: [(&str, &str); 4] =
+    [("linear", "1"), ("rec2020", "24"), ("rec709", "1"), ("red_wide_gamut", "25")];
 const REDLINE_GAMMAS: [(&str, &str); 3] = [("linear", "-1"), ("log3g10", "34"), ("rec709", "1")];
 const ARTCMD_TARGETS: [((&str, &str), &str); 5] = [
     (("arri_wide_gamut_4", "arri_logc4"), "AWG4/D65/LogC4"),
@@ -752,7 +791,15 @@ pub fn argv(tool: Tool, job: &Job, staging: &Path) -> Vec<String> {
                 "eighth" => "8",
                 _ => "2",
             };
-            let mut a = vec![exe, "--i".into(), source, "--outDir".into(), staging.display().to_string(), "--o".into(), "frame".into()];
+            let mut a = vec![
+                exe,
+                "--i".into(),
+                source,
+                "--outDir".into(),
+                staging.display().to_string(),
+                "--o".into(),
+                "frame".into(),
+            ];
             a.extend(["--format".into(), "1".into(), "--res".into(), res.into()]);
             a.extend(["--start".into(), job.start.to_string(), "--frameCount".into(), job.count.to_string()]);
             if let Some(v) = lookup(&REDLINE_COLOR_SPACES, &s.color_space) {
@@ -763,7 +810,12 @@ pub fn argv(tool: Tool, job: &Job, staging: &Path) -> Vec<String> {
             }
             if clip {
                 a.extend(["--iso".into(), s.iso.to_string(), "--kelvin".into(), s.kelvin.to_string()]);
-                a.extend(["--tint".into(), format!("{:.2}", s.tint), "--exposure".into(), format!("{:.3}", s.exposure)]);
+                a.extend([
+                    "--tint".into(),
+                    format!("{:.2}", s.tint),
+                    "--exposure".into(),
+                    format!("{:.3}", s.exposure),
+                ]);
             }
             a
         }
@@ -776,7 +828,12 @@ pub fn argv(tool: Tool, job: &Job, staging: &Path) -> Vec<String> {
                 a.extend(["--target-colorspace".into(), (*t).into()]);
             }
             if q != "full" {
-                a.extend(["--output-width".into(), job.width.to_string(), "--output-height".into(), job.height.to_string()]);
+                a.extend([
+                    "--output-width".into(),
+                    job.width.to_string(),
+                    "--output-height".into(),
+                    job.height.to_string(),
+                ]);
             }
             if clip {
                 let params = staging.join("splice-parameters.json");
@@ -793,9 +850,16 @@ pub fn argv(tool: Tool, job: &Job, staging: &Path) -> Vec<String> {
         Tool::DcrawEmu => {
             let gain = if clip { 2f64.powf(s.exposure) * ((s.iso as f64).max(50.0) / 800.0) } else { 1.0 };
             let (g0, g1) = if s.gamma == "linear" { ("1", "1") } else { ("2.222", "4.5") };
-            let mut a = vec![exe, "-6".into(), "-T".into(), "-W".into(), "-w".into(), "-b".into(), format!("{gain:.6}")];
+            let mut a =
+                vec![exe, "-6".into(), "-T".into(), "-W".into(), "-w".into(), "-b".into(), format!("{gain:.6}")];
             a.extend(["-o".into(), lookup(&DCRAW_COLOR_SPACES, &s.color_space).unwrap_or("1").into()]);
-            a.extend(["-g".into(), g0.into(), g1.into(), "-H".into(), if s.highlight_recovery { "2" } else { "0" }.into()]);
+            a.extend([
+                "-g".into(),
+                g0.into(),
+                g1.into(),
+                "-H".into(),
+                if s.highlight_recovery { "2" } else { "0" }.into(),
+            ]);
             if q != "full" {
                 a.push("-h".into());
             }
@@ -872,12 +936,27 @@ fn kill(child: &mut std::process::Child) {
 }
 
 /// Runs a decoder to completion, polling `cancel`; returns its standard output when `capture`.
-fn run(argv: &[String], label: &str, timeout: Duration, cancel: &Cancel, stdout_frames: Option<(usize, u64)>) -> Result<Vec<RgbFrame>> {
+fn run(
+    argv: &[String],
+    label: &str,
+    timeout: Duration,
+    cancel: &Cancel,
+    stdout_frames: Option<(usize, u64)>,
+) -> Result<Vec<RgbFrame>> {
     let Some((exe, args)) = argv.split_first() else { return Err(Error::Decoder("no decoder".into())) };
-    let errors_path = std::env::temp_dir().join(format!("splice-raw-stderr-{}-{}", std::process::id(), crate::fnv1a(0, label.as_bytes())));
-    let errors = std::fs::File::create(&errors_path).map_err(|e| Error::Decoder(format!("Could not start {label}: {e}")))?;
+    let errors_path = std::env::temp_dir().join(format!(
+        "splice-raw-stderr-{}-{}",
+        std::process::id(),
+        crate::fnv1a(0, label.as_bytes())
+    ));
+    let errors =
+        std::fs::File::create(&errors_path).map_err(|e| Error::Decoder(format!("Could not start {label}: {e}")))?;
     let mut cmd = Command::new(exe);
-    cmd.args(args).stdin(Stdio::null()).stderr(errors).stdout(if stdout_frames.is_some() { Stdio::piped() } else { Stdio::null() });
+    cmd.args(args).stdin(Stdio::null()).stderr(errors).stdout(if stdout_frames.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -924,7 +1003,7 @@ fn run(argv: &[String], label: &str, timeout: Duration, cancel: &Cancel, stdout_
             }
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(Ok(buf)) if buf.len() == frame_bytes => {
-                    let rgb = buf.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                    let rgb = buf.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
                     frames.push(rgb);
                     i += 1;
                 }
@@ -997,10 +1076,19 @@ fn run(argv: &[String], label: &str, timeout: Duration, cancel: &Cancel, stdout_
 /// Decodes a job's frames (`count` of them; a still is decoded once and held by the caller).
 /// `frame_paths`: the files of a compressed-DNG sequence's window, which `dcraw_emu` develops
 /// one by one. `staging` is a private folder for the tool's TIFFs (emptied afterwards).
-pub fn decode(job: &Job, staging: &Path, total: u64, still: bool, frame_paths: Option<&[PathBuf]>, cancel: &Cancel) -> Result<Vec<RgbFrame>> {
+pub fn decode(
+    job: &Job,
+    staging: &Path,
+    total: u64,
+    still: bool,
+    frame_paths: Option<&[PathBuf]>,
+    cancel: &Cancel,
+) -> Result<Vec<RgbFrame>> {
     let tool = Tool::of(&job.exe);
     let label = match tool {
-        Tool::Contract => format!("RAW decoder {}", job.exe.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()),
+        Tool::Contract => {
+            format!("RAW decoder {}", job.exe.file_name().map(|n| n.to_string_lossy()).unwrap_or_default())
+        }
         _ => job.exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
     };
     let timeout = Duration::from_secs(600.max(job.count / 24 * 60));
@@ -1100,7 +1188,10 @@ pub fn read_rgb_tiff(path: &Path) -> Result<RgbFrame> {
         return Err(Error::Unsupported(format!("{name} is larger than Splice reads")));
     }
     if crate::vendor::ext_of(path) != ".tif" && crate::vendor::ext_of(path) != ".tiff" {
-        return Err(Error::Unsupported(format!("{name}: Splice reads a RAW decoder's TIFF frames, not {}", ext_of(path))));
+        return Err(Error::Unsupported(format!(
+            "{name}: Splice reads a RAW decoder's TIFF frames, not {}",
+            ext_of(path)
+        )));
     }
     let data = std::fs::read(path).map_err(|e| Error::Io(path.to_path_buf(), e.kind()))?;
     let mut r = crate::tiff::Reader::new(&data, &name, RgbTags)?;
@@ -1178,7 +1269,12 @@ mod tests {
     #[test]
     fn argv_matches_the_reference() {
         let s = RawSettings::normalize(
-            Some(&crate::settings::RawSettingsInput { decode_using: Some("clip".into()), iso: Some(1600.0), exposure: Some(1.0), ..Default::default() }),
+            Some(&crate::settings::RawSettingsInput {
+                decode_using: Some("clip".into()),
+                iso: Some(1600.0),
+                exposure: Some(1.0),
+                ..Default::default()
+            }),
             RawFormat::R3d,
             None,
         )
@@ -1199,9 +1295,32 @@ mod tests {
         assert_eq!(
             tail,
             [
-                "--i", "/clips/A001.R3D", "--outDir", "/stage", "--o", "frame", "--format", "1", "--res", "1", "--start", "12",
-                "--frameCount", "6", "--colorSpace", "25", "--gammaCurve", "34", "--iso", "1600", "--kelvin", "5600", "--tint",
-                "0.00", "--exposure", "1.000"
+                "--i",
+                "/clips/A001.R3D",
+                "--outDir",
+                "/stage",
+                "--o",
+                "frame",
+                "--format",
+                "1",
+                "--res",
+                "1",
+                "--start",
+                "12",
+                "--frameCount",
+                "6",
+                "--colorSpace",
+                "25",
+                "--gammaCurve",
+                "34",
+                "--iso",
+                "1600",
+                "--kelvin",
+                "5600",
+                "--tint",
+                "0.00",
+                "--exposure",
+                "1.000"
             ]
         );
         let d = argv(Tool::DcrawEmu, &Job { exe: "/usr/bin/dcraw_emu".into(), ..job.clone() }, Path::new("/s"));

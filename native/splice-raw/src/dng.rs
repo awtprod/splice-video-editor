@@ -69,11 +69,29 @@ impl TagPolicy for DngTags {
             TAG_MAKE | TAG_MODEL | TAG_UNIQUE_CAMERA_MODEL | TAG_REEL_NAME => MAX_STRING_BYTES,
             TAG_TIMECODES => 80,
             TAG_LINEARIZATION_TABLE => 65536,
-            TAG_NEW_SUBFILE_TYPE | TAG_IMAGE_WIDTH | TAG_IMAGE_LENGTH | TAG_BITS_PER_SAMPLE | TAG_COMPRESSION
-            | TAG_PHOTOMETRIC | TAG_SAMPLES_PER_PIXEL | TAG_ROWS_PER_STRIP | TAG_TILE_WIDTH | TAG_TILE_LENGTH
-            | TAG_SUB_IFDS | TAG_CFA_PATTERN | TAG_BLACK_LEVEL | TAG_WHITE_LEVEL | TAG_COLOR_MATRIX_1
-            | TAG_COLOR_MATRIX_2 | TAG_AS_SHOT_NEUTRAL | TAG_BASELINE_EXPOSURE | TAG_CALIBRATION_ILLUMINANT_1
-            | TAG_CALIBRATION_ILLUMINANT_2 | TAG_FRAME_RATE | TAG_EXIF_IFD | TAG_ISO_SPEED => MAX_METADATA_VALUES,
+            TAG_NEW_SUBFILE_TYPE
+            | TAG_IMAGE_WIDTH
+            | TAG_IMAGE_LENGTH
+            | TAG_BITS_PER_SAMPLE
+            | TAG_COMPRESSION
+            | TAG_PHOTOMETRIC
+            | TAG_SAMPLES_PER_PIXEL
+            | TAG_ROWS_PER_STRIP
+            | TAG_TILE_WIDTH
+            | TAG_TILE_LENGTH
+            | TAG_SUB_IFDS
+            | TAG_CFA_PATTERN
+            | TAG_BLACK_LEVEL
+            | TAG_WHITE_LEVEL
+            | TAG_COLOR_MATRIX_1
+            | TAG_COLOR_MATRIX_2
+            | TAG_AS_SHOT_NEUTRAL
+            | TAG_BASELINE_EXPOSURE
+            | TAG_CALIBRATION_ILLUMINANT_1
+            | TAG_CALIBRATION_ILLUMINANT_2
+            | TAG_FRAME_RATE
+            | TAG_EXIF_IFD
+            | TAG_ISO_SPEED => MAX_METADATA_VALUES,
             // Opcode lists are only noted as present (`Reader::present`), not applied: neither
             // are the reference's.
             _ => return None,
@@ -157,9 +175,8 @@ pub fn cfa_name(cfa: [u8; 4]) -> Option<&'static str> {
 /// Reads and parses a DNG file.
 pub fn read(path: &Path) -> Result<(Vec<u8>, DngMeta)> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let size = std::fs::metadata(path)
-        .map_err(|e| Error::Malformed(format!("Cannot read DNG file {name}: {e}")))?
-        .len();
+    let size =
+        std::fs::metadata(path).map_err(|e| Error::Malformed(format!("Cannot read DNG file {name}: {e}")))?.len();
     if !(16..=MAX_DNG_BYTES).contains(&size) {
         return Err(malformed(format!("{name} is not a valid CinemaDNG file (size {size} bytes)")));
     }
@@ -433,8 +450,7 @@ pub fn parse(data: &[u8], name: &str) -> Result<DngMeta> {
     let linearization = merged.get(&TAG_LINEARIZATION_TABLE).and_then(|v| v.ints()).and_then(|t| {
         (!t.is_empty() && t.iter().all(|v| (0..=65535).contains(v))).then(|| t.iter().map(|&v| v as u16).collect())
     });
-    let has_data =
-        !layout.strip_offsets.is_empty() || (!layout.tile_offsets.is_empty() && tw > 0 && tl > 0);
+    let has_data = !layout.strip_offsets.is_empty() || (!layout.tile_offsets.is_empty() && tw > 0 && tl > 0);
     let builtin_decodable = (compression == 1 || compression == 7)
         && photometric == 32803
         && samples == 1
@@ -490,7 +506,7 @@ pub fn unpack(buf: &[u8], count: usize, bps: u32, endian: tiff::Endian, out: &mu
         16 => {
             let need = count * 2;
             let src = buf.get(..need).ok_or_else(|| malformed("Truncated 16-bit Bayer strip/tile"))?;
-            out.extend(src.chunks_exact(2).map(|c| match endian {
+            out.extend(src.as_chunks::<2>().0.iter().map(|c| match endian {
                 tiff::Endian::Little => u16::from_le_bytes([c[0], c[1]]),
                 tiff::Endian::Big => u16::from_be_bytes([c[0], c[1]]),
             }));
@@ -505,7 +521,7 @@ pub fn unpack(buf: &[u8], count: usize, bps: u32, endian: tiff::Endian, out: &mu
             out.reserve(count);
             if bps == 12 {
                 let pairs = count / 2;
-                for c in src[..pairs * 3].chunks_exact(3) {
+                for c in src[..pairs * 3].as_chunks::<3>().0.iter() {
                     let (b0, b1, b2) = (c[0] as u16, c[1] as u16, c[2] as u16);
                     out.push((b0 << 4) | (b1 >> 4));
                     out.push(((b1 & 0x0F) << 8) | b2);

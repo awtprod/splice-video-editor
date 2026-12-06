@@ -9,6 +9,27 @@ use splice_raw::dng;
 use splice_raw::fixtures::{DngSpec, dng_bytes, samples, scratch_dir, write_dng};
 use splice_raw::settings::{RawFormat, RawSettings, RawSettingsInput};
 
+/// The Python that runs the reference (`SPLICE_PYTHON`, else `python3`, else `python`).
+fn python() -> Option<String> {
+    let candidates = std::env::var("SPLICE_PYTHON").into_iter().chain(["python3".to_owned(), "python".to_owned()]);
+    candidates.into_iter().find(|p| Command::new(p).arg("--version").output().is_ok_and(|o| o.status.success()))
+}
+
+/// A command for Python with `SPLICE_TEST_FFMPEG`'s folder first on `PATH` (the reference
+/// finds `ffmpeg` there).
+fn python_cmd(python: &str) -> Command {
+    let mut c = Command::new(python);
+    if let Ok(ff) = std::env::var("SPLICE_TEST_FFMPEG")
+        && let Some(dir) = Path::new(&ff).parent()
+    {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let joined =
+            std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&path))).unwrap();
+        c.env("PATH", joined);
+    }
+    c
+}
+
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
 }
@@ -39,7 +60,13 @@ fn every_bit_depth_byte_order_and_layout_unpacks_exactly() {
     }
     // A linearisation table: stored indices come out as the table's values.
     let table: Vec<u16> = (0..1024u32).map(|i| (i * i / 256) as u16).collect();
-    let s = DngSpec { bit_depth: 10, black: 0, white: Some(4092), linearization: Some(table.clone()), ..Default::default() };
+    let s = DngSpec {
+        bit_depth: 10,
+        black: 0,
+        white: Some(4092),
+        linearization: Some(table.clone()),
+        ..Default::default()
+    };
     let (meta, plane) = plane_of(&dng_bytes(&s));
     assert!(meta.linearized);
     let want = samples(&s);
@@ -51,7 +78,13 @@ fn every_bit_depth_byte_order_and_layout_unpacks_exactly() {
 
 #[test]
 fn metadata_matches_the_fixture() {
-    let s = DngSpec { iso: Some(1600), as_shot_neutral: [0.5, 1.0, 0.8], timecode: [1, 2, 3, 4], fps: (24000, 1001), ..Default::default() };
+    let s = DngSpec {
+        iso: Some(1600),
+        as_shot_neutral: [0.5, 1.0, 0.8],
+        timecode: [1, 2, 3, 4],
+        fps: (24000, 1001),
+        ..Default::default()
+    };
     let meta = dng::parse(&dng_bytes(&s), "t.dng").unwrap();
     assert_eq!(meta.iso, Some(1600));
     assert_eq!(meta.timecode.as_deref(), Some("01:02:03:04"));
@@ -152,16 +185,24 @@ const CASES: [&str; 8] = [
 /// 16-bit code (rounding at exact halves may differ by one), at every scale.
 #[test]
 fn cpu_developer_matches_the_reference() {
-    let python = std::env::var("SPLICE_PYTHON").unwrap_or_else(|_| "python3".into());
-    if Command::new(&python).arg("--version").output().is_err() {
+    let Some(python) = python() else {
         assert!(std::env::var_os("SPLICE_TEST_REQUIRE_ALL").is_none(), "python is required");
         eprintln!("skipped: no python");
         return;
-    }
+    };
     let dir = scratch_dir("vs-reference");
     let specs = [
         DngSpec { width: 48, height: 32, ..Default::default() },
-        DngSpec { width: 50, height: 34, bit_depth: 16, cfa: [2, 1, 1, 0], black: 200, as_shot_neutral: [0.6, 1.0, 0.7], baseline_exposure: 0.5, ..Default::default() },
+        DngSpec {
+            width: 50,
+            height: 34,
+            bit_depth: 16,
+            cfa: [2, 1, 1, 0],
+            black: 200,
+            as_shot_neutral: [0.6, 1.0, 0.7],
+            baseline_exposure: 0.5,
+            ..Default::default()
+        },
         DngSpec { width: 40, height: 28, cfa: [1, 0, 2, 1], iso: None, ..Default::default() },
         DngSpec { width: 40, height: 28, bit_depth: 16, cfa: [1, 2, 0, 1], big_endian: true, ..Default::default() },
     ];
@@ -184,9 +225,10 @@ fn cpu_developer_matches_the_reference() {
                     root = repo_root().display().to_string(),
                     path = path.display().to_string(),
                 );
-                let out = Command::new(&python).arg("-c").arg(&script).output().unwrap();
+                let out = python_cmd(&python).arg("-c").arg(&script).output().unwrap();
                 assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-                let theirs: Vec<u16> = out.stdout.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                let theirs: Vec<u16> =
+                    out.stdout.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
                 assert_eq!(ours.len(), theirs.len(), "spec {i} {case} scale {scale}");
                 let worst = ours.iter().zip(&theirs).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
                 assert!(worst <= 1, "spec {i} {case} scale {scale}: off by {worst}");
@@ -203,13 +245,13 @@ fn cpu_developer_matches_the_reference() {
 /// bits once more before the curve (measured: at most 14 codes on these frames, 0.05 of an 8-bit code).
 #[test]
 fn lossless_jpeg_matches_the_reference_ffmpeg_route() {
-    let python = std::env::var("SPLICE_PYTHON").unwrap_or_else(|_| "python3".into());
-    let have = |c: &str| Command::new(c).arg("-version").output().is_ok_and(|o| o.status.success());
-    if Command::new(&python).arg("--version").output().is_err() || !have("ffmpeg") {
+    let ffmpeg = std::env::var("SPLICE_TEST_FFMPEG").unwrap_or_else(|_| "ffmpeg".into());
+    let have_ffmpeg = Command::new(&ffmpeg).arg("-version").output().is_ok_and(|o| o.status.success());
+    let Some(python) = python().filter(|_| have_ffmpeg) else {
         assert!(std::env::var_os("SPLICE_TEST_REQUIRE_ALL").is_none(), "python and ffmpeg are required");
         eprintln!("skipped: no python or ffmpeg");
         return;
-    }
+    };
     let dir = scratch_dir("lj-vs-reference");
     for (i, bits) in [12u32, 14, 16].into_iter().enumerate() {
         let spec = DngSpec { width: 64, height: 48, bit_depth: bits, ljpeg_tile: Some((32, 16)), ..Default::default() };
@@ -229,9 +271,10 @@ fn lossless_jpeg_matches_the_reference_ffmpeg_route() {
                 root = repo_root().display().to_string(),
                 path = path.display().to_string(),
             );
-            let out = Command::new(&python).arg("-c").arg(&script).output().unwrap();
+            let out = python_cmd(&python).arg("-c").arg(&script).output().unwrap();
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-            let theirs: Vec<u16> = out.stdout.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let theirs: Vec<u16> =
+                out.stdout.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
             assert_eq!(ours.len(), theirs.len());
             let worst = ours.iter().zip(&theirs).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
             eprintln!("lossless JPEG {bits}-bit {case}: worst {worst}");

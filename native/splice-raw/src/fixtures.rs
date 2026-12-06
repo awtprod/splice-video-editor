@@ -6,8 +6,14 @@
 use std::path::{Path, PathBuf};
 
 /// The reference's six linear patches in a 3×2 grid.
-pub const DEFAULT_PATCHES: [[f64; 3]; 6] =
-    [[0.18, 0.18, 0.18], [0.45, 0.08, 0.07], [0.09, 0.38, 0.10], [0.08, 0.16, 0.48], [1.25, 0.72, 0.52], [0.06, 0.06, 0.06]];
+pub const DEFAULT_PATCHES: [[f64; 3]; 6] = [
+    [0.18, 0.18, 0.18],
+    [0.45, 0.08, 0.07],
+    [0.09, 0.38, 0.10],
+    [0.08, 0.16, 0.48],
+    [1.25, 0.72, 0.52],
+    [0.06, 0.06, 0.06],
+];
 
 /// XYZ (D65) → linear sRGB: ColorMatrix1 of the synthetic camera (so camera RGB is sRGB).
 pub const XYZ_TO_SRGB_D65: [[f64; 3]; 3] =
@@ -201,7 +207,11 @@ pub fn dng_bytes(s: &DngSpec) -> Vec<u8> {
         // Store the index whose table entry is nearest the wanted code.
         for c in &mut codes {
             let want = *c;
-            *c = table.iter().enumerate().min_by_key(|(_, v)| (**v as i32 - want as i32).abs()).map_or(0, |(i, _)| i as u16);
+            *c = table
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, v)| (**v as i32 - want as i32).abs())
+                .map_or(0, |(i, _)| i as u16);
         }
     }
     let bcd = |v: u8| ((v.min(99) / 10) << 4) | (v.min(99) % 10);
@@ -302,7 +312,11 @@ pub fn write_sequence(dir: &Path, prefix: &str, frames: u32, spec: &DngSpec) -> 
 
 /// A 16-bit (or 8-bit) RGB TIFF (`rgb`: `w × h × 3` samples), little-endian, one strip.
 pub fn rgb_tiff(w: u32, h: u32, rgb: &[u16], bits: u16) -> Vec<u8> {
-    let data: Vec<u8> = if bits == 8 { rgb.iter().map(|&v| v as u8).collect() } else { rgb.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let data: Vec<u8> = if bits == 8 {
+        rgb.iter().map(|&v| v as u8).collect()
+    } else {
+        rgb.iter().flat_map(|v| v.to_le_bytes()).collect()
+    };
     let entries: Vec<Entry> = vec![
         (256, 4, 1, w.to_le_bytes().to_vec()),
         (257, 4, 1, h.to_le_bytes().to_vec()),

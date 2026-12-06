@@ -140,7 +140,9 @@ impl<'a> Bits<'a> {
 }
 
 fn be16(d: &[u8], at: usize) -> Result<usize> {
-    d.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize).ok_or_else(|| malformed("Truncated lossless JPEG header"))
+    d.get(at..at + 2)
+        .map(|b| u16::from_be_bytes([b[0], b[1]]) as usize)
+        .ok_or_else(|| malformed("Truncated lossless JPEG header"))
 }
 
 /// Decodes up to `count` samples of a lossless JPEG stream, appending them to `out`.
@@ -178,7 +180,8 @@ pub fn decode_into(data: &[u8], count: usize, out: &mut Vec<u16>) -> Result<()> 
                         .and_then(|b| b.try_into().ok())
                         .ok_or_else(|| malformed("Truncated lossless JPEG table"))?;
                     let n: usize = bits.iter().map(|&b| b as usize).sum();
-                    let values = seg.get(i + 17..i + 17 + n).ok_or_else(|| malformed("Truncated lossless JPEG table"))?;
+                    let values =
+                        seg.get(i + 17..i + 17 + n).ok_or_else(|| malformed("Truncated lossless JPEG table"))?;
                     if id > 3 || n > 256 {
                         return Err(malformed("Bad lossless JPEG Huffman table"));
                     }
@@ -189,7 +192,8 @@ pub fn decode_into(data: &[u8], count: usize, out: &mut Vec<u16>) -> Result<()> 
             }
             0xC3 => {
                 let len = be16(data, pos)?;
-                let seg = data.get(pos + 2..pos + len).ok_or_else(|| malformed("Truncated lossless JPEG frame header"))?;
+                let seg =
+                    data.get(pos + 2..pos + len).ok_or_else(|| malformed("Truncated lossless JPEG frame header"))?;
                 if seg.len() < 6 {
                     return Err(malformed("Truncated lossless JPEG frame header"));
                 }
@@ -225,7 +229,8 @@ pub fn decode_into(data: &[u8], count: usize, out: &mut Vec<u16>) -> Result<()> 
                     return Err(malformed("Lossless JPEG scan before its frame header"));
                 }
                 let len = be16(data, pos)?;
-                let seg = data.get(pos + 2..pos + len).ok_or_else(|| malformed("Truncated lossless JPEG scan header"))?;
+                let seg =
+                    data.get(pos + 2..pos + len).ok_or_else(|| malformed("Truncated lossless JPEG scan header"))?;
                 let ns = *seg.first().ok_or_else(|| malformed("Truncated lossless JPEG scan header"))? as usize;
                 if ns != comps || seg.len() < 1 + 2 * ns + 3 {
                     return Err(malformed("Lossless JPEG scans that are not interleaved are not supported"));
@@ -272,7 +277,14 @@ struct Scan {
     restart: usize,
 }
 
-fn scan(data: &[u8], tables: &[Huffman; 4], table_of: &[usize; 4], s: Scan, count: usize, out: &mut Vec<u16>) -> Result<()> {
+fn scan(
+    data: &[u8],
+    tables: &[Huffman; 4],
+    table_of: &[usize; 4],
+    s: Scan,
+    count: usize,
+    out: &mut Vec<u16>,
+) -> Result<()> {
     let mut bits = Bits { data, pos: 0, acc: 0, n: 0, marker: None };
     let width = s.cols * s.comps;
     let mut prev = vec![0i32; width];
@@ -288,7 +300,7 @@ fn scan(data: &[u8], tables: &[Huffman; 4], table_of: &[usize; 4], s: Scan, coun
     for _y in 0..s.rows {
         for x in 0..s.cols {
             let mut fresh = mcus == 0;
-            if s.restart > 0 && mcus > 0 && mcus % s.restart == 0 {
+            if s.restart > 0 && mcus > 0 && mcus.is_multiple_of(s.restart) {
                 bits.restart()?;
                 first_row = true;
                 fresh = true;
@@ -429,8 +441,9 @@ mod tests {
     fn round_trips_every_component_count_and_extremes() {
         for comps in 1..=4 {
             let (cols, rows) = (13, 7);
-            let samples: Vec<u16> =
-                (0..cols * rows * comps).map(|i| ((i * 7919) % 4096) as u16 ^ if i % 11 == 0 { 4095 } else { 0 }).collect();
+            let samples: Vec<u16> = (0..cols * rows * comps)
+                .map(|i| ((i * 7919) % 4096) as u16 ^ if i % 11 == 0 { 4095 } else { 0 })
+                .collect();
             let data = encode(&samples, cols, rows, comps, 12);
             let mut out = Vec::new();
             decode_into(&data, samples.len(), &mut out).unwrap();
