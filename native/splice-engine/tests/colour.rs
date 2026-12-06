@@ -354,7 +354,8 @@ fn scopes_of_a_display_monitor_target_count_the_export_signal() {
     let mut e = Engine::new(&gpu, EngineOptions::default());
     let (tex, enc, _) = e.render_frame(&gpu, &p, 0, 64, 64, Strictness::Monitor).unwrap();
     let want = e.scopes(&gpu, &tex, enc, settings).unwrap();
-    let mut m = Engine::new(&gpu, EngineOptions { monitor: splice_engine::MonitorLight::Display, ..Default::default() });
+    let mut m =
+        Engine::new(&gpu, EngineOptions { monitor: splice_engine::MonitorLight::Display, ..Default::default() });
     let target = splice_render::Compositor::target(&gpu, 64, 64).unwrap();
     m.render(&gpu, &p, &splice_engine::SequenceId::Main, splice_engine::Time::ZERO, &target).unwrap();
     let display = ScopeSettings { display_light: true, ..settings };

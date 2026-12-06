@@ -1127,7 +1127,8 @@ fn feed(
                             // renders its first block at what will be heard by then, while this
                             // thread keeps the device fed with the old mix (and its trims).
                             let start = (shared.heard_now() + switch_lead * mixer.rate() as f64 * rate).round() as i64;
-                            let ask = BuildAsk { plan: p, opts, number: plan_gen, start, transport: transport_gen, rate };
+                            let ask =
+                                BuildAsk { plan: p, opts, number: plan_gen, start, transport: transport_gen, rate };
                             if build_tx.send(ask).is_err() {
                                 return;
                             }

@@ -147,7 +147,10 @@ pub fn compute_angles(
         SyncBy::Timecode => {
             let mut at = Vec::new();
             for m in items {
-                let tc = timecodes.get(&m.id).cloned().or_else(|| m.extra.get("timecode").and_then(|v| v.as_str()).map(String::from));
+                let tc = timecodes
+                    .get(&m.id)
+                    .cloned()
+                    .or_else(|| m.extra.get("timecode").and_then(|v| v.as_str()).map(String::from));
                 let s = tc.and_then(|t| timecode_seconds(&t, m.fps.unwrap_or(fps))).ok_or(format!(
                     "\"{}\" has no valid source timecode. Set Start TC or choose Start / Marker sync.",
                     m.name
@@ -178,8 +181,10 @@ pub fn compute_angles(
                 let frame = rate.frame();
                 let marks = m.source_marks.as_ref();
                 let end = m.duration;
-                let source_in =
-                    marks.and_then(|k| k.mark_in).map(|t| t.min(if end > frame { end - frame } else { Time::ZERO })).unwrap_or(Time::ZERO);
+                let source_in = marks
+                    .and_then(|k| k.mark_in)
+                    .map(|t| t.min(if end > frame { end - frame } else { Time::ZERO }))
+                    .unwrap_or(Time::ZERO);
                 let out = marks.and_then(|k| k.mark_out).map(|t| t.min(end).max(source_in + frame)).unwrap_or(end);
                 let duration = if out > source_in { out - source_in } else { frame };
                 spec(m, 0.0, source_in, duration)
@@ -200,7 +205,8 @@ fn envelope(path: &Path) -> Result<Vec<f32>, String> {
     let options = splice_media::VideoOptions { hw: splice_media::HwPreference::Software, ..Default::default() };
     let origin = splice_media::VideoDecoder::open(path, &options).ok().map(|d| d.info().start);
     const RATE: u32 = 8000;
-    let mut reader = splice_media::AudioReader::open(path, origin, RATE).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut reader =
+        splice_media::AudioReader::open(path, origin, RATE).map_err(|e| format!("{}: {e}", path.display()))?;
     reader.seek(0).map_err(|e| e.to_string())?;
     let ch = reader.channels().max(1) as usize;
     let window = (f64::from(RATE) / ENV_RATE) as usize;
@@ -210,7 +216,8 @@ fn envelope(path: &Path) -> Result<Vec<f32>, String> {
     loop {
         let ended = reader.read(&mut buf).map_err(|e| e.to_string())?;
         for w in buf.chunks(window * ch) {
-            let e: f64 = w.chunks(ch).map(|f| f64::from(f.iter().sum::<f32>() / ch as f32).powi(2)).sum::<f64>() / window as f64;
+            let e: f64 =
+                w.chunks(ch).map(|f| f64::from(f.iter().sum::<f32>() / ch as f32).powi(2)).sum::<f64>() / window as f64;
             energy.push(e);
         }
         if ended || energy.len() >= limit {
@@ -311,7 +318,15 @@ pub fn sound_offsets(paths: &[(String, PathBuf)]) -> Result<Vec<f64>, String> {
 }
 
 /// The multicam media item for these angles.
-pub fn multicam_item(id: MediaId, name: &str, items: &[Arc<Media>], angles: &[AngleSpec], by: SyncBy, audio: AudioMode, bin: Option<String>) -> Media {
+pub fn multicam_item(
+    id: MediaId,
+    name: &str,
+    items: &[Arc<Media>],
+    angles: &[AngleSpec],
+    by: SyncBy,
+    audio: AudioMode,
+    bin: Option<String>,
+) -> Media {
     let first = items.iter().find(|m| m.kind == MediaKind::Video).unwrap_or(&items[0]);
     let total = angles.iter().map(|a| a.offset + a.duration).max().unwrap_or(Time::ZERO);
     let mut m: Media = (**first).clone();
@@ -372,9 +387,16 @@ pub struct CreateMulticam {
 
 impl SpliceApp {
     /// Makes a multicam media item from sources (one undo step).
-    pub fn create_multicam(&mut self, media: &[MediaId], sync: SyncBy, audio: AudioMode, name: Option<String>) -> Result<MediaId, String> {
+    pub fn create_multicam(
+        &mut self,
+        media: &[MediaId],
+        sync: SyncBy,
+        audio: AudioMode,
+        name: Option<String>,
+    ) -> Result<MediaId, String> {
         let p = self.doc.project().clone();
-        let items: Vec<Arc<Media>> = media.iter().filter_map(|id| p.media.iter().find(|m| &m.id == id).cloned()).collect();
+        let items: Vec<Arc<Media>> =
+            media.iter().filter_map(|id| p.media.iter().find(|m| &m.id == id).cloned()).collect();
         if items.len() != media.len() {
             return Err("One of the selected media items is missing.".into());
         }
@@ -384,7 +406,8 @@ impl SpliceApp {
             let base = self.doc.base_dir().map(Path::to_path_buf);
             let mut paths = Vec::new();
             for m in &items {
-                let f = crate::document::resolve_media(m, base.as_deref()).ok_or(format!("\"{}\" is offline.", m.name))?;
+                let f =
+                    crate::document::resolve_media(m, base.as_deref()).ok_or(format!("\"{}\" is offline.", m.name))?;
                 paths.push((m.name.clone(), f.path));
             }
             Some(sound_offsets(&paths)?)
@@ -396,7 +419,12 @@ impl SpliceApp {
         let name = name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| next_name(&p));
         let item = multicam_item(id.clone(), name.trim(), &items, &angles, sync, audio, self.bins.current.clone());
         self.edit(|p, c, _| splice_model::edit::project_ops::add_media(p, vec![item], c))?;
-        self.notify(format!("Created {} ({} angles, synced by {}).", name.trim(), angles.len(), sync.label().to_lowercase()));
+        self.notify(format!(
+            "Created {} ({} angles, synced by {}).",
+            name.trim(),
+            angles.len(),
+            sync.label().to_lowercase()
+        ));
         Ok(id)
     }
 
@@ -493,19 +521,30 @@ impl SpliceApp {
                 egui::ComboBox::from_label("Sound").selected_text(label).show_ui(ui, |ui| {
                     for (a, l) in AUDIO_MODES {
                         if ui.selectable_label(a == mode, l).clicked() {
-                            self.pending.push(Command::MulticamAudio { media: m.id.clone(), mode: a, angle: mc.audio_angle });
+                            self.pending.push(Command::MulticamAudio {
+                                media: m.id.clone(),
+                                mode: a,
+                                angle: mc.audio_angle,
+                            });
                         }
                     }
                 });
                 if mode == AudioMode::Fixed {
                     let heard = mc.audio_angle.unwrap_or(0) as usize;
-                    egui::ComboBox::from_label("Angle heard").selected_text(format!("{}", heard + 1)).show_ui(ui, |ui| {
-                        for i in 0..mc.angles.len() {
-                            if ui.selectable_label(i == heard, format!("{}", i + 1)).clicked() {
-                                self.pending.push(Command::MulticamAudio { media: m.id.clone(), mode: mode.clone(), angle: Some(i as u8) });
+                    egui::ComboBox::from_label("Angle heard").selected_text(format!("{}", heard + 1)).show_ui(
+                        ui,
+                        |ui| {
+                            for i in 0..mc.angles.len() {
+                                if ui.selectable_label(i == heard, format!("{}", i + 1)).clicked() {
+                                    self.pending.push(Command::MulticamAudio {
+                                        media: m.id.clone(),
+                                        mode: mode.clone(),
+                                        angle: Some(i as u8),
+                                    });
+                                }
                             }
-                        }
-                    });
+                        },
+                    );
                 }
             }
         });
@@ -519,7 +558,11 @@ impl SpliceApp {
         // The grid fills the panel at the sequence's shape.
         let aspect = p.width as f32 / p.height.max(1) as f32;
         let avail = ui.available_size() - vec2(0.0, 18.0);
-        let size = if avail.x / avail.y.max(1.0) > aspect { vec2(avail.y * aspect, avail.y) } else { vec2(avail.x, avail.x / aspect) };
+        let size = if avail.x / avail.y.max(1.0) > aspect {
+            vec2(avail.y * aspect, avail.y)
+        } else {
+            vec2(avail.x, avail.x / aspect)
+        };
         let size = vec2(size.x.max(64.0), size.y.max(36.0));
         let ppp = ui.ctx().pixels_per_point();
         if let Some(gpu) = self.gpu.clone() {
@@ -553,7 +596,9 @@ impl SpliceApp {
                 if t.active { theme::ACCENT } else { Color32::from_gray(220) },
             );
             let id = egui::Id::unique(("multicam-tile", t.angle));
-            let resp = ui.interact(tr, id, Sense::click()).on_hover_text("Click: cut to this angle at the playhead. Shift+click: switch without a cut.");
+            let resp = ui
+                .interact(tr, id, Sense::click())
+                .on_hover_text("Click: cut to this angle at the playhead. Shift+click: switch without a cut.");
             resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Angle {}", t.angle + 1)));
             if resp.clicked() {
                 let shift = ui.input(|i| i.modifiers.shift);
@@ -565,9 +610,13 @@ impl SpliceApp {
             ui.label(RichText::new(e).small().color(theme::WARN));
         } else {
             ui.label(
-                RichText::new(format!("Angle {} of {} · 1-9 cut to an angle, Shift+1-9 switch without a cut", pos.active + 1, pos.angles))
-                    .small()
-                    .color(theme::MUTED),
+                RichText::new(format!(
+                    "Angle {} of {} · 1-9 cut to an angle, Shift+1-9 switch without a cut",
+                    pos.active + 1,
+                    pos.angles
+                ))
+                .small()
+                .color(theme::MUTED),
             );
         }
         let _ = Stroke::NONE;
@@ -576,7 +625,12 @@ impl SpliceApp {
 
 impl SpliceApp {
     /// The dialogs of the editing features (multicam; see also `interchange_menus`).
-    pub fn pro_dialog(&mut self, ctx: &egui::Context, dialog: crate::dialogs::Dialog, keep: &mut bool) -> crate::dialogs::Dialog {
+    pub fn pro_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        dialog: crate::dialogs::Dialog,
+        keep: &mut bool,
+    ) -> crate::dialogs::Dialog {
         use crate::dialogs::Dialog;
         match dialog {
             Dialog::Multicam(mut d) => {
@@ -617,12 +671,21 @@ impl SpliceApp {
                         ui.end_row();
                     });
                     if d.sync == SyncBy::Sound {
-                        ui.label(RichText::new("Sound sync listens to up to 3 minutes of each source.").small().color(theme::MUTED));
+                        ui.label(
+                            RichText::new("Sound sync listens to up to 3 minutes of each source.")
+                                .small()
+                                .color(theme::MUTED),
+                        );
                     }
                     ui.horizontal(|ui| {
                         if ui.button("Create").clicked() {
                             let audio = AUDIO_MODES[d.audio].0.clone();
-                            match self.run(Command::CreateMulticam { media: d.media.clone(), sync: d.sync, audio, name: Some(d.name.clone()) }) {
+                            match self.run(Command::CreateMulticam {
+                                media: d.media.clone(),
+                                sync: d.sync,
+                                audio,
+                                name: Some(d.name.clone()),
+                            }) {
                                 Ok(()) => *keep = false,
                                 Err(e) => self.notify_error(e),
                             }

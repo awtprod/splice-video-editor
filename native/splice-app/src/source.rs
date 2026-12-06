@@ -362,7 +362,8 @@ impl SourceMonitor {
     /// frame there is asked of the engine (the previous one stays until it is drawn).
     fn update_engine(&mut self, gpu: Option<&GpuContext>) -> bool {
         if let Some((at, from)) = self.anchor {
-            let t = Time::from_secs_f64(from.as_secs_f64() + at.elapsed().as_secs_f64() * self.rate).unwrap_or(Time::ZERO);
+            let t =
+                Time::from_secs_f64(from.as_secs_f64() + at.elapsed().as_secs_f64() * self.rate).unwrap_or(Time::ZERO);
             let last = if self.duration > self.frame() { self.duration - self.frame() } else { Time::ZERO };
             self.pos = t.clamp_to(Time::ZERO, last);
             if (self.rate > 0.0 && t >= last) || (self.rate < 0.0 && self.pos == Time::ZERO) {

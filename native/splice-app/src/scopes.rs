@@ -23,7 +23,8 @@ pub enum ScopeKind {
 }
 
 impl ScopeKind {
-    pub const ALL: [ScopeKind; 4] = [ScopeKind::Waveform, ScopeKind::Parade, ScopeKind::Vectorscope, ScopeKind::Histogram];
+    pub const ALL: [ScopeKind; 4] =
+        [ScopeKind::Waveform, ScopeKind::Parade, ScopeKind::Vectorscope, ScopeKind::Histogram];
     pub fn label(self) -> &'static str {
         match self {
             ScopeKind::Waveform => "Waveform",
@@ -52,7 +53,15 @@ fn trace(alpha: f32, c: [u8; 3]) -> Color32 {
 }
 
 /// A waveform-like image: `columns × levels` counts, level 0 at the bottom.
-fn column_image(counts: &[u32], columns: usize, levels: usize, per_column: f32, colour: [u8; 3], out: &mut ColorImage, x0: usize) {
+fn column_image(
+    counts: &[u32],
+    columns: usize,
+    levels: usize,
+    per_column: f32,
+    colour: [u8; 3],
+    out: &mut ColorImage,
+    x0: usize,
+) {
     for c in 0..columns {
         for l in 0..levels {
             let n = counts[c * levels + l];
@@ -118,7 +127,9 @@ impl SpliceApp {
             self.scopes.data = Some(d);
         }
         let Some(d) = self.scopes.data.clone() else {
-            ui.label(RichText::new(if self.gpu.is_some() { "Measuring…" } else { "Scopes need a GPU." }).color(theme::MUTED));
+            ui.label(
+                RichText::new(if self.gpu.is_some() { "Measuring…" } else { "Scopes need a GPU." }).color(theme::MUTED),
+            );
             return;
         };
         let kind = self.scopes.kind;
@@ -147,7 +158,12 @@ impl SpliceApp {
                     painter.image(t.id(), rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                 }
                 if kind == ScopeKind::Histogram {
-                    let colours = [Color32::from_rgb(235, 90, 90), Color32::from_rgb(90, 220, 110), Color32::from_rgb(110, 150, 245), Color32::from_gray(220)];
+                    let colours = [
+                        Color32::from_rgb(235, 90, 90),
+                        Color32::from_rgb(90, 220, 110),
+                        Color32::from_rgb(110, 150, 245),
+                        Color32::from_gray(220),
+                    ];
                     let peak = d.histogram.iter().flat_map(|h| h.iter().copied()).max().unwrap_or(1).max(1) as f32;
                     for (ch, h) in d.histogram.iter().enumerate() {
                         let pts: Vec<egui::Pos2> = h
@@ -165,7 +181,13 @@ impl SpliceApp {
                     for f in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
                         let y = rect.max.y - rect.height() * f;
                         painter.line_segment([pos2(rect.min.x, y), pos2(rect.max.x, y)], grid);
-                        painter.text(pos2(rect.min.x + 2.0, y - 1.0), egui::Align2::LEFT_BOTTOM, format!("{}", (f * 100.0) as i32), egui::FontId::monospace(9.0), Color32::from_gray(120));
+                        painter.text(
+                            pos2(rect.min.x + 2.0, y - 1.0),
+                            egui::Align2::LEFT_BOTTOM,
+                            format!("{}", (f * 100.0) as i32),
+                            egui::FontId::monospace(9.0),
+                            Color32::from_gray(120),
+                        );
                     }
                     for code in [16.0f32, 235.0] {
                         let y = rect.max.y - rect.height() * code / 255.0;
@@ -193,20 +215,36 @@ impl SpliceApp {
                 painter.line_segment([pos2(rect.min.x, c.y), pos2(rect.max.x, c.y)], grid);
                 painter.line_segment([pos2(c.x, rect.min.y), pos2(c.x, rect.max.y)], grid);
                 // 75 % colour bar targets, on the scope's ±0.55 range.
-                for (name, rgb) in [("R", [0.75, 0.0, 0.0]), ("G", [0.0, 0.75, 0.0]), ("B", [0.0, 0.0, 0.75]), ("Cy", [0.0, 0.75, 0.75]), ("Mg", [0.75, 0.0, 0.75]), ("Yl", [0.75, 0.75, 0.0])] {
+                for (name, rgb) in [
+                    ("R", [0.75, 0.0, 0.0]),
+                    ("G", [0.0, 0.75, 0.0]),
+                    ("B", [0.0, 0.0, 0.75]),
+                    ("Cy", [0.0, 0.75, 0.75]),
+                    ("Mg", [0.75, 0.0, 0.75]),
+                    ("Yl", [0.75, 0.75, 0.0]),
+                ] {
                     let y = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
                     let cb = (rgb[2] - y) / 1.8556;
                     let cr = (rgb[0] - y) / 1.5748;
                     let p = c + vec2(cb as f32 / 0.55 * r, -(cr as f32) / 0.55 * r);
                     painter.rect_stroke(Rect::from_center_size(p, vec2(8.0, 8.0)), 0.0, grid, egui::StrokeKind::Middle);
-                    painter.text(p + vec2(6.0, -6.0), egui::Align2::LEFT_BOTTOM, name, egui::FontId::monospace(9.0), Color32::from_gray(140));
+                    painter.text(
+                        p + vec2(6.0, -6.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        name,
+                        egui::FontId::monospace(9.0),
+                        Color32::from_gray(140),
+                    );
                 }
             }
         }
         let over = d.over.iter().any(|v| *v > 0) || d.under.iter().any(|v| *v > 0);
         ui.label(
             RichText::new(if over {
-                format!("{} samples · above 100 %: R {} G {} B {} · below 0: R {} G {} B {}", d.samples, d.over[0], d.over[1], d.over[2], d.under[0], d.under[1], d.under[2])
+                format!(
+                    "{} samples · above 100 %: R {} G {} B {} · below 0: R {} G {} B {}",
+                    d.samples, d.over[0], d.over[1], d.over[2], d.under[0], d.under[1], d.under[2]
+                )
             } else {
                 format!("{} samples", d.samples)
             })

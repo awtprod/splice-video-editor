@@ -33,9 +33,9 @@ use splice_engine::{
     Engine, EngineOptions, FrameReport, GridReport, MulticamPosition, Notice, NoticeKind, PlaybackSession,
     PlaybackStats, SequenceId,
 };
-use splice_render::{Encoding, ScopeData, ScopeSettings};
 use splice_model::{Time, ValidProject};
 use splice_render::wgpu;
+use splice_render::{Encoding, ScopeData, ScopeSettings};
 
 use crate::monitor::{GpuContext, MonitorView};
 use crate::program::{Drawn, ProgramRenderer, RenderRequest};
@@ -366,8 +366,14 @@ impl EngineRenderer {
         self.start(ctx);
         self.take(ctx, view, extra);
         let playing = req.playing.filter(|r| *r != 0.0 && r.is_finite());
-        let key =
-            Key { time: req.time, project: req.project.clone(), size, playing, epoch: self.epoch, aux: self.aux.clone() };
+        let key = Key {
+            time: req.time,
+            project: req.project.clone(),
+            size,
+            playing,
+            epoch: self.epoch,
+            aux: self.aux.clone(),
+        };
         if !self.asked.as_ref().is_some_and(|k| k.same(&key)) {
             self.asked = Some(key.clone());
             self.ask(|a| a.frame = Some(key.clone()));
@@ -407,7 +413,12 @@ impl Pool {
         }
     }
 
-    fn get(&mut self, gpu: &splice_render::Gpu, size: (u32, u32), recycle: &Receiver<wgpu::Texture>) -> Option<wgpu::Texture> {
+    fn get(
+        &mut self,
+        gpu: &splice_render::Gpu,
+        size: (u32, u32),
+        recycle: &Receiver<wgpu::Texture>,
+    ) -> Option<wgpu::Texture> {
         for t in recycle.try_iter() {
             self.put(t);
         }
@@ -529,7 +540,14 @@ fn render_thread(
                     Extra::Multicam { position, .. } => {
                         let r = match (key.playing, session.as_mut()) {
                             (Some(_), Some(s)) => s.render_multicam(&mut engine, &gpu, project, position, &t),
-                            _ => engine.render_multicam(&gpu, project, &SequenceId::Main, position, key.playing.is_some(), &t),
+                            _ => engine.render_multicam(
+                                &gpu,
+                                project,
+                                &SequenceId::Main,
+                                position,
+                                key.playing.is_some(),
+                                &t,
+                            ),
                         };
                         match r {
                             Ok(g) => (Some(g), None),

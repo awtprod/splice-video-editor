@@ -445,7 +445,9 @@ impl SpliceApp {
             Command::MatchFrameOf(id) => self.match_frame(Some(id))?,
             Command::SetColour(id, colour) => {
                 let colour = colour.map(|c| *c);
-                self.edit(|p, c, _| crate::grade::edit_clip(p, &id, c, |clip| clip.color = crate::grade::tidy(colour)))?;
+                self.edit(|p, c, _| {
+                    crate::grade::edit_clip(p, &id, c, |clip| clip.color = crate::grade::tidy(colour))
+                })?;
             }
             Command::Key { clip, prop, edit } => self.key_edit(&clip, prop, edit)?,
             Command::CopyGrade(id) => {
@@ -456,10 +458,8 @@ impl SpliceApp {
             Command::PasteGrade(ids) => {
                 let g = self.colour.clipboard.clone().ok_or("Copy a grade first.")?;
                 let p0 = self.doc.project().clone();
-                let ids: Vec<ClipId> = ids
-                    .into_iter()
-                    .filter(|i| p0.clip(i).is_some_and(|c| c.kind != ClipKind::Audio))
-                    .collect();
+                let ids: Vec<ClipId> =
+                    ids.into_iter().filter(|i| p0.clip(i).is_some_and(|c| c.kind != ClipKind::Audio)).collect();
                 if ids.is_empty() {
                     return Err("Select picture clips to paste the grade on.".into());
                 }

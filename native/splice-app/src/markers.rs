@@ -159,7 +159,9 @@ impl SpliceApp {
         let dest = match self.guard().check(path, None)? {
             crate::guard::Dest::New(p) => p,
             crate::guard::Dest::Replaces(p) if replace.is_some_and(|r| crate::guard::same_file(r, &p)) => p,
-            crate::guard::Dest::Replaces(p) => return Err(format!("{} already exists: confirm to replace it.", p.display())),
+            crate::guard::Dest::Replaces(p) => {
+                return Err(format!("{} already exists: confirm to replace it.", p.display()));
+            }
         };
         let csv = !dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt"));
         let p = self.doc.project().clone();
@@ -191,7 +193,11 @@ impl SpliceApp {
             if ui.button("Add marker").on_hover_text("A sequence marker at the playhead (M)").clicked() {
                 self.pending.push(Command::Action(crate::keymap::Action::AddMarker));
             }
-            if ui.button("Add clip marker").on_hover_text("A marker on the selected clip at the playhead (Alt+M)").clicked() {
+            if ui
+                .button("Add clip marker")
+                .on_hover_text("A marker on the selected clip at the playhead (Alt+M)")
+                .clicked()
+            {
                 self.pending.push(Command::Action(crate::keymap::Action::AddClipMarker));
             }
             if ui.button("Previous").on_hover_text("Go to the previous marker ([)").clicked() {
@@ -200,7 +206,11 @@ impl SpliceApp {
             if ui.button("Next").on_hover_text("Go to the next marker (])").clicked() {
                 self.pending.push(Command::Action(crate::keymap::Action::NextMarker));
             }
-            if ui.add_enabled(!all.is_empty(), egui::Button::new("Export…")).on_hover_text("Write the markers as a CSV or text list").clicked() {
+            if ui
+                .add_enabled(!all.is_empty(), egui::Button::new("Export…"))
+                .on_hover_text("Write the markers as a CSV or text list")
+                .clicked()
+            {
                 self.open_file_dialog(crate::dialogs::Purpose::ExportMarkers);
             }
         });
@@ -211,7 +221,13 @@ impl SpliceApp {
                     self.markers.color = None;
                 }
                 for c in MARKER_COLORS {
-                    if ui.selectable_label(self.markers.color.as_deref() == Some(c), RichText::new(c).color(swatch(Some(c)))).clicked() {
+                    if ui
+                        .selectable_label(
+                            self.markers.color.as_deref() == Some(c),
+                            RichText::new(c).color(swatch(Some(c))),
+                        )
+                        .clicked()
+                    {
                         self.markers.color = Some(c.to_string());
                     }
                 }
@@ -260,13 +276,17 @@ impl SpliceApp {
                     });
                     if save {
                         let (id, name, note) = self.markers.editing.take().expect("editing");
-                        let patch = MarkerPatch { name: Some(name.trim().to_string()), note: Some(note), ..Default::default() };
+                        let patch =
+                            MarkerPatch { name: Some(name.trim().to_string()), note: Some(note), ..Default::default() };
                         self.pending.push(Command::EditMarker(id, Some(Box::new(patch))));
                     } else if cancel {
                         self.markers.editing = None;
                     }
                 } else {
-                    let resp = ui.add(egui::Label::new(if r.name.is_empty() { "(unnamed)" } else { r.name.as_str() }).sense(egui::Sense::click()));
+                    let resp = ui.add(
+                        egui::Label::new(if r.name.is_empty() { "(unnamed)" } else { r.name.as_str() })
+                            .sense(egui::Sense::click()),
+                    );
                     if resp.on_hover_text("Double-click to rename or add a note").double_clicked() {
                         self.markers.editing = Some((r.id.clone(), r.name.clone(), r.note.clone().unwrap_or_default()));
                     }

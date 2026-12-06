@@ -30,7 +30,8 @@ pub enum CurveKind {
 }
 
 impl CurveKind {
-    pub const ALL: [CurveKind; 5] = [CurveKind::Master, CurveKind::Red, CurveKind::Green, CurveKind::Blue, CurveKind::HueSat];
+    pub const ALL: [CurveKind; 5] =
+        [CurveKind::Master, CurveKind::Red, CurveKind::Green, CurveKind::Blue, CurveKind::HueSat];
     pub fn label(self) -> &'static str {
         match self {
             CurveKind::Master => "Master",
@@ -182,7 +183,8 @@ impl SpliceApp {
         {
             return made.clone();
         }
-        let ctx = splice_model::edit::ops::Ctx { time: self.doc.editor.time, selected: None, linking: false, block: None };
+        let ctx =
+            splice_model::edit::ops::Ctx { time: self.doc.editor.time, selected: None, linking: false, block: None };
         let made = match grade::edit_clip(&p, &id, ctx, |c| c.color = colour.clone()) {
             Ok(Some(v)) => v,
             _ => p.clone(),
@@ -201,7 +203,8 @@ impl SpliceApp {
         {
             return Some(made.clone());
         }
-        let ctx = splice_model::edit::ops::Ctx { time: self.doc.editor.time, selected: None, linking: false, block: None };
+        let ctx =
+            splice_model::edit::ops::Ctx { time: self.doc.editor.time, selected: None, linking: false, block: None };
         let made = grade::edit_clip(shown, &id, ctx, |c| {
             c.color = None;
             if let Some(k) = c.keyframes.as_mut() {
@@ -258,10 +261,15 @@ impl SpliceApp {
         let bypass = shown.as_ref().and_then(|c| c.grade.as_ref()).and_then(|g| g.bypass).unwrap_or(false);
         let local = self.clip_local(&clip);
         ui.horizontal_wrapped(|ui| {
-            let name = clip.title.clone().filter(|t| !t.is_empty()).or_else(|| p.media_of(&clip).map(|m| m.name.clone()));
+            let name =
+                clip.title.clone().filter(|t| !t.is_empty()).or_else(|| p.media_of(&clip).map(|m| m.name.clone()));
             ui.label(RichText::new(name.unwrap_or_else(|| "Clip".into())).strong());
             let mut b = bypass;
-            if ui.checkbox(&mut b, "Bypass").on_hover_text("Show the clip without its grade (the input LUT stays)").changed() {
+            if ui
+                .checkbox(&mut b, "Bypass")
+                .on_hover_text("Show the clip without its grade (the input LUT stays)")
+                .changed()
+            {
                 let mut c = shown.clone().unwrap_or_default();
                 let mut g = grade_of(Some(&c));
                 g.bypass = b.then_some(true);
@@ -280,7 +288,11 @@ impl SpliceApp {
                 commit = Some(None);
             }
             let mut split = self.colour.split.is_some();
-            if ui.checkbox(&mut split, "Before/after").on_hover_text("Split the program monitor: graded left, ungraded right").changed() {
+            if ui
+                .checkbox(&mut split, "Before/after")
+                .on_hover_text("Split the program monitor: graded left, ungraded right")
+                .changed()
+            {
                 self.colour.split = split.then_some(0.5);
             }
             if let Some(s) = self.colour.split.as_mut() {
@@ -308,7 +320,11 @@ impl SpliceApp {
                             .add(egui::Slider::new(&mut v, prop.min..=prop.max).suffix(prop.suffix).max_decimals(2))
                             .labelled_by(l.id);
                         if r.double_clicked() {
-                            self.pending.push(Command::Key { clip: id.clone(), prop: prop.name, edit: KeyEdit::Value(prop.neutral) });
+                            self.pending.push(Command::Key {
+                                clip: id.clone(),
+                                prop: prop.name,
+                                edit: KeyEdit::Value(prop.neutral),
+                            });
                         } else if r.dragged() && !grade::animated(&clip, prop) {
                             let mut tmp = (*clip).clone();
                             tmp.color = shown.clone();
@@ -316,7 +332,11 @@ impl SpliceApp {
                             drag = Some(tmp.color);
                         } else if r.drag_stopped() || (r.changed() && !r.dragged()) {
                             self.colour.preview = None;
-                            self.pending.push(Command::Key { clip: id.clone(), prop: prop.name, edit: KeyEdit::Value(v) });
+                            self.pending.push(Command::Key {
+                                clip: id.clone(),
+                                prop: prop.name,
+                                edit: KeyEdit::Value(v),
+                            });
                         }
                         self.key_buttons(ui, &id, &clip, prop, local);
                         ui.end_row();
@@ -345,7 +365,11 @@ impl SpliceApp {
                             }
                             let mut m = v[3];
                             let r = ui.add(
-                                egui::DragValue::new(&mut m).range(wdef.3.0..=wdef.3.1).speed(0.005).max_decimals(3).prefix("Y "),
+                                egui::DragValue::new(&mut m)
+                                    .range(wdef.3.0..=wdef.3.1)
+                                    .speed(0.005)
+                                    .max_decimals(3)
+                                    .prefix("Y "),
                             );
                             if r.changed() || r.drag_stopped() {
                                 let mut g2 = g.clone();
@@ -395,14 +419,21 @@ impl SpliceApp {
                     if done { commit = Some(c) } else { drag = Some(c) }
                 }
                 ui.label(
-                    RichText::new("Click to add a point, drag to move it, double-click to remove it.").small().color(theme::MUTED),
+                    RichText::new("Click to add a point, drag to move it, double-click to remove it.")
+                        .small()
+                        .color(theme::MUTED),
                 );
             });
             egui::CollapsingHeader::new("Look LUT").default_open(true).show(ui, |ui| {
                 let lut = shown.as_ref().and_then(|c| c.lut.clone());
                 ui.horizontal(|ui| {
                     ui.label(match &lut {
-                        Some(l) => format!("{} ({}-point{})", grade::lut_title(l), l.size, if l.curve.is_some() { ", 1D" } else { "" }),
+                        Some(l) => format!(
+                            "{} ({}-point{})",
+                            grade::lut_title(l),
+                            l.size,
+                            if l.curve.is_some() { ", 1D" } else { "" }
+                        ),
                         None => "None".into(),
                     });
                     if ui.button("Choose LUT…").clicked() {
@@ -431,7 +462,11 @@ impl SpliceApp {
                 if let Some(dir) = self.colour.lut_folder.clone() {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(dir.display().to_string()).small().color(theme::MUTED));
-                        ui.add(egui::TextEdit::singleline(&mut self.colour.lut_filter).hint_text("Filter").desired_width(120.0));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.colour.lut_filter)
+                                .hint_text("Filter")
+                                .desired_width(120.0),
+                        );
                     });
                     let filter = self.colour.lut_filter.to_lowercase();
                     egui::ScrollArea::vertical().id_salt("luts").max_height(140.0).show(ui, |ui| {
@@ -484,7 +519,11 @@ impl SpliceApp {
                 format!("Animate {}", prop.label.to_lowercase())
             };
             if button(ui, Icon::Animate, &tip, animated).clicked() {
-                self.pending.push(Command::Key { clip: id.clone(), prop: prop.name, edit: KeyEdit::Animate(!animated) });
+                self.pending.push(Command::Key {
+                    clip: id.clone(),
+                    prop: prop.name,
+                    edit: KeyEdit::Animate(!animated),
+                });
             }
             if animated {
                 let tip = format!("Previous {} keyframe", prop.label.to_lowercase());
@@ -511,17 +550,20 @@ impl SpliceApp {
                 if let Some(i) = here {
                     let cur = grade::keys(clip, prop)[i].interp.clone();
                     let label = grade::EASINGS.iter().find(|e| e.0 == cur.as_deref()).map_or("Linear", |e| e.1);
-                    egui::ComboBox::from_id_salt(("easing", prop.name)).selected_text(label).width(96.0).show_ui(ui, |ui| {
-                        for (name, l) in grade::EASINGS {
-                            if ui.selectable_label(cur.as_deref() == name, l).clicked() {
-                                self.pending.push(Command::Key {
-                                    clip: id.clone(),
-                                    prop: prop.name,
-                                    edit: KeyEdit::Easing(name.map(str::to_string)),
-                                });
+                    egui::ComboBox::from_id_salt(("easing", prop.name)).selected_text(label).width(96.0).show_ui(
+                        ui,
+                        |ui| {
+                            for (name, l) in grade::EASINGS {
+                                if ui.selectable_label(cur.as_deref() == name, l).clicked() {
+                                    self.pending.push(Command::Key {
+                                        clip: id.clone(),
+                                        prop: prop.name,
+                                        edit: KeyEdit::Easing(name.map(str::to_string)),
+                                    });
+                                }
                             }
-                        }
-                    });
+                        },
+                    );
                 }
             }
         });
@@ -587,7 +629,13 @@ impl SpliceApp {
             let mut v = from_screen(pos);
             // x stays strictly between the neighbours.
             let lo = if i > 0 { points[i - 1][0] + 1e-3 } else { 0.0 };
-            let hi = if i + 1 < points.len() { points[i + 1][0] - 1e-3 } else if hue { 0.999 } else { 1.0 };
+            let hi = if i + 1 < points.len() {
+                points[i + 1][0] - 1e-3
+            } else if hue {
+                0.999
+            } else {
+                1.0
+            };
             v[0] = v[0].clamp(lo, hi.max(lo));
             points[i] = v;
             changed = Some((points.clone(), false));
@@ -636,7 +684,8 @@ impl SpliceApp {
         let x = rect.min.x + rect.width() * s;
         let right = Rect::from_min_max(egui::pos2(x, rect.min.y), rect.max);
         ui.painter().image(tex, right, Rect::from_min_max(egui::pos2(s, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-        ui.painter().line_segment([egui::pos2(x, rect.min.y), egui::pos2(x, rect.max.y)], Stroke::new(2.0, theme::ACCENT));
+        ui.painter()
+            .line_segment([egui::pos2(x, rect.min.y), egui::pos2(x, rect.max.y)], Stroke::new(2.0, theme::ACCENT));
         let handle = Rect::from_center_size(egui::pos2(x, rect.center().y), vec2(14.0, 40.0));
         let r = ui.interact(handle, egui::Id::unique("program-split-handle"), Sense::drag());
         ui.painter().rect_filled(handle, 3.0, theme::ACCENT);
@@ -667,7 +716,10 @@ fn wheel_ui(ui: &mut Ui, which: usize, v: [f64; 4], size: f32) -> Option<([f64; 
             (128.0 + rgb[1] * 127.0).clamp(0.0, 255.0) as u8,
             (128.0 + rgb[2] * 127.0).clamp(0.0, 255.0) as u8,
         );
-        painter.line_segment([c + vec2(a0.cos(), a0.sin()) * radius, c + vec2(a1.cos(), a1.sin()) * radius], Stroke::new(3.0, col));
+        painter.line_segment(
+            [c + vec2(a0.cos(), a0.sin()) * radius, c + vec2(a1.cos(), a1.sin()) * radius],
+            Stroke::new(3.0, col),
+        );
     }
     painter.circle_filled(c, radius - 3.0, Color32::from_gray(34));
     painter.line_segment([c - vec2(6.0, 0.0), c + vec2(6.0, 0.0)], Stroke::new(1.0, Color32::from_gray(90)));

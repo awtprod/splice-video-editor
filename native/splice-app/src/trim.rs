@@ -6,9 +6,9 @@
 //! cut (a frame before it for the out types).
 
 use egui::{Key, Modifiers, RichText, Ui};
+use splice_model::Time;
 use splice_model::edit::Edge;
 use splice_model::schema::{Clip, ClipKind, Project, TrackRef};
-use splice_model::Time;
 
 use crate::app::SpliceApp;
 use crate::commands::Command;
@@ -30,7 +30,8 @@ pub enum TrimKind {
 }
 
 impl TrimKind {
-    pub const ALL: [TrimKind; 5] = [TrimKind::Roll, TrimKind::RippleOut, TrimKind::RippleIn, TrimKind::TrimOut, TrimKind::TrimIn];
+    pub const ALL: [TrimKind; 5] =
+        [TrimKind::Roll, TrimKind::RippleOut, TrimKind::RippleIn, TrimKind::TrimOut, TrimKind::TrimIn];
     pub fn label(self) -> &'static str {
         match self {
             TrimKind::Roll => "Roll",
@@ -67,7 +68,9 @@ pub struct TrimMode {
 pub fn sides(p: &Project, track: TrackRef, kind: &ClipKind, at: Time) -> (Option<Clip>, Option<Clip>) {
     let half = p.frame_rate.frame().as_secs_f64() / 2.0;
     let near = |t: Time| (t.as_secs_f64() - at.as_secs_f64()).abs() < half;
-    let on = |c: &&std::sync::Arc<Clip>| c.track == track && (c.kind == *kind || (*kind != ClipKind::Audio && c.kind != ClipKind::Audio));
+    let on = |c: &&std::sync::Arc<Clip>| {
+        c.track == track && (c.kind == *kind || (*kind != ClipKind::Audio && c.kind != ClipKind::Audio))
+    };
     let a = p.clips.iter().filter(on).find(|c| near(c.start + c.duration)).map(|c| (**c).clone());
     let b = p.clips.iter().filter(on).find(|c| near(c.start)).map(|c| (**c).clone());
     (a, b)
@@ -107,7 +110,8 @@ impl SpliceApp {
                 (c.track, c.kind.clone())
             }
         };
-        let at = nearest(&cuts(&p, track, &kind), self.doc.editor.time).ok_or("There is no cut on this track to trim.")?;
+        let at =
+            nearest(&cuts(&p, track, &kind), self.doc.editor.time).ok_or("There is no cut on this track to trim.")?;
         let (a, b) = sides(&p, track, &kind, at);
         let first = TrimKind::ALL.into_iter().find(|k| k.usable(a.is_some(), b.is_some())).unwrap_or(TrimKind::Roll);
         self.trim = Some(TrimMode { track, kind_of_track: kind, at, kind: first });
@@ -136,7 +140,8 @@ impl SpliceApp {
         let p = self.doc.project().clone();
         let Some(t) = self.trim.clone() else { return };
         let all = cuts(&p, t.track, &t.kind_of_track);
-        let next = if forward { all.into_iter().find(|c| *c > t.at) } else { all.into_iter().rev().find(|c| *c < t.at) };
+        let next =
+            if forward { all.into_iter().find(|c| *c > t.at) } else { all.into_iter().rev().find(|c| *c < t.at) };
         if let Some(at) = next {
             let (a, b) = sides(&p, t.track, &t.kind_of_track, at);
             let kind = if t.kind.usable(a.is_some(), b.is_some()) {
@@ -161,12 +166,20 @@ impl SpliceApp {
         let id = |c: &Option<Clip>| c.as_ref().map(|c| c.id.clone()).ok_or_else(missing);
         let cmd = match t.kind {
             TrimKind::Roll => Command::Roll { left: id(&a)?, right: id(&b)?, at: shift(t.at) },
-            TrimKind::RippleOut | TrimKind::TrimOut => {
-                Command::Trim { id: id(&a)?, edge: Edge::End, at: shift(t.at), ripple: t.kind == TrimKind::RippleOut, linked: true }
-            }
-            TrimKind::RippleIn | TrimKind::TrimIn => {
-                Command::Trim { id: id(&b)?, edge: Edge::Start, at: shift(t.at), ripple: t.kind == TrimKind::RippleIn, linked: true }
-            }
+            TrimKind::RippleOut | TrimKind::TrimOut => Command::Trim {
+                id: id(&a)?,
+                edge: Edge::End,
+                at: shift(t.at),
+                ripple: t.kind == TrimKind::RippleOut,
+                linked: true,
+            },
+            TrimKind::RippleIn | TrimKind::TrimIn => Command::Trim {
+                id: id(&b)?,
+                edge: Edge::Start,
+                at: shift(t.at),
+                ripple: t.kind == TrimKind::RippleIn,
+                linked: true,
+            },
         };
         let before = self.doc.editor.undo_depth();
         self.run(cmd)?;
@@ -215,7 +228,13 @@ impl SpliceApp {
             ui.label(RichText::new("TRIM").strong().color(theme::ACCENT));
             let name = |c: &Option<Clip>| {
                 c.as_ref()
-                    .map(|c| c.title.clone().filter(|t| !t.is_empty()).or_else(|| p.media_of(c).map(|m| m.name.clone())).unwrap_or_default())
+                    .map(|c| {
+                        c.title
+                            .clone()
+                            .filter(|t| !t.is_empty())
+                            .or_else(|| p.media_of(c).map(|m| m.name.clone()))
+                            .unwrap_or_default()
+                    })
                     .unwrap_or_else(|| "gap".into())
             };
             ui.label(RichText::new(format!("A {} | B {} at {}", name(&a), name(&b), p.timecode().label(t.at))).small());

@@ -370,7 +370,8 @@ fn mix_changes_in_quick_succession_with_slow_sources_never_starve_the_device_or_
     // the first, each opening its sources slowly, so it is ready later than planned.
     let delay = Arc::new(AtomicU64::new(0));
     let d = delay.clone();
-    let (engine, _) = start_with(Layout::Stereo, NullDevice::new(RATE, 2, 256), move |m| Arc::new(Slow { inner: m, delay: d }));
+    let (engine, _) =
+        start_with(Layout::Stereo, NullDevice::new(RATE, 2, 256), move |m| Arc::new(Slow { inner: m, delay: d }));
     engine.play();
     wait(600);
     delay.store(90, Ordering::Relaxed);

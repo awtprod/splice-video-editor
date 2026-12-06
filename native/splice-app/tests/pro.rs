@@ -233,7 +233,10 @@ fn the_colour_page_grades_with_luts_keyframes_copy_paste_and_before_after() {
     settle(&mut h);
     let early = monitor(&h);
     assert!(luma(late) > luma(early) + 15.0, "the grade follows its keys: {late:?} vs {early:?}");
-    assert_eq!(splice_app::grade::neighbour(&clip, Some(exposure), Time::ZERO, true, rate().frame()), Some(rate().frames(24)));
+    assert_eq!(
+        splice_app::grade::neighbour(&clip, Some(exposure), Time::ZERO, true, rate().frame()),
+        Some(rate().frames(24))
+    );
     // A key outside a clip's own controls is refused in plain words.
     let e = h.state_mut().run(key("exposure", KeyEdit::Remove)).map(|_| ());
     assert!(e.is_ok());
@@ -271,10 +274,16 @@ fn scopes_follow_the_program_live_during_playback() {
     assert_eq!(d.waveform.iter().map(|v| u64::from(*v)).sum::<u64>(), u64::from(d.samples));
     // Bars: seven picture-wide columns of colour, so the parade's red reaches the top.
     let levels = d.levels as usize;
-    let top_red: u32 = (0..d.columns as usize).map(|c| d.parade[0][c * levels + levels * 3 / 4..(c + 1) * levels].iter().sum::<u32>()).sum();
+    let top_red: u32 = (0..d.columns as usize)
+        .map(|c| d.parade[0][c * levels + levels * 3 / 4..(c + 1) * levels].iter().sum::<u32>())
+        .sum();
     assert!(top_red > 0);
     shoot(&mut h, "pro-scopes-waveform");
-    for kind in [splice_app::scopes::ScopeKind::Parade, splice_app::scopes::ScopeKind::Vectorscope, splice_app::scopes::ScopeKind::Histogram] {
+    for kind in [
+        splice_app::scopes::ScopeKind::Parade,
+        splice_app::scopes::ScopeKind::Vectorscope,
+        splice_app::scopes::ScopeKind::Histogram,
+    ] {
         h.get_by_label(kind.label()).click();
         h.step();
         h.step();
@@ -290,7 +299,10 @@ fn scopes_follow_the_program_live_during_playback() {
             // Grey lands in the centre cell or beside it (the monitor's half floats round).
             let n = d.vector_cells as usize;
             let (row, col) = (n - 1 - n / 2, n / 2);
-            let near: u32 = (row - 1..=row + 1).flat_map(|r| (col - 1..=col + 1).map(move |c| (r, c))).map(|(r, c)| d.vector[r * n + c]).sum();
+            let near: u32 = (row - 1..=row + 1)
+                .flat_map(|r| (col - 1..=col + 1).map(move |c| (r, c)))
+                .map(|(r, c)| d.vector[r * n + c])
+                .sum();
             near as f64 > 0.97 * d.samples as f64
         })
     };
@@ -354,10 +366,34 @@ fn angles(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     // A starts 0.5 s into the event; B at its start: both 4 s long.
     write(&raw_a, &sound[skip..skip + rate * 4]);
     write(&raw_b, &sound[..rate * 4]);
-    for (out, raw, src, tc) in [(&a, &raw_a, "testsrc2=s=640x360:r=24:d=4", "01:00:00:12"), (&b, &raw_b, "smptebars=s=640x360:r=24:d=4", "01:00:00:00")] {
+    for (out, raw, src, tc) in [
+        (&a, &raw_a, "testsrc2=s=640x360:r=24:d=4", "01:00:00:12"),
+        (&b, &raw_b, "smptebars=s=640x360:r=24:d=4", "01:00:00:00"),
+    ] {
         splice_testmedia::ffmpeg(&[
-            "-f", "lavfi", "-i", src, "-f", "f32le", "-ar", "48000", "-ac", "1", "-i", raw.to_str().unwrap(),
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "12", "-c:a", "pcm_s16le", "-timecode", tc, "-shortest",
+            "-f",
+            "lavfi",
+            "-i",
+            src,
+            "-f",
+            "f32le",
+            "-ar",
+            "48000",
+            "-ac",
+            "1",
+            "-i",
+            raw.to_str().unwrap(),
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "12",
+            "-c:a",
+            "pcm_s16le",
+            "-timecode",
+            tc,
+            "-shortest",
             out.to_str().unwrap(),
         ]);
     }
@@ -429,11 +465,18 @@ fn multicam_made_by_sound_and_timecode_switches_angles_by_key_and_click() {
         h.state().status.as_ref().map(|s| s.text.clone())
     );
     let mc = multicam_media(h.state());
-    let by_id: std::collections::HashMap<_, _> =
-        mc.multicam.as_ref().unwrap().angles.iter().map(|g| (g.media_id.clone(), g.offset.unwrap_or(Time::ZERO))).collect();
+    let by_id: std::collections::HashMap<_, _> = mc
+        .multicam
+        .as_ref()
+        .unwrap()
+        .angles
+        .iter()
+        .map(|g| (g.media_id.clone(), g.offset.unwrap_or(Time::ZERO)))
+        .collect();
     assert_eq!((by_id[&ia], by_id[&ib]), (r24.frames(12), Time::ZERO), "sound sync finds the half second");
     // The angles are in the bin's order.
-    let pool: Vec<_> = h.state().doc.project().media.iter().filter(|m| m.multicam.is_none()).map(|m| m.id.clone()).collect();
+    let pool: Vec<_> =
+        h.state().doc.project().media.iter().filter(|m| m.multicam.is_none()).map(|m| m.id.clone()).collect();
     let order: Vec<_> = mc.multicam.as_ref().unwrap().angles.iter().map(|g| g.media_id.clone()).collect();
     assert_eq!(order, pool);
     assert_eq!(mc.multicam.as_ref().unwrap().extra.get("syncMethod").and_then(|v| v.as_str()), Some("sound"));
@@ -441,11 +484,20 @@ fn multicam_made_by_sound_and_timecode_switches_angles_by_key_and_click() {
     h.state_mut().run(Command::OpenSource(mc.id.clone())).unwrap();
     h.state_mut().run(Command::Place(PlaceMode::Overwrite)).unwrap();
     h.state_mut().run(Command::Seek(r24.frames(36))).unwrap();
-    step_until(&mut h, "the angles", |a| a.program.renderer.grid().0.is_some_and(|g| g.tiles.len() == 2) && a.program.extra_view.presented > 0);
+    step_until(&mut h, "the angles", |a| {
+        a.program.renderer.grid().0.is_some_and(|g| g.tiles.len() == 2) && a.program.extra_view.presented > 0
+    });
     settle(&mut h);
     shoot(&mut h, "pro-multicam-viewer");
     let video = |a: &SpliceApp| {
-        let mut v: Vec<_> = a.doc.project().clips.iter().filter(|c| c.kind == ClipKind::Video).map(|c| (c.start, c.multicam_angle)).collect();
+        let mut v: Vec<_> = a
+            .doc
+            .project()
+            .clips
+            .iter()
+            .filter(|c| c.kind == ClipKind::Video)
+            .map(|c| (c.start, c.multicam_angle))
+            .collect();
         v.sort();
         v
     };
@@ -453,7 +505,15 @@ fn multicam_made_by_sound_and_timecode_switches_angles_by_key_and_click() {
     // 2 cuts to angle 2 at the playhead; its sound follows.
     common::gui::press(&mut h, egui::Modifiers::NONE, egui::Key::Num2);
     assert_eq!(video(h.state()), vec![(Time::ZERO, Some(0)), (r24.frames(36), Some(1))]);
-    let sound: Vec<_> = h.state().doc.project().clips.iter().filter(|c| c.kind == ClipKind::Audio).map(|c| (c.start, c.multicam_angle)).collect();
+    let sound: Vec<_> = h
+        .state()
+        .doc
+        .project()
+        .clips
+        .iter()
+        .filter(|c| c.kind == ClipKind::Audio)
+        .map(|c| (c.start, c.multicam_angle))
+        .collect();
     assert!(sound.contains(&(r24.frames(36), Some(1))), "the sound follows the picture: {sound:?}");
     // Shift+1 switches that clip back without a cut.
     common::gui::press(&mut h, egui::Modifiers::SHIFT, egui::Key::Num1);
@@ -475,7 +535,9 @@ fn multicam_made_by_sound_and_timecode_switches_angles_by_key_and_click() {
     assert!(v[2].0 >= r24.frames(48), "the cut is at the playhead: {v:?}");
     // The sound's mode: one angle.
     let id = mc.id.clone();
-    h.state_mut().run(Command::MulticamAudio { media: id, mode: splice_model::schema::AudioMode::Fixed, angle: Some(1) }).unwrap();
+    h.state_mut()
+        .run(Command::MulticamAudio { media: id, mode: splice_model::schema::AudioMode::Fixed, angle: Some(1) })
+        .unwrap();
     let m = multicam_media(h.state());
     assert_eq!(m.multicam.as_ref().unwrap().audio_mode, Some(splice_model::schema::AudioMode::Fixed));
     assert_eq!(m.multicam.as_ref().unwrap().audio_angle, Some(1));
@@ -486,7 +548,12 @@ fn multicam_made_by_sound_and_timecode_switches_angles_by_key_and_click() {
     let it = common::media_id(h.state(), &tone);
     let e = h
         .state_mut()
-        .run(Command::CreateMulticam { media: vec![ia, it], sync: splice_app::multicam::SyncBy::Sound, audio: splice_model::schema::AudioMode::Camera1, name: None })
+        .run(Command::CreateMulticam {
+            media: vec![ia, it],
+            sync: splice_app::multicam::SyncBy::Sound,
+            audio: splice_model::schema::AudioMode::Camera1,
+            name: None,
+        })
         .unwrap_err();
     assert!(e.starts_with("Could not find the sound of"), "{e}");
 }
@@ -584,7 +651,9 @@ fn markers_panel_edits_navigates_and_exports_through_the_guard() {
     };
     app.run(Command::EditMarker(id.clone(), Some(Box::new(patch)))).unwrap();
     let bad = splice_model::edit::ops::MarkerPatch { color: Some("pink".into()), ..Default::default() };
-    assert!(app.run(Command::EditMarker(id.clone(), Some(Box::new(bad)))).unwrap_err().starts_with("Marker colours are"));
+    assert!(
+        app.run(Command::EditMarker(id.clone(), Some(Box::new(bad)))).unwrap_err().starts_with("Marker colours are")
+    );
     app.show_tab(Tab::Markers);
     let mut h = harness(app, Some(rs), [1600.0, 1000.0]);
     h.step();
@@ -655,7 +724,8 @@ fn the_mixer_meters_tracks_and_mutes_and_solos_from_its_strips() {
     // Mute A2 from its strip: its meter falls silent, A1 plays on.
     h.get_by_label("Mixer: mute A2").click();
     h.step();
-    let mix = |a: &SpliceApp, k: &str| a.doc.project().track_mix.as_ref().and_then(|m| m.get(k)).cloned().unwrap_or_default();
+    let mix =
+        |a: &SpliceApp, k: &str| a.doc.project().track_mix.as_ref().and_then(|m| m.get(k)).cloned().unwrap_or_default();
     assert_eq!(mix(h.state(), "-2").mute, Some(true));
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -748,7 +818,8 @@ fn timelines_export_to_every_format_through_the_guard_and_import_back() {
     h.step();
     wait_job(&mut h);
     let names = |d: &Path| {
-        let mut v: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        let mut v: Vec<String> =
+            std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         v.sort();
         v
     };
@@ -762,7 +833,12 @@ fn timelines_export_to_every_format_through_the_guard_and_import_back() {
     h.state_mut().dialog = None;
     // Again: the files exist, so it asks; replacing rewrites them.
     let before = std::fs::metadata(out.join("Cut.fcpxml")).unwrap().modified().unwrap();
-    let s = splice_app::timeline_io::TimelineExport { folder: out.clone(), name: "Cut".into(), formats: vec!["fcpxml".into()], ..splice_app::timeline_io::TimelineExport::new("Cut", &out) };
+    let s = splice_app::timeline_io::TimelineExport {
+        folder: out.clone(),
+        name: "Cut".into(),
+        formats: vec!["fcpxml".into()],
+        ..splice_app::timeline_io::TimelineExport::new("Cut", &out)
+    };
     h.state_mut().run(Command::ExportTimeline(Box::new(s))).unwrap();
     wait_job(&mut h);
     let asked = match &h.state().dialog {
@@ -784,7 +860,11 @@ fn timelines_export_to_every_format_through_the_guard_and_import_back() {
         let link = out.join("Linked.fcpxml");
         let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(&m.h264, &link).unwrap();
-        let s = splice_app::timeline_io::TimelineExport { name: "Linked".into(), replace: vec![link.clone()], ..splice_app::timeline_io::TimelineExport::new("Linked", &out) };
+        let s = splice_app::timeline_io::TimelineExport {
+            name: "Linked".into(),
+            replace: vec![link.clone()],
+            ..splice_app::timeline_io::TimelineExport::new("Linked", &out)
+        };
         h.state_mut().run(Command::ExportTimeline(Box::new(s))).unwrap();
         wait_job(&mut h);
         let err = h.state().status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
@@ -820,7 +900,10 @@ fn resolve_library(dir: &Path) -> Option<serde_json::Value> {
     match out {
         Ok(o) if o.status.success() => Some(serde_json::from_slice(&o.stdout).unwrap()),
         other => {
-            assert!(std::env::var_os("SPLICE_REQUIRE_FIXTURES").is_none(), "the Resolve fixture could not be made: {other:?}");
+            assert!(
+                std::env::var_os("SPLICE_REQUIRE_FIXTURES").is_none(),
+                "the Resolve fixture could not be made: {other:?}"
+            );
             eprintln!("skipped: the Resolve fixture needs Python 3 and FFmpeg");
             None
         }
@@ -847,7 +930,11 @@ fn save_to_resolve_library_checks_then_saves_a_new_project_and_refuses_plainly()
     let library = dir.join("library");
     match &h.state().dialog {
         Some(splice_app::dialogs::Dialog::ResolveSave(s)) => {
-            assert_eq!(Path::new(&s.library).canonicalize().unwrap(), library.canonicalize().unwrap(), "the library it came from");
+            assert_eq!(
+                Path::new(&s.library).canonicalize().unwrap(),
+                library.canonicalize().unwrap(),
+                "the library it came from"
+            );
         }
         _ => panic!("the Resolve save dialog"),
     }
@@ -884,7 +971,10 @@ fn save_to_resolve_library_checks_then_saves_a_new_project_and_refuses_plainly()
     };
     let report = saved.unwrap_or_else(|e| panic!("the save was refused: {e}"));
     let path = std::path::PathBuf::from(report["project"]["path"].as_str().unwrap());
-    assert!(path.is_file() && path.starts_with(library.canonicalize().unwrap_or(library.clone())) || path.is_file(), "{path:?}");
+    assert!(
+        path.is_file() && path.starts_with(library.canonicalize().unwrap_or(library.clone())) || path.is_file(),
+        "{path:?}"
+    );
     assert!(path.to_string_lossy().contains("From Splice"));
     shoot(&mut h, "pro-resolve-saved");
     // The same name again: refused in plain words, nothing changed.
@@ -952,12 +1042,15 @@ fn the_source_monitor_develops_a_cinemadng_sequence_through_the_engine() {
     app.run(Command::OpenSource(id.clone())).unwrap();
     app.focus = splice_app::app::Focus::Source;
     let mut h = harness(app, Some(rs), [1600.0, 1000.0]);
-    let drawn = |a: &SpliceApp| a.source.engine.as_ref().is_some_and(|e| e.last == Drawn::Picture) && a.source.view.presented > 0;
+    let drawn = |a: &SpliceApp| {
+        a.source.engine.as_ref().is_some_and(|e| e.last == Drawn::Picture) && a.source.view.presented > 0
+    };
     step_until(&mut h, "the developed picture", drawn);
     assert!(h.state().source.status.is_empty(), "{}", h.state().source.status);
     let gpu = h.state().gpu.clone().unwrap();
     let first = h.state().source.view.read_display(&gpu).unwrap();
-    let lit = first.2.as_chunks::<4>().0.iter().filter(|p| u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]) > 60).count();
+    let lit =
+        first.2.as_chunks::<4>().0.iter().filter(|p| u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]) > 60).count();
     assert!(lit > (first.0 * first.1 / 8) as usize, "the source shows a picture ({lit} pixels lit)");
     let x0 = marker_x(&first).expect("the marker");
     shoot(&mut h, "pro-raw-source");
@@ -996,7 +1089,9 @@ fn the_source_monitor_develops_a_cinemadng_sequence_through_the_engine() {
 #[test]
 #[ignore]
 fn idle_fixture() {
-    let (Some(project), Some(config)) = (std::env::var_os("SPLICE_IDLE_PROJECT"), std::env::var_os("SPLICE_IDLE_CONFIG")) else {
+    let (Some(project), Some(config)) =
+        (std::env::var_os("SPLICE_IDLE_PROJECT"), std::env::var_os("SPLICE_IDLE_CONFIG"))
+    else {
         return;
     };
     let project = std::path::PathBuf::from(project);
@@ -1018,7 +1113,13 @@ fn idle_fixture() {
     app.run(Command::Import(vec![a.clone(), b.clone()])).unwrap();
     common::wait_probes(&mut app);
     let ids = vec![common::media_id(&app, &a), common::media_id(&app, &b)];
-    app.run(Command::CreateMulticam { media: ids, sync: splice_app::multicam::SyncBy::Timecode, audio: splice_model::schema::AudioMode::Follow, name: None }).unwrap();
+    app.run(Command::CreateMulticam {
+        media: ids,
+        sync: splice_app::multicam::SyncBy::Timecode,
+        audio: splice_model::schema::AudioMode::Follow,
+        name: None,
+    })
+    .unwrap();
     let mc = multicam_media(&app);
     app.run(Command::OpenSource(mc.id.clone())).unwrap();
     app.run(Command::Seek(Time::ZERO)).unwrap();

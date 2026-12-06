@@ -24,8 +24,12 @@ use crate::interchange::Outcome;
 use crate::theme;
 
 /// The timeline formats: (option name, label, file extension).
-pub const FORMATS: [(&str, &str, &str); 4] =
-    [("fcpxml", "FCPXML 1.10", "fcpxml"), ("xmeml", "FCP 7 XML", "xml"), ("edl", "EDL (CMX 3600)", "edl"), ("otio", "OTIO", "otio")];
+pub const FORMATS: [(&str, &str, &str); 4] = [
+    ("fcpxml", "FCPXML 1.10", "fcpxml"),
+    ("xmeml", "FCP 7 XML", "xml"),
+    ("edl", "EDL (CMX 3600)", "edl"),
+    ("otio", "OTIO", "otio"),
+];
 
 /// Export timeline settings.
 #[derive(Clone, Debug, PartialEq)]
@@ -92,7 +96,10 @@ pub struct ResolveSave {
 }
 
 fn write_atomic(dest: &Path, data: &[u8]) -> Result<(), String> {
-    let tmp = dest.with_file_name(format!(".{}.splice-tmp", dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()));
+    let tmp = dest.with_file_name(format!(
+        ".{}.splice-tmp",
+        dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    ));
     std::fs::write(&tmp, data).map_err(|e| format!("{}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, dest).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
@@ -108,7 +115,8 @@ fn path_rules(text: &str) -> Result<Vec<Json>, String> {
         if line.is_empty() {
             continue;
         }
-        let (from, to) = line.split_once("=>").ok_or(format!("Path map line {}: write it as \"from => to\".", i + 1))?;
+        let (from, to) =
+            line.split_once("=>").ok_or(format!("Path map line {}: write it as \"from => to\".", i + 1))?;
         v.push(json!({"from": from.trim(), "to": to.trim()}));
     }
     Ok(v)
@@ -117,7 +125,12 @@ fn path_rules(text: &str) -> Result<Vec<Json>, String> {
 impl SpliceApp {
     /// File > Export timeline: the settings dialog.
     pub fn open_timeline_export(&mut self) {
-        let folder = self.doc.base_dir().map(Path::to_path_buf).or_else(|| self.prefs.last_folder.clone()).unwrap_or_else(|| PathBuf::from("."));
+        let folder = self
+            .doc
+            .base_dir()
+            .map(Path::to_path_buf)
+            .or_else(|| self.prefs.last_folder.clone())
+            .unwrap_or_else(|| PathBuf::from("."));
         let s = TimelineExport::new(&self.doc.project().name, &folder);
         self.dialog = Some(Dialog::TimelineExport(Box::new(s), None));
     }
@@ -138,7 +151,10 @@ impl SpliceApp {
         let mut options = json!({"formats": s.formats, "audioEdl": s.audio_edl, "unknownTimecode": "zero"});
         if s.in_out {
             let m = p.marks.clone().unwrap_or_default();
-            let (a, b) = (m.mark_in.ok_or("Set an In mark to export In to Out.")?, m.mark_out.ok_or("Set an Out mark to export In to Out.")?);
+            let (a, b) = (
+                m.mark_in.ok_or("Set an In mark to export In to Out.")?,
+                m.mark_out.ok_or("Set an Out mark to export In to Out.")?,
+            );
             options["range"] = json!({"start": a.as_secs_f64(), "end": (b + p.frame_rate.frame()).as_secs_f64()});
         }
         self.notify(format!("Exporting the timeline as {}…", s.formats.join(", ")));
@@ -204,7 +220,15 @@ impl SpliceApp {
             write_atomic(dest, data)?;
         }
         let mut lines: Vec<String> = made.report.lines().map(str::to_string).collect();
-        lines.insert(0, format!("Wrote {} file{} ({} not carried).", plan.len(), if plan.len() == 1 { "" } else { "s" }, made.issues));
+        lines.insert(
+            0,
+            format!(
+                "Wrote {} file{} ({} not carried).",
+                plan.len(),
+                if plan.len() == 1 { "" } else { "s" },
+                made.issues
+            ),
+        );
         self.dialog = Some(Dialog::Notes("Export report".into(), lines));
         self.notify(format!("Exported the timeline to {}.", made.settings.folder.display()));
         Ok(plan)
@@ -225,7 +249,8 @@ impl SpliceApp {
                 let roots = splice_interchange::media::MediaRoots::default();
                 let prober = splice_interchange::media::NoProbe;
                 let env = splice_interchange::api::Env { roots: &roots, prober: &prober, written: None };
-                let imported = splice_interchange::model::import_project(&name, &data, &options, &env).map_err(|e| e.to_string())?;
+                let imported = splice_interchange::model::import_project(&name, &data, &options, &env)
+                    .map_err(|e| e.to_string())?;
                 let project = ValidProject::check(imported.project).map_err(|e| e.message)?;
                 Ok(Box::new(Imported { path: path.clone(), project, warnings: imported.warnings }))
             })();
@@ -281,7 +306,8 @@ impl SpliceApp {
         timeline["name"] = Json::from(p.name.clone());
         let mut media = serde_json::Map::new();
         for m in timeline.get("media").and_then(Json::as_array).cloned().unwrap_or_default() {
-            if let (Some(src), Some(path)) = (m.get("src").and_then(Json::as_str), m.get("path").and_then(Json::as_str)) {
+            if let (Some(src), Some(path)) = (m.get("src").and_then(Json::as_str), m.get("path").and_then(Json::as_str))
+            {
                 media.insert(src.to_string(), Json::from(path));
             }
         }
@@ -316,7 +342,8 @@ impl SpliceApp {
         let request = self.resolve_request(s, confirm)?;
         if confirm {
             match &s.checked {
-                Some((asked, Ok(r))) if *asked == self.resolve_request(s, false)? && r.get("ok") == Some(&Json::Bool(true)) => {}
+                Some((asked, Ok(r)))
+                    if *asked == self.resolve_request(s, false)? && r.get("ok") == Some(&Json::Bool(true)) => {}
                 _ => return Err("Check the save first: the settings changed since the last check.".into()),
             }
         }
@@ -357,7 +384,10 @@ impl SpliceApp {
                         self.replace_document(d);
                         self.notify(format!("Imported {} as a new project (save it to keep it).", imp.path.display()));
                         if !imp.warnings.is_empty() {
-                            self.dialog = Some(Dialog::Notes(format!("What did not carry over from {}", imp.path.display()), imp.warnings));
+                            self.dialog = Some(Dialog::Notes(
+                                format!("What did not carry over from {}", imp.path.display()),
+                                imp.warnings,
+                            ));
                         }
                     }
                     Err(e) => self.notify_error(format!("Import timeline: {e}")),
@@ -431,7 +461,11 @@ impl SpliceApp {
                         });
                         ui.end_row();
                     });
-                    ui.label(RichText::new("What a format cannot carry is listed in the report, written beside the files.").small().color(theme::MUTED));
+                    ui.label(
+                        RichText::new("What a format cannot carry is listed in the report, written beside the files.")
+                            .small()
+                            .color(theme::MUTED),
+                    );
                     if let Some(w) = &why {
                         ui.colored_label(theme::WARN, theme::shown(w));
                     }
@@ -533,7 +567,13 @@ fn resolve_report(ui: &mut Ui, r: &Result<Json, String>, saved: bool) {
                 let path = v.pointer("/project/path").and_then(Json::as_str).unwrap_or_default();
                 ui.label(RichText::new(format!("Saved: {path}")).strong().color(theme::ACCENT));
             } else {
-                ui.label(RichText::new(format!("Check passed (self-check {}).", v.get("selfCheck").and_then(Json::as_str).unwrap_or("?"))).strong());
+                ui.label(
+                    RichText::new(format!(
+                        "Check passed (self-check {}).",
+                        v.get("selfCheck").and_then(Json::as_str).unwrap_or("?")
+                    ))
+                    .strong(),
+                );
             }
             let lines = v.get("lines").and_then(Json::as_array).cloned().unwrap_or_default();
             // `splice_nleprojects::resolve::writer`: "written" (exactly), "not written", and the others.
@@ -543,8 +583,16 @@ fn resolve_report(ui: &mut Ui, r: &Result<Json, String>, saved: bool) {
             let line_text = |l: &Json| {
                 let what = l.get("what").and_then(Json::as_str).unwrap_or_default();
                 let n = l.get("count").and_then(Json::as_u64).unwrap_or(0);
-                let ex: Vec<String> = l.get("examples").and_then(Json::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
-                theme::shown(&if ex.is_empty() { format!("{what} ({n})") } else { format!("{what} ({n}): {}", ex.join(", ")) })
+                let ex: Vec<String> = l
+                    .get("examples")
+                    .and_then(Json::as_array)
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                theme::shown(&if ex.is_empty() {
+                    format!("{what} ({n})")
+                } else {
+                    format!("{what} ({n}): {}", ex.join(", "))
+                })
             };
             ui.label(RichText::new("Written").strong());
             for l in &written {
@@ -561,7 +609,11 @@ fn resolve_report(ui: &mut Ui, r: &Result<Json, String>, saved: bool) {
                 ui.label(RichText::new("Not written").strong());
                 for l in &not {
                     let s = status(l);
-                    let text = if s == splice_nleprojects::resolve::writer::NOT_WRITTEN { line_text(l) } else { format!("{s}: {}", line_text(l)) };
+                    let text = if s == splice_nleprojects::resolve::writer::NOT_WRITTEN {
+                        line_text(l)
+                    } else {
+                        format!("{s}: {}", line_text(l))
+                    };
                     ui.label(RichText::new(text).small().color(theme::WARN));
                 }
             }

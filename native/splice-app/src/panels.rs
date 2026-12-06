@@ -847,7 +847,8 @@ impl SpliceApp {
             ui.end_row();
             // Keyframeable properties: an animated one shows its value at the playhead and an
             // edit sets a keyframe there.
-            let group = if clip.kind == ClipKind::Audio { crate::grade::Group::Sound } else { crate::grade::Group::Picture };
+            let group =
+                if clip.kind == ClipKind::Audio { crate::grade::Group::Sound } else { crate::grade::Group::Picture };
             for prop in crate::grade::PROPS.iter().filter(|p| p.group == group) {
                 let animated = crate::grade::animated(&clip, prop);
                 let l = ui.label(prop.label);
@@ -890,13 +891,15 @@ impl SpliceApp {
                         }
                     }
                 }
-                let (cell, _) = ui.allocate_exact_size(egui::vec2(170.0, ui.spacing().interact_size.y), egui::Sense::hover());
+                let (cell, _) =
+                    ui.allocate_exact_size(egui::vec2(170.0, ui.spacing().interact_size.y), egui::Sense::hover());
                 key_rows.push((prop, cell));
                 ui.end_row();
             }
         });
         for (prop, cell) in key_rows {
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(cell).layout(egui::Layout::left_to_right(Align::Center)));
+            let mut child =
+                ui.new_child(egui::UiBuilder::new().max_rect(cell).layout(egui::Layout::left_to_right(Align::Center)));
             self.key_buttons(&mut child, &id, &clip, prop, local);
         }
         for (name, v) in keyed {

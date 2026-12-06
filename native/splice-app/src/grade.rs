@@ -54,7 +54,8 @@ fn valid_domain(v: &[f64]) -> bool {
 }
 
 fn size_token(t: Option<&str>, limit: usize, kind: &str) -> Result<usize, String> {
-    let n = t.filter(|t| (1..=6).contains(&t.len()) && t.bytes().all(|c| c.is_ascii_digit())).and_then(|t| t.parse().ok());
+    let n =
+        t.filter(|t| (1..=6).contains(&t.len()) && t.bytes().all(|c| c.is_ascii_digit())).and_then(|t| t.parse().ok());
     match n {
         Some(n) if (2..=limit).contains(&n) => Ok(n),
         _ => Err(format!("Use a {kind} LUT with 2–{limit} points{}.", if kind == "3D" { " per axis" } else { "" })),
@@ -73,13 +74,16 @@ fn curve_at(curve: &[f64], n: usize, ch: usize, t: f64) -> f64 {
 /// longer than the 3D limit are resampled.
 fn expand_1d(curve: &[f64], n: usize) -> (usize, Vec<f64>) {
     let size = n.min(MAX_SIZE);
-    let levels: Vec<Vec<f64>> = (0..3)
-        .map(|ch| {
-            (0..size)
-                .map(|i| if size == n { curve[i * 3 + ch] } else { curve_at(curve, n, ch, i as f64 / (size - 1) as f64) })
-                .collect()
-        })
-        .collect();
+    let levels: Vec<Vec<f64>> =
+        (0..3)
+            .map(|ch| {
+                (0..size)
+                    .map(|i| {
+                        if size == n { curve[i * 3 + ch] } else { curve_at(curve, n, ch, i as f64 / (size - 1) as f64) }
+                    })
+                    .collect()
+            })
+            .collect();
     let mut data = Vec::with_capacity(size * size * size * 3);
     for b in 0..size {
         for g in 0..size {
@@ -162,8 +166,11 @@ pub fn parse_cube(text: &str, title: &str) -> Result<Lut, String> {
                 if size == 0 {
                     return Err("The LUT size must appear before its samples.".into());
                 }
-                let v: Vec<f64> =
-                    if parts.len() == 3 { parts.iter().map(|p| number(p).unwrap_or(f64::NAN)).collect() } else { vec![] };
+                let v: Vec<f64> = if parts.len() == 3 {
+                    parts.iter().map(|p| number(p).unwrap_or(f64::NAN)).collect()
+                } else {
+                    vec![]
+                };
                 if v.len() != 3 || !v.iter().all(|x| valid_sample(*x)) {
                     return Err("Invalid LUT color sample.".into());
                 }
@@ -254,7 +261,15 @@ pub enum Group {
     Grade,
 }
 
-const fn prop(name: &'static str, label: &'static str, min: f64, max: f64, neutral: f64, suffix: &'static str, group: Group) -> Prop {
+const fn prop(
+    name: &'static str,
+    label: &'static str,
+    min: f64,
+    max: f64,
+    neutral: f64,
+    suffix: &'static str,
+    group: Group,
+) -> Prop {
     Prop { name, label, min, max, neutral, suffix, group }
 }
 
@@ -319,14 +334,21 @@ pub fn set_static(c: &mut Clip, p: &Prop, v: f64) {
     match p.group {
         Group::Picture if p.name == "opacity" => c.opacity = stored,
         Group::Picture => {
-            let mut t = c.transform.clone().unwrap_or(Transform { scale: None, x: None, y: None, rotation: None, extra: Default::default() });
+            let mut t = c.transform.clone().unwrap_or(Transform {
+                scale: None,
+                x: None,
+                y: None,
+                rotation: None,
+                extra: Default::default(),
+            });
             match p.name {
                 "scale" => t.scale = stored,
                 "x" => t.x = stored,
                 "y" => t.y = stored,
                 _ => t.rotation = stored,
             }
-            let empty = t.scale.is_none() && t.x.is_none() && t.y.is_none() && t.rotation.is_none() && t.extra.is_empty();
+            let empty =
+                t.scale.is_none() && t.x.is_none() && t.y.is_none() && t.rotation.is_none() && t.extra.is_empty();
             c.transform = (!empty).then_some(t);
         }
         Group::Sound => c.volume = stored,
@@ -402,7 +424,15 @@ pub fn set_key(c: &mut Clip, p: &Prop, local: Time, value: f64, frame: Time) {
             let at = list.partition_point(|k| k.time < local);
             list.insert(
                 at,
-                Keyframe { time: local, value, interp: None, in_handle: None, out_handle: None, ease: None, extra: Default::default() },
+                Keyframe {
+                    time: local,
+                    value,
+                    interp: None,
+                    in_handle: None,
+                    out_handle: None,
+                    ease: None,
+                    extra: Default::default(),
+                },
             );
         }
     }

@@ -202,7 +202,9 @@ fn probe_raw(path: &Path, name: String) -> Result<ProbeInfo, String> {
     let frames = p.frame_count.unwrap_or(1);
     let duration = match frame_rate {
         _ if p.still => Time::ZERO,
-        Some((n, d)) if n > 0 && d > 0 => Time::from_ratio_round(frames as i128 * d as i128, n as i128).unwrap_or(Time::ZERO),
+        Some((n, d)) if n > 0 && d > 0 => {
+            Time::from_ratio_round(frames as i128 * d as i128, n as i128).unwrap_or(Time::ZERO)
+        }
         _ => Time::ZERO,
     };
     Ok(ProbeInfo {

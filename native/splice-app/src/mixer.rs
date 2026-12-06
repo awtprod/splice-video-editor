@@ -15,11 +15,7 @@ use crate::theme;
 
 /// Gain in percent as decibels.
 pub fn gain_db(percent: f64) -> String {
-    if percent <= 0.0 {
-        "-inf dB".into()
-    } else {
-        format!("{:+.1} dB", 20.0 * (percent / 100.0).log10())
-    }
+    if percent <= 0.0 { "-inf dB".into() } else { format!("{:+.1} dB", 20.0 * (percent / 100.0).log10()) }
 }
 
 /// A level as a meter fraction: -60 dB to 0 dB.
@@ -59,18 +55,23 @@ impl SpliceApp {
                 let mut gain = preview.and_then(|x| x.gain).unwrap_or(mix.gain.unwrap_or(100.0));
                 let mut pan = preview.and_then(|x| x.pan).unwrap_or(mix.pan.unwrap_or(0.0));
                 let level = self.levels.tracks.get(&-i32::from(t)).copied().unwrap_or(0.0);
-                let automated = mix.keyframes.as_ref().is_some_and(|k| k.volume.as_ref().is_some_and(|v| !v.is_empty()));
+                let automated =
+                    mix.keyframes.as_ref().is_some_and(|k| k.volume.as_ref().is_some_and(|v| !v.is_empty()));
                 ui.allocate_ui_with_layout(vec2(78.0, height), Layout::top_down(Align::Center), |ui| {
                     ui.set_width(78.0);
                     ui.label(RichText::new(format!("A{t}")).strong());
                     // Pan.
                     let pr = ui
                         .add(
-                            egui::DragValue::new(&mut pan).range(-100.0..=100.0).speed(0.5).max_decimals(0).custom_formatter(|v, _| match v {
-                                v if v < -0.5 => format!("L{:.0}", -v),
-                                v if v > 0.5 => format!("R{v:.0}"),
-                                _ => "C".into(),
-                            }),
+                            egui::DragValue::new(&mut pan)
+                                .range(-100.0..=100.0)
+                                .speed(0.5)
+                                .max_decimals(0)
+                                .custom_formatter(|v, _| match v {
+                                    v if v < -0.5 => format!("L{:.0}", -v),
+                                    v if v > 0.5 => format!("R{v:.0}"),
+                                    _ => "C".into(),
+                                }),
                         )
                         .on_hover_text(format!("A{t} pan"));
                     pr.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, true, format!("A{t} pan")));
@@ -85,7 +86,10 @@ impl SpliceApp {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().slider_width = fader_h;
                         let gr = ui
-                            .add_enabled(!automated, egui::Slider::new(&mut gain, 0.0..=200.0).vertical().show_value(false))
+                            .add_enabled(
+                                !automated,
+                                egui::Slider::new(&mut gain, 0.0..=200.0).vertical().show_value(false),
+                            )
                             .on_hover_text(if automated {
                                 format!("A{t} volume is automated")
                             } else {
@@ -105,19 +109,26 @@ impl SpliceApp {
                         }
                         let (mr, resp) = ui.allocate_exact_size(vec2(10.0, fader_h), Sense::hover());
                         meter(ui.painter(), mr, level);
-                        resp.on_hover_text(format!("A{t} level {}", if level > 0.0 { format!("{:.1} dB", 20.0 * level.log10()) } else { "silent".into() }));
+                        resp.on_hover_text(format!(
+                            "A{t} level {}",
+                            if level > 0.0 { format!("{:.1} dB", 20.0 * level.log10()) } else { "silent".into() }
+                        ));
                     });
                     ui.label(RichText::new(gain_db(gain)).small().monospace());
                     ui.horizontal(|ui| {
                         let muted = mix.mute == Some(true);
                         let soloed = mix.solo == Some(true);
                         let m = ui.selectable_label(muted, "M").on_hover_text(format!("Mute A{t}"));
-                        m.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, muted, format!("Mixer: mute A{t}")));
+                        m.widget_info(|| {
+                            egui::WidgetInfo::selected(egui::Role::CheckBox, true, muted, format!("Mixer: mute A{t}"))
+                        });
                         if m.clicked() {
                             self.pending.push(Command::TrackMute(t, !muted));
                         }
                         let s = ui.selectable_label(soloed, "S").on_hover_text(format!("Solo A{t}"));
-                        s.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, soloed, format!("Mixer: solo A{t}")));
+                        s.widget_info(|| {
+                            egui::WidgetInfo::selected(egui::Role::CheckBox, true, soloed, format!("Mixer: solo A{t}"))
+                        });
                         if s.clicked() {
                             self.pending.push(Command::TrackSolo(t, !soloed));
                         }
@@ -136,7 +147,8 @@ impl SpliceApp {
                 let (r, resp) = ui.allocate_exact_size(vec2(w, fader_h), Sense::hover());
                 let each = r.width() / chans.len() as f32;
                 for (i, l) in chans.iter().enumerate() {
-                    let cr = Rect::from_min_size(pos2(r.min.x + each * i as f32, r.min.y), vec2(each - 2.0, r.height()));
+                    let cr =
+                        Rect::from_min_size(pos2(r.min.x + each * i as f32, r.min.y), vec2(each - 2.0, r.height()));
                     meter(ui.painter(), cr, *l);
                 }
                 let peak = chans.iter().copied().fold(0.0f32, f32::max);

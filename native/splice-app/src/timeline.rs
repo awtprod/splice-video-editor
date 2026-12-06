@@ -583,7 +583,11 @@ impl SpliceApp {
                             ));
                             let hit = Rect::from_center_size(d, vec2(10.0, 10.0));
                             let r = ui
-                                .interact(hit, egui::Id::unique(("key-lane", c.id.as_str(), t.as_ratio())), Sense::click())
+                                .interact(
+                                    hit,
+                                    egui::Id::unique(("key-lane", c.id.as_str(), t.as_ratio())),
+                                    Sense::click(),
+                                )
                                 .on_hover_text(format!("Keyframe at {}", project.timecode().label(c.start + t)));
                             if r.clicked() {
                                 self.pending.push(Command::Seek(c.start + t));

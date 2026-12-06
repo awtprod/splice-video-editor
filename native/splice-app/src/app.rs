@@ -557,7 +557,8 @@ impl SpliceApp {
         self.source.proxy = proxy;
         // Camera RAW originals have no FFmpeg decoder: the engine develops them, in a project of
         // this one clip (its RAW settings and colour reading as the program would use them).
-        let raw = self.source.file.as_deref().is_some_and(|f| splice_raw::vendor::detect(f).is_some()) || item.raw == Some(true);
+        let raw = self.source.file.as_deref().is_some_and(|f| splice_raw::vendor::detect(f).is_some())
+            || item.raw == Some(true);
         let engine = if raw && video {
             match self.source_project(item, rate.unwrap_or(p.frame_rate), duration) {
                 Ok(sp) => Some(sp),
@@ -576,7 +577,12 @@ impl SpliceApp {
 
     /// A project of one clip showing a media item whole, at its own rate and size (the source
     /// monitor draws RAW originals through the engine with it).
-    pub fn source_project(&self, item: &Media, rate: FrameRate, duration: Time) -> Result<splice_model::ValidProject, String> {
+    pub fn source_project(
+        &self,
+        item: &Media,
+        rate: FrameRate,
+        duration: Time,
+    ) -> Result<splice_model::ValidProject, String> {
         let full = splice_model::migrate::export_reference(self.doc.project());
         let m = full
             .get("media")
@@ -586,10 +592,14 @@ impl SpliceApp {
             .ok_or("Media is unavailable.")?;
         let probed = self.probed.get(&item.id);
         let dim = |k: &str, probed: Option<u32>, fallback: u32| {
-            probed.filter(|v| *v > 0).or_else(|| item.extra.get(k).and_then(|v| v.as_u64()).map(|v| v as u32)).unwrap_or(fallback)
+            probed
+                .filter(|v| *v > 0)
+                .or_else(|| item.extra.get(k).and_then(|v| v.as_u64()).map(|v| v as u32))
+                .unwrap_or(fallback)
         };
         let p = self.doc.project();
-        let (w, h) = (dim("width", probed.map(|i| i.width), p.width), dim("height", probed.map(|i| i.height), p.height));
+        let (w, h) =
+            (dim("width", probed.map(|i| i.width), p.width), dim("height", probed.map(|i| i.height), p.height));
         let (d, n) = rate.frame().as_ratio();
         let frames = rate.frame_round(duration).max(1);
         let json = serde_json::json!({
@@ -939,7 +949,8 @@ impl SpliceApp {
         let playing = (self.transport.rate != 0.0).then_some(self.transport.rate);
         let base = self.doc.base_dir().map(Path::to_path_buf);
         let req = RenderRequest { project: &p, time: t, playing, base: base.as_deref() };
-        let drawn = self.program.renderer.render_with(&gpu, &req, &mut self.program.view, Some(&mut self.program.extra_view));
+        let drawn =
+            self.program.renderer.render_with(&gpu, &req, &mut self.program.view, Some(&mut self.program.extra_view));
         let waiting = drawn == Drawn::Waiting;
         self.program.last = drawn;
         // While playing the picture on screen may be an earlier frame than `t` (the newest one
@@ -1224,7 +1235,8 @@ impl SpliceApp {
                     self.open_timeline_export();
                     ui.close();
                 }
-                if ui.add_enabled(self.interchange.is_none(), egui::Button::new("Save to Resolve library…")).clicked() {
+                if ui.add_enabled(self.interchange.is_none(), egui::Button::new("Save to Resolve library…")).clicked()
+                {
                     self.open_resolve_save();
                     ui.close();
                 }

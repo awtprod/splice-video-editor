@@ -86,7 +86,9 @@ impl Purpose {
             Purpose::Import | Purpose::Relink(_) => crate::probe::is_media_file(path),
             Purpose::ImportFolder | Purpose::RelinkFolder | Purpose::LutFolder => false,
             Purpose::Lut(_) => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cube")),
-            Purpose::ExportMarkers => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("txt")),
+            Purpose::ExportMarkers => {
+                path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("txt"))
+            }
             Purpose::ImportTimeline => path
                 .extension()
                 .is_some_and(|e| ["fcpxml", "xml", "edl", "otio"].iter().any(|x| e.eq_ignore_ascii_case(x))),
