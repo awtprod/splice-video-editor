@@ -1,0 +1,695 @@
+//! Dialogs: the file browser (open, save, import, relink), the unsaved-changes prompt, a new
+//! project, preferences, the keyboard shortcuts editor, crash recovery and about.
+//!
+//! The file browser is Splice's own (no system dialog), so it looks the same on Windows and
+//! Linux and the interface tests can drive it.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use egui::{Id, RichText};
+use splice_model::{FrameRate, MediaId};
+
+use crate::app::SpliceApp;
+use crate::commands::Command;
+use crate::keymap::{Action, Keymap};
+use crate::prefs::Prefs;
+use crate::theme;
+
+/// What happens once unsaved changes are dealt with.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Then {
+    Quit,
+    Open(PathBuf),
+    OpenDialog,
+    NewProject,
+    /// Recover the offered recovery file at this index.
+    Recover(usize),
+}
+
+/// What a file browser is choosing.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Purpose {
+    Open,
+    SaveAs,
+    Import,
+    ImportFolder,
+    RelinkFolder,
+    Relink(MediaId),
+}
+
+impl Purpose {
+    fn title(&self) -> &'static str {
+        match self {
+            Purpose::Open => "Open project",
+            Purpose::SaveAs => "Save project as",
+            Purpose::Import => "Import media",
+            Purpose::ImportFolder => "Import a folder",
+            Purpose::RelinkFolder => "Relink offline media from a folder",
+            Purpose::Relink(_) => "Relink media",
+        }
+    }
+    fn folders_only(&self) -> bool {
+        matches!(self, Purpose::ImportFolder | Purpose::RelinkFolder)
+    }
+    fn shows(&self, path: &Path) -> bool {
+        match self {
+            Purpose::Open | Purpose::SaveAs => {
+                path.extension().is_some_and(|e| e == crate::document::EXTENSION || e == "json")
+            }
+            Purpose::Import | Purpose::Relink(_) => crate::probe::is_media_file(path),
+            Purpose::ImportFolder | Purpose::RelinkFolder => false,
+        }
+    }
+}
+
+/// The file browser's state.
+pub struct FileBrowser {
+    pub purpose: Purpose,
+    pub dir: PathBuf,
+    pub dir_text: String,
+    /// The file name typed (save) or chosen.
+    pub name: String,
+    pub entries: Vec<(PathBuf, bool)>,
+    pub selected: BTreeSet<PathBuf>,
+    pub error: Option<String>,
+    /// What to do after a successful save.
+    pub then: Option<Then>,
+    /// Save As chose an existing file: replace it only after the user says so.
+    pub confirm_replace: Option<PathBuf>,
+}
+
+impl FileBrowser {
+    /// A browser in `dir`.
+    pub fn new(purpose: Purpose, dir: PathBuf) -> FileBrowser {
+        let mut b = FileBrowser {
+            purpose,
+            dir_text: dir.display().to_string(),
+            dir,
+            name: String::new(),
+            entries: Vec::new(),
+            selected: BTreeSet::new(),
+            error: None,
+            then: None,
+            confirm_replace: None,
+        };
+        b.refresh();
+        b
+    }
+
+    /// Lists the current folder.
+    pub fn refresh(&mut self) {
+        self.entries.clear();
+        self.selected.clear();
+        match std::fs::read_dir(&self.dir) {
+            Ok(rd) => {
+                let mut v: Vec<(PathBuf, bool)> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
+                    .map(|p| {
+                        let d = p.is_dir();
+                        (p, d)
+                    })
+                    .filter(|(p, d)| *d || self.purpose.shows(p))
+                    .collect();
+                v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.file_name().cmp(&b.0.file_name())));
+                self.entries = v;
+                self.error = None;
+            }
+            Err(e) => self.error = Some(format!("{}: {e}", self.dir.display())),
+        }
+        self.dir_text = self.dir.display().to_string();
+    }
+
+    /// Goes into a folder.
+    pub fn enter(&mut self, dir: PathBuf) {
+        self.dir = dir;
+        self.refresh();
+    }
+}
+
+/// An offline item with several equally good replacements.
+#[derive(Clone, Debug)]
+pub struct RelinkChoice {
+    pub media: MediaId,
+    pub name: String,
+    pub candidates: Vec<PathBuf>,
+    pub chosen: usize,
+}
+
+/// An open dialog.
+pub enum Dialog {
+    RelinkChoices(Vec<RelinkChoice>),
+    /// A save that must finish before the next step (quit, new, open); edits wait.
+    Saving(PathBuf),
+    Recover,
+    Unsaved(Then),
+    NewProject {
+        name: String,
+        width: u32,
+        height: u32,
+        rate: usize,
+    },
+    Preferences(Box<Prefs>),
+    Keymap(String, Option<String>),
+    About,
+    File(Box<FileBrowser>),
+}
+
+/// The frame rates offered for new projects.
+pub const RATES: &[(&str, u32, u32)] = &[
+    ("23.976", 24000, 1001),
+    ("24", 24, 1),
+    ("25", 25, 1),
+    ("29.97", 30000, 1001),
+    ("30", 30, 1),
+    ("50", 50, 1),
+    ("59.94", 60000, 1001),
+    ("60", 60, 1),
+];
+
+impl SpliceApp {
+    /// Projects open and save beside the current project (or the reference project it was
+    /// migrated from); media browsing starts where it last was.
+    fn start_dir_for(&self, purpose: &Purpose) -> PathBuf {
+        let project_dir = self.doc.base_dir().map(Path::to_path_buf).filter(|d| d.is_dir());
+        let last = self.prefs.last_folder.clone().filter(|d| d.is_dir());
+        let (first, second) =
+            if matches!(purpose, Purpose::Open | Purpose::SaveAs) { (project_dir, last) } else { (last, project_dir) };
+        first
+            .or(second)
+            .or_else(|| std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    /// The file browser for a purpose.
+    pub fn open_file_dialog(&mut self, purpose: Purpose) {
+        let dir = self.start_dir_for(&purpose);
+        let mut b = FileBrowser::new(purpose, dir);
+        if b.purpose == Purpose::SaveAs {
+            b.name = self.doc.suggested_name();
+        }
+        self.dialog = Some(Dialog::File(Box::new(b)));
+    }
+
+    /// The folder browser for a purpose.
+    pub fn open_folder_dialog(&mut self, purpose: Purpose) {
+        self.open_file_dialog(purpose);
+    }
+
+    /// Save As.
+    pub fn open_save_dialog(&mut self) {
+        self.open_file_dialog(Purpose::SaveAs);
+    }
+
+    /// Open (asks about unsaved changes first).
+    pub fn open_open_dialog(&mut self) {
+        self.request_open(None);
+    }
+
+    /// Import.
+    pub fn open_import_dialog(&mut self) {
+        self.open_file_dialog(Purpose::Import);
+    }
+
+    /// New project (asks about unsaved changes first).
+    pub fn ask_new_project(&mut self) {
+        if self.doc.dirty() {
+            self.dialog = Some(Dialog::Unsaved(Then::NewProject));
+        } else {
+            self.continue_with(Then::NewProject);
+        }
+    }
+
+    /// Carries on after the unsaved-changes prompt.
+    pub fn continue_with(&mut self, then: Then) {
+        match then {
+            Then::Quit => self.close_now = true,
+            Then::Open(p) => self.pending.push(Command::Open(p)),
+            Then::OpenDialog => self.open_file_dialog(Purpose::Open),
+            Then::Recover(i) => self.pending.push(Command::Recover(i)),
+            Then::NewProject => {
+                let p = self.doc.project();
+                let rate = RATES.iter().position(|(_, n, d)| FrameRate::new(*n, *d) == Some(p.frame_rate)).unwrap_or(0);
+                self.dialog =
+                    Some(Dialog::NewProject { name: "Untitled".into(), width: p.width, height: p.height, rate });
+            }
+        }
+    }
+
+    fn choose(&mut self, b: &mut FileBrowser, replace: bool) -> bool {
+        let chosen: Vec<PathBuf> = if b.selected.is_empty() {
+            if b.name.is_empty() { Vec::new() } else { vec![b.dir.join(&b.name)] }
+        } else {
+            b.selected.iter().cloned().collect()
+        };
+        self.prefs.last_folder = Some(b.dir.clone());
+        match &b.purpose {
+            Purpose::Open => {
+                let Some(p) = chosen.into_iter().find(|p| p.is_file()) else {
+                    b.error = Some("Choose a project file.".into());
+                    return false;
+                };
+                self.pending.push(Command::Open(p));
+            }
+            Purpose::SaveAs => {
+                let name = b.name.trim();
+                if name.is_empty() {
+                    b.error = Some("Type a file name.".into());
+                    return false;
+                }
+                let target = match self.doc.save_target(Some(&b.dir.join(name))) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        b.error = Some(e);
+                        b.confirm_replace = None;
+                        return false;
+                    }
+                };
+                // An existing file is replaced only after the user confirms it.
+                // The Replace button is the only consent: Save again just asks again.
+                if target.exists() && !(replace && b.confirm_replace.as_ref() == Some(&target)) {
+                    b.confirm_replace = Some(target);
+                    b.error = None;
+                    return false;
+                }
+                if let Err(e) = self.start_save(Some(target), b.then.take()) {
+                    b.error = Some(e);
+                    return false;
+                }
+            }
+            Purpose::Import => {
+                let files: Vec<PathBuf> = chosen.into_iter().filter(|p| p.is_file()).collect();
+                if files.is_empty() {
+                    b.error = Some("Choose one or more media files (Ctrl+click for several).".into());
+                    return false;
+                }
+                self.pending.push(Command::Import(files));
+            }
+            Purpose::ImportFolder => {
+                let dir = chosen.into_iter().find(|p| p.is_dir()).unwrap_or_else(|| b.dir.clone());
+                self.pending.push(Command::ImportFolder(dir));
+            }
+            Purpose::RelinkFolder => {
+                let dir = chosen.into_iter().find(|p| p.is_dir()).unwrap_or_else(|| b.dir.clone());
+                self.pending.push(Command::RelinkFolder(dir));
+            }
+            Purpose::Relink(id) => {
+                let Some(p) = chosen.into_iter().find(|p| p.is_file()) else {
+                    b.error = Some("Choose the file.".into());
+                    return false;
+                };
+                self.pending.push(Command::Relink(id.clone(), p));
+            }
+        }
+        true
+    }
+
+    /// Draws the open dialog, if any.
+    pub fn show_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = self.dialog.take() else { return };
+        let mut keep = true;
+        let dialog = match dialog {
+            Dialog::Saving(path) => {
+                egui::Modal::new(Id::unique("saving")).show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(format!("Saving {}…", path.display()));
+                    });
+                });
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                Dialog::Saving(path)
+            }
+            Dialog::RelinkChoices(mut choices) => {
+                egui::Modal::new(Id::unique("relink-choices")).show(ctx, |ui| {
+                    ui.set_width(640.0);
+                    ui.heading("Choose the files to relink");
+                    ui.label("These offline items match more than one file equally well. Choose each one's file:");
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        for c in choices.iter_mut() {
+                            ui.horizontal(|ui| {
+                                ui.label(&c.name);
+                                let shown =
+                                    c.candidates.get(c.chosen).map(|p| p.display().to_string()).unwrap_or_default();
+                                egui::ComboBox::from_id_salt(("relink", c.media.as_str()))
+                                    .selected_text(shown)
+                                    .show_ui(ui, |ui| {
+                                        for (i, p) in c.candidates.iter().enumerate() {
+                                            ui.selectable_value(&mut c.chosen, i, p.display().to_string());
+                                        }
+                                        ui.selectable_value(&mut c.chosen, usize::MAX, "Leave offline");
+                                    });
+                            });
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Relink").clicked() {
+                            for c in &choices {
+                                if let Some(p) = c.candidates.get(c.chosen) {
+                                    self.pending.push(Command::Relink(c.media.clone(), p.clone()));
+                                }
+                            }
+                            keep = false;
+                        }
+                        if ui.button("Leave them offline").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                });
+                Dialog::RelinkChoices(choices)
+            }
+            Dialog::File(mut b) => {
+                egui::Modal::new(Id::unique("file-browser")).show(ctx, |ui| {
+                    ui.set_width(640.0);
+                    ui.heading(b.purpose.title());
+                    ui.horizontal(|ui| {
+                        if ui.button("Up").clicked()
+                            && let Some(parent) = b.dir.parent().map(Path::to_path_buf)
+                        {
+                            b.enter(parent);
+                        }
+                        let l = ui.label("Folder");
+                        let r =
+                            ui.add(egui::TextEdit::singleline(&mut b.dir_text).desired_width(480.0)).labelled_by(l.id);
+                        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            let p = PathBuf::from(b.dir_text.trim());
+                            if p.is_dir() {
+                                b.enter(p);
+                            } else if p.is_file() {
+                                b.dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
+                                b.refresh();
+                                b.selected.insert(p);
+                            } else {
+                                b.error = Some(format!("{} does not exist.", p.display()));
+                            }
+                        }
+                    });
+                    let mut go_into = None;
+                    let mut confirm = false;
+                    let mut replace = false;
+                    egui::ScrollArea::vertical().max_height(360.0).auto_shrink([false, false]).show(ui, |ui| {
+                        for (path, dir) in b.entries.clone() {
+                            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            let label = if dir { format!("{name}/") } else { name.clone() };
+                            let selected = b.selected.contains(&path);
+                            let r = ui.selectable_label(selected, label);
+                            if r.clicked() {
+                                let multi = ui.input(|i| i.modifiers.command || i.modifiers.ctrl)
+                                    && b.purpose == Purpose::Import;
+                                if !multi {
+                                    b.selected.clear();
+                                }
+                                if selected && multi {
+                                    b.selected.remove(&path);
+                                } else if !dir || b.purpose.folders_only() {
+                                    b.selected.insert(path.clone());
+                                }
+                                if !dir && b.purpose == Purpose::SaveAs {
+                                    b.name = name.clone();
+                                    b.selected.clear();
+                                    b.confirm_replace = None;
+                                }
+                            }
+                            if r.double_clicked() {
+                                if dir {
+                                    go_into = Some(path.clone());
+                                } else {
+                                    b.selected.clear();
+                                    b.selected.insert(path.clone());
+                                    confirm = true;
+                                }
+                            }
+                        }
+                    });
+                    if let Some(d) = go_into {
+                        b.enter(d);
+                    }
+                    if b.purpose == Purpose::SaveAs {
+                        ui.horizontal(|ui| {
+                            let l = ui.label("File name");
+                            ui.text_edit_singleline(&mut b.name).labelled_by(l.id);
+                        });
+                    }
+                    if let Some(e) = &b.error {
+                        ui.colored_label(theme::WARN, e);
+                    }
+                    if let Some(target) = b.confirm_replace.clone() {
+                        ui.horizontal(|ui| {
+                            let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                            ui.colored_label(theme::WARN, format!("{name} already exists. Replace it?"));
+                            if ui.button("Replace").clicked() {
+                                confirm = true;
+                                replace = true;
+                            }
+                            if ui.button("Don't replace").clicked() {
+                                b.confirm_replace = None;
+                            }
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        let ok = match b.purpose {
+                            Purpose::SaveAs => "Save",
+                            Purpose::Open => "Open",
+                            Purpose::ImportFolder => "Import this folder",
+                            Purpose::RelinkFolder => "Search this folder",
+                            Purpose::Relink(_) => "Relink",
+                            Purpose::Import => "Import",
+                        };
+                        if ui.button(ok).clicked() {
+                            confirm = true;
+                        }
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                    if confirm && self.choose(&mut b, replace) {
+                        keep = false;
+                    }
+                });
+                Dialog::File(b)
+            }
+            Dialog::Unsaved(then) => {
+                egui::Modal::new(Id::unique("unsaved")).show(ctx, |ui| {
+                    ui.heading("Save changes?");
+                    ui.label(format!("{} has changes that are not saved.", self.doc.title().trim_start_matches("• ")));
+                    ui.horizontal(|ui| {
+                        if ui.button("Save").clicked() {
+                            keep = false;
+                            if self.doc.path.is_some() {
+                                // The next step runs once the save has been written.
+                                if let Err(e) = self.start_save(None, Some(then.clone())) {
+                                    self.notify_error(e);
+                                }
+                            } else {
+                                let mut b = FileBrowser::new(Purpose::SaveAs, self.start_dir_for(&Purpose::SaveAs));
+                                b.name = self.doc.suggested_name();
+                                b.then = Some(then.clone());
+                                self.dialog = Some(Dialog::File(Box::new(b)));
+                                return;
+                            }
+                        }
+                        if ui.button("Don't save").clicked() {
+                            keep = false;
+                            // Nothing is discarded yet: the work stays protected (and autosaved)
+                            // until the replacement or the quit actually happens.
+                            if then == Then::Quit {
+                                self.discard_on_exit = true;
+                            }
+                            self.continue_with(then.clone());
+                        }
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                });
+                Dialog::Unsaved(then)
+            }
+            Dialog::NewProject { mut name, mut width, mut height, mut rate } => {
+                egui::Modal::new(Id::unique("new-project")).show(ctx, |ui| {
+                    ui.heading("New project");
+                    egui::Grid::new("new-project-grid").num_columns(2).show(ui, |ui| {
+                        ui.label("Name");
+                        ui.text_edit_singleline(&mut name);
+                        ui.end_row();
+                        ui.label("Frame size");
+                        ui.horizontal(|ui| {
+                            ui.add(egui::DragValue::new(&mut width).range(16..=16384));
+                            ui.label("×");
+                            ui.add(egui::DragValue::new(&mut height).range(16..=16384));
+                            for (w, h) in [(1920, 1080), (3840, 2160), (1080, 1920)] {
+                                if ui.small_button(format!("{w}×{h}")).clicked() {
+                                    (width, height) = (w, h);
+                                }
+                            }
+                        });
+                        ui.end_row();
+                        ui.label("Frame rate");
+                        egui::ComboBox::from_id_salt("rate").selected_text(RATES[rate].0).show_ui(ui, |ui| {
+                            for (i, (label, _, _)) in RATES.iter().enumerate() {
+                                ui.selectable_value(&mut rate, i, *label);
+                            }
+                        });
+                        ui.end_row();
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Create").clicked() {
+                            let (_, n, d) = RATES[rate];
+                            if let Some(r) = FrameRate::new(n, d) {
+                                self.pending.push(Command::NewProject { name: name.clone(), width, height, rate: r });
+                            }
+                            keep = false;
+                        }
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                });
+                Dialog::NewProject { name, width, height, rate }
+            }
+            Dialog::Preferences(mut p) => {
+                egui::Modal::new(Id::unique("preferences")).show(ctx, |ui| {
+                    ui.heading("Preferences");
+                    egui::Grid::new("prefs-grid").num_columns(2).show(ui, |ui| {
+                        ui.label("Autosave every");
+                        ui.add(egui::DragValue::new(&mut p.autosave_seconds).range(0..=3600).suffix(" s"));
+                        ui.end_row();
+                        ui.label("Playback frame cache");
+                        ui.add(egui::DragValue::new(&mut p.cache_mib).range(128..=16384).suffix(" MiB"));
+                        ui.end_row();
+                        ui.label("Sound");
+                        ui.checkbox(&mut p.audio, "Play through the default output device");
+                        ui.end_row();
+                        ui.label("Timeline");
+                        ui.vertical(|ui| {
+                            ui.checkbox(&mut p.snapping, "Snapping");
+                            ui.checkbox(&mut p.ripple, "Ripple trims and deletes");
+                            ui.checkbox(&mut p.linked_selection, "Linked selection");
+                        });
+                        ui.end_row();
+                    });
+                    ui.label(
+                        RichText::new(format!("Settings folder: {}", self.config_dir.display()))
+                            .small()
+                            .color(theme::MUTED),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Save").clicked() {
+                            let recent = std::mem::take(&mut self.prefs.recent);
+                            self.prefs = Prefs { recent, ..(*p).clone() };
+                            self.source.audio_enabled = self.prefs.audio;
+                            self.save_prefs();
+                            keep = false;
+                        }
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                });
+                Dialog::Preferences(p)
+            }
+            Dialog::Keymap(mut text, mut error) => {
+                egui::Modal::new(Id::unique("keymap")).show(ctx, |ui| {
+                    ui.set_width(620.0);
+                    ui.heading("Keyboard shortcuts");
+                    ui.label(
+                        RichText::new("One line per action: action = keys. Separate several bindings with commas.")
+                            .small(),
+                    );
+                    egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
+                        ui.add(egui::TextEdit::multiline(&mut text).code_editor().desired_width(f32::INFINITY));
+                    });
+                    if let Some(e) = &error {
+                        ui.colored_label(theme::WARN, e);
+                    }
+                    ui.collapsing("What each action does", |ui| {
+                        egui::ScrollArea::vertical().max_height(160.0).show(ui, |ui| {
+                            for a in Action::ALL {
+                                ui.label(format!("{} — {} ({})", a.name(), a.label(), self.keymap.keys_of(*a)));
+                            }
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Apply").clicked() {
+                            match Keymap::parse(&text) {
+                                Ok(k) => {
+                                    self.keymap = k;
+                                    self.keymap_text = text.clone();
+                                    let _ = crate::prefs::write_atomic(
+                                        &self.config_dir.join("keymap.txt"),
+                                        text.as_bytes(),
+                                    );
+                                    keep = false;
+                                }
+                                Err(e) => error = Some(e),
+                            }
+                        }
+                        if ui.button("Restore defaults").clicked() {
+                            text = crate::keymap::DEFAULT_KEYMAP.to_string();
+                            error = None;
+                        }
+                        if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                });
+                Dialog::Keymap(text, error)
+            }
+            Dialog::Recover => {
+                egui::Modal::new(Id::unique("recover")).show(ctx, |ui| {
+                    ui.heading("Recover unsaved work?");
+                    ui.label("Splice did not close cleanly. These autosaves have changes that were not saved:");
+                    ui.label("\"Decide later\" keeps them: they are offered at the next start and from File > Recover unsaved work….");
+                    let mut chosen = None;
+                    for (i, r) in self.recoveries.iter().enumerate() {
+                        let name = if r.info.name.is_empty() { "Untitled".to_string() } else { r.info.name.clone() };
+                        let from = r.info.project.as_ref().map(|p| format!(" ({})", p.display())).unwrap_or_default();
+                        let from = if r.older_than_saved {
+                            format!("{from}: older than the project saved after it")
+                        } else {
+                            from
+                        };
+                        if ui.button(format!("Recover {name}{from}")).clicked() {
+                            chosen = Some(i);
+                        }
+                    }
+                    if let Some(i) = chosen {
+                        if self.doc.dirty() {
+                            self.dialog = Some(Dialog::Unsaved(Then::Recover(i)));
+                        } else {
+                            self.pending.push(Command::Recover(i));
+                        }
+                        keep = false;
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Discard them").clicked() {
+                            self.pending.push(Command::DiscardRecoveries);
+                            keep = false;
+                        }
+                        if ui.button("Decide later").clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+                Dialog::Recover
+            }
+            Dialog::About => {
+                egui::Modal::new(Id::unique("about")).show(ctx, |ui| {
+                    ui.heading("Splice");
+                    ui.label("The native editor (preview).");
+                    if let Some(g) = &self.gpu {
+                        ui.label(format!("GPU: {} ({})", g.gpu.summary.name, g.gpu.summary.backend));
+                    }
+                    ui.label(format!("Program renderer: {}", self.program.renderer.name()));
+                    if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        keep = false;
+                    }
+                });
+                Dialog::About
+            }
+        };
+        if keep && self.dialog.is_none() {
+            self.dialog = Some(dialog);
+        }
+    }
+}

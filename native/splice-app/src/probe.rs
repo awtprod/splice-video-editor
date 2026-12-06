@@ -1,0 +1,362 @@
+//! Media probing off the interface thread: what a file is (picture, sound, still), how long, its
+//! frame rate, size, codec and colour tag, a thumbnail, and a waveform for sound files. Two
+//! worker threads take jobs from a queue; results come back through a channel the interface
+//! drains every frame.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+
+use splice_media::{AudioDecoder, Family, HwPreference, Matrix, Range, VideoDecoder, VideoFrame, VideoOptions};
+use splice_model::{MediaId, Time};
+
+use crate::document::MatrixTag;
+
+/// A small RGBA picture.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Thumb {
+    pub width: u32,
+    pub height: u32,
+    /// sRGB-encoded RGBA, row-major.
+    pub rgba: Vec<u8>,
+}
+
+/// What a probe found.
+#[derive(Clone, Debug)]
+pub struct ProbeInfo {
+    pub path: PathBuf,
+    /// The file name without its folder.
+    pub name: String,
+    /// Has a picture (else it is a sound file).
+    pub video: bool,
+    /// A single picture (a still image).
+    pub still: bool,
+    /// Length (zero for stills: any length can be cut from them).
+    pub duration: Time,
+    /// Frames per second as `(num, den)`.
+    pub frame_rate: Option<(i64, i64)>,
+    pub width: u32,
+    pub height: u32,
+    pub codec: String,
+    pub audio_channels: u32,
+    pub audio_rate: u32,
+    pub timecode: Option<String>,
+    pub matrix: MatrixTag,
+    pub thumb: Option<Thumb>,
+    /// Peak level per 1/100 s (sound files), 0-1.
+    pub peaks: Option<Arc<Vec<f32>>>,
+}
+
+impl ProbeInfo {
+    /// Frames per second as a float (for display and the model's `fps` field).
+    pub fn fps(&self) -> Option<f64> {
+        self.frame_rate.map(|(n, d)| n as f64 / d as f64)
+    }
+}
+
+/// A finished probe.
+#[derive(Debug)]
+pub struct ProbeResult {
+    /// The media item the probe was for (`None`: a new import).
+    pub media: Option<MediaId>,
+    pub path: PathBuf,
+    /// The document generation the probe was queued for (see [`Prober::cancel_all`]).
+    pub generation: u64,
+    pub result: Result<ProbeInfo, String>,
+}
+
+struct Job {
+    media: Option<MediaId>,
+    path: PathBuf,
+    generation: u64,
+}
+
+/// The probe workers. Every job carries the generation of the document it was queued for;
+/// [`Prober::cancel_all`] starts a new generation, so queued jobs of the old one are skipped and
+/// results of the old one are dropped.
+pub struct Prober {
+    jobs: Sender<Job>,
+    results: Receiver<ProbeResult>,
+    pending: Arc<AtomicUsize>,
+    generation: Arc<AtomicU64>,
+}
+
+/// Peaks per second of sound.
+pub const PEAKS_PER_SECOND: u32 = 100;
+
+impl Prober {
+    /// Starts `workers` probe threads.
+    pub fn new(workers: usize) -> Prober {
+        let (jobs, job_rx) = channel::<Job>();
+        let (result_tx, results) = channel::<ProbeResult>();
+        let job_rx = Arc::new(Mutex::new(job_rx));
+        let pending = Arc::new(AtomicUsize::new(0));
+        let generation = Arc::new(AtomicU64::new(0));
+        for i in 0..workers.max(1) {
+            let rx = job_rx.clone();
+            let tx = result_tx.clone();
+            let (pending, current) = (pending.clone(), generation.clone());
+            let _ = std::thread::Builder::new().name(format!("splice-probe-{i}")).spawn(move || {
+                loop {
+                    let job = match rx.lock() {
+                        Ok(r) => r.recv(),
+                        Err(_) => return,
+                    };
+                    let Ok(job) = job else { return };
+                    if job.generation != current.load(Ordering::Acquire) {
+                        // Queued for a document that has since been closed.
+                        pending.fetch_sub(1, Ordering::AcqRel);
+                        continue;
+                    }
+                    let result = std::panic::catch_unwind(|| probe(&job.path))
+                        .unwrap_or_else(|_| Err("the probe failed unexpectedly".into()));
+                    let r = ProbeResult { media: job.media, path: job.path, generation: job.generation, result };
+                    if tx.send(r).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        Prober { jobs, results, pending, generation }
+    }
+
+    /// Queues a file for the current document.
+    pub fn probe(&mut self, path: PathBuf, media: Option<MediaId>) {
+        let generation = self.generation.load(Ordering::Acquire);
+        self.pending.fetch_add(1, Ordering::AcqRel);
+        if self.jobs.send(Job { media, path, generation }).is_err() {
+            self.pending.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Jobs queued and not yet taken in.
+    pub fn pending(&self) -> usize {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    /// The document changed: skip every queued job and drop every result still to come.
+    pub fn cancel_all(&mut self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Finished probes of the current document, without waiting (stale ones are dropped).
+    pub fn drain(&mut self) -> Vec<ProbeResult> {
+        let current = self.generation.load(Ordering::Acquire);
+        let out: Vec<ProbeResult> = self.results.try_iter().collect();
+        self.pending.fetch_sub(out.len(), Ordering::AcqRel);
+        out.into_iter().filter(|r| r.generation == current).collect()
+    }
+}
+
+/// File types offered by import (others are tried too when chosen directly).
+pub const MEDIA_EXTENSIONS: &[&str] = &[
+    "mov", "mp4", "m4v", "mxf", "mkv", "avi", "mts", "m2ts", "ts", "webm", "mpg", "mpeg", "wav", "aif", "aiff", "mp3",
+    "m4a", "aac", "flac", "ogg", "opus", "png", "jpg", "jpeg", "tif", "tiff", "bmp", "dpx", "exr",
+];
+
+/// Whether a file name looks like media.
+pub fn is_media_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| MEDIA_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// Media files in a folder and its subfolders (to a depth of 8), sorted.
+pub fn media_in_folder(dir: &Path) -> Vec<PathBuf> {
+    fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for p in entries {
+            if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
+                continue;
+            }
+            if p.is_dir() {
+                if depth < 8 {
+                    walk(&p, depth + 1, out);
+                }
+            } else if is_media_file(&p) {
+                out.push(p);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, 0, &mut out);
+    out
+}
+
+/// Probes one file (blocking).
+pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
+    splice_media::init();
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let options = VideoOptions { hw: HwPreference::Software, threads: Some(2), ..Default::default() };
+    match VideoDecoder::open(path, &options) {
+        Ok(mut dec) => {
+            let info = dec.info().clone();
+            let still = info.frame_count <= 1;
+            let frame_rate = info.frame_rate.map(|r| (r.num, r.den));
+            let duration = match frame_rate {
+                _ if still => Time::ZERO,
+                Some((n, d)) if n > 0 => {
+                    Time::from_ratio_round(info.frame_count as i128 * d as i128, n as i128).unwrap_or(Time::ZERO)
+                }
+                _ => Time::ZERO,
+            };
+            let pick = if still { 0 } else { (info.frame_count as u64 / 10).min(240) };
+            let frame = dec.seek_frame(pick).or_else(|_| dec.seek_frame(0)).ok();
+            let matrix = frame.as_ref().map_or(MatrixTag::Untagged, matrix_tag);
+            let thumb = frame.as_ref().and_then(|f| thumbnail(f, 160));
+            drop(dec);
+            let (audio_channels, audio_rate) = if still {
+                (0, 0)
+            } else {
+                AudioDecoder::open(path, Some(info.start))
+                    .map(|a| (u32::from(a.info().channels), a.info().rate))
+                    .unwrap_or((0, 0))
+            };
+            Ok(ProbeInfo {
+                path: path.to_path_buf(),
+                name,
+                video: true,
+                still,
+                duration,
+                frame_rate,
+                width: info.width,
+                height: info.height,
+                codec: info.codec.clone(),
+                audio_channels,
+                audio_rate,
+                timecode: info.timecode.as_ref().map(|t| t.text.clone()),
+                matrix,
+                thumb,
+                peaks: None,
+            })
+        }
+        Err(video_error) => {
+            let mut a = AudioDecoder::open(path, None)
+                .map_err(|e| format!("{name}: not a picture or sound file this build can read ({video_error}; {e})"))?;
+            let (channels, rate) = (a.info().channels, a.info().rate);
+            let per_peak = (rate / PEAKS_PER_SECOND).max(1) as i64;
+            let mut peaks: Vec<f32> = Vec::new();
+            let mut end = 0i64;
+            let mut errors = 0;
+            loop {
+                match a.next_block() {
+                    Ok(Some(b)) => {
+                        errors = 0;
+                        let ch = b.channels.max(1) as usize;
+                        for (i, frame) in b.samples.chunks_exact(ch).enumerate() {
+                            let at = b.first_sample + i as i64;
+                            if at < 0 {
+                                continue;
+                            }
+                            let slot = (at / per_peak) as usize;
+                            if slot >= peaks.len() {
+                                peaks.resize(slot + 1, 0.0);
+                            }
+                            let v = frame.iter().fold(0f32, |m, s| m.max(s.abs()));
+                            if v > peaks[slot] {
+                                peaks[slot] = v.min(1.0);
+                            }
+                        }
+                        end = end.max(b.first_sample + b.frames() as i64);
+                    }
+                    Ok(None) => break,
+                    Err(e) if !e.is_fatal() && errors < 64 => errors += 1,
+                    Err(e) => return Err(format!("{name}: {e}")),
+                }
+            }
+            let duration = Time::from_samples(end.max(0), rate);
+            Ok(ProbeInfo {
+                path: path.to_path_buf(),
+                name,
+                video: false,
+                still: false,
+                duration,
+                frame_rate: None,
+                width: 0,
+                height: 0,
+                codec: a.info().codec.clone(),
+                audio_channels: u32::from(channels),
+                audio_rate: rate,
+                timecode: None,
+                matrix: MatrixTag::Tagged,
+                thumb: None,
+                peaks: Some(Arc::new(peaks)),
+            })
+        }
+    }
+}
+
+/// Which matrix tag a frame's stream had (for the reference colour rule).
+pub fn matrix_tag(f: &VideoFrame) -> MatrixTag {
+    if f.layout.family != Family::Yuv || f.color.overridden.matrix {
+        return MatrixTag::Tagged;
+    }
+    if f.color.guessed.matrix {
+        return MatrixTag::Untagged;
+    }
+    match f.color.matrix {
+        Matrix::Smpte240m | Matrix::Fcc => MatrixTag::Legacy,
+        _ => MatrixTag::Tagged,
+    }
+}
+
+/// A thumbnail `width` pixels wide, converted on the CPU (point-sampled; BT.601/709 by the
+/// frame's matrix, sRGB-ish display encoding). Hardware frames are downloaded first.
+pub fn thumbnail(f: &VideoFrame, width: u32) -> Option<Thumb> {
+    let f = f.to_cpu().ok()?;
+    if f.width == 0 || f.height == 0 {
+        return None;
+    }
+    let par = f.sample_aspect_ratio.map(|r| r.to_f64()).filter(|r| r.is_finite() && *r > 0.0).unwrap_or(1.0);
+    let aspect = f.width as f64 * par / f.height as f64;
+    let w = width.max(8);
+    let h = ((w as f64 / aspect).round() as u32).clamp(4, w * 4);
+    let depth = f.layout.bit_depth.max(1) as u32;
+    let max = ((1u32 << depth) - 1) as f32;
+    let full = f.color.range == Range::Full;
+    let (kr, kb) = match f.color.matrix {
+        Matrix::Bt601 => (0.299f32, 0.114f32),
+        Matrix::Bt2020Ncl | Matrix::Bt2020Cl => (0.2627, 0.0593),
+        _ => (0.2126, 0.0722),
+    };
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    let scale = 1u32 << depth.saturating_sub(8);
+    for y in 0..h {
+        let sy = ((y as f64 + 0.5) * f.height as f64 / h as f64) as u32;
+        for x in 0..w {
+            let sx = ((x as f64 + 0.5) * f.width as f64 / w as f64) as u32;
+            let (r, g, b) = match f.layout.family {
+                Family::Yuv => {
+                    let (yv, cb, cr) =
+                        (f.sample(0, sx, sy) as f32, f.sample(1, sx, sy) as f32, f.sample(2, sx, sy) as f32);
+                    let (yn, cbn, crn) = if full {
+                        (yv / max, cb / max - 0.5, cr / max - 0.5)
+                    } else {
+                        let s = scale as f32;
+                        ((yv - 16.0 * s) / (219.0 * s), (cb - 128.0 * s) / (224.0 * s), (cr - 128.0 * s) / (224.0 * s))
+                    };
+                    let kg = 1.0 - kr - kb;
+                    let r = yn + 2.0 * (1.0 - kr) * crn;
+                    let b = yn + 2.0 * (1.0 - kb) * cbn;
+                    let g = (yn - kr * r - kb * b) / kg;
+                    (r, g, b)
+                }
+                Family::Rgb => (
+                    f.sample(0, sx, sy) as f32 / max,
+                    f.sample(1, sx, sy) as f32 / max,
+                    f.sample(2, sx, sy) as f32 / max,
+                ),
+                Family::Gray => {
+                    let v = f.sample(0, sx, sy) as f32 / max;
+                    (v, v, v)
+                }
+            };
+            let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            rgba.extend_from_slice(&[q(r), q(g), q(b), 255]);
+        }
+    }
+    Some(Thumb { width: w, height: h, rgba })
+}

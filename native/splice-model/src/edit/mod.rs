@@ -13,6 +13,7 @@
 pub mod checks;
 pub mod curves;
 pub mod ops;
+pub mod project_ops;
 pub mod session;
 
 use std::sync::Arc;

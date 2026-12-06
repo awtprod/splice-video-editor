@@ -1,0 +1,42 @@
+[package]
+name = "splice-app"
+description = "The Splice editor: docked bins, source and program monitors, timeline and inspector (egui on wgpu)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# No licence field: Splice's licence has not been chosen yet.
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "splice-app"
+path = "src/main.rs"
+
+[dependencies]
+splice-model = { path = "../splice-model" }
+splice-media.workspace = true
+splice-render.workspace = true
+splice-player = { path = "../splice-player" }
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+env_logger.workspace = true
+pollster.workspace = true
+bytemuck.workspace = true
+png.workspace = true
+# The interface toolkit chosen by the spike (docs/native/ui-toolkit-spike.md), pinned exactly:
+# egui releases break their API every few months.
+eframe = { version = "=0.37.0", default-features = false, features = ["wgpu", "wayland", "x11", "accesskit", "default_fonts"] }
+egui = "=0.37.0"
+egui-wgpu = "=0.37.0"
+egui_dock = { version = "=0.22.0", features = ["serde"] }
+# egui_dock's state holds NaN rectangles, which JSON cannot read back; RON keeps them.
+ron = "0.12"
+
+[dev-dependencies]
+egui_kittest = { version = "=0.37.0", features = ["wgpu"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+splice-testmedia.workspace = true
+
+[lints]
+workspace = true

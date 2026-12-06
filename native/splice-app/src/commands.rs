@@ -1,0 +1,889 @@
+//! The command layer: every change the interface makes (keys, mouse, menus, panels) is a
+//! [`Command`], run by [`SpliceApp::run`]. Edits go through `splice-model`'s session, so each is
+//! validated and is one undo step; a refused edit leaves the project unchanged and says why in
+//! the status bar. Tests and the edit fuzzer drive the application through this same layer.
+
+use std::path::{Path, PathBuf};
+
+use splice_model::edit::ops::{self, Ctx, Move, Outcome, PlaceMode, Placement, TrackPatch};
+use splice_model::edit::project_ops::{self as po, ClipLook, MediaPatch, MixPatch};
+use splice_model::edit::{Edge, Ids};
+use splice_model::schema::{ClipKind, MediaKind, SourceMarks, TrackKind, TrackRef};
+use splice_model::{ClipId, FrameRate, MediaId, Time, ValidProject};
+
+use crate::app::{Focus, SpliceApp, Tool};
+use crate::document::Document;
+use crate::keymap::Action;
+
+/// How a click changes the clip selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectMode {
+    /// Only these.
+    Replace,
+    /// These as well.
+    Add,
+    /// Flip each.
+    Toggle,
+    /// Keep the selection if these are in it (pressing on a selected clip to drag it).
+    Keep,
+}
+
+/// Where the source's sound goes on insert and overwrite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SoundTarget {
+    /// The audio track with the picture's number (V2 → A2).
+    WithPicture,
+    /// This audio track.
+    Track(u16),
+    /// No separate sound clip.
+    None,
+}
+
+/// Everything the interface can ask for.
+#[derive(Clone, Debug)]
+pub enum Command {
+    /// A keyboard action (also used by menus and buttons).
+    Action(Action),
+    NewProject {
+        name: String,
+        width: u32,
+        height: u32,
+        rate: FrameRate,
+    },
+    Open(PathBuf),
+    Save,
+    SaveAs(PathBuf),
+    /// Open the autosave at this index of the recovery list.
+    Recover(usize),
+    DiscardRecoveries,
+    Import(Vec<PathBuf>),
+    ImportFolder(PathBuf),
+    AddBin(String),
+    RemoveBin(String),
+    FileMedia(Vec<MediaId>, Option<String>),
+    RenameMedia(MediaId, String),
+    Relink(MediaId, PathBuf),
+    /// Relink every offline item to a file of the same name in a folder (searched recursively).
+    RelinkFolder(PathBuf),
+    RemoveMedia(Vec<MediaId>),
+    OpenSource(MediaId),
+    SourceSeek(Time),
+    SourceMark(Edge, Option<Time>),
+    SetTargets {
+        picture: Option<u16>,
+        sound: SoundTarget,
+    },
+    Place(PlaceMode),
+    /// The source monitor's picture dropped on a timeline track at a time (overwrite; `insert`
+    /// with Ctrl).
+    PlaceAt {
+        lane: TrackRef,
+        at: Time,
+        insert: bool,
+    },
+    Seek(Time),
+    Select(Vec<ClipId>, SelectMode),
+    MoveClips(Vec<Move>),
+    Trim {
+        id: ClipId,
+        edge: Edge,
+        at: Time,
+        ripple: bool,
+        linked: bool,
+    },
+    Roll {
+        left: ClipId,
+        right: ClipId,
+        at: Time,
+    },
+    Slip {
+        id: ClipId,
+        delta: Time,
+    },
+    Slide {
+        id: ClipId,
+        delta: Time,
+    },
+    Razor {
+        id: ClipId,
+        at: Time,
+        linked: bool,
+    },
+    Delete {
+        ids: Vec<ClipId>,
+        ripple: bool,
+    },
+    TrackLock(TrackRef, bool),
+    TrackSync(TrackRef, bool),
+    TrackHide(TrackRef, bool),
+    TrackMute(u16, bool),
+    TrackSolo(u16, bool),
+    AddTrack(TrackKind),
+    RemoveTrack(TrackKind),
+    SetLook(ClipId, ClipLook),
+    SetSpeed(ClipId, f64),
+    SetEnabled(ClipId, bool),
+    MatchFrameOf(ClipId),
+}
+
+impl SpliceApp {
+    /// Runs the commands queued by this frame's panels.
+    pub fn run_pending(&mut self) {
+        let pending = std::mem::take(&mut self.pending);
+        for c in pending {
+            let label = format!("{c:?}");
+            if let Err(e) = self.run(c) {
+                log::info!("refused {}: {e}", label.chars().take(80).collect::<String>());
+                self.notify_error(e);
+            }
+        }
+    }
+
+    /// Runs an edit through the session: one undo step when it changes the project.
+    pub fn edit(&mut self, f: impl FnOnce(&ValidProject, Ctx, &mut Ids) -> Outcome) -> Result<bool, String> {
+        self.doc.editor.linked_selection = self.prefs.linked_selection;
+        let changed = self.doc.editor.apply(f).map_err(|e| e.message)?;
+        if changed {
+            self.after_change();
+        }
+        Ok(changed)
+    }
+
+    /// Drops selected clips that no longer exist.
+    pub fn after_change(&mut self) {
+        let p = self.doc.project().clone();
+        self.selection.retain(|id| p.clip(id).is_some());
+        if self.doc.editor.selected.as_deref().is_some_and(|id| !self.selection.contains(id)) {
+            self.doc.editor.selected = self.selection.iter().next().cloned();
+        }
+    }
+
+    fn selected_ids(&self) -> Vec<ClipId> {
+        self.selection.iter().cloned().collect()
+    }
+
+    fn primary(&self) -> Option<ClipId> {
+        self.doc
+            .editor
+            .selected
+            .clone()
+            .filter(|id| self.selection.contains(id))
+            .or_else(|| self.selection.iter().next().cloned())
+    }
+
+    /// Runs one command.
+    pub fn run(&mut self, cmd: Command) -> Result<(), String> {
+        let frame = self.doc.project().frame_rate.frame();
+        match cmd {
+            Command::Action(a) => return self.action(a),
+            Command::NewProject { name, width, height, rate } => {
+                self.replace_document(Document::new(&name, width, height, rate));
+            }
+            Command::Open(path) => {
+                let d = Document::open(&path)?;
+                let reference = d.origin == crate::document::Origin::Reference;
+                if !reference {
+                    self.prefs.add_recent(&path);
+                    self.save_prefs();
+                }
+                let notes = d.notes.clone();
+                self.replace_document(d);
+                self.notify(if reference {
+                    format!(
+                        "Opened {} from the reference application; Save As writes it in the native format.",
+                        path.display()
+                    )
+                } else {
+                    format!("Opened {}", path.display())
+                });
+                if !notes.is_empty() {
+                    self.notify(notes.join(" "));
+                }
+            }
+            Command::Save => {
+                // A new or migrated project has no native file yet: ask where (never the
+                // reference project it came from).
+                if self.doc.path.is_none() {
+                    self.open_save_dialog();
+                    return Ok(());
+                }
+                self.start_save(None, None)?;
+            }
+            Command::SaveAs(path) => self.start_save(Some(path), None)?,
+            Command::Recover(i) => {
+                let entry = self.recoveries.get(i).cloned().ok_or("That autosave is gone.")?;
+                let d = Document::recover(&entry)?;
+                self.replace_document(d);
+                self.recoveries.clear();
+                self.notify("Recovered the autosaved project. Save it to keep it.");
+            }
+            Command::DiscardRecoveries => {
+                for r in std::mem::take(&mut self.recoveries) {
+                    crate::document::remove_recovery(&r);
+                }
+            }
+            Command::Import(paths) => self.import(paths),
+            Command::ImportFolder(dir) => {
+                self.notify(format!("Looking for media in {}…", dir.display()));
+                self.list_folder(dir, crate::background::Listing::Import);
+            }
+            Command::AddBin(name) => {
+                let full = match &self.bins.current {
+                    Some(parent) if !name.contains('/') => format!("{parent}/{name}"),
+                    _ => name,
+                };
+                self.edit(|p, c, _| po::add_bin(p, &full, c))?;
+            }
+            Command::RemoveBin(name) => {
+                self.edit(|p, c, _| po::remove_bin(p, &name, c))?;
+                if self.bins.current.as_deref().is_some_and(|b| b == name || b.starts_with(&format!("{name}/"))) {
+                    self.bins.current = None;
+                }
+            }
+            Command::FileMedia(ids, bin) => {
+                let patch = MediaPatch { bin: Some(bin), ..Default::default() };
+                self.edit(|p, c, _| po::update_media(p, &ids, &patch, c))?;
+            }
+            Command::RenameMedia(id, name) => {
+                let patch = MediaPatch { name: Some(name), ..Default::default() };
+                self.edit(|p, c, _| po::update_media(p, std::slice::from_ref(&id), &patch, c))?;
+            }
+            Command::Relink(id, path) => {
+                if !path.is_file() {
+                    return Err(format!("{} is not a file.", path.display()));
+                }
+                let src = path.to_string_lossy().into_owned();
+                let patch = MediaPatch { src: Some(src), ..Default::default() };
+                self.edit(|p, c, _| po::update_media(p, std::slice::from_ref(&id), &patch, c))?;
+                self.forget_media(&path);
+                self.prober.probe(path, Some(id));
+            }
+            Command::RelinkFolder(dir) => {
+                self.notify(format!("Looking for offline media in {}…", dir.display()));
+                self.list_folder(dir, crate::background::Listing::Relink);
+            }
+            Command::RemoveMedia(ids) => {
+                self.edit(|p, c, _| po::remove_media(p, &ids, c))?;
+                if self.source.media.as_ref().is_some_and(|m| ids.contains(m)) {
+                    self.source.close();
+                }
+            }
+            Command::OpenSource(id) => {
+                self.open_source(&id, None)?;
+                self.focus = Focus::Source;
+            }
+            Command::SourceSeek(t) => self.source.seek(t),
+            Command::SourceMark(edge, at) => self.set_source_mark(edge, at)?,
+            Command::PlaceAt { lane, at, insert } => self.place_at(lane, at, insert)?,
+            Command::SetTargets { picture, sound } => {
+                self.source.picture_target = picture;
+                self.source.sound_target = sound;
+            }
+            Command::Place(mode) => self.place(mode)?,
+            Command::Seek(t) => self.seek(t),
+            Command::Select(ids, mode) => self.select(ids, mode),
+            Command::MoveClips(moves) => {
+                self.edit(|p, c, _| ops::move_clips(p, &moves, c))?;
+            }
+            Command::Trim { id, edge, at, ripple, linked } => {
+                self.edit(|p, c, _| {
+                    ops::trim_edge(p, &id, edge, at, ripple, if linked { c } else { c.without_links() })
+                })?;
+            }
+            Command::Roll { left, right, at } => {
+                self.edit(|p, c, _| ops::roll_edit(p, &left, &right, at, c))?;
+            }
+            Command::Slip { id, delta } => {
+                self.edit(|p, c, _| ops::slip_clip(p, &id, delta, c))?;
+            }
+            Command::Slide { id, delta } => {
+                self.edit(|p, c, _| ops::slide_clip(p, &id, delta, c))?;
+            }
+            Command::Razor { id, at, linked } => {
+                let (time, selected) = (self.doc.editor.time, self.doc.editor.selected.clone());
+                self.doc.editor.time = at;
+                self.doc.editor.selected = Some(id);
+                let r = self.edit(|p, c, ids| ops::split(p, if linked { c } else { c.without_links() }, ids));
+                self.doc.editor.time = time;
+                self.doc.editor.selected = selected;
+                r?;
+            }
+            Command::Delete { ids, ripple } => {
+                if ids.is_empty() {
+                    return Err("Select clips to delete.".into());
+                }
+                self.edit(|p, c, i| ops::delete_clips(p, &ids, ripple, c, i))?;
+            }
+            Command::TrackLock(t, on) => self.track_state(t, TrackPatch { locked: Some(on), ..Default::default() })?,
+            Command::TrackSync(t, on) => {
+                self.track_state(t, TrackPatch { sync_locked: Some(on), ..Default::default() })?
+            }
+            Command::TrackHide(t, on) => self.track_state(t, TrackPatch { hidden: Some(on), ..Default::default() })?,
+            Command::TrackMute(n, on) => {
+                self.edit(|p, c, _| po::set_track_mix(p, n, MixPatch { mute: Some(on), solo: None }, c))?;
+            }
+            Command::TrackSolo(n, on) => {
+                self.edit(|p, c, _| po::set_track_mix(p, n, MixPatch { mute: None, solo: Some(on) }, c))?;
+            }
+            Command::AddTrack(kind) => {
+                let n = po::track_count(self.doc.project(), kind) + 1;
+                self.edit(|p, c, _| po::set_track_count(p, kind, n, c))?;
+            }
+            Command::RemoveTrack(kind) => {
+                let n = po::track_count(self.doc.project(), kind).saturating_sub(1);
+                self.edit(|p, c, _| po::set_track_count(p, kind, n, c))?;
+            }
+            Command::SetLook(id, look) => {
+                self.edit(|p, c, _| po::set_clip_look(p, &id, &look, c))?;
+            }
+            Command::SetSpeed(id, speed) => {
+                self.edit(|p, c, _| ops::set_clip_speed(p, &id, speed, c))?;
+            }
+            Command::SetEnabled(id, on) => {
+                let enabled = self.doc.project().clip(&id).is_some_and(|c| c.is_enabled());
+                if enabled != on {
+                    self.edit(|p, c, _| ops::toggle_enabled(p, std::slice::from_ref(&id), Some(&id), c))?;
+                }
+            }
+            Command::MatchFrameOf(id) => self.match_frame(Some(id))?,
+        }
+        let _ = frame;
+        Ok(())
+    }
+
+    fn track_state(&mut self, t: TrackRef, patch: TrackPatch) -> Result<(), String> {
+        let kind = if t.is_audio() { ClipKind::Audio } else { ClipKind::Video };
+        self.edit(|p, c, _| ops::set_track_state(p, t, &kind, patch, c))?;
+        Ok(())
+    }
+
+    /// Changes the clip selection.
+    pub fn select(&mut self, ids: Vec<ClipId>, mode: SelectMode) {
+        match mode {
+            SelectMode::Replace => {
+                self.selection.clear();
+                self.selection.extend(ids.iter().cloned());
+            }
+            SelectMode::Add => self.selection.extend(ids.iter().cloned()),
+            SelectMode::Toggle => {
+                for id in &ids {
+                    if !self.selection.remove(id) {
+                        self.selection.insert(id.clone());
+                    }
+                }
+            }
+            SelectMode::Keep => {
+                if !ids.iter().all(|i| self.selection.contains(i)) {
+                    self.selection.clear();
+                    self.selection.extend(ids.iter().cloned());
+                }
+            }
+        }
+        if self.prefs.linked_selection && mode != SelectMode::Toggle {
+            let p = self.doc.project().clone();
+            let groups: Vec<_> = ids.iter().filter_map(|i| p.clip(i)).filter_map(|c| c.link_group.clone()).collect();
+            for g in groups {
+                self.selection.extend(p.clips.in_group(&g).map(|c| c.id.clone()));
+            }
+        }
+        self.doc.editor.selected = ids
+            .first()
+            .filter(|i| self.selection.contains(*i))
+            .cloned()
+            .or_else(|| self.selection.iter().next().cloned());
+        self.inspector.clip = None;
+    }
+
+    /// Moves the playhead (stops playback).
+    pub fn seek(&mut self, t: Time) {
+        self.stop_program();
+        let p = self.doc.project();
+        let end = p.timeline_end().max(Time::ZERO);
+        self.doc.editor.time = p.frame_rate.snap(t.clamp_to(Time::ZERO, end.max(t.min(end + Time::from_secs(3600)))));
+        self.timeline.reveal(self.doc.editor.time);
+    }
+
+    fn step(&mut self, frames: i64) {
+        match self.focus {
+            Focus::Source if self.source.media.is_some() => self.source.step(frames),
+            _ => {
+                let p = self.doc.project();
+                let t = self.doc.editor.time + p.frame_rate.frames(frames);
+                self.seek(t.max(Time::ZERO));
+            }
+        }
+    }
+
+    fn shuttle(&mut self, dir: i32) {
+        match self.focus {
+            Focus::Source if self.source.media.is_some() => self.source.shuttle(dir),
+            _ => {
+                let rate = self.transport.rate;
+                let next = match dir {
+                    0 => 0.0,
+                    d if (d > 0) == (rate > 0.0) && rate != 0.0 => (rate * 2.0).clamp(-4.0, 4.0),
+                    d => d as f64,
+                };
+                self.play_program(next);
+            }
+        }
+    }
+
+    fn toggle_play(&mut self) {
+        match self.focus {
+            Focus::Source if self.source.media.is_some() => {
+                let r = if self.source.rate == 0.0 { 1.0 } else { 0.0 };
+                self.source.set_rate(r);
+            }
+            _ => {
+                let r = if self.transport.rate == 0.0 { 1.0 } else { 0.0 };
+                self.play_program(r);
+            }
+        }
+    }
+
+    /// Runs a keyboard action.
+    pub fn action(&mut self, a: Action) -> Result<(), String> {
+        let p = self.doc.project().clone();
+        let rate = p.frame_rate;
+        let source_focus = self.focus == Focus::Source && self.source.media.is_some();
+        match a {
+            Action::PlayPause => self.toggle_play(),
+            Action::ShuttleReverse => self.shuttle(-1),
+            Action::ShuttleStop => self.shuttle(0),
+            Action::ShuttleForward => self.shuttle(1),
+            Action::StepBack => self.step(-1),
+            Action::StepForward => self.step(1),
+            Action::StepBack5 => self.step(-5),
+            Action::StepForward5 => self.step(5),
+            Action::PrevEdit | Action::NextEdit => {
+                let base = self.doc.base_dir().map(Path::to_path_buf);
+                self.timeline.refresh(&p, base.as_deref());
+                if let Some(t) = self.timeline.index.edit_from(self.doc.editor.time, a == Action::NextEdit) {
+                    self.seek(t);
+                }
+            }
+            Action::GoStart if source_focus => self.source.seek(Time::ZERO),
+            Action::GoEnd if source_focus => self.source.seek(self.source.duration),
+            Action::GoStart => self.seek(Time::ZERO),
+            Action::GoEnd => self.seek(p.timeline_end()),
+            Action::MarkIn | Action::MarkOut if source_focus => {
+                let edge = if a == Action::MarkIn { Edge::Start } else { Edge::End };
+                let at = if a == Action::MarkIn { self.source.position() } else { self.source.out_point() };
+                self.run(Command::SourceMark(edge, Some(at)))?;
+            }
+            Action::MarkIn | Action::MarkOut => {
+                let edge = if a == Action::MarkIn { Edge::Start } else { Edge::End };
+                let t = self.doc.editor.time;
+                self.edit(|p, c, _| ops::set_mark(p, edge, Some(t), c))?;
+            }
+            Action::GoIn | Action::GoOut if source_focus => {
+                let t = if a == Action::GoIn {
+                    self.source.mark_in
+                } else {
+                    self.source.mark_out.map(|o| o - self.source.frame())
+                };
+                if let Some(t) = t {
+                    self.source.seek(t);
+                }
+            }
+            Action::GoIn | Action::GoOut => {
+                if let Some(m) = &p.marks {
+                    let t = if a == Action::GoIn { m.mark_in } else { m.mark_out };
+                    if let Some(t) = t {
+                        self.seek(t);
+                    }
+                }
+            }
+            Action::MarkClip => {
+                self.edit(|p, c, _| ops::mark_clip(p, c))?;
+            }
+            Action::ClearMarks if source_focus => self.store_source_marks(None)?,
+            Action::ClearMarks => {
+                self.edit(|p, c, _| ops::clear_marks(p, c))?;
+            }
+            Action::Lift | Action::Extract => {
+                let extract = a == Action::Extract;
+                self.edit(|p, c, i| ops::lift_range(p, extract, c, i))?;
+            }
+            Action::Insert => self.place(PlaceMode::Insert)?,
+            Action::Overwrite => self.place(PlaceMode::Overwrite)?,
+            Action::Append => self.place(PlaceMode::Append)?,
+            Action::AddEdit => {
+                self.edit(ops::split)?;
+            }
+            Action::AddEditAll => {
+                self.edit(ops::add_edit_all)?;
+            }
+            Action::RippleTrimStart | Action::RippleTrimEnd => {
+                let t = self.doc.editor.time;
+                let id = self
+                    .primary()
+                    .or_else(|| splice_model::edit::clip_at(&p, &ClipKind::Video, t).map(|c| c.id.clone()))
+                    .ok_or("Select a clip to trim.")?;
+                let edge = if a == Action::RippleTrimStart { Edge::Start } else { Edge::End };
+                self.edit(|p, c, _| ops::trim_edge(p, &id, edge, t, true, c))?;
+                if edge == Edge::Start
+                    && let Some(c) = self.doc.project().clip(&id)
+                {
+                    let start = c.start;
+                    self.seek(start);
+                }
+            }
+            Action::Nudge1Back | Action::Nudge1Forward | Action::Nudge5Back | Action::Nudge5Forward => {
+                let n = match a {
+                    Action::Nudge1Back => -1,
+                    Action::Nudge1Forward => 1,
+                    Action::Nudge5Back => -5,
+                    _ => 5,
+                };
+                let ids = self.selected_ids();
+                self.edit(|p, c, _| ops::nudge(p, &ids, n, c))?;
+            }
+            Action::SlipBack | Action::SlipForward => {
+                let id = self.primary().ok_or("Select a clip to slip.")?;
+                let speed = p.clip(&id).map_or(1.0, |c| c.speed());
+                let sign = if a == Action::SlipForward { 1.0 } else { -1.0 };
+                let delta = Time::from_secs_f64(sign * speed / rate.as_f64()).unwrap_or(Time::ZERO);
+                self.edit(|p, c, _| ops::slip_clip(p, &id, delta, c))?;
+            }
+            Action::SlideBack | Action::SlideForward => {
+                let id = self.primary().ok_or("Select a clip to slide.")?;
+                let delta = if a == Action::SlideForward { rate.frame() } else { -rate.frame() };
+                self.edit(|p, c, _| ops::slide_clip(p, &id, delta, c))?;
+            }
+            Action::SelectForward | Action::SelectBackward => {
+                let forward = a == Action::SelectForward;
+                let anchor = self.primary().and_then(|id| p.clip(&id).cloned());
+                let (lane, t) = match &anchor {
+                    Some(c) => (Some(c.track), if forward { c.start } else { c.end() }),
+                    None => (None, self.doc.editor.time),
+                };
+                let ids: Vec<ClipId> = p
+                    .clips
+                    .iter()
+                    .filter(|c| lane.is_none_or(|l| c.track == l))
+                    .filter(|c| if forward { c.start >= t } else { c.end() <= t })
+                    .map(|c| c.id.clone())
+                    .collect();
+                self.select(ids, SelectMode::Replace);
+            }
+            Action::SelectAll => {
+                let ids = p.clips.iter().map(|c| c.id.clone()).collect();
+                self.select(ids, SelectMode::Replace);
+            }
+            Action::Deselect => self.select(Vec::new(), SelectMode::Replace),
+            Action::Delete | Action::RippleDelete => {
+                let ripple = a == Action::RippleDelete || self.prefs.ripple;
+                self.run(Command::Delete { ids: self.selected_ids(), ripple })?;
+            }
+            Action::ToggleEnabled => {
+                let ids = self.selected_ids();
+                if ids.is_empty() {
+                    return Err("Select clips to enable or disable.".into());
+                }
+                let lead = self.primary();
+                self.edit(|p, c, _| ops::toggle_enabled(p, &ids, lead.as_deref(), c))?;
+            }
+            Action::ToggleLink => {
+                let ids = self.selected_ids();
+                if ids.is_empty() {
+                    return Err("Select clips to link or unlink.".into());
+                }
+                self.edit(|p, c, i| ops::toggle_link(p, &ids, c, i).map(|r| r.map(|(p, _)| p)))?;
+            }
+            Action::ToggleLinkedSelection => {
+                self.prefs.linked_selection = !self.prefs.linked_selection;
+                self.notify(format!("Linked selection {}", if self.prefs.linked_selection { "on" } else { "off" }));
+            }
+            Action::ZoomIn | Action::ZoomOut => {
+                let x = self.timeline.x_of(self.doc.editor.time);
+                self.timeline.zoom_around(x, if a == Action::ZoomIn { 1.5 } else { 1.0 / 1.5 });
+            }
+            Action::ZoomFit => self.timeline.zoom_to_fit(p.timeline_end()),
+            Action::AddMarker => {
+                self.edit(ops::add_marker)?;
+            }
+            Action::AddClipMarker => {
+                self.edit(ops::add_clip_marker)?;
+            }
+            Action::PrevMarker | Action::NextMarker => {
+                let now = self.doc.editor.time;
+                let times = p.markers.iter().flatten().map(|m| m.time);
+                let t = if a == Action::NextMarker {
+                    times.filter(|t| *t > now).min()
+                } else {
+                    times.filter(|t| *t < now).max()
+                };
+                if let Some(t) = t {
+                    self.seek(t);
+                }
+            }
+            Action::DefaultTransition => {
+                let at = self.doc.editor.time;
+                let track = self
+                    .primary()
+                    .and_then(|id| p.clip(&id).map(|c| c.track))
+                    .filter(|t| !t.is_audio())
+                    .or_else(|| TrackRef::video(1))
+                    .ok_or("No video track.")?;
+                let length = Time::from_secs(1);
+                self.edit(|p, c, _| {
+                    ops::add_default_transition(p, false, length, track, at, c).map(|r| r.map(|(p, _)| p))
+                })?;
+            }
+            Action::ToggleSnap => self.prefs.snapping = !self.prefs.snapping,
+            Action::ToggleRipple => self.prefs.ripple = !self.prefs.ripple,
+            Action::ToolSelect => self.tool = Tool::Select,
+            Action::ToolRazor => self.tool = Tool::Razor,
+            Action::MatchFrame => self.match_frame(None)?,
+            Action::Undo => {
+                if self.doc.editor.try_undo().map_err(|e| e.message)? {
+                    self.after_change();
+                } else {
+                    return Err("Nothing to undo.".into());
+                }
+            }
+            Action::Redo => {
+                if self.doc.editor.try_redo().map_err(|e| e.message)? {
+                    self.after_change();
+                } else {
+                    return Err("Nothing to redo.".into());
+                }
+            }
+            Action::NewProject => self.ask_new_project(),
+            Action::OpenProject => self.open_open_dialog(),
+            Action::SaveProject => self.run(Command::Save)?,
+            Action::SaveProjectAs => self.open_save_dialog(),
+            Action::Import => self.open_import_dialog(),
+            Action::FocusSource => self.focus = Focus::Source,
+            Action::FocusProgram => self.focus = Focus::Program,
+        }
+        Ok(())
+    }
+
+    /// Insert, overwrite or append from the source monitor with its marks and track targets.
+    pub fn place(&mut self, mode: PlaceMode) -> Result<(), String> {
+        let id = self.source.media.clone().ok_or("Open a clip in the source monitor first.")?;
+        let p = self.doc.project().clone();
+        let item = p.media_by_id(&id).ok_or("Media is unavailable.")?;
+        let (track, audio_track) = match item.kind {
+            MediaKind::Audio => {
+                let a = match self.source.sound_target {
+                    SoundTarget::Track(n) => n,
+                    _ => 1,
+                };
+                (Some(-i64::from(a)), None)
+            }
+            _ => {
+                let picture = self.source.picture_target.map(i64::from);
+                let sound = match self.source.sound_target {
+                    SoundTarget::WithPicture => Some(-picture.unwrap_or(1).max(1)),
+                    SoundTarget::Track(n) => Some(-i64::from(n)),
+                    SoundTarget::None => None,
+                };
+                (picture, sound)
+            }
+        };
+        // The marks are the item's own (`sourceMarks`, written by the monitor): the model reads
+        // them, as the reference does.
+        let how = Placement { mode, track, audio_track, marks: None, at: None };
+        self.place_with(&id, mode, &how)
+    }
+
+    /// Runs a placement and selects what it made: the clips whose ids were not in the project
+    /// before (an overwrite can remove as many clips as it adds).
+    fn place_with(&mut self, id: &MediaId, mode: PlaceMode, how: &Placement) -> Result<(), String> {
+        let p = self.doc.project().clone();
+        let item = p.media_by_id(id).ok_or("Media is unavailable.")?.clone();
+        let before: std::collections::HashSet<ClipId> = p.clips.iter().map(|c| c.id.clone()).collect();
+        self.edit(|p, c, i| ops::place_source(p, id, how, c, i))?;
+        let after = self.doc.project().clone();
+        // Select what was placed and move the playhead to its end, ready for the next edit.
+        let new: Vec<ClipId> = after.clips.iter().filter(|c| !before.contains(&c.id)).map(|c| c.id.clone()).collect();
+        if let Some(end) = new.iter().filter_map(|i| after.clip(i)).map(|c| c.end()).max()
+            && mode != PlaceMode::Append
+        {
+            self.doc.editor.time = end;
+        }
+        self.select(new, SelectMode::Replace);
+        let verb = match mode {
+            PlaceMode::Insert => "Inserted",
+            PlaceMode::Overwrite => "Overwrote",
+            PlaceMode::Append => "Appended",
+        };
+        self.notify(format!("{verb} {}", item.name));
+        Ok(())
+    }
+
+    /// Opens a clip's source in the source monitor on the frame under the playhead, with In and
+    /// Out around the clip's source range (`F`).
+    pub fn match_frame(&mut self, id: Option<ClipId>) -> Result<(), String> {
+        let p = self.doc.project().clone();
+        let t = self.doc.editor.time;
+        let clip = match id.or_else(|| self.primary()) {
+            Some(id) => p.clip(&id).cloned(),
+            None => splice_model::edit::clip_at(&p, &ClipKind::Video, t).cloned(),
+        }
+        .ok_or("Select a clip or park the playhead on one.")?;
+        let media = clip.media_id.clone().ok_or("Titles have no source.")?;
+        let local = (t - clip.start).clamp_to(Time::ZERO, clip.duration);
+        let at = ops::source_at(&p, &clip, local);
+        self.open_source(&media, Some(at))?;
+        let marks = SourceMarks {
+            mark_in: Some(clip.source_in),
+            mark_out: Some(clip.source_in + splice_model::edit::scale(clip.duration, clip.speed())),
+            extra: Default::default(),
+        };
+        self.store_source_marks(Some(marks))?;
+        self.focus = Focus::Source;
+        Ok(())
+    }
+
+    /// Sets the source monitor's In or Out (`at` in the monitor's time; `None` clears it) with
+    /// the reference's rules: an In after the Out (or an Out before the In) drops the other.
+    /// Stored on the media item (`sourceMarks`), one undo step, as the reference does.
+    pub fn set_source_mark(&mut self, edge: Edge, at: Option<Time>) -> Result<(), String> {
+        let id = self.source.media.clone().ok_or("Open a clip in the source monitor first.")?;
+        let p = self.doc.project().clone();
+        let item = p.media_by_id(&id).ok_or("Media is unavailable.")?;
+        let mut marks = item.source_marks.clone().unwrap_or_default();
+        let shift = self.source.shift;
+        let frame = self.source.frame();
+        let limit = (item.duration > Time::ZERO).then_some(item.duration);
+        let at = at.map(|t| (t - shift).max(Time::ZERO)).map(|t| limit.map_or(t, |l| t.min(l)));
+        match edge {
+            Edge::Start => {
+                marks.mark_in = at;
+                if let (Some(i), Some(o)) = (marks.mark_in, marks.mark_out)
+                    && o < i + frame
+                {
+                    marks.mark_out = None;
+                }
+            }
+            Edge::End => {
+                marks.mark_out = at;
+                if let (Some(i), Some(o)) = (marks.mark_in, marks.mark_out)
+                    && i > o - frame
+                {
+                    marks.mark_in = None;
+                }
+            }
+        }
+        self.store_source_marks(Some(marks))
+    }
+
+    /// Writes the source monitor's item marks (`None` clears them).
+    pub fn store_source_marks(&mut self, marks: Option<SourceMarks>) -> Result<(), String> {
+        let Some(id) = self.source.media.clone() else { return Ok(()) };
+        let marks = marks.filter(|m| m.mark_in.is_some() || m.mark_out.is_some());
+        let patch = MediaPatch { source_marks: Some(marks), ..Default::default() };
+        self.edit(|p, c, _| po::update_media(p, std::slice::from_ref(&id), &patch, c))?;
+        self.frame_sync();
+        Ok(())
+    }
+
+    /// The source dropped on a timeline track: overwrite there (Ctrl: insert), as the reference's
+    /// drop does. On a picture track the sound follows the audio target; on a sound track only
+    /// the sound is placed.
+    pub fn place_at(&mut self, lane: TrackRef, at: Time, insert: bool) -> Result<(), String> {
+        let id = self.source.media.clone().ok_or("Open a clip in the source monitor first.")?;
+        let p = self.doc.project().clone();
+        let item = p.media_by_id(&id).ok_or("Media is unavailable.")?;
+        let n = i64::from(lane.index());
+        let (track, audio_track) = match (item.kind == MediaKind::Audio, lane.is_audio()) {
+            (true, false) => return Err("Drop sound on an audio track.".into()),
+            (true, true) => (Some(-n), None),
+            (false, true) => (None, Some(-n)),
+            (false, false) => {
+                let sound = match self.source.sound_target {
+                    SoundTarget::WithPicture => Some(-n),
+                    SoundTarget::Track(a) => Some(-i64::from(a)),
+                    SoundTarget::None => None,
+                };
+                (Some(n), sound)
+            }
+        };
+        let mode = if insert { PlaceMode::Insert } else { PlaceMode::Overwrite };
+        let how = Placement { mode, track, audio_track, marks: None, at: Some(at) };
+        self.place_with(&id, mode, &how)
+    }
+
+    /// Relinks offline media to files found in a folder. A candidate must have the item's file
+    /// name; among those, the one sharing the most trailing folders with the item's old path
+    /// wins (`A/C0001.mp4` over `B/C0001.mp4` for an item that was in `A`). Items whose best
+    /// candidates tie are not guessed: they are offered for a choice.
+    pub fn relink_from(&mut self, files: &[PathBuf]) {
+        let p = self.doc.project().clone();
+        let mut relinked = 0;
+        let mut ask = Vec::new();
+        for m in p.media.iter() {
+            if self.resolve_media(m).is_some() || m.nested_project.is_some() || m.multicam.is_some() {
+                continue;
+            }
+            let old = old_path_of(m);
+            let name = old.last().cloned().unwrap_or_else(|| m.name.clone());
+            let mut scored: Vec<(usize, &PathBuf)> = files
+                .iter()
+                .filter(|f| f.file_name().is_some_and(|n| n.to_string_lossy() == name))
+                .map(|f| (trailing_match(&old, f), f))
+                .collect();
+            if scored.is_empty() {
+                continue;
+            }
+            scored.sort_by_key(|s| std::cmp::Reverse(s.0));
+            let best = scored[0].0;
+            let top: Vec<PathBuf> = scored.iter().filter(|(s, _)| *s == best).map(|(_, f)| (*f).clone()).collect();
+            if top.len() == 1 {
+                if self.run(Command::Relink(m.id.clone(), top[0].clone())).is_ok() {
+                    relinked += 1;
+                }
+            } else {
+                ask.push(crate::dialogs::RelinkChoice {
+                    media: m.id.clone(),
+                    name: m.name.clone(),
+                    candidates: top,
+                    chosen: 0,
+                });
+            }
+        }
+        let mut text = format!("Relinked {relinked} item{}.", if relinked == 1 { "" } else { "s" });
+        if !ask.is_empty() {
+            text.push_str(&format!(" {} need a choice.", ask.len()));
+            self.dialog = Some(crate::dialogs::Dialog::RelinkChoices(ask));
+        }
+        self.notify(text);
+    }
+
+    pub(crate) fn import(&mut self, paths: Vec<PathBuf>) {
+        let mut queued = 0;
+        for path in paths {
+            if !path.is_file() {
+                self.notify_error(format!("{} is not a file.", path.display()));
+                continue;
+            }
+            self.prober.probe(path, None);
+            queued += 1;
+        }
+        if queued > 0 {
+            self.notify(format!("Importing {queued} file{}…", if queued == 1 { "" } else { "s" }));
+        }
+    }
+}
+
+/// The components of an offline item's last known path (the original's first).
+fn old_path_of(m: &splice_model::schema::Media) -> Vec<String> {
+    let s = [m.original_src.as_deref(), m.path.as_deref(), Some(m.src.as_str())]
+        .into_iter()
+        .flatten()
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+    let s = s.strip_prefix("file://").unwrap_or(s);
+    s.split(['/', '\\']).filter(|c| !c.is_empty()).map(str::to_string).collect()
+}
+
+/// How many trailing path components `candidate` shares with `old` (the file name included).
+fn trailing_match(old: &[String], candidate: &Path) -> usize {
+    let cand: Vec<String> = candidate.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    old.iter().rev().zip(cand.iter().rev()).take_while(|(a, b)| a == b).count()
+}
