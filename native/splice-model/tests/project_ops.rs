@@ -136,15 +136,36 @@ fn a_locked_track_refuses_the_inspector() {
 #[test]
 fn track_mix_mute_and_solo_use_the_reference_key() {
     let p = open(&base());
-    let muted = po::set_track_mix(&p, 1, MixPatch { mute: Some(true), solo: None }, ctx()).unwrap().unwrap();
+    let muted = po::set_track_mix(&p, 1, MixPatch { mute: Some(true), ..Default::default() }, ctx()).unwrap().unwrap();
     assert_eq!(muted.track_mix.as_ref().unwrap()["-1"].mute, Some(true));
     reopens(&muted);
-    assert!(po::set_track_mix(&muted, 1, MixPatch { mute: Some(true), solo: None }, ctx()).unwrap().is_none());
-    let soloed = po::set_track_mix(&muted, 2, MixPatch { mute: None, solo: Some(true) }, ctx()).unwrap().unwrap();
+    assert!(
+        po::set_track_mix(&muted, 1, MixPatch { mute: Some(true), ..Default::default() }, ctx()).unwrap().is_none()
+    );
+    let soloed =
+        po::set_track_mix(&muted, 2, MixPatch { solo: Some(true), ..Default::default() }, ctx()).unwrap().unwrap();
     assert_eq!(soloed.track_mix.as_ref().unwrap()["-2"].solo, Some(true));
-    let cleared = po::set_track_mix(&soloed, 1, MixPatch { mute: Some(false), solo: None }, ctx()).unwrap().unwrap();
+    let cleared =
+        po::set_track_mix(&soloed, 1, MixPatch { mute: Some(false), ..Default::default() }, ctx()).unwrap().unwrap();
     assert!(!cleared.track_mix.as_ref().unwrap().contains_key("-1"), "an all-default mix is removed");
     assert_eq!(po::set_track_mix(&p, 0, MixPatch::default(), ctx()).unwrap_err().code, Code::InvalidArgument);
+}
+
+#[test]
+fn track_gain_and_pan_are_stored_in_range_and_unity_is_absent() {
+    let p = open(&base());
+    let patch = |gain, pan| MixPatch { gain, pan, ..Default::default() };
+    let set = po::set_track_mix(&p, 1, patch(Some(50.0), Some(-30.0)), ctx()).unwrap().unwrap();
+    let mix = &set.track_mix.as_ref().unwrap()["-1"];
+    assert_eq!((mix.gain, mix.pan), (Some(50.0), Some(-30.0)));
+    reopens(&set);
+    let back = po::set_track_mix(&set, 1, patch(Some(100.0), Some(0.0)), ctx()).unwrap().unwrap();
+    assert!(back.track_mix.is_none(), "unity gain and centre pan are the defaults, stored as absent");
+    for bad in
+        [patch(Some(201.0), None), patch(Some(-1.0), None), patch(None, Some(100.5)), patch(Some(f64::NAN), None)]
+    {
+        assert_eq!(po::set_track_mix(&p, 1, bad, ctx()).unwrap_err().code, Code::InvalidArgument);
+    }
 }
 
 #[test]

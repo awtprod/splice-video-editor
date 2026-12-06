@@ -181,6 +181,7 @@ fn main() {
                 project: args.project.clone(),
                 config_dir: args.config.clone(),
                 no_recovery: args.no_recovery || args.bench_clips.is_some(),
+                audio: None,
             };
             let mut app = SpliceApp::new(startup, Some(ctx));
             if let Some(name) = &args.open_source {
