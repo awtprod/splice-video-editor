@@ -60,10 +60,14 @@ export options: `codec` (`wav`, `stems`, `loudness`), `limiter`, `limiterCeiling
 
 Stated in `layout.rs`, nowhere else:
 
-- A source to the clip's signal: mono stays mono (placed by the pan law); stereo as is; 5.1
-  `Lo = L + 0.7071·C + 0.7071·Ls` (LFE dropped, no normalization), 7.1 with both surround pairs;
-  other counts take the first two channels. Channel maps `left`, `right`, `mono`, `swap`; a mono
-  track sums `0.5·L + 0.5·R`.
+- A source to the clip's signal, by speaker (the decoded channel layout, `SourceLayout`): a
+  one-channel source stays mono (placed by the pan law); front left/right and left/right of
+  centre to their side at 1; centre to both sides at 0.7071; back and side surrounds to their
+  side at 0.7071; back centre to both at 0.5; LFE dropped; no normalization. These are FFmpeg's
+  default fold coefficients, measured, which the reference relies on (a 3.0 centre at 0.25 gives
+  0.176777 a side in both). Any other speaker (top, wide, ...) and channel counts whose speakers
+  are unknown are refused with an error, never partly dropped. Channel maps `left`, `right`,
+  `mono`, `swap`; a mono track sums `0.5·L + 0.5·R`.
 - A track into 5.1: front `L R`; centre and LFE `0.7071·(L + R)`; surround `Ls Rs`.
 - 5.1 to stereo (`5.1-downmix`, BS.775 without LFE), stereo to mono `0.7071·(L + R)`.
 - A program on a device: in order when the device has the channels; 5.1 folded on a stereo
@@ -83,23 +87,50 @@ snapped to frames as the reference does.
 
 ### Realtime
 
-- **Device callback** (`realtime::Callback::fill`): pops ready blocks (256 frames, up to 8
-  channels, a fixed-size `Copy` struct) from an `rtrb` ring, drops blocks of a stale generation,
-  maps channels, counts underruns, publishes the clock through a seqlock of atomics and meters
-  (peak via `fetch_max` on `f32` bits, 300 ms RMS) per device channel. No allocation, lock or
-  system call.
+- **Device callback** (`realtime::Callback::fill`/`fill_as`): pops ready blocks (256 frames, up
+  to 8 channels, a fixed-size `Copy` struct) from an `rtrb` ring, drops blocks of a stale
+  generation, maps channels, converts to 16-bit, unsigned 16-bit or 32-bit devices through a
+  4,096-sample buffer allocated with the callback (whole frames at a time, whatever the
+  request), counts underruns, meters (peak via `fetch_max` on `f32` bits, 300 ms RMS) per device
+  channel, and publishes the clock. It is the clock's only writer and never reads shared state
+  that another thread can hold: no allocation, lock, wait or system call.
 - **Feeder** thread: owns the `Mixer`, takes transport commands from a channel and keeps the ring
   full. Play at rate 1 renders sequentially. Shuttle (any rate from −16 to 16, J/K/L) reads the
   timeline at the rate from quarter-second chunks rendered forward (pitch follows the rate, as a
-  tape shuttle does). Scrub plays a 60 ms grain with 2 ms ramps. A seek bumps the generation; the
-  first block of the new position is heard within one block of rendering.
+  tape shuttle does). Scrub plays a 60 ms grain with 2 ms ramps; the device stops when it has
+  played the grain's last block. A seek bumps the generation; the first block of the new
+  position is heard within one block of rendering. A seek while paused reaches the clock
+  through two atomics the callback reads.
 - **Clock**: each block carries its first frame's timeline position and step; the callback adds
   the device's output latency (cpal's playback minus callback instant), so `Engine::clock()` is
-  the sample being heard now. The picture follows it.
+  the sample being heard now, and the picture follows it. It never runs past the last frame
+  handed to the device (when callbacks stop, the clock stops within that much), and on pause it
+  holds the position being heard at that moment.
+- **Health**: `Engine::health()` reports `Stalled` (playing, no callback for 250 ms),
+  `DeviceLost` and `StreamError` (from cpal's error callback, atomics only);
+  `Engine::error()` reports why the feeder stopped (a source failed, a position out of range).
+  `splice-audio play` exits non-zero on either.
 - **Devices**: `CpalDevice` (WASAPI on Windows, ALSA on Linux; PipeWire and JACK through ALSA,
   or cpal's `pipewire`/`jack` features, not enabled; ASIO needs cpal's `asio` feature and the SDK,
-  not enabled), `NullDevice` (a paced clock for tests and machines without sound).
-  `realtime::devices()` lists every host's outputs with their channel counts and default rates.
+  not enabled), `NullDevice` (a paced clock for tests and machines without sound, in `f32`, `i16`
+  or `u16`, with controls to stall it or lose it). `realtime::devices()` lists every host's
+  outputs with their channel counts and default rates.
+
+### Where each algorithm comes from
+
+| Algorithm | Source of the maths |
+|---|---|
+| EQ (`dsp::biquad`) | R. Bristow-Johnson, *Cookbook formulae for audio EQ biquad filter coefficients* (the RBJ "Audio EQ Cookbook"), as the reference designs its bands; direct form I |
+| Compressor and gate (`dsp::dynamics`) | D. Giannoulis, M. Massberg, J. D. Reiss, "Digital Dynamic Range Compressor Design — A Tutorial and Analysis", JAES 60(6), 2012: log-domain gain computer with a quadratic soft knee, smooth branching peak detector; written from the paper, not from FFmpeg's or the reference's code |
+| De-noise (`dsp::denoise`) | The reference's own design (`audio_dsp.noise_filter`): complementary one-pole bands with power subtraction |
+| Pitch-kept stretch (`dsp::stretch`, WSOLA) | The reference's own algorithm (`effects_engine._stretch_along`), after W. Verhelst and M. Roelands, "An overlap-add technique based on waveform similarity (WSOLA)", ICASSP 1993 |
+| Varispeed (`dsp::stretch`) | The reference's own windowed-sinc resampler (`effects_engine._varispeed`; Blackman window, cutoff following the speed), after J. O. Smith's bandlimited interpolation |
+| True peak (`dsp::truepeak`) | ITU-R BS.1770-4 annex 2 (4× oversampling); Kaiser-windowed sinc interpolator (J. F. Kaiser, 1974) |
+| Loudness (`loudness`) | ITU-R BS.1770-4, EBU Tech 3341 and 3342, through the `ebur128` crate (MIT) |
+| True-peak limiter and normalization (`loudness`) | The reference's own algorithm (`audio_loudness.py`) |
+| Pan law (`plan`) | The W3C Web Audio API's `StereoPannerNode` equal-power formulas, which the reference uses |
+| Fold-downs (`layout`) | ITU-R BS.775 coefficients; FFmpeg's default stereo fold measured as an oracle (not its code) |
+| Sample-rate conversion | `rubato` (MIT/Apache) through `splice-media`'s `AudioReader` |
 
 ## Verified
 
@@ -115,19 +146,27 @@ SPLICE_AUDIO_RENDERER=native/target/release/splice-audio python3 -m unittest tes
 
 - **Reference conformance**: the reference's sound tests run against this crate through a
   renderer-under-test switch (`SPLICE_AUDIO_RENDERER`, `tests/audio_renderer.py`), with the same
-  expectations and tolerances. In CI (Linux job, "Sound conformance"):
+  expectations and tolerances. Renders go through `splice-audio render`; the algorithm tests
+  (EQ design, effect validation, impulse response, stretch, varispeed, memory) through
+  `splice-audio dsp` and `render`; the chunking tests read the native mix in blocks of the
+  patched size (`pullFrames`). Each test was run on its own with a wrapper that records whether
+  it started the Rust binary. In CI (Linux job, "Sound conformance"):
 
-  | Module | Native | Reference |
-  |---|---|---|
-  | `test_audio_mixing` (automation to 2e-6, channel maps, 5.1, downmix, stems sum to the mix, isos, nested balance) | 15/15 | 15/15 |
-  | `test_audio_effects` (EQ curves to 0.3 %, compressor static curve and timing, gate range, de-noise, track bus) | 10/10 | 10/10 |
-  | `test_audio_loudness` (every target within 0.2 LU, ceilings, limiter, analysis, silence) | 12/12, 1 skipped | 13/13 |
-  | `test_audio_defects` (speed-changed crossfades, phase continuity, placement independent of other clips, sound under picture transitions) | 6/6 | 6/6 |
-  | `test_render_audio_mix` (tone levels of speed changes, crossfades, fades, ranges, dips) | 6/6, 1 skipped | 7/7 |
-  | `test_effects_ramp_sound` (ramp presets with clicks on the curve, freezes silent, a split ramp sounding as whole, varispeed pre-roll) | 10/10 | 10/10 |
+  | Module | Tests | Native: pass (all start Rust) | Native: reference-only skip | Reference: pass |
+  |---|---:|---:|---:|---:|
+  | `test_audio_mixing` (automation to 2e-6, channel maps, 5.1, downmix, stems, isos, nested balance) | 15 | 15 | 0 | 15 |
+  | `test_audio_effects` (EQ design and curves, validation, compressor curve and timing, gate, de-noise, bus, chunk independence) | 10 | 10 | 0 | 10 |
+  | `test_audio_loudness` (targets within 0.2 LU, ceilings, limiter incl. the last sample, analysis, silence) | 14 | 13 | 1 | 14 |
+  | `test_audio_defects` (speed-changed crossfades, phase continuity, placement, sound under transitions) | 6 | 6 | 0 | 6 |
+  | `test_render_audio_mix` (tone levels of speed changes, crossfades, fades, ranges, dips, read sizes) | 7 | 7 | 0 | 7 |
+  | `test_effects_ramp_sound` (stretch quality, varispeed aliasing, ramp memory, presets, freezes, split ramps) | 10 | 10 | 0 | 10 |
+  | **Total** | **62** | **61** | **1** | **62** |
 
-  Skipped under the switch, because they test the reference's internals: the chunk-split count
-  (`_render_audio_chunk`) and the limiter's gain-stream length (`_envelope_bytes`). Picture
+  Reference-only: `test_limiter_release_ends_at_the_last_program_sample` checks the reference's
+  gain-stream generator (`audio_loudness._envelope_bytes`) and skips itself under the switch.
+  `test_speed_changed_clips_around_the_events_per_chunk_split` keeps its call-count check of the
+  reference's chunker reference-only; its tone-level checks run on both. Some tests also check
+  the reference's Python and JavaScript (the EQ coefficient test compares all three). Picture
   containers (`h264`, `prores`): the native WAV is muxed by FFmpeg with the reference's audio
   encoders, so those subtests check the native mix through the same encoders.
 - **Not on the switch**: `test_audio_sync` (waveform sync is not ported), `test_audio_turnover`
@@ -136,14 +175,22 @@ SPLICE_AUDIO_RENDERER=native/target/release/splice-audio python3 -m unittest tes
 - **Rust tests**: placement to the sample at a sub-sample start and In point, linked picture and
   sound on the same samples, linear fades, linear and constant-power crossfades, exact reverse,
   routes and fold-downs, the mono pan law, stems summing to the mix (residual < 1e-6), mute and
-  solo, seeks equal to playing through, stretch level and length, compressor and gate statics,
-  biquad responses, true peak of a 45° quarter-rate tone, loudness of a −18 dBFS sine,
-  normalize-and-limit, WAV round trips.
+  solo, seeks equal to playing through, stretch level and length, compressor and gate curves and
+  timing, biquad responses, true-peak interpolator response per phase and at off-grid phases,
+  loudness of a −18 dBFS sine and of mono (one channel, or dual mono when asked),
+  normalize-and-limit, a full-scale last sample held under the ceiling in the delivered file,
+  3.0/quad/4.0 files folded as the reference and unknown layouts refused, missing media inside
+  a nested sequence failing an export, positions out of range and malformed WAVs as errors,
+  bounded source memory over 60 s of 2× pitch-kept sound, WAV round trips.
 - **Realtime** (`tests/realtime.rs`, a counting global allocator that counts the device thread
-  only, on `NullDevice`): 0 allocations in the callback; 0 underruns in 1.5 s of steady play,
+  only, on `NullDevice`): 0 allocations in the callback, for `f32`, for a 6-channel 16-bit device
+  asking 4,096 frames at a time and for unsigned 16-bit; 0–1 underruns in 1.5 s of steady play,
   282 callbacks; clock within 15 ms of the wall clock; meters 0.354 peak / 0.249 RMS for a centred
-  0.5 sine; seek, pause (clock holds), 2× reverse, 4× forward and scrub move the clock as
-  expected (3 underruns, at the transport changes); a 5.1 program on 6 and on 2 device channels.
+  0.5 sine; with 120 ms of output latency, pause holds the position heard at that moment (no
+  jump) and play resumes from it; a stalled device stops the clock within one period and is
+  reported, as is a lost one; a feeder failure is reported; seek, 2× reverse, 4× forward and
+  scrub move the clock as expected (a few underruns, at the transport changes); a 5.1 program on
+  6 and on 2 device channels.
   Through `cpal` on ALSA's `null` PCM the stream opens and runs; that PCM is not paced (it asks
   for samples as fast as it can), so its underrun count means nothing; the feeder rendered about
   46× real time for one clip there.
@@ -161,6 +208,10 @@ SPLICE_AUDIO_RENDERER=native/target/release/splice-audio python3 -m unittest tes
   logged).
 - **Multicam** sound is not mixed (reported in the plan's notes). Nested sequences mix without
   the child limiter the reference applies.
+- **Speaker layouts** beyond front, centre, LFE, back, side, back-centre and left/right of centre
+  are refused rather than folded.
+- **WAV** files over 4 GiB (RF64) are neither written nor read: an export that would pass the
+  limit stops with an error naming it.
 - **Sync** (waveform and timecode double-system sync, `audio_sync.py`) is not ported.
 - **AAC delivery** and its peak-safe re-encode belong to the encoder slice.
 - **Seeks inside a stateful event**: effects and stretches restart at the pre-roll point, so a
