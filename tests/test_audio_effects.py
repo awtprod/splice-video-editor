@@ -13,6 +13,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).parent))
 from audio_fixtures import AudioCase, ffmpeg, pcm, tone_level  # noqa: E402
 import audio_dsp  # noqa: E402
+import audio_renderer  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 EQ = {'bands': [{'type': 'highpass', 'freq': 80, 'q': .7071}, {'type': 'peak', 'freq': 1000, 'q': 1.4, 'gain': 6},
@@ -33,17 +34,19 @@ class Coefficients(unittest.TestCase):
                     eq = {'bands': [band]}
                     python = audio_dsp.eq_sections(eq, rate)
                     browser = node_sections(eq, rate)
-                    self.assertEqual(len(python), len(browser))
-                    for left, right in zip(python, browser):
-                        for a, b in zip(left, right):
-                            self.assertAlmostEqual(a, b, delta=1e-12)
+                    # The renderer under test (Python, or splice-audio) designs the same biquads.
+                    tested = audio_renderer.eq_sections(eq, rate)
+                    for other in (browser, tested):
+                        self.assertEqual(len(python), len(other))
+                        for left, right in zip(python, other):
+                            for a, b in zip(left, right):
+                                self.assertAlmostEqual(a, b, delta=1e-12)
 
     def test_ffmpeg_runs_the_designed_response(self):
-        chain = ','.join(audio_dsp.ffmpeg_filters(audio_dsp.normalize({'eq': EQ})))
+        # The renderer under test's EQ (FFmpeg's biquad for the reference, splice-audio's own
+        # natively) runs the designed curve.
         length = 1 << 16
-        from array import array
-        response = array('d', subprocess.check_output(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', f"aevalsrc='if(eq(n,0),1,0)':s=48000:d={length/48000}",
-                                                       '-af', chain, '-f', 'f64le', '-c:a', 'pcm_f64le', '-'], timeout=60))[:length]
+        response = audio_renderer.impulse_response({'eq': EQ}, 48000, length)
         sections = audio_dsp.eq_sections(EQ, 48000)
         worst = 0.0
         for index in range(61):
@@ -59,7 +62,7 @@ class Coefficients(unittest.TestCase):
                             ({'comp': {'ratio': 40}}, 'ratio'), ({'comp': {'attack': 0}}, r'\(ms\)'), ({'gate': {'range': 6}}, r'\(dB\)'),
                             ({'denoise': {'amount': 60}}, r'\(dB\)'), ({'reverb': {}}, 'Invalid'), ({'eq': {'bands': [{'type': 'peak', 'freq': 100}]*9}}, '8 bands')):
             with self.subTest(fx=fx), self.assertRaisesRegex(ValueError, message):
-                audio_dsp.normalize(fx)
+                audio_renderer.validate_fx(fx)
 
 
 class RenderedEffects(AudioCase):

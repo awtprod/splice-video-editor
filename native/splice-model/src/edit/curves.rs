@@ -142,24 +142,31 @@ pub fn ordered(points: &[Point]) -> Vec<Point> {
 
 /// The curve's value at a clip-local time (`curveValue`); `base` when there are no points.
 pub fn curve_value(points: &[Point], local: f64, base: f64) -> f64 {
-    let o = ordered(points);
-    if o.is_empty() {
-        return base;
+    curve_value_ordered(&ordered(points), local, base)
+}
+
+/// [`curve_value`] over points already [`ordered`], without allocating: for evaluating a curve
+/// once per audio sample. Same value as `curve_value(points, local, base)`.
+pub fn curve_value_ordered(o: &[Point], local: f64, base: f64) -> f64 {
+    let Some(first) = o.first() else { return base };
+    if local <= first.time {
+        return first.value;
     }
-    if local <= o[0].time {
-        return o[0].value;
+    if local.is_nan() {
+        // No key is at or after a NaN time: the last value, as the reference's scan gives.
+        return o[o.len() - 1].value;
     }
-    for i in 1..o.len() {
-        if local <= o[i].time {
-            let (a, b) = (&o[i - 1], &o[i]);
-            if local >= b.time && a.interp.as_deref() == Some("hold") {
-                return b.value;
-            }
-            let u = (local - a.time) / (b.time - a.time);
-            return a.value + (b.value - a.value) * segment_fraction(segment_kind(a, b), u);
-        }
+    // The first key at or after `local` (`curve_value` scans for it in order).
+    let i = o.partition_point(|p| p.time < local);
+    if i >= o.len() {
+        return o[o.len() - 1].value;
     }
-    o[o.len() - 1].value
+    let (a, b) = (&o[i - 1], &o[i]);
+    if local >= b.time && a.interp.as_deref() == Some("hold") {
+        return b.value;
+    }
+    let u = (local - a.time) / (b.time - a.time);
+    a.value + (b.value - a.value) * segment_fraction(segment_kind(a, b), u)
 }
 
 type P2 = [f64; 2];
@@ -474,6 +481,31 @@ pub fn normalize_ramps(project: &mut crate::schema::Project) {
             c.to_mut().speed = Some(speed);
         }
     });
+}
+
+#[cfg(test)]
+mod ordered_tests {
+    use super::*;
+
+    #[test]
+    fn a_nan_time_reads_the_last_value_without_panicking() {
+        let p = |t: f64, v: f64| Point {
+            time: t,
+            value: v,
+            interp: None,
+            in_handle: None,
+            out_handle: None,
+            ease: None,
+            extra: Default::default(),
+        };
+        let keys = vec![p(0.0, 10.0), p(1.0, 20.0), p(2.0, 5.0)];
+        assert_eq!(curve_value_ordered(&keys, f64::NAN, 100.0), 5.0);
+        assert_eq!(curve_value(&keys, f64::NAN, 100.0), 5.0);
+        assert_eq!(curve_value(&keys, f64::INFINITY, 100.0), 5.0);
+        assert_eq!(curve_value(&keys, f64::NEG_INFINITY, 100.0), 10.0);
+        assert_eq!(curve_value(&[], 1.0, 100.0), 100.0);
+        assert_eq!(curve_value(&keys, 1.5, 100.0), 12.5);
+    }
 }
 
 #[cfg(test)]

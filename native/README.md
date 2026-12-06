@@ -8,6 +8,7 @@ The start of the Rust rewrite planned in [`docs/native/architecture.md`](../docs
 | `splice-render` | `wgpu` 30. Uploads decoded planes through a ring of mapped staging buffers into plane textures **in the source's own format**, and a **compositor** draws N layers (transform, opacity, crop) into a 16-bit float target at output resolution, converting Y'CbCr to linear light per layer with a shader generated for each pixel layout and blending in linear light. Presents to a window (or off-screen) or reads back. On Linux, with the off-by-default `zero-copy` feature, VAAPI surfaces are imported as DMA-BUF plane textures without a copy. |
 | `splice-player` | The binary: a winit window with sound (`cpal`, audio clock), stats overlay and keys, playing through the engine above. Also headless rendering, playback-scenario benchmarks and `--info`. |
 | `splice-testmedia` | Test helpers that make synthetic media with the `ffmpeg` program at test time (nothing is committed). |
+| `splice-audio` | Sound (phase 4): the mix of a `splice-model` sequence to the sample, EQ and dynamics, the reference's time-stretch, BS.1770 loudness, normalization and the true-peak limiter, stems, offline render for export and real-time device playback (`cpal`) with an allocation-free callback. The reference's sound tests run against it. See [`splice-audio/README.md`](splice-audio/README.md). |
 
 ## Build
 
