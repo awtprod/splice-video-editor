@@ -569,12 +569,43 @@ pub fn cancel(job: &str) -> bool {
 
 /// `import_timeline(filename, text, options)`: the reference-shaped project.
 pub fn import_timeline(filename: &str, text: &str, options: &Value, env: &Env<'_>) -> Result<Value> {
+    import_bytes(filename, text.as_bytes(), options, env)
+}
+
+/// The text a file starts with, for [`detect`]: UTF-8 as it is, UTF-16 (with a byte-order mark,
+/// or the `<?` of an XML declaration) decoded.
+fn detect_head(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    let head = &data[..data.len().min(8192)];
+    let units = |bytes: &[u8], little: bool| -> Vec<u8> {
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| if little { u16::from_le_bytes(*c) } else { u16::from_be_bytes(*c) })
+            .collect();
+        String::from_utf16_lossy(&units).into_bytes()
+    };
+    if head.starts_with(&[0xff, 0xfe]) {
+        std::borrow::Cow::Owned(units(&head[2..], true))
+    } else if head.starts_with(&[0xfe, 0xff]) {
+        std::borrow::Cow::Owned(units(&head[2..], false))
+    } else if head.starts_with(b"<\0?\0") {
+        std::borrow::Cow::Owned(units(head, true))
+    } else if head.starts_with(b"\0<\0?") {
+        std::borrow::Cow::Owned(units(head, false))
+    } else {
+        std::borrow::Cow::Borrowed(data)
+    }
+}
+
+/// [`import_timeline`] of a file's bytes as they are: XML timelines keep their declared
+/// encoding and byte-order mark (Latin-1, UTF-16), as the reference's readers take bytes.
+pub fn import_bytes(filename: &str, data: &[u8], options: &Value, env: &Env<'_>) -> Result<Value> {
     let options = options_of(options)?;
-    let data = text.as_bytes();
     if data.len() > MAX_IMPORT_BYTES {
         return Err("The timeline file is larger than 30 MB".into());
     }
-    let kind = detect(filename, data)?;
+    let kind = detect(filename, &detect_head(data))?;
     let mut budget = Budget::default();
     let job = valid_job(get(&options, "jobId"));
     if let Some(job) = &job {
@@ -622,13 +653,13 @@ pub fn import_timeline(filename: &str, text: &str, options: &Value, env: &Env<'_
 /// warnings and the export's losses.
 pub fn convert(
     filename: &str,
-    text: &str,
+    data: &[u8],
     format: &str,
     import_options: &Value,
     export_options: &Value,
     env: &Env<'_>,
 ) -> Result<(Value, Exported)> {
-    let project = import_timeline(filename, text, import_options, env)?;
+    let project = import_bytes(filename, data, import_options, env)?;
     let mut options = options_of(export_options)?;
     if let Some(map) = options.as_object_mut() {
         map.insert("formats".into(), json!([format]));

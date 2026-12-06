@@ -36,9 +36,9 @@ pub struct ImportedProject {
     pub reference: Value,
 }
 
-/// Imports a timeline file into a `splice-model` project (see [`api::import_timeline`]).
-pub fn import_project(filename: &str, text: &str, options: &Value, env: &Env<'_>) -> Result<ImportedProject> {
-    let reference = api::import_timeline(filename, text, options, env)?;
+/// Imports a timeline file's bytes into a `splice-model` project (see [`api::import_bytes`]).
+pub fn import_project(filename: &str, data: &[u8], options: &Value, env: &Env<'_>) -> Result<ImportedProject> {
+    let reference = api::import_bytes(filename, data, options, env)?;
     let imported = migrate::import_reference(&reference, ImportOptions::default())
         .map_err(|e| InterchangeError(format!("The imported timeline is not a valid Splice project: {e}")))?;
     let mut warnings: Vec<String> = reference

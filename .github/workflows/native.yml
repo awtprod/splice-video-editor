@@ -348,6 +348,8 @@ jobs:
           # The tests make their media with the GPL ffmpeg; both implementations probe it with ffprobe.
           export PATH="$RUNNER_TEMP/gpl/bin:$PATH" SPLICE_DATA_DIR="$RUNNER_TEMP/splice-interchange-data"
           exe="$PWD/native/target/release/splice-interchange"
+          # the runner must catch a deliberately wrong native answer in a subtest
+          python tests/interchange_conformance.py "$exe" --self-test
           python tests/interchange_conformance.py "$exe" --json "$RUNNER_TEMP/interchange-conformance.json" 2>&1 \
             | tee "$RUNNER_TEMP/interchange-conformance.log"
           python tests/interchange_native_diff.py "$exe" 200 1 | tail -40
@@ -510,6 +512,8 @@ jobs:
           # The reference's interchange suites never ran on Windows before: --baseline fails only for
           # tests the reference passes here and the port does not.
           exe="$(cygpath -w "$PWD/native/target/release/splice-interchange.exe")"
+          # the runner must catch a deliberately wrong native answer in a subtest
+          python tests/interchange_conformance.py "$exe" --self-test
           python tests/interchange_conformance.py "$exe" --baseline --json "$RUNNER_TEMP/interchange-conformance.json" 2>&1 \
             | tee "$RUNNER_TEMP/interchange-conformance.log"
           python tests/interchange_native_diff.py "$exe" 200 1 | tail -40

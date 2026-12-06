@@ -284,11 +284,19 @@ def frames_timecode(frames, rate, drop=False):
     return call({'op': 'frames_timecode', 'frames': frames, 'rate': _q(rate), 'drop': drop})
 
 
+def _inject(op, value):
+    """``SPLICE_INTERCHANGE_INJECT=timecode_frames`` corrupts one native answer (1439 becomes -1),
+    so the conformance runner's self-test can prove it catches a wrong result in a subtest."""
+    if os.environ.get('SPLICE_INTERCHANGE_INJECT') == op and value == 1439:
+        return -1
+    return value
+
+
 def timecode_frames(text, rate, drop=None):
     if not native():
         from interchange.timecode import timecode_frames as reference
         return reference(text, rate, drop)
-    return call({'op': 'timecode_frames', 'text': text, 'rate': _q(rate), 'drop': drop})
+    return _inject('timecode_frames', call({'op': 'timecode_frames', 'text': text, 'rate': _q(rate), 'drop': drop}))
 
 
 def _batch(requests):

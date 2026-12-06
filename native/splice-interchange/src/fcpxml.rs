@@ -1699,7 +1699,8 @@ impl<'a> Reader<'a> {
             let Ok(value) = convert(key.get_or("value", "")) else { continue };
             points.push((float_q(&(at - origin)), value));
         }
-        points.into_iter().filter(|(_, v)| v.is_finite()).take(2000).collect()
+        // every key goes on; the project builder keeps 2,000 a property and reports the rest
+        points.into_iter().filter(|(_, v)| v.is_finite()).collect()
     }
 
     fn picture(&mut self, element: &Element, clip: usize, start: &Q) -> Result<()> {

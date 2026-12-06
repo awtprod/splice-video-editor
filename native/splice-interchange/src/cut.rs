@@ -338,6 +338,9 @@ pub struct Cut {
     pub track_mix: Value,
     /// `[(from, to)]` applied to media paths.
     pub path_rules: Vec<(String, String)>,
+    /// Tracks hidden in Splice (`trackState["video:N"].hidden`), by their signed number (sound
+    /// tracks negative). Their clips are disabled in the cut list.
+    pub hidden_tracks: Vec<i64>,
 }
 
 impl Cut {
@@ -424,21 +427,7 @@ pub fn build_cut(project: &Value, settings: &CutOptions<'_>) -> Result<Cut> {
     let wanted = get(options, "dropFrame");
     let drop =
         drop_rate && if !wanted.is_null() { py::truthy(wanted) } else { !py::is_false(get(project, "dropFrame")) };
-    let start = if py::truthy(get(options, "startTimecode")) {
-        get(options, "startTimecode")
-    } else {
-        get(project, "startTimecode")
-    };
-    let tc_start = if py::is_int(start) {
-        let value = start.as_i64().unwrap_or(i64::MAX).min(1 << 62);
-        if value < 0 {
-            return Err("Sequence start timecode: it is before 00:00:00:00".into());
-        }
-        value
-    } else {
-        let text = if py::truthy(start) { py::str_of(start) } else { "01:00:00:00".into() };
-        timecode::timecode_frames(&text, &rate, Some(drop)).map_err(|e| format!("Sequence start timecode: {e}"))?
-    };
+    let tc_start = start_frames(options, project, &rate, drop)?;
     let mut report = Report::default();
     let max_probes = py::number(get(options, "maxProbes"), media::MAX_PROBES as f64, f64::NEG_INFINITY, f64::INFINITY);
     let max_probes = (max_probes.trunc().max(0.0) as i64).min(media::MAX_PROBES);
@@ -578,6 +567,7 @@ pub fn build_cut(project: &Value, settings: &CutOptions<'_>) -> Result<Cut> {
         range_start: first,
         track_mix,
         path_rules: rules,
+        hidden_tracks: Vec::new(),
     };
     if timecode::frames_timecode(tc_start.saturating_add(cut.frames), &rate, drop).is_err() {
         return Err("The sequence runs past 24 hours of timecode; choose an earlier start timecode".into());
@@ -605,6 +595,7 @@ pub fn build_cut(project: &Value, settings: &CutOptions<'_>) -> Result<Cut> {
             }
         }
     }
+    hide_tracks(&mut cut, get(project, "trackState"));
     timecode_policy(&mut cut, get(options, "unknownTimecode"))?;
     separate_overlaps(&mut cut);
     cut.events.sort_by_key(|e| (e.kind == "audio", e.track.abs(), e.record_in));
@@ -693,6 +684,68 @@ pub fn build_cut(project: &Value, settings: &CutOptions<'_>) -> Result<Cut> {
         cut.report.note(format!("Master bus {} not carried; deliver a printed mix or stems.", master.join(" and ")));
     }
     Ok(cut)
+}
+
+/// The sequence start timecode in frames: `options.startTimecode`, else the project's, else
+/// 01:00:00:00. A whole number (an integer, or a float with no fraction) is a frame count, text
+/// is a label. Unlike the reference, which tests truthiness first, a start of `0` (or `0.0`) is
+/// midnight, the same as `"00:00:00:00"`; only an absent, null or empty value means the default.
+fn start_frames(options: &Value, project: &Value, rate: &Q, drop: bool) -> Result<i64> {
+    let given = |v: &Value| !(v.is_null() || v.as_str() == Some(""));
+    let start = [get(options, "startTimecode"), get(project, "startTimecode")].into_iter().find(|v| given(v));
+    let fail = |e: String| InterchangeError(format!("Sequence start timecode: {e}"));
+    match start {
+        None => Ok(timecode::timecode_frames("01:00:00:00", rate, Some(drop)).map_err(fail)?),
+        Some(Value::Number(n)) => {
+            let frames = match (n.as_i64(), n.as_f64()) {
+                (Some(i), _) => i,
+                (None, Some(x)) if x.is_finite() && x.fract() == 0.0 && x.abs() < (1u64 << 62) as f64 => x as i64,
+                (None, Some(x)) if x.is_finite() && x.fract() == 0.0 => i64::MAX,
+                _ => return Err(fail(format!("{n} is not a whole number of frames"))),
+            };
+            if frames < 0 {
+                return Err(fail("it is before 00:00:00:00".into()));
+            }
+            Ok(frames.min(1 << 62))
+        }
+        Some(other) => Ok(timecode::timecode_frames(&py::str_of(other), rate, Some(drop)).map_err(fail)?),
+    }
+}
+
+/// Tracks hidden in Splice contribute no picture (or sound): their clips are exported
+/// disabled, which every format with a disabled state shows as hidden (FCPXML `enabled="0"`,
+/// FCP 7 XML and OTIO `enabled` on the clip and the track) and an EDL leaves out. The reference
+/// ignores `trackState` and turns hidden tracks over as visible ones.
+fn hide_tracks(cut: &mut Cut, state: &Value) {
+    let hidden = |key: &str| py::is_true(get(get(state, key), "hidden"));
+    let mut tracks: Vec<i64> = Vec::new();
+    for event in cut.events.iter_mut() {
+        let lane = if event.kind == "audio" { "audio" } else { "video" };
+        let key = format!("{lane}:{}", event.track);
+        let is_hidden = if event.kind == "title" {
+            // a title track's own state, else the picture track it shares (engine.js trackState)
+            let own = format!("title:{}", event.track);
+            if get(state, &own).is_object() { hidden(&own) } else { hidden(&key) }
+        } else {
+            hidden(&key)
+        };
+        if is_hidden {
+            event.enabled = false;
+            if !tracks.contains(&event.track) {
+                tracks.push(event.track);
+            }
+        }
+    }
+    tracks.sort_by_key(|t| (*t < 0, t.abs()));
+    for track in &tracks {
+        let name = format!("{}{}", if *track < 0 { 'A' } else { 'V' }, track.abs());
+        cut.report.note(format!(
+            "Track {name} is hidden in Splice: its clips are exported disabled (FCPXML, FCP 7 XML and OTIO mark them \
+             disabled; an EDL leaves them out), so the receiving app does not {} them.",
+            if *track < 0 { "play" } else { "show" }
+        ));
+    }
+    cut.hidden_tracks = tracks;
 }
 
 /// Names of the enabled audio effects in a clip, track or master setting.
@@ -980,6 +1033,21 @@ fn event_of(
             cut.report.note(format!("{label}: keyframes for \"{key}\" are not carried by timeline interchange."));
             continue;
         };
+        if list.len() > MAX_KEYFRAMES {
+            // the reference drops these silently; every loss is reported here
+            let dropped = &list[MAX_KEYFRAMES..];
+            let times: Vec<f64> = dropped.iter().filter_map(|p| py::finite(get(p, "time"))).collect();
+            let span = match (times.iter().copied().reduce(f64::min), times.iter().copied().reduce(f64::max)) {
+                (Some(a), Some(b)) => format!(" (from {} s to {} s)", py::g(a), py::g(b)),
+                _ => String::new(),
+            };
+            cut.report.note(format!(
+                "{label}: {} of its {} \"{key}\" keyframes, those after the first {MAX_KEYFRAMES}{span}, are not carried by \
+                 timeline interchange.",
+                dropped.len(),
+                list.len()
+            ));
+        }
         let mut kept: Vec<(i64, f64)> = list
             .iter()
             .take(MAX_KEYFRAMES)

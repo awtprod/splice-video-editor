@@ -95,7 +95,11 @@ fn stem(name: &str) -> &str {
 }
 
 /// Reel per source id, and the mapping comment for each altered reel.
-fn reel_names(cut: &Cut) -> (HashMap<String, String>, HashMap<String, String>) {
+/// Reels written for the sources, their `* REEL` mapping comments, and a report line for each
+/// source whose own reel name had to change.
+type ReelNames = (HashMap<String, String>, HashMap<String, String>, Vec<String>);
+
+fn reel_names(cut: &Cut) -> ReelNames {
     let mut sources: Vec<&Source> = cut.used_sources().into_iter().filter_map(|i| cut.sources.get(i)).collect();
     sources.sort_by(|a, b| {
         let ka = text_truthy(&a.reel).unwrap_or(&a.name);
@@ -105,6 +109,7 @@ fn reel_names(cut: &Cut) -> (HashMap<String, String>, HashMap<String, String>) {
     let mut reels = HashMap::new();
     let mut used: HashSet<String> = HashSet::new();
     let mut comments = HashMap::new();
+    let mut notes = Vec::new();
     for source in sources {
         let original = match text_truthy(&source.reel) {
             Some(reel) => reel.to_string(),
@@ -145,10 +150,25 @@ fn reel_names(cut: &Cut) -> (HashMap<String, String>, HashMap<String, String>) {
                 Some(path) => media::base_name(path),
                 None => source.name.clone(),
             };
-            comments.insert(candidate.clone(), format!("* REEL {candidate} = {shown}"));
+            match text_truthy(&source.reel) {
+                // a reel the source names itself is an identifier a conform needs: the comment
+                // keeps it whole (the reference writes only the file name) and the report says so
+                Some(reel) => {
+                    let whole: String = reel.chars().map(|c| if c == '\n' || c == '\r' { ' ' } else { c }).collect();
+                    comments.insert(candidate.clone(), format!("* REEL {candidate} = {shown} (reel {whole})"));
+                    notes.push(format!(
+                        "Source {}: its reel {whole} is written as {candidate} (a CMX3600 reel is at most eight characters of \
+                         A-Z, 0-9 and _); the * REEL comment of its first event names the whole reel.",
+                        source.name
+                    ));
+                }
+                None => {
+                    comments.insert(candidate.clone(), format!("* REEL {candidate} = {shown}"));
+                }
+            }
         }
     }
-    (reels, comments)
+    (reels, comments, notes)
 }
 
 struct Writer<'a> {
@@ -556,7 +576,10 @@ pub fn write(cut: &mut Cut, audio: bool) -> Result<Vec<(String, String)>> {
 }
 
 fn write_with(cut: &Cut, report: &mut Report, audio: bool) -> Result<Vec<(String, String)>> {
-    let (reels, reel_comments) = reel_names(cut);
+    let (reels, reel_comments, reel_notes) = reel_names(cut);
+    for note in reel_notes {
+        report.add(FORMAT, note);
+    }
     let mut writer = Writer { cut, report, reels, reel_comments };
     let mut files: Vec<(String, String)> = Vec::new();
     let mut pictures: Vec<i64> = cut.events.iter().filter(|e| e.kind == "video").map(|e| e.track).collect();

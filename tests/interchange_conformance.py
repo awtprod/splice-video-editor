@@ -11,11 +11,17 @@ Runs the interchange suites with ``SPLICE_INTERCHANGE_RENDERER`` set to the nati
 
     python3 tests/interchange_conformance.py native/target/release/splice-interchange [--json summary.json]
 
-Exit status 1 when any test failed. The per-test table is printed; ``--json`` writes it too.
+Exit status 1 when any test failed: a test whose own result or any of its subtests failed or
+errored, a fixture error, a discovered test with no recorded outcome, or a run unittest itself
+calls unsuccessful. The per-test table is printed; ``--json`` writes it too.
+
+``--self-test`` proves the runner catches a native-only wrong answer: it runs the golden
+timecode test with one subtest's result corrupted (``SPLICE_INTERCHANGE_INJECT``) and must
+see that run fail.
 
 ``--baseline`` first runs the same suites on the reference (in a child process) and then fails
-only for tests the reference passes and the native port does not; tests that fail on the
-reference too (on this platform) are listed apart. CI uses it on Windows, where the reference's
+for every test the native port fails unless the reference failed (or errored) that same test
+too; those are listed apart. A reference skip excuses nothing. CI uses it on Windows, where the reference's
 interchange suites never ran before; on Linux every reference test passes, so the two agree.
 """
 import subprocess
@@ -38,6 +44,16 @@ class Recorder(unittest.TextTestResult):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.outcomes = {}
+        self.subtest_failures = {}
+
+    def addSubTest(self, test, subtest, err):
+        super().addSubTest(test, subtest, err)
+        if err is not None:
+            # a failed subtest fails its test (unittest then never reports the test itself)
+            kind = 'fail' if issubclass(err[0], test.failureException) else 'error'
+            if self.outcomes.get(test.id()) != 'error':
+                self.outcomes[test.id()] = kind
+            self.subtest_failures.setdefault(test.id(), []).append(subtest.id())
 
     def addSuccess(self, test):
         super().addSuccess(test)
@@ -64,6 +80,29 @@ class Recorder(unittest.TextTestResult):
         self.outcomes[test.id()] = 'unexpected success'
 
 
+def discovered(suite):
+    """Every test id a suite holds."""
+    ids = []
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            ids.extend(discovered(item))
+        else:
+            ids.append(item.id())
+    return ids
+
+
+def self_test(exe):
+    """The runner must fail a run in which one native subtest answers wrongly."""
+    env = dict(os.environ, SPLICE_INTERCHANGE_INJECT='timecode_frames')
+    run = subprocess.run([sys.executable, str(Path(__file__).resolve()), exe, '--only',
+                          'tests.test_interchange.TimecodeArithmetic'], env=env, capture_output=True, text=True,
+                         encoding='utf-8', timeout=600)
+    caught = run.returncode == 1 and 'FAILED natively: tests.test_interchange.TimecodeArithmetic.test_golden_labels_both_ways' in run.stdout
+    print(run.stdout[-1500:])
+    print('self-test: the injected wrong answer was ' + ('caught' if caught else 'NOT caught'))
+    return 0 if caught else 1
+
+
 def reference_outcomes():
     """Each test's outcome on the reference, run in a child process with the switch unset."""
     with tempfile.TemporaryDirectory() as scratch:
@@ -82,6 +121,14 @@ def main():
         result = unittest.TextTestRunner(verbosity=1, resultclass=Recorder, stream=sys.stderr).run(suite)
         Path(args[1]).write_text(json.dumps(result.outcomes))
         return 0
+    if '--self-test' in args:
+        args.remove('--self-test')
+        return self_test(str(Path(args[0]).resolve()))
+    modules = MODULES
+    if '--only' in args:
+        index = args.index('--only')
+        modules = [args[index + 1]]
+        del args[index:index + 2]
     summary_path = None
     if '--json' in args:
         index = args.index('--json')
@@ -97,7 +144,8 @@ def main():
         trace.touch()
         os.environ['SPLICE_INTERCHANGE_RENDERER'] = exe
         os.environ['SPLICE_INTERCHANGE_TRACE'] = str(trace)
-        suite = unittest.defaultTestLoader.loadTestsFromNames(MODULES)
+        suite = unittest.defaultTestLoader.loadTestsFromNames(modules)
+        expected = discovered(suite)
         started = time.monotonic()
         runner = unittest.TextTestRunner(verbosity=2, resultclass=Recorder, stream=sys.stderr)
         result = runner.run(suite)
@@ -106,8 +154,12 @@ def main():
         for line in trace.read_text().splitlines():
             record = json.loads(line)
             calls.setdefault(record['test'], []).append(f"{record['op']}{':' + record['format'] if record.get('format') else ''}")
+    outcomes = dict(result.outcomes)
+    for test in expected:
+        # a test the run never reported (its class's fixture failed, or the run stopped)
+        outcomes.setdefault(test, 'missing')
     rows = []
-    for test, outcome in sorted(result.outcomes.items()):
+    for test, outcome in sorted(outcomes.items()):
         used = calls.get(test, [])
         if outcome.startswith('skip'):
             kind = 'skipped'
@@ -115,7 +167,8 @@ def main():
             kind = 'native' if used else 'reference only'
         else:
             kind = 'native, failed' if used else 'reference only, failed'
-        rows.append({'test': test, 'outcome': outcome, 'kind': kind, 'calls': len(used), 'ops': sorted(set(used))})
+        rows.append({'test': test, 'outcome': outcome, 'kind': kind, 'calls': len(used), 'ops': sorted(set(used)),
+                     'failed_subtests': result.subtest_failures.get(test, [])})
     counts = {}
     for row in rows:
         counts[row['kind']] = counts.get(row['kind'], 0) + 1
@@ -128,7 +181,7 @@ def main():
         print(f'{unattributed} binary calls made outside a test (setUpClass fixtures)')
     failed = [row for row in rows if 'failed' in row['kind']]
     if baseline is not None:
-        both = [row for row in failed if baseline.get(row['test']) not in ('pass', None)]
+        both = [row for row in failed if baseline.get(row['test']) in ('fail', 'error')]
         failed = [row for row in failed if row not in both]
         for row in both:
             print(f'fails on the reference too here: {row["test"]} (reference: {baseline.get(row["test"])})')
@@ -137,7 +190,11 @@ def main():
         Path(summary_path).write_text(json.dumps({'counts': counts, 'tests': rows, 'seconds': round(took, 1),
                                                   'baseline': baseline}, indent=2) + '\n')
     for row in failed:
-        print(f'FAILED natively: {row["test"]}')
+        subtests = row['failed_subtests']
+        print(f'FAILED natively: {row["test"]}' + (f' ({len(subtests)} failed subtests)' if subtests else ''))
+    if not failed and not result.wasSuccessful() and baseline is None:
+        print('FAILED: unittest reports failures the table does not account for')
+        return 1
     return 1 if failed else 0
 
 

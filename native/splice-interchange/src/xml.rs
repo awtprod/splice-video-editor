@@ -307,8 +307,13 @@ pub fn parse_with(data: &[u8], max_elements: usize) -> Result<Element, XmlError>
     if data.len() > MAX_XML_BYTES {
         return Err(XmlError::Unsafe("The timeline file is larger than 20 MB".into()));
     }
-    let text = decode(data)?;
-    let mut reader = quick_xml::Reader::from_str(&text);
+    let text = decode(data, max_elements)?;
+    parse_text(&text, max_elements)
+}
+
+/// The tree of decoded text, within the element and depth limits.
+fn parse_text(text: &str, max_elements: usize) -> Result<Element, XmlError> {
+    let mut reader = quick_xml::Reader::from_str(text);
     let config = reader.config_mut();
     config.trim_text(false);
     config.check_end_names = true;
@@ -506,12 +511,45 @@ fn element_of(start: &BytesStart<'_>, version: XmlVersion) -> Result<Element, St
 /// escape codecs, which read single bytes as Latin-1) and Windows-1252; `utf8`/`utf_8` read
 /// single bytes too, so only ASCII text survives them. Multi-byte names are refused with expat's
 /// message, unknown names with the reference's.
-fn decode(data: &[u8]) -> Result<String, XmlError> {
+fn decode(data: &[u8], max_elements: usize) -> Result<String, XmlError> {
     let cannot = || {
         XmlError::Invalid("The timeline file declares a character encoding Splice cannot read; save it as UTF-8".into())
     };
     let not_well_formed = |what: &str| XmlError::Invalid(format!("The timeline file is not well-formed XML: {what}"));
     let invalid_token = || not_well_formed("not well-formed (invalid token)");
+    // expat reads in order: a byte the encoding cannot hold is the error only if nothing before
+    // it was refused already (too deep, too many elements)
+    let bad_at = |pos: usize| -> XmlError {
+        match std::str::from_utf8(&data[..pos]).map(|prefix| parse_text(prefix, max_elements)) {
+            Ok(Err(unsafe_error @ XmlError::Unsafe(_))) => unsafe_error,
+            _ => invalid_token(),
+        }
+    };
+    let first_non_ascii = |data: &[u8]| data.iter().position(|b| !b.is_ascii()).unwrap_or(data.len());
+    // UTF-16, by its byte-order mark or by the `<?` of the declaration (expat's detection)
+    let little = data.starts_with(b"\xff\xfe") || data.starts_with(b"<\0?\0");
+    let big = data.starts_with(b"\xfe\xff") || data.starts_with(b"\0<\0?");
+    if little || big {
+        let body = if data.starts_with(b"\xff\xfe") || data.starts_with(b"\xfe\xff") { &data[2..] } else { data };
+        if body.len() % 2 != 0 {
+            return Err(not_well_formed("no element found"));
+        }
+        let units: Vec<u16> = body
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| if little { u16::from_le_bytes(*c) } else { u16::from_be_bytes(*c) })
+            .collect();
+        let text = String::from_utf16(&units).map_err(|_| invalid_token())?;
+        if text.starts_with("<?xml") && !declaration_well_formed(text.as_bytes()) {
+            return Err(not_well_formed("XML declaration not well-formed"));
+        }
+        return match declared_encoding(text.as_bytes()).map(|e| e.to_ascii_lowercase()) {
+            None => Ok(text),
+            Some(e) if e == "utf-16" || (little && e == "utf-16le") || (big && e == "utf-16be") => Ok(text),
+            Some(_) => Err(not_well_formed("encoding specified in XML declaration is incorrect")),
+        };
+    }
     let data = data.strip_prefix(b"\xef\xbb\xbf").unwrap_or(data);
     if data.starts_with(b"<?xml")
         && data.get(5).is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'?'))
@@ -520,15 +558,15 @@ fn decode(data: &[u8]) -> Result<String, XmlError> {
         return Err(not_well_formed("XML declaration not well-formed"));
     }
     let Some(declared) = declared_encoding(data) else {
-        return String::from_utf8(data.to_vec()).map_err(|_| invalid_token());
+        return String::from_utf8(data.to_vec()).map_err(|e| bad_at(e.utf8_error().valid_up_to()));
     };
     let name = declared.to_ascii_lowercase();
     let codec = name.replace(['-', ' '], "_");
     let latin1 = |data: &[u8]| -> String { data.iter().map(|&b| b as char).collect() };
     match name.as_str() {
         "" => return Err(not_well_formed("XML declaration not well-formed")),
-        "utf-8" => return String::from_utf8(data.to_vec()).map_err(|_| invalid_token()),
-        "us-ascii" => return if data.is_ascii() { Ok(latin1(data)) } else { Err(invalid_token()) },
+        "utf-8" => return String::from_utf8(data.to_vec()).map_err(|e| bad_at(e.utf8_error().valid_up_to())),
+        "us-ascii" => return if data.is_ascii() { Ok(latin1(data)) } else { Err(bad_at(first_non_ascii(data))) },
         "iso-8859-1" => return Ok(latin1(data)),
         "utf-16" | "utf-16le" | "utf-16be" => {
             return Err(not_well_formed("encoding specified in XML declaration is incorrect"));
@@ -542,17 +580,24 @@ fn decode(data: &[u8]) -> Result<String, XmlError> {
             if data.is_ascii() {
                 Ok(latin1(data))
             } else {
-                Err(invalid_token())
+                Err(bad_at(first_non_ascii(data)))
             }
         }
         "utf8" | "utf_8" | "u8" | "utf" | "cp65001" => {
             if data.is_ascii() {
                 Ok(latin1(data))
             } else {
-                Err(invalid_token())
+                Err(bad_at(first_non_ascii(data)))
             }
         }
-        "cp1252" | "windows_1252" => data.iter().map(|&b| cp1252(b).ok_or_else(invalid_token)).collect(),
+        "cp1252" | "windows_1252" => match data.iter().position(|&b| cp1252(b).is_none()) {
+            // the bytes before a hole in Windows-1252 are single bytes; parse them for an earlier refusal
+            Some(pos) => Err(match parse_text(&latin1(&data[..pos]), max_elements) {
+                Err(unsafe_error @ XmlError::Unsafe(_)) => unsafe_error,
+                _ => invalid_token(),
+            }),
+            None => Ok(data.iter().filter_map(|&b| cp1252(b)).collect()),
+        },
         "utf_32" | "utf_32_le" | "utf_32_be" | "utf32" | "utf_7" | "utf7" | "shift_jis" | "sjis" | "shiftjis"
         | "punycode" | "big5" | "big5hkscs" | "cp932" | "cp949" | "cp950" | "euc_jp" | "euc_kr" | "euc_jis_2004"
         | "gb2312" | "gbk" | "gb18030" | "hz" | "iso2022_jp" | "iso2022_kr" | "johab" | "utf_16_le" | "utf_16_be"

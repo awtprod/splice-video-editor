@@ -39,7 +39,7 @@ fn imported_timelines_open_as_valid_native_projects() {
     let roots = MediaRoots::default();
     let env = common::env(&roots);
     for (kind, filename, text) in common::seed_files(&env) {
-        let imported = model::import_project(&filename, &text, &json!({"fps": "24000/1001"}), &env)
+        let imported = model::import_project(&filename, text.as_bytes(), &json!({"fps": "24000/1001"}), &env)
             .unwrap_or_else(|e| panic!("{kind}: {}", e.message));
         let reference_clips = imported.reference["clips"].as_array().map(Vec::len).unwrap_or(0);
         assert_eq!(imported.project.clips.len(), reference_clips, "{kind}");

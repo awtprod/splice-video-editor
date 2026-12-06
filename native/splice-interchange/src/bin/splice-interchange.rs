@@ -120,6 +120,25 @@ fn options(args: &Args) -> Result<Value, String> {
     }
 }
 
+/// A timeline file's bytes, refused before reading when it is larger than an import takes
+/// (`api::MAX_IMPORT_BYTES`), and read through a bounded reader in case it grows meanwhile.
+fn read_timeline(path: &Path) -> Result<Vec<u8>, String> {
+    let limit = api::MAX_IMPORT_BYTES as u64;
+    let too_large = || "The timeline file is larger than 30 MB".to_string();
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let size = file.metadata().map_err(|e| format!("{}: {e}", path.display()))?.len();
+    if size > limit {
+        return Err(too_large());
+    }
+    let mut data = Vec::with_capacity(size as usize);
+    std::io::Read::read_to_end(&mut std::io::Read::take(file, limit + 1), &mut data)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if data.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(data)
+}
+
 fn read_text(path: &Path) -> Result<String, String> {
     let data = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     decode_upload(&data).ok_or_else(|| format!("{}: not UTF-8 or UTF-16 text", path.display()))
@@ -140,17 +159,17 @@ fn decode_upload(data: &[u8]) -> Option<String> {
 
 fn import(args: &Args, env: &Env<'_>) -> Result<(), String> {
     let path = PathBuf::from(args.positional.first().ok_or("import needs a timeline file")?);
-    let text = read_text(&path)?;
+    let data = read_timeline(&path)?;
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let opts = options(args)?;
     let output = if args.switch("--native") {
-        let imported = model::import_project(&name, &text, &opts, env).map_err(|e| e.message)?;
+        let imported = model::import_project(&name, &data, &opts, env).map_err(|e| e.message)?;
         for warning in &imported.warnings {
             eprintln!("warning: {warning}");
         }
         splice_model::migrate::save_native(&imported.project)
     } else {
-        let project = api::import_timeline(&name, &text, &opts, env).map_err(|e| e.message)?;
+        let project = api::import_bytes(&name, &data, &opts, env).map_err(|e| e.message)?;
         for warning in project["compatibilityWarnings"].as_array().into_iter().flatten() {
             eprintln!("warning: {}", warning.as_str().unwrap_or_default());
         }
@@ -225,10 +244,10 @@ fn convert(args: &Args, env: &Env<'_>) -> Result<(), String> {
             _ => return Err("choose the output format (--format)".into()),
         },
     };
-    let text = read_text(&input)?;
+    let data = read_timeline(&input)?;
     let name = input.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let opts = options(args)?;
-    let (project, exported) = api::convert(&name, &text, &format, &opts, &opts, env).map_err(|e| e.message)?;
+    let (project, exported) = api::convert(&name, &data, &format, &opts, &opts, env).map_err(|e| e.message)?;
     for warning in project["compatibilityWarnings"].as_array().into_iter().flatten() {
         eprintln!("import: {}", warning.as_str().unwrap_or_default());
     }
@@ -343,7 +362,8 @@ fn dispatch(request: &Value, env: &Env<'_>) -> Result<Value, InterchangeError> {
         }
         "import" => api::import_timeline(&str_arg("filename"), &str_arg("text"), &request["options"], env)?,
         "import_native" => {
-            let imported = model::import_project(&str_arg("filename"), &str_arg("text"), &request["options"], env)?;
+            let imported =
+                model::import_project(&str_arg("filename"), str_arg("text").as_bytes(), &request["options"], env)?;
             json!({"project": splice_model::migrate::export_reference(&imported.project), "warnings": imported.warnings,
                    "native": splice_model::migrate::save_native(&imported.project)})
         }

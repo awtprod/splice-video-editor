@@ -74,8 +74,8 @@ implementations and lists every difference. CI runs all three on Linux and Windo
 Status (2026-12-06, Linux): of the 152 tests in the seven suites, 121 call the binary and pass,
 13 touch only the reference (the HTTP server routes, the desktop package, and the linked-media
 tests driven through the server; `tests/media.rs` covers the native resolver instead), and 18
-are skipped (16 that patch the reference's internals or its link registry, AAF, and 2 that need
-the `opentimelineio` package); none fail. The differential check finds no difference in 1,336
+are skipped (15 that patch the reference's internals or its link registry, 1 that writes AAF, and 2
+that need the `opentimelineio` package); none fail. The differential check finds no difference in 1,336
 comparisons each for seeds 1-3 (300 mutants per format) and in 4,136 for seed 4 (1,000).
 
 On Windows (CI), where the reference's interchange suites had never run, four tests fail on the

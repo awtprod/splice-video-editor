@@ -430,7 +430,7 @@ impl Writer<'_> {
             ("source_range", Value::Null),
             ("effects", json!([])),
             ("markers", json!([])),
-            ("enabled", json!(true)),
+            ("enabled", json!(!events.first().is_some_and(|e| self.cut.hidden_tracks.contains(&e.track)))),
             ("color", Value::Null),
             ("children", Value::Array(children)),
             ("kind", json!(kind)),

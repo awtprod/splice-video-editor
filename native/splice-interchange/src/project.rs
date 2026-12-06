@@ -134,6 +134,22 @@ pub fn clean_effects(clip: &Value, warnings: &mut Vec<String>) -> Map<String, Va
                 ));
                 continue;
             };
+            if points.len() > 2000 {
+                // the reference drops these silently; Splice keeps 2,000 keys a property
+                let dropped = &points[2000..];
+                let times: Vec<f64> = dropped.iter().filter_map(|p| py::finite(get(p, "time"))).collect();
+                let span = match (times.iter().copied().reduce(f64::min), times.iter().copied().reduce(f64::max)) {
+                    (Some(a), Some(b)) => format!(" (from {} s to {} s)", py::g(a), py::g(b)),
+                    _ => String::new(),
+                };
+                warnings.push(format!(
+                    "{name}: {} of its {} {} keyframes, those after the first 2000{span}, were not imported (Splice keeps \
+                     2000 a property).",
+                    dropped.len(),
+                    points.len(),
+                    transform_label(key)
+                ));
+            }
             let mut good: Vec<(f64, f64)> = points
                 .iter()
                 .take(2000)

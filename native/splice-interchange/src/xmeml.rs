@@ -1161,7 +1161,7 @@ impl<'a> Writer<'a> {
                 .collect();
             let at = video_tracks.len();
             self.track_items(&mut track, &events, "video", 1, &mut item_of, 0, at)?;
-            text_el(&mut track, "enabled", "TRUE");
+            text_el(&mut track, "enabled", if cut.hidden_tracks.contains(&number) { "FALSE" } else { "TRUE" });
             text_el(&mut track, "locked", "FALSE");
             video_tracks.push(track);
         }
@@ -1218,7 +1218,8 @@ impl<'a> Writer<'a> {
                 for i in &chosen {
                     audio_index.insert((cut.events[*i].id.clone(), channel), index);
                 }
-                text_el(&mut track, "enabled", "TRUE");
+                let hidden = chosen.first().is_some_and(|i| cut.hidden_tracks.contains(&cut.events[*i].track));
+                text_el(&mut track, "enabled", if hidden { "FALSE" } else { "TRUE" });
                 text_el(&mut track, "locked", "FALSE");
                 text_el(&mut track, "outputchannelindex", channel);
                 audio_tracks.push(track);
@@ -2115,7 +2116,6 @@ impl<'a, 'b> Reader<'a, 'b> {
                             .keyframe_points(p, origin)?
                             .into_iter()
                             .filter_map(|(time, v)| v.map(|v| point(time, convert(v))))
-                            .take(2000)
                             .collect();
                         if !points.is_empty() {
                             set_key(&mut keys, parameter_id, points);
@@ -2142,8 +2142,7 @@ impl<'a, 'b> Reader<'a, 'b> {
                         }
                     }
                     if !xs.is_empty() {
-                        xs.truncate(2000);
-                        ys.truncate(2000);
+                        // every key goes on; the project builder keeps 2,000 a property and reports the rest
                         set_key(&mut keys, "x", xs);
                         set_key(&mut keys, "y", ys);
                     }
@@ -2170,7 +2169,6 @@ impl<'a, 'b> Reader<'a, 'b> {
                         .keyframe_points(p, origin)?
                         .into_iter()
                         .filter_map(|(t, v)| v.map(|v| point(t, v)))
-                        .take(2000)
                         .collect();
                     if !points.is_empty() {
                         clip.keyframes().insert("opacity".into(), Value::Array(points));
@@ -2195,7 +2193,6 @@ impl<'a, 'b> Reader<'a, 'b> {
                     .keyframe_points(p, origin)?
                     .into_iter()
                     .filter_map(|(t, v)| v.map(|v| point(t, py::round_to(v * 100.0, 6))))
-                    .take(2000)
                     .collect();
                 if !points.is_empty() {
                     clip.keyframes().insert("volume".into(), Value::Array(points));

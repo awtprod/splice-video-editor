@@ -61,11 +61,32 @@ def loose_version(text):
     return bool(found) and not re.fullmatch(r'1\.[0-9]+', found.group(2))
 
 
+REEL_SUFFIX = re.compile(r'^(\* REEL \S+ = .*?) \(reel [^\n]*\)$', re.M)
+
+
+def intended(nat):
+    """The native answer with its intended additions taken out (recorded divergences): an EDL
+    mapping comment that also names a shortened reel, and the report line saying so."""
+    def strip(value):
+        if isinstance(value, str):
+            value = REEL_SUFFIX.sub(r'\1', value)
+            return '\n'.join(line for line in value.split('\n') if not re.search(r'^(  - )?Source .*: its reel .* is written as ', line))
+        if isinstance(value, list):
+            return [strip(v) for v in value if not (isinstance(v, str) and re.match(r'Source .*: its reel .* is written as ', v))]
+        if isinstance(value, dict):
+            out = {k: strip(v) for k, v in value.items()}
+            if isinstance(value.get('report'), str) and isinstance(value.get('issues'), int):
+                out['issues'] -= len(re.findall(r'^  - Source .*: its reel .* is written as ', value['report'], re.M))
+            return out
+        return value
+    return strip(nat)
+
+
 def same(ref, nat, text=None):
     """Equal results. Both refusing a document as not well-formed XML counts as equal: the
     native parser words those details differently from expat (a recorded divergence)."""
     if 'ok' in ref and 'ok' in nat:
-        return ref['ok'] == nat['ok']
+        return ref['ok'] == intended(nat['ok'])
     # a declared version outside 1.x: refused as the XML specification says (and as the strict
     # expat builds do); a looser expat reads on (recorded divergence)
     if nat.get('error', '').startswith(XML_REFUSAL + ' XML declaration') and loose_version(text):
