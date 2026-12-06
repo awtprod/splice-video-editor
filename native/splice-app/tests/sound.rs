@@ -162,3 +162,43 @@ fn while_the_sound_starts_slowly_the_picture_waits_for_it() {
     let t = app.doc.editor.time.as_secs_f64();
     assert!(t > 1.2, "playback went on once the sound started: {t}");
 }
+
+#[test]
+fn dragging_a_fader_while_playing_never_leaves_the_device_without_sound() {
+    use splice_model::edit::project_ops::MixPatch;
+    let (mut app, _control) = tone_app("snd-drag");
+    app.play_program(1.0);
+    run_for(&mut app, Duration::from_millis(600));
+    let before = app.program.audio.underruns().expect("the sound engine runs");
+    // A continuous 3-s drag of A1's fader and pan (as the header's controls do every frame),
+    // then the release, which makes it one edit.
+    let started = Instant::now();
+    let mut frames = 0u32;
+    while started.elapsed() < Duration::from_secs(3) {
+        let phase = started.elapsed().as_secs_f64();
+        let gain = 100.0 + 80.0 * (phase * 3.0).sin();
+        let pan = 60.0 * (phase * 2.0).sin();
+        app.preview_mix(1, MixPatch { gain: Some(gain), pan: Some(pan), ..Default::default() });
+        app.tick_transport();
+        frames += 1;
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    // The drag is heard before it is released: the fader at zero silences A1 at once.
+    app.preview_mix(1, MixPatch { gain: Some(0.0), pan: Some(0.0), ..Default::default() });
+    run_for(&mut app, Duration::from_millis(250));
+    let _ = app.program.audio.meters();
+    run_for(&mut app, Duration::from_millis(150));
+    let silent = app.program.audio.meters().unwrap();
+    let a1 = silent.tracks.iter().find(|(k, _)| *k == -1).map_or(0.0, |(_, v)| *v);
+    assert!(a1 < 1e-4, "A1 with its fader dragged to zero: {a1}");
+    app.run(Command::TrackGain(1, 40.0)).unwrap();
+    run_for(&mut app, Duration::from_millis(300));
+    let after = app.program.audio.underruns().unwrap();
+    println!("{frames} drag frames; underruns {before} -> {after}; {}", app.program.audio.diagnostics());
+    assert_eq!(after, before, "the device ran out of sound during the drag");
+    assert_eq!(
+        app.doc.project().track_mix.as_ref().and_then(|m| m.get("-1")).and_then(|x| x.gain),
+        Some(40.0),
+        "the release is one edit"
+    );
+}

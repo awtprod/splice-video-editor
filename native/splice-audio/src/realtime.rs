@@ -157,6 +157,11 @@ pub struct Shared {
     /// Plans handed to the engine, and the plan of the block being heard.
     plan_asked: AtomicU64,
     plan_heard: AtomicU64,
+    /// Realtime trims per track (left, right gain as f32 bits, in the mixer's track order) and a
+    /// counter bumped when they change ([`Engine::set_track_trim`]).
+    trim_l: [AtomicU32; METER_TRACKS],
+    trim_r: [AtomicU32; METER_TRACKS],
+    trim_gen: AtomicU64,
     /// Output latency the device reports, nanoseconds.
     latency_ns: AtomicU64,
     /// 0 none, 1 device lost, 2 another stream error.
@@ -190,6 +195,9 @@ impl Shared {
             track_peak: std::array::from_fn(|_| AtomicU32::new(0)),
             plan_asked: AtomicU64::new(0),
             plan_heard: AtomicU64::new(0),
+            trim_l: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
+            trim_r: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
+            trim_gen: AtomicU64::new(0),
             latency_ns: AtomicU64::new(0),
             device_error: AtomicU32::new(0),
             last_read: Mutex::new(None),
@@ -378,7 +386,7 @@ impl Callback {
         let mut ended = false;
         let mut i = 0;
         while playing && i < frames {
-            if self.have && self.used >= self.current.frames && self.current.end && self.current.generation == accept {
+            if self.have && self.used >= self.current.frames && self.current.end && self.current.generation >= accept {
                 // The last block of a scrub grain has played: stop until the next command.
                 self.have = false;
                 shared.playing.store(false, Ordering::Release);
@@ -386,13 +394,15 @@ impl Callback {
                 ended = true;
                 break;
             }
-            if !self.have || self.used >= self.current.frames || self.current.generation != accept {
+            if !self.have || self.used >= self.current.frames || self.current.generation < accept {
                 // Next block of the accepted generation (stale ones are dropped).
                 let mut found = false;
                 while pops < self.max_pops {
                     let Ok(b) = self.rx.pop() else { break };
                     pops += 1;
-                    if b.generation == accept {
+                    // A newer generation than announced is a new mix pushed just before it is
+                    // announced (generations only grow): it is taken, not dropped.
+                    if b.generation >= accept {
                         self.current = b;
                         self.used = 0;
                         self.have = true;
@@ -791,6 +801,19 @@ impl Engine {
         let _ = self.tx.send(Command::Plan(plan));
     }
 
+    /// A realtime trim on track `key`'s sum (linear gain left and right, before its effects),
+    /// applied to the next blocks rendered without changing the plan: what a fader or pan being
+    /// dragged sets. The next [`Engine::set_plan`] (the change made an edit) clears every trim.
+    /// Tracks the mixer does not have, or past [`METER_TRACKS`], are ignored.
+    pub fn set_track_trim(&self, key: TrackKey, left: f32, right: f32) {
+        let order = self.track_order.lock().map(|o| o.clone()).unwrap_or_default();
+        let Some(i) = order.iter().position(|k| *k == key).filter(|i| *i < METER_TRACKS) else { return };
+        let clean = |v: f32| if v.is_finite() { v.clamp(0.0, 8.0) } else { 1.0 };
+        self.shared.trim_l[i].store(clean(left).to_bits(), Ordering::Relaxed);
+        self.shared.trim_r[i].store(clean(right).to_bits(), Ordering::Relaxed);
+        self.shared.trim_gen.fetch_add(1, Ordering::Release);
+    }
+
     /// Each track's peak (linear) in what was heard since the last call, by track key; at most
     /// [`METER_TRACKS`] tracks (the lowest keys). Just after a plan change the first blocks may
     /// still be the old plan's.
@@ -868,6 +891,74 @@ impl Drop for Engine {
 }
 
 /// The feeder: renders blocks for the transport and keeps the ring full.
+/// A new mix to build off the feeder thread: its plan, the mixer options, its number, the
+/// timeline sample its first block starts at, and the transport changes at the time of asking.
+struct BuildAsk {
+    plan: Arc<Plan>,
+    opts: MixerOptions,
+    number: u64,
+    start: i64,
+    transport: u64,
+}
+
+/// Blocks of a new mix the builder renders before it is swapped in: after the swap the device
+/// starts on these (about 43 ms), not on one block the feeder must follow within a period.
+const BUILT_BLOCKS: usize = 8;
+
+/// A mix the builder made: the mixer (pre-rolled), its first blocks (planar) from `start`, how
+/// long it took (seconds), and whether rendering it failed.
+struct Built {
+    mixer: Mixer,
+    number: u64,
+    start: i64,
+    data: Vec<Vec<f32>>,
+    took: f64,
+    transport: u64,
+    ok: Result<(), Error>,
+}
+
+/// The builder thread: newest ask first (older ones queued behind it are skipped).
+fn spawn_builder(provider: Arc<dyn SourceProvider>, ch: usize) -> (mpsc::Sender<BuildAsk>, mpsc::Receiver<Built>) {
+    let (ask_tx, ask_rx) = mpsc::channel::<BuildAsk>();
+    let (built_tx, built_rx) = mpsc::channel::<Built>();
+    let spawned = std::thread::Builder::new().name("splice-audio-builder".into()).spawn(move || {
+        while let Ok(mut ask) = ask_rx.recv() {
+            while let Ok(newer) = ask_rx.try_recv() {
+                ask = newer;
+            }
+            let t0 = Instant::now();
+            let mut mixer = Mixer::new(ask.plan, provider.clone(), ask.opts);
+            let mut data = vec![vec![0f32; BLOCK_FRAMES * BUILT_BLOCKS]; ch];
+            let ok = mixer.render(ask.start, &mut data, BLOCK_FRAMES * BUILT_BLOCKS);
+            let built = Built {
+                mixer,
+                number: ask.number,
+                start: ask.start,
+                data,
+                took: t0.elapsed().as_secs_f64(),
+                transport: ask.transport,
+                ok,
+            };
+            if built_tx.send(built).is_err() {
+                return;
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        log::error!("could not start the audio mix builder: {e}");
+    }
+    (ask_tx, built_rx)
+}
+
+/// Every realtime trim back to unity (a new mix has the committed values).
+fn reset_trims(shared: &Shared, seen: &mut u64) {
+    for i in 0..METER_TRACKS {
+        shared.trim_l[i].store(1f32.to_bits(), Ordering::Relaxed);
+        shared.trim_r[i].store(1f32.to_bits(), Ordering::Relaxed);
+    }
+    *seen = shared.trim_gen.load(Ordering::Acquire);
+}
+
 fn feed(
     mut mixer: Mixer,
     provider: Arc<dyn SourceProvider>,
@@ -882,8 +973,19 @@ fn feed(
     let mut plan_gen = 0u64;
     // A mix change waiting for its first block, and how far ahead (seconds) such a block is
     // rendered (learned from previous switches).
-    let mut switching = false;
+    // The plan the mixer in use was built from (stamped on its blocks), the transport changes
+    // so far, and the builder of new mixes (see `BuildAsk`).
+    let mut mixer_plan = 0u64;
+    let mut building = false;
+    let mut ready: Option<Built> = None;
+    let mut prepared: std::collections::VecDeque<Block> = std::collections::VecDeque::with_capacity(BUILT_BLOCKS);
+    let mut transport_gen = 0u64;
+    let (build_tx, built_rx) = spawn_builder(provider.clone(), ch);
     let mut switch_lead = 0.03f64;
+    // A command taken while coalescing plans, handled next; the trims last applied.
+    let mut deferred: Option<Command> = None;
+    let mut trims_seen = u64::MAX;
+    let mut trims = [(1f32, 1f32); METER_TRACKS];
     let mut playing = false;
     let mut rate = 1.0f64;
     let mut pos = 0f64; // timeline sample of the next block's first frame
@@ -912,12 +1014,17 @@ fn feed(
         // Commands first (never wait while there is room and something to play).
         let wait =
             if (playing || scrub.is_some()) && tx.slots() > 0 { Duration::ZERO } else { Duration::from_millis(2) };
-        match rx.recv_timeout(wait) {
+        let next = match deferred.take() {
+            Some(cmd) => Ok(cmd),
+            None => rx.recv_timeout(wait),
+        };
+        match next {
             Ok(cmd) => {
                 match cmd {
                     Command::Play => {
-                        // A transport change starts a generation of its own.
-                        switching = false;
+                        // A transport change starts a generation of its own (a mix being built
+                        // for the old position no longer brings its first block).
+                        transport_gen += 1;
                         if !sought {
                             pos = shared.heard_now().round();
                         }
@@ -928,8 +1035,9 @@ fn feed(
                         shared.playing.store(true, Ordering::Release);
                     }
                     Command::Pause => {
-                        // A transport change starts a generation of its own.
-                        switching = false;
+                        // A transport change starts a generation of its own (a mix being built
+                        // for the old position no longer brings its first block).
+                        transport_gen += 1;
                         playing = false;
                         scrub = None;
                         sought = false;
@@ -937,8 +1045,9 @@ fn feed(
                         bump(&mut generation, &shared);
                     }
                     Command::Seek(s) => {
-                        // A transport change starts a generation of its own.
-                        switching = false;
+                        // A transport change starts a generation of its own (a mix being built
+                        // for the old position no longer brings its first block).
+                        transport_gen += 1;
                         pos = s as f64;
                         sought = true;
                         bump(&mut generation, &shared);
@@ -946,8 +1055,9 @@ fn feed(
                         shared.seek_gen.store(generation, Ordering::Release);
                     }
                     Command::Rate(r) => {
-                        // A transport change starts a generation of its own.
-                        switching = false;
+                        // A transport change starts a generation of its own (a mix being built
+                        // for the old position no longer brings its first block).
+                        transport_gen += 1;
                         if playing || !sought {
                             // Continue from what is heard, not from what was queued.
                             pos = shared.heard_now().round();
@@ -964,8 +1074,9 @@ fn feed(
                         bump(&mut generation, &shared);
                     }
                     Command::Scrub(s) => {
-                        // A transport change starts a generation of its own.
-                        switching = false;
+                        // A transport change starts a generation of its own (a mix being built
+                        // for the old position no longer brings its first block).
+                        transport_gen += 1;
                         playing = false;
                         rate = 1.0;
                         pos = s as f64;
@@ -974,18 +1085,40 @@ fn feed(
                         bump(&mut generation, &shared);
                         shared.playing.store(true, Ordering::Release);
                     }
-                    Command::Plan(p) => {
+                    Command::Plan(mut p) => {
+                        // Latest wins: plans queued behind this one replace it (a fader drag
+                        // released several times), and only the newest mixer is built.
+                        while let Ok(next) = rx.try_recv() {
+                            match next {
+                                Command::Plan(q) => {
+                                    plan_gen += 1;
+                                    p = q;
+                                }
+                                other => {
+                                    deferred = Some(other);
+                                    break;
+                                }
+                            }
+                        }
                         plan_gen += 1;
                         let opts = mixer.options().clone();
-                        mixer = Mixer::new(p, provider.clone(), opts);
-                        chunk_start = i64::MIN;
                         if playing {
-                            // Gapless: the blocks already queued keep playing while the new
-                            // mix's first block is rendered at what will be heard by then; the
-                            // switch happens when it is pushed (see `switching` below).
-                            switching = true;
-                            pos = (shared.heard_now() + switch_lead * mixer.rate() as f64 * rate).round();
+                            // Gapless and off this thread: the builder makes the new mixer and
+                            // renders its first block at what will be heard by then, while this
+                            // thread keeps the device fed with the old mix (and its trims).
+                            let start = (shared.heard_now() + switch_lead * mixer.rate() as f64 * rate).round() as i64;
+                            let ask = BuildAsk { plan: p, opts, number: plan_gen, start, transport: transport_gen };
+                            if build_tx.send(ask).is_err() {
+                                return;
+                            }
+                            building = true;
+                            ready = None;
                         } else {
+                            // Paused: nothing is playing, so the new mix simply replaces the old.
+                            mixer = Mixer::new(p, provider.clone(), opts);
+                            mixer_plan = plan_gen;
+                            chunk_start = i64::MIN;
+                            reset_trims(&shared, &mut trims_seen);
                             bump(&mut generation, &shared);
                         }
                     }
@@ -996,19 +1129,106 @@ fn feed(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         }
-        if !(playing || scrub.is_some()) {
+        // A new mix the builder finished: it replaces the old one as soon as there is room in
+        // the ring for its first blocks (so the device finds them the moment it is switched).
+        while let Ok(b) = built_rx.try_recv() {
+            if b.number == plan_gen {
+                ready = Some(b);
+            }
+        }
+        let room = tx.slots() >= 2;
+        if let Some(b) = ready.take_if(|_| room) {
+            building = false;
+            mixer = b.mixer;
+            mixer_plan = b.number;
+            chunk_start = i64::MIN;
+            reset_trims(&shared, &mut trims_seen);
+            switch_lead = (0.5 * switch_lead + 0.5 * b.took * 1.5).clamp(0.005, 0.5);
+            let usable = playing && rate == 1.0 && scrub.is_none() && b.transport == transport_gen && b.ok.is_ok();
+            if usable {
+                // Pushed first, announced after: a callback in between finds them (it takes a
+                // newer generation than announced) instead of an empty ring. Blocks that do not
+                // fit yet wait in `prepared` and go in as room appears, before anything else.
+                pos = b.start as f64;
+                mixer.take_track_peaks(&mut block.tracks);
+                prepared.clear();
+                for k in 0..BUILT_BLOCKS {
+                    block.generation = generation + 1;
+                    block.plan = b.number;
+                    block.frames = BLOCK_FRAMES;
+                    block.position = pos;
+                    block.step = 1.0;
+                    block.end = false;
+                    for i in 0..BLOCK_FRAMES {
+                        for c in 0..ch {
+                            block.data[i * ch + c] = b.data[c][k * BLOCK_FRAMES + i];
+                        }
+                    }
+                    prepared.push_back(block);
+                    pos += BLOCK_FRAMES as f64;
+                    block.tracks = [0.0; METER_TRACKS];
+                }
+                while tx.slots() > 0 {
+                    let Some(first) = prepared.pop_front() else { break };
+                    let _ = tx.push(first);
+                }
+                bump(&mut generation, &shared);
+            } else if playing {
+                // The position moved meanwhile: the new mix goes on from what is heard.
+                pos = shared.heard_now().round();
+                bump(&mut generation, &shared);
+            }
+            if let Err(e) = b.ok {
+                playing = false;
+                fail(e, &shared);
+            }
+        } else if ready.is_some() && playing {
+            // Waiting for room: the device drains what is queued.
+            std::thread::sleep(Duration::from_micros(500));
             continue;
         }
-        if tx.slots() == 0 {
+        if !(playing || scrub.is_some()) {
+            prepared.clear();
+            continue;
+        }
+        // The rest of a new mix's first blocks go in before anything is rendered.
+        if !prepared.is_empty() {
+            while tx.slots() > 0 {
+                let Some(first) = prepared.pop_front() else { break };
+                if first.generation != generation {
+                    prepared.clear();
+                    break;
+                }
+                let _ = tx.push(first);
+            }
+            if !prepared.is_empty() {
+                std::thread::sleep(Duration::from_micros(500));
+            }
+            continue;
+        }
+        // While a new mix is being built, room is kept in the ring for its first blocks (the
+        // producer cannot take queued blocks back out).
+        if tx.slots() == 0 || (building && tx.slots() <= BUILT_BLOCKS) {
             std::thread::sleep(Duration::from_micros(500));
             continue;
         }
         let t0 = Instant::now();
         let n = BLOCK_FRAMES;
+        let tg = shared.trim_gen.load(Ordering::Acquire);
+        if tg != trims_seen {
+            trims_seen = tg;
+            for (i, t) in trims.iter_mut().enumerate() {
+                *t = (
+                    f32::from_bits(shared.trim_l[i].load(Ordering::Relaxed)),
+                    f32::from_bits(shared.trim_r[i].load(Ordering::Relaxed)),
+                );
+            }
+            mixer.set_trims(&trims);
+        }
         // A mix switch's first block belongs to the next generation; the callback is told to
         // take it (dropping the old mix's queued blocks) only once it is ready.
-        block.generation = if switching { generation + 1 } else { generation };
-        block.plan = plan_gen;
+        block.generation = generation;
+        block.plan = mixer_plan;
         block.frames = n;
         block.position = pos;
         block.end = false;
@@ -1083,13 +1303,6 @@ fn feed(
             pos += n as f64 * rate;
         }
         mixer.take_track_peaks(&mut block.tracks);
-        if switching {
-            switching = false;
-            bump(&mut generation, &shared);
-            // How far ahead the next switch starts: about as long as this one took to render.
-            let took = t0.elapsed().as_secs_f64();
-            switch_lead = (0.5 * switch_lead + 0.5 * took * 1.5).clamp(0.005, 0.5);
-        }
         let us = t0.elapsed().as_micros() as u64;
         worst = worst.max(us);
         rendered += 1;

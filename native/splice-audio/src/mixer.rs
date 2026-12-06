@@ -248,6 +248,9 @@ struct TrackBus {
     /// The largest absolute sample of the track's sum (after its effects) since
     /// [`Mixer::take_track_peaks`] last read it.
     peak: f32,
+    /// A realtime trim on the track's sum (left, right), before its effects: what a fader or
+    /// pan being dragged changes until the change is planned ([`Mixer::set_trims`]).
+    trim: (f32, f32),
 }
 
 /// Renders the mix of a [`Plan`].
@@ -267,6 +270,9 @@ pub struct Mixer {
     next: i64,
     /// Events whose source failed to open (named once in `warnings`).
     pub warnings: Vec<String>,
+    /// Nothing carries state from one sample to the next (no effects, no stretched or
+    /// retimed sound): a new position needs no pre-roll.
+    stateless: bool,
 }
 
 impl Mixer {
@@ -289,6 +295,7 @@ impl Mixer {
                     fx: FxChain::new(t.fx.clone(), rate, 2, BLOCK),
                     buf: [vec![0.0; BLOCK], vec![0.0; BLOCK]],
                     peak: 0.0,
+                    trim: (1.0, 1.0),
                 },
             );
         }
@@ -297,6 +304,9 @@ impl Mixer {
             Master::EqOnly => crate::dsp::fx::FxSettings { eq: plan.master_fx.eq.clone(), ..Default::default() },
             Master::Off => Default::default(),
         };
+        let stateless = master_settings.is_empty()
+            && plan.events.iter().all(|e| !e.is_stateful())
+            && plan.tracks.values().all(|t| t.fx.is_empty());
         let master = FxChain::new(master_settings, rate, mix_layout.channels(), BLOCK);
         Mixer {
             plan,
@@ -310,6 +320,7 @@ impl Mixer {
             program: vec![vec![0.0; BLOCK]; mix_layout.channels()],
             next: i64::MIN,
             warnings: Vec::new(),
+            stateless,
             opts,
         }
     }
@@ -321,6 +332,14 @@ impl Mixer {
     /// The tracks [`Mixer::take_track_peaks`] reports, in its order (ascending key).
     pub fn track_order(&self) -> Vec<TrackKey> {
         self.tracks.keys().copied().collect()
+    }
+
+    /// Sets each track's realtime trim (left, right) in [`Mixer::track_order`]; tracks past the
+    /// end of `trims` get none. Does not allocate.
+    pub fn set_trims(&mut self, trims: &[(f32, f32)]) {
+        for (i, bus) in self.tracks.values_mut().enumerate() {
+            bus.trim = trims.get(i).copied().unwrap_or((1.0, 1.0));
+        }
     }
 
     /// Writes each track's peak since the last call (in [`Mixer::track_order`], as many as fit
@@ -383,7 +402,8 @@ impl Mixer {
             return Err(Error::Invalid("Render buffer smaller than asked".into()));
         }
         if start != self.next {
-            let pre = (self.opts.preroll as i64).min(start.max(0));
+            // The pre-roll rebuilds effect and stretch state; without any there is none to build.
+            let pre = if self.stateless { 0 } else { (self.opts.preroll as i64).min(start.max(0)) };
             self.reset(start - pre);
             let mut scratch = vec![vec![0.0f32; BLOCK]; self.output_layout().channels()];
             let mut at = start - pre;
@@ -465,6 +485,11 @@ impl Mixer {
             c[..n].fill(0.0);
         }
         for bus in self.tracks.values_mut() {
+            if bus.trim != (1.0, 1.0) {
+                let (tl, tr) = bus.trim;
+                bus.buf[0][..n].iter_mut().for_each(|x| *x *= tl);
+                bus.buf[1][..n].iter_mut().for_each(|x| *x *= tr);
+            }
             {
                 let [l, r] = &mut bus.buf;
                 let mut chans: [&mut [f32]; 2] = [&mut l[..n], &mut r[..n]];

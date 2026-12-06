@@ -132,6 +132,14 @@ pub trait AudioMonitor {
     fn mix_generations(&self) -> Option<(u64, u64)> {
         None
     }
+    /// A track's fader or pan is being dragged (`gain` percent, `pan` -100 to 100): hear it now,
+    /// without building a new mix (the change becomes an edit, and a new mix, when the drag
+    /// ends).
+    fn preview_track(&mut self, _track: u16, _gain: f64, _pan: f64) {}
+    /// Times the device asked for sound and none was ready, since the engine started.
+    fn underruns(&self) -> Option<u64> {
+        None
+    }
 }
 
 /// Levels heard since the last read.

@@ -203,7 +203,7 @@ pub struct SpliceApp {
     pub strips: crate::strips::Strips,
     /// A track fader or pan being dragged: the project with it applied, which the sound plays
     /// until the drag ends and the change is made (one undo step).
-    pub mix_preview: Option<(u16, splice_model::edit::project_ops::MixPatch, splice_model::ValidProject)>,
+    pub mix_preview: Option<(u16, splice_model::edit::project_ops::MixPatch)>,
     /// The playhead time the sound last heard while paused (a change scrubs).
     scrubbed: Option<Time>,
     /// Sound output devices (listed when the preferences are first opened).
@@ -735,7 +735,7 @@ impl SpliceApp {
             }
         }
         let base = self.doc.base_dir().map(Path::to_path_buf);
-        let sound = self.mix_preview.as_ref().map(|(_, _, q)| q.clone()).unwrap_or_else(|| p.clone());
+        let sound = p.clone();
         let req = RenderRequest { project: &sound, time: t, playing: Some(self.transport.rate), base: base.as_deref() };
         self.program.audio.play(&req);
         self.scrubbed = Some(t);
@@ -744,18 +744,20 @@ impl SpliceApp {
     /// A track fader or pan is being dragged: the sound plays the project with `patch` applied
     /// to track `n` until the drag ends (when it becomes one edit).
     pub fn preview_mix(&mut self, n: u16, patch: splice_model::edit::project_ops::MixPatch) {
-        let mut merged = self.mix_preview.as_ref().filter(|(t, _, _)| *t == n).map(|(_, p, _)| *p).unwrap_or_default();
+        let mut merged = self.mix_preview.as_ref().filter(|(t, _)| *t == n).map(|(_, p)| *p).unwrap_or_default();
         if patch.gain.is_some() {
             merged.gain = patch.gain;
         }
         if patch.pan.is_some() {
             merged.pan = patch.pan;
         }
-        let ctx =
-            splice_model::edit::ops::Ctx { time: self.doc.editor.time, selected: None, linking: true, block: None };
-        if let Ok(Some(next)) = splice_model::edit::project_ops::set_track_mix(self.doc.project(), n, merged, ctx) {
-            self.mix_preview = Some((n, merged, next));
-        }
+        let mix =
+            self.doc.project().track_mix.as_ref().and_then(|m| m.get(&format!("-{n}"))).cloned().unwrap_or_default();
+        let gain = merged.gain.unwrap_or(mix.gain.unwrap_or(100.0));
+        let pan = merged.pan.unwrap_or(mix.pan.unwrap_or(0.0));
+        // Heard at once as a realtime trim on the track (no new mix is built while dragging).
+        self.program.audio.preview_track(n, gain, pan);
+        self.mix_preview = Some((n, merged));
     }
 
     /// Runs the scrub step now (tests; the frame loop runs it every frame).

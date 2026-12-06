@@ -815,7 +815,7 @@ impl SpliceApp {
         // Fader and pan of a sound track (a drag is heard at once and is one undo step).
         if lane.is_audio() && head.height() >= 38.0 {
             let n = lane.index();
-            let preview = self.mix_preview.as_ref().filter(|(t, _, _)| *t == n).map(|(_, patch, _)| *patch);
+            let preview = self.mix_preview.as_ref().filter(|(t, _)| *t == n).map(|(_, patch)| *patch);
             let mut gain = preview.and_then(|p| p.gain).unwrap_or(mix.gain.unwrap_or(100.0));
             let mut pan = preview.and_then(|p| p.pan).unwrap_or(mix.pan.unwrap_or(0.0));
             let gr = Rect::from_min_size(pos2(head.min.x + 36.0, head.min.y + 22.0), vec2(56.0, 16.0));
