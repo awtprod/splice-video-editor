@@ -28,6 +28,8 @@ pub(crate) mod pystr;
 use pystr::{is_digit, is_space};
 
 const FORMAT: &str = "EDL";
+/// The refusal when no list would hold an event.
+pub const NOTHING_TO_LIST: &str = "The timeline has no clips an EDL can list";
 const MAX_EDL_BYTES: usize = 10 * 1024 * 1024;
 const MAX_EVENTS: usize = 20_000;
 
@@ -652,7 +654,7 @@ fn write_with(cut: &Cut, report: &mut Report, audio: bool) -> Result<Vec<(String
             let text = writer.write(&[], &format!("{} V1", cut.name), false, true)?;
             files.push(("V1".into(), text));
         } else {
-            return Err("The timeline has no clips an EDL can list".into());
+            return Err(NOTHING_TO_LIST.into());
         }
     } else if !audio && any_sound {
         writer.report.add(FORMAT, "Sound is not in the picture EDLs; choose the audio EDL option for sound lists.");

@@ -712,16 +712,24 @@ fn start_frames(options: &Value, project: &Value, rate: &Q, drop: bool) -> Resul
     }
 }
 
-/// Tracks hidden in Splice contribute no picture (or sound): their clips are exported
-/// disabled, which every format with a disabled state shows as hidden (FCPXML `enabled="0"`,
-/// FCP 7 XML and OTIO `enabled` on the clip and the track) and an EDL leaves out. The reference
-/// ignores `trackState` and turns hidden tracks over as visible ones.
+/// A hidden picture track contributes no picture, but its clips still play their own sound
+/// (Splice's rule: hiding is picture only). Its clips are exported with the picture disabled
+/// (FCPXML `enabled="0"`, FCP 7 XML and OTIO `enabled` on the clip and the track; an EDL leaves
+/// them out), and a clip that plays its camera sound gets that sound as its own enabled clip,
+/// linked to the picture, on a spare sound track: every format then carries "picture hidden,
+/// sound playing", and Splice reopens it so. The reference ignores `trackState` and turns
+/// hidden tracks over as visible ones.
 fn hide_tracks(cut: &mut Cut, state: &Value) {
     let hidden = |key: &str| py::is_true(get(get(state, key), "hidden"));
     let mut tracks: Vec<i64> = Vec::new();
+    let mut sounds: Vec<Event> = Vec::new();
+    let spare = cut.events.iter().filter(|e| e.kind == "audio").map(|e| e.track.abs()).max().unwrap_or(0);
+    let mut sound_tracks: Vec<(i64, i64)> = Vec::new();
     for event in cut.events.iter_mut() {
-        let lane = if event.kind == "audio" { "audio" } else { "video" };
-        let key = format!("{lane}:{}", event.track);
+        if event.kind == "audio" {
+            continue;
+        }
+        let key = format!("video:{}", event.track);
         let is_hidden = if event.kind == "title" {
             // a title track's own state, else the picture track it shares (engine.js trackState)
             let own = format!("title:{}", event.track);
@@ -729,20 +737,56 @@ fn hide_tracks(cut: &mut Cut, state: &Value) {
         } else {
             hidden(&key)
         };
-        if is_hidden {
-            event.enabled = false;
-            if !tracks.contains(&event.track) {
-                tracks.push(event.track);
-            }
+        if !is_hidden {
+            continue;
         }
+        if !tracks.contains(&event.track) {
+            tracks.push(event.track);
+        }
+        if event.enabled && event.kind == "video" && event.embedded_audio {
+            let track = match sound_tracks.iter().find(|(v, _)| *v == event.track) {
+                Some((_, a)) => *a,
+                None => {
+                    let a = -(spare + 1 + sound_tracks.len() as i64);
+                    sound_tracks.push((event.track, a));
+                    a
+                }
+            };
+            let group = event.link_group.clone().unwrap_or_else(|| format!("hidden-{}", event.id));
+            let mut sound = event.clone();
+            sound.id = format!("{}-sound", event.id);
+            sound.kind = "audio".into();
+            sound.track = track;
+            sound.embedded_audio = false;
+            sound.markers.clear();
+            sound.link_group = Some(group.clone());
+            if let Some(transition) = sound.transition.as_mut()
+                && transition.kind == "fade"
+            {
+                transition.kind = "dissolve".into();
+            }
+            sounds.push(sound);
+            event.link_group = Some(group);
+            event.embedded_audio = false;
+        }
+        event.enabled = false;
     }
-    tracks.sort_by_key(|t| (*t < 0, t.abs()));
+    cut.events.extend(sounds);
+    tracks.sort();
     for track in &tracks {
-        let name = format!("{}{}", if *track < 0 { 'A' } else { 'V' }, track.abs());
+        let sound = sound_tracks
+            .iter()
+            .find(|(v, _)| v == track)
+            .map(|(_, a)| {
+                format!(
+                    " Its clips' own sound still plays: it is written as separate sound clips on A{}, linked to the pictures.",
+                    a.abs()
+                )
+            })
+            .unwrap_or_default();
         cut.report.note(format!(
-            "Track {name} is hidden in Splice: its clips are exported disabled (FCPXML, FCP 7 XML and OTIO mark them \
-             disabled; an EDL leaves them out), so the receiving app does not {} them.",
-            if *track < 0 { "play" } else { "show" }
+            "Track V{track} is hidden in Splice: its picture is exported disabled (FCPXML, FCP 7 XML and OTIO mark the \
+             clips disabled; an EDL leaves them out), so the receiving app does not show it.{sound}"
         ));
     }
     cut.hidden_tracks = tracks;

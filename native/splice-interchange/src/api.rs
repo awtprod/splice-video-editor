@@ -378,8 +378,22 @@ pub fn export_timeline(project: &Value, options: &Value, env: &Env<'_>) -> Resul
         files.push((format!("{base}.fcpxml"), Content::Text(fcpxml::write(&mut cut)?)));
     }
     if formats.contains(&"edl") {
-        for (suffix, text) in edl::write(&mut cut, py::truthy(get(&options, "audioEdl")))? {
-            files.push((format!("{base}-{suffix}.edl"), Content::Text(text)));
+        match edl::write(&mut cut, py::truthy(get(&options, "audioEdl"))) {
+            Ok(lists) => {
+                for (suffix, text) in lists {
+                    files.push((format!("{base}-{suffix}.edl"), Content::Text(text)));
+                }
+            }
+            // with nothing an EDL can list (every picture hidden, say), the other formats are
+            // still written and the report says why there is no EDL; asked alone, it is refused
+            Err(e) if formats.len() > 1 && e.message == edl::NOTHING_TO_LIST => {
+                cut.report.add(
+                    "EDL",
+                    "No EDL was written: no clip is left that an EDL can list (every picture is hidden or disabled, and \
+                     no sound list was asked for, or it is empty too). The other formats were written.",
+                );
+            }
+            Err(e) => return Err(e),
         }
     }
     if formats.contains(&"otio") {

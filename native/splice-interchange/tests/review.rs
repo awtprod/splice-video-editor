@@ -256,3 +256,90 @@ fn the_first_fault_in_document_order_is_reported() {
     let early = b"<?xml version=\"1.0\" encoding=\"ascii\"?><a>\xc3\xa9<b></b></a>";
     assert!(matches!(xml::parse(early), Err(XmlError::Invalid(m)) if m.contains("invalid token")));
 }
+
+fn import(name: &str, text: &str) -> Value {
+    let roots = MediaRoots::default();
+    let env = common::env(&roots);
+    api::import_timeline(name, text, &json!({"fps": "24000/1001"}), &env)
+        .unwrap_or_else(|e| panic!("{name}: {}", e.message))
+}
+
+/// A V1 picture that plays its own camera sound, and a clip on V2.
+fn hidden_with_sound() -> Value {
+    let mut project = common::synthetic();
+    project["clips"].as_array_mut().unwrap().retain(|c| c["id"] == "v1-a" || c["id"] == "v2-drop");
+    project["markers"] = json!([]);
+    project["trackState"] = json!({"video:1": {"hidden": true}});
+    project
+}
+
+// Review round 2, A: hiding a track hides its picture only; the clip's own sound still plays,
+// in every format, and Splice reopens it so.
+#[test]
+fn a_hidden_track_keeps_playing_its_camera_sound() {
+    let project = hidden_with_sound();
+    let roots = MediaRoots::default();
+    let env = common::env(&roots);
+    let options = json!({"formats": ["fcpxml", "xmeml", "otio", "edl"], "unknownTimecode": "zero", "audioEdl": true});
+    let exported = api::export_timeline(&project, &options, &env).expect("exports");
+    assert!(exported.report.contains("Its clips' own sound still plays"), "{}", exported.report);
+
+    // the sound list holds the camera sound
+    let sound_edl = exported
+        .files
+        .iter()
+        .find(|(name, _)| name.contains("-A") && name.ends_with(".edl"))
+        .map(|(_, c)| match c {
+            Content::Text(t) => t.clone(),
+            Content::Binary(_) => String::new(),
+        })
+        .expect("a sound EDL");
+    assert!(sound_edl.lines().any(|l| l.starts_with("001") && l.contains("A001_C00")), "{sound_edl}");
+
+    // reopened from each format: the picture is disabled, its sound is an enabled clip of the
+    // same file at the same time
+    for (suffix, name) in [(".fcpxml", "t.fcpxml"), (".xml", "t.xml"), (".otio", "t.otio")] {
+        let project = import(name, file(&exported, suffix));
+        let media_of = |clip: &Value| {
+            let id = clip["mediaId"].as_str().unwrap_or_default().to_string();
+            project["media"].as_array().unwrap().iter().find(|m| m["id"] == json!(id)).map(|m| m["name"].clone())
+        };
+        let clips = project["clips"].as_array().unwrap();
+        let picture = clips
+            .iter()
+            .find(|c| c["type"] == "video" && media_of(c) == Some(json!("A001_C001_tc1h.mov")))
+            .unwrap_or_else(|| panic!("{name}: no picture"));
+        assert_eq!(picture["enabled"], json!(false), "{name}: the hidden picture is enabled");
+        let sound = clips
+            .iter()
+            .find(|c| c["type"] == "audio" && media_of(c) == Some(json!("A001_C001_tc1h.mov")))
+            .unwrap_or_else(|| panic!("{name}: the camera sound is gone: {clips:#?}"));
+        assert_ne!(sound["enabled"], json!(false), "{name}: the camera sound is disabled");
+        assert_eq!(sound["start"], picture["start"], "{name}");
+        assert_eq!(sound["duration"], picture["duration"], "{name}");
+        // and the visible V2 clip is untouched
+        assert!(clips.iter().any(|c| c["type"] == "video" && c["enabled"] != json!(false)), "{name}");
+    }
+}
+
+// Review round 2, B: with every picture hidden, asking for an EDL among other formats writes the
+// others and reports the missing EDL; asked alone, it is refused as before.
+#[test]
+fn an_empty_edl_does_not_stop_the_other_formats() {
+    let mut project = common::synthetic();
+    project["clips"].as_array_mut().unwrap().retain(|c| c["id"] == "v1-a");
+    project["markers"] = json!([]);
+    project["trackState"] = json!({"video:1": {"hidden": true}});
+    let roots = MediaRoots::default();
+    let env = common::env(&roots);
+    let all = json!({"formats": ["fcpxml", "xmeml", "otio", "edl"], "unknownTimecode": "zero"});
+    let exported = api::export_timeline(&project, &all, &env).unwrap_or_else(|e| panic!("{}", e.message));
+    let names: Vec<&str> = exported.files.iter().map(|(n, _)| n.as_str()).collect();
+    for suffix in [".fcpxml", ".xml", ".otio"] {
+        assert!(names.iter().any(|n| n.ends_with(suffix)), "{suffix} missing: {names:?}");
+    }
+    assert!(exported.report.contains("No EDL was written"), "{}", exported.report);
+    let alone = json!({"formats": ["edl"], "unknownTimecode": "zero"});
+    let error = api::export_timeline(&project, &alone, &env).expect_err("an EDL alone has nothing to list");
+    assert!(error.message.contains("no clips an EDL can list"), "{}", error.message);
+}
