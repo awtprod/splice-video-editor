@@ -140,6 +140,51 @@ mod tests {
     }
 
     #[test]
+    fn every_phase_is_flat_to_18_khz() {
+        // The interpolator itself: each phase's frequency response, not a tone's maximum.
+        let taps = table();
+        for (p, row) in taps.iter().enumerate() {
+            for k in 1..=180 {
+                let f = k as f64 * 100.0;
+                let w = 2.0 * std::f64::consts::PI * f / 48000.0;
+                let (mut re, mut im) = (0.0, 0.0);
+                for (n, t) in row.iter().enumerate() {
+                    re += *t as f64 * (w * n as f64).cos();
+                    im -= *t as f64 * (w * n as f64).sin();
+                }
+                let db = 20.0 * re.hypot(im).log10();
+                assert!(db.abs() < 0.002, "phase {p} at {f} Hz: {db} dB");
+            }
+        }
+    }
+
+    #[test]
+    fn reads_tones_at_any_phase_as_their_four_times_oversampled_peak() {
+        // Off-grid phases and frequencies: the detector against the exact signal at the same
+        // quarter-sample points (what 4× oversampling can see), within 0.01 dB.
+        for f in [997.0, 4410.0, 9000.0, 12000.0, 15003.0, 18000.0] {
+            for k in 0..16 {
+                let phase = k as f64 * std::f64::consts::PI / 16.0 + 0.0137;
+                let tone = |t: f64| (2.0 * std::f64::consts::PI * f * t / 48000.0 + phase).sin();
+                let x: Vec<f32> = (0..4800).map(|n| (0.5 * tone(n as f64)) as f32).collect();
+                let exact = (800..4000)
+                    .flat_map(|n| (0..4).map(move |q| n as f64 + q as f64 / 4.0))
+                    .map(|t| (0.5 * tone(t)).abs())
+                    .fold(0.0, f64::max);
+                let mut tp = TruePeak::new(1);
+                let mut m = 0f32;
+                tp.add(&[&x], x.len(), |at, v| {
+                    if (800..4000).contains(&at) {
+                        m = m.max(v)
+                    }
+                });
+                let err = 20.0 * (m as f64 / exact).log10();
+                assert!(err.abs() < 0.01, "{f} Hz, phase {phase:.3}: {err} dB");
+            }
+        }
+    }
+
+    #[test]
     fn finds_the_inter_sample_peak_of_a_quarter_rate_tone() {
         // 12 kHz at 48 kHz, 45 degrees off the samples: samples read 0.7071, the wave peaks at 1.
         let x: Vec<f32> = (0..4800)

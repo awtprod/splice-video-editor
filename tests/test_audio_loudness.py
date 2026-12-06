@@ -129,6 +129,20 @@ class TruePeakLimiter(AudioCase):
         far = [index for index in range(0, len(limited), 7) if abs(index/2/48000-2.5) > 1.2]
         self.assertTrue(all(limited[index] == unlimited[index] for index in far))
 
+    def test_a_peak_on_the_last_sample_is_held_under_the_ceiling(self):
+        # Silent but for a full-scale final frame (review of the native mixer, PR 40: its
+        # detector was not flushed at the end, so the export kept a 0 dBFS last sample).
+        source = self.source('tail.wav', "aevalsrc='if(gte(n,47999),1,0)|if(gte(n,47999),1,0)':s=48000", 1)
+        report = {}
+        output = self.render([dict(type='audio', mediaId='s', track=-1, start=0, duration=1)],
+                             [dict(id='s', src=self.src(source))], name='tail-out', report=report, limiterCeiling=-6)
+        samples = pcm(output)
+        self.assertEqual(len(samples), 2*48000)
+        ceiling = 10**(-6/20)
+        self.assertLessEqual(max(abs(v) for v in samples[-2:]), ceiling*1.003, 'the delivered last frame')
+        self.assertLessEqual(independent_true_peak(output), -6.0+.02)
+        self.assertTrue(report['audio']['limiter']['acted'])
+
     def test_inter_sample_peaks_of_a_45_degree_tone(self):
         # A 0 dBFS tone at a quarter of the sample rate (12 kHz here, 11.025 kHz at 44.1 kHz)
         # sampled 45 degrees off its crests: every sample at -3 dBFS, true peak 0 dBTP.
