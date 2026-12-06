@@ -12,6 +12,7 @@ Exit status 1 when anything differs. ``--formats fcpxml,edl`` limits the formats
 import json
 import os
 import random
+import re
 import subprocess
 import sys
 import tempfile
@@ -33,7 +34,7 @@ def native_batch(exe, requests):
     from premiere import MEDIA_ROOT
     run = subprocess.run([exe, 'call', '--media-root', str(MEDIA_ROOT), '--app-root', str(ROOT)],
                          input=json.dumps({'op': 'batch', 'requests': requests, 'written': WRITTEN}),
-                         capture_output=True, text=True, timeout=3600)
+                         capture_output=True, text=True, encoding='utf-8', timeout=3600)
     if run.returncode:
         raise SystemExit(f'native failed: {run.stderr[-2000:]}')
     return json.loads(run.stdout)['ok']
@@ -51,11 +52,24 @@ def reference(fn):
 XML_REFUSAL = 'The timeline file is not well-formed XML:'
 
 
-def same(ref, nat):
+DECLARED_VERSION = re.compile(r'<\?xml[ \t\r\n]+version[ \t\r\n]*=[ \t\r\n]*(["\'])(.*?)\1')
+
+
+def loose_version(text):
+    """An XML declaration whose version is not ``1.`` and digits: expat builds differ on it."""
+    found = DECLARED_VERSION.match(text or '')
+    return bool(found) and not re.fullmatch(r'1\.[0-9]+', found.group(2))
+
+
+def same(ref, nat, text=None):
     """Equal results. Both refusing a document as not well-formed XML counts as equal: the
     native parser words those details differently from expat (a recorded divergence)."""
     if 'ok' in ref and 'ok' in nat:
         return ref['ok'] == nat['ok']
+    # a declared version outside 1.x: refused as the XML specification says (and as the strict
+    # expat builds do); a looser expat reads on (recorded divergence)
+    if nat.get('error', '').startswith(XML_REFUSAL + ' XML declaration') and loose_version(text):
+        return True
     if 'error' in ref and 'error' in nat:
         if ref['error'].startswith(XML_REFUSAL) and nat['error'].startswith(XML_REFUSAL):
             return True
@@ -276,7 +290,7 @@ def main():
         results = native_batch(exe, requests)
         for name, ref, nat, request in zip(names, refs, results, requests):
             checked += 1
-            if not same(ref, nat):
+            if not same(ref, nat, request["text"]):
                 differences.append((name, (first_difference(ref, nat) or f'{ref.get("error")!r}\n    != {nat.get("error")!r}')
                                     + f'\n    input {request["text"][:160]!r}'))
     for name, difference in differences:

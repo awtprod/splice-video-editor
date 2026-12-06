@@ -64,8 +64,9 @@ def call(request: dict):
     if os.environ.get(TRACE):
         with open(os.environ[TRACE], 'a') as log:
             log.write(json.dumps({'test': _test_id(), 'op': request.get('op'), 'format': request.get('format')}) + '\n')
+    # the binary answers in UTF-8 whatever the console's code page (Windows)
     run = subprocess.run([exe, 'call', *_roots()], input=json.dumps(request), capture_output=True, text=True,
-                         timeout=600)
+                         encoding='utf-8', timeout=600)
     if run.returncode:
         raise RuntimeError(f'{exe} failed ({run.returncode}): {run.stderr.strip()}')
     return _unwrap(json.loads(run.stdout))

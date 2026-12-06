@@ -582,7 +582,12 @@ fn declaration_well_formed(data: &[u8]) -> bool {
         let Some(close) = after[1..].find(quote) else { return false };
         let value = &after[1..1 + close];
         let ok = match name {
-            "version" => names.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b)),
+            // VersionNum ::= '1.' [0-9]+ (the XML specification; expat builds differ in how
+            // strictly they check it, and this follows the strict ones)
+            "version" => {
+                names.is_empty()
+                    && value.strip_prefix("1.").is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+            }
             "encoding" => {
                 names == ["version"]
                     && value.bytes().next().is_some_and(|b| b.is_ascii_alphabetic())
