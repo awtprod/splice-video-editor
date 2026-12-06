@@ -1,0 +1,600 @@
+//! The engine: frame plans drawn on the GPU.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use splice_media::{
+    ColorInfo, DecoderPool, FrameCache, Pixel, PooledDecoder, SourceId, Time, VideoFrame,
+    frame::{Plane, layout_of},
+};
+use splice_model::Project;
+use splice_render::{
+    BlendSpace, Canvas, Compositor, EdgeMask, Encoding, Gpu, GpuFrame, Layer, Uploader, composite::TARGET_FORMAT,
+};
+
+use crate::geometry::{crop_rect, layer_affine, output_map};
+use crate::plan::{self, Content, FramePlan, LayerPlan, Op, Pick, SequenceId, Strictness};
+use crate::{EngineError, EngineOptions, Notice, NoticeKind, Result, resolve_media};
+
+/// Frames decoded forward from the last one rather than seeking, when the wanted frame is at
+/// most this far ahead.
+const DECODE_AHEAD: u64 = 48;
+
+/// Where the time of one frame went.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct FrameTimings {
+    pub plan_ms: f64,
+    /// Fetching source frames (cache, decode, seek).
+    pub decode_ms: f64,
+    /// Copying planes to the GPU.
+    pub upload_ms: f64,
+    /// Recording and submitting the composite (not waiting for it).
+    pub composite_ms: f64,
+}
+
+/// What one rendered frame showed.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct FrameReport {
+    pub frame: i64,
+    pub layers: usize,
+    pub dissolves: usize,
+    /// Source frames by clip: (clip id, file, frame number).
+    pub sources: Vec<(String, String, u64)>,
+    pub notices: Vec<Notice>,
+    pub timings: FrameTimings,
+}
+
+/// An open source: its decoder (from the pool) and the last frame it gave.
+struct Source {
+    decoder: PooledDecoder,
+    id: SourceId,
+    start_offset: Time,
+    frames: u64,
+    last: Option<u64>,
+}
+
+/// An uploaded picture and where its top-left goes in sequence pixels (titles; 0 for sources,
+/// which are placed by their transform).
+#[derive(Clone)]
+struct Picture {
+    frame: Arc<GpuFrame>,
+    origin: (f64, f64),
+}
+
+impl Picture {
+    fn at(frame: Arc<GpuFrame>) -> Picture {
+        Picture { frame, origin: (0.0, 0.0) }
+    }
+}
+
+/// Small LRU of uploaded frames.
+struct GpuCache {
+    capacity: usize,
+    entries: VecDeque<((SourceId, u64), Arc<GpuFrame>)>,
+}
+
+impl GpuCache {
+    fn get(&mut self, key: (SourceId, u64)) -> Option<Arc<GpuFrame>> {
+        let i = self.entries.iter().position(|(k, _)| *k == key)?;
+        let e = self.entries.remove(i)?;
+        let f = e.1.clone();
+        self.entries.push_back(e);
+        Some(f)
+    }
+    fn put(&mut self, key: (SourceId, u64), frame: Arc<GpuFrame>) {
+        self.entries.retain(|(k, _)| *k != key);
+        self.entries.push_back((key, frame));
+        while self.entries.len() > self.capacity.max(1) {
+            self.entries.pop_front();
+        }
+    }
+}
+
+/// The render engine. One per device; not shared between threads (decoding runs on the pool's
+/// threads and the read-ahead workers of a [`crate::PlaybackSession`]).
+pub struct Engine {
+    pub(crate) options: EngineOptions,
+    pub(crate) pool: Arc<DecoderPool>,
+    pub(crate) cache: Arc<FrameCache>,
+    uploader: Uploader,
+    compositor: Compositor,
+    canvas: Canvas,
+    sources: HashMap<PathBuf, Source>,
+    gpu_frames: GpuCache,
+    titles: HashMap<String, Option<Picture>>,
+    black: Option<Arc<GpuFrame>>,
+    /// Scratch composites by size: [working, dissolve side].
+    scratch: HashMap<(u32, u32), [wgpu::Texture; 2]>,
+    warned: HashSet<Notice>,
+    /// Frames supplied by a playback session's read-ahead (source path, frame number).
+    pub(crate) prefetched: HashMap<(PathBuf, u64), VideoFrame>,
+}
+
+impl Engine {
+    pub fn new(gpu: &Gpu, options: EngineOptions) -> Engine {
+        splice_media::init();
+        let pool = DecoderPool::new(options.pool.clone());
+        let cache = FrameCache::new(options.cache_bytes);
+        let mut compositor = Compositor::new(gpu);
+        compositor.settings.blend_space = options.blend;
+        Engine {
+            gpu_frames: GpuCache { capacity: options.gpu_frames, entries: VecDeque::new() },
+            options,
+            pool,
+            cache,
+            uploader: Uploader::new(),
+            compositor,
+            canvas: Canvas::new(gpu),
+            sources: HashMap::new(),
+            titles: HashMap::new(),
+            black: None,
+            scratch: HashMap::new(),
+            warned: HashSet::new(),
+            prefetched: HashMap::new(),
+        }
+    }
+
+    pub fn options(&self) -> &EngineOptions {
+        &self.options
+    }
+
+    /// Draws gaps (and everything under the lowest layer) transparent instead of opaque black:
+    /// exports with alpha (ProRes 4444, FFV1 with alpha) store the straight colour and the alpha.
+    pub fn set_transparent_background(&mut self, transparent: bool) {
+        self.compositor.settings.background = if transparent { [0.0; 4] } else { [0.0, 0.0, 0.0, 1.0] };
+    }
+
+    /// The file a media item plays.
+    pub fn resolve(&self, media: &splice_model::schema::Media) -> Option<PathBuf> {
+        match &self.options.resolver {
+            Some(r) => r(media),
+            None => resolve_media(media, self.options.media_root.as_deref()),
+        }
+    }
+
+    /// Closes decoders and drops cached frames (after media changed on disk, or to free memory).
+    pub fn release(&mut self) {
+        self.sources.clear();
+        self.gpu_frames.entries.clear();
+        self.titles.clear();
+        self.prefetched.clear();
+        self.cache.clear();
+        self.pool.clear_idle();
+    }
+
+    fn scratch(&mut self, gpu: &Gpu, w: u32, h: u32) -> Result<[wgpu::Texture; 2]> {
+        if let Some(pair) = self.scratch.get(&(w, h)) {
+            return Ok(pair.clone());
+        }
+        let pair = [splice_render::Compositor::target(gpu, w, h)?, splice_render::Compositor::target(gpu, w, h)?];
+        self.scratch.insert((w, h), pair.clone());
+        Ok(pair)
+    }
+
+    /// Renders `time` of a sequence into `target`, an `Rgba16Float` texture made by the caller
+    /// on the engine's device (render attachment and texture binding usage; any size: the
+    /// sequence is fitted into it). `target` receives premultiplied **linear light**, as
+    /// `splice-render`'s presenter expects. Returns without waiting for the GPU.
+    pub fn render(
+        &mut self,
+        gpu: &Gpu,
+        project: &Project,
+        sequence: &SequenceId,
+        time: Time,
+        target: &wgpu::Texture,
+    ) -> Result<FrameReport> {
+        if target.format() != TARGET_FORMAT {
+            return Err(EngineError::Plan(format!("the target must be {TARGET_FORMAT:?}")));
+        }
+        let seq = plan::sequence(project, sequence)?;
+        let frame = seq.frame_rate.frame_floor(time);
+        let (w, h) = (target.width(), target.height());
+        match self.options.blend {
+            BlendSpace::Linear => {
+                let (report, result) = self.render_frame_into(gpu, seq, frame, Strictness::Monitor, target)?;
+                if result != *target {
+                    self.canvas.copy(gpu, target, &result)?;
+                }
+                Ok(report)
+            }
+            BlendSpace::Signal => {
+                let [work, _] = self.scratch(gpu, w, h)?;
+                let (report, result) = self.render_frame_into(gpu, seq, frame, Strictness::Monitor, &work)?;
+                self.canvas.to_linear(gpu, &result, target, Encoding::Signal)?;
+                Ok(report)
+            }
+        }
+    }
+
+    /// Renders timeline frame `frame` of `seq` (the sequence's project) at `w`×`h` into the
+    /// engine's working texture and returns it with what it holds (premultiplied signal or
+    /// linear light, per [`EngineOptions::blend`]). The export and still output use this.
+    pub fn render_frame(
+        &mut self,
+        gpu: &Gpu,
+        seq: &Project,
+        frame: i64,
+        w: u32,
+        h: u32,
+        strict: Strictness,
+    ) -> Result<(wgpu::Texture, Encoding, FrameReport)> {
+        let [work, _] = self.scratch(gpu, w, h)?;
+        let (report, work) = self.render_frame_into(gpu, seq, frame, strict, &work)?;
+        let encoding = match self.options.blend {
+            BlendSpace::Linear => Encoding::Linear,
+            BlendSpace::Signal => Encoding::Signal,
+        };
+        Ok((work, encoding, report))
+    }
+
+    /// Converts a composite into integer planes (exports).
+    pub fn planes(
+        &mut self,
+        gpu: &Gpu,
+        texture: &wgpu::Texture,
+        encoding: Encoding,
+        color: splice_media::encode::OutputColor,
+        format: splice_render::PlaneFormat,
+    ) -> Result<splice_render::Planes> {
+        Ok(self.canvas.to_planes(gpu, texture, encoding, color.matrix, color.range, format)?)
+    }
+
+    /// Converts a composite into premultiplied linear light in `dst`.
+    pub fn to_linear(&self, gpu: &Gpu, src: &wgpu::Texture, dst: &wgpu::Texture, encoding: Encoding) -> Result<()> {
+        self.canvas.to_linear(gpu, src, dst, encoding)?;
+        Ok(())
+    }
+
+    fn note(&mut self, notices: &[Notice]) {
+        for n in notices {
+            if self.warned.insert(n.clone()) {
+                log::warn!("{n}");
+            }
+        }
+    }
+
+    /// Renders into `target` or the engine's other working texture; returns the one holding
+    /// the frame.
+    pub(crate) fn render_frame_into(
+        &mut self,
+        gpu: &Gpu,
+        seq: &Project,
+        frame: i64,
+        strict: Strictness,
+        target: &wgpu::Texture,
+    ) -> Result<(FrameReport, wgpu::Texture)> {
+        let t0 = Instant::now();
+        let plan = plan::plan_frame(seq, frame, strict)?;
+        let mut report = FrameReport { frame, ..Default::default() };
+        report.timings.plan_ms = t0.elapsed().as_secs_f64() * 1e3;
+        self.note(&plan.notices);
+        report.notices = plan.notices.clone();
+        // Fetch and upload every layer's picture first.
+        let mut pictures: Vec<Option<Picture>> = Vec::new();
+        for layer in plan.layers() {
+            let p = self.picture(gpu, seq, &plan, layer, strict, &mut report)?;
+            pictures.push(p);
+        }
+        let t2 = Instant::now();
+        let result = self.draw(gpu, &plan, &pictures, target, &mut report)?;
+        report.timings.composite_ms = t2.elapsed().as_secs_f64() * 1e3;
+        Ok((report, result))
+    }
+
+    /// Draws a plan into `target` (or, after a dissolve, into the engine's other working
+    /// texture: no copy back) and returns the texture that holds the frame.
+    fn draw(
+        &mut self,
+        gpu: &Gpu,
+        plan: &FramePlan,
+        pictures: &[Option<Picture>],
+        target: &wgpu::Texture,
+        report: &mut FrameReport,
+    ) -> Result<wgpu::Texture> {
+        let (ow, oh) = (target.width(), target.height());
+        let mut next = 0usize;
+        let mut take = || {
+            let p = pictures.get(next).cloned().flatten();
+            next += 1;
+            p
+        };
+        let [_, spare] = self.scratch(gpu, ow, oh)?;
+        let (mut cur, mut other) = (target.clone(), spare);
+        let mut cleared = false;
+        let mut pending: Vec<(LayerPlan, Picture)> = Vec::new();
+        for op in &plan.ops {
+            match op {
+                Op::Layer(l) => {
+                    if let Some(p) = take() {
+                        pending.push((l.clone(), p));
+                    }
+                }
+                Op::Dissolve { outgoing, incoming, progress } => {
+                    let o = outgoing.as_ref().and_then(|l| take().map(|p| (l.clone(), p)));
+                    let i = incoming.as_ref().and_then(|l| take().map(|p| (l.clone(), p)));
+                    // B = below + incoming (in `other`), A = below + outgoing (in `cur`). With
+                    // nothing below, both start from the background and nothing is copied.
+                    let below = cleared || !pending.is_empty();
+                    if below {
+                        self.flush(gpu, plan, &cur, &mut pending, &mut cleared, ow, oh)?;
+                        self.canvas.copy(gpu, &other, &cur)?;
+                    }
+                    let (mut a, mut b): (Vec<_>, Vec<_>) = (o.into_iter().collect(), i.into_iter().collect());
+                    let (mut ca, mut cb) = (below, below);
+                    self.flush(gpu, plan, &cur, &mut a, &mut ca, ow, oh)?;
+                    self.flush(gpu, plan, &other, &mut b, &mut cb, ow, oh)?;
+                    self.canvas.mix(gpu, &other, &cur, 1.0 - progress)?;
+                    std::mem::swap(&mut cur, &mut other);
+                    cleared = true;
+                    report.dissolves += 1;
+                }
+            }
+        }
+        self.flush(gpu, plan, &cur, &mut pending, &mut cleared, ow, oh)?;
+        if !cleared {
+            self.compositor.compose(gpu, &cur, &[])?;
+        }
+        Ok(cur)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn flush(
+        &mut self,
+        gpu: &Gpu,
+        plan: &FramePlan,
+        target: &wgpu::Texture,
+        pending: &mut Vec<(LayerPlan, Picture)>,
+        cleared: &mut bool,
+        ow: u32,
+        oh: u32,
+    ) -> Result<()> {
+        if pending.is_empty() && *cleared {
+            return Ok(());
+        }
+        let layers: Vec<Layer<'_>> =
+            pending.iter().map(|(l, p)| self.layer(plan, l, &p.frame, p.origin, ow, oh)).collect();
+        if *cleared {
+            self.compositor.compose_over(gpu, target, &layers)?;
+        } else {
+            self.compositor.compose(gpu, target, &layers)?;
+            *cleared = true;
+        }
+        drop(layers);
+        pending.clear();
+        Ok(())
+    }
+
+    fn layer<'a>(
+        &self,
+        plan: &FramePlan,
+        l: &LayerPlan,
+        frame: &'a GpuFrame,
+        origin: (f64, f64),
+        ow: u32,
+        oh: u32,
+    ) -> Layer<'a> {
+        let (w, h) = (plan.width, plan.height);
+        let out = output_map(w, h, ow, oh);
+        let transform = match &l.content {
+            Content::Title(_) => {
+                // Titles are placed by their own layout (no transform).
+                splice_render::Affine::translate(origin.0, origin.1).then(out)
+            }
+            Content::Black => {
+                // A frame-sized picture, as Premiere's generator is.
+                let fit = layer_affine(w, h, 1.0, w, h, &l.transform, ow, oh);
+                splice_render::Affine::scale(w as f64 / frame.width as f64, h as f64 / frame.height as f64).then(fit)
+            }
+            _ => {
+                let par = frame.sample_aspect_ratio.map_or(1.0, |r| r.to_f64()).clamp(0.01, 100.0);
+                layer_affine(frame.width, frame.height, par, w, h, &l.transform, ow, oh)
+            }
+        };
+        let mut layer = Layer::new(frame, transform);
+        layer.opacity = l.opacity as f32;
+        layer.gain = l.gain as f32;
+        if let Some(c) = &l.crop {
+            layer.crop = Some(crop_rect(frame.width, frame.height, c));
+            layer.crop_feather = c.feather as f32;
+        }
+        if let Some(wipe) = &l.wipe {
+            // The edge in output pixels: column X of the frame is kept when X < W·p.
+            let left = out.apply(0.0, 0.0).0;
+            let edge = left + out.a * w as f64 * wipe.progress;
+            layer.edge = Some(if wipe.keep_left {
+                EdgeMask { normal: [1.0, 0.0], offset: edge + 0.5, softness: 0.0 }
+            } else {
+                EdgeMask { normal: [-1.0, 0.0], offset: -(edge + 0.5) + 1e-3, softness: 0.0 }
+            });
+        }
+        layer
+    }
+
+    /// The uploaded picture for a layer.
+    fn picture(
+        &mut self,
+        gpu: &Gpu,
+        seq: &Project,
+        plan: &FramePlan,
+        layer: &LayerPlan,
+        strict: Strictness,
+        report: &mut FrameReport,
+    ) -> Result<Option<Picture>> {
+        let (media, time, pick) = match &layer.content {
+            Content::Black => {
+                if self.black.is_none() {
+                    let f = solid(2, 2, [0, 0, 0, 255]);
+                    self.black = Some(Arc::new(self.uploader.upload(gpu, &f)?));
+                }
+                return Ok(self.black.clone().map(Picture::at));
+            }
+            Content::Title(style) => {
+                let key = format!("{:?}|{}x{}", style, plan.width, plan.height);
+                if let Some(t) = self.titles.get(&key) {
+                    return Ok(t.clone());
+                }
+                let made = match crate::title::render(style, plan.width, plan.height) {
+                    Some(img) => {
+                        if img.font_fallback {
+                            let n = Notice {
+                                clip: Some(layer.clip.clone()),
+                                kind: NoticeKind::Warning(format!(
+                                    "font {:?} is not available; DM Sans is used",
+                                    style.font
+                                )),
+                            };
+                            self.note(std::slice::from_ref(&n));
+                            report.notices.push(n);
+                        }
+                        let f = rgba_frame(img.width, img.height, img.rgba);
+                        Some(Picture {
+                            frame: Arc::new(self.uploader.upload(gpu, &f)?),
+                            origin: (img.x as f64, img.y as f64),
+                        })
+                    }
+                    None => None,
+                };
+                self.titles.insert(key, made.clone());
+                return Ok(made);
+            }
+            Content::Video { media, time, pick, .. } => (media, *time, *pick),
+            Content::Still { media, .. } => (media, Time::ZERO, Pick::First),
+        };
+        {
+            let m = seq.media_by_id(media).ok_or_else(|| EngineError::Plan(format!("missing media {media:?}")))?;
+            let Some(path) = self.resolve(m) else {
+                if strict == Strictness::Export {
+                    // The reference's wording: an offline item asks to relink; a file that is
+                    // simply not there is unavailable.
+                    return Err(EngineError::Plan(if m.offline == Some(true) {
+                        format!("Relink {} before exporting.", m.name)
+                    } else {
+                        "Media file is unavailable".into()
+                    }));
+                }
+                let n = Notice {
+                    clip: Some(layer.clip.clone()),
+                    kind: NoticeKind::Warning(format!("{} is offline", m.name)),
+                };
+                self.note(std::slice::from_ref(&n));
+                report.notices.push(n);
+                return Ok(None);
+            };
+            let t1 = Instant::now();
+            let (frame, id, n) = self.source_frame(&path, time, pick)?;
+            report.timings.decode_ms += t1.elapsed().as_secs_f64() * 1e3;
+            report.sources.push((layer.clip.to_string(), path.display().to_string(), n));
+            if let Some(g) = self.gpu_frames.get((id, n)) {
+                return Ok(Some(Picture::at(g)));
+            }
+            let t2 = Instant::now();
+            let g = Arc::new(self.uploader.upload(gpu, &frame)?);
+            report.timings.upload_ms += t2.elapsed().as_secs_f64() * 1e3;
+            self.gpu_frames.put((id, n), g.clone());
+            Ok(Some(Picture::at(g)))
+        }
+    }
+
+    /// The frame number a source time picks, and the source's identity.
+    pub(crate) fn locate(&mut self, path: &Path, time: Time, pick: Pick) -> Result<(SourceId, u64)> {
+        let src = self.open(path)?;
+        let n = match pick {
+            Pick::First => 0,
+            _ => {
+                let t = time - src.start_offset;
+                let t = if pick == Pick::Before { t - plan::SAMPLE_TOLERANCE } else { t + plan::SAMPLE_TOLERANCE };
+                if t < Time::ZERO { 0 } else { src.decoder.index().frame_at_time(t) as u64 }
+            }
+        };
+        Ok((src.id, n.min(src.frames.saturating_sub(1))))
+    }
+
+    fn open(&mut self, path: &Path) -> Result<&mut Source> {
+        if !self.sources.contains_key(path) {
+            let decoder = self.pool.checkout(path).map_err(|e| EngineError::Media(path.display().to_string(), e))?;
+            let info = decoder.info();
+            let start_offset = info.start_offset.to_time_nearest().unwrap_or(Time::ZERO);
+            let frames = info.frame_count as u64;
+            let id = decoder.source_id().unwrap_or_else(|| SourceId::for_path(path).unwrap_or(SourceId(0)));
+            self.sources.insert(path.to_path_buf(), Source { decoder, id, start_offset, frames, last: None });
+        }
+        Ok(self.sources.get_mut(path).expect("inserted"))
+    }
+
+    /// Decodes (or finds) the frame of `path` shown at source `time`.
+    fn source_frame(&mut self, path: &Path, time: Time, pick: Pick) -> Result<(VideoFrame, SourceId, u64)> {
+        let (id, n) = self.locate(path, time, pick)?;
+        if let Some(f) = self.prefetched.remove(&(path.to_path_buf(), n)) {
+            self.cache.insert(id, &f);
+            return Ok((f, id, n));
+        }
+        if let Some(f) = self.cache.get(id, n) {
+            return Ok((f, id, n));
+        }
+        let cache = self.cache.clone();
+        let src = self.open(path)?;
+        let err = |e| EngineError::Media(path.display().to_string(), e);
+        let frame = match src.last {
+            Some(last) if n > last && n - last <= DECODE_AHEAD => {
+                let mut got = None;
+                while let Some(f) = src.decoder.next_frame().map_err(err)? {
+                    src.last = Some(f.frame_number);
+                    cache.insert(id, &f);
+                    if f.frame_number >= n {
+                        got = Some(f);
+                        break;
+                    }
+                }
+                match got {
+                    Some(f) if f.frame_number == n => f,
+                    _ => {
+                        let f = src.decoder.seek_frame(n).map_err(err)?;
+                        src.last = Some(n);
+                        f
+                    }
+                }
+            }
+            _ => {
+                let f = src.decoder.seek_frame(n).map_err(err)?;
+                src.last = Some(n);
+                f
+            }
+        };
+        self.cache.insert(id, &frame);
+        Ok((frame, id, n))
+    }
+
+    /// The decoded frame count and length of a source (for the export's handle checks).
+    pub fn source_length(&mut self, path: &Path) -> Result<(u64, Time)> {
+        let src = self.open(path)?;
+        let index = src.decoder.index().clone();
+        let last = index.pts.last().copied().unwrap_or(0);
+        let end = index.time_of_model(last).unwrap_or_else(|e| e.nearest.unwrap_or(Time::ZERO));
+        let rate = src.decoder.info().model_frame_rate();
+        let one = rate.map(|r| r.frame()).unwrap_or(Time::ZERO);
+        Ok((src.frames, src.start_offset + end + one))
+    }
+}
+
+/// A picture of one colour.
+fn solid(w: u32, h: u32, rgba: [u8; 4]) -> VideoFrame {
+    let data: Vec<u8> = (0..w * h).flat_map(|_| rgba).collect();
+    rgba_frame(w, h, data)
+}
+
+/// Straight-alpha RGBA8 R'G'B' (BT.709 signal) as a frame.
+fn rgba_frame(w: u32, h: u32, data: Vec<u8>) -> VideoFrame {
+    let layout = layout_of(Pixel::RGBA).expect("RGBA layout");
+    let color = ColorInfo {
+        matrix: splice_media::Matrix::Rgb,
+        range: splice_media::Range::Full,
+        primaries: splice_media::Primaries::Bt709,
+        transfer: splice_media::Transfer::Bt709,
+        chroma_location: splice_media::ChromaLocation::Left,
+        guessed: Default::default(),
+        overridden: Default::default(),
+    };
+    VideoFrame::from_planes(w, h, layout, vec![Plane { data, width: w, height: h, row_bytes: w as usize * 4 }], color)
+}

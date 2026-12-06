@@ -12,6 +12,7 @@
 //! Nothing here rounds through 8 bits: samples are uploaded as `R8Uint`/`R16Uint` (or their
 //! two- and four-channel forms), converted in 32-bit float, and stored as `Rgba16Float`.
 
+pub mod canvas;
 pub mod composite;
 mod convert;
 /// Zero-copy DMA-BUF import (Linux, Vulkan). Behind the off-by-default `zero-copy` feature:
@@ -24,7 +25,8 @@ pub mod text;
 mod timer;
 pub mod upload;
 
-pub use composite::{Affine, Blend, ComposeSettings, Compositor, Layer, OutputMode, Rect};
+pub use canvas::{Canvas, Encoding, PlaneFormat, Planes};
+pub use composite::{Affine, Blend, BlendSpace, ComposeSettings, Compositor, EdgeMask, Layer, OutputMode, Rect};
 pub use convert::{ConvertSettings, ConvertTimings, Converter, Linearize, MAX_PIXELS, Output, read_texture};
 pub use gpu::{AdapterSummary, Gpu, GpuOptions};
 pub use present::{PresentStats, Presenter};

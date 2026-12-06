@@ -4,15 +4,46 @@
 //! presentation timestamp in the stream's own time base, positions are frame indices or
 //! integer sample counts, and conversions between time bases round with integer arithmetic.
 //!
-//! `splice-model` will own the project-wide exact `Time` type. Until it exists this crate keeps
-//! this small local [`Rational`]; when it lands, `Rational` and [`Timestamp`] should become (or
-//! convert losslessly into) that type, and [`Timestamp::seconds`] / [`Rational::to_f64`] stay
-//! the only ways out to floating point (UI and clock code only).
+//! # Stream time and project time
+//!
+//! [`Timestamp`] stays the decoder's truth: a presentation time exact in the stream's own time
+//! base. The project's time is `splice_model::Time` (whole ticks of 1/282,240,000 s, re-exported
+//! here as [`Time`]) and its rates are `splice_model::FrameRate` ([`FrameRate`]). They meet
+//! through one explicit function per direction:
+//!
+//! * stream → project: [`Rational::to_time`] / [`Timestamp::to_time`] are **lossless**: they
+//!   return the exact `Time` when the tick divides the value (every time base and rate Splice
+//!   meets: 1/90,000, 1/15,360, 1/12,800, 1/1,000, 1/600, 1001/30000, 48 kHz samples ...) and an
+//!   [`InexactTime`] carrying the exact rational and its nearest tick otherwise, so a caller
+//!   cannot round without saying so. `to_time_nearest` is the rounding form, named.
+//! * project → stream: [`Timestamp::from_time_floor`] (seeks: the frame shown at a time) and
+//!   [`Timestamp::from_time_nearest`] (display) say their rounding in their names. Both are exact
+//!   integer arithmetic.
+//! * Rates: [`Rational::to_frame_rate`] and [`Rational::from_frame_rate`] are exact.
+//!
+//! The conversion points (`VideoFrame::{time, timestamp, duration_time}`,
+//! `VideoInfo::{start, start_offset, frame_rate}`, `FrameIndex::{time_of, frame_at}`,
+//! `VideoDecoder::seek_time`, `AudioDecoder::{open, seek_sample}`) each have a `Time` form:
+//! `VideoFrame::model_time`, `VideoFrame::model_duration`, `VideoInfo::model_frame_rate`,
+//! `VideoInfo::model_start_offset`, `FrameIndex::time_of_model`, `FrameIndex::frame_at_time`,
+//! `VideoDecoder::seek_model_time`, `AudioDecoder::seek_time`.
+//!
+//! # Overflow
+//!
+//! Arithmetic on [`Rational`] is exact while the reduced result fits `i64 / i64`. The
+//! `checked_*` methods return `None` beyond that. The operators (`+`, `-`, `*`) never panic: a
+//! result that does not fit is rounded **to the nearest tick** (the project's resolution,
+//! 3.5 ns) and a warning is logged once. (They used to halve numerator and denominator until the
+//! value fit, an approximation that could drift without anyone knowing.) Only a time base with
+//! an absurd denominator can reach it; decoder time bases are 32-bit.
 
 use std::cmp::Ordering;
 use std::fmt;
 
 use serde::Serialize;
+
+pub use splice_model::time::TICKS_PER_SECOND;
+pub use splice_model::{FrameRate, Time};
 
 /// A reduced fraction `num / den` with `den > 0`. Values are kept in lowest terms so that
 /// equality is structural.
@@ -47,26 +78,89 @@ impl Rational {
 
     /// `num / den`, reduced. Returns `None` if `den` is zero.
     pub fn new(num: i64, den: i64) -> Option<Rational> {
+        Self::checked_reduce(num as i128, den as i128)
+    }
+
+    /// The reduced fraction, when it fits `i64 / i64`.
+    fn checked_reduce(mut num: i128, mut den: i128) -> Option<Rational> {
         if den == 0 {
             return None;
         }
-        Some(Self::reduce(num as i128, den as i128))
-    }
-
-    fn reduce(mut num: i128, mut den: i128) -> Rational {
         if den < 0 {
-            num = -num;
-            den = -den;
+            num = num.checked_neg()?;
+            den = den.checked_neg()?;
         }
         let g = gcd(num.unsigned_abs(), den.unsigned_abs()).max(1) as i128;
-        let (mut num, mut den) = (num / g, den / g);
-        // Keep it representable: if a product overflowed i64 after reduction, approximate by
-        // scaling both down (only reachable with absurd time bases).
-        while num.abs() > i64::MAX as i128 || den > i64::MAX as i128 {
-            num /= 2;
-            den = (den / 2).max(1);
+        let (num, den) = (num / g, den / g);
+        Some(Rational { num: i64::try_from(num).ok()?, den: i64::try_from(den).ok()? })
+    }
+
+    /// The reduced fraction; one that does not fit `i64 / i64` is rounded to the nearest tick
+    /// (see the module documentation), with a warning logged once.
+    fn reduce(num: i128, den: i128) -> Rational {
+        if let Some(r) = Self::checked_reduce(num, den) {
+            return r;
         }
-        Rational { num: num as i64, den: den as i64 }
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            log::warn!("a time value overflowed 64 bits; rounded to the nearest tick (1/{TICKS_PER_SECOND} s)")
+        });
+        let (num, den) = if den < 0 { (-num, -den) } else { (num, den) };
+        let ticks = div_round(num.saturating_mul(TICKS_PER_SECOND as i128), den.max(1));
+        Self::checked_reduce(clamp_i64(ticks) as i128, TICKS_PER_SECOND as i128).unwrap_or(Rational::ZERO)
+    }
+
+    /// `self + o`, `None` when the exact result does not fit.
+    pub fn checked_add(self, o: Rational) -> Option<Rational> {
+        Self::checked_reduce(
+            self.num as i128 * o.den as i128 + o.num as i128 * self.den as i128,
+            self.den as i128 * o.den as i128,
+        )
+    }
+
+    /// `self − o`, `None` when the exact result does not fit.
+    pub fn checked_sub(self, o: Rational) -> Option<Rational> {
+        self.checked_add(Rational { num: o.num.checked_neg()?, den: o.den })
+    }
+
+    /// `self × o`, `None` when the exact result does not fit.
+    pub fn checked_mul(self, o: Rational) -> Option<Rational> {
+        Self::checked_reduce(self.num as i128 * o.num as i128, self.den as i128 * o.den as i128)
+    }
+
+    /// This many seconds as an exact project [`Time`], or [`InexactTime`] (with the nearest tick)
+    /// when the tick does not divide it. Lossless: `Ok` only when nothing is rounded.
+    pub fn to_time(self) -> std::result::Result<Time, InexactTime> {
+        let n = self.num as i128 * TICKS_PER_SECOND as i128;
+        let d = self.den as i128;
+        if n % d == 0
+            && let Some(t) = i64::try_from(n / d).ok().and_then(Time::checked_from_ticks)
+        {
+            return Ok(t);
+        }
+        Err(InexactTime { exact: self, nearest: self.to_time_nearest() })
+    }
+
+    /// This many seconds rounded to the nearest tick (halves upwards); `None` out of `Time`'s
+    /// range. The rounding form of [`Rational::to_time`].
+    pub fn to_time_nearest(self) -> Option<Time> {
+        Time::from_ratio_round(self.num as i128, self.den as i128)
+    }
+
+    /// A project time as exact rational seconds (always exact).
+    pub fn from_time(t: Time) -> Rational {
+        Self::reduce(t.ticks() as i128, TICKS_PER_SECOND as i128)
+    }
+
+    /// The rate as a project [`FrameRate`], exactly; `None` unless positive and both terms fit
+    /// 32 bits.
+    pub fn to_frame_rate(self) -> Option<FrameRate> {
+        FrameRate::new(u32::try_from(self.num).ok()?, u32::try_from(self.den).ok()?)
+    }
+
+    /// A project rate as a rational, exactly.
+    pub fn from_frame_rate(rate: FrameRate) -> Rational {
+        Rational { num: rate.num() as i64, den: rate.den() as i64 }
     }
 
     /// An integer.
@@ -158,6 +252,25 @@ impl fmt::Display for Rational {
     }
 }
 
+/// A stream time that the project's tick cannot hold exactly (a time base like 1/11, or a
+/// value out of range): the exact value and the nearest tick (`None` when out of range).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InexactTime {
+    pub exact: Rational,
+    pub nearest: Option<Time>,
+}
+
+impl fmt::Display for InexactTime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.nearest {
+            Some(t) => write!(f, "{} s is not a whole number of ticks (nearest {t})", self.exact),
+            None => write!(f, "{} s is out of the project's time range", self.exact),
+        }
+    }
+}
+
+impl std::error::Error for InexactTime {}
+
 /// Rescales `v` from time base `from` to time base `to`, rounding to nearest (halves away
 /// from zero), like `av_rescale_q_rnd(.., AV_ROUND_NEAR_INF)`.
 pub fn rescale(v: i64, from: Rational, to: Rational) -> i64 {
@@ -218,6 +331,29 @@ impl Timestamp {
     pub fn seconds(self) -> f64 {
         self.time().to_f64()
     }
+
+    /// This instant (seconds on the stream's clock) as an exact project [`Time`]; see
+    /// [`Rational::to_time`].
+    pub fn to_time(self) -> std::result::Result<Time, InexactTime> {
+        Rational::from_int(self.pts)
+            .checked_mul(self.time_base)
+            .map_or(Err(InexactTime { exact: self.time(), nearest: None }), Rational::to_time)
+    }
+
+    /// `self − origin` as an exact project [`Time`]; see [`Rational::to_time`].
+    pub fn since_time(self, origin: Timestamp) -> std::result::Result<Time, InexactTime> {
+        self.since(origin).to_time()
+    }
+
+    /// The last timestamp in `time_base` at or before `t` (a seek: the frame shown at `t`).
+    pub fn from_time_floor(t: Time, time_base: Rational) -> Timestamp {
+        Timestamp::new(rescale_floor(t.ticks(), Rational { num: 1, den: TICKS_PER_SECOND }, time_base), time_base)
+    }
+
+    /// The timestamp in `time_base` nearest to `t` (halves away from zero; display).
+    pub fn from_time_nearest(t: Time, time_base: Rational) -> Timestamp {
+        Timestamp::new(rescale(t.ticks(), Rational { num: 1, den: TICKS_PER_SECOND }, time_base), time_base)
+    }
 }
 
 #[cfg(test)]
@@ -252,6 +388,54 @@ mod tests {
         assert_eq!(rescale(-1, r(1, 2), r(1, 1)), -1);
         // Large values (a day at 90 kHz) do not overflow.
         assert_eq!(rescale(86_400 * 90_000, r(1, 90000), r(1, 48000)), 86_400 * 48_000);
+    }
+
+    #[test]
+    fn stream_times_convert_losslessly_into_project_time() {
+        // Every time base Splice meets is exact in ticks.
+        for (tb, pts) in [
+            (r(1, 90000), 3003i64),
+            (r(1, 15360), 512),
+            (r(1, 12800), 1),
+            (r(1, 1000), 1),
+            (r(1, 600), 7),
+            (r(1001, 30000), 1),
+            (r(1, 48000), 1),
+            (r(1, 44100), 1),
+        ] {
+            let ts = Timestamp::new(pts, tb);
+            let t = ts.to_time().expect("exact");
+            assert_eq!(Rational::from_time(t), ts.time(), "{tb}");
+            // And back, both roundings agree on an exact value.
+            assert_eq!(Timestamp::from_time_floor(t, tb), ts);
+            assert_eq!(Timestamp::from_time_nearest(t, tb), ts);
+        }
+        // 1/11 s is not a whole number of ticks: the error says so and carries the nearest.
+        let e = Timestamp::new(1, r(1, 11)).to_time().unwrap_err();
+        assert_eq!(e.exact, r(1, 11));
+        assert_eq!(e.nearest, Some(Time::from_ticks(25_658_182)));
+        // Project → stream: floor for seeks, nearest for display.
+        let t = Time::from_ticks(TICKS_PER_SECOND / 3); // 1/3 s
+        assert_eq!(Timestamp::from_time_floor(t, r(1, 1000)).pts, 333);
+        assert_eq!(Timestamp::from_time_nearest(Time::from_ticks(TICKS_PER_SECOND * 2 / 3), r(1, 1000)).pts, 667);
+        assert_eq!(Timestamp::from_time_floor(-t, r(1, 1000)).pts, -334);
+        // Rates.
+        assert_eq!(r(30000, 1001).to_frame_rate(), Some(FrameRate::FPS_29_97));
+        assert_eq!(Rational::from_frame_rate(FrameRate::FPS_23_976), r(24000, 1001));
+        assert_eq!(r(-25, 1).to_frame_rate(), None);
+    }
+
+    #[test]
+    fn overflow_is_checked_not_halved() {
+        let big = r(i64::MAX, 1);
+        assert_eq!(big.checked_add(Rational::ONE), None);
+        assert_eq!(r(1, i64::MAX).checked_mul(r(1, 3)), None);
+        // The operator rounds to the nearest tick instead of drifting by halving.
+        let tiny = r(1, i64::MAX / 2) * r(1, 7);
+        assert_eq!(tiny, Rational::ZERO);
+        let third = r(i64::MAX / 3, i64::MAX) * r(1, 1);
+        assert_eq!(third, r(i64::MAX / 3, i64::MAX));
+        assert_eq!(Rational::new(i64::MIN, -1), None);
     }
 
     #[test]

@@ -1,0 +1,831 @@
+//! What a sequence shows at one frame: the pure half of the engine (no GPU, no decoding).
+//!
+//! [`plan_frame`] turns a project, a sequence and a timeline frame into a [`FramePlan`]: the
+//! layers bottom to top, each with what to draw (a source frame chosen by time, a title, a
+//! solid), its transform, opacity, gain, crop and wipe edge, and the dissolves between them.
+//! The rules are the reference export's (`render_movie.py`), cited in
+//! `docs/native/engine-reference.md`; where the engine deliberately differs, the architecture
+//! document's divergence section says so.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use splice_model::edit::curves::{self, Point};
+use splice_model::schema::{Clip, ClipKind, Media, Transition};
+use splice_model::{ClipId, FrameRate, MediaId, Project, Time};
+
+use crate::{EngineError, Notice, NoticeKind};
+
+/// The reference samples a source "at the frame start plus one microsecond" (forward) and
+/// "one microsecond before" (reverse) so float noise never picks the neighbour.
+pub const SAMPLE_TOLERANCE: Time = Time::from_micros_approx(1);
+/// A transition's default length when the clip does not say.
+pub const DEFAULT_TRANSITION: Time = Time::from_ticks(splice_model::time::TICKS_PER_SECOND / 2);
+/// The reference's allowance for reading before a source's first frame (10 ms before the In
+/// point; `export::check_footage` has the 50 ms past the end).
+const HEAD_ALLOWANCE: f64 = 0.01;
+
+/// Premiere's "black video" generator (ASCII `BLAK`), drawn as opaque black.
+pub const GENERATOR_BLACK: i64 = 1_112_293_707;
+/// Premiere's adjustment layer (ASCII `TRNV`).
+pub const GENERATOR_ADJUSTMENT: i64 = 1_414_680_150;
+
+/// Which sequence of a project: the project's own, or a nested sequence held by a media item.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum SequenceId {
+    Main,
+    Nested(MediaId),
+}
+
+impl SequenceId {
+    /// `main`, or the media id of a nested sequence.
+    pub fn parse(text: &str) -> SequenceId {
+        if text.is_empty() || text == "main" { SequenceId::Main } else { SequenceId::Nested(MediaId::from(text)) }
+    }
+}
+
+/// The project a sequence id names.
+pub fn sequence<'a>(project: &'a Project, id: &SequenceId) -> Result<&'a Project, EngineError> {
+    match id {
+        SequenceId::Main => Ok(project),
+        SequenceId::Nested(media) => project
+            .media_by_id(media)
+            .and_then(|m| m.nested_project.as_deref())
+            .ok_or_else(|| EngineError::Plan(format!("no nested sequence with media id {media:?}"))),
+    }
+}
+
+/// How strictly to plan: the export follows the reference export's refusals (missing handles,
+/// offline media); the monitor shows what it can and reports the rest as notices.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Strictness {
+    #[default]
+    Monitor,
+    Export,
+}
+
+/// How to choose the source frame for a sample time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pick {
+    /// The last frame starting at or before `time + SAMPLE_TOLERANCE` (forward play).
+    AtOrBefore,
+    /// The last frame starting at or before `time - SAMPLE_TOLERANCE` (reverse play: a frame
+    /// starting exactly at the sample point is not shown yet).
+    Before,
+    /// The first frame (stills).
+    First,
+}
+
+/// A title's look (`titleStyle`, with the reference's defaults).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TitleStyle {
+    pub text: String,
+    /// `DM Sans` or `IBM Plex Mono`; anything else falls back to DM Sans with a notice.
+    pub font: String,
+    /// Percent of the frame height.
+    pub size: f64,
+    pub color: [u8; 3],
+    /// Anchor, percent of the frame (x: per `align`; y: the centre of the block of lines).
+    pub x: f64,
+    pub y: f64,
+    pub align: Align,
+    pub stroke_width: f64,
+    pub stroke_color: [u8; 3],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// What a layer draws.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Content {
+    /// The frame of `path`'s video at `time` on the container's clock (seconds from the
+    /// container's start time, as the reference's `in` points are).
+    Video { media: MediaId, path: Option<String>, time: Time, pick: Pick },
+    /// A still image (always its first frame).
+    Still { media: MediaId, path: Option<String> },
+    /// Text drawn at sequence size.
+    Title(Arc<TitleStyle>),
+    /// Opaque black the size of the frame (Premiere's black video generator).
+    Black,
+}
+
+/// Position, size and rotation of a layer (the reference's `transform`, evaluated).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransformValues {
+    /// 1.0 = fitted size.
+    pub scale: f64,
+    /// Percent of the frame width (+ right) and height (+ down).
+    pub x: f64,
+    pub y: f64,
+    /// Degrees, clockwise.
+    pub rotation: f64,
+}
+
+impl TransformValues {
+    pub const IDENTITY: TransformValues = TransformValues { scale: 1.0, x: 0.0, y: 0.0, rotation: 0.0 };
+}
+
+/// A crop: a matte on the fitted picture, fractions of its width and height.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CropValues {
+    pub left: f64,
+    pub right: f64,
+    pub top: f64,
+    pub bottom: f64,
+    /// Fraction of the picture's height (0: hard).
+    pub feather: f64,
+}
+
+/// The side of a wipe edge a layer keeps.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Wipe {
+    /// 0–1: the edge's position as a fraction of the frame width, moving left to right.
+    pub progress: f64,
+    /// Keep the part left of the edge (the incoming clip) or right of it (an outgoing clip
+    /// wiped to an empty, disabled clip).
+    pub keep_left: bool,
+}
+
+/// One layer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerPlan {
+    pub clip: ClipId,
+    pub track: u16,
+    pub content: Content,
+    pub transform: TransformValues,
+    /// 0–1, multiplies alpha.
+    pub opacity: f64,
+    /// Multiplies the picture's R'G'B' (dips to black); 1 leaves it.
+    pub gain: f64,
+    pub crop: Option<CropValues>,
+    pub wipe: Option<Wipe>,
+}
+
+/// One step of a composite, bottom first.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Op {
+    /// Draw a layer over what is there.
+    Layer(LayerPlan),
+    /// `A = below + outgoing`, `B = below + incoming`, result `A·(1 − p) + B·p`. Either side
+    /// may be empty (a disabled clip): the other then dissolves against what is below.
+    Dissolve { outgoing: Option<LayerPlan>, incoming: Option<LayerPlan>, progress: f64 },
+}
+
+/// What a sequence shows at one frame.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FramePlan {
+    /// Timeline frame number (frame 0 at time 0).
+    pub frame: i64,
+    pub time: Time,
+    pub width: u32,
+    pub height: u32,
+    pub rate: FrameRate,
+    pub ops: Vec<Op>,
+    pub notices: Vec<Notice>,
+}
+
+impl FramePlan {
+    /// Every layer, in drawing order (both sides of dissolves).
+    pub fn layers(&self) -> impl Iterator<Item = &LayerPlan> {
+        self.ops.iter().flat_map(|op| match op {
+            Op::Layer(l) => vec![l],
+            Op::Dissolve { outgoing, incoming, .. } => outgoing.iter().chain(incoming.iter()).collect(),
+        })
+    }
+}
+
+/// The timeline's length in frames, as the reference computes it: the latest end of any clip
+/// (picture, sound or title), rounded up to a frame.
+pub fn timeline_frames(project: &Project) -> i64 {
+    let end = project.clips.iter().map(|c| c.end()).max().unwrap_or(Time::ZERO);
+    if end <= Time::ZERO { 0 } else { project.frame_rate.frame_ceil(end - SAMPLE_TOLERANCE.min(Time::TICK)) }
+}
+
+/// Media root resolution and subclips: the media whose file a clip plays, and the offset of
+/// its source times in that file.
+pub fn root_media<'a>(project: &'a Project, media: &'a Media) -> Result<(&'a Media, Time), EngineError> {
+    let mut m = media;
+    let mut offset = Time::ZERO;
+    let mut seen = 0;
+    while let Some(parent) = m.parent_media_id.as_deref() {
+        seen += 1;
+        if seen > 64 {
+            return Err(EngineError::Plan(format!("circular subclip reference at {:?}", media.id)));
+        }
+        offset += m.subclip_in.unwrap_or(Time::ZERO);
+        m = project
+            .media_by_id(parent)
+            .ok_or_else(|| EngineError::Plan(format!("subclip {:?} names a missing parent {parent:?}", m.id)))?;
+    }
+    Ok((m, offset))
+}
+
+/// A still image, by the reference's rule (file extension) or the media's own flag.
+pub fn is_still(media: &Media) -> bool {
+    if media.still == Some(true) {
+        return true;
+    }
+    let name = media.path.as_deref().filter(|p| !p.is_empty()).unwrap_or(&media.src);
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    matches!(ext.as_str(), "png" | "bmp" | "jpg" | "jpeg" | "tif" | "tiff" | "exr" | "dpx")
+}
+
+fn points(clip: &Clip, key: &str) -> Option<Vec<Point>> {
+    let keys = clip.keyframes.as_ref()?.get(key)?;
+    (!keys.is_empty()).then(|| curves::ordered(&keys.iter().map(Point::of).collect::<Vec<_>>()))
+}
+
+/// A property's value at clip-local `local` seconds: the keyframe curve if it has keys (held
+/// before the first and after the last), else `base`.
+fn animated(clip: &Clip, key: &str, local: f64, base: f64) -> f64 {
+    match points(clip, key) {
+        Some(p) => curves::curve_value(&p, local, base),
+        None => base,
+    }
+}
+
+fn transform_at(clip: &Clip, local: f64) -> TransformValues {
+    let t = clip.transform.as_ref();
+    let base = |v: Option<f64>, d: f64| v.filter(|v| v.is_finite()).unwrap_or(d);
+    TransformValues {
+        scale: animated(clip, "scale", local, base(t.and_then(|t| t.scale), 100.0)) / 100.0,
+        x: animated(clip, "x", local, base(t.and_then(|t| t.x), 0.0)),
+        y: animated(clip, "y", local, base(t.and_then(|t| t.y), 0.0)),
+        rotation: animated(clip, "rotation", local, base(t.and_then(|t| t.rotation), 0.0)),
+    }
+}
+
+fn opacity_at(clip: &Clip, local: f64) -> f64 {
+    let base = clip.opacity.filter(|v| v.is_finite()).unwrap_or(100.0);
+    (animated(clip, "opacity", local, base) / 100.0).clamp(0.0, 1.0)
+}
+
+fn crop_at(clip: &Clip, local: f64) -> Option<CropValues> {
+    let effects = clip.effects.as_ref()?;
+    if effects.bypass == Some(true) {
+        return None;
+    }
+    let crop = effects.crop.as_ref();
+    if crop.is_some_and(|c| c.enabled == Some(false)) {
+        return None;
+    }
+    let keyed = |k: &str| points(clip, &format!("crop.{k}")).is_some();
+    let edge = |v: Option<f64>, k: &str| animated(clip, &format!("crop.{k}"), local, v.unwrap_or(0.0)) / 100.0;
+    let c = crop.cloned().unwrap_or_default();
+    let any = [c.left, c.right, c.top, c.bottom].iter().any(|v| v.is_some_and(|v| v != 0.0))
+        || ["left", "right", "top", "bottom"].iter().any(|k| keyed(k));
+    if !any {
+        return None;
+    }
+    Some(CropValues {
+        left: edge(c.left, "left").clamp(0.0, 1.0),
+        right: edge(c.right, "right").clamp(0.0, 1.0),
+        top: edge(c.top, "top").clamp(0.0, 1.0),
+        bottom: edge(c.bottom, "bottom").clamp(0.0, 1.0),
+        feather: edge(c.feather, "feather").clamp(0.0, 1.0),
+    })
+}
+
+fn hex_color(text: Option<&str>, default: [u8; 3]) -> [u8; 3] {
+    let Some(t) = text.and_then(|t| t.strip_prefix('#')).filter(|t| t.len() == 6) else { return default };
+    let byte = |i: usize| u8::from_str_radix(&t[i..i + 2], 16).ok();
+    match (byte(0), byte(2), byte(4)) {
+        (Some(r), Some(g), Some(b)) => [r, g, b],
+        _ => default,
+    }
+}
+
+/// A title clip's style with the reference's defaults.
+pub fn title_style(clip: &Clip) -> TitleStyle {
+    let style = clip.title_style.as_ref().and_then(|v| v.as_object());
+    let num =
+        |k: &str, d: f64| style.and_then(|s| s.get(k)).and_then(|v| v.as_f64()).filter(|v| v.is_finite()).unwrap_or(d);
+    let text = |k: &str| style.and_then(|s| s.get(k)).and_then(|v| v.as_str());
+    TitleStyle {
+        text: clip.title.clone().unwrap_or_default(),
+        font: text("fontFamily").unwrap_or("DM Sans").to_owned(),
+        size: num("fontSize", 8.0).clamp(2.0, 100.0),
+        color: hex_color(text("color"), [255, 255, 255]),
+        x: num("x", 50.0).clamp(0.0, 100.0),
+        y: num("y", 78.0).clamp(0.0, 100.0),
+        align: match text("align") {
+            Some("left") => Align::Left,
+            Some("right") => Align::Right,
+            _ => Align::Center,
+        },
+        stroke_width: num("strokeWidth", 0.0).clamp(0.0, 8.0),
+        stroke_color: hex_color(text("strokeColor"), [0, 0, 0]),
+    }
+}
+
+/// The features a clip carries that this phase does not draw: each is reported once per frame
+/// plan as [`NoticeKind::NotRenderedYet`], and the clip is drawn without it.
+fn unrendered(project: &Project, clip: &Clip, media: Option<&Media>, out: &mut Vec<Notice>) {
+    let mut note = |feature: &str| {
+        out.push(Notice { clip: Some(clip.id.clone()), kind: NoticeKind::NotRenderedYet(feature.to_owned()) })
+    };
+    if let Some(c) = &clip.color {
+        if [c.brightness, c.contrast, c.saturation].iter().any(|v| v.is_some_and(|v| v != 100.0))
+            || [c.exposure, c.temperature, c.tint].iter().any(|v| v.is_some_and(|v| v != 0.0))
+        {
+            note("colour controls");
+        }
+        if c.grade.as_ref().is_some_and(|g| g.bypass != Some(true)) {
+            note("colour grade");
+        }
+        if c.lut.is_some() {
+            note("LUT");
+        }
+    }
+    if let Some(k) = &clip.keyframes {
+        const PICTURE: [&str; 5] = ["opacity", "x", "y", "scale", "rotation"];
+        for key in k.keys() {
+            let handled = PICTURE.contains(&key.as_str())
+                || key == "speed"
+                || key == "volume"
+                || key == "pan"
+                || key.starts_with("crop.");
+            if !handled {
+                note(&format!("keyframes on {key}"));
+            }
+        }
+    }
+    if let Some(e) = &clip.effects
+        && e.bypass != Some(true)
+    {
+        if e.masks.as_ref().is_some_and(|m| !m.is_empty()) {
+            note("masks");
+        }
+        if e.key.as_ref().is_some_and(|k| k.enabled != Some(false)) {
+            note("chroma key");
+        }
+        if e.blend.as_deref().is_some_and(|b| b != "normal") {
+            note("blend mode");
+        }
+        if e.stabilize.as_ref().is_some_and(|s| s.enabled != Some(false)) {
+            note("stabilization");
+        }
+        if !e.extra.is_empty() {
+            note("effects");
+        }
+    }
+    if clip.raw_settings.is_some() {
+        note("camera RAW settings");
+    }
+    if clip.native_time_remap.is_some() {
+        note("Premiere time remapping");
+    }
+    if let Some(m) = media {
+        if m.input_lut.is_some() {
+            note("input LUT");
+        }
+        if m.raw == Some(true) {
+            note("camera RAW decoding");
+        }
+    }
+    let _ = project;
+}
+
+/// A clip's transition from the clip before it, evaluated.
+#[derive(Clone, Copy, Debug)]
+struct TransitionPlan {
+    kind: Kind,
+    /// Effect length (capped to the clip's rendered length).
+    duration: Time,
+    /// The part before the cut (0 for dips).
+    before: Time,
+    /// The dip's head (dips): `duration − transitionBefore`.
+    dip_head: Time,
+    /// The stored `transitionBefore` (dips: how long the clip before fades out).
+    stored_before: Time,
+    /// Retiming clock origin, seconds into the effect at the incoming clip's first frame.
+    origin: f64,
+    clock_duration: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    None,
+    Dissolve,
+    Wipe,
+    Dip,
+}
+
+fn transition_of(clip: &Clip, notices: &mut Vec<Notice>) -> TransitionPlan {
+    let kind = match clip.transition_kind() {
+        Transition::None => Kind::None,
+        Transition::Dissolve => Kind::Dissolve,
+        Transition::Wipe => Kind::Wipe,
+        Transition::Fade => Kind::Dip,
+        Transition::Native => {
+            notices.push(Notice {
+                clip: Some(clip.id.clone()),
+                kind: NoticeKind::Warning(
+                    "a Premiere transition this editor cannot reproduce is played as a cross dissolve".into(),
+                ),
+            });
+            Kind::Dissolve
+        }
+        Transition::Other(name) => {
+            notices.push(Notice {
+                clip: Some(clip.id.clone()),
+                kind: NoticeKind::NotRenderedYet(format!("transition {name:?} (played as a cut)")),
+            });
+            Kind::None
+        }
+    };
+    let stored_before = clip.transition_before.unwrap_or(Time::ZERO).max(Time::ZERO);
+    let before = if matches!(kind, Kind::Dissolve | Kind::Wipe) {
+        stored_before.min(clip.start.max(Time::ZERO))
+    } else {
+        Time::ZERO
+    };
+    let duration = clip
+        .transition_duration
+        .unwrap_or(DEFAULT_TRANSITION)
+        .max(Time::TICK)
+        .min(clip.duration + before)
+        .max(Time::TICK);
+    let (origin, clock_duration) = match &clip.transition_clock {
+        Some(c) if c.rate == 1.0 && c.duration > Time::ZERO => (c.origin.as_secs_f64(), Some(c.duration.as_secs_f64())),
+        _ => (0.0, None),
+    };
+    TransitionPlan {
+        kind,
+        duration,
+        before,
+        dip_head: (duration - stored_before).max(Time::ZERO),
+        stored_before,
+        origin,
+        clock_duration,
+    }
+}
+
+/// One clip of a track, as planned.
+struct Item<'a> {
+    clip: &'a Arc<Clip>,
+    transition: TransitionPlan,
+    /// When the clip starts drawing (its start minus its transition's lead).
+    render_start: Time,
+    /// How long the clip keeps drawing past its end (the next clip's dissolve or wipe tail).
+    tail: Time,
+    enabled: bool,
+    /// The clip before it on the track, ending at its start.
+    prior: Option<usize>,
+    /// The clip after it, starting at its end.
+    next: Option<usize>,
+    /// The lead of a dip to black on the next clip: this clip fades to black over it.
+    dip_out: Time,
+    /// Notices about this clip's transition, reported when the clip is drawn.
+    notes: Vec<Notice>,
+}
+
+/// Plans timeline frame `frame` of `project` (one sequence: see [`sequence`]).
+pub fn plan_frame(project: &Project, frame: i64, strict: Strictness) -> Result<FramePlan, EngineError> {
+    let rate = project.frame_rate;
+    let time = rate.frames(frame);
+    let mut notices = Vec::new();
+
+    // Picture tracks with their clips (video and titles), hidden tracks removed.
+    let mut tracks: BTreeMap<u16, Vec<&Arc<Clip>>> = BTreeMap::new();
+    for clip in project.clips.iter() {
+        if clip.kind == ClipKind::Audio {
+            continue;
+        }
+        if clip.kind == ClipKind::Title && clip.title.as_deref().is_none_or(|t| t.trim().is_empty()) {
+            continue;
+        }
+        if project.track_hidden(&clip.kind, clip.track) {
+            continue;
+        }
+        tracks.entry(clip.track.index()).or_default().push(clip);
+    }
+
+    let mut ops = Vec::new();
+    for (track, mut clips) in tracks {
+        // The reference's order: video before titles on a track, then by start.
+        clips.sort_by_key(|c| (c.kind == ClipKind::Title, c.start));
+        let (videos, titles): (Vec<_>, Vec<_>) = clips.into_iter().partition(|c| c.kind != ClipKind::Title);
+        plan_track(project, track, &videos, frame, time, strict, &mut ops, &mut notices)?;
+        for clip in titles {
+            let first = rate.frame_ceil(clip.start);
+            let stop = rate.frame_ceil(clip.end());
+            if frame < first || frame >= stop || !clip.is_enabled() {
+                continue;
+            }
+            let local = (time - clip.start).as_secs_f64();
+            unrendered(project, clip, None, &mut notices);
+            let mut style = title_style(clip);
+            style.text = style.text.chars().take(500).collect();
+            ops.push(Op::Layer(LayerPlan {
+                clip: clip.id.clone(),
+                track,
+                content: Content::Title(Arc::new(style)),
+                transform: TransformValues::IDENTITY,
+                opacity: opacity_at(clip, local),
+                gain: 1.0,
+                crop: None,
+                wipe: None,
+            }));
+        }
+    }
+    notices.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+    notices.dedup();
+    Ok(FramePlan { frame, time, width: project.width, height: project.height, rate, ops, notices })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_track(
+    project: &Project,
+    track: u16,
+    clips: &[&Arc<Clip>],
+    frame: i64,
+    time: Time,
+    strict: Strictness,
+    ops: &mut Vec<Op>,
+    notices: &mut Vec<Notice>,
+) -> Result<(), EngineError> {
+    let rate = project.frame_rate;
+    let mut items: Vec<Item<'_>> = clips
+        .iter()
+        .map(|&clip| {
+            let mut notes = Vec::new();
+            let transition = transition_of(clip, &mut notes);
+            Item {
+                clip,
+                render_start: clip.start - transition.before,
+                transition,
+                tail: Time::ZERO,
+                enabled: clip.is_enabled(),
+                prior: None,
+                next: None,
+                dip_out: Time::ZERO,
+                notes,
+            }
+        })
+        .collect();
+    // Partners: the clip ending exactly where another starts (same frame); adjustment layers
+    // are never partners.
+    let mut ending: std::collections::HashMap<i64, Vec<usize>> = std::collections::HashMap::new();
+    for (j, it) in items.iter().enumerate() {
+        let generator =
+            it.clip.media_id.as_deref().and_then(|m| project.media_by_id(m)).and_then(|m| m.native_generator);
+        if generator != Some(GENERATOR_ADJUSTMENT) {
+            ending.entry(rate.frame_round(it.clip.end())).or_default().push(j);
+        }
+    }
+    for i in 0..items.len() {
+        let start_frame = rate.frame_round(items[i].clip.start);
+        if let Some(&j) = ending.get(&start_frame).and_then(|v| v.iter().find(|&&j| j != i)) {
+            items[i].prior = Some(j);
+            items[j].next = Some(i);
+        }
+    }
+    for i in 0..items.len() {
+        if let Some(n) = items[i].next {
+            let t = items[n].transition;
+            if matches!(t.kind, Kind::Dissolve | Kind::Wipe) {
+                items[i].tail = (t.duration - t.before).max(Time::ZERO);
+            }
+            if t.kind == Kind::Dip {
+                items[i].dip_out = t.stored_before;
+            }
+        }
+    }
+    // Which clips draw at this frame: the incoming one from its render start, an outgoing one
+    // through its tail.
+    let shows = |it: &Item<'_>| {
+        let first = rate.frame_ceil(it.render_start);
+        let stop = rate.frame_ceil(it.clip.end() + it.tail);
+        frame >= first && frame < stop
+    };
+    let showing: Vec<usize> = (0..items.len()).filter(|&i| shows(&items[i])).collect();
+    // A clip in its transition with the clip before it: the transition's two sides. The
+    // outgoing clip is drawn by its incoming clip's transition only, never on its own as well.
+    let in_transition = |it: &Item<'_>| {
+        let t = it.transition;
+        matches!(t.kind, Kind::Dissolve | Kind::Wipe) && time < it.render_start + t.duration
+    };
+    let mut done = vec![false; items.len()];
+    for &i in &showing {
+        if in_transition(&items[i])
+            && let Some(p) = items[i].prior
+        {
+            done[p] = true;
+        }
+    }
+    for &i in &showing {
+        if done[i] {
+            continue;
+        }
+        let it = &items[i];
+        let t = it.transition;
+        if in_transition(it) {
+            let prior = it.prior.filter(|&p| showing.contains(&p));
+            let clock = (time - it.render_start).as_secs_f64() + t.origin;
+            let duration = t.clock_duration.unwrap_or(t.duration.as_secs_f64());
+            let p = if duration > 0.0 { clock / duration } else { 1.0 };
+            let incoming = if it.enabled { layer(project, it, track, time, strict, notices)? } else { None };
+            let outgoing = match prior {
+                Some(pi) => {
+                    let pit = &items[pi];
+                    if pit.enabled { layer(project, pit, track, time, strict, notices)? } else { None }
+                }
+                None => None,
+            };
+            done[i] = true;
+            let has_prior = it.prior.is_some();
+            match t.kind {
+                Kind::Dissolve if has_prior => {
+                    if p <= 0.0 {
+                        ops.extend(outgoing.map(Op::Layer));
+                    } else if p >= 1.0 {
+                        ops.extend(incoming.map(Op::Layer));
+                    } else {
+                        ops.push(Op::Dissolve { outgoing, incoming, progress: p });
+                    }
+                }
+                Kind::Dissolve => {
+                    // Nothing before it: the clip fades in over what is below.
+                    if let Some(mut l) = incoming {
+                        l.opacity *= p.clamp(0.0, 1.0);
+                        ops.push(Op::Layer(l));
+                    }
+                }
+                _ => {
+                    // Wipe: a hard edge moving left to right.
+                    let w = if clock >= duration - 1e-6 { 1.0 } else { (clock / duration).clamp(0.0, 1.0) };
+                    match (outgoing, incoming) {
+                        (o, Some(mut l)) => {
+                            ops.extend(o.map(Op::Layer));
+                            if w < 1.0 {
+                                l.wipe = Some(Wipe { progress: w, keep_left: true });
+                            }
+                            ops.push(Op::Layer(l));
+                        }
+                        (Some(mut o), None) => {
+                            o.wipe = Some(Wipe { progress: w, keep_left: false });
+                            ops.push(Op::Layer(o));
+                        }
+                        (None, None) => {}
+                    }
+                }
+            }
+            continue;
+        }
+        done[i] = true;
+        if it.enabled
+            && let Some(l) = layer(project, it, track, time, strict, notices)?
+        {
+            ops.push(Op::Layer(l));
+        }
+    }
+    Ok(())
+}
+
+/// One clip's layer at `time`, with its dip gain and source frame.
+fn layer(
+    project: &Project,
+    it: &Item<'_>,
+    track: u16,
+    time: Time,
+    strict: Strictness,
+    notices: &mut Vec<Notice>,
+) -> Result<Option<LayerPlan>, EngineError> {
+    let clip = it.clip;
+    let rate = project.frame_rate;
+    let local = (time - clip.start).as_secs_f64();
+    notices.extend(it.notes.iter().cloned());
+    let media = match clip.media_id.as_deref() {
+        Some(id) => Some(
+            project
+                .media_by_id(id)
+                .ok_or_else(|| EngineError::Plan(format!("clip {:?} names missing media {id:?}", clip.id)))?,
+        ),
+        None => None,
+    };
+    unrendered(project, clip, media.map(|m| &**m), notices);
+    let Some(media) = media else {
+        notices.push(Notice {
+            clip: Some(clip.id.clone()),
+            kind: NoticeKind::Warning("a picture clip without media".into()),
+        });
+        return Ok(None);
+    };
+    let (root, sub_in) = root_media(project, media)?;
+    let content = if let Some(generator) = root.native_generator {
+        match generator {
+            GENERATOR_BLACK => Content::Black,
+            GENERATOR_ADJUSTMENT => {
+                notices.push(Notice {
+                    clip: Some(clip.id.clone()),
+                    kind: NoticeKind::NotRenderedYet("adjustment layer".into()),
+                });
+                return Ok(None);
+            }
+            other => {
+                notices.push(Notice {
+                    clip: Some(clip.id.clone()),
+                    kind: NoticeKind::NotRenderedYet(format!("Premiere generator {other}")),
+                });
+                return Ok(None);
+            }
+        }
+    } else if root.nested_project.is_some() {
+        notices
+            .push(Notice { clip: Some(clip.id.clone()), kind: NoticeKind::NotRenderedYet("nested sequence".into()) });
+        return Ok(None);
+    } else if root.multicam.is_some() {
+        notices.push(Notice { clip: Some(clip.id.clone()), kind: NoticeKind::NotRenderedYet("multicam clip".into()) });
+        return Ok(None);
+    } else if root.adjustment == Some(true) {
+        notices
+            .push(Notice { clip: Some(clip.id.clone()), kind: NoticeKind::NotRenderedYet("adjustment layer".into()) });
+        return Ok(None);
+    } else if root.offline == Some(true) {
+        if strict == Strictness::Export {
+            return Err(EngineError::Plan(format!("Relink {} before exporting.", root.name)));
+        }
+        notices.push(Notice {
+            clip: Some(clip.id.clone()),
+            kind: NoticeKind::Warning(format!("{} is offline", root.name)),
+        });
+        return Ok(None);
+    } else if is_still(root) {
+        Content::Still { media: root.id.clone(), path: root.path.clone() }
+    } else {
+        let source = source_time(clip, it, time, rate, strict)?;
+        let (t, pick) = source;
+        Content::Video { media: root.id.clone(), path: root.path.clone(), time: t + sub_in, pick }
+    };
+
+    // Dips to black: a gain on this clip's own picture.
+    let mut gain = 1.0;
+    let t = it.transition;
+    if t.kind == Kind::Dip {
+        let clock = (time - clip.start).as_secs_f64();
+        gain = match &clip.picture_dip {
+            Some(d) if d.rate != 0.0 && d.duration > Time::ZERO => {
+                let origin = d.origin.as_secs_f64() - if d.rate < 0.0 { rate.frame().as_secs_f64() } else { 0.0 };
+                ((origin + d.rate * clock) / d.duration.as_secs_f64()).clamp(0.0, 1.0)
+            }
+            _ if t.dip_head > Time::ZERO => (clock / t.dip_head.as_secs_f64()).clamp(0.0, 1.0),
+            _ => 1.0,
+        };
+    }
+    // The clip before a dip fades out over the dip's lead.
+    if it.dip_out > Time::ZERO {
+        gain *= ((clip.end() - time).as_secs_f64() / it.dip_out.as_secs_f64()).clamp(0.0, 1.0);
+    }
+    let opacity = opacity_at(clip, local);
+    Ok(Some(LayerPlan {
+        clip: clip.id.clone(),
+        track,
+        content,
+        transform: transform_at(clip, local),
+        opacity,
+        gain,
+        crop: crop_at(clip, local),
+        wipe: None,
+    }))
+}
+
+/// The source time (on the container's clock) a clip shows at timeline `time`, and how to pick
+/// the frame for it.
+fn source_time(
+    clip: &Clip,
+    it: &Item<'_>,
+    time: Time,
+    rate: FrameRate,
+    strict: Strictness,
+) -> Result<(Time, Pick), EngineError> {
+    let speed = clip.speed();
+    if let Some(points) = curves::ramp_points(clip) {
+        let local = (time - clip.start).as_secs_f64();
+        let offset = curves::ramp_source(&points, local);
+        let t = clip.source_in + Time::from_secs_f64(offset).unwrap_or(Time::ZERO);
+        return Ok((t, Pick::AtOrBefore));
+    }
+    if clip.is_reverse() {
+        // Played backwards from the end of the source span.
+        let render_length = clip.duration + it.transition.before;
+        let u = time - it.render_start;
+        let t = clip.source_in + (render_length - u).mul_f64(speed).unwrap_or(Time::ZERO);
+        return Ok((t, Pick::Before));
+    }
+    let t = clip.source_in + (time - clip.start).mul_f64(speed).unwrap_or(Time::ZERO);
+    if strict == Strictness::Export {
+        // The reference export refuses a dissolve whose incoming clip has no footage before its
+        // In point (10 ms of slack); the monitor holds the first frame.
+        let lead = clip.source_in - it.transition.before.mul_f64(speed).unwrap_or(Time::ZERO);
+        if it.transition.before >= rate.frame() && lead.as_secs_f64() < -HEAD_ALLOWANCE {
+            return Err(EngineError::Plan("Incoming clip lacks pre-cut footage for its transition".into()));
+        }
+    }
+    Ok((t, Pick::AtOrBefore))
+}

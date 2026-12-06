@@ -9,7 +9,7 @@
 
 use splice_media::color::RawColor;
 use splice_media::{ColorInfo, Pixel, Plane, VideoFrame, frame::layout_of};
-use splice_render::{Affine, Blend, Compositor, GpuFrame, Layer, Rect, Uploader, read_texture};
+use splice_render::{Affine, Compositor, GpuFrame, Layer, Rect, Uploader, read_texture};
 use splice_testmedia as tm;
 
 mod common;
@@ -146,10 +146,7 @@ fn cross_dissolve_of_two_layers_blends_in_linear_light() {
     let (ga, gb) = (c.upload(&a), c.upload(&b));
     let mut worst = 0f64;
     for t in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
-        let layers = [
-            Layer { frame: &ga, transform: Affine::IDENTITY, opacity: 1.0, crop: None, blend: Blend::Over },
-            Layer { frame: &gb, transform: Affine::IDENTITY, opacity: t, crop: None, blend: Blend::Over },
-        ];
+        let layers = [Layer::new(&ga, Affine::IDENTITY), Layer { opacity: t, ..Layer::new(&gb, Affine::IDENTITY) }];
         let out = c.compose(64, 48, &layers);
         for y in 0..48 {
             for x in 0..64 {
@@ -178,7 +175,7 @@ fn opacity_scale_and_translation_over_a_background() {
     c.comp.settings.background = bg;
     // Twice the size, 10 px right and 6 px down, at half opacity, into 96×48.
     let t = Affine::scale(2.0, 2.0).then(Affine::translate(10.0, 6.0));
-    let layers = [Layer { frame: &ga, transform: t, opacity: 0.5, crop: None, blend: Blend::Over }];
+    let layers = [Layer { opacity: 0.5, ..Layer::new(&ga, t) }];
     let out = c.compose(96, 48, &layers);
     let mut inside = 0;
     for y in 0..48u32 {
@@ -210,8 +207,7 @@ fn pixel_exact_offset_crop_and_rotation() {
     // A whole-pixel offset takes the 1:1 path: every pixel is exact.
     let crop = Rect { x0: 4.0, y0: 2.0, x1: 20.0, y1: 24.0 };
     let t = Affine::translate(7.0, -2.0);
-    let out =
-        c.compose(48, 32, &[Layer { frame: &ga, transform: t, opacity: 1.0, crop: Some(crop), blend: Blend::Over }]);
+    let out = c.compose(48, 32, &[Layer { crop: Some(crop), ..Layer::new(&ga, t) }]);
     for y in 0..32u32 {
         for x in 0..48u32 {
             let i = ((y * 48 + x) * 4) as usize;

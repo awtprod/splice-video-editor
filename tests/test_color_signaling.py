@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import delivery  # noqa: E402
 import render_movie  # noqa: E402
-from render_movie import render_to_file  # noqa: E402
+from renderer_under_test import render_to_file  # noqa: E402
 from test_effects_regressions import Fixture  # noqa: E402
 from test_effects import ffmpeg  # noqa: E402
 

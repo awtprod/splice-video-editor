@@ -18,7 +18,8 @@ sys.path.insert(0, str(ROOT / 'tests'))
 
 from interchange import cut as interchange_cut  # noqa: E402
 from premiere import MEDIA_ROOT, open_project, save_project  # noqa: E402
-from render_movie import _expand_editorial_clips, render_to_file  # noqa: E402
+from render_movie import _expand_editorial_clips  # noqa: E402
+from renderer_under_test import render_to_file  # noqa: E402
 from test_render_audio_mix import AMPLITUDE, left_channel, tone_level  # noqa: E402
 
 W, H, FPS = 64, 36, 25

@@ -91,6 +91,37 @@ Recorded so that a test that differs from the reference app is read as intended,
 
 The Windows and Linux builds use a checksum-pinned, signed release with autodetection disabled and file-only I/O. See the [build recipe and component policy](../../native/ffmpeg/README.md).
 
+### Timelines blend on the signal by default (*open*, Phase 2, 2026-12-06)
+
+- **Native engine:** `splice-engine` composites with `BlendSpace::Signal`: each layer is decoded, scaled and linearised as before, then re-encoded with the curve it was linearised with (BT.709 OETF) before opacity, "over" and dissolves are applied, so a 50 % dissolve of black and white is code 50 %, not 50 % light. `BlendSpace::Linear` (the compositor's own default, used by the player) blends light; a sequence-level choice is a later decision. The monitor's texture is converted to linear light for presentation either way.
+- **Reference app:** blends gamma-encoded Y'CbCr in the export (`render_movie.py`, `blend`, `overlay`) and gamma-encoded R'G'B' in the monitor (`gl-preview.js`).
+- **Why:** colour within 2 codes of the reference export, and it is what Premiere and Resolve do on a Rec.709 timeline by default. Linear-light mixing differs by up to ~45 8-bit codes at mid-dissolve.
+
+### Primaries a stream does not tag are not converted (Phase 2, 2026-12-06)
+
+- **Native engine:** a layer whose primaries were guessed (`ColorInfo::guessed.primaries`, e.g. BT.601 for untagged SD) is treated as being in the target's primaries; tagged primaries (BT.2020, P3, a tagged BT.601 source) are converted in linear light as before (`splice-render` `composite::params`).
+- **Reference app:** never converts primaries.
+- **Why:** converting a guess changed every untagged SD source (pure red read back as (245, 18, 0)), which neither the reference nor other editors do.
+
+### Phase 2 picture divergences (2026-12-06)
+
+Each is intended; the conformance list names the reference tests they affect.
+
+| Case | Reference export | Native engine |
+|---|---|---|
+| Source pixel aspect | ignored: every source square | honoured (720×576 16:15 shows 4:3); sequences are square (the model has no sequence pixel aspect yet) |
+| Keyframe curves | time quantised to frames; eased, hold and bezier segments sampled into 10 ms straight lines | the model's exact curve at each frame's start |
+| Resampling | fit with bicubic, then the frame-sized layer scaled (bicubic) and rotated (bilinear) | one bilinear resample from source to output; the reference's integer sizes and offsets kept, so edges land on the same pixels |
+| Picture clips off the frame grid | rendered at their float start (`test_fractional_clip_start_samples_from_the_clip_clock`) | snapped onto the grid on import, and reported (`MigrationReport::off_grid`, splice-model) |
+| Literal 23.976 / 29.97 / 59.94 rates | 1 ppm slow (`test_25p_clip_in_23976_sequence_uses_the_frame_a_player_shows`, one frame of 600) | the exact rational rate (splice-model) |
+| Untagged SD sources, no grade | Y'CbCr passed through and labelled BT.709 | read as BT.601 (the decided convention above) and converted to BT.709 |
+| Premiere transitions it cannot edit (`native`) | export refused | played as a cross dissolve, with a notice |
+| Missing handles | export refused (kept: `splice export` refuses with the reference's messages) | the monitor holds the edge frame and reports it |
+| Titles | FreeType (`drawtext`) | `ab_glyph`, the same bundled fonts: same layout, anti-aliased edges differ |
+| 4:2:2 / 4:2:0 output chroma | swscale's default | [1 2 1]/4 across at the co-sited (left) column; two-row mean for 4:2:0 |
+| Sound clips on positive tracks | rendered | refused on import (splice-model's track rule) |
+| H.264 / HEVC | x264 / x265 (GPL) | hardware encoders only (VAAPI, NVENC, AMF, Media Foundation); constant quality maps the reference's `crf` |
+
 ### Sanitizers on the pinned stable compiler
 
 CI's leak check uses `-Zsanitizer=address` on the pinned stable toolchain via `RUSTC_BOOTSTRAP=1` rather than a pinned nightly: the same compiler as the shipped build, no second toolchain to keep in step. If a future stable drops the flag, switch the one CI step to a nightly pinned by date.
@@ -136,6 +167,8 @@ Items 1–4 and 6 are built, and the Linux half of 5; numbers, tests and what is
 
 `splice-media::time::{Rational, Timestamp}` is a deliberately small local type (reduced `i64` fraction, `i128` intermediates, nearest-rounding rescale). When `splice-model`'s exact `Time` lands, `Rational` should become that type (or convert losslessly into it) and `Timestamp` should be `(pts, time_base)` over it; the conversion points are `VideoFrame::{time, timestamp(), duration_time()}`, `VideoInfo::{start, start_offset, frame_rate}`, `FrameIndex::{time_of, frame_at}`, `VideoDecoder::seek_time` and `AudioDecoder::{open, seek_sample}`.
 
+Done in Phase 2 (2026-12-06), as `splice-model/README.md` ("Unifying with `splice-media`'s time") planned: `splice-media` depends on `splice-model` and re-exports `Time` and `FrameRate`. `Timestamp` stays the decoder's truth. `Rational::to_time` / `Timestamp::to_time` are lossless (an `InexactTime` error carries the exact value and its nearest tick when the tick does not divide it, so nothing rounds unnamed); `to_time_nearest`, `Timestamp::from_time_floor` (seeks) and `from_time_nearest` (display) name their rounding; `Rational::{to_frame_rate, from_frame_rate}` are exact. Each conversion point has a `Time` form: `VideoFrame::{model_time, model_duration}`, `VideoInfo::{model_frame_rate, model_start, model_start_offset}`, `FrameIndex::{time_of_model, frame_at_time}`, `VideoDecoder::seek_model_time`, `AudioDecoder::seek_time`. `Rational`'s halving of numerator and denominator on overflow is gone: `checked_add/sub/mul` return `None`, and the operators round an overflowing result to the nearest tick with a logged warning.
+
 ## Conformance: how we know it is right
 
 1. **Engine tests reuse the reference suite.** The render tests are changed to call "the renderer under test". Set to the Python renderer they run as today; set to `splice-cli` they test the native engine against the same expectations.
@@ -143,6 +176,27 @@ Items 1–4 and 6 are built, and the Linux half of 5; numbers, tests and what is
 3. **Logic tests become fixtures.** Interchange, Premiere and Resolve tests are exported as input and expected-output files that both implementations must satisfy.
 4. **Interface tests** render off-screen on software GPUs (WARP on Windows, lavapipe on Linux) with scripted input, plus the edit-operation fuzzer run directly against `splice-model`.
 5. **CI** builds and tests on Windows and Linux for every pull request. Hardware decode and HDR output cannot be tested on hosted runners; they need a machine with a GPU.
+
+### Phase 2 conformance (2026-12-06)
+
+The reference's render tests import `render_to_file` from `tests/renderer_under_test.py`. By default that is the reference export and nothing changes; with `SPLICE_RENDERER=native` the project is written as JSON (filled to the shape the editor saves: a name, clip ids, media names, types and durations, clip tracks), the export options become `splice export` flags (`crf` → `--quality` for hardware H.264, `range`, `alpha`, `container`; `SPLICE_NATIVE_H264=prores_hq` stands in for H.264 where no hardware encoder exists), and a refusal is raised as `ValueError` with the engine's message. Options the native export does not have yet (audio-only `wav`, image sequences, AV1, burn-ins, output resizing, subtitle languages) raise `NotImplementedError`, so no test passes by skipping its point. `native/ci/conformance.py` runs the passing picture tests (`native/ci/conformance-picture.txt`, 39) in CI on lavapipe.
+
+Results (`splice` release build, UHD 630 with VAAPI H.264; logs and a per-test table in the project's evidence folder, `native/engine/conformance`): of the **58 picture tests** (cuts, sampling, transforms, transitions, titles, speed, ranges; the inventory's PICTURE class), **35 pass** natively, with frame identity exact. The 23 that cannot pass yet:
+
+| Module | Picture tests | Pass | Not yet, and why |
+|---|---:|---:|---|
+| test_render_exactness | 15 | 14 | `test_fractional_clip_start_samples_from_the_clip_clock`: picture clips are snapped to the frame grid on import (divergence) |
+| test_render_correctness | 5 | 3 | `test_25p_clip_in_23976_sequence_uses_the_frame_a_player_shows`: the literal 23.976 rate is read exactly (divergence; one frame of 600 lands on the neighbour). `test_hidden_tracks_contribute_no_picture_but_keep_their_audio`: its picture checks pass; it also checks the hidden clip's sound (audio slice) |
+| test_render_enabled | 10 | 5 | four also check sound (an audio-only `wav` export, or the mix); `test_disabled_picture_with_embedded_sound_next_to_its_enabled_linked_sound` puts a sound clip on track +2, which the model refuses; `test_disabled_clips_inside_nested_material` needs nested sequences (phase 3) |
+| test_render_scale | 3 | 1 | 8192×4320 H.264: no software H.264 encoder, and the UHD 630's VAAPI encoder stops at 4096; the feature-length test is skipped unless `SPLICE_SLOW_TESTS=1` |
+| test_delivery | 12 | 9 | two need a colour grade (phase 3); `test_250_cuts_frame_count_and_selectable_subtitles` needs subtitle tracks |
+| test_stream_seek, test_effects, test_effects_regressions | 3 | 3 | |
+| test_disabled_render | 1 | 0 | colour grade (phase 3) |
+| test_multicam_nested | 9 | 0 | nested sequences and multicam clips (phase 3; reported as not rendered yet) |
+
+Other classes, run the same way: the **colour and effects** tests (grades, LUTs, keys, masks, blend modes, HDR, stabilization) fail as expected until phase 3, and the **audio** assertions until the audio slice supplies the mix (exports carry silence). Of the **encode** tests: colour tags (BT.709, limited) and the start timecode at every broadcast rate but 60 fps pass, and a file without a timecode track; not built yet are the reference's program colour profile (an SD 601, BT.2020 or P3 source exported in its own colour space instead of BT.709: all of `test_color_signaling`'s per-delivery cases), HDR passthrough and HDR10 metadata, image sequences (TIFF, DPX, EXR, PNG), AV1, burn-ins, subtitle tracks and the reference's software fallback for a failing hardware encoder. `test_delivery_formats` (18) goes through the reference's job runner, not `render_to_file`, and is not switched. Validation tests whose messages differ from the reference's wording (clip, media and caption counts) fail on the message, not on the refusal.
+
+Colour: where both draw the same thing, values match within the stated tolerance (opacity over a transparent background in ProRes 4444 within 1 code at 8 bits; dissolves, dips and wipes in the engine's own tests within 1.5 10-bit codes of `A·(1 − p) + B·p`).
 
 ## Phases
 
@@ -156,6 +210,8 @@ Items 1–4 and 6 are built, and the Linux half of 5; numbers, tests and what is
 | 5. Application | Timeline, monitors, inspector, bins, markers, trim mode, export and turnover dialogs | An editor can cut a short end to end. Starts once phase 1 and the toolkit decision are done, alongside 2–4 |
 | 6. Interchange | Rust ports of every format. Until then the application calls the existing Python interchange as a bundled helper, not a server | Round-trip and corpus tests pass |
 | 7. Release | Installers for Windows and Linux, signing, licence files | |
+
+Phase 2 status (2026-12-06): `splice-engine` (one render graph for the monitor and the export: cuts, track stacking, enable/disable, source In/Out, fit, scale, rotation, position, crop, opacity, keyframes, cross dissolves, dips, wipes, titles, constant speed, reverse, ramps and freezes, sequence size and rate), the export encoders in `splice-media` (ProRes, DNxHR, FFV1, hardware H.264/HEVC; MOV, MP4, MXF, MKV) and the `splice` command (`splice-cli`). Results, performance and what is not rendered yet: "Phase 2 conformance" above, `native/README.md` and `native/splice-engine/README.md`.
 
 Phases 0 to 4 are well defined because the tests say what is right. Phase 5 is the long one. Reaching what the reference app does today is months of work.
 

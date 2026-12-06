@@ -18,7 +18,7 @@ from unittest import mock
 
 from premiere import MEDIA_ROOT
 import render_movie
-from render_movie import render_to_file
+from renderer_under_test import render_to_file
 
 W, H = 96, 32
 BLOCKS, BASE, STEP, LOW = 6, 8, 30, 16

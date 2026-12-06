@@ -384,6 +384,120 @@ impl HwDevice {
     }
 }
 
+/// A hardware frames pool (`AVHWFramesContext`) for an encoder: system-memory frames are
+/// uploaded into its surfaces.
+pub(crate) struct HwFrames {
+    buf: *mut sys::AVBufferRef,
+}
+
+// SAFETY: an AVHWFramesContext is reference counted with atomic counters and usable from any
+// thread; this wrapper refs, unrefs and allocates frames from it through FFmpeg's API only.
+unsafe impl Send for HwFrames {}
+
+/// The VAAPI surface pixel format, for encoders that take surfaces.
+pub(crate) fn vaapi_pixel() -> ff::format::Pixel {
+    ff::format::Pixel::VAAPI
+}
+
+impl HwFrames {
+    /// A pool of `pool` surfaces of `sw_format` at `width`×`height` on `device`.
+    pub fn new(
+        device: &HwDevice,
+        sw_format: ff::format::Pixel,
+        width: u32,
+        height: u32,
+        pool: u32,
+    ) -> Result<HwFrames, String> {
+        // SAFETY: `device.buf` is a live device context reference. av_hwframe_ctx_alloc returns a
+        // new reference (or null) to a frames context whose fields are set before
+        // av_hwframe_ctx_init, as FFmpeg requires; on failure the reference is released here.
+        unsafe {
+            let mut buf = sys::av_hwframe_ctx_alloc(device.buf);
+            if buf.is_null() {
+                return Err("could not allocate a hardware frames context".into());
+            }
+            let ctx = &mut *((*buf).data as *mut sys::AVHWFramesContext);
+            ctx.format = match device.api {
+                HwApi::Vaapi => sys::AVPixelFormat::AV_PIX_FMT_VAAPI,
+                HwApi::D3d11va => sys::AVPixelFormat::AV_PIX_FMT_D3D11,
+                HwApi::D3d12va => sys::AVPixelFormat::AV_PIX_FMT_D3D12,
+            };
+            ctx.sw_format = sw_format.into();
+            ctx.width = width as c_int;
+            ctx.height = height as c_int;
+            ctx.initial_pool_size = pool as c_int;
+            let ret = sys::av_hwframe_ctx_init(buf);
+            if ret < 0 {
+                sys::av_buffer_unref(&mut buf);
+                return Err(format!("hardware frames context: {}", ff::Error::from(ret)));
+            }
+            Ok(HwFrames { buf })
+        }
+    }
+
+    /// Copies a system-memory frame into a new surface from the pool, keeping its timestamps
+    /// and colour properties.
+    pub fn upload(&self, src: &ff::frame::Video) -> Result<ff::frame::Video, ff::Error> {
+        let mut dst = ff::frame::Video::empty();
+        // SAFETY: `self.buf` is an initialised frames context; av_hwframe_get_buffer fills the
+        // empty frame `dst` owns with a surface from it, av_hwframe_transfer_data copies the
+        // system-memory picture `src` (same size and software format) into that surface, and
+        // av_frame_copy_props copies plain properties. Both frames stay owned by their wrappers.
+        unsafe {
+            let ret = sys::av_hwframe_get_buffer(self.buf, dst.as_mut_ptr(), 0);
+            if ret < 0 {
+                return Err(ff::Error::from(ret));
+            }
+            let ret = sys::av_hwframe_transfer_data(dst.as_mut_ptr(), src.as_ptr(), 0);
+            if ret < 0 {
+                return Err(ff::Error::from(ret));
+            }
+            let ret = sys::av_frame_copy_props(dst.as_mut_ptr(), src.as_ptr());
+            if ret < 0 {
+                return Err(ff::Error::from(ret));
+            }
+        }
+        Ok(dst)
+    }
+}
+
+impl Drop for HwFrames {
+    fn drop(&mut self) {
+        // SAFETY: `buf` came from av_hwframe_ctx_alloc and this wrapper holds one reference.
+        unsafe { sys::av_buffer_unref(&mut self.buf) };
+    }
+}
+
+/// Sets a stream's codec tag (`hvc1` for HEVC in MP4/MOV, as Apple players need) before the
+/// header is written.
+pub(crate) fn set_codec_tag(output: &mut ff::format::context::Output, stream: usize, tag: [u8; 4]) {
+    if let Some(mut s) = output.stream_mut(stream) {
+        // SAFETY: the stream belongs to `output`, whose header has not been written; its codec
+        // parameters are a valid AVCodecParameters owned by the stream, and codec_tag is a plain
+        // integer field the muxer reads when it writes the header.
+        unsafe {
+            let par = (*s.as_mut_ptr()).codecpar;
+            if !par.is_null() {
+                (*par).codec_tag = u32::from_le_bytes(tag);
+            }
+        }
+    }
+}
+
+/// Gives an encoder context that has not been opened yet the frames pool it encodes from.
+pub(crate) fn attach_hw_frames(ctx: &mut ff::encoder::video::Video, frames: &HwFrames) -> Result<(), ff::Error> {
+    // SAFETY: the context is not open yet, so `hw_frames_ctx` may be set; the new reference is
+    // owned by the context and released by avcodec_free_context.
+    unsafe {
+        let r = sys::av_buffer_ref(frames.buf);
+        if r.is_null() {
+            return Err(ff::Error::from(sys::AVERROR(sys::ENOMEM)));
+        }
+        (*ctx.as_mut_ptr()).hw_frames_ctx = r;
+    }
+    Ok(())
+}
+
 /// The Splice SDK requires libva at load time. User replacements may load VAAPI
 /// lazily, so probe the runtime before creating a device with those builds.
 #[cfg(target_os = "linux")]
@@ -717,6 +831,22 @@ pub(crate) fn input_start_time(input: &ff::format::context::Input) -> Option<i64
 
 /// An swscale context that can move between threads with the decoder that owns it.
 pub(crate) struct Scaler(pub ff::software::scaling::Context);
+
+impl Scaler {
+    /// A same-size format conversion without filtering (planar to semi-planar and the like).
+    pub fn new(from: ff::format::Pixel, to: ff::format::Pixel, width: u32, height: u32) -> Result<Scaler, ff::Error> {
+        let ctx = ff::software::scaling::Context::get(
+            from,
+            width,
+            height,
+            to,
+            width,
+            height,
+            ff::software::scaling::Flags::POINT | ff::software::scaling::Flags::ACCURATE_RND,
+        )?;
+        Ok(Scaler(ctx))
+    }
+}
 
 // SAFETY: an SwsContext has no thread affinity; it is only unsafe to use from two threads at
 // once. `Scaler` is owned by one `VideoDecoder` and only reached through `&mut self`, so it is

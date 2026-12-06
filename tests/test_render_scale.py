@@ -16,7 +16,7 @@ from unittest import mock
 
 from premiere import MEDIA_ROOT
 import render_movie
-from render_movie import render_to_file
+from renderer_under_test import render_to_file
 
 SLOW = os.environ.get('SPLICE_SLOW_TESTS') == '1'
 

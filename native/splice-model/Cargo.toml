@@ -11,8 +11,10 @@ publish = false
 [lib]
 path = "src/lib.rs"
 
+# `splice-model`: the model's own commands (validate, migrate, reference JSON out). The `splice`
+# command (splice-cli) adds rendering and export.
 [[bin]]
-name = "splice"
+name = "splice-model"
 path = "src/bin/splice.rs"
 
 [dependencies]
