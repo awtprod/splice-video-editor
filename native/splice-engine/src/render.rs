@@ -62,6 +62,103 @@ struct Source {
 pub const MAX_OPEN_SOURCES: usize = 16;
 /// Output sizes whose working textures are kept (a monitor and an export, say).
 pub const MAX_TARGET_SIZES: usize = 2;
+/// Nested-sequence sizes whose working textures are kept (separate from the output's, so a
+/// nest of another size does not push the monitor's or the export's out).
+pub const MAX_NEST_SIZES: usize = 4;
+
+/// Source frames a frame showed: (clip id, file, frame number).
+type Sources = Vec<(String, String, u64)>;
+
+/// A drawn nest frame, the source frames it showed and what its drawing could not do (an
+/// offline file, a font), replayed on every frame that reuses it.
+#[derive(Clone)]
+struct NestEntry {
+    frame: Arc<GpuFrame>,
+    sources: Sources,
+    notices: Vec<Notice>,
+}
+
+/// Rendered nest frames by fingerprint (see [`nest_key`]), most recently used last, with the
+/// source frames they showed.
+struct NestCache {
+    capacity: usize,
+    entries: VecDeque<(u64, NestEntry)>,
+    hits: u64,
+    misses: u64,
+}
+
+impl NestCache {
+    fn get(&mut self, key: u64) -> Option<NestEntry> {
+        let Some(i) = self.entries.iter().position(|e| e.0 == key) else {
+            self.misses += 1;
+            return None;
+        };
+        self.hits += 1;
+        let e = self.entries.remove(i)?;
+        let out = e.1.clone();
+        self.entries.push_back(e);
+        Some(out)
+    }
+    fn put(&mut self, key: u64, entry: NestEntry) {
+        if self.capacity == 0 {
+            return;
+        }
+        self.entries.retain(|e| e.0 != key);
+        self.entries.push_back((key, entry));
+        while self.entries.len() > self.capacity {
+            self.entries.pop_front();
+        }
+    }
+}
+
+/// What makes a nest frame look as it does: its plan (every layer, source time, transform,
+/// transition, and the plans of nests inside it, recursively), its size and rate, how the
+/// engine blends and its background, and for every source it reads, the file it resolves to
+/// (through the engine's resolver: `path`, `originalSrc`, `src`, the media root) with the whole
+/// media item (its colour reading, overrides and every other field). Ids alone are not enough:
+/// two nests may hold the same ids for different files, and a relink may keep the ids. Two
+/// frames with the same key draw the same picture while the files on disk are unchanged
+/// (`Engine::release` forgets them).
+fn nest_key(
+    child: &Project,
+    plan: &FramePlan,
+    blend: BlendSpace,
+    transparent: bool,
+    resolve: &dyn Fn(&splice_model::schema::Media) -> Option<PathBuf>,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    type H = std::collections::hash_map::DefaultHasher;
+    let mut h = H::new();
+    format!("{plan:?}").hash(&mut h);
+    (plan.width, plan.height, plan.rate.num(), plan.rate.den(), format!("{blend:?}"), transparent).hash(&mut h);
+    fn sources(
+        seq: &Project,
+        plan: &FramePlan,
+        h: &mut H,
+        resolve: &dyn Fn(&splice_model::schema::Media) -> Option<PathBuf>,
+    ) {
+        for l in plan.layers() {
+            match &l.content {
+                Content::Video { media, .. } | Content::Still { media, .. } => match seq.media_by_id(media) {
+                    Some(m) => {
+                        format!("{:?}|{:?}|{:?}|{m:?}", resolve(m), color_interpretation(m), forced_interpretation(m))
+                            .hash(h);
+                    }
+                    None => format!("missing {media:?}").hash(h),
+                },
+                Content::Nested { media, plan } => {
+                    if let Some(c) = seq.media_by_id(media).and_then(|m| m.nested_project.as_deref()) {
+                        "nest".hash(h);
+                        sources(c, plan, h, resolve);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    sources(child, plan, &mut h, resolve);
+    h.finish()
+}
 
 /// An uploaded picture and where its top-left goes in sequence pixels (titles; 0 for sources,
 /// which are placed by their transform).
@@ -113,9 +210,14 @@ pub struct Engine {
     gpu_frames: GpuCache,
     titles: HashMap<String, Option<Picture>>,
     black: Option<Arc<GpuFrame>>,
+    /// Solid colours (the multicam viewer's tiles and borders).
+    solids: HashMap<[u8; 4], Arc<GpuFrame>>,
     /// Scratch composites by size: [working, dissolve side].
     /// Working textures by size, most recently used last (at most [`MAX_TARGET_SIZES`]).
     scratch: Vec<((u32, u32), [wgpu::Texture; 2])>,
+    /// Working textures for drawing nested sequences, by size.
+    nest_scratch: Vec<((u32, u32), [wgpu::Texture; 2])>,
+    nests: NestCache,
     uses: u64,
     warned: HashSet<Notice>,
     /// Frames supplied by a playback session's read-ahead (source path, frame number).
@@ -129,6 +231,7 @@ impl Engine {
         let cache = FrameCache::new(options.cache_bytes);
         let mut compositor = Compositor::new(gpu);
         compositor.settings.blend_space = options.blend;
+        let nest_frames = options.nest_frames;
         Engine {
             gpu_frames: GpuCache { capacity: options.gpu_frames, entries: VecDeque::new() },
             options,
@@ -140,7 +243,10 @@ impl Engine {
             sources: HashMap::new(),
             titles: HashMap::new(),
             black: None,
+            solids: HashMap::new(),
             scratch: Vec::new(),
+            nest_scratch: Vec::new(),
+            nests: NestCache { capacity: nest_frames, entries: VecDeque::new(), hits: 0, misses: 0 },
             uses: 0,
             warned: HashSet::new(),
             prefetched: HashMap::new(),
@@ -173,7 +279,10 @@ impl Engine {
     pub fn release(&mut self) {
         self.sources.clear();
         self.scratch.clear();
+        self.nest_scratch.clear();
+        self.nests.entries.clear();
         self.black = None;
+        self.solids.clear();
         self.gpu_frames.entries.clear();
         self.titles.clear();
         self.prefetched.clear();
@@ -182,18 +291,43 @@ impl Engine {
     }
 
     fn scratch(&mut self, gpu: &Gpu, w: u32, h: u32) -> Result<[wgpu::Texture; 2]> {
-        if let Some(i) = self.scratch.iter().position(|(size, _)| *size == (w, h)) {
-            let entry = self.scratch.remove(i);
-            let pair = entry.1.clone();
-            self.scratch.push(entry);
-            return Ok(pair);
+        scratch_in(&mut self.scratch, MAX_TARGET_SIZES, gpu, w, h)
+    }
+
+    /// A layer's uploaded picture for the multicam viewer (monitor rules).
+    pub(crate) fn picture_for(
+        &mut self,
+        gpu: &Gpu,
+        seq: &Project,
+        plan: &FramePlan,
+        layer: &LayerPlan,
+        report: &mut FrameReport,
+    ) -> Result<Option<Arc<GpuFrame>>> {
+        Ok(self.picture(gpu, seq, plan, layer, Strictness::Monitor, report)?.map(|p| p.frame))
+    }
+
+    /// An opaque frame of one colour (R'G'B'A, kept for reuse).
+    pub(crate) fn solid_frame(&mut self, gpu: &Gpu, rgba: [u8; 4]) -> Result<Arc<GpuFrame>> {
+        if let Some(f) = self.solids.get(&rgba) {
+            return Ok(f.clone());
         }
-        let pair = [splice_render::Compositor::target(gpu, w, h)?, splice_render::Compositor::target(gpu, w, h)?];
-        self.scratch.push(((w, h), pair.clone()));
-        while self.scratch.len() > MAX_TARGET_SIZES {
-            self.scratch.remove(0);
-        }
-        Ok(pair)
+        let f = Arc::new(self.uploader.upload(gpu, &solid(2, 2, rgba))?);
+        self.solids.insert(rgba, f.clone());
+        Ok(f)
+    }
+
+    pub(crate) fn compositor_mut(&mut self) -> &mut Compositor {
+        &mut self.compositor
+    }
+
+    /// The engine's working texture of a size.
+    pub(crate) fn working_texture(&mut self, gpu: &Gpu, w: u32, h: u32) -> Result<wgpu::Texture> {
+        Ok(self.scratch(gpu, w, h)?[0].clone())
+    }
+
+    /// Nested-sequence frames found in the cache and drawn (diagnostics and tests).
+    pub fn nest_cache_stats(&self) -> (u64, u64) {
+        (self.nests.hits, self.nests.misses)
     }
 
     /// Renders `time` of a sequence into `target`, an `Rgba16Float` texture made by the caller
@@ -310,7 +444,8 @@ impl Engine {
         report.timings.plan_ms = t0.elapsed().as_secs_f64() * 1e3;
         self.note(&plan.notices);
         report.notices = plan.notices.clone();
-        // Fetch and upload every layer's picture first.
+        // Fetch and upload every layer's picture first (nested sequences are drawn here, into
+        // their own textures, before this frame's composite starts).
         let mut pictures: Vec<Option<Picture>> = Vec::new();
         for layer in plan.layers() {
             let p = self.picture(gpu, seq, &plan, layer, strict, &mut report)?;
@@ -318,9 +453,78 @@ impl Engine {
         }
         report.layers = pictures.iter().filter(|p| p.is_some()).count();
         let t2 = Instant::now();
-        let result = self.draw(gpu, &plan, &pictures, target, &mut report)?;
+        let [_, spare] = self.scratch(gpu, target.width(), target.height())?;
+        let result = self.draw(gpu, &plan, &pictures, target, spare, &mut report)?;
         report.timings.composite_ms = t2.elapsed().as_secs_f64() * 1e3;
         Ok((report, result))
+    }
+
+    /// A nested sequence's frame (`plan`, of the nest held by `media` in `seq`) drawn at the
+    /// nest's size and turned into a frame the parent composites like a source; from the nest
+    /// cache when the same plan was drawn before.
+    #[allow(clippy::too_many_arguments)]
+    fn nested_picture(
+        &mut self,
+        gpu: &Gpu,
+        seq: &Project,
+        layer: &LayerPlan,
+        media: &splice_model::MediaId,
+        plan: &FramePlan,
+        strict: Strictness,
+        report: &mut FrameReport,
+    ) -> Result<Option<Picture>> {
+        let m = seq.media_by_id(media).ok_or_else(|| EngineError::Plan(format!("missing media {media:?}")))?;
+        let child = m
+            .nested_project
+            .as_deref()
+            .ok_or_else(|| EngineError::Plan(format!("media {media:?} holds no nested sequence")))?;
+        let prefix = |sources: &[(String, String, u64)]| {
+            sources.iter().map(|(c, f, n)| (format!("{}/{c}", layer.clip), f.clone(), *n)).collect::<Vec<_>>()
+        };
+        let resolver = self.options.resolver.clone();
+        let root = self.options.media_root.clone();
+        let resolve = move |m: &splice_model::schema::Media| match &resolver {
+            Some(r) => r(m),
+            None => resolve_media(m, root.as_deref()),
+        };
+        let key = nest_key(child, plan, self.options.blend, self.transparent_background(), &resolve);
+        if let Some(hit) = self.nests.get(key) {
+            report.sources.extend(prefix(&hit.sources));
+            // The draw's notices again, on the clip showing it now.
+            for n in &hit.notices {
+                report.notices.push(crate::nest::from_nest(n, m, &layer.clip));
+            }
+            return Ok(Some(Picture::at(hit.frame)));
+        }
+        let mut sub = FrameReport { frame: plan.frame, ..Default::default() };
+        let mut pictures: Vec<Option<Picture>> = Vec::new();
+        for l in plan.layers() {
+            let p = self.picture(gpu, child, plan, l, strict, &mut sub)?;
+            pictures.push(p);
+        }
+        let t = Instant::now();
+        let [work, spare] = scratch_in(&mut self.nest_scratch, MAX_NEST_SIZES, gpu, plan.width, plan.height)?;
+        let result = self.draw(gpu, plan, &pictures, &work, spare, &mut sub)?;
+        let encoding = match self.options.blend {
+            BlendSpace::Linear => Encoding::Linear,
+            BlendSpace::Signal => Encoding::Signal,
+        };
+        let frame = Arc::new(self.canvas.to_frame(gpu, &result, encoding)?);
+        sub.timings.composite_ms += t.elapsed().as_secs_f64() * 1e3;
+        // What the nest's own drawing could not do (an offline file, a font) is reported on the
+        // parent clip; what its plan could not draw is already in the parent plan's notices.
+        for n in &sub.notices {
+            let n = crate::nest::from_nest(n, m, &layer.clip);
+            self.note(std::slice::from_ref(&n));
+            report.notices.push(n);
+        }
+        report.timings.decode_ms += sub.timings.decode_ms;
+        report.timings.upload_ms += sub.timings.upload_ms;
+        report.timings.composite_ms += sub.timings.composite_ms;
+        report.dissolves += sub.dissolves;
+        report.sources.extend(prefix(&sub.sources));
+        self.nests.put(key, NestEntry { frame: frame.clone(), sources: sub.sources, notices: sub.notices });
+        Ok(Some(Picture::at(frame)))
     }
 
     /// Draws a plan into `target` (or, after a dissolve, into the engine's other working
@@ -331,6 +535,7 @@ impl Engine {
         plan: &FramePlan,
         pictures: &[Option<Picture>],
         target: &wgpu::Texture,
+        spare: wgpu::Texture,
         report: &mut FrameReport,
     ) -> Result<wgpu::Texture> {
         let (ow, oh) = (target.width(), target.height());
@@ -340,7 +545,6 @@ impl Engine {
             next += 1;
             p
         };
-        let [_, spare] = self.scratch(gpu, ow, oh)?;
         let (mut cur, mut other) = (target.clone(), spare);
         let mut cleared = false;
         let mut pending: Vec<(LayerPlan, Picture)> = Vec::new();
@@ -501,6 +705,10 @@ impl Engine {
             }
             Content::Video { media, time, pick, .. } => (media, *time, *pick),
             Content::Still { media, .. } => (media, Time::ZERO, Pick::First),
+            Content::Nested { media, plan } => {
+                let plan = plan.clone();
+                return self.nested_picture(gpu, seq, layer, media, &plan, strict, report);
+            }
         };
         {
             let m = seq.media_by_id(media).ok_or_else(|| EngineError::Plan(format!("missing media {media:?}")))?;
@@ -647,6 +855,29 @@ impl Engine {
         let one = rate.map(|r| r.frame()).unwrap_or(Time::ZERO);
         Ok((src.frames, src.start_offset + end + one))
     }
+}
+
+/// Working textures of size `w`×`h` from `list` (most recently used last, at most `limit`
+/// sizes).
+fn scratch_in(
+    list: &mut Vec<((u32, u32), [wgpu::Texture; 2])>,
+    limit: usize,
+    gpu: &Gpu,
+    w: u32,
+    h: u32,
+) -> Result<[wgpu::Texture; 2]> {
+    if let Some(i) = list.iter().position(|(size, _)| *size == (w, h)) {
+        let entry = list.remove(i);
+        let pair = entry.1.clone();
+        list.push(entry);
+        return Ok(pair);
+    }
+    let pair = [splice_render::Compositor::target(gpu, w, h)?, splice_render::Compositor::target(gpu, w, h)?];
+    list.push(((w, h), pair.clone()));
+    while list.len() > limit {
+        list.remove(0);
+    }
+    Ok(pair)
 }
 
 /// How a media item asks for its source's untagged colour to be read: `colorMatrix`

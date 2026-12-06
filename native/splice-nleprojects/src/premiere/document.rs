@@ -290,6 +290,11 @@ impl Document {
         decode_b64(text)
     }
 
+    /// Forget the payload index (after a payload was rewritten).
+    pub fn reset_payloads(&mut self) {
+        self.payloads = None;
+    }
+
     /// Build the payload index now (so shared-borrow reads are fast).
     pub fn warm_payloads(&mut self) {
         if self.payloads.is_none() {

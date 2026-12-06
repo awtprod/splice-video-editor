@@ -17,6 +17,7 @@ from unittest import mock
 
 from premiere import MEDIA_ROOT
 import render_movie
+import renderer_under_test
 from renderer_under_test import render_to_file
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_render_audio_mix import AMPLITUDE, left_channel, tone_level  # noqa: E402
@@ -142,8 +143,21 @@ class DisabledClips(EnabledCase):
         real = render_movie._render_prepared
         with mock.patch.object(render_movie, '_render_prepared', lambda *a, **k: calls.append(a) or real(*a, **k)):
             render_to_file(project, movie, options={'codec': 'prores', 'limiter': False})
-        self.assertEqual(len(calls), 1)
+        if not renderer_under_test.NATIVE:
+            # The reference's internals: one render, no intermediate for the disabled nest.
+            self.assertEqual(len(calls), 1)
         self.assertTrue(all(mean_rgb(frame)[2] > 200 for frame in frames_rgb(movie)))
+        if renderer_under_test.NATIVE:
+            # The native engine has no intermediates; that it does no work for the disabled nest
+            # shows as a nest whose file is missing not stopping the export (a nest it drew would).
+            broken = dict(nested, nestedProject=dict(child, media=[dict(m, src='/media/missing-nest-file.mov')
+                                                                   for m in self.media]))
+            project['media'] = [*self.media, broken]
+            render_to_file(project, movie, options={'codec': 'prores', 'limiter': False})
+            self.assertTrue(all(mean_rgb(frame)[2] > 200 for frame in frames_rgb(movie)))
+            project['clips'][0]['enabled'] = True
+            with self.assertRaises(ValueError):
+                render_to_file(project, movie, options={'codec': 'prores', 'limiter': False})
 
 
 class TransitionsAgainstNothing(EnabledCase):

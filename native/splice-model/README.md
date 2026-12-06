@@ -161,7 +161,8 @@ Not ported (the project model reads, validates and writes everything these produ
 - Clips: `deleteSelected`, `detachAudio` as its own operation (only reached here through
   unlink), `setClipColorLabel`, `toggleSubclipLimits`, subclip creation, reset clip, sync sound,
   bring into sync.
-- Multicam: `createMulticam`, `computeAngles`, angle switching.
+- Multicam: `createMulticam`, `computeAngles` (angle switching is `edit::multicam::switch_angle`; the
+  expansion of multicam clips into the clips they play is `editorial`).
 - Captions: add, import, edit and remove.
 - Inspector edits: effects, grade, keyframes, transform and RAW settings (the 8 inspector
   `editProject` paths); speed-ramp editing (ramps are validated, normalized and honoured by every

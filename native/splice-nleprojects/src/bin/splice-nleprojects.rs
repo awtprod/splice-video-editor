@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use splice_nleprojects::cli;
 
-const USAGE: &str = "usage: splice-nleprojects <command> [options]\n  inspect <file>\n  import <file> <out.splice.json> [--index N | --timeline-id ID]\n  premiere-open [--index N] [--media-root DIR] [--assets-root DIR]   (stdin .prproj)\n  premiere-save [--output FILE] [--media-root DIR] [--assets-root DIR] (stdin project JSON)\n  drp-open [--index N | --timeline-id ID]                             (stdin .drp)\n  library-open <Project.db> [--index N | --timeline-id ID]\n  library-list <folder>\n  zstd-decompress --index MAX_BYTES                                   (stdin frame)";
+const USAGE: &str = "usage: splice-nleprojects <command> [options]\n  inspect <file>\n  import <file> <out.splice.json> [--index N | --timeline-id ID]\n  premiere-open [--index N] [--media-root DIR] [--assets-root DIR]   (stdin .prproj)\n  premiere-save [--output FILE] [--media-root DIR] [--assets-root DIR] (stdin project JSON)\n  drp-open [--index N | --timeline-id ID]                             (stdin .drp)\n  library-open <Project.db> [--index N | --timeline-id ID]\n  library-list <folder>\n  resolve-save                                                        (stdin request JSON)\n  zstd-decompress --index MAX_BYTES                                   (stdin frame)";
 
 fn stdin_bytes(limit: u64) -> Result<Vec<u8>, splice_nleprojects::Error> {
     let mut out = Vec::new();
@@ -84,6 +84,25 @@ fn main() -> ExitCode {
                     return if out.write_all(&bytes).is_ok() { ExitCode::SUCCESS } else { ExitCode::from(2) };
                 }
             }
+        }
+        "resolve-save" => {
+            let input = stdin_bytes(512 << 20).and_then(|data| {
+                serde_json::from_slice::<serde_json::Value>(&data)
+                    .map_err(|e| splice_nleprojects::Error::invalid(format!("the request is not JSON ({e})")))
+            });
+            return match input {
+                Err(e) => {
+                    eprintln!("{}", serde_json::json!({"class": "ValueError", "message": e.message}));
+                    ExitCode::from(1)
+                }
+                Ok(input) => match cli::resolve_save(&input) {
+                    Ok(report) => emit_json(&report),
+                    Err(e) => {
+                        eprintln!("{}", serde_json::json!({"class": e.class, "message": e.message, "code": e.code}));
+                        ExitCode::from(1)
+                    }
+                },
+            };
         }
         "drp-open" => stdin_bytes(300 << 20).and_then(|data| cli::drp_open(&data, &options, &link)).map(Some),
         "library-open" => {

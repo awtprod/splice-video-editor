@@ -174,16 +174,42 @@ pub fn check_footage_with(
     let (from, to) = (rate.frames(first), rate.frames(stop));
     let overlaps = |a: Time, b: Time| a < to && b > from;
     let frame = rate.frame().as_secs_f64();
+    // Multicam clips are checked as the clips of their angles they play.
+    let expanded = splice_model::editorial::expand_multicam(seq).map_err(EngineError::Plan)?;
+    let clips: Vec<&std::sync::Arc<splice_model::schema::Clip>> = match &expanded {
+        Some(e) => e.clips.iter().collect(),
+        None => seq.clips.iter().collect(),
+    };
     let picture: Vec<_> =
-        seq.clips.iter().filter(|c| c.kind == ClipKind::Video && !seq.track_hidden(&c.kind, c.track)).collect();
+        clips.into_iter().filter(|c| c.kind == ClipKind::Video && !seq.track_hidden(&c.kind, c.track)).collect();
+    // A nest is rendered whole, as the reference renders its intermediate: its own clips are
+    // checked over its whole length, once per nest an enabled clip in the range shows.
+    let mut nests: Vec<&splice_model::schema::Media> = Vec::new();
+    for clip in &picture {
+        if !clip.is_enabled() || !overlaps(clip.start - clip.transition_before.unwrap_or(Time::ZERO), clip.end()) {
+            continue;
+        }
+        let Some(m) = clip.media_id.as_deref().and_then(|id| seq.media_by_id(id)) else { continue };
+        let (root, _) = plan::root_media(seq, m)?;
+        if root.nested_project.is_some() && !nests.iter().any(|n| n.id == root.id) {
+            nests.push(root);
+        }
+    }
+    for root in nests {
+        let child = root.nested_project.as_deref().expect("a nest");
+        if !child.clips.is_empty() {
+            check_footage_with(child, 0, crate::nest::nested_frames(root, child), resolve, source_length)?;
+        }
+    }
     let mut length = |clip: &splice_model::schema::Clip| -> Result<Option<(f64, String, f64)>> {
         let Some(m) = clip.media_id.as_deref().and_then(|id| seq.media_by_id(id)) else { return Ok(None) };
         let (root, sub_in) = plan::root_media(seq, m)?;
-        if plan::is_still(root)
-            || root.native_generator.is_some()
-            || root.nested_project.is_some()
-            || root.multicam.is_some()
-        {
+        if let Some(child) = root.nested_project.as_deref() {
+            // A nest is as long as its media duration or its last clip, whichever is later.
+            let end = crate::nest::nested_length(root, child).as_secs_f64();
+            return Ok(Some((end, root.name.clone(), sub_in.as_secs_f64())));
+        }
+        if plan::is_still(root) || root.native_generator.is_some() || root.multicam.is_some() {
             return Ok(None);
         }
         let Some(path) = resolve(root) else { return Ok(None) };

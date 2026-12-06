@@ -14,6 +14,7 @@ use splice_model::edit::curves::{self, Point};
 use splice_model::schema::{Clip, ClipKind, Media, Transition};
 use splice_model::{ClipId, FrameRate, MediaId, Project, Time};
 
+use crate::nest::Nesting;
 use crate::{EngineError, Notice, NoticeKind};
 
 /// The reference samples a source "at the frame start plus one microsecond" (forward) and
@@ -112,6 +113,9 @@ pub enum Content {
     Title(Arc<TitleStyle>),
     /// Opaque black the size of the frame (Premiere's black video generator).
     Black,
+    /// A frame of the nested sequence held by `media` (its own plan, drawn at the nest's size and
+    /// placed like a source; see [`crate::nest`]).
+    Nested { media: MediaId, plan: Arc<FramePlan> },
 }
 
 /// Position, size and rotation of a layer (the reference's `transform`, evaluated).
@@ -215,7 +219,7 @@ pub fn root_media<'a>(project: &'a Project, media: &'a Media) -> Result<(&'a Med
     while let Some(parent) = m.parent_media_id.as_deref() {
         seen += 1;
         if seen > 64 {
-            return Err(EngineError::Plan(format!("circular subclip reference at {:?}", media.id)));
+            return Err(EngineError::Plan(format!("Circular subclip reference at {:?}", media.id)));
         }
         offset += m.subclip_in.unwrap_or(Time::ZERO);
         m = project
@@ -502,13 +506,29 @@ struct Item<'a> {
 
 /// Plans timeline frame `frame` of `project` (one sequence: see [`sequence`]).
 pub fn plan_frame(project: &Project, frame: i64, strict: Strictness) -> Result<FramePlan, EngineError> {
+    plan_frame_in(project, frame, strict, &Nesting::ROOT)
+}
+
+/// [`plan_frame`] for a sequence at `nesting` inside nested sequences.
+pub fn plan_frame_in(
+    project: &Project,
+    frame: i64,
+    strict: Strictness,
+    nesting: &Nesting,
+) -> Result<FramePlan, EngineError> {
     let rate = project.frame_rate;
     let time = rate.frames(frame);
     let mut notices = Vec::new();
 
     // Picture tracks with their clips (video and titles), hidden tracks removed.
     let mut tracks: BTreeMap<u16, Vec<&Arc<Clip>>> = BTreeMap::new();
-    for clip in project.clips.iter() {
+    // Multicam clips are planned as the clips of their angles (crate::nest).
+    let expanded = splice_model::editorial::expand_multicam(project).map_err(EngineError::Plan)?;
+    let clips: Box<dyn Iterator<Item = &Arc<Clip>>> = match &expanded {
+        Some(e) => Box::new(e.clips.iter()),
+        None => Box::new(project.clips.iter()),
+    };
+    for clip in clips {
         if clip.kind == ClipKind::Audio {
             continue;
         }
@@ -526,7 +546,7 @@ pub fn plan_frame(project: &Project, frame: i64, strict: Strictness) -> Result<F
         // The reference's order: video before titles on a track, then by start.
         clips.sort_by_key(|c| (c.kind == ClipKind::Title, c.start));
         let (videos, titles): (Vec<_>, Vec<_>) = clips.into_iter().partition(|c| c.kind != ClipKind::Title);
-        plan_track(project, track, &videos, frame, time, strict, &mut ops, &mut notices)?;
+        plan_track(project, track, &videos, frame, time, strict, nesting, &mut ops, &mut notices)?;
         for clip in titles {
             let first = rate.frame_ceil(clip.start);
             let stop = rate.frame_ceil(clip.end());
@@ -562,6 +582,7 @@ fn plan_track(
     frame: i64,
     time: Time,
     strict: Strictness,
+    nesting: &Nesting,
     ops: &mut Vec<Op>,
     notices: &mut Vec<Notice>,
 ) -> Result<(), EngineError> {
@@ -645,11 +666,11 @@ fn plan_track(
             let clock = (time - it.render_start).as_secs_f64() + t.origin;
             let duration = t.clock_duration.unwrap_or(t.duration.as_secs_f64());
             let p = if duration > 0.0 { clock / duration } else { 1.0 };
-            let incoming = if it.enabled { layer(project, it, track, time, strict, notices)? } else { None };
+            let incoming = if it.enabled { layer(project, it, track, time, strict, nesting, notices)? } else { None };
             let outgoing = match prior {
                 Some(pi) => {
                     let pit = &items[pi];
-                    if pit.enabled { layer(project, pit, track, time, strict, notices)? } else { None }
+                    if pit.enabled { layer(project, pit, track, time, strict, nesting, notices)? } else { None }
                 }
                 None => None,
             };
@@ -695,7 +716,7 @@ fn plan_track(
         }
         done[i] = true;
         if it.enabled
-            && let Some(l) = layer(project, it, track, time, strict, notices)?
+            && let Some(l) = layer(project, it, track, time, strict, nesting, notices)?
         {
             ops.push(Op::Layer(l));
         }
@@ -710,6 +731,7 @@ fn layer(
     track: u16,
     time: Time,
     strict: Strictness,
+    nesting: &Nesting,
     notices: &mut Vec<Notice>,
 ) -> Result<Option<LayerPlan>, EngineError> {
     let clip = it.clip;
@@ -753,12 +775,15 @@ fn layer(
                 return Ok(None);
             }
         }
-    } else if root.nested_project.is_some() {
-        notices
-            .push(Notice { clip: Some(clip.id.clone()), kind: NoticeKind::NotRenderedYet("nested sequence".into()) });
-        return Ok(None);
+    } else if let Some(child) = root.nested_project.as_deref() {
+        let (t, pick) = source_time(clip, it, time, rate, strict)?;
+        crate::nest::nested_content(root, child, t + sub_in, pick, strict, nesting, &clip.id, notices)?
     } else if root.multicam.is_some() {
-        notices.push(Notice { clip: Some(clip.id.clone()), kind: NoticeKind::NotRenderedYet("multicam clip".into()) });
+        // A multicam clip reached through a subclip (the editor never makes one).
+        notices.push(Notice {
+            clip: Some(clip.id.clone()),
+            kind: NoticeKind::NotRenderedYet("a subclip of a multicam clip".into()),
+        });
         return Ok(None);
     } else if root.adjustment == Some(true) {
         notices
@@ -782,18 +807,20 @@ fn layer(
     };
 
     // Dips to black: a gain on this clip's own picture.
+    // A retimed dip (`pictureDip`, kept by cuts, trims and multicam angle windows) applies with
+    // or without a dip transition, as in the reference; otherwise a dip transition's head.
     let mut gain = 1.0;
     let t = it.transition;
-    if t.kind == Kind::Dip {
-        let clock = (time - clip.start).as_secs_f64();
-        gain = match &clip.picture_dip {
-            Some(d) if d.rate != 0.0 && d.duration > Time::ZERO => {
-                let origin = d.origin.as_secs_f64() - if d.rate < 0.0 { rate.frame().as_secs_f64() } else { 0.0 };
-                ((origin + d.rate * clock) / d.duration.as_secs_f64()).clamp(0.0, 1.0)
-            }
-            _ if t.dip_head > Time::ZERO => (clock / t.dip_head.as_secs_f64()).clamp(0.0, 1.0),
-            _ => 1.0,
-        };
+    let clock = (time - clip.start).as_secs_f64();
+    match &clip.picture_dip {
+        Some(d) if d.rate != 0.0 && d.duration > Time::ZERO => {
+            let origin = d.origin.as_secs_f64() - if d.rate < 0.0 { rate.frame().as_secs_f64() } else { 0.0 };
+            gain = ((origin + d.rate * clock) / d.duration.as_secs_f64()).clamp(0.0, 1.0);
+        }
+        _ if t.kind == Kind::Dip && t.dip_head > Time::ZERO => {
+            gain = (clock / t.dip_head.as_secs_f64()).clamp(0.0, 1.0);
+        }
+        _ => {}
     }
     // The clip before a dip fades out over the dip's lead.
     if it.dip_out > Time::ZERO {

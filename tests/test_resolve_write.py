@@ -20,7 +20,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 
+import nle_projects  # noqa: E402
 import resolve_fixtures as F  # noqa: E402
+from nle_projects import native_skip  # noqa: E402
 from resolve import blobs, codec, effects, importer, items, place, save, source, writer, zstd  # noqa: E402
 
 PIC, SND = 'E:\\Show\\pic.mov', 'E:\\Show\\snd.wav'
@@ -79,7 +81,7 @@ class SaveCase(unittest.TestCase):
         return out
 
     def run_save(self, payload):
-        return save.run(payload, originals=lambda kind, sha: self.kept if kind == 'library' else None,
+        return nle_projects.save_resolve(payload, originals=lambda kind, sha: self.kept if kind == 'library' else None,
                         scratch=self.dir, resolve_media=lambda src: src[5:])
 
     def projects(self):
@@ -279,6 +281,7 @@ class SafetyTests(SaveCase):
         self.assertEqual([p.name for p in self.projects().iterdir()], ['Seed project'])
 
     def test_a_failure_leaves_nothing_in_the_library(self):
+        native_skip('patches Writer.apply, save._copy_seed and save.read_back inside the reference')
         before = tree_state(self.library)
         project = self.opened()
         with mock.patch.object(writer.Writer, 'apply', side_effect=writer.WriteError('injected')):
@@ -296,6 +299,7 @@ class SafetyTests(SaveCase):
         self.assertEqual(tree_state(self.library), before)
 
     def test_the_project_is_staged_beside_and_moved_in_with_one_rename(self):
+        native_skip('spies on place.move_no_replace inside the reference')
         moves = []
         real = place.move_no_replace
 
@@ -387,6 +391,7 @@ class SafetyTests(SaveCase):
         self.assertEqual((saved.stat().st_uid, saved.stat().st_gid), (self.db.stat().st_uid, self.db.stat().st_gid))
 
     def test_two_saves_of_one_name_one_wins_the_other_fails_cleanly(self):
+        native_skip('slows Writer.apply inside the reference to hold a save open')
         project = self.opened()
         entered, release = threading.Event(), threading.Event()
         real_apply = writer.Writer.apply
@@ -417,6 +422,7 @@ class SafetyTests(SaveCase):
 
 
     def test_a_full_disk_while_copying_the_seed_is_a_clean_refusal(self):
+        native_skip('patches shutil.copyfile inside the reference')
         import errno
         from resolve import ResolveError
         project = self.opened()
@@ -708,11 +714,11 @@ class SeedPathTests(SaveCase):
             payload = self.payload(project, confirm=False)
             payload['seed']['path'] = path
             with self.assertRaises(source.ResolveError) as caught:
-                save.run(payload, originals=no_kept, scratch=self.dir, resolve_media=lambda src: src[5:])
+                nle_projects.save_resolve(payload, originals=no_kept, scratch=self.dir, resolve_media=lambda src: src[5:])
             answers.add(str(caught.exception))
         self.assertEqual(len(answers), 1, answers)
         # The project's own Project.db in the library still works when the kept copy is gone.
-        result = save.run(self.payload(project, confirm=False), originals=no_kept, scratch=self.dir,
+        result = nle_projects.save_resolve(self.payload(project, confirm=False), originals=no_kept, scratch=self.dir,
                           resolve_media=lambda src: src[5:])
         self.assertTrue(result['ok'])
 
@@ -996,6 +1002,7 @@ class TransitionChangeTests(SaveCase):
         self.assertEqual(out, ['T · Audio 1: a transition at frame 40 is on no clip edge'])
 
     def test_the_self_check_compares_transitions_per_cut(self):
+        native_skip('patches Writer._transitions inside the reference')
         project = self.opened()
         original = writer.Writer._transitions
 
@@ -1051,6 +1058,7 @@ class TransitionChangeTests(SaveCase):
         self.overlapping(16, 8, 'Reversed', reverse=True)
 
     def test_a_replacement_refused_for_overlap_leaves_the_resolve_crossfade(self):
+        native_skip('patches writer.first_overlap inside the reference')
         project = self.opened()
         fps = project['fps']
         seed = self.transitions(self.db)
@@ -1550,6 +1558,7 @@ class MediaStartTests(unittest.TestCase):
 
 class MediaStartSaveTests(SaveCase):
     def test_inserts_from_media_with_two_starts_are_refused_and_reported_per_clip(self):
+        native_skip('patches items.media_view inside the reference')
         project = self.opened()
         fps = project['fps']
         pic_media = next(m for m in project['media'] if m.get('path') == PIC)
@@ -1843,6 +1852,7 @@ class SelfCheckMutantTests(SaveCase):
     """Each self-check, alone: a planted fault after the writer's own changes must stop the save."""
 
     def planted(self, fault, confirm=True, edit=None):
+        native_skip('plants a fault through Writer.apply inside the reference')
         project = self.opened()
         if edit:
             edit(project)
@@ -1905,7 +1915,7 @@ class SelfCheckMutantTests(SaveCase):
         conn.commit()
         conn.close()
         with self.assertRaises(source.ResolveError) as caught:
-            save.run(self.payload(project, confirm=False), originals=lambda kind, sha: None, scratch=self.dir,
+            nle_projects.save_resolve(self.payload(project, confirm=False), originals=lambda kind, sha: None, scratch=self.dir,
                      resolve_media=lambda src: src[5:])
         self.assertIn('saved the original project again', str(caught.exception))
 
