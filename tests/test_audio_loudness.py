@@ -140,6 +140,8 @@ class TruePeakLimiter(AudioCase):
         self.assertLessEqual(audio['output']['truePeakDbtp'], -1.0)
 
     def test_limiter_release_ends_at_the_last_program_sample(self):
+        from audio_renderer import native_skip
+        native_skip('audio_loudness._envelope_bytes')
         from audio_loudness import _envelope_bytes, WINDOW
         for count in (1, WINDOW+3, 29*WINDOW):
             with self.subTest(count=count):

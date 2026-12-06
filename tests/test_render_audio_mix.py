@@ -12,13 +12,15 @@ import contextlib
 import math
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
-from premiere import MEDIA_ROOT
-import render_movie
-from render_movie import render_to_file
+sys.path.insert(0, str(Path(__file__).parent))
+from premiere import MEDIA_ROOT  # noqa: E402
+import render_movie  # noqa: E402
+from audio_renderer import native_skip, render_to_file  # noqa: E402
 
 AMPLITUDE = .25
 RATE = 48000
@@ -151,6 +153,7 @@ class SpeedChangedSound(ToneCase):
         clips = [dict(type='audio', mediaId='a', track=1, start=.3, duration=7, speed=1.3, **{'in': 1}),
                  dict(type='audio', mediaId='c', track=3, start=6.9, duration=4, speed=.8, **{'in': 1})]
         clips += [dict(type='audio', mediaId='b', track=2, start=a, duration=b-a, **{'in': 1+a}) for a, b in spans]
+        native_skip('counts render_movie._render_audio_chunk calls')
         calls = []
         real = render_movie._render_audio_chunk
 

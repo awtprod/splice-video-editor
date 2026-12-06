@@ -22,6 +22,7 @@ import premiere  # noqa: E402
 import render_movie  # noqa: E402
 import effects_engine as E  # noqa: E402
 from test_effects import js, pcm  # noqa: E402
+from audio_renderer import render_to_file  # noqa: E402
 
 RATE = 48000
 FPS = 25
@@ -315,7 +316,7 @@ class RampSoundRenders(unittest.TestCase):
         clip = {'id': 'c', 'type': 'video', 'mediaId': media, 'track': 1, 'start': 0, 'duration': duration, 'in': IN,
                 'transition': 'none', 'keyframes': {'speed': keys}, 'effects': {'speedAudio': mode}}
         out = Path(self.temp.name)/f'{name}-{mode}.mov'
-        render_movie.render_to_file({'name': 'r', 'width': 64, 'height': 36, 'fps': FPS, 'media': [self.item, self.level], 'clips': [clip]},
+        render_to_file({'name': 'r', 'width': 64, 'height': 36, 'fps': FPS, 'media': [self.item, self.level], 'clips': [clip]},
                                     out, options={'codec': 'prores'})
         return pcm(out)
 
@@ -380,7 +381,7 @@ class RampSoundRenders(unittest.TestCase):
 
         def render(clips, name):
             out = Path(self.temp.name)/f'{name}.mov'
-            render_movie.render_to_file({'name': 'r', 'width': 64, 'height': 36, 'fps': FPS, 'media': [tone], 'clips': clips},
+            render_to_file({'name': 'r', 'width': 64, 'height': 36, 'fps': FPS, 'media': [tone], 'clips': clips},
                                         out, options={'codec': 'prores'})
             return pcm(out)
         base = {'type': 'video', 'mediaId': 'tone', 'track': 1, 'transition': 'none'}
@@ -412,7 +413,7 @@ class RampSoundRenders(unittest.TestCase):
         b = {'id': 'B', 'type': 'video', 'mediaId': 'level', 'track': 1, 'start': 1, 'duration': 1, 'in': 0, 'transition': 'dissolve',
              'transitionDuration': 0.04, 'transitionBefore': 0.0081, 'keyframes': {'speed': keys}, 'effects': {'speedAudio': 'varispeed'}}
         out = Path(self.temp.name)/'preroll.mov'
-        render_movie.render_to_file({'name': 'r', 'width': 64, 'height': 36, 'fps': FPS, 'media': [self.level], 'clips': [a, b]},
+        render_to_file({'name': 'r', 'width': 64, 'height': 36, 'fps': FPS, 'media': [self.level], 'clips': [a, b]},
                                     out, options={'codec': 'prores'})
         samples = pcm(out)
         self.assertGreater(min(map(abs, samples[int(1.1*RATE):int(1.9*RATE)])), 0.45, 'the ramped clip sounds')

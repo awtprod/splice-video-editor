@@ -139,6 +139,7 @@ class AudioCase(unittest.TestCase):
 
     def render(self, clips, media, *, codec='wav', name='mix', chunk=None, events=None, report=None, fps=25, project=None, **options):
         import render_movie
+        from audio_renderer import render_to_file
         suffix = {'wav': '.wav', 'h264': '.mp4', 'prores': '.mov', 'stems': '.zip', 'loudness': '.json'}[codec]
         output = self.directory/(name+suffix)
         patches = {}
@@ -146,5 +147,5 @@ class AudioCase(unittest.TestCase):
         if events: patches['AUDIO_CHUNK_EVENTS'] = events
         body = dict(width=32, height=18, fps=fps, media=media, clips=clips, **(project or {}))
         with mock.patch.multiple(render_movie, **patches) if patches else contextlib.nullcontext():
-            render_movie.render_to_file(body, output, options={'codec': codec, **options}, report=report)
+            render_to_file(body, output, options={'codec': codec, **options}, report=report)
         return output
