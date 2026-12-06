@@ -51,15 +51,55 @@ fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// Size and modification time of a file (the identity a fingerprint covers).
-pub fn stamp(path: &Path) -> Option<(u64, i128)> {
+/// What identifies a file's content on disk short of reading it: its size, modification time
+/// and the file system's own identity of it (device and inode with the status-change time on
+/// Unix; creation time and attributes on Windows). Two files on two cards with the same name,
+/// size and time still differ here, and a file copied over in place with its time preserved
+/// changes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Stamp {
+    pub len: u64,
+    pub modified_ns: i128,
+    pub node: u64,
+}
+
+fn ns(t: std::io::Result<std::time::SystemTime>) -> i128 {
+    match t.map(|t| t.duration_since(UNIX_EPOCH)) {
+        Ok(Ok(d)) => d.as_nanos() as i128,
+        Ok(Err(e)) => -(e.duration().as_nanos() as i128),
+        Err(_) => 0,
+    }
+}
+
+/// A file's [`Stamp`], or `None` when it cannot be read.
+pub fn stamp(path: &Path) -> Option<Stamp> {
     let m = std::fs::metadata(path).ok()?;
-    let t = m.modified().ok()?;
-    let ns = match t.duration_since(UNIX_EPOCH) {
-        Ok(d) => d.as_nanos() as i128,
-        Err(e) => -(e.duration().as_nanos() as i128),
+    #[cfg(unix)]
+    let node = {
+        use std::os::unix::fs::MetadataExt;
+        crate::fnv1a(0, format!("{}:{}:{}:{}", m.dev(), m.ino(), m.ctime(), m.ctime_nsec()).as_bytes())
     };
-    Some((m.len(), ns))
+    #[cfg(windows)]
+    let node = {
+        use std::os::windows::fs::MetadataExt;
+        crate::fnv1a(0, format!("{}:{}", m.creation_time(), m.file_attributes()).as_bytes())
+    };
+    #[cfg(not(any(unix, windows)))]
+    let node = 0;
+    Some(Stamp { len: m.len(), modified_ns: ns(m.modified()), node })
+}
+
+/// The real path of a file or folder (as given when it cannot be resolved).
+fn canonical(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// One file's identity: its real path and its [`Stamp`] (a vendor clip, a ProRes RAW file).
+pub fn file_identity(path: &Path) -> Option<u64> {
+    let s = stamp(path)?;
+    let mut h = crate::fnv1a(0, canonical(path).to_string_lossy().as_bytes());
+    h = crate::fnv1a(h, format!("|{}:{}:{}", s.len, s.modified_ns, s.node).as_bytes());
+    Some(h)
 }
 
 impl Sequence {
@@ -103,23 +143,28 @@ impl Sequence {
                 let mut unique: Vec<u128> = found.iter().map(|f| f.0).collect();
                 unique.dedup();
                 let (lo, hi) = (found[0].0, found[found.len() - 1].0);
-                missing = (hi - lo + 1).saturating_sub(unique.len() as u128).min(i64::MAX as u128) as i64;
+                // Sorted, so hi ≥ lo; the span is checked before anything is added to it.
+                let span = hi - lo;
+                missing = span.saturating_add(1).saturating_sub(unique.len() as u128).min(i64::MAX as u128) as i64;
                 if missing > 0 && ext == ".dng" {
-                    if hi - lo >= MAX_SEQUENCE_FRAMES as u128 {
+                    if span >= MAX_SEQUENCE_FRAMES as u128 {
                         return Err(Error::Unsupported(
                             "CinemaDNG frame-number span exceeds the sequence limit".into(),
                         ));
                     }
                     frames = Vec::new();
-                    let mut previous = lo as i128 - 1;
+                    // Numbers relative to the first, which fit easily now (span < 500 000).
+                    let base = lo;
+                    let mut previous: i64 = -1;
                     for (number, frame, _) in &found {
-                        let number = *number as i128;
+                        let number = (*number - base) as i64;
                         let gap = number - previous - 1;
                         if gap > 0 {
+                            let at = |rel: i64| base + rel as u128;
                             ranges.push(if gap == 1 {
-                                format!("{}", previous + 1)
+                                format!("{}", at(previous + 1))
                             } else {
-                                format!("{}–{}", previous + 1, number - 1)
+                                format!("{}–{}", at(previous + 1), at(number - 1))
                             });
                             let last = frames.last().cloned().unwrap_or_else(|| frame.clone());
                             frames.extend(std::iter::repeat_n(last, gap as usize));
@@ -149,16 +194,18 @@ impl Sequence {
         &self.frames[0]
     }
 
-    /// Every member's (and the WAV's) name, size and modification time, hashed. `None` when a
-    /// member cannot be read any more.
+    /// The folder's real path, then every member's (and the WAV's) name and [`Stamp`], hashed:
+    /// the same names, sizes and times in another folder (another card) are another source.
+    /// `None` when a member cannot be read any more.
     pub fn fingerprint(&self) -> Option<u64> {
-        let mut h = 0u64;
+        let dir = self.members.first().and_then(|m| m.parent()).map(canonical).unwrap_or_default();
+        let mut h = crate::fnv1a(0, dir.to_string_lossy().as_bytes());
         let wav = self.audio_path.iter().map(|p| p.as_path());
         for member in self.members.iter().map(|p| p.as_path()).chain(wav) {
-            let (size, mtime) = stamp(member)?;
+            let s = stamp(member)?;
             h = crate::fnv1a(h, file_name(member).as_bytes());
             h = crate::fnv1a(h, &[0]);
-            h = crate::fnv1a(h, format!("{size}:{mtime};").as_bytes());
+            h = crate::fnv1a(h, format!("{}:{}:{};", s.len, s.modified_ns, s.node).as_bytes());
         }
         Some(h)
     }

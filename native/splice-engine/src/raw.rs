@@ -35,7 +35,7 @@ use splice_raw::vendor::{self, Tool};
 
 use crate::{EngineError, Result};
 
-type Stamp = Option<(u64, i128)>;
+type Stamp = Option<splice_raw::sequence::Stamp>;
 
 /// One frame's file, read and unpacked.
 pub(crate) struct Decoded {
@@ -238,6 +238,10 @@ pub(crate) struct Source {
     pub identity: u64,
     /// The first frame's size (a DNG sequence's frames must all have it).
     pub size: Option<(u32, u32)>,
+    /// The files a frame reads, by frame (one entry for a single-file clip) and their stamps
+    /// when opened: a frame whose file changed reopens the source, with a new identity.
+    watch: Vec<PathBuf>,
+    watch_stamps: Vec<Stamp>,
     dir_stamp: Stamp,
 }
 
@@ -248,17 +252,18 @@ pub(crate) struct RawState {
     ahead: Option<Ahead>,
     budget: usize,
     pub(crate) debayer: Option<splice_render::Debayer>,
-    /// Frames a vendor program decoded, by (file, settings, quality, frame).
-    vendor_frames: HashMap<(PathBuf, u64, u32, u64), Arc<VideoFrame>>,
-    vendor_order: VecDeque<(PathBuf, u64, u32, u64)>,
+    /// Frames a vendor program decoded, by (file, source identity, settings, quality, frame).
+    vendor_frames: HashMap<VendorKey, Arc<VideoFrame>>,
+    vendor_order: VecDeque<VendorKey>,
     /// ProRes RAW pictures, by (file, frame).
-    bayer_frames: HashMap<(PathBuf, u64), Arc<splice_media::bayer::BayerFrame>>,
-    bayer_order: VecDeque<(PathBuf, u64)>,
+    bayer_frames: HashMap<(PathBuf, u64, u64), Arc<splice_media::bayer::BayerFrame>>,
+    bayer_order: VecDeque<(PathBuf, u64, u64)>,
     pub(crate) cancel: Option<Arc<AtomicBool>>,
-    staging_serial: u64,
 }
 
 const VENDOR_FRAMES: usize = 48;
+
+type VendorKey = (PathBuf, u64, u64, u32, u64);
 
 impl RawState {
     pub fn new(budget: usize) -> RawState {
@@ -273,7 +278,6 @@ impl RawState {
             bayer_frames: HashMap::new(),
             bayer_order: VecDeque::new(),
             cancel: None,
-            staging_serial: 0,
         }
     }
 
@@ -331,9 +335,11 @@ impl RawState {
     /// Reopens a source whose frame `n` changed on disk; true when it did.
     pub fn refresh_if_changed(&mut self, media: &Media, path: &Path, n: u64) -> Result<bool> {
         let Some(src) = self.sources.get(path) else { return Ok(false) };
-        let Kind::Dng { seq, stamps } = &src.kind else { return Ok(false) };
-        let i = (n as usize).min(seq.frames.len().saturating_sub(1));
-        if stamp(&seq.frames[i]) == stamps[i] {
+        if src.watch.is_empty() {
+            return Ok(false);
+        }
+        let i = (n as usize).min(src.watch.len() - 1);
+        if stamp(&src.watch[i]) == src.watch_stamps[i] {
             return Ok(false);
         }
         let (format, dir) = (src.format, src.dir_stamp);
@@ -383,7 +389,8 @@ impl RawState {
 
     /// Frame `n` of a ProRes RAW source, decoding a window of pictures when needed.
     pub fn bayer_frame(&mut self, path: &Path, n: u64, chunk: u64) -> Result<Arc<splice_media::bayer::BayerFrame>> {
-        if let Some(f) = self.bayer_frames.get(&(path.to_path_buf(), n)) {
+        let identity = self.sources.get(path).map_or(0, |s| s.identity);
+        if let Some(f) = self.bayer_frames.get(&(path.to_path_buf(), identity, n)) {
             return Ok(f.clone());
         }
         let name = path.display().to_string();
@@ -391,7 +398,7 @@ impl RawState {
             splice_media::bayer::decode(path, n, chunk.max(1)).map_err(|e| EngineError::Media(name.clone(), e))?;
         let mut wanted = None;
         for f in frames {
-            let k = (path.to_path_buf(), f.frame_number);
+            let k = (path.to_path_buf(), identity, f.frame_number);
             let f = Arc::new(f);
             if f.frame_number == n {
                 wanted = Some(f.clone());
@@ -417,11 +424,12 @@ impl RawState {
         n: u64,
         chunk: u64,
     ) -> Result<Arc<VideoFrame>> {
-        let key = (path.to_path_buf(), settings.key(), quality.scale(), n);
+        let src = self.sources.get(path).ok_or_else(|| EngineError::Plan("RAW source is not open".into()))?;
+        let identity = src.identity;
+        let key = (path.to_path_buf(), identity, settings.key(), quality.scale(), n);
         if let Some(f) = self.vendor_frames.get(&key) {
             return Ok(f.clone());
         }
-        let src = self.sources.get(path).ok_or_else(|| EngineError::Plan("RAW source is not open".into()))?;
         let Kind::Vendor { exe, frame_paths, art_input, size } = &src.kind else {
             return Err(EngineError::Plan("not a vendor RAW source".into()));
         };
@@ -449,18 +457,20 @@ impl RawState {
             width: ow,
             height: oh,
         };
-        self.staging_serial += 1;
-        let staging = std::env::temp_dir().join(format!(".splice-raw-{}-{}", std::process::id(), self.staging_serial));
+        // Each decode gets its own new folder under this one (`vendor::staging_dir`).
+        let staging = std::env::temp_dir().join("splice-raw");
         let cancel = self.cancel.clone().unwrap_or_default();
         let still = src.still;
         let total = src.frames;
-        let frames = vendor::decode(&job, &staging, total, still, window.as_deref(), &cancel).map_err(|e| match e {
-            splice_raw::Error::Cancelled => EngineError::Cancelled,
-            e => EngineError::Plan(e.to_string()),
-        })?;
+        let limits = vendor::Limits::default();
+        let frames =
+            vendor::decode(&job, &staging, total, still, window.as_deref(), &cancel, &limits).map_err(|e| match e {
+                splice_raw::Error::Cancelled => EngineError::Cancelled,
+                e => EngineError::Plan(e.to_string()),
+            })?;
         let mut wanted = None;
         for (i, f) in frames.into_iter().enumerate() {
-            let k = (path.to_path_buf(), settings.key(), scale, start + i as u64);
+            let k = (path.to_path_buf(), identity, settings.key(), scale, start + i as u64);
             let frame = Arc::new(rgb_frame(f.width, f.height, &f.rgb));
             if start + i as u64 == n || still {
                 wanted = Some(frame.clone());
@@ -525,9 +535,10 @@ fn open_source(media: &Media, path: &Path, format: RawFormat, dir_stamp: Stamp) 
         let identity = seq.fingerprint().ok_or_else(|| EngineError::Plan(format!("Cannot read {name}")))?;
         let still = !seq.is_sequence;
         let frames = seq.frames.len() as u64;
+        let watch = seq.frames.clone();
+        let watch_stamps: Vec<Stamp> = watch.iter().map(|f| stamp(f)).collect();
         let kind = if meta.builtin_decodable {
-            let stamps = seq.frames.iter().map(|f| stamp(f)).collect();
-            Kind::Dng { seq, stamps }
+            Kind::Dng { seq, stamps: watch_stamps.clone() }
         } else {
             let r = vendor::resolve("libraw");
             match r.path {
@@ -541,7 +552,7 @@ fn open_source(media: &Media, path: &Path, format: RawFormat, dir_stamp: Stamp) 
             }
         };
         let size = Some((meta.width, meta.height));
-        return Ok(Source { format, kind, rate, frames, still, identity, size, dir_stamp });
+        return Ok(Source { format, kind, rate, frames, still, identity, size, watch, watch_stamps, dir_stamp });
     }
     // Vendor formats: the container's facts come from the media record the reference's ingest
     // wrote (and the ARRIRAW header).
@@ -558,7 +569,15 @@ fn open_source(media: &Media, path: &Path, format: RawFormat, dir_stamp: Stamp) 
         .unwrap_or_else(|| rate.frame_round(media.duration).max(1) as u64)
         .max(1);
     let size = media_size(media).or_else(|| Some((probe.as_ref()?.width?, probe.as_ref()?.height?)));
-    let identity = splice_raw::sequence::stamp(path).map_or(0, |(s, t)| s ^ (t as u64).rotate_left(17));
+    // The real path and the file's own identity (not just its name, size and time: two cards'
+    // `A001C002.R3D` are two sources). An `.ari` sequence watches every frame.
+    let watch = match path.extension().map(|e| e.to_string_lossy().to_lowercase()).as_deref() {
+        Some("ari" | "arx") => Sequence::detect(path).map(|s| s.frames).unwrap_or_else(|_| vec![path.to_path_buf()]),
+        _ => vec![path.to_path_buf()],
+    };
+    let watch_stamps: Vec<Stamp> = watch.iter().map(|f| stamp(f)).collect();
+    let identity =
+        watch.iter().fold(0u64, |h, f| h.rotate_left(7) ^ splice_raw::sequence::file_identity(f).unwrap_or(0));
     if format == RawFormat::ProresRaw {
         let info = splice_media::bayer::info(path).map_err(|e| EngineError::Media(name.clone(), e))?;
         let rate = media_rate(media)
@@ -574,6 +593,8 @@ fn open_source(media: &Media, path: &Path, format: RawFormat, dir_stamp: Stamp) 
             still: false,
             identity,
             size: Some((info.width, info.height)),
+            watch,
+            watch_stamps,
             dir_stamp,
         });
     }
@@ -587,7 +608,7 @@ fn open_source(media: &Media, path: &Path, format: RawFormat, dir_stamp: Stamp) 
             _ => Kind::Missing(vendor::missing_decoder_message(format, &name)),
         }
     };
-    Ok(Source { format, kind, rate, frames, still, identity, size: None, dir_stamp })
+    Ok(Source { format, kind, rate, frames, still, identity, size: None, watch, watch_stamps, dir_stamp })
 }
 
 /// art-cmd reads a `.ari`/`.arx` sequence through a printf pattern.

@@ -113,7 +113,33 @@ fn malformed_files_fail_cleanly() {
     let n = u16::from_le_bytes([looped[ifd], looped[ifd + 1]]) as usize;
     let next = ifd + 2 + n * 12;
     looped[next..next + 4].copy_from_slice(&8u32.to_le_bytes());
-    check(&looped);
+    // The chain stops where it loops and the image already read is the frame (as the
+    // reference): asserted, not just survived.
+    let meta = dng::parse(&looped, "loop.dng").expect("a looping chain keeps its first image");
+    assert_eq!((meta.width, meta.height), (96, 64));
+    assert_eq!(dng::bayer_plane(&looped, &meta).unwrap(), samples(&DngSpec::default()));
+    // A SubIFD pointing back at IFD0 is skipped the same way; one pointing at itself too.
+    let mut sub = good.clone();
+    let tag_at = ifd + 2 + (n - 1) * 12;
+    sub[tag_at..tag_at + 2].copy_from_slice(&330u16.to_le_bytes());
+    sub[tag_at + 2..tag_at + 4].copy_from_slice(&4u16.to_le_bytes());
+    sub[tag_at + 4..tag_at + 8].copy_from_slice(&1u32.to_le_bytes());
+    sub[tag_at + 8..tag_at + 12].copy_from_slice(&8u32.to_le_bytes());
+    assert!(dng::parse(&sub, "sub.dng").is_ok());
+    // Tiles too large for their image are refused before anything is allocated for them.
+    let tiled = dng_bytes(&DngSpec { width: 16, height: 16, ljpeg_tile: Some((16, 16)), ..Default::default() });
+    let mut huge = tiled.clone();
+    let tn = u16::from_le_bytes([huge[ifd], huge[ifd + 1]]) as usize;
+    for e in 0..tn {
+        let at = ifd + 2 + e * 12;
+        let tag = u16::from_le_bytes([huge[at], huge[at + 1]]);
+        if tag == 322 || tag == 323 {
+            huge[at + 8..at + 12].copy_from_slice(&16384u32.to_le_bytes());
+        }
+    }
+    let meta = dng::parse(&huge, "tiles.dng").unwrap();
+    let err = dng::bayer_plane(&huge, &meta).unwrap_err().to_string();
+    assert!(err.contains("larger than Splice reads"), "{err}");
     // Huge dimensions.
     let huge = dng_bytes(&DngSpec { width: 16, height: 16, ..Default::default() });
     let mut h = huge.clone();

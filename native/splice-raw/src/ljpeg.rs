@@ -52,13 +52,17 @@ struct Bits<'a> {
     n: u32,
     /// A marker was met: no more entropy-coded bytes until it is consumed.
     marker: Option<u8>,
+    /// Zero bits appended after a marker (lowest in `acc`): look-ahead only. Consuming one
+    /// means the scan ended before its picture did.
+    pad: u32,
 }
 
 impl<'a> Bits<'a> {
     fn fill(&mut self) -> Result<()> {
         while self.n <= 24 {
             let byte = if self.marker.is_some() {
-                // Past a marker, pad with zeros (as libjpeg); the caller checks what it read.
+                // Past a marker: zeros, for look-ahead only (see `pad`).
+                self.pad += 8;
                 0
             } else {
                 let b = *self.data.get(self.pos).ok_or_else(|| malformed("Truncated lossless JPEG data"))?;
@@ -92,6 +96,9 @@ impl<'a> Bits<'a> {
         let v = self.acc >> (32 - k);
         self.acc <<= k;
         self.n -= k;
+        if self.n < self.pad {
+            return Err(malformed("Lossless JPEG data ends before its picture (a marker inside the scan)"));
+        }
         Ok(v)
     }
 
@@ -124,6 +131,7 @@ impl<'a> Bits<'a> {
     fn restart(&mut self) -> Result<()> {
         self.acc = 0;
         self.n = 0;
+        self.pad = 0;
         if self.marker.take().is_some_and(|m| (0xD0..=0xD7).contains(&m)) {
             return Ok(());
         }
@@ -285,7 +293,7 @@ fn scan(
     count: usize,
     out: &mut Vec<u16>,
 ) -> Result<()> {
-    let mut bits = Bits { data, pos: 0, acc: 0, n: 0, marker: None };
+    let mut bits = Bits { data, pos: 0, acc: 0, n: 0, marker: None, pad: 0 };
     let width = s.cols * s.comps;
     let mut prev = vec![0i32; width];
     let mut cur = vec![0i32; width];
@@ -454,6 +462,25 @@ mod tests {
         let mut out = Vec::new();
         decode_into(&data, 64, &mut out).unwrap();
         assert_eq!(out, samples);
+    }
+
+    /// A scan cut short by a marker (here the end of image) is refused: the zeros read past it
+    /// for look-ahead would otherwise decode as valid symbols and fill the tile.
+    #[test]
+    fn a_marker_inside_the_scan_is_an_error_not_zeros() {
+        let samples: Vec<u16> = (0..64 * 16).map(|i| (i * 37 % 4096) as u16).collect();
+        let good = encode(&samples, 64, 16, 1, 12);
+        let mut out = Vec::new();
+        decode_into(&good, samples.len(), &mut out).unwrap();
+        assert_eq!(out, samples);
+        let scan = good.windows(2).position(|w| w == [0xFF, 0xDA]).unwrap();
+        for cut in [scan + 14, (scan + good.len()) / 2, good.len() - 4] {
+            let mut short = good[..cut].to_vec();
+            short.extend([0xFF, 0xD9]);
+            let mut out = Vec::new();
+            let r = decode_into(&short, samples.len(), &mut out);
+            assert!(r.is_err(), "cut at {cut} of {}: decoded {} samples", good.len(), out.len());
+        }
     }
 
     #[test]

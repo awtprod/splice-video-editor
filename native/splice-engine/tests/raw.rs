@@ -345,3 +345,46 @@ fn raw_renders_inside_nests_and_multicam_angles_and_the_nest_cache_follows_it() 
     same(&angle, &flat5, "RAW multicam angle against flat");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Two cards, each with a `shot.dng` of the same size and modification time but a different
+/// picture: a two-shot export shows each card's own frame (the reviewer's case; the source
+/// identity is the resolved folder and the file's own identity, not its name, size and time).
+#[test]
+fn same_named_dngs_on_two_cards_are_two_sources() {
+    let Some(gpu) = common::gpu() else { return };
+    let d = dir("two-cards");
+    let (a, b) = (d.join("CARD_A").join("shot.dng"), d.join("CARD_B").join("shot.dng"));
+    splice_raw::fixtures::write_dng(&a, &DngSpec::default()).unwrap();
+    let brighter = DngSpec { patches: vec![[0.8, 0.8, 0.8]; 6], ..Default::default() };
+    splice_raw::fixtures::write_dng(&b, &brighter).unwrap();
+    assert_eq!(std::fs::metadata(&a).unwrap().len(), std::fs::metadata(&b).unwrap().len());
+    let t = std::fs::metadata(&a).unwrap().modified().unwrap();
+    std::fs::File::options().write(true).open(&b).unwrap().set_modified(t).unwrap();
+    let m = |id: &str, p: &Path| {
+        json!({"id": id, "name": "shot.dng", "src": p.to_string_lossy(), "type": "video", "duration": 5, "raw": true,
+               "still": true})
+    };
+    let p = project(json!({"name": "cards", "width": 96, "height": 64, "fps": 24,
+        "media": [m("a", &a), m("b", &b)],
+        "clips": [{"id": "c1", "mediaId": "a", "type": "video", "track": 1, "start": 0, "duration": 1.0 / 24.0, "in": 0},
+                  {"id": "c2", "mediaId": "b", "type": "video", "track": 1, "start": 1.0 / 24.0, "duration": 1.0 / 24.0, "in": 0}]}));
+    let mut e = engine(&gpu);
+    let (w, first, _) = render(&mut e, &gpu, &p, 0, Strictness::Export);
+    let (_, second, _) = render(&mut e, &gpu, &p, 1, Strictness::Export);
+    let (g1, g2) = (at(&first, w, 16, 40)[1], at(&second, w, 16, 40)[1]);
+    assert!(g2 > g1 + 0.3, "card B's picture, not card A's again: {g1} then {g2}");
+    // The same through a real export file.
+    let out = d.join("cards.mov");
+    let options = splice_engine::ExportOptions::new(splice_engine::encode::VideoCodec::parse("prores_hq").unwrap());
+    splice_engine::export(&mut engine(&gpu), &gpu, &p, &out, options).unwrap();
+    let decoded = std::process::Command::new(splice_testmedia::ffmpeg_program())
+        .args(["-v", "error", "-i", &out.to_string_lossy(), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        .output()
+        .unwrap()
+        .stdout;
+    let frame = 96 * 64 * 3;
+    assert_eq!(decoded.len(), 2 * frame);
+    let px = |f: usize| decoded[f * frame + (40 * 96 + 16) * 3 + 1];
+    assert!(px(1) > px(0) + 60, "exported frames {} then {}", px(0), px(1));
+    let _ = std::fs::remove_dir_all(&d);
+}

@@ -3743,6 +3743,7 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "half",
+ "libc",
  "log",
  "serde",
  "serde_json",
@@ -3752,6 +3753,7 @@ dependencies = [
  "splice-render",
  "splice-testmedia",
  "wgpu",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3833,8 +3835,10 @@ dependencies = [
 name = "splice-raw"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "serde_json",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

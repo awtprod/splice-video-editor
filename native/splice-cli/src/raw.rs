@@ -127,9 +127,12 @@ fn bench(args: &Args) -> Result<ExitCode, Fail> {
     for i in 0..frames {
         let path = &seq.frames[i % seq.frames.len()];
         let t0 = Instant::now();
-        let bytes = std::fs::read(path).map_err(|e| Fail(2, e.to_string()))?;
-        let t1 = Instant::now();
+        // The same bounded read as playback (`dng::read` parses too; timed apart below).
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let bytes = dng::read_bounded(path, dng::MAX_DNG_BYTES)
+            .map_err(raw_err)?
+            .map_err(|n| Fail(1, format!("{name} is not a valid CinemaDNG file (size {n} bytes)")))?;
+        let t1 = Instant::now();
         let meta = dng::parse(&bytes, &name).map_err(raw_err)?;
         let data = dng::bayer_plane(&bytes, &meta).map_err(raw_err)?;
         let t2 = Instant::now();

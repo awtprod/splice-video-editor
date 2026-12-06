@@ -1,6 +1,11 @@
 //! DNG / CinemaDNG frames: metadata (the reference's `parse_dng_bytes`, value for value) and
 //! the Bayer plane (`_read_bayer_plane`, plus lossless JPEG and the linearisation table).
 //!
+//! IFD chains: every IFD is read at most once. A next-IFD chain that comes back to an IFD
+//! already read ends there, and the file is parsed from what was read (the reference does the
+//! same, so a camera's harmless loop still opens); reading a visited IFD otherwise, or more
+//! than [`crate::tiff::MAX_IFDS`], is an error.
+//!
 //! Limits (the reference's): files up to [`MAX_DNG_BYTES`], sides up to [`MAX_SIDE`], at most
 //! [`MAX_PIXELS`] pixels, at most one strip per row, at most the tile grid's tiles. Every
 //! offset is checked against the file. A plane is at most `MAX_PIXELS` × 2 bytes.
@@ -175,17 +180,35 @@ pub fn cfa_name(cfa: [u8; 4]) -> Option<&'static str> {
 /// Reads and parses a DNG file.
 pub fn read(path: &Path) -> Result<(Vec<u8>, DngMeta)> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let size =
-        std::fs::metadata(path).map_err(|e| Error::Malformed(format!("Cannot read DNG file {name}: {e}")))?.len();
-    if !(16..=MAX_DNG_BYTES).contains(&size) {
-        return Err(malformed(format!("{name} is not a valid CinemaDNG file (size {size} bytes)")));
-    }
-    let bytes = std::fs::read(path).map_err(|e| Error::Io(path.to_path_buf(), e.kind()))?;
-    if bytes.len() as u64 > MAX_DNG_BYTES {
+    let bytes = read_bounded(path, MAX_DNG_BYTES)
+        .map_err(|e| match e {
+            Error::Io(_, k) => Error::Malformed(format!("Cannot read DNG file {name}: {k}")),
+            other => other,
+        })?
+        .map_err(|size| malformed(format!("{name} is not a valid CinemaDNG file (size {size} bytes)")))?;
+    if bytes.len() < 16 {
         return Err(malformed(format!("{name} is not a valid CinemaDNG file (size {} bytes)", bytes.len())));
     }
     let meta = parse(&bytes, &name)?;
     Ok((bytes, meta))
+}
+
+/// Reads a file through one handle, at most `limit` bytes: `Ok(Err(n))` when it holds more
+/// (`n` is the size seen; reading stops at `limit + 1`, so a growing or replaced file cannot
+/// make Splice read past the budget).
+pub fn read_bounded(path: &Path, limit: u64) -> Result<std::result::Result<Vec<u8>, u64>> {
+    use std::io::Read;
+    let f = std::fs::File::open(path).map_err(|e| Error::Io(path.to_path_buf(), e.kind()))?;
+    let declared = f.metadata().map(|m| m.len()).unwrap_or(0);
+    if declared > limit {
+        return Ok(Err(declared));
+    }
+    let mut bytes = Vec::with_capacity(declared as usize);
+    f.take(limit + 1).read_to_end(&mut bytes).map_err(|e| Error::Io(path.to_path_buf(), e.kind()))?;
+    if bytes.len() as u64 > limit {
+        return Ok(Err(bytes.len() as u64));
+    }
+    Ok(Ok(bytes))
 }
 
 fn area(ifd: &Ifd) -> i64 {
@@ -608,6 +631,11 @@ pub fn bayer_plane(data: &[u8], meta: &DngMeta) -> Result<Vec<u16>> {
         }
     } else {
         let (tw, tl) = (l.tile_width as usize, l.tile_length as usize);
+        // Each side may reach 16384 while the image is tiny: the tile itself is bounded too,
+        // before anything is allocated for it.
+        if tw.saturating_mul(tl) > MAX_PIXELS as usize {
+            return Err(malformed(format!("DNG tiles of {tw}x{tl} are larger than Splice reads")));
+        }
         let tiles_x = w.div_ceil(tw);
         let tiles_y = h.div_ceil(tl);
         plane.resize(w * h, 0);

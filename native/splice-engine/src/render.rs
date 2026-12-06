@@ -806,6 +806,10 @@ impl Engine {
         let clip = seq.clip(&layer.clip).map(|c| c.as_ref());
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let t0 = Instant::now();
+        // A frame whose file changed on disk (a repaired frame, a replaced clip, in place)
+        // reopens the source first: its identity, and every cache key, changes with it.
+        let shown = raw::frame_at(self.raw.open(m, path, format)?, time, pick);
+        self.raw.refresh_if_changed(m, path, shown)?;
         let (missing, gaps, tool, identity, still, mut n) = {
             let src = self.raw.open(m, path, format)?;
             let missing = match &src.kind {

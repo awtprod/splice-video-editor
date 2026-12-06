@@ -271,7 +271,7 @@ pub fn quicktime_video_tag(path: &Path) -> Option<String> {
         } else if size == 0 {
             size = len - pos;
         }
-        if size < hdr || pos + size > len {
+        if size < hdr || pos.checked_add(size).is_none_or(|end| end > len) {
             break;
         }
         if &h[4..8] == b"moov" {
@@ -467,14 +467,15 @@ fn executable(p: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(p).is_ok_and(|m| m.permissions().mode() & 0o111 != 0)
 }
+/// Windows: only `.exe` programs, which `Command` starts directly with ordinary argument
+/// quoting (a `.bat` or `.cmd` file would run through `cmd.exe`, with its own parsing).
 #[cfg(not(unix))]
-fn executable(_: &Path) -> bool {
-    true
+fn executable(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe"))
 }
 
 /// The real path of a file (symbolic links resolved). On Windows `canonicalize` answers in the
-/// verbatim form (`\\?\C:\...`, `\\?\UNC\server\...`), which is turned back into the
-/// ordinary one so the checks above read it as they read what the user typed.
+/// verbatim form, turned back into the ordinary one below.
 fn resolve_path(p: &Path) -> PathBuf {
     let r = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     if cfg!(windows) {
@@ -532,7 +533,11 @@ pub fn validate_decoder_path(id: &str, value: &str) -> Result<Option<PathBuf>> {
             return Err(bad(format!("Decoder library is not readable: {value}")));
         }
     } else if !executable(&resolved) {
-        return Err(bad(format!("Decoder executable does not have execute permission: {value}")));
+        return Err(bad(if cfg!(windows) {
+            format!("Decoder program must be an .exe file: {value}")
+        } else {
+            format!("Decoder executable does not have execute permission: {value}")
+        }));
     }
     Ok(Some(resolved))
 }
@@ -601,7 +606,7 @@ pub fn env_decoders() -> BTreeMap<String, String> {
 
 fn which(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    let exts: Vec<String> = if cfg!(windows) { vec![String::new(), ".exe".into()] } else { vec![String::new()] };
+    let exts: Vec<String> = if cfg!(windows) { vec![".exe".into()] } else { vec![String::new()] };
     for dir in std::env::split_paths(&path) {
         for e in &exts {
             let p = dir.join(format!("{name}{e}"));
@@ -966,33 +971,247 @@ fn failure(label: &str, status: std::process::ExitStatus, detail: &str) -> Error
     }
 }
 
-fn kill(child: &mut std::process::Child) {
+/// Everything a decoder started: its Unix process group, or a Windows job object that kills
+/// every process in it when closed (so a descendant holding the output pipe cannot outlive a
+/// cancel). Killing it is idempotent; dropping it kills what is left.
+struct ProcessTree {
+    #[cfg(windows)]
+    job: windows_sys::Win32::Foundation::HANDLE,
     #[cfg(unix)]
-    {
-        // The tool runs in its own process group: take everything it started with it.
-        let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", child.id())]).stderr(Stdio::null()).status();
-    }
-    let _ = child.kill();
+    group: i32,
 }
 
-/// Runs a decoder to completion, polling `cancel`; returns its standard output when `capture`.
+// SAFETY: a job object handle may be used and closed from any thread.
+#[cfg(windows)]
+unsafe impl Send for ProcessTree {}
+
+impl ProcessTree {
+    /// Takes ownership of `child` and what it starts. On Windows a process the child starts
+    /// before it is assigned (its first microseconds) is not in the job; Splice's decoders do
+    /// not start helpers that early.
+    fn adopt(child: &std::process::Child) -> ProcessTree {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::System::JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            };
+            // SAFETY: plain Win32 calls on a fresh job and the child's own process handle (valid
+            // while `child` lives); the limit structure is fully initialised and sized.
+            let job = unsafe {
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if !job.is_null() {
+                    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+                    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                    SetInformationJobObject(
+                        job,
+                        JobObjectExtendedLimitInformation,
+                        &info as *const _ as *const core::ffi::c_void,
+                        std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                    );
+                    AssignProcessToJobObject(job, child.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE);
+                }
+                job
+            };
+            ProcessTree { job }
+        }
+        #[cfg(unix)]
+        {
+            ProcessTree { group: child.id() as i32 }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = child;
+            ProcessTree {}
+        }
+    }
+
+    fn kill(&self) {
+        #[cfg(windows)]
+        if !self.job.is_null() {
+            // SAFETY: the job handle is ours and open until `drop`.
+            unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.job, 1) };
+        }
+        #[cfg(unix)]
+        if self.group > 0 {
+            // SAFETY: kill(2) on our child's process group (made with `process_group(0)`).
+            unsafe { libc::kill(-self.group, libc::SIGKILL) };
+        }
+    }
+}
+
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        self.kill();
+        #[cfg(windows)]
+        if !self.job.is_null() {
+            // SAFETY: closing our own handle once (kill-on-close ends anything left).
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.job) };
+        }
+    }
+}
+
+/// The last bytes of a decoder's standard error (it may write any amount; only the end is
+/// kept, in a fixed buffer).
+const STDERR_TAIL: usize = 4096;
+
+fn drain_tail(mut r: impl Read) -> Vec<u8> {
+    let mut tail: std::collections::VecDeque<u8> = std::collections::VecDeque::with_capacity(STDERR_TAIL);
+    let mut buf = [0u8; 8192];
+    loop {
+        match r.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                for &b in &buf[..n] {
+                    if tail.len() == STDERR_TAIL {
+                        tail.pop_front();
+                    }
+                    tail.push_back(b);
+                }
+            }
+        }
+    }
+    tail.into_iter().collect()
+}
+
+/// Waits for a helper thread at most `limit`; a thread still blocked then is left behind
+/// (its process tree is already dead, so it ends on its own).
+fn join_within<T>(h: std::thread::JoinHandle<T>, limit: Duration) -> Option<T> {
+    let until = Instant::now() + limit;
+    while !h.is_finished() {
+        if Instant::now() > until {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    h.join().ok()
+}
+
+/// Bytes in a folder, all levels (staging watch).
+fn dir_bytes(dir: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_dir() => stack.push(e.path()),
+                Ok(_) => total = total.saturating_add(e.metadata().map_or(0, |m| m.len())),
+                Err(_) => {}
+            }
+        }
+    }
+    total
+}
+
+/// Free bytes on the volume holding `dir`, or `None` when it cannot be asked.
+pub fn free_bytes(dir: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        // SAFETY: statvfs(3) fills the zeroed structure for a NUL-terminated path.
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: as above; `st` outlives the call.
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+            return None;
+        }
+        Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let mut free = 0u64;
+        // SAFETY: a NUL-terminated wide path and an out pointer to a u64; the others may be null.
+        let ok = unsafe {
+            windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(free)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// What one decode may use on disk.
+#[derive(Clone, Debug, Default)]
+pub struct Limits {
+    /// The most bytes a tool may put in its staging folder during a run; it is stopped past
+    /// this (`None`: the frames it may write, as [`staging_budget`]).
+    pub staging_bytes: Option<u64>,
+    /// Free space to assume instead of asking the system (tests).
+    pub free_bytes: Option<u64>,
+}
+
+/// Bytes a 16-bit RGB TIFF of `w × h` takes, with the reference's 1 MiB allowance for headers.
+fn tiff_bytes(w: u32, h: u32) -> u64 {
+    w as u64 * h as u64 * 6 + (1 << 20)
+}
+
+/// What a tool may write into staging: its frames, or the whole clip for tools that write it
+/// regardless of the range (REDline), with an eighth more for headers and rounding.
+pub fn staging_budget(job: &Job, total: u64) -> u64 {
+    let frames = job.count.max(total).max(1);
+    let b = tiff_bytes(job.width, job.height).saturating_mul(frames);
+    b.saturating_add(b / 8)
+}
+
+/// The reference's check before staging (`_require_free_space`): the frames plus 512 MiB.
+fn require_free_space(dir: &Path, needed: u64, what: &str, free: Option<u64>) -> Result<()> {
+    let Some(free) = free.or_else(|| free_bytes(dir)) else { return Ok(()) };
+    let margin = 512u64 << 20;
+    if free < needed.saturating_add(margin) {
+        let gib = (1u64 << 30) as f64;
+        return Err(Error::Decoder(format!(
+            "Not enough free disk space for {what}: it needs about {:.1} GB in {}, and {:.1} GB is free. Free some space, or shorten the export range.",
+            needed.saturating_add(margin) as f64 / gib,
+            dir.display(),
+            free as f64 / gib
+        )));
+    }
+    Ok(())
+}
+
+/// A new private folder under `parent` (never one that exists: two decodes, in any engine or
+/// process, never share one).
+pub fn staging_dir(parent: &Path) -> Result<PathBuf> {
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    std::fs::create_dir_all(parent).map_err(|e| Error::Decoder(format!("Cannot make {}: {e}", parent.display())))?;
+    for _ in 0..1000 {
+        let n = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let d = parent.join(format!(".splice-raw-{}-{n}", std::process::id()));
+        match std::fs::create_dir(&d) {
+            Ok(()) => return Ok(d),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(Error::Decoder(format!("Cannot make {}: {e}", d.display()))),
+        }
+    }
+    Err(Error::Decoder(format!("Cannot make a staging folder in {}", parent.display())))
+}
+
+/// Runs a decoder to completion, polling `cancel`; with `stdout_frames`, reads that many
+/// frames of that many bytes from its standard output. With `watch`, the staging folder is
+/// measured while it runs and the tool is stopped once it holds more than the budget.
 fn run(
     argv: &[String],
     label: &str,
     timeout: Duration,
     cancel: &Cancel,
     stdout_frames: Option<(usize, u64)>,
+    watch: Option<(&Path, u64)>,
 ) -> Result<Vec<RgbFrame>> {
     let Some((exe, args)) = argv.split_first() else { return Err(Error::Decoder("no decoder".into())) };
-    let errors_path = std::env::temp_dir().join(format!(
-        "splice-raw-stderr-{}-{}",
-        std::process::id(),
-        crate::fnv1a(0, label.as_bytes())
-    ));
-    let errors =
-        std::fs::File::create(&errors_path).map_err(|e| Error::Decoder(format!("Could not start {label}: {e}")))?;
     let mut cmd = Command::new(exe);
-    cmd.args(args).stdin(Stdio::null()).stderr(errors).stdout(if stdout_frames.is_some() {
+    cmd.args(args).stdin(Stdio::null()).stderr(Stdio::piped()).stdout(if stdout_frames.is_some() {
         Stdio::piped()
     } else {
         Stdio::null()
@@ -1003,14 +1222,17 @@ fn run(
         cmd.process_group(0);
     }
     let mut child = cmd.spawn().map_err(|e| Error::Decoder(format!("Could not start {label}: {e}")))?;
+    let tree = ProcessTree::adopt(&child);
+    let stderr = child.stderr.take().map(|e| std::thread::spawn(move || drain_tail(e)));
     let deadline = Instant::now() + timeout;
     let mut frames = Vec::new();
     let mut outcome: Result<()> = Ok(());
+    let mut reader = None;
     if let Some((frame_bytes, count)) = stdout_frames {
         // Read on another thread so cancelling and the deadline are checked while it blocks.
         let mut out = child.stdout.take().expect("piped");
         let (tx, rx) = std::sync::mpsc::sync_channel::<std::io::Result<Vec<u8>>>(2);
-        let reader = std::thread::spawn(move || {
+        reader = Some(std::thread::spawn(move || {
             for _ in 0..count {
                 let mut buf = vec![0u8; frame_bytes];
                 let mut got = 0;
@@ -1030,7 +1252,7 @@ fn run(
                     return;
                 }
             }
-        });
+        }));
         let mut i = 0u64;
         while i < count {
             if cancel.load(Ordering::Relaxed) {
@@ -1068,13 +1290,12 @@ fn run(
             }
         }
         drop(rx);
-        if outcome.is_err() {
-            kill(&mut child);
-        }
-        let _ = reader.join();
     }
+    let mut last_watch = Instant::now();
     let status = loop {
         if outcome.is_err() {
+            tree.kill();
+            let _ = child.kill();
             break child.wait().ok();
         }
         match child.try_wait() {
@@ -1084,45 +1305,65 @@ fn run(
         }
         if cancel.load(Ordering::Relaxed) {
             outcome = Err(Error::Cancelled);
-            kill(&mut child);
             continue;
         }
         if Instant::now() > deadline {
             outcome = Err(Error::Decoder(format!("{label} did not finish within {} s", timeout.as_secs())));
-            kill(&mut child);
             continue;
+        }
+        if let Some((dir, budget)) = watch
+            && last_watch.elapsed() >= Duration::from_millis(100)
+        {
+            last_watch = Instant::now();
+            let used = dir_bytes(dir);
+            if used > budget {
+                outcome = Err(Error::Decoder(format!(
+                    "{label} wrote {} MB into its staging folder, more than the {} MB its frames need; it was stopped",
+                    used >> 20,
+                    budget >> 20
+                )));
+                continue;
+            }
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    #[cfg(unix)]
-    {
-        // Anything the tool left running in its group goes too.
-        let _ = Command::new("kill").args(["-KILL", "--", &format!("-{}", child.id())]).stderr(Stdio::null()).status();
+    // Anything the tool left running goes too (a descendant holding a pipe included).
+    drop(tree);
+    if let Some(r) = reader {
+        let _ = join_within(r, Duration::from_secs(5));
     }
-    let detail = std::fs::read(&errors_path).map(|b| {
-        let tail = &b[b.len().saturating_sub(400)..];
-        String::from_utf8_lossy(tail).into_owned()
-    });
-    let _ = std::fs::remove_file(&errors_path);
+    let detail = stderr.and_then(|h| join_within(h, Duration::from_secs(5))).unwrap_or_default();
+    let detail = String::from_utf8_lossy(&detail[detail.len().saturating_sub(400)..]).into_owned();
+    // A tool that failed says why on standard error: that beats "delivered 0 of N frames".
+    if let (Err(Error::Decoder(m)), Some(st)) = (&outcome, status)
+        && m.contains(" delivered ")
+        && !st.success()
+        && st.code().is_some()
+    {
+        return Err(failure(label, st, &detail));
+    }
     outcome?;
     if let Some(s) = status
         && !s.success()
     {
-        return Err(failure(label, s, &detail.unwrap_or_default()));
+        return Err(failure(label, s, &detail));
     }
     Ok(frames.into_iter().map(|rgb| RgbFrame { width: 0, height: 0, rgb }).collect())
 }
 
 /// Decodes a job's frames (`count` of them; a still is decoded once and held by the caller).
 /// `frame_paths`: the files of a compressed-DNG sequence's window, which `dcraw_emu` develops
-/// one by one. `staging` is a private folder for the tool's TIFFs (emptied afterwards).
+/// one by one. The tool's TIFFs go to a new private folder under `staging_parent`, removed
+/// afterwards; before it starts, the volume must have room for them (the reference's check),
+/// and while it runs the folder may not grow past [`staging_budget`].
 pub fn decode(
     job: &Job,
-    staging: &Path,
+    staging_parent: &Path,
     total: u64,
     still: bool,
     frame_paths: Option<&[PathBuf]>,
     cancel: &Cancel,
+    limits: &Limits,
 ) -> Result<Vec<RgbFrame>> {
     let tool = Tool::of(&job.exe);
     let label = match tool {
@@ -1134,39 +1375,56 @@ pub fn decode(
     let timeout = Duration::from_secs(600.max(job.count / 24 * 60));
     if tool == Tool::Contract {
         let frame_bytes = job.width as usize * job.height as usize * 6;
-        let frames = run(&argv(tool, job, staging), &label, timeout, cancel, Some((frame_bytes, job.count)))?;
+        let frames =
+            run(&argv(tool, job, staging_parent), &label, timeout, cancel, Some((frame_bytes, job.count)), None)?;
         return Ok(frames.into_iter().map(|f| RgbFrame { width: job.width, height: job.height, rgb: f.rgb }).collect());
     }
-    let _ = std::fs::remove_dir_all(staging);
-    std::fs::create_dir_all(staging).map_err(|e| Error::Decoder(format!("Cannot make {}: {e}", staging.display())))?;
+    let dcraw_paths = frame_paths.filter(|_| tool == Tool::DcrawEmu);
+    let hold = (tool == Tool::DcrawEmu && frame_paths.is_none()) || (still && frame_paths.is_none());
+    let written = match dcraw_paths {
+        Some(p) => p.len() as u64,
+        None if hold => 1,
+        None => job.count,
+    };
+    std::fs::create_dir_all(staging_parent)
+        .map_err(|e| Error::Decoder(format!("Cannot make {}: {e}", staging_parent.display())))?;
+    let what = format!("{}'s 16-bit TIFF frames", tool.name());
+    require_free_space(
+        staging_parent,
+        tiff_bytes(job.width, job.height).saturating_mul(written),
+        &what,
+        limits.free_bytes,
+    )?;
+    let staging = staging_dir(staging_parent)?;
+    let budget = limits.staging_bytes.unwrap_or_else(|| staging_budget(job, total));
     let result = (|| {
-        let hold = (tool == Tool::DcrawEmu && frame_paths.is_none()) || (still && frame_paths.is_none());
-        if let Some(paths) = frame_paths.filter(|_| tool == Tool::DcrawEmu) {
+        if let Some(paths) = dcraw_paths {
             for (i, frame) in paths.iter().enumerate() {
                 if cancel.load(Ordering::Relaxed) {
                     return Err(Error::Cancelled);
                 }
                 let one = Job { source: resolve_path(frame), start: 0, count: 1, ..job.clone() };
-                let mut a = argv(tool, &one, staging);
+                let mut a = argv(tool, &one, &staging);
                 if let Some(z) = a.iter().position(|x| x == "-Z") {
                     a[z + 1] = staging.join(format!("frame.{i:07}.tiff")).display().to_string();
                 }
-                run(&a, &label, timeout, cancel, None)?;
+                run(&a, &label, timeout, cancel, None, Some((&staging, budget)))?;
             }
         } else {
             let (start, count) = if hold { (0, 1) } else { (job.start, job.count) };
-            run(&argv(tool, &Job { start, count, ..job.clone() }, staging), &label, timeout, cancel, None)?;
+            let a = argv(tool, &Job { start, count, ..job.clone() }, &staging);
+            run(&a, &label, timeout, cancel, None, Some((&staging, budget)))?;
         }
-        let mut files = staged_frames(staging);
+        let mut files = staged_frames(&staging);
         let exe = job.exe.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        if let Some(paths) = frame_paths.filter(|_| tool == Tool::DcrawEmu)
+        if let Some(paths) = dcraw_paths
             && files.len() != paths.len()
         {
             return Err(Error::Decoder(format!("{exe} developed {} of {} frames", files.len(), paths.len())));
         }
         if hold {
             files.truncate(1);
-        } else if frame_paths.is_none() || tool != Tool::DcrawEmu {
+        } else if dcraw_paths.is_none() {
             let (start, count) = (job.start as usize, job.count as usize);
             if files.len() == count {
             } else if files.len() as u64 >= total && start + count <= files.len() {
@@ -1185,7 +1443,7 @@ pub fn decode(
         }
         files.iter().map(|f| read_rgb_tiff(f)).collect()
     })();
-    let _ = std::fs::remove_dir_all(staging);
+    let _ = std::fs::remove_dir_all(&staging);
     result
 }
 
@@ -1223,17 +1481,16 @@ impl crate::tiff::TagPolicy for RgbTags {
 pub fn read_rgb_tiff(path: &Path) -> Result<RgbFrame> {
     use crate::tiff::{int_list, scalar_int};
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    if size > 2 << 30 {
-        return Err(Error::Unsupported(format!("{name} is larger than Splice reads")));
-    }
     if crate::vendor::ext_of(path) != ".tif" && crate::vendor::ext_of(path) != ".tiff" {
         return Err(Error::Unsupported(format!(
             "{name}: Splice reads a RAW decoder's TIFF frames, not {}",
             ext_of(path)
         )));
     }
-    let data = std::fs::read(path).map_err(|e| Error::Io(path.to_path_buf(), e.kind()))?;
+    // A 16384 × 16384 16-bit RGBA frame and its header, at most.
+    const MAX_TIFF_BYTES: u64 = 2 << 30;
+    let data = crate::dng::read_bounded(path, MAX_TIFF_BYTES)?
+        .map_err(|_| Error::Unsupported(format!("{name} is larger than Splice reads")))?;
     let mut r = crate::tiff::Reader::new(&data, &name, RgbTags)?;
     let (ifd, _) = r.read_ifd(r.first_ifd)?;
     let w = scalar_int(&ifd, 256, &name, false)?.unwrap_or(0);

@@ -14,7 +14,8 @@ Everything that calls them goes native too: the ingest probe (``raw_decode.probe
 preview proxies and the reference's own export developer. With ``SPLICE_RENDERER=native`` as
 well (``renderer_under_test``), exports are the native engine's, which develops RAW itself.
 
-``CALLS`` counts native invocations, so a runner can tell which tests ran Rust.
+``CALLS`` counts native processes actually started (at launch, after every option check), so
+a runner can tell which tests ran Rust.
 
 Environment: ``SPLICE_RAW_DECODER`` (``reference`` or ``native``), ``SPLICE_NATIVE_CLI``.
 """
@@ -40,6 +41,7 @@ _REFERENCE = {name: getattr(raw_bayer, name) for name in ('decode_dng_frame', 'd
 
 
 def _run(args):
+    CALLS[args[0]] += 1
     result = subprocess.run([renderer_under_test.native_cli(), 'raw', *args], capture_output=True, text=True, timeout=900)
     if result.returncode == 1:
         message = result.stderr.strip().splitlines()[-1] if result.stderr.strip() else 'refused'
@@ -50,7 +52,6 @@ def _run(args):
 
 
 def decode_dng_frame(path, settings=None, *, scale=1):
-    CALLS['develop'] += 1
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp) / 'frame.rgb48'
         args = ['develop', str(path), str(out), '--scale', str(int(scale)), '--json']
@@ -76,7 +77,6 @@ def _tuple(v):
 
 
 def parse_dng(path):
-    CALLS['meta'] += 1
     meta = json.loads(_run(['meta', str(path)]))
     for key in ('cfaPattern', 'blackLevel', 'colorMatrix1', 'colorMatrix2', 'asShotNeutral'):
         if meta.get(key) is not None:
@@ -106,7 +106,6 @@ if renderer_under_test.NATIVE:
         saved = {k: os.environ.get(k) for k in ('SPLICE_RAW_DECODERS', 'SPLICE_DATA_DIR')}
         os.environ['SPLICE_RAW_DECODERS'] = json.dumps(raw_decode.load_decoder_config())
         os.environ['SPLICE_DATA_DIR'] = str(raw_decode.config_path().parent)
-        CALLS['export'] += 1
         try:
             return _native_export(*args, **kwargs)
         finally:
@@ -117,3 +116,13 @@ if renderer_under_test.NATIVE:
                     os.environ[k] = v
 
     render_movie.render_to_file = _counted
+
+    # An export counts when `splice export` is started, not when it is asked for (an option
+    # the adapter refuses starts nothing).
+    _launch = renderer_under_test._run_cancellable
+
+    def _counted_launch(args, cancelled):
+        CALLS['export'] += 1
+        return _launch(args, cancelled)
+
+    renderer_under_test._run_cancellable = _counted_launch

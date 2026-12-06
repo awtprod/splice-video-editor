@@ -3,7 +3,8 @@
 //! Only the tags the caller asks for are decoded; every other entry is skipped unread however
 //! large its declared count. Each decoded tag has a count cap, a file may decode at most
 //! [`MAX_DECODED_VALUES`] values in all, an IFD has at most [`MAX_IFD_ENTRIES`] entries, and a
-//! chain visits at most [`MAX_IFDS`] IFDs, each once (a loop is an error). Nothing here can
+//! chain visits at most [`MAX_IFDS`] IFDs, each once: reading a visited IFD is an error, and
+//! callers stop a next-IFD chain where it loops (see `dng`). Nothing here can
 //! allocate more than the caps allow or index past the data.
 
 use std::collections::HashMap;

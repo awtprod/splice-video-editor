@@ -12,5 +12,17 @@ publish.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# kill(2) on a decoder's process group and statvfs(3) for free space (MIT OR Apache-2.0).
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# Job objects own a decoder's whole process tree; free space (MIT OR Apache-2.0).
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Storage_FileSystem"] }
+
+[[test]]
+name = "vendor_process"
+harness = false
+
 [lints]
 workspace = true
