@@ -3790,6 +3790,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "splice-raw"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "splice-render"
 version = "0.1.0"
 dependencies = [
@@ -3801,7 +3809,9 @@ dependencies = [
  "log",
  "pollster",
  "serde",
+ "serde_json",
  "splice-media",
+ "splice-raw",
  "splice-testmedia",
  "wgpu",
 ]
