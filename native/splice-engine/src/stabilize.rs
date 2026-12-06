@@ -120,11 +120,8 @@ pub struct FileIdentity {
 impl FileIdentity {
     pub fn of(path: &Path) -> std::io::Result<FileIdentity> {
         let meta = std::fs::metadata(path)?;
-        let modified_ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_nanos());
+        let modified_ns =
+            meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
         Ok(FileIdentity { path: path.display().to_string(), size: meta.len(), modified_ns })
     }
 }
@@ -265,6 +262,27 @@ struct Grey {
 impl Grey {
     fn at(&self, x: usize, y: usize) -> f32 {
         self.v[y * self.w + x]
+    }
+
+    /// Twice the size (bilinear, sample centres kept): small pictures are analysed enlarged, so
+    /// that enough blocks fit.
+    fn double(&self) -> Grey {
+        let (w, h) = (self.w * 2, self.h * 2);
+        let mut v = Vec::with_capacity(w * h);
+        for y in 0..h {
+            let sy = ((y as f64 + 0.5) / 2.0 - 0.5).clamp(0.0, (self.h - 1) as f64);
+            let (y0, fy) = (sy.floor() as usize, (sy - sy.floor()) as f32);
+            let y1 = (y0 + 1).min(self.h - 1);
+            for x in 0..w {
+                let sx = ((x as f64 + 0.5) / 2.0 - 0.5).clamp(0.0, (self.w - 1) as f64);
+                let (x0, fx) = (sx.floor() as usize, (sx - sx.floor()) as f32);
+                let x1 = (x0 + 1).min(self.w - 1);
+                let top = self.at(x0, y0) * (1.0 - fx) + self.at(x1, y0) * fx;
+                let bottom = self.at(x0, y1) * (1.0 - fx) + self.at(x1, y1) * fx;
+                v.push(top * (1.0 - fy) + bottom * fy);
+            }
+        }
+        Grey { w, h, v }
     }
 
     fn half(&self) -> Grey {
@@ -512,15 +530,18 @@ fn field(a: &Grey, b: &Grey, c: (i32, i32), half: i32, around: (i32, i32), reach
         return None;
     }
     let sub = |l: f64, r: f64, k: f64| if k > 1e-12 { (0.5 * (l - r) / k).clamp(-0.5, 0.5) } else { 0.0 };
-    let v = (
-        fx as f64 + sub(cost_at(-1, 0), cost_at(1, 0), cxx),
-        fy as f64 + sub(cost_at(0, -1), cost_at(0, 1), cyy),
-    );
+    let v = (fx as f64 + sub(cost_at(-1, 0), cost_at(1, 0), cxx), fy as f64 + sub(cost_at(0, -1), cost_at(0, 1), cyy));
     let normal = if least >= 0.15 * most {
         None
     } else {
         // The eigenvector of the larger curvature.
-        let (nx, ny) = if cxy.abs() > 1e-12 { (most - cyy, cxy) } else if cxx >= cyy { (1.0, 0.0) } else { (0.0, 1.0) };
+        let (nx, ny) = if cxy.abs() > 1e-12 {
+            (most - cyy, cxy)
+        } else if cxx >= cyy {
+            (1.0, 0.0)
+        } else {
+            (0.0, 1.0)
+        };
         let l = nx.hypot(ny);
         Some((nx / l, ny / l))
     };
@@ -644,6 +665,8 @@ pub fn analyze(path: &Path, source_in: f64, source_out: f64, progress: Progress<
     let total = last - first + 1;
     let (width, height) = (dec.info().width, dec.info().height);
     let k = width.div_ceil(ANALYSIS_WIDTH).max(1);
+    // Pictures under 480 pixels across are analysed at twice their size.
+    let scale = if width < 480 { 0.5 } else { k as f64 };
     let mut steps = Vec::with_capacity(total);
     let mut tripod = Vec::with_capacity(total);
     let mut previous: Option<Vec<Grey>> = None;
@@ -658,7 +681,8 @@ pub fn analyze(path: &Path, source_in: f64, source_out: f64, progress: Progress<
                 None => break,
             };
         }
-        let levels = pyramid(grey(&frame, k)?);
+        let g = grey(&frame, k)?;
+        let levels = pyramid(if width < 480 { g.double() } else { g });
         let (mut s, sure) = match &previous {
             Some(p) => step(p, &levels, &[]),
             None => ([0.0; 3], true),
@@ -666,6 +690,7 @@ pub fn analyze(path: &Path, source_in: f64, source_out: f64, progress: Progress<
         // Against the first frame, from where the steps put it.
         let (rx, ry) = rotate(s[2], pose[0], pose[1]);
         let predicted = [rx + s[0], ry + s[1], pose[2] + s[2]];
+        // (`s` and `pose` are in the analysis image's pixels until they are stored.)
         let (direct, direct_sure) = match &reference {
             Some(r) => step(r, &levels, &[(predicted[0], predicted[1]), (pose[0], pose[1])]),
             None => ([0.0; 3], true),
@@ -678,8 +703,8 @@ pub fn analyze(path: &Path, source_in: f64, source_out: f64, progress: Progress<
         }
         pose = if direct_sure { direct } else { predicted };
         pose_sure = direct_sure;
-        steps.push([s[0] * k as f64, s[1] * k as f64, s[2]]);
-        tripod.push([pose[0] * k as f64, pose[1] * k as f64, pose[2]]);
+        steps.push([s[0] * scale, s[1] * scale, s[2]]);
+        tripod.push([pose[0] * scale, pose[1] * scale, pose[2]]);
         if reference.is_none() {
             reference = Some(levels.clone());
         }
@@ -692,8 +717,7 @@ pub fn analyze(path: &Path, source_in: f64, source_out: f64, progress: Progress<
         return Err(TOO_SHORT.into());
     }
     let at160 = 160.0 / width as f64;
-    let shake =
-        steps[1..].iter().map(|s| (s[0].abs() + s[1].abs()) * at160).sum::<f64>() / (steps.len() - 1) as f64;
+    let shake = steps[1..].iter().map(|s| (s[0].abs() + s[1].abs()) * at160).sum::<f64>() / (steps.len() - 1) as f64;
     Ok(Motion {
         version: VERSION,
         file,
@@ -855,8 +879,15 @@ pub fn transforms(m: &Motion, s: &Settings, width: u32, height: u32) -> Vec<Affi
 /// An analysis's state.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
-    Running { progress: f64 },
-    Done { frames: usize, source: [f64; 2], offset: f64, shake: f64 },
+    Running {
+        progress: f64,
+    },
+    Done {
+        frames: usize,
+        source: [f64; 2],
+        offset: f64,
+        shake: f64,
+    },
     Failed(String),
     Cancelled,
     /// Neither running nor on disk.
@@ -1019,7 +1050,10 @@ mod tests {
         let t = transforms(&m, &s, 320, 192);
         for (i, a) in t.iter().enumerate() {
             let (x, y) = a.apply(100.0, 50.0);
-            assert!((x - (100.0 + 3.0 * i as f64)).abs() < 1e-9 && (y - (50.0 - i as f64)).abs() < 1e-9, "{i}: {x} {y}");
+            assert!(
+                (x - (100.0 + 3.0 * i as f64)).abs() < 1e-9 && (y - (50.0 - i as f64)).abs() < 1e-9,
+                "{i}: {x} {y}"
+            );
         }
     }
 

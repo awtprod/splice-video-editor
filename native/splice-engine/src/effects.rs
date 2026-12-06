@@ -157,11 +157,9 @@ pub fn effects_at(clip: &Clip, local: f64) -> Option<EffectsPlan> {
             invert: k.invert == Some(true),
         }
     });
-    let stabilize = effects
-        .stabilize
-        .as_ref()
-        .filter(|s| s.enabled != Some(false))
-        .and_then(|s| Some(StabilizePlan { analysis: s.analysis.clone()?, settings: crate::stabilize::Settings::of(s) }));
+    let stabilize = effects.stabilize.as_ref().filter(|s| s.enabled != Some(false)).and_then(|s| {
+        Some(StabilizePlan { analysis: s.analysis.clone()?, settings: crate::stabilize::Settings::of(s) })
+    });
     let plan = EffectsPlan { masks: masks_at(clip, local), key, stabilize };
     (!plan.is_empty()).then_some(plan)
 }
@@ -196,13 +194,7 @@ pub fn key_matrix(matrix: splice_media::Matrix, media_matrix: Option<&str>) -> &
     match matrix {
         Matrix::Bt709 => "bt709",
         Matrix::Bt2020Ncl | Matrix::Bt2020Cl => "bt2020",
-        Matrix::Rgb => {
-            if media_matrix.is_some_and(|m| m.eq_ignore_ascii_case("bt709")) {
-                "bt709"
-            } else {
-                "bt601"
-            }
-        }
+        Matrix::Rgb if media_matrix.is_some_and(|m| m.eq_ignore_ascii_case("bt709")) => "bt709",
         _ => "bt601",
     }
 }

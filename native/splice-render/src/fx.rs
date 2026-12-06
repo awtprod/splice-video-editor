@@ -71,8 +71,7 @@ impl Mask {
                 ((qx / hx).hypot(qy / hy) - 1.0) * hx.min(hy)
             }
             MaskShape::Polygon(points) => {
-                let corners: Vec<(f64, f64)> =
-                    points.iter().map(|p| (p[0] * self.w * aspect, p[1] * self.h)).collect();
+                let corners: Vec<(f64, f64)> = points.iter().map(|p| (p[0] * self.w * aspect, p[1] * self.h)).collect();
                 let mut d = 1e9_f64;
                 let mut inside = false;
                 for i in 0..corners.len() {
@@ -122,8 +121,9 @@ pub fn masks_alpha(masks: &[Mask], u: f64, v: f64, aspect: f64) -> f64 {
     1.0 - masks.iter().fold(1.0, |keep, m| keep * (1.0 - m.coverage(u, v, aspect)))
 }
 
-/// The crop's alpha at `u, v` (`effects_engine.crop_alpha`), edges as fractions of the picture.
-pub fn crop_alpha(left: f64, right: f64, top: f64, bottom: f64, feather: f64, u: f64, v: f64, aspect: f64) -> f64 {
+/// The crop's alpha at `u, v` (`effects_engine.crop_alpha`): edges (left, right, top, bottom) as
+/// fractions of the picture, feather as a fraction of its height.
+pub fn crop_alpha([left, right, top, bottom]: [f64; 4], feather: f64, u: f64, v: f64, aspect: f64) -> f64 {
     let d = ((u - left) * aspect).min((1.0 - right - u) * aspect).min(v - top).min(1.0 - bottom - v);
     if feather > 0.0 {
         (d / feather).clamp(0.0, 1.0)

@@ -1,6 +1,7 @@
 # splice-engine
 
-Phases 2 and 3a of the native rewrite ("Picture", "Colour", `docs/native/architecture.md`): one render graph for
+Phases 2, 3a, 3b and 3c of the native rewrite ("Picture", "Colour", nests and multicam, effects;
+`docs/native/architecture.md`): one render graph for
 the monitor and the export. The engine evaluates a `splice-model` sequence at a time and draws it
 through `splice-render`'s compositor on the caller's `wgpu` device, decoding through
 `splice-media`'s decoder pool and decode-ahead workers. The export renders the same frames at
@@ -56,6 +57,9 @@ let report = splice_engine::export(&mut engine, &gpu, &project, Path::new("out.m
 | `EngineOptions` | `media_root` (the reference's `/media/...` URLs), `resolver` (any media → file mapping), `blend` (`Signal`, default, or `Linear`), decoder pool, RAM cache and GPU frame cache sizes. |
 | `Engine::scopes(gpu, texture, encoding, settings)` | Waveform, RGB parade, vectorscope and R/G/B/luma histograms counted on the GPU from a composite's **signal** (what the export writes, 16-bit float, not the display): a monitor target (`Encoding::Linear`) or `render_frame`'s result. `ScopeSettings` (columns 480, levels 256, 128 vector cells, at most 960 × 540 samples, as the reference's `scopes.js`) → `ScopeData` (counts, plus samples above 1 and below 0 per channel). For splice-app to draw. |
 | `ExportOptions::color_space` | `ColorSpace::Source` (default: a single HDR source's PQ or HLG when the format carries HDR, else Rec. 709), `Rec709`, `Pq` (SDR conformed with 203 cd/m² as reference white), `Hlg` (HLG sources only). `splice export --color-space`. |
+| `Engine::set_matte_view(Some(clip))` | The monitor shows that clip's alpha (crop, masks, key, opacity) as opaque grey (`effects-ui.js`'s "View alpha matte"); exports never draw it. |
+| `Engine::stabilizer()`, `stabilize::Stabilizer` | Stabilisation analyses on the engine's store: `start(path, in, out)` returns the analysis id (what `effects.stabilize.analysis` holds), `status(id)` (`Running { progress }`, `Done { frames, source, offset, shake }`, `Failed`, `Cancelled`, `Unknown`), `cancel(id)` (waits until the job has stopped and left nothing behind), `wait(id)`. `stabilize::analyze` runs one in the caller's thread with a progress callback that can stop it. `splice stabilize <media> --in S --out S` on the command line. |
+| `EngineOptions::stabilize_store` | Where analyses are kept (default `<media_root>/.effects/stabilize`, the reference's store). |
 | `Engine::set_program(Some(Program))`, `colour::*` | The HDR program an export renders (BT.2020 PQ or HLG; the export sets it for its frames). `colour::plan`, `build_chain`, `ChainCache`: a clip's grade as the compositor's tables (see "Colour"). |
 
 ## What it draws
@@ -180,6 +184,48 @@ monitor and the export (`splice-render` `colour`).
   keyframes on HDR sources, SDR grades, adjustment clips: "Export this timeline as Rec. 709").
   The monitor stays Rec. 709.
 
+### Effects (phase 3c)
+
+Rules are the reference's (`effects_engine.py` `effects_for`, `picture_alpha`, `fit_effects`,
+`adjustment_alpha`, `key_params`, `mask_coverage`; `effects.js` for the monitor); the differences
+are in the architecture document ("Phase 3c effects divergences"). They run in each layer's own
+draw on the GPU in f32 (`splice-render` `fx`), the same for the monitor and the export, inside
+nested sequences and multicam angles too. What the reference has is all there is: crop, masks,
+chroma key, blend modes, stabilisation and speed ramps (no blur, glow or other filters exist in
+the reference or come from Premiere: `premiere_effects.py` maps only Lumetri, motion, opacity,
+volume and text).
+
+- **What draws**: nothing of a clip whose effects are bypassed; a mask, the key or stabilisation
+  only when switched on; stabilisation only with an analysis.
+- **Masks** (rectangle, ellipse, polygon of 3–16 straight-edged corners; at most 8): a signed
+  distance in units of the picture's height from the mask's outline (centre, size, rotation in
+  the picture's own coordinates, so a mask moves with the clip's transform), widened by the
+  expansion, softened over the feather (half inside, half outside the edge), inverted, scaled by
+  its opacity; several masks add up as `1 − Π(1 − coverage)`; the result multiplies the alpha
+  after the crop. `mask.N.x/y/width/height/rotation/feather/expansion/opacity` keyframes, N
+  counting switched-off masks as the reference's `_maskIndex` does.
+- **Chroma key** (colour, similarity, smoothness, spill suppression, choke, matte feather, invert):
+  on the sampled Cb/Cr (8-bit video-range codes / 255), the key colour converted with the source's
+  own matrix (an R'G'B' source: BT.601 unless its media says BT.709, as the reference converts
+  pictures before keying it; a nested sequence: BT.709, its intermediate's); the despilled chroma
+  replaces the source's before the grade, the matte multiplies the alpha. Not keyframable (nor in
+  the reference).
+- **Adjustment clips**: their crop and masks, in frame coordinates, are a window on the grade
+  (mixed in by opacity × window), as the reference's masked adjustment clips are.
+- **Stabilisation** (`stabilize.rs`): Splice's own motion analysis (libvidstab, the reference's,
+  is GPL), kept on disk per analysis, and a per-frame transform each source frame is drawn
+  through (smoothing, largest shift, zoom, automatic zoom 0/1/2, tripod); black outside the
+  corrected frame. No intermediate file: every stabilised frame is the source frame the plain clip
+  shows. The export refuses a missing analysis ("This clip's stabilization analysis is missing:
+  analyze the clip again") and a clip trimmed past the analysed range (the reference's messages);
+  the monitor draws such a clip as shot with a warning. A reference project's analysis (the
+  reference's `analysis.json`) is analysed again natively from the range it names, the first time
+  it is drawn (the export waits; the monitor starts it in the background).
+- **Nest cache** and **HDR programme**: a layer's effects plan (every mask value at the frame, the
+  key, the stabilisation's analysis and settings) is part of the frame plan the nest cache hashes,
+  and whether each analysis was ready; the programme choice counts the sources a clip draws, which
+  masks, keys and stabilisation do not change (a stabilised clip reads its own file).
+
 ## Not rendered yet
 
 Passed through untouched in the project, drawn without, and reported as
@@ -187,7 +233,7 @@ Passed through untouched in the project, drawn without, and reported as
 
 | Feature | Phase |
 |---|---|
-| Masks (also on adjustment layers), chroma key, stabilization, other effects, mask keyframes | 3 (effects) |
+| Effects a newer build wrote (unknown `effects` fields), keyframes of unknown properties | – |
 | Other Premiere generators (bars, mattes) | 3 |
 | A subclip whose parent is a multicam clip (the editor never makes one) | 3 |
 | Camera RAW decoding and settings, Premiere time remapping | 3 |

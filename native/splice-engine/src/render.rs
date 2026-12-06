@@ -66,6 +66,10 @@ pub const MAX_TARGET_SIZES: usize = 2;
 /// nest of another size does not push the monitor's or the export's out).
 pub const MAX_NEST_SIZES: usize = 4;
 
+/// A stabilisation ready to draw: the first analysed frame, one transform per analysed frame, and
+/// the source range analysed.
+type StabEntry = (u64, Vec<splice_render::Affine>, [f64; 2]);
+
 /// Source frames a frame showed: (clip id, file, frame number).
 type Sources = Vec<(String, String, u64)>;
 
@@ -251,7 +255,7 @@ pub struct Engine {
     stabilizer: Option<Arc<crate::stabilize::Stabilizer>>,
     /// Per-frame stabilising transforms by (analysis, settings, picture size): the first analysed
     /// frame, one transform per analysed frame, and the source range analysed.
-    stab: HashMap<(String, String, u32, u32), Arc<(u64, Vec<splice_render::Affine>, [f64; 2])>>,
+    stab: HashMap<(String, String, u32, u32), Arc<StabEntry>>,
     /// Analyses loaded (for the nest cache key: a nest drawn before its analysis was ready is
     /// drawn again once it is).
     stab_ready: HashSet<String>,
@@ -762,8 +766,11 @@ impl Engine {
                 && adj.opacity > 0.0
             {
                 // Its crop and masks are a window in frame coordinates (a power window).
-                let masks: Vec<_> =
-                    adj.fx.as_ref().map(|f| f.masks.iter().map(crate::effects::render_mask).collect()).unwrap_or_default();
+                let masks: Vec<_> = adj
+                    .fx
+                    .as_ref()
+                    .map(|f| f.masks.iter().map(crate::effects::render_mask).collect())
+                    .unwrap_or_default();
                 let window = (adj.crop.is_some() || !masks.is_empty()).then(|| splice_render::AdjustWindow {
                     crop: adj.crop.map(|c| [c.left, c.right, c.top, c.bottom, c.feather]),
                     masks,
@@ -935,7 +942,11 @@ impl Engine {
                         stabilizer.start_reference(&s.analysis).map_err(EngineError::Plan)?;
                     }
                     if !export {
-                        warn(self, report, "stabilization is being analyzed; the clip is shown as shot until it is ready".into());
+                        warn(
+                            self,
+                            report,
+                            "stabilization is being analyzed; the clip is shown as shot until it is ready".into(),
+                        );
                         return Ok(None);
                     }
                     log::info!("analysing stabilization {} for the export", s.analysis);

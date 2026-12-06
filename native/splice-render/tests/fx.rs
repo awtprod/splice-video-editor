@@ -66,7 +66,18 @@ fn ctx() -> Option<Ctx> {
 }
 
 fn mask(shape: MaskShape) -> Mask {
-    Mask { shape, x: 0.5, y: 0.5, w: 0.5, h: 0.5, angle: 0.0, feather: 0.0, expansion: 0.0, opacity: 1.0, invert: false }
+    Mask {
+        shape,
+        x: 0.5,
+        y: 0.5,
+        w: 0.5,
+        h: 0.5,
+        angle: 0.0,
+        feather: 0.0,
+        expansion: 0.0,
+        opacity: 1.0,
+        invert: false,
+    }
 }
 
 /// Every pixel's alpha against `masks_alpha` at its centre: feathered edges to f16 precision,
@@ -101,7 +112,10 @@ fn masks_match_the_cpu_formulas() {
         ],
     ];
     for (n, masks) in cases.into_iter().enumerate() {
-        let layer = Layer { fx: Some(LayerFx { masks: masks.clone(), ..Default::default() }), ..Layer::new(&g, Affine::IDENTITY) };
+        let layer = Layer {
+            fx: Some(LayerFx { masks: masks.clone(), ..Default::default() }),
+            ..Layer::new(&g, Affine::IDENTITY)
+        };
         let out = c.compose(w, h, &[layer]);
         let mut hard_misses = 0;
         for y in 0..h {
@@ -137,7 +151,8 @@ fn chroma_key_matches_the_cpu_formulas() {
     });
     let g = c.up.upload(&c.gpu, &frame).unwrap();
     let key = Key::new([0x20, 0xc0, 0x40], splice_render::fx::key_matrix("bt709"), 10.0, 40.0, 80.0, 20.0, 30.0, false);
-    let layer = Layer { fx: Some(LayerFx { key: Some(key), ..Default::default() }), ..Layer::new(&g, Affine::IDENTITY) };
+    let layer =
+        Layer { fx: Some(LayerFx { key: Some(key), ..Default::default() }), ..Layer::new(&g, Affine::IDENTITY) };
     let out = c.compose(w, h, &[layer]);
     for y in 0..h {
         for x in 0..w {
@@ -153,7 +168,11 @@ fn chroma_key_matches_the_cpu_formulas() {
             assert!((px[3] as f64 - a).abs() < 2e-3, "({x}, {y}) alpha {} vs {a}", px[3]);
             for k in 0..3 {
                 let want = lin[k] * a;
-                assert!((px[k] as f64 - want).abs() < 3e-3 + 3e-3 * want.abs(), "({x}, {y}) channel {k}: {} vs {want}", px[k]);
+                assert!(
+                    (px[k] as f64 - want).abs() < 3e-3 + 3e-3 * want.abs(),
+                    "({x}, {y}) channel {k}: {} vs {want}",
+                    px[k]
+                );
             }
         }
     }
@@ -170,7 +189,8 @@ fn chroma_key_matches_the_cpu_formulas() {
         rgb_color,
     );
     let g = c.up.upload(&c.gpu, &f).unwrap();
-    let layer = Layer { fx: Some(LayerFx { key: Some(key), ..Default::default() }), ..Layer::new(&g, Affine::IDENTITY) };
+    let layer =
+        Layer { fx: Some(LayerFx { key: Some(key), ..Default::default() }), ..Layer::new(&g, Affine::IDENTITY) };
     let out = c.compose(4, 1, &[layer]);
     let (kr, kb) = (key.kr, key.kb);
     for (x, col) in colours.iter().enumerate() {
@@ -185,7 +205,11 @@ fn chroma_key_matches_the_cpu_formulas() {
         assert!((px[3] as f64 - a).abs() < 2e-3, "RGB {col:?} alpha {} vs {a}", px[3]);
         for k in 0..3 {
             let want = lin[k] * a;
-            assert!((px[k] as f64 - want).abs() < 3e-3 + 3e-3 * want.abs(), "RGB {col:?} channel {k}: {} vs {want}", px[k]);
+            assert!(
+                (px[k] as f64 - want).abs() < 3e-3 + 3e-3 * want.abs(),
+                "RGB {col:?} channel {k}: {} vs {want}",
+                px[k]
+            );
         }
     }
 }
@@ -213,7 +237,10 @@ fn a_stabilised_picture_reads_through_its_transform() {
             }
             let lin = linear(((100 + sx * 20) as f64 - 64.0) / 876.0, ((300 + sy * 20) as f64 - 512.0) / 896.0, 0.0);
             for k in 0..3 {
-                assert!((px[k] as f64 - lin[k]).abs() < 3e-3 + 3e-3 * lin[k].abs(), "({x}, {y}) channel {k}: {px:?} vs {lin:?}");
+                assert!(
+                    (px[k] as f64 - lin[k]).abs() < 3e-3 + 3e-3 * lin[k].abs(),
+                    "({x}, {y}) channel {k}: {px:?} vs {lin:?}"
+                );
             }
         }
     }
