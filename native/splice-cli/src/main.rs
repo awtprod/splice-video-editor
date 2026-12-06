@@ -102,9 +102,24 @@ fn read(path: &str) -> Result<String, Fail> {
 }
 
 /// Opens a native or reference project, validated.
-fn open(path: &str) -> Result<splice_model::migrate::Imported, Fail> {
+/// Opens a native or reference project; a reference project keeps its look (the reference's
+/// reading of untagged and 240M/FCC sources, `splice_engine::reference`).
+fn open(path: &str, args: &Args) -> Result<splice_model::migrate::Imported, Fail> {
+    Ok(open_reporting(path, args)?.imported)
+}
+
+fn open_reporting(path: &str, args: &Args) -> Result<splice_engine::reference::Opened, Fail> {
     let text = read(path)?;
-    splice_model::migrate::open_any(&text).map_err(|e| Fail(1, format!("invalid: {} [{}]", e.message, e.code.as_str())))
+    let root = media_root(args);
+    let resolve = |m: &splice_model::schema::Media| splice_engine::resolve_media(m, root.as_deref());
+    let opened = splice_engine::reference::open_project(&text, &resolve)
+        .map_err(|e| Fail(1, format!("invalid: {} [{}]", e.message, e.code.as_str())))?;
+    for (id, why) in &opened.colour.unprobed {
+        eprintln!(
+            "note: media {id} could not be probed for its colour tags ({why}); it is read with the engine's default"
+        );
+    }
+    Ok(opened)
 }
 
 fn media_root(args: &Args) -> Option<PathBuf> {
@@ -176,7 +191,7 @@ fn print_json(value: &impl serde::Serialize) {
 
 fn validate(args: &Args) -> Result<ExitCode, Fail> {
     let [_, path] = args.positional.as_slice() else { return Err(usage("validate <project>")) };
-    let imported = open(path)?;
+    let imported = open(path, args)?;
     let p = &imported.project;
     for off in &imported.report.off_grid {
         println!("off-grid: {} was {} s, now {} s", off.path, off.seconds, off.snapped);
@@ -306,7 +321,7 @@ fn signal_rgba(
 
 fn render_frame(args: &Args) -> Result<ExitCode, Fail> {
     let [_, path, out] = args.positional.as_slice() else { return Err(usage("render-frame <project> <out>")) };
-    let imported = open(path)?;
+    let imported = open(path, args)?;
     let seq = splice_engine::plan::sequence(&imported.project, &sequence_of(args))?;
     let at = parse_time(args.get("at").ok_or_else(|| usage("render-frame needs --at"))?, seq)?;
     let frame = seq.frame_rate.frame_floor(at);
@@ -355,14 +370,14 @@ fn render_frame(args: &Args) -> Result<ExitCode, Fail> {
         for n in &report.notices {
             eprintln!("notice: {n}");
         }
-        println!("wrote {} (frame {frame}, {} layers)", out.display(), report.sources.len());
+        println!("wrote {} (frame {frame}, {} layers)", out.display(), report.layers);
     }
     Ok(ExitCode::SUCCESS)
 }
 
 fn export(args: &Args) -> Result<ExitCode, Fail> {
     let [_, path, out] = args.positional.as_slice() else { return Err(usage("export <project> <out>")) };
-    let imported = open(path)?;
+    let imported = open(path, args)?;
     let project = &imported.project;
     let sequence = sequence_of(args);
     // The reference export's limits: frame size and length with its messages, then the
@@ -436,7 +451,16 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
 
 fn convert(args: &Args) -> Result<ExitCode, Fail> {
     let [_, input, output] = args.positional.as_slice() else { return Err(usage("convert <in> <out>")) };
-    let imported = open(input)?;
+    let opened = open_reporting(input, args)?;
+    for id in &opened.colour.untagged_bt601 {
+        println!(
+            "colour: media {id} has no matrix tag and no colorMatrix: colorMatrix bt601, as the reference reads it"
+        );
+    }
+    for id in &opened.colour.forced_bt601 {
+        println!("colour: media {id} is tagged SMPTE 240M or FCC: read as BT.601, as the reference does");
+    }
+    let imported = opened.imported;
     for note in &imported.report.notes {
         println!("note: {note}");
     }
@@ -450,7 +474,7 @@ fn convert(args: &Args) -> Result<ExitCode, Fail> {
 
 fn plan(args: &Args) -> Result<ExitCode, Fail> {
     let [_, path] = args.positional.as_slice() else { return Err(usage("plan <project> --at <time>")) };
-    let imported = open(path)?;
+    let imported = open(path, args)?;
     let seq = splice_engine::plan::sequence(&imported.project, &sequence_of(args))?;
     let at = parse_time(args.get("at").ok_or_else(|| usage("plan needs --at"))?, seq)?;
     let plan = splice_engine::plan_frame(seq, seq.frame_rate.frame_floor(at), Strictness::Monitor)?;
@@ -461,7 +485,7 @@ fn plan(args: &Args) -> Result<ExitCode, Fail> {
 /// Renders frames as the monitor does and reports the time per frame (GPU work waited for).
 fn bench(args: &Args) -> Result<ExitCode, Fail> {
     let [_, path] = args.positional.as_slice() else { return Err(usage("bench <project>")) };
-    let imported = open(path)?;
+    let imported = open(path, args)?;
     let seq = splice_engine::plan::sequence(&imported.project, &sequence_of(args))?;
     let from = match args.get("at") {
         Some(t) => seq.frame_rate.frame_floor(parse_time(t, seq)?),

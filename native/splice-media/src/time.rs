@@ -64,8 +64,28 @@ fn gcd(mut a: u128, mut b: u128) -> u128 {
 /// `AV_ROUND_NEAR_INF`). `d` must be positive.
 fn div_round(n: i128, d: i128) -> i128 {
     debug_assert!(d > 0);
-    let half = d / 2;
-    if n >= 0 { (n + half) / d } else { -((-n + half) / d) }
+    // Quotient and remainder first: adding half the divisor could overflow.
+    let (q, r) = (n / d, n % d);
+    if r.unsigned_abs() >= d.unsigned_abs() - r.unsigned_abs() { if n >= 0 { q + 1 } else { q - 1 } } else { q }
+}
+
+/// `num × TICKS_PER_SECOND / den` in ticks, rounded to nearest (halves away from zero),
+/// exactly (256-bit product), clamped to `i64`'s range without changing sign. `den != 0`.
+fn ticks_wide(num: i128, den: i128) -> i64 {
+    if num == 0 || den == 0 {
+        return 0;
+    }
+    let negative = (num < 0) != (den < 0);
+    let (hi, lo) = mul_wide(num.unsigned_abs(), TICKS_PER_SECOND as u128);
+    let d = den.unsigned_abs();
+    let ((qh, ql), r) = div_wide(hi, lo, d);
+    let mut q = if qh != 0 { u128::MAX } else { ql };
+    if r >= d - r && q != u128::MAX {
+        q += 1;
+    }
+    let limit = if negative { i64::MIN.unsigned_abs() as u128 } else { i64::MAX as u128 };
+    let q = q.min(limit);
+    if negative { (q as i128).wrapping_neg() as i64 } else { q as i64 }
 }
 
 fn clamp_i64(v: i128) -> i64 {
@@ -105,18 +125,20 @@ impl Rational {
         WARNED.call_once(|| {
             log::warn!("a time value overflowed 64 bits; rounded to the nearest tick (1/{TICKS_PER_SECOND} s)")
         });
-        let (num, den) = if den < 0 { (-num, -den) } else { (num, den) };
-        let ticks = div_round(num.saturating_mul(TICKS_PER_SECOND as i128), den.max(1));
-        Self::checked_reduce(clamp_i64(ticks) as i128, TICKS_PER_SECOND as i128).unwrap_or(Rational::ZERO)
+        let ticks = ticks_wide(num, den);
+        Self::checked_reduce(ticks as i128, TICKS_PER_SECOND as i128).unwrap_or(Rational::ZERO)
     }
 
     /// `self ± o` when it does not fit exactly: each term to the nearest tick, then summed
     /// (saturating at `Time`'s range), with the module's one-time warning.
     fn rounded_sum(self, o: Rational, subtract: bool) -> Rational {
-        let ticks = |r: Rational| div_round(r.num as i128 * TICKS_PER_SECOND as i128, r.den.max(1) as i128);
+        // Each term in ticks, unclamped (|num| × TICKS_PER_SECOND fits i128), summed, then
+        // clamped once: within a tick of the exact sum, saturating on the right side.
+        let ticks = |r: Rational| div_round(r.num as i128 * TICKS_PER_SECOND as i128, r.den as i128);
         let (a, b) = (ticks(self), ticks(o));
-        let sum = if subtract { a.saturating_sub(b) } else { a.saturating_add(b) };
-        Self::reduce(sum, TICKS_PER_SECOND as i128)
+        let sum = if subtract { a - b } else { a + b };
+        Self::checked_reduce(sum.clamp(i64::MIN as i128, i64::MAX as i128), TICKS_PER_SECOND as i128)
+            .unwrap_or(Rational::ZERO)
     }
 
     /// The unreduced `self ± o` in `i128` (`None` only past `i128`, which reduction may bring
@@ -428,6 +450,29 @@ impl Timestamp {
                 if d > 0 { i64::try_from(div_round(tn, d)).ok().and_then(Time::checked_from_ticks) } else { None };
             return Err(inexact(nearest));
         }
+        // Across time bases: the exact interval (pa·na·db − pb·nb·da) / (da·db) when it fits
+        // 128 bits, so two equal instants an off-tick base apart are still an exact zero.
+        let (ta, tb) = (self.time_base, origin.time_base);
+        let exact = (|| {
+            let a = (self.pts as i128).checked_mul(ta.num as i128)?.checked_mul(tb.den as i128)?;
+            let b = (origin.pts as i128).checked_mul(tb.num as i128)?.checked_mul(ta.den as i128)?;
+            let n = a.checked_sub(b)?;
+            let d = (ta.den as i128).checked_mul(tb.den as i128)?;
+            let tn = n.checked_mul(TICKS_PER_SECOND as i128)?;
+            Some((tn, d))
+        })();
+        if let Some((tn, d)) = exact
+            && d > 0
+        {
+            if tn % d == 0 {
+                return i64::try_from(tn / d)
+                    .ok()
+                    .and_then(Time::checked_from_ticks)
+                    .ok_or(InexactTime { exact: self.since(origin), nearest: None });
+            }
+            let nearest = i64::try_from(div_round(tn, d)).ok().and_then(Time::checked_from_ticks);
+            return Err(InexactTime { exact: self.since(origin), nearest });
+        }
         match (self.to_time(), origin.to_time()) {
             (Ok(a), Ok(b)) => a.checked_sub(b).ok_or(InexactTime { exact: self.since(origin), nearest: None }),
             (a, b) => {
@@ -540,6 +585,210 @@ mod tests {
         assert_eq!(rescale(7, r(1, 2), r(1, 1)), 4);
     }
 
+    /// An independent arbitrary-precision oracle (base 2^32 limbs, schoolbook multiply,
+    /// shift-subtract division) for the operator tests.
+    #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    struct Big(Vec<u32>); // little-endian magnitude, no trailing zeros
+
+    impl Big {
+        fn from(mut v: u128) -> Big {
+            let mut d = Vec::new();
+            while v > 0 {
+                d.push(v as u32);
+                v >>= 32;
+            }
+            Big(d)
+        }
+        fn is_zero(&self) -> bool {
+            self.0.is_empty()
+        }
+        fn trim(mut self) -> Big {
+            while self.0.last() == Some(&0) {
+                self.0.pop();
+            }
+            self
+        }
+        fn mul(&self, o: &Big) -> Big {
+            let mut r = vec![0u64; self.0.len() + o.0.len() + 1];
+            for (i, &a) in self.0.iter().enumerate() {
+                let mut carry = 0u64;
+                for (j, &b) in o.0.iter().enumerate() {
+                    let t = r[i + j] + a as u64 * b as u64 + carry;
+                    r[i + j] = t & 0xffff_ffff;
+                    carry = t >> 32;
+                }
+                let mut k = i + o.0.len();
+                while carry > 0 {
+                    let t = r[k] + carry;
+                    r[k] = t & 0xffff_ffff;
+                    carry = t >> 32;
+                    k += 1;
+                }
+            }
+            Big(r.into_iter().map(|v| v as u32).collect()).trim()
+        }
+        fn cmp_mag(&self, o: &Big) -> std::cmp::Ordering {
+            self.0.len().cmp(&o.0.len()).then_with(|| self.0.iter().rev().cmp(o.0.iter().rev()))
+        }
+        fn sub(&self, o: &Big) -> Big {
+            let mut r = self.0.clone();
+            let mut borrow = 0i64;
+            for (i, x) in r.iter_mut().enumerate() {
+                let t = *x as i64 - o.0.get(i).copied().unwrap_or(0) as i64 - borrow;
+                borrow = (t < 0) as i64;
+                *x = t.rem_euclid(1 << 32) as u32;
+            }
+            Big(r).trim()
+        }
+        fn shl1(&self, bit: u32) -> Big {
+            let mut r = Vec::with_capacity(self.0.len() + 1);
+            let mut carry = bit;
+            for &x in &self.0 {
+                r.push((x << 1) | carry);
+                carry = x >> 31;
+            }
+            r.push(carry);
+            Big(r).trim()
+        }
+        fn bits(&self) -> usize {
+            self.0.len() * 32
+        }
+        fn bit(&self, i: usize) -> u32 {
+            (self.0.get(i / 32).copied().unwrap_or(0) >> (i % 32)) & 1
+        }
+        /// (quotient, remainder) by shift-subtract.
+        fn divmod(&self, d: &Big) -> (Big, Big) {
+            let mut q = vec![0u32; self.0.len().max(1)];
+            let mut r = Big(vec![]);
+            for i in (0..self.bits()).rev() {
+                r = r.shl1(self.bit(i));
+                if r.cmp_mag(d) != std::cmp::Ordering::Less {
+                    r = r.sub(d);
+                    q[i / 32] |= 1 << (i % 32);
+                }
+            }
+            (Big(q).trim(), r)
+        }
+        fn to_u128(&self) -> Option<u128> {
+            (self.0.len() <= 4).then(|| self.0.iter().rev().fold(0u128, |a, &x| (a << 32) | x as u128))
+        }
+    }
+
+    /// The operator's promised result for the exact value n/d (signs separate): the reduced
+    /// fraction when it fits i64, else the nearest tick (halves away from zero), saturated.
+    fn oracle(negative: bool, n: &Big, d: &Big) -> Rational {
+        if n.is_zero() {
+            return Rational::ZERO;
+        }
+        // Reduce by Euclid on the oracle's own numbers.
+        let (mut a, mut b) = (n.clone(), d.clone());
+        while !b.is_zero() {
+            let r = a.divmod(&b).1;
+            a = b;
+            b = r;
+        }
+        let (rn, rd) = (n.divmod(&a).0, d.divmod(&a).0);
+        if let (Some(x), Some(y)) = (rn.to_u128(), rd.to_u128()) {
+            let limit = if negative { i64::MIN.unsigned_abs() as u128 } else { i64::MAX as u128 };
+            if x <= limit && y <= i64::MAX as u128 {
+                let x = if negative { (x as i128).wrapping_neg() as i64 } else { x as i64 };
+                return Rational { num: x, den: y as i64 };
+            }
+        }
+        let scaled = n.mul(&Big::from(TICKS_PER_SECOND as u128));
+        let (q, r) = scaled.divmod(d);
+        let up = r.shl1(0).cmp_mag(d) != std::cmp::Ordering::Less;
+        let q = q.to_u128().unwrap_or(u128::MAX).saturating_add(up as u128);
+        let limit = if negative { i64::MIN.unsigned_abs() as u128 } else { i64::MAX as u128 };
+        let q = q.min(limit);
+        let ticks = if negative { (q as i128).wrapping_neg() } else { q as i128 };
+        Rational::checked_reduce(ticks, TICKS_PER_SECOND as i128).unwrap()
+    }
+
+    #[test]
+    fn operators_match_a_big_integer_oracle_and_never_flip_sign() {
+        let m = i64::MAX;
+        let x = Rational::new(m, m - 1).unwrap();
+        // The review's case: x × x is just over one second.
+        assert_eq!(x * x, Rational::ONE);
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let edges = [1, 2, 3, 1001, 30000, 90000, i64::MAX / 3, i64::MAX - 1, i64::MAX];
+        let pick = |next: &mut dyn FnMut() -> u64| -> i64 {
+            let v = match next() % 4 {
+                0 => edges[(next() % edges.len() as u64) as usize],
+                1 => (next() >> 1) as i64,
+                2 => (next() >> 33) as i64 + 1,
+                _ => (next() % 100_000) as i64 + 1,
+            };
+            v.max(1)
+        };
+        for _ in 0..4000 {
+            let (an, ad, bn, bd) = (pick(&mut next), pick(&mut next), pick(&mut next), pick(&mut next));
+            let sa = next() % 2 == 0;
+            let sb = next() % 2 == 0;
+            let a = Rational::new(if sa { -an } else { an }, ad).unwrap();
+            let b = Rational::new(if sb { -bn } else { bn }, bd).unwrap();
+            let mag = |r: Rational| Big::from(r.num.unsigned_abs() as u128);
+            let den = |r: Rational| Big::from(r.den as u128);
+            // a × b and a ÷ b
+            let neg = (a.num < 0) != (b.num < 0);
+            assert_eq!(a * b, oracle(neg, &mag(a).mul(&mag(b)), &den(a).mul(&den(b))), "{a} × {b}");
+            if let Some(q) = a.checked_div(b) {
+                assert_eq!(q, oracle(neg, &mag(a).mul(&den(b)), &den(a).mul(&mag(b))), "{a} ÷ {b}");
+            }
+            // a ± b: signs of the cross terms decide.
+            for subtract in [false, true] {
+                let l = mag(a).mul(&den(b));
+                let mut rn_neg = b.num < 0;
+                if subtract {
+                    rn_neg = !rn_neg;
+                }
+                let r = mag(b).mul(&den(a));
+                let (neg, n) = match ((a.num < 0), rn_neg) {
+                    (x, y) if x == y => (x, {
+                        // l + r
+                        let mut s = l.clone();
+                        let mut carry = 0u64;
+                        let len = s.0.len().max(r.0.len());
+                        s.0.resize(len, 0);
+                        for (i, limb) in s.0.iter_mut().enumerate() {
+                            let t = *limb as u64 + r.0.get(i).copied().unwrap_or(0) as u64 + carry;
+                            *limb = t as u32;
+                            carry = t >> 32;
+                        }
+                        if carry > 0 {
+                            s.0.push(carry as u32);
+                        }
+                        s
+                    }),
+                    (x, _) => {
+                        if l.cmp_mag(&r) != std::cmp::Ordering::Less {
+                            (x, l.sub(&r))
+                        } else {
+                            (!x, r.sub(&l))
+                        }
+                    }
+                };
+                let d = den(a).mul(&den(b));
+                let got = if subtract { a - b } else { a + b };
+                let exact = oracle(neg, &n, &d);
+                if exact.den == TICKS_PER_SECOND || got != exact {
+                    // Past 64 bits the operator sums the two rounded terms: within a tick of the
+                    // exact value, and never of the other sign.
+                    let t = |r: Rational| ticks_wide(r.num as i128, r.den as i128) as i128;
+                    assert!((t(got) - t(exact)).abs() <= 1, "{a} ± {b}: {got} vs {exact}");
+                    assert!(!(got.num > 0 && exact.num < 0) && !(got.num < 0 && exact.num > 0), "sign: {a} ± {b}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn since_time_decides_exactness_on_the_exact_difference() {
         // 1/11 s steps: neither instant is a whole tick, but 11 of them are a whole second.
@@ -551,6 +800,8 @@ mod tests {
         let far = Timestamp::new(i64::MAX, r(1, 90000));
         let near = Timestamp::new(i64::MAX - 90000, r(1, 90000));
         assert_eq!(far.since_time(near), Ok(Time::from_secs(1)));
+        // Across bases: one 1/11 s step and two 1/22 s steps are the same instant.
+        assert_eq!(Timestamp::new(1, r(1, 11)).since_time(Timestamp::new(2, r(1, 22))), Ok(Time::ZERO));
     }
 
     #[test]

@@ -1,6 +1,8 @@
 # The reference application's render tests the native engine passes (tests/renderer_under_test.py,
 # SPLICE_RENDERER=native). CI runs them with ci/conformance.py; the ones that cannot pass yet are
 # listed with their reasons in docs/native/architecture.md ("Phase 2 conformance").
+# "parity:" runs a test in parity mode; "unix:" skips it on Windows (test_render_scale imports
+# the Unix-only `resource` module).
 
 # Which source frame each timeline frame shows.
 test_render_exactness.FrameSampling.test_coarse_time_base_does_not_move_the_cut
@@ -36,7 +38,7 @@ test_render_enabled.TransitionsAgainstNothing.test_wipe_from_a_disabled_clip_wip
 test_render_enabled.TransitionsAgainstNothing.test_wipe_to_a_disabled_clip_uncovers_black_from_the_left
 
 # Sequence settings and the export's refusals.
-test_render_scale.FrameSizes.test_frame_size_errors_name_the_limit
+unix: test_render_scale.FrameSizes.test_frame_size_errors_name_the_limit
 
 # Delivery: dissolves at boundaries, ranges, stills, scaled and rotated layers, titles.
 test_delivery.MovieDelivery.test_dissolve_adjacent_to_segment_boundary_keeps_outgoing_picture
@@ -61,5 +63,5 @@ test_effects_regressions.AlphaDelivery.test_opacity_alone_keeps_the_source_colou
 
 # Ranges and timecode.
 test_delivery_hdr_timecode.Timecode.test_start_timecode_at_every_broadcast_rate
-test_render_scale.Limits.test_one_frame_range_from_a_large_long_timeline_reads_only_what_it_needs
+unix: test_render_scale.Limits.test_one_frame_range_from_a_large_long_timeline_reads_only_what_it_needs
 test_delivery_hdr_timecode.Timecode.test_timecode_track_can_be_left_out

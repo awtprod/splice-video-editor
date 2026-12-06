@@ -12,6 +12,7 @@ pub mod export;
 pub mod geometry;
 pub mod plan;
 mod playback;
+pub mod reference;
 mod render;
 pub mod title;
 

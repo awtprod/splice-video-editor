@@ -353,3 +353,31 @@ fn playback_waits_only_for_the_frame_on_screen() {
     assert_eq!(st.ready + st.missed, 1, "{st:?}: a look-ahead source was waited for");
     assert_eq!(st.restarts, 2, "{st:?}: both sources are being decoded ahead");
 }
+
+#[test]
+fn a_broken_one_frame_clip_that_ended_before_the_range_does_not_stop_the_export() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("review-corrupt-before");
+    let src = codes(&dir, "a.mkv", 64, 36, 120, 128, 128);
+    let broken = dir.join("broken.mov");
+    std::fs::write(&broken, b"not a movie").unwrap();
+    // 25 fps: a one-frame broken clip at 0, a good clip from 0.2 s, no transitions.
+    let p = project(json!({
+        "name": "early", "width": 64, "height": 36, "fps": 25,
+        "media": [{"id": "b", "name": "b", "src": s(&broken), "type": "video", "duration": 3},
+                  {"id": "a", "name": "a", "src": s(&src), "type": "video", "duration": 3}],
+        "clips": [{"id": "early", "mediaId": "b", "type": "video", "track": 1, "start": 0, "duration": 0.04, "in": 0},
+                  {"id": "good", "mediaId": "a", "type": "video", "track": 1, "start": 0.2, "duration": 1, "in": 0}]
+    }));
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let t = |s: f64| splice_media::Time::from_secs_f64(s).unwrap();
+    for (a, b, frames) in [(0.2, 0.4, 5), (0.52, 0.56, 1)] {
+        let mut o = ExportOptions::new(VideoCodec::parse("prores_proxy").unwrap());
+        o.range = Some((t(a), t(b)));
+        let r = splice_engine::export(&mut e, &gpu, &p, &dir.join("r.mov"), o).expect("a range after the broken clip");
+        assert_eq!(r.frames, frames, "{a}–{b}");
+    }
+    let mut o = ExportOptions::new(VideoCodec::parse("prores_proxy").unwrap());
+    o.range = Some((t(0.0), t(0.4)));
+    assert!(splice_engine::export(&mut e, &gpu, &p, &dir.join("r.mov"), o).is_err(), "a range that uses it");
+}

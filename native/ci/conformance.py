@@ -26,13 +26,19 @@ entries = sys.argv[1:] or [
 ]
 # "parity: <test id>" runs the test with SPLICE_PARITY=1: every native render is also rendered
 # by the reference and must match it (tests/renderer_under_test.py).
-plain = [e for e in entries if not e.startswith('parity:')]
+unix = [e.split(':', 1)[1].strip() for e in entries if e.startswith('unix:')]
+if sys.platform == 'win32' and unix:
+    print(f'NOTE: {len(unix)} tests skipped on Windows (their module needs Unix): ' + ', '.join(unix), flush=True)
+    unix = []
+plain = [e for e in entries if not e.startswith(('parity:', 'unix:'))] + unix
 parity = [e.split(':', 1)[1].strip() for e in entries if e.startswith('parity:')]
+# SPLICE_PARITY=1 from outside compares every test with the reference, not only the marked ones.
+everything = os.environ.get('SPLICE_PARITY') == '1'
 if os.environ.get('SPLICE_NATIVE_H264'):
     print(f"NOTE: H.264/HEVC requests are encoded as {os.environ['SPLICE_NATIVE_H264']} "
           '(no hardware encoder here); test names that say H.264 are checking ProRes output.', flush=True)
 ok = True
-for names, mode in ((plain, '0'), (parity, '1')):
+for names, mode in ((plain, '1' if everything else '0'), (parity, '1')):
     if not names:
         continue
     os.environ['SPLICE_PARITY'] = mode

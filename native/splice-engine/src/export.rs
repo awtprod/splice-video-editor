@@ -193,10 +193,9 @@ pub fn check_footage_with(
             }
             _ => Time::ZERO,
         };
-        let incoming_tail = clip.transition_duration.unwrap_or(plan::DEFAULT_TRANSITION);
-        if !overlaps(clip.start - before_time, clip.end())
-            && !overlaps(clip.start - before_time, clip.start + incoming_tail)
-        {
+        // The clip draws from its transition's lead to its end; a tail it plays past its end for
+        // the next clip's dissolve or wipe is checked with that clip (below), as the prior.
+        if !overlaps(clip.start - before_time, clip.end()) {
             continue;
         }
         let Some((actual, name, sub_in)) = length(clip)? else { continue };

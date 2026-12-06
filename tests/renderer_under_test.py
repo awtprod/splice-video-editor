@@ -175,7 +175,7 @@ def _decoded(path):
     raw = subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-i', str(path), '-fps_mode', 'passthrough',
                           '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'], capture_output=True, check=True).stdout
     size = width * height * 3
-    return [raw[i:i + size] for i in range(0, len(raw) - size + 1, size)]
+    return (width, height), [raw[i:i + size] for i in range(0, len(raw) - size + 1, size)]
 
 
 def _parity(project, output_path, options):
@@ -183,7 +183,9 @@ def _parity(project, output_path, options):
     with tempfile.TemporaryDirectory() as tmp:
         reference = Path(tmp) / ('reference' + Path(output_path).suffix)
         _REFERENCE(copy.deepcopy(project), reference, options=dict(options or {}))
-        ours, theirs = _decoded(output_path), _decoded(reference)
+        (our_size, ours), (their_size, theirs) = _decoded(output_path), _decoded(reference)
+    if our_size != their_size:
+        raise AssertionError(f'parity: native frames are {our_size}, reference frames {their_size}')
     if len(ours) != len(theirs):
         raise AssertionError(f'parity: {len(ours)} native frames, {len(theirs)} reference frames')
     for number, (a, b) in enumerate(zip(ours, theirs)):

@@ -488,10 +488,25 @@ struct Partial {
 }
 
 impl Partial {
-    fn new(dest: &Path) -> Partial {
+    /// Reserves a temporary file beside `dest` that no other export (in this process or any
+    /// other) is using: the name carries the process, a per-process counter and the clock, and
+    /// the file is created exclusively (`create_new`), so two exports to one destination never
+    /// share a file. Each guard removes only its own file.
+    fn new(dest: &Path) -> Result<Partial> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "export".into());
-        let temp = dest.with_file_name(format!(".{name}.{}.splice-partial", std::process::id()));
-        Partial { temp, dest: dest.to_path_buf(), published: false }
+        for _ in 0..64 {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nanos =
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+            let temp = dest.with_file_name(format!(".{name}.{}-{n}-{nanos:08x}.splice-partial", std::process::id()));
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
+                Ok(_) => return Ok(Partial { temp, dest: dest.to_path_buf(), published: false }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(Error::Io(temp, e.kind())),
+            }
+        }
+        Err(Error::Unsupported(format!("no free temporary name beside {}", dest.display())))
     }
 
     fn publish(&mut self) -> Result<()> {
@@ -688,7 +703,7 @@ impl Encoder {
         let planar_pixel =
             planar.pixel().ok_or_else(|| Error::Unsupported(format!("no pixel format for {planar:?}")))?;
         // Declared before `output`, so on an early return the file is closed before it is removed.
-        let partial = Partial::new(&path);
+        let partial = Partial::new(&path)?;
         let mut output = ff::format::output_as(&partial.temp, settings.container.muxer()).map_err(Error::Ffmpeg)?;
         let global_header = output.format().flags().contains(ff::format::Flags::GLOBAL_HEADER);
 

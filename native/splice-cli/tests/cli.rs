@@ -130,3 +130,75 @@ fn ctrl_c_cancels_an_export_and_leaves_the_destination_alone() {
     assert_eq!(std::fs::read(&out).unwrap(), b"an earlier delivery");
     assert!(!partial(), "the partial file was left behind");
 }
+
+/// The centre pixel of an export's first frame, decoded to 8-bit RGB by FFmpeg.
+fn centre_rgb(path: &Path, x: u32, y: u32) -> [i32; 3] {
+    let raw = tm::ffmpeg_output(&[
+        "-i",
+        &s(path),
+        "-frames:v",
+        "1",
+        "-vf",
+        &format!("format=rgb24,crop=1:1:{x}:{y}"),
+        "-f",
+        "rawvideo",
+        "-",
+    ]);
+    [raw[0] as i32, raw[1] as i32, raw[2] as i32]
+}
+
+#[test]
+fn reference_projects_read_untagged_footage_as_the_reference_does() {
+    let dir = tm::scratch("cli-reference-colour");
+    // Untagged limited-range 1280×720, Y'CbCr 110/90/180 (the review's fixture).
+    let src = dir.join("hd.mkv");
+    tm::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "nullsrc=s=1280x720:r=25",
+        "-frames:v",
+        "2",
+        "-vf",
+        "geq=lum=110:cb=90:cr=180",
+        "-c:v",
+        "ffv1",
+        &s(&src),
+    ]);
+    let reference = |opacity: f64| {
+        json!({
+            "name": "colour", "width": 64, "height": 36, "fps": 25,
+            "media": [{"id": "a", "name": "a", "src": s(&src), "type": "video", "duration": 0.08}],
+            "clips": [{"id": "c1", "mediaId": "a", "type": "video", "track": 1, "start": 0, "duration": 0.08, "in": 0,
+                       "opacity": opacity}]
+        })
+    };
+    // The reference's own exports of this project (decoded the same way): opaque 192/81/31,
+    // half opacity over black 94/39/16.
+    for (opacity, want) in [(100.0, [192, 81, 31]), (50.0, [94, 39, 16])] {
+        let p = write(&dir, "ref.json", &reference(opacity));
+        let out = dir.join("ref.mov");
+        let o = splice(&["export", &s(&p), &s(&out), "--codec", "prores_hq"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let got = centre_rgb(&out, 32, 18);
+        for k in 0..3 {
+            assert!((got[k] - want[k]).abs() <= 2, "opacity {opacity}: {got:?} vs the reference's {want:?}");
+        }
+    }
+    // Converting writes the reading into the native project.
+    let p = write(&dir, "ref.json", &reference(100.0));
+    let native = dir.join("native.json");
+    let o = splice(&["convert", &s(&p), &s(&native)]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&native).unwrap()).unwrap();
+    assert_eq!(v["media"][0]["colorMatrix"], "bt601", "{v}");
+    // A native project without the setting keeps the engine's default (BT.709 at 720 lines).
+    v["media"][0].as_object_mut().unwrap().remove("colorMatrix");
+    let fresh = write(&dir, "fresh.json", &v);
+    let out = dir.join("fresh.mov");
+    assert!(splice(&["export", &s(&fresh), &s(&out), "--codec", "prores_hq"]).status.success());
+    let got = centre_rgb(&out, 32, 18);
+    for (k, want) in [201, 88, 27].iter().enumerate() {
+        assert!((got[k] - want).abs() <= 2, "native default: {got:?}");
+    }
+}

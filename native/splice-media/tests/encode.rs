@@ -214,3 +214,50 @@ fn hardware_h264_and_hevc_where_a_device_opens() {
         assert_eq!(d.info().frame_count, 30, "{preset}");
     }
 }
+
+#[test]
+fn two_exports_to_one_destination_never_share_a_file() {
+    let dir = tm::scratch("encode-same-destination");
+    let dest = dir.join("same.mkv");
+    let codec = VideoCodec::parse("ffv1").unwrap();
+    // Two encoders open at once, in one process, writing different pictures to one destination.
+    let mut a =
+        Encoder::create(&dest, EncodeSettings::new(codec, Container::Mkv, W, H, FrameRate::FPS_29_97), None).unwrap();
+    let mut b =
+        Encoder::create(&dest, EncodeSettings::new(codec, Container::Mkv, W, H, FrameRate::FPS_29_97), None).unwrap();
+    for n in 0..10 {
+        for (e, shift) in [(&mut a, 0u64), (&mut b, 100)] {
+            let mut f = e.frame().unwrap();
+            fill(&mut f, n + shift);
+            e.write(f).unwrap();
+        }
+    }
+    let partials = || {
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains("splice-partial"))
+            .count()
+    };
+    assert_eq!(partials(), 2, "each export has its own temporary file");
+    // A finishes and is published; B then writes more and finishes: the last one moved in wins,
+    // and A's file was never written through B.
+    a.finish().unwrap();
+    let after_a = std::fs::read(&dest).unwrap();
+    let mut f = b.frame().unwrap();
+    fill(&mut f, 110);
+    b.write(f).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), after_a, "B wrote into A's published file");
+    b.finish().unwrap();
+    assert_eq!(partials(), 0);
+    let mut d = VideoDecoder::open(&dest, &VideoOptions::default()).unwrap();
+    assert_eq!(d.info().frame_count, 11, "B's file (11 frames) is the one at the destination");
+    let f = d.next_frame().unwrap().unwrap();
+    assert_eq!(f.sample(0, 0, 0) as u16, code(0, 0, 0, 100, 10), "B's first picture");
+    // A cancelled export (dropped unfinished) removes only its own file.
+    let c =
+        Encoder::create(&dest, EncodeSettings::new(codec, Container::Mkv, W, H, FrameRate::FPS_29_97), None).unwrap();
+    drop(c);
+    assert_eq!(partials(), 0);
+    assert_eq!(VideoDecoder::open(&dest, &VideoOptions::default()).unwrap().info().frame_count, 11);
+}

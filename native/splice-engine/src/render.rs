@@ -527,9 +527,14 @@ impl Engine {
             // carry the colour they are converted with and are kept per interpretation, so two
             // media items reading one file differently never share one.
             let interpretation = color_interpretation(m);
-            let id = SourceId::with_color(id, &interpretation);
+            let forced = forced_interpretation(m);
+            let id = SourceId::with_color(SourceId::with_color(id, &interpretation), &forced);
             if let Some(g) = self.gpu_frames.get((id, n)) {
                 return Ok(Some(Picture::at(g)));
+            }
+            let mut frame = frame;
+            if !forced.is_empty() {
+                frame.color = frame.color.with_override(&forced);
             }
             let frame = apply_interpretation(frame, &interpretation);
             let t2 = Instant::now();
@@ -675,6 +680,24 @@ pub fn color_interpretation(media: &splice_model::schema::Media) -> ColorOverrid
             _ => None,
         },
     }
+}
+
+/// A matrix that replaces the stream's own tag (`colorMatrixOverride`, written by
+/// [`crate::reference::apply_reference_colour_rule`] for 240M- and FCC-tagged sources of
+/// reference projects, which the reference reads as BT.601).
+pub fn forced_interpretation(media: &splice_model::schema::Media) -> ColorOverride {
+    let matrix = match media
+        .extra
+        .get(crate::reference::MATRIX_OVERRIDE_FIELD)
+        .and_then(|v| v.as_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("bt601") => Some(splice_media::Matrix::Bt601),
+        Some("bt709") => Some(splice_media::Matrix::Bt709),
+        _ => None,
+    };
+    ColorOverride { matrix, ..Default::default() }
 }
 
 /// Applies an interpretation to the values the stream did not tag (a tag wins, as in the
