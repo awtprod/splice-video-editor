@@ -63,7 +63,15 @@ fn start(layout: Layout, device_channels: usize, period: usize) -> (Engine, Arc<
     start_on(layout, NullDevice::new(RATE, device_channels, period))
 }
 
-fn start_on(layout: Layout, mut device: NullDevice) -> (Engine, Arc<AtomicU64>) {
+fn start_on(layout: Layout, device: NullDevice) -> (Engine, Arc<AtomicU64>) {
+    start_with(layout, device, |m| Arc::new(m))
+}
+
+fn start_with(
+    layout: Layout,
+    mut device: NullDevice,
+    provider: impl FnOnce(MemoryProvider) -> Arc<dyn splice_audio::source::SourceProvider>,
+) -> (Engine, Arc<AtomicU64>) {
     let project = serde_json::json!({
         "name": "rt", "width": 32, "height": 18, "fps": 25,
         "media": [{"id": "t", "name": "t", "type": "audio", "duration": 30, "src": ""}],
@@ -85,8 +93,38 @@ fn start_on(layout: Layout, mut device: NullDevice) -> (Engine, Arc<AtomicU64>) 
         c.fetch_add(1, Ordering::Relaxed);
     }));
     let engine =
-        Engine::start(plan, Arc::new(mem), Box::new(device), EngineOptions { layout, ring_blocks: 16 }).unwrap();
+        Engine::start(plan, provider(mem), Box::new(device), EngineOptions { layout, ring_blocks: 16 }).unwrap();
     (engine, calls)
+}
+
+/// Opens sources as `inner` does, `delay` milliseconds late (a decoder that is slow to open).
+struct Slow {
+    inner: MemoryProvider,
+    delay: Arc<AtomicU64>,
+}
+
+impl splice_audio::source::SourceProvider for Slow {
+    fn open(
+        &self,
+        media: &splice_model::schema::Media,
+        stream: Option<usize>,
+        rate: u32,
+    ) -> Result<Option<Box<dyn splice_audio::source::SourceReader>>, splice_audio::Error> {
+        std::thread::sleep(Duration::from_millis(self.delay.load(Ordering::Relaxed)));
+        self.inner.open(media, stream, rate)
+    }
+}
+
+fn plan_with_mix(mix: serde_json::Value) -> Arc<Plan> {
+    let project = serde_json::json!({
+        "name": "rt", "width": 32, "height": 18, "fps": 25,
+        "media": [{"id": "t", "name": "t", "type": "audio", "duration": 30, "src": ""}],
+        "clips": [{"id": "c", "type": "audio", "mediaId": "t", "track": -1, "start": 0, "duration": 20, "in": 0}],
+        "trackMix": {"-1": mix}
+    });
+    let options = splice_model::migrate::ImportOptions { validate: false, rate: None };
+    let project = splice_model::migrate::import_reference(&project, options).unwrap().project;
+    Arc::new(Plan::new(&project, &PlanOptions::default()).unwrap())
 }
 
 fn wait(ms: u64) {
@@ -324,4 +362,41 @@ fn a_mix_change_while_playing_is_heard_within_a_few_periods_without_a_gap() {
     let _ = engine.meters();
     wait(100);
     assert!(engine.meters().iter().all(|(p, _)| *p < 1e-6), "A1 muted is silent");
+}
+
+#[test]
+fn mix_changes_in_quick_succession_with_slow_sources_never_starve_the_device_or_go_back() {
+    // Mute, then unmute a moment later (a click on M, then on S): the second mix is built after
+    // the first, each opening its sources slowly, so it is ready later than planned.
+    let delay = Arc::new(AtomicU64::new(0));
+    let d = delay.clone();
+    let (engine, _) = start_with(Layout::Stereo, NullDevice::new(RATE, 2, 256), move |m| Arc::new(Slow { inner: m, delay: d }));
+    engine.play();
+    wait(600);
+    delay.store(90, Ordering::Relaxed);
+    let before = engine.stats().underruns;
+    let clock_before = engine.clock_seconds();
+    engine.set_plan(plan_with_mix(serde_json::json!({"route": "center", "mute": true})));
+    wait(20);
+    engine.set_plan(plan_with_mix(serde_json::json!({"route": "center", "gain": 50})));
+    let t0 = Instant::now();
+    let mut last = clock_before;
+    let mut back = 0.0f64;
+    while t0.elapsed() < Duration::from_millis(700) {
+        let c = engine.clock_seconds();
+        back = back.max(last - c);
+        last = last.max(c);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let after = engine.stats().underruns;
+    let (asked, heard) = engine.plan_generations();
+    println!("underruns {before} -> {after}; clock went back {back:.4}s; plans asked {asked} heard {heard}");
+    assert_eq!(asked, heard, "the last mix is heard");
+    assert!(after <= before, "the changes left the device without sound ({before} -> {after} underruns)");
+    assert!(back < 0.005, "the clock went back {back:.4} s at a switch");
+    // The last mix: A1 at half level (0.354 / 2 a side).
+    let _ = engine.meters();
+    wait(100);
+    let (peak, _) = engine.meters()[0];
+    assert!((peak - 0.1768).abs() < 0.01, "peak {peak}");
 }

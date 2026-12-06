@@ -36,6 +36,7 @@ pub mod source;
 pub mod strips;
 pub mod theme;
 pub mod timeline;
+pub mod trim;
 pub mod writer;
 
 pub use app::{SpliceApp, Startup};

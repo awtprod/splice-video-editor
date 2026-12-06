@@ -168,6 +168,38 @@ pub enum Command {
     LoadLut(ClipId, PathBuf),
     /// List a folder's `.cube` files in the colour page.
     BrowseLuts(PathBuf),
+    /// Make a multicam clip from 2 to 9 sources.
+    CreateMulticam {
+        media: Vec<MediaId>,
+        sync: crate::multicam::SyncBy,
+        audio: splice_model::schema::AudioMode,
+        name: Option<String>,
+    },
+    /// The multicam clip at the playhead to `angle`: a cut there, or (`cut == false`) the
+    /// whole clip.
+    SwitchAngle {
+        angle: usize,
+        cut: bool,
+    },
+    /// A multicam item's sound.
+    MulticamAudio {
+        media: MediaId,
+        mode: splice_model::schema::AudioMode,
+        angle: Option<u8>,
+    },
+    /// A marker (sequence or clip) changed, or (`None`) removed.
+    EditMarker(String, Option<Box<splice_model::edit::ops::MarkerPatch>>),
+    /// Write the markers list to a file (CSV, or text for `.txt`); `replace` names the existing
+    /// file the user agreed to replace.
+    ExportMarkers(PathBuf, Option<PathBuf>),
+    /// Trim mode on (at the cut nearest the playhead) or off.
+    TrimMode(bool),
+    /// Trim mode's next trim type.
+    TrimCycle,
+    /// Trim the cut by frames.
+    TrimBy(i64),
+    /// Trim mode to the next (`true`) or previous cut on its track.
+    TrimNext(bool),
 }
 
 impl SpliceApp {
@@ -450,6 +482,32 @@ impl SpliceApp {
                 self.notify(format!("Look LUT {name} applied."));
             }
             Command::BrowseLuts(dir) => self.colour.browse(dir)?,
+            Command::CreateMulticam { media, sync, audio, name } => {
+                self.create_multicam(&media, sync, audio, name)?;
+            }
+            Command::SwitchAngle { angle, cut } => self.switch_angle(angle, cut)?,
+            Command::MulticamAudio { media, mode, angle } => self.set_multicam_audio(&media, mode, angle)?,
+            Command::TrimMode(on) => {
+                if on {
+                    self.enter_trim()?;
+                } else {
+                    self.trim = None;
+                }
+            }
+            Command::TrimCycle => self.cycle_trim(),
+            Command::EditMarker(id, patch) => {
+                if let Some(c) = patch.as_ref().and_then(|p| p.color.as_deref())
+                    && !splice_model::schema::MARKER_COLORS.contains(&c)
+                {
+                    return Err(format!("Marker colours are {}.", splice_model::schema::MARKER_COLORS.join(", ")));
+                }
+                self.edit(|p, c, _| ops::update_marker(p, &id, patch.as_deref(), c))?;
+            }
+            Command::ExportMarkers(path, replace) => {
+                self.export_markers(&path, replace.as_deref())?;
+            }
+            Command::TrimBy(n) => self.trim_by(n)?,
+            Command::TrimNext(forward) => self.trim_move(forward),
         }
         let _ = frame;
         Ok(())

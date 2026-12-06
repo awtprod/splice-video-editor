@@ -46,6 +46,8 @@ pub enum Purpose {
     Lut(splice_model::ClipId),
     /// A folder of `.cube` looks to browse.
     LutFolder,
+    /// Where to write the markers list.
+    ExportMarkers,
 }
 
 impl Purpose {
@@ -61,7 +63,12 @@ impl Purpose {
             Purpose::OpenResolve => "Open a Resolve project or library",
             Purpose::Lut(_) => "Choose a look LUT",
             Purpose::LutFolder => "Choose a folder of LUTs",
+            Purpose::ExportMarkers => "Export markers",
         }
+    }
+    /// A file is written under a typed name (asks before replacing one).
+    pub fn saves(&self) -> bool {
+        matches!(self, Purpose::SaveAs | Purpose::ExportMarkers)
     }
     fn folders_only(&self) -> bool {
         matches!(self, Purpose::ImportFolder | Purpose::RelinkFolder | Purpose::LutFolder)
@@ -74,6 +81,7 @@ impl Purpose {
             Purpose::Import | Purpose::Relink(_) => crate::probe::is_media_file(path),
             Purpose::ImportFolder | Purpose::RelinkFolder | Purpose::LutFolder => false,
             Purpose::Lut(_) => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cube")),
+            Purpose::ExportMarkers => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("txt")),
             Purpose::OpenPremiere => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("prproj")),
             Purpose::OpenResolve => {
                 path.extension().is_some_and(|e| e.eq_ignore_ascii_case("drp"))
@@ -193,6 +201,8 @@ pub enum Dialog {
     ConfirmPremiereSave(PathBuf),
     /// Work that replaces the document is running: nothing can be edited meanwhile.
     Busy(String),
+    /// Make a multicam clip: sources, name, sync, sound (and why the last try was refused).
+    Multicam(Box<crate::multicam::CreateMulticam>),
 }
 
 /// The frame rates offered for new projects.
@@ -227,6 +237,9 @@ impl SpliceApp {
         let mut b = FileBrowser::new(purpose, dir);
         if b.purpose == Purpose::SaveAs {
             b.name = self.doc.suggested_name();
+        }
+        if b.purpose == Purpose::ExportMarkers {
+            b.name = format!("{} markers.csv", self.doc.project().name);
         }
         self.dialog = Some(Dialog::File(Box::new(b)));
     }
@@ -362,6 +375,38 @@ impl SpliceApp {
                 let dir = chosen.into_iter().find(|p| p.is_dir()).unwrap_or_else(|| b.dir.clone());
                 self.pending.push(Command::BrowseLuts(dir));
             }
+            Purpose::ExportMarkers => {
+                let name = b.name.trim();
+                if name.is_empty() {
+                    b.error = Some("Type a file name.".into());
+                    return false;
+                }
+                let mut target = b.dir.join(name);
+                if target.extension().is_none() {
+                    target.set_extension("csv");
+                }
+                let target = match self.guard().check(&target, None) {
+                    Ok(crate::guard::Dest::New(t)) => t,
+                    Ok(crate::guard::Dest::Replaces(t)) => {
+                        if !(replace && b.confirm_replace.as_ref() == Some(&t)) {
+                            b.confirm_replace = Some(t);
+                            b.error = None;
+                            return false;
+                        }
+                        t
+                    }
+                    Err(e) => {
+                        b.error = Some(e);
+                        b.confirm_replace = None;
+                        return false;
+                    }
+                };
+                let consent = b.confirm_replace.take().filter(|_| replace);
+                if let Err(e) = self.run(Command::ExportMarkers(target, consent)) {
+                    b.error = Some(e);
+                    return false;
+                }
+            }
             Purpose::OpenPremiere | Purpose::OpenResolve => {
                 let Some(p) = chosen.into_iter().find(|p| p.is_file()) else {
                     b.error = Some("Choose a project file.".into());
@@ -387,6 +432,7 @@ impl SpliceApp {
             | Dialog::TurnoverDone(..)
             | Dialog::ConfirmPremiereSave(..)
             | Dialog::Busy(..)) => self.delivery_dialog(ctx, d, &mut keep),
+            d @ Dialog::Multicam(..) => self.pro_dialog(ctx, d, &mut keep),
             Dialog::Saving(path) => {
                 egui::Modal::new(Id::unique("saving")).show(ctx, |ui| {
                     ui.horizontal(|ui| {
@@ -481,7 +527,7 @@ impl SpliceApp {
                                 } else if !dir || b.purpose.folders_only() {
                                     b.selected.insert(path.clone());
                                 }
-                                if !dir && b.purpose == Purpose::SaveAs {
+                                if !dir && b.purpose.saves() {
                                     b.name = name.clone();
                                     b.selected.clear();
                                     b.confirm_replace = None;
@@ -501,7 +547,7 @@ impl SpliceApp {
                     if let Some(d) = go_into {
                         b.enter(d);
                     }
-                    if b.purpose == Purpose::SaveAs {
+                    if b.purpose.saves() {
                         ui.horizontal(|ui| {
                             let l = ui.label("File name");
                             ui.text_edit_singleline(&mut b.name).labelled_by(l.id);
@@ -534,6 +580,7 @@ impl SpliceApp {
                             Purpose::OpenPremiere | Purpose::OpenResolve => "Read",
                             Purpose::Lut(_) => "Apply",
                             Purpose::LutFolder => "Browse this folder",
+                            Purpose::ExportMarkers => "Export",
                         };
                         if ui.button(ok).clicked() {
                             confirm = true;

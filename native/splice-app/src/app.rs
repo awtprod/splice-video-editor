@@ -286,6 +286,9 @@ pub struct SpliceApp {
     pub program_rect: Option<egui::Rect>,
     pub colour: crate::colour::ColourPage,
     pub scopes: crate::scopes::ScopesView,
+    /// Trim mode, when on.
+    pub trim: Option<crate::trim::TrimMode>,
+    pub markers: crate::markers::MarkersView,
     /// Where the source picture was drawn last frame.
     pub source_rect: Option<egui::Rect>,
     /// Saves, autosaves and folder listings running off the interface thread.
@@ -412,6 +415,8 @@ impl SpliceApp {
             program_rect: None,
             colour: Default::default(),
             scopes: Default::default(),
+            trim: None,
+            markers: Default::default(),
             source_rect: None,
             background: Default::default(),
             generation: 0,
@@ -473,6 +478,9 @@ impl SpliceApp {
         // nor a frame of its picture.
         self.prober.cancel_all();
         self.program.renderer.reset();
+        self.program.aux = None;
+        self.trim = None;
+        self.colour.preview = None;
         self.generation += 1;
         // The old writer finishes what it was given; the new document gets its own.
         self.writer = crate::writer::Writer::new(self.write_hook.clone());
@@ -1083,6 +1091,11 @@ impl SpliceApp {
                 .collect()
         });
         for (key, physical, mods) in presses {
+            // Keys of a mode (multicam angles, trim mode) come first.
+            if !typing && let Some(c) = self.mode_key(key, mods) {
+                self.pending.push(c);
+                continue;
+            }
             let Some(action) = self.keymap.lookup(key, physical, mods) else { continue };
             // While a text field has focus only the project commands with Ctrl work.
             let anywhere = matches!(
@@ -1094,6 +1107,11 @@ impl SpliceApp {
             }
             self.pending.push(Command::Action(action));
         }
+    }
+
+    /// A key a mode takes before the keymap.
+    fn mode_key(&mut self, key: egui::Key, mods: egui::Modifiers) -> Option<Command> {
+        self.trim_key(key, mods).or_else(|| self.multicam_key(key, mods))
     }
 
     fn menu_bar(&mut self, ui: &mut Ui) {

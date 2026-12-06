@@ -317,3 +317,381 @@ fn scopes_follow_the_program_live_during_playback() {
     let live = h.state().scopes.updates - start;
     assert!(live >= 4, "scopes while playing: {live} in 1.5 s");
 }
+
+/// Two angles of one event: different pictures, the same sound, B's recording started 0.5 s
+/// before A's (A's timecode is 12 frames later at 24 fps).
+fn angles(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let a = dir.join("angle-a.mov");
+    let b = dir.join("angle-b.mov");
+    if a.exists() && b.exists() {
+        return (a, b);
+    }
+    // Irregular bursts of noise: a sound with clear onsets to sync on.
+    let rate = 48_000usize;
+    let total = rate * 5;
+    let mut x = 987_654_321u32;
+    let mut rnd = || {
+        x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (x >> 8) as f32 / 16_777_216.0
+    };
+    let mut sound = vec![0.0f32; total];
+    let mut t = 0usize;
+    while t < total {
+        let len = (rate as f32 * (0.05 + 0.25 * rnd())) as usize;
+        let gap = (rate as f32 * (0.05 + 0.4 * rnd())) as usize;
+        for s in sound.iter_mut().skip(t).take(len) {
+            *s = (rnd() - 0.5) * 0.8;
+        }
+        t += len + gap;
+    }
+    let write = |path: &Path, samples: &[f32]| {
+        let bytes: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(path, bytes).unwrap();
+    };
+    let skip = rate / 2;
+    let raw_a = dir.join("a.f32");
+    let raw_b = dir.join("b.f32");
+    // A starts 0.5 s into the event; B at its start: both 4 s long.
+    write(&raw_a, &sound[skip..skip + rate * 4]);
+    write(&raw_b, &sound[..rate * 4]);
+    for (out, raw, src, tc) in [(&a, &raw_a, "testsrc2=s=640x360:r=24:d=4", "01:00:00:12"), (&b, &raw_b, "smptebars=s=640x360:r=24:d=4", "01:00:00:00")] {
+        splice_testmedia::ffmpeg(&[
+            "-f", "lavfi", "-i", src, "-f", "f32le", "-ar", "48000", "-ac", "1", "-i", raw.to_str().unwrap(),
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "12", "-c:a", "pcm_s16le", "-timecode", tc, "-shortest",
+            out.to_str().unwrap(),
+        ]);
+    }
+    (a, b)
+}
+
+fn multicam_media(app: &SpliceApp) -> splice_model::schema::Media {
+    app.doc.project().media.iter().find(|m| m.multicam.is_some()).map(|m| (**m).clone()).expect("a multicam item")
+}
+
+fn offsets(m: &splice_model::schema::Media) -> Vec<Time> {
+    m.multicam.as_ref().unwrap().angles.iter().map(|a| a.offset.unwrap_or(Time::ZERO)).collect()
+}
+
+#[test]
+fn multicam_made_by_sound_and_timecode_switches_angles_by_key_and_click() {
+    let _serial = serial();
+    let dir = common::scratch("pro-multicam");
+    let (a, b) = angles(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let r24 = FrameRate::new(24, 1).unwrap();
+    app.run(Command::NewProject { name: "Multicam".into(), width: 1280, height: 720, rate: r24 }).unwrap();
+    app.run(Command::Import(vec![a.clone(), b.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let (ia, ib) = (common::media_id(&app, &a), common::media_id(&app, &b));
+    // Timecode sync (the command): A's timecode is half a second later.
+    app.run(Command::CreateMulticam {
+        media: vec![ia.clone(), ib.clone()],
+        sync: splice_app::multicam::SyncBy::Timecode,
+        audio: splice_model::schema::AudioMode::Follow,
+        name: Some("By timecode".into()),
+    })
+    .unwrap();
+    assert_eq!(offsets(&multicam_media(&app)), vec![r24.frames(12), Time::ZERO]);
+    app.run(Command::Action(splice_app::keymap::Action::Undo)).unwrap();
+    // Sound sync from the panel's dialog.
+    app.bins.selected = [ia.clone(), ib.clone()].into_iter().collect();
+    app.show_tab(Tab::Multicam);
+    let mut h = harness(app, Some(rs), [1600.0, 1000.0]);
+    h.step();
+    h.get_by_label("Create multicam…").click();
+    h.step();
+    h.step();
+    h.step();
+    assert!(matches!(h.state().dialog, Some(splice_app::dialogs::Dialog::Multicam(_))), "the create dialog opens");
+    h.get_by_label("Sync by").click();
+    for _ in 0..3 {
+        h.step();
+    }
+    h.get_by_label("Sound").click();
+    for _ in 0..3 {
+        h.step();
+    }
+    h.get_by_label("Audio").click();
+    for _ in 0..3 {
+        h.step();
+    }
+    h.get_by_label("Follow active angle").click();
+    for _ in 0..3 {
+        h.step();
+    }
+    shoot(&mut h, "pro-multicam-create");
+    h.get_by_label("Create").click();
+    h.step();
+    h.step();
+    assert!(
+        h.state().doc.project().media.iter().any(|m| m.multicam.is_some()),
+        "created: {:?}",
+        h.state().status.as_ref().map(|s| s.text.clone())
+    );
+    let mc = multicam_media(h.state());
+    let by_id: std::collections::HashMap<_, _> =
+        mc.multicam.as_ref().unwrap().angles.iter().map(|g| (g.media_id.clone(), g.offset.unwrap_or(Time::ZERO))).collect();
+    assert_eq!((by_id[&ia], by_id[&ib]), (r24.frames(12), Time::ZERO), "sound sync finds the half second");
+    // The angles are in the bin's order.
+    let pool: Vec<_> = h.state().doc.project().media.iter().filter(|m| m.multicam.is_none()).map(|m| m.id.clone()).collect();
+    let order: Vec<_> = mc.multicam.as_ref().unwrap().angles.iter().map(|g| g.media_id.clone()).collect();
+    assert_eq!(order, pool);
+    assert_eq!(mc.multicam.as_ref().unwrap().extra.get("syncMethod").and_then(|v| v.as_str()), Some("sound"));
+    // On the timeline, the angles in the viewer.
+    h.state_mut().run(Command::OpenSource(mc.id.clone())).unwrap();
+    h.state_mut().run(Command::Place(PlaceMode::Overwrite)).unwrap();
+    h.state_mut().run(Command::Seek(r24.frames(36))).unwrap();
+    step_until(&mut h, "the angles", |a| a.program.renderer.grid().0.is_some_and(|g| g.tiles.len() == 2) && a.program.extra_view.presented > 0);
+    settle(&mut h);
+    shoot(&mut h, "pro-multicam-viewer");
+    let video = |a: &SpliceApp| {
+        let mut v: Vec<_> = a.doc.project().clips.iter().filter(|c| c.kind == ClipKind::Video).map(|c| (c.start, c.multicam_angle)).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(video(h.state()), vec![(Time::ZERO, Some(0))]);
+    // 2 cuts to angle 2 at the playhead; its sound follows.
+    common::gui::press(&mut h, egui::Modifiers::NONE, egui::Key::Num2);
+    assert_eq!(video(h.state()), vec![(Time::ZERO, Some(0)), (r24.frames(36), Some(1))]);
+    let sound: Vec<_> = h.state().doc.project().clips.iter().filter(|c| c.kind == ClipKind::Audio).map(|c| (c.start, c.multicam_angle)).collect();
+    assert!(sound.contains(&(r24.frames(36), Some(1))), "the sound follows the picture: {sound:?}");
+    // Shift+1 switches that clip back without a cut.
+    common::gui::press(&mut h, egui::Modifiers::SHIFT, egui::Key::Num1);
+    assert_eq!(video(h.state()), vec![(Time::ZERO, Some(0)), (r24.frames(36), Some(0))]);
+    // A click on a tile while playing cuts where the playhead is.
+    step_until(&mut h, "the engine to warm", |a| a.program.renderer.warmed());
+    h.state_mut().run(Command::Seek(r24.frames(48))).unwrap();
+    h.state_mut().play_program(1.0);
+    for _ in 0..6 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    h.get_by_label("Angle 2").click();
+    h.step();
+    h.state_mut().stop_program();
+    let v = video(h.state());
+    assert_eq!(v.len(), 3, "a cut while playing: {v:?}");
+    assert_eq!(v[2].1, Some(1));
+    assert!(v[2].0 >= r24.frames(48), "the cut is at the playhead: {v:?}");
+    // The sound's mode: one angle.
+    let id = mc.id.clone();
+    h.state_mut().run(Command::MulticamAudio { media: id, mode: splice_model::schema::AudioMode::Fixed, angle: Some(1) }).unwrap();
+    let m = multicam_media(h.state());
+    assert_eq!(m.multicam.as_ref().unwrap().audio_mode, Some(splice_model::schema::AudioMode::Fixed));
+    assert_eq!(m.multicam.as_ref().unwrap().audio_angle, Some(1));
+    // A source with no common sound is refused in plain words.
+    let tone = common::media(&dir).tone;
+    h.state_mut().run(Command::Import(vec![tone.clone()])).unwrap();
+    common::wait_probes(h.state_mut());
+    let it = common::media_id(h.state(), &tone);
+    let e = h
+        .state_mut()
+        .run(Command::CreateMulticam { media: vec![ia, it], sync: splice_app::multicam::SyncBy::Sound, audio: splice_model::schema::AudioMode::Camera1, name: None })
+        .unwrap_err();
+    assert!(e.starts_with("Could not find the sound of"), "{e}");
+}
+
+#[test]
+fn trim_mode_rolls_and_ripples_with_the_keys() {
+    let _serial = serial();
+    let dir = common::scratch("pro-trim");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    // Three one-second pieces of the bars, with half a second of handle each side.
+    let r = rate();
+    app.run(Command::NewProject { name: "Trim".into(), width: 1280, height: 720, rate: r }).unwrap();
+    app.run(Command::Import(vec![m.h264.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let src = common::media_id(&app, &m.h264);
+    app.run(Command::OpenSource(src)).unwrap();
+    app.run(Command::SourceMark(splice_model::edit::Edge::Start, Some(r.frames(12)))).unwrap();
+    app.run(Command::SourceMark(splice_model::edit::Edge::End, Some(r.frames(35)))).unwrap();
+    for _ in 0..3 {
+        app.run(Command::Place(PlaceMode::Append)).unwrap();
+    }
+    let mut v: Vec<_> = app.doc.project().clips.iter().filter(|c| c.kind == ClipKind::Video).cloned().collect();
+    v.sort_by_key(|c| c.start);
+    let clips: Vec<ClipId> = v.iter().map(|c| c.id.clone()).collect();
+    let at = |a: &SpliceApp, id: &ClipId| {
+        let c = a.doc.project().clip(id).unwrap().clone();
+        (r.frame_round(c.start), r.frame_round(c.duration))
+    };
+    let (c1, c2, c3) = (clips[0].clone(), clips[1].clone(), clips[2].clone());
+    let len = at(&app, &c1).1;
+    app.run(Command::Select(vec![c1.clone()], SelectMode::Replace)).unwrap();
+    app.run(Command::Seek(r.frames(len - 3))).unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 1000.0]);
+    let press = |h: &mut Harness<'_, SpliceApp>, m: egui::Modifiers, k: egui::Key| common::gui::press(h, m, k);
+    // T enters on the nearest cut (c1 | c2): a roll.
+    press(&mut h, egui::Modifiers::NONE, egui::Key::T);
+    let t = h.state().trim.clone().expect("trim mode");
+    assert_eq!(t.kind, splice_app::trim::TrimKind::Roll);
+    assert_eq!(r.frame_round(t.at), len);
+    shoot(&mut h, "pro-trim-mode");
+    // . rolls the cut a frame later.
+    press(&mut h, egui::Modifiers::NONE, egui::Key::Period);
+    assert_eq!(at(h.state(), &c1), (0, len + 1));
+    assert_eq!(at(h.state(), &c2), (len + 1, len - 1));
+    assert_eq!(h.state().doc.editor.time, r.frames(len + 1));
+    // T: ripple out; Shift+, takes ten frames off c1 and later clips follow.
+    press(&mut h, egui::Modifiers::NONE, egui::Key::T);
+    assert_eq!(h.state().trim.as_ref().unwrap().kind, splice_app::trim::TrimKind::RippleOut);
+    press(&mut h, egui::Modifiers::SHIFT, egui::Key::Comma);
+    assert_eq!(at(h.state(), &c1), (0, len - 9));
+    assert_eq!(at(h.state(), &c2).0, len - 9);
+    assert_eq!(at(h.state(), &c3).0, len - 9 + len - 1);
+    // The playhead is on c1's last frame (an out trim).
+    assert_eq!(h.state().doc.editor.time, r.frames(len - 10));
+    // Down goes to the next cut; Escape leaves.
+    press(&mut h, egui::Modifiers::NONE, egui::Key::ArrowDown);
+    assert_eq!(h.state().trim.as_ref().unwrap().at, r.frames(len - 9 + len - 1));
+    press(&mut h, egui::Modifiers::NONE, egui::Key::Escape);
+    assert!(h.state().trim.is_none());
+    // Without trim mode the period key is overwrite again (not a trim): nothing moved.
+    assert_eq!(at(h.state(), &c1), (0, len - 9));
+    // Each trim was one undo step.
+    h.state_mut().run(Command::Action(splice_app::keymap::Action::Undo)).unwrap();
+    assert_eq!(at(h.state(), &c1), (0, len + 1));
+}
+
+#[test]
+fn markers_panel_edits_navigates_and_exports_through_the_guard() {
+    let _serial = serial();
+    let dir = common::scratch("pro-markers");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let clips = bars(&mut app, &m, 2);
+    let r = rate();
+    app.run(Command::Seek(r.frames(10))).unwrap();
+    app.run(Command::Action(splice_app::keymap::Action::AddMarker)).unwrap();
+    app.run(Command::Seek(r.frames(30))).unwrap();
+    app.run(Command::Action(splice_app::keymap::Action::AddMarker)).unwrap();
+    app.run(Command::Select(vec![clips[1].clone()], SelectMode::Replace)).unwrap();
+    app.run(Command::Seek(r.frames(60))).unwrap();
+    app.run(Command::Action(splice_app::keymap::Action::AddClipMarker)).unwrap();
+    let rows = splice_app::markers::rows(app.doc.project());
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[2].at, r.frames(60));
+    assert!(rows[2].clip.is_some());
+    // Colour, name, note and length.
+    let id = rows[0].id.clone();
+    let patch = splice_model::edit::ops::MarkerPatch {
+        color: Some("red".into()),
+        name: Some("Laugh, big".into()),
+        note: Some("keep".into()),
+        duration: Some(r.frames(12)),
+        ..Default::default()
+    };
+    app.run(Command::EditMarker(id.clone(), Some(Box::new(patch)))).unwrap();
+    let bad = splice_model::edit::ops::MarkerPatch { color: Some("pink".into()), ..Default::default() };
+    assert!(app.run(Command::EditMarker(id.clone(), Some(Box::new(bad)))).unwrap_err().starts_with("Marker colours are"));
+    app.show_tab(Tab::Markers);
+    let mut h = harness(app, Some(rs), [1600.0, 1000.0]);
+    h.step();
+    shoot(&mut h, "pro-markers");
+    // A click on a row's timecode goes there.
+    let tc = h.state().doc.project().timecode().label(r.frames(30));
+    h.get_by_label(&tc).click();
+    h.step();
+    h.step();
+    assert_eq!(h.state().doc.editor.time, r.frames(30));
+    // Filter by colour: the red one.
+    h.state_mut().markers.color = Some("red".into());
+    h.step();
+    assert!(h.query_by_label("1 of 3").is_some());
+    h.state_mut().markers.color = None;
+    // Export: CSV, then again (asks to replace), and a media file is refused.
+    let out = dir.join("Pro markers.csv");
+    let _ = std::fs::remove_file(&out);
+    h.get_by_label("Export…").click();
+    h.step();
+    common::gui::browse_to(&mut h, &dir);
+    h.get_by_label("Export").click();
+    h.step();
+    h.step();
+    let text = std::fs::read_to_string(&out).expect("the markers file");
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines[0], "Name,In,Out,Duration (frames),Colour,Kind,Note");
+    assert_eq!(lines.len(), 4);
+    assert!(lines[1].starts_with("\"Laugh, big\","), "{}", lines[1]);
+    assert!(lines[1].ends_with(",12,red,sequence,keep"), "{}", lines[1]);
+    assert!(lines[3].contains(",clip,"));
+    let e = h.state_mut().run(Command::ExportMarkers(out.clone(), None)).unwrap_err();
+    assert!(e.contains("already exists"), "{e}");
+    h.state_mut().run(Command::ExportMarkers(out.clone(), Some(out.clone()))).unwrap();
+    let e = h.state_mut().run(Command::ExportMarkers(m.h264.clone(), Some(m.h264.clone()))).unwrap_err();
+    assert!(e.contains("Splice will not write over it"), "{e}");
+    // The panel removes a marker (one undo step).
+    let id2 = splice_app::markers::rows(h.state().doc.project())[1].id.clone();
+    h.state_mut().run(Command::EditMarker(id2, None)).unwrap();
+    assert_eq!(splice_app::markers::rows(h.state().doc.project()).len(), 2);
+}
+
+#[test]
+fn the_mixer_meters_tracks_and_mutes_and_solos_from_its_strips() {
+    let _serial = serial();
+    let dir = common::scratch("pro-mixer");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    app.run(Command::NewProject { name: "Mix".into(), width: 1280, height: 720, rate: rate() }).unwrap();
+    app.run(Command::Import(vec![m.prores.clone(), m.tone.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let (p, t) = (common::media_id(&app, &m.prores), common::media_id(&app, &m.tone));
+    app.run(Command::OpenSource(p)).unwrap();
+    app.run(Command::Place(PlaceMode::Overwrite)).unwrap();
+    app.run(Command::OpenSource(t)).unwrap();
+    app.run(Command::SetTargets { picture: None, sound: splice_app::commands::SoundTarget::Track(2) }).unwrap();
+    app.run(Command::Seek(Time::ZERO)).unwrap();
+    app.run(Command::Place(PlaceMode::Overwrite)).unwrap();
+    app.run(Command::Seek(Time::ZERO)).unwrap();
+    app.show_tab(Tab::Mixer);
+    let mut h = harness(app, Some(rs), [1600.0, 1000.0]);
+    step_until(&mut h, "the engine to warm", |a| a.program.renderer.warmed());
+    h.state_mut().play_program(1.0);
+    step_until(&mut h, "both tracks heard", |a| {
+        a.levels.tracks.get(&-1).is_some_and(|l| *l > 0.01) && a.levels.tracks.get(&-2).is_some_and(|l| *l > 0.01)
+    });
+    shoot(&mut h, "pro-mixer");
+    // Mute A2 from its strip: its meter falls silent, A1 plays on.
+    h.get_by_label("Mixer: mute A2").click();
+    h.step();
+    let mix = |a: &SpliceApp, k: &str| a.doc.project().track_mix.as_ref().and_then(|m| m.get(k)).cloned().unwrap_or_default();
+    assert_eq!(mix(h.state(), "-2").mute, Some(true));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        h.step();
+        let a = h.state();
+        let a2 = a.levels.tracks.get(&-2).copied().unwrap_or(0.0);
+        if a2 < 1e-3 && a.levels.tracks.get(&-1).is_some_and(|l| *l > 0.01) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "A2 still heard after mute: {a2}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Solo A2 (and unmute it): A1 goes silent.
+    h.get_by_label("Mixer: mute A2").click();
+    h.step();
+    h.step();
+    assert_ne!(mix(h.state(), "-2").mute, Some(true), "unmuted");
+    h.get_by_label("Mixer: solo A2").click();
+    h.step();
+    assert_eq!(mix(h.state(), "-2").solo, Some(true));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        h.step();
+        let a1 = h.state().levels.tracks.get(&-1).copied().unwrap_or(0.0);
+        if a1 < 1e-3 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "A1 still heard while A2 is soloed: {a1}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // A fader move from the strip: one edit, heard as it goes.
+    h.state_mut().preview_mix(2, splice_model::edit::project_ops::MixPatch { gain: Some(50.0), ..Default::default() });
+    h.step();
+    h.state_mut().run(Command::TrackGain(2, 50.0)).unwrap();
+    assert_eq!(mix(h.state(), "-2").gain, Some(50.0));
+    h.state_mut().stop_program();
+    // (That mix changes never starve the device is measured without a software GPU competing
+    // for the processor: splice-audio's realtime tests and the app's sound tests.)
+}

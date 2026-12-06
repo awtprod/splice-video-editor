@@ -899,6 +899,8 @@ struct BuildAsk {
     number: u64,
     start: i64,
     transport: u64,
+    /// The play rate when asked (a late build catches up only at normal speed).
+    rate: f64,
 }
 
 /// Blocks of a new mix the builder renders before it is swapped in: after the swap the device
@@ -918,7 +920,11 @@ struct Built {
 }
 
 /// The builder thread: newest ask first (older ones queued behind it are skipped).
-fn spawn_builder(provider: Arc<dyn SourceProvider>, ch: usize) -> (mpsc::Sender<BuildAsk>, mpsc::Receiver<Built>) {
+fn spawn_builder(
+    provider: Arc<dyn SourceProvider>,
+    ch: usize,
+    shared: Arc<Shared>,
+) -> (mpsc::Sender<BuildAsk>, mpsc::Receiver<Built>) {
     let (ask_tx, ask_rx) = mpsc::channel::<BuildAsk>();
     let (built_tx, built_rx) = mpsc::channel::<Built>();
     let spawned = std::thread::Builder::new().name("splice-audio-builder".into()).spawn(move || {
@@ -929,11 +935,25 @@ fn spawn_builder(provider: Arc<dyn SourceProvider>, ch: usize) -> (mpsc::Sender<
             let t0 = Instant::now();
             let mut mixer = Mixer::new(ask.plan, provider.clone(), ask.opts);
             let mut data = vec![vec![0f32; BLOCK_FRAMES * BUILT_BLOCKS]; ch];
-            let ok = mixer.render(ask.start, &mut data, BLOCK_FRAMES * BUILT_BLOCKS);
+            let mut start = ask.start;
+            let mut ok = mixer.render(start, &mut data, BLOCK_FRAMES * BUILT_BLOCKS);
+            // Built later than planned (another change was building first, or its sources were
+            // slow to open): render on until its blocks lie ahead of what is heard. Rendering on
+            // is sequential, so nothing is opened again; the change is heard a little later
+            // instead of from a time already heard.
+            let chunk = (BLOCK_FRAMES * BUILT_BLOCKS) as i64;
+            let margin = (BLOCK_FRAMES * 4) as f64;
+            for _ in 0..1000 {
+                if ok.is_err() || ask.rate != 1.0 || start as f64 >= shared.heard_now() + margin {
+                    break;
+                }
+                start += chunk;
+                ok = mixer.render(start, &mut data, BLOCK_FRAMES * BUILT_BLOCKS);
+            }
             let built = Built {
                 mixer,
                 number: ask.number,
-                start: ask.start,
+                start,
                 data,
                 took: t0.elapsed().as_secs_f64(),
                 transport: ask.transport,
@@ -980,7 +1000,7 @@ fn feed(
     let mut ready: Option<Built> = None;
     let mut prepared: std::collections::VecDeque<Block> = std::collections::VecDeque::with_capacity(BUILT_BLOCKS);
     let mut transport_gen = 0u64;
-    let (build_tx, built_rx) = spawn_builder(provider.clone(), ch);
+    let (build_tx, built_rx) = spawn_builder(provider.clone(), ch, shared.clone());
     let mut switch_lead = 0.03f64;
     // A command taken while coalescing plans, handled next; the trims last applied.
     let mut deferred: Option<Command> = None;
@@ -1107,7 +1127,7 @@ fn feed(
                             // renders its first block at what will be heard by then, while this
                             // thread keeps the device fed with the old mix (and its trims).
                             let start = (shared.heard_now() + switch_lead * mixer.rate() as f64 * rate).round() as i64;
-                            let ask = BuildAsk { plan: p, opts, number: plan_gen, start, transport: transport_gen };
+                            let ask = BuildAsk { plan: p, opts, number: plan_gen, start, transport: transport_gen, rate };
                             if build_tx.send(ask).is_err() {
                                 return;
                             }
@@ -1145,7 +1165,27 @@ fn feed(
             reset_trims(&shared, &mut trims_seen);
             switch_lead = (0.5 * switch_lead + 0.5 * b.took * 1.5).clamp(0.005, 0.5);
             let usable = playing && rate == 1.0 && scrub.is_none() && b.transport == transport_gen && b.ok.is_ok();
-            if usable {
+            // Built later than planned (another change was building first, or the sources were
+            // slow to open): its first blocks would sound from a time already heard.
+            let late = (b.start as f64) < shared.heard_now() + BLOCK_FRAMES as f64;
+            if usable && late {
+                // The new mix goes on from where the queued blocks end: nothing is dropped, so
+                // there is no gap and no step back; it is heard once those have played. Its
+                // mixer renders on to there (sequentially: nothing is opened again).
+                prepared.clear();
+                let mut at = b.start + (BLOCK_FRAMES * BUILT_BLOCKS) as i64;
+                let target = pos.round() as i64;
+                while at < target {
+                    let n = ((target - at) as usize).min(BLOCK_FRAMES);
+                    if let Err(e) = mixer.render(at, &mut planar, n) {
+                        playing = false;
+                        fail(e, &shared);
+                        break;
+                    }
+                    at += n as i64;
+                }
+                pos = at as f64;
+            } else if usable {
                 // Pushed first, announced after: a callback in between finds them (it takes a
                 // newer generation than announced) instead of an empty ring. Blocks that do not
                 // fit yet wait in `prepared` and go in as room appears, before anything else.

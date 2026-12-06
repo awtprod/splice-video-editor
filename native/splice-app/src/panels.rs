@@ -40,6 +40,13 @@ pub struct BinsView {
     pub renaming: Option<(MediaId, String)>,
 }
 
+impl BinsView {
+    /// The selected media items, in the pool's order.
+    pub fn selected_media(&self, p: &splice_model::schema::Project) -> Vec<MediaId> {
+        p.media.iter().filter(|m| self.selected.contains(&m.id)).map(|m| m.id.clone()).collect()
+    }
+}
+
 /// The inspector's edit buffer for the selected clip.
 #[derive(Default)]
 pub struct InspectorState {
@@ -682,6 +689,7 @@ impl SpliceApp {
                 }
             });
         });
+        self.trim_bar(ui);
         let aspect = p.width as f32 / p.height.max(1) as f32;
         let r = self.monitor_image(ui, true, aspect, 2.0);
         if let Some(rect) = self.program_rect {
