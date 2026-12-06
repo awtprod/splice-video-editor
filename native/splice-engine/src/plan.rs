@@ -174,6 +174,8 @@ pub struct LayerPlan {
     pub colour: Option<Box<crate::colour::ColourPlan>>,
     /// How the layer combines with what is below.
     pub mode: splice_render::BlendMode,
+    /// Masks, the chroma key and stabilisation at this frame (`crate::effects`).
+    pub fx: Option<Box<crate::effects::EffectsPlan>>,
 }
 
 /// One step of a composite, bottom first.
@@ -359,7 +361,8 @@ fn unrendered(project: &Project, clip: &Clip, media: &[&Media], out: &mut Vec<No
         out.push(Notice { clip: Some(clip.id.clone()), kind: NoticeKind::NotRenderedYet(feature.to_owned()) })
     };
     // Colour controls, the grade, LUTs (look and input), grade keyframes and blend modes are
-    // drawn (`crate::colour`). Titles are not graded, as in the reference.
+    // drawn (`crate::colour`); crops, masks (and their keyframes), the chroma key and
+    // stabilisation too (`crate::effects`). Titles are not graded, as in the reference.
     if let Some(k) = &clip.keyframes {
         const PICTURE: [&str; 5] = ["opacity", "x", "y", "scale", "rotation"];
         for key in k.keys() {
@@ -368,6 +371,7 @@ fn unrendered(project: &Project, clip: &Clip, media: &[&Media], out: &mut Vec<No
                 || key == "volume"
                 || key == "pan"
                 || key.starts_with("crop.")
+                || key.starts_with("mask.")
                 || crate::colour::ANIMATED.iter().any(|a| a.0 == key);
             if !handled {
                 note(&format!("keyframes on {key}"));
@@ -377,17 +381,8 @@ fn unrendered(project: &Project, clip: &Clip, media: &[&Media], out: &mut Vec<No
     if let Some(e) = &clip.effects
         && e.bypass != Some(true)
     {
-        if e.masks.as_ref().is_some_and(|m| !m.is_empty()) {
-            note("masks");
-        }
-        if e.key.as_ref().is_some_and(|k| k.enabled != Some(false)) {
-            note("chroma key");
-        }
         if e.blend.as_deref().is_some_and(|b| splice_render::BlendMode::parse(b).is_none()) {
             note("blend mode");
-        }
-        if e.stabilize.as_ref().is_some_and(|s| s.enabled != Some(false)) {
-            note("stabilization");
         }
         if !e.extra.is_empty() {
             note("effects");
@@ -563,6 +558,7 @@ pub fn plan_frame_in(
                 wipe: None,
                 colour: None,
                 mode: splice_render::BlendMode::Normal,
+                fx: None,
             }));
         }
     }
@@ -827,6 +823,7 @@ fn layer(
         wipe: None,
         colour: crate::colour::plan(clip, &chain, local).map(Box::new),
         mode: crate::colour::blend_mode(clip),
+        fx: crate::effects::effects_at(clip, local).map(Box::new),
     }))
 }
 

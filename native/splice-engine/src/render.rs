@@ -180,11 +180,17 @@ fn nest_key(
 struct Picture {
     frame: Arc<GpuFrame>,
     origin: (f64, f64),
+    /// The source frame number it shows (files only; stabilisation looks its transform up).
+    number: Option<u64>,
 }
 
 impl Picture {
     fn at(frame: Arc<GpuFrame>) -> Picture {
-        Picture { frame, origin: (0.0, 0.0) }
+        Picture { frame, origin: (0.0, 0.0), number: None }
+    }
+
+    fn source(frame: Arc<GpuFrame>, number: u64) -> Picture {
+        Picture { frame, origin: (0.0, 0.0), number: Some(number) }
     }
 }
 
@@ -241,6 +247,18 @@ pub struct Engine {
     scopes: Option<splice_render::Scopes>,
     /// An HDR program being exported (`None`: SDR BT.709, HDR sources tone mapped).
     program: Option<crate::colour::Program>,
+    /// Stabilisation analyses (`None` without a store or media root).
+    stabilizer: Option<Arc<crate::stabilize::Stabilizer>>,
+    /// Per-frame stabilising transforms by (analysis, settings, picture size): the first analysed
+    /// frame, one transform per analysed frame, and the source range analysed.
+    stab: HashMap<(String, String, u32, u32), Arc<(u64, Vec<splice_render::Affine>, [f64; 2])>>,
+    /// Analyses loaded (for the nest cache key: a nest drawn before its analysis was ready is
+    /// drawn again once it is).
+    stab_ready: HashSet<String>,
+    /// The clip whose alpha matte the monitor shows (`effects-ui.js`'s "View alpha matte").
+    matte_view: Option<splice_model::ClipId>,
+    /// How strictly the frame being drawn is planned (the export waits for analyses).
+    drawing: Strictness,
 }
 
 impl Engine {
@@ -274,7 +292,34 @@ impl Engine {
             chains: Default::default(),
             scopes: None,
             program: None,
+            stabilizer: None,
+            stab: HashMap::new(),
+            stab_ready: HashSet::new(),
+            matte_view: None,
+            drawing: Strictness::Monitor,
         }
+        .with_stabilizer()
+    }
+
+    fn with_stabilizer(mut self) -> Engine {
+        let store = match (&self.options.stabilize_store, &self.options.media_root) {
+            (Some(dir), _) => Some(crate::stabilize::Store::new(dir.clone())),
+            (None, Some(root)) => Some(crate::stabilize::Store::under_media_root(root)),
+            _ => None,
+        };
+        self.stabilizer = store.map(crate::stabilize::Stabilizer::new);
+        self
+    }
+
+    /// Background stabilisation analyses (start, progress, cancel) on the engine's store.
+    pub fn stabilizer(&self) -> Option<Arc<crate::stabilize::Stabilizer>> {
+        self.stabilizer.clone()
+    }
+
+    /// Shows one clip's alpha matte (opaque grey: its crop, masks, key and opacity) instead of
+    /// its picture, on the monitor (`None`: off). Exports never draw it.
+    pub fn set_matte_view(&mut self, clip: Option<splice_model::ClipId>) {
+        self.matte_view = clip;
     }
 
     pub fn options(&self) -> &EngineOptions {
@@ -348,6 +393,8 @@ impl Engine {
         self.prefetched.clear();
         self.chains.clear();
         self.compositor.release_colour();
+        self.stab.clear();
+        self.stab_ready.clear();
         self.cache.clear();
         self.pool.clear_idle();
     }
@@ -516,6 +563,7 @@ impl Engine {
         target: &wgpu::Texture,
     ) -> Result<(FrameReport, wgpu::Texture)> {
         let t0 = Instant::now();
+        self.drawing = strict;
         let plan = plan::plan_frame(seq, frame, strict)?;
         let mut report = FrameReport { frame, ..Default::default() };
         report.timings.plan_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -564,7 +612,17 @@ impl Engine {
             Some(r) => r(m),
             None => resolve_media(m, root.as_deref()),
         };
-        let key = nest_key(child, plan, self.options.blend, self.transparent_background(), self.program, &resolve);
+        let stabilizer = self.stabilizer.clone();
+        let loaded = &self.stab_ready;
+        let ready = |id: &str| loaded.contains(id) || stabilizer.as_ref().is_some_and(|s| s.finished(id));
+        let mut key = nest_key(child, plan, self.options.blend, self.transparent_background(), self.program, &resolve);
+        {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            key.hash(&mut h);
+            stabilised_layers(plan, &mut |id| ready(id).hash(&mut h));
+            key = h.finish();
+        }
         if let Some(hit) = self.nests.get(key) {
             report.sources.extend(prefix(&hit.sources));
             // The draw's notices again, on the clip showing it now.
@@ -653,13 +711,13 @@ impl Engine {
                     // nothing below, both start from the background and nothing is copied.
                     let below = cleared || !pending.is_empty();
                     if below {
-                        self.flush(gpu, seq, plan, &cur, &mut pending, &mut cleared, ow, oh)?;
+                        self.flush(gpu, seq, plan, &cur, &mut pending, &mut cleared, ow, oh, report)?;
                         self.canvas.copy(gpu, &other, &cur)?;
                     }
                     let (mut a, mut b): (Vec<_>, Vec<_>) = (o.into_iter().collect(), i.into_iter().collect());
                     let (mut ca, mut cb) = (below, below);
-                    self.flush(gpu, seq, plan, &cur, &mut a, &mut ca, ow, oh)?;
-                    self.flush(gpu, seq, plan, &other, &mut b, &mut cb, ow, oh)?;
+                    self.flush(gpu, seq, plan, &cur, &mut a, &mut ca, ow, oh, report)?;
+                    self.flush(gpu, seq, plan, &other, &mut b, &mut cb, ow, oh, report)?;
                     self.canvas.mix(gpu, &other, &cur, 1.0 - progress)?;
                     std::mem::swap(&mut cur, &mut other);
                     cleared = true;
@@ -667,7 +725,7 @@ impl Engine {
                 }
             }
         }
-        self.flush(gpu, seq, plan, &cur, &mut pending, &mut cleared, ow, oh)?;
+        self.flush(gpu, seq, plan, &cur, &mut pending, &mut cleared, ow, oh, report)?;
         if !cleared {
             self.compositor.compose(gpu, &cur, &[])?;
         }
@@ -685,6 +743,7 @@ impl Engine {
         cleared: &mut bool,
         ow: u32,
         oh: u32,
+        report: &mut FrameReport,
     ) -> Result<()> {
         if pending.is_empty() && *cleared {
             return Ok(());
@@ -694,7 +753,7 @@ impl Engine {
         if let Some(i) = pending.iter().position(|(l, _)| l.content == Content::Adjustment) {
             let mut rest = pending.split_off(i + 1);
             let (adj, frame) = pending.pop().expect("found");
-            self.flush(gpu, seq, plan, target, pending, cleared, ow, oh)?;
+            self.flush(gpu, seq, plan, target, pending, cleared, ow, oh, report)?;
             if !*cleared {
                 self.compositor.compose(gpu, target, &[])?;
                 *cleared = true;
@@ -702,20 +761,34 @@ impl Engine {
             if let Some(colour) = self.colour(seq, &adj, &frame.frame)?
                 && adj.opacity > 0.0
             {
-                self.compositor.adjust(gpu, target, &colour, adj.opacity as f32)?;
+                // Its crop and masks are a window in frame coordinates (a power window).
+                let masks: Vec<_> =
+                    adj.fx.as_ref().map(|f| f.masks.iter().map(crate::effects::render_mask).collect()).unwrap_or_default();
+                let window = (adj.crop.is_some() || !masks.is_empty()).then(|| splice_render::AdjustWindow {
+                    crop: adj.crop.map(|c| [c.left, c.right, c.top, c.bottom, c.feather]),
+                    masks,
+                    to_frame: output_map(plan.width, plan.height, ow, oh)
+                        .inverse()
+                        .unwrap_or(splice_render::Affine::IDENTITY),
+                    frame: (plan.width, plan.height),
+                });
+                self.compositor.adjust_in(gpu, target, &colour, adj.opacity as f32, window.as_ref())?;
             }
-            self.flush(gpu, seq, plan, target, &mut rest, cleared, ow, oh)?;
+            self.flush(gpu, seq, plan, target, &mut rest, cleared, ow, oh, report)?;
             pending.clear();
             return Ok(());
         }
         let mut colours = Vec::with_capacity(pending.len());
+        let mut fxs = Vec::with_capacity(pending.len());
         for (l, p) in pending.iter() {
             colours.push(self.colour(seq, l, &p.frame)?);
+            fxs.push(self.layer_fx(seq, l, p, report)?);
         }
         let layers: Vec<Layer<'_>> = pending
             .iter()
             .zip(colours)
-            .map(|((l, p), colour)| Layer { colour, ..self.layer(plan, l, &p.frame, p.origin, ow, oh) })
+            .zip(fxs)
+            .map(|(((l, p), colour), fx)| Layer { colour, fx, ..self.layer(plan, l, &p.frame, p.origin, ow, oh) })
             .collect();
         if *cleared {
             self.compositor.compose_over(gpu, target, &layers)?;
@@ -775,6 +848,124 @@ impl Engine {
             });
         }
         layer
+    }
+
+    /// A layer's masks, key and stabilisation at this frame, in `splice-render`'s terms.
+    fn layer_fx(
+        &mut self,
+        seq: &Project,
+        l: &LayerPlan,
+        p: &Picture,
+        report: &mut FrameReport,
+    ) -> Result<Option<splice_render::LayerFx>> {
+        let matte = self.drawing == Strictness::Monitor && self.matte_view.as_ref() == Some(&l.clip);
+        let Some(plan) = l.fx.as_deref() else {
+            return Ok(matte.then(|| splice_render::LayerFx { matte_view: true, ..Default::default() }));
+        };
+        let mut fx = splice_render::LayerFx {
+            masks: plan.masks.iter().map(crate::effects::render_mask).collect(),
+            matte_view: matte,
+            ..Default::default()
+        };
+        if let Some(k) = &plan.key {
+            let media = match &l.content {
+                Content::Video { media, .. } | Content::Still { media, .. } => seq.media_by_id(media),
+                _ => None,
+            };
+            // A nest is keyed as the reference keys its intermediate (BT.709 Y'CbCr).
+            let matrix = match &l.content {
+                Content::Nested { .. } => "bt709",
+                _ => crate::effects::key_matrix(p.frame.color.matrix, media.and_then(|m| m.color_matrix.as_deref())),
+            };
+            fx.key = Some(crate::effects::render_key(k, matrix));
+        }
+        if let Some(s) = &plan.stabilize
+            && let Some(n) = p.number
+        {
+            fx.stabilised = self
+                .stabilised(seq, l, s, n, p.frame.width, p.frame.height, report)?
+                .map(|inner| splice_render::Stabilised { inner });
+        }
+        Ok((!fx.is_empty()).then_some(fx))
+    }
+
+    /// The stabilising transform of source frame `n` (`None`: drawn as it is, with a notice on
+    /// the monitor when the analysis is missing or still running).
+    #[allow(clippy::too_many_arguments)]
+    fn stabilised(
+        &mut self,
+        seq: &Project,
+        l: &LayerPlan,
+        s: &crate::effects::StabilizePlan,
+        n: u64,
+        w: u32,
+        h: u32,
+        report: &mut FrameReport,
+    ) -> Result<Option<splice_render::Affine>> {
+        use crate::stabilize as st;
+        let export = self.drawing == Strictness::Export;
+        let warn = |engine: &mut Engine, report: &mut FrameReport, what: String| {
+            let notice = Notice { clip: Some(l.clip.clone()), kind: NoticeKind::Warning(what) };
+            engine.note(std::slice::from_ref(&notice));
+            report.notices.push(notice);
+        };
+        let Some(stabilizer) = self.stabilizer.clone() else {
+            if export {
+                return Err(EngineError::Plan(st::MISSING.into()));
+            }
+            warn(self, report, "stabilization needs the project's media folder".into());
+            return Ok(None);
+        };
+        let key = (s.analysis.clone(), s.settings.key(), w, h);
+        let entry = match self.stab.get(&key) {
+            Some(e) => e.clone(),
+            None => {
+                let store = stabilizer.store();
+                let mut motion = store.load(&s.analysis).map_err(EngineError::Plan)?;
+                if motion.is_none() {
+                    let reference = store.reference(&s.analysis).map_err(EngineError::Plan)?;
+                    if reference.is_none() && !matches!(stabilizer.status(&s.analysis), st::Status::Running { .. }) {
+                        if export {
+                            return Err(EngineError::Plan(st::MISSING.into()));
+                        }
+                        warn(self, report, st::MISSING.into());
+                        return Ok(None);
+                    }
+                    if reference.is_some() {
+                        stabilizer.start_reference(&s.analysis).map_err(EngineError::Plan)?;
+                    }
+                    if !export {
+                        warn(self, report, "stabilization is being analyzed; the clip is shown as shot until it is ready".into());
+                        return Ok(None);
+                    }
+                    log::info!("analysing stabilization {} for the export", s.analysis);
+                    match stabilizer.wait(&s.analysis) {
+                        st::Status::Done { .. } => {}
+                        st::Status::Failed(e) => return Err(EngineError::Plan(e)),
+                        _ => return Err(EngineError::Plan(st::MISSING.into())),
+                    }
+                    motion = store.load(&s.analysis).map_err(EngineError::Plan)?;
+                }
+                let Some(m) = motion else { return Err(EngineError::Plan(st::MISSING.into())) };
+                let e = Arc::new((m.first, st::transforms(&m, &s.settings, w, h), m.source));
+                self.stab_ready.insert(s.analysis.clone());
+                self.stab.insert(key, e.clone());
+                e
+            }
+        };
+        let (first, transforms, range) = (&entry.0, &entry.1, entry.2);
+        if export && let Some(clip) = seq.clip(&l.clip) {
+            // The reference's check: the clip reads only what was analysed.
+            let span = match splice_model::edit::curves::ramp_points(clip) {
+                Some(p) => splice_model::edit::curves::ramp_source(&p, clip.duration.as_secs_f64()),
+                None => clip.duration.as_secs_f64() * clip.speed(),
+            };
+            let source_in = clip.source_in.as_secs_f64();
+            if source_in < range[0] - 0.02 || source_in + span > range[1] + 0.05 {
+                return Err(EngineError::Plan(st::TRIMMED.into()));
+            }
+        }
+        Ok(n.checked_sub(*first).and_then(|i| transforms.get(i as usize)).copied())
     }
 
     /// A layer's colour chain at this frame (built on first use).
@@ -841,6 +1032,7 @@ impl Engine {
                         Some(Picture {
                             frame: Arc::new(self.uploader.upload(gpu, &f)?),
                             origin: (img.x as f64, img.y as f64),
+                            number: None,
                         })
                     }
                     None => None,
@@ -887,7 +1079,7 @@ impl Engine {
             let forced = forced_interpretation(m);
             let id = SourceId::with_color(SourceId::with_color(id, &interpretation), &forced);
             if let Some(g) = self.gpu_frames.get((id, n)) {
-                return Ok(Some(Picture::at(g)));
+                return Ok(Some(Picture::source(g, n)));
             }
             let mut frame = frame;
             if !forced.is_empty() {
@@ -898,7 +1090,7 @@ impl Engine {
             let g = Arc::new(self.uploader.upload(gpu, &frame)?);
             report.timings.upload_ms += t2.elapsed().as_secs_f64() * 1e3;
             self.gpu_frames.put((id, n), g.clone());
-            Ok(Some(Picture::at(g)))
+            Ok(Some(Picture::source(g, n)))
         }
     }
 
@@ -999,6 +1191,18 @@ impl Engine {
         let rate = src.decoder.info().model_frame_rate();
         let one = rate.map(|r| r.frame()).unwrap_or(Time::ZERO);
         Ok((src.frames, src.start_offset + end + one))
+    }
+}
+
+/// Every stabilised layer's analysis in a plan, nests inside included.
+fn stabilised_layers(plan: &FramePlan, f: &mut dyn FnMut(&str)) {
+    for l in plan.layers() {
+        if let Some(s) = l.fx.as_ref().and_then(|x| x.stabilize.as_ref()) {
+            f(&s.analysis);
+        }
+        if let Content::Nested { plan, .. } = &l.content {
+            stabilised_layers(plan, f);
+        }
     }
 }
 
