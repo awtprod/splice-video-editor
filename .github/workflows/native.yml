@@ -13,6 +13,9 @@ on:
       # The reference's sound tests, which run against splice-audio.
       - 'tests/*audio*.py'
       - 'tests/test_effects_ramp_sound.py'
+      # The reference's AAF tests and writer, which splice-aaf is checked against.
+      - 'tests/*aaf*'
+      - 'interchange/aaf/**'
   push:
     branches: [dev, main]
     paths:
@@ -22,6 +25,9 @@ on:
       # The reference's sound tests, which run against splice-audio.
       - 'tests/*audio*.py'
       - 'tests/test_effects_ramp_sound.py'
+      # The reference's AAF tests and writer, which splice-aaf is checked against.
+      - 'tests/*aaf*'
+      - 'interchange/aaf/**'
   workflow_dispatch:
 
 permissions:
@@ -220,6 +226,23 @@ jobs:
           python -m unittest -v tests.test_audio_mixing tests.test_audio_effects tests.test_audio_loudness \
             tests.test_audio_defects tests.test_render_audio_mix tests.test_effects_ramp_sound 2>&1 \
             | tee "$RUNNER_TEMP/sound-conformance.log"
+      - name: AAF conformance (the reference's AAF tests against splice-aaf)
+        env:
+          LD_LIBRARY_PATH: ${{ runner.temp }}/lgpl/lib
+        run: |
+          set -euo pipefail
+          (cd native && cargo build --locked --release -p splice-aaf)
+          # pyaaf2 and olefile (test-only, pinned by hash) read back every AAF the binary writes.
+          python -m venv "$RUNNER_TEMP/aaf-venv"
+          "$RUNNER_TEMP/aaf-venv/bin/pip" install --require-hashes -r tests/aaf-test-requirements.txt
+          # The tests make their media with the GPL ffmpeg; the fade test's mix is splice-audio's.
+          export PATH="$RUNNER_TEMP/gpl/bin:$PATH" SPLICE_DATA_DIR="$RUNNER_TEMP/splice-aaf-data"
+          export SPLICE_AUDIO_RENDERER="$PWD/native/target/release/splice-audio"
+          export SPLICE_AAF_WRITER="$PWD/native/target/release/splice-aaf"
+          # One test at a time, counting the binary's runs per test; fails if any test fails or
+          # passes without starting the binary.
+          "$RUNNER_TEMP/aaf-venv/bin/python" native/splice-aaf/tools/conformance.py "$RUNNER_TEMP/aaf-conformance.jsonl" \
+            2>&1 | tee "$RUNNER_TEMP/aaf-conformance.log"
       - name: Package
         if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
         run: |

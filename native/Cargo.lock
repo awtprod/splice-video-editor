@@ -2216,6 +2216,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "splice-aaf"
+version = "0.1.0"
+dependencies = [
+ "ffmpeg-next",
+ "serde_json",
+ "splice-audio",
+ "splice-media",
+ "splice-model",
+]
+
+[[package]]
 name = "splice-audio"
 version = "0.1.0"
 dependencies = [

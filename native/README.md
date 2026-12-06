@@ -9,6 +9,7 @@ The start of the Rust rewrite planned in [`docs/native/architecture.md`](../docs
 | `splice-player` | The binary: a winit window with sound (`cpal`, audio clock), stats overlay and keys, playing through the engine above. Also headless rendering, playback-scenario benchmarks and `--info`. |
 | `splice-testmedia` | Test helpers that make synthetic media with the `ffmpeg` program at test time (nothing is committed). |
 | `splice-audio` | Sound (phase 4): the mix of a `splice-model` sequence to the sample, EQ and dynamics, the reference's time-stretch, BS.1770 loudness, normalization and the true-peak limiter, stems, offline render for export and real-time device playback (`cpal`) with an allocation-free callback. The reference's sound tests run against it. See [`splice-audio/README.md`](splice-audio/README.md). |
+| `splice-aaf` | AAF turnover to sound post (phase 6, interchange): the compound-file container and AAF object model, linked and consolidated AAF with Broadcast WAV media and handles (read through `splice-audio`), and AAF read back into a `splice-model` project. The reference's AAF tests run against it. See [`splice-aaf/README.md`](splice-aaf/README.md). |
 
 ## Build
 

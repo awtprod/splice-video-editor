@@ -1,0 +1,28 @@
+[package]
+name = "splice-aaf"
+description = "AAF turnover to sound post: the compound-file container, the AAF object model, linked and consolidated AAF with Broadcast WAV media, and reading AAF back into a splice-model project."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+splice-model = { path = "../splice-model" }
+# Consolidation reads source channels through splice-audio's offline source readers.
+splice-audio = { path = "../splice-audio", default-features = false, optional = true }
+# Probing a source file for what its media item does not say (duration, sound layout, timecode).
+ffmpeg-next = { workspace = true, optional = true }
+splice-media = { workspace = true, optional = true }
+serde_json.workspace = true
+
+[features]
+default = ["media"]
+# Consolidation and probing (FFmpeg). Off, the crate writes and reads AAF and linked turnovers.
+media = ["dep:splice-audio", "splice-audio/media", "dep:ffmpeg-next", "dep:splice-media"]
+
+[[bin]]
+name = "splice-aaf"
+
+[lints]
+workspace = true
