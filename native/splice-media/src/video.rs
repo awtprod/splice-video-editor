@@ -190,6 +190,25 @@ pub struct VideoInfo {
     pub threads: usize,
 }
 
+impl VideoInfo {
+    /// The container's average rate as a project [`crate::FrameRate`], exactly (`None` when the
+    /// container does not say, or the rate does not fit 32-bit terms).
+    pub fn model_frame_rate(&self) -> Option<crate::FrameRate> {
+        self.frame_rate.and_then(Rational::to_frame_rate)
+    }
+
+    /// [`VideoInfo::start_offset`] as a project [`crate::Time`], losslessly.
+    pub fn model_start_offset(&self) -> std::result::Result<crate::Time, crate::InexactTime> {
+        self.start_offset.to_time()
+    }
+
+    /// [`VideoInfo::start`] (the first shown frame's timestamp) as a project [`crate::Time`] on
+    /// the stream's clock, losslessly.
+    pub fn model_start(&self) -> std::result::Result<crate::Time, crate::InexactTime> {
+        self.start.to_time()
+    }
+}
+
 /// Why a decoder fell back to software.
 #[derive(Clone, Debug, Serialize)]
 pub struct HwStatus {
@@ -1003,6 +1022,13 @@ impl VideoDecoder {
                 None => return Err(Error::SeekFailed(n)),
             };
         }
+    }
+
+    /// Seeks to the frame shown at project time `time` from the first frame (rounded down to the
+    /// stream's time base: the frame on screen at that instant).
+    pub fn seek_model_time(&mut self, time: crate::Time) -> Result<VideoFrame> {
+        let n = self.index.frame_at_time(time);
+        self.seek_frame(n as u64)
     }
 
     /// Seeks to the frame shown at `time` seconds from the first frame.

@@ -227,6 +227,16 @@ impl AudioDecoder {
         }
     }
 
+    /// Positions at project time `time` on this decoder's timeline (0 = its origin), rounded to
+    /// the nearest sample (halves upwards; exact when `time` is on the sample grid). Returns the
+    /// sample the next block starts at.
+    pub fn seek_time(&mut self, time: crate::Time) -> Result<i64> {
+        let rate = self.info.rate.max(1);
+        let sample = time.snap_to_samples(rate).to_samples(rate).unwrap_or(0);
+        self.seek_sample(sample)?;
+        Ok(sample)
+    }
+
     /// Positions so that the next block starts exactly at timeline sample `sample` (or at the
     /// first sample after it that exists).
     pub fn seek_sample(&mut self, sample: i64) -> Result<()> {

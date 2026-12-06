@@ -7,6 +7,9 @@ The start of the Rust rewrite planned in [`docs/native/architecture.md`](../docs
 | `splice-media` | Opens media through FFmpeg's libraries linked in-process (`ffmpeg-next` 9.1). Demux, a frame index (cached on disk, MXF index tables read), **frame-exact seeking**, decoded video as **one frame type** for system-memory pictures (the decoder's reference-counted buffers, never copied) and hardware surfaces, decoded audio read at the device rate (`rubato`) on the picture's timeline. A decoder pool under one thread budget, a RAM-budgeted frame cache and decode-ahead workers (forward, reverse, shuttle). Hardware decode with VAAPI (Linux) or D3D11VA/D3D12VA (Windows), falling back to software. |
 | `splice-render` | `wgpu` 30. Uploads decoded planes through a ring of mapped staging buffers into plane textures **in the source's own format**, and a **compositor** draws N layers (transform, opacity, crop) into a 16-bit float target at output resolution, converting Y'CbCr to linear light per layer with a shader generated for each pixel layout and blending in linear light. Presents to a window (or off-screen) or reads back. On Linux, with the off-by-default `zero-copy` feature, VAAPI surfaces are imported as DMA-BUF plane textures without a copy. |
 | `splice-player` | The binary: a winit window with sound (`cpal`, audio clock), stats overlay and keys, playing through the engine above. Also headless rendering, playback-scenario benchmarks and `--info`. |
+| `splice-model` | The project model: typed versioned format, exact time, validation, edit operations, undo (see its README). |
+| `splice-engine` | The render engine (Phase 2): a sequence evaluated at a time (cuts, speed, ramps, transforms, crops, opacity, keyframes, transitions, titles) and drawn through `splice-render` for the monitor and, at full size, for the export. See its README. |
+| `splice-cli` | The `splice` command: `validate`, `probe`, `render-frame` (PNG, EXR, raw), `export` (ProRes, DNxHR, FFV1, hardware H.264/HEVC in MOV, MP4, MXF, MKV), `convert`, `bench`. |
 | `splice-app` | The editor: docked bins, source and program monitors, GPU-drawn timeline, inspector, on egui. See [`splice-app/README.md`](splice-app/README.md). |
 | `splice-testmedia` | Test helpers that make synthetic media with the `ffmpeg` program at test time (nothing is committed). |
 | `splice-audio` | Sound (phase 4): the mix of a `splice-model` sequence to the sample, EQ and dynamics, the reference's time-stretch, BS.1770 loudness, normalization and the true-peak limiter, stems, offline render for export and real-time device playback (`cpal`) with an allocation-free callback. The reference's sound tests run against it. See [`splice-audio/README.md`](splice-audio/README.md). |
@@ -36,6 +39,18 @@ RUSTC_BOOTSTRAP=1 RUSTFLAGS=-Zsanitizer=address SPLICE_SANITIZER=1 \
 `-Zsanitizer` runs on the pinned stable compiler through `RUSTC_BOOTSTRAP` rather than on a pinned nightly: it is the compiler the shipped binary is built with, and there is no second toolchain to keep in step. `--target` keeps build scripts uninstrumented.
 
 ## Run
+
+```sh
+splice validate project.splice.json                         # model checks, then every frame planned as the export would
+splice render-frame project.json frame.png --at 01:00:10:00 # 16-bit R'G'B'A PNG; .exr / .rgba16f are linear light
+splice export project.json out.mov --codec prores_hq --range 10:20
+splice export project.json out.mp4 --codec h264 --quality 18  # hardware encoder (VAAPI, NVENC, AMF, Media Foundation)
+splice codecs                                               # every export preset
+splice bench project.json --frames 200 --size 1920x1080     # monitor playback, time per frame
+```
+
+`--media-root DIR` (or `SPLICE_MEDIA_ROOT`, or `$SPLICE_DATA_DIR/media`) resolves the reference application's `/media/...` URLs. Times are seconds, `f:N` (a frame) or a timecode.
+
 
 ```sh
 splice-player clip.mov                       # window + sound
@@ -203,6 +218,24 @@ What the numbers say:
 
 What ran where: decode, tests and benchmarks on real hardware (the CPU and the UHD 630, through VAAPI and ANV). Colour and alpha tests ran on lavapipe locally and in CI, and on WARP on Windows CI. The windowed runs used lavapipe under Xvfb, because Xvfb has no DRI3 and Mesa cannot present a hardware Vulkan device to it. **Not verified:** a real Windows GPU, D3D11VA/D3D12VA decoding (CI has no GPU, so only the fallback is tested), NVDEC, HDR display output, Wayland, a physical display and an audio device.
 
+### Render engine (Phase 2)
+
+`splice-engine` and `splice-cli`; rules, API and what is not rendered yet are in `splice-engine/README.md`, and every deliberate difference from the reference in the architecture document. Measured on the same host (i9-10850K, UHD 630 through ANV and VAAPI, or lavapipe), release build, with the host shared: load averages are given per run. Media: ProRes 422 HQ, `testsrc2` with temporal noise, 29.97 fps. "Playback" is a `PlaybackSession` (decode-ahead workers) rendering into a monitor texture, the GPU waited for every frame (`splice bench`); the slot is 33.4 ms.
+
+| Timeline, per frame | UHD 630 | lavapipe |
+|---|---:|---:|
+| 3 layers 1080p (full frame, a 60 % picture, a 40 % rotated picture at 80 % opacity), playback into 1080p | **23.1 ms** mean, p95 28.0, **0 of 195 over the slot** (load 24) | 26.4 ms, p95 29.7, 0 of 75 over (load 17) |
+| Dissolve of two UHD layers + a title, playback into a 1080p monitor | 32.3 ms, p95 38.9, 8 of 55 over (load 23); 16 ms of it is the CPU upload of two UHD frames | 50.8 ms |
+| The same at UHD output | 55.5 ms (load 23) | 123.5 ms |
+| Export, 3 layers 1080p → ProRes 422 HQ (240 frames) | **12.7 s** (18.9 fps): render 28 ms, GPU conversion and read-back 20 ms, encode 1.4 ms (load 7) | 34.3 s (7.0 fps) |
+| Export, UHD dissolve + title → ProRes 422 HQ (60 frames) | 12.8 s (4.7 fps): render 41 ms, GPU and read-back 82 ms, encode 43 ms | 30 frames in 10.2 s (2.9 fps) |
+| Export, 3 layers 1080p → H.264 (`h264_vaapi`, 240 frames) | 14.3 s, encode 2.9 ms per frame (before the encoder-thread fix, load 15) | – |
+| Export with double-buffered read-back, 3 layers 1080p (45 frames) → ProRes 422 HQ, same fixture before and after, four alternating runs | before (one frame at a time) median **17.7 fps** (render 22 ms, waiting for read-back 21 ms, encode 1.5 ms); after **21.6 fps** (render 26 ms, waiting 5 ms, encode 2 ms); load 32–36 | – |
+
+So real-time 1080p playback of a three-layer timeline is met on the UHD 630 at 29.97 (and on lavapipe); 59.94 is not (23 ms per frame). The UHD dissolve plays in a 1080p monitor at about 30 fps, limited by uploading two UHD frames per frame on a loaded CPU. Exports double-buffer the read-back: frame N's planes are converted and copied on the GPU while frame N + 1 is decoded, uploaded and composited, and N is encoded after that; the CPU's render (decode and upload) is now the limit. Before encoder threads were turned on, `prores_ks` ran on one thread (550 ms per 1080p frame); FFmpeg's encoders default to one thread when the caller does not ask. Evidence: the project's evidence folder, `native/engine/perf`.
+
+Tests (`splice-engine/tests/engine.rs`, lavapipe/WARP): every timeline frame of cuts with In points, 2× and 37 % speed, reverse, a ramp through a freeze, and a 25p source in a 24p sequence shows the reference rule's source frame; the export writes exactly the frames the monitor shows (FFV1, ProRes MOV, DNxHR MXF, with range and start timecode); fit, scale, offset, pillarbox and crop edges land on the reference's pixels; dissolve, dip, wipe and fade-in values per frame within 1.5 10-bit codes; transitions to and from disabled clips; track order, hidden tracks, disabled clips, gaps; titles; later-phase features reported, not dropped; playback decodes ahead. `splice-media/tests/encode.rs`: all 15 software presets written and read back (codec, pixel format, size, rate, colour tags, timecode, PCM sound; FFV1 exact, ProRes HQ within 0.25 codes), and VAAPI H.264 High, HEVC Main and Main 10 (`hvc1`) where a device opens (`SPLICE_TEST_HW_ENCODE=1` requires one; they pass on the UHD 630). H.264 and HEVC default to constant quality (the reference's CRF 20 and 22) when no bit rate is asked for: VAAPI's bit-rate mode quantised small pictures coarsely enough to change burned-in frame codes. `splice-engine/tests/review.rs`: a failed or cancelled export leaves the destination untouched and no partial file; each media item reads its untagged source with its own `colorMatrix` (a tag wins); the start timecode wraps at midnight at every broadcast rate; a subclip reports its parent's RAW; a broken file outside the range does not stop the export; caches stay bounded and are released; the background setting is restored; playback waits only for the frame on screen. `splice-cli/tests/cli.rs`: ranges as timecodes, frames and seconds; `validate` refuses what `export` refuses; Ctrl-C cancels cleanly. The reference application's render tests run against `splice` through `tests/renderer_under_test.py` (`SPLICE_RENDERER=native`); CI runs the ones that pass (`ci/conformance.py`), and the architecture document lists the rest with reasons.
+
 ## Licences
 
 Splice's own code has **no licence yet**: the project's licence is the owner's open decision (see the repository README), so the crates here declare none. `cargo-deny` runs on Linux and Windows CI with **advisories**, licences, bans and sources: only MIT, Apache-2.0 (with the LLVM exception), BSD-2/3, ISC, Zlib, WTFPL and Unicode-3.0, only crates.io, and no crate with a RustSec advisory or a yanked version.
@@ -216,6 +249,7 @@ Splice builds its own LGPL-2.1-or-later shared FFmpeg libraries for Linux and Wi
 - **Repeated, overlapping or reordered audio edits**, and edits with a rate other than 1 (dwell or speed edits), use FFmpeg’s packet-level edit handling. This preserves presentation order when the demuxer must seek back in the source. Video edit lists are FFmpeg's (exact to the picture).
 - **Index cache**: the same-size middle edit with a restored modification time on Windows and inode-less filesystems (see "Index cache and MXF").
 - **Zero-copy**: `VK_QUEUE_FAMILY_EXTERNAL`, not `FOREIGN` (unvalidated); D3D11 not built.
+- **Engine**: decoding and upload for an export run on the calling thread (only the GPU read-back overlaps); a wipe on a scaled or rotated layer differs from the reference's edge by a column or two; playback decode-ahead keys workers by source file, so two clips of one file play from one worker; no GPU frame cache across scrubs beyond the last 24 uploads; nested sequences render only on their own (`SequenceId::Nested`), not as clips.
 - **Allocations**: about 170–300 small allocations per frame remain (command encoders, bind groups, per-frame metadata), none picture-sized; FFmpeg's and libc's own allocations are not counted by the benchmark.
 
 ## Next steps

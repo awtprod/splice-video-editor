@@ -1,0 +1,33 @@
+[package]
+name = "splice-cli"
+description = "The `splice` command: validate, probe, render a frame, export and convert projects, headless."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# No licence field: Splice's licence has not been chosen yet.
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "splice"
+path = "src/main.rs"
+
+[dependencies]
+splice-model.workspace = true
+splice-media.workspace = true
+splice-render.workspace = true
+splice-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+png.workspace = true
+half.workspace = true
+log.workspace = true
+env_logger.workspace = true
+# Ctrl-C cancels an export cleanly (MIT OR Apache-2.0).
+ctrlc = "3"
+
+[dev-dependencies]
+splice-testmedia.workspace = true
+
+[lints]
+workspace = true

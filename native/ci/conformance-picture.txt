@@ -1,0 +1,67 @@
+# The reference application's render tests the native engine passes (tests/renderer_under_test.py,
+# SPLICE_RENDERER=native). CI runs them with ci/conformance.py; the ones that cannot pass yet are
+# listed with their reasons in docs/native/architecture.md ("Phase 2 conformance").
+# "parity:" runs a test in parity mode; "unix:" skips it on Windows (test_render_scale imports
+# the Unix-only `resource` module).
+
+# Which source frame each timeline frame shows.
+test_render_exactness.FrameSampling.test_coarse_time_base_does_not_move_the_cut
+test_render_exactness.FrameSampling.test_container_start_that_is_not_on_the_picture_time_base
+test_render_exactness.FrameSampling.test_media_linked_in_place_renders_frame_exact
+test_render_exactness.FrameSampling.test_reversed_cut_on_source_frames_matches_the_monitor
+test_render_exactness.FrameSampling.test_reversed_cuts_on_frame_boundaries_at_other_rates
+test_render_exactness.FrameSampling.test_transport_stream_seek_keeps_the_frame_before_a_keyframe
+test_render_exactness.FrameSampling.test_variable_frame_rate_with_a_600_tick_time_base
+test_render_correctness.PictureSampling.test_variable_frame_rate_cut_shows_the_frame_on_screen_at_its_in_point
+test_render_correctness.PictureSampling.test_25p_clip_in_23976_sequence_uses_the_frame_a_player_shows
+test_stream_seek.StreamSeek.test_a_stream_whose_metadata_reads_like_a_frame_time_exports_its_own_frames
+
+# Transitions, keyframes and window seams. These tests compare two renders with each other; the
+# native engine has no windows, so they run in parity mode: each native render must also match
+# the reference export's (tests/renderer_under_test.py, SPLICE_PARITY). Not listed:
+# test_animated_scale_with_opacity_wipe_or_dip and test_rotation_keyframes_with_a_lead_in_on_a_seam,
+# whose wipe on a scaled or rotated layer differs from the reference by 2.07 and 2.04 codes on
+# average on one frame each (the parity limit is 2).
+parity: test_render_exactness.WindowSeams.test_clip_overlapping_a_window_by_one_frame
+parity: test_render_exactness.WindowSeams.test_keyframes_across_a_seam_read_the_clip_clock
+parity: test_render_exactness.WindowSeams.test_transition_ending_at_the_cut_on_a_window_seam
+parity: test_render_exactness.WindowSeams.test_transition_starting_one_frame_after_a_seam
+parity: test_render_exactness.WindowSeams.test_wipe_is_fully_revealed_on_its_last_frame
+
+# Reverse and disabled clips.
+test_render_correctness.ReversedSeam.test_reversed_clip_keyframes_past_the_seam_are_sliced
+test_render_correctness.ReversedSeam.test_reversed_clip_with_centered_transition_spans_window_seams
+test_render_enabled.DisabledClips.test_disabled_clip_across_a_window_seam_and_in_a_range
+test_render_enabled.DisabledClips.test_disabled_clip_with_opacity_keyframes
+test_render_enabled.TransitionsAgainstNothing.test_dip_next_to_a_disabled_clip_dips_the_enabled_side
+test_render_enabled.TransitionsAgainstNothing.test_wipe_from_a_disabled_clip_wipes_the_incoming_clip_on_over_black
+test_render_enabled.TransitionsAgainstNothing.test_wipe_to_a_disabled_clip_uncovers_black_from_the_left
+
+# Sequence settings and the export's refusals.
+unix: test_render_scale.FrameSizes.test_frame_size_errors_name_the_limit
+
+# Delivery: dissolves at boundaries, ranges, stills, scaled and rotated layers, titles.
+test_delivery.MovieDelivery.test_dissolve_adjacent_to_segment_boundary_keeps_outgoing_picture
+test_delivery.MovieDelivery.test_dissolve_requires_the_full_outgoing_handle
+test_delivery.MovieDelivery.test_export_range_retains_frames_inside_long_dissolve
+test_delivery.MovieDelivery.test_final_render_uses_original_still
+test_delivery.MovieDelivery.test_growing_rotated_clip_keeps_picture_at_the_edges
+test_delivery.MovieDelivery.test_narrow_upper_picture_preserves_lower_layer_at_edges
+test_delivery.MovieDelivery.test_overlapping_titles_render_in_track_order
+test_delivery.MovieDelivery.test_title_lines_center_independently_and_end_on_out_frame
+test_delivery.MovieDelivery.test_video_covers_lower_title_only_where_picture_is_opaque
+
+# Speed ramps and disabled clips in the effects suite.
+test_effects.EffectRenders.test_speed_ramp_samples_exact_source_frames_in_prores_and_h264
+test_effects.EffectRenders.test_disabled_clips_and_bypassed_effects
+test_effects_regressions.WindowsAndKeys.test_export_windows_that_start_inside_a_ramp_show_the_curves_frames
+
+# Titles follow their video track's visibility; opacity over a transparent background (ProRes
+# 4444 alpha) stores straight colour.
+test_render_jobs.Delivery.test_title_track_follows_its_video_track_visibility
+test_effects_regressions.AlphaDelivery.test_opacity_alone_keeps_the_source_colour
+
+# Ranges and timecode.
+test_delivery_hdr_timecode.Timecode.test_start_timecode_at_every_broadcast_rate
+unix: test_render_scale.Limits.test_one_frame_range_from_a_large_long_timeline_reads_only_what_it_needs
+test_delivery_hdr_timecode.Timecode.test_timecode_track_can_be_left_out

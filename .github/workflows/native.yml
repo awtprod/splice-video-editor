@@ -92,7 +92,10 @@ jobs:
 
   linux:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    # 40: the run that added the engine took 17m40s with the FFmpeg SDK cached (tests 8.6 min,
+    # leak check 2.7, release build 2.4, engine and reference picture tests 1.2); a cold SDK
+    # build adds about 4 minutes.
+    timeout-minutes: 40
     env:
       GPL_SHA256: 41e9c565594c390622cf968d82fa4135d9e9a11d06c1515644288cbc844e3380
     steps:
@@ -193,7 +196,7 @@ jobs:
         env:
           # The shipped binary finds the FFmpeg libraries in lib/ beside it.
           RUSTFLAGS: -C link-arg=-Wl,-rpath,$ORIGIN/lib
-        run: cargo build --locked --release -p splice-player -p splice-app
+        run: cargo build --locked --release -p splice-player -p splice-cli -p splice-app
       - name: Editor smoke test (window under Xvfb on lavapipe; 10,000-clip timeline frame times)
         working-directory: native
         env:
@@ -235,6 +238,16 @@ jobs:
             --stats-json "$media/window.json" "$media/clip.mov"
           cat "$media/window.json"
           python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['presented'] >= 24, d" "$media/window.json"
+      - name: Engine smoke test and the reference picture tests against splice (lavapipe; H.264/HEVC requests encoded as ProRes)
+        working-directory: native
+        run: |
+          set -euo pipefail
+          splice="$PWD/target/release/splice"
+          ci/engine_smoke.sh "$splice" "$SPLICE_TEST_FFMPEG" "$RUNNER_TEMP/engine"
+          # The reference's tests make media with `ffmpeg` and read it with `ffprobe`; H.264 is
+          # stood in for by ProRes (no hardware encoder on the runner).
+          PATH="$(dirname "$SPLICE_TEST_FFMPEG"):$PATH" SPLICE_NATIVE_CLI="$splice" SPLICE_NATIVE_H264=prores_hq \
+            SPLICE_DATA_DIR="$RUNNER_TEMP/splice-data" python3 ci/conformance.py
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.14'
@@ -350,7 +363,7 @@ jobs:
         run: cargo test --locked -- --nocapture 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: Release build
         working-directory: native
-        run: cargo build --locked --release -p splice-player -p splice-app
+        run: cargo build --locked --release -p splice-player -p splice-cli -p splice-app
       - name: Upload editor screenshots
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -370,6 +383,14 @@ jobs:
           "$player" --info "$(cygpath -w "$media/clip.mov")"
           "$player" --headless --frames 0,23,47 --out "$(cygpath -w "$media/headless")" "$(cygpath -w "$media/clip.mov")"
           ls -l "$media/headless"
+      - name: Engine smoke test and the reference picture tests against splice (WARP; H.264/HEVC requests encoded as ProRes)
+        working-directory: native
+        run: |
+          set -euo pipefail
+          ci/engine_smoke.sh target/release/splice.exe "$SPLICE_TEST_FFMPEG" "$RUNNER_TEMP/engine"
+          gpl=$(dirname "$(cygpath -u "$SPLICE_TEST_FFMPEG")")
+          PATH="$gpl:$PATH" SPLICE_NATIVE_CLI="$(cygpath -w "$PWD/target/release/splice.exe")" SPLICE_NATIVE_H264=prores_hq \
+            SPLICE_DATA_DIR="$(cygpath -w "$RUNNER_TEMP/splice-data")" python ci/conformance.py
       - name: Package
         if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
         run: |

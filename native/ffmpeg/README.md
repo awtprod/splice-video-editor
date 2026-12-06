@@ -51,7 +51,7 @@ Update tests/expected.txt when intentionally changing the runtime registry.
 The only protocol is file. The engine uses no filters. VAAPI provides Intel
 hardware encoding on Linux and Media Foundation provides platform encoding
 on Windows. Vulkan and QSV would require additional SDKs and are omitted.
-VAAPI, NVENC, AMF and Media Foundation encoders are compiled in. They have not been run on physical hardware.
+VAAPI, NVENC, AMF and Media Foundation encoders are compiled in. The VAAPI H.264 and HEVC encoders have been run on an Intel UHD 630 (`splice-media/tests/encode.rs`); NVENC, AMF and Media Foundation have not been run on physical hardware. The software encoders are ProRes (`prores_ks`), DNxHR (`dnxhd`), FFV1 and the image and PCM encoders; there is no software H.264 or HEVC encoder (x264 and x265 are GPL).
 
 Keep FFmpeg shared, autodetection off, and GPL, version3 and nonfree disabled.
 Pin any added dependency in sources.lock, archive its exact input, and add its

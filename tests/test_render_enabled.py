@@ -17,7 +17,7 @@ from unittest import mock
 
 from premiere import MEDIA_ROOT
 import render_movie
-from render_movie import render_to_file
+from renderer_under_test import render_to_file
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_render_audio_mix import AMPLITUDE, left_channel, tone_level  # noqa: E402
 
