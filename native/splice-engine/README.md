@@ -1,0 +1,141 @@
+# splice-engine
+
+Phase 2 of the native rewrite ("Picture", `docs/native/architecture.md`): one render graph for
+the monitor and the export. The engine evaluates a `splice-model` sequence at a time and draws it
+through `splice-render`'s compositor on the caller's `wgpu` device, decoding through
+`splice-media`'s decoder pool and decode-ahead workers. The export renders the same frames at
+sequence size and hands them to `splice-media`'s encoder.
+
+```sh
+cargo test -p splice-engine                    # plan and geometry units; engine tests on lavapipe/WARP
+cargo run -p splice-cli -- render-frame project.json frame.png --at 01:00:10:00
+cargo run -p splice-cli -- export project.json out.mov --codec prores_hq --range 10:20
+```
+
+## API
+
+```rust
+use splice_engine::{Engine, EngineOptions, SequenceId, PlaybackSession, ExportOptions};
+
+// One engine per device. `Gpu::new` makes a device; an application that already has one
+// (egui's) wraps it with `splice_render::Gpu::from_device(instance, adapter, device, queue)`.
+let mut engine = Engine::new(&gpu, EngineOptions { media_root: Some(dir), ..Default::default() });
+
+// A monitor frame: `target` is an Rgba16Float texture the caller made on the same device
+// (render attachment + texture binding), any size: the sequence is fitted into it. It receives
+// premultiplied linear light, which `splice_render::Presenter` (or the app's own pass) shows.
+let report = engine.render(&gpu, &project, &SequenceId::Main, time, &target)?;
+// `report.notices`: what could not be drawn as asked (see below); `report.sources`: which
+// source frame each clip showed; `report.timings`.
+
+// Playback: decodes ahead of the playhead in the play direction (rate 1, 2, -1, ...).
+let mut session = PlaybackSession::new(SequenceId::Main, 1.0);
+session.render(&mut engine, &gpu, &project, time, &target)?;   // once per displayed frame
+session.set_rate(-2.0);                                         // J twice
+
+// Export: the same frames at sequence size, encoded.
+let mut options = ExportOptions::new(VideoCodec::parse("prores_hq").unwrap());
+options.range = Some((in_time, out_time));                      // [in, out), out exclusive
+let report = splice_engine::export(&mut engine, &gpu, &project, Path::new("out.mov"), options)?;
+```
+
+| Item | What it is |
+|---|---|
+| `Engine::render(gpu, project, sequence, time, target)` | The frame shown at `time` (a `splice_model::Time` on the sequence's timeline: frame `floor(time × rate)`) into the caller's texture, linear light. Does not wait for the GPU. |
+| `Engine::render_frame(gpu, sequence_project, frame, w, h, strictness)` | Timeline frame `frame` into the engine's working texture, returned with what it holds (`Encoding::Signal` by default). The export and stills use it. |
+| `PlaybackSession` | Per-source `ReadAhead` workers started at the frame each clip needs, in the play direction, at the step its speed and the play rate need; clips about to start (`lookahead`, 1 s) are prepared early; workers stop 2 s after their source leaves the playhead. `stats()`: frames ready in time and missed. |
+| `export(engine, gpu, project, path, options)` | Frames `[first, stop)` (whole timeline by default), start timecode = sequence start + `first` (wrapped at midnight), sound from `options.audio` (silence until the audio slice supplies it). The file is written under a temporary name beside `path` and moved over it only when complete: a failure or a cancellation leaves what was at `path` untouched. `options.progress` may return `ExportControl::Stop`; `options.cancel` is a flag any thread can set. Read-back is double-buffered (frame N's planes are converted and copied while N + 1 renders). Only clips and transition tails inside the range are checked and opened. |
+| `plan::plan_frame(sequence_project, frame, strictness)` | The pure evaluation (no GPU, no decoding): a `FramePlan` of layers and dissolves. `Strictness::Export` adds the reference export's refusals (offline media, missing handles). |
+| `SequenceId` | `Main`, or `Nested(media_id)`: the nested sequence a media item holds, rendered on its own. |
+| `color_interpretation(media)` | How a media item reads its source's untagged colour (`colorMatrix`, and `colorRange`/`colorPrimaries`/`colorTransfer` when present). A tag in the stream wins, as in the reference. Uploaded frames are cached per interpretation, so two media items on one file can read it differently; decoders and decoded frames are shared per file (decoding does not depend on it). |
+| `reference::open_project(text, resolve)`, `reference::apply_reference_colour_rule(&mut project, probe)` | Opening a reference (Electron) project so it keeps its look: every untagged Y'CbCr source without `colorMatrix` is read as BT.601 (`colorMatrix: "bt601"` written into the project) and every 240M- or FCC-tagged source as BT.601 (`colorMatrixOverride`), as the reference does; native projects are left alone. `probe_colour(path)` reads a file's tags from its first picture. `splice convert` and every `splice` command use `open_project`. splice-app (PR #41) applies this rule itself while it probes media; it should call `apply_reference_colour_rule` with its own probe (or `probe_colour`) when it opens a reference project, so there is one rule. |
+| `Engine::release()`, `held()` | Closes every source and drops cached frames and working textures. At most `MAX_OPEN_SOURCES` (16) sources stay open (least recently used goes back to the pool) and working textures for `MAX_TARGET_SIZES` (2) output sizes. |
+| `EngineOptions` | `media_root` (the reference's `/media/...` URLs), `resolver` (any media → file mapping), `blend` (`Signal`, default, or `Linear`), decoder pool, RAM cache and GPU frame cache sizes. |
+
+## What it draws
+
+Rules are the reference export's (`render_movie.py`); the full list with citations is in the
+architecture document's evidence (`docs/native/architecture.md`, "Phase 2").
+
+- **Sequence**: width, height and exact rate from the project; black where nothing is drawn.
+  A source's pixel aspect ratio is honoured (anamorphic sources show at their display shape);
+  the model has no sequence pixel aspect yet, so sequences are square-pixel.
+- **Tracks**: higher tracks on top; titles above the video clips of their track; hidden tracks
+  (`trackState`, title tracks falling back to their video track) and disabled clips draw
+  nothing; gaps are black.
+- **Which source frame**: timeline frame `n` samples the source at `in + (n/rate − start) ×
+  speed` and shows the last frame starting at or before that instant plus 1 µs (the frame
+  start, not its centre). Reverse: `in + (length − (n/rate − render start)) × speed`, the last
+  frame starting more than 1 µs before it. Speed ramps (`keyframes.speed`) use the model's ramp
+  integral (`edit::curves::ramp_source`); a 0 % segment is a freeze. Stills (by file extension
+  or `still`) show their only frame. Subclips add their parents' `subclipIn`. Source times are
+  on the container's clock (the reference's), converted to the decoder's frame numbers with
+  `FrameIndex::frame_at_time`.
+- **Fit and transform**: contain-fit with both sides rounded down to even and the offset to
+  even; scale (of the frame-sized layer, rounded down to even), clockwise rotation about the
+  layer's centre, position truncated to whole pixels (`geometry.rs`). One resample from the
+  source to the output.
+- **Opacity, crop**: opacity multiplies alpha; the crop is a matte on the fitted picture with an
+  inward feather (`crop.*` keyframes too); both keyframable. Keyframes use the model's curves
+  (linear, hold, ease in/out, bezier, the older smoothstep) evaluated exactly at the frame
+  start, clip-local timeline time; values hold before the first and after the last key.
+- **Transitions** (on the incoming clip, from `start − transitionBefore` for
+  `transitionDuration`, default 0.5 s): *cross dissolve* `A·(1 − p) + B·p` of the two composites
+  (below + outgoing, below + incoming), `p` at each frame's start, the outgoing clip continuing
+  past its end for the tail; with nothing before it, a fade-in of the clip's alpha. *Wipe*: a
+  hard edge moving left to right across the frame (`X < W·p`). *Dip to black* (`fade`): a gain on
+  each clip's own picture, the outgoing clip over `transitionBefore`, the incoming over the
+  rest; `pictureDip` retimes it. A disabled side dissolves or wipes against what is below.
+  `transitionClock` retimes dissolves and wipes. Premiere transitions the editor cannot
+  reproduce (`native`) play as dissolves, with a notice.
+- **Titles**: DM Sans or IBM Plex Mono (bundled), size in percent of the frame height, colour,
+  anchor and alignment, 1.2 line pitch, stroke, the reference's 3-pixel black shadow,
+  keyframable opacity.
+- **Generators**: Premiere's black video.
+- **Blending**: on the gamma-encoded signal by default (`BlendSpace::Signal`, as the reference
+  and most editors' Rec.709 timelines do), or in linear light (`BlendSpace::Linear`).
+
+## Not rendered yet
+
+Passed through untouched in the project, drawn without, and reported as
+`NoticeKind::NotRenderedYet` on every frame they affect (and logged once per clip and feature):
+
+| Feature | Phase |
+|---|---|
+| Colour controls, primary grade, LUTs (`color`), input LUTs, grade keyframes | 3 |
+| Masks, chroma key, blend modes, stabilization, other effects, mask keyframes | 3 |
+| Adjustment layers, other Premiere generators (bars, mattes) | 3 |
+| Nested sequences used as clips, multicam clips | 3 (a nested sequence renders on its own through `SequenceId::Nested`) |
+| Camera RAW decoding and settings, Premiere time remapping | 3 |
+| Transition kinds the model does not know | as a cut |
+
+Sound is not mixed here (the `splice-audio` slice): exports carry silence from an
+[`AudioSource`](../splice-media/src/encode.rs) until the mix is plugged in.
+
+## Plugging in the application and the audio engine
+
+Notes for whoever joins this crate with `splice-app` (PR #41) and `splice-audio` (PR #40); neither is integrated here.
+
+**`splice-app`'s `ProgramRenderer`** (`render(&mut self, ctx: &GpuContext, req: &RenderRequest, view: &mut MonitorView) -> Drawn`, plus `stop`, `dropped`, `forget`). An adapter type holding an `Engine` and an `Option<PlaybackSession>`:
+
+- **Device.** Build the engine once on the app's device: `Gpu::from_device(instance, adapter, device, queue)` from `ctx.gpu` (or pass `&ctx.gpu` directly: it is a `splice_render::Gpu`). Engine and app then share textures without copies.
+- **Target.** `view.target` is the `Rgba16Float` linear-light composite the app presents; pass it as `Engine::render`'s (or `PlaybackSession::render`'s) target. The engine fits the sequence into it, so the view may be any size; working textures follow it (at most two sizes are kept).
+- **Time and project.** `req.time` is the sequence time (the engine shows frame `floor(time × rate)`); `req.project` derefs to the `Project` the engine takes; `SequenceId::Main` for the open sequence.
+- **Media paths.** `req.base` (relative media paths) is not known to the engine: give `EngineOptions::resolver` a closure over the app's `document::resolve_media(item, base)`.
+- **Playing.** `req.playing = Some(rate)`: keep (or create) a `PlaybackSession` with `set_rate(rate)` and render through it; `None`: drop the session (that stops its decode-ahead workers) and call `Engine::render`. `stop()` drops the session.
+- **`Drawn`.** `Ok(report)` with `report.layers > 0` is `Picture`; `layers == 0` is `Black` (a gap). `Err(EngineError::Media(..) | Unresolved(..))` is `Unavailable(message)`; on the monitor an offline file is not an error but a `NoticeKind::Warning` in `report.notices` with nothing drawn for that clip, so map "every layer offline" to `Unavailable` if the app wants that state. The engine never returns `Waiting`: a frame that is not decoded ahead in time is decoded synchronously (bounded by one slot of waiting first). `PlaybackStats::missed` counts those source frames; it is not the app's displayed-frame drop count, which the app keeps from its own clock.
+- **Notices.** `report.notices` (not rendered yet, warnings) are per frame; show them in the status line.
+- **`forget(path)`.** The engine has no per-file release yet: call `Engine::release()` (closes every source and drops caches) on a relink.
+
+**`splice-audio`'s `PcmSource`** (`rate()`, `layout()`, `frames()`, `position()`, `seek(frame)`, `read(&mut [Vec<f32>]) -> usize`, planar, short reads, 0 at the end) **onto this crate's `AudioSource`** (`rate()`, `channels()`, `read(start, out)`, interleaved, `start` counted from the export's first frame, `out` filled completely):
+
+- **Origin.** Build the `MixSource` for the export's range: its sample 0 must be the first exported frame's time (`first / rate` of the sequence → `Time::to_samples`). `AudioSource::read(start, ..)` positions are then export-relative; `seek(start)` when `start != position()`.
+- **Short reads.** Loop `read` until `out.len() / channels` frames are filled; past the end (0 returned), fill the rest with silence (the encoder always asks for exactly the frames up to the end of each video frame).
+- **Interleave.** `out[i * channels + c] = planar[c][i]`; the channel order is `Layout`'s (`L R`, or SMPTE `L R C LFE Ls Rs`), which is FFmpeg's default order for 2 and 6 channels, the layouts the encoder writes.
+- **Errors.** `read` returns `splice_media::Result`: map `splice_audio::Error` to `splice_media::Error::Unsupported(message)` (the export then fails and leaves the destination untouched).
+- **Rate.** The encoder writes the source's rate as is: 48 kHz for MOV/MXF PCM and AAC in MP4.
+
+## Performance
+
+See `native/README.md`, "Render engine" (per-frame times at 1080p and UHD on the UHD 630 and
+lavapipe, real-time playback).

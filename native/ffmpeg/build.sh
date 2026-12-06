@@ -75,7 +75,7 @@ flags=(--prefix=/splice --enable-shared --disable-static --disable-programs --di
     --enable-bsf=extract_extradata,h264_mp4toannexb,hevc_mp4toannexb
     --enable-parser=h264,hevc,av1,vp9,mpegvideo,mjpeg,png,dpx,prores,prores_raw,ffv1,dnxhd,aac,aac_latm,ac3,mpegaudio,flac,opus,mpeg4video,vp8,vorbis,jpeg2000
     --enable-decoder="prores,prores_raw,dnxhd,h264,hevc,av1,libdav1d,vp9,mpeg2video,mjpeg,png,tiff,exr,dpx,rawvideo,ffv1,aac,aac_latm,mp3,mp3float,flac,alac,ac3,eac3,opus,wavpack,mp2,mp2float,dvvideo,v210,r210,v410,cfhd,qtrle,jpeg2000,mpeg4,vp8,vorbis,movtext,subrip,webvtt,ccaption,$(pcm decoder)"
-    --enable-encoder="prores_ks,dnxhd,png,tiff,dpx,exr,aac,v210,qtrle,h264_nvenc,hevc_nvenc,av1_nvenc,$(pcm encoder)"
+    --enable-encoder="prores_ks,dnxhd,ffv1,png,tiff,dpx,exr,aac,v210,qtrle,h264_nvenc,hevc_nvenc,av1_nvenc,$(pcm encoder)"
     --enable-muxer=mov,mp4,mxf,wav,image2,mxf_opatom,matroska,aiff --enable-zlib --enable-libdav1d --enable-ffnvcodec --enable-nvdec --enable-nvenc
     --pkg-config-flags=--static --extra-cflags="-I$prefix/include" --extra-ldflags="-L$prefix/lib")
 for backend in "${backends[@]}"; do

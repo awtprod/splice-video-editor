@@ -579,6 +579,19 @@ impl FrameIndex {
         n.min(self.len().saturating_sub(1) as u64)
     }
 
+    /// [`FrameIndex::time_of`] as a project [`crate::Time`], losslessly (see [`crate::time`]).
+    pub fn time_of_model(&self, pts: i64) -> std::result::Result<crate::Time, crate::InexactTime> {
+        self.time_of(pts).to_time()
+    }
+
+    /// The frame shown at project time `time` from the first frame: the last frame whose
+    /// timestamp is at or before it (the time is rounded down to the time base, exactly).
+    pub fn frame_at_time(&self, time: crate::Time) -> usize {
+        let first = self.pts.first().copied().unwrap_or(0);
+        let ticks = crate::Timestamp::from_time_floor(time, self.time_base).pts;
+        self.shown_at(first.saturating_add(ticks))
+    }
+
     /// The frame shown at `time` seconds from the first frame.
     pub fn frame_at(&self, time: Rational) -> usize {
         let first = self.pts.first().copied().unwrap_or(0);

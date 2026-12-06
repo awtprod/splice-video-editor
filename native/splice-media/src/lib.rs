@@ -29,6 +29,7 @@ pub mod audio;
 pub mod audio_reader;
 pub mod cache;
 pub mod color;
+pub mod encode;
 mod ffi;
 pub mod frame;
 pub mod index;
@@ -58,7 +59,7 @@ pub use index_cache::{FileIdentity, IndexCache, IndexCacheStats};
 pub use input::{InputOptions, Interrupter};
 pub use pool::{DecoderPool, PoolConfig, PoolStats, PooledDecoder};
 pub use readahead::{Direction, ReadAhead, ReadAheadStats};
-pub use time::{Rational, Timestamp};
+pub use time::{FrameRate, InexactTime, Rational, Time, Timestamp};
 pub use video::{HwPreference, HwStatus, SeekStats, ThreadKind, Timecode, VideoDecoder, VideoInfo, VideoOptions};
 
 /// FFmpeg's pixel-format enum, for building frames by hand (tests, tools).

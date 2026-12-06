@@ -3,7 +3,8 @@ name = "splice-nleprojects"
 description = "Premiere Pro and DaVinci Resolve project files for Splice: read, write, bounded against hostile input"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# rusqlite 0.43 (bundling SQLite 3.54, RUSTSEC-2026-0459) declares Rust 1.89.
+rust-version = "1.89"
 # No licence field: Splice's licence has not been chosen yet.
 repository.workspace = true
 publish = false
@@ -19,10 +20,11 @@ path = "src/bin/splice-nleprojects.rs"
 serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
 splice-model = { path = "../splice-model" }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-ruzstd = { version = "0.8", default-features = false, features = ["std", "hash"] }
-rusqlite = { version = "0.37", features = ["bundled", "hooks", "limits"] }
+ruzstd = { version = "0.9.1", default-features = false, features = ["std", "hash"] }
+rusqlite = { version = "0.43", features = ["bundled", "hooks", "limits"] }
 base64 = "0.22"
 sha2 = "0.10"
+same-file = "1"
 
 [lints.rust]
 unsafe_code = "forbid"

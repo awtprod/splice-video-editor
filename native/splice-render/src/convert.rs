@@ -161,7 +161,7 @@ impl Converter {
     fn draw(&mut self, gpu: &Gpu, frame: &GpuFrame) -> Result<wgpu::SubmissionIndex> {
         self.ensure_targets(gpu, frame.width, frame.height)?;
         let targets = self.targets.as_ref().ok_or(Error::Unsupported("no targets".into()))?;
-        let layer = Layer { frame, transform: Affine::IDENTITY, opacity: 1.0, crop: None, blend: Blend::Replace };
+        let layer = Layer { blend: Blend::Replace, ..Layer::new(frame, Affine::IDENTITY) };
         let base = ComposeSettings {
             linearize: self.settings.linearize,
             ref_white: self.settings.ref_white,
@@ -170,6 +170,7 @@ impl Converter {
             output: OutputMode::Linear,
             // One frame on its own, read back as it is: no change of primaries.
             target_primaries: frame.color.primaries,
+            blend_space: crate::BlendSpace::Linear,
         };
         self.compositor.settings = base;
         let mut last = self.compositor.compose(gpu, &targets.linear, std::slice::from_ref(&layer))?;

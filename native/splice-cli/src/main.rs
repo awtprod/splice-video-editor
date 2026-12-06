@@ -1,0 +1,605 @@
+//! `splice`: Splice headless. Validates, probes, renders single frames, exports and converts
+//! projects through the same engine the application uses.
+//!
+//! ```text
+//! splice validate <project>                         model checks, then every frame planned as the export would
+//! splice probe <media>                              streams, frame index and colour as JSON
+//! splice render-frame <project> <out.png|.exr|.rgba16f> --at <time>
+//! splice export <project> <out.mov|.mp4|.mxf|.mkv> [--codec prores_hq] [--range <start>:<end>]
+//! splice convert <reference.splice.json> <native.json>
+//! splice plan <project> --at <time>                 the frame plan as JSON (tests, debugging)
+//! splice codecs                                     export presets and which encoders this build has
+//! splice bench <project> [--frames N] [--mode playback|seek]   time per frame, GPU waited for
+//! ```
+//!
+//! Common options: `--sequence <main|media id>`, `--media-root <dir>` (where the reference's
+//! `/media/...` URLs point; default `$SPLICE_MEDIA_ROOT`, else `$SPLICE_DATA_DIR/media`),
+//! `--blend signal|linear`, `--json` (machine-readable report on stdout).
+//!
+//! Times: seconds (`12.5`, `1001/24000`), a frame (`f:120`) or a timecode (`01:00:10:00`, from
+//! the sequence's start timecode).
+//!
+//! Exit status: 0 done, 1 refused (invalid project, a frame that cannot be drawn), 2 usage or
+//! I/O error.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use splice_engine::encode::VideoCodec;
+use splice_engine::{Engine, EngineOptions, ExportOptions, SequenceId, Strictness};
+use splice_media::Time;
+use splice_model::Project;
+use splice_render::{BlendSpace, Encoding, Gpu, GpuOptions};
+
+const USAGE: &str = "usage:
+  splice validate <project> [--sequence ID]
+  splice probe <media>
+  splice render-frame <project> <out.png|out.exr|out.rgba16f> --at <time> [--size WxH]
+  splice export <project> <out> [--codec NAME] [--container mov|mp4|mxf|mkv] [--range START:END] [--bitrate BPS] [--quality CRF] [--alpha] [--no-timecode] [--no-audio] [--hw-device PATH]
+  splice convert <reference.splice.json> <out.json>
+  splice plan <project> --at <time>
+  splice codecs
+  splice bench <project> [--frames N] [--at TIME] [--size WxH] [--mode playback|seek]
+options: --sequence ID, --media-root DIR, --blend signal|linear, --json, --report FILE";
+
+struct Fail(u8, String);
+
+impl From<splice_engine::EngineError> for Fail {
+    fn from(e: splice_engine::EngineError) -> Self {
+        match e {
+            splice_engine::EngineError::Plan(m) => Fail(1, m),
+            other => Fail(1, other.to_string()),
+        }
+    }
+}
+
+fn usage(msg: &str) -> Fail {
+    Fail(2, format!("{msg}\n{USAGE}"))
+}
+
+/// Parsed arguments: positionals and `--name value` / `--flag` options.
+struct Args {
+    positional: Vec<String>,
+    options: Vec<(String, Option<String>)>,
+}
+
+const FLAGS: &[&str] = &["--json", "--no-audio", "--alpha", "--no-timecode"];
+
+impl Args {
+    fn parse(raw: &[String]) -> Result<Args, Fail> {
+        let mut positional = Vec::new();
+        let mut options = Vec::new();
+        let mut it = raw.iter();
+        while let Some(a) = it.next() {
+            if let Some(name) = a.strip_prefix("--") {
+                if FLAGS.contains(&a.as_str()) {
+                    options.push((name.to_owned(), None));
+                } else if let Some((k, v)) = name.split_once('=') {
+                    options.push((k.to_owned(), Some(v.to_owned())));
+                } else {
+                    let v = it.next().ok_or_else(|| usage(&format!("--{name} needs a value")))?;
+                    options.push((name.to_owned(), Some(v.clone())));
+                }
+            } else if a == "-o" {
+                let v = it.next().ok_or_else(|| usage("-o needs a value"))?;
+                positional.push(v.clone());
+            } else {
+                positional.push(a.clone());
+            }
+        }
+        Ok(Args { positional, options })
+    }
+    fn get(&self, name: &str) -> Option<&str> {
+        self.options.iter().rev().find(|(k, _)| k == name).and_then(|(_, v)| v.as_deref())
+    }
+    fn flag(&self, name: &str) -> bool {
+        self.options.iter().any(|(k, _)| k == name)
+    }
+}
+
+fn read(path: &str) -> Result<String, Fail> {
+    std::fs::read_to_string(path).map_err(|e| Fail(2, format!("cannot read {path}: {e}")))
+}
+
+/// Opens a native or reference project, validated.
+/// Opens a native or reference project; a reference project keeps its look (the reference's
+/// reading of untagged and 240M/FCC sources, `splice_engine::reference`).
+fn open(path: &str, args: &Args) -> Result<splice_model::migrate::Imported, Fail> {
+    Ok(open_reporting(path, args)?.imported)
+}
+
+fn open_reporting(path: &str, args: &Args) -> Result<splice_engine::reference::Opened, Fail> {
+    let text = read(path)?;
+    let root = media_root(args);
+    let resolve = |m: &splice_model::schema::Media| splice_engine::resolve_media(m, root.as_deref());
+    let opened = splice_engine::reference::open_project(&text, &resolve)
+        .map_err(|e| Fail(1, format!("invalid: {} [{}]", e.message, e.code.as_str())))?;
+    for (id, why) in &opened.colour.unprobed {
+        eprintln!(
+            "note: media {id} could not be probed for its colour tags ({why}); it is read with the engine's default"
+        );
+    }
+    Ok(opened)
+}
+
+fn media_root(args: &Args) -> Option<PathBuf> {
+    if let Some(r) = args.get("media-root") {
+        return Some(PathBuf::from(r));
+    }
+    if let Some(r) = std::env::var_os("SPLICE_MEDIA_ROOT") {
+        return Some(PathBuf::from(r));
+    }
+    std::env::var_os("SPLICE_DATA_DIR").map(|d| PathBuf::from(d).join("media"))
+}
+
+fn engine_options(args: &Args) -> Result<EngineOptions, Fail> {
+    let blend = match args.get("blend") {
+        None | Some("signal") => BlendSpace::Signal,
+        Some("linear") => BlendSpace::Linear,
+        Some(other) => return Err(usage(&format!("--blend {other}: signal or linear"))),
+    };
+    Ok(EngineOptions { media_root: media_root(args), blend, ..Default::default() })
+}
+
+fn gpu() -> Result<Gpu, Fail> {
+    Gpu::new(&GpuOptions::default()).map_err(|e| Fail(2, e.to_string()))
+}
+
+/// A time on the sequence: seconds, `f:N`, or a timecode label.
+fn parse_time(text: &str, seq: &Project) -> Result<Time, Fail> {
+    if let Some(n) = text.strip_prefix("f:") {
+        let n: i64 = n.parse().map_err(|_| usage(&format!("bad frame {text}")))?;
+        return Ok(seq.frame_rate.frames(n));
+    }
+    if text.matches(':').count() >= 2 || text.contains(';') {
+        let tc = seq.timecode();
+        let frames = splice_model::timecode::parse_smpte(text, seq.frame_rate, Some(tc.drop_frame))
+            .map_err(|e| usage(&format!("bad timecode {text}: {e:?}")))?;
+        return Ok(seq.frame_rate.frames(frames - tc.start));
+    }
+    if let Some((n, d)) = text.split_once('/') {
+        let (n, d): (i64, i64) =
+            (n.trim().parse().map_err(|_| usage(text))?, d.trim().parse().map_err(|_| usage(text))?);
+        return Time::from_ratio_round(n as i128, d as i128).ok_or_else(|| usage(&format!("bad time {text}")));
+    }
+    let s: f64 = text.parse().map_err(|_| usage(&format!("bad time {text}")))?;
+    Time::from_secs_f64(s).ok_or_else(|| usage(&format!("bad time {text}")))
+}
+
+/// `START:END` (seconds), `HH:MM:SS:FF-HH:MM:SS:FF` (timecodes), `f:N-f:M` or `f:N:f:M`
+/// (frames): the two ends of a `--range`.
+fn split_range(r: &str) -> Result<(&str, &str), Fail> {
+    if let Some(pair) = r.split_once('-') {
+        return Ok(pair);
+    }
+    if let Some(i) = r.find(":f:") {
+        return Ok((&r[..i], &r[i + 1..]));
+    }
+    if r.matches(':').count() == 1 {
+        return Ok(r.split_once(':').expect("one colon"));
+    }
+    Err(usage(&format!("--range {r}: START:END in seconds, or START-END for timecodes and f:N frames")))
+}
+
+fn sequence_of(args: &Args) -> SequenceId {
+    args.get("sequence").map(SequenceId::parse).unwrap_or(SequenceId::Main)
+}
+
+fn print_json(value: &impl serde::Serialize) {
+    println!("{}", serde_json::to_string_pretty(value).unwrap_or_default());
+}
+
+fn validate(args: &Args) -> Result<ExitCode, Fail> {
+    let [_, path] = args.positional.as_slice() else { return Err(usage("validate <project>")) };
+    let imported = open(path, args)?;
+    let p = &imported.project;
+    for off in &imported.report.off_grid {
+        println!("off-grid: {} was {} s, now {} s", off.path, off.seconds, off.snapped);
+    }
+    for note in &imported.report.notes {
+        println!("note: {note}");
+    }
+    let seq = splice_engine::plan::sequence(p, &sequence_of(args))?;
+    let frames = splice_engine::plan::timeline_frames(seq);
+    let mut notices = std::collections::BTreeSet::new();
+    let mut refusal = None;
+    for f in 0..frames {
+        match splice_engine::plan_frame(seq, f, Strictness::Export) {
+            Ok(plan) => notices.extend(plan.notices),
+            Err(e) => {
+                refusal = Some(format!("frame {f}: {e}"));
+                break;
+            }
+        }
+    }
+    println!(
+        "valid: {:?}, {}x{} at {} fps, {} clips, {} media, {} frames",
+        seq.name,
+        seq.width,
+        seq.height,
+        seq.frame_rate,
+        seq.clips.len(),
+        seq.media.len(),
+        frames
+    );
+    for n in &notices {
+        println!("notice: {n}");
+    }
+    if let Err(e) = splice_model::validate::export_limits(&splice_model::migrate::export_reference(p)) {
+        println!("export: {} [{}]", e.message, e.code.as_str());
+        return Ok(ExitCode::from(1));
+    }
+    if let Some(r) = refusal {
+        println!("export: {r}");
+        return Ok(ExitCode::from(1));
+    }
+    // What `splice export` checks before it renders: the range (an empty sequence, the frame
+    // size, the 12-hour limit), every picture file it would read (present and decodable), and
+    // the footage each clip and transition needs.
+    let refusal = (|| -> Result<(), splice_engine::EngineError> {
+        let (first, stop) = splice_engine::export::export_range(seq, None)?;
+        let root = media_root(args);
+        let resolve = |m: &splice_model::schema::Media| splice_engine::resolve_media(m, root.as_deref());
+        let mut lengths = std::collections::HashMap::new();
+        let mut length = |path: &Path| -> Result<(u64, Time), splice_engine::EngineError> {
+            if let Some(l) = lengths.get(path) {
+                return Ok(*l);
+            }
+            let l = splice_engine::export::probe_length(path)?;
+            lengths.insert(path.to_path_buf(), l);
+            Ok(l)
+        };
+        for clip in seq.clips.iter().filter(|c| c.kind == splice_model::schema::ClipKind::Video) {
+            let Some(m) = clip.media_id.as_deref().and_then(|id| seq.media_by_id(id)) else { continue };
+            let (m, _) = splice_engine::plan::root_media(seq, m)?;
+            if m.native_generator.is_some() || m.nested_project.is_some() || m.multicam.is_some() {
+                continue;
+            }
+            match resolve(m) {
+                Some(path) => {
+                    length(&path)?;
+                }
+                None if m.offline == Some(true) => {
+                    return Err(splice_engine::EngineError::Plan(format!("Relink {} before exporting.", m.name)));
+                }
+                None => return Err(splice_engine::EngineError::Plan("Media file is unavailable".into())),
+            }
+        }
+        splice_engine::export::check_footage_with(seq, first, stop, &resolve, &mut length)
+    })();
+    if let Err(e) = refusal {
+        println!("export: {e}");
+        return Ok(ExitCode::from(1));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn probe(args: &Args) -> Result<ExitCode, Fail> {
+    let [_, path] = args.positional.as_slice() else { return Err(usage("probe <media>")) };
+    splice_media::init();
+    let decoder = splice_media::VideoDecoder::open(path, &splice_media::VideoOptions::default())
+        .map_err(|e| Fail(1, format!("{path}: {e}")))?;
+    let info = decoder.info();
+    let audio = splice_media::AudioDecoder::open(path, Some(info.start)).ok().map(|a| a.info().clone());
+    print_json(&serde_json::json!({
+        "path": path,
+        "video": info,
+        "frameRate": info.model_frame_rate().map(|r| r.to_string()),
+        "startOffset": info.model_start_offset().ok().map(|t| t.to_string()),
+        "audio": audio,
+    }));
+    Ok(ExitCode::SUCCESS)
+}
+
+fn signal_rgba(
+    engine: &Engine,
+    gpu: &Gpu,
+    tex: &splice_render::wgpu::Texture,
+    enc: Encoding,
+) -> Result<Vec<f32>, Fail> {
+    // Signal values, straight alpha.
+    let (_, _, mut px) = splice_render::read_texture(gpu, tex).map_err(|e| Fail(1, e.to_string()))?;
+    let _ = engine;
+    for p in px.as_chunks_mut::<4>().0.iter_mut() {
+        let a = p[3];
+        for c in &mut p[..3] {
+            let v = if a > 0.0 { *c / a } else { 0.0 };
+            *c = match enc {
+                Encoding::Signal | Encoding::SignalDisplay => v,
+                Encoding::Linear => {
+                    if v < 0.018 {
+                        v * 4.5
+                    } else {
+                        1.099 * v.powf(0.45) - 0.099
+                    }
+                }
+            };
+        }
+    }
+    Ok(px)
+}
+
+fn render_frame(args: &Args) -> Result<ExitCode, Fail> {
+    let [_, path, out] = args.positional.as_slice() else { return Err(usage("render-frame <project> <out>")) };
+    let imported = open(path, args)?;
+    let seq = splice_engine::plan::sequence(&imported.project, &sequence_of(args))?;
+    let at = parse_time(args.get("at").ok_or_else(|| usage("render-frame needs --at"))?, seq)?;
+    let frame = seq.frame_rate.frame_floor(at);
+    let (w, h) = match args.get("size") {
+        Some(s) => {
+            let (a, b) = s.split_once('x').ok_or_else(|| usage("--size WxH"))?;
+            (a.parse().map_err(|_| usage("--size WxH"))?, b.parse().map_err(|_| usage("--size WxH"))?)
+        }
+        None => (seq.width, seq.height),
+    };
+    let gpu = gpu()?;
+    let mut engine = Engine::new(&gpu, engine_options(args)?);
+    let (tex, enc, report) = engine.render_frame(&gpu, seq, frame, w, h, Strictness::Monitor)?;
+    let out = Path::new(out);
+    let ext = out.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => {
+            let px = signal_rgba(&engine, &gpu, &tex, enc)?;
+            let mut data = Vec::with_capacity(px.len() * 2);
+            for v in px {
+                data.extend_from_slice(&((v.clamp(0.0, 1.0) * 65535.0).round() as u16).to_be_bytes());
+            }
+            let file = std::fs::File::create(out).map_err(|e| Fail(2, format!("{}: {e}", out.display())))?;
+            let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Sixteen);
+            let mut writer = enc.write_header().map_err(|e| Fail(2, e.to_string()))?;
+            writer.write_image_data(&data).map_err(|e| Fail(2, e.to_string()))?;
+        }
+        "exr" | "rgba16f" | "raw" => {
+            let lin = splice_render::Compositor::target(&gpu, w, h).map_err(|e| Fail(1, e.to_string()))?;
+            engine.to_linear(&gpu, &tex, &lin, enc)?;
+            let (_, _, px) = splice_render::read_texture(&gpu, &lin).map_err(|e| Fail(1, e.to_string()))?;
+            if ext == "exr" {
+                splice_media::encode::write_exr(out, w, h, &px).map_err(|e| Fail(2, e.to_string()))?;
+            } else {
+                let bytes: Vec<u8> = px.iter().flat_map(|v| half::f16::from_f32(*v).to_le_bytes()).collect();
+                std::fs::write(out, bytes).map_err(|e| Fail(2, format!("{}: {e}", out.display())))?;
+            }
+        }
+        _ => return Err(usage("render-frame writes .png (16-bit R'G'B'A), .exr or .rgba16f (linear light)")),
+    }
+    if args.flag("json") {
+        print_json(&report);
+    } else {
+        for n in &report.notices {
+            eprintln!("notice: {n}");
+        }
+        println!("wrote {} (frame {frame}, {} layers)", out.display(), report.layers);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn export(args: &Args) -> Result<ExitCode, Fail> {
+    let [_, path, out] = args.positional.as_slice() else { return Err(usage("export <project> <out>")) };
+    let imported = open(path, args)?;
+    let project = &imported.project;
+    let sequence = sequence_of(args);
+    // The reference export's limits: frame size and length with its messages, then the
+    // model's (clip, media and track counts).
+    splice_engine::export::check_sequence(splice_engine::plan::sequence(project, &sequence)?)?;
+    splice_model::validate::export_limits(&splice_model::migrate::export_reference(project))
+        .map_err(|e| Fail(1, e.message.clone()))?;
+    let seq = splice_engine::plan::sequence(project, &sequence)?;
+    let codec_name = args.get("codec").unwrap_or("prores_hq");
+    let codec = VideoCodec::parse(codec_name).ok_or_else(|| usage(&format!("unknown codec {codec_name}")))?;
+    let mut options = ExportOptions::new(codec);
+    options.sequence = sequence;
+    if let Some(r) = args.get("range") {
+        let (a, b) = split_range(r)?;
+        options.range = Some((parse_time(a, seq)?, parse_time(b, seq)?));
+    }
+    options.bitrate = args.get("bitrate").map(|b| b.parse()).transpose().map_err(|_| usage("--bitrate BPS"))?;
+    options.hw_device = args.get("hw-device").map(str::to_owned);
+    options.quality = args.get("quality").map(|q| q.parse()).transpose().map_err(|_| usage("--quality N"))?;
+    options.picture_only = args.flag("no-audio");
+    options.alpha = args.flag("alpha");
+    options.timecode = !args.flag("no-timecode");
+    if let Some(c) = args.get("container") {
+        options.container = Some(
+            splice_media::encode::Container::of_path(Path::new(&format!("x.{c}")))
+                .ok_or_else(|| usage(&format!("--container {c}: mov, mp4, mxf or mkv")))?,
+        );
+    }
+    // Ctrl-C cancels: the export stops before its next frame, removes its partial file and
+    // leaves the destination as it was; a second Ctrl-C exits at once.
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = cancel.clone();
+    let _ = ctrlc::set_handler(move || {
+        if flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            std::process::exit(130);
+        }
+    });
+    options.cancel = Some(cancel);
+    let gpu = gpu()?;
+    let mut engine = Engine::new(&gpu, engine_options(args)?);
+    let report = match splice_engine::export(&mut engine, &gpu, project, Path::new(out), options) {
+        Err(splice_engine::EngineError::Cancelled) => {
+            return Err(Fail(130, "export cancelled; nothing was written".into()));
+        }
+        other => other?,
+    };
+    if let Some(file) = args.get("report") {
+        std::fs::write(file, serde_json::to_string_pretty(&report).unwrap_or_default())
+            .map_err(|e| Fail(2, format!("{file}: {e}")))?;
+    }
+    if args.flag("json") {
+        print_json(&report);
+    } else {
+        for n in &report.notices {
+            eprintln!("notice: {n}");
+        }
+        println!(
+            "wrote {out}: {} frames from frame {}, {} ({}), {:.1} s; per frame: render {:.1} ms, planes {:.1} ms, encode {:.1} ms",
+            report.frames,
+            report.first,
+            report.encode.encoder,
+            report.timecode.as_deref().unwrap_or("no timecode"),
+            report.seconds,
+            report.render_ms,
+            report.planes_ms,
+            report.encode_ms
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn convert(args: &Args) -> Result<ExitCode, Fail> {
+    let [_, input, output] = args.positional.as_slice() else { return Err(usage("convert <in> <out>")) };
+    let opened = open_reporting(input, args)?;
+    for id in &opened.colour.untagged_bt601 {
+        println!(
+            "colour: media {id} has no matrix tag and no colorMatrix: colorMatrix bt601, as the reference reads it"
+        );
+    }
+    for id in &opened.colour.forced_bt601 {
+        println!("colour: media {id} is tagged SMPTE 240M or FCC: read as BT.601, as the reference does");
+    }
+    let imported = opened.imported;
+    for note in &imported.report.notes {
+        println!("note: {note}");
+    }
+    splice_model::migrate::validate_native(&imported.project)
+        .map_err(|e| Fail(1, format!("not written: the converted project would not open: {}", e.message)))?;
+    std::fs::write(output, splice_model::migrate::save_native(&imported.project))
+        .map_err(|e| Fail(2, format!("{output}: {e}")))?;
+    println!("wrote {output} (format {})", splice_model::schema::SCHEMA_VERSION);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn plan(args: &Args) -> Result<ExitCode, Fail> {
+    let [_, path] = args.positional.as_slice() else { return Err(usage("plan <project> --at <time>")) };
+    let imported = open(path, args)?;
+    let seq = splice_engine::plan::sequence(&imported.project, &sequence_of(args))?;
+    let at = parse_time(args.get("at").ok_or_else(|| usage("plan needs --at"))?, seq)?;
+    let plan = splice_engine::plan_frame(seq, seq.frame_rate.frame_floor(at), Strictness::Monitor)?;
+    println!("{plan:#?}");
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Renders frames as the monitor does and reports the time per frame (GPU work waited for).
+fn bench(args: &Args) -> Result<ExitCode, Fail> {
+    let [_, path] = args.positional.as_slice() else { return Err(usage("bench <project>")) };
+    let imported = open(path, args)?;
+    let seq = splice_engine::plan::sequence(&imported.project, &sequence_of(args))?;
+    let from = match args.get("at") {
+        Some(t) => seq.frame_rate.frame_floor(parse_time(t, seq)?),
+        None => 0,
+    };
+    let frames: i64 =
+        args.get("frames").map(|f| f.parse()).transpose().map_err(|_| usage("--frames N"))?.unwrap_or(120);
+    let (w, h) = match args.get("size") {
+        Some(s) => {
+            let (a, b) = s.split_once('x').ok_or_else(|| usage("--size WxH"))?;
+            (a.parse().map_err(|_| usage("--size WxH"))?, b.parse().map_err(|_| usage("--size WxH"))?)
+        }
+        None => (seq.width, seq.height),
+    };
+    let mode = args.get("mode").unwrap_or("playback");
+    let gpu = gpu()?;
+    let mut engine = Engine::new(&gpu, engine_options(args)?);
+    let target = splice_render::Compositor::target(&gpu, w, h).map_err(|e| Fail(1, e.to_string()))?;
+    let mut session = splice_engine::PlaybackSession::new(sequence_of(args), 1.0);
+    let mut times = Vec::new();
+    let mut decode = Vec::new();
+    let mut upload = Vec::new();
+    let mut composite = Vec::new();
+    let slot = 1000.0 / seq.frame_rate.as_f64();
+    let started = std::time::Instant::now();
+    for i in 0..frames {
+        let t0 = std::time::Instant::now();
+        let time = seq.frame_rate.frames(from + i);
+        let report = match mode {
+            "playback" => session.render(&mut engine, &gpu, &imported.project, time, &target)?,
+            "seek" => engine.render(&gpu, &imported.project, &sequence_of(args), time, &target)?,
+            other => return Err(usage(&format!("--mode {other}: playback or seek"))),
+        };
+        gpu.wait();
+        times.push(t0.elapsed().as_secs_f64() * 1e3);
+        decode.push(report.timings.decode_ms);
+        upload.push(report.timings.upload_ms);
+        composite.push(report.timings.composite_ms);
+    }
+    let wall = started.elapsed().as_secs_f64();
+    let warm: Vec<f64> = times.iter().copied().skip(5).collect();
+    let mut sorted = warm.clone();
+    sorted.sort_by(f64::total_cmp);
+    let mean = warm.iter().sum::<f64>() / warm.len().max(1) as f64;
+    let p95 = sorted.get(sorted.len() * 95 / 100).copied().unwrap_or(0.0);
+    let late = warm.iter().filter(|t| **t > slot).count();
+    let summary = serde_json::json!({
+        "adapter": gpu.summary.name,
+        "mode": mode,
+        "size": format!("{w}x{h}"),
+        "frames": frames,
+        "rate": seq.frame_rate.to_string(),
+        "slotMs": slot,
+        "meanMs": mean,
+        "p95Ms": p95,
+        "maxMs": sorted.last().copied().unwrap_or(0.0),
+        "framesOverSlot": late,
+        "meanDecodeMs": decode.iter().skip(5).sum::<f64>() / warm.len().max(1) as f64,
+        "meanUploadMs": upload.iter().skip(5).sum::<f64>() / warm.len().max(1) as f64,
+        "meanCompositeSubmitMs": composite.iter().skip(5).sum::<f64>() / warm.len().max(1) as f64,
+        "wallSeconds": wall,
+        "fps": frames as f64 / wall,
+        "playback": session.stats(),
+    });
+    print_json(&summary);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn codecs() -> Result<ExitCode, Fail> {
+    splice_media::init();
+    for name in VideoCodec::PRESETS {
+        let codec = VideoCodec::parse(name).expect("preset");
+        let p = codec.planar();
+        println!(
+            "{name:14} {:?}, {}-bit {} {}",
+            codec,
+            p.depth,
+            match (p.log2_chroma_w, p.log2_chroma_h) {
+                (0, 0) => "4:4:4",
+                (1, 0) => "4:2:2",
+                _ => "4:2:0",
+            },
+            if p.alpha { "with alpha" } else { "" }
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run(raw: &[String]) -> Result<ExitCode, Fail> {
+    let args = Args::parse(raw)?;
+    match args.positional.first().map(String::as_str) {
+        Some("validate") => validate(&args),
+        Some("probe") => probe(&args),
+        Some("render-frame") => render_frame(&args),
+        Some("export") => export(&args),
+        Some("convert") => convert(&args),
+        Some("plan") => plan(&args),
+        Some("codecs") => codecs(),
+        Some("bench") => bench(&args),
+        _ => Err(usage("")),
+    }
+}
+
+fn main() -> ExitCode {
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("warn,wgpu_hal=error,wgpu_core=error,naga=error"),
+    )
+    .init();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(code) => code,
+        Err(Fail(code, msg)) => {
+            eprintln!("splice: {msg}");
+            ExitCode::from(code)
+        }
+    }
+}

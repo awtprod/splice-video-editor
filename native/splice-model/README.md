@@ -10,8 +10,9 @@ From `native/` (it is a member of the native workspace and needs neither FFmpeg 
 cargo test -p splice-model                                       # unit, migration, conformance, property, boundary tests
 cargo test -p splice-model --test conformance -- --nocapture    # with the per-operation and per-reason tables
 cargo test -p splice-model --release --test perf -- --nocapture # edit timings at 1k, 10k and 20k clips
-cargo run -p splice-model --bin splice -- validate project.splice.json
-cargo run -p splice-model --bin splice -- migrate project.splice.json project.native.json
+cargo run -p splice-model --bin splice-model -- validate project.splice.json
+cargo run -p splice-model --bin splice-model -- migrate project.splice.json project.native.json
+# `splice` (splice-cli) has the same validate and convert, plus render-frame and export
 ```
 
 CI: the `model` job of `.github/workflows/native.yml` (Linux and Windows, no FFmpeg installed)
@@ -91,7 +92,7 @@ The native format carries `schemaVersion` (now 2). `open_native` refuses a missi
 fractional or newer version with a clear message, upgrades older ones step by step
 (`upgrade_step`: 1→2 dropped the float `fps`), and then validates the project in full; it never
 trusts a file. Nested sequences carry their own version and are checked and upgraded the same way.
-`splice migrate` writes only a project that opens again (it exits 1 and writes nothing otherwise). Unknown fields at every level survive both formats.
+`splice-model migrate` (and `splice convert`) writes only a project that opens again (it exits 1 and writes nothing otherwise). Unknown fields at every level survive both formats.
 
 ## Types
 
