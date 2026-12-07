@@ -173,6 +173,25 @@ fn a_worker_panic_with_stderr_broken_is_reported_and_the_app_lives() {
     // And an FFmpeg error naming its media, logged as the editor logs them.
     let media = home.join("Private Films").join("SecretClient").join("ReviewUserCut.mov");
     log::warn!("Error opening input file {}.", media.display());
+    // A real FFmpeg open failure on a nested file:// address, in FFmpeg's own words (logged
+    // before Splice knows the path, so only the report's own pass can take it out), then the
+    // library's, and a relative path whose folders have spaces.
+    let nested = home.join("Acme North America").join("SecretClient").join("ReviewCut.mov");
+    let url = format!("file://{}", nested.display());
+    match std::process::Command::new("ffmpeg").args(["-nostdin", "-v", "error", "-i", &url]).output() {
+        Ok(o) => {
+            let said = String::from_utf8_lossy(&o.stderr).into_owned();
+            assert!(said.contains("ReviewCut.mov"), "FFmpeg names the file: {said}");
+            for l in said.lines() {
+                log::warn!("{l}");
+            }
+        }
+        Err(e) => println!("no ffmpeg program to ask ({e}); the library's failure only"),
+    }
+    if let Err(e) = splice_media::VideoDecoder::open(&url, &splice_media::VideoOptions::default()) {
+        log::warn!("{e}");
+    }
+    log::warn!("Could not import: Acme North America/clip.mov: not a media file");
     let t = Instant::now();
     let worker =
         std::thread::Builder::new().name("audio-probe".into()).spawn(|| panic!("fixture worker panic")).unwrap();
@@ -200,7 +219,18 @@ fn a_worker_panic_with_stderr_broken_is_reported_and_the_app_lives() {
     ] {
         assert!(text.contains(want), "{want:?} in:\n{text}");
     }
-    for leak in ["ReviewUser", "/home", "Private", "Films", "SecretClient", &home.display().to_string()] {
+    assert!(text.contains("ReviewCut.mov") && text.contains("clip.mov"), "the file names stay:\n{text}");
+    for leak in [
+        "ReviewUser",
+        "/home",
+        "Private",
+        "Films",
+        "SecretClient",
+        "Acme",
+        "North America",
+        "file:/",
+        &home.display().to_string(),
+    ] {
         assert!(!text.contains(leak), "{leak:?} left in the shareable report:\n{text}");
     }
     assert_eq!(splice_app::crashlog::pending_report(&logs), None, "a worker's panic is not offered as a crash");

@@ -40,6 +40,7 @@ mod mov;
 mod mxf;
 pub mod pool;
 pub mod readahead;
+pub mod redact;
 pub mod time;
 pub mod video;
 

@@ -89,14 +89,14 @@ fn an_older_report_is_shown_redacted() {
     let dir = common::scratch("alpha-legacy");
     let logs = dir.join("logs");
     std::fs::create_dir_all(&logs).unwrap();
-    std::fs::write(logs.join("crash-20261201000000-1.txt"), "old report: /vault/ReviewUser/SecretClient/Cut.splice\n")
+    std::fs::write(logs.join("crash-20261201000000-1.txt"), "old report: /vault/ReviewUser/SecretClient/Cut.splice\nffmpeg: file:///vault/SecretClient/ReviewCut.mov: No such file\n")
         .unwrap();
     std::fs::write(logs.join(splice_app::crashlog::PENDING), "crash-20261201000000-1.txt\n").unwrap();
     let mut app = common::app(&dir);
     app.log_dir = logs;
     app.offer_crash_report();
     let Some(Dialog::Crashed(_, text)) = &app.dialog else { panic!("the report is offered") };
-    assert_eq!(text, "old report: Cut.splice\n");
+    assert_eq!(text, "old report: Cut.splice\nffmpeg: ReviewCut.mov: No such file\n");
 }
 
 /// Help → Report a bug… opens the logs folder and a GitHub issue with the details filled in.

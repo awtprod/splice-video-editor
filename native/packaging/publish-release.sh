@@ -129,7 +129,9 @@ while IFS=$'\t' read -r name size state digest aid; do
     [ -n "$name" ] || continue
     [ "$state" = uploaded ] || fail "$name is $state in the draft (release $id); left as a draft"
     # ("-": no digest; an empty field would vanish between tabs.)
-    if [ -n "$digest" ] && [ "$digest" != - ]; then
+    # Only GitHub's documented form counts ("sha256:" and 64 lowercase hex digits); anything
+    # else, or none, and the file is hashed as downloaded back.
+    if [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]; then
         sum=${digest#sha256:}
     else
         # No digest from GitHub: the file is downloaded back from the draft and hashed.
@@ -148,17 +150,25 @@ fi
 
 # 6. Published by the draft's id (not looked up by tag again), as a pre-release.
 if [ "$prerelease" = true ]; then
-    # The tag once more, just before: it may have moved while the draft was made.
-    now=$(tag_commit)
+    # The tag once more, just before: it may have moved while the draft was made (a lookup
+    # that fails is not a confirmation).
+    now=$(tag_commit) || fail "could not read the remote tag $TAG before publishing; release $id left as a draft"
     [ "$now" = "$SHA" ] || fail "the remote tag $TAG moved to ${now:-nothing} while the draft was made; release $id left as a draft"
-    "$GH" api -X PATCH "repos/$REPO/releases/$id" -F draft=false -F prerelease=true -f make_latest=false >/dev/null
-    # And just after: a tag moved during publication turns the release back into a draft.
-    now=$(tag_commit)
-    if [ "$now" != "$SHA" ]; then
-        "$GH" api -X PATCH "repos/$REPO/releases/$id" -F draft=true >/dev/null ||
-            fail "the remote tag $TAG moved to ${now:-nothing} during publication, and release $id could not be turned back into a draft: unpublish it by hand"
-        fail "the remote tag $TAG moved to ${now:-nothing} during publication: release $id was turned back into a draft"
+    # Back to a draft, loudly, whenever publication cannot be confirmed.
+    unpublish() {
+        if "$GH" api -X PATCH "repos/$REPO/releases/$id" -F draft=true >/dev/null; then
+            fail "$1: release $id was turned back into a draft"
+        fi
+        fail "$1, and release $id could not be turned back into a draft: unpublish it by hand"
+    }
+    "$GH" api -X PATCH "repos/$REPO/releases/$id" -F draft=false -F prerelease=true -f make_latest=false >/dev/null ||
+        unpublish "publishing release $id reported a failure (it may have been published)"
+    # And just after: only a lookup that succeeds and names the validated commit confirms the
+    # release; a failed lookup, a moved tag or a deleted one turns it back into a draft.
+    if ! now=$(tag_commit); then
+        unpublish "the remote tag $TAG could not be read after publishing"
     fi
+    [ "$now" = "$SHA" ] || unpublish "the remote tag $TAG names ${now:-nothing} after publishing, not $SHA"
     echo "::notice::Published $TAG as a pre-release (release $id)."
 else
     echo "::notice::$TAG is a draft (release $id): publishing it stays a person's decision."

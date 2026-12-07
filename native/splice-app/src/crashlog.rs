@@ -139,7 +139,10 @@ impl log::Log for Logger {
             self.stderr.log(r);
         }
         if to_file(r.metadata()) {
-            record(&format!("{} {:<5} {}: {}", utc_now(), r.level(), r.target(), r.args()));
+            // Known paths, the home folder and the user name out before it is kept anywhere:
+            // messages that are not Splice's own (FFmpeg's, the system's) can name files.
+            let msg = splice_media::redact::scrub(&r.args().to_string());
+            record(&format!("{} {:<5} {}: {msg}", utc_now(), r.level(), r.target()));
         }
     }
 
@@ -473,14 +476,14 @@ pub fn fatal_alert() {
     }
 }
 
-/// A crash report made shareable: what names this person or their folders is taken out. Every
-/// path-like token, Unix or Windows, absolute or relative (`/home/ed/Private Films/Cut.splice`,
-/// `C:\\Users\\ed\\Cut.mov`, `\\\\server\\share\\x`, `%USERPROFILE%\\Films\\x`, `$HOME/x`,
-/// `~/x`, `Films/x`, backtrace frames' build paths) is cut to its last part, its file name, a
-/// path with spaces in its folder names included; then any remaining mention of the home folder
-/// becomes `~` and the user name anywhere `<user>`. Reports are redacted when written and again
-/// whenever one is read to be shown or copied (one written by an older version too). The log
-/// file itself, which stays on this machine, is not changed.
+/// A crash report made as shareable as Splice can make it. Three layers: the log lines it
+/// carries were written with [`splice_media::redact::Redacted`] file names and scrubbed of every
+/// path Splice knows ([`splice_media::redact::scrub`]) when they were logged; here the known
+/// paths go again (a report written by an older version), then every path-like token is cut to
+/// its file name ([`shorten_paths`]), then the home folder becomes `~` and the user name
+/// `<user>`. Reports are redacted when written and whenever one is read to be shown or copied.
+/// It cannot be perfect (a folder name in free text is just words): the offer asks the person to
+/// read the report before sharing it. The log file itself stays on this machine.
 pub fn redact(text: &str) -> String {
     let home = std::env::var("HOME").ok().or_else(|| std::env::var("USERPROFILE").ok());
     let user = std::env::var("USER").ok().or_else(|| std::env::var("USERNAME").ok());
@@ -489,33 +492,34 @@ pub fn redact(text: &str) -> String {
 
 /// [`redact`] with the home folder and user name given.
 pub fn redact_with(text: &str, home: Option<&str>, user: Option<&str>) -> String {
-    let mut t = String::with_capacity(text.len());
-    for (i, line) in text.split_inclusive('\n').enumerate() {
-        let _ = i;
+    let known = splice_media::redact::scrub_known(text);
+    let mut t = String::with_capacity(known.len());
+    for line in known.split_inclusive('\n') {
         t.push_str(&shorten_paths(line));
     }
-    if let Some(h) = home.map(|h| h.trim_end_matches(['/', '\\'])).filter(|h| h.len() > 1) {
-        t = t.replace(h, "~");
-        t = t.replace(&h.replace('\\', "/"), "~");
-    }
-    if let Some(u) = user.filter(|u| u.len() >= 2) {
-        t = t.replace(u, "<user>");
-    }
-    t
+    splice_media::redact::scrub_person_with(&t, home, user)
 }
 
-/// Characters that end a path that is not quoted.
-fn ends_path(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | '`' | '|')
+fn is_sep(c: char) -> bool {
+    c == '/' || c == '\\'
 }
 
-/// Characters a path may follow.
-fn before_path(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '"' | '\'' | '(' | '[' | '=' | '<' | '`' | ':' | ',' | '{' | '|')
+/// Characters that may open a path inside a word (`Open("/a`, `path=/a`, `input:/a`).
+fn delimiter(c: char) -> bool {
+    matches!(c, '"' | '\'' | '(' | '=' | ':' | '[' | '<' | '`' | '{')
 }
 
-/// A rooted path starts here: `/a`, `~/`, `C:\\`, `\\\\x`, `%VAR%\\`, `$VAR/`, `${VAR}/`.
+/// `file://` (any case) then a separator: a local file as a web address.
+fn file_url(s: &str) -> bool {
+    s.len() > 6 && s[..5].eq_ignore_ascii_case("file:") && s[5..].starts_with('/')
+}
+
+/// A rooted path starts here: `/a`, `~/`, `C:\\`, `\\\\x`, `%VAR%\\`, `$VAR/`, `${VAR}/`, `file:///a`.
 fn rooted(s: &str) -> bool {
+    // (Also `<folder>/`: a folder the known paths took out already.)
+    if file_url(s) || s.strip_prefix("<folder>").is_some_and(|r| r.starts_with(is_sep)) {
+        return true;
+    }
     let b = s.as_bytes();
     let sep = |c: u8| c == b'/' || c == b'\\';
     match b {
@@ -543,68 +547,119 @@ fn rooted(s: &str) -> bool {
     }
 }
 
-/// A word with a separator in it is a relative path (`Films/Cut.mov`), unless it is a web
-/// address or numbers (`1/8`, `25/1`).
-fn relative(word: &str) -> bool {
-    word.contains(['/', '\\'])
-        && !word.contains("://")
-        && !word.chars().all(|c| c.is_ascii_digit() || matches!(c, '/' | '\\' | '.' | ':'))
-        && word.chars().next().is_some_and(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))
+/// Where the path-like token in `w` starts (past opening quotes and brackets, and past a
+/// delimiter that comes before its first separator: `Open("/a/b`, `path=a/b`, `input:a/b`), and
+/// whether that start is known (rooted, or right after a delimiter).
+fn token_start(w: &str) -> (usize, bool) {
+    if rooted(w) {
+        return (0, true);
+    }
+    let mut i = w.find(|c: char| !matches!(c, '"' | '\'' | '(' | '[' | '<' | '`' | '{')).unwrap_or(w.len());
+    let mut known = i > 0;
+    loop {
+        if rooted(&w[i..]) {
+            return (i, true);
+        }
+        let Some(first) = w[i..].find(is_sep).map(|p| i + p) else { return (i, known) };
+        match w[i..first].rfind(delimiter) {
+            Some(p) => {
+                i += p + 1;
+                known = true;
+            }
+            None => return (i, known),
+        }
+    }
 }
 
-/// Every path in `line` cut to its last part (a file name, with any `:line:col`).
+/// A word that is a web address (not `file://`) or numbers (`25/1`, `16/9`), not a path.
+fn not_a_path(token: &str) -> bool {
+    (token.contains("://") && !file_url(token))
+        || token.chars().all(|c| c.is_ascii_digit() || matches!(c, '/' | '\\' | '.' | ':' | ',' | ';' | ')' | ']'))
+}
+
+/// Every path in `line` cut to its last part (a file name, with any `:line:col`): from where
+/// the path starts to its last separator is removed. A rooted path (`/a`, `C:\\`, `file://`,
+/// `%VAR%`...) starts at its root; a relative one, whose start cannot be told from its words
+/// (`Acme North America/clip.mov`), is cut back to the delimiter before it (a quote, `:`, `=`, `(`),
+/// to the start of a rooted word, or to the start of the line: more is cut than may be needed,
+/// never less.
 fn shorten_paths(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let mut i = 0;
-    while i < line.len() {
-        let rest = &line[i..];
-        let prev = line[..i].chars().next_back();
-        let at_start = prev.is_none_or(before_path);
-        let word_end = rest.find(ends_path).unwrap_or(rest.len());
-        let starts = at_start && (rooted(rest) || relative(&rest[..word_end]));
-        if !starts {
-            let ch = rest.chars().next().unwrap_or(' ');
-            out.push(ch);
-            i += ch.len_utf8();
+    // The words: (start, end) of each run of non-whitespace.
+    let mut words = Vec::new();
+    let mut start = None;
+    for (i, c) in line.char_indices() {
+        match (c.is_whitespace(), start) {
+            (false, None) => start = Some(i),
+            (true, Some(s)) => {
+                words.push((s, i));
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        words.push((s, line.len()));
+    }
+    let mut cuts: Vec<(usize, usize)> = Vec::new();
+    for (k, &(ws, we)) in words.iter().enumerate() {
+        let w = &line[ws..we];
+        // A web address is not a path (a file:// one is).
+        if w.contains("://") && !w.to_ascii_lowercase().contains("file://") {
             continue;
         }
-        // A quoted path runs to its closing quote.
-        let mut end = match prev {
-            Some(q @ ('"' | '\'')) => rest.find(q).unwrap_or(rest.len()),
-            _ => word_end,
-        };
-        // Unquoted, a path may go on past spaces in its folder names: up to four more words,
-        // the last of which goes on with a separator ("/a/Private Films/Cut.mov").
-        if !matches!(prev, Some('"' | '\'')) {
-            let mut look = end;
-            for _ in 0..4 {
-                let after = &rest[look..];
-                if !after.starts_with(' ') {
-                    break;
-                }
-                let w_start = look + 1;
-                let w = &rest[w_start..];
-                let w_end = w.find(ends_path).unwrap_or(w.len());
-                let word = &w[..w_end];
-                if word.is_empty() || rooted(word) {
-                    break;
-                }
-                if word.contains(['/', '\\']) && !word.contains("://") {
-                    end = w_start + w_end;
-                    break;
-                }
-                // A plain word that ends a sentence or clause is not a folder name.
-                if word.ends_with([':', '.', ',', ';', '!', '?']) {
-                    break;
-                }
-                look = w_start + w_end;
-            }
+        let (ts, known) = token_start(w);
+        let token = &w[ts..];
+        let Some(last) = token.rfind(is_sep) else { continue };
+        if not_a_path(token) {
+            continue;
         }
-        let path = &rest[..end];
-        let last = path.rsplit(['/', '\\']).next().unwrap_or("");
-        out.push_str(if last.is_empty() { "<path>" } else { last });
-        i += end;
+        let cut_end = ws + ts + last + 1;
+        let cut_start = if known || rooted(token) {
+            ws + ts
+        } else {
+            // Back over the words before it, to a delimiter, a rooted word or the line's start.
+            let mut from = words.first().map(|w| w.0).unwrap_or(0);
+            for &(ps, pe) in words[..k].iter().rev() {
+                let pw = &line[ps..pe];
+                if pw.contains("://") && !file_url(pw) {
+                    from = pe;
+                    break;
+                }
+                let (pts, _) = token_start(pw);
+                if rooted(&pw[pts..]) {
+                    from = ps + pts;
+                    break;
+                }
+                if let Some(d) = pw.rfind(delimiter) {
+                    from = ps + d + 1;
+                    break;
+                }
+                // A word that ends a clause ("ed;", "done.") is not part of a folder name.
+                if pw.ends_with([';', ',', '.', '!', '?']) {
+                    from = pe;
+                    break;
+                }
+            }
+            // From the first word after the delimiter (keep the space after it).
+            let rest = &line[from..cut_end];
+            from + (rest.len() - rest.trim_start().len())
+        };
+        if cut_start < cut_end {
+            cuts.push((cut_start, cut_end));
+        }
     }
+    cuts.sort();
+    let mut out = String::with_capacity(line.len());
+    let mut at = 0;
+    for (s, e) in cuts {
+        if e <= at {
+            continue;
+        }
+        let s = s.max(at);
+        out.push_str(&line[at..s]);
+        at = e;
+    }
+    out.push_str(&line[at..]);
     out
 }
 
@@ -859,7 +914,8 @@ mod tests {
             Some("C:\\Users\\ed"),
             Some("ed"),
         );
-        assert_eq!(w, "open a.mov; home <user>; rate 1/8; at app.rs:3");
+        // (A relative path is cut back to the clause before it: "at" goes too.)
+        assert_eq!(w, "open a.mov; home <user>; rate 1/8; app.rs:3");
     }
 
     /// The review's case: one huge record (a batch import's error) pushed the log over its size.
@@ -916,6 +972,14 @@ mod tests {
             "old report: /vault/ReviewUser/SecretClient/Cut.splice",
             "unc \\\\studio-nas\\Clients\\SecretClient\\a.mov and $HOME/Films/SecretClient/b.mov, ${HOME}/c/d.mov",
             "relative Films/SecretClient/c.mov and C:/Users/ReviewUser/OneDrive/Secret Client/d.mov done",
+            // The re-check's: FFmpeg on a file:// URI (bare and quoted), a relative path whose
+            // folders have spaces, an absolute one with six words in a folder name.
+            "[in#0 @ 0x55d0] Error opening input: No such file or directory file:///vault/SecretClient/ReviewCut.mov",
+            "Error opening input file file:///vault/SecretClient/ReviewCut.mov.",
+            "open \"file:///vault/Secret Client/ReviewCut.mov\" failed",
+            "2026-12-07 19:05:13Z WARN  splice_app::app: Could not import: Acme North America Projects/SecretClient/Cut.mov: not a media file",
+            "Could not read /vault/Alpha Bravo Charlie Delta Echo Foxtrot/Cut.mov: No such file",
+            "Acme North America/clip.mov",
         ];
         for line in lines {
             let out = redact_with(line, Some(home), Some("ReviewUser"));
@@ -931,6 +995,17 @@ mod tests {
                 "USERPROFILE",
                 "OneDrive",
                 "HOME",
+                "Acme",
+                "North",
+                "America",
+                "Projects",
+                "Alpha",
+                "Bravo",
+                "Charlie",
+                "Delta",
+                "Echo",
+                "Foxtrot",
+                "file:/",
             ] {
                 assert!(!out.contains(leak), "{leak:?} left in {out:?} (from {line:?})");
             }
@@ -943,6 +1018,13 @@ mod tests {
         let out = redact_with(lines[2], Some(home), Some("ReviewUser"));
         assert_eq!(out, "Error opening input file <user>Cut.mov.");
         // Not paths: fractions, web addresses, plain words.
+        let out = redact_with(lines[8], Some(home), Some("ReviewUser"));
+        assert_eq!(out, "Error opening input file ReviewCut.mov.");
+        let out = redact_with(lines[10], Some(home), Some("ReviewUser"));
+        assert!(out.ends_with("Could not import: Cut.mov: not a media file"), "{out}");
+        assert_eq!(redact_with(lines[12], None, None), "clip.mov");
+        // A folder the known paths took out already (`<folder>/`) goes with the rest.
+        assert_eq!(redact_with("file <folder>/Cut.mov.", None, None), "file Cut.mov.");
         let keep = "rate 25/1, aspect 16/9, see https://example.com/x and the end";
         assert_eq!(redact_with(keep, None, None), keep);
     }

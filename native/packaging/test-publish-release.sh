@@ -48,7 +48,10 @@ case "$1 $2" in
                 cp "$a" "$STUB/assets/"
             fi
         done
-        if [ "$mode" = corrupt ] || [ "$mode" = corrupt-no-digest ]; then
+        if [ "$mode" = corrupt ] || [ "$mode" = corrupt-no-digest ] || [ "$mode" = bare-digest-corrupt ]; then
+            # (The digest of what was sent, before the change: a malformed digest may name it.)
+            deb=$(ls "$STUB"/assets/*.deb)
+            sha256sum "$deb" | cut -d' ' -f1 > "$STUB/sent.sha"
             # One byte changed, the size kept.
             python3 -c 'import sys; p=sys.argv[1]; b=bytearray(open(p,"rb").read()); b[0]^=1; open(p,"wb").write(b)' \
                 "$(ls "$STUB"/assets/*.deb)"
@@ -60,6 +63,8 @@ case "$1 $2" in
             if [[ " $* " == *" draft=false "* ]]; then
                 echo published >> "$STUB/published"
                 if [ "$mode" = move-at-publish ]; then move_tag; fi
+                # The remote cannot be reached after publishing (git ls-remote exits 128).
+                if [ "$mode" = unreachable-after-publish ]; then mv "$STUB_ORIGIN" "$STUB_ORIGIN.away"; fi
             else
                 echo unpublished >> "$STUB/published"
             fi
@@ -75,6 +80,12 @@ case "$1 $2" in
             n=$(basename "$f")
             digest="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
             case $mode in no-digest | corrupt-no-digest) digest=- ;; esac
+            # Malformed: bare hex, no "sha256:" (of the bytes as sent, for the changed .deb).
+            if [ "$mode" = bare-digest ]; then digest=${digest#sha256:}; fi
+            if [ "$mode" = bare-digest-corrupt ]; then
+                digest=${digest#sha256:}
+                case $n in *.deb) digest=$(cat "$STUB/sent.sha") ;; esac
+            fi
             printf '%s\t%s\tuploaded\t%s\t%s\n' "$n" "$(stat -c %s "$f")" "$digest" "$n"
         done
         ;;
@@ -153,9 +164,13 @@ case_ "the release job's real files (with the build-tools manifests)" published 
 case_ "a tag on dev behind its tip" published "$older" $V "$full"
 case_ "the tag moved while the draft was made" refused-draft "$on_dev" $V "$full" move-at-create
 case_ "the tag moved during publication" reverted "$on_dev" $V "$full" move-at-publish
+case_ "the tag cannot be read after publishing" reverted "$on_dev" $V "$full" unreachable-after-publish
+[ -d "$work/origin.git.away" ] && mv "$work/origin.git.away" "$work/origin.git"
 case_ "one byte changed in upload (GitHub's digest)" refused-draft "$on_dev" $V "$full" corrupt
 case_ "one byte changed in upload (no digest: downloaded back)" refused-draft "$on_dev" $V "$full" corrupt-no-digest
 case_ "no digest, files intact (downloaded back)" published "$on_dev" $V "$full" no-digest
+case_ "a malformed digest, files intact (downloaded back)" published "$on_dev" $V "$full" bare-digest
+case_ "a malformed digest naming the bytes sent, one byte changed" refused-draft "$on_dev" $V "$full" bare-digest-corrupt
 only=$work/only-sums; mkdir -p "$only"; cp "$full/SHA256SUMS" "$only/"
 case_ "only SHA256SUMS (the review's dry run)" refused-early "$on_dev" $V "$only"
 no_win=$(assets $V); rm "$no_win/Splice-$V-windows-x64-setup.exe"

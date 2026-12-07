@@ -599,6 +599,7 @@ impl SpliceApp {
         };
         self.prefs.last_folder = Some(b.dir.clone());
         self.prefs.last_folders.insert(b.purpose.key().to_string(), b.dir.clone());
+        splice_media::redact::remember(&b.dir);
         // A folder chosen as such is the recent one; else the folder the files are in.
         let recent = if b.purpose.folders_only() {
             chosen.iter().find(|p| b.entry_kind(p) == Some(true)).cloned().unwrap_or_else(|| b.dir.clone())
@@ -1236,9 +1237,10 @@ impl SpliceApp {
                     ui.set_width(640.0);
                     ui.heading("Splice closed unexpectedly");
                     ui.label(
-                        "Splice crashed the last time it ran and wrote this report. It holds no project \
-                         contents and no folder names: this is exactly what Copy report copies, to paste \
-                         into a bug report (Help > Report a bug...).",
+                        "Splice crashed the last time it ran and wrote this report. Below is exactly what \
+                         Copy report copies, to paste into a bug report (Help > Report a bug...). File and \
+                         folder names are removed where Splice can detect them. Read the report before \
+                         you share it.",
                     );
                     egui::ScrollArea::both().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
                         ui.add(egui::Label::new(RichText::new(&text).monospace()).selectable(true).extend());

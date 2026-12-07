@@ -203,6 +203,23 @@ impl PartialEq for AuxKey {
     }
 }
 
+/// Notes the paths a document names (its file, its media) so that what is logged names only
+/// their file names ([`splice_media::redact`]).
+pub fn remember_document_paths(d: &Document) {
+    use splice_media::redact::remember;
+    if let Some(p) = &d.path {
+        remember(p);
+    }
+    for m in &d.project().media {
+        for s in [Some(m.src.as_str()), m.path.as_deref(), m.original_src.as_deref()].into_iter().flatten() {
+            let s = s.strip_prefix("file://").or_else(|| s.strip_prefix("file:")).unwrap_or(s);
+            if !s.is_empty() {
+                remember(std::path::Path::new(s));
+            }
+        }
+    }
+}
+
 /// A status-bar message.
 #[derive(Clone, Debug)]
 pub struct Status {
@@ -599,6 +616,7 @@ impl SpliceApp {
 
     /// Makes `d` the open document (the caller has dealt with unsaved changes).
     pub fn replace_document(&mut self, d: Document) {
+        remember_document_paths(&d);
         self.stop_program();
         // Only this run's own autosaves of the old document go (another run's recovered file
         // stays until saved or discarded).

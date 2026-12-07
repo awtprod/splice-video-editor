@@ -228,6 +228,32 @@ pub enum Command {
     TrimNext(bool),
 }
 
+/// Notes the files and folders a command names ([`splice_media::redact::remember`]).
+fn remember_command_paths(c: &Command) {
+    use splice_media::redact::remember;
+    match c {
+        Command::Open(p)
+        | Command::SaveAs(p)
+        | Command::ImportFolder(p)
+        | Command::RelinkFolder(p)
+        | Command::Relink(_, p)
+        | Command::OpenForeign(p, _)
+        | Command::LoadLut(_, p)
+        | Command::BrowseLuts(p)
+        | Command::ImportTimeline(p) => remember(p),
+        Command::ExportMarkers(p, q) => {
+            remember(p);
+            if let Some(q) = q {
+                remember(q);
+            }
+        }
+        Command::Import(ps) => ps.iter().for_each(|p| remember(p)),
+        Command::Export(s) => remember(&s.path),
+        Command::Turnover(s) => remember(&s.path),
+        _ => {}
+    }
+}
+
 /// The dialog title for a command whose failure is a failed operation on files (shown in a
 /// dialog); `None` for edits, whose refusals stay in the status bar.
 fn failure_title(c: &Command) -> Option<&'static str> {
@@ -249,10 +275,11 @@ impl SpliceApp {
     pub fn run_pending(&mut self) {
         let pending = std::mem::take(&mut self.pending);
         for c in pending {
-            let label = format!("{c:?}");
+            // The command's kind only: its arguments may name files or a user's text.
+            let kind = crate::crashlog::command_kind(&format!("{c:?}")).to_string();
             let failure = failure_title(&c);
             if let Err(e) = self.run(c) {
-                log::info!("refused {}: {e}", label.chars().take(80).collect::<String>());
+                log::info!("refused {kind}: {e}");
                 match failure {
                     // An operation on files failed: a dialog says why.
                     Some(title) => self.show_error(title, e),
@@ -312,6 +339,8 @@ impl SpliceApp {
 
     /// Runs one command.
     pub fn run(&mut self, cmd: Command) -> Result<(), String> {
+        // The paths it names: logged from now on by their file names only.
+        remember_command_paths(&cmd);
         // For crash reports: the kind of command only (an action's name), nothing of the project.
         match &cmd {
             Command::Action(a) => crate::crashlog::note_command(&format!("Action {a:?}")),
