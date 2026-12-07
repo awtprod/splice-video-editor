@@ -1,0 +1,250 @@
+; The Windows installer for native Splice (Inno Setup 6.7). Built by .github/workflows/native-release.yml:
+;
+;   iscc /DAppVersion=0.1.0 /DStage=C:\path\to\staged\tree /DOutDir=C:\out splice.iss
+;
+; Stage is packaging/stage.py's Windows tree: the programs, FFmpeg's LGPL DLLs beside them (a
+; person can replace them, as the licence requires), splice.ico and licenses\.
+;
+; Per-user by default (no administrator rights: %LOCALAPPDATA%\Programs\Splice, HKCU); the
+; first page offers "Install for all users" (Program Files, HKLM), and /ALLUSERS or
+; /CURRENTUSER choose on the command line. The AppId never changes: a newer version installs
+; over the older one in place, and Add/Remove Programs lists one Splice. The uninstaller removes
+; only what was installed; settings and crash-recovery files (%APPDATA%\Splice) and projects
+; stay.
+;
+; Nothing here deletes by name or wildcard, and Splice installs only into a new or empty folder
+; or over itself (CheckDir below), so everything under {app} is the installer's. An upgrade
+; first runs the installed version's own uninstaller (PrepareToInstall below), which removes
+; exactly the files that version installed (its uninstall log): files a newer version no longer
+; has (an older FFmpeg DLL) do not linger, and nothing else is touched.
+;
+; Signing: when /DSign is given, the installer and its uninstaller are signed with the sign tool
+; named "splicesign" (iscc /Ssplicesign=...); the workflow defines it only when the signing
+; secrets are present.
+
+#ifndef AppVersion
+  #error Pass /DAppVersion=<workspace version>
+#endif
+#ifndef Stage
+  #error Pass /DStage=<staged tree>
+#endif
+#ifndef OutDir
+  #define OutDir "."
+#endif
+
+#define AppName "Splice"
+; Never change: Windows identifies the installed product (and its upgrades) by it.
+#define AppGuid "6C1E3F0A-5B2D-4C7E-9A41-2F8D3B6E7C15"
+#define ProgId "Splice.Project"
+
+[Setup]
+; AppGuid in braces (the Code section names the same uninstall key).
+AppId={{6C1E3F0A-5B2D-4C7E-9A41-2F8D3B6E7C15}
+AppName={#AppName}
+AppVersion={#AppVersion}
+AppVerName={#AppName} {#AppVersion}
+AppPublisher=Splice project
+AppPublisherURL=https://github.com/awtprod/splice-video-editor
+AppSupportURL=https://github.com/awtprod/splice-video-editor/issues
+VersionInfoVersion={#AppVersion}
+VersionInfoProductName={#AppName}
+DefaultDirName={autopf}\{#AppName}
+DefaultGroupName={#AppName}
+DisableProgramGroupPage=yes
+; Per-user unless the person (dialog) or the command line (/ALLUSERS) asks for all users.
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog commandline
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0.17763
+OutputDir={#OutDir}
+OutputBaseFilename=Splice-{#AppVersion}-windows-x64-setup
+SetupIconFile={#Stage}\splice.ico
+UninstallDisplayIcon={app}\splice-app.exe
+UninstallDisplayName={#AppName}
+Compression=lzma2/max
+SolidCompression=yes
+WizardStyle=modern
+ChangesAssociations=yes
+; A running Splice holds its DLLs open: ask to close it (Restart Manager) before replacing them.
+CloseApplications=yes
+RestartApplications=no
+; No licence page: Splice's own licence is not chosen yet (licenses\SPLICE-LICENSE.txt is a
+; placeholder). Add LicenseFile= here when it is.
+#ifdef Sign
+SignTool=splicesign
+SignedUninstaller=yes
+#endif
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "associate"; Description: "Open .splice projects with Splice"; GroupDescription: "File types:"
+
+[Files]
+; Everything in the staged tree: programs, FFmpeg DLLs, icon, README, licences (with FFmpeg's
+; source). The uninstaller removes exactly these (and their folders only when left empty).
+Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\splice-app.exe"; IconFilename: "{app}\splice.ico"; Comment: "Splice video editor"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\splice-app.exe"; IconFilename: "{app}\splice.ico"; Tasks: desktopicon
+
+[Registry]
+; .splice -> Splice.Project, in HKCU for a per-user install and HKLM for all users (HKA).
+Root: HKA; Subkey: "Software\Classes\.splice"; ValueType: string; ValueName: ""; ValueData: "{#ProgId}"; Flags: uninsdeletevalue; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\.splice"; ValueType: string; ValueName: "Content Type"; ValueData: "application/x-splice-project"; Flags: uninsdeletevalue; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\.splice\OpenWithProgids"; ValueType: string; ValueName: "{#ProgId}"; ValueData: ""; Flags: uninsdeletevalue; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\{#ProgId}"; ValueType: string; ValueName: ""; ValueData: "Splice project"; Flags: uninsdeletekey; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\{#ProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\splice.ico,0"; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\{#ProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\splice-app.exe"" ""%1"""; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\Applications\splice-app.exe\SupportedTypes"; ValueType: string; ValueName: ".splice"; ValueData: ""; Flags: uninsdeletekey
+
+[Run]
+Filename: "{app}\splice-app.exe"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+#if AppGuid != "6C1E3F0A-5B2D-4C7E-9A41-2F8D3B6E7C15"
+  #error UninstallKey below must name AppId's uninstall key
+#endif
+const
+  // AppId's uninstall key, written out: Inno names it after AppId ({GUID}) plus _is1.
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{6C1E3F0A-5B2D-4C7E-9A41-2F8D3B6E7C15}_is1';
+
+function NormalDir(Dir: String): String;
+begin
+  Result := Lowercase(RemoveBackslashUnlessRoot(Trim(RemoveQuotes(Dir))));
+end;
+
+{ The folder of the Splice already installed in this install mode (HKCU per user, HKLM for
+  all users), or '' when there is none: Inno's own "App Path", else InstallLocation, else the
+  uninstaller's folder. }
+function InstalledDir(): String;
+var
+  Value: String;
+begin
+  Result := '';
+  if RegQueryStringValue(HKA, UninstallKey, 'Inno Setup: App Path', Value) and (Trim(Value) <> '') then
+    Result := Value
+  else if RegQueryStringValue(HKA, UninstallKey, 'InstallLocation', Value) and (Trim(Value) <> '') then
+    Result := Value
+  else if RegQueryStringValue(HKA, UninstallKey, 'UninstallString', Value) and (Trim(Value) <> '') then
+    Result := ExtractFileDir(RemoveQuotes(Value));
+  Log('Installed Splice: key ' + UninstallKey + ' -> "' + Result + '"');
+end;
+
+function IsEmptyDir(Dir: String): Boolean;
+var
+  F: TFindRec;
+begin
+  Result := True;
+  if FindFirst(AddBackslash(Dir) + '*', F) then
+  try
+    repeat
+      if (F.Name <> '.') and (F.Name <> '..') then
+      begin
+        Result := False;
+        exit;
+      end;
+    until not FindNext(F);
+  finally
+    FindClose(F);
+  end;
+end;
+
+{ Splice installs only into a new or empty folder, or over itself: then every file under the
+  installation folder is the installer's, and installing or uninstalling never overwrites or
+  deletes anything the person put there. }
+function CheckDir(Dir: String): String;
+var
+  Installed: String;
+begin
+  Result := '';
+  if not DirExists(Dir) then
+    exit;
+  Installed := InstalledDir();
+  if (Installed <> '') and (NormalDir(Installed) = NormalDir(Dir)) then
+  begin
+    Log('Folder check: ' + Dir + ' is the installed Splice (an upgrade)');
+    exit;
+  end;
+  Log('Folder check: ' + Dir + ' is not the installed Splice ("' + Installed + '")');
+  if not IsEmptyDir(Dir) then
+    Result := 'The folder ' + Dir + ' already has files in it. Choose a new or empty folder for Splice, ' +
+      'so that installing and uninstalling never touch them.';
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  Problem: String;
+begin
+  Result := True;
+  if CurPageID = wpSelectDir then
+  begin
+    Problem := CheckDir(WizardDirValue());
+    if Problem <> '' then
+    begin
+      { A silent install (/VERYSILENT, /DIR=) has nobody to answer a message box, and MsgBox is
+        not suppressed by /SUPPRESSMSGBOXES: log, and let PrepareToInstall refuse (exit code 7). }
+      if WizardSilent() then
+        Log('Folder check refused (silent; setup stops in PrepareToInstall with exit code 7): ' + Problem)
+      else
+      begin
+        MsgBox(Problem, mbError, MB_OK);
+        Result := False;
+      end;
+    end;
+  end;
+end;
+
+{ Checks the folder again (a silent install's /DIR= skips the page), then removes an installed
+  Splice with its own uninstaller before the new files go in: it deletes exactly what it
+  installed and keeps settings, recovery files and projects. The uninstaller finishes from a
+  copy in %TEMP%, so wait for its entry to go. }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Uninstaller, UninstallLog: String;
+  Code, Waited: Integer;
+begin
+  Result := CheckDir(ExpandConstant('{app}'));
+  if Result <> '' then
+    exit;
+  if not RegQueryStringValue(HKA, UninstallKey, 'UninstallString', Uninstaller) then
+    exit;
+  Uninstaller := RemoveQuotes(Uninstaller);
+  if not FileExists(Uninstaller) then
+    exit;
+  Log('Removing the installed version first: ' + Uninstaller);
+  if not Exec(Uninstaller, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, Code) then
+  begin
+    Result := 'The installed version of Splice could not be removed: ' + SysErrorMessage(Code);
+    exit;
+  end;
+  Waited := 0;
+  while RegKeyExists(HKA, UninstallKey) and (Waited < 240) do
+  begin
+    Sleep(500);
+    Waited := Waited + 1;
+  end;
+  if RegKeyExists(HKA, UninstallKey) then
+  begin
+    Result := 'The installed version of Splice did not finish uninstalling.';
+    exit;
+  end;
+  { Its last step deletes the uninstaller itself (unins000.exe and .dat). Wait for that too:
+    otherwise this install finds them, writes unins001 beside them, and the folder ends up
+    with two uninstallers and is never left empty. }
+  UninstallLog := ChangeFileExt(Uninstaller, '.dat');
+  Waited := 0;
+  while (FileExists(Uninstaller) or FileExists(UninstallLog)) and (Waited < 240) do
+  begin
+    Sleep(500);
+    Waited := Waited + 1;
+  end;
+  if FileExists(Uninstaller) or FileExists(UninstallLog) then
+    Result := 'The installed version of Splice did not finish removing its uninstaller.'
+  else
+    Log('The installed version is removed, uninstaller included');
+end;

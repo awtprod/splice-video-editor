@@ -132,29 +132,22 @@ fn body(d: &Path) {
     let cancel = Arc::new(AtomicBool::new(false));
     let mut options = splice_engine::ExportOptions::new(splice_engine::encode::VideoCodec::parse("prores_hq").unwrap());
     options.cancel = Some(cancel.clone());
-    let pids = slow.parent().unwrap().join("pids");
+    let folder = slow.parent().unwrap().to_path_buf();
     let flag = cancel.clone();
-    let watch = pids.clone();
-    std::thread::spawn(move || {
-        let until = Instant::now() + Duration::from_secs(30);
-        while !watch.is_file() && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+    // Pin both processes while they run, then cancel.
+    let watcher = std::thread::spawn(move || {
+        let ids = mock::wait_for_pids(&folder, Duration::from_secs(30));
+        let watches: Vec<mock::Watch> = ids.into_iter().map(mock::watch).collect();
         std::thread::sleep(Duration::from_millis(300));
         flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        watches
     });
     let started = Instant::now();
     let err = splice_engine::export(&mut e, &gpu, &p, &d.join("out.mov"), options).expect_err("cancelled");
     assert!(matches!(err, splice_engine::EngineError::Cancelled), "{err}");
     assert!(started.elapsed() < Duration::from_secs(20));
-    let ids: Vec<u32> =
-        std::fs::read_to_string(&pids).unwrap().split_whitespace().map(|p| p.parse().unwrap()).collect();
-    let until = Instant::now() + Duration::from_secs(2);
-    while ids.iter().any(|&p| mock::alive(p)) && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    for id in ids {
-        assert!(!mock::alive(id), "process {id} outlived the cancel");
+    for w in watcher.join().unwrap() {
+        assert!(w.exits_within(Duration::from_secs(2)), "process {} outlived the cancel", w.pid());
     }
 }
 

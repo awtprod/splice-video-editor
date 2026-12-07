@@ -27,6 +27,8 @@ pub enum Then {
     Recover(usize),
     /// Open sequence or timeline `index` of a Premiere or Resolve project.
     OpenForeign(PathBuf, i64),
+    /// Import a timeline file as a new project.
+    ImportTimeline(PathBuf),
 }
 
 /// What a file browser is choosing.
@@ -42,6 +44,14 @@ pub enum Purpose {
     OpenPremiere,
     /// A Resolve project (`.drp`) or a library's `Project.db`.
     OpenResolve,
+    /// A `.cube` look for a clip.
+    Lut(splice_model::ClipId),
+    /// A folder of `.cube` looks to browse.
+    LutFolder,
+    /// Where to write the markers list.
+    ExportMarkers,
+    /// A timeline file to import (FCPXML, FCP 7 XML, EDL, OTIO).
+    ImportTimeline,
 }
 
 impl Purpose {
@@ -55,10 +65,18 @@ impl Purpose {
             Purpose::Relink(_) => "Relink media",
             Purpose::OpenPremiere => "Open a Premiere project",
             Purpose::OpenResolve => "Open a Resolve project or library",
+            Purpose::Lut(_) => "Choose a look LUT",
+            Purpose::LutFolder => "Choose a folder of LUTs",
+            Purpose::ExportMarkers => "Export markers",
+            Purpose::ImportTimeline => "Import a timeline",
         }
     }
+    /// A file is written under a typed name (asks before replacing one).
+    pub fn saves(&self) -> bool {
+        matches!(self, Purpose::SaveAs | Purpose::ExportMarkers)
+    }
     fn folders_only(&self) -> bool {
-        matches!(self, Purpose::ImportFolder | Purpose::RelinkFolder)
+        matches!(self, Purpose::ImportFolder | Purpose::RelinkFolder | Purpose::LutFolder)
     }
     fn shows(&self, path: &Path) -> bool {
         match self {
@@ -66,7 +84,14 @@ impl Purpose {
                 path.extension().is_some_and(|e| e == crate::document::EXTENSION || e == "json")
             }
             Purpose::Import | Purpose::Relink(_) => crate::probe::is_media_file(path),
-            Purpose::ImportFolder | Purpose::RelinkFolder => false,
+            Purpose::ImportFolder | Purpose::RelinkFolder | Purpose::LutFolder => false,
+            Purpose::Lut(_) => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cube")),
+            Purpose::ExportMarkers => {
+                path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("txt"))
+            }
+            Purpose::ImportTimeline => path
+                .extension()
+                .is_some_and(|e| ["fcpxml", "xml", "edl", "otio"].iter().any(|x| e.eq_ignore_ascii_case(x))),
             Purpose::OpenPremiere => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("prproj")),
             Purpose::OpenResolve => {
                 path.extension().is_some_and(|e| e.eq_ignore_ascii_case("drp"))
@@ -167,6 +192,8 @@ pub enum Dialog {
     Preferences(Box<Prefs>),
     Keymap(String, Option<String>),
     About,
+    /// Help → Licences: the licence files installed beside the program.
+    Licences(Box<crate::about::LicenceViewer>),
     File(Box<FileBrowser>),
     /// A Premiere or Resolve project inspected: choose the sequence or timeline to open.
     ForeignPick(Box<crate::interchange::Inspected>, usize),
@@ -186,6 +213,12 @@ pub enum Dialog {
     ConfirmPremiereSave(PathBuf),
     /// Work that replaces the document is running: nothing can be edited meanwhile.
     Busy(String),
+    /// Make a multicam clip: sources, name, sync, sound (and why the last try was refused).
+    Multicam(Box<crate::multicam::CreateMulticam>),
+    /// Export timeline settings (and why the last start was refused, or which files exist).
+    TimelineExport(Box<crate::timeline_io::TimelineExport>, Option<String>),
+    /// Save to Resolve library: settings, the last check and the save.
+    ResolveSave(Box<crate::timeline_io::ResolveSave>),
 }
 
 /// The frame rates offered for new projects.
@@ -220,6 +253,9 @@ impl SpliceApp {
         let mut b = FileBrowser::new(purpose, dir);
         if b.purpose == Purpose::SaveAs {
             b.name = self.doc.suggested_name();
+        }
+        if b.purpose == Purpose::ExportMarkers {
+            b.name = format!("{} markers.csv", self.doc.project().name);
         }
         self.dialog = Some(Dialog::File(Box::new(b)));
     }
@@ -261,6 +297,7 @@ impl SpliceApp {
             Then::OpenDialog => self.open_file_dialog(Purpose::Open),
             Then::Recover(i) => self.pending.push(Command::Recover(i)),
             Then::OpenForeign(p, i) => self.pending.push(Command::OpenForeign(p, i)),
+            Then::ImportTimeline(p) => self.pending.push(Command::ImportTimeline(p)),
             Then::NewProject => {
                 let p = self.doc.project();
                 let rate = RATES.iter().position(|(_, n, d)| FrameRate::new(*n, *d) == Some(p.frame_rate)).unwrap_or(0);
@@ -344,6 +381,60 @@ impl SpliceApp {
                 };
                 self.pending.push(Command::Relink(id.clone(), p));
             }
+            Purpose::Lut(id) => {
+                let Some(p) = chosen.into_iter().find(|p| p.is_file()) else {
+                    b.error = Some("Choose a .cube file.".into());
+                    return false;
+                };
+                self.pending.push(Command::LoadLut(id.clone(), p));
+            }
+            Purpose::LutFolder => {
+                let dir = chosen.into_iter().find(|p| p.is_dir()).unwrap_or_else(|| b.dir.clone());
+                self.pending.push(Command::BrowseLuts(dir));
+            }
+            Purpose::ImportTimeline => {
+                let Some(p) = chosen.into_iter().find(|p| p.is_file()) else {
+                    b.error = Some("Choose an .fcpxml, .xml, .edl or .otio timeline file.".into());
+                    return false;
+                };
+                if self.doc.dirty() {
+                    self.dialog = Some(Dialog::Unsaved(Then::ImportTimeline(p)));
+                } else {
+                    self.pending.push(Command::ImportTimeline(p));
+                }
+            }
+            Purpose::ExportMarkers => {
+                let name = b.name.trim();
+                if name.is_empty() {
+                    b.error = Some("Type a file name.".into());
+                    return false;
+                }
+                let mut target = b.dir.join(name);
+                if target.extension().is_none() {
+                    target.set_extension("csv");
+                }
+                let target = match self.guard().check(&target, None) {
+                    Ok(crate::guard::Dest::New(t)) => t,
+                    Ok(crate::guard::Dest::Replaces(t)) => {
+                        if !(replace && b.confirm_replace.as_ref() == Some(&t)) {
+                            b.confirm_replace = Some(t);
+                            b.error = None;
+                            return false;
+                        }
+                        t
+                    }
+                    Err(e) => {
+                        b.error = Some(e);
+                        b.confirm_replace = None;
+                        return false;
+                    }
+                };
+                let consent = b.confirm_replace.take().filter(|_| replace);
+                if let Err(e) = self.run(Command::ExportMarkers(target, consent)) {
+                    b.error = Some(e);
+                    return false;
+                }
+            }
             Purpose::OpenPremiere | Purpose::OpenResolve => {
                 let Some(p) = chosen.into_iter().find(|p| p.is_file()) else {
                     b.error = Some("Choose a project file.".into());
@@ -369,6 +460,8 @@ impl SpliceApp {
             | Dialog::TurnoverDone(..)
             | Dialog::ConfirmPremiereSave(..)
             | Dialog::Busy(..)) => self.delivery_dialog(ctx, d, &mut keep),
+            d @ Dialog::Multicam(..) => self.pro_dialog(ctx, d, &mut keep),
+            d @ (Dialog::TimelineExport(..) | Dialog::ResolveSave(..)) => self.timeline_dialog(ctx, d, &mut keep),
             Dialog::Saving(path) => {
                 egui::Modal::new(Id::unique("saving")).show(ctx, |ui| {
                     ui.horizontal(|ui| {
@@ -463,7 +556,7 @@ impl SpliceApp {
                                 } else if !dir || b.purpose.folders_only() {
                                     b.selected.insert(path.clone());
                                 }
-                                if !dir && b.purpose == Purpose::SaveAs {
+                                if !dir && b.purpose.saves() {
                                     b.name = name.clone();
                                     b.selected.clear();
                                     b.confirm_replace = None;
@@ -483,7 +576,7 @@ impl SpliceApp {
                     if let Some(d) = go_into {
                         b.enter(d);
                     }
-                    if b.purpose == Purpose::SaveAs {
+                    if b.purpose.saves() {
                         ui.horizontal(|ui| {
                             let l = ui.label("File name");
                             ui.text_edit_singleline(&mut b.name).labelled_by(l.id);
@@ -514,6 +607,10 @@ impl SpliceApp {
                             Purpose::Relink(_) => "Relink",
                             Purpose::Import => "Import",
                             Purpose::OpenPremiere | Purpose::OpenResolve => "Read",
+                            Purpose::Lut(_) => "Apply",
+                            Purpose::LutFolder => "Browse this folder",
+                            Purpose::ExportMarkers => "Export",
+                            Purpose::ImportTimeline => "Import",
                         };
                         if ui.button(ok).clicked() {
                             confirm = true;
@@ -747,18 +844,68 @@ impl SpliceApp {
                 Dialog::Recover
             }
             Dialog::About => {
+                let gpu = self.gpu.as_ref().map(|g| format!("{} ({})", g.gpu.summary.name, g.gpu.summary.backend));
+                let rows = crate::about::details(
+                    &self.config_dir,
+                    &self.doc.autosave_dir,
+                    gpu.as_deref(),
+                    self.program.renderer.name(),
+                );
+                // What the kept Resolve copies hold (the settings and autosave folders are rows).
+                let kept: Vec<String> = self.about_folders().into_iter().skip(2).collect();
+                let mut licences = false;
                 egui::Modal::new(Id::unique("about")).show(ctx, |ui| {
                     ui.heading("Splice");
                     ui.label("The native editor (preview).");
-                    if let Some(g) = &self.gpu {
-                        ui.label(format!("GPU: {} ({})", g.gpu.summary.name, g.gpu.summary.backend));
+                    ui.add_space(6.0);
+                    egui::Grid::new("about-details").num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
+                        for (k, v) in &rows {
+                            ui.label(RichText::new(k).weak());
+                            ui.label(v);
+                            ui.end_row();
+                        }
+                    });
+                    for line in &kept {
+                        ui.label(RichText::new(line).small());
                     }
-                    ui.label(format!("Program renderer: {}", self.program.renderer.name()));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Licences…").clicked() {
+                            licences = true;
+                        }
+                        if ui.button("Copy details").clicked() {
+                            let text: Vec<String> = rows.iter().map(|(k, v)| format!("{k}\t{v}")).collect();
+                            ui.ctx().copy_text(text.join("\n"));
+                        }
+                        if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                });
+                if licences {
+                    keep = false;
+                    self.dialog = Some(Dialog::Licences(Box::new(crate::about::LicenceViewer::open(
+                        crate::about::licenses_dir(),
+                    ))));
+                }
+                Dialog::About
+            }
+            Dialog::Licences(mut viewer) => {
+                egui::Modal::new(Id::unique("licences")).show(ctx, |ui| {
+                    ui.heading("Licences");
+                    if let Some(d) = &viewer.dir {
+                        ui.label(RichText::new(d.display().to_string()).weak());
+                    }
+                    let size = ui.ctx().content_rect().size();
+                    ui.set_width((size.x * 0.8).clamp(480.0, 1100.0));
+                    let height = (size.y * 0.7).clamp(240.0, 800.0);
+                    ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| viewer.ui(ui));
+                    ui.add_space(6.0);
                     if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         keep = false;
                     }
                 });
-                Dialog::About
+                Dialog::Licences(viewer)
             }
         };
         if keep && self.dialog.is_none() {

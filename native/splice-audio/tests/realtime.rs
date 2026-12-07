@@ -63,7 +63,16 @@ fn start(layout: Layout, device_channels: usize, period: usize) -> (Engine, Arc<
     start_on(layout, NullDevice::new(RATE, device_channels, period))
 }
 
-fn start_on(layout: Layout, mut device: NullDevice) -> (Engine, Arc<AtomicU64>) {
+fn start_on(layout: Layout, device: NullDevice) -> (Engine, Arc<AtomicU64>) {
+    start_with_ring(layout, device, 16, |m| Arc::new(m))
+}
+
+fn start_with_ring(
+    layout: Layout,
+    mut device: NullDevice,
+    ring_blocks: usize,
+    provider: impl FnOnce(MemoryProvider) -> Arc<dyn splice_audio::source::SourceProvider>,
+) -> (Engine, Arc<AtomicU64>) {
     let project = serde_json::json!({
         "name": "rt", "width": 32, "height": 18, "fps": 25,
         "media": [{"id": "t", "name": "t", "type": "audio", "duration": 30, "src": ""}],
@@ -84,9 +93,20 @@ fn start_on(layout: Layout, mut device: NullDevice) -> (Engine, Arc<AtomicU64>) 
         DEVICE_THREAD.with(|d| d.set(true));
         c.fetch_add(1, Ordering::Relaxed);
     }));
-    let engine =
-        Engine::start(plan, Arc::new(mem), Box::new(device), EngineOptions { layout, ring_blocks: 16 }).unwrap();
+    let engine = Engine::start(plan, provider(mem), Box::new(device), EngineOptions { layout, ring_blocks }).unwrap();
     (engine, calls)
+}
+
+fn plan_with_mix(mix: serde_json::Value) -> Arc<Plan> {
+    let project = serde_json::json!({
+        "name": "rt", "width": 32, "height": 18, "fps": 25,
+        "media": [{"id": "t", "name": "t", "type": "audio", "duration": 30, "src": ""}],
+        "clips": [{"id": "c", "type": "audio", "mediaId": "t", "track": -1, "start": 0, "duration": 20, "in": 0}],
+        "trackMix": {"-1": mix}
+    });
+    let options = splice_model::migrate::ImportOptions { validate: false, rate: None };
+    let project = splice_model::migrate::import_reference(&project, options).unwrap().project;
+    Arc::new(Plan::new(&project, &PlanOptions::default()).unwrap())
 }
 
 fn wait(ms: u64) {
@@ -284,44 +304,84 @@ fn a_device_wider_than_the_engine_drives_is_refused_at_start() {
 
 #[test]
 fn a_mix_change_while_playing_is_heard_within_a_few_periods_without_a_gap() {
-    let (engine, _) = start(Layout::Stereo, 2, 256);
+    // The application's ring (32 blocks) on a device asking every 512 frames (10.7 ms, what a
+    // shared CI runner's audio thread manages).
+    let (engine, _) = start_with_ring(Layout::Stereo, NullDevice::new(RATE, 2, 512), 32, |m| Arc::new(m));
     engine.play();
     wait(600);
-    let before = engine.stats().underruns;
+    let before = engine.stats();
     let clock_before = engine.clock_seconds();
-    // The same sequence with A1 muted: a new plan while playing.
-    let project = serde_json::json!({
-        "name": "rt", "width": 32, "height": 18, "fps": 25,
-        "media": [{"id": "t", "name": "t", "type": "audio", "duration": 30, "src": ""}],
-        "clips": [{"id": "c", "type": "audio", "mediaId": "t", "track": -1, "start": 0, "duration": 20, "in": 0}],
-        "trackMix": {"-1": {"route": "center", "mute": true}}
-    });
-    let options = splice_model::migrate::ImportOptions { validate: false, rate: None };
-    let project = splice_model::migrate::import_reference(&project, options).unwrap().project;
-    let muted = Arc::new(Plan::new(&project, &PlanOptions::default()).unwrap());
+    // A1 at half level: a new plan (its clip opens its source again).
+    let half = plan_with_mix(serde_json::json!({"route": "center", "gain": 50}));
     let asked = Instant::now();
-    engine.set_plan(muted);
-    let mut heard_after = None;
+    engine.set_plan(half);
+    // Measured where it happens: from the handover (`set_plan`) to the device callback taking
+    // the first block of the new mix, with the underruns in between (any elsewhere in the run
+    // are the host's, not the switch's; a test thread polling under load would see late).
     let mut clock_min = f64::MAX;
-    while asked.elapsed() < Duration::from_millis(300) {
-        let (a, h) = engine.plan_generations();
+    let mut switch = None;
+    while asked.elapsed() < Duration::from_millis(400) && switch.is_none() {
         clock_min = clock_min.min(engine.clock_seconds());
-        if heard_after.is_none() && a == 1 && h == 1 {
-            heard_after = Some(asked.elapsed());
-        }
+        switch = engine.last_switch();
         std::thread::sleep(Duration::from_millis(1));
     }
-    let after = engine.stats().underruns;
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_millis(100) {
+        clock_min = clock_min.min(engine.clock_seconds());
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let after = engine.stats();
+    let switch = switch.expect("the change was heard");
     println!(
-        "heard after {heard_after:?}; underruns {before} -> {after}; clock {clock_before:.3} min after {clock_min:.3}"
+        "heard after {:?}; underruns in the switch window {}; switch underruns {} -> {}; switches {} -> {}; \
+         underruns in the run {} -> {}; clock {clock_before:.3} min after {clock_min:.3}",
+        switch.heard_after,
+        switch.underruns,
+        before.switch_underruns,
+        after.switch_underruns,
+        before.switches,
+        after.switches,
+        before.underruns,
+        after.underruns
     );
-    let heard = heard_after.expect("the change was heard");
-    assert!(heard < Duration::from_millis(50), "the mix change took {heard:?} to be heard");
-    assert!(after <= before, "the switch left the device without sound ({before} -> {after} underruns)");
+    assert_eq!(switch.plan, 1);
+    assert!(switch.heard_after < Duration::from_millis(50), "the mix change took {:?} to be heard", switch.heard_after);
+    assert_eq!(switch.underruns, 0, "the switch left the device without sound (between the handover and the new mix)");
+    // The engine's own account: one switch, and the device fed across it.
+    assert_eq!(after.switches - before.switches, 1, "one mix change heard");
+    assert_eq!(after.switch_underruns, before.switch_underruns, "the device ran dry while the mix changed");
     assert!(clock_min >= clock_before - 0.005, "the clock went back at the switch: {clock_before} -> {clock_min}");
-    // And it is the new mix: silence.
+    // And it is the new mix: A1 at half level (0.354 / 2 a side).
     wait(100);
     let _ = engine.meters();
     wait(100);
-    assert!(engine.meters().iter().all(|(p, _)| *p < 1e-6), "A1 muted is silent");
+    let (peak, _) = engine.meters()[0];
+    assert!((peak - 0.1768).abs() < 0.01, "A1 at half level: peak {peak}");
+}
+
+#[test]
+fn a_track_trim_is_heard_without_a_new_mix_and_the_next_plan_resets_it() {
+    let (engine, _) = start(Layout::Stereo, 2, 256);
+    engine.play();
+    wait(400);
+    let level = |e: &Engine| {
+        let _ = e.meters();
+        wait(120);
+        e.meters()[0].0
+    };
+    assert!((level(&engine) - 0.3536).abs() < 0.01);
+    // A1 at half level as a trim: heard within the ring's length, no plan asked for.
+    engine.set_track_trim(-1, 0.5, 0.5);
+    wait(150);
+    let trimmed = level(&engine);
+    assert!((trimmed - 0.1768).abs() < 0.01, "trimmed peak {trimmed}");
+    assert_eq!(engine.plan_generations(), (0, 0), "a trim builds no new mix");
+    assert_eq!(engine.stats().switches, 0);
+    // An unknown track is ignored.
+    engine.set_track_trim(-7, 0.0, 0.0);
+    // The next plan (the drag made an edit) has the committed values: trims go.
+    engine.set_plan(plan_with_mix(serde_json::json!({"route": "center"})));
+    wait(200);
+    let after = level(&engine);
+    assert!((after - 0.3536).abs() < 0.01, "after the plan, peak {after}");
 }

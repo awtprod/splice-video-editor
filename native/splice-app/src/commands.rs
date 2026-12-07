@@ -39,6 +39,21 @@ pub enum SoundTarget {
     None,
 }
 
+/// A keyframe change at the playhead (see [`crate::grade`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum KeyEdit {
+    /// Set the value: a keyframe if the property is animated, the clip's own value otherwise.
+    Value(f64),
+    /// A keyframe with the current value.
+    Add,
+    /// Remove the keyframe here.
+    Remove,
+    /// Animation on or off (the stopwatch).
+    Animate(bool),
+    /// The easing of the key here (`None`: linear).
+    Easing(Option<String>),
+}
+
 /// Everything the interface can ask for.
 #[derive(Clone, Debug)]
 pub enum Command {
@@ -138,6 +153,57 @@ pub enum Command {
     Export(Box<crate::export::ExportSettings>),
     /// Start an AAF turnover.
     Turnover(Box<crate::interchange::AafSettings>),
+    /// A clip's whole grade (`None`: no grade).
+    SetColour(ClipId, Option<Box<splice_model::schema::ClipColor>>),
+    /// A keyframeable property of a clip, at the playhead.
+    Key {
+        clip: ClipId,
+        prop: &'static str,
+        edit: KeyEdit,
+    },
+    CopyGrade(ClipId),
+    /// Paste the copied grade on these clips (one undo step).
+    PasteGrade(Vec<ClipId>),
+    /// Read a `.cube` file as a clip's look.
+    LoadLut(ClipId, PathBuf),
+    /// List a folder's `.cube` files in the colour page.
+    BrowseLuts(PathBuf),
+    /// Make a multicam clip from 2 to 9 sources.
+    CreateMulticam {
+        media: Vec<MediaId>,
+        sync: crate::multicam::SyncBy,
+        audio: splice_model::schema::AudioMode,
+        name: Option<String>,
+    },
+    /// The multicam clip at the playhead to `angle`: a cut there, or (`cut == false`) the
+    /// whole clip.
+    SwitchAngle {
+        angle: usize,
+        cut: bool,
+    },
+    /// A multicam item's sound.
+    MulticamAudio {
+        media: MediaId,
+        mode: splice_model::schema::AudioMode,
+        angle: Option<u8>,
+    },
+    /// A marker (sequence or clip) changed, or (`None`) removed.
+    EditMarker(String, Option<Box<splice_model::edit::ops::MarkerPatch>>),
+    /// Write the markers list to a file (CSV, or text for `.txt`); `replace` names the existing
+    /// file the user agreed to replace.
+    ExportMarkers(PathBuf, Option<PathBuf>),
+    /// Import a timeline file (FCPXML, FCP 7 XML, EDL, OTIO) as a new project.
+    ImportTimeline(PathBuf),
+    /// Export the timeline (FCPXML, FCP 7 XML, EDL, OTIO).
+    ExportTimeline(Box<crate::timeline_io::TimelineExport>),
+    /// Trim mode on (at the cut nearest the playhead) or off.
+    TrimMode(bool),
+    /// Trim mode's next trim type.
+    TrimCycle,
+    /// Trim the cut by frames.
+    TrimBy(i64),
+    /// Trim mode to the next (`true`) or previous cut on its track.
+    TrimNext(bool),
 }
 
 impl SpliceApp {
@@ -377,8 +443,114 @@ impl SpliceApp {
                 }
             }
             Command::MatchFrameOf(id) => self.match_frame(Some(id))?,
+            Command::SetColour(id, colour) => {
+                let colour = colour.map(|c| *c);
+                self.edit(|p, c, _| {
+                    crate::grade::edit_clip(p, &id, c, |clip| clip.color = crate::grade::tidy(colour))
+                })?;
+            }
+            Command::Key { clip, prop, edit } => self.key_edit(&clip, prop, edit)?,
+            Command::CopyGrade(id) => {
+                let c = self.doc.project().clip(&id).cloned().ok_or("That clip is gone.")?;
+                self.colour.clipboard = Some(crate::grade::copy_grade(&c));
+                self.notify("Copied the grade.");
+            }
+            Command::PasteGrade(ids) => {
+                let g = self.colour.clipboard.clone().ok_or("Copy a grade first.")?;
+                let p0 = self.doc.project().clone();
+                let ids: Vec<ClipId> =
+                    ids.into_iter().filter(|i| p0.clip(i).is_some_and(|c| c.kind != ClipKind::Audio)).collect();
+                if ids.is_empty() {
+                    return Err("Select picture clips to paste the grade on.".into());
+                }
+                self.edit(|p, c, _| {
+                    let mut next = p.to_project();
+                    for id in &ids {
+                        if let Some(i) = next.clips.position(id) {
+                            crate::grade::paste_grade(&mut next.clips.make_mut(i), &g);
+                        }
+                    }
+                    splice_model::edit::commit(p, next, c)
+                })?;
+            }
+            Command::LoadLut(id, path) => {
+                let lut = crate::grade::shared(crate::grade::read_cube(&path)?);
+                let name = crate::grade::lut_title(&lut);
+                self.edit(|p, c, _| {
+                    crate::grade::edit_clip(p, &id, c, |clip| {
+                        let mut col = clip.color.clone().unwrap_or_default();
+                        col.lut = Some(lut);
+                        clip.color = Some(col);
+                    })
+                })?;
+                self.notify(format!("Look LUT {name} applied."));
+            }
+            Command::BrowseLuts(dir) => self.colour.browse(dir)?,
+            Command::CreateMulticam { media, sync, audio, name } => {
+                self.create_multicam(&media, sync, audio, name)?;
+            }
+            Command::SwitchAngle { angle, cut } => self.switch_angle(angle, cut)?,
+            Command::MulticamAudio { media, mode, angle } => self.set_multicam_audio(&media, mode, angle)?,
+            Command::TrimMode(on) => {
+                if on {
+                    self.enter_trim()?;
+                } else {
+                    self.trim = None;
+                }
+            }
+            Command::TrimCycle => self.cycle_trim(),
+            Command::ImportTimeline(path) => self.import_timeline(path)?,
+            Command::ExportTimeline(s) => self.start_timeline_export(*s)?,
+            Command::EditMarker(id, patch) => {
+                if let Some(c) = patch.as_ref().and_then(|p| p.color.as_deref())
+                    && !splice_model::schema::MARKER_COLORS.contains(&c)
+                {
+                    return Err(format!("Marker colours are {}.", splice_model::schema::MARKER_COLORS.join(", ")));
+                }
+                self.edit(|p, c, _| ops::update_marker(p, &id, patch.as_deref(), c))?;
+            }
+            Command::ExportMarkers(path, replace) => {
+                self.export_markers(&path, replace.as_deref())?;
+            }
+            Command::TrimBy(n) => self.trim_by(n)?,
+            Command::TrimNext(forward) => self.trim_move(forward),
         }
         let _ = frame;
+        Ok(())
+    }
+
+    /// A keyframe change at the playhead on one clip.
+    fn key_edit(&mut self, id: &ClipId, prop: &'static str, edit: KeyEdit) -> Result<(), String> {
+        use crate::grade;
+        let p = grade::prop_named(prop).ok_or("Unknown property.")?;
+        let clip = self.doc.project().clip(id).cloned().ok_or("That clip is gone.")?;
+        if (p.group == grade::Group::Sound) != (clip.kind == ClipKind::Audio) && p.group != grade::Group::Grade {
+            return Err(format!("This clip has no {}.", p.label.to_lowercase()));
+        }
+        let frame = self.doc.project().frame_rate.frame();
+        let local = self.clip_local(&clip);
+        let inside = self.doc.editor.time >= clip.start && self.doc.editor.time < clip.start + clip.duration;
+        let keying = matches!(edit, KeyEdit::Add | KeyEdit::Animate(true))
+            || (matches!(edit, KeyEdit::Value(_)) && grade::animated(&clip, p));
+        if keying && !inside && p.group != grade::Group::Grade {
+            return Err("Move the playhead over the clip to set a keyframe there.".into());
+        }
+        let mut missing = false;
+        self.edit(|pr, c, _| {
+            grade::edit_clip(pr, id, c, |clip| match &edit {
+                KeyEdit::Value(v) => grade::set_value(clip, p, local, *v, frame),
+                KeyEdit::Add => {
+                    let v = grade::value_at(clip, p, local);
+                    grade::set_key(clip, p, local, v, frame);
+                }
+                KeyEdit::Remove => missing = !grade::remove_key(clip, p, local, frame),
+                KeyEdit::Animate(on) => grade::set_animated(clip, p, *on, local, frame),
+                KeyEdit::Easing(e) => missing = !grade::set_easing(clip, p, local, frame, e.as_deref()),
+            })
+        })?;
+        if missing {
+            return Err("There is no keyframe at the playhead.".into());
+        }
         Ok(())
     }
 
@@ -760,7 +932,7 @@ impl SpliceApp {
         let media = clip.media_id.clone().ok_or("Titles have no source.")?;
         let local = (t - clip.start).clamp_to(Time::ZERO, clip.duration);
         let at = ops::source_at(&p, &clip, local);
-        self.open_source(&media, Some(at))?;
+        self.open_source_from(&media, Some(at), Some(&clip))?;
         let marks = SourceMarks {
             mark_in: Some(clip.source_in),
             mark_out: Some(clip.source_in + splice_model::edit::scale(clip.duration, clip.speed())),

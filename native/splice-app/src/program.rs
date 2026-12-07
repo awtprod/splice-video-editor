@@ -73,6 +73,32 @@ pub trait ProgramRenderer {
     fn shown(&self) -> Option<(Time, bool)> {
         None
     }
+    /// Renders as [`ProgramRenderer::render`], presenting the second picture the panels asked
+    /// for ([`ProgramRenderer::set_aux`]) in `extra`.
+    fn render_with(
+        &mut self,
+        ctx: &GpuContext,
+        req: &RenderRequest<'_>,
+        view: &mut MonitorView,
+        _extra: Option<&mut MonitorView>,
+    ) -> Drawn {
+        self.render(ctx, req, view)
+    }
+    /// What to draw beside the program frame: scopes, a multicam grid, the frame before a grade.
+    fn set_aux(&mut self, _aux: crate::engine::Aux) {}
+    /// The newest scopes, with a count that changes when new ones arrive.
+    fn scopes(&self) -> Option<(std::sync::Arc<splice_render::ScopeData>, u64)> {
+        None
+    }
+    /// Whether the second picture ([`ProgramRenderer::set_aux`]) on screen was drawn for the open
+    /// document (never one asked for the document before it).
+    fn extra_ready(&self) -> bool {
+        false
+    }
+    /// The multicam grid on screen (tiles for labels and clicks), and why it failed if it did.
+    fn grid(&self) -> (Option<&splice_engine::GridReport>, Option<&str>) {
+        (None, None)
+    }
 }
 
 /// A renderer that draws nothing (no GPU).
@@ -130,6 +156,23 @@ pub trait AudioMonitor {
     /// Mix changes handed to the sound engine, and the change the sound being heard comes from
     /// (equal once a change is heard).
     fn mix_generations(&self) -> Option<(u64, u64)> {
+        None
+    }
+    /// A track's fader or pan is being dragged (`gain` percent, `pan` -100 to 100): hear it now,
+    /// without building a new mix (the change becomes an edit, and a new mix, when the drag
+    /// ends).
+    fn preview_track(&mut self, _track: u16, _gain: f64, _pan: f64) {}
+    /// Times the device asked for sound and none was ready, since the engine started.
+    fn underruns(&self) -> Option<u64> {
+        None
+    }
+    /// The sound engine's statistics (mix changes, the underruns they caused, build timings).
+    fn engine_stats(&self) -> Option<splice_audio::realtime::Stats> {
+        None
+    }
+    /// The last mix change once heard: from asking to its first block, and the underruns in
+    /// between.
+    fn last_switch(&self) -> Option<splice_audio::realtime::SwitchReport> {
         None
     }
 }

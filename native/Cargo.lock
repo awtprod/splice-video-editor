@@ -3688,6 +3688,7 @@ dependencies = [
  "egui_kittest",
  "env_logger",
  "image",
+ "libc",
  "log",
  "png",
  "pollster",
@@ -3698,12 +3699,16 @@ dependencies = [
  "splice-aaf",
  "splice-audio",
  "splice-engine",
+ "splice-interchange",
  "splice-media",
  "splice-model",
  "splice-nleprojects",
  "splice-player",
+ "splice-raw",
  "splice-render",
  "splice-testmedia",
+ "windows-sys 0.61.2",
+ "winit",
 ]
 
 [[package]]

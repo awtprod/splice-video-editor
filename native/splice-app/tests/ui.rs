@@ -410,9 +410,16 @@ fn every_panel_renders_with_thumbnails_and_a_reference_project() {
     let lit = px.as_chunks::<4>().0.iter().filter(|p| p[0] as u32 + p[1] as u32 + p[2] as u32 > 60).count();
     assert!(lit > (w * hh / 4) as usize, "the program monitor shows a picture ({lit} of {} pixels lit)", w * hh);
     shoot(&mut h, "05-panels");
+    // Each panel draws when brought to the front of its group.
     for tab in Tab::ALL {
-        assert!(h.state().panel_rects.contains_key(&tab), "{tab:?} drawn");
+        h.state_mut().show_tab(tab);
+        h.step();
+        h.step();
+        assert!(h.state().visible.contains(&tab), "{tab:?} drawn");
     }
+    h.state_mut().show_tab(Tab::Source);
+    h.state_mut().show_tab(Tab::Inspector);
+    h.step();
     h.state_mut().prefs.bin_thumbnails = false;
     h.step();
     h.step();

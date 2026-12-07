@@ -135,6 +135,18 @@ pub struct Shared {
     seek_pos: AtomicU64,
     seek_gen: AtomicU64,
     underruns: AtomicU64,
+    /// Mix changes heard (the first block of a new plan played), and underruns while a new
+    /// plan was asked for and none of its blocks had been heard yet: the gaps a mix change
+    /// caused, apart from any the device has for other reasons.
+    switches: AtomicU64,
+    switch_underruns: AtomicU64,
+    /// When the last plan was asked for (ns since `epoch`) and the underruns until then; when
+    /// the first block of a new plan was taken and the underruns until then (callback).
+    asked_ns: AtomicI64,
+    underruns_at_ask: AtomicU64,
+    switched_ns: AtomicI64,
+    underruns_at_switch: AtomicU64,
+    switched_plan: AtomicU64,
     /// Blocks of an old generation the callback dropped, and callbacks that hit the per-call
     /// pop bound (a feeder refilling faster than a seek settles).
     stale_dropped: AtomicU64,
@@ -157,6 +169,11 @@ pub struct Shared {
     /// Plans handed to the engine, and the plan of the block being heard.
     plan_asked: AtomicU64,
     plan_heard: AtomicU64,
+    /// Realtime trims per track (left, right gain as f32 bits, in the mixer's track order) and a
+    /// counter bumped when they change ([`Engine::set_track_trim`]).
+    trim_l: [AtomicU32; METER_TRACKS],
+    trim_r: [AtomicU32; METER_TRACKS],
+    trim_gen: AtomicU64,
     /// Output latency the device reports, nanoseconds.
     latency_ns: AtomicU64,
     /// 0 none, 1 device lost, 2 another stream error.
@@ -175,6 +192,13 @@ impl Shared {
             seek_pos: AtomicU64::new(0f64.to_bits()),
             seek_gen: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
+            switches: AtomicU64::new(0),
+            switch_underruns: AtomicU64::new(0),
+            asked_ns: AtomicI64::new(0),
+            underruns_at_ask: AtomicU64::new(0),
+            switched_ns: AtomicI64::new(0),
+            underruns_at_switch: AtomicU64::new(0),
+            switched_plan: AtomicU64::new(0),
             stale_dropped: AtomicU64::new(0),
             pop_bound_hits: AtomicU64::new(0),
             callbacks: AtomicU64::new(0),
@@ -190,6 +214,9 @@ impl Shared {
             track_peak: std::array::from_fn(|_| AtomicU32::new(0)),
             plan_asked: AtomicU64::new(0),
             plan_heard: AtomicU64::new(0),
+            trim_l: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
+            trim_r: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
+            trim_gen: AtomicU64::new(0),
             latency_ns: AtomicU64::new(0),
             device_error: AtomicU32::new(0),
             last_read: Mutex::new(None),
@@ -306,6 +333,8 @@ pub struct Callback {
     seek_seen: u64,
     /// The generation of the block the clock was last published from.
     clock_gen: u64,
+    /// The plan of the last block taken.
+    heard_plan: u64,
     /// Conversion buffer for devices that do not take `f32`, allocated with the callback.
     scratch: Option<Box<[f32; CONVERT_SAMPLES]>>,
     /// Most blocks one callback may pop: the ring's capacity and two more. Stale blocks past
@@ -398,6 +427,15 @@ impl Callback {
                         self.have = true;
                         found = true;
                         shared.plan_heard.store(b.plan, Ordering::Relaxed);
+                        if b.plan > self.heard_plan {
+                            shared.switches.fetch_add(1, Ordering::Relaxed);
+                            shared
+                                .underruns_at_switch
+                                .store(shared.underruns.load(Ordering::Relaxed), Ordering::Relaxed);
+                            shared.switched_ns.store(now, Ordering::Relaxed);
+                            shared.switched_plan.store(b.plan, Ordering::Release);
+                        }
+                        self.heard_plan = b.plan;
                         for (meter, peak) in shared.track_peak.iter().zip(b.tracks) {
                             if peak > 0.0 {
                                 meter.fetch_max(peak.to_bits(), Ordering::Relaxed);
@@ -413,6 +451,10 @@ impl Callback {
                 if !found {
                     self.have = false;
                     shared.underruns.fetch_add(1, Ordering::Relaxed);
+                    // Between a mix change being asked for and its first block: the change's.
+                    if shared.plan_asked.load(Ordering::Acquire) > self.heard_plan {
+                        shared.switch_underruns.fetch_add(1, Ordering::Relaxed);
+                    }
                     break;
                 }
             }
@@ -622,6 +664,11 @@ enum Command {
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
 pub struct Stats {
     pub underruns: u64,
+    /// Mix changes heard ([`Engine::set_plan`] while playing or paused).
+    pub switches: u64,
+    /// Underruns between a mix change being asked for and the first block of the new mix being
+    /// played: what the change itself cost (0 for a gapless switch).
+    pub switch_underruns: u64,
     /// Old-generation blocks the callback dropped after seeks.
     pub stale_dropped: u64,
     /// Callbacks that stopped popping at the per-call bound.
@@ -631,6 +678,17 @@ pub struct Stats {
     /// Longest render of one block, microseconds.
     pub worst_block_us: u64,
     pub output_latency_ms: f64,
+}
+
+/// A mix change as the device callback saw it ([`Engine::last_switch`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwitchReport {
+    /// The plan heard (1 is the first [`Engine::set_plan`]).
+    pub plan: u64,
+    /// From [`Engine::set_plan`] to the callback taking the new mix's first block.
+    pub heard_after: Duration,
+    /// Underruns in between: what the change cost the device.
+    pub underruns: u64,
 }
 
 /// Seconds of audio a scrub plays at each position.
@@ -706,6 +764,7 @@ impl Engine {
             clock: ClockPoint::still(0.0, 0),
             was_playing: false,
             seek_seen: 0,
+            heard_plan: 0,
             clock_gen: u64::MAX,
             scratch: Some(Box::new([0.0; CONVERT_SAMPLES])),
             max_pops: ring + 2,
@@ -777,18 +836,53 @@ impl Engine {
     /// Swaps in an edited plan at the current position.
     /// Plans handed over with [`Engine::set_plan`], and the plan the block being heard was
     /// rendered from (the same once a change is heard).
+    /// The last mix change, once its first block was played: how long after
+    /// [`Engine::set_plan`] that was (as the device callback took it) and the underruns in
+    /// between. `None` until the last plan asked for is heard.
+    pub fn last_switch(&self) -> Option<SwitchReport> {
+        let s = &self.shared;
+        let plan = s.switched_plan.load(Ordering::Acquire);
+        if plan == 0 || plan < s.plan_asked.load(Ordering::Acquire) {
+            return None;
+        }
+        let heard = s.switched_ns.load(Ordering::Relaxed) - s.asked_ns.load(Ordering::Relaxed);
+        Some(SwitchReport {
+            plan,
+            heard_after: Duration::from_nanos(heard.max(0) as u64),
+            underruns: s
+                .underruns_at_switch
+                .load(Ordering::Relaxed)
+                .saturating_sub(s.underruns_at_ask.load(Ordering::Relaxed)),
+        })
+    }
+
     pub fn plan_generations(&self) -> (u64, u64) {
         (self.shared.plan_asked.load(Ordering::Relaxed), self.shared.plan_heard.load(Ordering::Relaxed))
     }
 
     pub fn set_plan(&self, plan: Arc<Plan>) {
-        self.shared.plan_asked.fetch_add(1, Ordering::Relaxed);
+        self.shared.underruns_at_ask.store(self.shared.underruns.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.shared.asked_ns.store(self.shared.now_ns(), Ordering::Relaxed);
+        self.shared.plan_asked.fetch_add(1, Ordering::Release);
         let mut order: Vec<TrackKey> = plan.tracks.keys().copied().collect();
         order.sort_unstable();
         if let Ok(mut o) = self.track_order.lock() {
             *o = order;
         }
         let _ = self.tx.send(Command::Plan(plan));
+    }
+
+    /// A realtime trim on track `key`'s sum (linear gain left and right, before its effects),
+    /// applied to the next blocks rendered without changing the plan: what a fader or pan being
+    /// dragged sets. The next [`Engine::set_plan`] (the change made an edit) clears every trim.
+    /// Tracks the mixer does not have, or past [`METER_TRACKS`], are ignored.
+    pub fn set_track_trim(&self, key: TrackKey, left: f32, right: f32) {
+        let order = self.track_order.lock().map(|o| o.clone()).unwrap_or_default();
+        let Some(i) = order.iter().position(|k| *k == key).filter(|i| *i < METER_TRACKS) else { return };
+        let clean = |v: f32| if v.is_finite() { v.clamp(0.0, 8.0) } else { 1.0 };
+        self.shared.trim_l[i].store(clean(left).to_bits(), Ordering::Relaxed);
+        self.shared.trim_r[i].store(clean(right).to_bits(), Ordering::Relaxed);
+        self.shared.trim_gen.fetch_add(1, Ordering::Release);
     }
 
     /// Each track's peak (linear) in what was heard since the last call, by track key; at most
@@ -849,6 +943,8 @@ impl Engine {
     pub fn stats(&self) -> Stats {
         let mut s = self.stats.lock().map(|s| *s).unwrap_or_default();
         s.underruns = self.shared.underruns.load(Ordering::Relaxed);
+        s.switches = self.shared.switches.load(Ordering::Relaxed);
+        s.switch_underruns = self.shared.switch_underruns.load(Ordering::Relaxed);
         s.stale_dropped = self.shared.stale_dropped.load(Ordering::Relaxed);
         s.pop_bound_hits = self.shared.pop_bound_hits.load(Ordering::Relaxed);
         s.callbacks = self.shared.callbacks.load(Ordering::Relaxed);
@@ -868,6 +964,15 @@ impl Drop for Engine {
 }
 
 /// The feeder: renders blocks for the transport and keeps the ring full.
+/// Every realtime trim back to unity (a new mix has the committed values).
+fn reset_trims(shared: &Shared, seen: &mut u64) {
+    for i in 0..METER_TRACKS {
+        shared.trim_l[i].store(1f32.to_bits(), Ordering::Relaxed);
+        shared.trim_r[i].store(1f32.to_bits(), Ordering::Relaxed);
+    }
+    *seen = shared.trim_gen.load(Ordering::Acquire);
+}
+
 fn feed(
     mut mixer: Mixer,
     provider: Arc<dyn SourceProvider>,
@@ -882,6 +987,9 @@ fn feed(
     let mut plan_gen = 0u64;
     // A mix change waiting for its first block, and how far ahead (seconds) such a block is
     // rendered (learned from previous switches).
+    // The trims last applied (see `Engine::set_track_trim`).
+    let mut trims_seen = u64::MAX;
+    let mut trims = [(1f32, 1f32); METER_TRACKS];
     let mut switching = false;
     let mut switch_lead = 0.03f64;
     let mut playing = false;
@@ -979,6 +1087,8 @@ fn feed(
                         let opts = mixer.options().clone();
                         mixer = Mixer::new(p, provider.clone(), opts);
                         chunk_start = i64::MIN;
+                        // The new mix has the committed values: the trims of a drag go.
+                        reset_trims(&shared, &mut trims_seen);
                         if playing {
                             // Gapless: the blocks already queued keep playing while the new
                             // mix's first block is rendered at what will be heard by then; the
@@ -1005,6 +1115,18 @@ fn feed(
         }
         let t0 = Instant::now();
         let n = BLOCK_FRAMES;
+        // Realtime trims (a fader or pan being dragged), read when they change.
+        let tg = shared.trim_gen.load(Ordering::Acquire);
+        if tg != trims_seen {
+            trims_seen = tg;
+            for (i, t) in trims.iter_mut().enumerate() {
+                *t = (
+                    f32::from_bits(shared.trim_l[i].load(Ordering::Relaxed)),
+                    f32::from_bits(shared.trim_r[i].load(Ordering::Relaxed)),
+                );
+            }
+            mixer.set_trims(&trims);
+        }
         // A mix switch's first block belongs to the next generation; the callback is told to
         // take it (dropping the old mix's queued blocks) only once it is ready.
         block.generation = if switching { generation + 1 } else { generation };
@@ -1276,6 +1398,7 @@ mod tests {
             clock: ClockPoint::still(0.0, 0),
             was_playing: false,
             seek_seen: 0,
+            heard_plan: 0,
             clock_gen: u64::MAX,
             scratch: Some(Box::new([0.0; CONVERT_SAMPLES])),
             max_pops: ring + 2,
