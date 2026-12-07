@@ -223,12 +223,11 @@ fn a_failed_turnover_leaves_an_earlier_one_untouched() {
 }
 
 /// An export that crashed mid-publish (the process killed: nothing put back, the staging folder
-/// left with the earlier files in it as numbered files) is recovered by the next export into the
-/// folder: the earlier files go back where they were, so even a next export that fails leaves the
-/// earlier turnover whole, and the next good one reports what it found. (The staging folder and
-/// its numbered files were left and never mentioned.)
+/// left with the earlier files in it as numbered files) is reported by the next export into the
+/// folder, with the paths of what it left, and nothing outside the next export's own staging is
+/// changed: not the files the crash left in place, not the leftovers.
 #[test]
-fn an_export_that_crashed_mid_publish_is_recovered_by_the_next() {
+fn an_export_that_crashed_mid_publish_is_reported_by_the_next() {
     let dir = scratch("crashed");
     let sources = dir.join("sources");
     std::fs::create_dir_all(&sources).unwrap();
@@ -245,30 +244,29 @@ fn an_export_that_crashed_mid_publish_is_recovered_by_the_next() {
         )
     };
     run(0, Hooks::default()).unwrap();
-    let before = snapshot(&package);
-    assert_eq!(before.len(), 7, "six WAVs and the AAF");
     counter_wav(&sources.join("src0.wav"), 4, 2, 77);
-    // Crash before the fourth move: three earlier files moved aside, two new ones in place.
+    // Crash before the fourth move: three earlier files moved aside, three new ones in place.
     assert!(run(77, Hooks { crash_publish_at: Some(4), ..Hooks::default() }).is_err());
-    let staging = |p: &Path| {
+    let staging = |p: &Path| -> Vec<PathBuf> {
         std::fs::read_dir(p)
             .unwrap()
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().starts_with(".splice-aaf-staging-"))
-            .count()
+            .map(|e| e.path())
+            .collect()
     };
-    assert_eq!(staging(&package), 1, "the crash leaves its staging folder");
-    // The next export fails: the earlier turnover is back, whole.
+    let left = staging(&package);
+    assert_eq!(left.len(), 1, "the crash leaves its staging folder");
+    let after_crash = snapshot(&package);
+    // A next export that fails changes nothing the crash left.
     assert!(run(77, Hooks { fail_at: Some(2), ..Hooks::default() }).is_err());
-    assert_eq!(snapshot(&package), before, "the earlier turnover is put back before the next export");
-    assert_eq!(staging(&package), 0, "and the crashed export's staging folder is gone");
-    // A crash again, then a good export: it says what it put back.
-    assert!(run(77, Hooks { crash_publish_at: Some(3), ..Hooks::default() }).is_err());
+    assert_eq!(snapshot(&package), after_crash, "nothing outside the failed export's own staging changed");
+    // A good export replaces the turnover as always, and its report names what the crash left.
     let (_, plan, _) = run(77, Hooks::default()).unwrap();
     let text = turnover::report_text(&plan, &[]);
-    assert!(text.contains("did not finish") && text.contains("put back"), "{text}");
-    assert_eq!(staging(&package), 0);
-    assert_eq!(snapshot(&package).len(), 7);
+    assert!(text.contains("did not finish") && text.contains(&left[0].display().to_string()), "{text}");
+    assert!(text.contains("previous"), "the earlier files' paths are given: {text}");
+    assert_eq!(staging(&package), left, "the leftovers stay where they are");
     std::fs::remove_dir_all(dir).ok();
 }
 
