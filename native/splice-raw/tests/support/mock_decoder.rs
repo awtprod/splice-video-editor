@@ -9,6 +9,8 @@
 //!   blue `0x2000`. Logs its arguments to `argv.log` beside itself.
 //! * `slow/*`: starts a copy of itself that holds the output pipe, writes both process ids to
 //!   `pids`, then sleeps without writing (cancel tests).
+//! * `escape/*`: the same, but the copy leaves the decoder's process group (Unix: its own
+//!   group), as a vendor tool's helper might.
 //! * `chatty/*`: writes 20 MB to standard error, then `licence expired`, and fails.
 //! * `*/REDline`: writes the whole clip (24 frames of 64×48 16-bit TIFF, red `i × 2048`) to
 //!   `--outDir`, ignoring the range, as some REDline versions do.
@@ -41,9 +43,18 @@ pub fn run_if_mock() {
     drop(log);
     let opt = |name: &str| a.iter().position(|x| x == name).map(|i| a[i + 1].clone());
     match (folder.as_str(), stem.as_str()) {
-        ("slow", _) => {
-            let child = std::process::Command::new(&exe).arg("--hold").spawn().unwrap();
-            std::fs::write(dir.join("pids"), format!("{} {}", std::process::id(), child.id())).unwrap();
+        ("slow" | "escape", _) => {
+            let mut cmd = std::process::Command::new(&exe);
+            cmd.arg("--hold");
+            #[cfg(unix)]
+            if folder == "escape" {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
+            let child = cmd.spawn().unwrap();
+            // Written whole, then renamed: a reader never sees half of it.
+            std::fs::write(dir.join("pids.tmp"), format!("{} {}", std::process::id(), child.id())).unwrap();
+            std::fs::rename(dir.join("pids.tmp"), dir.join("pids")).unwrap();
             std::thread::sleep(Duration::from_secs(60));
             std::process::exit(0);
         }
@@ -111,37 +122,107 @@ pub fn calls(exe: &Path) -> Vec<Vec<String>> {
     text.lines().map(|l| serde_json::from_str(l).unwrap()).collect()
 }
 
-/// Whether a process is still running.
-pub fn alive(pid: u32) -> bool {
-    #[cfg(unix)]
+/// A process pinned while it runs (Linux: a pidfd; Windows: a process handle), so its exit can
+/// be awaited and a later process with the same id is never mistaken for it.
+pub struct Watch {
+    pid: u32,
+    #[cfg(target_os = "linux")]
+    fd: i32,
+    #[cfg(windows)]
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+// SAFETY: a pidfd or process handle may be used and closed from any thread.
+unsafe impl Send for Watch {}
+
+/// Pins `pid` (call while it runs).
+pub fn watch(pid: u32) -> Watch {
+    #[cfg(target_os = "linux")]
     {
-        // SAFETY: signal 0 only checks that the process exists.
-        let r = unsafe { libc::kill(pid as i32, 0) };
-        if r != 0 {
-            return false;
-        }
-        // A zombie (exited, not yet reaped by its parent) is not running.
-        std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .map(|s| s.rsplit(')').next().is_some_and(|rest| !rest.trim_start().starts_with('Z')))
-            .unwrap_or(true)
+        // SAFETY: pidfd_open(2) with a pid and no flags.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as i32, 0) } as i32;
+        assert!(fd >= 0, "pidfd_open({pid}) failed: is it running?");
+        Watch { pid, fd }
     }
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
         use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         };
-        // SAFETY: plain Win32 queries on a process id; the handle is closed.
-        unsafe {
-            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid);
-            if h.is_null() {
-                return false;
+        // SAFETY: OpenProcess on a process id; the handle is closed on drop.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, pid) };
+        assert!(!handle.is_null(), "OpenProcess({pid}) failed: is it running?");
+        Watch { pid, handle }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    Watch { pid }
+}
+
+impl Watch {
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Whether it has exited within `limit` (a zombie counts as exited).
+    pub fn exits_within(&self, limit: Duration) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let mut p = libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 };
+            // SAFETY: poll(2) on our own descriptor.
+            unsafe { libc::poll(&mut p, 1, limit.as_millis() as i32) > 0 }
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+            use windows_sys::Win32::System::Threading::WaitForSingleObject;
+            // SAFETY: waiting on our own process handle.
+            unsafe { WaitForSingleObject(self.handle, limit.as_millis() as u32) == WAIT_OBJECT_0 }
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            let until = std::time::Instant::now() + limit;
+            loop {
+                // SAFETY: signal 0 only checks that the process exists.
+                if unsafe { libc::kill(self.pid as i32, 0) } != 0 {
+                    return true;
+                }
+                if std::time::Instant::now() >= until {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
-            let running = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
-            CloseHandle(h);
-            running
         }
     }
+
+    pub fn running(&self) -> bool {
+        !self.exits_within(Duration::ZERO)
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        // SAFETY: closing our own descriptor once.
+        unsafe {
+            libc::close(self.fd);
+        }
+        #[cfg(windows)]
+        // SAFETY: closing our own handle once.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.handle);
+        }
+    }
+}
+
+/// Waits for the mock's `pids` file (both process ids), at most `limit`.
+pub fn wait_for_pids(dir: &Path, limit: Duration) -> Vec<u32> {
+    let pids = dir.join("pids");
+    let until = std::time::Instant::now() + limit;
+    while !pids.is_file() {
+        assert!(std::time::Instant::now() < until, "the mock never wrote its process ids");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::fs::read_to_string(&pids).unwrap().split_whitespace().map(|p| p.parse().unwrap()).collect()
 }
 
 /// A scratch folder for one test run.
