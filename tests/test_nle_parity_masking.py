@@ -1,6 +1,7 @@
 """The NLE parity scripts compare ids by their wiring, not as one masked value."""
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,6 +57,27 @@ class ParityMasking(unittest.TestCase):
         blob = {'A': [(A,), (B,)], 'B': [(A.encode('utf-16-be'), 'red'), (B.encode('utf-16-be'), 'blue')]}
         blob_rev = {'A': [(B,), (A,)], 'B': [(B.encode('utf-16-be'), 'blue'), (A.encode('utf-16-be'), 'red')]}
         self.assertEqual(resolve_parity.canonical(blob), resolve_parity.canonical(blob_rev))
+
+    def test_resolve_numbering_breaks_symmetric_ties_the_same_way(self):
+        # The review's case: a four-id cycle (A->B->C->D->A) looks the same from each id, so
+        # refinement alone leaves them tied; its rows reversed must still give the same tables.
+        D = '0e1a7c2e-4444-4aaa-bbbb-000000000004'
+        rows = [(A, B), (B, C), (C, D), (D, A)]
+        cycle = resolve_parity.canonical({'Edges': rows})
+        self.assertEqual(cycle, resolve_parity.canonical({'Edges': rows[::-1]}))
+        for start in range(4):
+            rotated = rows[start:] + rows[:start]
+            self.assertEqual(cycle, resolve_parity.canonical({'Edges': rotated}))
+        # Two 2-cycles are not one 4-cycle, and a cycle the other way round is the same shape.
+        self.assertNotEqual(cycle, resolve_parity.canonical({'Edges': [(A, B), (B, A), (C, D), (D, C)]}))
+        self.assertEqual(cycle, resolve_parity.canonical({'Edges': [(B, A), (C, B), (D, C), (A, D)]}))
+
+    def test_resolve_numbering_fails_loudly_past_its_cap(self):
+        ids = [f'0e1a7c2e-5555-4aaa-8bbb-{n:012d}' for n in range(12)]
+        with mock.patch.object(resolve_parity, 'MAX_REFINEMENTS', 50):
+            with self.assertRaises(resolve_parity.CanonicalTooHard):
+                resolve_parity.canonical({'Ring': [(ids[n], ids[(n + 1) % 12]) for n in range(12)],
+                                          'Free': [(i,) for i in ids]})
 
     def test_premiere_link_groups_keep_who_is_linked_with_whom(self):
         clips = lambda *groups: {'clips': [{'id': f'c{i}', 'linkGroup': g} for i, g in enumerate(groups)], 'media': []}

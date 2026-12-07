@@ -54,49 +54,88 @@ def _relabel(value, label):
     return value
 
 
+# The most refinements one canonical numbering may take (individualising tied ids); past it the
+# comparison fails rather than guess.
+MAX_REFINEMENTS = 20_000
+
+
+class CanonicalTooHard(RuntimeError):
+    pass
+
+
 def canonical(raw):
     """Every table's rows with the random ids numbered by their wiring (``<id1>``, ``<id2>``,
     ...; the same id in text, bytes and UTF-16 blobs gets the same number). Equal ids stay equal
     and different ids stay different, so a row pointing at the wrong id differs (a single
     ``<id>`` for every id hid that).
 
-    The numbering does not depend on the order of the rows (SQL gives none): ids are told apart
+    The numbering does not depend on the order of the rows (SQL gives none). Ids are told apart
     by the masked content of the rows that hold them, then by those rows with the other ids they
     hold told apart the same way, round after round until nothing more separates (colour
-    refinement, as Weisfeiler-Leman). Ids still alike after that sit in rows that are alike, so
-    numbering them either way gives the same tables."""
+    refinement, as Weisfeiler-Leman). Refinement cannot break a symmetry (a cycle of references
+    looks the same from each of its ids), so where ids are still tied, each id of the first tied
+    class is set apart in turn and the rest refined again, down to no ties; of all the numberings
+    reached, the one giving the smallest tables (as text) is the answer, whatever order the rows
+    came in. That search is capped (``MAX_REFINEMENTS``): past it the comparison fails loudly."""
     rows = [(name, row) for name in sorted(raw) for row in raw[name]]
     holders = {}
     for i, (_, row) in enumerate(rows):
         for v in row:
             _relabel(v, lambda text, i=i: holders.setdefault(text, set()).add(i) or text)
-    colour = dict.fromkeys(holders, '')
+    work = [0]
 
-    def seen(i, me=None):
+    def seen(colour, i, me=None):
         name, row = rows[i]
         return repr((name, tuple(_relabel(v, lambda t: '<self>' if t == me else f'<{colour[t]}>') for v in row)))
 
-    while True:
-        signature = {t: (colour[t], tuple(sorted(seen(i, t) for i in holders[t]))) for t in holders}
-        ranks = {s: str(n) for n, s in enumerate(sorted(set(signature.values())))}
-        refined = {t: ranks[signature[t]] for t in holders}
-        if len(set(refined.values())) == len(set(colour.values())):
-            break
-        colour = refined
-    # Rows in an order fixed by their content (ids as their colours), then ids numbered as met.
-    numbers = {}
+    def refine(colour):
+        while True:
+            work[0] += 1
+            if work[0] > MAX_REFINEMENTS:
+                raise CanonicalTooHard(f'canonical numbering needed more than {MAX_REFINEMENTS} refinements '
+                                       f'({len(holders)} ids in {len(rows)} rows): too symmetric to compare this way')
+            signature = {t: (colour[t], tuple(sorted(seen(colour, i, t) for i in holders[t]))) for t in holders}
+            ranks = {s: str(n) for n, s in enumerate(sorted(set(signature.values())))}
+            refined = {t: ranks[signature[t]] for t in holders}
+            if len(set(refined.values())) == len(set(colour.values())):
+                return refined
+            colour = refined
 
-    def number(text):
-        return numbers.setdefault(text, f'<id{len(numbers) + 1}>')
+    def tables_for(colour):
+        # Rows in an order fixed by their content (ids as their colours), then ids numbered as met.
+        numbers = {}
 
-    order = sorted(range(len(rows)), key=lambda i: (rows[i][0], seen(i)))
-    out = {name: [] for name in sorted(raw)}
-    for i in order:
-        name, row = rows[i]
-        out[name].append(tuple(_relabel(v, number) for v in row))
-    for name in out:
-        out[name].sort(key=repr)
-    return out
+        def number(text):
+            return numbers.setdefault(text, f'<id{len(numbers) + 1}>')
+
+        out = {name: [] for name in sorted(raw)}
+        for i in sorted(range(len(rows)), key=lambda i: (rows[i][0], seen(colour, i))):
+            name, row = rows[i]
+            out[name].append(tuple(_relabel(v, number) for v in row))
+        for name in out:
+            out[name].sort(key=repr)
+        return out
+
+    def search(colour):
+        classes = {}
+        for t, c in colour.items():
+            classes.setdefault(c, []).append(t)
+        tied = sorted(c for c, members in classes.items() if len(members) > 1)
+        if not tied:
+            out = tables_for(colour)
+            return repr(out), out
+        best = None
+        for t in classes[tied[0]]:
+            # Set apart: the same new colour whichever member it is, so the result depends only
+            # on the wiring.
+            apart = dict(colour)
+            apart[t] = colour[t] + '*'
+            found = search(refine(apart))
+            if best is None or found[0] < best[0]:
+                best = found
+        return best
+
+    return search(refine(dict.fromkeys(holders, '')))[1]
 
 
 def tables(db):
