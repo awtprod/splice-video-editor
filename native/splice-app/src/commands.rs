@@ -108,6 +108,12 @@ pub enum Command {
     },
     /// A title's text and style changed.
     SetTitle(ClipId, Box<splice_model::edit::titles::TitlePatch>),
+    /// Nest the selected clips as a sequence of this name (blank: the next free name).
+    Nest(String),
+    /// Step into the nested sequence held by this media item.
+    EnterNest(MediaId),
+    /// Step out of open nests until this many are open.
+    ExitNest(usize),
     /// A new caption at the playhead.
     AddCaption,
     /// A caption changed, or (`None`) removed.
@@ -355,7 +361,13 @@ impl SpliceApp {
                 }
                 self.start_save(None, None)?;
             }
-            Command::SaveAs(path) => self.start_save(Some(path), None)?,
+            Command::SaveAs(path) => {
+                // The open document takes the new folder's media paths: from the main sequence.
+                if self.doc.path.as_deref().and_then(Path::parent) != path.parent() {
+                    self.exit_to_depth(0)?;
+                }
+                self.start_save(Some(path), None)?
+            }
             Command::Recover(i) => {
                 let entry = self.recoveries.get(i).cloned().ok_or("That autosave is gone.")?;
                 let d = Document::recover(&entry)?;
@@ -426,6 +438,9 @@ impl SpliceApp {
             Command::SetTitle(id, patch) => {
                 self.edit(|p, c, _| splice_model::edit::titles::set_title(p, id.as_str(), &patch, c))?;
             }
+            Command::Nest(name) => self.nest_selection(&name)?,
+            Command::EnterNest(media) => self.enter_nest(&media)?,
+            Command::ExitNest(depth) => self.exit_to_depth(depth)?,
             Command::AddCaption => {
                 let at = self.doc.editor.time;
                 self.edit(|p, c, ids| splice_model::edit::captions::add_caption(p, ids.fresh(), at, c))?;
@@ -921,6 +936,13 @@ impl SpliceApp {
                 if let Some(t) = t {
                     self.seek(t);
                 }
+            }
+            Action::Nest => {
+                if self.selection.is_empty() && self.doc.editor.selected.is_none() {
+                    return Err("Select one or more clips on the timeline to nest.".into());
+                }
+                let name = splice_model::edit::nest::next_nest_name(self.doc.project());
+                self.dialog = Some(crate::dialogs::Dialog::Nest { name, error: None });
             }
             Action::NewTitle => {
                 let at = self.doc.editor.time;

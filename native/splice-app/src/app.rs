@@ -1440,6 +1440,8 @@ impl SpliceApp {
                 self.menu_item(ui, "Extract", Action::Extract);
                 self.menu_item(ui, "Add default transition", Action::DefaultTransition);
                 ui.separator();
+                self.menu_item(ui, "Nest…", Action::Nest);
+                ui.separator();
                 self.menu_item(ui, "New title", Action::NewTitle);
                 self.menu_item(ui, "New adjustment clip", Action::NewAdjustmentClip);
             });

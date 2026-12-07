@@ -32,6 +32,7 @@ pub mod media_files;
 pub mod mixer;
 pub mod monitor;
 pub mod multicam;
+pub mod nest_ui;
 pub mod panels;
 pub mod prefs;
 pub mod probe;

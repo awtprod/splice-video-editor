@@ -82,6 +82,7 @@ actions! {
     NextMarker = "next-marker", "Go to the next marker";
     DefaultTransition = "default-transition", "Add the default transition at the nearest cut";
     NewTitle = "new-title", "New title at the playhead";
+    Nest = "nest", "Nest the selected clips as a sequence";
     NewAdjustmentClip = "new-adjustment-clip", "New adjustment clip at the playhead (grades every track beneath it)";
     ToggleSnap = "toggle-snap", "Snapping on or off";
     ToggleRipple = "toggle-ripple", "Ripple mode on or off";

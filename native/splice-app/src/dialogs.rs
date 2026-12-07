@@ -229,6 +229,11 @@ pub enum Dialog {
     TimelineExport(Box<crate::timeline_io::TimelineExport>, Option<String>),
     /// Save to Resolve library: settings, the last check and the save.
     ResolveSave(Box<crate::timeline_io::ResolveSave>),
+    /// Nest the selected clips: the name (and why the last try was refused).
+    Nest {
+        name: String,
+        error: Option<String>,
+    },
 }
 
 /// The frame rates offered for new projects.
@@ -898,6 +903,36 @@ impl SpliceApp {
                     });
                 });
                 Dialog::Recover
+            }
+            Dialog::Nest { mut name, mut error } => {
+                egui::Modal::new(Id::unique("nest")).show(ctx, |ui| {
+                    ui.heading("Nest selected clips");
+                    ui.horizontal(|ui| {
+                        let l = ui.label("Nested sequence name");
+                        let r = ui.text_edit_singleline(&mut name).labelled_by(l.id);
+                        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            match self.run(Command::Nest(name.clone())) {
+                                Ok(()) => keep = false,
+                                Err(e) => error = Some(e),
+                            }
+                        }
+                    });
+                    if let Some(e) = &error {
+                        ui.colored_label(theme::WARN, e);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Create nest").clicked() {
+                            match self.run(Command::Nest(name.clone())) {
+                                Ok(()) => keep = false,
+                                Err(e) => error = Some(e),
+                            }
+                        }
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                });
+                Dialog::Nest { name, error }
             }
             Dialog::About => {
                 let gpu = self.gpu.as_ref().map(|g| format!("{} ({})", g.gpu.summary.name, g.gpu.summary.backend));

@@ -288,7 +288,12 @@ impl SpliceApp {
             }
         }
         if r.double_clicked() {
-            self.pending.push(Command::OpenSource(m.id.clone()));
+            // A nest opens for editing (`workspace.js`); anything else in the source monitor.
+            if splice_model::edit::nest::is_nest(m) {
+                self.pending.push(Command::EnterNest(m.id.clone()));
+            } else {
+                self.pending.push(Command::OpenSource(m.id.clone()));
+            }
         }
     }
 

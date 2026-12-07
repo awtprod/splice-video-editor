@@ -14,6 +14,7 @@ pub mod captions;
 pub mod checks;
 pub mod curves;
 pub mod multicam;
+pub mod nest;
 pub mod ops;
 pub mod project_ops;
 pub mod ramp;
