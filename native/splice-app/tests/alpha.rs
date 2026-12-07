@@ -83,6 +83,22 @@ fn a_crash_leaves_a_report_that_the_next_launch_offers_once() {
     assert!(again.dialog.is_none());
 }
 
+/// A report an older version wrote, naming folders, is shown and copied redacted.
+#[test]
+fn an_older_report_is_shown_redacted() {
+    let dir = common::scratch("alpha-legacy");
+    let logs = dir.join("logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(logs.join("crash-20261201000000-1.txt"), "old report: /vault/ReviewUser/SecretClient/Cut.splice\n")
+        .unwrap();
+    std::fs::write(logs.join(splice_app::crashlog::PENDING), "crash-20261201000000-1.txt\n").unwrap();
+    let mut app = common::app(&dir);
+    app.log_dir = logs;
+    app.offer_crash_report();
+    let Some(Dialog::Crashed(_, text)) = &app.dialog else { panic!("the report is offered") };
+    assert_eq!(text, "old report: Cut.splice\n");
+}
+
 /// Help → Report a bug… opens the logs folder and a GitHub issue with the details filled in.
 #[test]
 fn report_a_bug_opens_the_logs_folder_and_a_prefilled_issue() {

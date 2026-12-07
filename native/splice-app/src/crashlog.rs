@@ -309,7 +309,7 @@ pub fn clear_pending(dir: &Path) {
     let _ = std::fs::remove_file(dir.join(PENDING));
 }
 
-/// A panic, captured on the panicking thread; written by [`write_crash`].
+/// A panic, captured on the panicking thread; written by [`write_crash`] on the writer thread.
 struct Crash {
     message: String,
     location: String,
@@ -319,13 +319,19 @@ struct Crash {
     last: Option<String>,
     recent: Vec<String>,
     fatal: bool,
+    /// The fatal panic waits (a bounded time) for its report to be on disk.
+    written: Option<std::sync::mpsc::SyncSender<PathBuf>>,
 }
 
 static WRITER: OnceLock<std::sync::mpsc::Sender<Crash>> = OnceLock::new();
 static LAST_REPORT: Mutex<Option<PathBuf>> = Mutex::new(None);
 static WRITTEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The thread that installed the hook: the editor's own (its uncaught panic ends the editor).
+static MAIN: OnceLock<std::thread::ThreadId> = OnceLock::new();
+/// How long the fatal panic waits for its report before the editor ends anyway.
+const FATAL_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Writes a crash report, shareable (see [`redact`]), and notes it in the log.
+/// Writes a crash report, shareable (see [`redact`]), and notes it in the log (writer thread).
 fn write_crash(dir: &Path, c: Crash) -> std::io::Result<PathBuf> {
     let text = redact(&report_text(
         &c.message,
@@ -337,9 +343,10 @@ fn write_crash(dir: &Path, c: Crash) -> std::io::Result<PathBuf> {
     ));
     let path = write_report(dir, &text, c.fatal)?;
     WRITTEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    if let Ok(mut f) = FILE.try_lock()
-        && let Some(f) = f.as_mut()
-    {
+    if c.fatal {
+        *lock(&LAST_REPORT) = Some(path.clone());
+    }
+    if let Some(f) = lock(&FILE).as_mut() {
         f.write(&format!(
             "{} ERROR splice_app::crash: panic on {}: crash report {}",
             utc_now(),
@@ -349,6 +356,9 @@ fn write_crash(dir: &Path, c: Crash) -> std::io::Result<PathBuf> {
     }
     // Never a panic here: standard error may be closed or full.
     let _ = writeln!(std::io::stderr(), "splice-app: crash report written to {}", path.display());
+    if let Some(done) = c.written {
+        let _ = done.try_send(path.clone());
+    }
     Ok(path)
 }
 
@@ -357,27 +367,28 @@ pub fn reports_written() -> usize {
     WRITTEN.load(std::sync::atomic::Ordering::Acquire)
 }
 
-/// The crash report the main thread's last panic wrote, if any.
+/// The crash report the editor's last fatal panic wrote, if any.
 pub fn last_report() -> Option<PathBuf> {
     LAST_REPORT.try_lock().ok().and_then(|l| l.clone())
 }
 
 /// Writes a crash report for every panic (see the module), keeping the newest reports only.
 ///
-/// On the panicking thread the hook only captures: the message, where, the backtrace (resolved
-/// later), the last command and recent log lines, taking no lock another thread may hold
-/// (`try_lock`) and doing no file work and no writing that could fail by panicking. A worker's
-/// report (sound, render, background jobs: their panics are caught or end only that thread) is
-/// written by a thread of its own, so the worker carries on at once whatever the disk does. The
-/// main thread's own panic ends the editor: its report is written there and then, and marked
-/// for the next launch unless the panic is caught ([`splice_render::panic_is_caught`]).
+/// On the panicking thread, whichever it is, the hook only captures: the message, where, the
+/// backtrace (resolved later), the last command and recent log lines, taking no lock another
+/// thread may hold (`try_lock`), and hands them to the writer thread, a thread of its own that
+/// does all the file work. A panic the program survives (any worker's; a caught one on the
+/// editor's thread, [`splice_render::panic_is_caught`]) goes on at once, whatever the disk
+/// does. Only the editor thread's uncaught panic, which ends the editor, waits for its report to
+/// be written (at most [`FATAL_WAIT`]) and has it marked for the next launch. Call from the
+/// editor's own thread.
 pub fn install_panic_hook(dir: PathBuf) {
     prune_reports(&dir, KEEP_REPORTS);
+    let _ = MAIN.set(std::thread::current().id());
     let (tx, rx) = std::sync::mpsc::channel::<Crash>();
-    let writer_dir = dir.clone();
     let spawned = std::thread::Builder::new().name("splice-crash-writer".into()).spawn(move || {
         for c in rx {
-            let _ = write_crash(&writer_dir, c);
+            let _ = write_crash(&dir, c);
         }
     });
     if spawned.is_ok() {
@@ -385,18 +396,25 @@ pub fn install_panic_hook(dir: PathBuf) {
     }
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let name = std::thread::current().name().unwrap_or("unnamed").to_string();
-        let main = name == "main";
+        let current = std::thread::current();
+        let name = current.name().unwrap_or("unnamed").to_string();
+        let fatal = MAIN.get() == Some(&current.id()) && !splice_render::panic_is_caught();
         let message = info
             .payload()
             .downcast_ref::<&str>()
             .map(|s| s.to_string())
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "(no message)".to_string());
+        let (done, wait) = if fatal {
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let crash = Crash {
             message: cut(&message, 4096),
             location: info.location().map(|l| l.to_string()).unwrap_or_else(|| "unknown".to_string()),
-            fatal: main && !splice_render::panic_is_caught(),
+            fatal,
             thread: name,
             backtrace: std::backtrace::Backtrace::force_capture(),
             // try_lock: a panic while one of these is held must not wait here.
@@ -408,15 +426,14 @@ pub fn install_panic_hook(dir: PathBuf) {
                     r.iter().skip(skip).map(|l| cut(l, REPORT_LINE)).collect()
                 })
                 .unwrap_or_default(),
+            written: done,
         };
-        if main {
-            if let Ok(path) = write_crash(&dir, crash)
-                && let Ok(mut l) = LAST_REPORT.try_lock()
-            {
-                *l = Some(path);
-            }
-        } else if let Some(tx) = WRITER.get() {
-            let _ = tx.send(crash);
+        if let Some(tx) = WRITER.get()
+            && tx.send(crash).is_ok()
+            && let Some(rx) = wait
+        {
+            // The editor is ending: its report should be on disk first (bounded).
+            let _ = rx.recv_timeout(FATAL_WAIT);
         }
         previous(info);
     }));
@@ -456,10 +473,14 @@ pub fn fatal_alert() {
     }
 }
 
-/// A crash report made shareable: what names this person or their folders is taken out.
-/// Paths are cut to their file name (`/home/ed/Films/Cut.splice` → `Cut.splice`, backtrace
-/// frames' build paths too), then any remaining mention of the home folder becomes `~` and the
-/// user name anywhere `<user>`. The log file itself, which stays on this machine, is not changed.
+/// A crash report made shareable: what names this person or their folders is taken out. Every
+/// path-like token, Unix or Windows, absolute or relative (`/home/ed/Private Films/Cut.splice`,
+/// `C:\\Users\\ed\\Cut.mov`, `\\\\server\\share\\x`, `%USERPROFILE%\\Films\\x`, `$HOME/x`,
+/// `~/x`, `Films/x`, backtrace frames' build paths) is cut to its last part, its file name, a
+/// path with spaces in its folder names included; then any remaining mention of the home folder
+/// becomes `~` and the user name anywhere `<user>`. Reports are redacted when written and again
+/// whenever one is read to be shown or copied (one written by an older version too). The log
+/// file itself, which stays on this machine, is not changed.
 pub fn redact(text: &str) -> String {
     let home = std::env::var("HOME").ok().or_else(|| std::env::var("USERPROFILE").ok());
     let user = std::env::var("USER").ok().or_else(|| std::env::var("USERNAME").ok());
@@ -468,7 +489,11 @@ pub fn redact(text: &str) -> String {
 
 /// [`redact`] with the home folder and user name given.
 pub fn redact_with(text: &str, home: Option<&str>, user: Option<&str>) -> String {
-    let mut t = shorten_paths(text);
+    let mut t = String::with_capacity(text.len());
+    for (i, line) in text.split_inclusive('\n').enumerate() {
+        let _ = i;
+        t.push_str(&shorten_paths(line));
+    }
     if let Some(h) = home.map(|h| h.trim_end_matches(['/', '\\'])).filter(|h| h.len() > 1) {
         t = t.replace(h, "~");
         t = t.replace(&h.replace('\\', "/"), "~");
@@ -479,51 +504,108 @@ pub fn redact_with(text: &str, home: Option<&str>, user: Option<&str>) -> String
     t
 }
 
-/// Every absolute path in `text` cut to its last part (a file name, with any `:line:col`).
-fn shorten_paths(text: &str) -> String {
-    let b = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
+/// Characters that end a path that is not quoted.
+fn ends_path(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | ',' | ';' | '`' | '|')
+}
+
+/// Characters a path may follow.
+fn before_path(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | '(' | '[' | '=' | '<' | '`' | ':' | ',' | '{' | '|')
+}
+
+/// A rooted path starts here: `/a`, `~/`, `C:\\`, `\\\\x`, `%VAR%\\`, `$VAR/`, `${VAR}/`.
+fn rooted(s: &str) -> bool {
+    let b = s.as_bytes();
+    let sep = |c: u8| c == b'/' || c == b'\\';
+    match b {
+        // (Not `//`: the rest of a web address after its scheme.)
+        [b'/', c, ..] => !c.is_ascii_whitespace() && *c != b'/',
+        [b'~', c, ..] => sep(*c),
+        [d, b':', c, ..] if d.is_ascii_alphabetic() => sep(*c),
+        [b'\\', b'\\', c, ..] => !c.is_ascii_whitespace(),
+        [b'%', rest @ ..] => {
+            let end = rest.iter().position(|c| *c == b'%');
+            end.is_some_and(|e| {
+                e > 0
+                    && rest[..e].iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+                    && rest.get(e + 1).is_some_and(|c| sep(*c))
+            })
+        }
+        [b'$', b'{', rest @ ..] => {
+            rest.iter().position(|c| *c == b'}').is_some_and(|e| rest.get(e + 1).is_some_and(|c| sep(*c)))
+        }
+        [b'$', rest @ ..] => {
+            let n = rest.iter().take_while(|c| c.is_ascii_alphanumeric() || **c == b'_').count();
+            n > 0 && rest.get(n).is_some_and(|c| sep(*c))
+        }
+        _ => false,
+    }
+}
+
+/// A word with a separator in it is a relative path (`Films/Cut.mov`), unless it is a web
+/// address or numbers (`1/8`, `25/1`).
+fn relative(word: &str) -> bool {
+    word.contains(['/', '\\'])
+        && !word.contains("://")
+        && !word.chars().all(|c| c.is_ascii_digit() || matches!(c, '/' | '\\' | '.' | ':'))
+        && word.chars().next().is_some_and(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Every path in `line` cut to its last part (a file name, with any `:line:col`).
+fn shorten_paths(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
     let mut i = 0;
-    while i < b.len() {
-        let prev = if i == 0 { b' ' } else { b[i - 1] };
-        let starts =
-            matches!(prev, b' ' | b'\t' | b'\n' | b'"' | b'\'' | b'(' | b'[' | b'=' | b'<' | b'`' | b':' | b',')
-                && is_path_start(&b[i..]);
+    while i < line.len() {
+        let rest = &line[i..];
+        let prev = line[..i].chars().next_back();
+        let at_start = prev.is_none_or(before_path);
+        let word_end = rest.find(ends_path).unwrap_or(rest.len());
+        let starts = at_start && (rooted(rest) || relative(&rest[..word_end]));
         if !starts {
-            // Copy one character.
-            let ch = text[i..].chars().next().unwrap_or(' ');
+            let ch = rest.chars().next().unwrap_or(' ');
             out.push(ch);
             i += ch.len_utf8();
             continue;
         }
-        // A quoted path runs to its closing quote; others to a space or a closing bracket.
-        let end = if matches!(prev, b'"' | b'\'') {
-            text[i..].find(prev as char).map(|e| i + e).unwrap_or(b.len())
-        } else {
-            text[i..]
-                .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | ',' | ';' | '"' | '\'' | '>' | '`'))
-                .map(|e| i + e)
-                .unwrap_or(b.len())
+        // A quoted path runs to its closing quote.
+        let mut end = match prev {
+            Some(q @ ('"' | '\'')) => rest.find(q).unwrap_or(rest.len()),
+            _ => word_end,
         };
-        let path = &text[i..end];
-        let last = path.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or("");
+        // Unquoted, a path may go on past spaces in its folder names: up to four more words,
+        // the last of which goes on with a separator ("/a/Private Films/Cut.mov").
+        if !matches!(prev, Some('"' | '\'')) {
+            let mut look = end;
+            for _ in 0..4 {
+                let after = &rest[look..];
+                if !after.starts_with(' ') {
+                    break;
+                }
+                let w_start = look + 1;
+                let w = &rest[w_start..];
+                let w_end = w.find(ends_path).unwrap_or(w.len());
+                let word = &w[..w_end];
+                if word.is_empty() || rooted(word) {
+                    break;
+                }
+                if word.contains(['/', '\\']) && !word.contains("://") {
+                    end = w_start + w_end;
+                    break;
+                }
+                // A plain word that ends a sentence or clause is not a folder name.
+                if word.ends_with([':', '.', ',', ';', '!', '?']) {
+                    break;
+                }
+                look = w_start + w_end;
+            }
+        }
+        let path = &rest[..end];
+        let last = path.rsplit(['/', '\\']).next().unwrap_or("");
         out.push_str(if last.is_empty() { "<path>" } else { last });
-        i = end;
+        i += end;
     }
     out
-}
-
-/// `/a/b`, `~/a`, `C:\a`, `\\server\share`: an absolute path with at least one folder in it.
-fn is_path_start(s: &[u8]) -> bool {
-    let rest_has_sep =
-        |from: usize| s[from..].iter().take_while(|c| !c.is_ascii_whitespace()).any(|c| *c == b'/' || *c == b'\\');
-    match s {
-        [b'/', c, ..] if *c != b'/' && !c.is_ascii_whitespace() => rest_has_sep(1),
-        [b'~', b'/', ..] => true,
-        [d, b':', b'\\' | b'/', ..] if d.is_ascii_alphabetic() => true,
-        [b'\\', b'\\', c, ..] if !c.is_ascii_whitespace() => true,
-        _ => false,
-    }
 }
 
 /// A new GitHub issue with the headings to fill in, and nothing about this machine: opening the
@@ -777,7 +859,7 @@ mod tests {
             Some("C:\\Users\\ed"),
             Some("ed"),
         );
-        assert_eq!(w, "open a.mov; home <user>; rate 1/8; at src/app.rs:3");
+        assert_eq!(w, "open a.mov; home <user>; rate 1/8; at app.rs:3");
     }
 
     /// The review's case: one huge record (a batch import's error) pushed the log over its size.
@@ -819,5 +901,49 @@ mod tests {
             "five newest and the offered one: {left:?}"
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The re-check's strings: a failed Open and a real FFmpeg error under a folder with a
+    /// space in its name, a literal %USERPROFILE% path, and a report an older version wrote.
+    #[test]
+    fn every_path_is_cut_to_its_file_name() {
+        let home = "/vault/ReviewUser";
+        let lines = [
+            "2026-12-07 17:49:14Z INFO  splice_app::commands: refused Open(\"/vault/ReviewUser/Private Films/SecretClient/ReviewUserCut.splice\"): Could not read /vault/ReviewUser/Private Films/SecretClient/ReviewUserCut.splice: No such file or directory (os error 2)",
+            "2026-12-07 17:49:14Z WARN  splice_app::app: Could not open the project: Could not read /vault/ReviewUser/Private Films/SecretClient/ReviewUserCut.splice: No such file or directory (os error 2)",
+            "Error opening input file /vault/ReviewUser/Private Films/SecretClient/ReviewUserCut.mov.",
+            "2026-12-07 17:49:14Z WARN  splice_app::app: profile: ReviewUserCut.splice \"ReviewUserCut.mov\" %USERPROFILE%\\Films\\SecretClient\\ReviewUserCut.mov",
+            "old report: /vault/ReviewUser/SecretClient/Cut.splice",
+            "unc \\\\studio-nas\\Clients\\SecretClient\\a.mov and $HOME/Films/SecretClient/b.mov, ${HOME}/c/d.mov",
+            "relative Films/SecretClient/c.mov and C:/Users/ReviewUser/OneDrive/Secret Client/d.mov done",
+        ];
+        for line in lines {
+            let out = redact_with(line, Some(home), Some("ReviewUser"));
+            for leak in [
+                "vault",
+                "ReviewUser",
+                "Private",
+                "Films",
+                "SecretClient",
+                "Secret Client",
+                "studio-nas",
+                "Clients",
+                "USERPROFILE",
+                "OneDrive",
+                "HOME",
+            ] {
+                assert!(!out.contains(leak), "{leak:?} left in {out:?} (from {line:?})");
+            }
+        }
+        let out = redact_with(lines[0], Some(home), Some("ReviewUser"));
+        assert!(
+            out.contains("refused Open(\"<user>Cut.splice\"): Could not read <user>Cut.splice: No such file"),
+            "{out}"
+        );
+        let out = redact_with(lines[2], Some(home), Some("ReviewUser"));
+        assert_eq!(out, "Error opening input file <user>Cut.mov.");
+        // Not paths: fractions, web addresses, plain words.
+        let keep = "rate 25/1, aspect 16/9, see https://example.com/x and the end";
+        assert_eq!(redact_with(keep, None, None), keep);
     }
 }

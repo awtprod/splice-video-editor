@@ -60,8 +60,27 @@ fn child(test: &str, role: &str, env: &[(&str, &Path)], stderr: Stdio) -> std::p
     cmd.stdout(Stdio::piped()).stderr(stderr).output().unwrap()
 }
 
+/// Whether this process is the child for `role`. A child tells its parent about every panic on
+/// standard output (its standard error may be the broken stream under test), so a failing child
+/// says why in the parent's message.
 fn is_child(role: &str) -> bool {
-    std::env::var("SPLICE_ROBUST_CHILD").is_ok_and(|r| r == role)
+    let child = std::env::var("SPLICE_ROBUST_CHILD").is_ok_and(|r| r == role);
+    if child {
+        std::panic::set_hook(Box::new(|info| {
+            use std::io::Write as _;
+            let thread = std::thread::current().name().unwrap_or("unnamed").to_string();
+            let msg = info
+                .payload()
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| info.payload().downcast_ref::<&str>().map(|s| s.to_string()))
+                .unwrap_or_default();
+            let at = info.location().map(|l| l.to_string()).unwrap_or_default();
+            let _ = writeln!(std::io::stdout(), "CHILD PANIC on {thread} at {at}: {msg}");
+            let _ = std::io::stdout().flush();
+        }));
+    }
+    child
 }
 
 /// Opening the picker never waits on the file system: with a mount that takes 1.2 s to read,
@@ -148,9 +167,12 @@ fn a_worker_panic_with_stderr_broken_is_reported_and_the_app_lives() {
     splice_app::crashlog::install_panic_hook(logs.clone());
     let mut app = common::app(&dir);
     // The review's sequence: a failed Open of a project under the home folder, then a panic.
-    let project = home.join("Films").join("Client X").join("ConfidentialCut.splice");
+    let project = home.join("Private Films").join("SecretClient").join("ReviewUserCut.splice");
     app.pending.push(Command::Open(project));
     app.run_pending();
+    // And an FFmpeg error naming its media, logged as the editor logs them.
+    let media = home.join("Private Films").join("SecretClient").join("ReviewUserCut.mov");
+    log::warn!("Error opening input file {}.", media.display());
     let t = Instant::now();
     let worker =
         std::thread::Builder::new().name("audio-probe".into()).spawn(|| panic!("fixture worker panic")).unwrap();
@@ -169,10 +191,16 @@ fn a_worker_panic_with_stderr_broken_is_reported_and_the_app_lives() {
         .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("crash-")))
         .expect("a crash report");
     let text = std::fs::read_to_string(&report).unwrap();
-    for want in ["Thread: audio-probe", "Panic: fixture worker panic", "Last command: Open", "ConfidentialCut.splice"] {
+    for want in [
+        "Thread: audio-probe",
+        "Panic: fixture worker panic",
+        "Last command: Open",
+        "<user>Cut.splice",
+        "<user>Cut.mov",
+    ] {
         assert!(text.contains(want), "{want:?} in:\n{text}");
     }
-    for leak in ["ReviewUser", "/home", "Films", "Client X", &home.display().to_string()] {
+    for leak in ["ReviewUser", "/home", "Private", "Films", "SecretClient", &home.display().to_string()] {
         assert!(!text.contains(leak), "{leak:?} left in the shareable report:\n{text}");
     }
     assert_eq!(splice_app::crashlog::pending_report(&logs), None, "a worker's panic is not offered as a crash");
@@ -180,4 +208,36 @@ fn a_worker_panic_with_stderr_broken_is_reported_and_the_app_lives() {
     let rate = splice_model::FrameRate::whole(25).unwrap();
     app.run(Command::NewProject { name: "After".into(), width: 1280, height: 720, rate }).unwrap();
     println!("CHILD OK (worker ended in {ended:?})");
+}
+
+/// A panic caught on the editor's own thread (the render library's `catch_panic`, as a bad
+/// frame is), with every fsync taking 0.9 s: the call returns at once, the report is written by
+/// the writer thread, and it is not offered as a crash.
+#[test]
+fn a_caught_panic_on_the_editor_thread_never_waits_on_the_disk() {
+    const NAME: &str = "a_caught_panic_on_the_editor_thread_never_waits_on_the_disk";
+    if !is_child("caught") {
+        let out = child(NAME, "caught", &[], Stdio::null());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        println!("{}", stdout.lines().filter(|l| l.contains("CHILD OK")).collect::<Vec<_>>().join("\n"));
+        assert!(out.status.success() && stdout.contains("CHILD OK"), "{}\n{stdout}", out.status);
+        return;
+    }
+    let dir = common::scratch("robust-caught-app");
+    let logs = dir.join("logs");
+    splice_app::crashlog::init(&logs);
+    // This thread is the editor's: the hook is installed from it.
+    splice_app::crashlog::install_panic_hook(logs.clone());
+    let t = Instant::now();
+    let r: Result<(), splice_render::Error> = splice_render::catch_panic(|| panic!("a bad frame"));
+    let took = t.elapsed();
+    assert!(r.is_err());
+    assert!(took < Duration::from_millis(400), "the caught panic took {took:?}: the hook waited on the disk");
+    let until = Instant::now() + Duration::from_secs(20);
+    while splice_app::crashlog::reports_written() == 0 {
+        assert!(Instant::now() < until, "the report was never written");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(splice_app::crashlog::pending_report(&logs), None, "a caught panic is not offered as a crash");
+    println!("CHILD OK (caught panic returned in {took:?})");
 }

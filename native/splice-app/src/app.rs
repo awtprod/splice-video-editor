@@ -545,7 +545,10 @@ impl SpliceApp {
         if let Some(report) = crate::crashlog::pending_report(&self.log_dir) {
             crate::crashlog::clear_pending(&self.log_dir);
             // Read once here, at the start: the dialog shows exactly what Copy report copies.
-            let text = std::fs::read_to_string(&report).unwrap_or_else(|e| format!("(could not read the report: {e})"));
+            // Redacted again: a report written by an older version may name folders.
+            let text = std::fs::read_to_string(&report)
+                .map(|t| crate::crashlog::redact(&t))
+                .unwrap_or_else(|e| format!("(could not read the report: {e})"));
             self.dialog = Some(Dialog::Crashed(report, text));
         }
     }

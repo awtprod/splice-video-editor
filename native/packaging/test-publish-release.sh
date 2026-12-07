@@ -16,11 +16,17 @@ V=0.2.0-alpha.1
 T=v$V
 
 # The stand-in: state in $STUB (release.json, assets/), calls appended to $STUB/calls.
+# STUB_MODE: lookup-error (a lookup fails, not "not found"), drop-one (an upload is lost),
+# corrupt (GitHub receives the .deb with one byte changed, same size), no-digest (GitHub gives
+# no digest: the files are downloaded back), corrupt-no-digest (both), move-at-create /
+# move-at-publish (the remote tag is moved to $STUB_OFF while the draft is made / the release
+# is published).
 cat > "$work/gh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 echo "$*" >> "$STUB/calls"
 mode=${STUB_MODE:-}
+move_tag() { git --git-dir="$STUB_ORIGIN" update-ref "refs/tags/$STUB_TAG" "$STUB_OFF"; }
 case "$1 $2" in
     "release view")
         [ "$mode" = lookup-error ] && { echo "HTTP 502: Bad Gateway" >&2; exit 1; }
@@ -34,20 +40,42 @@ case "$1 $2" in
         dropped=0
         skip=0
         for a in "$@"; do
-            # Options' values (the title, the notes file) are not assets.
+            # Options' values (the title, the notes file, the target) are not assets.
             if [ $skip = 1 ]; then skip=0; continue; fi
-            case $a in -R | --title | --notes-file) skip=1; continue ;; esac
+            case $a in -R | --title | --notes-file | --target) skip=1; continue ;; esac
             if [ -f "$a" ]; then
                 if [ "$mode" = drop-one ] && [ $dropped = 0 ]; then dropped=1; continue; fi
                 cp "$a" "$STUB/assets/"
             fi
         done
+        if [ "$mode" = corrupt ] || [ "$mode" = corrupt-no-digest ]; then
+            # One byte changed, the size kept.
+            python3 -c 'import sys; p=sys.argv[1]; b=bytearray(open(p,"rb").read()); b[0]^=1; open(p,"wb").write(b)' \
+                "$(ls "$STUB"/assets/*.deb)"
+        fi
+        if [ "$mode" = move-at-create ]; then move_tag; fi
         ;;
     "api "*)
-        if [[ " $* " == *" PATCH "* ]]; then echo published >> "$STUB/published"; exit 0; fi
+        if [[ " $* " == *" PATCH "* ]]; then
+            if [[ " $* " == *" draft=false "* ]]; then
+                echo published >> "$STUB/published"
+                if [ "$mode" = move-at-publish ]; then move_tag; fi
+            else
+                echo unpublished >> "$STUB/published"
+            fi
+            exit 0
+        fi
+        if [[ " $* " == *"application/octet-stream"* ]]; then
+            last=${*: -1}
+            cat "$STUB/assets/${last##*/}"
+            exit 0
+        fi
         for f in "$STUB"/assets/*; do
             [ -e "$f" ] || continue
-            printf '%s\t%s\tuploaded\n' "$(basename "$f")" "$(stat -c %s "$f")"
+            n=$(basename "$f")
+            digest="sha256:$(sha256sum "$f" | cut -d' ' -f1)"
+            case $mode in no-digest | corrupt-no-digest) digest=- ;; esac
+            printf '%s\t%s\tuploaded\t%s\t%s\n' "$n" "$(stat -c %s "$f")" "$digest" "$n"
         done
         ;;
     *) echo "unexpected gh call: $*" >&2; exit 2 ;;
@@ -63,6 +91,8 @@ mkdir -p "$work/src/native/packaging/release-notes"
 echo "notes" > "$work/src/native/packaging/release-notes/$V.md"
 echo "notes" > "$work/src/native/packaging/release-notes/0.2.0.md"
 g add -A && g commit -qm base && g branch -M dev
+older=$(g rev-parse HEAD)
+echo more > "$work/src/more" && g add more && g commit -qm more
 g remote add origin "$work/origin.git" && g push -q origin dev
 on_dev=$(g rev-parse HEAD)
 g checkout -q -b side && echo x > "$work/src/side" && g add side && g commit -qm side && g push -q origin side
@@ -74,7 +104,8 @@ assets() {
     mkdir -p "$dir"
     for f in "Splice-$v-windows-x64-setup.exe" "splice-video-editor_${v}_amd64.deb" \
         "splice-video-editor-$v-linux-x64.tar.xz" "splice-$v-ffmpeg-source-linux.tar.gz" \
-        "splice-$v-ffmpeg-source-windows.tar.gz" "splice-$v-THIRD-PARTY-RUST.txt"; do
+        "splice-$v-ffmpeg-source-windows.tar.gz" "splice-$v-THIRD-PARTY-RUST.txt" \
+        build-tools-linux.txt build-tools-windows.txt; do
         echo "$f" > "$dir/$f"
     done
     ( cd "$dir" && sha256sum -- * > SHA256SUMS )
@@ -91,12 +122,13 @@ case_() {
     g tag -f "v$v" "$at" >/dev/null && g push -q -f origin "refs/tags/v$v"
     local rc=0 out
     out=$(TAG="v$v" VERSION=$v SHA=$at REPO=o/r ASSETS=$dir SRC=$work/src GH=$work/gh STUB=$stub STUB_MODE=$mode \
-        bash "$script" 2>&1) || rc=$?
+        STUB_ORIGIN=$work/origin.git STUB_TAG="v$v" STUB_OFF=$off_dev bash "$script" 2>&1) || rc=$?
     local made=no published=no
     grep -q '^release create' "$stub/calls" 2>/dev/null && made=yes
     [ -f "$stub/published" ] && published=yes
     local got
-    if [ $published = yes ]; then got=published
+    if [ $published = yes ] && grep -q unpublished "$stub/published"; then got=reverted
+    elif [ $published = yes ]; then got=published
     elif [ $made = yes ] && [ $rc = 0 ]; then got=draft
     elif [ $made = yes ]; then got=refused-draft
     else got=refused-early; fi
@@ -110,6 +142,20 @@ case_() {
 
 full=$(assets $V)
 case_ "complete set on dev" published "$on_dev" $V "$full"
+# The release job's own files, as this head's CI made them (testdata/ci-release-assets.txt:
+# the Linux and Windows package artifacts, the notices renamed, SHA256SUMS made over all).
+real=$work/real; mkdir -p "$real"
+while read -r f; do
+    [ -n "$f" ] && [ "$f" != SHA256SUMS ] && echo "$f" > "$real/$f"
+done < "$here/testdata/ci-release-assets.txt"
+( cd "$real" && sha256sum -- * > SHA256SUMS )
+case_ "the release job's real files (with the build-tools manifests)" published "$on_dev" $V "$real"
+case_ "a tag on dev behind its tip" published "$older" $V "$full"
+case_ "the tag moved while the draft was made" refused-draft "$on_dev" $V "$full" move-at-create
+case_ "the tag moved during publication" reverted "$on_dev" $V "$full" move-at-publish
+case_ "one byte changed in upload (GitHub's digest)" refused-draft "$on_dev" $V "$full" corrupt
+case_ "one byte changed in upload (no digest: downloaded back)" refused-draft "$on_dev" $V "$full" corrupt-no-digest
+case_ "no digest, files intact (downloaded back)" published "$on_dev" $V "$full" no-digest
 only=$work/only-sums; mkdir -p "$only"; cp "$full/SHA256SUMS" "$only/"
 case_ "only SHA256SUMS (the review's dry run)" refused-early "$on_dev" $V "$only"
 no_win=$(assets $V); rm "$no_win/Splice-$V-windows-x64-setup.exe"

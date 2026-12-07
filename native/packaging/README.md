@@ -122,6 +122,17 @@ use. Uninstalling (Windows uninstaller, `apt remove`) never touches them or the 
 
 ## Decisions left to the owner
 
+- **Protect the version tags (recommended before the first release; free on a public
+  repository).** `publish-release.sh` checks the tag before and after publishing and turns the
+  release back into a draft if it moved, but only GitHub can stop a tag moving. In the
+  repository: **Settings → Rules → Rulesets → New ruleset → New tag ruleset**. Name it
+  "Release tags", set **Enforcement status: Active**, under **Target tags** add the pattern
+  `v*`, and under **Rules** tick **Restrict updates** and **Restrict deletions** (optionally
+  **Restrict creations**, so only those on the bypass list can tag a release). Leave the bypass
+  list empty, or add only the maintainers who cut releases. A release tag can then be created
+  once and never moved or deleted; a mistake is fixed by tagging the next version. A tag may
+  name a commit behind dev's tip: the script requires only that the commit is on dev.
+
 - **Windows code signing.** Add the repository secrets `WINDOWS_SIGNING_CERT_BASE64` (the PFX,
   base64) and `WINDOWS_SIGNING_CERT_PASSWORD`. The programs, the installer and the uninstaller are
   then signed with a timestamp; without them the step is skipped with a notice. A cloud signing

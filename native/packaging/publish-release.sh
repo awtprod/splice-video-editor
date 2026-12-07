@@ -8,14 +8,20 @@
 # - the tagged commit is on dev (an ancestor of the remote's dev) and the remote tag still
 #   names that commit;
 # - ASSETS holds exactly the expected files, each by name and not empty: the Windows
-#   installer, the .deb, the tarball, both FFmpeg source archives, the Rust crates' notices and
-#   SHA256SUMS (with SHA256SUMS.asc when signed), and nothing else;
+#   installer, the .deb, the tarball, both FFmpeg source archives, both build-tools manifests
+#   (the packages each build used: provenance), the Rust crates' notices and SHA256SUMS (with
+#   SHA256SUMS.asc when signed), and nothing else, each matching SHA256SUMS;
 # - no release exists for the tag (draft or published; a lookup that fails for any other reason
 #   than "not found" is a refusal too).
-# It then makes a draft with exactly those files, checks the draft holds each by name and size,
-# and only then publishes it, by the draft's own id, as a pre-release (a version with "-"; any
-# other version stays a draft for a person to publish). After a refusal past the draft, the
-# draft is left for a person to inspect and delete.
+# It then makes a draft for the validated commit (target_commitish) with exactly those files,
+# checks the draft holds each by name, size and content (SHA-256: GitHub's digest of each
+# uploaded file, or the file downloaded back from the draft and hashed), checks the remote tag
+# still names the commit, and only then publishes it, by the draft's own id, as a pre-release
+# (a version with "-"; any other version stays a draft for a person to publish). Right after
+# publishing it checks the tag once more: if it moved meanwhile, the release is turned back into
+# a draft and the run fails. After a refusal past the draft, the draft is left for a person to
+# inspect and delete. Tags cannot be made immutable from here: see "Decisions left to the
+# owner" in native/packaging/README.md for the tag ruleset that does.
 #
 # GH may name a stand-in for the GitHub CLI: native/packaging/test-publish-release.sh runs this
 # very script against one that records what would be published.
@@ -37,7 +43,11 @@ git -C "$SRC" fetch --quiet --no-tags "$REMOTE" "+refs/heads/$DEV:refs/remotes/$
     fail "could not fetch $DEV to check the tagged commit"
 git -C "$SRC" merge-base --is-ancestor "$SHA" "$REMOTE/$DEV" ||
     fail "the tagged commit $SHA is not on $DEV: releases are cut from reviewed dev code"
-remote_tag=$(git -C "$SRC" ls-remote "$REMOTE" "refs/tags/$TAG^{}" "refs/tags/$TAG" | sort -k2 -r | head -1 | cut -f1)
+# The commit the remote tag names now (an annotated tag's commit, else the tag's own).
+tag_commit() {
+    git -C "$SRC" ls-remote "$REMOTE" "refs/tags/$TAG^{}" "refs/tags/$TAG" | sort -k2 -r | head -1 | cut -f1
+}
+remote_tag=$(tag_commit)
 [ "$remote_tag" = "$SHA" ] || fail "the remote tag $TAG names ${remote_tag:-nothing}, not $SHA: it was moved or deleted"
 
 # 2. Exactly the expected files, none empty.
@@ -48,6 +58,8 @@ expected=(
     "splice-$VERSION-ffmpeg-source-linux.tar.gz"
     "splice-$VERSION-ffmpeg-source-windows.tar.gz"
     "splice-$VERSION-THIRD-PARTY-RUST.txt"
+    "build-tools-linux.txt"
+    "build-tools-windows.txt"
     "SHA256SUMS"
 )
 [ "${GPG_SIGNING:-false}" = true ] && expected+=("SHA256SUMS.asc")
@@ -96,20 +108,57 @@ EOF
 # 5. A draft with exactly these files, checked by name and size before anyone can see it.
 files=()
 for f in "${expected[@]}"; do files+=("$ASSETS/$f"); done
-"$GH" release create "$TAG" -R "$REPO" --draft --verify-tag --title "Splice $VERSION" --notes-file "$notes" "${files[@]}" >/dev/null
+"$GH" release create "$TAG" -R "$REPO" --draft --verify-tag --target "$SHA" --title "Splice $VERSION" \
+    --notes-file "$notes" "${files[@]}" >/dev/null
 id=$("$GH" release view "$TAG" -R "$REPO" --json databaseId,isDraft --jq 'select(.isDraft) | .databaseId')
 [ -n "$id" ] || fail "the draft for $TAG was not found after making it; left for a person to check"
-want=$(for f in "${expected[@]}"; do printf '%s\t%s\n' "$f" "$(stat -c %s "$ASSETS/$f")"; done | sort)
-have=$("$GH" api "repos/$REPO/releases/$id" --jq '.assets[] | [.name, .size, .state] | @tsv' |
-    awk -F'\t' '$3 == "uploaded" { print $1 "\t" $2 }' | sort)
+# Each file's SHA-256: SHA256SUMS's own from the file, the others from SHA256SUMS.
+sha_of() {
+    case $1 in
+        SHA256SUMS*) sha256sum "$ASSETS/$1" | cut -d' ' -f1 ;;
+        *) grep -E "^[0-9a-f]{64}  \*?$1\$" "$ASSETS/SHA256SUMS" | cut -d' ' -f1 ;;
+    esac
+}
+want=$(for f in "${expected[@]}"; do printf '%s\t%s\t%s\n' "$f" "$(stat -c %s "$ASSETS/$f")" "$(sha_of "$f")"; done | sort)
+rows=$("$GH" api "repos/$REPO/releases/$id" --jq '.assets[] | [.name, .size, .state, (.digest // "-"), .id] | @tsv') ||
+    fail "could not read the draft's files (release $id); left as a draft"
+fetched=$(mktemp -d)
+trap 'rm -f "$notes"; rm -rf "$fetched"' EXIT
+have=""
+while IFS=$'\t' read -r name size state digest aid; do
+    [ -n "$name" ] || continue
+    [ "$state" = uploaded ] || fail "$name is $state in the draft (release $id); left as a draft"
+    # ("-": no digest; an empty field would vanish between tabs.)
+    if [ -n "$digest" ] && [ "$digest" != - ]; then
+        sum=${digest#sha256:}
+    else
+        # No digest from GitHub: the file is downloaded back from the draft and hashed.
+        "$GH" api -H "Accept: application/octet-stream" "repos/$REPO/releases/assets/$aid" > "$fetched/$aid" ||
+            fail "could not download $name from the draft (release $id); left as a draft"
+        sum=$(sha256sum "$fetched/$aid" | cut -d' ' -f1)
+        rm -f "$fetched/$aid"
+    fi
+    have+=$(printf '%s\t%s\t%s' "$name" "$size" "$sum")$'\n'
+done <<<"$rows"
+have=$(printf '%s' "$have" | sort)
 if [ "$want" != "$have" ]; then
     echo "expected:"; echo "$want"; echo "draft:"; echo "$have"
-    fail "the draft for $TAG (id $id) does not hold exactly the expected files; left as a draft"
+    fail "the draft for $TAG (id $id) does not hold exactly the expected files, byte for byte; left as a draft"
 fi
 
 # 6. Published by the draft's id (not looked up by tag again), as a pre-release.
 if [ "$prerelease" = true ]; then
+    # The tag once more, just before: it may have moved while the draft was made.
+    now=$(tag_commit)
+    [ "$now" = "$SHA" ] || fail "the remote tag $TAG moved to ${now:-nothing} while the draft was made; release $id left as a draft"
     "$GH" api -X PATCH "repos/$REPO/releases/$id" -F draft=false -F prerelease=true -f make_latest=false >/dev/null
+    # And just after: a tag moved during publication turns the release back into a draft.
+    now=$(tag_commit)
+    if [ "$now" != "$SHA" ]; then
+        "$GH" api -X PATCH "repos/$REPO/releases/$id" -F draft=true >/dev/null ||
+            fail "the remote tag $TAG moved to ${now:-nothing} during publication, and release $id could not be turned back into a draft: unpublish it by hand"
+        fail "the remote tag $TAG moved to ${now:-nothing} during publication: release $id was turned back into a draft"
+    fi
     echo "::notice::Published $TAG as a pre-release (release $id)."
 else
     echo "::notice::$TAG is a draft (release $id): publishing it stays a person's decision."
