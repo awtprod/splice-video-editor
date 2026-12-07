@@ -1707,3 +1707,58 @@ fn seeks_in_quick_succession_from_a_full_ring_play_the_newest_from_the_first_cal
         assert_eq!(e.stats().fill_bound_hits, 0);
     }
 }
+
+/// Noise played on a [`Manual`] device whose first callback asks for `period` frames.
+fn manual_at(period: usize) -> (Engine, Manually, Vec<f32>) {
+    let old = offline(plan_with_mix(serde_json::json!({"route": "center"})), 6);
+    let (e, c) = manual();
+    e.play();
+    wait(100);
+    assert_eq!(take(&c, period), old[..period], "plays from the start");
+    (e, c, old)
+}
+
+#[test]
+fn a_seek_whose_feeder_stops_as_the_callback_frees_room_loses_no_target_sample() {
+    // The feeder took the ring's room (none: a new position's first block goes to the lane),
+    // then a callback freed room before it wrote the block. It once read the room again, closed
+    // the lane, wrote the block to the closed set anyway and moved on: the seek was heard from
+    // 96,256, its first 256 samples lost.
+    let (e, c, old) = manual_at(512);
+    wait(30);
+    e.hold_feeder_at_lane(true);
+    e.seek(96_000);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !e.feeder_held() {
+        assert!(Instant::now() < deadline, "the feeder never reached the lane");
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    // A callback while the feeder is held: the old position's blocks go (room), nothing new yet.
+    let _ = take(&c, 512);
+    e.hold_feeder_at_lane(false);
+    wait(30);
+    let mut out = take(&c, 512);
+    wait(11);
+    out.extend(take(&c, 512));
+    let first = out.iter().position(|&x| x != 0.0).expect("sound after the seek");
+    let at = (95_000..97_000).find(|&p| old[p..p + 64] == out[first..first + 64]);
+    println!("heard from timeline sample {at:?} ({first} silent frames first)");
+    assert_eq!(at, Some(96_000), "the seek's first samples were skipped");
+    assert_eq!(out[first..], old[96_000..96_000 + out.len() - first], "continuous from the target");
+}
+
+#[test]
+fn a_seek_with_a_long_device_period_is_heard_from_what_is_made_before_the_set_is_whole() {
+    // A device at 4,096 frames: a seek's first blocks were held back until the set held a period
+    // and a block (17), so a 512-frame callback 20 ms after the seek heard only silence while the
+    // target's first blocks were made.
+    let (e, c, old) = manual_at(4096);
+    wait(150);
+    e.seek(96_000);
+    wait(20);
+    let out = take(&c, 512);
+    let silent = out.iter().take_while(|&&x| x == 0.0).count();
+    println!("after the seek: {silent} silent frames");
+    assert_eq!(silent, 0, "rendered target audio was held back");
+    assert_eq!(out, old[96_000..96_512]);
+}
