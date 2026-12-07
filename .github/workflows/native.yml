@@ -429,16 +429,28 @@ jobs:
         with:
           name: conformance-kit-linux
           path: ${{ runner.temp }}/conformance-kit
-      - name: The build job's binaries and FFmpeg libraries in place
+      - name: The build job's binaries and FFmpeg libraries in place, checked
         run: |
           set -euo pipefail
           kit="$RUNNER_TEMP/conformance-kit"
-          mkdir -p native/target/release "$RUNNER_TEMP/lgpl/lib"
+          mkdir -p native/target/release/lib "$RUNNER_TEMP/lgpl/lib"
           cp "$kit"/release/* native/target/release/
-          chmod +x native/target/release/*
+          chmod +x native/target/release/splice native/target/release/splice-*
+          # The release binaries look for the FFmpeg libraries in lib/ beside them ($ORIGIN/lib,
+          # as the packaged player does); the suites' own commands get them on LD_LIBRARY_PATH
+          # (an environment file entry applies from the next step on, so it is set here too).
+          cp "$kit"/lib/* native/target/release/lib/
           cp "$kit"/lib/* "$RUNNER_TEMP/lgpl/lib/"
           echo "LD_LIBRARY_PATH=$RUNNER_TEMP/lgpl/lib" >> "$GITHUB_ENV"
-          native/target/release/splice codecs > /dev/null
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/lgpl/lib"
+          ls -l native/target/release native/target/release/lib
+          for b in splice splice-audio splice-interchange splice-aaf; do
+            if ldd "native/target/release/$b" | grep 'not found'; then
+              echo "::error::$b cannot load a library (missing from the conformance kit?)"
+              exit 1
+            fi
+          done
+          native/target/release/splice codecs | head -3
       - name: Engine smoke test and the reference picture tests, plain (lavapipe; H.264/HEVC requests encoded as ProRes)
         if: matrix.shard == 'picture-plain'
         working-directory: native
@@ -697,14 +709,22 @@ jobs:
         with:
           name: conformance-kit-windows
           path: ${{ runner.temp }}/conformance-kit
-      - name: The build job's binaries and FFmpeg DLLs in place
+      - name: The build job's binaries and FFmpeg DLLs in place, checked
         run: |
           set -euo pipefail
           kit="$RUNNER_TEMP/conformance-kit"
           mkdir -p native/target/release "$RUNNER_TEMP/lgpl/bin"
           cp "$kit"/release/*.exe native/target/release/
+          # Beside the executables (Windows looks there first) and on PATH (lgpl\bin, as the
+          # windows job has them).
+          cp "$kit"/bin/*.dll native/target/release/
           cp "$kit"/bin/*.dll "$RUNNER_TEMP/lgpl/bin/"
-          native/target/release/splice.exe codecs > /dev/null
+          ls -l native/target/release
+          if ! native/target/release/splice.exe codecs > "$RUNNER_TEMP/codecs.txt"; then
+            echo "::error::splice.exe does not start (an FFmpeg DLL missing from the conformance kit?)"
+            exit 1
+          fi
+          head -3 "$RUNNER_TEMP/codecs.txt"
       - name: Engine smoke test and the reference picture tests, plain (WARP; H.264/HEVC requests encoded as ProRes)
         if: matrix.shard == 'picture-plain'
         working-directory: native
