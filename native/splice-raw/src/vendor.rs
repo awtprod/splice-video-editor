@@ -979,6 +979,148 @@ struct ProcessTree {
     job: windows_sys::Win32::Foundation::HANDLE,
     #[cfg(unix)]
     group: i32,
+    /// The decoder itself, pinned while it is our unreaped child (Linux).
+    #[cfg(target_os = "linux")]
+    root: Option<linux_tree::Pidfd>,
+}
+
+/// Linux: a decoder's whole tree, followed through `/proc/<pid>/task/*/children`, so a
+/// descendant that left the decoder's process group or session (`setsid`, `setpgid`) is found
+/// and killed too, and waited for.
+#[cfg(target_os = "linux")]
+mod linux_tree {
+    use std::time::{Duration, Instant};
+
+    /// A process, pinned: signals and the exit check reach it, never a process that later got
+    /// its pid.
+    pub struct Pidfd(i32);
+
+    impl Pidfd {
+        pub fn open(pid: i32) -> Option<Pidfd> {
+            // SAFETY: pidfd_open(2) takes a pid and flags and returns a new descriptor or -1.
+            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+            (fd >= 0).then_some(Pidfd(fd as i32))
+        }
+
+        pub fn signal(&self, signal: i32) {
+            // SAFETY: pidfd_send_signal(2) on our descriptor, no siginfo, no flags.
+            unsafe {
+                libc::syscall(libc::SYS_pidfd_send_signal, self.0, signal, std::ptr::null::<libc::siginfo_t>(), 0)
+            };
+        }
+
+        /// Whether it has exited (a zombie counts), waiting at most `wait`.
+        pub fn exited(&self, wait: Duration) -> bool {
+            let mut p = libc::pollfd { fd: self.0, events: libc::POLLIN, revents: 0 };
+            let ms = wait.as_millis().min(i32::MAX as u128) as i32;
+            // SAFETY: poll(2) on one valid descriptor in a local structure.
+            unsafe { libc::poll(&mut p, 1, ms) > 0 }
+        }
+    }
+
+    impl Drop for Pidfd {
+        fn drop(&mut self) {
+            // SAFETY: closing our own descriptor once.
+            unsafe { libc::close(self.0) };
+        }
+    }
+
+    fn children(pid: i32) -> Vec<i32> {
+        let mut out = Vec::new();
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return out };
+        for t in tasks.flatten() {
+            if let Ok(text) = std::fs::read_to_string(t.path().join("children")) {
+                out.extend(text.split_whitespace().filter_map(|c| c.parse::<i32>().ok()));
+            }
+        }
+        out
+    }
+
+    fn parent_of(pid: i32) -> Option<i32> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // pid (comm) state ppid ...: the name may hold spaces and parentheses.
+        stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+    }
+
+    /// Stops the tree under `root` (each parent before its children are read, so their pids
+    /// stay theirs: a stopped parent reaps nothing), kills every process in it and the process
+    /// group, and waits at most `limit` until each has exited.
+    /// Waits until every thread of `pid` has taken its stop (SIGSTOP only queues it: a `fork`
+    /// already under way finishes first, and its child must be in the list read after), or the
+    /// walk's shared `deadline` passes.
+    fn wait_stopped(pid: i32, deadline: Instant) {
+        loop {
+            let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return };
+            let all = tasks.flatten().all(|t| {
+                std::fs::read_to_string(t.path().join("stat")).ok().is_none_or(|s| {
+                    s.rsplit_once(')')
+                        .is_some_and(|(_, r)| matches!(r.trim_start().chars().next(), Some('T' | 't' | 'Z' | 'X')))
+                })
+            });
+            if all || Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+    }
+
+    /// Stops the tree under `root` (each parent stopped, and seen to be stopped, before its
+    /// children are read, so their pids stay theirs and no fork under way is missed), kills
+    /// every process in it and the process group, and waits at most `limit` until each has
+    /// exited. A last pass over every stopped process before the kill finds a child a fork
+    /// completed as its stop landed.
+    pub fn kill(root: &Pidfd, root_pid: i32, group: i32, limit: Duration) {
+        let mut pinned: Vec<(i32, Pidfd)> = Vec::new();
+        if !root.exited(Duration::ZERO) {
+            root.signal(libc::SIGSTOP);
+            // One deadline for waiting on stops across the whole walk.
+            let deadline = Instant::now() + Duration::from_millis(500);
+            let mut frontier = vec![root_pid];
+            let mut verified = false;
+            // Rounds until a pass over every process finds nothing new (bounded: a fork bomb).
+            for _ in 0..64 {
+                let mut next = Vec::new();
+                for parent in &frontier {
+                    wait_stopped(*parent, deadline);
+                    for c in children(*parent) {
+                        if c == root_pid || pinned.iter().any(|(p, _)| *p == c) {
+                            continue;
+                        }
+                        let Some(fd) = Pidfd::open(c) else { continue };
+                        // Pinned now; still the child we read (not a reused pid)?
+                        if parent_of(c) != Some(*parent) {
+                            continue;
+                        }
+                        fd.signal(libc::SIGSTOP);
+                        pinned.push((c, fd));
+                        next.push(c);
+                    }
+                }
+                if !next.is_empty() {
+                    frontier = next;
+                    verified = false;
+                } else if verified {
+                    break;
+                } else {
+                    // Once more over everything stopped so far.
+                    frontier = std::iter::once(root_pid).chain(pinned.iter().map(|(p, _)| *p)).collect();
+                    verified = true;
+                }
+            }
+        }
+        if group > 0 {
+            // SAFETY: kill(2) on the decoder's own process group (made with `process_group(0)`).
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+        }
+        root.signal(libc::SIGKILL);
+        for (_, fd) in &pinned {
+            fd.signal(libc::SIGKILL);
+        }
+        let until = Instant::now() + limit;
+        for (_, fd) in &pinned {
+            fd.exited(until.saturating_duration_since(Instant::now()));
+        }
+    }
 }
 
 // SAFETY: a job object handle may be used and closed from any thread.
@@ -1064,7 +1206,11 @@ impl ProcessTree {
         #[cfg(unix)]
         {
             let _ = label;
-            Ok(ProcessTree { group: child.id() as i32 })
+            Ok(ProcessTree {
+                group: child.id() as i32,
+                #[cfg(target_os = "linux")]
+                root: linux_tree::Pidfd::open(child.id() as i32),
+            })
         }
         #[cfg(not(any(unix, windows)))]
         {
@@ -1078,6 +1224,11 @@ impl ProcessTree {
         if !self.job.is_null() {
             // SAFETY: the job handle is ours and open until `drop`.
             unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.job, 1) };
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(root) = &self.root {
+            linux_tree::kill(root, self.group, self.group, Duration::from_secs(2));
+            return;
         }
         #[cfg(unix)]
         if self.group > 0 {
@@ -1340,6 +1491,11 @@ fn run(
                     break;
                 }
             }
+        }
+        // Kill the tree before the reader goes: once the channel closes, the reader closes the
+        // pipe and the decoder may die of it first, orphaning its helpers before the walk.
+        if outcome.is_err() {
+            tree.kill();
         }
         drop(rx);
     }
