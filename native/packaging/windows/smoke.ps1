@@ -21,6 +21,8 @@ $AppId = '{6C1E3F0A-5B2D-4C7E-9A41-2F8D3B6E7C15}_is1'
 $env:SPLICE_GPU = 'software'
 $env:WGPU_BACKEND = 'dx12'
 $env:SPLICE_AUDIO_DEVICE = 'null'
+# The editor's start-up timings; any wgpu validation error in a log fails the test.
+$env:RUST_LOG = 'warn,splice_app::startup=info'
 New-Item -ItemType Directory -Force $Out | Out-Null
 $Out = (Resolve-Path $Out).Path
 $work = Join-Path $env:RUNNER_TEMP 'splice-smoke'
@@ -53,6 +55,10 @@ function Run-App($exe, [string[]] $arguments, $name) {
     if (!$p.WaitForExit(180000)) { $p.Kill(); Get-Content $err; Fail "$name did not finish in 180 s" }
     Get-Content $err
     if ($p.ExitCode) { Fail "$name exited with $($p.ExitCode)" }
+    if (Select-String -Path $err -Pattern 'Validation Error' -Quiet) { Fail "wgpu reported a validation error ($name)" }
+}
+function Hashes($dir) {
+    Get-ChildItem $dir -Recurse -File | Sort-Object FullName | ForEach-Object { "$($_.FullName) $((Get-FileHash $_.FullName).Hash)" }
 }
 function Quote($s) { '"' + $s + '"' }
 
@@ -62,12 +68,15 @@ $app = Join-Path $env:LOCALAPPDATA 'Programs\Splice'
 $files = @('splice-app.exe', 'splice.exe', 'splice-audio.exe', 'splice-aaf.exe', 'splice-interchange.exe',
     'splice-nleprojects.exe', 'splice-player.exe', 'splice.ico', 'README.txt', 'licenses\README.txt',
     'licenses\SPLICE-LICENSE.txt', 'licenses\THIRD-PARTY-RUST.txt', 'licenses\ffmpeg\COPYING.LGPLv2.1',
-    'licenses\ffmpeg\REPLACING-FFMPEG.txt', 'licenses\fonts\egui-OFL.txt', 'licenses\fonts\egui-UFL.txt')
+    'licenses\ffmpeg\REPLACING-FFMPEG.txt', 'licenses\ffmpeg\source\windows-time.patch', 'licenses\fonts\egui-OFL.txt',
+    'licenses\fonts\egui-UFL.txt', 'licenses\embedded\py-premiere-LICENSE.txt')
 foreach ($f in $files) { if (!(Test-Path (Join-Path $app $f))) { Fail "$f was not installed" } }
 foreach ($lib in 'avcodec', 'avformat', 'avutil', 'swresample', 'swscale') {
     if (@(Get-ChildItem $app -Filter "$lib-*.dll").Count -ne 1) { Fail "expected one $lib DLL beside the programs" }
 }
 if (!(Get-ChildItem (Join-Path $app 'licenses\ffmpeg\source') -Filter 'ffmpeg-*.tar.xz')) { Fail 'FFmpeg source missing' }
+if (!(Select-String -Path (Join-Path $app 'licenses\embedded\py-premiere-LICENSE.txt') -Pattern 'Permission is hereby granted' -Quiet)) { Fail 'py-premiere notice incomplete' }
+if (!(Select-String -Path (Join-Path $app 'licenses\ffmpeg\source\windows-time.patch') -Pattern 'Changed by the Splice project on' -Quiet)) { Fail 'the shipped patch has no change notice' }
 $lnk = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Splice.lnk'
 if (!(Test-Path $lnk)) { Fail 'no Start menu shortcut' }
 $target = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk).TargetPath
@@ -156,6 +165,9 @@ $splices = @(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Unin
 if ($splices.Count -ne 1) { Fail "$($splices.Count) Splice entries in Add/Remove Programs" }
 if ($entry.InstallLocation.TrimEnd('\') -ne $app) { Fail "the upgrade went to $($entry.InstallLocation)" }
 & $splice --version; if ($LASTEXITCODE) { Fail 'splice --version after the upgrade' }
+if (!(Select-String -Path (Join-Path $Out 'upgrade.log') -Pattern 'Removing the installed version first' -Quiet)) {
+    Fail 'the upgrade did not remove the old version with its own uninstaller'
+}
 
 Step 'uninstall: programs, shortcut and file type go; settings, recovery files and projects stay'
 Run-Uninstaller 'HKCU' $app
@@ -169,6 +181,29 @@ foreach ($kept in @($project, (Join-Path $config 'preferences.json'), $recovery)
     if (!(Test-Path $kept)) { Fail "the uninstaller removed $kept" }
 }
 Write-Host "kept: $project, $config"
+
+Step 'a folder that already has files is refused and left alone'
+$busy = Join-Path $env:RUNNER_TEMP 'busy folder'
+New-Item -ItemType Directory -Force (Join-Path $busy 'licenses') | Out-Null
+Set-Content (Join-Path $busy 'licenses\README.txt') 'my own notes, not Splice''s'
+Set-Content (Join-Path $busy 'notes.txt') 'mine'
+Set-Content (Join-Path $busy 'avcodec-62.dll') 'not a DLL, but mine'
+$before = Hashes $busy
+$log = Join-Path $Out 'install-busy-folder.log'
+$p = Start-Process $Setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', (Quote "/DIR=$busy"), "/LOG=$log" -Wait -PassThru
+if ($p.ExitCode -eq 0) { Fail "the installer installed into $busy, which already had files" }
+if (Test-Path (Join-Path $busy 'splice-app.exe')) { Fail "files were installed into $busy" }
+if (Compare-Object $before (Hashes $busy)) { Fail "the refused install changed $busy" }
+if (Test-Path (Uninstall-Key 'HKCU')) { Fail 'a refused install registered an uninstaller' }
+Write-Host "refused (exit $($p.ExitCode)); $busy unchanged"
+
+Step 'a new folder of the person''s choosing'
+$custom = Join-Path $env:RUNNER_TEMP 'My Apps & Tools\Splice'
+Run-Setup $Setup @('/CURRENTUSER', '/TASKS=associate', (Quote "/DIR=$custom")) (Join-Path $Out 'install-custom.log')
+if (!(Test-Path (Join-Path $custom 'licenses\SPLICE-LICENSE.txt'))) { Fail "not installed in $custom" }
+& (Join-Path $custom 'splice.exe') --version; if ($LASTEXITCODE) { Fail "splice --version from $custom" }
+Run-Uninstaller 'HKCU' $custom
+if (Test-Path $custom) { Fail "the uninstaller left $custom" }
 
 Step 'all-users install (administrator) and uninstall'
 Run-Setup $Setup @('/ALLUSERS', '/TASKS=associate') (Join-Path $Out 'install-all-users.log')

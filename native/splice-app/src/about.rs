@@ -5,6 +5,18 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+/// When this process started, as near as the program can tell: the first call (`main` makes it
+/// first thing). Start-up timings are measured from it.
+pub fn started() -> std::time::Instant {
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    *START.get_or_init(std::time::Instant::now)
+}
+
+/// Milliseconds since [`started`].
+pub fn uptime_ms() -> u128 {
+    started().elapsed().as_millis()
+}
+
 /// The desktop identity: the Linux desktop file and icon name, the Wayland app id and X11 class.
 pub const APP_ID: &str = "io.github.awtprod.Splice";
 

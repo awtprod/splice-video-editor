@@ -12,6 +12,11 @@ affected by this placeholder:
   ffmpeg/               FFmpeg (LGPL 2.1 or later): notices, build recipe and full source
   fonts/                the interface and title fonts
 
+Before binaries are distributed, the chosen terms must also allow what LGPL 2.1 section 6
+requires for a program combined with the FFmpeg libraries: that recipients may modify the
+program for their own use and reverse engineer it to debug such modifications. The owner can
+grant that narrowly, separately from the general licence.
+
 To replace this placeholder: put the chosen licence text in
 native/packaging/licenses/SPLICE-LICENSE.txt and add the `license` field to native/Cargo.toml's
 [workspace.package] (see native/packaging/README.md).

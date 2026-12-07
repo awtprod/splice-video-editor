@@ -89,6 +89,9 @@ fn parse() -> Result<Args, String> {
 
 struct App {
     app: SpliceApp,
+    /// Windows: the GPU context whose background work waits for the window (see `ui`), and the
+    /// window size of the frame before.
+    held: Option<(GpuContext, Option<egui::Vec2>)>,
     bench: Option<bench::Driver>,
     frames: u32,
     screenshot: Option<(PathBuf, u32)>,
@@ -105,6 +108,20 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         if let (Some(b), Some(cpu)) = (self.bench.as_mut(), frame.info().cpu_usage) {
             b.record_cpu(cpu as f64 * 1000.0);
+        }
+        // Release the program monitor's render thread once the window has been shown (eframe
+        // shows it after the first frame) and its size has held for a frame: the resize that
+        // showing it causes on Windows has then reconfigured the surface.
+        if let Some((gpu, last)) = &mut self.held {
+            let size = ui.ctx().content_rect().size();
+            if self.frames >= 1 && *last == Some(size) {
+                gpu.set_window_ready();
+                log::info!(target: "splice_app::startup", "window ready after {} frames, {} ms", self.frames, splice_app::about::uptime_ms());
+                self.held = None;
+            } else {
+                *last = Some(size);
+                ui.ctx().request_repaint();
+            }
         }
         self.app.frame(ui);
         self.frames += 1;
@@ -165,6 +182,7 @@ fn attach_console() {
 }
 
 fn main() {
+    splice_app::about::started();
     #[cfg(windows)]
     attach_console();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
@@ -204,6 +222,10 @@ fn main() {
             splice_app::theme::apply(&cc.egui_ctx);
             let rs = cc.wgpu_render_state.clone().ok_or("eframe made no wgpu render state")?;
             let ctx = GpuContext::new(gpu, rs);
+            let held = cfg!(windows).then(|| {
+                ctx.hold_until_window_ready();
+                (ctx.clone(), None)
+            });
             let startup = Startup {
                 project: args.project.clone(),
                 config_dir: args.config.clone(),
@@ -222,7 +244,7 @@ fn main() {
             }
             let bench = args.bench_clips.map(|n| bench::Driver::new(&mut app, n, args.bench_out.clone()));
             let screenshot = args.screenshot.clone().map(|p| (p, args.screenshot_after));
-            Ok(Box::new(App { app, bench, frames: 0, screenshot, shot: Default::default() }))
+            Ok(Box::new(App { app, held, bench, frames: 0, screenshot, shot: Default::default() }))
         }),
     );
     if let Err(e) = result {

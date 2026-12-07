@@ -27,6 +27,8 @@ licenses/
   ffmpeg/  COPYING.LGPLv2.1 LICENSE.md CREDITS BUILD-INFO.txt THIRD-PARTY-NOTICES.md
            REPLACING-FFMPEG.txt notices/ source/
   fonts/   egui's (Ubuntu Font Licence, OFL, Hack, emoji) and the title fonts' (DM Sans, IBM Plex Mono)
+  embedded/py-premiere-LICENSE.txt   the Premiere exporter's effect and title templates (MIT),
+           compiled in with include_bytes!/include_str!, which cargo-about cannot see
 ```
 
 The editor finds `licenses/` beside itself (Help → Licences; `SPLICE_LICENSES_DIR` overrides).
@@ -60,6 +62,34 @@ use. Uninstalling (Windows uninstaller, `apt remove`) never touches them or the 
 
 ## Choices
 
+- **Where the installer writes.** Splice installs only into a new or empty folder, or over the
+  Splice already installed there: a folder that already has files is refused (a message on the
+  folder page; exit code 7 for a silent `/DIR=`). Nothing is deleted by name or wildcard. An
+  upgrade runs the installed version's own uninstaller first, which removes exactly what that
+  version installed, then installs the new files; settings, recovery files and projects are
+  never in the installation folder. CI checks a refused folder stays byte-for-byte unchanged.
+- **Portable menu entry.** `desktop-integration.sh` quotes the folder in `Exec` as the Desktop
+  Entry Specification says (`\ " ` $` escaped inside double quotes, `%` doubled, then the
+  value's backslashes doubled), reads the written entry back and runs the launcher it names.
+  CI runs it from a folder named `portable & test $HOME "q" 100%` and launches the editor
+  through an independent parser of the entry.
+- **Signing secrets reach one step each.** Windows: on tags and manual runs only (never pull
+  requests), after the build and staging; the PFX goes into the user's certificate store (not
+  exportable) and is deleted at once, signtool signs by thumbprint (no password on a command
+  line), and the certificate and key are removed before any packaged program runs. GPG: only
+  the step that signs `SHA256SUMS`, with a throw-away keyring.
+- **A published release is never changed.** A tag rerun replaces files only on a draft; a
+  published release makes the job fail before anything is uploaded.
+- **Pinned build inputs.** Linux: the build image by digest, its apt packages from the dated
+  Debian snapshot in `native/ffmpeg/debian.sources` (the list goes into
+  `build-tools-linux.txt`), rustup-init by SHA-256 and the toolchain from
+  `rust-toolchain.toml`. Windows FFmpeg SDK: setup-msys2's installer (pinned by SHA-256 in the
+  action) and exact MSYS2 package files from `native/ffmpeg/msys2-packages.lock`, each checked
+  by SHA-256. Directly downloaded tools (Inno Setup, cargo-about, cargo-deny) by version and
+  SHA-256, Actions by commit. Not pinnable: the hosted Windows runner's MSVC, LLVM and Windows
+  SDK, so `build-tools-windows.txt` records their versions with each build. The smoke-test
+  images are pinned by digest; their test tools come from the distributions' current archives.
+
 - **Inno Setup 6.7.4** (pinned by SHA-256, downloaded in CI). One installer does per-user
   (no administrator) and all-users installs (`PrivilegesRequiredOverridesAllowed`), upgrades
   are keyed on a fixed `AppId`, it signs the uninstaller as well as the installer, and it is free
@@ -79,7 +109,10 @@ use. Uninstalling (Windows uninstaller, `apt remove`) never touches them or the 
 
 ## Decisions left to the owner
 
-- **Splice's licence.** Replace `licenses/SPLICE-LICENSE.txt` and set `license` in
+- **Splice's licence, including the LGPL 2.1 §6 permissions.** Distributing the programs with
+  FFmpeg requires allowing recipients to modify Splice for their own use and to reverse engineer
+  it to debug such changes; that can be granted narrowly, apart from the general licence.
+  Replace `licenses/SPLICE-LICENSE.txt` and set `license` in
   `native/Cargo.toml`'s `[workspace.package]` (then `private = { ignore = true }` in `about.toml`
   and `[licenses.private]` in `deny.toml` can go). For a licence page in the installer, add
   `LicenseFile={#Stage}\licenses\SPLICE-LICENSE.txt` to `windows/splice.iss`.

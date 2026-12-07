@@ -4,7 +4,8 @@
 # later, Ubuntu 23.04 and later.
 #
 #   docker run --rm -v "$PWD:/src" -v "$SDK:/sdk:ro" -v "$NOTICES:/notices:ro" -v "$OUT:/out" \
-#       -e SPLICE_BUILD_COMMIT -e SPLICE_BUILD_DATE debian:bookworm-slim \
+#       -v /etc/ssl/certs/ca-certificates.crt:/bootstrap-ca.pem:ro \
+#       -e SPLICE_BUILD_COMMIT -e SPLICE_BUILD_DATE debian:bookworm-slim@sha256:... \
 #       bash /src/native/packaging/linux/build-release.sh /sdk /notices/THIRD-PARTY-RUST.txt /out
 #
 # SDK is the Splice FFmpeg SDK (native/ffmpeg), THIRD-PARTY-RUST.txt cargo-about's notices
@@ -14,6 +15,16 @@ sdk=$1 notices=$2 out=$3
 native=$(cd "$(dirname "$0")/../.." && pwd)
 export DEBIAN_FRONTEND=noninteractive
 
+# The build tools come from the same dated Debian snapshot as the FFmpeg SDK's
+# (native/ffmpeg/debian.sources), never from the moving archive: the same versions every time,
+# checked by apt against the snapshot's signed indexes. The image itself is pinned by digest.
+# The slim image has no CA bundle for https yet: the host's is mounted for apt alone.
+cp "$native/ffmpeg/debian.sources" /etc/apt/sources.list.d/debian.sources
+rm -f /etc/apt/sources.list
+if [ -f /bootstrap-ca.pem ]; then
+    export APT_CONFIG=/tmp/splice-apt.conf
+    printf 'Acquire::https::CaInfo "/bootstrap-ca.pem"; Acquire::Retries "3";\n' > "$APT_CONFIG"
+fi
 apt-get update -q
 # The compiler, bindgen's libclang, the ALSA headers cpal links against, the X11 and Wayland
 # headers winit's build probes, the VA/DRM runtime the FFmpeg libraries were linked with, and
@@ -21,6 +32,9 @@ apt-get update -q
 apt-get install -y -q --no-install-recommends ca-certificates curl build-essential clang libclang-dev \
     pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev \
     libxrandr-dev libva2 libva-drm2 libdrm2 python3 xz-utils > /dev/null
+mkdir -p "$out"
+dpkg-query -W -f '${Package} ${Version} ${Architecture}\n' | sort > "$out/build-tools-linux.txt"
+echo "build tools: $(wc -l < "$out/build-tools-linux.txt") Debian packages from $(sed -n 's|^URIs: ||p' "$native/ffmpeg/debian.sources" | head -1)"
 
 # rustup, pinned by checksum, then exactly the toolchain in rust-toolchain.toml.
 rustup_version=1.29.3

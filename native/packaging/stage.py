@@ -44,6 +44,15 @@ PROGRAMS = [
 # The programs that load FFmpeg (splice-interchange and splice-nleprojects are pure data).
 LINKS_FFMPEG = ["splice-app", "splice", "splice-audio", "splice-aaf", "splice-player"]
 FFMPEG_LIBS = ["avcodec", "avformat", "avutil", "swresample", "swscale"]
+PY_PREMIERE_HEADER = """\
+Embedded in splice-app and splice-nleprojects (the Premiere project writer):
+  - the native effect templates for Lumetri Color, Motion, Opacity and Volume
+    (vendor/splice-effects/*.xml.gz in the source repository), and
+  - the title (graphics) template (vendor/py_premiere/data/text_template.py),
+from the py-premiere project and its corpus (https://github.com/Pouf/py-premiere,
+commit ce75c9935cbf75f8b7492eb7c92ffed66d32677a), under the following licence:
+
+"""
 FFMPEG_NOTICES = ["LICENSE.md", "CREDITS", "COPYING.LGPLv2.1", "BUILD-INFO.txt", "THIRD-PARTY-NOTICES.md"]
 
 
@@ -126,6 +135,15 @@ def stage_licences(sdk: Path, rust_notices: Path, out: Path) -> None:
         copy(egui_fonts / name, fonts / f"egui-{name}")
     for name in ["dmsans-LICENSE.txt", "ibmplexmono-LICENSE.txt"]:
         copy(REPO / "assets" / "fonts" / name, fonts / name)
+    # Data compiled into the programs with include_bytes!/include_str!, which cargo-about cannot
+    # see: the Premiere exporter's effect and title templates (splice-nleprojects, linked into
+    # splice-app too) come from the MIT-licensed py-premiere corpus.
+    py_premiere = REPO / "vendor" / "py-premiere-LICENSE"
+    if not py_premiere.is_file():
+        fail(f"missing {py_premiere}")
+    embedded = lic / "embedded" / "py-premiere-LICENSE.txt"
+    embedded.parent.mkdir(parents=True, exist_ok=True)
+    embedded.write_text(PY_PREMIERE_HEADER + py_premiere.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
 
 
 def readme(platform: str, version: str) -> str:

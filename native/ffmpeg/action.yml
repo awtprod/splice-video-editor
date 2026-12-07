@@ -22,13 +22,27 @@ runs:
           /recipe/build.sh linux
           tar czf /result/splice-ffmpeg.tar.gz -C sdk .'
     - if: runner.os == 'Windows' && steps.cache.outputs.cache-hit != 'true'
+      # The MSYS2 base comes from setup-msys2's pinned installer (checked by SHA-256 in the action);
+      # nothing is installed from the rolling repositories (no `install:`, no update).
       uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
       with:
         msystem: UCRT64
-        install: >-
-          base-devel gnupg curl diffutils mingw-w64-ucrt-x86_64-gcc
-          mingw-w64-ucrt-x86_64-meson mingw-w64-ucrt-x86_64-cmake
-          mingw-w64-ucrt-x86_64-nasm mingw-w64-ucrt-x86_64-pkgconf
+        update: false
+    - if: runner.os == 'Windows' && steps.cache.outputs.cache-hit != 'true'
+      shell: msys2 {0}
+      run: |
+        set -euo pipefail
+        # The compiler and build tools: exact package files from msys2-packages.lock, each checked
+        # by SHA-256 before pacman installs them (msys2-lock.py regenerates the lock).
+        lock="$(cygpath -u "$GITHUB_ACTION_PATH")/msys2-packages.lock"
+        dir=/tmp/splice-msys2-packages; mkdir -p "$dir"
+        grep -v '^#' "$lock" | while read -r repo file sha url; do
+          curl -sSfL --retry 3 -o "$dir/$file" "$url"
+          echo "$sha  $dir/$file" | sha256sum -c --quiet -
+        done
+        pacman -U --noconfirm --needed "$dir"/*.pkg.tar.zst
+        pacman -Q > "$(cygpath -u "$RUNNER_TEMP")/msys2-installed.txt"
+        gcc --version | head -1; meson --version; nasm --version | head -1
     - if: runner.os == 'Windows' && steps.cache.outputs.cache-hit != 'true'
       shell: msys2 {0}
       run: |

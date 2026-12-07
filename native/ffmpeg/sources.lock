@@ -1,4 +1,4 @@
-# toolchain-epoch 2026-11-30 (MSYS2 UCRT64)
+# Windows toolchain: msys2-packages.lock (MSYS2 UCRT64, exact package files)
 # platform filename sha256 URL
 all ffmpeg-8.1.3.tar.xz 7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3 https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz
 all ffmpeg-8.1.3.tar.xz.asc 5f2880c7fea01f8694d30cb9d06362f77241ee67ce5926b157a226b18f08a538 https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz.asc

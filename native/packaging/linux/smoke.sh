@@ -8,10 +8,21 @@
 #   exported clip decoded in the source monitor -> upgrade to a newer version -> remove, with the
 #   user's settings and projects still there.
 #
-#   native/packaging/linux/smoke.sh PACKAGE.deb OUT_DIR
+#   native/packaging/linux/smoke.sh PACKAGE.deb OUT_DIR [PORTABLE.tar.xz]
+#
+# With the tarball, it then runs the portable package from a folder whose name has spaces,
+# &, quotes, $ and %, through the menu entry desktop-integration.sh writes.
 set -euo pipefail
 deb=$(readlink -f "$1")
 out=$(mkdir -p "$2" && cd "$2" && pwd)
+tarball=${3:+$(readlink -f "$3")}
+here=$(cd "$(dirname "$0")" && pwd)
+# The editor's start-up timings; any wgpu validation error in a log fails the test.
+export RUST_LOG=warn,splice_app::startup=info
+clean_log() {
+    if grep -n 'Validation Error' "$1"; then fail "wgpu reported a validation error ($1)"; fi
+    grep -h 'splice_app::startup' "$1" || true
+}
 name=splice-video-editor
 id=io.github.awtprod.Splice
 export DEBIAN_FRONTEND=noninteractive SPLICE_GPU=software SPLICE_AUDIO_DEVICE=null
@@ -38,10 +49,14 @@ done
 ldd /usr/lib/$name/splice-app | grep -E 'avcodec' | tee /dev/stderr | grep -q "/usr/lib/$name/lib/libavcodec-splice" ||
     fail "splice-app does not load the bundled FFmpeg"
 for f in licenses/SPLICE-LICENSE.txt licenses/THIRD-PARTY-RUST.txt licenses/ffmpeg/COPYING.LGPLv2.1 \
-    licenses/ffmpeg/REPLACING-FFMPEG.txt licenses/fonts/egui-OFL.txt licenses/fonts/egui-UFL.txt; do
+    licenses/ffmpeg/REPLACING-FFMPEG.txt licenses/fonts/egui-OFL.txt licenses/fonts/egui-UFL.txt \
+    licenses/embedded/py-premiere-LICENSE.txt; do
     [ -s "/usr/lib/$name/$f" ] || fail "$f missing"
 done
 ls /usr/lib/$name/licenses/ffmpeg/source/ffmpeg-*.tar.xz > /dev/null || fail "FFmpeg source missing"
+grep -q 'Permission is hereby granted' /usr/lib/$name/licenses/embedded/py-premiere-LICENSE.txt || fail "py-premiere notice incomplete"
+grep -q 'contains GPL-licensed components that this build does not enable' /usr/lib/$name/licenses/ffmpeg/REPLACING-FFMPEG.txt ||
+    fail "the FFmpeg notice does not say what the source archive holds"
 [ -s /usr/share/doc/$name/copyright ] || fail "copyright missing"
 splice --version
 splice-app --version | tee "$out/version.txt"
@@ -83,6 +98,7 @@ config=${XDG_CONFIG_HOME:-$HOME/.config}/splice
 xvfb-run -a -s '-screen 0 1280x800x24' timeout 120 splice-app --no-recovery --size 1280x800 \
     --screenshot "$out/first-frame.png" --screenshot-after 20 2> "$out/first-frame.log" || { cat "$out/first-frame.log"; fail "splice-app"; }
 cat "$out/first-frame.log"
+clean_log "$out/first-frame.log"
 [ -s "$out/first-frame.png" ] || fail "no first frame"
 [ -d "$config" ] || fail "no settings folder at $config"
 
@@ -102,6 +118,7 @@ echo "menu entry runs: $cmd"
 xvfb-run -a -s '-screen 0 1280x800x24' timeout 120 $cmd --no-recovery --size 1280x800 --open-source one-second \
     --screenshot "$out/sample-project.png" --screenshot-after 40 2> "$out/sample-project.log" || { cat "$out/sample-project.log"; fail "opening the sample"; }
 cat "$out/sample-project.log"
+clean_log "$out/sample-project.log"
 [ -s "$out/sample-project.png" ] || fail "no screenshot of the sample project"
 python3 - "$config/preferences.json" "$project" <<'PY'
 import json, sys
@@ -109,6 +126,11 @@ recent = json.load(open(sys.argv[1]))["recent"]
 assert recent and recent[0] == sys.argv[2], recent
 print("opened and remembered:", recent[0])
 PY
+# A crash-recovery file stands in for one left by a crash: removing Splice must keep it, byte
+# for byte, with the settings and the project.
+mkdir -p "$config/autosave"
+cp "$project" "$config/autosave/smoke-recovery.splice"
+kept_sums=$(sha256sum "$project" "$config/preferences.json" "$config/autosave/smoke-recovery.splice")
 
 step "upgrade: a newer version replaces this one"
 next=$work/next
@@ -127,7 +149,33 @@ for gone in /usr/bin/splice-app /usr/lib/$name /usr/share/applications/$id.deskt
 done
 mime=$(xdg-mime query filetype "$work/probe.splice")
 [ "$mime" != application/x-splice-project ] || fail ".splice is still registered"
-[ -s "$project" ] || fail "the user's project was removed"
-[ -s "$config/preferences.json" ] || fail "the user's settings were removed"
+echo "$kept_sums" | sha256sum -c - || fail "the user's project, settings or recovery file changed"
 echo "kept: $project and $config"
+
+if [ -n "$tarball" ]; then
+    step "portable tarball from a folder named with spaces, &, quotes, \$ and %"
+    dir="$work/portable & test \$HOME \"q\" 100%"
+    mkdir -p "$dir"
+    tar -xJf "$tarball" -C "$dir"
+    top="$dir/$name-${version%%+*}"
+    [ -x "$top/splice-app" ] || fail "no splice-app in the tarball's $name-${version%%+*} folder"
+    xdg=$work/portable-data
+    XDG_DATA_HOME="$xdg" "$top/desktop-integration.sh" install
+    entry=$xdg/applications/$id.desktop
+    desktop-file-validate "$entry"
+    grep '^Exec=' "$entry"
+    # The entry as a launcher reads it (an independent parser of the specification's rules).
+    mapfile -t argv < <(python3 "$here/desktop_exec.py" "$entry" "$project")
+    [ "${argv[0]}" = "$top/splice-app" ] || fail "the menu entry runs '${argv[0]}'"
+    [ "${argv[1]}" = "$project" ] || fail "the menu entry passes '${argv[1]}' for the file"
+    if ldd "$top/splice-app" | grep -q 'not found'; then fail "the portable splice-app has unresolved libraries"; fi
+    ldd "$top/splice-app" | grep -q "$top/lib/libavcodec-splice" || fail "the portable splice-app does not load its bundled FFmpeg"
+    xvfb-run -a -s '-screen 0 1280x800x24' timeout 120 "${argv[@]}" --no-recovery --config "$work/portable-config" \
+        --size 1280x800 --screenshot "$out/portable.png" --screenshot-after 40 2> "$out/portable.log" || { cat "$out/portable.log"; fail "the portable editor"; }
+    cat "$out/portable.log"
+    clean_log "$out/portable.log"
+    [ -s "$out/portable.png" ] || fail "no screenshot from the portable editor"
+    XDG_DATA_HOME="$xdg" "$top/desktop-integration.sh" uninstall
+    [ ! -e "$entry" ] || fail "the portable menu entry is still there"
+fi
 echo; echo "smoke: all checks passed ($name $version)"
