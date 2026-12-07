@@ -81,11 +81,14 @@ pub struct Aux {
     /// Measure scopes of each frame.
     pub scopes: bool,
     pub extra: Option<Extra>,
+    /// Show this clip's alpha matte (monitor only).
+    pub matte: Option<splice_model::ClipId>,
 }
 
 impl Aux {
     fn same(&self, other: &Aux) -> bool {
         self.scopes == other.scopes
+            && self.matte == other.matte
             && match (&self.extra, &other.extra) {
                 (None, None) => true,
                 (Some(a), Some(b)) => a.same(b),
@@ -185,6 +188,8 @@ pub struct EngineRenderer {
     epoch: u64,
     /// Finds media files instead of the application's lookup (tests: a slow source).
     resolver: Option<splice_engine::MediaResolver>,
+    /// Where stabilisation analyses are kept.
+    stabilize_store: Option<PathBuf>,
     aux: Aux,
     /// The newest scopes measured (kept while frames without them are shown).
     scopes: Option<Arc<ScopeData>>,
@@ -224,6 +229,7 @@ impl EngineRenderer {
             recycle_tx: None,
             shown: None,
             asked: None,
+            stabilize_store: None,
             notices: Vec::new(),
             epoch: 0,
             resolver: None,
@@ -259,6 +265,7 @@ impl EngineRenderer {
             cache_bytes: self.cache_bytes,
             // The SDR viewing rule: the monitor shows what a display shows of the export.
             monitor: splice_engine::MonitorLight::Display,
+            stabilize_store: self.stabilize_store.clone(),
             ..Default::default()
         };
         let spawned = std::thread::Builder::new()
@@ -526,6 +533,7 @@ fn render_thread(
         let Some(texture) = pool.get(&gpu, size, &recycle) else { return };
         let started = Instant::now();
         let project: &splice_model::schema::Project = &key.project;
+        engine.set_matte_view(key.aux.matte.clone());
         let result = match key.playing {
             Some(rate) => {
                 let s = session.get_or_insert_with(|| PlaybackSession::new(SequenceId::Main, rate));
@@ -633,6 +641,12 @@ impl ProgramRenderer for EngineRenderer {
 
     fn set_aux(&mut self, aux: Aux) {
         self.aux_set(aux);
+    }
+
+    fn set_stabilize_store(&mut self, path: &std::path::Path) {
+        if !self.started {
+            self.stabilize_store = Some(path.to_path_buf());
+        }
     }
 
     fn scopes(&self) -> Option<(Arc<ScopeData>, u64)> {

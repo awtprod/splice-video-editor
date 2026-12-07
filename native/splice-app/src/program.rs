@@ -86,6 +86,8 @@ pub trait ProgramRenderer {
     }
     /// What to draw beside the program frame: scopes, a multicam grid, the frame before a grade.
     fn set_aux(&mut self, _aux: crate::engine::Aux) {}
+    /// Where stabilisation analyses are kept (before the first frame is drawn).
+    fn set_stabilize_store(&mut self, _path: &std::path::Path) {}
     /// The newest scopes, with a count that changes when new ones arrive.
     fn scopes(&self) -> Option<(std::sync::Arc<splice_render::ScopeData>, u64)> {
         None

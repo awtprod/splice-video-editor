@@ -259,6 +259,8 @@ pub enum Group {
     Picture,
     Sound,
     Grade,
+    /// A clip effect's value (`crop.*`, `mask.N.*`; see [`effect_props`]).
+    Effect,
 }
 
 const fn prop(
@@ -290,9 +292,122 @@ pub const PROPS: [Prop; 12] = [
     prop("saturation", "Saturation", 0.0, 200.0, 100.0, " %", Group::Grade),
 ];
 
-/// The property called `name`.
+/// The property called `name` (the inspector's, the grade's or an effect's).
 pub fn prop_named(name: &str) -> Option<&'static Prop> {
-    PROPS.iter().find(|p| p.name == name)
+    PROPS.iter().find(|p| p.name == name).or_else(|| effect_props().iter().find(|p| p.name == name))
+}
+
+/// Masks a clip may have (`effects.js` `MAX_MASKS`).
+pub const MAX_MASKS: usize = 8;
+
+/// The keyframeable effect values, as the reference names their keyframe lists (`KEY_BOUNDS`):
+/// `crop.left|right|top|bottom|feather` and `mask.N.x|y|width|height|rotation|feather|expansion|
+/// opacity` for the first [`MAX_MASKS`] masks. The neutral value is the engine's default.
+pub fn effect_props() -> &'static [Prop] {
+    static TABLE: std::sync::OnceLock<Vec<Prop>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut v = vec![
+            prop("crop.left", "Left", 0.0, 100.0, 0.0, " %", Group::Effect),
+            prop("crop.right", "Right", 0.0, 100.0, 0.0, " %", Group::Effect),
+            prop("crop.top", "Top", 0.0, 100.0, 0.0, " %", Group::Effect),
+            prop("crop.bottom", "Bottom", 0.0, 100.0, 0.0, " %", Group::Effect),
+            prop("crop.feather", "Edge feather", 0.0, 100.0, 0.0, " %", Group::Effect),
+        ];
+        for n in 0..MAX_MASKS {
+            for (field, label, min, max, neutral, suffix) in MASK_FIELDS {
+                // A fixed table, made once: the names live as long as the program.
+                let name: &'static str = Box::leak(format!("mask.{n}.{field}").into_boxed_str());
+                v.push(prop(name, label, min, max, neutral, suffix, Group::Effect));
+            }
+        }
+        v
+    })
+}
+
+/// A mask's keyframeable fields: (name, label, min, max, default, suffix), in the reference's
+/// order (`effects-ui.js` `MASK_LABELS`).
+pub const MASK_FIELDS: [(&str, &str, f64, f64, f64, &str); 8] = [
+    ("x", "Centre X", -100.0, 200.0, 50.0, " %"),
+    ("y", "Centre Y", -100.0, 200.0, 50.0, " %"),
+    ("width", "Width", 0.0, 400.0, 50.0, " %"),
+    ("height", "Height", 0.0, 400.0, 50.0, " %"),
+    ("rotation", "Rotation", -360.0, 360.0, 0.0, "°"),
+    ("feather", "Feather", 0.0, 100.0, 0.0, " %"),
+    ("expansion", "Expansion", -100.0, 100.0, 0.0, " %"),
+    ("opacity", "Opacity", 0.0, 100.0, 100.0, " %"),
+];
+
+/// The keyframeable crop fields' property names, in the panel's order.
+pub const CROP_FIELDS: [&str; 5] = ["crop.left", "crop.right", "crop.top", "crop.bottom", "crop.feather"];
+
+/// Mask `n`'s property for `field` (`x`, `y`, ...).
+pub fn mask_prop(n: usize, field: &str) -> Option<&'static Prop> {
+    prop_named(&format!("mask.{n}.{field}"))
+}
+
+fn mask_field<'a>(m: &'a mut splice_model::schema::Mask, field: &str) -> Option<&'a mut Option<f64>> {
+    Some(match field {
+        "x" => &mut m.x,
+        "y" => &mut m.y,
+        "width" => &mut m.width,
+        "height" => &mut m.height,
+        "rotation" => &mut m.rotation,
+        "feather" => &mut m.feather,
+        "expansion" => &mut m.expansion,
+        "opacity" => &mut m.opacity,
+        _ => return None,
+    })
+}
+
+fn crop_field<'a>(c: &'a mut splice_model::schema::Crop, field: &str) -> Option<&'a mut Option<f64>> {
+    Some(match field {
+        "left" => &mut c.left,
+        "right" => &mut c.right,
+        "top" => &mut c.top,
+        "bottom" => &mut c.bottom,
+        "feather" => &mut c.feather,
+        _ => return None,
+    })
+}
+
+/// An effect value's field on the clip (`None`: the clip has no such crop or mask).
+fn effect_value(c: &Clip, name: &str) -> Option<f64> {
+    let fx = c.effects.as_ref()?;
+    let mut parts = name.split('.');
+    match (parts.next()?, parts.next()?, parts.next()) {
+        ("crop", field, None) => {
+            let mut crop = fx.crop.clone()?;
+            *crop_field(&mut crop, field)?
+        }
+        ("mask", n, Some(field)) => {
+            let mut m = fx.masks.as_ref()?.get(n.parse::<usize>().ok()?)?.clone();
+            *mask_field(&mut m, field)?
+        }
+        _ => None,
+    }
+}
+
+/// Sets an effect value's field (absent when it is the default); a crop is made if there is
+/// none, a mask must exist.
+fn set_effect_value(c: &mut Clip, name: &str, stored: Option<f64>) {
+    let mut parts = name.split('.');
+    let (Some(kind), Some(a), b) = (parts.next(), parts.next(), parts.next()) else { return };
+    let fx = c.effects.get_or_insert_with(Default::default);
+    match (kind, b) {
+        ("crop", None) => {
+            if let Some(f) = crop_field(fx.crop.get_or_insert_with(Default::default), a) {
+                *f = stored;
+            }
+        }
+        ("mask", Some(field)) => {
+            if let Some(m) = a.parse::<usize>().ok().and_then(|n| fx.masks.as_mut()?.get_mut(n))
+                && let Some(f) = mask_field(m, field)
+            {
+                *f = stored;
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Keyframe easing choices: (project name, label). `None` is linear.
@@ -322,6 +437,7 @@ pub fn static_value(c: &Clip, p: &Prop) -> f64 {
         "brightness" => g.and_then(|g| g.brightness),
         "contrast" => g.and_then(|g| g.contrast),
         "saturation" => g.and_then(|g| g.saturation),
+        name if p.group == Group::Effect => effect_value(c, name),
         _ => None,
     };
     v.unwrap_or(p.neutral)
@@ -352,6 +468,7 @@ pub fn set_static(c: &mut Clip, p: &Prop, v: f64) {
             c.transform = (!empty).then_some(t);
         }
         Group::Sound => c.volume = stored,
+        Group::Effect => set_effect_value(c, p.name, stored),
         Group::Grade => {
             let mut g = c.color.clone().unwrap_or_default();
             match p.name {

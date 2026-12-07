@@ -155,6 +155,17 @@ pub enum Command {
     Turnover(Box<crate::interchange::AafSettings>),
     /// A clip's whole grade (`None`: no grade).
     SetColour(ClipId, Option<Box<splice_model::schema::ClipColor>>),
+    /// A clip's effects and keyframes (one edit: the effect controls, a dragged mask handle).
+    SetFx(ClipId, Box<crate::effects::ClipFx>),
+    /// The eyedropper's click, at fractions of the frame: the clip's key colour.
+    PickKey {
+        clip: ClipId,
+        at: [f32; 2],
+    },
+    /// Analyse a clip's motion for its stabilisation (in the background).
+    Analyse(ClipId),
+    /// Stop a clip's motion analysis.
+    CancelAnalysis(ClipId),
     /// A keyframeable property of a clip, at the playhead.
     Key {
         clip: ClipId,
@@ -450,6 +461,12 @@ impl SpliceApp {
                 })?;
             }
             Command::Key { clip, prop, edit } => self.key_edit(&clip, prop, edit)?,
+            Command::SetFx(id, fx) => {
+                self.edit(|p, c, _| crate::grade::edit_clip(p, &id, c, |clip| fx.apply(clip)))?;
+            }
+            Command::PickKey { clip, at } => self.pick_key(&clip, at)?,
+            Command::Analyse(id) => self.analyse(&id)?,
+            Command::CancelAnalysis(id) => self.cancel_analysis(&id)?,
             Command::CopyGrade(id) => {
                 let c = self.doc.project().clip(&id).cloned().ok_or("That clip is gone.")?;
                 self.colour.clipboard = Some(crate::grade::copy_grade(&c));

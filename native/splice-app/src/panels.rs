@@ -694,6 +694,7 @@ impl SpliceApp {
         let r = self.monitor_image(ui, true, aspect, 2.0);
         if let Some(rect) = self.program_rect {
             self.draw_split(ui, rect);
+            self.effects_overlay(ui, rect);
         }
         if r.clicked() {
             self.focus = Focus::Program;

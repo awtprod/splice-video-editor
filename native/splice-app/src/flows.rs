@@ -80,7 +80,8 @@ impl SpliceApp {
         let gpu = self.gpu.as_ref().map(|g| g.gpu.clone()).ok_or("Exporting needs a GPU (none was found).")?;
         let selection: Vec<_> = self.selection.iter().cloned().collect();
         let base = self.doc.base_dir().map(Path::to_path_buf);
-        let job = crate::export::start(gpu, self.doc.project(), base, &selection, settings)?;
+        let job =
+            crate::export::start(gpu, self.doc.project(), (base, Some(self.stabilize_store())), &selection, settings)?;
         self.notify(format!("Exporting {}…", job.settings.path.display()));
         self.export = Some(job);
         self.dialog = Some(Dialog::ExportRunning);
