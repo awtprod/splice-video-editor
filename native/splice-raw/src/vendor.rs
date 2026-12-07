@@ -1045,15 +1045,43 @@ mod linux_tree {
     /// Stops the tree under `root` (each parent before its children are read, so their pids
     /// stay theirs: a stopped parent reaps nothing), kills every process in it and the process
     /// group, and waits at most `limit` until each has exited.
+    /// Waits until every thread of `pid` has taken its stop (SIGSTOP only queues it: a `fork`
+    /// already under way finishes first, and its child must be in the list read after), or the
+    /// walk's shared `deadline` passes.
+    fn wait_stopped(pid: i32, deadline: Instant) {
+        loop {
+            let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return };
+            let all = tasks.flatten().all(|t| {
+                std::fs::read_to_string(t.path().join("stat")).ok().is_none_or(|s| {
+                    s.rsplit_once(')')
+                        .is_some_and(|(_, r)| matches!(r.trim_start().chars().next(), Some('T' | 't' | 'Z' | 'X')))
+                })
+            });
+            if all || Instant::now() >= deadline {
+                return;
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+    }
+
+    /// Stops the tree under `root` (each parent stopped, and seen to be stopped, before its
+    /// children are read, so their pids stay theirs and no fork under way is missed), kills
+    /// every process in it and the process group, and waits at most `limit` until each has
+    /// exited. A last pass over every stopped process before the kill finds a child a fork
+    /// completed as its stop landed.
     pub fn kill(root: &Pidfd, root_pid: i32, group: i32, limit: Duration) {
         let mut pinned: Vec<(i32, Pidfd)> = Vec::new();
         if !root.exited(Duration::ZERO) {
             root.signal(libc::SIGSTOP);
+            // One deadline for waiting on stops across the whole walk.
+            let deadline = Instant::now() + Duration::from_millis(500);
             let mut frontier = vec![root_pid];
-            // Rounds until nothing new turns up (a bound against a fork bomb).
+            let mut verified = false;
+            // Rounds until a pass over every process finds nothing new (bounded: a fork bomb).
             for _ in 0..64 {
                 let mut next = Vec::new();
                 for parent in &frontier {
+                    wait_stopped(*parent, deadline);
                     for c in children(*parent) {
                         if c == root_pid || pinned.iter().any(|(p, _)| *p == c) {
                             continue;
@@ -1068,10 +1096,16 @@ mod linux_tree {
                         next.push(c);
                     }
                 }
-                if next.is_empty() {
+                if !next.is_empty() {
+                    frontier = next;
+                    verified = false;
+                } else if verified {
                     break;
+                } else {
+                    // Once more over everything stopped so far.
+                    frontier = std::iter::once(root_pid).chain(pinned.iter().map(|(p, _)| *p)).collect();
+                    verified = true;
                 }
-                frontier = next;
             }
         }
         if group > 0 {
@@ -1457,6 +1491,11 @@ fn run(
                     break;
                 }
             }
+        }
+        // Kill the tree before the reader goes: once the channel closes, the reader closes the
+        // pipe and the decoder may die of it first, orphaning its helpers before the walk.
+        if outcome.is_err() {
+            tree.kill();
         }
         drop(rx);
     }

@@ -11,6 +11,10 @@
 //!   `pids`, then sleeps without writing (cancel tests).
 //! * `escape/*`: the same, but the copy leaves the decoder's process group (Unix: its own
 //!   group), as a vendor tool's helper might.
+//! * `stream*/*`: starts a helper outside its group, writes `ready`, then streams frames
+//!   until its output is closed (a cancel while frames flow).
+//! * `churn*/*`: starts a helper outside its group that keeps starting short-lived workers
+//!   (two at a time), writing `ready` after ten (a cancel while a fork is under way).
 //! * `chatty/*`: writes 20 MB to standard error, then `licence expired`, and fails.
 //! * `*/REDline`: writes the whole clip (24 frames of 64×48 16-bit TIFF, red `i × 2048`) to
 //!   `--outDir`, ignoring the range, as some REDline versions do.
@@ -29,6 +33,40 @@ pub fn run_if_mock() {
         std::thread::sleep(Duration::from_secs(60));
         std::process::exit(0);
     }
+    #[cfg(unix)]
+    if args.get(1).map(String::as_str) == Some("--churn") {
+        // A job runner forking short-lived workers as fast as it can, two alive at a time (a
+        // cancel lands while a fork is under way). Single-threaded here, so a bare fork is safe.
+        let ready = PathBuf::from(&args[2]);
+        let mut live = std::collections::VecDeque::new();
+        for i in 0..20_000u32 {
+            // SAFETY: fork(2) in a single-threaded process; the child only sleeps and exits.
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                // SAFETY: async-signal-safe calls only, then _exit.
+                unsafe {
+                    libc::sleep(60);
+                    libc::_exit(0);
+                }
+            }
+            if pid > 0 {
+                live.push_back(pid);
+            }
+            if live.len() > 2 {
+                let old = live.pop_front().unwrap();
+                // SAFETY: our own child: kill it and reap it.
+                unsafe {
+                    libc::kill(old, libc::SIGKILL);
+                    libc::waitpid(old, std::ptr::null_mut(), 0);
+                }
+            }
+            if i == 10 {
+                std::fs::write(&ready, b"").unwrap();
+            }
+        }
+        std::thread::sleep(Duration::from_secs(60));
+        std::process::exit(0);
+    }
     let exe = std::env::current_exe().unwrap();
     let stem = exe.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let dir = exe.parent().unwrap().to_path_buf();
@@ -42,6 +80,33 @@ pub fn run_if_mock() {
     writeln!(log, "{}", serde_json::to_string(a).unwrap()).unwrap();
     drop(log);
     let opt = |name: &str| a.iter().position(|x| x == name).map(|i| a[i + 1].clone());
+    // A helper outside the decoder's process group (Unix), with no part in its pipes.
+    let escaped = |args: &[&str]| {
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        cmd.spawn().unwrap()
+    };
+    if folder.starts_with("stream") {
+        escaped(&["--hold"]);
+        std::fs::write(dir.join("ready"), b"").unwrap();
+        let block = vec![0u8; 1 << 16];
+        let mut out = std::io::stdout().lock();
+        while out.write_all(&block).is_ok() {}
+        std::process::exit(0);
+    }
+    if folder.starts_with("churn") {
+        escaped(&["--churn", &dir.join("ready").to_string_lossy()]);
+        std::thread::sleep(Duration::from_secs(60));
+        std::process::exit(0);
+    }
     match (folder.as_str(), stem.as_str()) {
         ("slow" | "escape", _) => {
             let mut cmd = std::process::Command::new(&exe);
@@ -223,6 +288,28 @@ pub fn wait_for_pids(dir: &Path, limit: Duration) -> Vec<u32> {
         std::thread::sleep(Duration::from_millis(10));
     }
     std::fs::read_to_string(&pids).unwrap().split_whitespace().map(|p| p.parse().unwrap()).collect()
+}
+
+/// Processes still running (not zombies) whose command line names `dir` (Linux: every copy
+/// of the mock runs from a folder under it).
+#[cfg(target_os = "linux")]
+pub fn running_under(dir: &Path) -> Vec<i32> {
+    let needle = dir.to_string_lossy().into_owned();
+    let mut out = Vec::new();
+    let Ok(procs) = std::fs::read_dir("/proc") else { return out };
+    for e in procs.flatten() {
+        let Ok(pid) = e.file_name().to_string_lossy().parse::<i32>() else { continue };
+        let Ok(cmd) = std::fs::read(e.path().join("cmdline")) else { continue };
+        if !String::from_utf8_lossy(&cmd).contains(&needle) {
+            continue;
+        }
+        let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else { continue };
+        let state = stat.rsplit_once(')').and_then(|(_, r)| r.trim_start().chars().next());
+        if !matches!(state, Some('Z' | 'X')) {
+            out.push(pid);
+        }
+    }
+    out
 }
 
 /// A scratch folder for one test run.
