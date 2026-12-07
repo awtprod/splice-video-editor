@@ -233,10 +233,15 @@ impl WavReader {
                     return Err(bad(&format!("encoding {format} with {bits} bits per sample")));
                 }
                 let frame = channels as u64 * (bits as u64 / 8);
+                let present = file_len.saturating_sub(body);
+                // A streamed or still-recording WAV declares its data as 0xFFFFFFFF (or 0): the
+                // samples run to the end of the file, as FFmpeg and the reference read it, and a
+                // last frame cut short is left out.
+                let streamed = size == u32::MAX as u64 || (size == 0 && present > 0);
+                let size = if streamed { present - present % frame } else { size };
                 if !size.is_multiple_of(frame) {
                     return Err(bad("its sample data ends in the middle of a frame"));
                 }
-                let present = file_len.saturating_sub(body);
                 if present < size {
                     return Err(Error::Invalid(format!(
                         "{}: the file is incomplete: its header declares {} frames, it holds {}",
@@ -381,6 +386,35 @@ mod tests {
                     assert!((back.data[c][i] - data[c][i]).abs() <= tol, "{format:?}");
                 }
             }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A streamed WAV (data size 0xFFFFFFFF, or 0 while recording) is read to the end of the
+    /// file, a last frame cut short left out (it was refused as incomplete).
+    #[test]
+    fn streamed_wavs_are_read_to_the_end_of_the_file() {
+        let dir = std::env::temp_dir().join(format!("splice-audio-streamwav-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("streamed.wav");
+        let mut w = WavWriter::create(&p, 48000, 2, SampleFormat::Pcm16).unwrap();
+        w.write_planar(&[vec![0.25; 48000], vec![-0.25; 48000]], 48000).unwrap();
+        w.finish().unwrap();
+        use std::io::{Seek, SeekFrom, Write};
+        for (declared, tail) in [(u32::MAX, 0usize), (u32::MAX, 3), (0, 0), (0, 1)] {
+            let mut f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.set_len(68 + 48000 * 4).unwrap();
+            f.seek(SeekFrom::Start(64)).unwrap();
+            f.write_all(&declared.to_le_bytes()).unwrap();
+            // A last block cut short: part of a frame after the whole ones.
+            f.seek(SeekFrom::End(0)).unwrap();
+            f.write_all(&vec![0u8; tail]).unwrap();
+            drop(f);
+            let r = WavReader::open(&p).unwrap_or_else(|e| panic!("{declared:#x} +{tail}: {e}"));
+            assert_eq!(r.frames(), 48000, "{declared:#x} +{tail}");
+            let back = read(&p).unwrap();
+            assert_eq!(back.data[0].len(), 48000);
+            assert!((back.data[0][47999] - 0.25).abs() < 1e-3 && (back.data[1][0] + 0.25).abs() < 1e-3);
         }
         let _ = std::fs::remove_dir_all(dir);
     }
