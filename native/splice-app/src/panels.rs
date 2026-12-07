@@ -128,6 +128,15 @@ impl SpliceApp {
             if ui.button("Import folder…").clicked() {
                 self.open_folder_dialog(crate::dialogs::Purpose::ImportFolder);
             }
+            // Dragged onto a video track: a new adjustment clip there (clicked: at the playhead).
+            let chip = ui
+                .add(egui::Button::new("Adjustment clip"))
+                .interact(Sense::click_and_drag())
+                .on_hover_text("Drag onto a video track, or click, for a new adjustment clip (Ctrl+Alt+A): it grades every track beneath it");
+            chip.dnd_set_drag_payload(crate::timeline::AdjustmentDrag);
+            if chip.clicked() {
+                self.pending.push(Command::Action(Action::NewAdjustmentClip));
+            }
             ui.separator();
             let list = !self.prefs.bin_thumbnails;
             if ui.selectable_label(list, "List").clicked() {

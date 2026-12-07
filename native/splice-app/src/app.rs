@@ -1377,6 +1377,8 @@ impl SpliceApp {
                 self.menu_item(ui, "Lift", Action::Lift);
                 self.menu_item(ui, "Extract", Action::Extract);
                 self.menu_item(ui, "Add default transition", Action::DefaultTransition);
+                ui.separator();
+                self.menu_item(ui, "New adjustment clip", Action::NewAdjustmentClip);
             });
             ui.menu_button("Sequence", |ui| {
                 self.menu_item(ui, "Insert", Action::Insert);

@@ -100,6 +100,10 @@ impl LaneIndex {
 #[derive(Clone, Debug)]
 pub struct SourceDrag(pub splice_model::MediaId);
 
+/// A new adjustment clip being dragged from the bins (an egui drag-and-drop payload).
+#[derive(Clone, Copy, Debug)]
+pub struct AdjustmentDrag;
+
 /// Finds the row and clip under a panel position.
 type HitTest<'a> = dyn Fn(&TimelineView, egui::Vec2) -> Option<(usize, Option<Entry>)> + 'a;
 
@@ -433,7 +437,7 @@ impl SpliceApp {
             let r = tops.iter().zip(&rows).position(|(top, lane)| l.y >= *top && l.y < top + view.height(*lane))?;
             Some((rows[r], view.time_at(l.x)))
         };
-        if resp.dnd_hover_payload::<SourceDrag>().is_some()
+        if (resp.dnd_hover_payload::<SourceDrag>().is_some() || resp.dnd_hover_payload::<AdjustmentDrag>().is_some())
             && let Some((lane, _)) = local.and_then(|l| drop_at(&self.timeline, l))
             && let Some(r) = rows.iter().position(|x| *x == lane)
         {
@@ -441,12 +445,25 @@ impl SpliceApp {
                 Rect::from_min_size(pos2(HEADER_W, tops[r]), vec2(rect.width() - HEADER_W, self.timeline.height(lane)));
             ui.painter().rect_stroke(row.translate(o), 0.0, Stroke::new(2.0, theme::ACCENT), StrokeKind::Inside);
         }
-        if resp.dnd_release_payload::<SourceDrag>().is_some()
+        // (A release takes egui's payload whatever its type: each is asked for by its own type.)
+        let source_drag = egui::DragAndDrop::has_payload_of_type::<SourceDrag>(ui.ctx());
+        let adjustment_drag = egui::DragAndDrop::has_payload_of_type::<AdjustmentDrag>(ui.ctx());
+        if source_drag
+            && resp.dnd_release_payload::<SourceDrag>().is_some()
             && let Some((lane, t)) = local.and_then(|l| drop_at(&self.timeline, l))
         {
             let at = self.snap_time(t, &project, &[]);
             self.timeline.snap_x = None;
             self.pending.push(Command::PlaceAt { lane, at, insert: mods.command || mods.ctrl });
+        }
+        // A new adjustment clip dropped on a video track: there, at that time.
+        if adjustment_drag
+            && resp.dnd_release_payload::<AdjustmentDrag>().is_some()
+            && let Some((lane, t)) = local.and_then(|l| drop_at(&self.timeline, l))
+        {
+            let at = self.snap_time(t, &project, &[]);
+            self.timeline.snap_x = None;
+            self.pending.push(Command::NewAdjustment { lane: Some(lane), at });
         }
 
         // Keep some of the sequence in view.

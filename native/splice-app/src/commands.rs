@@ -96,6 +96,12 @@ pub enum Command {
         at: Time,
         insert: bool,
     },
+    /// A new adjustment clip at `at` (the playhead), on `lane` when one is given (dropped on it),
+    /// else above every picture clip it overlaps; it is selected.
+    NewAdjustment {
+        lane: Option<TrackRef>,
+        at: Time,
+    },
     Seek(Time),
     Select(Vec<ClipId>, SelectMode),
     MoveClips(Vec<Move>),
@@ -231,6 +237,21 @@ impl SpliceApp {
     }
 
     /// Runs an edit through the session: one undo step when it changes the project.
+    /// A new adjustment clip (`color-wheels.js` `addAdjustmentClip`), selected once made.
+    pub fn new_adjustment(&mut self, lane: Option<TrackRef>, at: Time) -> Result<(), String> {
+        let mut made: Option<splice_model::ClipId> = None;
+        self.edit(|p, ctx, ids| {
+            let clip: splice_model::ClipId = ids.fresh();
+            let media = splice_model::MediaId::from(format!("{}-media", clip.as_str()));
+            made = Some(clip.clone());
+            splice_model::edit::project_ops::add_adjustment_clip(p, (clip, media), at, lane, ctx)
+        })?;
+        if let Some(id) = made.filter(|id| self.doc.project().clip(id).is_some()) {
+            self.run(Command::Select(vec![id], SelectMode::Replace))?;
+        }
+        Ok(())
+    }
+
     pub fn edit(&mut self, f: impl FnOnce(&ValidProject, Ctx, &mut Ids) -> Outcome) -> Result<bool, String> {
         self.doc.editor.linked_selection = self.prefs.linked_selection;
         let changed = self.doc.editor.apply(f).map_err(|e| e.message)?;
@@ -366,6 +387,7 @@ impl SpliceApp {
             Command::SourceSeek(t) => self.source.seek(t),
             Command::SourceMark(edge, at) => self.set_source_mark(edge, at)?,
             Command::PlaceAt { lane, at, insert } => self.place_at(lane, at, insert)?,
+            Command::NewAdjustment { lane, at } => self.new_adjustment(lane, at)?,
             Command::SetTargets { picture, sound } => {
                 self.source.picture_target = picture;
                 self.source.sound_target = sound;
@@ -838,6 +860,10 @@ impl SpliceApp {
                 if let Some(t) = t {
                     self.seek(t);
                 }
+            }
+            Action::NewAdjustmentClip => {
+                let at = self.doc.editor.time;
+                self.new_adjustment(None, at)?;
             }
             Action::DefaultTransition => {
                 let at = self.doc.editor.time;
