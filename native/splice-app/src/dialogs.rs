@@ -203,6 +203,11 @@ pub struct FileBrowser {
     pub recent: Vec<PathBuf>,
     /// The listing on its way (and when it was asked for).
     listing: Option<(std::sync::mpsc::Receiver<Listing>, Instant)>,
+    /// The listing on its way was asked for by typing a path (its answer may replace the text).
+    typed: bool,
+    /// What the browser last put in the Folder box: text that differs is the person's typing,
+    /// which a listing arriving meanwhile never overwrites.
+    shown_text: String,
     /// The places and the recent folders that exist, on their way.
     places_rx: Option<(std::sync::mpsc::Receiver<Found>, Instant)>,
     /// The places could not be read in time.
@@ -223,6 +228,8 @@ impl FileBrowser {
         let mut b = FileBrowser {
             purpose,
             dir_text: dir.display().to_string(),
+            shown_text: dir.display().to_string(),
+            typed: false,
             dir,
             name: String::new(),
             entries: Vec::new(),
@@ -299,6 +306,11 @@ impl FileBrowser {
                 Ok(l) => {
                     self.listing = None;
                     self.asked = None;
+                    // The Folder box follows the folder shown, unless the person has typed in it
+                    // since (a slow folder arriving while they type must not take their text);
+                    // an answer to their own typing replaces it.
+                    let follow = (self.typed || self.dir_text == self.shown_text) && l.dir.is_some();
+                    self.typed = false;
                     match l.dir {
                         Some(dir) => {
                             self.dir = dir;
@@ -311,7 +323,10 @@ impl FileBrowser {
                         }
                         None => self.error = l.error,
                     }
-                    self.dir_text = self.dir.display().to_string();
+                    if follow {
+                        self.dir_text = self.dir.display().to_string();
+                        self.shown_text = self.dir_text.clone();
+                    }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) if at.elapsed() > GIVE_UP => {
                     self.listing = None;
@@ -370,6 +385,8 @@ impl FileBrowser {
     /// Goes into a folder (shown at once, listed in the background).
     pub fn enter(&mut self, dir: PathBuf) {
         self.dir_text = dir.display().to_string();
+        self.shown_text = self.dir_text.clone();
+        self.typed = false;
         self.dir = dir.clone();
         self.entries.clear();
         self.selected.clear();
@@ -380,6 +397,7 @@ impl FileBrowser {
     /// Goes to a typed path: a folder, or a file selected in its folder.
     pub fn go_to(&mut self, typed: PathBuf) {
         self.ask(Want::Typed(typed));
+        self.typed = self.listing.is_some();
     }
 }
 

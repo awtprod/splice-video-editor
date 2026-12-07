@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use common::gui::harness;
+use common::gui::{browser_listed, harness, press, type_text};
+use egui::{Key, Modifiers};
 use egui_kittest::kittest::Queryable as _;
 use splice_app::commands::Command;
 use splice_app::dialogs::{Dialog, Purpose};
@@ -20,7 +21,8 @@ const DELAY_C: &str = r#"#define _GNU_SOURCE
 #include <dirent.h>
 #include <unistd.h>
 #include <string.h>
-DIR *opendir(const char *n){if(!strcmp(n,"/mnt")){usleep(1200000);}return ((DIR*(*)(const char*))dlsym(RTLD_NEXT,"opendir"))(n);}
+#include <stdlib.h>
+DIR *opendir(const char *n){const char *s=getenv("SPLICE_SLOW_DIR");if(!strcmp(n,"/mnt")){usleep(1200000);}if(s&&!strcmp(n,s)){usleep(1500000);}return ((DIR*(*)(const char*))dlsym(RTLD_NEXT,"opendir"))(n);}
 int fsync(int fd){usleep(900000);return ((int(*)(int))dlsym(RTLD_NEXT,"fsync"))(fd);}
 "#;
 
@@ -296,4 +298,67 @@ fn a_caught_panic_on_the_editor_thread_never_waits_on_the_disk() {
     }
     assert_eq!(splice_app::crashlog::pending_report(&logs), None, "a caught panic is not offered as a crash");
     println!("CHILD OK (caught panic returned in {took:?})");
+}
+
+/// Windows CI's race: the browser's first folder (the home folder, slow to list) answered while
+/// a path was being typed in the Folder box, and the answer replaced the typed text, so Enter
+/// went back home and Open had nothing to open. Here the home folder takes 1.5 s to list
+/// (Linux: the delay hook), the path is typed meanwhile, and the project opens.
+#[test]
+fn a_slow_folder_answering_while_a_path_is_typed_does_not_take_the_text() {
+    const NAME: &str = "a_slow_folder_answering_while_a_path_is_typed_does_not_take_the_text";
+    let base = common::scratch("robust-typing-home");
+    let home = base.join("home");
+    if !is_child("typing") {
+        std::fs::create_dir_all(&home).unwrap();
+        let out = child(
+            NAME,
+            "typing",
+            &[("HOME", &home), ("USERPROFILE", &home), ("SPLICE_SLOW_DIR", &home)],
+            Stdio::inherit(),
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        println!("{}", stdout.lines().filter(|l| l.contains("CHILD OK")).collect::<Vec<_>>().join("\n"));
+        assert!(out.status.success() && stdout.contains("CHILD OK"), "{}\n{stdout}", out.status);
+        return;
+    }
+    let dir = common::scratch("robust-typing-app");
+    let project = dir.join("start.splice");
+    let mut d = splice_app::document::Document::new("Typed", 1280, 720, splice_model::FrameRate::whole(25).unwrap());
+    d.save(Some(&project)).unwrap();
+    let mut app = common::app(&dir);
+    // Nothing to start in but the home folder.
+    app.open_file_dialog(Purpose::Open);
+    let mut h = harness(app, None, [1400.0, 900.0]);
+    h.step();
+    h.step();
+    let delayed = std::env::var_os("LD_PRELOAD").is_some();
+    // Typed while the home folder is still being read.
+    h.get_by_label("Folder").click();
+    h.step();
+    press(&mut h, Modifiers::COMMAND, Key::A);
+    type_text(&mut h, &project.to_string_lossy());
+    if delayed {
+        let Some(Dialog::File(b)) = &h.state().dialog else { panic!("the browser is open") };
+        assert!(b.loading().is_some(), "the home folder is still being read while the path is typed");
+    }
+    // The home folder answers.
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        h.step();
+        let Some(Dialog::File(b)) = &h.state().dialog else { panic!("the browser is open") };
+        if b.loading().is_none() {
+            assert_eq!(b.dir_text, project.to_string_lossy(), "the typed path is still in the Folder box");
+            break;
+        }
+        assert!(Instant::now() < until, "the home folder never answered");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    press(&mut h, Modifiers::NONE, Key::Enter);
+    browser_listed(&mut h);
+    h.get_by_label("Open").click();
+    h.step();
+    h.step();
+    assert_eq!(h.state().doc.path.as_deref(), Some(project.as_path()), "the typed project opened");
+    println!("CHILD OK (delayed {delayed})");
 }
