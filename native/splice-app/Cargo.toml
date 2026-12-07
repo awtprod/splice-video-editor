@@ -48,7 +48,15 @@ winit = { version = "0.30", default-features = false }
 
 # The editor is a GUI-subsystem program on Windows; started from a console it attaches to it.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_Shutdown",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# The editor's window, to hear the session end (src/session_end.rs); the version eframe uses.
+raw-window-handle = "0.6"
 
 [dev-dependencies]
 egui_kittest = { version = "=0.37.0", features = ["wgpu"] }

@@ -1181,6 +1181,7 @@ impl SpliceApp {
         if self.prefs.autosave_seconds != 0 && self.doc.dirty() {
             ctx.request_repaint_after(every);
         }
+        self.session_end(&ctx);
         self.handle_close(&ctx);
         let title = format!("{} — Splice", self.doc.title());
         if title != self.title {
@@ -1194,6 +1195,20 @@ impl SpliceApp {
             self.frame_stats.slowest = (total, phases.out.clone());
         }
         self.frame_stats.phases = phases.out;
+    }
+
+    /// The Windows session ending, or an installer closing the editor (`session_end`): the save
+    /// prompt when asked while there is unsaved work, the quit when the session ends. Kept up to
+    /// date with the unsaved state every frame.
+    pub fn session_end(&mut self, ctx: &egui::Context) {
+        let end = crate::session_end::SessionEnd::get();
+        end.set_repaint(ctx);
+        end.dirty.store(self.doc.dirty(), std::sync::atomic::Ordering::Release);
+        let prompt = end.prompt.swap(false, std::sync::atomic::Ordering::AcqRel);
+        let quit = end.quit.swap(false, std::sync::atomic::Ordering::AcqRel);
+        if (prompt || quit) && !matches!(self.dialog, Some(Dialog::Unsaved(crate::dialogs::Then::Quit))) {
+            self.request_quit();
+        }
     }
 
     fn handle_close(&mut self, ctx: &egui::Context) {

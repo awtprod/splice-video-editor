@@ -293,6 +293,16 @@ fn main() {
         options,
         Box::new(move |cc| {
             splice_app::theme::apply(&cc.egui_ctx);
+            // The session ending, or an installer closing the editor, quits as the editor does.
+            #[cfg(windows)]
+            {
+                use raw_window_handle::HasWindowHandle as _;
+                if let Ok(h) = cc.window_handle()
+                    && let raw_window_handle::RawWindowHandle::Win32(w) = h.as_raw()
+                {
+                    splice_app::session_end::install(w.hwnd.get());
+                }
+            }
             let rs = cc.wgpu_render_state.clone().ok_or("eframe made no wgpu render state")?;
             let ctx = GpuContext::new(gpu, rs);
             let startup = Startup {

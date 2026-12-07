@@ -37,6 +37,7 @@ pub mod probe;
 pub mod program;
 pub mod ramp_ui;
 pub mod scopes;
+pub mod session_end;
 pub mod sound;
 pub mod source;
 pub mod stabilise;
