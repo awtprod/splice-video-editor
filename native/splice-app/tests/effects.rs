@@ -573,6 +573,9 @@ fn stabilisation_analyses_in_the_background_cancels_finishes_and_is_reused_after
     let copy = dir.join("shaky-copy.mp4");
     std::fs::copy(&shaky, &copy).unwrap();
     std::fs::rename(&copy, &shaky).unwrap();
+    // Settled answers are kept (no polling): the user looks again, folding and opening the group.
+    open_group(&mut h, "Stabilization");
+    open_group(&mut h, "Stabilization");
     let c = h.state().doc.project().clip(&clip).cloned().unwrap();
     let state = answered_state(h.state_mut(), &c, |s| matches!(s, StabiliseState::Stale(_)));
     println!("after the file was replaced: {state:?}");
@@ -1275,4 +1278,96 @@ fn the_stabilisation_panel_looks_for_no_file_on_the_interface_thread_as_it_redra
     let folded = redraws(&mut h);
     println!("lookups over 40 redraws: open {open}, folded {folded}");
     assert!(open <= folded, "the open group looked for files: {open} lookups open, {folded} folded");
+}
+
+/// The status worker's thread counters (Linux): voluntary context switches and read calls, summed
+/// over its threads (`None` elsewhere).
+fn worker_counters() -> Option<(u64, u64)> {
+    let tasks = std::fs::read_dir("/proc/self/task").ok()?;
+    let mut found = false;
+    let (mut switches, mut reads) = (0u64, 0u64);
+    for t in tasks.flatten() {
+        let comm = std::fs::read_to_string(t.path().join("comm")).unwrap_or_default();
+        if comm.trim() != splice_app::stabilise::WORKER {
+            continue;
+        }
+        found = true;
+        let field = |text: &str, key: &str| {
+            text.lines().find_map(|l| l.strip_prefix(key)).and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
+        };
+        let status = std::fs::read_to_string(t.path().join("status")).unwrap_or_default();
+        switches += field(&status, "voluntary_ctxt_switches:");
+        let io = std::fs::read_to_string(t.path().join("io")).unwrap_or_default();
+        reads += field(&io, "syscr:");
+    }
+    found.then_some((switches, reads))
+}
+
+/// Three idle seconds of the interface (the playhead paused, the pointer still): what the
+/// status worker did meanwhile (its disk calls, and on Linux its wake-ups and read calls).
+fn idle(h: &mut Harness<'_, SpliceApp>) -> (u64, Option<(u64, u64)>) {
+    let (disk, counters) = (h.state().stabilise_disk_calls(), worker_counters());
+    for _ in 0..30 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let after = worker_counters();
+    let delta = counters.zip(after).map(|(a, b)| (b.0 - a.0, b.1 - a.1));
+    (h.state().stabilise_disk_calls() - disk, delta)
+}
+
+#[test]
+fn an_idle_status_worker_with_a_finished_analysis_touches_no_file() {
+    // It once asked every analysis the clips use about itself every 200 ms: a finished one's
+    // record was read and parsed and its file looked at again and again (15 times in 3 s).
+    let _serial = serial();
+    let dir = common::scratch("fx-stab-idle");
+    let short = dir.join("shaky-short.mp4");
+    if !short.exists() {
+        splice_testmedia::ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=320x180:r=24000/1001:d=0.5",
+            "-vf",
+            "crop=300:165:10+6*sin(t*7):8+5*cos(t*9),scale=320:180",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            short.to_str().unwrap(),
+        ]);
+    }
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let clip = one_clip(&mut app, &short);
+    let mut h = harness(app, Some(rs), [1600.0, 1200.0]);
+    settle(&mut h);
+    open_group(&mut h, "Stabilization");
+    h.get_by_label("Analyze").click();
+    h.step();
+    wait_state(&mut h, &clip, "the analysis", 120, |s| matches!(s, StabiliseState::Done(_)));
+    settle(&mut h);
+    // The first answer is in; idle, open: nothing.
+    let (disk, counters) = idle(&mut h);
+    println!("idle, open: disk calls {disk}, worker (wake-ups, reads) {counters:?}");
+    assert_eq!(disk, 0, "the worker looked at the disk while idle (group open)");
+    if let Some((wakes, reads)) = counters {
+        assert_eq!((wakes, reads), (0, 0), "the worker woke {wakes} times and read {reads} times while idle");
+    }
+    // Folded: nothing either.
+    open_group(&mut h, "Stabilization");
+    let (disk, counters) = idle(&mut h);
+    println!("idle, folded: disk calls {disk}, worker (wake-ups, reads) {counters:?}");
+    assert_eq!(disk, 0, "the worker looked at the disk while idle (group folded)");
+    if let Some((wakes, reads)) = counters {
+        assert_eq!((wakes, reads), (0, 0), "the worker woke {wakes} times and read {reads} times while idle");
+    }
+    // Opened again: worked out once more (the user looks), then idle again.
+    let before = h.state().stabilise_disk_calls();
+    open_group(&mut h, "Stabilization");
+    step_until(&mut h, "the answer asked again", |a| a.stabilise_disk_calls() > before);
+    let c = h.state().doc.project().clip(&clip).cloned().unwrap();
+    assert!(matches!(h.state_mut().stabilise_state(&c), StabiliseState::Done(_)));
+    let (disk, _) = idle(&mut h);
+    assert_eq!(disk, 0, "asked again more than once");
 }

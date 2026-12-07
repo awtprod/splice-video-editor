@@ -5,9 +5,15 @@
 //!
 //! The interface never touches the disk for an analysis (not even to find the clip's file) and
 //! never waits for a job: it asks the worker and reads the answer it left (a folded panel asks
-//! nothing). Only the worker says which analyses run: one it started, or one it saw running among
-//! those the project's clips use, and every one of them that ends is reported (the monitor draws
-//! again), whatever the worker was doing meanwhile. What a clip's analysis is:
+//! nothing). Only the worker says which analyses run: one it started, or one the monitor shows
+//! being analysed (the engine started it). Each running job's end comes from the job itself (a
+//! thread waits on it), never from polling, and every one is reported (the monitor draws again)
+//! whatever the worker was doing meanwhile.
+//!
+//! A settled answer (done, stale, failed, none) is worked out once and kept: asked again only when
+//! its job ends, it is analysed again or cancelled, its file is relinked, the clip's file or range
+//! changes (another question), or the Stabilization group is opened. Idle, the worker sleeps on
+//! its queue and touches no file. What a clip's analysis is:
 //!
 //! - **Done**: the analysis of this file covers the clip's source range (the one it was made
 //!   for, or one containing it: the export accepts it).
@@ -18,7 +24,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -88,8 +94,10 @@ enum Job {
         id: String,
     },
     Cancel(String),
-    /// The analyses the project's clips use now (watched for their end).
-    Watch(HashSet<String>),
+    /// An analysis the monitor shows running (the engine's own start): report its end.
+    Await(String),
+    /// A job's end (from the thread waiting on it).
+    Ended(String),
     Quit,
 }
 
@@ -108,6 +116,8 @@ struct Shared {
     repaint: Mutex<Option<egui::Context>>,
     /// Status questions answered (the interface asks nothing while the panel is folded).
     answered: AtomicU64,
+    /// Calls the worker made that may touch the disk (tests: none while idle).
+    disk: AtomicU64,
 }
 
 impl Shared {
@@ -126,10 +136,10 @@ pub struct Analyses {
     tx: Sender<Job>,
     shared: Arc<Shared>,
     worker: Option<std::thread::JoinHandle<()>>,
-    /// When each question was last asked (the interface asks again now and then).
+    /// When each question was last asked (a running one is asked again now and then).
     asked: HashMap<Ask, std::time::Instant>,
-    /// The analyses the worker was last told the clips use.
-    watched: HashSet<String>,
+    /// The analyses the monitor shows being analysed, whose ends the worker awaits.
+    awaited: HashSet<String>,
 }
 
 impl Analyses {
@@ -140,24 +150,36 @@ impl Analyses {
         let (tx, rx) = channel();
         let shared = Arc::new(Shared::default());
         let worker = {
-            let (st, sh) = (stabilizer.clone(), shared.clone());
+            let (st, sh, me) = (stabilizer.clone(), shared.clone(), tx.clone());
             std::thread::Builder::new()
-                .name("splice-stabilize-status".into())
+                .name(WORKER.into())
                 .spawn(move || {
                     clean_partials(&store, std::time::SystemTime::now());
-                    work(&st, &sh, &rx)
+                    work(&st, &sh, &rx, &me)
                 })
                 .ok()
         };
-        Analyses { stabilizer, tx, shared, worker, asked: HashMap::new(), watched: HashSet::new() }
+        Analyses { stabilizer, tx, shared, worker, asked: HashMap::new(), awaited: HashSet::new() }
     }
 
-    /// Tells the worker which analyses the project's clips use (each that ends is reported).
-    pub fn watch(&mut self, used: HashSet<String>) {
-        if used != self.watched {
-            self.watched = used.clone();
-            let _ = self.tx.send(Job::Watch(used));
+    /// The analyses the monitor shows being analysed now: the worker reports each one's end
+    /// (asked once per showing).
+    pub fn await_ends(&mut self, showing: HashSet<String>) {
+        for id in showing.difference(&self.awaited) {
+            let _ = self.tx.send(Job::Await(id.clone()));
         }
+        self.awaited = showing;
+    }
+
+    /// Every settled answer is asked again once (the Stabilization group opened, or a file
+    /// relinked); the last answers show until then.
+    pub fn refresh(&mut self) {
+        self.asked.clear();
+    }
+
+    /// How many calls that may touch the disk the worker has made (tests).
+    pub fn disk_calls(&self) -> u64 {
+        self.shared.disk.load(Ordering::Relaxed)
     }
 
     /// Tests: hold every status question in the worker until `false` (a start queued behind
@@ -188,18 +210,20 @@ impl Analyses {
         }
     }
 
-    /// What the worker last found for `ask` (asking again when the answer is old). Never
-    /// touches the disk.
+    /// What the worker last found for `ask`: asked once, and again only while it runs (its
+    /// progress, from memory) or after [`Analyses::refresh`]. Never touches the disk.
     pub fn state(&mut self, ask: &Ask) -> StabiliseState {
         if let Some(e) = self.shared.failed_starts.lock().ok().and_then(|f| f.get(&ask.id).cloned()) {
             return StabiliseState::Failed(e);
         }
         let known = self.shared.states.lock().ok().and_then(|s| s.get(ask).cloned());
-        let every = match known {
-            Some(StabiliseState::Running(_)) | None => Duration::from_millis(250),
-            _ => Duration::from_secs(2),
+        let again = match known {
+            Some(StabiliseState::Running(_)) => {
+                self.asked.get(ask).is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
+            }
+            _ => !self.asked.contains_key(ask),
         };
-        if self.asked.get(ask).is_none_or(|t| t.elapsed() >= every) {
+        if again {
             self.asked.insert(ask.clone(), std::time::Instant::now());
             let _ = self.tx.send(Job::Status(ask.clone()));
         }
@@ -316,13 +340,32 @@ fn process_alive(pid: u32) -> Option<bool> {
     }
 }
 
-fn work(st: &Arc<Stabilizer>, sh: &Shared, rx: &Receiver<Job>) {
-    // The analyses the clips use (watched for a start the worker did not make, such as the
-    // engine's own).
-    let mut watched: HashSet<String> = HashSet::new();
-    loop {
-        match rx.recv_timeout(Duration::from_millis(200)) {
-            Ok(Job::Status(ask)) => {
+/// The status worker's thread name (tests find it).
+pub const WORKER: &str = "fx-status";
+
+/// Counts a call that may touch the disk (see [`Analyses::disk_calls`]).
+fn disk<T>(sh: &Shared, f: impl FnOnce() -> T) -> T {
+    sh.disk.fetch_add(1, Ordering::Relaxed);
+    f()
+}
+
+/// A thread that waits on job `id` itself and reports its end to the worker.
+fn await_end(st: &Arc<Stabilizer>, me: &Sender<Job>, id: &str) {
+    let (st, me, id) = (st.clone(), me.clone(), id.to_string());
+    let spawned = std::thread::Builder::new().name("fx-await".into()).spawn(move || {
+        let _ = st.wait(&id);
+        let _ = me.send(Job::Ended(id));
+    });
+    if spawned.is_err() {
+        log::warn!("no thread to wait for a stabilisation analysis");
+    }
+}
+
+fn work(st: &Arc<Stabilizer>, sh: &Shared, rx: &Receiver<Job>, me: &Sender<Job>) {
+    // Idle, this sleeps on the queue: nothing is polled.
+    while let Ok(job) = rx.recv() {
+        match job {
+            Job::Status(ask) => {
                 if let Ok(mut h) = sh.held.lock() {
                     while *h {
                         h = match sh.let_go.wait(h) {
@@ -331,7 +374,7 @@ fn work(st: &Arc<Stabilizer>, sh: &Shared, rx: &Receiver<Job>) {
                         };
                     }
                 }
-                let state = state_of(st, &ask);
+                let state = state_of(st, sh, &ask);
                 sh.answered.fetch_add(1, Ordering::Relaxed);
                 let changed =
                     sh.states.lock().map(|mut s| s.insert(ask, state.clone()) != Some(state)).unwrap_or(false);
@@ -339,11 +382,12 @@ fn work(st: &Arc<Stabilizer>, sh: &Shared, rx: &Receiver<Job>) {
                     sh.repaint();
                 }
             }
-            Ok(Job::Start { path, range, id }) => match st.start(&path, range.0, range.1) {
+            Job::Start { path, range, id } => match disk(sh, || st.start(&path, range.0, range.1)) {
                 Ok(started) if started == id => {
-                    // Running from here (seen to end by the check below, however soon).
-                    if let Ok(mut r) = sh.running.lock() {
-                        r.insert(id);
+                    // Running from here; its end comes from the job (however soon).
+                    let new = sh.running.lock().map(|mut r| r.insert(id.clone())).unwrap_or(false);
+                    if new {
+                        await_end(st, me, &id);
                     }
                 }
                 Ok(other) => {
@@ -353,40 +397,31 @@ fn work(st: &Arc<Stabilizer>, sh: &Shared, rx: &Receiver<Job>) {
                 }
                 Err(e) => fail_start(sh, &id, e),
             },
-            Ok(Job::Cancel(id)) => {
-                st.cancel(&id);
+            Job::Cancel(id) => {
+                disk(sh, || st.cancel(&id));
             }
-            Ok(Job::Watch(used)) => watched = used,
-            Ok(Job::Quit) | Err(RecvTimeoutError::Disconnected) => {
+            Job::Await(id) => {
+                let new = sh.running.lock().map(|mut r| r.insert(id.clone())).unwrap_or(false);
+                if new {
+                    await_end(st, me, &id);
+                }
+            }
+            Job::Ended(id) => {
+                if let Ok(mut r) = sh.running.lock() {
+                    r.remove(&id);
+                }
+                if let Ok(mut e) = sh.ended.lock() {
+                    e.push(id);
+                }
+                sh.repaint();
+            }
+            Job::Quit => {
                 let running: Vec<String> = sh.running.lock().map(|r| r.iter().cloned().collect()).unwrap_or_default();
                 for id in running {
                     st.cancel(&id);
                 }
                 return;
             }
-            Err(RecvTimeoutError::Timeout) => {}
-        }
-        // Which analyses run now, and which of those seen running ended (a status is the
-        // stabiliser's memory, no disk).
-        let mut running = sh.running.lock().map(|r| r.clone()).unwrap_or_default();
-        let mut ended = Vec::new();
-        for id in running.clone().into_iter().chain(watched.iter().cloned()) {
-            let now = matches!(st.status(&id), Status::Running { .. });
-            if running.contains(&id) && !now {
-                running.remove(&id);
-                ended.push(id);
-            } else if now {
-                running.insert(id);
-            }
-        }
-        if let Ok(mut r) = sh.running.lock() {
-            *r = running;
-        }
-        if !ended.is_empty() {
-            if let Ok(mut e) = sh.ended.lock() {
-                e.extend(ended);
-            }
-            sh.repaint();
         }
     }
 }
@@ -406,12 +441,20 @@ fn fail_start(sh: &Shared, id: &str, e: String) {
 const RANGE_SLACK: f64 = 0.02;
 
 /// What a clip's analysis is now (the worker's: reads the store and the file).
-fn state_of(st: &Stabilizer, ask: &Ask) -> StabiliseState {
+fn state_of(st: &Stabilizer, sh: &Shared, ask: &Ask) -> StabiliseState {
     let (a, b) = ask.range();
+    // A job the worker knows is running answers from memory (its progress); anything else
+    // reads the store and finds the file, once (the answer is kept).
+    let running = sh.running.lock().is_ok_and(|r| r.contains(&ask.id));
+    if running && let Status::Running { progress } = st.status(&ask.id) {
+        return StabiliseState::Running(progress);
+    }
+    sh.disk.fetch_add(1, Ordering::Relaxed);
+    let status = st.status(&ask.id);
     let Some(path) = ask.file() else {
         return StabiliseState::Failed("This clip's media is offline.".into());
     };
-    match st.status(&ask.id) {
+    match status {
         Status::Running { progress } => StabiliseState::Running(progress),
         Status::Done { frames, source, shake, .. } => {
             // The record's file is the file at its path (the store checked); is it the clip's

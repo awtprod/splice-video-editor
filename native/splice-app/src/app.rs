@@ -575,6 +575,8 @@ impl SpliceApp {
         self.program.renderer.forget(path);
         self.strips.forget(path);
         self.program.rendered = None;
+        // Stabilisation answers about it are worked out again.
+        self.refresh_analyses();
     }
 
     /// Opens a media item in the source monitor (at `at`, or where it was).

@@ -61,6 +61,8 @@ type StabiliseField = fn(&mut Stabilize) -> &mut Option<f64>;
 /// A value row's label width, and the stopwatch's.
 const LABEL_W: f32 = 104.0;
 const KEYS_W: f32 = 34.0;
+/// The engine's notice for a clip whose stabilisation is still being analysed.
+const BEING_ANALYSED: &str = "stabilization is being analyzed";
 /// A slider's value beside it.
 const VALUE_W: f32 = 60.0;
 /// A narrow panel's rows: indented under their label.
@@ -198,6 +200,8 @@ pub struct EffectsPanel {
     panel_right: f32,
     /// The interface (to watch running analyses).
     repaint_ctx: Option<egui::Context>,
+    /// The Stabilization group was open last frame.
+    stabilise_open: bool,
     /// The analyses the clips use, and the project they were found in.
     used: Option<(ValidProject, std::collections::HashSet<String>)>,
     /// The eyedropper's picture project, and what it was made from.
@@ -653,11 +657,21 @@ impl SpliceApp {
         if !self.effects.used.as_ref().is_some_and(|(p, _)| ValidProject::ptr_eq(p, &project)) {
             let used: std::collections::HashSet<String> =
                 project.clips.iter().filter_map(|c| c.effects.as_ref()?.stabilize.as_ref()?.analysis.clone()).collect();
-            self.effects.used = Some((project, used));
+            self.effects.used = Some((project.clone(), used));
         }
         let used = self.effects.used.as_ref().map(|(_, u)| u.clone()).unwrap_or_default();
+        // The analyses the monitor shows being analysed (the engine may start one itself).
+        let showing: std::collections::HashSet<String> = self
+            .program
+            .renderer
+            .notices()
+            .iter()
+            .filter(|n| n.to_string().contains(BEING_ANALYSED))
+            .filter_map(|n| n.clip.as_ref())
+            .filter_map(|c| project.clip(c)?.effects.as_ref()?.stabilize.as_ref()?.analysis.clone())
+            .collect();
         let Some(a) = self.effects.analyses.as_mut() else { return };
-        a.watch(used.clone());
+        a.await_ends(showing);
         if !a.take_ended().is_empty() {
             // The paused monitor's frame was drawn without the analysis (or with one now gone).
             self.program.renderer.redraw();
@@ -1197,7 +1211,13 @@ impl SpliceApp {
         let s = clip.effects.as_ref().and_then(|e| e.stabilize.clone());
         let badge = s.as_ref().and_then(|s| s.analysis.as_ref()).map(|_| "on".to_string());
         // The state is asked for only while the group is open.
-        Self::group(ui, "Stabilization", badge, false, |ui| {
+        let shown = Self::group(ui, "Stabilization", badge, false, |ui| {
+            // Opening the group asks every settled answer once more (the user looks again: a
+            // file replaced in place is seen then).
+            if !self.effects.stabilise_open {
+                self.effects.stabilise_open = true;
+                self.analyses().refresh();
+            }
             let state = self.stabilise_state(clip);
             if let StabiliseState::Ineligible(why) = &state {
                 ui.add(egui::Label::new(egui::RichText::new(format!("{why}.")).color(theme::MUTED)).wrap());
@@ -1316,6 +1336,7 @@ impl SpliceApp {
                 });
             }
         });
+        self.effects.stabilise_open = shown;
     }
 
     /// The monitor overlay: the edited mask's outline and handles, the eyedropper's click.
@@ -1484,6 +1505,11 @@ impl SpliceApp {
         Some(m.outline(map.aspect).into_iter().map(|l| l.into_iter().map(screen).collect()).collect())
     }
 
+    /// How many calls that may touch the disk the analysis worker has made (none while idle).
+    pub fn stabilise_disk_calls(&self) -> u64 {
+        self.effects.analyses.as_ref().map_or(0, Analyses::disk_calls)
+    }
+
     /// How many analysis status questions the worker has answered (none while the group is
     /// folded).
     pub fn stabilise_answers(&self) -> u64 {
@@ -1493,6 +1519,13 @@ impl SpliceApp {
     /// The analyses running now.
     pub fn analyses_running(&self) -> Vec<String> {
         self.effects.analyses.as_ref().map(Analyses::running).unwrap_or_default()
+    }
+
+    /// Every settled stabilisation answer is asked again once (a file relinked).
+    pub fn refresh_analyses(&mut self) {
+        if let Some(a) = self.effects.analyses.as_mut() {
+            a.refresh();
+        }
     }
 
     /// Tests: hold the worker's status questions until `false` (to queue a start behind one).
