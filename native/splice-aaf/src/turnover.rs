@@ -237,6 +237,8 @@ pub fn consolidated(
     let mut regions = consolidate::plan_regions(&plan, handle_samples)?;
     let mut staging = crate::staging::Staging::new(folder, media_folder).map_err(InterchangeError)?;
     staging.fail_publish_at = export.hooks.fail_publish_at;
+    staging.crash_publish_at = export.hooks.crash_publish_at;
+    let recovered = staging.recovered.clone();
     let url_for = |name: &str| consolidate::relative_url(media_folder, name);
     let when = bwf::When::now();
     let mut files = consolidate::extract(&plan, &mut regions, &staging, &url_for, source, &export.hooks, when)?;
@@ -247,7 +249,9 @@ pub fn consolidated(
         files.len(),
         plan.rate
     );
-    report(&mut plan, false, &[], &[line]);
+    let mut extra = vec![line];
+    extra.extend(recovered);
+    report(&mut plan, false, &[], &extra);
     let data = writer::write(
         &plan,
         Sources::Consolidated { regions: &regions },

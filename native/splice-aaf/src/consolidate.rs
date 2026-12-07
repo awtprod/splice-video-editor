@@ -132,6 +132,9 @@ pub struct Hooks<'a> {
     pub fail_at: Option<usize>,
     /// Test hook: fail moving the `n`th file (1-based; the AAF is the last) into place.
     pub fail_publish_at: Option<usize>,
+    /// Test hook: stop as a crash would before moving the `n`th file into place (nothing put
+    /// back, the staging folder left).
+    pub crash_publish_at: Option<usize>,
 }
 
 /// Reads one channel of a source at the session rate: `read(first, length)` returns exactly
