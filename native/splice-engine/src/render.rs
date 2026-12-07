@@ -1279,8 +1279,12 @@ impl Engine {
             // media items reading one file differently never share one.
             let interpretation = color_interpretation(m);
             // The reference reads 240M and FCC as BT.601 only on its grade path (any colour
-            // work, or a matrix chosen for the item); ungraded, FFmpeg reads the tag.
-            let graded = layer.colour.is_some() || m.color_matrix.is_some();
+            // work, or a matrix chosen for the item); ungraded, FFmpeg reads the tag. In an HDR
+            // master a bypassed grade with no input LUT is not that path: `_picture_grade`
+            // returns before it, and the clip is read as an ungraded one.
+            let hdr_bypass =
+                |c: &crate::colour::ColourPlan| self.program.is_some() && c.bypassed() && c.input.is_none();
+            let graded = layer.colour.as_ref().is_some_and(|c| !hdr_bypass(c)) || m.color_matrix.is_some();
             let forced = if graded { forced_interpretation(m) } else { ColorOverride::default() };
             let id = SourceId::with_color(SourceId::with_color(id, &interpretation), &forced);
             if let Some(g) = self.gpu_frames.get((id, n)) {

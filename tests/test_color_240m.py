@@ -53,15 +53,15 @@ class TaggedMatrixTests(unittest.TestCase):
         cls.patch.stop()
         cls.temp.cleanup()
 
-    def render(self, name, color):
+    def render(self, name, color, **options):
         media = [{'id': 'm', 'name': name, 'src': f'/media/{name}', 'type': 'video', 'duration': 1}]
         clip = {'id': 'c', 'mediaId': 'm', 'type': 'video', 'track': 1, 'start': 0, 'duration': 1, 'in': 0,
                 'volume': 100, 'transition': 'none'}
         if color is not None:
             clip['color'] = color
-        out = Path(self.temp.name) / f'{name}-{bool(color)}.mov'
+        out = Path(self.temp.name) / f'{name}-{bool(color)}-{options.get("colorSpace", "sdr")}.mov'
         render_to_file({'name': 't', 'width': 64, 'height': 36, 'fps': 25, 'media': media, 'clips': [clip]},
-                       out, options={'codec': 'prores'})
+                       out, options={'codec': 'prores', **options})
         return _rgb(out)
 
     def check(self, name, space, distinct=True):
@@ -86,6 +86,20 @@ class TaggedMatrixTests(unittest.TestCase):
         # FCC's coefficients (0.30, 0.11) are within a code of BT.601's here: both readings are
         # checked, the difference cannot be.
         self.check('fcc.mkv', 'fcc', distinct=False)
+
+    def check_pq(self, name):
+        # In a PQ master a bypassed grade is not the grade path (`_picture_grade` returns before
+        # it): the clip is read as an ungraded one, by its tag. The reference's two exports decode
+        # to the same first frame, so the native ones must agree to the code.
+        neutral = self.render(name, None, colorSpace='pq')
+        bypassed = self.render(name, {'grade': {'bypass': True}}, colorSpace='pq')
+        self.assertEqual(bypassed, neutral, f'{name} in a PQ master: bypassed {bypassed} vs neutral {neutral}')
+
+    def test_smpte240m_bypassed_in_a_pq_master_reads_as_ungraded(self):
+        self.check_pq('m240.mkv')
+
+    def test_fcc_bypassed_in_a_pq_master_reads_as_ungraded(self):
+        self.check_pq('fcc.mkv')
 
 
 if __name__ == '__main__':

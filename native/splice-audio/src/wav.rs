@@ -415,7 +415,7 @@ mod tests {
             let mut f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
             f.set_len(68 + 48000 * 4).unwrap();
             f.seek(SeekFrom::Start(4)).unwrap();
-            f.write_all(&(riff as u32).to_le_bytes()).unwrap();
+            f.write_all(&riff.to_le_bytes()).unwrap();
             f.seek(SeekFrom::Start(64)).unwrap();
             f.write_all(&declared.to_le_bytes()).unwrap();
             // A last block cut short: part of a frame after the whole ones.
