@@ -1034,8 +1034,9 @@ mod supervisor {
                     libc::close(fd);
                 }
             }
-            // Woken at once by the tool's exit (its pidfd) or the pipe closing; without a pidfd
-            // (an old kernel), checks every 20 ms.
+            // Woken at once by the tool's exit (its pidfd) or the pipe closing, and every 20 ms
+            // to reap whatever else of its tree has exited (a helper re-parented here that ends
+            // while the tool runs is not left a zombie).
             let tool_fd = libc::syscall(libc::SYS_pidfd_open, tool, 0) as i32;
             let mut tool_status: Option<i32> = None;
             loop {
@@ -1047,8 +1048,7 @@ mod supervisor {
                     libc::pollfd { fd: cancel, events: libc::POLLIN, revents: 0 },
                     libc::pollfd { fd: tool_fd, events: libc::POLLIN, revents: 0 },
                 ];
-                let wait = if tool_fd >= 0 { -1 } else { 20 };
-                if libc::poll(p.as_mut_ptr(), 2, wait) > 0 && p[0].revents != 0 {
+                if libc::poll(p.as_mut_ptr(), 2, 20) > 0 && p[0].revents != 0 {
                     break;
                 }
             }
@@ -1414,6 +1414,29 @@ impl ProcessTree {
                 }
                 linux_tree::kill(root, self.group, self.group, Duration::from_secs(2));
                 return;
+            }
+            if closed.is_some() {
+                // No pidfd (an old kernel): the same moment for the supervisor, watched without
+                // reaping it (it stays our child for `Child::wait`), before the group kill.
+                drop(closed);
+                let until = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < until {
+                    // SAFETY: waitid(2) on our own child, WNOWAIT (left to be reaped).
+                    let exited = unsafe {
+                        let mut info: libc::siginfo_t = std::mem::zeroed();
+                        libc::waitid(
+                            libc::P_PID,
+                            self.group as libc::id_t,
+                            &mut info,
+                            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                        ) == 0
+                            && info.si_pid() != 0
+                    };
+                    if exited {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
         }
         #[cfg(unix)]

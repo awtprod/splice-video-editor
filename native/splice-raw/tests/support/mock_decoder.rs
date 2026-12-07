@@ -16,6 +16,7 @@
 //!   decoder's and the helper's process ids to `pids`, then sleeps.
 //! * `cleandaemon/*`: the same, but the helper starts with an empty environment (nothing the
 //!   decoder was given reaches it).
+//! * `brief/*`: the same, but the helper exits after 100 ms while the decoder keeps running.
 //! * `copied/*`: writes its own environment to `env` (one `name=value` per line) and its
 //!   process id to `pids`, then sleeps (a test starts an unrelated process with that copy).
 //! * `stream*/*`: starts a helper outside its group, writes `ready`, then streams frames
@@ -40,11 +41,15 @@ pub fn run_if_mock() {
         std::thread::sleep(Duration::from_secs(60));
         std::process::exit(0);
     }
+    if args.get(1).map(String::as_str) == Some("--brief") {
+        std::thread::sleep(Duration::from_millis(100));
+        std::process::exit(0);
+    }
     if args.get(1).map(String::as_str) == Some("--middle") {
         // The middle of a double fork: start the helper detached (Unix: its own session;
         // Windows: a new process group, no console), note its id, exit.
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-        cmd.arg("--hold");
+        cmd.arg(if args.get(3).map(String::as_str) == Some("brief") { "--brief" } else { "--hold" });
         if args.get(3).map(String::as_str) == Some("clean") {
             cmd.env_clear();
         }
@@ -154,9 +159,13 @@ pub fn run_if_mock() {
         std::thread::sleep(Duration::from_secs(60));
         std::process::exit(0);
     }
-    if folder == "daemon" || folder == "cleandaemon" {
+    if folder == "daemon" || folder == "cleandaemon" || folder == "brief" {
         let note = dir.join("helper");
-        let clean = if folder == "cleandaemon" { "clean" } else { "env" };
+        let clean = match folder.as_str() {
+            "cleandaemon" => "clean",
+            "brief" => "brief",
+            _ => "env",
+        };
         let mut middle = std::process::Command::new(&exe)
             .args(["--middle", &note.to_string_lossy(), clean])
             .stdin(std::process::Stdio::null())

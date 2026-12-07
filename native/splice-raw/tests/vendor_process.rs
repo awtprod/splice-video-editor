@@ -109,6 +109,46 @@ fn cancel_ends_a_double_forked_helper_with_a_clean_environment(d: &std::path::Pa
     cancel_ends_tree(d, "cleandaemon");
 }
 
+/// A helper the decoder double-forked that exits while the decoder runs is reaped at once
+/// (Linux: by the supervisor it was re-parented to), not left a zombie until the decoder ends.
+fn an_exited_helper_is_reaped_while_the_decoder_runs(d: &std::path::Path) {
+    #[cfg(target_os = "linux")]
+    {
+        let exe = mock::install(d, "brief", "braw-bridge");
+        let input = d.join("A001.braw");
+        std::fs::write(&input, [1u8; 16]).unwrap();
+        let cancel: vendor::Cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let folder = exe.parent().unwrap().to_path_buf();
+        let watcher = std::thread::spawn(move || {
+            let ids = mock::wait_for_pids(&folder, Duration::from_secs(20));
+            let decoder = mock::watch(ids[0]);
+            let stat = std::path::PathBuf::from(format!("/proc/{}/stat", ids[1]));
+            // The helper lives 100 ms; reaped, its entry is gone well within a second.
+            let until = Instant::now() + Duration::from_secs(1);
+            let state = |s: &std::path::Path| {
+                std::fs::read_to_string(s).ok().and_then(|t| t.rsplit_once(')').map(|(_, r)| r.trim().to_string()))
+            };
+            let mut last = state(&stat);
+            while last.is_some() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+                last = state(&stat);
+            }
+            let running = decoder.running();
+            flag.store(true, Ordering::Relaxed);
+            (last, running)
+        });
+        let r =
+            vendor::decode(&job(&exe, &input, 0, 24), &d.join("stage"), 24, false, None, &cancel, &Limits::default());
+        let (last, running) = watcher.join().unwrap();
+        assert!(matches!(r, Err(splice_raw::Error::Cancelled)), "{r:?}");
+        assert!(running, "the decoder was still running");
+        assert!(last.is_none(), "the exited helper was left as {last:?} while the decoder ran");
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = d;
+}
+
 /// A process the decoder did not start, given an exact copy of the decoder's environment, is
 /// not the decoder's: a cancel ends the decoder and leaves it running.
 fn cancel_spares_an_unrelated_process_with_a_copied_environment(d: &std::path::Path) {
@@ -277,7 +317,7 @@ type Test = (&'static str, fn(&std::path::Path));
 fn main() {
     mock::run_if_mock();
     let d = mock::scratch("splice-raw-vendor-process");
-    let tests: [Test; 12] = [
+    let tests: [Test; 13] = [
         ("contract_frames_and_arguments", contract_frames_and_arguments),
         ("cancel_ends_the_decoder_and_what_it_started", cancel_ends_the_decoder_and_what_it_started),
         ("cancel_ends_a_descendant_that_left_the_process_group", cancel_ends_a_descendant_that_left_the_process_group),
@@ -290,6 +330,7 @@ fn main() {
             "cancel_spares_an_unrelated_process_with_a_copied_environment",
             cancel_spares_an_unrelated_process_with_a_copied_environment,
         ),
+        ("an_exited_helper_is_reaped_while_the_decoder_runs", an_exited_helper_is_reaped_while_the_decoder_runs),
         ("cancel_races_leave_nothing_running", cancel_races_leave_nothing_running),
         ("standard_error_is_a_bounded_tail", standard_error_is_a_bounded_tail),
         ("staging_is_stopped_at_its_budget", staging_is_stopped_at_its_budget),
