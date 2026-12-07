@@ -47,5 +47,9 @@ egui_kittest = { version = "=0.37.0", features = ["wgpu"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 splice-testmedia.workspace = true
 
+[target.'cfg(unix)'.dev-dependencies]
+# umask(2) in the kept-copies permission test (MIT OR Apache-2.0).
+libc = "0.2"
+
 [lints]
 workspace = true

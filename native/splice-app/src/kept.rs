@@ -2,8 +2,13 @@
 //! them: [`crate::interchange::kept_original`]), bounded: at startup a copy no project refers to
 //! any more (a recent project, an autosave, the open document) goes once it is older than
 //! [`KEEP_DAYS`], and the folder is held under [`KEEP_CAP`] bytes by removing the oldest copies
-//! no project refers to. A copy a project refers to is never removed. Help > About shows the
-//! folder and its size.
+//! no project refers to. A copy a project refers to is never removed, and nothing is removed by
+//! age or size while a recent project or an autosave cannot be read (a project on a drive that
+//! is not plugged in may still need its copy). Help > About shows the folder and its size.
+//!
+//! The copies are the user's own projects: on Unix the folder is 0700 and each copy 0600
+//! whatever the umask; on Windows the folder lives in the user's `%APPDATA%`, whose inherited
+//! access list admits only that user (with SYSTEM and Administrators).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -21,6 +26,29 @@ pub struct Usage {
     pub bytes: u64,
     /// Copies a project refers to (never removed).
     pub referenced: usize,
+}
+
+/// Makes the kept-copies folder (and its parents), readable by the user alone.
+pub fn private_folder(folder: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(folder)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Makes a kept copy readable and writable by the user alone.
+pub fn private_file(file: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = file;
+    Ok(())
 }
 
 /// What a prune did.
@@ -72,15 +100,33 @@ pub fn usage(folder: &Path, referenced: &HashSet<String>) -> Usage {
 
 /// Removes copies no project refers to that are older than `max_age`, then the oldest of the
 /// rest until the folder holds at most `cap` bytes (copies a project refers to stay, even over
-/// the cap). Leftovers of an interrupted copy older than a day go too.
-pub fn prune(folder: &Path, referenced: &HashSet<String>, now: SystemTime, max_age: Duration, cap: u64) -> Pruned {
+/// the cap). With `unknown` (some project that may refer to a copy could not be read) no copy is
+/// removed by age or size. Leftovers of an interrupted copy older than a day go either way;
+/// copies made readable by others (an earlier version) are made the user's alone.
+pub fn prune(
+    folder: &Path,
+    referenced: &HashSet<String>,
+    unknown: bool,
+    now: SystemTime,
+    max_age: Duration,
+    cap: u64,
+) -> Pruned {
     let (mut kept, stray) = listing(folder);
+    if folder.is_dir() {
+        let _ = private_folder(folder);
+        for k in &kept {
+            let _ = private_file(&k.1);
+        }
+    }
     let mut removed = Vec::new();
     let age = |t: SystemTime| now.duration_since(t).unwrap_or_default();
     for (p, t) in stray {
         if age(t) > Duration::from_secs(86_400) && std::fs::remove_file(&p).is_ok() {
             removed.push(p);
         }
+    }
+    if unknown {
+        return Pruned { left: usage(folder, referenced), removed };
     }
     kept.retain(|(sha, p, _, t)| {
         let gone = !referenced.contains(sha) && age(*t) > max_age && std::fs::remove_file(p).is_ok();
@@ -129,16 +175,27 @@ pub fn references_in(v: &serde_json::Value, out: &mut HashSet<String>) {
     }
 }
 
-/// The Resolve projects these project files refer to (unreadable files refer to none).
-pub fn references_of(files: &[PathBuf]) -> HashSet<String> {
-    let mut out = HashSet::new();
+/// What some projects refer to: the Resolve projects they name, and the files that could not be
+/// read (missing, on a drive not plugged in, unreadable, not a project): those may refer to any.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct References {
+    pub shas: HashSet<String>,
+    pub unreadable: Vec<PathBuf>,
+}
+
+/// The Resolve projects these project files refer to.
+pub fn references_of(files: &[PathBuf]) -> References {
+    let mut out = References::default();
     for f in files {
         // A project file is JSON; anything far larger is not one Splice reads.
-        if std::fs::metadata(f).is_ok_and(|m| m.len() < 256 << 20)
-            && let Ok(text) = std::fs::read_to_string(f)
-            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
-        {
-            references_in(&v, &mut out);
+        let read = std::fs::metadata(f)
+            .ok()
+            .filter(|m| m.len() < 256 << 20)
+            .and_then(|_| std::fs::read_to_string(f).ok())
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+        match read {
+            Some(v) => references_in(&v, &mut out.shas),
+            None => out.unreadable.push(f.clone()),
         }
     }
     out
@@ -154,24 +211,37 @@ pub fn size_text(bytes: u64) -> String {
 }
 
 impl crate::app::SpliceApp {
-    /// The Resolve projects referred to now: recent projects, autosaves and the open document.
-    pub fn kept_references(&self) -> HashSet<String> {
+    /// The Resolve projects referred to now: recent projects, autosaves and the open document
+    /// (with those that could not be read).
+    pub fn kept_references(&self) -> References {
         let mut files: Vec<PathBuf> = self.prefs.recent.clone();
-        if let Ok(rd) = std::fs::read_dir(&self.doc.autosave_dir) {
-            files.extend(rd.flatten().map(|e| e.path()).filter(|p| p.is_file()));
+        let mut unlisted = None;
+        match std::fs::read_dir(&self.doc.autosave_dir) {
+            Ok(rd) => files.extend(rd.flatten().map(|e| e.path()).filter(|p| p.is_file())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => unlisted = Some(self.doc.autosave_dir.clone()),
         }
         let mut refs = references_of(&files);
+        refs.unreadable.extend(unlisted);
         let doc = splice_model::migrate::export_reference(self.doc.project());
-        references_in(&doc, &mut refs);
+        references_in(&doc, &mut refs.shas);
         refs
     }
 
     /// The startup prune of the kept Resolve projects (see the module documentation).
     pub fn prune_kept(&mut self) -> Pruned {
         let refs = self.kept_references();
+        if !refs.unreadable.is_empty() {
+            log::info!(
+                "kept Resolve projects: none removed, {} project files could not be read ({})",
+                refs.unreadable.len(),
+                refs.unreadable.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+            );
+        }
         let p = prune(
             &self.resolve_originals(),
-            &refs,
+            &refs.shas,
+            !refs.unreadable.is_empty(),
             SystemTime::now(),
             Duration::from_secs(KEEP_DAYS * 86_400),
             KEEP_CAP,
@@ -216,17 +286,21 @@ mod tests {
         std::fs::write(&other, b"x").unwrap();
         let refs: HashSet<String> = [sha('a')].into_iter().collect();
         // Over the age: the unreferenced old one goes; the referenced one stays.
-        let p = prune(&dir, &refs, SystemTime::now(), Duration::from_secs(30 * 86_400), 10_000);
+        let p = prune(&dir, &refs, false, SystemTime::now(), Duration::from_secs(30 * 86_400), 10_000);
         assert!(referenced_old.exists() && !unreferenced_old.exists() && !stray.exists() && other.exists());
         assert_eq!(p.removed.len(), 2);
         assert_eq!(p.left, Usage { files: 3, bytes: 700, referenced: 1 });
         // Over the cap: the oldest unreferenced copy goes first; a referenced one never does.
-        let p = prune(&dir, &refs, SystemTime::now(), Duration::from_secs(30 * 86_400), 450);
+        let p = prune(&dir, &refs, false, SystemTime::now(), Duration::from_secs(30 * 86_400), 450);
         assert!(!unreferenced_new.exists() && unreferenced_newer.exists() && referenced_old.exists());
         assert_eq!(p.left.bytes, 400);
-        let p = prune(&dir, &refs, SystemTime::now(), Duration::from_secs(30 * 86_400), 10);
+        let p = prune(&dir, &refs, false, SystemTime::now(), Duration::from_secs(30 * 86_400), 10);
         assert!(referenced_old.exists() && !unreferenced_newer.exists());
         assert_eq!(p.left, Usage { files: 1, bytes: 100, referenced: 1 });
+        // A project that could not be read may refer to any copy: none goes by age or size.
+        let unknown_old = mk('e', 100, 90);
+        let p = prune(&dir, &refs, true, SystemTime::now(), Duration::from_secs(30 * 86_400), 10);
+        assert!(unknown_old.exists() && p.removed.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

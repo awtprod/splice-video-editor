@@ -3688,6 +3688,7 @@ dependencies = [
  "egui_kittest",
  "env_logger",
  "image",
+ "libc",
  "log",
  "png",
  "pollster",

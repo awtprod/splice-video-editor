@@ -446,8 +446,9 @@ impl SpliceApp {
     /// The folders Help > About lists, with what they hold.
     pub fn about_folders(&self) -> Vec<String> {
         let folder = self.resolve_originals();
-        let u = crate::kept::usage(&folder, &self.kept_references());
-        vec![
+        let refs = self.kept_references();
+        let u = crate::kept::usage(&folder, &refs.shas);
+        let mut lines = vec![
             format!("Settings: {}", self.config_dir.display()),
             format!("Autosaves: {}", self.doc.autosave_dir.display()),
             format!(
@@ -460,7 +461,17 @@ impl SpliceApp {
                 crate::kept::size_text(crate::kept::KEEP_CAP),
                 crate::kept::KEEP_DAYS
             ),
-        ]
+        ];
+        if !refs.unreadable.is_empty() {
+            lines.push(format!(
+                "None of them is removed while {} recent project{} or autosave{} cannot be read: {}",
+                refs.unreadable.len(),
+                if refs.unreadable.len() == 1 { "" } else { "s" },
+                if refs.unreadable.len() == 1 { "" } else { "s" },
+                refs.unreadable.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        lines
     }
 
     /// Shows a message in the status bar.

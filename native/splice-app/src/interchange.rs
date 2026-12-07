@@ -183,12 +183,13 @@ pub fn kept_original(folder: &Path, sha256: &str) -> Option<PathBuf> {
 }
 
 /// Keeps a copy of the library project `db` as it was opened (`sha256`), in `folder`.
-fn keep_original(db: &Path, sha256: &str, folder: &Path) -> Result<(), String> {
+pub fn keep_original(db: &Path, sha256: &str, folder: &Path) -> Result<(), String> {
     let dest = kept_original(folder, sha256).ok_or("not a SHA-256")?;
     if dest.is_file() {
         return Ok(());
     }
-    std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    // The user's own project: a folder only the user can enter, files only the user can read.
+    crate::kept::private_folder(folder).map_err(|e| e.to_string())?;
     let (copy, digest) =
         splice_nleprojects::resolve::source::snapshot(db, folder, 6, std::time::Duration::from_millis(200))
             .map_err(|e| e.to_string())?;
@@ -196,6 +197,14 @@ fn keep_original(db: &Path, sha256: &str, folder: &Path) -> Result<(), String> {
         // Resolve wrote the project since it was read: no copy of what was opened is kept.
         let _ = std::fs::remove_file(&copy);
         return Err("the project changed since it was read".into());
+    }
+    // Private and on disk before it takes its name (a copy is never rewritten once named).
+    let settled = crate::kept::private_file(&copy)
+        .and_then(|_| std::fs::OpenOptions::new().read(true).write(true).open(&copy))
+        .and_then(|f| f.sync_all());
+    if let Err(e) = settled {
+        let _ = std::fs::remove_file(&copy);
+        return Err(e.to_string());
     }
     std::fs::rename(&copy, &dest).map_err(|e| {
         let _ = std::fs::remove_file(&copy);

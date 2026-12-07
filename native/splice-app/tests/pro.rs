@@ -706,12 +706,17 @@ fn the_mixer_meters_tracks_and_mutes_and_solos_from_its_strips() {
     app.run(Command::Import(vec![m.prores.clone(), m.tone.clone()])).unwrap();
     common::wait_probes(&mut app);
     let (p, t) = (common::media_id(&app, &m.prores), common::media_id(&app, &m.tone));
+    // Eight seconds of both (a slow host must not reach the end before the checks are done).
     app.run(Command::OpenSource(p)).unwrap();
-    app.run(Command::Place(PlaceMode::Overwrite)).unwrap();
+    for _ in 0..4 {
+        app.run(Command::Place(PlaceMode::Append)).unwrap();
+    }
     app.run(Command::OpenSource(t)).unwrap();
     app.run(Command::SetTargets { picture: None, sound: splice_app::commands::SoundTarget::Track(2) }).unwrap();
-    app.run(Command::Seek(Time::ZERO)).unwrap();
-    app.run(Command::Place(PlaceMode::Overwrite)).unwrap();
+    for i in 0..4 {
+        app.run(Command::Seek(rate().frames(48 * i))).unwrap();
+        app.run(Command::Place(PlaceMode::Overwrite)).unwrap();
+    }
     app.run(Command::Seek(Time::ZERO)).unwrap();
     app.show_tab(Tab::Mixer);
     let mut h = harness(app, Some(rs), [1600.0, 1000.0]);
@@ -1485,4 +1490,69 @@ fn kept_resolve_projects_are_bounded_at_startup_and_shown_in_about() {
     let about = app.about_folders().join("\n");
     assert!(about.contains("2 copies (2 referred to by a project)"), "{about}");
     assert!(about.contains(&kept.display().to_string()), "{about}");
+}
+
+/// The mode bits of a file or folder.
+#[cfg(unix)]
+fn mode(p: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+}
+
+#[cfg(unix)]
+#[test]
+fn kept_resolve_copies_are_the_users_alone_whatever_the_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    let _serial = serial();
+    let dir = common::scratch("pro-kept-private");
+    let Some(made) = resolve_library(&dir) else { return };
+    let db = std::path::PathBuf::from(made["db"].as_str().unwrap());
+    std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // A usual umask, which would leave new files 0644 and folders 0755.
+    // SAFETY: umask(2) only sets the process's file mode mask; it touches no memory.
+    let old = unsafe { libc::umask(0o022) };
+    let config = dir.join("config");
+    let _ = std::fs::remove_dir_all(&config);
+    let kept = config.join("resolve-originals");
+    let opened = splice_app::interchange::open(&db, 0, Some(&kept));
+    // SAFETY: as above, putting the mask back.
+    unsafe { libc::umask(old) };
+    opened.unwrap();
+    let copies: Vec<_> = std::fs::read_dir(&kept).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(copies.len(), 1, "{copies:?}");
+    assert_eq!(mode(&kept), 0o700, "the kept-copies folder");
+    assert_eq!(mode(&copies[0]), 0o600, "the copy");
+    // Copies an earlier version left readable by others are made the user's alone at startup.
+    std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&copies[0], std::fs::Permissions::from_mode(0o644)).unwrap();
+    let _app = common::app(&dir);
+    assert_eq!((mode(&kept), mode(&copies[0])), (0o700, 0o600));
+}
+
+#[test]
+fn a_recent_project_that_cannot_be_read_keeps_every_copy() {
+    let dir = common::scratch("pro-kept-unplugged");
+    let config = dir.join("config");
+    let _ = std::fs::remove_dir_all(&config);
+    let kept = config.join("resolve-originals");
+    std::fs::create_dir_all(&kept).unwrap();
+    // Its copy, 90 days old; the project that needs it is on a drive that is not plugged in.
+    let sha = "d".repeat(64);
+    let copy = kept.join(format!("{sha}.db"));
+    std::fs::write(&copy, vec![0u8; 1000]).unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(90 * 86_400);
+    std::fs::File::options().write(true).open(&copy).unwrap().set_modified(old).unwrap();
+    let unplugged = dir.join("drive-not-plugged-in").join("show.splice");
+    let prefs = splice_app::prefs::Prefs { recent: vec![unplugged.clone()], ..Default::default() };
+    prefs.save(&config).unwrap();
+    let app = common::app(&dir);
+    assert!(copy.exists(), "a copy a project that could not be read may need was removed");
+    let about = app.about_folders().join("\n");
+    assert!(about.contains("None of them is removed while 1 recent project or autosave cannot be read"), "{about}");
+    assert!(about.contains(&unplugged.display().to_string()), "{about}");
+    // With the drive back (and the project not referring to it), the bound applies again.
+    std::fs::create_dir_all(unplugged.parent().unwrap()).unwrap();
+    std::fs::write(&unplugged, serde_json::json!({"name": "Show"}).to_string()).unwrap();
+    let _app = common::app(&dir);
+    assert!(!copy.exists(), "unreferenced and 90 days old once every project reads");
 }
