@@ -259,7 +259,15 @@ fn a_stalled_sound_feeder_fails_the_mute_check() {
     ] {
         stall(h.state());
         // (A second click unmutes: a mix change all the same.)
-        let mute = mute_a2(&mut h);
+        let before = h.state().program.audio.mix_generations().map_or(0, |g| g.0);
+        let mut mute = mute_a2(&mut h);
+        // A stalled change can take longer than the window to be heard on a loaded runner: wait
+        // for it (the check already fails without it), so the delay can be attributed.
+        let waited = Instant::now();
+        while mute.switch.is_none() && waited.elapsed() < Duration::from_secs(3) {
+            h.step();
+            mute.switch = h.state().program.audio.last_switch().filter(|s| s.plan > before);
+        }
         let result = mute_check(&mute);
         println!("with the feeder stalled {place}: {result:?}");
         let e = result.expect_err("a 400 ms feeder stall fails the check");
