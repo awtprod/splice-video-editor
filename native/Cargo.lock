@@ -3723,6 +3723,7 @@ dependencies = [
  "rtrb",
  "serde",
  "serde_json",
+ "splice-audio",
  "splice-media",
  "splice-model",
  "splice-testmedia",

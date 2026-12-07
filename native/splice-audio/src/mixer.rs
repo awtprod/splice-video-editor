@@ -270,6 +270,9 @@ pub struct Mixer {
     next: i64,
     /// Events whose source failed to open (named once in `warnings`).
     pub warnings: Vec<String>,
+    /// Nothing carries state from one sample to the next (no effects, no stretched or
+    /// retimed sound): a new position needs no pre-roll.
+    stateless: bool,
 }
 
 impl Mixer {
@@ -301,6 +304,9 @@ impl Mixer {
             Master::EqOnly => crate::dsp::fx::FxSettings { eq: plan.master_fx.eq.clone(), ..Default::default() },
             Master::Off => Default::default(),
         };
+        let stateless = master_settings.is_empty()
+            && plan.events.iter().all(|e| !e.is_stateful())
+            && plan.tracks.values().all(|t| t.fx.is_empty());
         let master = FxChain::new(master_settings, rate, mix_layout.channels(), BLOCK);
         Mixer {
             plan,
@@ -314,6 +320,7 @@ impl Mixer {
             program: vec![vec![0.0; BLOCK]; mix_layout.channels()],
             next: i64::MIN,
             warnings: Vec::new(),
+            stateless,
             opts,
         }
     }
@@ -325,6 +332,13 @@ impl Mixer {
     /// The tracks [`Mixer::take_track_peaks`] reports, in its order (ascending key).
     pub fn track_order(&self) -> Vec<TrackKey> {
         self.tracks.keys().copied().collect()
+    }
+
+    /// Sets each track's realtime trim (left, right) by its key. Does not allocate.
+    pub fn set_trims_by(&mut self, mut trim: impl FnMut(TrackKey) -> (f32, f32)) {
+        for (key, bus) in self.tracks.iter_mut() {
+            bus.trim = trim(*key);
+        }
     }
 
     /// Sets each track's realtime trim (left, right) in [`Mixer::track_order`]; tracks past the
@@ -395,7 +409,8 @@ impl Mixer {
             return Err(Error::Invalid("Render buffer smaller than asked".into()));
         }
         if start != self.next {
-            let pre = (self.opts.preroll as i64).min(start.max(0));
+            // The pre-roll rebuilds effect and stretch state; without any there is none to build.
+            let pre = if self.stateless { 0 } else { (self.opts.preroll as i64).min(start.max(0)) };
             self.reset(start - pre);
             let mut scratch = vec![vec![0.0f32; BLOCK]; self.output_layout().channels()];
             let mut at = start - pre;

@@ -29,9 +29,13 @@ cpal = { version = "0.18", optional = true }
 default = ["media", "device"]
 media = ["dep:splice-media", "dep:ffmpeg-next"]
 device = ["dep:cpal"]
+# Test-only hooks (`Engine::hold_pickups`). Off by default, so they never ship; this crate's own
+# tests turn them on through the dev-dependency below.
+test-hooks = []
 
 [dev-dependencies]
 splice-testmedia.workspace = true
+splice-audio = { path = ".", features = ["test-hooks"] }
 
 [[bin]]
 name = "splice-audio"

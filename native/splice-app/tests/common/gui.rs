@@ -56,8 +56,19 @@ pub fn gpu_app(dir: &Path) -> Option<(SpliceApp, egui_wgpu::RenderState)> {
     Some((super::app_with(dir, Some(ctx)), rs))
 }
 
+/// A harness running `app`. Screenshots render on `rs`, or else on the process's one GPU (never
+/// on one of the harness's own: kittest's default renderer makes a Vulkan instance per harness,
+/// which crashes the system loader when tests run in parallel; see [`shared_gpu`]).
 pub fn harness(app: SpliceApp, rs: Option<egui_wgpu::RenderState>, size: [f32; 2]) -> Harness<'static, SpliceApp> {
     let mut b = Harness::builder().with_size(size).with_accessibility_check(false).with_max_steps(400);
+    let rs = rs.or_else(|| {
+        shared_gpu().ok().map(|gpu| {
+            egui_kittest::wgpu::create_render_state(
+                GpuContext::wgpu_setup(&gpu),
+                egui_wgpu::RendererOptions::PREDICTABLE,
+            )
+        })
+    });
     if let Some(rs) = rs {
         b = b.renderer(egui_kittest::wgpu::WgpuTestRenderer::from_render_state(rs));
     }
