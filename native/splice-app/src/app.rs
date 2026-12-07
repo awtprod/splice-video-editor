@@ -751,9 +751,7 @@ impl SpliceApp {
         // Made before anything else: work that cannot be written back is refused, never
         // replaced by an older state.
         if let Err(e) = self.doc.root_project() {
-            // Kept in recovery instead (every open sequence), as the message says.
-            self.start_autosave();
-            return Err(e);
+            return Err(format!("{e} {}", self.recovery_note()));
         }
         if then.is_some() {
             self.doc.editor.edit_block = Some("Saving before continuing…".into());
@@ -767,6 +765,32 @@ impl SpliceApp {
     }
 
     /// Writes an autosave of the current state through the writer, if one is needed.
+    /// What a refusal says about the work it could not write: kept in recovery (written now and
+    /// checked on disk), and what to do; or, if it could not be kept, that too.
+    pub fn recovery_note(&mut self) -> String {
+        match self.doc.keep_in_recovery_now() {
+            Ok(files) => format!(
+                "Your work is kept in recovery ({} file{}, every open sequence as it is). Undo the edit that \
+                 blocks it, or fix it and then step out with Back.",
+                files.len(),
+                if files.len() == 1 { "" } else { "s" }
+            ),
+            Err(e) => format!(
+                "Your work could NOT be kept in recovery ({e}): do not quit. Undo the edit that blocks it, or \
+                 fix it and then step out with Back."
+            ),
+        }
+    }
+
+    /// Open nests that do not write back are kept in recovery whenever their levels are not on
+    /// disk: checked on every state change (each command, edit and frame), not only when the
+    /// failure first happens, so an undo, save and redo back into it is kept too.
+    pub fn keep_unmergeable_work(&mut self) {
+        if self.doc.needs_level_recovery() {
+            self.start_autosave();
+        }
+    }
+
     pub fn start_autosave(&mut self) {
         for job in self.doc.take_autosave() {
             self.writer.send(job);
@@ -829,7 +853,8 @@ impl SpliceApp {
                     log::warn!("{e}");
                     self.doc.autosave_failed(generation);
                 }
-                WriteDone::Autosaved { .. } | WriteDone::Superseded { .. } => {}
+                WriteDone::Autosaved { generation, .. } => self.doc.autosave_answered(generation),
+                WriteDone::Superseded { .. } => {}
             }
         }
     }
@@ -1204,6 +1229,7 @@ impl SpliceApp {
         if self.doc.autosave_due(every) {
             self.start_autosave();
         }
+        self.keep_unmergeable_work();
         if self.prefs.autosave_seconds != 0 && self.doc.dirty() {
             ctx.request_repaint_after(every);
         }

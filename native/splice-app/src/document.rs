@@ -53,6 +53,8 @@ pub struct Document {
     autosaved: Option<ValidProject>,
     /// The levels last autosaved one file each (open nests that did not write back).
     autosaved_levels: Vec<ValidProject>,
+    /// The generation of level writes sent to the writer and not yet answered.
+    levels_pending: Option<u64>,
     last_autosave: Instant,
     /// The last generation handed out (each snapshot for a write gets a new, higher one).
     next_generation: u64,
@@ -129,6 +131,7 @@ impl Document {
             autosave_dir: autosave_dir(),
             autosaved: None,
             autosaved_levels: Vec::new(),
+            levels_pending: None,
             last_autosave: Instant::now(),
             next_generation: 0,
             saved_generation: 0,
@@ -206,12 +209,7 @@ impl Document {
         }
         let root = ValidProject::check(child).map_err(|e| {
             log::warn!("the open nests do not write back: {}", e.message);
-            format!(
-                "The open nested sequences cannot be written back into the project: {}. Your work is kept in \
-                 recovery, every open sequence as it is. Undo the edit that blocks it, or fix it and then \
-                 step out with Back.",
-                e.message
-            )
+            format!("The open nested sequences cannot be written back into the project: {}.", e.message)
         });
         *self.root_cache.borrow_mut() = Some((levels, root.clone()));
         root
@@ -358,6 +356,9 @@ impl Document {
         // or before it must be written again if that state comes back (redo).
         if self.autosaved_generation <= generation {
             self.autosaved = None;
+            // The writer removed the level files too: they must be written again if that state
+            // comes back (redo).
+            self.autosaved_levels.clear();
         }
         self.saved = project;
         self.path = Some(path.to_path_buf());
@@ -375,8 +376,57 @@ impl Document {
                 let same = |s: &Option<ValidProject>| s.as_ref().is_some_and(|a| ValidProject::ptr_eq(a, &root));
                 self.dirty() && !same(&self.autosaved) && !same(&self.saving)
             }
-            // The open nests do not write back: each level is kept, when it changed.
-            Err(_) => !same_levels(&self.autosaved_levels, &self.levels()),
+            // The open nests do not write back: every level is kept, unless exactly these levels
+            // are in their recovery files on disk now (whatever removed or replaced them since).
+            Err(_) => {
+                !(same_levels(&self.autosaved_levels, &self.levels())
+                    && (self.levels_pending.is_some() || self.recovery_files_present()))
+            }
+        }
+    }
+
+    /// The recovery files the current state needs are all on disk.
+    fn recovery_files_present(&self) -> bool {
+        self.recovery_parts().iter().all(|(f, ..)| f.is_file() && f.with_extension("json").is_file())
+    }
+
+    /// The open nests do not write back and their levels are not all kept in recovery files on
+    /// disk: an autosave is needed now (not on the timer).
+    pub fn needs_level_recovery(&self) -> bool {
+        !self.nests.is_empty() && self.root_project().is_err() && self.needs_autosave()
+    }
+
+    /// Keeps the current state in recovery now, synchronously, and returns the files it is in,
+    /// each checked to be on disk (an error if any could not be written).
+    pub fn keep_in_recovery_now(&mut self) -> Result<Vec<PathBuf>, String> {
+        if self.needs_autosave() {
+            let jobs = self.take_autosave();
+            let generation = jobs.first().map_or(0, |j| j.generation);
+            let n = jobs.len();
+            let mut w = crate::writer::Writer::new(None);
+            for job in jobs {
+                w.send(job);
+            }
+            for _ in 0..n {
+                match w.wait(Duration::from_secs(60)) {
+                    Some(crate::writer::WriteDone::Autosaved { result: Ok(()), .. }) => {
+                        self.autosave_answered(generation)
+                    }
+                    Some(crate::writer::WriteDone::Autosaved { result: Err(e), .. }) => {
+                        self.autosave_failed(generation);
+                        return Err(e);
+                    }
+                    _ => {
+                        self.autosave_failed(generation);
+                        return Err("the recovery write did not finish".into());
+                    }
+                }
+            }
+        }
+        let files: Vec<PathBuf> = self.recovery_parts().into_iter().map(|(f, ..)| f).collect();
+        match files.iter().find(|f| !f.is_file()) {
+            Some(missing) => Err(format!("{} was not written", missing.display())),
+            None => Ok(files),
         }
     }
 
@@ -448,6 +498,7 @@ impl Document {
             self.autosaved_levels.clear();
         } else {
             self.autosaved_levels = self.levels();
+            self.levels_pending = Some(generation);
         }
         self.autosaved_generation = generation;
         let mut jobs = Vec::new();
@@ -505,6 +556,14 @@ impl Document {
         if self.autosaved_generation == generation {
             self.autosaved = None;
             self.autosaved_levels.clear();
+        }
+        self.autosave_answered(generation);
+    }
+
+    /// The writer answered an autosave of `generation` (written or not).
+    pub fn autosave_answered(&mut self, generation: u64) {
+        if self.levels_pending == Some(generation) {
+            self.levels_pending = None;
         }
     }
 
@@ -772,7 +831,7 @@ pub fn autosave_dir() -> PathBuf {
 /// Autosaves left behind by sessions that did not close cleanly, newest first.
 pub fn find_recoveries(dir: &Path) -> Vec<RecoveryEntry> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut out: Vec<RecoveryEntry> = rd
+    let out: Vec<RecoveryEntry> = rd
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == EXTENSION))
@@ -787,9 +846,19 @@ pub fn find_recoveries(dir: &Path) -> Vec<RecoveryEntry> {
             let older_than_saved = record.is_some_and(|r| r.session == info.session && r.generation >= info.generation);
             RecoveryEntry { file, info, older_than_saved }
         })
+        .collect::<Vec<_>>();
+    // A main project kept with open nest levels (a set that could not be written back) is
+    // offered with them even when the project file holds the same: they belong together.
+    let sets: std::collections::HashSet<String> =
+        out.iter().filter(|e| e.info.level > 0).map(|e| e.info.session.clone()).collect();
+    let mut out: Vec<RecoveryEntry> = out
+        .into_iter()
         // Nothing is deleted without asking unless it holds exactly what the project file on
         // disk holds (byte for byte): then it offers nothing.
         .filter(|e| {
+            if e.info.level == 0 && sets.contains(&e.info.session) {
+                return true;
+            }
             let same = e.info.project.as_ref().is_some_and(|p| match (std::fs::read(p), std::fs::read(&e.file)) {
                 (Ok(a), Ok(b)) => a == b,
                 _ => false,

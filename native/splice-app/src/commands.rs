@@ -299,9 +299,7 @@ impl SpliceApp {
             self.after_change();
             // Work inside nests that no longer write back into the project is kept at once, every
             // open sequence as its own recovery file (Save and Back refuse it until it is fixed).
-            if !self.doc.nests.is_empty() && self.doc.root_project().is_err() {
-                self.start_autosave();
-            }
+            self.keep_unmergeable_work();
         }
         Ok(changed)
     }
@@ -330,6 +328,14 @@ impl SpliceApp {
 
     /// Runs one command.
     pub fn run(&mut self, cmd: Command) -> Result<(), String> {
+        let r = self.run_command(cmd);
+        // Whatever the command did (an undo or redo, stepping in or out, a recovery), the state
+        // now is checked: unmergeable nest work is kept in recovery.
+        self.keep_unmergeable_work();
+        r
+    }
+
+    fn run_command(&mut self, cmd: Command) -> Result<(), String> {
         let frame = self.doc.project().frame_rate.frame();
         match cmd {
             Command::Action(a) => return self.action(a),

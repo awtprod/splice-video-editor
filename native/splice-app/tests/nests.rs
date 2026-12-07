@@ -484,3 +484,232 @@ fn a_nest_open_keeps_the_main_sequences_media_protected() {
     assert!(e.contains("will not write over it"), "{e}");
     assert!(app.confirmed_destination(&m.h264, Some(&m.h264)).is_err(), "even with consent");
 }
+
+/// The nest collision fixture opened, its main sequence changed, its nest open, and a blocking
+/// edit made in the nest through the editor (one undo step): a sequence valid alone that nests
+/// its own ancestor.
+fn open_and_break(dir: &std::path::Path) -> (SpliceApp, std::path::PathBuf) {
+    let path = dir.join("collision.splice");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/sequence-id-collision.splice"), &path).unwrap();
+    let mut app = common::app(dir);
+    app.run(Command::Open(path.clone())).unwrap();
+    app.run(Command::NewTitle { at: Time::from_secs(20) }).unwrap();
+    app.run(Command::EnterNest(MediaId::from("id-3".to_string()))).unwrap();
+    break_nest(&mut app);
+    (app, path)
+}
+
+/// One edit in the open nest that makes it nest its own ancestor.
+fn break_nest(app: &mut SpliceApp) {
+    let ancestor = app.doc.nests[0].parent.project().media[0].clone();
+    app.edit(|p, ctx, _| {
+        let mut next = p.to_project();
+        next.media.push(ancestor.clone());
+        splice_model::edit::commit(p, next, ctx)
+    })
+    .unwrap();
+    assert!(app.doc.root_project().is_err(), "it does not write back");
+}
+
+/// A fresh application on the same settings folder that looks for recovery files (a restart).
+fn restart(dir: &std::path::Path) -> SpliceApp {
+    SpliceApp::new(
+        splice_app::app::Startup {
+            project: None,
+            config_dir: Some(dir.join("config")),
+            no_recovery: false,
+            audio: Some(splice_app::sound::null_opener(48_000, 2)),
+        },
+        None,
+    )
+}
+
+/// Undo makes the nest write back and Save removes its recovery files; Redo brings the
+/// blocking edit back, and a refused Save says it is kept in recovery: after a kill, a restart
+/// offers both levels, as they were.
+#[test]
+fn undo_save_redo_then_a_kill_still_offers_every_level_on_restart() {
+    let _serial = serial();
+    let dir = common::scratch("nests-redo-kill");
+    let (mut app, path) = open_and_break(&dir);
+    common::settle(&mut app);
+    app.run(Command::Action(splice_app::keymap::Action::Undo)).unwrap();
+    assert!(app.doc.root_project().is_ok(), "writes back once undone");
+    app.run(Command::Save).unwrap();
+    common::settle(&mut app);
+    assert!(
+        splice_app::document::find_recoveries(&app.doc.autosave_dir).iter().all(|e| e.info.level == 0),
+        "the save removed the nest's recovery file"
+    );
+    app.run(Command::Action(splice_app::keymap::Action::Redo)).unwrap();
+    assert!(app.doc.root_project().is_err(), "the blocking edit is back");
+    let e = app.run(Command::Save).unwrap_err();
+    assert!(e.contains("kept in recovery"), "{e}");
+    common::settle(&mut app);
+    let levels: Vec<splice_model::ValidProject> =
+        app.doc.nests.iter().map(|f| f.parent.project().clone()).chain([app.doc.project().clone()]).collect();
+    // Killed: nothing runs on the way out.
+    std::mem::forget(app);
+    let again = restart(&dir);
+    let mut offered: Vec<_> = again.recoveries.iter().map(|e| (e.info.level, e.clone())).collect();
+    offered.sort_by_key(|(l, _)| *l);
+    assert_eq!(offered.iter().map(|(l, _)| *l).collect::<Vec<_>>(), vec![0, 1], "both levels offered: {offered:?}");
+    for (level, entry) in offered {
+        let d = splice_app::document::Document::recover(&entry).unwrap();
+        assert_eq!(*d.project(), levels[level as usize], "level {level} as it was");
+    }
+    assert!(path.is_file());
+}
+
+/// Random sessions of edits, blocking edits, undo, redo, saves, nesting, stepping in and out,
+/// and kills. After every kill (writes settled, nothing run on the way out), a restart offers
+/// every unsaved state: the whole project when it writes back (once the autosave timer has
+/// run), and every open level, each as it was, the moment it does not (no timer).
+#[test]
+fn after_any_kill_every_unsaved_state_is_recoverable() {
+    let _serial = serial();
+    for seed in [0x5eed_u64, 0xbad_cafe, 0x0dd_ba11] {
+        random_session(seed, 200);
+    }
+}
+
+fn random_session(seed: u64, ops: usize) {
+    use splice_app::keymap::Action;
+    let dir = common::scratch(&format!("nests-random-{seed:x}"));
+    let path = dir.join("collision.splice");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/sequence-id-collision.splice"), &path).unwrap();
+    let autosave = dir.join("config").join("autosave");
+    let mut rng = seed;
+    let mut next = move |n: u64| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng % n
+    };
+    let mut app = common::app(&dir);
+    app.run(Command::Open(path.clone())).unwrap();
+    let mut kills = 0;
+    let mut kept_levels = 0;
+    let mut log: Vec<String> = Vec::new();
+    for i in 0..ops {
+        let op = next(10);
+        let what = match op {
+            0 | 1 => {
+                let t = Time::from_secs(next(30) as i64);
+                let _ = app.run(Command::NewTitle { at: t });
+                "edit"
+            }
+            2 if !app.doc.nests.is_empty() && app.doc.root_project().is_ok() => {
+                break_nest(&mut app);
+                "blocking edit"
+            }
+            2 | 3 => {
+                let _ = app.run(Command::Action(Action::Undo));
+                "undo"
+            }
+            4 => {
+                let _ = app.run(Command::Action(Action::Redo));
+                "redo"
+            }
+            5 => {
+                let _ = app.run(Command::Save);
+                common::settle(&mut app);
+                "save"
+            }
+            6 => {
+                // Step into a nest on this level, if there is one.
+                let p = app.doc.project().clone();
+                let nest = p
+                    .clips
+                    .iter()
+                    .filter_map(|c| c.media_id.clone())
+                    .find(|m| p.media.iter().any(|x| &x.id == m && nest::is_nest(x)));
+                match nest {
+                    Some(m) => {
+                        let _ = app.run(Command::EnterNest(m));
+                        "step in"
+                    }
+                    None => {
+                        if let Some(c) = p.clips.first().map(|c| c.id.clone()) {
+                            let _ = app.run(Command::Select(vec![c], SelectMode::Replace));
+                            let _ = app.run(Command::Nest(String::new()));
+                        }
+                        "nest"
+                    }
+                }
+            }
+            7 => {
+                let depth = app.doc.nests.len().saturating_sub(1);
+                let _ = app.run(Command::ExitNest(depth));
+                "step out"
+            }
+            _ => {
+                // Kill. A whole project is kept by the autosave timer (its interval passes);
+                // open nests that do not write back must already be kept, with no timer.
+                let unmergeable = app.doc.root_project().is_err();
+                if !unmergeable {
+                    app.start_autosave();
+                }
+                common::settle(&mut app);
+                let dirty = app.doc.dirty();
+                let levels: Vec<splice_model::ValidProject> = app
+                    .doc
+                    .nests
+                    .iter()
+                    .map(|f| f.parent.project().clone())
+                    .chain([app.doc.project().clone()])
+                    .collect();
+                let root = app.doc.root_project().ok();
+                std::mem::forget(app);
+                kills += 1;
+                let again = restart(&dir);
+                let offered: Vec<(u32, splice_model::ValidProject)> = again
+                    .recoveries
+                    .iter()
+                    .map(|e| (e.info.level, splice_app::document::Document::recover(e).unwrap().project().clone()))
+                    .collect();
+                let on_disk = || splice_app::document::Document::open(&path).ok().map(|d| d.project().clone());
+                let context = || format!("seed {seed:x}, op {i}, after: {}", log.join(", "));
+                if dirty {
+                    match &root {
+                        Some(root) => assert!(
+                            offered.iter().any(|(l, p)| *l == 0 && p == root) || on_disk().as_ref() == Some(root),
+                            "the whole project is recoverable ({})",
+                            context()
+                        ),
+                        None => {
+                            kept_levels += 1;
+                            for (l, level) in levels.iter().enumerate() {
+                                assert!(
+                                    offered.iter().any(|(ol, p)| *ol as usize == l && p == level),
+                                    "level {l} of {} is offered as it was ({})",
+                                    levels.len(),
+                                    context()
+                                );
+                            }
+                        }
+                    }
+                }
+                // The user chooses: here, discard what was offered and open the file again.
+                for e in &again.recoveries {
+                    splice_app::document::remove_recovery(e);
+                }
+                if let Ok(rd) = std::fs::read_dir(&autosave) {
+                    for f in rd.flatten() {
+                        let _ = std::fs::remove_file(f.path());
+                    }
+                }
+                app = again;
+                app.run(Command::Open(path.clone())).unwrap();
+                "kill"
+            }
+        };
+        log.push(what.to_string());
+        if log.len() > 12 {
+            log.remove(0);
+        }
+    }
+    println!("seed {seed:x}: {ops} ops, {kills} kills, {kept_levels} with open nests that did not write back");
+    assert!(kills > 5, "the session was killed often enough: {kills}");
+    assert!(kept_levels > 0, "some kills hit open nests that did not write back: {kept_levels}");
+}

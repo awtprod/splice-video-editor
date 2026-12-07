@@ -106,12 +106,8 @@ impl SpliceApp {
                 // Nothing is lost: back into the nest as it was.
                 let parent = std::mem::replace(&mut self.doc.editor, child);
                 self.doc.nests.push(NestFrame { parent, media, name, entered, selection, sequence });
-                self.start_autosave();
-                return Err(format!(
-                    "This nested sequence cannot be written back into the one around it: {e} Your work is kept \
-                     in recovery, every open sequence as it is. Undo the edit that blocks it, then step out \
-                     with Back."
-                ));
+                let note = self.recovery_note();
+                return Err(format!("This nested sequence cannot be written back into the one around it: {e} {note}"));
             }
         }
         self.selection = selection.into_iter().filter(|id| self.doc.project().clip(id).is_some()).collect();
