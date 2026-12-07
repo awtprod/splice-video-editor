@@ -524,12 +524,13 @@ fn step(a: &[Grey], b: &[Grey], guesses: &[(f64, f64)]) -> ([f64; 3], bool) {
     starts.dedup();
     let reach_extra = if guesses.is_empty() { 0 } else { 4 };
     // And a search from scratch, when it finds a shift clearly better than not moving.
-    // Not moving is a candidate only when nothing is clearly better than it: a picture whose
-    // whole moved is never pulled back to rest by the edges that agree with it standing still.
+    // Not moving is always a candidate, and so is the whole picture's shift when it is clearly
+    // better than not moving.
     let whole = coarse(a, b);
-    let candidate = whole.unwrap_or((0, 0));
-    if !starts.contains(&candidate) {
-        starts.push(candidate);
+    for candidate in [Some((0, 0)), whole].into_iter().flatten() {
+        if !starts.contains(&candidate) {
+            starts.push(candidate);
+        }
     }
     // Every start's answer with its support (sure blocks, then all blocks that agree). Among
     // those nearly as well supported as the best, the one the whole picture matches best: a
@@ -584,15 +585,11 @@ fn attempt(a: &[Grey], b: &[Grey], (x, y): (i32, i32), reach_extra: i32) -> Opti
         }
     }
     let centre = (w as f64 / 2.0, h as f64 / 2.0);
-    let found = consensus(&fields, centre);
-    if std::env::var_os("SPLICE_STAB_DEBUG").is_some() {
-        let sure = fields.iter().filter(|f| f.normal.is_none()).count();
-        eprintln!("DEBUG start ({x},{y}) fields {} sure {sure} -> {found:?}", fields.len());
-    }
-    found
+    consensus(&fields, centre)
 }
 
-/// The whole-pixel shift from scratch: coarse to fine over the pyramid.
+/// The whole-pixel shift from scratch, coarse to fine over the pyramid, when it is clearly better
+/// than not moving.
 fn coarse(a: &[Grey], b: &[Grey]) -> Option<(i32, i32)> {
     let top = a.len() - 1;
     let (tw, th) = (a[top].w as i32, a[top].h as i32);
@@ -602,8 +599,9 @@ fn coarse(a: &[Grey], b: &[Grey]) -> Option<(i32, i32)> {
     let rect = (r, r, tw - r, th - r);
     let found = search_full(&a[top], &b[top], (0, 0), r, rect, 1)?;
     let still = cost(&a[top], &b[top], 0, 0, rect.0, rect.1, rect.2, rect.3, 1)?;
-    // Only a shift clearly better than not moving is a place to start from (whether it is unique
-    // is the blocks' to say: along vertical bars a whole-picture cost is flat in y).
+    // Only a shift clearly better than not moving, and with no twin, is a place to start from: a
+    // repeated pattern (a checkerboard) makes another local minimum a period away that costs
+    // nearly as much; a valley along vertical bars, rising away from its lowest point, does not.
     if found.at == (0, 0) || still - found.cost < (0.15 * still).max(0.002) {
         return None;
     }
@@ -860,7 +858,9 @@ pub fn analyze(path: &Path, source_in: f64, source_out: f64, progress: Progress<
         let levels = pyramid(if width < 480 { g.double() } else { g });
         let side = levels[0].w.min(levels[0].h) as f64;
         let plausible = |v: &[f64; 3], scale: f64| {
-            v[0].hypot(v[1]) <= MAX_STEP * scale * side && v[2].abs() <= MAX_TURN * scale && v.iter().all(|x| x.is_finite())
+            v[0].hypot(v[1]) <= MAX_STEP * scale * side
+                && v[2].abs() <= MAX_TURN * scale
+                && v.iter().all(|x| x.is_finite())
         };
         let (mut s, mut sure) = match &previous {
             Some(p) => step(p, &levels, &[]),

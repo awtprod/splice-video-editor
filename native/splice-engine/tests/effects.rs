@@ -449,13 +449,27 @@ fn still_scenes_analyse_as_still() {
     let base = "s=640x360:r=24:d=1,format=yuv420p";
     let scenes = [
         ("stripe", format!("color=c=black:{base},drawbox=x=360:y=0:w=32:h=360:color=white:t=fill")),
-        ("bars", format!("color=c=gray:{base},drawbox=x=100:y=0:w=40:h=360:color=white:t=fill,drawbox=x=300:y=0:w=12:h=360:color=black:t=fill,drawbox=x=500:y=0:w=70:h=360:color=white:t=fill")),
-        ("bars and grain", format!("color=c=gray:{base},drawbox=x=100:y=0:w=40:h=360:color=white:t=fill,drawbox=x=500:y=0:w=70:h=360:color=black:t=fill,noise=alls=8:allf=t")),
+        (
+            "bars",
+            format!(
+                "color=c=gray:{base},drawbox=x=100:y=0:w=40:h=360:color=white:t=fill,drawbox=x=300:y=0:w=12:h=360:color=black:t=fill,drawbox=x=500:y=0:w=70:h=360:color=white:t=fill"
+            ),
+        ),
+        (
+            "bars and grain",
+            format!(
+                "color=c=gray:{base},drawbox=x=100:y=0:w=40:h=360:color=white:t=fill,drawbox=x=500:y=0:w=70:h=360:color=black:t=fill,noise=alls=8:allf=t"
+            ),
+        ),
         ("box", format!("color=c=black:{base},drawbox=x=360:y=100:w=60:h=60:color=white:t=fill")),
         ("flat", format!("color=c=0x406080:{base}")),
         ("grain", format!("color=c=gray:{base},noise=alls=8:allf=t")),
         ("pattern", format!("testsrc2={base},trim=end_frame=1,loop=loop=24:size=1,setpts=N/24/TB")),
-        ("small stripe", "color=c=black:s=320x192:r=25:d=1,format=yuv420p,drawbox=x=180:y=0:w=16:h=192:color=white:t=fill".to_owned()),
+        (
+            "small stripe",
+            "color=c=black:s=320x192:r=25:d=1,format=yuv420p,drawbox=x=180:y=0:w=16:h=192:color=white:t=fill"
+                .to_owned(),
+        ),
     ];
     let mut wrong = Vec::new();
     for (i, (name, graph)) in scenes.iter().enumerate() {
@@ -463,7 +477,8 @@ fn still_scenes_analyse_as_still() {
         tm::ffmpeg(&["-f", "lavfi", "-i", graph, "-c:v", "ffv1", &s(&path)]);
         let m = splice_engine::stabilize::analyze(&path, 0.0, 0.9, &mut |_, _| true).expect("analyses");
         let (w, h) = (m.width as f64, m.height as f64);
-        let largest = m.steps.iter().chain(&m.tripod).map(|v| v[0].hypot(v[1]) + v[2].abs() * w.hypot(h)).fold(0.0, f64::max);
+        let largest =
+            m.steps.iter().chain(&m.tripod).map(|v| v[0].hypot(v[1]) + v[2].abs() * w.hypot(h)).fold(0.0, f64::max);
         for settings in [
             splice_engine::stabilize::Settings::default(),
             splice_engine::stabilize::Settings { tripod: true, ..Default::default() },
@@ -472,10 +487,12 @@ fn still_scenes_analyse_as_still() {
             let moved = t
                 .iter()
                 .flat_map(|t| {
-                    [(0.5, 0.5), (w / 2.0, h / 2.0), (w - 0.5, h - 0.5), (w - 0.5, 0.5), (0.5, h - 0.5)].map(|(x, y)| {
-                        let (u, v) = t.apply(x, y);
-                        (u - x).hypot(v - y)
-                    })
+                    [(0.5, 0.5), (w / 2.0, h / 2.0), (w - 0.5, h - 0.5), (w - 0.5, 0.5), (0.5, h - 0.5)].map(
+                        |(x, y)| {
+                            let (u, v) = t.apply(x, y);
+                            (u - x).hypot(v - y)
+                        },
+                    )
                 })
                 .fold(0.0, f64::max);
             if largest >= 0.5 || moved >= 0.5 {

@@ -577,6 +577,24 @@ LGPL, so the engine has its own analysis with the reference's settings and contr
   with its motion; a block on a straight edge (a vertical bar) votes only across the edge. The
   motion most blocks agree with within a pixel is the camera's (objects moving on their own lose
   the vote), refitted as translation plus rotation about the centre to the blocks that agree.
+- **Nothing is believed without evidence** (follow-up to PR #52's review: a still stripe was
+  "stabilised" by hundreds of pixels into black). Ties in a search go to the shift nearest its
+  start, so a picture that matches equally well everywhere (flat colour) or all along a stripe has
+  not moved. A block votes only if its match is unique in the directions it can tell: no other
+  place, two pixels or more away (across the edge for an edge block), costs nearly as little, so
+  grain that changes every frame, flat areas and repeated patterns do not vote. A motion needs
+  three agreeing corner-like blocks and an eighth of all blocks. The whole picture's shift is used
+  only when it is clearly better than not moving (15 % lower cost); "not moving" is always a
+  candidate; among candidates nearly as well supported (60 % of the best), the one the whole
+  picture matches best wins (a pattern's alias a period away loses to the rest of the picture).
+  A frame with no confident answer is taken as not moving, and more than a quarter of the
+  picture's smaller side (or 0.1 radian) between neighbouring frames is taken as a failed match.
+  A transform that leaves less than half of a frame showing the source is reported on that frame
+  ("moves this clip's picture mostly out of the frame"), on the monitor and in the export.
+  Tested: a still stripe, bars, bars with grain, a box on black, a flat colour, flat grain and a
+  still test pattern give no motion (every step and tripod position under 0.5 px, every
+  transform within 0.5 px of the identity; `still_scenes_analyse_as_still`); before, they gave
+  up to 3,237 px.
 - A second measurement compares every frame with the first analysed frame (vidstab's tripod pass),
   started from where the steps put it, from the frame before, and from scratch; the best-supported
   start wins. Tripod mode uses it, so errors do not add up along the clip.
@@ -595,8 +613,10 @@ LGPL, so the engine has its own analysis with the reference's settings and contr
   here they follow from drawing the source frame the plain clip shows). Bilinear resampling, the
   engine's one resample, where vidstab uses bicubic.
 - On the reference's test (`test_stabilization_reduces_shake_and_honours_the_trim`, its own
-  measure, pixels per frame at 160 across): shake 9.84 becomes 2.49 smoothed (30 frames) and
-  2.49 tripod; the reference's vidstab gives 9.86, 4.57 and 5.98. On a still pattern shaken at
+  measure, pixels per frame at 160 across): shake 9.84 becomes 4.06 smoothed (30 frames) and
+  4.20 tripod; the reference's vidstab gives 9.86, 4.57 and 5.98. (The first analyser, without
+  the evidence rules above, gave 2.49 and 2.49 on this clip; testsrc2's repeated checkerboard
+  costs the stricter one some frames, which it takes as not moving rather than guessing.) On a still pattern shaken at
   random (`splice-engine/tests/effects.rs`): 20.9 becomes 0.05 and 0.00 on lavapipe, 0.00 and 0.00
   on the UHD 630.
 - Speed: about 100 ms per frame for a 320 × 192 clip (analysed at twice its size) and 207 ms per
