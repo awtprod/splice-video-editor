@@ -592,7 +592,18 @@ fn random_session(seed: u64, ops: usize) {
     let mut kept_levels = 0;
     let mut log: Vec<String> = Vec::new();
     for i in 0..ops {
-        let op = next(10);
+        // Weighted by the state, towards the transitions that matter: out of a blocking edit
+        // (undo, save, kill), and back into one (redo, save).
+        // 0-1 edit, 2 blocking edit, 3 undo, 4 redo, 5 save, 6 step in or nest, 7 step out, 8+ kill.
+        const BLOCKED: [u64; 10] = [3, 3, 3, 5, 5, 8, 8, 0, 7, 4];
+        const REDOABLE: [u64; 10] = [4, 4, 4, 5, 5, 5, 8, 0, 3, 2];
+        let op = if !app.doc.nests.is_empty() && app.doc.root_project().is_err() {
+            BLOCKED[next(10) as usize]
+        } else if app.doc.editor.redo_depth() > 0 && next(2) == 0 {
+            REDOABLE[next(10) as usize]
+        } else {
+            next(10)
+        };
         let what = match op {
             0 | 1 => {
                 let t = Time::from_secs(next(30) as i64);
