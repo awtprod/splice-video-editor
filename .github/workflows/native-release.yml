@@ -264,7 +264,9 @@ jobs:
           Invoke-WebRequest "https://github.com/jrsoftware/issrc/releases/download/is-$($env:INNO_VERSION.Replace('.', '_'))/innosetup-$env:INNO_VERSION.exe" -OutFile $setup
           if ((Get-FileHash $setup -Algorithm SHA256).Hash -ne $env:INNO_SHA256) { throw 'Inno Setup checksum mismatch' }
           $dir = Join-Path $env:RUNNER_TEMP 'inno'
-          $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/CURRENTUSER', "/DIR=$dir" -Wait -PassThru
+          $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/CURRENTUSER', "/DIR=$dir" -PassThru
+          $null = $p.Handle
+          if (!$p.WaitForExit(300000)) { & taskkill.exe /T /F /PID $p.Id; throw 'Inno Setup''s own installer did not finish in 300 s' }
           if ($p.ExitCode) { exit $p.ExitCode }
           "ISCC=$(Join-Path $dir 'ISCC.exe')" >> $env:GITHUB_ENV
       - name: Sign the programs and build the signed installer (the only step with the signing secrets)
@@ -295,6 +297,8 @@ jobs:
           Get-ChildItem (Join-Path $env:RUNNER_TEMP 'installer'), (Join-Path $env:RUNNER_TEMP 'installer-next') | Select-Object Name, Length
       - name: Install, use, upgrade and uninstall (WARP, no sound card)
         shell: pwsh
+        # Each installer run inside is capped at 5 minutes; the whole smoke test at 30.
+        timeout-minutes: 30
         run: |
           $v = '${{ needs.notices.outputs.version }}'
           $n = '${{ needs.notices.outputs.next }}'

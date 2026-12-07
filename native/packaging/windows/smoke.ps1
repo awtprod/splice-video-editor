@@ -32,15 +32,27 @@ function Step($text) { Write-Host ''; Write-Host "== $text" }
 function Fail($text) { throw "smoke: FAILED: $text" }
 function Run-Setup($exe, [string[]] $extra, $log) {
     $argList = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log") + $extra
-    $p = Start-Process $exe -ArgumentList $argList -Wait -PassThru
-    if ($p.ExitCode) { Get-Content $log -Tail 30; Fail "$exe exited with $($p.ExitCode)" }
+    $code = Start-Bounded $exe $argList (Split-Path $exe -Leaf)
+    if ($code) { Get-Content $log -Tail 30; Fail "$exe exited with $code" }
+}
+# Every installer and uninstaller run is capped: a dialog nobody can answer fails the test in
+# minutes instead of holding the job until its timeout. Setup runs a second process (its .tmp),
+# so the whole process tree is killed.
+function Start-Bounded($exe, [string[]] $argList, $what, $seconds = 300) {
+    $p = Start-Process $exe -ArgumentList $argList -PassThru
+    $null = $p.Handle # keeps the exit code readable after the process ends
+    if (!$p.WaitForExit($seconds * 1000)) {
+        & taskkill.exe /T /F /PID $p.Id | Out-Null
+        Fail "$what did not finish in $seconds s and was killed (a dialog waiting for an answer?)"
+    }
+    return $p.ExitCode
 }
 function Uninstall-Key($root) { "${root}:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$AppId" }
 function Run-Uninstaller($root, $app) {
     $key = Get-ItemProperty (Uninstall-Key $root)
     $exe = $key.UninstallString.Trim('"')
-    $p = Start-Process $exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
-    if ($p.ExitCode) { Fail "the uninstaller exited with $($p.ExitCode)" }
+    $code = Start-Bounded $exe @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') 'the uninstaller'
+    if ($code) { Fail "the uninstaller exited with $code" }
     # The uninstaller continues from a copy in %TEMP% and deletes itself last: wait for that,
     # then for the folder, which it removes once empty.
     $deadline = (Get-Date).AddSeconds(120)
@@ -235,14 +247,15 @@ Set-Content (Join-Path $busy 'notes.txt') 'mine'
 Set-Content (Join-Path $busy 'avcodec-62.dll') 'not a DLL, but mine'
 $before = Hashes $busy
 $log = Join-Path $Out 'install-busy-folder.log'
-$p = Start-Process $Setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', (Quote "/DIR=$busy"), "/LOG=$log" -Wait -PassThru
-if ($p.ExitCode -eq 0) { Fail "the installer installed into $busy, which already had files" }
+$busyCode = Start-Bounded $Setup @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', (Quote "/DIR=$busy"), "/LOG=$log") 'the installer (folder with files)'
+if ($busyCode -eq 0) { Fail "the installer installed into $busy, which already had files" }
+if ($busyCode -ne 7) { Fail "the refused install exited with $busyCode, not 7 (PrepareToInstall)" }
 if (Test-Path (Join-Path $busy 'splice-app.exe')) { Fail "files were installed into $busy" }
 if (Compare-Object $before (Hashes $busy)) { Fail "the refused install changed $busy" }
 if (Test-Path (Uninstall-Key 'HKCU')) { Fail 'a refused install registered an uninstaller' }
 Select-String -Path $log -Pattern 'Installed Splice:|Folder check:' | ForEach-Object { Write-Host $_.Line }
 if (!(Select-String -Path $log -Pattern 'is not the installed Splice' -Quiet)) { Fail 'the refusal did not come from the folder check' }
-Write-Host "refused (exit $($p.ExitCode)); $busy unchanged"
+Write-Host "refused (exit $busyCode); $busy unchanged"
 
 Step 'a new folder of the person''s choosing'
 $custom = Join-Path $env:RUNNER_TEMP 'My Apps & Tools\Splice'

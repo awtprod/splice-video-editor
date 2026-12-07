@@ -186,8 +186,15 @@ begin
     Problem := CheckDir(WizardDirValue());
     if Problem <> '' then
     begin
-      MsgBox(Problem, mbError, MB_OK);
-      Result := False;
+      { A silent install (/VERYSILENT, /DIR=) has nobody to answer a message box, and MsgBox is
+        not suppressed by /SUPPRESSMSGBOXES: log, and let PrepareToInstall refuse (exit code 7). }
+      if WizardSilent() then
+        Log('Folder check refused (silent; setup stops in PrepareToInstall with exit code 7): ' + Problem)
+      else
+      begin
+        MsgBox(Problem, mbError, MB_OK);
+        Result := False;
+      end;
     end;
   end;
 end;
