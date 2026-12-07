@@ -182,6 +182,7 @@ The reference's AAF tests run against `splice-aaf` through a writer-under-test s
 | Media linked in place (`/media/linked/...`) | Resolved through the server's link registry | Named by the item's `sourcePath`/`path`; `src` resolved under `--media-root` | No server |
 | Cut notes for picture (camera RAW decode overrides, named Splice effects) | In the report | Not written | Not sound; the shared cut builder is `splice-interchange`'s to port |
 | Eased volume keys inside a trimmed nested clip | Windowed keeping the ease | Windowed linearly | Rare; the clip-gain envelope is linear anyway |
+| Two machines exporting into one network folder at the same time | (no locking) | Publishing is serialised by OS file locks (`flock`, `LockFileEx`), which only span machines where the file system makes them do so; on NFS mounted with `local_lock=flock` (or `local_lock=all`) each machine's locks are its own, so two machines can publish at once and one's rollback can undo the other's files. A file system that refuses the locks is refused | A known limit: export from one machine at a time into a shared folder unless its locks span machines |
 | Reading AAF | None (writer only) | `inspect` and `import` into a `splice-model` project | New |
 
 The AAF plan builds its own copy of the reference's cut (`splice-aaf/src/cut.rs`, the subset the AAF reads). When `splice-interchange` lands its cut builder, the AAF plan should take that one instead.

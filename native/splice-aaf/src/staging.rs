@@ -128,9 +128,16 @@ impl Staging {
         let result = (|| -> Result<(), String> {
             let mut folders = Vec::new();
             for (_, destination) in files {
+                // Resolved against the current folder first: a relative path's ancestors end in an
+                // empty path, which no folder can be made at.
                 let parent = match destination.parent() {
                     Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
                     _ => PathBuf::from("."),
+                };
+                let parent = if parent.is_absolute() {
+                    parent
+                } else {
+                    std::env::current_dir().map_err(|e| io(&parent, e))?.join(parent)
                 };
                 if !parent.exists() {
                     // Outermost first, so a rollback can take back each folder this made.
