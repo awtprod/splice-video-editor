@@ -22,7 +22,7 @@
 //!   again. Smoothed or tripod (locked to the first frame), smoothing, largest shift, zoom and
 //!   automatic zoom.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use egui::{Color32, Pos2, Rect, Sense, Shape, Stroke, Ui, vec2};
@@ -198,6 +198,8 @@ pub struct EffectsPanel {
     panel_right: f32,
     /// The interface (to watch running analyses).
     repaint_ctx: Option<egui::Context>,
+    /// The analyses the clips use, and the project they were found in.
+    used: Option<(ValidProject, std::collections::HashSet<String>)>,
     /// The eyedropper's picture project, and what it was made from.
     sample_cache: Option<(ValidProject, ClipId, ValidProject)>,
 }
@@ -643,7 +645,19 @@ impl SpliceApp {
     /// (it was drawn without it); one no clip uses any more is stopped (`effects-ui.js`
     /// `release`).
     pub fn effects_housekeeping(&mut self) {
+        if self.effects.analyses.is_none() {
+            return;
+        }
+        // The analyses the clips use, worked out again only when the project changed.
+        let project = self.doc.project().clone();
+        if !self.effects.used.as_ref().is_some_and(|(p, _)| ValidProject::ptr_eq(p, &project)) {
+            let used: std::collections::HashSet<String> =
+                project.clips.iter().filter_map(|c| c.effects.as_ref()?.stabilize.as_ref()?.analysis.clone()).collect();
+            self.effects.used = Some((project, used));
+        }
+        let used = self.effects.used.as_ref().map(|(_, u)| u.clone()).unwrap_or_default();
         let Some(a) = self.effects.analyses.as_mut() else { return };
+        a.watch(used.clone());
         if !a.take_ended().is_empty() {
             // The paused monitor's frame was drawn without the analysis (or with one now gone).
             self.program.renderer.redraw();
@@ -653,13 +667,6 @@ impl SpliceApp {
         if running.is_empty() {
             return;
         }
-        let used: std::collections::HashSet<String> = self
-            .doc
-            .project()
-            .clips
-            .iter()
-            .filter_map(|c| c.effects.as_ref()?.stabilize.as_ref()?.analysis.clone())
-            .collect();
         for id in running.into_iter().filter(|id| !used.contains(id)) {
             self.analyses().cancel(&id);
         }
@@ -1136,10 +1143,12 @@ impl SpliceApp {
         let Some(id) = c.effects.as_ref().and_then(|e| e.stabilize.as_ref()).and_then(|s| s.analysis.clone()) else {
             return StabiliseState::None;
         };
-        let Some(path) = self.clip_path(c) else {
+        // The worker finds the file (no disk on this thread: this runs on every redraw).
+        let Some(m) = self.doc.project().media_of(c).cloned() else {
             return StabiliseState::Failed("This clip's media is offline.".into());
         };
-        let ask = Ask::new(&id, &path, clip_source_range(c));
+        let base = self.doc.base_dir().map(Path::to_path_buf);
+        let ask = Ask::new(&id, &m, base.as_deref(), clip_source_range(c));
         self.analyses().state(&ask)
     }
 
@@ -1484,6 +1493,12 @@ impl SpliceApp {
     /// The analyses running now.
     pub fn analyses_running(&self) -> Vec<String> {
         self.effects.analyses.as_ref().map(Analyses::running).unwrap_or_default()
+    }
+
+    /// Tests: hold the worker's status questions until `false` (to queue a start behind one).
+    #[doc(hidden)]
+    pub fn hold_stabilise_status(&mut self, on: bool) {
+        self.analyses().hold_status(on);
     }
 
     /// Where picture UV `(u, v)` of the selected clip is on the program monitor.

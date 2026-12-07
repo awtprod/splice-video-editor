@@ -114,6 +114,18 @@ pub(crate) fn map_err(e: ff::Error) -> Error {
     }
 }
 
+/// Whether media files are read through a handle of this process's own rather than FFmpeg's
+/// file protocol. On Windows FFmpeg opens files without `FILE_SHARE_DELETE`, so while a decoder
+/// held one (a picture on a monitor, its sound playing) nothing could rename it or replace it in
+/// place ("Access is denied"): not another program saving a new version, not a relink tool. A
+/// Rust file shares reading, writing and deleting. Elsewhere a file can be replaced while open
+/// and FFmpeg's own protocol is kept. `SPLICE_MEDIA_OWN_FILE_HANDLE` turns it on anywhere (tests
+/// of this path off Windows).
+fn own_file_handle() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(windows) || std::env::var_os("SPLICE_MEDIA_OWN_FILE_HANDLE").is_some())
+}
+
 /// Opens `path` for demuxing under `options`.
 pub(crate) fn open(path: &Path, options: &InputOptions) -> Result<MediaInput> {
     open_with(path, options, &Interrupter::default())
@@ -158,8 +170,18 @@ pub(crate) fn open_with_options(
     deadline.at_ns.store(at, Ordering::Relaxed);
     let cb = deadline.clone();
     // The open (and the stream-info probe inside it) runs under the first deadline.
-    let input = ff::format::input_with_interrupt_and_dictionary(&PathBuf::from(&url), move || cb.expired(), dict)
-        .map_err(map_err)?;
+    let input = if url.starts_with("file:") && own_file_handle() {
+        // Read through this process's own handle, which lets another program replace or rename
+        // the file while it is open (see `own_file_handle`); FFmpeg is told its name for the
+        // format probe and for files it names.
+        let file = std::fs::File::open(path).map_err(|e| Error::Io(path.to_path_buf(), e.kind()))?;
+        let io = ff::format::context::StreamIo::from_read_seek(file).map_err(map_err)?;
+        ff::format::input_from_stream_with_interrupt(io, Some(text), Some(dict), move || cb.expired())
+            .map_err(map_err)?
+    } else {
+        ff::format::input_with_interrupt_and_dictionary(&PathBuf::from(&url), move || cb.expired(), dict)
+            .map_err(map_err)?
+    };
     Ok(MediaInput { input, deadline, timeout: options.io_timeout })
 }
 

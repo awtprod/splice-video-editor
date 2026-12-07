@@ -1136,3 +1136,143 @@ fn the_overlay_maps_anamorphic_pictures_and_adjustment_windows_as_the_compositor
     assert!(corner.distance(want) <= 2.0, "the window is in the frame, not the adjustment's transform");
     shoot(&mut h, "fx-11-adjustment-window");
 }
+
+/// A second shaking clip (another file, so another analysis).
+fn shaky_b(dir: &std::path::Path) -> std::path::PathBuf {
+    let f = dir.join("shaky-b.mp4");
+    if !f.exists() {
+        splice_testmedia::ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=640x360:r=24000/1001:d=1.2",
+            "-vf",
+            "crop=600:330:20+10*cos(t*6):15+12*sin(t*8),scale=640:360",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-g",
+            "24",
+            f.to_str().unwrap(),
+        ]);
+    }
+    f
+}
+
+/// A clip given an analysis the store does not have (its status is asked, and answered).
+fn with_an_unknown_analysis(app: &mut SpliceApp, clip: &ClipId) {
+    reshape(
+        app,
+        &[(clip, serde_json::json!({"effects": {"stabilize": {"analysis": "0".repeat(32), "source": [0.0, 1.2]}}}))],
+        vec![],
+        vec![],
+        &[],
+    );
+}
+
+#[test]
+fn an_analysis_queued_behind_another_clip_s_status_still_redraws_the_paused_monitor_when_it_ends() {
+    // The worker busy answering clip A's status while B's analysis is asked for: it once saw B
+    // "ended" before B started, reported that end too early, and B's real end was never
+    // reported (B's monitor kept the untreated picture and "being analyzed").
+    let _serial = serial();
+    let dir = common::scratch("fx-stab-race");
+    let (a_file, b_file) = (shaky(&dir), shaky_b(&dir));
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let a = one_clip(&mut app, &a_file);
+    app.run(Command::Import(vec![b_file.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let b_media = common::media_id(&app, &b_file);
+    app.run(Command::OpenSource(b_media)).unwrap();
+    app.run(Command::Place(PlaceMode::Append)).unwrap();
+    let b = app
+        .doc
+        .project()
+        .clips
+        .iter()
+        .filter(|c| c.kind == ClipKind::Video)
+        .map(|c| c.id.clone())
+        .find(|id| *id != a)
+        .unwrap();
+    with_an_unknown_analysis(&mut app, &a);
+    app.run(Command::Select(vec![a.clone()], SelectMode::Replace)).unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 1200.0]);
+    settle(&mut h);
+    // A's status question held in the worker.
+    h.state_mut().hold_stabilise_status(true);
+    open_group(&mut h, "Stabilization");
+    for _ in 0..10 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // B under the paused playhead, its analysis asked for behind A's question.
+    let b_start = h.state().doc.project().clip(&b).unwrap().start;
+    h.state_mut().run(Command::Seek(b_start + rate().frames(12))).unwrap();
+    h.state_mut().run(Command::Select(vec![b.clone()], SelectMode::Replace)).unwrap();
+    h.state_mut().run(Command::Analyse(b.clone())).unwrap();
+    let depth = h.state().doc.editor.undo_depth();
+    for _ in 0..20 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    h.state_mut().hold_stabilise_status(false);
+    let cb = h.state().doc.project().clip(&b).cloned().unwrap();
+    wait_state(&mut h, &b, "B's analysis", 300, |s| matches!(s, StabiliseState::Done(_)));
+    println!("B: {:?}", h.state_mut().stabilise_state(&cb));
+    // The paused monitor draws B stabilised, with nothing changed in the project.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        h.step();
+        let notices: Vec<String> = h.state().program.renderer.notices().iter().map(ToString::to_string).collect();
+        if h.state().program.last == Drawn::Picture && !notices.iter().any(|n| n.to_lowercase().contains("stabili")) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the monitor still shows B before its analysis: {notices:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(h.state().doc.editor.undo_depth(), depth, "the project did not change");
+    assert!(h.state().analyses_running().is_empty());
+    shoot(&mut h, "fx-13-queued-analysis-ended");
+}
+
+#[test]
+fn the_stabilisation_panel_looks_for_no_file_on_the_interface_thread_as_it_redraws() {
+    // Its status once found the clip's file (a stat of the media) on every pointer move.
+    let _serial = serial();
+    let dir = common::scratch("fx-stab-io");
+    let file = shaky(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let clip = one_clip(&mut app, &file);
+    with_an_unknown_analysis(&mut app, &clip);
+    app.run(Command::Select(vec![clip.clone()], SelectMode::Replace)).unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 1200.0]);
+    settle(&mut h);
+    open_group(&mut h, "Stabilization");
+    let c = h.state().doc.project().clip(&clip).cloned().unwrap();
+    let state = answered_state(h.state_mut(), &c, |_| true);
+    println!("state {state:?}");
+    // Asked directly: no lookup at all.
+    let before = splice_app::document::resolved_on_this_thread();
+    for _ in 0..100 {
+        let _ = h.state_mut().stabilise_state(&c);
+    }
+    assert_eq!(splice_app::document::resolved_on_this_thread() - before, 0, "the status looked for the clip's file");
+    // Redrawn with the pointer moving over the open group: no more lookups than with it folded
+    // (the bins list finds its rows' files as it draws; the stabilisation adds none).
+    let redraws = |h: &mut Harness<'_, SpliceApp>| {
+        let at = h.get_all_by_label_contains("Stabilization").next().unwrap().rect().center();
+        let before = splice_app::document::resolved_on_this_thread();
+        for i in 0..40 {
+            h.event(Event::PointerMoved(at + egui::vec2((i % 7) as f32 * 9.0, (i % 5) as f32 * 11.0)));
+            h.step();
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        splice_app::document::resolved_on_this_thread() - before
+    };
+    let open = redraws(&mut h);
+    open_group(&mut h, "Stabilization");
+    let folded = redraws(&mut h);
+    println!("lookups over 40 redraws: open {open}, folded {folded}");
+    assert!(open <= folded, "the open group looked for files: {open} lookups open, {folded} folded");
+}

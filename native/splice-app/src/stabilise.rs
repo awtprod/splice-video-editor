@@ -3,8 +3,11 @@
 //! with the same one, so a finished analysis is seen at once), and a worker that starts and
 //! cancels analyses, watches the running ones, and works out what the panel shows for a clip.
 //!
-//! The interface never reads an analysis from disk or waits for a job: it asks the worker and
-//! reads the answer it left (a folded panel asks nothing). What a clip's analysis is:
+//! The interface never touches the disk for an analysis (not even to find the clip's file) and
+//! never waits for a job: it asks the worker and reads the answer it left (a folded panel asks
+//! nothing). Only the worker says which analyses run: one it started, or one it saw running among
+//! those the project's clips use, and every one of them that ends is reported (the monitor draws
+//! again), whatever the worker was doing meanwhile. What a clip's analysis is:
 //!
 //! - **Done**: the analysis of this file covers the clip's source range (the one it was made
 //!   for, or one containing it: the export accepts it).
@@ -16,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use splice_engine::stabilize::{self, Stabilizer, Status};
@@ -37,18 +40,39 @@ pub enum StabiliseState {
     Ineligible(String),
 }
 
-/// One clip's analysis as asked: the analysis id it holds, the file it reads now, the source
-/// range it shows now (bits of the seconds).
+/// One clip's analysis as asked: the analysis id it holds, its media's file names as the
+/// project has them (the worker finds the file: the original when not `src`, `path`, `src`,
+/// relative ones under the project's folder), the source range it shows now (bits of the
+/// seconds).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Ask {
     pub id: String,
-    pub path: PathBuf,
+    pub names: [Option<String>; 3],
+    pub base: Option<PathBuf>,
     pub range: [u64; 2],
 }
 
 impl Ask {
-    pub fn new(id: &str, path: &Path, (a, b): (f64, f64)) -> Ask {
-        Ask { id: id.to_string(), path: path.to_path_buf(), range: [a.to_bits(), b.to_bits()] }
+    pub fn new(id: &str, m: &splice_model::schema::Media, base: Option<&Path>, (a, b): (f64, f64)) -> Ask {
+        let original = m.original_src.clone().filter(|o| !o.is_empty() && *o != m.src);
+        Ask {
+            id: id.to_string(),
+            names: [original, m.path.clone(), Some(m.src.clone())],
+            base: base.map(Path::to_path_buf),
+            range: [a.to_bits(), b.to_bits()],
+        }
+    }
+
+    /// The clip's file now (the worker's: looks on disk).
+    fn file(&self) -> Option<PathBuf> {
+        let [original, path, src] = &self.names;
+        crate::document::resolve_names(
+            original.as_deref(),
+            path.as_deref(),
+            src.as_deref().unwrap_or(""),
+            self.base.as_deref(),
+        )
+        .map(|f| f.path)
     }
 
     fn range(&self) -> (f64, f64) {
@@ -58,8 +82,14 @@ impl Ask {
 
 enum Job {
     Status(Ask),
-    Start { path: PathBuf, range: (f64, f64), id: String },
+    Start {
+        path: PathBuf,
+        range: (f64, f64),
+        id: String,
+    },
     Cancel(String),
+    /// The analyses the project's clips use now (watched for their end).
+    Watch(HashSet<String>),
     Quit,
 }
 
@@ -68,8 +98,11 @@ struct Shared {
     states: Mutex<HashMap<Ask, StabiliseState>>,
     /// Analyses that could not start (by id).
     failed_starts: Mutex<HashMap<String, String>>,
-    /// Analyses started here and not yet ended.
+    /// Analyses the worker started or saw running and has not seen end (only it writes this).
     running: Mutex<HashSet<String>>,
+    /// Tests: the worker holds each status question until let go.
+    held: Mutex<bool>,
+    let_go: Condvar,
     /// Analyses that ended (finished, failed or cancelled) since the interface last looked.
     ended: Mutex<Vec<String>>,
     repaint: Mutex<Option<egui::Context>>,
@@ -95,21 +128,46 @@ pub struct Analyses {
     worker: Option<std::thread::JoinHandle<()>>,
     /// When each question was last asked (the interface asks again now and then).
     asked: HashMap<Ask, std::time::Instant>,
+    /// The analyses the worker was last told the clips use.
+    watched: HashSet<String>,
 }
 
 impl Analyses {
     /// The analyses kept in `store` (a folder made if missing; abandoned partial files a
     /// crash or a full disk left are removed).
     pub fn new(store: PathBuf) -> Analyses {
-        clean_partials(&store);
-        let stabilizer = Stabilizer::new(stabilize::Store::new(store));
+        let stabilizer = Stabilizer::new(stabilize::Store::new(store.clone()));
         let (tx, rx) = channel();
         let shared = Arc::new(Shared::default());
         let worker = {
             let (st, sh) = (stabilizer.clone(), shared.clone());
-            std::thread::Builder::new().name("splice-stabilize-status".into()).spawn(move || work(&st, &sh, &rx)).ok()
+            std::thread::Builder::new()
+                .name("splice-stabilize-status".into())
+                .spawn(move || {
+                    clean_partials(&store, std::time::SystemTime::now());
+                    work(&st, &sh, &rx)
+                })
+                .ok()
         };
-        Analyses { stabilizer, tx, shared, worker, asked: HashMap::new() }
+        Analyses { stabilizer, tx, shared, worker, asked: HashMap::new(), watched: HashSet::new() }
+    }
+
+    /// Tells the worker which analyses the project's clips use (each that ends is reported).
+    pub fn watch(&mut self, used: HashSet<String>) {
+        if used != self.watched {
+            self.watched = used.clone();
+            let _ = self.tx.send(Job::Watch(used));
+        }
+    }
+
+    /// Tests: hold every status question in the worker until `false` (a start queued behind
+    /// one).
+    #[doc(hidden)]
+    pub fn hold_status(&self, on: bool) {
+        if let Ok(mut h) = self.shared.held.lock() {
+            *h = on;
+        }
+        self.shared.let_go.notify_all();
     }
 
     /// The stabiliser the program monitor's and the export's engines use.
@@ -153,9 +211,6 @@ impl Analyses {
         if let Ok(mut f) = self.shared.failed_starts.lock() {
             f.remove(id);
         }
-        if let Ok(mut r) = self.shared.running.lock() {
-            r.insert(id.to_string());
-        }
         self.forget(id);
         let _ = self.tx.send(Job::Start { path: path.to_path_buf(), range, id: id.to_string() });
     }
@@ -174,7 +229,7 @@ impl Analyses {
         }
     }
 
-    /// The analyses running now.
+    /// The analyses running now (as the worker last saw them).
     pub fn running(&self) -> Vec<String> {
         self.shared.running.lock().map(|r| r.iter().cloned().collect()).unwrap_or_default()
     }
@@ -203,23 +258,79 @@ impl Drop for Analyses {
     }
 }
 
-/// Removes partial analysis files left by an interrupted write (`<id>/*.part`).
-fn clean_partials(store: &Path) {
+/// A partial file whose writer is gone is left alone this long after its last write (the
+/// writer's process id may be another computer's on a shared folder, or reused).
+const DEAD_WRITER_AFTER: Duration = Duration::from_secs(10 * 60);
+/// Where a writer's liveness cannot be checked, a partial file this old is abandoned.
+const ABANDONED_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Removes partial analysis files (`<id>/<file>.<pid>-<thread>.part`) that an interrupted
+/// write left, and only those: another editor on the same store may be writing one now. One is
+/// abandoned when its writer's process is gone (and it was last written a while ago), or, where
+/// a process cannot be checked, when it is a day old. Never one a live process owns.
+pub(crate) fn clean_partials(store: &Path, now: std::time::SystemTime) {
     let Ok(dirs) = std::fs::read_dir(store) else { return };
     for d in dirs.flatten() {
         let Ok(files) = std::fs::read_dir(d.path()) else { continue };
         for f in files.flatten() {
-            if f.path().extension().is_some_and(|e| e == "part") {
-                let _ = std::fs::remove_file(f.path());
+            let path = f.path();
+            if path.extension().is_some_and(|e| e == "part") && abandoned(&path, now) {
+                let _ = std::fs::remove_file(&path);
             }
         }
     }
 }
 
+/// Whether a partial file is provably abandoned (see [`clean_partials`]).
+fn abandoned(path: &Path, now: std::time::SystemTime) -> bool {
+    let Some(age) = std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok())
+    else {
+        return false;
+    };
+    match writer_pid(path).map(process_alive) {
+        Some(Some(true)) => false,
+        Some(Some(false)) => age >= DEAD_WRITER_AFTER,
+        _ => age >= ABANDONED_AFTER,
+    }
+}
+
+/// The writer's process id in a partial file's name (`…json.<pid>-ThreadId(n).part`).
+fn writer_pid(path: &Path) -> Option<u32> {
+    let name = path.file_name()?.to_str()?.strip_suffix(".part")?;
+    let (_, writer) = name.rsplit_once('.')?;
+    writer.split('-').next()?.parse().ok()
+}
+
+/// Whether process `pid` is running here (`None`: cannot tell on this system).
+fn process_alive(pid: u32) -> Option<bool> {
+    if pid == std::process::id() {
+        return Some(true);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Some(Path::new("/proc").join(pid.to_string()).exists())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 fn work(st: &Arc<Stabilizer>, sh: &Shared, rx: &Receiver<Job>) {
+    // The analyses the clips use (watched for a start the worker did not make, such as the
+    // engine's own).
+    let mut watched: HashSet<String> = HashSet::new();
     loop {
         match rx.recv_timeout(Duration::from_millis(200)) {
             Ok(Job::Status(ask)) => {
+                if let Ok(mut h) = sh.held.lock() {
+                    while *h {
+                        h = match sh.let_go.wait(h) {
+                            Ok(h) => h,
+                            Err(_) => return,
+                        };
+                    }
+                }
                 let state = state_of(st, &ask);
                 sh.answered.fetch_add(1, Ordering::Relaxed);
                 let changed =
@@ -229,7 +340,12 @@ fn work(st: &Arc<Stabilizer>, sh: &Shared, rx: &Receiver<Job>) {
                 }
             }
             Ok(Job::Start { path, range, id }) => match st.start(&path, range.0, range.1) {
-                Ok(started) if started == id => {}
+                Ok(started) if started == id => {
+                    // Running from here (seen to end by the check below, however soon).
+                    if let Ok(mut r) = sh.running.lock() {
+                        r.insert(id);
+                    }
+                }
                 Ok(other) => {
                     // The file changed between the interface naming the analysis and the start.
                     st.cancel(&other);
@@ -240,6 +356,7 @@ fn work(st: &Arc<Stabilizer>, sh: &Shared, rx: &Receiver<Job>) {
             Ok(Job::Cancel(id)) => {
                 st.cancel(&id);
             }
+            Ok(Job::Watch(used)) => watched = used,
             Ok(Job::Quit) | Err(RecvTimeoutError::Disconnected) => {
                 let running: Vec<String> = sh.running.lock().map(|r| r.iter().cloned().collect()).unwrap_or_default();
                 for id in running {
@@ -249,20 +366,23 @@ fn work(st: &Arc<Stabilizer>, sh: &Shared, rx: &Receiver<Job>) {
             }
             Err(RecvTimeoutError::Timeout) => {}
         }
-        // The running analyses that ended (a running one costs nothing to ask).
-        let running: Vec<String> = sh.running.lock().map(|r| r.iter().cloned().collect()).unwrap_or_default();
+        // Which analyses run now, and which of those seen running ended (a status is the
+        // stabiliser's memory, no disk).
+        let mut running = sh.running.lock().map(|r| r.clone()).unwrap_or_default();
         let mut ended = Vec::new();
-        for id in running {
-            if !matches!(st.status(&id), Status::Running { .. }) {
+        for id in running.clone().into_iter().chain(watched.iter().cloned()) {
+            let now = matches!(st.status(&id), Status::Running { .. });
+            if running.contains(&id) && !now {
+                running.remove(&id);
                 ended.push(id);
+            } else if now {
+                running.insert(id);
             }
         }
+        if let Ok(mut r) = sh.running.lock() {
+            *r = running;
+        }
         if !ended.is_empty() {
-            if let Ok(mut r) = sh.running.lock() {
-                for id in &ended {
-                    r.remove(id);
-                }
-            }
             if let Ok(mut e) = sh.ended.lock() {
                 e.extend(ended);
             }
@@ -274,9 +394,6 @@ fn work(st: &Arc<Stabilizer>, sh: &Shared, rx: &Receiver<Job>) {
 fn fail_start(sh: &Shared, id: &str, e: String) {
     if let Ok(mut f) = sh.failed_starts.lock() {
         f.insert(id.to_string(), e);
-    }
-    if let Ok(mut r) = sh.running.lock() {
-        r.remove(id);
     }
     if let Ok(mut e) = sh.ended.lock() {
         e.push(id.to_string());
@@ -291,14 +408,17 @@ const RANGE_SLACK: f64 = 0.02;
 /// What a clip's analysis is now (the worker's: reads the store and the file).
 fn state_of(st: &Stabilizer, ask: &Ask) -> StabiliseState {
     let (a, b) = ask.range();
+    let Some(path) = ask.file() else {
+        return StabiliseState::Failed("This clip's media is offline.".into());
+    };
     match st.status(&ask.id) {
         Status::Running { progress } => StabiliseState::Running(progress),
         Status::Done { frames, source, shake, .. } => {
             // The record's file is the file at its path (the store checked); is it the clip's
             // file, and does its range cover the clip's?
-            let now = stabilize::FileIdentity::of(&ask.path).ok().map(|f| stabilize::analysis_id(&f, a, b));
+            let now = stabilize::FileIdentity::of(&path).ok().map(|f| stabilize::analysis_id(&f, a, b));
             let covers = source[0] <= a + RANGE_SLACK && source[1] >= b - RANGE_SLACK;
-            if now.as_deref() == Some(ask.id.as_str()) || (covers && same_file(st, &ask.id, &ask.path)) {
+            if now.as_deref() == Some(ask.id.as_str()) || (covers && same_file(st, &ask.id, &path)) {
                 let mut t = format!("Analyzed {frames} frames");
                 if shake.is_finite() {
                     t.push_str(&format!(" · measured shake {shake:.1} px/frame"));
@@ -335,4 +455,83 @@ fn source_changed() -> String {
 fn same_file(st: &Stabilizer, id: &str, path: &Path) -> bool {
     let Ok(Some(m)) = st.store().load(id) else { return false };
     stabilize::FileIdentity::of(path).is_ok_and(|now| now == m.file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::SystemTime;
+
+    fn store(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("splice-parts-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("0123456789abcdef0123456789abcdef")).unwrap();
+        d
+    }
+
+    fn part(store: &Path, name: &str) -> PathBuf {
+        let p = store.join("0123456789abcdef0123456789abcdef").join(name);
+        std::fs::write(&p, b"{").unwrap();
+        p
+    }
+
+    /// The engine's motion file (`splice_engine::stabilize`'s name for it).
+    const MOTION: &str = "native-motion.json";
+
+    fn written_by(pid: u32) -> String {
+        format!("{MOTION}.{pid}-ThreadId(7).part")
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    #[test]
+    fn startup_cleanup_never_removes_a_part_a_live_writer_owns() {
+        // Another editor on the same store was writing one when this one opened: it once lost
+        // its file (its rename then failed). Here: this process's own part, days old.
+        let s = store("live");
+        let mine = part(&s, &written_by(std::process::id()));
+        let other = s.join("0123456789abcdef0123456789abcdef").join(MOTION);
+        std::fs::write(&other, b"{}").unwrap();
+        clean_partials(&s, SystemTime::now() + 72 * HOUR);
+        assert!(mine.exists(), "a live writer's part was removed");
+        assert!(other.exists(), "a finished file was removed");
+        let _ = std::fs::remove_dir_all(&s);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn startup_cleanup_removes_a_part_once_its_writing_process_is_gone_and_a_while_after() {
+        // Another live process writing (a second editor): kept however old; gone: kept for ten
+        // minutes after its last write, then removed.
+        let s = store("other");
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let theirs = part(&s, &written_by(child.id()));
+        clean_partials(&s, SystemTime::now() + 72 * HOUR);
+        assert!(theirs.exists(), "another live editor's part was removed");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        clean_partials(&s, SystemTime::now() + Duration::from_secs(60));
+        assert!(theirs.exists(), "removed a minute after its last write");
+        clean_partials(&s, SystemTime::now() + HOUR);
+        assert!(!theirs.exists(), "an abandoned part stays");
+        let _ = std::fs::remove_dir_all(&s);
+    }
+
+    #[test]
+    fn startup_cleanup_keeps_a_part_it_cannot_place_until_it_is_a_day_old() {
+        let s = store("unnamed");
+        let odd = part(&s, "something.part");
+        clean_partials(&s, SystemTime::now() + 2 * HOUR);
+        assert!(odd.exists());
+        clean_partials(&s, SystemTime::now() + 25 * HOUR);
+        assert!(!odd.exists());
+        let _ = std::fs::remove_dir_all(&s);
+    }
+
+    #[test]
+    fn a_writer_s_process_id_is_read_from_its_part_s_name() {
+        let p = Path::new("/x").join(written_by(4242));
+        assert_eq!(writer_pid(&p), Some(4242));
+        assert_eq!(writer_pid(Path::new("/x/native-motion.json.part")), None);
+    }
 }
