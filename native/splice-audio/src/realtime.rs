@@ -27,7 +27,7 @@
 //! seek is heard within one block of the feeder's render (about 5 ms) rather than after the
 //! ring drains.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -210,16 +210,6 @@ pub struct Shared {
     /// with that period landed right after the read.
     #[cfg(feature = "test-hooks")]
     flip_period: AtomicU64,
-    /// Test hooks ([`Engine::hold_feeder_at_lane`], [`Engine::hold_callback_after_snapshot`]):
-    /// held while set, and whether each is held now.
-    #[cfg(feature = "test-hooks")]
-    hold_feeder: AtomicBool,
-    #[cfg(feature = "test-hooks")]
-    feeder_held: AtomicBool,
-    #[cfg(feature = "test-hooks")]
-    hold_callback: AtomicBool,
-    #[cfg(feature = "test-hooks")]
-    callback_held: AtomicBool,
     /// Frames the device asked for in its last callback (its period).
     period_frames: AtomicU64,
     /// The transport epoch of the block the clock was last published from (callback): a clock
@@ -299,14 +289,6 @@ impl Shared {
             hold_pickup_us: AtomicU64::new(0),
             #[cfg(feature = "test-hooks")]
             wait_grain_us: AtomicU64::new(0),
-            #[cfg(feature = "test-hooks")]
-            hold_feeder: AtomicBool::new(false),
-            #[cfg(feature = "test-hooks")]
-            feeder_held: AtomicBool::new(false),
-            #[cfg(feature = "test-hooks")]
-            hold_callback: AtomicBool::new(false),
-            #[cfg(feature = "test-hooks")]
-            callback_held: AtomicBool::new(false),
             #[cfg(feature = "test-hooks")]
             flip_period: AtomicU64::new(0),
             period_frames: AtomicU64::new(0),
@@ -471,11 +453,6 @@ impl DeviceSample for i32 {
 /// The device-thread side: owns the ring's consumer and the block being played.
 pub struct Callback {
     rx: rtrb::Consumer<Block>,
-    /// The seek lane: a new position's first blocks, made while the ring is still full of the
-    /// old one (see [`SeekLane`]); taken before the ring.
-    lane: LaneReader,
-    /// The newest transport epoch taken from the seek lane: older ring blocks are dropped.
-    epoch_floor: u64,
     shared: Arc<Shared>,
     map: DeviceMap,
     program_channels: usize,
@@ -559,13 +536,6 @@ impl Callback {
         // The accepted generation, where it starts (a mix swap's seam) and its transport epoch,
         // read once together: one fill sees one swap.
         let (accept, seam, epoch) = shared.accepted();
-        #[cfg(feature = "test-hooks")]
-        while shared.hold_callback.load(Ordering::Acquire) {
-            shared.callback_held.store(true, Ordering::Release);
-            std::thread::sleep(Duration::from_micros(200));
-        }
-        #[cfg(feature = "test-hooks")]
-        shared.callback_held.store(false, Ordering::Release);
         let mut playing = shared.playing.load(Ordering::Acquire);
         if self.was_playing && !playing {
             // Paused: hold the position being heard now.
@@ -611,25 +581,14 @@ impl Callback {
             if !self.have
                 || self.used >= self.current.frames
                 || (self.current.generation < accept && !before_seam(&self.current, self.used))
-                || self.lane.newer_than(self.current.epoch)
             {
                 // The next block to play: entered where the audio handed out got to when it
                 // continues it (same epoch, normal speed), else from its start; stale ones (another
                 // epoch, past a newer mix's seam, or already handed out) are dropped.
                 let mut found = false;
                 while pops < self.max_pops {
-                    // A new position's first blocks (the seek lane) come before the ring.
-                    let lane_block = self.lane.next();
-                    let from_lane = lane_block.is_some();
-                    let Some(b) = lane_block.or_else(|| self.rx.pop().ok()) else { break };
+                    let Ok(b) = self.rx.pop() else { break };
                     pops += 1;
-                    if from_lane {
-                        // A newer position's set taken: older positions are never heard after it.
-                        self.epoch_floor = self.epoch_floor.max(b.epoch);
-                    } else if b.epoch < self.epoch_floor {
-                        shared.stale_dropped.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
                     let continues = b.step == 1.0 && b.epoch == self.heard_epoch && !self.heard_to.is_nan();
                     // Where it meets what was handed out: Some(frames to skip), None if all of it was
                     // handed out already; Err if it starts past that (a gap).
@@ -675,24 +634,6 @@ impl Callback {
                     self.used = used;
                     self.have = true;
                     found = true;
-                    if from_lane {
-                        // The ring's blocks of the old position are dropped now (not when it is
-                        // next read), so the feeder has room to queue what follows the lane's
-                        // blocks before the next callback.
-                        while pops < self.max_pops {
-                            let floor = self.epoch_floor;
-                            let stale = self
-                                .rx
-                                .peek()
-                                .is_ok_and(|q| q.epoch < floor || (q.generation < accept && !before_seam(q, 0)));
-                            if !stale {
-                                break;
-                            }
-                            let _ = self.rx.pop();
-                            pops += 1;
-                            shared.stale_dropped.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
                     shared.plan_heard.store(b.plan, Ordering::Relaxed);
                     if b.plan > self.heard_plan {
                         shared.switches.fetch_add(1, Ordering::Relaxed);
@@ -722,11 +663,8 @@ impl Callback {
                 }
             }
             let b = &self.current;
-            // The clock follows the newest position this fill reaches: a fill that moves on to a
-            // seek's first block is placed from that block (as if it had played from the fill's
-            // first frame), not from what played before it.
-            if first.is_none_or(|f| f.2 != b.epoch) {
-                first = Some((b.position + self.used as f64 * b.step - i as f64 * b.step, b.step, b.epoch));
+            if first.is_none() {
+                first = Some((b.position + self.used as f64 * b.step, b.step, b.epoch));
             }
             let pc = self.program_channels;
             let mut take = (b.frames - self.used).min(frames - i);
@@ -1032,150 +970,6 @@ impl Default for EngineOptions {
     }
 }
 
-/// Blocks of a seek lane set: a new position's (a seek's, a play's) first blocks, made while
-/// the ring is still full of the old position's. The feeder cannot take queued blocks back out,
-/// so a seek from a full ring once found no room for its first block and the next callback played
-/// a period of silence before it. Enough for the longest period the ring is sized for (10,240
-/// frames) and a block.
-pub const SEEK_LANE_BLOCKS: usize = 48;
-
-/// One set of a new position's first blocks.
-struct LaneSet {
-    blocks: Box<[Block]>,
-    count: usize,
-    /// Which new position (the feeder's count of them): a newer copy of the same set holds the
-    /// same blocks and more.
-    id: u64,
-}
-
-/// The seek lane: three sets, triple-buffered. The feeder fills a set of its own and publishes
-/// it whole; the callback takes the newest published set when it next needs a block, and an
-/// older one it has not taken is written over. However many seeks come between two callbacks,
-/// the newest one's blocks are the ones heard, and neither side ever waits.
-struct SeekLane {
-    sets: [std::cell::UnsafeCell<LaneSet>; 3],
-    /// The published set's index, with [`LANE_FRESH`] while the callback has not taken it.
-    middle: AtomicU8,
-}
-
-/// See [`SeekLane::middle`].
-const LANE_FRESH: u8 = 4;
-
-// SAFETY: the three sets are owned one each by the feeder (its back set), the callback (its
-// front set) and the shared middle; ownership moves only by swapping `middle`, with acquire and
-// release ordering, so a set is touched by one side at a time and its writes are seen whole.
-unsafe impl Sync for SeekLane {}
-
-impl SeekLane {
-    fn new() -> Arc<SeekLane> {
-        let set = || {
-            std::cell::UnsafeCell::new(LaneSet {
-                blocks: vec![Block::default(); SEEK_LANE_BLOCKS].into_boxed_slice(),
-                count: 0,
-                id: 0,
-            })
-        };
-        Arc::new(SeekLane { sets: [set(), set(), set()], middle: AtomicU8::new(1) })
-    }
-}
-
-/// The feeder's side of the seek lane: the set so far (its own copy), published after each block
-/// so the callback has every block rendered for the new position.
-struct LaneWriter {
-    lane: Arc<SeekLane>,
-    back: usize,
-    staged: Vec<Block>,
-    id: u64,
-}
-
-impl LaneWriter {
-    fn set(&mut self) -> &mut LaneSet {
-        // SAFETY: the back set is the feeder's alone (see `SeekLane`).
-        unsafe { &mut *self.lane.sets[self.back].get() }
-    }
-
-    /// A new position's set starts (what an older one had is never heard).
-    fn restart(&mut self) {
-        self.staged.clear();
-        self.id += 1;
-    }
-
-    /// Blocks in the set so far.
-    fn count(&self) -> usize {
-        self.staged.len()
-    }
-
-    /// Adds `block` and publishes the set (no allocation: the copy is as large as the set).
-    fn push(&mut self, block: Block) {
-        if self.staged.len() >= SEEK_LANE_BLOCKS {
-            return;
-        }
-        self.staged.push(block);
-        let (id, n) = (self.id, self.staged.len());
-        // SAFETY: the back set is the feeder's alone (see `SeekLane`).
-        let set = unsafe { &mut *self.lane.sets[self.back].get() };
-        set.blocks[..n].copy_from_slice(&self.staged);
-        set.count = n;
-        set.id = id;
-        let old = self.lane.middle.swap(self.back as u8 | LANE_FRESH, Ordering::AcqRel);
-        self.back = usize::from(old & 3);
-        self.set().count = 0;
-    }
-}
-
-/// The callback's side of the seek lane.
-struct LaneReader {
-    lane: Arc<SeekLane>,
-    front: usize,
-    cursor: usize,
-    /// The set being read (its blocks before `cursor` played).
-    id: u64,
-}
-
-impl LaneReader {
-    /// Takes a newer published set: a newer copy of the set being read keeps its place.
-    fn refresh(&mut self) {
-        if self.lane.middle.load(Ordering::Acquire) & LANE_FRESH != 0 {
-            let old = self.lane.middle.swap(self.front as u8, Ordering::AcqRel);
-            self.front = usize::from(old & 3);
-            let id = self.front().id;
-            if id != self.id {
-                self.id = id;
-                self.cursor = 0;
-            }
-        }
-    }
-
-    fn front(&self) -> &LaneSet {
-        // SAFETY: the front set is the callback's alone (see `SeekLane`).
-        unsafe { &*self.lane.sets[self.front].get() }
-    }
-
-    /// The next block of the newest published set.
-    fn next(&mut self) -> Option<Block> {
-        self.refresh();
-        let set = self.front();
-        let b = set.blocks[..set.count].get(self.cursor).copied()?;
-        self.cursor += 1;
-        Some(b)
-    }
-
-    /// Whether a block of a newer transport epoch than `epoch` waits in the lane.
-    fn newer_than(&mut self, epoch: u64) -> bool {
-        self.refresh();
-        let set = self.front();
-        set.blocks[..set.count].get(self.cursor).is_some_and(|b| b.epoch > epoch)
-    }
-}
-
-fn seek_lane() -> (LaneWriter, LaneReader) {
-    let lane = SeekLane::new();
-    (
-        LaneWriter { lane: lane.clone(), back: 0, staged: Vec::with_capacity(SEEK_LANE_BLOCKS), id: 0 },
-        LaneReader { lane, front: 2, cursor: 0, id: 0 },
-    )
-}
-
 /// The least ring the engine sizes ([`ring_for_period`]): 32 blocks, 170 ms at 48 kHz.
 pub const MIN_RING_BLOCKS: usize = 32;
 /// The most blocks a ring sized from the device's period holds (fits periods up to 10,240
@@ -1222,12 +1016,9 @@ impl Engine {
         let ring =
             if options.fit_period { MAX_RING_BLOCKS.max(options.ring_blocks) } else { options.ring_blocks.max(2) };
         let (prod, cons) = rtrb::RingBuffer::<Block>::new(ring);
-        let (lane_prod, lane_cons) = seek_lane();
         let device_channels = device.channels();
         let callback = Callback {
             rx: cons,
-            lane: lane_cons,
-            epoch_floor: 0,
             shared: shared.clone(),
             map: DeviceMap { program: layout, device_channels },
             program_channels: layout.channels(),
@@ -1244,7 +1035,7 @@ impl Engine {
             clock_epoch: u64::MAX,
             heard_epoch: u64::MAX,
             scratch: Some(Box::new([0.0; CONVERT_SAMPLES])),
-            max_pops: ring + SEEK_LANE_BLOCKS + 2,
+            max_pops: ring + 2,
         };
         let ring_ask = (options.ring_blocks.max(2), options.fit_period);
         let (tx, rx) = mpsc::channel();
@@ -1259,7 +1050,7 @@ impl Engine {
             let error = error.clone();
             std::thread::Builder::new()
                 .name("splice-audio-feeder".into())
-                .spawn(move || feed(mixer, provider, (prod, lane_prod), (rx, ring_ask), shared, stats, error))
+                .spawn(move || feed(mixer, provider, prod, (rx, ring_ask), shared, stats, error))
                 .map_err(Error::Io)?
         };
         device.start(callback)?;
@@ -1319,43 +1110,6 @@ impl Engine {
     #[cfg(feature = "test-hooks")]
     #[doc(hidden)]
     pub fn hold_pickups(&self, count: u64, each: Duration) {
-        self.hold_pickups_now(count, each);
-    }
-
-    /// Test hook (feature `test-hooks`, off by default): the feeder stops right after it takes
-    /// the ring's room for a new position's first block while the ring is full, until let go (a
-    /// feeder descheduled between deciding and writing).
-    #[cfg(feature = "test-hooks")]
-    #[doc(hidden)]
-    pub fn hold_feeder_at_lane(&self, on: bool) {
-        self.shared.hold_feeder.store(on, Ordering::Release);
-    }
-
-    /// Test hook (feature `test-hooks`): whether [`Engine::hold_feeder_at_lane`] holds the feeder
-    /// now.
-    #[cfg(feature = "test-hooks")]
-    #[doc(hidden)]
-    pub fn feeder_held(&self) -> bool {
-        self.shared.feeder_held.load(Ordering::Acquire)
-    }
-
-    /// Test hook (feature `test-hooks`): the callback stops right after reading the accepted
-    /// generation and epoch until let go (a callback descheduled there).
-    #[cfg(feature = "test-hooks")]
-    #[doc(hidden)]
-    pub fn hold_callback_after_snapshot(&self, on: bool) {
-        self.shared.hold_callback.store(on, Ordering::Release);
-    }
-
-    /// Test hook (feature `test-hooks`): whether the callback is held now.
-    #[cfg(feature = "test-hooks")]
-    #[doc(hidden)]
-    pub fn callback_held(&self) -> bool {
-        self.shared.callback_held.load(Ordering::Acquire)
-    }
-
-    #[cfg(feature = "test-hooks")]
-    fn hold_pickups_now(&self, count: u64, each: Duration) {
         self.shared.hold_pickup_us.store(each.as_micros() as u64, Ordering::Relaxed);
         self.shared.hold_pickups.store(count, Ordering::Release);
     }
@@ -1728,7 +1482,7 @@ fn trims_to(shared: &Shared, (mixer, plan): (&mut Mixer, u64), seen: &mut u64, r
 fn feed(
     mut mixer: Mixer,
     provider: Arc<dyn SourceProvider>,
-    (mut tx, mut lane): (rtrb::Producer<Block>, LaneWriter),
+    mut tx: rtrb::Producer<Block>,
     (rx, (ring_blocks, fit_period)): (mpsc::Receiver<Command>, (usize, bool)),
     shared: Arc<Shared>,
     stats: Arc<Mutex<Stats>>,
@@ -1743,9 +1497,6 @@ fn feed(
     // its first callback, not silence after the part sized for the old period. Played on, the
     // queue drains back to the period's part (nothing is pushed while it is over).
     let stalled = std::cell::Cell::new(false);
-    // A new position (seek, play) whose first blocks go to the seek lane while the ring has no
-    // room: open from the transport change until its first block goes into the ring.
-    let mut lane_open = false;
     let cap = |pf: usize| {
         if !fit_period || stalled.get() { physical } else { ring_for_period(pf).max(ring_blocks).min(physical) }
     };
@@ -1874,8 +1625,6 @@ fn feed(
                         rate = 1.0;
                         bump(&mut generation, &shared, pos, transport_gen);
                         shared.playing.store(true, Ordering::Release);
-                        lane_open = true;
-                        lane.restart();
                     }
                     Command::Pause => {
                         // A transport change starts a generation of its own (a mix being built
@@ -1896,8 +1645,6 @@ fn feed(
                         bump(&mut generation, &shared, pos, transport_gen);
                         shared.seek_pos.store(pos.to_bits(), Ordering::Release);
                         shared.seek_gen.store(generation, Ordering::Release);
-                        lane_open = true;
-                        lane.restart();
                     }
                     Command::Rate(r) => {
                         // A transport change starts a generation of its own (a mix being built
@@ -2237,29 +1984,7 @@ fn feed(
         // producer cannot take queued blocks back out).
         // (Not for a mix built for a transport that has moved: the room would starve the new
         // position, and that mix is built again for it.)
-        // A new position's first blocks, the ring full of the old one: the seek lane (at normal
-        // speed; up to a period and a block, as much as the next callback can take).
-        // Only this position's blocks count (an older seek's set is never heard). Every decision
-        // of the pass is made from one look at the ring's room: room read twice once let a block
-        // go to a set already closed, and the position moved on past it (a seek lost its first
-        // 256 samples).
-        let room = free(&tx, pf);
-        let lane_full = lane.count() >= (period_blocks(pf) + 1).min(SEEK_LANE_BLOCKS);
-        if lane_open && (room > 0 || lane_full) {
-            // The ring has room (what follows goes there), or the set is whole (each block was
-            // published as it was made).
-            lane_open = false;
-        }
-        let to_lane = lane_open && room == 0 && rate == 1.0 && scrub.is_none() && join.is_none();
-        #[cfg(feature = "test-hooks")]
-        if to_lane {
-            while shared.hold_feeder.load(Ordering::Acquire) {
-                shared.feeder_held.store(true, Ordering::Release);
-                std::thread::sleep(Duration::from_micros(200));
-            }
-            shared.feeder_held.store(false, Ordering::Release);
-        }
-        if !to_lane && (room == 0 || (building && build_transport == transport_gen && room <= reserve(pf))) {
+        if free(&tx, pf) == 0 || (building && build_transport == transport_gen && free(&tx, pf) <= reserve(pf)) {
             std::thread::sleep(Duration::from_micros(500));
             continue;
         }
@@ -2358,14 +2083,7 @@ fn feed(
         let us = t0.elapsed().as_micros() as u64;
         worst = worst.max(us);
         rendered += 1;
-        let pushed = if to_lane {
-            // Published at once: the next callback hears every block made for the new position.
-            lane.push(block);
-            Ok(())
-        } else {
-            tx.push(block).map_err(|_| ())
-        };
-        if pushed.is_err() {
+        if tx.push(block).is_err() {
             // The ring filled meanwhile; the block is dropped and re-rendered next time.
             pos = block.position;
         }
@@ -2535,11 +2253,8 @@ mod tests {
     fn callback(ring: usize, device_channels: usize) -> (Callback, rtrb::Producer<Block>, Arc<Shared>) {
         let shared = Arc::new(Shared::new(48000));
         let (prod, cons) = rtrb::RingBuffer::<Block>::new(ring);
-        let (_, lane) = seek_lane();
         let cb = Callback {
             rx: cons,
-            lane,
-            epoch_floor: 0,
             shared: shared.clone(),
             map: DeviceMap { program: Layout::Stereo, device_channels },
             program_channels: 2,
@@ -2612,46 +2327,6 @@ mod tests {
         });
         let heard_to = done_rx.recv_timeout(Duration::from_secs(5)).expect("the callback returned");
         assert!(heard_to > 1101.0, "the new mix played on: {heard_to}");
-    }
-
-    /// A block of the timeline at `position`, each frame marked with its timeline sample.
-    fn marked(generation: u64, epoch: u64, position: usize) -> Block {
-        let mut b =
-            Block { generation, epoch, position: position as f64, frames: BLOCK_FRAMES, step: 1.0, ..Block::default() };
-        for i in 0..BLOCK_FRAMES {
-            b.data[i * 2] = (position + i) as f32;
-            b.data[i * 2 + 1] = (position + i) as f32;
-        }
-        b
-    }
-
-    #[test]
-    fn once_a_newer_position_s_set_is_taken_the_older_position_is_never_heard() {
-        // The callback read the transport before a seek (its snapshot says the old position is
-        // current) and the seek's first block reaches it from the lane during the fill: the old
-        // position's queued blocks once played on after it (1,024, then 96,000, then 1,280).
-        let (mut cb, mut prod, shared) = callback(8, 2);
-        let (mut lane, reader) = seek_lane();
-        cb.lane = reader;
-        shared.announce(1, 1000.0, 1);
-        shared.playing.store(true, Ordering::Release);
-        for k in 0..6 {
-            let _ = prod.push(marked(1, 1, 1000 + k * BLOCK_FRAMES));
-        }
-        let mut out = vec![0f32; 2 * BLOCK_FRAMES];
-        cb.fill(&mut out, Duration::ZERO);
-        assert_eq!(out[0], 1000.0, "the old position plays");
-        // The seek's first block, published; the transport not announced again (the snapshot the
-        // callback takes is the old one, as if it read it just before the seek).
-        lane.restart();
-        lane.push(marked(2, 2, 96_000));
-        let mut out = vec![0f32; 2 * 3 * BLOCK_FRAMES];
-        cb.fill(&mut out, Duration::ZERO);
-        let heard: Vec<f32> = out.iter().step_by(2).copied().collect();
-        assert_eq!(heard[0], 96_000.0, "the seek's block at once");
-        assert!(heard[..BLOCK_FRAMES].iter().enumerate().all(|(i, x)| *x == (96_000 + i) as f32));
-        let older = heard[BLOCK_FRAMES..].iter().find(|x| **x > 0.0 && **x < 96_000.0);
-        assert_eq!(older, None, "the old position was heard after the seek's");
     }
 
     #[test]

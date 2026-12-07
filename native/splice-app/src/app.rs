@@ -314,6 +314,10 @@ pub struct SpliceApp {
     pub generation: u64,
     /// The user chose "Don't save" before quitting: the autosave goes at exit.
     pub discard_on_exit: bool,
+    /// The save prompt the session's end asked for is showing.
+    pub session_prompt: bool,
+    /// The project the session-end recovery write was made for.
+    session_recovery_for: Option<splice_model::ValidProject>,
     /// The window title last sent.
     title: String,
     /// Holds project writes at chosen points (tests only; see [`SpliceApp::set_write_hook`]).
@@ -441,6 +445,8 @@ impl SpliceApp {
             background: Default::default(),
             generation: 0,
             discard_on_exit: false,
+            session_prompt: false,
+            session_recovery_for: None,
             title: String::new(),
             write_hook: None,
             writer: crate::writer::Writer::new(None),
@@ -1197,17 +1203,45 @@ impl SpliceApp {
         self.frame_stats.phases = phases.out;
     }
 
-    /// The Windows session ending, or an installer closing the editor (`session_end`): the save
-    /// prompt when asked while there is unsaved work, the quit when the session ends. Kept up to
-    /// date with the unsaved state every frame.
+    /// The Windows session ending, or an installer closing the editor (`session_end`): kept up
+    /// to date with the unsaved state and its recovery write every frame; the save prompt when
+    /// asked while there is unsaved work; a quit without asking when the session ends (the work
+    /// already in its recovery file); the reason not to end withdrawn once the work is saved or
+    /// discarded, or the prompt dismissed.
     pub fn session_end(&mut self, ctx: &egui::Context) {
+        use std::sync::atomic::Ordering;
         let end = crate::session_end::SessionEnd::get();
         end.set_repaint(ctx);
-        end.dirty.store(self.doc.dirty(), std::sync::atomic::Ordering::Release);
-        let prompt = end.prompt.swap(false, std::sync::atomic::Ordering::AcqRel);
-        let quit = end.quit.swap(false, std::sync::atomic::Ordering::AcqRel);
-        if (prompt || quit) && !matches!(self.dialog, Some(Dialog::Unsaved(crate::dialogs::Then::Quit))) {
-            self.request_quit();
+        let dirty = self.doc.dirty();
+        end.dirty.store(dirty, Ordering::Release);
+        let project = self.doc.project().clone();
+        if !dirty {
+            if self.session_recovery_for.take().is_some() {
+                end.set_recovery(None);
+            }
+            end.release();
+        } else if !self.session_recovery_for.as_ref().is_some_and(|p| splice_model::ValidProject::ptr_eq(p, &project)) {
+            end.set_recovery(self.doc.recovery_job());
+            self.session_recovery_for = Some(project);
+        }
+        if end.committed.swap(false, Ordering::AcqRel) {
+            // A committed end: no prompt (any open one closes); the unsaved work stays in its
+            // recovery file.
+            self.dialog = None;
+            self.session_prompt = false;
+            self.close_now = true;
+            return;
+        }
+        if end.prompt.swap(false, Ordering::AcqRel) {
+            self.session_prompt = true;
+            if !matches!(self.dialog, Some(Dialog::Unsaved(crate::dialogs::Then::Quit))) {
+                self.request_quit();
+            }
+        }
+        if self.session_prompt && self.dialog.is_none() {
+            // The prompt was dismissed (or saved and quitting): the veto is over.
+            self.session_prompt = false;
+            end.release();
         }
     }
 

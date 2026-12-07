@@ -262,6 +262,18 @@ fn run(jobs: Receiver<Envelope>) {
     }
 }
 
+/// Writes `job` now, on this thread (the Windows session ending: there is no time to queue it).
+/// An autosave job writes its marker too.
+pub fn write_now(job: &WriteJob) -> Result<(), String> {
+    let bytes = save_native(&job.project);
+    write_file(&job.path, bytes.as_bytes(), job.generation, None)?;
+    if let JobKind::Autosave { marker } = &job.kind {
+        let marker_path = job.path.with_extension("json");
+        write_file(&marker_path, serde_json::to_string(marker).unwrap_or_default().as_bytes(), job.generation, None)?;
+    }
+    Ok(())
+}
+
 /// Deletes one of this run's recovery files and its marker unless the marker says it holds a
 /// newer generation. Another run's file (by name or by marker) is never deleted here.
 fn remove_recovery_if_not_newer(file: &Path, saved: u64) {
