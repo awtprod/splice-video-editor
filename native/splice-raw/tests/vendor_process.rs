@@ -89,6 +89,17 @@ fn cancel_ends_a_descendant_that_left_the_process_group(d: &std::path::Path) {
     cancel_ends_tree(d, "escape");
 }
 
+/// A helper the decoder double-forked (a daemon: started in a new session by a middle process
+/// that exits at once, so it is no longer the decoder's descendant) is ended too (Linux: found by
+/// the token every process the decoder starts inherits; Windows: the job object; other Unix
+/// systems: not covered, skipped). It outlived the cancel.
+fn cancel_ends_a_double_forked_helper(d: &std::path::Path) {
+    if !(cfg!(target_os = "linux") || cfg!(windows)) {
+        return;
+    }
+    cancel_ends_tree(d, "daemon");
+}
+
 /// The review's two reproductions, 50 times each (Linux): a cancel while frames stream (the
 /// decoder may die of its closed pipe before the walk) and a cancel while an escaped helper is
 /// starting workers (a fork under way when the stop is sent). After each cancel nothing the
@@ -220,10 +231,11 @@ type Test = (&'static str, fn(&std::path::Path));
 fn main() {
     mock::run_if_mock();
     let d = mock::scratch("splice-raw-vendor-process");
-    let tests: [Test; 9] = [
+    let tests: [Test; 10] = [
         ("contract_frames_and_arguments", contract_frames_and_arguments),
         ("cancel_ends_the_decoder_and_what_it_started", cancel_ends_the_decoder_and_what_it_started),
         ("cancel_ends_a_descendant_that_left_the_process_group", cancel_ends_a_descendant_that_left_the_process_group),
+        ("cancel_ends_a_double_forked_helper", cancel_ends_a_double_forked_helper),
         ("cancel_races_leave_nothing_running", cancel_races_leave_nothing_running),
         ("standard_error_is_a_bounded_tail", standard_error_is_a_bounded_tail),
         ("staging_is_stopped_at_its_budget", staging_is_stopped_at_its_budget),

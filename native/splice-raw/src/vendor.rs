@@ -982,6 +982,21 @@ struct ProcessTree {
     /// The decoder itself, pinned while it is our unreaped child (Linux).
     #[cfg(target_os = "linux")]
     root: Option<linux_tree::Pidfd>,
+    /// The value of [`TREE_TOKEN`] in the decoder's environment, which everything it starts
+    /// inherits (Linux): a helper it double-forked, no longer its descendant, is found by it.
+    #[cfg(target_os = "linux")]
+    token: String,
+}
+
+/// The environment variable marking every process a decoder starts ([`ProcessTree`]).
+const TREE_TOKEN: &str = "SPLICE_RAW_TREE";
+
+/// A token unique to one decoder run of this process.
+fn tree_token() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    format!("{}-{n}-{t:x}", std::process::id())
 }
 
 /// Linux: a decoder's whole tree, followed through `/proc/<pid>/task/*/children`, so a
@@ -1040,6 +1055,45 @@ mod linux_tree {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         // pid (comm) state ppid ...: the name may hold spaces and parentheses.
         stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+    }
+
+    /// Whether process `pid`'s environment holds `name=value` (readable for our own user's
+    /// processes; another user's are not ours to end).
+    fn carries(pid: i32, entry: &[u8]) -> bool {
+        std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|env| env.split(|&b| b == 0).any(|e| e == entry))
+    }
+
+    /// Kills every process whose environment carries `name=value` (each pinned, then checked
+    /// again, so a reused pid is never hit), and waits at most `limit` until each has exited.
+    pub fn sweep(name: &str, value: &str, limit: Duration) {
+        let entry = format!("{name}={value}").into_bytes();
+        let own = std::process::id() as i32;
+        let mut pinned = Vec::new();
+        // A few passes: a process still starting others as the first is ended.
+        for _ in 0..4 {
+            let Ok(procs) = std::fs::read_dir("/proc") else { return };
+            let mut found = 0;
+            for p in procs.flatten() {
+                let Some(pid) = p.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else { continue };
+                if pid == own || !carries(pid, &entry) {
+                    continue;
+                }
+                let Some(fd) = Pidfd::open(pid) else { continue };
+                if !carries(pid, &entry) {
+                    continue;
+                }
+                fd.signal(libc::SIGKILL);
+                pinned.push(fd);
+                found += 1;
+            }
+            if found == 0 {
+                break;
+            }
+        }
+        let until = Instant::now() + limit;
+        for fd in &pinned {
+            fd.exited(until.saturating_duration_since(Instant::now()));
+        }
     }
 
     /// Stops the tree under `root` (each parent before its children are read, so their pids
@@ -1132,7 +1186,8 @@ impl ProcessTree {
     /// suspended (see [`run`]): it is put in a new kill-on-close job object and only then
     /// resumed, so nothing it starts can escape the job; any failure on the way kills it and
     /// fails the decode.
-    fn adopt(child: &mut std::process::Child, label: &str) -> Result<ProcessTree> {
+    fn adopt(child: &mut std::process::Child, label: &str, token: &str) -> Result<ProcessTree> {
+        let _ = token;
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
@@ -1210,6 +1265,8 @@ impl ProcessTree {
                 group: child.id() as i32,
                 #[cfg(target_os = "linux")]
                 root: linux_tree::Pidfd::open(child.id() as i32),
+                #[cfg(target_os = "linux")]
+                token: token.to_string(),
             })
         }
         #[cfg(not(any(unix, windows)))]
@@ -1228,6 +1285,9 @@ impl ProcessTree {
         #[cfg(target_os = "linux")]
         if let Some(root) = &self.root {
             linux_tree::kill(root, self.group, self.group, Duration::from_secs(2));
+            // And what escaped the tree: a helper double-forked away (re-parented to init or a
+            // subreaper), found by the token it inherited.
+            linux_tree::sweep(TREE_TOKEN, &self.token, Duration::from_secs(2));
             return;
         }
         #[cfg(unix)]
@@ -1424,8 +1484,10 @@ fn run(
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
     }
+    let token = tree_token();
+    cmd.env(TREE_TOKEN, &token);
     let mut child = cmd.spawn().map_err(|e| Error::Decoder(format!("Could not start {label}: {e}")))?;
-    let tree = ProcessTree::adopt(&mut child, label)?;
+    let tree = ProcessTree::adopt(&mut child, label, &token)?;
     let stderr = child.stderr.take().map(|e| std::thread::spawn(move || drain_tail(e)));
     let deadline = Instant::now() + timeout;
     let mut frames = Vec::new();
