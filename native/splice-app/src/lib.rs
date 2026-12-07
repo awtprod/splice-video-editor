@@ -34,6 +34,7 @@ pub mod panels;
 pub mod prefs;
 pub mod probe;
 pub mod program;
+pub mod ramp_ui;
 pub mod scopes;
 pub mod sound;
 pub mod source;

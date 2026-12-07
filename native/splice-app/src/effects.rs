@@ -200,6 +200,8 @@ pub struct EffectsPanel {
     panel_right: f32,
     /// The interface (to watch running analyses).
     repaint_ctx: Option<egui::Context>,
+    /// A speed key's value being dragged or typed.
+    pub knot_edit: Option<crate::ramp_ui::KnotEdit>,
     /// The Stabilization group was open last frame.
     stabilise_open: bool,
     /// The analyses the clips use, and the project they were found in.
@@ -768,6 +770,15 @@ impl SpliceApp {
         self.analyses().set_repaint(ui.ctx());
         let Some(clip0) = self.effects_clip() else {
             self.effects.picking = false;
+            // A sound clip: its speed ramp only (as the reference's panel).
+            let sound = self.primary_clip().and_then(|id| self.doc.project().clip(&id).cloned());
+            if let Some(c) = sound.filter(|c| c.kind == ClipKind::Audio) {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    self.effects.panel_right = ui.max_rect().right();
+                    self.speed_ramp_ui(ui, &c);
+                });
+                return;
+            }
             ui.label(egui::RichText::new("Select a picture clip to see its effects.").color(theme::MUTED));
             return;
         };
@@ -799,6 +810,9 @@ impl SpliceApp {
                 }
             });
             ui.separator();
+            if !adjustment {
+                self.speed_ramp_ui(ui, &clip0);
+            }
             self.crop_ui(ui, &clip, &fx);
             self.masks_ui(ui, &clip, &fx, adjustment);
             if !adjustment {
@@ -861,6 +875,17 @@ impl SpliceApp {
                 }
             });
         }
+    }
+
+    /// [`SpliceApp::group`] for the other effect-control groups (the speed ramp's).
+    pub(crate) fn fx_group(
+        ui: &mut Ui,
+        title: &str,
+        badge: Option<String>,
+        open: bool,
+        body: impl FnOnce(&mut Ui),
+    ) -> bool {
+        Self::group(ui, title, badge, open, body)
     }
 
     /// Whether the group's body showed.

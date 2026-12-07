@@ -581,6 +581,22 @@ impl SpliceApp {
                                 .on_hover_text(text);
                         }
                     }
+                    // A ramped clip's speed keys as small yellow ticks along its foot, on every
+                    // clip (`effects-ui.js` `paintKnots`).
+                    if let Some(keys) = c.ramp() {
+                        for k in keys.iter().filter(|k| k.time <= c.duration) {
+                            let x = self.timeline.x_of(c.start + k.time) + o.x;
+                            if x < body.min.x - 3.0 || x > body.max.x + 3.0 || x < lanes_clip.min.x {
+                                continue;
+                            }
+                            let d = pos2(x, body.max.y - 3.5);
+                            lp.add(egui::Shape::convex_polygon(
+                                vec![d + vec2(0.0, -3.0), d + vec2(3.0, 0.0), d + vec2(0.0, 3.0), d + vec2(-3.0, 0.0)],
+                                Color32::from_rgb(0xe8, 0xc5, 0x4a),
+                                Stroke::NONE,
+                            ));
+                        }
+                    }
                     // The keyframe lane: the selected clip's keyframes (every property) as
                     // diamonds along its foot; a click goes to one.
                     if selected && body.height() >= 22.0 && c.keyframes.is_some() {

@@ -852,11 +852,22 @@ impl SpliceApp {
             }
             ui.end_row();
             let l = ui.label("Speed");
-            let r = ui
-                .add(egui::DragValue::new(&mut self.inspector.speed).range(10.0..=1600.0).suffix(" %").speed(1.0))
-                .labelled_by(l.id);
-            if (r.drag_stopped() || r.lost_focus()) && (self.inspector.speed - clip.speed() * 100.0).abs() > 1e-6 {
-                speed_change = Some(self.inspector.speed / 100.0);
+            if clip.ramp().is_some() {
+                // `inspector.js`: a ramp sets the speed.
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("A speed ramp sets this clip's speed: edit it under Effects.")
+                            .color(theme::MUTED),
+                    )
+                    .wrap(),
+                );
+            } else {
+                let r = ui
+                    .add(egui::DragValue::new(&mut self.inspector.speed).range(10.0..=1600.0).suffix(" %").speed(1.0))
+                    .labelled_by(l.id);
+                if (r.drag_stopped() || r.lost_focus()) && (self.inspector.speed - clip.speed() * 100.0).abs() > 1e-6 {
+                    speed_change = Some(self.inspector.speed / 100.0);
+                }
             }
             ui.end_row();
             // Keyframeable properties: an animated one shows its value at the playhead and an

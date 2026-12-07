@@ -147,6 +147,11 @@ pub enum Command {
     RemoveTrack(TrackKind),
     SetLook(ClipId, ClipLook),
     SetSpeed(ClipId, f64),
+    /// A clip's speed ramp keys on it and its link group (`None`: the ramp removed); its length
+    /// follows (rippling the clips after it when ripple mode is on).
+    SetRamp(ClipId, Option<Vec<splice_model::edit::curves::Point>>),
+    /// The sound of a clip's speed ramp (`pitch`, `varispeed`, `mute`), on its link group.
+    SetSpeedAudio(ClipId, String),
     SetEnabled(ClipId, bool),
     MatchFrameOf(ClipId),
     /// Open sequence or timeline `index` of a Premiere or Resolve project (read only).
@@ -468,6 +473,13 @@ impl SpliceApp {
             }
             Command::SetSpeed(id, speed) => {
                 self.edit(|p, c, _| ops::set_clip_speed(p, &id, speed, c))?;
+            }
+            Command::SetRamp(id, keys) => {
+                let ripple = self.prefs.ripple;
+                self.edit(|p, c, _| splice_model::edit::ramp::set_speed_ramp(p, &id, keys, ripple, c))?;
+            }
+            Command::SetSpeedAudio(id, mode) => {
+                self.edit(|p, c, _| splice_model::edit::ramp::set_speed_audio(p, &id, &mode, c))?;
             }
             Command::SetEnabled(id, on) => {
                 let enabled = self.doc.project().clip(&id).is_some_and(|c| c.is_enabled());
