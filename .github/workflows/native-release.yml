@@ -290,21 +290,35 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: A newer version for the upgrade test (unsigned, not shipped)
         shell: pwsh
+        env:
+          PREFIX_COMMIT: cccf39a0f7d8eb2281d0315a854fce5d93fd8484
         run: |
           & $env:ISCC /Q "/DAppVersion=${{ needs.notices.outputs.next }}" "/DStage=$(Join-Path $env:RUNNER_TEMP 'stage')" `
             "/DOutDir=$(Join-Path $env:RUNNER_TEMP 'installer-next')" native\packaging\windows\splice.iss
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          Get-ChildItem (Join-Path $env:RUNNER_TEMP 'installer'), (Join-Path $env:RUNNER_TEMP 'installer-next') | Select-Object Name, Length
+          # The same newer version from the installer script as it was before upgrades waited for a
+          # running Splice to close (the #54 merge): the smoke test reports what it leaves.
+          git fetch --quiet --depth 1 origin $env:PREFIX_COMMIT
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $prefix = Join-Path $env:RUNNER_TEMP 'splice-prefix.iss'
+          git show "FETCH_HEAD:native/packaging/windows/splice.iss" | Set-Content -Encoding utf8 $prefix
+          & $env:ISCC /Q "/DAppVersion=${{ needs.notices.outputs.next }}" "/DStage=$(Join-Path $env:RUNNER_TEMP 'stage')" `
+            "/DOutDir=$(Join-Path $env:RUNNER_TEMP 'installer-prefix')" $prefix
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-ChildItem (Join-Path $env:RUNNER_TEMP 'installer'), (Join-Path $env:RUNNER_TEMP 'installer-next'),
+            (Join-Path $env:RUNNER_TEMP 'installer-prefix') | Select-Object Name, Length
       - name: Install, use, upgrade and uninstall (WARP, no sound card)
         shell: pwsh
-        # Each installer run inside is capped at 5 minutes; the whole smoke test at 30.
-        timeout-minutes: 30
+        # Each installer run inside is capped at 5 minutes; the whole smoke test at 45 (with the
+        # running-Splice upgrade cases and their report on the pre-fix installer).
+        timeout-minutes: 45
         run: |
           $v = '${{ needs.notices.outputs.version }}'
           $n = '${{ needs.notices.outputs.next }}'
           ./native/packaging/windows/smoke.ps1 `
             -Setup (Join-Path $env:RUNNER_TEMP "installer\Splice-$v-windows-x64-setup.exe") `
             -NextSetup (Join-Path $env:RUNNER_TEMP "installer-next\Splice-$n-windows-x64-setup.exe") `
+            -PrefixSetup (Join-Path $env:RUNNER_TEMP "installer-prefix\Splice-$n-windows-x64-setup.exe") `
             -Version $v -NextVersion $n -Out (Join-Path $env:RUNNER_TEMP 'smoke')
       - name: FFmpeg source for the release
         run: |
