@@ -2,6 +2,7 @@
 name = "splice-raw"
 description = "Camera RAW for Splice: CinemaDNG/DNG parsing and unpacking, the develop parameters (white balance, exposure, colour matrices, transfer curves), sequences, and vendor decoders run as separate programs."
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 # No licence field: Splice's licence has not been chosen yet.

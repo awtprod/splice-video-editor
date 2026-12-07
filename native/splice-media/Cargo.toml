@@ -2,6 +2,7 @@
 name = "splice-media"
 description = "Open, probe, seek and decode media through FFmpeg's libraries, linked in-process."
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true

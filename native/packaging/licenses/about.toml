@@ -23,7 +23,7 @@ targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
 ignore-dev-dependencies = true
 # Build scripts and proc macros run at build time; nothing of them is in the binaries.
 ignore-build-dependencies = true
-# Splice's own crates: their licence is the project's (licenses/SPLICE-LICENSE.txt).
+# Splice's own crates: Apache-2.0, in licenses/SPLICE-LICENSE.txt, not in the third-party list.
 private = { ignore = true }
 
 # egui's bundled interface fonts, as in deny.toml's exceptions.

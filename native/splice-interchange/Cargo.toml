@@ -2,6 +2,7 @@
 name = "splice-interchange"
 description = "Timeline interchange for Splice: FCPXML, Final Cut Pro 7 XML, CMX 3600 EDL, OpenTimelineIO and markers, to and from splice-model projects"
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 # No licence field: Splice's licence has not been chosen yet.

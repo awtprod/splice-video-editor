@@ -1,0 +1,12 @@
+Splice
+Copyright 2026 the Splice contributors
+
+The native editor in native/ is licensed under the Apache License, Version
+2.0 (see LICENSE). The reference application (the files outside native/) is
+not relicensed by this: it keeps its existing terms, and vendored components
+keep their own licences.
+
+The native editor is distributed with FFmpeg libraries, which are licensed
+under the GNU Lesser General Public License, version 2.1 or later, not under
+the Apache License. Each package lists every third-party component with its
+licence and says where the FFmpeg source is.

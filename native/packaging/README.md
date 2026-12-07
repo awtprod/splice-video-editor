@@ -2,8 +2,12 @@
 
 How native Splice becomes the Windows installer and the Linux packages. CI does all of it:
 [`.github/workflows/native-release.yml`](../../.github/workflows/native-release.yml) runs on
-version tags (`v0.1.0`, which must match `native/Cargo.toml`), manual runs and pull requests that
-touch this folder. A tag also makes a **draft** GitHub release; publishing it is a person's call.
+version tags (`v0.2.0-alpha.1`, which must match `native/Cargo.toml`), manual runs and pull
+requests that touch this folder. A tag also makes a GitHub release: a pre-release version (one with
+a `-`) is published as a **pre-release** with its notes from `release-notes/`; any other version
+stays a **draft**, published by a person. A release that exists already is never changed. Windows
+version resources take the numeric part (`0.2.0`); the .deb's version is `0.2.0~alpha.1`, so it
+sorts before `0.2.0`.
 
 ## What ships
 
@@ -23,7 +27,7 @@ lib/lib{avcodec,avformat,avutil,swresample,swscale}-splice.so.N    Linux ($ORIGI
 {avcodec,avformat,avutil,swresample,swscale}-N.dll                 Windows, next to the programs
 README.txt
 licenses/
-  README.txt  SPLICE-LICENSE.txt (placeholder)  THIRD-PARTY-RUST.txt
+  README.txt  SPLICE-LICENSE.txt (Apache-2.0)  THIRD-PARTY-RUST.txt
   ffmpeg/  COPYING.LGPLv2.1 LICENSE.md CREDITS BUILD-INFO.txt THIRD-PARTY-NOTICES.md
            REPLACING-FFMPEG.txt notices/ source/
   fonts/   egui's (Ubuntu Font Licence, OFL, Hack, emoji) and the title fonts' (DM Sans, IBM Plex Mono)
@@ -51,7 +55,8 @@ use. Uninstalling (Windows uninstaller, `apt remove`) never touches them or the 
 | `stage.py` | lays out one platform's tree from the release build, the FFmpeg SDK and the notices; runs the FFmpeg licence guard on it |
 | `licenses/about.toml`, `about.hbs` | cargo-about's configuration and plain-text template for `THIRD-PARTY-RUST.txt` |
 | `licenses/check_allowlist.py` | fails when `about.toml` and `deny.toml` accept different licences |
-| `licenses/SPLICE-LICENSE.txt` | the placeholder for Splice's own licence |
+| `licenses/SPLICE-LICENSE.txt` | Splice's own licence, the Apache License 2.0 (the repository's `LICENSE`) |
+| `release-notes/<version>.md` | the notes a release of that version carries (required for a pre-release, which is published at once) |
 | `icons/` | the icon (from `assets/icon.svg`) as PNGs and `.ico`; `make_icons.py` regenerates them |
 | `linux/build-release.sh` | the Linux build inside Debian 12 (pinned rustup, the toolchain in `rust-toolchain.toml`), then staging and packaging |
 | `linux/build-packages.sh` | the .deb and tarball from a staged tree; derives `Depends` from the programs |
@@ -117,13 +122,6 @@ use. Uninstalling (Windows uninstaller, `apt remove`) never touches them or the 
 
 ## Decisions left to the owner
 
-- **Splice's licence, including the LGPL 2.1 §6 permissions.** Distributing the programs with
-  FFmpeg requires allowing recipients to modify Splice for their own use and to reverse engineer
-  it to debug such changes; that can be granted narrowly, apart from the general licence.
-  Replace `licenses/SPLICE-LICENSE.txt` and set `license` in
-  `native/Cargo.toml`'s `[workspace.package]` (then `private = { ignore = true }` in `about.toml`
-  and `[licenses.private]` in `deny.toml` can go). For a licence page in the installer, add
-  `LicenseFile={#Stage}\licenses\SPLICE-LICENSE.txt` to `windows/splice.iss`.
 - **Windows code signing.** Add the repository secrets `WINDOWS_SIGNING_CERT_BASE64` (the PFX,
   base64) and `WINDOWS_SIGNING_CERT_PASSWORD`. The programs, the installer and the uninstaller are
   then signed with a timestamp; without them the step is skipped with a notice. A cloud signing
@@ -131,8 +129,7 @@ use. Uninstalling (Windows uninstaller, `apt remove`) never touches them or the 
   workflow and the `/Ssplicesign=` sign tool.
 - **Release checksums signature** (optional): `SPLICE_RELEASE_GPG_KEY` (armoured private key) and
   `SPLICE_RELEASE_GPG_PASSPHRASE`.
-- **The .deb `Maintainer`** field names the project's issue tracker; set a real address if the
-  package is ever published to a repository.
+- **The .deb `Maintainer`** is `Splice maintainers <3433736+awtprod@users.noreply.github.com>`.
 
 ## Building locally
 

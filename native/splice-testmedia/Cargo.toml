@@ -2,6 +2,7 @@
 name = "splice-testmedia"
 description = "Synthetic test media made with the ffmpeg program at test time."
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 publish = false
 

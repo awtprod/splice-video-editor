@@ -4,7 +4,7 @@ Splice is a local, single-user video editor for Windows, Linux and macOS. It cut
 
 The editor runs in a Chromium window (Electron on Windows, Chrome, Chromium or Edge elsewhere) and talks to a Python server on `127.0.0.1` that uses FFmpeg for decoding and rendering. It opens with **Alpine Passage**, a 32-second sample sequence.
 
-> **Status: pre-release.** The features described here are on the `dev` branch. No published release contains them yet, Splice's own licence has not been decided (see [License](#license)), and several features are verified only by Splice's own tests. Read [Limitations and known issues](#limitations-and-known-issues) before relying on it for paid work.
+> **Status: pre-release.** The features described here are on the `dev` branch. No published release contains them yet, the licence of this reference application has not been decided (see [License](#license); the native editor in `native/` is Apache-2.0), and several features are verified only by Splice's own tests. Read [Limitations and known issues](#limitations-and-known-issues) before relying on it for paid work.
 
 ## Contents
 
@@ -143,7 +143,9 @@ Each page in [docs](#documentation) ends with its own known limits.
 
 ## License
 
-**Splice's licence has not been decided yet.** The repository has no LICENSE file, so no licence to copy, modify or redistribute Splice's own code is granted at the moment, even though the repository is public. This section will change when the maintainers choose a licence.
+**The native editor in [`native/`](native/) is licensed under the [Apache License 2.0](LICENSE)** (see also [`NOTICE`](NOTICE)). Its packages ship FFmpeg's libraries under the GNU LGPL 2.1, listed with every other third-party component in the package's notices.
+
+**The licence of this reference application (the files outside `native/`) has not been decided yet.** The Apache License does not extend to them, so no licence to copy, modify or redistribute them is granted at the moment, even though the repository is public. This section will change when the maintainers choose one.
 
 Third-party components keep their own licences:
 

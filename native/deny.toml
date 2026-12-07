@@ -26,8 +26,8 @@ exceptions = [
     { crate = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
 ]
 
-# Splice's own crates are unpublished and carry no licence field until the project's licence is
-# chosen. Every dependency is still checked against the allow list above.
+# Splice's own crates (Apache-2.0, unpublished) are not checked here; every dependency is checked
+# against the allow list above.
 [licenses.private]
 ignore = true
 

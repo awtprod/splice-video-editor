@@ -3,10 +3,10 @@ resolver = "3"
 members = ["splice-media", "splice-render", "splice-player", "splice-testmedia", "splice-model", "splice-audio", "splice-engine", "splice-cli", "splice-nleprojects", "splice-aaf", "splice-app", "splice-interchange", "splice-raw"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0-alpha.1"
 edition = "2024"
 rust-version = "1.88"
-# No licence field: Splice's licence has not been chosen yet (see the repository README).
+license = "Apache-2.0"
 repository = "https://github.com/awtprod/splice-video-editor"
 publish = false
 

@@ -2,6 +2,7 @@
 name = "splice-nleprojects"
 description = "Premiere Pro and DaVinci Resolve project files for Splice: read, write, bounded against hostile input"
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 # rusqlite 0.43 (bundling SQLite 3.54, RUSTSEC-2026-0459) declares Rust 1.89.
 rust-version = "1.89"

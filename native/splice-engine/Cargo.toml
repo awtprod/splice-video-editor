@@ -2,6 +2,7 @@
 name = "splice-engine"
 description = "Splice's render engine: a splice-model sequence evaluated at a time and drawn through splice-render, for the monitor and the export."
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 # No licence field: Splice's licence has not been chosen yet.

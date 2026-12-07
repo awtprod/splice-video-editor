@@ -37,6 +37,9 @@ apt-get install -y -q --no-install-recommends xvfb xauth mesa-vulkan-drivers sha
 step "install $(basename "$deb")"
 apt-get install -y -q --no-install-recommends "$deb" | tail -3
 version=$(dpkg-query -W -f '${Version}' $name)
+# The programs' version: the package's without the smoke suffix, "~" back to "-" (0.2.0~alpha.1).
+app_version=${version%%+*}
+app_version=${app_version//\~/-}
 echo "installed $name $version"
 for p in splice-app splice splice-audio splice-aaf splice-interchange splice-nleprojects splice-player; do
     [ -x "/usr/bin/$p" ] || fail "/usr/bin/$p missing"
@@ -66,7 +69,7 @@ done
 [ -s /usr/share/doc/$name/copyright ] || fail "copyright missing"
 splice --version
 splice-app --version | tee "$out/version.txt"
-grep -q "^splice-app ${version%%+*} " "$out/version.txt" || fail "splice-app --version does not say $version"
+grep -q "^splice-app $app_version " "$out/version.txt" || fail "splice-app --version does not say $app_version"
 
 step "file type and menu entry"
 desktop-file-validate /usr/share/applications/$id.desktop
@@ -205,8 +208,8 @@ if [ -n "$tarball" ]; then
     dir="$work/portable & test \$HOME \"q\" 100%"
     mkdir -p "$dir"
     tar -xJf "$tarball" -C "$dir"
-    top="$dir/$name-${version%%+*}"
-    [ -x "$top/splice-app" ] || fail "no splice-app in the tarball's $name-${version%%+*} folder"
+    top="$dir/$name-$app_version"
+    [ -x "$top/splice-app" ] || fail "no splice-app in the tarball's $name-$app_version folder"
     xdg=$work/portable-data
     XDG_DATA_HOME="$xdg" "$top/desktop-integration.sh" install
     entry=$xdg/applications/$id.desktop

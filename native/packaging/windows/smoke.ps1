@@ -13,8 +13,8 @@
 # -PrefixSetup (an installer built from the script before that was fixed) the same two cases
 # are run against it first and what they leave is reported, not asserted.
 #
-#   pwsh native/packaging/windows/smoke.ps1 -Setup Splice-0.1.0-windows-x64-setup.exe `
-#       -NextSetup Splice-0.1.1-windows-x64-setup.exe -Version 0.1.0 -NextVersion 0.1.1 -Out DIR `
+#   pwsh native/packaging/windows/smoke.ps1 -Setup Splice-0.2.0-alpha.1-windows-x64-setup.exe `
+#       -NextSetup Splice-0.2.1-windows-x64-setup.exe -Version 0.2.0-alpha.1 -NextVersion 0.2.1 -Out DIR `
 #       [-PrefixSetup Splice-0.1.1-prefix-setup.exe]
 param(
     [Parameter(Mandatory)] [string] $Setup,

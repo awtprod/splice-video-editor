@@ -1,6 +1,6 @@
 ; The Windows installer for native Splice (Inno Setup 6.7). Built by .github/workflows/native-release.yml:
 ;
-;   iscc /DAppVersion=0.1.0 /DStage=C:\path\to\staged\tree /DOutDir=C:\out splice.iss
+;   iscc /DAppVersion=0.2.0-alpha.1 /DStage=C:\path\to\staged\tree /DOutDir=C:\out splice.iss
 ;
 ; Stage is packaging/stage.py's Windows tree: the programs, FFmpeg's LGPL DLLs beside them (a
 ; person can replace them, as the licence requires), splice.ico and licenses\.
@@ -34,6 +34,14 @@
   #define OutDir "."
 #endif
 
+; Windows version resources take numbers only: 0.2.0-alpha.1 is 0.2.0 there (the full version is
+; in AppVersion, the file name and Add/Remove Programs).
+#if Pos("-", AppVersion) > 0
+  #define NumericVersion Copy(AppVersion, 1, Pos("-", AppVersion) - 1)
+#else
+  #define NumericVersion AppVersion
+#endif
+
 #define AppName "Splice"
 ; Never change: Windows identifies the installed product (and its upgrades) by it.
 #define AppGuid "6C1E3F0A-5B2D-4C7E-9A41-2F8D3B6E7C15"
@@ -48,7 +56,7 @@ AppVerName={#AppName} {#AppVersion}
 AppPublisher=Splice project
 AppPublisherURL=https://github.com/awtprod/splice-video-editor
 AppSupportURL=https://github.com/awtprod/splice-video-editor/issues
-VersionInfoVersion={#AppVersion}
+VersionInfoVersion={#NumericVersion}
 VersionInfoProductName={#AppName}
 DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
@@ -71,8 +79,7 @@ ChangesAssociations=yes
 ; A running Splice holds its DLLs open: ask to close it (Restart Manager) before replacing them.
 CloseApplications=yes
 RestartApplications=no
-; No licence page: Splice's own licence is not chosen yet (licenses\SPLICE-LICENSE.txt is a
-; placeholder). Add LicenseFile= here when it is.
+; No licence page: the Apache License needs no acceptance; its text is licenses\SPLICE-LICENSE.txt.
 #ifdef Sign
 SignTool=splicesign
 SignedUninstaller=yes

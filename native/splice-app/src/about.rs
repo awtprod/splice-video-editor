@@ -43,7 +43,7 @@ pub fn build_info() -> BuildInfo {
 }
 
 impl BuildInfo {
-    /// `0.1.0 (commit 1a2b3c4d5e6f, built 2026-12-07, release, linux-x86_64)`.
+    /// `0.2.0-alpha.1 (commit 1a2b3c4d5e6f, built 2026-12-07, release, linux-x86_64)`.
     pub fn line(&self) -> String {
         let mut parts = Vec::new();
         match self.commit {
