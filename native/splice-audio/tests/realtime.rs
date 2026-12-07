@@ -1340,3 +1340,182 @@ fn mix_swaps_survive_the_device_period_changing_at_any_moment() {
         "queued at a swap {worst_queued}: an underflow"
     );
 }
+
+/// Noise from `seed` (a different sound per track: every sample tells which track it is).
+fn noise_seeded(seed: u64) -> Vec<f32> {
+    let mut x = seed;
+    (0..RATE as usize * 30)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            ((x >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+        })
+        .collect()
+}
+
+/// One noise per audio track key (-1, -2, -3), as media "n1", "n2", "n3".
+fn track_noises() -> MemoryProvider {
+    let mut m = MemoryProvider::new();
+    for (k, seed) in [(1, 0x2545_f491_4f6c_dd1du64), (2, 0x9e37_79b9_7f4a_7c15), (3, 0xbf58_476d_1ce4_e5b9)] {
+        m.insert(&format!("n{k}"), RATE, 1, noise_seeded(seed));
+    }
+    m
+}
+
+/// A plan with a clip of its own noise on each of `tracks` (audio keys), all centred.
+fn plan_tracks(tracks: &[i32]) -> Arc<Plan> {
+    let media: Vec<_> = (1..=3)
+        .map(|k| serde_json::json!({"id": format!("n{k}"), "name": format!("n{k}"), "type": "audio", "duration": 30, "src": ""}))
+        .collect();
+    let clips: Vec<_> = tracks
+        .iter()
+        .map(|t| serde_json::json!({"id": format!("c{}", -t), "type": "audio", "mediaId": format!("n{}", -t), "track": t, "start": 0, "duration": 20, "in": 0}))
+        .collect();
+    let mix: serde_json::Map<String, serde_json::Value> =
+        tracks.iter().map(|t| (t.to_string(), serde_json::json!({"route": "center"}))).collect();
+    let project = serde_json::json!({
+        "name": "rt", "width": 32, "height": 18, "fps": 25, "media": media, "clips": clips, "trackMix": mix
+    });
+    let options = splice_model::migrate::ImportOptions { validate: false, rate: None };
+    let project = splice_model::migrate::import_reference(&project, options).unwrap().project;
+    Arc::new(Plan::new(&project, &PlanOptions::default()).unwrap())
+}
+
+/// A plan's first seconds rendered offline (channel 0) from `provider`.
+fn offline_from(plan: Arc<Plan>, provider: MemoryProvider, seconds: usize) -> Vec<f32> {
+    let mut m = splice_audio::mixer::Mixer::new(plan, Arc::new(provider), splice_audio::mixer::MixerOptions::default());
+    let n = RATE as usize * seconds;
+    let mut d = vec![vec![0f32; n]; 2];
+    m.render(0, &mut d, n).unwrap();
+    d.swap_remove(0)
+}
+
+/// Where in `states` (each a gain per track, applied to that track's offline render) every
+/// captured sample is, at the offset the capture's first sound sits at in `states[0]`; panics
+/// on a sample none of them gives (a gain no valid state has). Returns how many samples matched
+/// each state first (identical states count under the first), and the state of the last 2,048
+/// samples (each of them matching it).
+fn trim_states(out: &[f32], tracks: &[(i32, Vec<f32>)], states: &[Vec<f32>]) -> (Vec<usize>, Option<usize>) {
+    let at = |s: &[f32], p: usize| tracks.iter().zip(s).map(|((_, r), g)| r[p] * g).sum::<f32>();
+    let first = out.iter().position(|&x| x != 0.0).expect("sound");
+    let out = &out[first..];
+    let d = (0..RATE as usize * 3)
+        .find(|&p| (0..64).all(|k| (out[k] - at(&states[0], p + k)).abs() < 1e-5))
+        .expect("the capture starts in the first state");
+    let mut seen = vec![0usize; states.len()];
+    let n = out.len().min(RATE as usize * 5 - d);
+    for (i, &x) in out.iter().enumerate().take(n) {
+        match states.iter().position(|s| (x - at(s, d + i)).abs() < 1e-5) {
+            Some(k) => seen[k] += 1,
+            None => panic!("sample {i} (timeline {}) is no valid state: {x} (states {states:?})", d + i),
+        }
+    }
+    let last = (0..states.len()).rev().find(|&k| (n - 2048..n).all(|i| (out[i] - at(&states[k], d + i)).abs() < 1e-5));
+    (seen, last)
+}
+
+#[test]
+fn a_trim_is_published_whole_never_a_new_stamp_with_old_gains() {
+    // A trim is set (0.375), a new plan asked for (A1 at half level), then the trim set again
+    // (0.75), with the trim's publication held up half-way (a control thread descheduled). The
+    // new mix may play before the new trim or with it, never with a gain of neither (half level
+    // x 0.375: the new plan with the old trim, once heard for 21,504 frames).
+    let provider = || {
+        let mut m = MemoryProvider::new();
+        m.insert("t", RATE, 1, noise_seeded(0x2545_f491_4f6c_dd1d));
+        m
+    };
+    let full = offline_from(plan_with_mix(serde_json::json!({"route": "center"})), provider(), 6);
+    let half = offline_from(plan_with_mix(serde_json::json!({"route": "center", "gain": 50})), provider(), 6);
+    let (device, out) = Capture::new(512, 10);
+    let engine = Engine::start(
+        plan_with_mix(serde_json::json!({"route": "center"})),
+        Arc::new(provider()),
+        Box::new(device),
+        EngineOptions::default(),
+    )
+    .unwrap();
+    engine.play();
+    wait(300);
+    engine.set_track_trim(-1, 0.3, 0.3);
+    wait(400);
+    let mark = out.lock().unwrap().len();
+    engine.set_plan(plan_with_mix(serde_json::json!({"route": "center", "gain": 50})));
+    engine.pause_trim_publication(Duration::from_millis(350));
+    engine.set_track_trim(-1, 0.8, 0.8);
+    // The pause, then the queue (170 ms) with the trim's blocks behind it.
+    wait(900);
+    drop(engine);
+    let out = out.lock().unwrap()[mark..].to_vec();
+    let tracks = [(-1, full.clone()), (-2, half.clone())];
+    // (full plan, half plan) gains: the old mix at 0.3 or 0.8; the new one at 1 or 0.8 (all
+    // different overall: 0.3, 0.8, 0.5, 0.4; the torn state, the new plan at the old trim, 0.15).
+    let states = [vec![0.3, 0.0], vec![0.8, 0.0], vec![0.0, 1.0], vec![0.0, 0.8]];
+    let (seen, last) = trim_states(&out, &tracks, &states.map(|s| s.to_vec()));
+    println!("samples per state (old x0.3, old x0.8, new x1, new x0.8): {seen:?}; last {last:?}");
+    assert_eq!(last, Some(3), "the new mix with the new trim is what plays at the end");
+}
+
+#[test]
+fn a_trim_applies_to_its_track_by_key_while_a_mix_with_other_tracks_builds() {
+    // The new plan adds, removes or shifts tracks, and builds slowly; meanwhile a track is
+    // trimmed. The mix playing applies it to that track if it has it (never to the track at the
+    // same position in the new plan's order: muting a new A2 once silenced the playing A1), and
+    // the new mix picks it up if it has the track.
+    let renders: Vec<(i32, Vec<f32>)> =
+        [-1, -2, -3].iter().map(|&t| (t, offline_from(plan_tracks(&[t]), track_noises(), 6))).collect();
+    // (playing tracks, new tracks, the track trimmed, its gain)
+    let cases: [(&[i32], &[i32], i32, f32); 3] =
+        [(&[-1], &[-2, -1], -2, 0.0), (&[-2, -1], &[-1], -1, 0.5), (&[-2, -1], &[-3, -2, -1], -2, 0.5)];
+    for (playing, new, key, gain) in cases {
+        let hold_new = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let held = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let (device, out) = Capture::new(512, 10);
+        let provider = Held { inner: track_noises(), hold_new: hold_new.clone(), held: held.clone() };
+        let engine =
+            Engine::start(plan_tracks(playing), Arc::new(provider), Box::new(device), EngineOptions::default())
+                .unwrap();
+        engine.play();
+        wait(400);
+        let mark = out.lock().unwrap().len();
+        hold_new.store(true, Ordering::Release);
+        *held.0.lock().unwrap() = true;
+        engine.set_plan(plan_tracks(new));
+        wait(20);
+        engine.set_track_trim(key, gain, gain);
+        wait(400);
+        *held.0.lock().unwrap() = false;
+        held.1.notify_all();
+        wait(400);
+        let heard = engine.plan_generations();
+        drop(engine);
+        let out = out.lock().unwrap()[mark..].to_vec();
+        let gains = |tracks: &[i32], trimmed: bool| -> Vec<f32> {
+            renders
+                .iter()
+                .map(|(t, _)| {
+                    if !tracks.contains(t) {
+                        0.0
+                    } else if trimmed && *t == key {
+                        gain
+                    } else {
+                        1.0
+                    }
+                })
+                .collect()
+        };
+        // The new mix's first few blocks, built ahead, may still carry its plan's values.
+        let states = [gains(playing, false), gains(playing, true), gains(new, true), gains(new, false)];
+        let (seen, last) = trim_states(&out, &renders, &states);
+        println!(
+            "playing {playing:?} -> {new:?}, trim {key} to {gain}: samples untrimmed / trimmed / new mix trimmed / its first blocks {seen:?}; last {last:?}; plans {heard:?}"
+        );
+        assert_eq!(heard, (1, 1), "the new mix was heard");
+        if playing.contains(&key) {
+            assert!(seen[1] > 0, "the playing mix trimmed its own track {key}");
+        }
+        let end = last.map(|k| &states[k]);
+        assert_eq!(end, Some(&states[2]), "the new mix plays with the trim on {key} at the end");
+    }
+}

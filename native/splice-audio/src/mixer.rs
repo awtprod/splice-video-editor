@@ -334,6 +334,13 @@ impl Mixer {
         self.tracks.keys().copied().collect()
     }
 
+    /// Sets each track's realtime trim (left, right) by its key. Does not allocate.
+    pub fn set_trims_by(&mut self, mut trim: impl FnMut(TrackKey) -> (f32, f32)) {
+        for (key, bus) in self.tracks.iter_mut() {
+            bus.trim = trim(*key);
+        }
+    }
+
     /// Sets each track's realtime trim (left, right) in [`Mixer::track_order`]; tracks past the
     /// end of `trims` get none. Does not allocate.
     pub fn set_trims(&mut self, trims: &[(f32, f32)]) {

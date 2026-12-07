@@ -131,6 +131,18 @@ impl ClockPoint {
     }
 }
 
+/// A realtime trim on one track: its gains (left, right) and the plans asked for when it was
+/// set (it applies to the mixes of plans asked for up to then).
+#[derive(Clone, Copy, Debug)]
+struct Trim {
+    left: f32,
+    right: f32,
+    plan: u64,
+}
+
+/// Most tracks with a trim at once (a guard on the table's size; a project has far fewer).
+const MAX_TRIMS: usize = 4096;
+
 /// What the device reports through [`Engine::health`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Health {
@@ -229,15 +241,15 @@ pub struct Shared {
     /// Plans handed to the engine, and the plan of the block being heard.
     plan_asked: AtomicU64,
     plan_heard: AtomicU64,
-    /// Realtime trims per track (left, right gain as f32 bits, in the mixer's track order) and a
-    /// counter bumped when they change ([`Engine::set_track_trim`]).
-    trim_l: [AtomicU32; METER_TRACKS],
-    trim_r: [AtomicU32; METER_TRACKS],
+    /// Realtime trims by track key ([`Engine::set_track_trim`]), each with its gains and the
+    /// plans asked for when it was set, changed whole under the lock (the control thread and the
+    /// feeder take it, never the device callback), and a counter bumped after each change.
+    trims: Mutex<std::collections::HashMap<TrackKey, Trim>>,
     trim_gen: AtomicU64,
-    /// The plans asked for ([`Shared::plan_asked`]) when each trim was set: a trim applies to
-    /// mixes of plans asked for up to then (a new plan has the committed values), never to a
-    /// later plan's; set after a request, it applies to that plan's mix too.
-    trim_plan: [AtomicU64; METER_TRACKS],
+    /// Test hook ([`Engine::pause_trim_publication`]): the next trim waits this long (µs) between
+    /// being stamped and being published.
+    #[cfg(feature = "test-hooks")]
+    trim_pause_us: AtomicU64,
     /// Output latency the device reports, nanoseconds.
     latency_ns: AtomicU64,
     /// 0 none, 1 device lost, 2 another stream error.
@@ -298,10 +310,10 @@ impl Shared {
             track_peak: std::array::from_fn(|_| AtomicU32::new(0)),
             plan_asked: AtomicU64::new(0),
             plan_heard: AtomicU64::new(0),
-            trim_l: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
-            trim_r: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
+            trims: Mutex::new(std::collections::HashMap::new()),
             trim_gen: AtomicU64::new(0),
-            trim_plan: std::array::from_fn(|_| AtomicU64::new(0)),
+            #[cfg(feature = "test-hooks")]
+            trim_pause_us: AtomicU64::new(0),
             latency_ns: AtomicU64::new(0),
             device_error: AtomicU32::new(0),
             last_read: Mutex::new(None),
@@ -1160,19 +1172,37 @@ impl Engine {
     /// A realtime trim on track `key`'s sum (linear gain left and right, before its effects),
     /// applied to the next blocks rendered without changing the plan: what a fader or pan being
     /// dragged sets. The next [`Engine::set_plan`] (the change made an edit) clears every trim; a
-    /// trim set after it applies to the new mix too. A mix-only change: the transport epoch and
-    /// the clock are untouched. Tracks the mixer does not have, or past [`METER_TRACKS`], are
-    /// ignored.
+    /// trim set after it applies to the new mix too. By track key: each mix applies it to that
+    /// track if it has it (a mix without the track ignores it; the plan that has it picks it up).
+    /// A mix-only change: the transport epoch and the clock are untouched.
     pub fn set_track_trim(&self, key: TrackKey, left: f32, right: f32) {
-        let order = self.track_order.lock().map(|o| o.clone()).unwrap_or_default();
-        let Some(i) = order.iter().position(|k| *k == key).filter(|i| *i < METER_TRACKS) else { return };
         let clean = |v: f32| if v.is_finite() { v.clamp(0.0, 8.0) } else { 1.0 };
         // Stamped with the plans asked for so far: `set_plan` counts its request before sending
         // it, so a trim set after it applies to its mix, whenever the feeder takes the plan.
-        self.shared.trim_plan[i].store(self.shared.plan_asked.load(Ordering::Acquire), Ordering::Relaxed);
-        self.shared.trim_l[i].store(clean(left).to_bits(), Ordering::Relaxed);
-        self.shared.trim_r[i].store(clean(right).to_bits(), Ordering::Relaxed);
+        let plan = self.shared.plan_asked.load(Ordering::Acquire);
+        #[cfg(feature = "test-hooks")]
+        {
+            let pause = self.shared.trim_pause_us.swap(0, Ordering::Relaxed);
+            if pause > 0 {
+                std::thread::sleep(Duration::from_micros(pause));
+            }
+        }
+        // The stamp and both gains change together: the feeder reads them under the same lock.
+        let Ok(mut trims) = self.shared.trims.lock() else { return };
+        if trims.len() >= MAX_TRIMS && !trims.contains_key(&key) {
+            return;
+        }
+        trims.insert(key, Trim { left: clean(left), right: clean(right), plan });
         self.shared.trim_gen.fetch_add(1, Ordering::Release);
+    }
+
+    /// Test hook (feature `test-hooks`, off by default): the next [`Engine::set_track_trim`]
+    /// waits `pause` between being stamped and being published, as if its thread were descheduled
+    /// there.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn pause_trim_publication(&self, pause: Duration) {
+        self.shared.trim_pause_us.store(pause.as_micros() as u64, Ordering::Relaxed);
     }
 
     /// Each track's peak (linear) in what was heard since the last call, by track key; at most
@@ -1425,26 +1455,16 @@ fn feeder_period(shared: &Shared) -> usize {
 }
 
 /// The realtime trims as set now, given to `mixer`, the mix of plan `plan` (also a mixer just
-/// swapped in): those set since that plan was asked for; older ones belong to the mixes before
-/// its committed values (the next plan clears every trim), so it plays at unity there.
-fn apply_trims(
-    shared: &Shared,
-    (mixer, plan): (&mut Mixer, u64),
-    trims: &mut [(f32, f32); METER_TRACKS],
-    seen: &mut u64,
-) {
+/// swapped in), by track key: those set since that plan was asked for, on its own tracks; older
+/// ones belong to the mixes before its committed values (the next plan clears every trim), so it
+/// plays at unity there. Read whole under the lock (never in the device callback).
+fn apply_trims(shared: &Shared, (mixer, plan): (&mut Mixer, u64), seen: &mut u64) {
+    let Ok(trims) = shared.trims.lock() else { return };
     *seen = shared.trim_gen.load(Ordering::Acquire);
-    for (i, t) in trims.iter_mut().enumerate() {
-        *t = if shared.trim_plan[i].load(Ordering::Relaxed) >= plan {
-            (
-                f32::from_bits(shared.trim_l[i].load(Ordering::Relaxed)),
-                f32::from_bits(shared.trim_r[i].load(Ordering::Relaxed)),
-            )
-        } else {
-            (1.0, 1.0)
-        };
-    }
-    mixer.set_trims(trims);
+    mixer.set_trims_by(|key| match trims.get(&key) {
+        Some(t) if t.plan >= plan => (t.left, t.right),
+        _ => (1.0, 1.0),
+    });
 }
 
 fn feed(
@@ -1487,7 +1507,6 @@ fn feed(
     // A command taken while coalescing plans, handled next; the trims last applied (see
     // `Engine::set_track_trim`).
     let mut trims_seen = u64::MAX;
-    let mut trims = [(1f32, 1f32); METER_TRACKS];
     let mut deferred: Option<Command> = None;
     let mut playing = false;
     let mut rate = 1.0f64;
@@ -1686,7 +1705,7 @@ fn feed(
                             // Paused: nothing is playing, so the new mix simply replaces the old.
                             mixer = Mixer::new(p, provider.clone(), opts);
                             mixer_plan = plan_gen;
-                            apply_trims(&shared, (&mut mixer, mixer_plan), &mut trims, &mut trims_seen);
+                            apply_trims(&shared, (&mut mixer, mixer_plan), &mut trims_seen);
                             chunk_start = i64::MIN;
                             bump(&mut generation, &shared, pos, transport_gen);
                         }
@@ -1715,7 +1734,7 @@ fn feed(
             building = false;
             mixer = j.mixer;
             mixer_plan = j.number;
-            apply_trims(&shared, (&mut mixer, mixer_plan), &mut trims, &mut trims_seen);
+            apply_trims(&shared, (&mut mixer, mixer_plan), &mut trims_seen);
             chunk_start = i64::MIN;
         }
         // The test hook: a built mix waits (the old mix plays on) as if this thread were held up.
@@ -1836,7 +1855,7 @@ fn feed(
                     building = false;
                     mixer = b.mixer;
                     mixer_plan = b.number;
-                    apply_trims(&shared, (&mut mixer, mixer_plan), &mut trims, &mut trims_seen);
+                    apply_trims(&shared, (&mut mixer, mixer_plan), &mut trims_seen);
                     chunk_start = i64::MIN;
                     if late || tail_join {
                         if late {
@@ -1926,7 +1945,7 @@ fn feed(
             building = false;
             mixer = j.mixer;
             mixer_plan = j.number;
-            apply_trims(&shared, (&mut mixer, mixer_plan), &mut trims, &mut trims_seen);
+            apply_trims(&shared, (&mut mixer, mixer_plan), &mut trims_seen);
             chunk_start = i64::MIN;
             stage(
                 &mut prepared,
@@ -1950,7 +1969,7 @@ fn feed(
         }
         // Realtime trims (a fader or pan being dragged), read when they change.
         if shared.trim_gen.load(Ordering::Acquire) != trims_seen {
-            apply_trims(&shared, (&mut mixer, mixer_plan), &mut trims, &mut trims_seen);
+            apply_trims(&shared, (&mut mixer, mixer_plan), &mut trims_seen);
         }
         let t0 = Instant::now();
         // Up to a joining mix's start (a short block at the seam).
