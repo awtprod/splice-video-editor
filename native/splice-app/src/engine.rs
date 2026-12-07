@@ -108,11 +108,20 @@ impl Shared {
 
 /// The program renderer on `splice-engine`, drawing on its own thread (see the module
 /// documentation).
+/// The render thread starts on this render call, not the first. eframe shows the window after
+/// its first frame, and on Windows showing it resizes and reconfigures the surface; wgpu fails a
+/// surface configure when another thread submits work during it ("Failed to wait for GPU to come
+/// idle", the window's next frame configures again). The thread's first work (pipelines, the
+/// first frame) is the slowest on a software GPU, so it waits until the window is up.
+const START_AFTER_CALLS: u32 = 3;
+
 pub struct EngineRenderer {
     shared: Arc<Shared>,
     base: SharedBase,
     cache_bytes: usize,
     started: bool,
+    /// Render calls so far, until the render thread starts (see [`START_AFTER_CALLS`]).
+    calls: u32,
     done_rx: Option<Receiver<Done>>,
     recycle_tx: Option<Sender<wgpu::Texture>>,
     /// The frame on screen (its texture is handed back when a newer one is shown).
@@ -147,6 +156,7 @@ impl EngineRenderer {
             base: Arc::new(RwLock::new(None)),
             cache_bytes: cache_mib.max(64) << 20,
             started: false,
+            calls: 0,
             done_rx: None,
             recycle_tx: None,
             shown: None,
@@ -366,6 +376,12 @@ impl ProgramRenderer for EngineRenderer {
             && b.as_deref() != req.base
         {
             *b = req.base.map(Path::to_path_buf);
+        }
+        if !self.started {
+            self.calls += 1;
+            if self.calls < START_AFTER_CALLS {
+                return Drawn::Waiting;
+            }
         }
         self.start(ctx);
         self.take(ctx, view);

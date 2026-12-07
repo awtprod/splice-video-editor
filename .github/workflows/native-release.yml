@@ -292,7 +292,13 @@ jobs:
             -NextSetup (Join-Path $env:RUNNER_TEMP "installer-next\Splice-$n-windows-x64-setup.exe") `
             -Version $v -NextVersion $n -Out (Join-Path $env:RUNNER_TEMP 'smoke')
       - name: FFmpeg source for the release
-        run: tar -C "$RUNNER_TEMP/lgpl" -czf "$RUNNER_TEMP/installer/splice-${{ needs.notices.outputs.version }}-ffmpeg-source-windows.tar.gz" source
+        run: |
+          set -euo pipefail
+          # Git Bash's GNU tar reads "D:\..." as a remote host: POSIX paths and --force-local.
+          tar --force-local -C "$(cygpath -u "$RUNNER_TEMP/lgpl")" \
+            -czf "$(cygpath -u "$RUNNER_TEMP/installer")/splice-${{ needs.notices.outputs.version }}-ffmpeg-source-windows.tar.gz" source
+          tar --force-local -tzf "$(cygpath -u "$RUNNER_TEMP/installer")/splice-${{ needs.notices.outputs.version }}-ffmpeg-source-windows.tar.gz" > "$RUNNER_TEMP/source-list.txt"
+          grep 'source/ffmpeg-.*\.tar\.xz$' "$RUNNER_TEMP/source-list.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: splice-package-windows-x64
