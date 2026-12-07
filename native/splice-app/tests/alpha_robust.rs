@@ -192,6 +192,23 @@ fn a_worker_panic_with_stderr_broken_is_reported_and_the_app_lives() {
         log::warn!("{e}");
     }
     log::warn!("Could not import: Acme North America/clip.mov: not a media file");
+    // The final check's case: a LUT folder that cannot be read (Unix: no permissions; Windows,
+    // or as root: one that is not there), picked and browsed: the refusal is logged.
+    let looks = home.join("looks");
+    let restricted = looks.join("Restricted Client LUTs");
+    std::fs::create_dir_all(&restricted).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let browsed = if std::fs::read_dir(&restricted).is_ok() {
+        looks.join("Restricted Client LUTs 2")
+    } else {
+        restricted.clone()
+    };
+    app.pending.push(Command::BrowseLuts(browsed));
+    app.run_pending();
     let t = Instant::now();
     let worker =
         std::thread::Builder::new().name("audio-probe".into()).spawn(|| panic!("fixture worker panic")).unwrap();
@@ -213,14 +230,23 @@ fn a_worker_panic_with_stderr_broken_is_reported_and_the_app_lives() {
     for want in [
         "Thread: audio-probe",
         "Panic: fixture worker panic",
-        "Last command: Open",
+        "Last command: BrowseLuts",
         "<user>Cut.splice",
         "<user>Cut.mov",
     ] {
         assert!(text.contains(want), "{want:?} in:\n{text}");
     }
     assert!(text.contains("ReviewCut.mov") && text.contains("clip.mov"), "the file names stay:\n{text}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&restricted, std::fs::Permissions::from_mode(0o755));
+    }
+    assert!(text.contains("refused BrowseLuts(\"<folder>\")"), "the refusal is in the report, redacted:\n{text}");
     for leak in [
+        "Restricted",
+        "Client LUTs",
+        "looks",
         "ReviewUser",
         "/home",
         "Private",

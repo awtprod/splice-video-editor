@@ -414,6 +414,8 @@ fn list(want: Want, purpose: &Purpose) -> Listing {
 }
 
 fn read_folder(dir: &Path, purpose: &Purpose, select: Option<PathBuf>) -> Listing {
+    // A folder browsed: logged from now on as "<folder>" (a drive's error may name it).
+    splice_media::redact::remember_folder(dir);
     match std::fs::read_dir(dir) {
         Ok(rd) => {
             let mut v: Vec<(PathBuf, bool)> = rd
@@ -599,7 +601,7 @@ impl SpliceApp {
         };
         self.prefs.last_folder = Some(b.dir.clone());
         self.prefs.last_folders.insert(b.purpose.key().to_string(), b.dir.clone());
-        splice_media::redact::remember(&b.dir);
+        splice_media::redact::remember_folder(&b.dir);
         // A folder chosen as such is the recent one; else the folder the files are in.
         let recent = if b.purpose.folders_only() {
             chosen.iter().find(|p| b.entry_kind(p) == Some(true)).cloned().unwrap_or_else(|| b.dir.clone())

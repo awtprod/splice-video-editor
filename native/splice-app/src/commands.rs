@@ -232,14 +232,15 @@ pub enum Command {
 fn remember_command_paths(c: &Command) {
     use splice_media::redact::remember;
     match c {
+        // Folders: their whole path, and their own name, are folder names.
+        Command::ImportFolder(p) | Command::RelinkFolder(p) | Command::BrowseLuts(p) => {
+            splice_media::redact::remember_folder(p)
+        }
         Command::Open(p)
         | Command::SaveAs(p)
-        | Command::ImportFolder(p)
-        | Command::RelinkFolder(p)
         | Command::Relink(_, p)
         | Command::OpenForeign(p, _)
         | Command::LoadLut(_, p)
-        | Command::BrowseLuts(p)
         | Command::ImportTimeline(p) => remember(p),
         Command::ExportMarkers(p, q) => {
             remember(p);
@@ -275,11 +276,12 @@ impl SpliceApp {
     pub fn run_pending(&mut self) {
         let pending = std::mem::take(&mut self.pending);
         for c in pending {
-            // The command's kind only: its arguments may name files or a user's text.
-            let kind = crate::crashlog::command_kind(&format!("{c:?}")).to_string();
+            // Its arguments as file names only (folders and a user's text not at all); its error
+            // is scrubbed of the paths Splice knows when it is logged.
+            let shown = splice_media::redact::redacted_debug(&format!("{c:?}"));
             let failure = failure_title(&c);
             if let Err(e) = self.run(c) {
-                log::info!("refused {kind}: {e}");
+                log::info!("refused {shown}: {e}");
                 match failure {
                     // An operation on files failed: a dialog says why.
                     Some(title) => self.show_error(title, e),

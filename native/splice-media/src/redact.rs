@@ -50,12 +50,23 @@ const MAX_KNOWN: usize = 4096;
 /// browsed): from now on [`scrub`] replaces it by its file name, and each folder above it by
 /// `<folder>`, wherever a message names them, with either separator.
 pub fn remember(path: &Path) {
+    note(path, false);
+}
+
+/// Notes a folder Splice opened or listed (a folder imported or browsed, a LUT folder): from now
+/// on [`scrub`] replaces it, and each folder above it, by `<folder>` (its own name too is a
+/// folder name).
+pub fn remember_folder(path: &Path) {
+    note(path, true);
+}
+
+fn note(path: &Path, folder: bool) {
     let mut add: Vec<(String, String)> = Vec::new();
-    let full = path.to_string_lossy().into_owned();
+    let full = path.to_string_lossy().trim_end_matches(['/', '\\']).to_string();
     if full.len() < 3 {
         return;
     }
-    add.push((full.clone(), Redacted(path).to_string()));
+    add.push((full.clone(), if folder { "<folder>".to_string() } else { Redacted(path).to_string() }));
     // The folders above it (not the root, nor a drive's).
     let mut dir = path.parent();
     while let Some(d) = dir {
@@ -74,8 +85,14 @@ pub fn remember(path: &Path) {
     }
     let Ok(mut known) = KNOWN.lock() else { return };
     for (from, to) in both {
-        if !known.iter().any(|(f, _)| *f == from) {
-            known.push((from, to));
+        match known.iter_mut().find(|(f, _)| *f == from) {
+            // Known as a folder now (it was taken for a file): a folder it stays.
+            Some(entry) => {
+                if to == "<folder>" {
+                    entry.1 = to;
+                }
+            }
+            None => known.push((from, to)),
         }
     }
     if known.len() > MAX_KNOWN {
@@ -83,6 +100,57 @@ pub fn remember(path: &Path) {
         known.drain(..extra);
     }
     known.sort_by_key(|(f, _)| std::cmp::Reverse(f.len()));
+}
+
+/// A value's debug form (a command, an error) as it may be logged: every quoted string in it
+/// (a path, a name, a user's text) becomes its file name when it is a path to a file (a
+/// separator, and an extension on its last part), `<folder>` when it is a path to a folder (a
+/// known folder, or no extension), else `<text>`; numbers, flags and the kind are kept. Cut to
+/// 200 characters.
+pub fn redacted_debug(debug: &str) -> String {
+    let mut out = String::with_capacity(debug.len());
+    let mut chars = debug.chars();
+    while let Some(c) = chars.next() {
+        if c != '"' {
+            out.push(c);
+            continue;
+        }
+        // A string literal: read to its closing quote (escapes kept as they are).
+        // Read unescaped (a doubled backslash is one backslash of a Windows path).
+        let mut s = String::new();
+        let mut escaped = false;
+        for d in chars.by_ref() {
+            if escaped {
+                s.push(d);
+                escaped = false;
+            } else if d == '\\' {
+                escaped = true;
+            } else if d == '"' {
+                break;
+            } else {
+                s.push(d);
+            }
+        }
+        let shown = if !s.contains(['/', '\\']) {
+            "<text>".to_string()
+        } else {
+            let name = Redacted::name(&s).to_string();
+            if known_folder(&s) || !name.contains('.') { "<folder>".to_string() } else { name }
+        };
+        out.push('"');
+        out.push_str(&shown);
+        out.push('"');
+    }
+    if out.chars().count() > 200 {
+        out = out.chars().take(200).collect::<String>() + "…";
+    }
+    out
+}
+
+/// Whether `path` was noted as a folder ([`remember_folder`]); `false` if the list is busy.
+fn known_folder(path: &str) -> bool {
+    let path = path.trim_end_matches(['/', '\\']);
+    KNOWN.try_lock().is_ok_and(|k| k.iter().any(|(f, t)| f == path && t == "<folder>"))
 }
 
 /// `text` with every known path replaced ([`remember`]), then the home folder by `~` and the user
@@ -155,5 +223,33 @@ mod tests {
     #[test]
     fn the_home_folder_and_the_user_name_go() {
         assert_eq!(scrub_person_with("/home/ed/x and ed's", Some("/home/ed/"), Some("ed")), "~/x and <user>'s");
+    }
+
+    /// The re-check's case: a LUT folder that could not be read logged its name.
+    #[test]
+    fn a_folder_is_a_folder_name_not_a_file_name() {
+        remember(Path::new("/srv/looks/Restricted Client LUTs"));
+        remember_folder(Path::new("/srv/looks/Restricted Client LUTs"));
+        let out = scrub("refused BrowseLuts: /srv/looks/Restricted Client LUTs: Permission denied (os error 13)");
+        assert_eq!(out, "refused BrowseLuts: <folder>: Permission denied (os error 13)");
+        assert!(!scrub("C:\\srv\\looks\\Restricted Client LUTs\\a.cube").contains("Restricted"));
+    }
+
+    #[test]
+    fn a_commands_strings_come_out_as_file_names_only() {
+        // A folder (no extension on its last part) never shows its name.
+        assert_eq!(redacted_debug(r#"BrowseLuts("/srv/looks/Restricted Client LUTs")"#), r#"BrowseLuts("<folder>")"#);
+        remember_folder(Path::new("/srv/Client.Looks"));
+        assert_eq!(redacted_debug(r#"ImportFolder("/srv/Client.Looks")"#), r#"ImportFolder("<folder>")"#);
+        assert_eq!(redacted_debug(r#"Open("/vault/Acme/Cut.splice")"#), r#"Open("Cut.splice")"#);
+        assert_eq!(
+            redacted_debug(r#"RenameMedia(MediaId("m1"), "Acme Interview")"#),
+            r#"RenameMedia(MediaId("<text>"), "<text>")"#
+        );
+        assert_eq!(redacted_debug(r#"Seek(Time(120))"#), "Seek(Time(120))");
+        assert_eq!(
+            redacted_debug(r#"Relink(MediaId("m"), "C:\\Users\\ed\\Acme\\x.mov")"#),
+            r#"Relink(MediaId("<text>"), "x.mov")"#
+        );
     }
 }

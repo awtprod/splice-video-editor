@@ -66,8 +66,25 @@ case "$1 $2" in
                 # The remote cannot be reached after publishing (git ls-remote exits 128).
                 if [ "$mode" = unreachable-after-publish ]; then mv "$STUB_ORIGIN" "$STUB_ORIGIN.away"; fi
             else
+                # ROLLBACK: fail-once (one 503, then it works), down (every try fails).
+                tries=$(( $(cat "$STUB/rollback-tries" 2>/dev/null || echo 0) + 1 ))
+                echo "$tries" > "$STUB/rollback-tries"
+                case ${STUB_ROLLBACK:-} in
+                    fail-once) [ "$tries" = 1 ] && { echo "HTTP 503: Service Unavailable" >&2; exit 1; } ;;
+                    down | patch-down) echo "HTTP 503: Service Unavailable" >&2; exit 1 ;;
+                esac
                 echo unpublished >> "$STUB/published"
             fi
+            exit 0
+        fi
+        if [[ " $* " == *" DELETE "* ]]; then
+            [ "${STUB_ROLLBACK:-}" = down ] && { echo "HTTP 503: Service Unavailable" >&2; exit 1; }
+            echo deleted >> "$STUB/published"
+            exit 0
+        fi
+        # The read-back of a rollback: whether the release is a draft again.
+        if [[ " $* " == *" --jq .draft "* ]]; then
+            if grep -q unpublished "$STUB/published" 2>/dev/null; then echo true; else echo false; fi
             exit 0
         fi
         if [[ " $* " == *"application/octet-stream"* ]]; then
@@ -126,23 +143,27 @@ assets() {
 pass=0
 # case NAME EXPECT(published|draft|refused-early|refused-draft) TAG_AT VERSION ASSETS [MODE] [PRE_EXISTING]
 case_() {
-    local name=$1 expect=$2 at=$3 v=$4 dir=$5 mode=${6:-} exists=${7:-}
+    local name=$1 expect=$2 at=$3 v=$4 dir=$5 mode=${6:-} exists=${7:-} rollback=${8:-}
     local stub=$work/stub-$RANDOM
     mkdir -p "$stub"
     [ -n "$exists" ] && echo 1 > "$stub/release"
     g tag -f "v$v" "$at" >/dev/null && g push -q -f origin "refs/tags/v$v"
     local rc=0 out
-    out=$(TAG="v$v" VERSION=$v SHA=$at REPO=o/r ASSETS=$dir SRC=$work/src GH=$work/gh STUB=$stub STUB_MODE=$mode \
+    out=$(TAG="v$v" VERSION=$v SHA=$at REPO=o/r ASSETS=$dir SRC=$work/src GH=$work/gh STUB=$stub STUB_MODE=$mode STUB_ROLLBACK=$rollback RETRY_DELAY=0 \
         STUB_ORIGIN=$work/origin.git STUB_TAG="v$v" STUB_OFF=$off_dev bash "$script" 2>&1) || rc=$?
     local made=no published=no
     grep -q '^release create' "$stub/calls" 2>/dev/null && made=yes
     [ -f "$stub/published" ] && published=yes
     local got
-    if [ $published = yes ] && grep -q unpublished "$stub/published"; then got=reverted
+    if [ $published = yes ] && grep -q deleted "$stub/published"; then got=deleted
+    elif [ $published = yes ] && [ $rc != 0 ] && grep -q 'ACT BY HAND NOW' <<<"$out" && ! grep -q unpublished "$stub/published"; then got=manual
+    elif [ $published = yes ] && grep -q unpublished "$stub/published"; then got=reverted
     elif [ $published = yes ]; then got=published
     elif [ $made = yes ] && [ $rc = 0 ]; then got=draft
     elif [ $made = yes ]; then got=refused-draft
     else got=refused-early; fi
+    # Act by hand only after the deletion was tried too.
+    if [ "$got" = manual ] && ! grep -q -- '-X DELETE' "$stub/calls"; then got=manual-without-delete; fi
     if [ "$got" != "$expect" ]; then
         echo "FAIL $name: expected $expect, got $got (exit $rc)"; echo "$out"; cat "$stub/calls" 2>/dev/null || true
         exit 1
@@ -165,6 +186,10 @@ case_ "a tag on dev behind its tip" published "$older" $V "$full"
 case_ "the tag moved while the draft was made" refused-draft "$on_dev" $V "$full" move-at-create
 case_ "the tag moved during publication" reverted "$on_dev" $V "$full" move-at-publish
 case_ "the tag cannot be read after publishing" reverted "$on_dev" $V "$full" unreachable-after-publish
+[ -d "$work/origin.git.away" ] && mv "$work/origin.git.away" "$work/origin.git"
+case_ "the tag moved; the rollback gets a 503, then succeeds" reverted "$on_dev" $V "$full" move-at-publish "" fail-once
+case_ "the tag moved; the rollback keeps failing, the deletion works" deleted "$on_dev" $V "$full" move-at-publish "" patch-down
+case_ "the tag moved; the rollback and the deletion keep failing: act by hand" manual "$on_dev" $V "$full" move-at-publish "" down
 [ -d "$work/origin.git.away" ] && mv "$work/origin.git.away" "$work/origin.git"
 case_ "one byte changed in upload (GitHub's digest)" refused-draft "$on_dev" $V "$full" corrupt
 case_ "one byte changed in upload (no digest: downloaded back)" refused-draft "$on_dev" $V "$full" corrupt-no-digest

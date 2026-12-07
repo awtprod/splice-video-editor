@@ -155,11 +155,28 @@ if [ "$prerelease" = true ]; then
     now=$(tag_commit) || fail "could not read the remote tag $TAG before publishing; release $id left as a draft"
     [ "$now" = "$SHA" ] || fail "the remote tag $TAG moved to ${now:-nothing} while the draft was made; release $id left as a draft"
     # Back to a draft, loudly, whenever publication cannot be confirmed.
+    # Back to a draft: up to five tries over about a minute (RETRY_DELAY seconds, doubling),
+    # each read back by the release's id. If it will not go back to a draft, the release is
+    # deleted (two tries); if that fails too, a person must act at once, and the run says so.
     unpublish() {
-        if "$GH" api -X PATCH "repos/$REPO/releases/$id" -F draft=true >/dev/null; then
-            fail "$1: release $id was turned back into a draft"
-        fi
-        fail "$1, and release $id could not be turned back into a draft: unpublish it by hand"
+        local why=$1 wait=${RETRY_DELAY:-4} n
+        for n in 1 2 3 4 5; do
+            if "$GH" api -X PATCH "repos/$REPO/releases/$id" -F draft=true >/dev/null 2>&1 &&
+                [ "$("$GH" api "repos/$REPO/releases/$id" --jq .draft 2>/dev/null)" = true ]; then
+                fail "$why: release $id was turned back into a draft"
+            fi
+            echo "::warning::turning release $id back into a draft failed (try $n of 5)"
+            [ $n -lt 5 ] && sleep "$wait" && wait=$((wait * 2))
+        done
+        for n in 1 2; do
+            if "$GH" api -X DELETE "repos/$REPO/releases/$id" >/dev/null 2>&1; then
+                fail "$why, and release $id would not go back to a draft: it was deleted (the tag stays; its files are in this run's artifacts)"
+            fi
+            [ $n -lt 2 ] && sleep "${RETRY_DELAY:-4}"
+        done
+        echo "::error::ACT BY HAND NOW: release $id ($TAG) is PUBLIC and could not be turned back into a draft or deleted."
+        echo "::error::Unpublish or delete it: https://github.com/$REPO/releases/tag/$TAG (gh api -X DELETE repos/$REPO/releases/$id)."
+        fail "$why; release $id is still public: act by hand"
     }
     "$GH" api -X PATCH "repos/$REPO/releases/$id" -F draft=false -F prerelease=true -f make_latest=false >/dev/null ||
         unpublish "publishing release $id reported a failure (it may have been published)"

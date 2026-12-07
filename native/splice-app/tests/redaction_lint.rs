@@ -66,11 +66,49 @@ fn log_calls(src: &str) -> Vec<(usize, String)> {
     out
 }
 
+/// Debug formatting a log call may use: values that hold no path or user text.
+const DEBUG_ALLOWED: &[&str] = &["{stream:?}", "{MAX_DRAIN:?}"];
+
+/// The names a command or an error with a path in it goes by when formatted as an argument.
+const VALUE_NAMES: &[&str] = &["c", "cmd", "command", "label", "err"];
+
+/// Whether `call` formats a value as Debug (`{x:?}`, `{:?}`) that is not known to be harmless:
+/// a command, an error with a path in it, a path.
+fn debug_formatting(call: &str) -> bool {
+    let mut rest = call;
+    while let Some(i) = rest.find(":?}") {
+        let open = rest[..i].rfind('{').unwrap_or(0);
+        let arg = &rest[open..i + 3];
+        if !DEBUG_ALLOWED.contains(&arg) {
+            return true;
+        }
+        rest = &rest[i + 3..];
+    }
+    false
+}
+
+/// Whether `call` formats a command (or the like) by name: `{c}`, `{cmd:?}`, `"{}", command`,
+/// `format!("{c:?}")`.
+fn formats_a_command(call: &str) -> bool {
+    VALUE_NAMES.iter().any(|n| {
+        call.contains(&format!("{{{n}}}"))
+            || call.contains(&format!("{{{n}:?}}"))
+            || call.contains(&format!(", {n})"))
+            || call.contains(&format!(", {n},"))
+            || call.contains(&format!(", &{n})"))
+    })
+}
+
 /// The calls in `src` that give a path or a user's text away.
 fn violations(src: &str) -> Vec<(usize, String)> {
     log_calls(src)
         .into_iter()
-        .filter(|(_, call)| !call.contains("Redacted") && FORBIDDEN.iter().any(|f| call.contains(f)))
+        .filter(|(_, call)| {
+            // `redacted_debug` is the redacting formatter for commands and errors.
+            let redacted = call.contains("Redacted") || call.contains("redacted_debug");
+            !redacted
+                && (FORBIDDEN.iter().any(|f| call.contains(f)) || debug_formatting(call) || formats_a_command(call))
+        })
         .collect()
 }
 
@@ -93,13 +131,19 @@ fn the_checker_finds_what_it_should() {
         warn!("{}: stream", media.name);
         log::info!("refused {label}: {e}");
         log::debug!("opened {path:?}");
+        log::info!("refused {c:?}: {e}");
+        log::info!("refused {}: {e}", cmd);
+        log::warn!("could not open: {e:?}");
     "#;
-    assert_eq!(violations(bad).len(), 4, "{:?}", violations(bad));
+    assert_eq!(violations(bad).len(), 7, "{:?}", violations(bad));
     let good = r#"
         log::warn!("no copy of {} kept: {e}", splice_media::redact::Redacted(path));
         log::info!("refused {kind}: {e}");
         eprintln!("{}", path.display());
         log::warn!("a (parenthesis) \" in a string {}", x);
+        log::info!("refused {shown}: {e}");
+        log::warn!("{}: audio stream {stream:?} requested", splice_media::redact::Redacted::name(&n));
+        log::info!("refused {}: {e}", splice_media::redact::redacted_debug(&format!("{c:?}")));
     "#;
     assert!(violations(good).is_empty(), "{:?}", violations(good));
 }
