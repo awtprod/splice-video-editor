@@ -595,7 +595,8 @@ fn random_session(seed: u64, ops: usize) {
         // Weighted by the state, towards the transitions that matter: out of a blocking edit
         // (undo, save, kill), and back into one (redo, save).
         // 0-1 edit, 2 blocking edit, 3 undo, 4 redo, 5 save, 6 step in or nest, 7 step out, 8+ kill.
-        const BLOCKED: [u64; 10] = [3, 3, 3, 5, 5, 8, 8, 0, 7, 4];
+        // 9: undo, save and redo in a row (out of the blocking edit, saved, and back into it).
+        const BLOCKED: [u64; 10] = [3, 3, 9, 9, 5, 8, 8, 0, 7, 4];
         const REDOABLE: [u64; 10] = [4, 4, 4, 5, 5, 5, 8, 0, 3, 2];
         let op = if !app.doc.nests.is_empty() && app.doc.root_project().is_err() {
             BLOCKED[next(10) as usize]
@@ -621,6 +622,13 @@ fn random_session(seed: u64, ops: usize) {
             4 => {
                 let _ = app.run(Command::Action(Action::Redo));
                 "redo"
+            }
+            9 => {
+                let _ = app.run(Command::Action(Action::Undo));
+                let _ = app.run(Command::Save);
+                common::settle(&mut app);
+                let _ = app.run(Command::Action(Action::Redo));
+                "undo, save, redo"
             }
             5 => {
                 let _ = app.run(Command::Save);
@@ -654,7 +662,7 @@ fn random_session(seed: u64, ops: usize) {
                 let _ = app.run(Command::ExitNest(depth));
                 "step out"
             }
-            _ => {
+            8.. => {
                 // Kill. A whole project is kept by the autosave timer (its interval passes);
                 // open nests that do not write back must already be kept, with no timer.
                 let unmergeable = app.doc.root_project().is_err();
