@@ -161,9 +161,10 @@ pub fn set_speed_ramp(p: &ValidProject, id: &str, keys: Option<Vec<Point>>, ripp
                 };
                 let mut ordered = points.clone();
                 ordered.sort_by(|a, b| a.time.total_cmp(&b.time));
-                c.keyframes
-                    .get_or_insert_with(Default::default)
-                    .insert("speed".to_string(), ordered.iter().map(|q| q.to_key(rate)).collect());
+                // Keys kept where they were (an edit of one key's speed or easing moves none).
+                let old = c.keyframes.as_ref().and_then(|k| k.get("speed")).cloned().unwrap_or_default();
+                let keys = super::curves::keys_keeping_times(&ordered, &old, rate);
+                c.keyframes.get_or_insert_with(Default::default).insert("speed".to_string(), keys);
                 c.duration = rate.frames(((length * fps).round() as i64).max(1));
                 if m.id == clip.id {
                     new_length = c.duration;

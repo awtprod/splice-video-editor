@@ -158,3 +158,44 @@ fn easing_a_speed_key_goes_through_the_speed_ramp() {
     let plays = curves::ramp_source(&k, c.duration.as_secs_f64());
     assert!((plays - span).abs() < 0.05, "the source span kept: {plays} of {span}");
 }
+
+#[test]
+fn an_easing_edit_never_moves_a_key_off_its_exact_time() {
+    // The second key a tick past frame 24 (a valid time): choosing Custom bezier once rebuilt
+    // every key through the frame snap and moved it onto the frame.
+    let dir = common::scratch("easing-times");
+    let m = common::media(&dir);
+    let mut app = common::app(&dir);
+    let clip = faded(&mut app, &m.prores);
+    let mut p = app.doc.project().to_project();
+    let i = p.clips.position(&clip).unwrap();
+    {
+        let mut c = p.clips.make_mut(i);
+        let k = c.keyframes.as_mut().unwrap().get_mut("opacity").unwrap();
+        k[1].time = rate().frames(24) + Time::TICK;
+    }
+    app.doc.editor.replace_current(splice_model::ValidProject::check(p).unwrap());
+    let exact = |app: &SpliceApp| {
+        app.doc.project().clip(&clip).unwrap().keyframes.as_ref().unwrap()["opacity"]
+            .iter()
+            .map(|k| k.time)
+            .collect::<Vec<_>>()
+    };
+    let before = exact(&app);
+    assert_eq!(before[1], rate().frames(24) + Time::TICK);
+    let mut h = common::gui::harness(app, None, [1600.0, 1200.0]);
+    steps(&mut h, 3);
+    h.get_all_by_label_contains("Keyframe easing").next().expect("the group").click();
+    steps(&mut h, 4);
+    h.get_by_label("Easing").click();
+    steps(&mut h, 2);
+    h.get_by_label("Custom bezier").click();
+    steps(&mut h, 3);
+    assert_eq!(keys(&h, &clip, "opacity")[0].interp.as_deref(), Some("bezier"));
+    assert_eq!(exact(h.state()), before, "an easing edit moved a key");
+    // And a handle drag.
+    let square = h.state().effects.easing_square.expect("the curve drawn");
+    let out = h.state().effects.easing_handles.iter().find(|(o, _)| *o).unwrap().1;
+    drag(&mut h, out, Pos2::new(square.min.x + 0.3 * square.width(), square.max.y - 0.6 * square.height()));
+    assert_eq!(exact(h.state()), before, "a handle drag moved a key");
+}

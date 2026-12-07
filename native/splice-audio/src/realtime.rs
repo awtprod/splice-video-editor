@@ -27,7 +27,7 @@
 //! seek is heard within one block of the feeder's render (about 5 ms) rather than after the
 //! ring drains.
 
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -453,9 +453,9 @@ impl DeviceSample for i32 {
 /// The device-thread side: owns the ring's consumer and the block being played.
 pub struct Callback {
     rx: rtrb::Consumer<Block>,
-    /// The seek lane: a new position's first blocks, queued while the ring is still full of the
-    /// old one (see [`SEEK_LANE_BLOCKS`]); taken before the ring.
-    lane: rtrb::Consumer<Block>,
+    /// The seek lane: a new position's first blocks, made while the ring is still full of the
+    /// old one (see [`SeekLane`]); taken before the ring.
+    lane: LaneReader,
     shared: Arc<Shared>,
     map: DeviceMap,
     program_channels: usize,
@@ -591,8 +591,9 @@ impl Callback {
                 let mut found = false;
                 while pops < self.max_pops {
                     // A new position's first blocks (the seek lane) come before the ring.
-                    let from_lane = !self.lane.is_empty();
-                    let Ok(b) = (if from_lane { self.lane.pop() } else { self.rx.pop() }) else { break };
+                    let lane_block = self.lane.next();
+                    let from_lane = lane_block.is_some();
+                    let Some(b) = lane_block.or_else(|| self.rx.pop().ok()) else { break };
                     pops += 1;
                     let continues = b.step == 1.0 && b.epoch == self.heard_epoch && !self.heard_to.is_nan();
                     // Where it meets what was handed out: Some(frames to skip), None if all of it was
@@ -987,12 +988,101 @@ impl Default for EngineOptions {
     }
 }
 
-/// Blocks of the seek lane: a second, small queue for a new position's (a seek's, a play's)
-/// first blocks while the ring is still full of the old position's. The feeder cannot take
-/// queued blocks back out, so a seek from a full ring once found no room for its first block and
-/// the next callback played a period of silence before it. Enough for the longest period the
-/// ring is sized for (10,240 frames) and a block.
+/// Blocks of a seek lane set: a new position's (a seek's, a play's) first blocks, made while
+/// the ring is still full of the old position's. The feeder cannot take queued blocks back out,
+/// so a seek from a full ring once found no room for its first block and the next callback played
+/// a period of silence before it. Enough for the longest period the ring is sized for (10,240
+/// frames) and a block.
 pub const SEEK_LANE_BLOCKS: usize = 48;
+
+/// One set of a new position's first blocks.
+struct LaneSet {
+    blocks: Box<[Block]>,
+    count: usize,
+}
+
+/// The seek lane: three sets, triple-buffered. The feeder fills a set of its own and publishes
+/// it whole; the callback takes the newest published set when it next needs a block, and an
+/// older one it has not taken is written over. However many seeks come between two callbacks,
+/// the newest one's blocks are the ones heard, and neither side ever waits.
+struct SeekLane {
+    sets: [std::cell::UnsafeCell<LaneSet>; 3],
+    /// The published set's index, with [`LANE_FRESH`] while the callback has not taken it.
+    middle: AtomicU8,
+}
+
+/// See [`SeekLane::middle`].
+const LANE_FRESH: u8 = 4;
+
+// SAFETY: the three sets are owned one each by the feeder (its back set), the callback (its
+// front set) and the shared middle; ownership moves only by swapping `middle`, with acquire and
+// release ordering, so a set is touched by one side at a time and its writes are seen whole.
+unsafe impl Sync for SeekLane {}
+
+impl SeekLane {
+    fn new() -> Arc<SeekLane> {
+        let set = || {
+            std::cell::UnsafeCell::new(LaneSet {
+                blocks: vec![Block::default(); SEEK_LANE_BLOCKS].into_boxed_slice(),
+                count: 0,
+            })
+        };
+        Arc::new(SeekLane { sets: [set(), set(), set()], middle: AtomicU8::new(1) })
+    }
+}
+
+/// The feeder's side of the seek lane.
+struct LaneWriter {
+    lane: Arc<SeekLane>,
+    back: usize,
+}
+
+impl LaneWriter {
+    fn set(&mut self) -> &mut LaneSet {
+        // SAFETY: the back set is the feeder's alone (see `SeekLane`).
+        unsafe { &mut *self.lane.sets[self.back].get() }
+    }
+
+    /// The set being filled starts again (a newer position: what it had is never heard).
+    fn restart(&mut self) {
+        self.set().count = 0;
+    }
+
+    /// Publishes the set filled so far; the set taken back is empty.
+    fn publish(&mut self) {
+        let old = self.lane.middle.swap(self.back as u8 | LANE_FRESH, Ordering::AcqRel);
+        self.back = usize::from(old & 3);
+        self.set().count = 0;
+    }
+}
+
+/// The callback's side of the seek lane.
+struct LaneReader {
+    lane: Arc<SeekLane>,
+    front: usize,
+    cursor: usize,
+}
+
+impl LaneReader {
+    /// The next block of the newest published set (a newer set replaces the one being read).
+    fn next(&mut self) -> Option<Block> {
+        if self.lane.middle.load(Ordering::Acquire) & LANE_FRESH != 0 {
+            let old = self.lane.middle.swap(self.front as u8, Ordering::AcqRel);
+            self.front = usize::from(old & 3);
+            self.cursor = 0;
+        }
+        // SAFETY: the front set is the callback's alone (see `SeekLane`).
+        let set = unsafe { &*self.lane.sets[self.front].get() };
+        let b = set.blocks[..set.count].get(self.cursor).copied()?;
+        self.cursor += 1;
+        Some(b)
+    }
+}
+
+fn seek_lane() -> (LaneWriter, LaneReader) {
+    let lane = SeekLane::new();
+    (LaneWriter { lane: lane.clone(), back: 0 }, LaneReader { lane, front: 2, cursor: 0 })
+}
 
 /// The least ring the engine sizes ([`ring_for_period`]): 32 blocks, 170 ms at 48 kHz.
 pub const MIN_RING_BLOCKS: usize = 32;
@@ -1040,7 +1130,7 @@ impl Engine {
         let ring =
             if options.fit_period { MAX_RING_BLOCKS.max(options.ring_blocks) } else { options.ring_blocks.max(2) };
         let (prod, cons) = rtrb::RingBuffer::<Block>::new(ring);
-        let (lane_prod, lane_cons) = rtrb::RingBuffer::<Block>::new(SEEK_LANE_BLOCKS);
+        let (lane_prod, lane_cons) = seek_lane();
         let device_channels = device.channels();
         let callback = Callback {
             rx: cons,
@@ -1508,7 +1598,7 @@ fn trims_to(shared: &Shared, (mixer, plan): (&mut Mixer, u64), seen: &mut u64, r
 fn feed(
     mut mixer: Mixer,
     provider: Arc<dyn SourceProvider>,
-    (mut tx, mut lane): (rtrb::Producer<Block>, rtrb::Producer<Block>),
+    (mut tx, mut lane): (rtrb::Producer<Block>, LaneWriter),
     (rx, (ring_blocks, fit_period)): (mpsc::Receiver<Command>, (usize, bool)),
     shared: Arc<Shared>,
     stats: Arc<Mutex<Stats>>,
@@ -1655,6 +1745,7 @@ fn feed(
                         bump(&mut generation, &shared, pos, transport_gen);
                         shared.playing.store(true, Ordering::Release);
                         lane_open = true;
+                        lane.restart();
                     }
                     Command::Pause => {
                         // A transport change starts a generation of its own (a mix being built
@@ -1676,6 +1767,7 @@ fn feed(
                         shared.seek_pos.store(pos.to_bits(), Ordering::Release);
                         shared.seek_gen.store(generation, Ordering::Release);
                         lane_open = true;
+                        lane.restart();
                     }
                     Command::Rate(r) => {
                         // A transport change starts a generation of its own (a mix being built
@@ -2017,14 +2109,14 @@ fn feed(
         // position, and that mix is built again for it.)
         // A new position's first blocks, the ring full of the old one: the seek lane (at normal
         // speed; up to a period and a block, as much as the next callback can take).
-        let to_lane = lane_open
-            && free(&tx, pf) == 0
-            && rate == 1.0
-            && scrub.is_none()
-            && join.is_none()
-            && lane.slots() > 0
-            && SEEK_LANE_BLOCKS - lane.slots() < period_blocks(pf) + 1;
-        if lane_open && free(&tx, pf) > 0 {
+        // Only this position's blocks count (an older seek's set is never heard).
+        let lane_full = lane.set().count >= (period_blocks(pf) + 1).min(SEEK_LANE_BLOCKS);
+        let to_lane = lane_open && free(&tx, pf) == 0 && rate == 1.0 && scrub.is_none() && join.is_none() && !lane_full;
+        if lane_open && (free(&tx, pf) > 0 || lane_full) {
+            // The ring has room (what follows goes there), or the set is whole: published.
+            if lane.set().count > 0 {
+                lane.publish();
+            }
             lane_open = false;
         }
         if !to_lane
@@ -2128,7 +2220,14 @@ fn feed(
         let us = t0.elapsed().as_micros() as u64;
         worst = worst.max(us);
         rendered += 1;
-        let pushed = if to_lane { lane.push(block) } else { tx.push(block) };
+        let pushed = if to_lane {
+            let set = lane.set();
+            set.blocks[set.count] = block;
+            set.count += 1;
+            Ok(())
+        } else {
+            tx.push(block).map_err(|_| ())
+        };
         if pushed.is_err() {
             // The ring filled meanwhile; the block is dropped and re-rendered next time.
             pos = block.position;
@@ -2299,7 +2398,7 @@ mod tests {
     fn callback(ring: usize, device_channels: usize) -> (Callback, rtrb::Producer<Block>, Arc<Shared>) {
         let shared = Arc::new(Shared::new(48000));
         let (prod, cons) = rtrb::RingBuffer::<Block>::new(ring);
-        let (_, lane) = rtrb::RingBuffer::<Block>::new(SEEK_LANE_BLOCKS);
+        let (_, lane) = seek_lane();
         let cb = Callback {
             rx: cons,
             lane,

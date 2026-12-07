@@ -60,6 +60,23 @@ impl Point {
     }
 }
 
+/// Typed keys for `points` that keep each existing key's exact time: a point at a time one of
+/// `old` has (the same float) takes that key's time, so an edit of easing, handles or values never
+/// moves a key (a key a tick off the frame grid stays there); a new time is made as
+/// [`Point::to_key`] makes it.
+pub fn keys_keeping_times(points: &[Point], old: &[Keyframe], rate: FrameRate) -> Vec<Keyframe> {
+    points
+        .iter()
+        .map(|p| {
+            let mut k = p.to_key(rate);
+            if let Some(o) = old.iter().find(|o| o.time.as_secs_f64() == p.time) {
+                k.time = o.time;
+            }
+            k
+        })
+        .collect()
+}
+
 /// A float time as an exact time: the frame grid when within
 /// [`crate::migrate::TOLERANCE_FRAMES`] of it (absolutely, at any length), else ticks.
 pub fn float_time(seconds: f64, rate: FrameRate) -> Time {

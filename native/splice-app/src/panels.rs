@@ -217,6 +217,7 @@ impl SpliceApp {
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new("No media here. Import files or a folder.").color(theme::MUTED));
             });
+            self.media_files.end_frame();
             return;
         }
         if self.prefs.bin_thumbnails {
@@ -224,6 +225,8 @@ impl SpliceApp {
         } else {
             self.bin_list(ui, &items);
         }
+        // The rows shown this frame: the worker looks at them again on its own.
+        self.media_files.end_frame();
     }
 
     fn media_menu(&mut self, ui: &mut Ui, m: &Media) {

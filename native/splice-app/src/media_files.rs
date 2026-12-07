@@ -1,19 +1,24 @@
 //! Where each media item's file is, found off the interface thread. The bins draw every visible
 //! row each frame, and finding a file is a look at the disk (slow on a share, or a drive that is
 //! asleep), so they read this cache instead: a worker finds the files and keeps the answers, keyed
-//! by the item's file names and the project's folder. A row asked about is looked at again every
-//! few seconds while it shows (a drive unplugged turns its rows offline), and every answer is
-//! asked again when a file is relinked. The interface thread never touches the disk here.
+//! by the item's file names and the project's folder.
+//!
+//! The worker keeps its own time: every [`RECHECK`] it looks again at the rows the bins showed
+//! last, and asks for a repaint when one changes (a file removed or put back shows while the
+//! editor is idle, with no input). Each file is asked about once at a time, never queued twice.
+//! Closing does not wait for a look at a slow or vanished share: the worker is told to stop and
+//! left to end on its own. The interface thread never touches the disk here.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::document::MediaFile;
 
-/// How often a row that shows is looked at again.
+/// How often the rows shown are looked at again.
 pub const RECHECK: Duration = Duration::from_secs(3);
 
 /// A media item's file names (its original when not `src`, `path`, `src`) and the project's
@@ -45,16 +50,27 @@ impl Names {
 #[derive(Default)]
 struct Shared {
     found: Mutex<HashMap<Names, Option<MediaFile>>>,
+    /// The rows the bins showed last (looked at again every [`RECHECK`]).
+    shown: Mutex<HashSet<Names>>,
     repaint: Mutex<Option<egui::Context>>,
+    stop: AtomicBool,
+    /// Repaints asked for because a row changed (tests).
+    repaints: AtomicU64,
+    /// Tests: each look at the disk takes this long first (a slow share), microseconds.
+    delay_us: AtomicU64,
+    /// Bumped by [`MediaFiles::refresh`]: every row shown is looked at again.
+    refresh: AtomicU64,
 }
 
 /// The cache and its worker.
 pub struct MediaFiles {
-    tx: Sender<Option<Names>>,
+    /// Wakes the worker (new rows shown, or every answer to be asked again).
+    tx: Sender<()>,
     shared: Arc<Shared>,
-    worker: Option<std::thread::JoinHandle<()>>,
-    /// When each item was last asked about.
-    asked: HashMap<Names, Instant>,
+    /// The rows asked about since [`MediaFiles::end_frame`] last ran (this frame's).
+    this_frame: HashSet<Names>,
+    /// The rows published to the worker.
+    published: HashSet<Names>,
 }
 
 impl Default for MediaFiles {
@@ -68,8 +84,9 @@ impl MediaFiles {
         let (tx, rx) = channel();
         let shared = Arc::new(Shared::default());
         let sh = shared.clone();
-        let worker = std::thread::Builder::new().name("media-files".into()).spawn(move || work(&sh, &rx)).ok();
-        MediaFiles { tx, shared, worker, asked: HashMap::new() }
+        // Never joined: closing must not wait for a look at a slow share (see `Drop`).
+        let _ = std::thread::Builder::new().name("media-files".into()).spawn(move || work(&sh, &rx));
+        MediaFiles { tx, shared, this_frame: HashSet::new(), published: HashSet::new() }
     }
 
     pub fn set_repaint(&self, ctx: &egui::Context) {
@@ -80,42 +97,111 @@ impl MediaFiles {
         }
     }
 
-    /// Where `m`'s file is, as last found: `None` while not known yet. Asks the worker the first
-    /// time and every [`RECHECK`] after. Never touches the disk.
+    /// Where `m`'s file is, as last found: `None` while not known yet. The row counts as shown
+    /// (see [`MediaFiles::end_frame`]). Never touches the disk.
     pub fn file(&mut self, m: &splice_model::schema::Media, base: Option<&Path>) -> Option<Option<MediaFile>> {
         let key = Names::of(m, base);
-        let known = self.shared.found.lock().ok().and_then(|f| f.get(&key).cloned());
-        if self.asked.get(&key).is_none_or(|t| t.elapsed() >= RECHECK) {
-            self.asked.insert(key.clone(), Instant::now());
-            let _ = self.tx.send(Some(key));
-        }
+        let known = self.peek_names(&key);
+        self.this_frame.insert(key);
         known
+    }
+
+    /// As [`MediaFiles::file`] without counting the row as shown.
+    pub fn peek(&self, m: &splice_model::schema::Media, base: Option<&Path>) -> Option<Option<MediaFile>> {
+        self.peek_names(&Names::of(m, base))
+    }
+
+    fn peek_names(&self, key: &Names) -> Option<Option<MediaFile>> {
+        self.shared.found.lock().ok().and_then(|f| f.get(key).cloned())
+    }
+
+    /// The bins have drawn their rows: when the rows shown changed, the worker is told (and
+    /// looks at new ones at once).
+    pub fn end_frame(&mut self) {
+        let now = std::mem::take(&mut self.this_frame);
+        if now != self.published {
+            if let Ok(mut s) = self.shared.shown.lock() {
+                s.clone_from(&now);
+            }
+            self.published = now;
+            let _ = self.tx.send(());
+        }
     }
 
     /// Every answer is asked again (a file relinked); the last ones show until then.
     pub fn refresh(&mut self) {
-        self.asked.clear();
+        self.shared.refresh.fetch_add(1, Ordering::Relaxed);
+        let _ = self.tx.send(());
+    }
+
+    /// Repaints the worker asked for because a row changed (tests).
+    pub fn repaints(&self) -> u64 {
+        self.shared.repaints.load(Ordering::Relaxed)
+    }
+
+    /// Tests: each look at the disk first waits `delay` (a slow share).
+    #[doc(hidden)]
+    pub fn delay_checks(&self, delay: Duration) {
+        self.shared.delay_us.store(delay.as_micros() as u64, Ordering::Relaxed);
     }
 }
 
 impl Drop for MediaFiles {
+    /// Tells the worker to stop and returns at once: a look at the disk in progress (a slow or
+    /// vanished share) ends on its own, and no other is started.
     fn drop(&mut self) {
-        let _ = self.tx.send(None);
-        if let Some(w) = self.worker.take() {
-            let _ = w.join();
-        }
+        self.shared.stop.store(true, Ordering::Release);
+        let _ = self.tx.send(());
     }
 }
 
-fn work(sh: &Shared, rx: &Receiver<Option<Names>>) {
-    while let Ok(Some(key)) = rx.recv() {
-        let file = key.resolve();
-        let changed = sh.found.lock().map(|mut f| f.insert(key, file.clone()) != Some(file)).unwrap_or(false);
-        if changed
-            && let Ok(r) = sh.repaint.lock()
-            && let Some(ctx) = r.as_ref()
-        {
-            ctx.request_repaint();
+fn work(sh: &Shared, rx: &Receiver<()>) {
+    // When each row was last looked at.
+    let mut checked: HashMap<Names, Instant> = HashMap::new();
+    let mut refreshed = sh.refresh.load(Ordering::Relaxed);
+    loop {
+        if sh.stop.load(Ordering::Acquire) {
+            return;
+        }
+        let r = sh.refresh.load(Ordering::Relaxed);
+        if r != refreshed {
+            refreshed = r;
+            checked.clear();
+        }
+        let shown: Vec<Names> = sh.shown.lock().map(|s| s.iter().cloned().collect()).unwrap_or_default();
+        checked.retain(|k, _| shown.contains(k));
+        let mut next = RECHECK;
+        for key in shown {
+            if sh.stop.load(Ordering::Acquire) {
+                return;
+            }
+            let due = checked.get(&key).map_or(Duration::ZERO, |t| RECHECK.saturating_sub(t.elapsed()));
+            if !due.is_zero() {
+                next = next.min(due);
+                continue;
+            }
+            let delay = sh.delay_us.load(Ordering::Relaxed);
+            if delay > 0 {
+                std::thread::sleep(Duration::from_micros(delay));
+                if sh.stop.load(Ordering::Acquire) {
+                    return;
+                }
+            }
+            let file = key.resolve();
+            checked.insert(key.clone(), Instant::now());
+            let changed = sh.found.lock().map(|mut f| f.insert(key, file.clone()) != Some(file)).unwrap_or(false);
+            if changed {
+                sh.repaints.fetch_add(1, Ordering::Relaxed);
+                if let Ok(r) = sh.repaint.lock()
+                    && let Some(ctx) = r.as_ref()
+                {
+                    ctx.request_repaint();
+                }
+            }
+        }
+        match rx.recv_timeout(next) {
+            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
         }
     }
 }

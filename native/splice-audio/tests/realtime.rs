@@ -1673,3 +1673,37 @@ fn a_seek_from_a_full_ring_is_heard_from_the_first_callback() {
     assert_eq!(out, old[192_000..192_000 + out.len()], "from the seek's target, continuous");
     assert_eq!(e.stats().underruns, before.underruns);
 }
+
+#[test]
+fn seeks_in_quick_succession_from_a_full_ring_play_the_newest_from_the_first_callback() {
+    // Two seeks (then five) before the next callback, the queue full: the second's first blocks
+    // once counted the first's against their room and queued behind them, and the callback heard
+    // a period of silence. The newest seek wins; the others are never heard.
+    let old = offline(plan_with_mix(serde_json::json!({"route": "center"})), 6);
+    for targets in [&[96_000usize, 192_000][..], &[24_000, 48_000, 72_000, 120_000, 192_000]] {
+        let (e, c) = manual();
+        e.play();
+        wait(100);
+        let _ = take(&c, 512);
+        wait(30);
+        for &t in targets {
+            e.seek(t as i64);
+            wait(30);
+        }
+        let before = e.stats();
+        let mut out = take(&c, 512);
+        wait(11);
+        out.extend(take(&c, 512));
+        let last = *targets.last().unwrap();
+        let silent = out.iter().take_while(|&&x| x == 0.0).count();
+        println!(
+            "{} seeks: {silent} silent frames, underruns {}",
+            targets.len(),
+            e.stats().underruns - before.underruns
+        );
+        assert_eq!(silent, 0, "{} seeks: the first callback after them is silent", targets.len());
+        assert_eq!(out, old[last..last + out.len()], "{} seeks: from the newest target, continuous", targets.len());
+        assert_eq!(e.stats().underruns, before.underruns);
+        assert_eq!(e.stats().fill_bound_hits, 0);
+    }
+}

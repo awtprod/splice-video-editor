@@ -227,7 +227,8 @@ impl SpliceApp {
                 let r = ui.add(egui::DragValue::new(&mut v).range(range.0..=range.1).speed(0.01).max_decimals(3));
                 if r.changed() {
                     let mut at = if out { [x1, y1] } else { [x2, y2] };
-                    at[axis] = handle_value(v, range);
+                    // Typed: clamped only (the reference keeps 0.1234); a drag rounds.
+                    at[axis] = v.clamp(range.0, range.1);
                     self.effects.handle_edit =
                         Some(HandleEdit { clip: clip.id.clone(), key: key.to_string(), index, out, at });
                 }
@@ -258,9 +259,10 @@ impl SpliceApp {
         let rate = self.doc.project().frame_rate;
         let base = self.doc.project().clip(&clip.id).cloned().map_or_else(|| clip.clone(), |c| (*c).clone());
         let mut fx = ClipFx::of(&base);
-        fx.keyframes
-            .get_or_insert_with(Default::default)
-            .insert(key.to_string(), points.iter().map(|p| p.to_key(rate)).collect());
+        // Every key keeps its exact time: only easing fields change.
+        let old = base.keyframes.as_ref().and_then(|k| k.get(key)).cloned().unwrap_or_default();
+        let keys = curves::keys_keeping_times(&points, &old, rate);
+        fx.keyframes.get_or_insert_with(Default::default).insert(key.to_string(), keys);
         self.fx_change(&clip.id, fx, done);
     }
 }

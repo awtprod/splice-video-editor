@@ -56,3 +56,75 @@ fn the_bins_list_looks_for_no_file_on_the_interface_thread_and_sees_a_file_go_mi
     }
     assert_eq!(splice_app::document::resolved_on_this_thread() - before, 0, "still none on this thread");
 }
+
+#[test]
+fn an_idle_bins_list_sees_a_file_go_missing_and_come_back_without_any_input() {
+    // The worker once looked again only when a redraw asked it to: with the editor idle (no
+    // pointer, no frames), a removed or restored file never showed.
+    let dir = common::scratch("bins-idle");
+    let m = common::media(&dir);
+    let gone = dir.join("idle-file.mov");
+    std::fs::copy(&m.prores, &gone).unwrap();
+    let mut app = common::app(&dir);
+    app.run(Command::Import(vec![gone.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let mut h = harness(app, None, [1600.0, 1000.0]);
+    let item = h.state().doc.project().media.iter().find(|it| it.src.ends_with("idle-file.mov")).cloned().unwrap();
+    let base = h.state().doc.base_dir().map(std::path::Path::to_path_buf);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while h.state().media_files.peek(&item, base.as_deref()).is_none() {
+        assert!(Instant::now() < deadline, "the worker never answered");
+        h.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(matches!(h.state().media_files.peek(&item, base.as_deref()), Some(Some(_))));
+    // No more frames from here: the file goes, then comes back.
+    let repaints = h.state().media_files.repaints();
+    for (present, what) in [(false, "removed"), (true, "restored")] {
+        if present {
+            std::fs::copy(&m.prores, &gone).unwrap();
+        } else {
+            std::fs::remove_file(&gone).unwrap();
+        }
+        let deadline = Instant::now() + splice_app::media_files::RECHECK * 2 + Duration::from_secs(1);
+        loop {
+            let now = h.state().media_files.peek(&item, base.as_deref());
+            if matches!(now, Some(Some(_))) == present && now.is_some() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the {what} file was not seen without input");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    assert!(h.state().media_files.repaints() >= repaints + 2, "a repaint asked for at each change");
+}
+
+#[test]
+fn closing_does_not_wait_for_slow_file_checks() {
+    // Thirty rows on a share that takes 150 ms per look: closing once waited for every queued
+    // look (5.9 s).
+    let dir = common::scratch("bins-slow-close");
+    let mut files = splice_app::media_files::MediaFiles::new();
+    files.delay_checks(Duration::from_millis(150));
+    let items: Vec<splice_model::schema::Media> = (0..30)
+        .map(|i| {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("m{i}"), "name": format!("m{i}"), "src": dir.join(format!("slow-{i}.mov")),
+                "type": "video", "duration": "2"
+            }))
+            .unwrap()
+        })
+        .collect();
+    for _ in 0..2 {
+        for it in &items {
+            let _ = files.file(it, None);
+        }
+        files.end_frame();
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    let t = Instant::now();
+    drop(files);
+    let took = t.elapsed();
+    println!("closed in {took:?}");
+    assert!(took < Duration::from_millis(100), "closing waited {took:?} for file checks");
+}
