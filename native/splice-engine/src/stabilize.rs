@@ -286,12 +286,28 @@ impl Store {
         let unique = format!("{MOTION_FILE}.{}-{:?}.part", std::process::id(), std::thread::current().id());
         let partial = dir.join(unique.replace(['(', ')'], ""));
         let text = serde_json::to_string(motion).map_err(|e| e.to_string())?;
-        std::fs::write(&partial, text).map_err(|e| format!("{}: {e}", partial.display()))?;
+        // A write that fails part way (a full disk) leaves nothing behind either: the analysis
+        // reports the failure, and no partial file waits for a cleanup.
+        write_part(&partial, text.as_bytes()).map_err(|e| {
+            let _ = std::fs::remove_file(&partial);
+            format!("{}: {e}", partial.display())
+        })?;
         std::fs::rename(&partial, dir.join(MOTION_FILE)).map_err(|e| {
             let _ = std::fs::remove_file(&partial);
             format!("{}: {e}", dir.display())
         })
     }
+}
+
+/// Writes a partial record. Tests make it fail half way for stores under a folder
+/// ([`tests::fail_writes_under`]).
+fn write_part(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(test)]
+    if tests::failing(path) {
+        std::fs::write(path, &bytes[..bytes.len() / 2])?;
+        return Err(std::io::Error::other("no space left on the device (test)"));
+    }
+    std::fs::write(path, bytes)
 }
 
 // ------------------------------------------------------------------------------- analysis
@@ -1170,6 +1186,32 @@ impl Stabilizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stores under these folders fail their writes half way.
+    static FAILING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+    pub(super) fn fail_writes_under(dir: &Path) {
+        FAILING.lock().unwrap().push(dir.to_path_buf());
+    }
+
+    pub(super) fn failing(path: &Path) -> bool {
+        FAILING.lock().unwrap().iter().any(|d| path.starts_with(d))
+    }
+
+    #[test]
+    fn a_record_whose_write_fails_part_way_leaves_no_partial_file() {
+        let root = std::env::temp_dir().join(format!("splice-save-fail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        fail_writes_under(&root);
+        let store = Store::new(&root);
+        let id = "0123456789abcdef0123456789abcdef";
+        let e = store.save(id, &motion(vec![[0.0, 0.0, 0.0]; 4])).expect_err("the write fails");
+        assert!(e.contains("no space left"), "{e}");
+        let left: Vec<_> = std::fs::read_dir(root.join(id)).unwrap().flatten().map(|f| f.file_name()).collect();
+        assert!(left.is_empty(), "left behind: {left:?}");
+        assert_eq!(store.load(id).unwrap(), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn motion(steps: Vec<[f64; 3]>) -> Motion {
         Motion {

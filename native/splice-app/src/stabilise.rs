@@ -318,7 +318,7 @@ fn abandoned(path: &Path, now: std::time::SystemTime) -> bool {
     }
 }
 
-/// The writer's process id in a partial file's name (`…json.<pid>-ThreadId(n).part`).
+/// The writer's process id in a partial file's name (`…json.<pid>-ThreadId<n>.part`).
 fn writer_pid(path: &Path) -> Option<u32> {
     let name = path.file_name()?.to_str()?.strip_suffix(".part")?;
     let (_, writer) = name.rsplit_once('.')?;
@@ -522,7 +522,8 @@ mod tests {
     const MOTION: &str = "native-motion.json";
 
     fn written_by(pid: u32) -> String {
-        format!("{MOTION}.{pid}-ThreadId(7).part")
+        // `splice_engine::stabilize::Store::save`'s name for it.
+        format!("{MOTION}.{pid}-ThreadId7.part")
     }
 
     const HOUR: Duration = Duration::from_secs(3600);
@@ -576,5 +577,7 @@ mod tests {
         let p = Path::new("/x").join(written_by(4242));
         assert_eq!(writer_pid(&p), Some(4242));
         assert_eq!(writer_pid(Path::new("/x/native-motion.json.part")), None);
+        // The engine's names before it dropped the brackets.
+        assert_eq!(writer_pid(Path::new("/x/native-motion.json.99-ThreadId(3).part")), Some(99));
     }
 }
