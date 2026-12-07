@@ -22,10 +22,24 @@ pub fn screens() -> PathBuf {
     d
 }
 
+/// The process's one GPU (instance, adapter and device), made by the first test that asks: as
+/// the application makes one at start and shares it (monitors, export). Tests run in parallel on
+/// it, each with its own interface renderer. A GPU per test is not only wasteful: the system
+/// Vulkan loader crashes when one thread creates an instance (its `vkEnumeratePhysicalDevices`
+/// unloads driver libraries) while another creates a device on its own instance (seen as a
+/// SIGSEGV in `libvulkan.so.1` under `vkSetDebugUtilsObjectNameEXT`).
+fn shared_gpu() -> Result<Arc<Gpu>, String> {
+    static GPU: std::sync::OnceLock<Result<Arc<Gpu>, String>> = std::sync::OnceLock::new();
+    GPU.get_or_init(|| {
+        Gpu::new(&GpuOptions { software: true, ..Default::default() }).map(Arc::new).map_err(|e| e.to_string())
+    })
+    .clone()
+}
+
 /// The software GPU and an application using it, or `None` (with a note) when there is none.
 pub fn gpu_app(dir: &Path) -> Option<(SpliceApp, egui_wgpu::RenderState)> {
-    let gpu = match Gpu::new(&GpuOptions { software: true, ..Default::default() }) {
-        Ok(g) => Arc::new(g),
+    let gpu = match shared_gpu() {
+        Ok(g) => g,
         Err(e) => {
             // CI sets SPLICE_TEST_REQUIRE_GPU: there the software adapter must be present and a
             // test that cannot render fails instead of passing silently.
