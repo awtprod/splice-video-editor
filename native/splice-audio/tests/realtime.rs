@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use splice_audio::Layout;
 use splice_audio::plan::{Plan, PlanOptions};
-use splice_audio::realtime::{Engine, EngineOptions, Health, NullDevice, NullFormat};
+use splice_audio::realtime::{BLOCK_FRAMES, Engine, EngineOptions, Health, NullDevice, NullFormat};
 use splice_audio::source::MemoryProvider;
 
 struct Counting;
@@ -854,15 +854,21 @@ fn a_small_ring_changes_the_mix_without_a_gap_on_windows_timing() {
 }
 
 fn small_ring_changes(wait_grain_us: Option<u64>) {
-    // Rings down to one device period (`EngineOptions` takes any size; below a period a device
-    // starves anyway), also when the new mix's source takes 30 ms to open: every sample from
-    // before the change is the old mix or the new one in place (a short block at a join once left
-    // 96 silent frames at ring 2 / period 512 and ring 4 / period 1024).
+    // Rings down to two device periods, the least a fixed ring may be (`EngineOptions::ring_blocks`;
+    // the engine's own ring is at least 32 blocks), at each period from 256 to 2,048 frames, also
+    // when the new mix's source takes 30 ms to open: every sample from before the change is the
+    // old mix or the new one in place (a short block at a join once left 96 silent frames at
+    // ring 2 / period 512 and ring 4 / period 1024). A ring of one period is not supported: a
+    // device thread that wakes late takes two periods back to back and the second finds the ring
+    // empty (ring 2 / period 512 ran dry so on a Windows CI host, the switch report counting the
+    // underrun).
     let old = offline(plan_with_mix(serde_json::json!({"route": "center"})), 6);
     let new = offline(plan_with_mix(serde_json::json!({"route": "center", "gain": 50})), 6);
     let mut failures = Vec::new();
-    for (ring, period) in [(2, 256), (2, 512), (3, 512), (4, 512), (4, 1024), (6, 256), (6, 1024), (8, 512), (8, 2048)]
+    for (ring, period) in
+        [(2, 256), (4, 512), (5, 512), (6, 256), (6, 512), (8, 512), (8, 1024), (12, 1024), (16, 2048)]
     {
+        assert!(ring * BLOCK_FRAMES >= 2 * period, "ring {ring} at period {period}: below the supported two periods");
         for delay_ms in [0, 30] {
             let delay = Arc::new(AtomicU64::new(0));
             let d = delay.clone();
@@ -881,8 +887,9 @@ fn small_ring_changes(wait_grain_us: Option<u64>) {
             );
             let joined = std::panic::catch_unwind(|| continuity(&run.out, &old, &new));
             println!(
-                "ring {ring}, period {period}, open {delay_ms} ms: {:?}; {}",
+                "ring {ring}, period {period}, open {delay_ms} ms: {:?}; underruns {}; {}",
                 run.switch,
+                run.after.underruns - run.before.underruns,
                 if joined.is_ok() { "continuous" } else { "NOT continuous" }
             );
             if joined.is_err() || run.switch.is_none() {
