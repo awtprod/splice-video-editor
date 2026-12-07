@@ -300,6 +300,8 @@ pub struct SpliceApp {
     pub program_rect: Option<egui::Rect>,
     pub colour: crate::colour::ColourPage,
     pub effects: crate::effects::EffectsPanel,
+    /// Where each media item's file is, found off the interface thread (the bins read it).
+    pub media_files: crate::media_files::MediaFiles,
     pub scopes: crate::scopes::ScopesView,
     /// Trim mode, when on.
     pub trim: Option<crate::trim::TrimMode>,
@@ -431,6 +433,7 @@ impl SpliceApp {
             program_rect: None,
             colour: Default::default(),
             effects: Default::default(),
+            media_files: Default::default(),
             scopes: Default::default(),
             trim: None,
             markers: Default::default(),
@@ -575,8 +578,9 @@ impl SpliceApp {
         self.program.renderer.forget(path);
         self.strips.forget(path);
         self.program.rendered = None;
-        // Stabilisation answers about it are worked out again.
+        // Stabilisation answers and the bins' files are worked out again.
         self.refresh_analyses();
+        self.media_files.refresh();
     }
 
     /// Opens a media item in the source monitor (at `at`, or where it was).

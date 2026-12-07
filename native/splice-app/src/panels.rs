@@ -120,6 +120,7 @@ impl SpliceApp {
 
     /// The bins panel.
     pub fn bins_ui(&mut self, ui: &mut Ui) {
+        self.media_files.set_repaint(ui.ctx());
         ui.horizontal_wrapped(|ui| {
             if ui.button("Import…").on_hover_text("Import media files (Ctrl+I)").clicked() {
                 self.pending.push(Command::Action(Action::Import));
@@ -317,9 +318,11 @@ impl SpliceApp {
             for i in range {
                 let m = items[i].clone();
                 let info = self.probed.get(&m.id).cloned();
-                let resolved = self.resolve_media(&m);
-                let offline = resolved.is_none() && m.nested_project.is_none() && m.multicam.is_none();
-                let proxy = resolved.is_some_and(|f| f.proxy);
+                // As the worker last found it (not known yet: neither offline nor a proxy).
+                let base = self.doc.base_dir().map(std::path::Path::to_path_buf);
+                let resolved = self.media_files.file(&m, base.as_deref());
+                let offline = matches!(resolved, Some(None)) && m.nested_project.is_none() && m.multicam.is_none();
+                let proxy = resolved.flatten().is_some_and(|f| f.proxy);
                 let selected = self.bins.selected.contains(&m.id);
                 let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
                 if selected {
@@ -419,8 +422,9 @@ impl SpliceApp {
                                 theme::MUTED,
                             );
                         }
-                        let resolved = self.resolve_media(m);
-                        let offline = (resolved.is_none() || resolved.is_some_and(|f| f.proxy))
+                        let base = self.doc.base_dir().map(std::path::Path::to_path_buf);
+                        let resolved = self.media_files.file(m, base.as_deref());
+                        let offline = (matches!(resolved, Some(None)) || resolved.flatten().is_some_and(|f| f.proxy))
                             && m.nested_project.is_none()
                             && m.multicam.is_none();
                         let name_rect = egui::Rect::from_min_size(
