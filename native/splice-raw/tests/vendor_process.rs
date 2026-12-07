@@ -49,36 +49,93 @@ fn contract_frames_and_arguments(d: &std::path::Path) {
     assert_eq!([at("--start-frame"), at("--frames"), at("--pix-fmt"), at("--output")], ["5", "3", "rgb48le", "-"]);
 }
 
-fn cancel_ends_the_decoder_and_what_it_started(d: &std::path::Path) {
-    let exe = mock::install(d, "slow", "braw-bridge");
+/// Cancels a decoder (mock role `role`) once it and its child run, and checks both have exited
+/// within 2 s of the cancel returning (each pinned before the cancel, so a reused process id
+/// or a zombie being reaped cannot fool the check).
+fn cancel_ends_tree(d: &std::path::Path, role: &str) {
+    let exe = mock::install(d, role, "braw-bridge");
     let input = d.join("A001.braw");
     std::fs::write(&input, [1u8; 16]).unwrap();
     let cancel: vendor::Cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
-    let pids = exe.parent().unwrap().join("pids");
+    let folder = exe.parent().unwrap().to_path_buf();
     let watcher = std::thread::spawn(move || {
-        let until = Instant::now() + Duration::from_secs(20);
-        while !pids.is_file() && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        std::thread::sleep(Duration::from_millis(300));
-        let ids: Vec<u32> =
-            std::fs::read_to_string(&pids).unwrap().split_whitespace().map(|p| p.parse().unwrap()).collect();
-        assert!(ids.iter().all(|&p| mock::alive(p)), "both running before the cancel");
+        let ids = mock::wait_for_pids(&folder, Duration::from_secs(20));
+        let watches: Vec<mock::Watch> = ids.into_iter().map(mock::watch).collect();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(watches.iter().all(mock::Watch::running), "both running before the cancel");
         flag.store(true, Ordering::Relaxed);
-        (Instant::now(), ids)
+        (Instant::now(), watches)
     });
     let r = vendor::decode(&job(&exe, &input, 0, 24), &d.join("stage"), 24, false, None, &cancel, &Limits::default());
-    let (cancelled_at, ids) = watcher.join().unwrap();
+    let (cancelled_at, watches) = watcher.join().unwrap();
     assert!(matches!(r, Err(splice_raw::Error::Cancelled)), "{r:?}");
     assert!(cancelled_at.elapsed() < Duration::from_secs(5), "returned {:?} after the cancel", cancelled_at.elapsed());
-    let until = Instant::now() + Duration::from_secs(2);
-    while ids.iter().any(|&p| mock::alive(p)) && Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(20));
+    for w in &watches {
+        assert!(w.exits_within(Duration::from_secs(2)), "{role}: process {} outlived the cancel", w.pid());
     }
-    for p in ids {
-        assert!(!mock::alive(p), "process {p} outlived the cancel");
+}
+
+fn cancel_ends_the_decoder_and_what_it_started(d: &std::path::Path) {
+    cancel_ends_tree(d, "slow");
+}
+
+/// A helper that left the decoder's process group is ended too (Linux: followed through
+/// /proc; Windows: the job object; other Unix systems: not covered, skipped).
+fn cancel_ends_a_descendant_that_left_the_process_group(d: &std::path::Path) {
+    if !(cfg!(target_os = "linux") || cfg!(windows)) {
+        return;
     }
+    cancel_ends_tree(d, "escape");
+}
+
+/// The review's two reproductions, 50 times each (Linux): a cancel while frames stream (the
+/// decoder may die of its closed pipe before the walk) and a cancel while an escaped helper is
+/// starting workers (a fork under way when the stop is sent). After each cancel nothing the
+/// decoder started may still run within 2 s; survivors are killed and counted.
+fn cancel_races_leave_nothing_running(d: &std::path::Path) {
+    #[cfg(target_os = "linux")]
+    for role in ["stream", "churn"] {
+        let mut survivors = Vec::new();
+        for i in 0..50u64 {
+            let run = d.join(format!("{role}-{i}"));
+            let exe = mock::install(&run, &format!("{role}{i}"), "braw-bridge");
+            let input = run.join("A001.braw");
+            std::fs::write(&input, [1u8; 16]).unwrap();
+            let cancel: vendor::Cancel = Arc::new(AtomicBool::new(false));
+            let (flag, ready) = (cancel.clone(), exe.parent().unwrap().join("ready"));
+            let watcher = std::thread::spawn(move || {
+                let until = Instant::now() + Duration::from_secs(20);
+                while !ready.is_file() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // Vary where in the stream or the fork loop the cancel lands.
+                std::thread::sleep(Duration::from_millis(1 + (i % 10) * 3));
+                flag.store(true, Ordering::Relaxed);
+            });
+            let mut j = job(&exe, &input, 0, 100_000);
+            (j.width, j.height) = (640, 360);
+            let r = vendor::decode(&j, &run.join("stage"), 24, false, None, &cancel, &Limits::default());
+            watcher.join().unwrap();
+            assert!(matches!(r, Err(splice_raw::Error::Cancelled)), "{role} {i}: {r:?}");
+            let until = Instant::now() + Duration::from_secs(2);
+            let mut left = mock::running_under(&run);
+            while !left.is_empty() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+                left = mock::running_under(&run);
+            }
+            for pid in &left {
+                // SAFETY: a mock this test started (its command line names the run's folder).
+                unsafe { libc::kill(*pid, libc::SIGKILL) };
+            }
+            if !left.is_empty() {
+                survivors.push((i, left.len()));
+            }
+        }
+        assert!(survivors.is_empty(), "{role}: runs with processes left after the cancel: {survivors:?}");
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = d;
 }
 
 fn standard_error_is_a_bounded_tail(d: &std::path::Path) {
@@ -163,9 +220,11 @@ type Test = (&'static str, fn(&std::path::Path));
 fn main() {
     mock::run_if_mock();
     let d = mock::scratch("splice-raw-vendor-process");
-    let tests: [Test; 7] = [
+    let tests: [Test; 9] = [
         ("contract_frames_and_arguments", contract_frames_and_arguments),
         ("cancel_ends_the_decoder_and_what_it_started", cancel_ends_the_decoder_and_what_it_started),
+        ("cancel_ends_a_descendant_that_left_the_process_group", cancel_ends_a_descendant_that_left_the_process_group),
+        ("cancel_races_leave_nothing_running", cancel_races_leave_nothing_running),
         ("standard_error_is_a_bounded_tail", standard_error_is_a_bounded_tail),
         ("staging_is_stopped_at_its_budget", staging_is_stopped_at_its_budget),
         ("free_space_is_checked_before_the_tool_runs", free_space_is_checked_before_the_tool_runs),
