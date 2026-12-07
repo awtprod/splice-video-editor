@@ -300,6 +300,8 @@ pub struct SpliceApp {
     pub program_rect: Option<egui::Rect>,
     pub colour: crate::colour::ColourPage,
     pub effects: crate::effects::EffectsPanel,
+    /// Where each media item's file is, found off the interface thread (the bins read it).
+    pub media_files: crate::media_files::MediaFiles,
     pub scopes: crate::scopes::ScopesView,
     /// Trim mode, when on.
     pub trim: Option<crate::trim::TrimMode>,
@@ -312,6 +314,10 @@ pub struct SpliceApp {
     pub generation: u64,
     /// The user chose "Don't save" before quitting: the autosave goes at exit.
     pub discard_on_exit: bool,
+    /// The save prompt the session's end asked for is showing.
+    pub session_prompt: bool,
+    /// The project the session-end recovery write was made for.
+    session_recovery_for: Option<splice_model::ValidProject>,
     /// The window title last sent.
     title: String,
     /// Holds project writes at chosen points (tests only; see [`SpliceApp::set_write_hook`]).
@@ -431,6 +437,7 @@ impl SpliceApp {
             program_rect: None,
             colour: Default::default(),
             effects: Default::default(),
+            media_files: Default::default(),
             scopes: Default::default(),
             trim: None,
             markers: Default::default(),
@@ -438,6 +445,8 @@ impl SpliceApp {
             background: Default::default(),
             generation: 0,
             discard_on_exit: false,
+            session_prompt: false,
+            session_recovery_for: None,
             title: String::new(),
             write_hook: None,
             writer: crate::writer::Writer::new(None),
@@ -575,8 +584,9 @@ impl SpliceApp {
         self.program.renderer.forget(path);
         self.strips.forget(path);
         self.program.rendered = None;
-        // Stabilisation answers about it are worked out again.
+        // Stabilisation answers and the bins' files are worked out again.
         self.refresh_analyses();
+        self.media_files.refresh();
     }
 
     /// Opens a media item in the source monitor (at `at`, or where it was).
@@ -1177,6 +1187,7 @@ impl SpliceApp {
         if self.prefs.autosave_seconds != 0 && self.doc.dirty() {
             ctx.request_repaint_after(every);
         }
+        self.session_end(&ctx);
         self.handle_close(&ctx);
         let title = format!("{} — Splice", self.doc.title());
         if title != self.title {
@@ -1190,6 +1201,48 @@ impl SpliceApp {
             self.frame_stats.slowest = (total, phases.out.clone());
         }
         self.frame_stats.phases = phases.out;
+    }
+
+    /// The Windows session ending, or an installer closing the editor (`session_end`): kept up
+    /// to date with the unsaved state and its recovery write every frame; the save prompt when
+    /// asked while there is unsaved work; a quit without asking when the session ends (the work
+    /// already in its recovery file); the reason not to end withdrawn once the work is saved or
+    /// discarded, or the prompt dismissed.
+    pub fn session_end(&mut self, ctx: &egui::Context) {
+        use std::sync::atomic::Ordering;
+        let end = crate::session_end::SessionEnd::get();
+        end.set_repaint(ctx);
+        let dirty = self.doc.dirty();
+        end.dirty.store(dirty, Ordering::Release);
+        let project = self.doc.project().clone();
+        if !dirty {
+            if self.session_recovery_for.take().is_some() {
+                end.set_recovery(None);
+            }
+            end.release();
+        } else if !self.session_recovery_for.as_ref().is_some_and(|p| splice_model::ValidProject::ptr_eq(p, &project)) {
+            end.set_recovery(self.doc.recovery_job());
+            self.session_recovery_for = Some(project);
+        }
+        if end.committed.swap(false, Ordering::AcqRel) {
+            // A committed end: no prompt (any open one closes); the unsaved work stays in its
+            // recovery file.
+            self.dialog = None;
+            self.session_prompt = false;
+            self.close_now = true;
+            return;
+        }
+        if end.prompt.swap(false, Ordering::AcqRel) {
+            self.session_prompt = true;
+            if !matches!(self.dialog, Some(Dialog::Unsaved(crate::dialogs::Then::Quit))) {
+                self.request_quit();
+            }
+        }
+        if self.session_prompt && self.dialog.is_none() {
+            // The prompt was dismissed (or saved and quitting): the veto is over.
+            self.session_prompt = false;
+            end.release();
+        }
     }
 
     fn handle_close(&mut self, ctx: &egui::Context) {
@@ -1373,6 +1426,8 @@ impl SpliceApp {
                 self.menu_item(ui, "Lift", Action::Lift);
                 self.menu_item(ui, "Extract", Action::Extract);
                 self.menu_item(ui, "Add default transition", Action::DefaultTransition);
+                ui.separator();
+                self.menu_item(ui, "New adjustment clip", Action::NewAdjustmentClip);
             });
             ui.menu_button("Sequence", |ui| {
                 self.menu_item(ui, "Insert", Action::Insert);

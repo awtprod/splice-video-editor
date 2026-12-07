@@ -361,6 +361,8 @@ fn crop_key_and_blend_controls_are_one_edit_each_and_draw_on_the_monitor() {
     settle(&mut h);
     let fx = |h: &Harness<'_, SpliceApp>| h.state().doc.project().clip(&clip).and_then(|c| c.effects.clone());
     let depth = h.state().doc.editor.undo_depth();
+    // The speed ramp (open as the reference's) folded: the groups below show in the panel.
+    open_group(&mut h, "Speed ramp");
     open_group(&mut h, "Crop");
     // The group's checkbox switches the crop on (a crop with nothing cut).
     let boxes = h.get_all_by_label("Crop").count();

@@ -15,6 +15,7 @@ pub mod curves;
 pub mod multicam;
 pub mod ops;
 pub mod project_ops;
+pub mod ramp;
 pub mod session;
 
 use std::sync::Arc;

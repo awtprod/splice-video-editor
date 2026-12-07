@@ -81,6 +81,7 @@ actions! {
     PrevMarker = "previous-marker", "Go to the previous marker";
     NextMarker = "next-marker", "Go to the next marker";
     DefaultTransition = "default-transition", "Add the default transition at the nearest cut";
+    NewAdjustmentClip = "new-adjustment-clip", "New adjustment clip at the playhead (grades every track beneath it)";
     ToggleSnap = "toggle-snap", "Snapping on or off";
     ToggleRipple = "toggle-ripple", "Ripple mode on or off";
     ToolSelect = "tool-select", "Selection tool";
@@ -155,6 +156,7 @@ add-clip-marker = Alt+M
 previous-marker = OpenBracket
 next-marker = CloseBracket
 default-transition = Ctrl+D
+new-adjustment-clip = Ctrl+Alt+A
 toggle-snap = N
 toggle-ripple = R
 tool-select = V

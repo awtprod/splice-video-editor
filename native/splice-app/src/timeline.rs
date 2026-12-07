@@ -100,6 +100,10 @@ impl LaneIndex {
 #[derive(Clone, Debug)]
 pub struct SourceDrag(pub splice_model::MediaId);
 
+/// A new adjustment clip being dragged from the bins (an egui drag-and-drop payload).
+#[derive(Clone, Copy, Debug)]
+pub struct AdjustmentDrag;
+
 /// Finds the row and clip under a panel position.
 type HitTest<'a> = dyn Fn(&TimelineView, egui::Vec2) -> Option<(usize, Option<Entry>)> + 'a;
 
@@ -433,7 +437,7 @@ impl SpliceApp {
             let r = tops.iter().zip(&rows).position(|(top, lane)| l.y >= *top && l.y < top + view.height(*lane))?;
             Some((rows[r], view.time_at(l.x)))
         };
-        if resp.dnd_hover_payload::<SourceDrag>().is_some()
+        if (resp.dnd_hover_payload::<SourceDrag>().is_some() || resp.dnd_hover_payload::<AdjustmentDrag>().is_some())
             && let Some((lane, _)) = local.and_then(|l| drop_at(&self.timeline, l))
             && let Some(r) = rows.iter().position(|x| *x == lane)
         {
@@ -441,12 +445,25 @@ impl SpliceApp {
                 Rect::from_min_size(pos2(HEADER_W, tops[r]), vec2(rect.width() - HEADER_W, self.timeline.height(lane)));
             ui.painter().rect_stroke(row.translate(o), 0.0, Stroke::new(2.0, theme::ACCENT), StrokeKind::Inside);
         }
-        if resp.dnd_release_payload::<SourceDrag>().is_some()
+        // (A release takes egui's payload whatever its type: each is asked for by its own type.)
+        let source_drag = egui::DragAndDrop::has_payload_of_type::<SourceDrag>(ui.ctx());
+        let adjustment_drag = egui::DragAndDrop::has_payload_of_type::<AdjustmentDrag>(ui.ctx());
+        if source_drag
+            && resp.dnd_release_payload::<SourceDrag>().is_some()
             && let Some((lane, t)) = local.and_then(|l| drop_at(&self.timeline, l))
         {
             let at = self.snap_time(t, &project, &[]);
             self.timeline.snap_x = None;
             self.pending.push(Command::PlaceAt { lane, at, insert: mods.command || mods.ctrl });
+        }
+        // A new adjustment clip dropped on a video track: there, at that time.
+        if adjustment_drag
+            && resp.dnd_release_payload::<AdjustmentDrag>().is_some()
+            && let Some((lane, t)) = local.and_then(|l| drop_at(&self.timeline, l))
+        {
+            let at = self.snap_time(t, &project, &[]);
+            self.timeline.snap_x = None;
+            self.pending.push(Command::NewAdjustment { lane: Some(lane), at });
         }
 
         // Keep some of the sequence in view.
@@ -562,6 +579,22 @@ impl SpliceApp {
                             let text = notes.join("\n");
                             ui.interact(mark, egui::Id::unique(("clip-notice", c.id.as_str())), Sense::hover())
                                 .on_hover_text(text);
+                        }
+                    }
+                    // A ramped clip's speed keys as small yellow ticks along its foot, on every
+                    // clip (`effects-ui.js` `paintKnots`).
+                    if let Some(keys) = c.ramp() {
+                        for k in keys.iter().filter(|k| k.time <= c.duration) {
+                            let x = self.timeline.x_of(c.start + k.time) + o.x;
+                            if x < body.min.x - 3.0 || x > body.max.x + 3.0 || x < lanes_clip.min.x {
+                                continue;
+                            }
+                            let d = pos2(x, body.max.y - 3.5);
+                            lp.add(egui::Shape::convex_polygon(
+                                vec![d + vec2(0.0, -3.0), d + vec2(3.0, 0.0), d + vec2(0.0, 3.0), d + vec2(-3.0, 0.0)],
+                                Color32::from_rgb(0xe8, 0xc5, 0x4a),
+                                Stroke::NONE,
+                            ));
                         }
                     }
                     // The keyframe lane: the selected clip's keyframes (every property) as

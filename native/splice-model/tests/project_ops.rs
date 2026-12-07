@@ -242,3 +242,47 @@ fn source_marks_are_stored_on_the_media_item_and_checked() {
     let cleared = po::update_media(&marked, &[MediaId::from("m")], &clear, ctx()).unwrap().unwrap();
     assert!(cleared.media[0].source_marks.is_none());
 }
+
+#[test]
+fn an_adjustment_clip_goes_above_what_it_overlaps_or_on_the_track_it_is_dropped_on() {
+    // Clips on V1 (0–2 s) and V3 (1–4 s): made at 1.6 s it overlaps both, so it goes on V4.
+    let mut v = base();
+    v["clips"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "w", "mediaId": "m", "type": "video", "track": 3, "start": 1, "duration": 3, "in": 0}));
+    let p = open(&v);
+    let at = Time::from_secs_f64(1.6).unwrap();
+    let ids = (splice_model::ClipId::from("adj"), MediaId::from("adj-media"));
+    let made = po::add_adjustment_clip(&p, ids.clone(), at, None, ctx()).unwrap().unwrap();
+    let c = made.clip("adj").unwrap();
+    assert_eq!(c.track, splice_model::schema::TrackRef::video(4).unwrap());
+    assert_eq!(c.start, at);
+    assert_eq!(c.duration, Time::from_secs_f64(5.0).unwrap(), "five seconds");
+    let m = made.media_of(c).unwrap();
+    assert_eq!(m.adjustment, Some(true));
+    assert_eq!(m.native_generator, Some(po::ADJUSTMENT_GENERATOR));
+    assert_eq!(m.src, "");
+    reopens(&made);
+    // Dropped on V2, free there: on V2. On V1, which has a clip there: refused.
+    let on2 =
+        po::add_adjustment_clip(&p, ids.clone(), at, splice_model::schema::TrackRef::video(2), ctx()).unwrap().unwrap();
+    assert_eq!(on2.clip("adj").unwrap().track.index(), 2);
+    let e = po::add_adjustment_clip(&p, ids.clone(), at, splice_model::schema::TrackRef::video(1), ctx()).unwrap_err();
+    assert_eq!(e.code, Code::Refused);
+    // Past every clip: V1.
+    let late = po::add_adjustment_clip(&p, ids, Time::from_secs_f64(10.0).unwrap(), None, ctx()).unwrap().unwrap();
+    assert_eq!(late.clip("adj").unwrap().track.index(), 1);
+}
+
+#[test]
+fn making_an_adjustment_clip_is_one_undo_step() {
+    let mut ed = Editor::new(open(&base()));
+    let ids = (splice_model::ClipId::from("adj"), MediaId::from("adj-media"));
+    assert!(ed.apply(|p, c, _| po::add_adjustment_clip(p, ids, Time::ZERO, None, c)).unwrap());
+    assert_eq!(ed.project().clips.len(), 3);
+    assert_eq!(ed.project().media.len(), 2);
+    assert!(ed.undo());
+    assert_eq!(ed.project().clips.len(), 2);
+    assert_eq!(ed.project().media.len(), 1);
+}
