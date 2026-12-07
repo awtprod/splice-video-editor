@@ -52,6 +52,10 @@ pub enum Purpose {
     ExportMarkers,
     /// A timeline file to import (FCPXML, FCP 7 XML, EDL, OTIO).
     ImportTimeline,
+    /// A SubRip file of captions to add.
+    ImportCaptions,
+    /// Where to write the captions.
+    ExportCaptions,
 }
 
 impl Purpose {
@@ -69,11 +73,13 @@ impl Purpose {
             Purpose::LutFolder => "Choose a folder of LUTs",
             Purpose::ExportMarkers => "Export markers",
             Purpose::ImportTimeline => "Import a timeline",
+            Purpose::ImportCaptions => "Import SubRip captions",
+            Purpose::ExportCaptions => "Export captions",
         }
     }
     /// A file is written under a typed name (asks before replacing one).
     pub fn saves(&self) -> bool {
-        matches!(self, Purpose::SaveAs | Purpose::ExportMarkers)
+        matches!(self, Purpose::SaveAs | Purpose::ExportMarkers | Purpose::ExportCaptions)
     }
     fn folders_only(&self) -> bool {
         matches!(self, Purpose::ImportFolder | Purpose::RelinkFolder | Purpose::LutFolder)
@@ -88,6 +94,10 @@ impl Purpose {
             Purpose::Lut(_) => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cube")),
             Purpose::ExportMarkers => {
                 path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("txt"))
+            }
+            Purpose::ImportCaptions => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("srt")),
+            Purpose::ExportCaptions => {
+                path.extension().is_some_and(|e| e.eq_ignore_ascii_case("srt") || e.eq_ignore_ascii_case("vtt"))
             }
             Purpose::ImportTimeline => path
                 .extension()
@@ -219,6 +229,11 @@ pub enum Dialog {
     TimelineExport(Box<crate::timeline_io::TimelineExport>, Option<String>),
     /// Save to Resolve library: settings, the last check and the save.
     ResolveSave(Box<crate::timeline_io::ResolveSave>),
+    /// Nest the selected clips: the name (and why the last try was refused).
+    Nest {
+        name: String,
+        error: Option<String>,
+    },
 }
 
 /// The frame rates offered for new projects.
@@ -256,6 +271,9 @@ impl SpliceApp {
         }
         if b.purpose == Purpose::ExportMarkers {
             b.name = format!("{} markers.csv", self.doc.project().name);
+        }
+        if b.purpose == Purpose::ExportCaptions {
+            b.name = format!("{}.srt", self.doc.project().name);
         }
         self.dialog = Some(Dialog::File(Box::new(b)));
     }
@@ -401,6 +419,48 @@ impl SpliceApp {
                     self.dialog = Some(Dialog::Unsaved(Then::ImportTimeline(p)));
                 } else {
                     self.pending.push(Command::ImportTimeline(p));
+                }
+            }
+            Purpose::ImportCaptions => {
+                let Some(p) = chosen.into_iter().find(|p| p.is_file()) else {
+                    b.error = Some("Choose a SubRip (.srt) file.".into());
+                    return false;
+                };
+                if let Err(e) = self.run(Command::ImportCaptions(p)) {
+                    b.error = Some(e);
+                    return false;
+                }
+            }
+            Purpose::ExportCaptions => {
+                let name = b.name.trim();
+                if name.is_empty() {
+                    b.error = Some("Type a file name.".into());
+                    return false;
+                }
+                let mut target = b.dir.join(name);
+                if target.extension().is_none() {
+                    target.set_extension("srt");
+                }
+                let target = match self.guard().check(&target, None) {
+                    Ok(crate::guard::Dest::New(t)) => t,
+                    Ok(crate::guard::Dest::Replaces(t)) => {
+                        if !(replace && b.confirm_replace.as_ref() == Some(&t)) {
+                            b.confirm_replace = Some(t);
+                            b.error = None;
+                            return false;
+                        }
+                        t
+                    }
+                    Err(e) => {
+                        b.error = Some(e);
+                        b.confirm_replace = None;
+                        return false;
+                    }
+                };
+                let consent = b.confirm_replace.take().filter(|_| replace);
+                if let Err(e) = self.run(Command::ExportCaptions(target, consent)) {
+                    b.error = Some(e);
+                    return false;
                 }
             }
             Purpose::ExportMarkers => {
@@ -609,7 +669,8 @@ impl SpliceApp {
                             Purpose::OpenPremiere | Purpose::OpenResolve => "Read",
                             Purpose::Lut(_) => "Apply",
                             Purpose::LutFolder => "Browse this folder",
-                            Purpose::ExportMarkers => "Export",
+                            Purpose::ExportMarkers | Purpose::ExportCaptions => "Export",
+                            Purpose::ImportCaptions => "Import",
                             Purpose::ImportTimeline => "Import",
                         };
                         if ui.button(ok).clicked() {
@@ -842,6 +903,36 @@ impl SpliceApp {
                     });
                 });
                 Dialog::Recover
+            }
+            Dialog::Nest { mut name, mut error } => {
+                egui::Modal::new(Id::unique("nest")).show(ctx, |ui| {
+                    ui.heading("Nest selected clips");
+                    ui.horizontal(|ui| {
+                        let l = ui.label("Nested sequence name");
+                        let r = ui.text_edit_singleline(&mut name).labelled_by(l.id);
+                        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            match self.run(Command::Nest(name.clone())) {
+                                Ok(()) => keep = false,
+                                Err(e) => error = Some(e),
+                            }
+                        }
+                    });
+                    if let Some(e) = &error {
+                        ui.colored_label(theme::WARN, e);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Create nest").clicked() {
+                            match self.run(Command::Nest(name.clone())) {
+                                Ok(()) => keep = false,
+                                Err(e) => error = Some(e),
+                            }
+                        }
+                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                });
+                Dialog::Nest { name, error }
             }
             Dialog::About => {
                 let gpu = self.gpu.as_ref().map(|g| format!("{} ({})", g.gpu.summary.name, g.gpu.summary.backend));

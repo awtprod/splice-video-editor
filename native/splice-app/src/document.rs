@@ -51,6 +51,10 @@ pub struct Document {
     /// Where autosaves go (the settings folder's `autosave`).
     pub autosave_dir: PathBuf,
     autosaved: Option<ValidProject>,
+    /// The levels last autosaved one file each (open nests that did not write back).
+    autosaved_levels: Vec<ValidProject>,
+    /// The generation of level writes sent to the writer and not yet answered.
+    levels_pending: Option<u64>,
     last_autosave: Instant,
     /// The last generation handed out (each snapshot for a write gets a new, higher one).
     next_generation: u64,
@@ -69,6 +73,30 @@ pub struct Document {
     /// The Premiere or Resolve project this was opened from (read only; a Premiere project can
     /// be saved back into, see [`crate::interchange`]).
     pub foreign: Option<crate::interchange::Foreign>,
+    /// The nested sequences stepped into, outermost first: the editor holds the innermost one's
+    /// sequence, and each frame the sequence around it (`nested.js`'s stack).
+    pub nests: Vec<NestFrame>,
+    /// The whole project with every open nest written back, for the levels it was made from.
+    root_cache: std::cell::RefCell<Option<RootCache>>,
+}
+
+/// The levels a merged project was made from, and what merging them gave.
+type RootCache = (Vec<ValidProject>, Result<ValidProject, String>);
+
+/// A nested sequence stepped into: the sequence around it as it was left.
+pub struct NestFrame {
+    /// The sequence around the nest: its project, undo history, playhead and selection.
+    pub parent: Editor,
+    /// The media item holding the nest.
+    pub media: MediaId,
+    /// The nest's name.
+    pub name: String,
+    /// The nest's sequence when it was opened (unchanged: nothing to write back).
+    pub entered: ValidProject,
+    /// The clips selected around it.
+    pub selection: Vec<splice_model::ClipId>,
+    /// The nest's sequence id (`nestedSequence`).
+    pub sequence: Option<String>,
 }
 
 /// What [`Document::apply_colour_rule`] needs to know about a probed source: the engine's
@@ -102,6 +130,8 @@ impl Document {
             autosave_key: key,
             autosave_dir: autosave_dir(),
             autosaved: None,
+            autosaved_levels: Vec::new(),
+            levels_pending: None,
             last_autosave: Instant::now(),
             next_generation: 0,
             saved_generation: 0,
@@ -110,6 +140,8 @@ impl Document {
             adopted: Vec::new(),
             saving: None,
             foreign: None,
+            nests: Vec::new(),
+            root_cache: Default::default(),
         }
     }
 
@@ -155,9 +187,40 @@ impl Document {
         self.editor.project()
     }
 
-    /// Unsaved changes.
+    /// The whole project: the sequence open, written back into every nest around it (what is
+    /// saved, exported as a whole and checked against). Kept for the levels it was made from, so
+    /// the same state is the same value. An error when the open nests do not write back: then
+    /// nothing counts as saved and nothing is written (never an older state in its place).
+    pub fn root_project(&self) -> Result<ValidProject, String> {
+        if self.nests.is_empty() {
+            return Ok(self.project().clone());
+        }
+        let levels: Vec<ValidProject> =
+            self.nests.iter().map(|f| f.parent.project().clone()).chain([self.project().clone()]).collect();
+        if let Some((key, root)) = self.root_cache.borrow().as_ref()
+            && key.len() == levels.len()
+            && key.iter().zip(&levels).all(|(a, b)| ValidProject::ptr_eq(a, b))
+        {
+            return root.clone();
+        }
+        let mut child = self.project().to_project();
+        for f in self.nests.iter().rev() {
+            child = splice_model::edit::nest::with_nest(&f.parent.project().to_project(), &f.media, &child);
+        }
+        let root = ValidProject::check(child).map_err(|e| {
+            log::warn!("the open nests do not write back: {}", e.message);
+            format!("The open nested sequences cannot be written back into the project: {}.", e.message)
+        });
+        *self.root_cache.borrow_mut() = Some((levels, root.clone()));
+        root
+    }
+
+    /// Unsaved changes (in any open nest too). Work that cannot be written back is unsaved.
     pub fn dirty(&self) -> bool {
-        !ValidProject::ptr_eq(self.project(), &self.saved) && self.project() != &self.saved
+        match self.root_project() {
+            Ok(root) => !ValidProject::ptr_eq(&root, &self.saved) && root != self.saved,
+            Err(_) => true,
+        }
     }
 
     /// The window title's name.
@@ -214,17 +277,22 @@ impl Document {
     }
 
     /// A snapshot of the current state with a new, higher generation.
-    fn snapshot(&mut self) -> (u64, ValidProject) {
+    fn snapshot(&mut self) -> Result<(u64, ValidProject), String> {
+        let project = self.root_project()?;
         let generation = crate::writer::next_generation();
         self.next_generation = generation;
-        (generation, self.project().clone())
+        Ok((generation, project))
     }
 
     /// The writer job for a save of the current state to `target` (from [`Document::save_target`]):
     /// a new generation, the recovery files a successful save makes stale, and where the saved
     /// generation is recorded.
-    pub fn save_job(&mut self, target: PathBuf, then: Option<crate::dialogs::Then>) -> crate::writer::WriteJob {
-        let (generation, project) = self.snapshot();
+    pub fn save_job(
+        &mut self,
+        target: PathBuf,
+        then: Option<crate::dialogs::Then>,
+    ) -> Result<crate::writer::WriteJob, String> {
+        let (generation, project) = self.snapshot()?;
         self.saving = Some(project.clone());
         // Saving into another folder: the copy written has its relative media paths rewritten
         // to name the same files from there. The open document changes only once the write has
@@ -240,18 +308,18 @@ impl Document {
         recovery.sort();
         recovery.dedup();
         let record = self.autosave_dir.join(format!("{key}.saved.json"));
-        crate::writer::WriteJob {
+        Ok(crate::writer::WriteJob {
             kind: crate::writer::JobKind::Save { then, recovery, adopted: self.adopted.clone(), record },
             path: target,
             generation,
             project,
-        }
+        })
     }
 
     /// Saves synchronously through a writer of its own (tests and tools).
     pub fn save(&mut self, path: Option<&Path>) -> Result<PathBuf, String> {
         let target = self.save_target(path)?;
-        let job = self.save_job(target.clone(), None);
+        let job = self.save_job(target.clone(), None)?;
         let mut w = crate::writer::Writer::new(None);
         w.send(job);
         match w.wait(Duration::from_secs(60)) {
@@ -274,7 +342,9 @@ impl Document {
         self.saved_generation = generation;
         // Now that the copy in the new folder exists, the open document takes its folder and
         // the media paths that resolve from it.
+        // (Save As steps out of any open nest first: a nest's own sequence is not rebased.)
         if let Some(dir) = path.parent()
+            && self.nests.is_empty()
             && let Some(rebased) = self.rebased(&self.project().clone(), dir)
         {
             self.editor.replace_current(rebased);
@@ -286,6 +356,9 @@ impl Document {
         // or before it must be written again if that state comes back (redo).
         if self.autosaved_generation <= generation {
             self.autosaved = None;
+            // The writer removed the level files too: they must be written again if that state
+            // comes back (redo).
+            self.autosaved_levels.clear();
         }
         self.saved = project;
         self.path = Some(path.to_path_buf());
@@ -298,8 +371,165 @@ impl Document {
     }
 
     fn needs_autosave(&self) -> bool {
-        let same = |s: &Option<ValidProject>| s.as_ref().is_some_and(|a| ValidProject::ptr_eq(a, self.project()));
-        self.dirty() && !same(&self.autosaved) && !same(&self.saving)
+        match self.root_project() {
+            Ok(root) => {
+                let same = |s: &Option<ValidProject>| s.as_ref().is_some_and(|a| ValidProject::ptr_eq(a, &root));
+                self.dirty() && !same(&self.autosaved) && !same(&self.saving)
+            }
+            // The open nests do not write back: every level is kept, unless exactly these levels
+            // are in their recovery files on disk now (whatever removed or replaced them since).
+            Err(_) => {
+                !(same_levels(&self.autosaved_levels, &self.levels())
+                    && (self.levels_pending.is_some() || self.recovery_files_present()))
+            }
+        }
+    }
+
+    /// The recovery files the current state needs are all on disk.
+    fn recovery_files_present(&self) -> bool {
+        self.recovery_parts().iter().all(|(f, ..)| f.is_file() && f.with_extension("json").is_file())
+    }
+
+    /// The open nests do not write back and their levels are not all kept in recovery files on
+    /// disk: an autosave is needed now (not on the timer).
+    pub fn needs_level_recovery(&self) -> bool {
+        !self.nests.is_empty() && self.root_project().is_err() && self.needs_autosave()
+    }
+
+    /// Keeps the current state in recovery now, synchronously, and returns the files it is in,
+    /// each checked to be on disk (an error if any could not be written).
+    pub fn keep_in_recovery_now(&mut self) -> Result<Vec<PathBuf>, String> {
+        if self.needs_autosave() {
+            let jobs = self.take_autosave();
+            let generation = jobs.first().map_or(0, |j| j.generation);
+            let n = jobs.len();
+            let mut w = crate::writer::Writer::new(None);
+            for job in jobs {
+                w.send(job);
+            }
+            for _ in 0..n {
+                match w.wait(Duration::from_secs(60)) {
+                    Some(crate::writer::WriteDone::Autosaved { result: Ok(()), .. }) => {
+                        self.autosave_answered(generation)
+                    }
+                    Some(crate::writer::WriteDone::Autosaved { result: Err(e), .. }) => {
+                        self.autosave_failed(generation);
+                        return Err(e);
+                    }
+                    _ => {
+                        self.autosave_failed(generation);
+                        return Err("the recovery write did not finish".into());
+                    }
+                }
+            }
+        }
+        let files: Vec<PathBuf> = self.recovery_parts().into_iter().map(|(f, ..)| f).collect();
+        match files.iter().find(|f| !f.is_file()) {
+            Some(missing) => Err(format!("{} was not written", missing.display())),
+            None => Ok(files),
+        }
+    }
+
+    /// The sequences open, outermost (the main sequence) first, as they are now.
+    fn levels(&self) -> Vec<ValidProject> {
+        self.nests.iter().map(|f| f.parent.project().clone()).chain([self.project().clone()]).collect()
+    }
+
+    /// What the recovery files of the current state hold, one file each: the whole project; or,
+    /// when the open nests do not write back, every level as it is (the main sequence as it was
+    /// left, then each open nest), so nothing is lost. Each is (file, project, marker level,
+    /// name).
+    fn recovery_parts(&self) -> Vec<(PathBuf, ValidProject, u32, String)> {
+        let main = self.autosave_dir.join(format!("{}.{EXTENSION}", self.autosave_key));
+        match self.root_project() {
+            Ok(root) => {
+                let name = root.name.clone();
+                vec![(main, root, 0, name)]
+            }
+            Err(_) => {
+                let levels = self.levels();
+                let main_name = levels[0].name.clone();
+                let mut path = main_name.clone();
+                let mut out = vec![(main, levels[0].clone(), 0, main_name)];
+                for (i, (level, frame)) in levels.iter().skip(1).zip(&self.nests).enumerate() {
+                    path = format!("{path} › {}", frame.name);
+                    let name = format!("{path} (an open nested sequence that could not be written back)");
+                    out.push((self.level_file(i as u32 + 1), level.clone(), i as u32 + 1, name));
+                }
+                out
+            }
+        }
+    }
+
+    /// The recovery file of open nest level `level` (named for this run, as the main one).
+    fn level_file(&self, level: u32) -> PathBuf {
+        let tag = format!("-{}", session_tag());
+        let base = self.autosave_key.strip_suffix(&tag).unwrap_or(&self.autosave_key);
+        self.autosave_dir.join(format!("{base}-nest{level}{tag}.{EXTENSION}"))
+    }
+
+    /// This run's nest-level recovery files for the document (removed once the whole project is
+    /// kept again).
+    fn remove_level_files(&mut self) {
+        let levels: Vec<PathBuf> = self.recovery_files.iter().filter(|f| is_level_file(f)).cloned().collect();
+        for f in &levels {
+            let _ = std::fs::remove_file(f);
+            let _ = std::fs::remove_file(f.with_extension("json"));
+        }
+        self.recovery_files.retain(|f| !is_level_file(f));
+    }
+
+    /// The writer jobs for an autosave of the current state, if one is needed: one file, or one
+    /// per open level when the nests do not write back. Each marker names the project file
+    /// (none for a nest level, which must never be saved over it), the protected reference
+    /// original, the session and the generation.
+    pub fn take_autosave(&mut self) -> Vec<crate::writer::WriteJob> {
+        self.last_autosave = Instant::now();
+        if !self.needs_autosave() {
+            return Vec::new();
+        }
+        let generation = crate::writer::next_generation();
+        self.next_generation = generation;
+        let parts = self.recovery_parts();
+        let whole = parts.len() == 1;
+        if whole {
+            self.remove_level_files();
+            self.autosaved = Some(parts[0].1.clone());
+            self.autosaved_levels.clear();
+        } else {
+            self.autosaved_levels = self.levels();
+            self.levels_pending = Some(generation);
+        }
+        self.autosaved_generation = generation;
+        let mut jobs = Vec::new();
+        for (file, project, level, name) in parts {
+            if !self.recovery_files.contains(&file) {
+                self.recovery_files.push(file.clone());
+            }
+            jobs.push(self.recovery_write(file, project, level, name, generation));
+        }
+        jobs
+    }
+
+    fn recovery_write(
+        &self,
+        file: PathBuf,
+        project: ValidProject,
+        level: u32,
+        name: String,
+        generation: u64,
+    ) -> crate::writer::WriteJob {
+        let marker = Recovery {
+            project: if level == 0 { self.path.clone() } else { None },
+            saved_at: unix_now(),
+            name,
+            protected_original: self.source_path.clone(),
+            session: session_id().to_string(),
+            generation,
+            level,
+            level_of: (level > 0).then(|| self.nests.first().map(|f| f.parent.project().name.clone())).flatten(),
+        };
+        crate::writer::WriteJob { kind: crate::writer::JobKind::Autosave { marker }, path: file, generation, project }
     }
 
     /// A save failed: its state is not on disk, so autosaves of it are needed again.
@@ -307,81 +537,55 @@ impl Document {
         self.saving = None;
     }
 
-    /// The writer job for an autosave of the current state, if one is needed. Its marker names
-    /// the project file, the protected reference original, the session and the generation.
-    pub fn take_autosave(&mut self) -> Option<crate::writer::WriteJob> {
-        self.last_autosave = Instant::now();
-        if !self.needs_autosave() {
-            return None;
-        }
-        let (generation, project) = self.snapshot();
-        let file = self.autosave_dir.join(format!("{}.{EXTENSION}", self.autosave_key));
-        let marker = Recovery {
-            project: self.path.clone(),
-            saved_at: unix_now(),
-            name: project.name.clone(),
-            protected_original: self.source_path.clone(),
-            session: session_id().to_string(),
-            generation,
-        };
-        self.autosaved = Some(project.clone());
-        self.autosaved_generation = generation;
-        if !self.recovery_files.contains(&file) {
-            self.recovery_files.push(file.clone());
-        }
-        Some(crate::writer::WriteJob {
-            kind: crate::writer::JobKind::Autosave { marker },
-            path: file,
-            generation,
-            project,
-        })
-    }
-
     /// The recovery write for the current state when it has unsaved changes (as an autosave
     /// writes it), made without changing what the document knows of its autosaves: written at once
     /// when the Windows session ends ([`crate::session_end`]).
-    pub fn recovery_job(&self) -> Option<crate::writer::WriteJob> {
+    pub fn recovery_job(&self) -> Vec<crate::writer::WriteJob> {
         if !self.dirty() {
-            return None;
+            return Vec::new();
         }
         let generation = crate::writer::next_generation();
-        let project = self.project().clone();
-        let marker = Recovery {
-            project: self.path.clone(),
-            saved_at: unix_now(),
-            name: project.name.clone(),
-            protected_original: self.source_path.clone(),
-            session: session_id().to_string(),
-            generation,
-        };
-        Some(crate::writer::WriteJob {
-            kind: crate::writer::JobKind::Autosave { marker },
-            path: self.autosave_dir.join(format!("{}.{EXTENSION}", self.autosave_key)),
-            generation,
-            project,
-        })
+        self.recovery_parts()
+            .into_iter()
+            .map(|(file, project, level, name)| self.recovery_write(file, project, level, name, generation))
+            .collect()
     }
 
     /// An autosave could not be written: try again next time.
     pub fn autosave_failed(&mut self, generation: u64) {
         if self.autosaved_generation == generation {
             self.autosaved = None;
+            self.autosaved_levels.clear();
+        }
+        self.autosave_answered(generation);
+    }
+
+    /// The writer answered an autosave of `generation` (written or not).
+    pub fn autosave_answered(&mut self, generation: u64) {
+        if self.levels_pending == Some(generation) {
+            self.levels_pending = None;
         }
     }
 
     /// Writes an autosave now, synchronously, if there are unsaved changes not yet autosaved.
     pub fn autosave_now(&mut self) -> Option<PathBuf> {
-        let job = self.take_autosave()?;
-        let (file, generation) = (job.path.clone(), job.generation);
+        let jobs = self.take_autosave();
+        let first = jobs.first().map(|j| (j.path.clone(), j.generation))?;
         let mut w = crate::writer::Writer::new(None);
-        w.send(job);
-        match w.wait(Duration::from_secs(60)) {
-            Some(crate::writer::WriteDone::Autosaved { result: Ok(()), .. }) => Some(file),
-            _ => {
-                self.autosave_failed(generation);
-                None
+        let n = jobs.len();
+        for job in jobs {
+            w.send(job);
+        }
+        for _ in 0..n {
+            match w.wait(Duration::from_secs(60)) {
+                Some(crate::writer::WriteDone::Autosaved { result: Ok(()), .. }) => {}
+                _ => {
+                    self.autosave_failed(first.1);
+                    return None;
+                }
             }
         }
+        Some(first.0)
     }
 
     /// Removes this document's own autosaves (on a clean close or an explicit discard). Never
@@ -485,7 +689,10 @@ impl Document {
     /// Whether the recovery file holds the current state (an autosave of exactly this state
     /// was written, or is queued and has not failed).
     pub fn recovery_holds_current(&self) -> bool {
-        self.autosaved.as_ref().is_some_and(|a| ValidProject::ptr_eq(a, self.project()))
+        match self.root_project() {
+            Ok(r) => self.autosaved.as_ref().is_some_and(|a| ValidProject::ptr_eq(a, &r)),
+            Err(_) => same_levels(&self.autosaved_levels, &self.levels()),
+        }
     }
 
     /// Applies the reference colour rule to a probed source (reference imports only), through
@@ -597,6 +804,11 @@ pub struct Recovery {
     pub session: String,
     /// The document generation it holds.
     pub generation: u64,
+    /// 0: the whole project. Otherwise the open nest at this depth, kept as a sequence of its own
+    /// because the open nests could not be written back into the project.
+    pub level: u32,
+    /// For a nest level: the project it belongs to (its name).
+    pub level_of: Option<String>,
 }
 
 /// An autosave found at startup.
@@ -619,7 +831,7 @@ pub fn autosave_dir() -> PathBuf {
 /// Autosaves left behind by sessions that did not close cleanly, newest first.
 pub fn find_recoveries(dir: &Path) -> Vec<RecoveryEntry> {
     let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut out: Vec<RecoveryEntry> = rd
+    let out: Vec<RecoveryEntry> = rd
         .flatten()
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e == EXTENSION))
@@ -634,9 +846,19 @@ pub fn find_recoveries(dir: &Path) -> Vec<RecoveryEntry> {
             let older_than_saved = record.is_some_and(|r| r.session == info.session && r.generation >= info.generation);
             RecoveryEntry { file, info, older_than_saved }
         })
+        .collect::<Vec<_>>();
+    // A main project kept with open nest levels (a set that could not be written back) is
+    // offered with them even when the project file holds the same: they belong together.
+    let sets: std::collections::HashSet<String> =
+        out.iter().filter(|e| e.info.level > 0).map(|e| e.info.session.clone()).collect();
+    let mut out: Vec<RecoveryEntry> = out
+        .into_iter()
         // Nothing is deleted without asking unless it holds exactly what the project file on
         // disk holds (byte for byte): then it offers nothing.
         .filter(|e| {
+            if e.info.level == 0 && sets.contains(&e.info.session) {
+                return true;
+            }
             let same = e.info.project.as_ref().is_some_and(|p| match (std::fs::read(p), std::fs::read(&e.file)) {
                 (Ok(a), Ok(b)) => a == b,
                 _ => false,
@@ -660,6 +882,21 @@ pub fn find_recoveries(dir: &Path) -> Vec<RecoveryEntry> {
     }
     out.sort_by_key(|e| std::cmp::Reverse(e.info.saved_at));
     out
+}
+
+/// The same levels, one for one (the same states).
+fn same_levels(a: &[ValidProject], b: &[ValidProject]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| ValidProject::ptr_eq(x, y))
+}
+
+/// A recovery file of an open nest level (see [`Document::level_file`]).
+fn is_level_file(f: &Path) -> bool {
+    f.file_stem().is_some_and(|s| {
+        let s = s.to_string_lossy();
+        s.split('-').any(|part| {
+            part.strip_prefix("nest").is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        })
+    })
 }
 
 /// Whether a recovery file was written by this run (its name carries this run's tag).

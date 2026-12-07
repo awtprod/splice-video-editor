@@ -325,6 +325,7 @@ fn clip_color(kind: &ClipKind, label: Option<&str>) -> Color32 {
 impl SpliceApp {
     /// Draws the timeline panel and turns input into commands.
     pub fn timeline_ui(&mut self, ui: &mut Ui) {
+        self.nest_breadcrumb(ui);
         self.timeline_toolbar(ui);
         let project = self.doc.project().clone();
         let base = self.doc.base_dir().map(std::path::Path::to_path_buf);
@@ -399,8 +400,12 @@ impl SpliceApp {
                 && let Some(c) = project.clips.get(e.index)
                 && let Some(m) = c.media_id.clone()
             {
-                self.pending.push(Command::MatchFrameOf(c.id.clone()));
-                let _ = m;
+                // A nest's clip steps into it; any other opens its source at this frame.
+                if project.media.iter().any(|x| x.id == m && splice_model::edit::nest::is_nest(x)) {
+                    self.pending.push(Command::EnterNest(m));
+                } else {
+                    self.pending.push(Command::MatchFrameOf(c.id.clone()));
+                }
             }
             if resp.hovered() && self.timeline.drag.is_none() {
                 let icon = match hit(&self.timeline, l) {

@@ -38,7 +38,7 @@ pub struct SessionEnd {
     #[cfg(windows)]
     hwnd: AtomicIsize,
     /// The recovery write of the current unsaved state (kept up to date by the editor).
-    recovery: Mutex<Option<WriteJob>>,
+    recovery: Mutex<Vec<WriteJob>>,
     repaint: Mutex<Option<egui::Context>>,
 }
 
@@ -63,8 +63,9 @@ impl SessionEnd {
         }
     }
 
-    /// The recovery write of the current unsaved state (`None`: nothing unsaved).
-    pub fn set_recovery(&self, job: Option<WriteJob>) {
+    /// The recovery writes of the current unsaved state (none: nothing unsaved; several: one per
+    /// open nested sequence that could not be written back).
+    pub fn set_recovery(&self, job: Vec<WriteJob>) {
         if let Ok(mut r) = self.recovery.lock() {
             *r = job;
         }
@@ -87,11 +88,11 @@ impl SessionEnd {
     /// The session is ending (`WM_ENDSESSION`, ending): the unsaved work is written to its
     /// recovery file now, then the editor quits without asking.
     pub fn ending(&self) {
-        let job = self.recovery.lock().ok().and_then(|mut r| r.take());
-        if let Some(job) = job
-            && let Err(e) = crate::writer::write_now(&job)
-        {
-            log::error!("the session ended before the unsaved work could be kept: {e}");
+        let jobs = self.recovery.lock().map(|mut r| std::mem::take(&mut *r)).unwrap_or_default();
+        for job in &jobs {
+            if let Err(e) = crate::writer::write_now(job) {
+                log::error!("the session ended before the unsaved work could be kept: {e}");
+            }
         }
         self.committed.store(true, Ordering::Release);
         self.wake();

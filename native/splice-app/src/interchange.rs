@@ -343,6 +343,9 @@ pub struct AafSettings {
     pub replace: Option<PathBuf>,
     /// The existing file the dialog last asked about: its Replace button confirms that one.
     pub asked: Option<PathBuf>,
+    /// Only the nested sequence open, chosen in the dialog (else the whole project, every open
+    /// nest written back).
+    pub this_sequence: bool,
 }
 
 impl AafSettings {
@@ -360,6 +363,7 @@ impl AafSettings {
             range: None,
             replace: None,
             asked: None,
+            this_sequence: false,
         }
     }
 }

@@ -35,7 +35,8 @@ impl SpliceApp {
 
     /// File > AAF turnover for sound…
     pub fn open_aaf_dialog(&mut self) {
-        let p = self.doc.project();
+        // Named for the whole project (what it turns over unless told otherwise).
+        let p = self.doc.root_project().unwrap_or_else(|_| self.doc.project().clone());
         let s = AafSettings::new(&p.name.clone(), &self.delivery_folder(), p.frame_rate);
         self.dialog = Some(Dialog::Aaf(Box::new(s), None));
     }
@@ -71,12 +72,66 @@ impl SpliceApp {
         }
     }
 
+    /// What an interchange export writes: the whole project with every open nest written back,
+    /// unless the user chose the nested sequence open alone (`this_sequence`).
+    pub fn exported_project(&self, this_sequence: bool) -> Result<splice_model::ValidProject, String> {
+        if this_sequence && !self.doc.nests.is_empty() {
+            Ok(self.doc.project().clone())
+        } else {
+            self.doc.root_project()
+        }
+    }
+
+    /// The caption files an export with `s` writes, checked by the write rule, and the existing
+    /// ones the user has not yet decided about (replace or keep).
+    pub fn caption_plan(
+        &self,
+        s: &ExportSettings,
+    ) -> Result<(Vec<crate::export::CaptionTarget>, Vec<PathBuf>), String> {
+        let selection: Vec<_> = self.selection.iter().cloned().collect();
+        let p = self.doc.project();
+        let range = crate::export::span_range(p, s.span, &selection)?;
+        let (from, to) = range.unwrap_or((splice_model::Time::ZERO, p.timeline_end()));
+        let has_cues = !splice_model::edit::captions::cues_in(p, from, to).is_empty();
+        // "Keep them (no caption files)": none at all, new ones included.
+        if !s.caption_keep.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let guard = self.guard();
+        let mut targets = Vec::new();
+        let mut asked = Vec::new();
+        for kind in crate::export::caption_kinds(&s.caption_files, has_cues) {
+            let path = crate::export::sidecar_path(&s.path, kind);
+            match guard.check(&path, None)? {
+                crate::guard::Dest::New(p) => {
+                    targets.push(crate::export::CaptionTarget { kind, path: p, replaces: false })
+                }
+                crate::guard::Dest::Replaces(p) => {
+                    if s.caption_replace.iter().any(|r| crate::guard::same_file(r, &p)) {
+                        targets.push(crate::export::CaptionTarget { kind, path: p, replaces: true });
+                    } else {
+                        asked.push(p);
+                    }
+                }
+            }
+        }
+        Ok((targets, asked))
+    }
+
     /// Starts an export (the dialog's Export button, and tests).
     pub fn start_export(&mut self, mut settings: ExportSettings) -> Result<(), String> {
         if self.export.is_some() {
             return Err("An export is already running.".into());
         }
         settings.path = self.confirmed_destination(&settings.path, settings.replace.as_deref())?;
+        // The caption files beside it get the same rule: an existing one is replaced only once
+        // confirmed, and one the user keeps is not written.
+        let (targets, asked) = self.caption_plan(&settings)?;
+        if !asked.is_empty() {
+            let names: Vec<String> = asked.iter().map(|p| p.display().to_string()).collect();
+            return Err(format!("{} already exists. Replace the caption files?", names.join(" and ")));
+        }
+        settings.caption_targets = targets;
         let gpu = self.gpu.as_ref().map(|g| g.gpu.clone()).ok_or("Exporting needs a GPU (none was found).")?;
         let selection: Vec<_> = self.selection.iter().cloned().collect();
         let base = self.doc.base_dir().map(Path::to_path_buf);
@@ -133,7 +188,7 @@ impl SpliceApp {
             let folder = settings.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
             self.guard().check_folder(&folder.join(name))?;
         }
-        let project = self.doc.project().clone();
+        let project = self.exported_project(settings.this_sequence)?;
         let base = self.doc.base_dir().map(Path::to_path_buf);
         let shown = settings.path.display().to_string();
         self.interchange = Some(crate::interchange::Job::spawn(format!("Writing {shown}"), move || {
@@ -175,7 +230,8 @@ impl SpliceApp {
         let guard = self.guard();
         guard.check(&foreign.path, Some(&foreign.path))?;
         guard.check(&crate::interchange::premiere_backup(&foreign.path), None)?;
-        let project = self.doc.project().clone();
+        // A project is saved whole, whatever nest is open.
+        let project = self.doc.root_project()?;
         let shown = foreign.path.display().to_string();
         self.interchange = Some(crate::interchange::Job::spawn(format!("Saving {shown}"), move || {
             Outcome::PremiereSaved(crate::interchange::save_premiere(&project, &foreign.path, foreign.index))
@@ -413,27 +469,67 @@ impl SpliceApp {
                             s.ceiling = cap.then_some(c);
                         });
                         ui.end_row();
+                        ui.label("Caption files");
+                        ui.horizontal(|ui| {
+                            use splice_model::edit::captions::CaptionFile;
+                            for (kind, label) in
+                                [(CaptionFile::Srt, "SubRip (.srt)"), (CaptionFile::Vtt, "WebVTT (.vtt)")]
+                            {
+                                let mut on = s.caption_files.contains(&kind);
+                                if ui.checkbox(&mut on, label).changed() {
+                                    s.caption_files.retain(|k| *k != kind);
+                                    if on {
+                                        s.caption_files.push(kind);
+                                    }
+                                }
+                            }
+                        });
+                        ui.end_row();
                     });
                     if let Some(e) = &error {
                         ui.colored_label(theme::WARN, e);
                     }
+                    let mut retry = false;
+                    if !s.caption_asked.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Replace the caption files").clicked() {
+                                s.caption_replace.append(&mut s.caption_asked);
+                                retry = true;
+                            }
+                            if ui.button("Keep them (no caption files)").clicked() {
+                                s.caption_keep.append(&mut s.caption_asked);
+                                retry = true;
+                            }
+                        });
+                    }
                     ui.horizontal(|ui| {
                         if ui.button("Export").clicked() {
                             s.replace = None;
-                            match self.start_export((*s).clone()) {
-                                Ok(()) => *keep = false,
-                                Err(e) => {
-                                    // Remember which file was asked about: Replace confirms it.
-                                    s.asked = e.ends_with("already exists. Replace it?").then(|| s.path.clone());
-                                    error = Some(e);
-                                }
-                            }
+                            s.caption_replace.clear();
+                            s.caption_keep.clear();
+                            retry = true;
                         }
                         if s.asked.as_ref() == Some(&s.path) && ui.button("Replace").clicked() {
                             s.replace = s.asked.clone();
+                            retry = true;
+                        }
+                        if retry {
                             match self.start_export((*s).clone()) {
                                 Ok(()) => *keep = false,
-                                Err(e) => error = Some(e),
+                                Err(e) => {
+                                    // Remember which files were asked about: Replace confirms them.
+                                    s.asked = if e.ends_with("already exists. Replace it?") {
+                                        Some(s.path.clone())
+                                    } else {
+                                        s.asked.take().filter(|a| s.replace.as_ref() == Some(a))
+                                    };
+                                    s.caption_asked = if e.ends_with("Replace the caption files?") {
+                                        self.caption_plan(&s).map(|(_, a)| a).unwrap_or_default()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    error = Some(e);
+                                }
                             }
                         }
                         if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -492,6 +588,19 @@ impl SpliceApp {
                     ui.set_width(600.0);
                     ui.heading("AAF turnover for sound");
                     egui::Grid::new("aaf-grid").num_columns(2).show(ui, |ui| {
+                        if !self.doc.nests.is_empty() {
+                            ui.label("Sequence");
+                            ui.vertical(|ui| {
+                                ui.radio_value(&mut s.this_sequence, false, "The whole project (main sequence)");
+                                let open = self.doc.nests.last().map(|f| f.name.clone()).unwrap_or_default();
+                                ui.radio_value(
+                                    &mut s.this_sequence,
+                                    true,
+                                    format!("Only this nested sequence ({open})"),
+                                );
+                            });
+                            ui.end_row();
+                        }
                         ui.label("AAF file");
                         let mut text = s.path.display().to_string();
                         if ui.add(egui::TextEdit::singleline(&mut text).desired_width(420.0)).changed() {

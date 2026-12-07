@@ -26,6 +26,7 @@ use splice_audio::loudness::{Normalization, Run};
 use splice_audio::render::{MixSource, PcmSource};
 use splice_engine::encode::{AudioSource, Container, OutputColor, VideoCodec};
 use splice_engine::{Engine, EngineOptions, ExportOptions, ExportReport};
+use splice_model::edit::captions::CaptionFile;
 use splice_model::{FrameRate, Time, ValidProject};
 
 /// The presets offered, with a plain name: (codec name, label).
@@ -158,6 +159,17 @@ pub struct ExportSettings {
     pub replace: Option<PathBuf>,
     /// The existing file the dialog last asked about: its Replace button confirms that one.
     pub asked: Option<PathBuf>,
+    /// Caption files written beside the export (`captionFiles`): SubRip and/or WebVTT.
+    pub caption_files: Vec<CaptionFile>,
+    /// Existing caption files the user agreed to replace (as the system resolves them).
+    pub caption_replace: Vec<PathBuf>,
+    /// Existing caption files the user chose to keep ("Keep them (no caption files)"): then no
+    /// caption file is written at all, new ones included.
+    pub caption_keep: Vec<PathBuf>,
+    /// The caption files the dialog last asked about.
+    pub caption_asked: Vec<PathBuf>,
+    /// The caption files to write, checked when the export starts ([`crate::flows`]).
+    pub caption_targets: Vec<CaptionTarget>,
 }
 
 impl ExportSettings {
@@ -178,6 +190,11 @@ impl ExportSettings {
             ceiling: Some(-1.0),
             replace: None,
             asked: None,
+            caption_files: Vec::new(),
+            caption_replace: Vec::new(),
+            caption_keep: Vec::new(),
+            caption_asked: Vec::new(),
+            caption_targets: Vec::new(),
         }
     }
 
@@ -340,6 +357,76 @@ fn export_project(project: &ValidProject, s: &ExportSettings) -> Result<ValidPro
         p.frame_rate = r;
     }
     ValidProject::check(p).map_err(|e| format!("The sequence cannot be exported at that size or rate: {}", e.message))
+}
+
+/// A caption file beside an export: its kind, where, and whether it replaces a file there the
+/// user agreed to replace.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaptionTarget {
+    pub kind: CaptionFile,
+    pub path: PathBuf,
+    pub replaces: bool,
+}
+
+/// `<path without its extension>.<srt|vtt>` (a dotted name keeps its dots: `cut.rev.srt`).
+pub fn sidecar_path(path: &Path, kind: CaptionFile) -> PathBuf {
+    let mut name = path.with_extension("").into_os_string();
+    name.push(".");
+    name.push(kind.extension());
+    PathBuf::from(name)
+}
+
+/// The caption files an export to `path` writes (`render_movie.py`): each kind asked for; when
+/// none is but there are captions in the range, SubRip anyway (the file carries no subtitle
+/// track: the reference's rule for a container without one). Nothing without captions.
+pub fn caption_kinds(asked: &[CaptionFile], has_cues: bool) -> Vec<CaptionFile> {
+    if !has_cues {
+        return Vec::new();
+    }
+    let mut wanted: Vec<CaptionFile> = Vec::new();
+    for k in asked {
+        if !wanted.contains(k) {
+            wanted.push(*k);
+        }
+    }
+    if wanted.is_empty() {
+        wanted.push(CaptionFile::Srt);
+    }
+    wanted
+}
+
+/// Writes the export's caption files (`targets`, checked before the export started), the cues
+/// cut to the range and timed from its first frame; a file that appeared at a new target since
+/// is never replaced. Returns the notices: SubRip written unasked, existing files kept.
+pub fn write_caption_files(
+    cues: &[(f64, f64, String)],
+    targets: &[CaptionTarget],
+    asked: &[CaptionFile],
+    kept: &[PathBuf],
+) -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    if cues.is_empty() {
+        return Ok(notes);
+    }
+    if asked.is_empty() && targets.iter().any(|t| t.kind == CaptionFile::Srt) {
+        notes.push(
+            "This file carries no subtitle track: the captions were written to a sidecar SRT file beside it.".into(),
+        );
+    }
+    for t in targets {
+        let dest = if t.replaces {
+            crate::guard::Dest::Replaces(t.path.clone())
+        } else {
+            crate::guard::Dest::New(t.path.clone())
+        };
+        let text = splice_model::edit::captions::sidecar_text(cues, t.kind);
+        crate::guard::publish(&dest, text.as_bytes())?;
+    }
+    if !kept.is_empty() {
+        let names: Vec<String> = kept.iter().map(|k| k.display().to_string()).collect();
+        notes.push(format!("{} already existed and was kept: no caption files were written.", names.join(" and ")));
+    }
+    Ok(notes)
 }
 
 /// The range to export.
@@ -527,6 +614,8 @@ pub fn start(
         return Err("Choose where to write the file.".into());
     }
     let range = span_range(project, settings.span, selection)?;
+    let (from, to) = range.unwrap_or((Time::ZERO, project.timeline_end()));
+    let cues = splice_model::edit::captions::cues_in(project, from, to);
     let seq = export_project(project, &settings)?;
     let (first, stop) = splice_engine::export::export_range(&seq, range).map_err(|e| e.to_string())?;
     let cancel = Arc::new(AtomicBool::new(false));
@@ -591,7 +680,13 @@ pub fn start(
                 );
                 let report = splice_engine::export(&mut engine, &gpu, &seq, &settings.path, options)
                     .map_err(|e| e.to_string())?;
-                let warnings = report.notices.iter().map(ToString::to_string).collect();
+                let mut warnings: Vec<String> = report.notices.iter().map(ToString::to_string).collect();
+                warnings.extend(write_caption_files(
+                    &cues,
+                    &settings.caption_targets,
+                    &settings.caption_files,
+                    &settings.caption_keep,
+                )?);
                 Ok(ExportOutcome {
                     path: settings.path.clone(),
                     report,
