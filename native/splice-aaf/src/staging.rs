@@ -15,8 +15,12 @@
 //! known to be live by a lock its export holds on its `lock` file for as long as it runs (an OS
 //! lock: `flock` on Unix, `LockFileEx` on Windows, released when the process ends, however it
 //! ends); a folder whose lock is held is never touched or reported, and one whose lock cannot be
-//! tested is reported as possibly in use, never as safe to delete. The folder is made under
-//! another name (`.splice-aaf-init-*`) and given its staging name only once its lock is held.
+//! tested is reported as possibly in use, never as safe to delete (as is one just made, in the
+//! moment before its export takes the lock). The folder is made under its final, unique name
+//! (`create_dir`, which fails if it exists) and locked before anything else is written in it; it
+//! is never renamed (Windows refuses to rename a folder while a file in it is open). Every lock
+//! handle is opened with the standard library's default sharing (read, write and delete on
+//! Windows), so other exports can open the file to test the lock.
 //!
 //! Publishing is serialised per destination folder on this machine: from the first move to the
 //! end of any rollback, an export holds an OS lock on a file in the user's own lock folder
@@ -35,8 +39,8 @@ fn io(path: &Path, e: std::io::Error) -> String {
 }
 
 pub struct Staging {
-    /// The owner's lock on `root/lock`, held while this lives.
-    _lock: std::fs::File,
+    /// The owner's lock on `root/lock`, held while this lives (released last when it is dropped).
+    lock: Option<std::fs::File>,
     root: PathBuf,
     media: PathBuf,
     folder: PathBuf,
@@ -61,25 +65,24 @@ impl Staging {
         std::fs::create_dir_all(folder).map_err(|e| io(folder, e))?;
         let leftovers = leftovers(folder);
         let seed = crate::ids::text(&crate::ids::random_seed());
-        // Made under a name the scan for leftovers reads as "being made", locked, then renamed:
-        // a staging folder is never seen without its lock held.
-        let init = folder.join(format!("{INIT}{}", &seed[..13]));
-        std::fs::create_dir(&init).map_err(|e| io(&init, e))?;
+        // Its final name, made new (fails if it exists), then locked before anything else is
+        // written in it. A scan in between finds no lock file: "possibly in use", never "safe".
+        let root = folder.join(format!("{STAGING}{}", &seed[..13]));
+        std::fs::create_dir(&root).map_err(|e| io(&root, e))?;
         // Held until this is dropped or the process ends: the folder is live while it is held.
-        let lock_path = init.join(LOCK);
+        let lock_path = root.join(LOCK);
         let locked = std::fs::OpenOptions::new()
             .create_new(true)
             .read(true)
             .write(true)
             .open(&lock_path)
             .and_then(|f| f.lock().map(|_| f));
-        let root = folder.join(format!("{STAGING}{}", &seed[..13]));
-        let lock = match locked.and_then(|f| std::fs::rename(&init, &root).map(|_| f)) {
+        let lock = match locked {
             Ok(f) => f,
             Err(e) => {
                 // Only the folder this made, with at most its lock file.
                 let _ = std::fs::remove_file(&lock_path);
-                let _ = std::fs::remove_dir(&init);
+                let _ = std::fs::remove_dir(&root);
                 return Err(io(&lock_path, e));
             }
         };
@@ -87,7 +90,7 @@ impl Staging {
         std::fs::create_dir(&media).map_err(|e| io(&media, e))?;
         std::fs::create_dir(root.join("previous")).map_err(|e| io(&root, e))?;
         Ok(Staging {
-            _lock: lock,
+            lock: Some(lock),
             root,
             media,
             folder: folder.to_path_buf(),
@@ -232,9 +235,8 @@ impl Staging {
 const CRASHED: &str = "simulated crash while publishing";
 /// The file in a staging folder its export holds locked while it runs.
 const LOCK: &str = "lock";
-/// A staging folder's name, and its name while it is being made (before its lock is held).
+/// A staging folder's name.
 const STAGING: &str = ".splice-aaf-staging-";
-const INIT: &str = ".splice-aaf-init-";
 /// The user's folder for publish locks, made if missing: `$XDG_RUNTIME_DIR/splice/locks` on
 /// Linux and other Unix systems (else the cache folder, `$XDG_CACHE_HOME` or `~/.cache`, then
 /// the temporary folder), `%LOCALAPPDATA%\\Splice\\locks` on Windows (else the temporary folder).
@@ -289,8 +291,7 @@ fn note(root: &Path, n: usize, destination: &Path) {
 }
 
 /// Earlier exports' leftovers in `folder`, described for the report, changing nothing: each
-/// staging folder (`.splice-aaf-staging-*`, or `.splice-aaf-init-*` for one being made; a real
-/// folder, not a link) whose lock no export holds, with the earlier files it holds
+/// staging folder (`.splice-aaf-staging-*`, a real folder, not a link) whose lock no export holds, with the earlier files it holds
 /// (`previous/<n>`) and, where its journal says, where each was. A folder whose lock is held
 /// belongs to an export still running (this process's or another's, whatever path it was opened
 /// by) and is left out. A folder whose lock cannot be tested (no lock file, or one that cannot be
@@ -301,10 +302,7 @@ pub fn leftovers(folder: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(folder) else { return notes };
     let mut found: Vec<PathBuf> = entries
         .flatten()
-        .filter(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            name.starts_with(STAGING) || name.starts_with(INIT)
-        })
+        .filter(|e| e.file_name().to_string_lossy().starts_with(STAGING))
         .map(|e| e.path())
         .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))
         .collect();
@@ -407,8 +405,25 @@ impl Drop for Staging {
             return;
         }
         // Published or not, the staging folder goes: it holds only this attempt's files and,
-        // after a successful publish, the earlier files that were replaced.
-        let _ = std::fs::remove_dir_all(&self.root);
+        // after a successful publish, the earlier files that were replaced. Its lock is released
+        // last, once nothing but the lock file is left (a scan in between finds an abandoned,
+        // empty staging folder, which it is).
+        if let Ok(entries) = std::fs::read_dir(&self.root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.file_name().is_some_and(|n| n == LOCK) {
+                    continue;
+                }
+                let _ = if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    std::fs::remove_dir_all(&p)
+                } else {
+                    std::fs::remove_file(&p)
+                };
+            }
+        }
+        drop(self.lock.take());
+        let _ = std::fs::remove_file(self.root.join(LOCK));
+        let _ = std::fs::remove_dir(&self.root);
         if !self.published && self.created_folder {
             let _ = std::fs::remove_dir(&self.folder);
         }
