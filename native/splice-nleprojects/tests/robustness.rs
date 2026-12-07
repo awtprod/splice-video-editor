@@ -191,27 +191,52 @@ fn peak_rss_kib() -> Option<u64> {
 }
 
 /// An oversize file given to `open_any` (and `inspect`) is refused without being read: the kind
-/// is told from its first bytes and it is read only to that kind's limit (it was read up to
-/// 600 MB first). Sparse files: no disk is used.
+/// is told from its first bytes and a file over that kind's limit is refused by its size (it was
+/// read up to 600 MB first, then up to the limit). Sparse files: no disk is used. Each open runs
+/// in a child process (this test binary, filtered to this test) that reports its own peak memory,
+/// so tests running beside it in this process cannot move the measure.
 #[test]
 fn an_oversize_project_is_refused_without_reading_it_whole() {
+    const CHILD: &str = "SPLICE_NLE_OVERSIZE_CHILD";
+    if let Ok(path) = std::env::var(CHILD) {
+        let e =
+            splice_nleprojects::cli::open_any(std::path::Path::new(&path), &Default::default()).expect_err("refused");
+        println!("REFUSED {}", e.to_string().replace('\n', " "));
+        println!("PEAK_KIB {}", peak_rss_kib().unwrap_or(0));
+        return;
+    }
     let dir = std::env::temp_dir().join(format!("splice-nle-oversize-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let options = splice_nleprojects::cli::Options::default();
-    for (name, head) in [("big.prproj", &b"\x1f\x8b"[..]), ("big.drp", &b"PK\x03\x04"[..])] {
+    for (name, head, words) in [
+        ("big.prproj", &b"\x1f\x8b"[..], "Premiere project is too large"),
+        ("big.drp", &b"PK\x03\x04"[..], "larger than Splice opens"),
+    ] {
         let path = dir.join(name);
         let f = std::fs::File::create(&path).unwrap();
         use std::io::Write;
         (&f).write_all(head).unwrap();
         f.set_len(700 << 20).unwrap();
         drop(f);
-        let before = peak_rss_kib();
-        let e = splice_nleprojects::cli::open_any(&path, &options).expect_err("refused");
-        let text = e.to_string();
-        assert!(text.contains("too large") || text.contains("larger than"), "{name}: {text}");
-        if let (Some(a), Some(b)) = (before, peak_rss_kib()) {
-            // The kind's limit at most (a .drp's 256 MB), never the whole 700 MB or the old 600 MB.
-            assert!(b.saturating_sub(a) < 300 << 10, "{name}: peak memory grew {} MiB", (b - a) >> 10);
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "an_oversize_project_is_refused_without_reading_it_whole",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, &path)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{name}: the child failed: {text}{}", String::from_utf8_lossy(&out.stderr));
+        // (libtest prints "test <name> ... " before the test's own output, on the same line.)
+        let line = |key: &str| text.lines().find_map(|l| l.split_once(key).map(|(_, v)| v.to_string()));
+        let refused = line("REFUSED ").unwrap_or_default();
+        assert!(refused.contains(words), "{name}: {refused}");
+        if cfg!(target_os = "linux") {
+            let peak: u64 = line("PEAK_KIB ").and_then(|v| v.trim().parse().ok()).unwrap_or(0);
+            // A fresh process opening a 700 MB file: well under the smallest limit (50 MB).
+            assert!(peak > 0 && peak < 48 << 10, "{name}: the child's peak memory was {} MiB", peak >> 10);
         }
     }
     let _ = std::fs::remove_dir_all(dir);

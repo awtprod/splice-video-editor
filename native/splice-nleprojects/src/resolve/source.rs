@@ -226,16 +226,23 @@ fn is_seq_member(name: &str) -> bool {
     })
 }
 
+/// The refusal of a `.drp` larger than [`MAX_DRP_BYTES`] (or the `--limit` value), and that limit.
+pub fn drp_limit() -> usize {
+    lim("MAX_DRP_BYTES", MAX_DRP_BYTES)
+}
+
+/// The words a `.drp` over [`drp_limit`] is refused with.
+pub fn drp_too_large() -> Error {
+    Error::invalid(format!("The project file is larger than Splice opens ({} MB).", drp_limit() / (1024 * 1024)))
+}
+
 /// Read a `.drp` archive.
 pub fn load_drp(data: &[u8]) -> Result<Source> {
     if data.is_empty() {
         return Err(Error::invalid("The file is empty."));
     }
-    if data.len() > lim("MAX_DRP_BYTES", MAX_DRP_BYTES) {
-        return Err(Error::invalid(format!(
-            "The project file is larger than Splice opens ({} MB).",
-            lim("MAX_DRP_BYTES", MAX_DRP_BYTES) / (1024 * 1024)
-        )));
+    if data.len() > drp_limit() {
+        return Err(drp_too_large());
     }
     if data.starts_with(SQLITE_MAGIC) {
         return Err(Error::invalid("This is a Resolve library database. Use File → Open from Resolve library."));

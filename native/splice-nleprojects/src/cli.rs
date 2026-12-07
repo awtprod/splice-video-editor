@@ -293,17 +293,29 @@ fn head_of(path: &Path) -> Result<Vec<u8>> {
 }
 
 /// Open any supported file as reference JSON (sequence/timeline `o.index`). The kind is told
-/// from the file's first bytes, and the file is then read only up to that kind's limit (a library
-/// database is not read whole at all): an oversize file is refused without reading it.
+/// from the file's first bytes; a file over that kind's limit is refused by its size, in the
+/// kind's own words, without being read, and any other is read only up to the limit (a library
+/// database is not read whole at all).
 pub fn open_any(path: &Path, o: &Options) -> Result<Json> {
+    let size =
+        std::fs::metadata(path).map_err(|e| Error::invalid(format!("cannot read {}: {e}", path.display())))?.len();
     match sniff(&head_of(path)?) {
         "library" => library_open(path, o, &Linking::None, None),
-        // One byte past each kind's limit: its reader refuses the file as it always has.
         "drp" => {
-            let limit = crate::resolve::source::lim("MAX_DRP_BYTES", crate::resolve::source::MAX_DRP_BYTES);
-            drp_open(&read_up_to(path, limit as u64 + 1)?, o, &Linking::None)
+            let limit = crate::resolve::source::drp_limit() as u64;
+            if size > limit {
+                return Err(crate::resolve::source::drp_too_large());
+            }
+            // (One byte past the limit: a file that grew since is refused by the reader.)
+            drp_open(&read_up_to(path, limit + 1)?, o, &Linking::None)
         }
-        _ => premiere_open(&read_up_to(path, crate::premiere::document::MAX_PROJECT_BYTES as u64 + 1)?, o),
+        _ => {
+            let limit = crate::premiere::document::MAX_PROJECT_BYTES as u64;
+            if size > limit {
+                return Err(crate::premiere::document::too_large());
+            }
+            premiere_open(&read_up_to(path, limit + 1)?, o)
+        }
     }
 }
 
