@@ -185,6 +185,9 @@ pub trait AudioMonitor {
     fn last_switch(&self) -> Option<splice_audio::realtime::SwitchReport> {
         None
     }
+    /// Tests: the sound engine's feeder stalls for `d` once, at its next mix change.
+    #[doc(hidden)]
+    fn stall_feeder_once(&self, _d: std::time::Duration) {}
 }
 
 /// Levels heard since the last read.

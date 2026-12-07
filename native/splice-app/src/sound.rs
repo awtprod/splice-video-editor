@@ -428,6 +428,12 @@ impl AudioMonitor for MixAudio {
         self.engine.as_ref().and_then(Engine::last_switch)
     }
 
+    fn stall_feeder_once(&self, d: std::time::Duration) {
+        if let Some(e) = &self.engine {
+            e.stall_feeder_once(d);
+        }
+    }
+
     fn mix_generations(&self) -> Option<(u64, u64)> {
         self.engine.as_ref().map(Engine::plan_generations)
     }

@@ -79,6 +79,68 @@ fn wait_app(h: &mut Harness<'_, SpliceApp>) {
     h.step();
 }
 
+/// A mute of A2 while playing, as measured.
+struct Mute {
+    /// From the click to the engine being asked for the new mix (the interface's part), s.
+    asked_after: Option<f64>,
+    /// The engine's account of the switch (its own timeline and the device's).
+    switch: Option<splice_audio::realtime::SwitchReport>,
+    levels: splice_app::app::Levels,
+    log: Vec<String>,
+}
+
+/// Clicks A2's Mute while playing and follows the change for 1.3 s.
+fn mute_a2(h: &mut Harness<'_, SpliceApp>) -> Mute {
+    let before = h.state().program.audio.mix_generations().map_or(0, |g| g.0);
+    h.get_by_label("Mute A2").click();
+    let muted = Instant::now();
+    let mut asked_after: Option<f64> = None;
+    let mut log = Vec::new();
+    while muted.elapsed() < Duration::from_millis(1300) {
+        h.step();
+        let a = h.state();
+        if asked_after.is_none() && a.program.audio.mix_generations().is_some_and(|(asked, _)| asked > before) {
+            asked_after = Some(muted.elapsed().as_secs_f64());
+        }
+        // (Reading the meters here would take the peaks from the application's own meters.)
+        let phases: Vec<String> = a.frame_stats.phases.iter().map(|(n, ms)| format!("{n} {ms:.1}")).collect();
+        log.push(format!(
+            "{:6.3}s | levels A1 {:.4} A2 {:.4} master {:?} | {} | frame: {}",
+            muted.elapsed().as_secs_f64(),
+            a.levels.tracks.get(&-1).copied().unwrap_or(0.0),
+            a.levels.tracks.get(&-2).copied().unwrap_or(0.0),
+            a.levels.master,
+            a.program.audio.diagnostics(),
+            phases.join(", ")
+        ));
+    }
+    let switch = h.state().program.audio.last_switch().filter(|s| s.plan > before);
+    Mute { asked_after, switch, levels: h.state().levels.clone(), log }
+}
+
+/// A mute is prompt when:
+/// - it reaches the engine within 250 ms of the click (the interface's part);
+/// - the engine has rendered the first blocks of the muted mix within 250 ms of being asked, on
+///   its own feeder-side timeline (device scheduling does not move this; a slow or stalled
+///   feeder or builder does, and fails it);
+/// - it is presented (the device callback takes the first muted block) within 1 s of being
+///   asked: a looser bound, since a loaded runner can starve the device thread. Nothing is
+///   subtracted for underruns: they cannot tell runner starvation from a slow mute.
+fn mute_check(m: &Mute) -> Result<String, String> {
+    let asked = m.asked_after.ok_or("the mute never reached the engine")?;
+    let s = m.switch.ok_or("the engine never switched to the muted mix")?;
+    let rendered = s.rendered_after.ok_or("the muted mix was never rendered")?.as_secs_f64();
+    let heard = s.heard_after.as_secs_f64();
+    let shown = format!(
+        "asked {:.1} ms after the click, rendered {:.1} ms and heard {:.1} ms after that, {} underruns",
+        asked * 1e3,
+        rendered * 1e3,
+        heard * 1e3,
+        s.underruns
+    );
+    if asked < 0.25 && rendered < 0.25 && heard < 1.0 { Ok(shown) } else { Err(shown) }
+}
+
 #[test]
 fn play_follows_the_sound_clock_with_meters_and_mute_is_heard_at_once() {
     let _serial = serial();
@@ -144,68 +206,53 @@ fn play_follows_the_sound_clock_with_meters_and_mute_is_heard_at_once() {
     assert!(levels.master.iter().any(|v| *v > 0.03), "master meter: {levels:?}");
     shoot(&mut h, "int-01-playing");
     // Mute A2 by its header button while playing: its meter falls, A1's keeps going.
-    let before = h.state().program.audio.mix_generations().map_or(0, |g| g.0);
-    h.get_by_label("Mute A2").click();
-    let muted = Instant::now();
-    let mut heard_after: Option<f64> = None;
-    // When the mute reached the engine (a new plan asked for): the interface's part.
-    let mut asked_after: Option<f64> = None;
-    let mut mute_log = Vec::new();
-    while muted.elapsed() < Duration::from_millis(1300) {
-        h.step();
-        let a = h.state();
-        let mix = a.doc.project().track_mix.as_ref().and_then(|m| m.get("-2")).and_then(|x| x.mute);
-        if asked_after.is_none() && a.program.audio.mix_generations().is_some_and(|(asked, _)| asked > before) {
-            asked_after = Some(muted.elapsed().as_secs_f64());
-        }
-        if heard_after.is_none()
-            && let Some((asked, heard)) = a.program.audio.mix_generations()
-            && asked > before
-            && heard == asked
-        {
-            heard_after = Some(muted.elapsed().as_secs_f64());
-        }
-        // (Reading the meters here would take the peaks from the application's own meters.)
-        let phases: Vec<String> = a.frame_stats.phases.iter().map(|(n, ms)| format!("{n} {ms:.1}")).collect();
-        mute_log.push(format!(
-            "{:6.3}s A2 muted in project {:?} | levels A1 {:.4} A2 {:.4} master {:?} | {} | frame: {}",
-            muted.elapsed().as_secs_f64(),
-            mix,
-            a.levels.tracks.get(&-1).copied().unwrap_or(0.0),
-            a.levels.tracks.get(&-2).copied().unwrap_or(0.0),
-            a.levels.master,
-            a.program.audio.diagnostics(),
-            phases.join(", ")
-        ));
-    }
-    let levels = h.state().levels.clone();
+    let mute = mute_a2(&mut h);
+    let levels = mute.levels.clone();
     let a2_silent = levels.tracks.get(&-2).is_none_or(|v| *v < 0.02);
     let a1_heard = levels.tracks.get(&-1).is_some_and(|v| *v > 0.03);
     let playing = h.state().transport.rate != 0.0;
-    // The mute's own latency, from the engine's account of it: from the request (the new plan)
-    // to the callback taking the first muted block, less the periods the device ran dry in that
-    // window (a loaded runner starving the audio threads: each underrun is a period with nothing
-    // to play, the runner's time, not the mute's). It once failed at 254 ms with 2 underruns.
-    let switch = h.state().program.audio.last_switch().filter(|s| s.plan > before);
-    let period = h.state().program.audio.engine_stats().map_or(512, |s| s.period_frames.max(1)) as f64 / 48_000.0;
-    let own = switch.map(|s| s.heard_after.as_secs_f64() - s.underruns as f64 * period);
-    let prompt = own.is_some_and(|t| t < 0.25) && asked_after.is_some_and(|t| t < 0.25);
-    println!(
-        "the mute: asked {asked_after:?} s after the click, heard {heard_after:?} s after it; engine {switch:?}, its own latency {own:?} s"
-    );
-    if !(a2_silent && a1_heard && playing && prompt) {
-        println!("after the mute, per frame:\n{}", mute_log.join("\n"));
+    let prompt = mute_check(&mute);
+    println!("the mute: {prompt:?}");
+    if !(a2_silent && a1_heard && playing && prompt.is_ok()) {
+        println!("after the mute, per frame:\n{}", mute.log.join("\n"));
     }
     assert!(playing, "playback was still running through the mute check");
-    assert!(
-        prompt,
-        "the mute reached the engine within 250 ms of the click ({asked_after:?}) and was heard within 250 ms of that, less the runner's underruns ({own:?}, {switch:?})"
-    );
+    if let Err(e) = &prompt {
+        panic!("the mute was not prompt: {e}");
+    }
     assert!(levels.tracks.get(&-2).is_none_or(|v| *v < 0.02), "A2 silent once muted: {levels:?}");
     assert!(levels.tracks.get(&-1).is_some_and(|v| *v > 0.03), "A1 still heard: {levels:?}");
     h.state_mut().stop_program();
     // Scrubbing (a grain at the moved playhead) is checked in `tests/sound.rs`.
     shoot(&mut h, "int-02-stopped-meters");
+}
+
+/// The mute check catches a slow sound feeder: one that stalls 400 ms on taking the new mix
+/// (what a debugger pause there showed passing the old check, at 455 ms with 23 underruns
+/// subtracted to 210 ms) fails it.
+#[test]
+fn a_stalled_sound_feeder_fails_the_mute_check() {
+    let _serial = serial();
+    let dir = common::scratch("int-stalled-feeder");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &m, 6);
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    step_until(&mut h, "the first engine frame", |a| a.program.last == Drawn::Picture);
+    step_until(&mut h, "the engine to warm", |a| a.program.renderer.warmed());
+    h.state_mut().play_program(1.0);
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(600) {
+        h.step();
+    }
+    h.state().program.audio.stall_feeder_once(Duration::from_millis(400));
+    let mute = mute_a2(&mut h);
+    h.state_mut().stop_program();
+    let result = mute_check(&mute);
+    println!("with the feeder stalled: {result:?}");
+    let e = result.expect_err("a 400 ms feeder stall fails the check");
+    let rendered = mute.switch.and_then(|s| s.rendered_after).expect("rendered at last");
+    assert!(rendered >= Duration::from_millis(400), "the stall is on the engine's timeline: {e}");
 }
 
 #[test]

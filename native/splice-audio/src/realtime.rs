@@ -177,6 +177,12 @@ pub struct Shared {
     switched_ns: AtomicI64,
     underruns_at_switch: AtomicU64,
     switched_plan: AtomicU64,
+    /// The newest plan whose first blocks were rendered (by the builder, or the feeder when
+    /// paused), and when: the mix switch on the engine's own side, before any device scheduling.
+    rendered_plan: AtomicU64,
+    rendered_ns: AtomicI64,
+    /// Tests: the feeder stalls this long (µs) once, when it next takes a new plan.
+    stall_next_plan_us: AtomicU64,
     /// The last mix the builder made: how long it took (µs), the lead it was asked for (µs),
     /// the blocks still queued when it was swapped in, and the switches built too late to play
     /// from their first block (feeder).
@@ -275,6 +281,9 @@ impl Shared {
             switched_ns: AtomicI64::new(0),
             underruns_at_switch: AtomicU64::new(0),
             switched_plan: AtomicU64::new(0),
+            rendered_plan: AtomicU64::new(0),
+            rendered_ns: AtomicI64::new(0),
+            stall_next_plan_us: AtomicU64::new(0),
             build_us: AtomicU64::new(0),
             lead_us: AtomicU64::new(0),
             queued_at_switch: AtomicU64::new(0),
@@ -926,6 +935,10 @@ pub struct SwitchReport {
     pub heard_after: Duration,
     /// Underruns in between: what the change cost the device.
     pub underruns: u64,
+    /// From [`Engine::set_plan`] to the new mix's first blocks being rendered (by the engine's
+    /// builder, ready to be handed to the device): the switch on the engine's own timeline,
+    /// which device scheduling does not change.
+    pub rendered_after: Option<Duration>,
 }
 
 /// Seconds of audio a scrub plays at each position.
@@ -1123,6 +1136,13 @@ impl Engine {
         self.shared.wait_grain_us.store(grain.as_micros() as u64, Ordering::Relaxed);
     }
 
+    /// Tests: the feeder stalls for `d` once, when it next takes a new plan (a slow feeder, as a
+    /// debugger pause there would make it). Always compiled: one atomic read per mix change.
+    #[doc(hidden)]
+    pub fn stall_feeder_once(&self, d: Duration) {
+        self.shared.stall_next_plan_us.store(d.as_micros() as u64, Ordering::Relaxed);
+    }
+
     /// Test hook (feature `test-hooks`, off by default): every time the feeder reads the
     /// device's period, it becomes the other of `a` and `b` (frames), as if a callback with that
     /// period landed right after the read: a period change at any point of the feeder's work.
@@ -1141,10 +1161,14 @@ impl Engine {
         if plan == 0 || plan < s.plan_asked.load(Ordering::Acquire) {
             return None;
         }
-        let heard = s.switched_ns.load(Ordering::Relaxed) - s.asked_ns.load(Ordering::Relaxed);
+        let asked = s.asked_ns.load(Ordering::Relaxed);
+        let heard = s.switched_ns.load(Ordering::Relaxed) - asked;
+        let rendered = (s.rendered_plan.load(Ordering::Acquire) >= plan)
+            .then(|| Duration::from_nanos((s.rendered_ns.load(Ordering::Relaxed) - asked).max(0) as u64));
         Some(SwitchReport {
             plan,
             heard_after: Duration::from_nanos(heard.max(0) as u64),
+            rendered_after: rendered,
             underruns: s
                 .underruns_at_switch
                 .load(Ordering::Relaxed)
@@ -1335,6 +1359,14 @@ struct Built {
     catch_ups: u32,
 }
 
+/// Plan `plan`'s first blocks are rendered now (the newest such plan is kept).
+fn mark_rendered(shared: &Shared, plan: u64) {
+    if plan > shared.rendered_plan.load(Ordering::Relaxed) {
+        shared.rendered_ns.store(shared.now_ns(), Ordering::Relaxed);
+        shared.rendered_plan.store(plan, Ordering::Release);
+    }
+}
+
 /// The builder thread: newest ask first (older ones queued behind it are skipped).
 fn spawn_builder(
     provider: Arc<dyn SourceProvider>,
@@ -1385,6 +1417,9 @@ fn spawn_builder(
                     d[BLOCK_FRAMES * (BUILT_BLOCKS - 1)..].copy_from_slice(o);
                 }
                 start += BLOCK_FRAMES as i64;
+            }
+            if ok.is_ok() {
+                mark_rendered(&shared, ask.number);
             }
             let built = Built {
                 mixer,
@@ -1695,6 +1730,10 @@ fn feed(
                             }
                         }
                         plan_gen += 1;
+                        let stall = shared.stall_next_plan_us.swap(0, Ordering::Relaxed);
+                        if stall > 0 {
+                            std::thread::sleep(Duration::from_micros(stall));
+                        }
                         let opts = mixer.options().clone();
                         if playing {
                             // Gapless and off this thread: the builder makes the new mixer and
@@ -1726,6 +1765,7 @@ fn feed(
                             // Paused: nothing is playing, so the new mix simply replaces the old.
                             mixer = Mixer::new(p, provider.clone(), opts);
                             mixer_plan = plan_gen;
+                            mark_rendered(&shared, plan_gen);
                             apply_trims(&shared, (&mut mixer, mixer_plan), &mut trims_seen);
                             chunk_start = i64::MIN;
                             bump(&mut generation, &shared, pos, transport_gen);
