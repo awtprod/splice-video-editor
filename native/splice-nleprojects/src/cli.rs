@@ -278,20 +278,51 @@ pub fn sniff(data: &[u8]) -> &'static str {
     }
 }
 
-/// Open any supported file as reference JSON (sequence/timeline `o.index`).
+/// At most `limit` bytes of a file (a reader past them refuses it in its own words).
+fn read_up_to(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let f = std::fs::File::open(path).map_err(|e| Error::invalid(format!("cannot read {}: {e}", path.display())))?;
+    let mut out = Vec::new();
+    f.take(limit).read_to_end(&mut out).map_err(|e| Error::invalid(format!("cannot read {}: {e}", path.display())))?;
+    Ok(out)
+}
+
+/// The first bytes of a file, enough to tell its kind ([`sniff`]).
+fn head_of(path: &Path) -> Result<Vec<u8>> {
+    read_up_to(path, 4096)
+}
+
+/// Open any supported file as reference JSON (sequence/timeline `o.index`). The kind is told
+/// from the file's first bytes; a file over that kind's limit is refused by its size, in the
+/// kind's own words, without being read, and any other is read only up to the limit (a library
+/// database is not read whole at all).
 pub fn open_any(path: &Path, o: &Options) -> Result<Json> {
-    let head = read_file(path, 600 << 20)?;
-    match sniff(&head) {
+    let size =
+        std::fs::metadata(path).map_err(|e| Error::invalid(format!("cannot read {}: {e}", path.display())))?.len();
+    match sniff(&head_of(path)?) {
         "library" => library_open(path, o, &Linking::None, None),
-        "drp" => drp_open(&head, o, &Linking::None),
-        _ => premiere_open(&head, o),
+        "drp" => {
+            let limit = crate::resolve::source::drp_limit() as u64;
+            if size > limit {
+                return Err(crate::resolve::source::drp_too_large());
+            }
+            // (One byte past the limit: a file that grew since is refused by the reader.)
+            drp_open(&read_up_to(path, limit + 1)?, o, &Linking::None)
+        }
+        _ => {
+            let limit = crate::premiere::document::MAX_PROJECT_BYTES as u64;
+            if size > limit {
+                return Err(crate::premiere::document::too_large());
+            }
+            premiere_open(&read_up_to(path, limit + 1)?, o)
+        }
     }
 }
 
 /// `inspect`: what a project holds and what Splice will warn about.
 pub fn inspect(path: &Path, o: &Options) -> Result<Json> {
     let project = open_any(path, o)?;
-    let kind = sniff(&read_file(path, 600 << 20)?);
+    let kind = sniff(&head_of(path)?);
     let count = |k: &str| project.get(k).and_then(Json::as_array).map(Vec::len).unwrap_or(0);
     let names =
         project.get("premiereSequences").or_else(|| project.get("resolveTimelines")).cloned().unwrap_or(Json::Null);

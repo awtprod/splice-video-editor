@@ -140,3 +140,4 @@ test_effects_regressions.StabilizedTiming.test_a_mxf_whose_time_base_is_the_fram
 sound: test_effects_regressions.StabilizedSound.test_a_dissolve_crossfades_the_stabilized_clips_sound
 sound: test_effects_regressions.StabilizedSound.test_a_dip_fades_the_stabilized_clips_sound_out
 sound: test_effects.EffectRenders.test_speed_ramp_sound_follows_the_same_curve
+test_color_240m.TaggedMatrixTests  # 240M/FCC read by tag ungraded, as BT.601 on the grade path

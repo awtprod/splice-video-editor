@@ -274,9 +274,22 @@ fn owners(conv: &mut Conversion) {
 }
 
 fn read_members(drp: &Path) -> SResult<Vec<(String, Element)>> {
-    let data = std::fs::read(drp).map_err(|e| SaveError::os(&e))?;
-    if data.len() > MAX_DRP_BYTES {
-        return Err(SaveError::resolve("The .drp is larger than Splice opens."));
+    // Its size first, then a read that stops past the limit: an oversize file is never read
+    // whole (the limit is the one `--limit MAX_DRP_BYTES` sets).
+    let limit = source::lim("MAX_DRP_BYTES", MAX_DRP_BYTES);
+    let too_large = || SaveError::resolve("The .drp is larger than Splice opens.");
+    if std::fs::metadata(drp).map_err(|e| SaveError::os(&e))?.len() > limit as u64 {
+        return Err(too_large());
+    }
+    let mut data = Vec::new();
+    {
+        use std::io::Read;
+        std::fs::File::open(drp)
+            .and_then(|f| f.take(limit as u64 + 1).read_to_end(&mut data))
+            .map_err(|e| SaveError::os(&e))?;
+    }
+    if data.len() > limit {
+        return Err(too_large());
     }
     let members = crate::zip::members(&data, source::MAX_MEMBERS)
         .map_err(|_| SaveError::resolve("This is not a DaVinci Resolve project (.drp) file."))?;

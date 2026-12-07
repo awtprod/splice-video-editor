@@ -11,6 +11,14 @@
 //!   `pids`, then sleeps without writing (cancel tests).
 //! * `escape/*`: the same, but the copy leaves the decoder's process group (Unix: its own
 //!   group), as a vendor tool's helper might.
+//! * `daemon/*`: double-forks a helper the way a daemon does (a middle process starts it in a
+//!   new session and exits at once, so it is re-parented away from the decoder), writes the
+//!   decoder's and the helper's process ids to `pids`, then sleeps.
+//! * `cleandaemon/*`: the same, but the helper starts with an empty environment (nothing the
+//!   decoder was given reaches it).
+//! * `brief/*`: the same, but the helper exits after 100 ms while the decoder keeps running.
+//! * `copied/*`: writes its own environment to `env` (one `name=value` per line) and its
+//!   process id to `pids`, then sleeps (a test starts an unrelated process with that copy).
 //! * `stream*/*`: starts a helper outside its group, writes `ready`, then streams frames
 //!   until its output is closed (a cancel while frames flow).
 //! * `churn*/*`: starts a helper outside its group that keeps starting short-lived workers
@@ -31,6 +39,40 @@ pub fn run_if_mock() {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--hold") {
         std::thread::sleep(Duration::from_secs(60));
+        std::process::exit(0);
+    }
+    if args.get(1).map(String::as_str) == Some("--brief") {
+        std::thread::sleep(Duration::from_millis(100));
+        std::process::exit(0);
+    }
+    if args.get(1).map(String::as_str) == Some("--middle") {
+        // The middle of a double fork: start the helper detached (Unix: its own session;
+        // Windows: a new process group, no console), note its id, exit.
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.arg(if args.get(3).map(String::as_str) == Some("brief") { "--brief" } else { "--hold" });
+        if args.get(3).map(String::as_str) == Some("clean") {
+            cmd.env_clear();
+        }
+        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // SAFETY: setsid(2) in the child before exec; async-signal-safe.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            // CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS
+            cmd.creation_flags(0x0000_0200 | 0x0000_0008);
+        }
+        let helper = cmd.spawn().unwrap();
+        std::fs::write(&args[2], helper.id().to_string()).unwrap();
         std::process::exit(0);
     }
     #[cfg(unix)]
@@ -104,6 +146,37 @@ pub fn run_if_mock() {
     }
     if folder.starts_with("churn") {
         escaped(&["--churn", &dir.join("ready").to_string_lossy()]);
+        std::thread::sleep(Duration::from_secs(60));
+        std::process::exit(0);
+    }
+    if folder == "copied" {
+        let env: String = std::env::vars_os()
+            .filter_map(|(k, v)| Some(format!("{}={}\n", k.into_string().ok()?, v.into_string().ok()?)))
+            .collect();
+        std::fs::write(dir.join("env"), env).unwrap();
+        std::fs::write(dir.join("pids.tmp"), std::process::id().to_string()).unwrap();
+        std::fs::rename(dir.join("pids.tmp"), dir.join("pids")).unwrap();
+        std::thread::sleep(Duration::from_secs(60));
+        std::process::exit(0);
+    }
+    if folder == "daemon" || folder == "cleandaemon" || folder == "brief" {
+        let note = dir.join("helper");
+        let clean = match folder.as_str() {
+            "cleandaemon" => "clean",
+            "brief" => "brief",
+            _ => "env",
+        };
+        let mut middle = std::process::Command::new(&exe)
+            .args(["--middle", &note.to_string_lossy(), clean])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        middle.wait().unwrap();
+        let helper = std::fs::read_to_string(&note).unwrap();
+        std::fs::write(dir.join("pids.tmp"), format!("{} {helper}", std::process::id())).unwrap();
+        std::fs::rename(dir.join("pids.tmp"), dir.join("pids")).unwrap();
         std::thread::sleep(Duration::from_secs(60));
         std::process::exit(0);
     }

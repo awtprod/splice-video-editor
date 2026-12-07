@@ -233,10 +233,18 @@ impl WavReader {
                     return Err(bad(&format!("encoding {format} with {bits} bits per sample")));
                 }
                 let frame = channels as u64 * (bits as u64 / 8);
+                let present = file_len.saturating_sub(body);
+                // A streamed or still-recording WAV declares its data as 0xFFFFFFFF: the samples
+                // run to the end of the file (a chunk after them included, as FFmpeg and the
+                // reference read it), and a last frame cut short is left out. A data size of 0 is
+                // an empty chunk, unless the RIFF size is unknown too (0xFFFFFFFF or 0): a
+                // recorder that never went back to fill in either.
+                let riff = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+                let streamed = size == u32::MAX as u64 || (size == 0 && present > 0 && (riff == u32::MAX || riff == 0));
+                let size = if streamed { present - present % frame } else { size };
                 if !size.is_multiple_of(frame) {
                     return Err(bad("its sample data ends in the middle of a frame"));
                 }
-                let present = file_len.saturating_sub(body);
                 if present < size {
                     return Err(Error::Invalid(format!(
                         "{}: the file is incomplete: its header declares {} frames, it holds {}",
@@ -382,6 +390,86 @@ mod tests {
                 }
             }
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A streamed WAV (data size 0xFFFFFFFF, or 0 with the RIFF size also unknown) is read to the end of the
+    /// file, a last frame cut short left out (it was refused as incomplete).
+    #[test]
+    fn streamed_wavs_are_read_to_the_end_of_the_file() {
+        let dir = std::env::temp_dir().join(format!("splice-audio-streamwav-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("streamed.wav");
+        let mut w = WavWriter::create(&p, 48000, 2, SampleFormat::Pcm16).unwrap();
+        w.write_planar(&[vec![0.25; 48000], vec![-0.25; 48000]], 48000).unwrap();
+        w.finish().unwrap();
+        use std::io::{Seek, SeekFrom, Write};
+        for (riff, declared, tail) in [
+            (68 - 8 + 48000 * 4, u32::MAX, 0usize),
+            (68 - 8 + 48000 * 4, u32::MAX, 3),
+            (u32::MAX, u32::MAX, 0),
+            (0, 0, 0),
+            (0, 0, 1),
+            (u32::MAX, 0, 0),
+        ] {
+            let mut f = std::fs::OpenOptions::new().write(true).open(&p).unwrap();
+            f.set_len(68 + 48000 * 4).unwrap();
+            f.seek(SeekFrom::Start(4)).unwrap();
+            f.write_all(&riff.to_le_bytes()).unwrap();
+            f.seek(SeekFrom::Start(64)).unwrap();
+            f.write_all(&declared.to_le_bytes()).unwrap();
+            // A last block cut short: part of a frame after the whole ones.
+            f.seek(SeekFrom::End(0)).unwrap();
+            f.write_all(&vec![0u8; tail]).unwrap();
+            drop(f);
+            let r = WavReader::open(&p).unwrap_or_else(|e| panic!("{declared:#x} +{tail}: {e}"));
+            assert_eq!(r.frames(), 48000, "{declared:#x} +{tail}");
+            let back = read(&p).unwrap();
+            assert_eq!(back.data[0].len(), 48000);
+            assert!((back.data[0][47999] - 0.25).abs() < 1e-3 && (back.data[1][0] + 0.25).abs() < 1e-3);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A data chunk that declares zero bytes is empty, even with a chunk after it; a
+    /// streamed one (0xFFFFFFFF) runs to the end of the file, a chunk after it included, as
+    /// FFmpeg reads it (a known divergence, see the architecture notes).
+    #[test]
+    fn a_zero_length_data_chunk_is_empty_and_a_streamed_one_runs_to_the_end() {
+        let dir = std::env::temp_dir().join(format!("splice-audio-zerowav-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("zero.wav");
+        // Mono PCM16, then a 12-byte JUNK chunk after the data.
+        let wav = |data_size: u32, samples: &[i16]| {
+            let mut fmt = Vec::new();
+            fmt.extend_from_slice(&1u16.to_le_bytes());
+            fmt.extend_from_slice(&1u16.to_le_bytes());
+            fmt.extend_from_slice(&48000u32.to_le_bytes());
+            fmt.extend_from_slice(&96000u32.to_le_bytes());
+            fmt.extend_from_slice(&2u16.to_le_bytes());
+            fmt.extend_from_slice(&16u16.to_le_bytes());
+            let mut body = b"WAVEfmt ".to_vec();
+            body.extend_from_slice(&16u32.to_le_bytes());
+            body.extend_from_slice(&fmt);
+            body.extend_from_slice(b"data");
+            body.extend_from_slice(&data_size.to_le_bytes());
+            for s in samples {
+                body.extend_from_slice(&s.to_le_bytes());
+            }
+            body.extend_from_slice(b"JUNK");
+            body.extend_from_slice(&4u32.to_le_bytes());
+            body.extend_from_slice(&[0u8; 4]);
+            let mut out = b"RIFF".to_vec();
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(&body);
+            out
+        };
+        std::fs::write(&p, wav(0, &[])).unwrap();
+        assert_eq!(WavReader::open(&p).unwrap().frames(), 0, "zero means zero");
+        std::fs::write(&p, wav(4, &[1000, -1000])).unwrap();
+        assert_eq!(WavReader::open(&p).unwrap().frames(), 2, "the declared size ends the samples");
+        std::fs::write(&p, wav(u32::MAX, &[1000, -1000])).unwrap();
+        assert_eq!(WavReader::open(&p).unwrap().frames(), 8, "streamed: to the end of the file, as FFmpeg");
         let _ = std::fs::remove_dir_all(dir);
     }
 

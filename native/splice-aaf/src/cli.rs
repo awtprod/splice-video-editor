@@ -163,7 +163,7 @@ fn export(args: &[String]) -> Result<(), Failure> {
         resolver: Resolver { media_root: flag(&a, "media-root").map(PathBuf::from) },
         seed,
         when: None,
-        hooks: Hooks { progress: None, cancelled: None, fail_at, fail_publish_at },
+        hooks: Hooks { progress: None, cancelled: None, fail_at, fail_publish_at, crash_publish_at: None },
         picture,
     };
     let out = PathBuf::from(out_path);

@@ -725,6 +725,9 @@ fn hide_tracks(cut: &mut Cut, state: &Value) {
     let mut sounds: Vec<Event> = Vec::new();
     let spare = cut.events.iter().filter(|e| e.kind == "audio").map(|e| e.track.abs()).max().unwrap_or(0);
     let mut sound_tracks: Vec<(i64, i64)> = Vec::new();
+    // Ids already taken: a sound copy's id never repeats a clip's (a clip named "x-sound" next
+    // to the hidden clip "x" made two events share an id, and the export failed).
+    let mut taken: std::collections::HashSet<String> = cut.events.iter().map(|e| e.id.clone()).collect();
     for event in cut.events.iter_mut() {
         if event.kind == "audio" {
             continue;
@@ -755,6 +758,12 @@ fn hide_tracks(cut: &mut Cut, state: &Value) {
             let group = event.link_group.clone().unwrap_or_else(|| format!("hidden-{}", event.id));
             let mut sound = event.clone();
             sound.id = format!("{}-sound", event.id);
+            let mut n = 2;
+            while taken.contains(&sound.id) {
+                sound.id = format!("{}-sound-{n}", event.id);
+                n += 1;
+            }
+            taken.insert(sound.id.clone());
             sound.kind = "audio".into();
             sound.track = track;
             sound.embedded_audio = false;
