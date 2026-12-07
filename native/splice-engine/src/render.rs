@@ -1278,7 +1278,10 @@ impl Engine {
             // carry the colour they are converted with and are kept per interpretation, so two
             // media items reading one file differently never share one.
             let interpretation = color_interpretation(m);
-            let forced = forced_interpretation(m);
+            // The reference reads 240M and FCC as BT.601 only on its grade path (any colour
+            // work, or a matrix chosen for the item); ungraded, FFmpeg reads the tag.
+            let graded = layer.colour.is_some() || m.color_matrix.is_some();
+            let forced = if graded { forced_interpretation(m) } else { ColorOverride::default() };
             let id = SourceId::with_color(SourceId::with_color(id, &interpretation), &forced);
             if let Some(g) = self.gpu_frames.get((id, n)) {
                 return Ok(Some(Picture::source(g, n, &path)));
@@ -1790,9 +1793,10 @@ pub fn color_interpretation(media: &splice_model::schema::Media) -> ColorOverrid
     }
 }
 
-/// A matrix that replaces the stream's own tag (`colorMatrixOverride`, written by
-/// [`crate::reference::apply_reference_colour_rule`] for 240M- and FCC-tagged sources of
-/// reference projects, which the reference reads as BT.601).
+/// A matrix that replaces the stream's own tag on the grade path (`colorMatrixOverride`, written
+/// by [`crate::reference::apply_reference_colour_rule`] for 240M- and FCC-tagged sources of
+/// reference projects, which the reference's grade reads as BT.601; an ungraded clip keeps the
+/// tag, as FFmpeg reads it there).
 pub fn forced_interpretation(media: &splice_model::schema::Media) -> ColorOverride {
     let matrix = match media
         .extra
