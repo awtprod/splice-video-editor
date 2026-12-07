@@ -217,15 +217,37 @@ pub enum Command {
     TrimNext(bool),
 }
 
+/// The dialog title for a command whose failure is a failed operation on files (shown in a
+/// dialog); `None` for edits, whose refusals stay in the status bar.
+fn failure_title(c: &Command) -> Option<&'static str> {
+    Some(match c {
+        Command::Open(_) | Command::OpenForeign(..) => "Could not open the project",
+        Command::Save | Command::SaveAs(_) => "Could not save the project",
+        Command::Recover(_) => "Could not recover the autosave",
+        Command::Import(_) | Command::ImportFolder(_) => "Could not import",
+        Command::Relink(..) | Command::RelinkFolder(_) => "Could not relink",
+        Command::SavePremiere | Command::SavePremiereNow => "Could not save the Premiere project",
+        Command::Export(_) => "Could not export",
+        Command::Turnover(_) => "Could not write the turnover",
+        _ => return None,
+    })
+}
+
 impl SpliceApp {
     /// Runs the commands queued by this frame's panels.
     pub fn run_pending(&mut self) {
         let pending = std::mem::take(&mut self.pending);
         for c in pending {
             let label = format!("{c:?}");
+            let failure = failure_title(&c);
             if let Err(e) = self.run(c) {
                 log::info!("refused {}: {e}", label.chars().take(80).collect::<String>());
-                self.notify_error(e);
+                match failure {
+                    // An operation on files failed: a dialog says why.
+                    Some(title) => self.show_error(title, e),
+                    // An edit was refused (nothing selected, a locked track): the status bar.
+                    None => self.notify_error(e),
+                }
             }
         }
     }
@@ -264,6 +286,11 @@ impl SpliceApp {
 
     /// Runs one command.
     pub fn run(&mut self, cmd: Command) -> Result<(), String> {
+        // For crash reports: the kind of command only (an action's name), nothing of the project.
+        match &cmd {
+            Command::Action(a) => crate::crashlog::note_command(&format!("Action {a:?}")),
+            c => crate::crashlog::note_command(crate::crashlog::command_kind(&format!("{c:?}"))),
+        }
         let frame = self.doc.project().frame_rate.frame();
         match cmd {
             Command::Action(a) => return self.action(a),
@@ -1079,7 +1106,7 @@ impl SpliceApp {
         let mut queued = 0;
         for path in paths {
             if !path.is_file() {
-                self.notify_error(format!("{} is not a file.", path.display()));
+                self.show_error("Could not import", format!("{} is not a file.", path.display()));
                 continue;
             }
             self.prober.probe(path, None);

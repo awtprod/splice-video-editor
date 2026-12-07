@@ -55,6 +55,23 @@ pub enum Purpose {
 }
 
 impl Purpose {
+    /// Names the kind of browser for the folder it last used (preferences).
+    pub fn key(&self) -> &'static str {
+        match self {
+            Purpose::Open => "open",
+            Purpose::SaveAs => "save",
+            Purpose::Import => "import",
+            Purpose::ImportFolder => "import-folder",
+            Purpose::RelinkFolder => "relink-folder",
+            Purpose::Relink(_) => "relink",
+            Purpose::OpenPremiere => "premiere",
+            Purpose::OpenResolve => "resolve",
+            Purpose::Lut(_) => "lut",
+            Purpose::LutFolder => "lut-folder",
+            Purpose::ExportMarkers => "markers",
+            Purpose::ImportTimeline => "timeline",
+        }
+    }
     fn title(&self) -> &'static str {
         match self {
             Purpose::Open => "Open project",
@@ -115,6 +132,10 @@ pub struct FileBrowser {
     pub then: Option<Then>,
     /// Save As chose an existing file: replace it only after the user says so.
     pub confirm_replace: Option<PathBuf>,
+    /// Places to jump to (home, its usual folders, volumes or drives).
+    pub places: Vec<crate::places::Place>,
+    /// Folders files were last chosen in, newest first.
+    pub recent: Vec<PathBuf>,
 }
 
 impl FileBrowser {
@@ -130,6 +151,8 @@ impl FileBrowser {
             error: None,
             then: None,
             confirm_replace: None,
+            places: Vec::new(),
+            recent: Vec::new(),
         };
         b.refresh();
         b
@@ -219,6 +242,10 @@ pub enum Dialog {
     TimelineExport(Box<crate::timeline_io::TimelineExport>, Option<String>),
     /// Save to Resolve library: settings, the last check and the save.
     ResolveSave(Box<crate::timeline_io::ResolveSave>),
+    /// The last session ended in a crash: its report (offered before the autosaves).
+    Crashed(PathBuf),
+    /// A failed operation: title and reason.
+    Error(String, String),
 }
 
 /// The frame rates offered for new projects.
@@ -235,14 +262,21 @@ pub const RATES: &[(&str, u32, u32)] = &[
 
 impl SpliceApp {
     /// Projects open and save beside the current project (or the reference project it was
-    /// migrated from); media browsing starts where it last was.
+    /// migrated from), else where that kind of browser was last; other browsers start where that
+    /// kind was last, else where any was last.
     fn start_dir_for(&self, purpose: &Purpose) -> PathBuf {
         let project_dir = self.doc.base_dir().map(Path::to_path_buf).filter(|d| d.is_dir());
+        let mine = self.prefs.last_folders.get(purpose.key()).cloned().filter(|d| d.is_dir());
         let last = self.prefs.last_folder.clone().filter(|d| d.is_dir());
-        let (first, second) =
-            if matches!(purpose, Purpose::Open | Purpose::SaveAs) { (project_dir, last) } else { (last, project_dir) };
-        first
-            .or(second)
+        let order = if matches!(purpose, Purpose::Open | Purpose::SaveAs) {
+            [project_dir, mine, last]
+        } else {
+            [mine, last, project_dir]
+        };
+        order
+            .into_iter()
+            .flatten()
+            .next()
             .or_else(|| std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("."))
     }
@@ -251,6 +285,8 @@ impl SpliceApp {
     pub fn open_file_dialog(&mut self, purpose: Purpose) {
         let dir = self.start_dir_for(&purpose);
         let mut b = FileBrowser::new(purpose, dir);
+        b.places = crate::places::places();
+        b.recent = self.prefs.recent_folders.iter().filter(|d| d.is_dir()).cloned().collect();
         if b.purpose == Purpose::SaveAs {
             b.name = self.doc.suggested_name();
         }
@@ -314,6 +350,15 @@ impl SpliceApp {
             b.selected.iter().cloned().collect()
         };
         self.prefs.last_folder = Some(b.dir.clone());
+        self.prefs.last_folders.insert(b.purpose.key().to_string(), b.dir.clone());
+        // A folder chosen as such is the recent one; else the folder the files are in.
+        let recent = if b.purpose.folders_only() {
+            chosen.iter().find(|p| p.is_dir()).cloned().unwrap_or_else(|| b.dir.clone())
+        } else {
+            b.dir.clone()
+        };
+        crate::places::remember(&mut self.prefs.recent_folders, &recent, 8);
+        self.save_prefs();
         match &b.purpose {
             Purpose::Open => {
                 let Some(p) = chosen.into_iter().find(|p| p.is_file()) else {
@@ -448,6 +493,11 @@ impl SpliceApp {
 
     /// Draws the open dialog, if any.
     pub fn show_dialog(&mut self, ctx: &egui::Context) {
+        if self.dialog.is_none()
+            && let Some((title, reason)) = self.errors.pop_front()
+        {
+            self.dialog = Some(Dialog::Error(title, reason));
+        }
         let Some(dialog) = self.dialog.take() else { return };
         let mut keep = true;
         let dialog = match dialog {
@@ -512,7 +562,7 @@ impl SpliceApp {
             }
             Dialog::File(mut b) => {
                 egui::Modal::new(Id::unique("file-browser")).show(ctx, |ui| {
-                    ui.set_width(640.0);
+                    ui.set_width(820.0);
                     ui.heading(b.purpose.title());
                     ui.horizontal(|ui| {
                         if ui.button("Up").clicked()
@@ -521,8 +571,9 @@ impl SpliceApp {
                             b.enter(parent);
                         }
                         let l = ui.label("Folder");
-                        let r =
-                            ui.add(egui::TextEdit::singleline(&mut b.dir_text).desired_width(480.0)).labelled_by(l.id);
+                        let r = ui
+                            .add(egui::TextEdit::singleline(&mut b.dir_text).desired_width(f32::INFINITY))
+                            .labelled_by(l.id);
                         if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                             let p = PathBuf::from(b.dir_text.trim());
                             if p.is_dir() {
@@ -539,39 +590,92 @@ impl SpliceApp {
                     let mut go_into = None;
                     let mut confirm = false;
                     let mut replace = false;
-                    egui::ScrollArea::vertical().max_height(360.0).auto_shrink([false, false]).show(ui, |ui| {
-                        for (path, dir) in b.entries.clone() {
-                            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                            let label = if dir { format!("{name}/") } else { name.clone() };
-                            let selected = b.selected.contains(&path);
-                            let r = ui.selectable_label(selected, label);
-                            if r.clicked() {
-                                let multi = ui.input(|i| i.modifiers.command || i.modifiers.ctrl)
-                                    && b.purpose == Purpose::Import;
-                                if !multi {
-                                    b.selected.clear();
+                    ui.horizontal_top(|ui| {
+                        // Places and recent folders: one click to another drive, card or project.
+                        ui.vertical(|ui| {
+                            ui.set_width(170.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("places")
+                                .max_height(360.0)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.label(RichText::new("Places").weak());
+                                    for p in b.places.clone() {
+                                        let r = ui
+                                            .selectable_label(b.dir == p.path, &p.label)
+                                            .on_hover_text(p.path.display().to_string());
+                                        if r.clicked() {
+                                            go_into = Some(p.path.clone());
+                                        }
+                                    }
+                                    if !b.recent.is_empty() {
+                                        ui.add_space(6.0);
+                                        ui.label(RichText::new("Recent folders").weak());
+                                        for d in b.recent.clone() {
+                                            let name = d
+                                                .file_name()
+                                                .map(|n| n.to_string_lossy().into_owned())
+                                                .unwrap_or_else(|| d.display().to_string());
+                                            let r = ui
+                                                .selectable_label(b.dir == d, name)
+                                                .on_hover_text(d.display().to_string());
+                                            if r.clicked() {
+                                                go_into = Some(d.clone());
+                                            }
+                                        }
+                                    }
+                                });
+                        });
+                        // (Not a separator: in a row it takes the row's whole height, which
+                        // re-sizes the dialog every frame.)
+                        ui.add_space(10.0);
+                        ui.vertical(|ui| {
+                            egui::ScrollArea::vertical().max_height(360.0).auto_shrink([false, false]).show(ui, |ui| {
+                                if b.entries.is_empty() && b.error.is_none() {
+                                    ui.label(
+                                        RichText::new(if b.purpose.folders_only() {
+                                            "No folders here. Choose this folder, or go to another."
+                                        } else {
+                                            "Nothing here Splice can use: no folders and no files of this kind."
+                                        })
+                                        .weak(),
+                                    );
                                 }
-                                if selected && multi {
-                                    b.selected.remove(&path);
-                                } else if !dir || b.purpose.folders_only() {
-                                    b.selected.insert(path.clone());
+                                for (path, dir) in b.entries.clone() {
+                                    let name =
+                                        path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                                    let label = if dir { format!("{name}/") } else { name.clone() };
+                                    let selected = b.selected.contains(&path);
+                                    let r = ui.selectable_label(selected, label);
+                                    if r.clicked() {
+                                        let multi = ui.input(|i| i.modifiers.command || i.modifiers.ctrl)
+                                            && b.purpose == Purpose::Import;
+                                        if !multi {
+                                            b.selected.clear();
+                                        }
+                                        if selected && multi {
+                                            b.selected.remove(&path);
+                                        } else if !dir || b.purpose.folders_only() {
+                                            b.selected.insert(path.clone());
+                                        }
+                                        if !dir && b.purpose.saves() {
+                                            b.name = name.clone();
+                                            b.selected.clear();
+                                            b.confirm_replace = None;
+                                        }
+                                    }
+                                    if r.double_clicked() {
+                                        if dir {
+                                            go_into = Some(path.clone());
+                                        } else {
+                                            b.selected.clear();
+                                            b.selected.insert(path.clone());
+                                            confirm = true;
+                                        }
+                                    }
                                 }
-                                if !dir && b.purpose.saves() {
-                                    b.name = name.clone();
-                                    b.selected.clear();
-                                    b.confirm_replace = None;
-                                }
-                            }
-                            if r.double_clicked() {
-                                if dir {
-                                    go_into = Some(path.clone());
-                                } else {
-                                    b.selected.clear();
-                                    b.selected.insert(path.clone());
-                                    confirm = true;
-                                }
-                            }
-                        }
+                            });
+                        });
                     });
                     if let Some(d) = go_into {
                         b.enter(d);
@@ -635,7 +739,7 @@ impl SpliceApp {
                             if self.doc.path.is_some() {
                                 // The next step runs once the save has been written.
                                 if let Err(e) = self.start_save(None, Some(then.clone())) {
-                                    self.notify_error(e);
+                                    self.show_error("Could not save the project", e);
                                 }
                             } else {
                                 let mut b = FileBrowser::new(Purpose::SaveAs, self.start_dir_for(&Purpose::SaveAs));
@@ -843,11 +947,82 @@ impl SpliceApp {
                 });
                 Dialog::Recover
             }
+            Dialog::Crashed(report) => {
+                let mut open_folder = false;
+                let mut copied = false;
+                egui::Modal::new(Id::unique("crashed")).show(ctx, |ui| {
+                    ui.set_max_width(560.0);
+                    ui.heading("Splice closed unexpectedly");
+                    ui.label(
+                        "Splice crashed the last time it ran and wrote a crash report. It holds no project \
+                         contents (no media, edits or titles). Please attach it to a bug report \
+                         (Help > Report a bug...).",
+                    );
+                    ui.add(
+                        egui::Label::new(RichText::new(report.display().to_string()).monospace())
+                            .wrap()
+                            .selectable(true),
+                    );
+                    if !self.recoveries.is_empty() {
+                        ui.label("Unsaved work from that session is offered next.");
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Open the report folder").clicked() {
+                            open_folder = true;
+                        }
+                        if ui.button("Copy report").clicked() {
+                            match std::fs::read_to_string(&report) {
+                                Ok(text) => {
+                                    ui.ctx().copy_text(text);
+                                    copied = true;
+                                }
+                                Err(e) => log::warn!("crash report {}: {e}", report.display()),
+                            }
+                        }
+                        if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                });
+                if copied {
+                    self.notify("Copied the crash report: paste it into the bug report.");
+                }
+                if open_folder {
+                    let folder = report.parent().map(|p| p.display().to_string()).unwrap_or_default();
+                    self.open_external(&folder);
+                }
+                if !keep && !self.recoveries.is_empty() {
+                    self.dialog = Some(Dialog::Recover);
+                }
+                Dialog::Crashed(report)
+            }
+            Dialog::Error(title, reason) => {
+                egui::Modal::new(Id::unique("error")).show(ctx, |ui| {
+                    ui.set_max_width(560.0);
+                    ui.heading(RichText::new(&title).color(theme::WARN));
+                    ui.add_space(4.0);
+                    ui.add(egui::Label::new(&reason).wrap().selectable(true));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Copy").clicked() {
+                            ui.ctx().copy_text(format!("{title}\n{reason}"));
+                        }
+                        if ui.button("OK").clicked()
+                            || ui.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter))
+                        {
+                            keep = false;
+                        }
+                    });
+                });
+                Dialog::Error(title, reason)
+            }
             Dialog::About => {
                 let gpu = self.gpu.as_ref().map(|g| format!("{} ({})", g.gpu.summary.name, g.gpu.summary.backend));
                 let rows = crate::about::details(
                     &self.config_dir,
                     &self.doc.autosave_dir,
+                    &self.log_dir,
                     gpu.as_deref(),
                     self.program.renderer.name(),
                 );

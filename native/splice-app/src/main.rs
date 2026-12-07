@@ -11,7 +11,10 @@
 //!   --bench-out FILE               write the measurement as JSON
 //!   --screenshot FILE              save a PNG of the window after --screenshot-after frames, then quit
 //!   --resize-stress N              play and resize the window N times, then quit (tests)
+//!   --crash-test                   panic at once, as a crash would (checks crash reports)
 //! ```
+//! The log file and crash reports go to the logs folder (`SPLICE_LOG_DIR`; see
+//! `splice_app::crashlog`).
 //! `SPLICE_GPU=software` picks the software adapter (lavapipe, WARP); `SPLICE_GPU_ADAPTER=Intel`
 //! picks one by name.
 
@@ -39,6 +42,7 @@ struct Args {
     screenshot_after: u32,
     open_source: Option<String>,
     resize_stress: Option<u32>,
+    crash_test: bool,
 }
 
 /// `--resize-stress N`: plays the program monitor (restarting at the end) and resizes the window
@@ -111,6 +115,7 @@ fn parse() -> Result<Args, String> {
         screenshot_after: 30,
         open_source: None,
         resize_stress: None,
+        crash_test: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -123,6 +128,7 @@ fn parse() -> Result<Args, String> {
             }
             "--config" => a.config = Some(PathBuf::from(value("--config")?)),
             "--no-recovery" => a.no_recovery = true,
+            "--crash-test" => a.crash_test = true,
             "--open-source" => a.open_source = Some(value("--open-source")?),
             "--resize-stress" => {
                 a.resize_stress = Some(value("--resize-stress")?.parse().map_err(|_| "bad resize count")?)
@@ -141,7 +147,7 @@ fn parse() -> Result<Args, String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "splice-app [project] [--version] [--resize-stress N] [--size WxH] [--config DIR] [--no-recovery] [--bench-timeline N --bench-out FILE] [--screenshot FILE [--screenshot-after N]]"
+                    "splice-app [project] [--version] [--resize-stress N] [--size WxH] [--config DIR] [--no-recovery] [--bench-timeline N --bench-out FILE] [--screenshot FILE [--screenshot-after N]] [--crash-test]"
                 );
                 std::process::exit(0);
             }
@@ -245,7 +251,6 @@ fn main() {
     splice_app::about::started();
     #[cfg(windows)]
     attach_console();
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args = match parse() {
         Ok(a) => a,
         Err(e) => {
@@ -253,6 +258,15 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // The log file and crash reports, before anything that could fail.
+    let log_dir = splice_app::crashlog::logs_dir_for(args.config.as_deref());
+    splice_app::crashlog::init(&log_dir);
+    splice_app::crashlog::install_panic_hook(log_dir.clone(), !args.crash_test);
+    if args.crash_test {
+        splice_app::crashlog::note_command("CrashTest");
+        log::info!("--crash-test: panicking now");
+        panic!("crash test (--crash-test)");
+    }
     splice_media::init();
     let instance = Gpu::instance(None);
     let gpu = match Gpu::with_instance(instance, &GpuOptions::default(), None) {
@@ -262,7 +276,8 @@ fn main() {
             std::process::exit(1);
         }
     };
-    eprintln!("gpu: {} ({}, {})", gpu.summary.name, gpu.summary.backend, gpu.summary.device_type);
+    let gpu_line = format!("{} ({}, {})", gpu.summary.name, gpu.summary.backend, gpu.summary.device_type);
+    eprintln!("gpu: {gpu_line}");
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Splice")
@@ -300,8 +315,15 @@ fn main() {
                 config_dir: args.config.clone(),
                 no_recovery: args.no_recovery || args.bench_clips.is_some(),
                 audio: None,
+                log_dir: Some(log_dir.clone()),
             };
             let mut app = SpliceApp::new(startup, Some(ctx));
+            let sound = format!(
+                "{} (output: {}; opened on first play)",
+                if app.prefs.audio { "on" } else { "off" },
+                app.prefs.audio_device.as_deref().unwrap_or("the system default")
+            );
+            splice_app::crashlog::log_session(&gpu_line, &sound);
             if let Some(name) = &args.open_source {
                 let id = app.doc.project().media.iter().find(|m| &m.name == name).map(|m| m.id.clone());
                 match id {

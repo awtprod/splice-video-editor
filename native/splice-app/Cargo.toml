@@ -48,7 +48,15 @@ winit = { version = "0.30", default-features = false }
 
 # The editor is a GUI-subsystem program on Windows; started from a console it attaches to it.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    # Crash message box, opening folders and links, the Windows version, the drive list.
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_System_Registry",
+    "Win32_Storage_FileSystem",
+] }
 
 [dev-dependencies]
 egui_kittest = { version = "=0.37.0", features = ["wgpu"] }

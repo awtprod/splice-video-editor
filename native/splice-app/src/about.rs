@@ -73,8 +73,17 @@ pub fn ffmpeg_lines() -> &'static [String] {
 }
 
 /// The About window's text, also what "Copy details" puts on the clipboard.
-pub fn details(config_dir: &Path, autosave_dir: &Path, gpu: Option<&str>, renderer: &str) -> Vec<(String, String)> {
-    let mut rows = vec![("Version".to_string(), build_info().line())];
+pub fn details(
+    config_dir: &Path,
+    autosave_dir: &Path,
+    log_dir: &Path,
+    gpu: Option<&str>,
+    renderer: &str,
+) -> Vec<(String, String)> {
+    let mut rows = vec![
+        ("Version".to_string(), build_info().line()),
+        ("System".to_string(), crate::crashlog::os_description().to_string()),
+    ];
     if let Some(g) = gpu {
         rows.push(("GPU".to_string(), g.to_string()));
     }
@@ -84,6 +93,7 @@ pub fn details(config_dir: &Path, autosave_dir: &Path, gpu: Option<&str>, render
     }
     rows.push(("Settings".to_string(), config_dir.display().to_string()));
     rows.push(("Crash recovery".to_string(), autosave_dir.display().to_string()));
+    rows.push(("Logs and crash reports".to_string(), log_dir.display().to_string()));
     rows.push((
         "Licences".to_string(),
         licenses_dir().map(|d| d.display().to_string()).unwrap_or_else(|| "not installed with this build".to_string()),
