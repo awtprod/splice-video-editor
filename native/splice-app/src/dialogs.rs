@@ -6,6 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use egui::{Id, RichText};
 use splice_model::{FrameRate, MediaId};
@@ -118,7 +119,36 @@ impl Purpose {
     }
 }
 
-/// The file browser's state.
+/// A folder's listing, made off the interface thread ([`FileBrowser`]).
+pub struct Listing {
+    /// The folder listed (`None`: a typed path that is not there; the browser stays put).
+    pub dir: Option<PathBuf>,
+    pub entries: Vec<(PathBuf, bool)>,
+    pub error: Option<String>,
+    /// A typed file: selected once its folder is listed.
+    pub select: Option<PathBuf>,
+}
+
+/// The places and the recent folders that still exist, as read in the background.
+type Found = (Vec<crate::places::Place>, Vec<PathBuf>);
+
+/// What to list.
+enum Want {
+    /// The first of these folders that can be read (the start folder and its fall-backs).
+    First(Vec<PathBuf>),
+    /// A path typed in the Folder box: a folder, or a file to select in its folder.
+    Typed(PathBuf),
+}
+
+/// After this long a folder or the places still loading are said to be slow; after
+/// [`GIVE_UP`] they are given up as unavailable (the late answer is dropped).
+const SLOW: std::time::Duration = std::time::Duration::from_millis(1500);
+const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The file browser's state. Nothing here touches the file system on the interface thread:
+/// folders, places and the recent folders are read by short-lived threads and taken in when
+/// they answer ([`FileBrowser::poll`]); a slow or disconnected drive shows "Loading…", then
+/// "not responding", and never holds up the window.
 pub struct FileBrowser {
     pub purpose: Purpose,
     pub dir: PathBuf,
@@ -136,11 +166,18 @@ pub struct FileBrowser {
     pub places: Vec<crate::places::Place>,
     /// Folders files were last chosen in, newest first.
     pub recent: Vec<PathBuf>,
+    /// The listing on its way (and when it was asked for).
+    listing: Option<(std::sync::mpsc::Receiver<Listing>, Instant)>,
+    /// The places and the recent folders that exist, on their way.
+    places_rx: Option<(std::sync::mpsc::Receiver<Found>, Instant)>,
+    /// The places could not be read in time.
+    pub places_unavailable: bool,
 }
 
 impl FileBrowser {
-    /// A browser in `dir`.
-    pub fn new(purpose: Purpose, dir: PathBuf) -> FileBrowser {
+    /// A browser in the first of `dirs` that can be read (listed in the background).
+    pub fn new(purpose: Purpose, dirs: Vec<PathBuf>) -> FileBrowser {
+        let dir = dirs.first().cloned().unwrap_or_else(|| PathBuf::from("."));
         let mut b = FileBrowser {
             purpose,
             dir_text: dir.display().to_string(),
@@ -153,40 +190,182 @@ impl FileBrowser {
             confirm_replace: None,
             places: Vec::new(),
             recent: Vec::new(),
+            listing: None,
+            places_rx: None,
+            places_unavailable: false,
         };
-        b.refresh();
+        b.ask(Want::First(dirs));
         b
     }
 
-    /// Lists the current folder.
-    pub fn refresh(&mut self) {
-        self.entries.clear();
-        self.selected.clear();
-        match std::fs::read_dir(&self.dir) {
-            Ok(rd) => {
-                let mut v: Vec<(PathBuf, bool)> = rd
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
-                    .map(|p| {
-                        let d = p.is_dir();
-                        (p, d)
-                    })
-                    .filter(|(p, d)| *d || self.purpose.shows(p))
-                    .collect();
-                v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.file_name().cmp(&b.0.file_name())));
-                self.entries = v;
-                self.error = None;
-            }
-            Err(e) => self.error = Some(format!("{}: {e}", self.dir.display())),
+    /// Lists the folders it has: the places and which `recent` folders still exist (in the
+    /// background).
+    pub fn find_places(&mut self, recent: Vec<PathBuf>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new().name("splice-places".into()).spawn(move || {
+            let places = crate::places::places();
+            let recent: Vec<PathBuf> = recent.into_iter().filter(|d| d.is_dir()).collect();
+            let _ = tx.send((places, recent));
+        });
+        if spawned.is_ok() {
+            self.places_rx = Some((rx, Instant::now()));
         }
-        self.dir_text = self.dir.display().to_string();
     }
 
-    /// Goes into a folder.
+    fn ask(&mut self, want: Want) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let purpose = self.purpose.clone();
+        let spawned = std::thread::Builder::new().name("splice-list-folder".into()).spawn(move || {
+            let _ = tx.send(list(want, &purpose));
+        });
+        match spawned {
+            Ok(_) => self.listing = Some((rx, Instant::now())),
+            Err(e) => self.error = Some(format!("Could not list the folder: {e}")),
+        }
+    }
+
+    /// Takes in what has been read since the last frame; gives up on what is too slow.
+    pub fn poll(&mut self) {
+        if let Some((rx, at)) = &self.listing {
+            match rx.try_recv() {
+                Ok(l) => {
+                    self.listing = None;
+                    match l.dir {
+                        Some(dir) => {
+                            self.dir = dir;
+                            self.entries = l.entries;
+                            self.selected.clear();
+                            if let Some(p) = l.select {
+                                self.selected.insert(p);
+                            }
+                            self.error = l.error;
+                        }
+                        None => self.error = l.error,
+                    }
+                    self.dir_text = self.dir.display().to_string();
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) if at.elapsed() > GIVE_UP => {
+                    self.listing = None;
+                    self.error = Some(format!(
+                        "{} is not responding (a slow or disconnected drive?). Choose another place.",
+                        self.dir.display()
+                    ));
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.listing = None;
+                    self.error = Some(format!("Could not list {}.", self.dir.display()));
+                }
+            }
+        }
+        if let Some((rx, at)) = &self.places_rx {
+            match rx.try_recv() {
+                Ok((places, recent)) => {
+                    self.places = places;
+                    self.recent = recent;
+                    self.places_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) if at.elapsed() > GIVE_UP => {
+                    self.places_rx = None;
+                    self.places_unavailable = true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.places_rx = None;
+                    self.places_unavailable = true;
+                }
+            }
+        }
+    }
+
+    /// Whether the folder is still being read, and for how long.
+    pub fn loading(&self) -> Option<std::time::Duration> {
+        self.listing.as_ref().map(|(_, at)| at.elapsed())
+    }
+
+    /// Whether the places are still being read, and for how long.
+    pub fn places_loading(&self) -> Option<std::time::Duration> {
+        self.places_rx.as_ref().map(|(_, at)| at.elapsed())
+    }
+
+    /// Whether `p` is a folder (`Some(true)`) or a file in the listing (`None`: not listed).
+    pub fn entry_kind(&self, p: &Path) -> Option<bool> {
+        self.entries.iter().find(|(e, _)| e == p).map(|(_, d)| *d)
+    }
+
+    /// Lists the current folder again.
+    pub fn refresh(&mut self) {
+        self.enter(self.dir.clone());
+    }
+
+    /// Goes into a folder (shown at once, listed in the background).
     pub fn enter(&mut self, dir: PathBuf) {
-        self.dir = dir;
-        self.refresh();
+        self.dir_text = dir.display().to_string();
+        self.dir = dir.clone();
+        self.entries.clear();
+        self.selected.clear();
+        self.error = None;
+        self.ask(Want::First(vec![dir]));
+    }
+
+    /// Goes to a typed path: a folder, or a file selected in its folder.
+    pub fn go_to(&mut self, typed: PathBuf) {
+        self.ask(Want::Typed(typed));
+    }
+}
+
+/// Reads what a browser asked for (on its own thread).
+fn list(want: Want, purpose: &Purpose) -> Listing {
+    match want {
+        Want::Typed(p) => {
+            if p.is_dir() {
+                read_folder(&p, purpose, None)
+            } else if p.is_file() {
+                let dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
+                read_folder(&dir, purpose, Some(p))
+            } else {
+                Listing {
+                    dir: None,
+                    entries: Vec::new(),
+                    error: Some(format!("{} does not exist.", p.display())),
+                    select: None,
+                }
+            }
+        }
+        Want::First(dirs) => {
+            for d in &dirs {
+                if d.is_dir() {
+                    return read_folder(d, purpose, None);
+                }
+            }
+            let d = dirs.first().cloned().unwrap_or_else(|| PathBuf::from("."));
+            read_folder(&d, purpose, None)
+        }
+    }
+}
+
+fn read_folder(dir: &Path, purpose: &Purpose, select: Option<PathBuf>) -> Listing {
+    match std::fs::read_dir(dir) {
+        Ok(rd) => {
+            let mut v: Vec<(PathBuf, bool)> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
+                .map(|p| {
+                    let d = p.is_dir();
+                    (p, d)
+                })
+                .filter(|(p, d)| *d || purpose.shows(p))
+                .collect();
+            v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.file_name().cmp(&b.0.file_name())));
+            Listing { dir: Some(dir.to_path_buf()), entries: v, error: None, select }
+        }
+        Err(e) => Listing {
+            dir: Some(dir.to_path_buf()),
+            entries: Vec::new(),
+            error: Some(format!("{}: {e}", dir.display())),
+            select: None,
+        },
     }
 }
 
@@ -243,7 +422,7 @@ pub enum Dialog {
     /// Save to Resolve library: settings, the last check and the save.
     ResolveSave(Box<crate::timeline_io::ResolveSave>),
     /// The last session ended in a crash: its report (offered before the autosaves).
-    Crashed(PathBuf),
+    Crashed(PathBuf, String),
     /// A failed operation: title and reason.
     Error(String, String),
 }
@@ -264,29 +443,29 @@ impl SpliceApp {
     /// Projects open and save beside the current project (or the reference project it was
     /// migrated from), else where that kind of browser was last; other browsers start where that
     /// kind was last, else where any was last.
-    fn start_dir_for(&self, purpose: &Purpose) -> PathBuf {
-        let project_dir = self.doc.base_dir().map(Path::to_path_buf).filter(|d| d.is_dir());
-        let mine = self.prefs.last_folders.get(purpose.key()).cloned().filter(|d| d.is_dir());
-        let last = self.prefs.last_folder.clone().filter(|d| d.is_dir());
+    /// The folders to start in, best first (the browser opens in the first that can be read;
+    /// nothing is checked here, on the interface thread).
+    fn start_dirs_for(&self, purpose: &Purpose) -> Vec<PathBuf> {
+        let project_dir = self.doc.base_dir().map(Path::to_path_buf);
+        let mine = self.prefs.last_folders.get(purpose.key()).cloned();
+        let last = self.prefs.last_folder.clone();
         let order = if matches!(purpose, Purpose::Open | Purpose::SaveAs) {
             [project_dir, mine, last]
         } else {
             [mine, last, project_dir]
         };
-        order
-            .into_iter()
-            .flatten()
-            .next()
-            .or_else(|| std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("."))
+        let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+        let mut dirs: Vec<PathBuf> = order.into_iter().flatten().chain(home).collect();
+        dirs.push(PathBuf::from("."));
+        dirs.dedup();
+        dirs
     }
 
     /// The file browser for a purpose.
     pub fn open_file_dialog(&mut self, purpose: Purpose) {
-        let dir = self.start_dir_for(&purpose);
-        let mut b = FileBrowser::new(purpose, dir);
-        b.places = crate::places::places();
-        b.recent = self.prefs.recent_folders.iter().filter(|d| d.is_dir()).cloned().collect();
+        let dirs = self.start_dirs_for(&purpose);
+        let mut b = FileBrowser::new(purpose, dirs);
+        b.find_places(self.prefs.recent_folders.clone());
         if b.purpose == Purpose::SaveAs {
             b.name = self.doc.suggested_name();
         }
@@ -353,7 +532,7 @@ impl SpliceApp {
         self.prefs.last_folders.insert(b.purpose.key().to_string(), b.dir.clone());
         // A folder chosen as such is the recent one; else the folder the files are in.
         let recent = if b.purpose.folders_only() {
-            chosen.iter().find(|p| p.is_dir()).cloned().unwrap_or_else(|| b.dir.clone())
+            chosen.iter().find(|p| b.entry_kind(p) == Some(true)).cloned().unwrap_or_else(|| b.dir.clone())
         } else {
             b.dir.clone()
         };
@@ -361,7 +540,7 @@ impl SpliceApp {
         self.save_prefs();
         match &b.purpose {
             Purpose::Open => {
-                let Some(p) = chosen.into_iter().find(|p| p.is_file()) else {
+                let Some(p) = chosen.into_iter().find(|p| b.entry_kind(p) == Some(false)) else {
                     b.error = Some("Choose a project file.".into());
                     return false;
                 };
@@ -404,7 +583,7 @@ impl SpliceApp {
                 }
             }
             Purpose::Import => {
-                let files: Vec<PathBuf> = chosen.into_iter().filter(|p| p.is_file()).collect();
+                let files: Vec<PathBuf> = chosen.into_iter().filter(|p| b.entry_kind(p) == Some(false)).collect();
                 if files.is_empty() {
                     b.error = Some("Choose one or more media files (Ctrl+click for several).".into());
                     return false;
@@ -412,33 +591,33 @@ impl SpliceApp {
                 self.pending.push(Command::Import(files));
             }
             Purpose::ImportFolder => {
-                let dir = chosen.into_iter().find(|p| p.is_dir()).unwrap_or_else(|| b.dir.clone());
+                let dir = chosen.into_iter().find(|p| b.entry_kind(p) == Some(true)).unwrap_or_else(|| b.dir.clone());
                 self.pending.push(Command::ImportFolder(dir));
             }
             Purpose::RelinkFolder => {
-                let dir = chosen.into_iter().find(|p| p.is_dir()).unwrap_or_else(|| b.dir.clone());
+                let dir = chosen.into_iter().find(|p| b.entry_kind(p) == Some(true)).unwrap_or_else(|| b.dir.clone());
                 self.pending.push(Command::RelinkFolder(dir));
             }
             Purpose::Relink(id) => {
-                let Some(p) = chosen.into_iter().find(|p| p.is_file()) else {
+                let Some(p) = chosen.into_iter().find(|p| b.entry_kind(p) == Some(false)) else {
                     b.error = Some("Choose the file.".into());
                     return false;
                 };
                 self.pending.push(Command::Relink(id.clone(), p));
             }
             Purpose::Lut(id) => {
-                let Some(p) = chosen.into_iter().find(|p| p.is_file()) else {
+                let Some(p) = chosen.into_iter().find(|p| b.entry_kind(p) == Some(false)) else {
                     b.error = Some("Choose a .cube file.".into());
                     return false;
                 };
                 self.pending.push(Command::LoadLut(id.clone(), p));
             }
             Purpose::LutFolder => {
-                let dir = chosen.into_iter().find(|p| p.is_dir()).unwrap_or_else(|| b.dir.clone());
+                let dir = chosen.into_iter().find(|p| b.entry_kind(p) == Some(true)).unwrap_or_else(|| b.dir.clone());
                 self.pending.push(Command::BrowseLuts(dir));
             }
             Purpose::ImportTimeline => {
-                let Some(p) = chosen.into_iter().find(|p| p.is_file()) else {
+                let Some(p) = chosen.into_iter().find(|p| b.entry_kind(p) == Some(false)) else {
                     b.error = Some("Choose an .fcpxml, .xml, .edl or .otio timeline file.".into());
                     return false;
                 };
@@ -481,7 +660,7 @@ impl SpliceApp {
                 }
             }
             Purpose::OpenPremiere | Purpose::OpenResolve => {
-                let Some(p) = chosen.into_iter().find(|p| p.is_file()) else {
+                let Some(p) = chosen.into_iter().find(|p| b.entry_kind(p) == Some(false)) else {
                     b.error = Some("Choose a project file.".into());
                     return false;
                 };
@@ -561,6 +740,11 @@ impl SpliceApp {
                 Dialog::RelinkChoices(choices)
             }
             Dialog::File(mut b) => {
+                // What the background reads found since the last frame (never a wait here).
+                b.poll();
+                if b.loading().is_some() || b.places_loading().is_some() {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
                 egui::Modal::new(Id::unique("file-browser")).show(ctx, |ui| {
                     ui.set_width(820.0);
                     ui.heading(b.purpose.title());
@@ -575,16 +759,7 @@ impl SpliceApp {
                             .add(egui::TextEdit::singleline(&mut b.dir_text).desired_width(f32::INFINITY))
                             .labelled_by(l.id);
                         if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            let p = PathBuf::from(b.dir_text.trim());
-                            if p.is_dir() {
-                                b.enter(p);
-                            } else if p.is_file() {
-                                b.dir = p.parent().map(Path::to_path_buf).unwrap_or_default();
-                                b.refresh();
-                                b.selected.insert(p);
-                            } else {
-                                b.error = Some(format!("{} does not exist.", p.display()));
-                            }
+                            b.go_to(PathBuf::from(b.dir_text.trim()));
                         }
                     });
                     let mut go_into = None;
@@ -600,6 +775,16 @@ impl SpliceApp {
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
                                     ui.label(RichText::new("Places").weak());
+                                    if b.places_loading().is_some() {
+                                        ui.horizontal(|ui| {
+                                            ui.spinner();
+                                            ui.label(RichText::new("Loading…").weak());
+                                        });
+                                    } else if b.places_unavailable {
+                                        ui.label(
+                                            RichText::new("Unavailable: a drive is not responding").color(theme::WARN),
+                                        );
+                                    }
                                     for p in b.places.clone() {
                                         let r = ui
                                             .selectable_label(b.dir == p.path, &p.label)
@@ -631,7 +816,22 @@ impl SpliceApp {
                         ui.add_space(10.0);
                         ui.vertical(|ui| {
                             egui::ScrollArea::vertical().max_height(360.0).auto_shrink([false, false]).show(ui, |ui| {
-                                if b.entries.is_empty() && b.error.is_none() {
+                                if let Some(waited) = b.loading() {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        if waited < SLOW {
+                                            ui.label(RichText::new("Loading…").weak());
+                                        } else {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "Still waiting for {} (a slow or disconnected drive?). You can choose another place.",
+                                                    b.dir.display()
+                                                ))
+                                                .color(theme::WARN),
+                                            );
+                                        }
+                                    });
+                                } else if b.entries.is_empty() && b.error.is_none() {
                                     ui.label(
                                         RichText::new(if b.purpose.folders_only() {
                                             "No folders here. Choose this folder, or go to another."
@@ -742,8 +942,9 @@ impl SpliceApp {
                                     self.show_error("Could not save the project", e);
                                 }
                             } else {
-                                let mut b = FileBrowser::new(Purpose::SaveAs, self.start_dir_for(&Purpose::SaveAs));
+                                let mut b = FileBrowser::new(Purpose::SaveAs, self.start_dirs_for(&Purpose::SaveAs));
                                 b.name = self.doc.suggested_name();
+                                b.find_places(self.prefs.recent_folders.clone());
                                 b.then = Some(then.clone());
                                 self.dialog = Some(Dialog::File(Box::new(b)));
                                 return;
@@ -947,22 +1148,21 @@ impl SpliceApp {
                 });
                 Dialog::Recover
             }
-            Dialog::Crashed(report) => {
+            Dialog::Crashed(report, text) => {
                 let mut open_folder = false;
                 let mut copied = false;
                 egui::Modal::new(Id::unique("crashed")).show(ctx, |ui| {
-                    ui.set_max_width(560.0);
+                    ui.set_width(640.0);
                     ui.heading("Splice closed unexpectedly");
                     ui.label(
-                        "Splice crashed the last time it ran and wrote a crash report. It holds no project \
-                         contents (no media, edits or titles). Please attach it to a bug report \
-                         (Help > Report a bug...).",
+                        "Splice crashed the last time it ran and wrote this report. It holds no project \
+                         contents and no folder names: this is exactly what Copy report copies, to paste \
+                         into a bug report (Help > Report a bug...).",
                     );
-                    ui.add(
-                        egui::Label::new(RichText::new(report.display().to_string()).monospace())
-                            .wrap()
-                            .selectable(true),
-                    );
+                    egui::ScrollArea::both().max_height(260.0).auto_shrink([false, true]).show(ui, |ui| {
+                        ui.add(egui::Label::new(RichText::new(&text).monospace()).selectable(true).extend());
+                    });
+                    ui.label(RichText::new(report.display().to_string()).weak());
                     if !self.recoveries.is_empty() {
                         ui.label("Unsaved work from that session is offered next.");
                     }
@@ -972,13 +1172,8 @@ impl SpliceApp {
                             open_folder = true;
                         }
                         if ui.button("Copy report").clicked() {
-                            match std::fs::read_to_string(&report) {
-                                Ok(text) => {
-                                    ui.ctx().copy_text(text);
-                                    copied = true;
-                                }
-                                Err(e) => log::warn!("crash report {}: {e}", report.display()),
-                            }
+                            ui.ctx().copy_text(text.clone());
+                            copied = true;
                         }
                         if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                             keep = false;
@@ -995,14 +1190,18 @@ impl SpliceApp {
                 if !keep && !self.recoveries.is_empty() {
                     self.dialog = Some(Dialog::Recover);
                 }
-                Dialog::Crashed(report)
+                Dialog::Crashed(report, text)
             }
             Dialog::Error(title, reason) => {
                 egui::Modal::new(Id::unique("error")).show(ctx, |ui| {
                     ui.set_max_width(560.0);
                     ui.heading(RichText::new(&title).color(theme::WARN));
                     ui.add_space(4.0);
-                    ui.add(egui::Label::new(&reason).wrap().selectable(true));
+                    // A long reason scrolls; the buttons stay in reach below it.
+                    let room = (ui.ctx().content_rect().height() * 0.6).clamp(80.0, 420.0);
+                    egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
+                        ui.add(egui::Label::new(&reason).wrap().selectable(true));
+                    });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         if ui.button("Copy").clicked() {

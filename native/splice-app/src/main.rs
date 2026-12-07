@@ -261,7 +261,19 @@ fn main() {
     // The log file and crash reports, before anything that could fail.
     let log_dir = splice_app::crashlog::logs_dir_for(args.config.as_deref());
     splice_app::crashlog::init(&log_dir);
-    splice_app::crashlog::install_panic_hook(log_dir.clone(), !args.crash_test);
+    splice_app::crashlog::install_panic_hook(log_dir.clone());
+    let crash_test = args.crash_test;
+    // A panic that unwinds out of the editor ends it: then, on Windows (no console), a message
+    // box names the crash report the hook wrote.
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(args, log_dir))).is_err() {
+        if !crash_test {
+            splice_app::crashlog::fatal_alert();
+        }
+        std::process::exit(101);
+    }
+}
+
+fn run(args: Args, log_dir: PathBuf) {
     if args.crash_test {
         splice_app::crashlog::note_command("CrashTest");
         log::info!("--crash-test: panicking now");

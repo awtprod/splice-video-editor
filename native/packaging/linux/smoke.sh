@@ -51,12 +51,20 @@ done
 # The FFmpeg it loads is the private LGPL build, not a system one.
 ldd /usr/lib/$name/splice-app | grep -E 'avcodec' | tee /dev/stderr | grep -q "/usr/lib/$name/lib/libavcodec-splice" ||
     fail "splice-app does not load the bundled FFmpeg"
-for f in licenses/SPLICE-LICENSE.txt licenses/THIRD-PARTY-RUST.txt licenses/ffmpeg/COPYING.LGPLv2.1 \
+for f in licenses/SPLICE-LICENSE.txt licenses/NOTICE licenses/THIRD-PARTY-RUST.txt licenses/ffmpeg/COPYING.LGPLv2.1 \
     licenses/ffmpeg/REPLACING-FFMPEG.txt licenses/fonts/egui-OFL.txt licenses/fonts/egui-UFL.txt \
     licenses/embedded/py-premiere-LICENSE.txt; do
     [ -s "/usr/lib/$name/$f" ] || fail "$f missing"
 done
 ls /usr/lib/$name/licenses/ffmpeg/source/ffmpeg-*.tar.xz > /dev/null || fail "FFmpeg source missing"
+# Splice's licence, its NOTICE and FFmpeg's LGPL, each the real text.
+licences_ok() {
+    grep -q 'Apache License' "$1/licenses/SPLICE-LICENSE.txt" || fail "$1: SPLICE-LICENSE.txt is not the Apache License"
+    grep -q 'Copyright 2026 the Splice contributors' "$1/licenses/NOTICE" || fail "$1: NOTICE missing or incomplete"
+    grep -q 'GNU Lesser General Public License' "$1/licenses/NOTICE" || fail "$1: NOTICE does not name FFmpeg's licence"
+    grep -q 'GNU LESSER GENERAL PUBLIC LICENSE' "$1/licenses/ffmpeg/COPYING.LGPLv2.1" || fail "$1: FFmpeg's LGPL text missing"
+}
+licences_ok "/usr/lib/$name"
 grep -q 'Permission is hereby granted' /usr/lib/$name/licenses/embedded/py-premiere-LICENSE.txt || fail "py-premiere notice incomplete"
 # The notice's agreed statements, each a whole line (packaging/stage.py renders them).
 notice=/usr/lib/$name/licenses/ffmpeg/REPLACING-FFMPEG.txt
@@ -210,6 +218,7 @@ if [ -n "$tarball" ]; then
     tar -xJf "$tarball" -C "$dir"
     top="$dir/$name-$app_version"
     [ -x "$top/splice-app" ] || fail "no splice-app in the tarball's $name-$app_version folder"
+    licences_ok "$top"
     xdg=$work/portable-data
     XDG_DATA_HOME="$xdg" "$top/desktop-integration.sh" install
     entry=$xdg/applications/$id.desktop

@@ -26,6 +26,13 @@ pub const PENDING: &str = "crash-pending.txt";
 const KEEP: usize = 4;
 const MAX_BYTES: u64 = 2 << 20;
 const RECENT: usize = 200;
+/// The longest log record kept (longer ones are cut, so the file stays within its size).
+const MAX_RECORD: usize = 8 << 10;
+/// Recent lines and their length in a crash report.
+const REPORT_LINES: usize = 60;
+const REPORT_LINE: usize = 1000;
+/// Crash reports kept in the folder (the oldest go when Splice starts).
+const KEEP_REPORTS: usize = 20;
 /// Where bug reports go.
 pub const ISSUES_URL: &str = "https://github.com/awtprod/splice-video-editor/issues/new";
 
@@ -65,7 +72,9 @@ pub fn init(dir: &Path) {
     let max = stderr.filter().max(log::LevelFilter::Info);
     match open_log(dir) {
         Ok(f) => *lock(&FILE) = Some(f),
-        Err(e) => eprintln!("splice-app: no log file in {}: {e}", dir.display()),
+        Err(e) => {
+            let _ = writeln!(std::io::stderr(), "splice-app: no log file in {}: {e}", dir.display());
+        }
     }
     if log::set_boxed_logger(Box::new(Logger { stderr })).is_ok() {
         log::set_max_level(max);
@@ -86,6 +95,7 @@ fn open_log(dir: &Path) -> std::io::Result<LogFile> {
 
 impl LogFile {
     fn write(&mut self, line: &str) {
+        let line = &cut(line, MAX_RECORD);
         if self.written + line.len() as u64 + 1 > MAX_BYTES {
             self.rotate();
         }
@@ -140,8 +150,21 @@ impl log::Log for Logger {
     }
 }
 
+/// `s` cut to at most `max` bytes (at a character boundary), marked when cut.
+fn cut(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{} [{} more bytes]", &s[..end], s.len() - end)
+}
+
 /// Keeps `line` among the recent lines and writes it to the log file (if there is one).
 fn record(line: &str) {
+    let line = &cut(line, MAX_RECORD);
     {
         let mut recent = lock(&RECENT_LINES);
         if recent.len() == RECENT {
@@ -286,70 +309,244 @@ pub fn clear_pending(dir: &Path) {
     let _ = std::fs::remove_file(dir.join(PENDING));
 }
 
-/// Writes a crash report for every panic (see the module). `dialog`: tell the person on Windows
-/// (a message box) when the main thread panics.
-pub fn install_panic_hook(dir: PathBuf, dialog: bool) {
+/// A panic, captured on the panicking thread; written by [`write_crash`].
+struct Crash {
+    message: String,
+    location: String,
+    thread: String,
+    /// Captured, not yet resolved: symbols are looked up when it is written.
+    backtrace: std::backtrace::Backtrace,
+    last: Option<String>,
+    recent: Vec<String>,
+    fatal: bool,
+}
+
+static WRITER: OnceLock<std::sync::mpsc::Sender<Crash>> = OnceLock::new();
+static LAST_REPORT: Mutex<Option<PathBuf>> = Mutex::new(None);
+static WRITTEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Writes a crash report, shareable (see [`redact`]), and notes it in the log.
+fn write_crash(dir: &Path, c: Crash) -> std::io::Result<PathBuf> {
+    let text = redact(&report_text(
+        &c.message,
+        &c.location,
+        &c.thread,
+        &c.backtrace.to_string(),
+        c.last.as_deref(),
+        &c.recent,
+    ));
+    let path = write_report(dir, &text, c.fatal)?;
+    WRITTEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    if let Ok(mut f) = FILE.try_lock()
+        && let Some(f) = f.as_mut()
+    {
+        f.write(&format!(
+            "{} ERROR splice_app::crash: panic on {}: crash report {}",
+            utc_now(),
+            c.thread,
+            path.display()
+        ));
+    }
+    // Never a panic here: standard error may be closed or full.
+    let _ = writeln!(std::io::stderr(), "splice-app: crash report written to {}", path.display());
+    Ok(path)
+}
+
+/// Crash reports written since the hook was installed (tests).
+pub fn reports_written() -> usize {
+    WRITTEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// The crash report the main thread's last panic wrote, if any.
+pub fn last_report() -> Option<PathBuf> {
+    LAST_REPORT.try_lock().ok().and_then(|l| l.clone())
+}
+
+/// Writes a crash report for every panic (see the module), keeping the newest reports only.
+///
+/// On the panicking thread the hook only captures: the message, where, the backtrace (resolved
+/// later), the last command and recent log lines, taking no lock another thread may hold
+/// (`try_lock`) and doing no file work and no writing that could fail by panicking. A worker's
+/// report (sound, render, background jobs: their panics are caught or end only that thread) is
+/// written by a thread of its own, so the worker carries on at once whatever the disk does. The
+/// main thread's own panic ends the editor: its report is written there and then, and marked
+/// for the next launch unless the panic is caught ([`splice_render::panic_is_caught`]).
+pub fn install_panic_hook(dir: PathBuf) {
+    prune_reports(&dir, KEEP_REPORTS);
+    let (tx, rx) = std::sync::mpsc::channel::<Crash>();
+    let writer_dir = dir.clone();
+    let spawned = std::thread::Builder::new().name("splice-crash-writer".into()).spawn(move || {
+        for c in rx {
+            let _ = write_crash(&writer_dir, c);
+        }
+    });
+    if spawned.is_ok() {
+        let _ = WRITER.set(tx);
+    }
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let thread = std::thread::current();
-        let name = thread.name().unwrap_or("unnamed").to_string();
-        let fatal = name == "main";
+        let name = std::thread::current().name().unwrap_or("unnamed").to_string();
+        let main = name == "main";
         let message = info
             .payload()
             .downcast_ref::<&str>()
             .map(|s| s.to_string())
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "(no message)".to_string());
-        let location = info.location().map(|l| l.to_string()).unwrap_or_else(|| "unknown".to_string());
-        let backtrace = std::backtrace::Backtrace::force_capture().to_string();
-        // try_lock: a panic while one of these is held must not hang here.
-        let last = LAST_COMMAND.try_lock().ok().and_then(|l| l.clone());
-        let recent: Vec<String> = RECENT_LINES.try_lock().map(|r| r.iter().cloned().collect()).unwrap_or_default();
-        let text = report_text(&message, &location, &name, &backtrace, last.as_deref(), &recent);
-        match write_report(&dir, &text, fatal) {
-            Ok(path) => {
-                if let Ok(mut f) = FILE.try_lock()
-                    && let Some(f) = f.as_mut()
-                {
-                    f.write(&format!(
-                        "{} ERROR splice_app::crash: panic on {name}: crash report {}",
-                        utc_now(),
-                        path.display()
-                    ));
-                }
-                eprintln!("splice-app: crash report written to {}", path.display());
-                #[cfg(windows)]
-                if dialog && fatal {
-                    windows::message_box(&format!(
-                        "Splice closed unexpectedly.\n\nA crash report was written to\n{}\n\nSplice offers it the next time it starts; please attach it to a bug report.",
-                        path.display()
-                    ));
-                }
+        let crash = Crash {
+            message: cut(&message, 4096),
+            location: info.location().map(|l| l.to_string()).unwrap_or_else(|| "unknown".to_string()),
+            fatal: main && !splice_render::panic_is_caught(),
+            thread: name,
+            backtrace: std::backtrace::Backtrace::force_capture(),
+            // try_lock: a panic while one of these is held must not wait here.
+            last: LAST_COMMAND.try_lock().ok().and_then(|l| l.clone()),
+            recent: RECENT_LINES
+                .try_lock()
+                .map(|r| {
+                    let skip = r.len().saturating_sub(REPORT_LINES);
+                    r.iter().skip(skip).map(|l| cut(l, REPORT_LINE)).collect()
+                })
+                .unwrap_or_default(),
+        };
+        if main {
+            if let Ok(path) = write_crash(&dir, crash)
+                && let Ok(mut l) = LAST_REPORT.try_lock()
+            {
+                *l = Some(path);
             }
-            Err(e) => eprintln!("splice-app: no crash report in {}: {e}", dir.display()),
+        } else if let Some(tx) = WRITER.get() {
+            let _ = tx.send(crash);
         }
-        #[cfg(not(windows))]
-        let _ = dialog;
         previous(info);
     }));
 }
 
-/// A pre-filled GitHub issue: the version, system, GPU and FFmpeg filled in, the rest for the
-/// person to write. Nothing is sent until they submit it in their browser.
-pub fn issue_url(gpu: Option<&str>) -> String {
+/// Deletes the oldest crash reports beyond `keep` (never the one offered next).
+fn prune_reports(dir: &Path, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let offered = pending_report(dir);
+    let mut reports: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name().is_some_and(|n| {
+                let n = n.to_string_lossy();
+                n.starts_with("crash-") && n.ends_with(".txt") && n != PENDING
+            })
+        })
+        .filter(|p| Some(p) != offered.as_ref())
+        .collect();
+    reports.sort();
+    let extra = reports.len().saturating_sub(keep);
+    for p in reports.into_iter().take(extra) {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// On Windows, where the editor has no console: a message box naming the crash report, shown
+/// once the editor's main thread has unwound out of the window (the program then ends).
+pub fn fatal_alert() {
+    #[cfg(windows)]
+    if let Some(path) = last_report() {
+        windows::message_box(&format!(
+            "Splice closed unexpectedly.\n\nA crash report was written to\n{}\n\nSplice offers it the next time it starts; please attach it to a bug report.",
+            path.display()
+        ));
+    }
+}
+
+/// A crash report made shareable: what names this person or their folders is taken out.
+/// Paths are cut to their file name (`/home/ed/Films/Cut.splice` → `Cut.splice`, backtrace
+/// frames' build paths too), then any remaining mention of the home folder becomes `~` and the
+/// user name anywhere `<user>`. The log file itself, which stays on this machine, is not changed.
+pub fn redact(text: &str) -> String {
+    let home = std::env::var("HOME").ok().or_else(|| std::env::var("USERPROFILE").ok());
+    let user = std::env::var("USER").ok().or_else(|| std::env::var("USERNAME").ok());
+    redact_with(text, home.as_deref(), user.as_deref())
+}
+
+/// [`redact`] with the home folder and user name given.
+pub fn redact_with(text: &str, home: Option<&str>, user: Option<&str>) -> String {
+    let mut t = shorten_paths(text);
+    if let Some(h) = home.map(|h| h.trim_end_matches(['/', '\\'])).filter(|h| h.len() > 1) {
+        t = t.replace(h, "~");
+        t = t.replace(&h.replace('\\', "/"), "~");
+    }
+    if let Some(u) = user.filter(|u| u.len() >= 2) {
+        t = t.replace(u, "<user>");
+    }
+    t
+}
+
+/// Every absolute path in `text` cut to its last part (a file name, with any `:line:col`).
+fn shorten_paths(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < b.len() {
+        let prev = if i == 0 { b' ' } else { b[i - 1] };
+        let starts =
+            matches!(prev, b' ' | b'\t' | b'\n' | b'"' | b'\'' | b'(' | b'[' | b'=' | b'<' | b'`' | b':' | b',')
+                && is_path_start(&b[i..]);
+        if !starts {
+            // Copy one character.
+            let ch = text[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        // A quoted path runs to its closing quote; others to a space or a closing bracket.
+        let end = if matches!(prev, b'"' | b'\'') {
+            text[i..].find(prev as char).map(|e| i + e).unwrap_or(b.len())
+        } else {
+            text[i..]
+                .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | ',' | ';' | '"' | '\'' | '>' | '`'))
+                .map(|e| i + e)
+                .unwrap_or(b.len())
+        };
+        let path = &text[i..end];
+        let last = path.rsplit(['/', '\\']).find(|s| !s.is_empty()).unwrap_or("");
+        out.push_str(if last.is_empty() { "<path>" } else { last });
+        i = end;
+    }
+    out
+}
+
+/// `/a/b`, `~/a`, `C:\a`, `\\server\share`: an absolute path with at least one folder in it.
+fn is_path_start(s: &[u8]) -> bool {
+    let rest_has_sep =
+        |from: usize| s[from..].iter().take_while(|c| !c.is_ascii_whitespace()).any(|c| *c == b'/' || *c == b'\\');
+    match s {
+        [b'/', c, ..] if *c != b'/' && !c.is_ascii_whitespace() => rest_has_sep(1),
+        [b'~', b'/', ..] => true,
+        [d, b':', b'\\' | b'/', ..] if d.is_ascii_alphabetic() => true,
+        [b'\\', b'\\', c, ..] if !c.is_ascii_whitespace() => true,
+        _ => false,
+    }
+}
+
+/// A new GitHub issue with the headings to fill in, and nothing about this machine: opening the
+/// address sends only it. The details ([`details_text`]) are put on the clipboard for the
+/// person to paste, so they see what they share.
+pub fn issue_url() -> String {
     let mut body = String::new();
     body.push_str("**What I did**\n\n\n**What I expected**\n\n\n**What happened**\n\n\n");
-    body.push_str("**After a crash**: attach the newest `crash-*.txt` from the folder Splice just opened, and say whether Recover brought your work back.\n\n");
-    body.push_str("**Details** (from Splice)\n\n```\n");
-    body.push_str(&format!("Version: {}\nSystem: {}\n", crate::about::build_info().line(), os_description()));
+    body.push_str("**Details**: paste them here (Splice copied them when it opened this page; Help > About > Copy details copies them again).\n\n");
+    body.push_str("**After a crash**: paste the report Splice offered at its next start (Copy report), and say whether Recover brought your work back.\n");
+    format!("{ISSUES_URL}?body={}", percent_encode(&body))
+}
+
+/// What a bug report needs to know about this machine: the version, system, GPU and FFmpeg.
+pub fn details_text(gpu: Option<&str>) -> String {
+    let mut t = format!("Version: {}\nSystem: {}\n", crate::about::build_info().line(), os_description());
     if let Some(g) = gpu {
-        body.push_str(&format!("GPU: {g}\n"));
+        t.push_str(&format!("GPU: {g}\n"));
     }
     for l in crate::about::ffmpeg_lines().iter().take(1) {
-        body.push_str(&format!("FFmpeg: {l}\n"));
+        t.push_str(&format!("FFmpeg: {l}\n"));
     }
-    body.push_str("```\n");
-    format!("{ISSUES_URL}?body={}", percent_encode(&body))
+    t
 }
 
 /// Percent-encodes everything but unreserved characters (RFC 3986).
@@ -523,10 +720,15 @@ mod tests {
     }
 
     #[test]
-    fn the_issue_link_is_prefilled_and_sends_nothing() {
-        let url = issue_url(Some("lavapipe (Vulkan)"));
+    fn the_issue_link_sends_nothing_about_this_machine() {
+        let url = issue_url();
         assert!(url.starts_with(ISSUES_URL));
-        assert!(url.contains("Version%3A%20") && url.contains("lavapipe%20%28Vulkan%29"), "{url}");
+        assert!(url.contains("What%20I%20did"), "{url}");
+        let details = details_text(Some("lavapipe (Vulkan)"));
+        assert!(details.contains("lavapipe (Vulkan)") && details.contains("Version: "));
+        for piece in ["Version", "lavapipe", "System", "FFmpeg%3A", env!("CARGO_PKG_VERSION")] {
+            assert!(!url.contains(piece), "{piece} is not in the address: {url}");
+        }
         assert!(!url.contains(' ') && !url.contains('\n'));
         assert_eq!(command_kind("Open(\"/x/y.splice\")"), "Open");
         assert_eq!(command_kind("Save"), "Save");
@@ -546,5 +748,76 @@ mod tests {
         if std::env::var_os("SPLICE_LOG_DIR").is_none() {
             assert_eq!(logs_dir_for(Some(Path::new("/x/config"))), Path::new("/x/config").join("logs"));
         }
+    }
+
+    /// The review's reproduction: a failed Open logged the whole project path, then a panic
+    /// copied it into the report offered for a public issue.
+    #[test]
+    fn a_report_names_no_home_folder_user_or_folders() {
+        let home = "/home/ReviewUser";
+        let line = format!(
+            "2026-12-07 17:12:50Z INFO  splice_app::commands: refused Open(\"{home}/Films/Client X/ConfidentialCut.splice\"): \
+             Could not read {home}/Films/ConfidentialCut.splice: No such file or directory"
+        );
+        let bt =
+            "   4: splice_app::main\n             at /home/ReviewUser/src/splice/native/splice-app/src/main.rs:268:9";
+        let text =
+            report_text("index out of range in ReviewUser's cut", "src/x.rs:1:2", "main", bt, Some("Open"), &[line]);
+        let out = redact_with(&text, Some(home), Some("ReviewUser"));
+        for leak in ["/home", "ReviewUser", "Films", "Client X", "/src/splice"] {
+            assert!(!out.contains(leak), "{leak:?} left in:\n{out}");
+        }
+        assert!(out.contains("refused Open(\"ConfidentialCut.splice\")"), "{out}");
+        assert!(out.contains("Could not read ConfidentialCut.splice: No such file"), "{out}");
+        assert!(out.contains("at main.rs:268:9"), "{out}");
+        assert!(out.contains("<user>'s cut"), "{out}");
+        // Windows paths, a home folder mentioned on its own, and things that are not paths.
+        let w = redact_with(
+            "open C:\\Users\\ed\\Desktop\\a.mov; home C:\\Users\\ed; rate 1/8; at src/app.rs:3",
+            Some("C:\\Users\\ed"),
+            Some("ed"),
+        );
+        assert_eq!(w, "open a.mov; home <user>; rate 1/8; at src/app.rs:3");
+    }
+
+    /// The review's case: one huge record (a batch import's error) pushed the log over its size.
+    #[test]
+    fn a_huge_record_keeps_the_log_within_its_size() {
+        let dir = scratch("huge");
+        let mut f = open_log(&dir).unwrap();
+        for _ in 0..300 {
+            f.write(&"y".repeat(7000));
+        }
+        f.write(&"z".repeat(3 << 20));
+        for e in std::fs::read_dir(&dir).unwrap().flatten() {
+            let len = e.metadata().unwrap().len();
+            assert!(len <= MAX_BYTES, "{:?} is {len} bytes", e.file_name());
+        }
+        assert!(std::fs::read_to_string(dir.join(LOG_NAME)).unwrap().contains("more bytes]"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn old_crash_reports_are_pruned_but_never_the_one_offered() {
+        let dir = scratch("prune");
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..25 {
+            std::fs::write(dir.join(format!("crash-2026120{}-{i:02}.txt", i % 2)), "r").unwrap();
+        }
+        let offered = "crash-20261200-00.txt";
+        std::fs::write(dir.join(PENDING), format!("{offered}\n")).unwrap();
+        std::fs::write(dir.join("splice.log"), "log").unwrap();
+        prune_reports(&dir, 5);
+        let mut left: Vec<String> =
+            std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert!(left.contains(&offered.to_string()), "{left:?}");
+        assert!(left.contains(&"splice.log".to_string()) && left.contains(&PENDING.to_string()));
+        assert_eq!(
+            left.iter().filter(|n| n.starts_with("crash-2")).count(),
+            6,
+            "five newest and the offered one: {left:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

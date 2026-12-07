@@ -139,6 +139,11 @@ def stage_licences(platform: str, sdk: Path, rust_notices: Path, out: Path) -> N
     lic = out / "licenses"
     for name in ["README.txt", "SPLICE-LICENSE.txt"]:
         copy(PACKAGING / "licenses" / name, lic / name)
+    # Splice's own licence is the repository's, and its NOTICE (copyright, what the licence
+    # covers, FFmpeg's own licence) travels with it, as the Apache License asks.
+    if (PACKAGING / "licenses" / "SPLICE-LICENSE.txt").read_bytes() != (REPO / "LICENSE").read_bytes():
+        fail("licenses/SPLICE-LICENSE.txt is not the repository's LICENSE")
+    copy(REPO / "NOTICE", lic / "NOTICE")
     text = rust_notices.read_text(encoding="utf-8")
     if "Used by:" not in text:
         fail(f"{rust_notices} does not look like cargo-about's output")

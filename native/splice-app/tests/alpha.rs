@@ -9,7 +9,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::gui::{harness, shoot};
+use common::gui::{browser_listed, harness, shoot};
 use egui_kittest::kittest::Queryable as _;
 use splice_app::commands::Command;
 use splice_app::dialogs::{Dialog, Purpose};
@@ -61,7 +61,7 @@ fn a_crash_leaves_a_report_that_the_next_launch_offers_once() {
     app.offer_crash_report();
     let mut h = harness(app, None, [1400.0, 900.0]);
     settle_modal(&mut h);
-    assert!(matches!(&h.state().dialog, Some(Dialog::Crashed(p)) if *p == report));
+    assert!(matches!(&h.state().dialog, Some(Dialog::Crashed(p, t)) if *p == report && *t == text));
     h.get_by_label("Splice closed unexpectedly");
     shoot(&mut h, "alpha-crash-offer");
     h.get_by_label("Copy report").click();
@@ -103,8 +103,10 @@ fn report_a_bug_opens_the_logs_folder_and_a_prefilled_issue() {
     assert_eq!(opened[0], logs.display().to_string());
     assert!(logs.is_dir(), "the folder is made if missing");
     assert!(opened[1].starts_with(splice_app::crashlog::ISSUES_URL), "{}", opened[1]);
-    let version = splice_app::crashlog::percent_encode(&splice_app::about::build_info().line());
-    assert!(opened[1].contains(&version), "the version is filled in: {}", opened[1]);
+    // The address carries nothing about this machine; the details are on the clipboard.
+    assert!(!opened[1].contains(env!("CARGO_PKG_VERSION")), "nothing about this machine is sent: {}", opened[1]);
+    let details = copied(&h).expect("the details are copied for the person to paste");
+    assert!(details.contains(&splice_app::about::build_info().line()), "{details}");
     // About lists where the logs are, and copies it with the details.
     h.get_by_label("Help").click();
     h.step();
@@ -162,6 +164,20 @@ fn a_failed_open_is_a_dialog_with_the_reason() {
     h.step();
     assert!(h.state().dialog.is_none());
 
+    // A very long reason (a batch import, every file failing) in a small window: it scrolls
+    // and OK stays on screen.
+    let mut small = harness(common::app(&dir), None, [1024.0, 700.0]);
+    let long: Vec<String> = (0..100).map(|i| format!("/media/card/clip-{i:03}.mov: not a media file")).collect();
+    small.state_mut().show_error("Some media could not be imported", long.join("\n"));
+    settle_modal(&mut small);
+    let ok = small.get_by_label("OK").rect();
+    assert!(ok.max.y <= 700.0, "OK is on screen: {ok:?}");
+    shoot(&mut small, "alpha-long-error");
+    small.get_by_label("OK").click();
+    small.step();
+    small.step();
+    assert!(small.state().dialog.is_none());
+
     // An edit refused: the status bar only.
     h.state_mut().pending.push(Command::RenameMedia(splice_model::MediaId::from("none"), "x".into()));
     h.step();
@@ -197,13 +213,17 @@ fn the_file_browser_has_places_recent_folders_and_each_dialogs_own_folder() {
     app.prefs.recent_folders = vec![music.clone(), cards.clone(), dir.join("gone")];
     app.prefs.last_folders.insert("import".into(), dir.clone());
     app.open_file_dialog(Purpose::Import);
+    let mut h = harness(app, None, [1400.0, 900.0]);
+    settle_modal(&mut h);
+    browser_listed(&mut h);
     {
-        let Some(Dialog::File(b)) = &app.dialog else { panic!("the browser is open") };
+        let Some(Dialog::File(b)) = &h.state().dialog else { panic!("the browser is open") };
         assert!(b.places.iter().any(|p| p.label == "Home"), "{:?}", b.places);
         assert_eq!(b.dir, dir, "it opens where Import was last");
+        assert_eq!(b.recent, [music.clone(), cards.clone()], "folders that are gone are not offered");
     }
     // This machine's places stand in for a tester's (the screenshot shows no real folders).
-    if let Some(Dialog::File(b)) = app.dialog.as_mut() {
+    if let Some(Dialog::File(b)) = h.state_mut().dialog.as_mut() {
         b.places = vec![
             splice_app::places::Place { label: "Home".into(), path: dir.clone() },
             splice_app::places::Place { label: "Videos".into(), path: dir.join("Videos") },
@@ -211,25 +231,20 @@ fn the_file_browser_has_places_recent_folders_and_each_dialogs_own_folder() {
             splice_app::places::Place { label: "CARD_A".into(), path: cards.clone() },
         ];
     }
-    let mut h = harness(app, None, [1400.0, 900.0]);
     settle_modal(&mut h);
-    {
-        let Some(Dialog::File(b)) = &h.state().dialog else { panic!("the browser is open") };
-        assert_eq!(b.recent, [music.clone(), cards.clone()], "folders that are gone are not offered");
-    }
     h.get_by_label("Places");
     h.get_by_label("Recent folders");
     shoot(&mut h, "alpha-file-browser");
     // A place, one click.
     h.get_by_label("CARD_A").click();
     h.step();
-    h.step();
+    browser_listed(&mut h);
     let Some(Dialog::File(b)) = &h.state().dialog else { panic!("the browser is open") };
     assert_eq!(b.dir, cards);
     // A recent folder, one click.
     h.get_by_label("music").click();
     h.step();
-    h.step();
+    browser_listed(&mut h);
     let Some(Dialog::File(b)) = &h.state().dialog else { panic!("the browser is open") };
     assert_eq!(b.dir, music);
     h.get_by_label("tone.wav").click();
@@ -245,17 +260,20 @@ fn the_file_browser_has_places_recent_folders_and_each_dialogs_own_folder() {
     // A folder browser chooses the card folder; each kind opens in its own last folder.
     h.state_mut().open_file_dialog(Purpose::ImportFolder);
     settle_modal(&mut h);
+    browser_listed(&mut h);
     h.get_by_label("cards").click();
     h.step();
-    h.step();
+    browser_listed(&mut h);
     h.get_by_label("Import this folder").click();
     h.step();
     h.step();
     h.state_mut().open_file_dialog(Purpose::Import);
+    browser_listed(&mut h);
     let Some(Dialog::File(b)) = &h.state().dialog else { panic!() };
     assert_eq!(b.dir, music, "Import opens where Import was");
     h.state_mut().dialog = None;
     h.state_mut().open_file_dialog(Purpose::ImportFolder);
+    browser_listed(&mut h);
     let Some(Dialog::File(b)) = &h.state().dialog else { panic!() };
     assert_eq!(b.dir, cards, "Import folder opens where it was");
     assert_eq!(h.state().prefs.recent_folders.first(), Some(&cards), "the chosen folder is the recent one");
@@ -265,14 +283,15 @@ fn the_file_browser_has_places_recent_folders_and_each_dialogs_own_folder() {
     small.prefs.last_folders.insert("import".into(), dir.clone());
     small.prefs.recent_folders = vec![music.clone(), cards.clone()];
     small.open_file_dialog(Purpose::Import);
-    if let Some(Dialog::File(b)) = small.dialog.as_mut() {
+    let mut h = harness(small, None, [1024.0, 700.0]);
+    browser_listed(&mut h);
+    if let Some(Dialog::File(b)) = h.state_mut().dialog.as_mut() {
         b.places = vec![
             splice_app::places::Place { label: "Home".into(), path: dir.clone() },
             splice_app::places::Place { label: "C:".into(), path: "C:\\".into() },
             splice_app::places::Place { label: "D:".into(), path: "D:\\".into() },
         ];
     }
-    let mut h = harness(small, None, [1024.0, 700.0]);
     settle_modal(&mut h);
     shoot(&mut h, "alpha-file-browser-small");
     h.get_by_label("Cancel").click();

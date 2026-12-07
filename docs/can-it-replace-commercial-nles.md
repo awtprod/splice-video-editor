@@ -44,4 +44,4 @@ A realistic way to use it today: **cut in Splice, and finish or check in Resolve
 
 ## The licence
 
-Splice's own licence has **not been decided yet**; see [License](../README.md#license). If you need certainty about what you may do with the code, wait for that decision.
+The native editor (`native/`) is licensed under the Apache License 2.0. The licence of the reference application this page describes (the files outside `native/`) has **not been decided yet**; see [License](../README.md#license). If you need certainty about what you may do with that code, wait for that decision.

@@ -535,7 +535,9 @@ impl SpliceApp {
     pub fn offer_crash_report(&mut self) {
         if let Some(report) = crate::crashlog::pending_report(&self.log_dir) {
             crate::crashlog::clear_pending(&self.log_dir);
-            self.dialog = Some(Dialog::Crashed(report));
+            // Read once here, at the start: the dialog shows exactly what Copy report copies.
+            let text = std::fs::read_to_string(&report).unwrap_or_else(|e| format!("(could not read the report: {e})"));
+            self.dialog = Some(Dialog::Crashed(report, text));
         }
     }
 
@@ -552,14 +554,18 @@ impl SpliceApp {
 
     /// Help → Report a bug…: the logs folder (crash reports) and a pre-filled GitHub issue in
     /// the browser. Nothing is sent: the person writes and submits the issue.
-    pub fn report_bug(&mut self) {
+    pub fn report_bug(&mut self, ctx: &egui::Context) {
         let _ = std::fs::create_dir_all(&self.log_dir);
         let folder = self.log_dir.display().to_string();
         self.open_external(&folder);
+        // The page is opened with headings only; the machine's details go on the clipboard, for
+        // the person to paste (and see).
         let gpu = self.gpu.as_ref().map(|g| format!("{} ({})", g.gpu.summary.name, g.gpu.summary.backend));
-        let url = crate::crashlog::issue_url(gpu.as_deref());
-        self.open_external(&url);
-        self.notify(format!("Opened the logs folder ({folder}) and a new GitHub issue in the browser."));
+        ctx.copy_text(crate::crashlog::details_text(gpu.as_deref()));
+        self.open_external(&crate::crashlog::issue_url());
+        self.notify(format!(
+            "Opened the logs folder ({folder}) and a new GitHub issue. Splice's details are copied: paste them into it."
+        ));
     }
 
     /// Writes the preferences.
@@ -1494,7 +1500,7 @@ impl SpliceApp {
             });
             ui.menu_button("Help", |ui| {
                 if ui.button("Report a bug…").clicked() {
-                    self.report_bug();
+                    self.report_bug(ui.ctx());
                     ui.close();
                 }
                 if ui.button("Keyboard shortcuts…").clicked() {

@@ -96,10 +96,20 @@ Run-Setup $Setup @('/CURRENTUSER', '/TASKS=associate') (Join-Path $Out 'install.
 $app = Join-Path $env:LOCALAPPDATA 'Programs\Splice'
 $files = @('splice-app.exe', 'splice.exe', 'splice-audio.exe', 'splice-aaf.exe', 'splice-interchange.exe',
     'splice-nleprojects.exe', 'splice-player.exe', 'splice.ico', 'README.txt', 'licenses\README.txt',
-    'licenses\SPLICE-LICENSE.txt', 'licenses\THIRD-PARTY-RUST.txt', 'licenses\ffmpeg\COPYING.LGPLv2.1',
+    'licenses\SPLICE-LICENSE.txt', 'licenses\NOTICE', 'licenses\THIRD-PARTY-RUST.txt', 'licenses\ffmpeg\COPYING.LGPLv2.1',
     'licenses\ffmpeg\REPLACING-FFMPEG.txt', 'licenses\ffmpeg\source\windows-time.patch', 'licenses\fonts\egui-OFL.txt',
     'licenses\fonts\egui-UFL.txt', 'licenses\embedded\py-premiere-LICENSE.txt')
 foreach ($f in $files) { if (!(Test-Path (Join-Path $app $f))) { Fail "$f was not installed" } }
+# Splice's licence, its NOTICE and FFmpeg's LGPL, each the real text.
+foreach ($check in @(
+        @('licenses\SPLICE-LICENSE.txt', 'Apache License'),
+        @('licenses\NOTICE', 'Copyright 2026 the Splice contributors'),
+        @('licenses\NOTICE', 'GNU Lesser General Public License'),
+        @('licenses\ffmpeg\COPYING.LGPLv2.1', 'GNU LESSER GENERAL PUBLIC LICENSE'))) {
+    if (!(Select-String -Path (Join-Path $app $check[0]) -SimpleMatch -Quiet -Pattern $check[1])) {
+        Fail "$($check[0]) does not say '$($check[1])'"
+    }
+}
 foreach ($lib in 'avcodec', 'avformat', 'avutil', 'swresample', 'swscale') {
     if (@(Get-ChildItem $app -Filter "$lib-*.dll").Count -ne 1) { Fail "expected one $lib DLL beside the programs" }
 }

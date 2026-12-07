@@ -136,4 +136,15 @@ pub fn browse_to(h: &mut Harness<'_, SpliceApp>, path: &Path) {
     press(h, Modifiers::COMMAND, Key::A);
     type_text(h, &path.to_string_lossy());
     press(h, Modifiers::NONE, Key::Enter);
+    browser_listed(h);
+}
+
+/// Steps until the open file browser has read its folder and places (read in the background).
+pub fn browser_listed(h: &mut Harness<'_, SpliceApp>) {
+    step_until(h, "the file browser's listing", |a| match &a.dialog {
+        Some(splice_app::dialogs::Dialog::File(b)) => b.loading().is_none() && b.places_loading().is_none(),
+        _ => true,
+    });
+    h.step();
+    h.step();
 }

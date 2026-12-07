@@ -61,10 +61,23 @@ pub enum Error {
     Panic(String),
 }
 
+thread_local! {
+    static CATCHING: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether a panic on this thread now would be caught by [`catch_panic`] (a panic hook asks: such
+/// a panic does not end the program).
+pub fn panic_is_caught() -> bool {
+    CATCHING.with(|c| c.get() > 0)
+}
+
 /// Runs `f`, turning a panic inside it (wgpu validation in code paths without an error scope,
 /// a driver bug) into [`Error::Panic`] so one bad frame cannot take the process down.
 pub fn catch_panic<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+    CATCHING.with(|c| c.set(c.get() + 1));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    CATCHING.with(|c| c.set(c.get() - 1));
+    match caught {
         Ok(r) => r,
         Err(p) => {
             let msg = p

@@ -78,6 +78,10 @@ jobs:
           channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
           rustup toolchain install "$channel" --profile minimal
           test "$(rustc --version | cut -d' ' -f2)" = "$channel"
+      - name: The release script refuses incomplete, unreviewed or existing releases
+        run: bash native/packaging/test-publish-release.sh
+      - name: The packages stage the licence, NOTICE and FFmpeg's LGPL
+        run: python3 native/packaging/test_stage.py
       - name: Advisories, licences, bans, sources (cargo-deny)
         working-directory: native
         env:
@@ -199,7 +203,8 @@ jobs:
       WGPU_BACKEND: dx12
       # Code signing: on tags and manual runs, when the owner has added the certificate secrets.
       # Only whether they exist is known here; the secrets themselves reach one step.
-      SIGNING: ${{ github.event_name != 'pull_request' && secrets.WINDOWS_SIGNING_CERT_BASE64 != '' }}
+      # A pre-release (0.2.0-alpha.1) ships unsigned, with SmartScreen steps in its notes.
+      SIGNING: ${{ github.event_name != 'pull_request' && !contains(github.ref_name, '-') && secrets.WINDOWS_SIGNING_CERT_BASE64 != '' }}
       INNO_VERSION: 6.7.4
       INNO_SHA256: a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c
     steps:
@@ -360,28 +365,27 @@ jobs:
     env:
       GPG_SIGNING: ${{ secrets.SPLICE_RELEASE_GPG_KEY != '' }}
     steps:
-      # Before anything is built into a release: an existing release (draft or published) is never
-      # changed. After a failed run, a person deletes the draft it left, then reruns.
-      - name: Refuse to touch an existing release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft > /dev/null 2>&1; then
-            echo "::error::A release for $TAG already exists; its files are never replaced. Delete a draft left by a failed run, or tag a new version."
-            exit 1
-          fi
-          echo "No release for $TAG yet: one will be made."
+      # The whole history: the release script checks the tagged commit is on dev.
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          fetch-depth: 0
           path: src
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: splice-package-*
           path: assets
           merge-multiple: true
+      # The Rust crates' notices as their own file beside the packages (they are inside each too).
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: splice-notices
+          path: notices
+      - name: The notices as a release file
+        run: |
+          set -euo pipefail
+          cp notices/THIRD-PARTY-RUST.txt "assets/splice-${{ needs.notices.outputs.version }}-THIRD-PARTY-RUST.txt"
+          ls -l assets
       - name: Checksums
         working-directory: assets
         run: |
@@ -404,48 +408,14 @@ jobs:
       - name: Checksums unsigned
         if: env.GPG_SIGNING != 'true'
         run: echo "::notice::SHA256SUMS not signed (no SPLICE_RELEASE_GPG_KEY secret)."
+      # native/packaging/publish-release.sh (checked on every pull request by
+      # test-publish-release.sh): the tag on dev, exactly the expected files, no release yet; a
+      # draft checked file by file, then published by its id as a pre-release.
       - name: Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
           VERSION: ${{ needs.notices.outputs.version }}
-        run: |
-          set -euo pipefail
-          prerelease=false
-          [[ $VERSION == *-* ]] && prerelease=true
-          written=src/native/packaging/release-notes/$VERSION.md
-          if [ "$prerelease" = true ] && [ ! -s "$written" ]; then
-            echo "::error::A pre-release is published at once: it needs its notes in native/packaging/release-notes/$VERSION.md."
-            exit 1
-          fi
-          cat > notes.md <<EOF
-          Splice $VERSION (native), built from $GITHUB_SHA.
-
-          - Windows 10/11 x64: \`Splice-$VERSION-windows-x64-setup.exe\` (per-user; all users from its first page or \`/ALLUSERS\`)
-          - Debian 12+ / Ubuntu 24.04+ (amd64): \`splice-video-editor_${VERSION}_amd64.deb\`
-          - Other Linux x64 (glibc 2.36+): \`splice-video-editor-$VERSION-linux-x64.tar.xz\`
-
-          Splice is licensed under the Apache License 2.0. FFmpeg is used under the LGPL 2.1 as replaceable
-          shared libraries; the \`*-ffmpeg-source-*\` archives are the complete source and build recipe of
-          the libraries in these packages.
-          EOF
-          if [ -s "$written" ]; then
-            { echo; cat "$written"; } >> notes.md
-          fi
-          # Checked again just before making it: one may have appeared during this run.
-          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft > /dev/null 2>&1; then
-            echo "::error::A release for $TAG appeared during this run; nothing uploaded."
-            exit 1
-          fi
-          gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --verify-tag --title "Splice $VERSION" \
-            --notes-file notes.md assets/*
-          # Every file is there before anyone can see it.
-          want=$(ls assets | wc -l)
-          have=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets | length')
-          [ "$have" = "$want" ] || { echo "::error::The draft for $TAG has $have of $want files; left as a draft."; exit 1; }
-          if [ "$prerelease" = true ]; then
-            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false --prerelease --latest=false
-            echo "::notice::Published $TAG as a pre-release."
-          else
-            echo "::notice::$TAG is a draft: publishing it stays a person's decision."
-          fi
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: ASSETS="$PWD/assets" SRC="$PWD/src" bash src/native/packaging/publish-release.sh

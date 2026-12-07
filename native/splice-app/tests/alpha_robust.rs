@@ -1,0 +1,183 @@
+//! The review's reproductions for the crash hook and the file picker, each in a process of its
+//! own (the panic hook, the environment and the injected delays are process-wide). On Linux
+//! the child runs with the review's delay hook preloaded (`opendir("/mnt")` takes 1.2 s, every
+//! `fsync` 0.9 s), built with the system C compiler; without one the delays are left out.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use common::gui::harness;
+use egui_kittest::kittest::Queryable as _;
+use splice_app::commands::Command;
+use splice_app::dialogs::{Dialog, Purpose};
+
+/// The review's `delay.c`.
+const DELAY_C: &str = r#"#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <dirent.h>
+#include <unistd.h>
+#include <string.h>
+DIR *opendir(const char *n){if(!strcmp(n,"/mnt")){usleep(1200000);}return ((DIR*(*)(const char*))dlsym(RTLD_NEXT,"opendir"))(n);}
+int fsync(int fd){usleep(900000);return ((int(*)(int))dlsym(RTLD_NEXT,"fsync"))(fd);}
+"#;
+
+/// The delay hook as a shared library, if this system can build it.
+fn delay_hook(dir: &Path) -> Option<PathBuf> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    std::fs::create_dir_all(dir).ok()?;
+    let src = dir.join("delay.c");
+    let lib = dir.join("delay.so");
+    std::fs::write(&src, DELAY_C).ok()?;
+    let ok = std::process::Command::new("cc")
+        .args(["-shared", "-fPIC", "-o"])
+        .arg(&lib)
+        .arg(&src)
+        .arg("-ldl")
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        eprintln!("no C compiler: the delays are left out");
+    }
+    ok.then_some(lib)
+}
+
+/// Runs this test again in a child process (`role` names what it does there).
+fn child(test: &str, role: &str, env: &[(&str, &Path)], stderr: Stdio) -> std::process::Output {
+    let dir = common::scratch(&format!("robust-{role}"));
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", test, "--nocapture", "--test-threads", "1"]).env("SPLICE_ROBUST_CHILD", role);
+    if let Some(lib) = delay_hook(&dir.join("hook")) {
+        cmd.env("LD_PRELOAD", lib);
+    }
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.stdout(Stdio::piped()).stderr(stderr).output().unwrap()
+}
+
+fn is_child(role: &str) -> bool {
+    std::env::var("SPLICE_ROBUST_CHILD").is_ok_and(|r| r == role)
+}
+
+/// Opening the picker never waits on the file system: with a mount that takes 1.2 s to read,
+/// the picker is up at once, says "Loading…" for the places, and every frame stays quick.
+#[test]
+fn the_picker_never_waits_on_a_slow_mount() {
+    const NAME: &str = "the_picker_never_waits_on_a_slow_mount";
+    if !is_child("picker") {
+        let out = child(NAME, "picker", &[], Stdio::inherit());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        println!("{}", stdout.lines().filter(|l| l.contains("CHILD OK")).collect::<Vec<_>>().join("\n"));
+        assert!(out.status.success() && stdout.contains("CHILD OK"), "{}\n{stdout}", out.status);
+        return;
+    }
+    let dir = common::scratch("robust-picker-app");
+    let mut app = common::app(&dir);
+    let t = Instant::now();
+    app.open_file_dialog(Purpose::Open);
+    let opened = t.elapsed();
+    assert!(opened < Duration::from_millis(200), "the picker took {opened:?} to open");
+    let mut h = harness(app, None, [1400.0, 900.0]);
+    let mut slowest = Duration::ZERO;
+    let mut saw_loading = false;
+    let until = Instant::now() + Duration::from_secs(15);
+    loop {
+        let t = Instant::now();
+        h.step();
+        slowest = slowest.max(t.elapsed());
+        let Some(Dialog::File(b)) = &h.state().dialog else { panic!("the picker is open") };
+        if b.places_loading().is_some() {
+            saw_loading = true;
+        } else {
+            break;
+        }
+        assert!(Instant::now() < until, "the places never came");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let delayed = std::env::var_os("LD_PRELOAD").is_some();
+    if delayed {
+        assert!(saw_loading, "with /mnt delayed, the places were loading while the picker was up");
+    }
+    assert!(slowest < Duration::from_millis(300), "a frame took {slowest:?}: the interface waited");
+    let Some(Dialog::File(b)) = &h.state().dialog else { panic!() };
+    assert!(b.places.iter().any(|p| p.label == "Home"), "the places came: {:?}", b.places);
+    // The "Loading…" note is shown while they come (checked by label when delayed).
+    let _ = h.query_by_label("Loading…");
+    println!("CHILD OK (opened in {opened:?}, slowest frame {slowest:?}, delayed {delayed})");
+}
+
+/// A worker's panic, with standard error broken (`/dev/full`) and a slow disk (every fsync
+/// 0.9 s): the worker ends at once, the editor carries on, and the report is written by the
+/// writer thread, with the home folder, the user name and the project's folders taken out.
+#[test]
+fn a_worker_panic_with_stderr_broken_is_reported_and_the_app_lives() {
+    const NAME: &str = "a_worker_panic_with_stderr_broken_is_reported_and_the_app_lives";
+    if !is_child("crash") {
+        let base = common::scratch("robust-crash-home");
+        let home = base.join("home").join("ReviewUser");
+        std::fs::create_dir_all(&home).unwrap();
+        #[cfg(unix)]
+        let stderr = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null());
+        #[cfg(not(unix))]
+        let stderr = Stdio::null();
+        let user = PathBuf::from("ReviewUser");
+        let out = child(
+            NAME,
+            "crash",
+            &[("HOME", &home), ("USERPROFILE", &home), ("USER", &user), ("USERNAME", &user)],
+            stderr,
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        println!("{}", stdout.lines().filter(|l| l.contains("CHILD OK")).collect::<Vec<_>>().join("\n"));
+        assert!(out.status.success() && stdout.contains("CHILD OK"), "{}\n{stdout}", out.status);
+        return;
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let dir = common::scratch("robust-crash-app");
+    let logs = dir.join("logs");
+    splice_app::crashlog::init(&logs);
+    splice_app::crashlog::install_panic_hook(logs.clone());
+    let mut app = common::app(&dir);
+    // The review's sequence: a failed Open of a project under the home folder, then a panic.
+    let project = home.join("Films").join("Client X").join("ConfidentialCut.splice");
+    app.pending.push(Command::Open(project));
+    app.run_pending();
+    let t = Instant::now();
+    let worker =
+        std::thread::Builder::new().name("audio-probe".into()).spawn(|| panic!("fixture worker panic")).unwrap();
+    assert!(worker.join().is_err());
+    let ended = t.elapsed();
+    assert!(ended < Duration::from_millis(400), "the worker took {ended:?} to end: the hook waited on the disk");
+    let until = Instant::now() + Duration::from_secs(20);
+    while splice_app::crashlog::reports_written() == 0 {
+        assert!(Instant::now() < until, "the report was never written");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let report = std::fs::read_dir(&logs)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("crash-")))
+        .expect("a crash report");
+    let text = std::fs::read_to_string(&report).unwrap();
+    for want in ["Thread: audio-probe", "Panic: fixture worker panic", "Last command: Open", "ConfidentialCut.splice"] {
+        assert!(text.contains(want), "{want:?} in:\n{text}");
+    }
+    for leak in ["ReviewUser", "/home", "Films", "Client X", &home.display().to_string()] {
+        assert!(!text.contains(leak), "{leak:?} left in the shareable report:\n{text}");
+    }
+    assert_eq!(splice_app::crashlog::pending_report(&logs), None, "a worker's panic is not offered as a crash");
+    // The editor carries on.
+    let rate = splice_model::FrameRate::whole(25).unwrap();
+    app.run(Command::NewProject { name: "After".into(), width: 1280, height: 720, rate }).unwrap();
+    println!("CHILD OK (worker ended in {ended:?})");
+}

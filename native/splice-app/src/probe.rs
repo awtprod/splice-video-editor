@@ -185,8 +185,11 @@ pub fn media_in_folder(dir: &Path) -> Vec<PathBuf> {
             if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
                 continue;
             }
+            // A linked folder is not followed (a link back up would list its media again), as the
+            // reference's `os.walk` does not.
+            let linked = std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink());
             if p.is_dir() {
-                if depth < 8 {
+                if depth < 8 && !linked {
                     walk(&p, depth + 1, out);
                 }
             } else if is_media_file(&p) {
@@ -457,6 +460,22 @@ mod tests {
                 "still.dng",
             ]
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A link back to a folder already listed is not followed (it listed the same sequences
+    /// again, up to the depth limit: 18 items for 2).
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_link_is_not_followed() {
+        let dir = std::env::temp_dir().join(format!("splice-app-dnglink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("A")).unwrap();
+        for f in ["A/C1_0001.dng", "A/C1_0002.dng", "A/C2_0001.dng", "A/C2_0002.dng"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        std::os::unix::fs::symlink(&dir, dir.join("A").join("loop")).unwrap();
+        assert_eq!(media_in_folder(&dir).len(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
