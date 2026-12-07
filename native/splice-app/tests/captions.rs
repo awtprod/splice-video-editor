@@ -261,3 +261,40 @@ fn an_existing_caption_file_beside_an_export_is_replaced_only_when_confirmed() {
     assert!(std::fs::read_to_string(&srt).unwrap().starts_with("1\n00:00:00,000 --> "), "replaced as confirmed");
     assert!(std::fs::read_to_string(&vtt).unwrap().starts_with("WEBVTT\n\n1\n"), "replaced as confirmed");
 }
+
+/// "Keep them (no caption files)" writes none at all: with an existing SubRip, no WebVTT and
+/// both formats ticked, the SubRip is kept and no WebVTT appears.
+#[test]
+fn keeping_existing_caption_files_writes_no_caption_file_at_all() {
+    let _serial = serial();
+    let dir = common::scratch("captions-keep-none");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let rate = FrameRate::new(25, 1).unwrap();
+    app.run(Command::NewProject { name: "Keep".into(), width: 320, height: 180, rate }).unwrap();
+    app.run(Command::NewTitle { at: Time::ZERO }).unwrap();
+    app.run(Command::AddCaption).unwrap();
+    let srt = dir.join("plain.srt");
+    let vtt = dir.join("plain.vtt");
+    std::fs::write(&srt, "Translator original").unwrap();
+    let mut s = ExportSettings::new("plain", &dir);
+    s.path = dir.join("plain.mov");
+    s.mixdown = Mixdown::None;
+    s.caption_files = vec![CaptionFile::Srt, CaptionFile::Vtt];
+    app.dialog = Some(splice_app::dialogs::Dialog::Export(Box::new(s.clone()), None));
+    let mut h = harness(app, Some(rs), [1400.0, 1000.0]);
+    h.step();
+    h.step();
+    h.get_all_by_role_and_label(egui::accesskit::Role::Button, "Export").last().expect("the button").click();
+    h.step();
+    h.step();
+    assert!(h.query_by_label_contains("Replace the caption files?").is_some(), "the dialog asks about the SubRip");
+    h.get_by_label("Keep them (no caption files)").click_accesskit();
+    h.step();
+    h.step();
+    step_until(&mut h, "the export", |a| a.export.is_none());
+    h.step();
+    assert!(s.path.is_file(), "the movie was written");
+    assert_eq!(std::fs::read_to_string(&srt).unwrap(), "Translator original", "the SubRip kept");
+    assert!(!vtt.exists(), "no WebVTT written: Keep means no caption files");
+    assert!(h.query_by_label_contains("no caption files were written").is_some(), "the report says so");
+}

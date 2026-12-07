@@ -750,7 +750,11 @@ impl SpliceApp {
         };
         // Made before anything else: work that cannot be written back is refused, never
         // replaced by an older state.
-        self.doc.root_project()?;
+        if let Err(e) = self.doc.root_project() {
+            // Kept in recovery instead (every open sequence), as the message says.
+            self.start_autosave();
+            return Err(e);
+        }
         if then.is_some() {
             self.doc.editor.edit_block = Some("Saving before continuing…".into());
             self.start_autosave();
@@ -764,7 +768,7 @@ impl SpliceApp {
 
     /// Writes an autosave of the current state through the writer, if one is needed.
     pub fn start_autosave(&mut self) {
-        if let Some(job) = self.doc.take_autosave() {
+        for job in self.doc.take_autosave() {
             self.writer.send(job);
         }
     }
@@ -1233,7 +1237,7 @@ impl SpliceApp {
         let project = self.doc.project().clone();
         if !dirty {
             if self.session_recovery_for.take().is_some() {
-                end.set_recovery(None);
+                end.set_recovery(Vec::new());
             }
             end.release();
         } else if !self.session_recovery_for.as_ref().is_some_and(|p| splice_model::ValidProject::ptr_eq(p, &project)) {

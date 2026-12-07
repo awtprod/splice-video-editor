@@ -297,6 +297,11 @@ impl SpliceApp {
         let changed = self.doc.editor.apply(f).map_err(|e| e.message)?;
         if changed {
             self.after_change();
+            // Work inside nests that no longer write back into the project is kept at once, every
+            // open sequence as its own recovery file (Save and Back refuse it until it is fixed).
+            if !self.doc.nests.is_empty() && self.doc.root_project().is_err() {
+                self.start_autosave();
+            }
         }
         Ok(changed)
     }

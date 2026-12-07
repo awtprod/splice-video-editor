@@ -321,10 +321,12 @@ fn a_nest_made_inside_a_nest_never_reuses_an_id_of_the_project_and_its_edit_save
     assert!(app.doc.nests.is_empty());
 }
 
-/// Work inside a nest that cannot be written back into the project stays unsaved: Save refuses
-/// (the file keeps what it had), no autosave or recovery claims it, and nothing reports clean.
+/// Work inside a nest that cannot be written back into the project stays unsaved and is never
+/// lost: Save, Save As and Back refuse it, say that it is kept in recovery and what to do, and
+/// recovery holds every open sequence as it is (the main one, and the open nest as its own
+/// entry), offered back intact. Undoing the blocking edit lets it save again.
 #[test]
-fn work_that_cannot_be_written_back_is_never_marked_saved() {
+fn work_that_cannot_be_written_back_is_kept_in_recovery_level_by_level() {
     let _serial = serial();
     let dir = common::scratch("nests-unmergeable");
     let path = dir.join("collision.splice");
@@ -332,22 +334,66 @@ fn work_that_cannot_be_written_back_is_never_marked_saved() {
     let before = std::fs::read(&path).unwrap();
     let mut app = common::app(&dir);
     app.run(Command::Open(path.clone())).unwrap();
+    // Unsaved work in the main sequence too (a recovery file identical to the project file is
+    // not offered: that state is on disk already).
+    app.run(Command::NewTitle { at: Time::from_secs(20) }).unwrap();
     app.run(Command::EnterNest(MediaId::from("id-3".to_string()))).unwrap();
-    // A sequence that is valid alone but nests its own ancestor (the same sequence id).
+    // A sequence that is valid alone but nests its own ancestor (the same sequence id), as an
+    // edit inside the nest.
     let ancestor = app.doc.nests[0].parent.project().media[0].clone();
     let mut child = app.doc.project().to_project();
     child.media.push(ancestor);
     let child = splice_model::ValidProject::check(child).expect("valid on its own");
     app.doc.editor.push_history(app.doc.project().clone());
-    app.doc.editor.replace_current(child);
+    app.doc.editor.replace_current(child.clone());
+    let main = app.doc.nests[0].parent.project().clone();
     assert!(app.doc.root_project().is_err(), "it does not write back");
     assert!(app.doc.dirty(), "unsaved");
-    let e = app.run(Command::Save).unwrap_err();
-    assert!(e.contains("cannot be written back"), "Save says why: {e}");
+    // Save, Save As and Back refuse, and say where the work is and what to do.
+    for e in [
+        app.run(Command::Save).unwrap_err(),
+        app.run(Command::SaveAs(dir.join("elsewhere").join("x.splice"))).unwrap_err(),
+        app.run(Command::SaveAs(dir.join("same.splice"))).unwrap_err(),
+        app.run(Command::ExitNest(0)).unwrap_err(),
+    ] {
+        assert!(e.contains("kept in recovery") && e.contains("Undo the edit"), "the refusal says what to do: {e}");
+    }
+    assert_eq!(app.doc.nests.len(), 1, "still inside");
     common::settle(&mut app);
-    assert!(app.doc.dirty(), "still unsaved");
     assert_eq!(std::fs::read(&path).unwrap(), before, "the file keeps what it had");
-    assert!(app.doc.take_autosave().is_none() && app.doc.recovery_job().is_none(), "no write claims it");
+    assert!(app.doc.dirty(), "still unsaved");
+    // Recovery (as after a crash): the main project and the open nest, each its own entry.
+    let found = splice_app::document::find_recoveries(&app.doc.autosave_dir);
+    let mut levels: Vec<_> = found.iter().map(|e| e.info.level).collect();
+    levels.sort();
+    assert_eq!(levels, vec![0, 1], "the main project and the open nest: {found:?}");
+    let session_jobs = app.doc.recovery_job();
+    assert_eq!(session_jobs.len(), 2, "a session end keeps both too");
+    for e in &found {
+        let d = splice_app::document::Document::recover(e).expect("offered back");
+        if e.info.level == 0 {
+            assert_eq!(*d.project(), main, "the main project as it was left");
+            assert_eq!(e.info.project.as_deref(), Some(path.as_path()), "it names its file");
+        } else {
+            assert_eq!(*d.project(), child, "the open nest intact, the blocking edit included");
+            assert!(e.info.project.is_none() && d.path.is_none(), "never saved over the main project's file");
+            assert!(e.info.name.contains("Inside"), "named for the nest: {}", e.info.name);
+        }
+    }
+    // Undo the blocking edit: it writes back and saves; the nest's recovery file goes.
+    app.run(Command::Action(splice_app::keymap::Action::Undo)).unwrap();
+    assert!(app.doc.root_project().is_ok());
+    app.run(Command::Save).unwrap();
+    common::settle(&mut app);
+    assert!(!app.doc.dirty(), "saved");
+    app.run(Command::NewTitle { at: Time::from_secs(30) }).unwrap();
+    app.doc.autosave_now();
+    let left = splice_app::document::find_recoveries(&app.doc.autosave_dir);
+    assert!(
+        left.iter().all(|e| e.info.level == 0),
+        "the nest's own recovery file is gone once it writes back: {left:?}"
+    );
+    app.run(Command::ExitNest(0)).unwrap();
 }
 
 /// A project with a title on the main timeline at 8 s and a nest holding another, the nest open

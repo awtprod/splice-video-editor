@@ -163,7 +163,8 @@ pub struct ExportSettings {
     pub caption_files: Vec<CaptionFile>,
     /// Existing caption files the user agreed to replace (as the system resolves them).
     pub caption_replace: Vec<PathBuf>,
-    /// Existing caption files the user chose to keep: not written.
+    /// Existing caption files the user chose to keep ("Keep them (no caption files)"): then no
+    /// caption file is written at all, new ones included.
     pub caption_keep: Vec<PathBuf>,
     /// The caption files the dialog last asked about.
     pub caption_asked: Vec<PathBuf>,
@@ -421,8 +422,9 @@ pub fn write_caption_files(
         let text = splice_model::edit::captions::sidecar_text(cues, t.kind);
         crate::guard::publish(&dest, text.as_bytes())?;
     }
-    for k in kept {
-        notes.push(format!("{} already exists and was kept: the captions were not written to it.", k.display()));
+    if !kept.is_empty() {
+        let names: Vec<String> = kept.iter().map(|k| k.display().to_string()).collect();
+        notes.push(format!("{} already existed and was kept: no caption files were written.", names.join(" and ")));
     }
     Ok(notes)
 }

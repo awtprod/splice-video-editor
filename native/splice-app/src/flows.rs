@@ -93,6 +93,10 @@ impl SpliceApp {
         let range = crate::export::span_range(p, s.span, &selection)?;
         let (from, to) = range.unwrap_or((splice_model::Time::ZERO, p.timeline_end()));
         let has_cues = !splice_model::edit::captions::cues_in(p, from, to).is_empty();
+        // "Keep them (no caption files)": none at all, new ones included.
+        if !s.caption_keep.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
         let guard = self.guard();
         let mut targets = Vec::new();
         let mut asked = Vec::new();
@@ -103,9 +107,6 @@ impl SpliceApp {
                     targets.push(crate::export::CaptionTarget { kind, path: p, replaces: false })
                 }
                 crate::guard::Dest::Replaces(p) => {
-                    if s.caption_keep.iter().any(|k| crate::guard::same_file(k, &p)) {
-                        continue;
-                    }
                     if s.caption_replace.iter().any(|r| crate::guard::same_file(r, &p)) {
                         targets.push(crate::export::CaptionTarget { kind, path: p, replaces: true });
                     } else {
