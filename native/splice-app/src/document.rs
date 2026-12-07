@@ -337,6 +337,31 @@ impl Document {
         })
     }
 
+    /// The recovery write for the current state when it has unsaved changes (as an autosave
+    /// writes it), made without changing what the document knows of its autosaves: written at once
+    /// when the Windows session ends ([`crate::session_end`]).
+    pub fn recovery_job(&self) -> Option<crate::writer::WriteJob> {
+        if !self.dirty() {
+            return None;
+        }
+        let generation = crate::writer::next_generation();
+        let project = self.project().clone();
+        let marker = Recovery {
+            project: self.path.clone(),
+            saved_at: unix_now(),
+            name: project.name.clone(),
+            protected_original: self.source_path.clone(),
+            session: session_id().to_string(),
+            generation,
+        };
+        Some(crate::writer::WriteJob {
+            kind: crate::writer::JobKind::Autosave { marker },
+            path: self.autosave_dir.join(format!("{}.{EXTENSION}", self.autosave_key)),
+            generation,
+            project,
+        })
+    }
+
     /// An autosave could not be written: try again next time.
     pub fn autosave_failed(&mut self, generation: u64) {
         if self.autosaved_generation == generation {

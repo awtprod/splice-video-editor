@@ -200,6 +200,17 @@ pub struct EffectsPanel {
     panel_right: f32,
     /// The interface (to watch running analyses).
     repaint_ctx: Option<egui::Context>,
+    /// The keyframe easing group's property and segment (key i to key i + 1).
+    pub easing_key: Option<String>,
+    pub easing_index: usize,
+    /// Where the easing curve's square (its inner frame: 0–1 across and up) and its handles
+    /// (outgoing first) were last drawn.
+    pub easing_square: Option<egui::Rect>,
+    pub easing_handles: Vec<(bool, egui::Pos2)>,
+    /// A curve handle being dragged or typed.
+    pub handle_edit: Option<crate::easing_ui::HandleEdit>,
+    /// A speed key's value being dragged or typed.
+    pub knot_edit: Option<crate::ramp_ui::KnotEdit>,
     /// The Stabilization group was open last frame.
     stabilise_open: bool,
     /// The analyses the clips use, and the project they were found in.
@@ -753,7 +764,7 @@ impl SpliceApp {
     }
 
     /// Shows `fx` on the monitor while a control is dragged, or makes it one edit when `done`.
-    fn fx_change(&mut self, id: &ClipId, fx: ClipFx, done: bool) {
+    pub(crate) fn fx_change(&mut self, id: &ClipId, fx: ClipFx, done: bool) {
         if done {
             self.effects.preview = None;
             self.pending.push(Command::SetFx(id.clone(), Box::new(fx)));
@@ -768,6 +779,17 @@ impl SpliceApp {
         self.analyses().set_repaint(ui.ctx());
         let Some(clip0) = self.effects_clip() else {
             self.effects.picking = false;
+            // A sound clip: its speed ramp only (as the reference's panel).
+            let sound = self.primary_clip().and_then(|id| self.doc.project().clip(&id).cloned());
+            if let Some(c) = sound.filter(|c| c.kind == ClipKind::Audio) {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    self.effects.panel_right = ui.max_rect().right();
+                    self.speed_ramp_ui(ui, &c);
+                    let shown = self.fx_clip(&c);
+                    self.easing_ui(ui, &shown);
+                });
+                return;
+            }
             ui.label(egui::RichText::new("Select a picture clip to see its effects.").color(theme::MUTED));
             return;
         };
@@ -799,6 +821,10 @@ impl SpliceApp {
                 }
             });
             ui.separator();
+            if !adjustment {
+                self.speed_ramp_ui(ui, &clip0);
+            }
+            self.easing_ui(ui, &clip);
             self.crop_ui(ui, &clip, &fx);
             self.masks_ui(ui, &clip, &fx, adjustment);
             if !adjustment {
@@ -861,6 +887,17 @@ impl SpliceApp {
                 }
             });
         }
+    }
+
+    /// [`SpliceApp::group`] for the other effect-control groups (the speed ramp's).
+    pub(crate) fn fx_group(
+        ui: &mut Ui,
+        title: &str,
+        badge: Option<String>,
+        open: bool,
+        body: impl FnOnce(&mut Ui),
+    ) -> bool {
+        Self::group(ui, title, badge, open, body)
     }
 
     /// Whether the group's body showed.

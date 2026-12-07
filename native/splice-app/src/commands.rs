@@ -96,6 +96,12 @@ pub enum Command {
         at: Time,
         insert: bool,
     },
+    /// A new adjustment clip at `at` (the playhead), on `lane` when one is given (dropped on it),
+    /// else above every picture clip it overlaps; it is selected.
+    NewAdjustment {
+        lane: Option<TrackRef>,
+        at: Time,
+    },
     Seek(Time),
     Select(Vec<ClipId>, SelectMode),
     MoveClips(Vec<Move>),
@@ -141,6 +147,11 @@ pub enum Command {
     RemoveTrack(TrackKind),
     SetLook(ClipId, ClipLook),
     SetSpeed(ClipId, f64),
+    /// A clip's speed ramp keys on it and its link group (`None`: the ramp removed); its length
+    /// follows (rippling the clips after it when ripple mode is on).
+    SetRamp(ClipId, Option<Vec<splice_model::edit::curves::Point>>),
+    /// The sound of a clip's speed ramp (`pitch`, `varispeed`, `mute`), on its link group.
+    SetSpeedAudio(ClipId, String),
     SetEnabled(ClipId, bool),
     MatchFrameOf(ClipId),
     /// Open sequence or timeline `index` of a Premiere or Resolve project (read only).
@@ -253,6 +264,21 @@ impl SpliceApp {
     }
 
     /// Runs an edit through the session: one undo step when it changes the project.
+    /// A new adjustment clip (`color-wheels.js` `addAdjustmentClip`), selected once made.
+    pub fn new_adjustment(&mut self, lane: Option<TrackRef>, at: Time) -> Result<(), String> {
+        let mut made: Option<splice_model::ClipId> = None;
+        self.edit(|p, ctx, ids| {
+            let clip: splice_model::ClipId = ids.fresh();
+            let media = splice_model::MediaId::from(format!("{}-media", clip.as_str()));
+            made = Some(clip.clone());
+            splice_model::edit::project_ops::add_adjustment_clip(p, (clip, media), at, lane, ctx)
+        })?;
+        if let Some(id) = made.filter(|id| self.doc.project().clip(id).is_some()) {
+            self.run(Command::Select(vec![id], SelectMode::Replace))?;
+        }
+        Ok(())
+    }
+
     pub fn edit(&mut self, f: impl FnOnce(&ValidProject, Ctx, &mut Ids) -> Outcome) -> Result<bool, String> {
         self.doc.editor.linked_selection = self.prefs.linked_selection;
         let changed = self.doc.editor.apply(f).map_err(|e| e.message)?;
@@ -393,6 +419,7 @@ impl SpliceApp {
             Command::SourceSeek(t) => self.source.seek(t),
             Command::SourceMark(edge, at) => self.set_source_mark(edge, at)?,
             Command::PlaceAt { lane, at, insert } => self.place_at(lane, at, insert)?,
+            Command::NewAdjustment { lane, at } => self.new_adjustment(lane, at)?,
             Command::SetTargets { picture, sound } => {
                 self.source.picture_target = picture;
                 self.source.sound_target = sound;
@@ -473,6 +500,13 @@ impl SpliceApp {
             }
             Command::SetSpeed(id, speed) => {
                 self.edit(|p, c, _| ops::set_clip_speed(p, &id, speed, c))?;
+            }
+            Command::SetRamp(id, keys) => {
+                let ripple = self.prefs.ripple;
+                self.edit(|p, c, _| splice_model::edit::ramp::set_speed_ramp(p, &id, keys, ripple, c))?;
+            }
+            Command::SetSpeedAudio(id, mode) => {
+                self.edit(|p, c, _| splice_model::edit::ramp::set_speed_audio(p, &id, &mode, c))?;
             }
             Command::SetEnabled(id, on) => {
                 let enabled = self.doc.project().clip(&id).is_some_and(|c| c.is_enabled());
@@ -865,6 +899,10 @@ impl SpliceApp {
                 if let Some(t) = t {
                     self.seek(t);
                 }
+            }
+            Action::NewAdjustmentClip => {
+                let at = self.doc.editor.time;
+                self.new_adjustment(None, at)?;
             }
             Action::DefaultTransition => {
                 let at = self.doc.editor.time;

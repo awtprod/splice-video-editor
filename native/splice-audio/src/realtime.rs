@@ -1461,12 +1461,22 @@ fn feeder_period(shared: &Shared) -> usize {
 /// ones belong to the mixes before its committed values (the next plan clears every trim), so it
 /// plays at unity there. Read whole under the lock (never in the device callback).
 fn apply_trims(shared: &Shared, (mixer, plan): (&mut Mixer, u64), seen: &mut u64) {
+    trims_to(shared, (mixer, plan), seen, false);
+}
+
+/// As [`apply_trims`] for a trim changed while playing: the next block ramps to it.
+fn ramp_trims(shared: &Shared, (mixer, plan): (&mut Mixer, u64), seen: &mut u64) {
+    trims_to(shared, (mixer, plan), seen, true);
+}
+
+fn trims_to(shared: &Shared, (mixer, plan): (&mut Mixer, u64), seen: &mut u64, ramp: bool) {
     let Ok(trims) = shared.trims.lock() else { return };
     *seen = shared.trim_gen.load(Ordering::Acquire);
-    mixer.set_trims_by(|key| match trims.get(&key) {
+    let of = |key| match trims.get(&key) {
         Some(t) if t.plan >= plan => (t.left, t.right),
         _ => (1.0, 1.0),
-    });
+    };
+    if ramp { mixer.set_trims_by(of) } else { mixer.prime_trims_by(of) }
 }
 
 fn feed(
@@ -1481,8 +1491,15 @@ fn feed(
     let ch = mixer.output_layout().channels();
     // The ring allocated, and the part of it the feeder fills (grown to the device's period).
     let physical = tx.buffer().capacity();
-    // Both from the period read for the pass (`pf`, see `feeder_period`).
-    let cap = |pf: usize| if fit_period { ring_for_period(pf).max(ring_blocks).min(physical) } else { physical };
+    // Both from the period read for the pass (`pf`, see `feeder_period`). While the device is
+    // stalled (playing, no callback for `STALL`) the whole ring is filled: a device that comes
+    // back asking for a much longer period (512 frames, then 10,240) finds that much queued in
+    // its first callback, not silence after the part sized for the old period. Played on, the
+    // queue drains back to the period's part (nothing is pushed while it is over).
+    let stalled = std::cell::Cell::new(false);
+    let cap = |pf: usize| {
+        if !fit_period || stalled.get() { physical } else { ring_for_period(pf).max(ring_blocks).min(physical) }
+    };
     // Free slots in that part.
     let free = |tx: &rtrb::Producer<Block>, pf: usize| tx.slots().saturating_sub(physical - cap(pf));
     let mut generation = 0u64;
@@ -1560,6 +1577,8 @@ fn feed(
     loop {
         // The device's period for this pass (see `feeder_period`).
         let pf = feeder_period(&shared);
+        let since = shared.now_ns() - shared.last_callback.load(Ordering::Acquire);
+        stalled.set(shared.playing.load(Ordering::Acquire) && since > STALL.as_nanos() as i64);
         // Commands first (never wait while there is room and something to play).
         let active = playing || scrub.is_some();
         let next = match deferred.take() {
@@ -1969,9 +1988,10 @@ fn feed(
             std::thread::sleep(Duration::from_micros(500));
             continue;
         }
-        // Realtime trims (a fader or pan being dragged), read when they change.
+        // Realtime trims (a fader or pan being dragged), read when they change: ramped across
+        // the next block, so a drag does not click.
         if shared.trim_gen.load(Ordering::Acquire) != trims_seen {
-            apply_trims(&shared, (&mut mixer, mixer_plan), &mut trims_seen);
+            ramp_trims(&shared, (&mut mixer, mixer_plan), &mut trims_seen);
         }
         let t0 = Instant::now();
         // Up to a joining mix's start (a short block at the seam).

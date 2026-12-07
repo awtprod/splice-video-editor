@@ -140,6 +140,41 @@ enum Want {
     Typed(PathBuf),
 }
 
+/// Folder reads not yet answered, across every browser: a drive that does not answer keeps its
+/// reads waiting, and clicking on it again does not start more past this many.
+static READS_WAITING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const MAX_READS_WAITING: usize = 8;
+
+/// Runs `read` on a thread of its own (named `name`), counted in [`READS_WAITING`], and wakes the
+/// window when it answers, as the bins' file worker does (`media_files`): the interface never
+/// waits on it, and closing never waits for it. `None` when too many reads are still waiting.
+fn read_off_thread<T: Send + 'static>(
+    name: &str,
+    repaint: Option<egui::Context>,
+    read: impl FnOnce() -> T + Send + 'static,
+) -> Option<std::sync::mpsc::Receiver<T>> {
+    use std::sync::atomic::Ordering;
+    if READS_WAITING.fetch_add(1, Ordering::AcqRel) >= MAX_READS_WAITING {
+        READS_WAITING.fetch_sub(1, Ordering::AcqRel);
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name(name.into()).spawn(move || {
+        let _ = tx.send(read());
+        READS_WAITING.fetch_sub(1, Ordering::AcqRel);
+        if let Some(ctx) = repaint {
+            ctx.request_repaint();
+        }
+    });
+    match spawned {
+        Ok(_) => Some(rx),
+        Err(_) => {
+            READS_WAITING.fetch_sub(1, Ordering::AcqRel);
+            None
+        }
+    }
+}
+
 /// After this long a folder or the places still loading are said to be slow; after
 /// [`GIVE_UP`] they are given up as unavailable (the late answer is dropped).
 const SLOW: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -172,6 +207,13 @@ pub struct FileBrowser {
     places_rx: Option<(std::sync::mpsc::Receiver<Found>, Instant)>,
     /// The places could not be read in time.
     pub places_unavailable: bool,
+    /// The folder the listing on its way is for (a second ask for it waits for that one).
+    asked: Option<PathBuf>,
+    /// Wakes the window when a read answers.
+    repaint: Option<egui::Context>,
+    /// A read is waiting that was asked for before there was a window to wake (looked at on
+    /// a short timer instead).
+    unwoken: bool,
 }
 
 impl FileBrowser {
@@ -193,34 +235,60 @@ impl FileBrowser {
             listing: None,
             places_rx: None,
             places_unavailable: false,
+            asked: None,
+            repaint: None,
+            unwoken: false,
         };
         b.ask(Want::First(dirs));
         b
     }
 
+    /// Wakes the window when a read answers (set when the browser is first drawn; the reads
+    /// already asked for are taken in on the next frame).
+    pub fn set_repaint(&mut self, ctx: &egui::Context) {
+        if self.repaint.is_none() {
+            self.repaint = Some(ctx.clone());
+        }
+    }
+
     /// Lists the folders it has: the places and which `recent` folders still exist (in the
     /// background).
     pub fn find_places(&mut self, recent: Vec<PathBuf>) {
-        let (tx, rx) = std::sync::mpsc::channel();
-        let spawned = std::thread::Builder::new().name("splice-places".into()).spawn(move || {
+        let read = move || {
             let places = crate::places::places();
             let recent: Vec<PathBuf> = recent.into_iter().filter(|d| d.is_dir()).collect();
-            let _ = tx.send((places, recent));
-        });
-        if spawned.is_ok() {
-            self.places_rx = Some((rx, Instant::now()));
+            (places, recent)
+        };
+        self.unwoken |= self.repaint.is_none();
+        match read_off_thread("splice-places", self.repaint.clone(), read) {
+            Some(rx) => self.places_rx = Some((rx, Instant::now())),
+            None => self.places_unavailable = true,
         }
     }
 
     fn ask(&mut self, want: Want) {
-        let (tx, rx) = std::sync::mpsc::channel();
+        let target = match &want {
+            Want::First(dirs) => dirs.first().cloned(),
+            Want::Typed(p) => Some(p.clone()),
+        };
+        // The same folder asked for again while its read is still waiting: that read answers.
+        if self.listing.is_some() && target.is_some() && self.asked == target {
+            return;
+        }
         let purpose = self.purpose.clone();
-        let spawned = std::thread::Builder::new().name("splice-list-folder".into()).spawn(move || {
-            let _ = tx.send(list(want, &purpose));
-        });
-        match spawned {
-            Ok(_) => self.listing = Some((rx, Instant::now())),
-            Err(e) => self.error = Some(format!("Could not list the folder: {e}")),
+        self.unwoken |= self.repaint.is_none();
+        match read_off_thread("splice-list-folder", self.repaint.clone(), move || list(want, &purpose)) {
+            Some(rx) => {
+                self.listing = Some((rx, Instant::now()));
+                self.asked = target;
+            }
+            None => {
+                self.listing = None;
+                self.error = Some(
+                    "Too many folders are not answering (slow or disconnected drives). Choose another place, or wait."
+                        .into(),
+                );
+            }
         }
     }
 
@@ -230,6 +298,7 @@ impl FileBrowser {
             match rx.try_recv() {
                 Ok(l) => {
                     self.listing = None;
+                    self.asked = None;
                     match l.dir {
                         Some(dir) => {
                             self.dir = dir;
@@ -740,10 +809,22 @@ impl SpliceApp {
                 Dialog::RelinkChoices(choices)
             }
             Dialog::File(mut b) => {
-                // What the background reads found since the last frame (never a wait here).
+                // What the background reads found since the last frame (never a wait here); a
+                // read wakes the window when it answers, and a slow one is looked at again when
+                // it is due to be called slow or given up.
+                b.set_repaint(ctx);
                 b.poll();
-                if b.loading().is_some() || b.places_loading().is_some() {
-                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                if let Some(waited) = b.loading().or(b.places_loading()) {
+                    let next = if b.unwoken {
+                        std::time::Duration::from_millis(30)
+                    } else if waited < SLOW {
+                        SLOW - waited
+                    } else {
+                        GIVE_UP.saturating_sub(waited)
+                    };
+                    ctx.request_repaint_after(next.max(std::time::Duration::from_millis(30)));
+                } else {
+                    b.unwoken = false;
                 }
                 egui::Modal::new(Id::unique("file-browser")).show(ctx, |ui| {
                     ui.set_width(820.0);

@@ -51,12 +51,16 @@ winit = { version = "0.30", default-features = false }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Console",
-    # Crash message box, opening folders and links, the Windows version, the drive list.
+    # The session's end (src/session_end.rs); the crash message box, opening folders and links,
+    # the Windows version and the drive list (src/crashlog.rs, src/places.rs).
+    "Win32_System_Shutdown",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Shell",
     "Win32_System_Registry",
     "Win32_Storage_FileSystem",
 ] }
+# The editor's window, to hear the session end (src/session_end.rs); the version eframe uses.
+raw-window-handle = "0.6"
 
 [dev-dependencies]
 egui_kittest = { version = "=0.37.0", features = ["wgpu"] }

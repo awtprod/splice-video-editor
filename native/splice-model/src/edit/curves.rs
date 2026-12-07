@@ -60,6 +60,23 @@ impl Point {
     }
 }
 
+/// Typed keys for `points` that keep each existing key's exact time: a point at a time one of
+/// `old` has (the same float) takes that key's time, so an edit of easing, handles or values never
+/// moves a key (a key a tick off the frame grid stays there); a new time is made as
+/// [`Point::to_key`] makes it.
+pub fn keys_keeping_times(points: &[Point], old: &[Keyframe], rate: FrameRate) -> Vec<Keyframe> {
+    points
+        .iter()
+        .map(|p| {
+            let mut k = p.to_key(rate);
+            if let Some(o) = old.iter().find(|o| o.time.as_secs_f64() == p.time) {
+                k.time = o.time;
+            }
+            k
+        })
+        .collect()
+}
+
 /// A float time as an exact time: the frame grid when within
 /// [`crate::migrate::TOLERANCE_FRAMES`] of it (absolutely, at any length), else ticks.
 pub fn float_time(seconds: f64, rate: FrameRate) -> Time {
@@ -89,6 +106,20 @@ fn segment_kind(a: &Point, b: &Point) -> Kind {
         None if a.ease == Some(true) => ("smooth", 0.0, 0.0, 1.0, 1.0),
         _ => ("linear", 0.0, 0.0, 1.0, 1.0),
     }
+}
+
+/// The shape of the segment from `a` to `b`, as the engine evaluates it: its name (`linear`,
+/// `hold`, `smooth`, `bezier`) and its bezier handles `[x1, y1, x2, y2]` (an easing preset's own,
+/// or a custom bezier's `outHandle` on `a` and `inHandle` on `b`).
+pub fn segment_shape(a: &Point, b: &Point) -> (&'static str, [f64; 4]) {
+    let k = segment_kind(a, b);
+    (k.0, [k.1, k.2, k.3, k.4])
+}
+
+/// How far (0..1 of the value change) the segment from `a` to `b` has gone at `u` (0..1 of its
+/// time): the engine's easing (`segmentFraction`).
+pub fn segment_progress(a: &Point, b: &Point, u: f64) -> f64 {
+    segment_fraction(segment_kind(a, b), u)
 }
 
 fn coefficients(p1: f64, p2: f64) -> (f64, f64, f64) {
@@ -621,5 +652,54 @@ mod tests {
         let keys = linear(&[(0.0, 200.0), (1.0, 200.0)]);
         assert!((ramp_source(&keys, 1.0) - 2.0).abs() < 1e-12);
         assert!((ramp_source(&keys, 3.0) - 6.0).abs() < 1e-12);
+    }
+}
+
+#[cfg(test)]
+mod reference_easing_tests {
+    use super::*;
+
+    fn key(time: f64, value: f64, interp: Option<&str>, out: Option<[f64; 2]>, inn: Option<[f64; 2]>) -> Point {
+        let mut p = Point::bare(time, value);
+        p.interp = interp.map(str::to_string);
+        p.out_handle = out;
+        p.in_handle = inn;
+        p
+    }
+
+    #[test]
+    fn eased_values_match_the_reference_curve_value() {
+        // `effects.js` `curveValue` at 10, 25, 50, 75 and 90 % of each segment (Node, the
+        // reference's own file), for handles inside and beyond the unit square.
+        let cases: [(Vec<Point>, [f64; 5]); 3] = [
+            (
+                vec![
+                    key(0.0, 100.0, Some("bezier"), Some([0.2, 0.9]), None),
+                    key(1.0, 0.0, None, None, Some([0.58, 1.0])),
+                ],
+                [65.117322245168, 34.78335687297, 10.613035447706, 1.827723059891, 0.228036956666],
+            ),
+            (
+                vec![
+                    key(0.0, 0.0, Some("bezier"), Some([0.9, -1.5]), None),
+                    key(2.0, 50.0, None, None, Some([0.1, 2.5])),
+                ],
+                [-7.711166294626, -15.861289842628, 24.999999999915, 65.861289842628, 57.711166294626],
+            ),
+            (
+                vec![key(0.0, 10.0, Some("easeOut"), None, None), key(1.0, 30.0, None, None, None)],
+                [13.211443084753, 17.562762616494, 23.69286374854, 28.130706985631, 29.659467806968],
+            ),
+        ];
+        for (points, want) in cases {
+            for (u, w) in [0.1, 0.25, 0.5, 0.75, 0.9].into_iter().zip(want) {
+                let t = u * points[1].time;
+                let got = curve_value(&points, t, 0.0);
+                assert!((got - w).abs() < 1e-9, "at {u}: {got} against the reference's {w}");
+                let drawn =
+                    points[0].value + (points[1].value - points[0].value) * segment_progress(&points[0], &points[1], u);
+                assert!((drawn - w).abs() < 1e-9, "the editor's curve at {u}: {drawn} against {w}");
+            }
+        }
     }
 }

@@ -120,12 +120,22 @@ impl SpliceApp {
 
     /// The bins panel.
     pub fn bins_ui(&mut self, ui: &mut Ui) {
+        self.media_files.set_repaint(ui.ctx());
         ui.horizontal_wrapped(|ui| {
             if ui.button("Import…").on_hover_text("Import media files (Ctrl+I)").clicked() {
                 self.pending.push(Command::Action(Action::Import));
             }
             if ui.button("Import folder…").clicked() {
                 self.open_folder_dialog(crate::dialogs::Purpose::ImportFolder);
+            }
+            // Dragged onto a video track: a new adjustment clip there (clicked: at the playhead).
+            let chip = ui
+                .add(egui::Button::new("Adjustment clip"))
+                .interact(Sense::click_and_drag())
+                .on_hover_text("Drag onto a video track, or click, for a new adjustment clip (Ctrl+Alt+A): it grades every track beneath it");
+            chip.dnd_set_drag_payload(crate::timeline::AdjustmentDrag);
+            if chip.clicked() {
+                self.pending.push(Command::Action(Action::NewAdjustmentClip));
             }
             ui.separator();
             let list = !self.prefs.bin_thumbnails;
@@ -207,6 +217,7 @@ impl SpliceApp {
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new("No media here. Import files or a folder.").color(theme::MUTED));
             });
+            self.media_files.end_frame();
             return;
         }
         if self.prefs.bin_thumbnails {
@@ -214,6 +225,8 @@ impl SpliceApp {
         } else {
             self.bin_list(ui, &items);
         }
+        // The rows shown this frame: the worker looks at them again on its own.
+        self.media_files.end_frame();
     }
 
     fn media_menu(&mut self, ui: &mut Ui, m: &Media) {
@@ -317,9 +330,14 @@ impl SpliceApp {
             for i in range {
                 let m = items[i].clone();
                 let info = self.probed.get(&m.id).cloned();
-                let resolved = self.resolve_media(&m);
-                let offline = resolved.is_none() && m.nested_project.is_none() && m.multicam.is_none();
-                let proxy = resolved.is_some_and(|f| f.proxy);
+                // As the worker last found it (not known yet: neither offline nor a proxy).
+                let base = self.doc.base_dir().map(std::path::Path::to_path_buf);
+                let resolved = self.media_files.file(&m, base.as_deref());
+                // Generated items (an adjustment clip's) have no file to miss.
+                let generated = m.native_generator.is_some() || m.adjustment == Some(true);
+                let offline =
+                    matches!(resolved, Some(None)) && m.nested_project.is_none() && m.multicam.is_none() && !generated;
+                let proxy = resolved.flatten().is_some_and(|f| f.proxy);
                 let selected = self.bins.selected.contains(&m.id);
                 let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
                 if selected {
@@ -419,10 +437,13 @@ impl SpliceApp {
                                 theme::MUTED,
                             );
                         }
-                        let resolved = self.resolve_media(m);
-                        let offline = (resolved.is_none() || resolved.is_some_and(|f| f.proxy))
+                        let base = self.doc.base_dir().map(std::path::Path::to_path_buf);
+                        let resolved = self.media_files.file(m, base.as_deref());
+                        let offline = (matches!(resolved, Some(None)) || resolved.flatten().is_some_and(|f| f.proxy))
                             && m.nested_project.is_none()
-                            && m.multicam.is_none();
+                            && m.multicam.is_none()
+                            && m.native_generator.is_none()
+                            && m.adjustment != Some(true);
                         let name_rect = egui::Rect::from_min_size(
                             egui::pos2(rect.min.x + 5.0, pic.max.y + 3.0),
                             vec2(cell.x - 10.0, 20.0),
@@ -839,11 +860,22 @@ impl SpliceApp {
             }
             ui.end_row();
             let l = ui.label("Speed");
-            let r = ui
-                .add(egui::DragValue::new(&mut self.inspector.speed).range(10.0..=1600.0).suffix(" %").speed(1.0))
-                .labelled_by(l.id);
-            if (r.drag_stopped() || r.lost_focus()) && (self.inspector.speed - clip.speed() * 100.0).abs() > 1e-6 {
-                speed_change = Some(self.inspector.speed / 100.0);
+            if clip.ramp().is_some() {
+                // `inspector.js`: a ramp sets the speed.
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("A speed ramp sets this clip's speed: edit it under Effects.")
+                            .color(theme::MUTED),
+                    )
+                    .wrap(),
+                );
+            } else {
+                let r = ui
+                    .add(egui::DragValue::new(&mut self.inspector.speed).range(10.0..=1600.0).suffix(" %").speed(1.0))
+                    .labelled_by(l.id);
+                if (r.drag_stopped() || r.lost_focus()) && (self.inspector.speed - clip.speed() * 100.0).abs() > 1e-6 {
+                    speed_change = Some(self.inspector.speed / 100.0);
+                }
             }
             ui.end_row();
             // Keyframeable properties: an animated one shows its value at the playhead and an

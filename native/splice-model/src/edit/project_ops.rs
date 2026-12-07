@@ -10,7 +10,8 @@ use super::commit;
 use super::ops::{Ctx, Outcome, ensure_unblocked};
 use crate::error::{Code, Result, fail};
 use crate::ids::{ClipId, MediaId};
-use crate::schema::{ClipKind, Media, Project, TrackCounts, TrackKind, TrackMix, Transform};
+use crate::schema::{Clip, ClipKind, Media, Project, TrackCounts, TrackKind, TrackMix, TrackRef, Transform};
+use crate::time::Time;
 use crate::valid::ValidProject;
 
 /// The largest track count the project format allows per kind (`trackCounts`, 1-64).
@@ -378,4 +379,62 @@ pub fn set_track_count(p: &ValidProject, kind: TrackKind, count: u32, ctx: Ctx) 
 pub fn clips_in<'a>(p: &'a Project, ids: &[ClipId]) -> Vec<&'a Arc<crate::schema::Clip>> {
     let positions = p.clips.positions_of(&ids.iter().map(|i| i.as_str()).collect::<Vec<_>>());
     positions.into_iter().filter_map(|i| p.clips.get(i)).collect()
+}
+
+/// The generator code an adjustment clip's media carries (`nativeGenerator`, as the reference's).
+pub const ADJUSTMENT_GENERATOR: i64 = 1_414_680_150;
+/// An adjustment clip's length when it is made (`color-wheels.js` `addAdjustmentClip`).
+pub const ADJUSTMENT_SECONDS: f64 = 5.0;
+
+/// A new adjustment clip (`color-wheels.js` `addAdjustmentClip`): a media item of its own (an
+/// adjustment generator, 48 hours long, no file) and a 5-second clip of it at `at` (the frame
+/// it falls in), with a neutral grade. On `lane` (a video track, dropped there) when that track
+/// is free over the clip's span; else on the first video track above every picture clip it
+/// overlaps, so it grades all of them. One undo step.
+pub fn add_adjustment_clip(
+    p: &ValidProject,
+    (clip_id, media_id): (ClipId, MediaId),
+    at: Time,
+    lane: Option<TrackRef>,
+    ctx: Ctx,
+) -> Outcome {
+    ensure_unblocked(&ctx)?;
+    let rate = p.frame_rate;
+    let start = rate.frames(rate.frame_floor(at).max(0));
+    let duration = rate.frames((ADJUSTMENT_SECONDS * rate.as_f64()).round().max(1.0) as i64);
+    let end = start + duration;
+    let overlaps = |c: &Clip| c.kind != ClipKind::Audio && c.start < end && c.start + c.duration > start;
+    let track = match lane {
+        Some(t) if t.kind() == TrackKind::Video => {
+            if p.clips.iter().any(|c| c.track == t && overlaps(c)) {
+                return fail(Code::Refused, format!("Track V{} has a clip there.", t.index()));
+            }
+            t
+        }
+        Some(_) => return fail(Code::Refused, "An adjustment clip goes on a video track.".to_string()),
+        None => {
+            let above =
+                p.clips.iter().filter(|c| overlaps(c)).map(|c| u32::from(c.track.index())).max().unwrap_or(0) + 1;
+            if above > MAX_TRACK_COUNT {
+                return fail(Code::Refused, "No free video track above this point.".to_string());
+            }
+            TrackRef::video(i64::from(above)).expect("in range")
+        }
+    };
+    let hours = Time::from_secs_f64(48.0 * 3600.0).expect("finite");
+    let media: Media = serde_json::from_value(serde_json::json!({
+        "id": media_id, "name": "Adjustment clip", "src": "", "type": "video", "duration": hours,
+        "nativeGenerator": ADJUSTMENT_GENERATOR, "adjustment": true
+    }))
+    .map_err(|e| crate::error::ModelError::new(Code::InvalidMedia, e.to_string()))?;
+    let clip: Clip = serde_json::from_value(serde_json::json!({
+        "id": clip_id, "type": "video", "mediaId": media_id, "track": track, "start": start,
+        "duration": duration, "in": Time::ZERO, "title": "Adjustment", "embeddedAudio": false,
+        "volume": 100, "transition": "none", "color": {"brightness": 100, "contrast": 100, "saturation": 100}
+    }))
+    .map_err(|e| crate::error::ModelError::new(Code::Refused, e.to_string()))?;
+    let mut next = p.to_project();
+    next.media.push(Arc::new(media));
+    next.clips.push(Arc::new(clip));
+    commit(p, next, ctx)
 }
