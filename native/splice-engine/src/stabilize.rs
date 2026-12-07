@@ -166,6 +166,11 @@ pub struct Motion {
     pub tripod: Vec<[f64; 3]>,
     /// Mean frame-to-frame motion, pixels at 160 across (the reference's shake measure).
     pub shake: f64,
+    /// Per analysed frame, which estimate was taken, for the step then for the pose against the
+    /// first frame (diagnostics): `f` the tracked features, `b` the blocks, `n` neither (no
+    /// motion for a step; for a pose, where the steps put the frame), `-` the first frame.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub estimator: String,
 }
 
 impl Motion {
@@ -479,19 +484,25 @@ fn search(
 /// went across the edge. The motion most blocks agree with (within a pixel, each in the
 /// direction it can tell) wins, so objects moving on their own are outliers, and a translation
 /// plus rotation is fitted to the blocks that agree.
-fn step(a: &[Grey], b: &[Grey], guesses: &[(f64, f64)]) -> ([f64; 3], bool) {
+fn step(a: &[Grey], b: &[Grey], guesses: &[(f64, f64)]) -> ([f64; 3], bool, bool) {
+    let (m, sure, spread, _) = step_votes(a, b, guesses);
+    (m, sure, spread)
+}
+
+/// [`step`], and the share of all blocks that agree with the answer.
+fn step_votes(a: &[Grey], b: &[Grey], guesses: &[(f64, f64)]) -> ([f64; 3], bool, bool, f64) {
     // Where to look: the guesses (the tripod pass: where the steps put the frame, and where the
     // last frame was), and a search from scratch.
     let mut starts: Vec<(i32, i32)> = guesses.iter().map(|g| (g.0.round() as i32, g.1.round() as i32)).collect();
     starts.dedup();
     let reach_extra = if guesses.is_empty() { 0 } else { 4 };
-    let mut best: Option<([f64; 3], usize)> = None;
+    let mut best: Option<([f64; 3], usize, bool, f64)> = None;
     let mut searched = false;
     let mut i = 0;
     loop {
         if i == starts.len() {
             // From scratch, unless a start already has a clear majority of the blocks.
-            if searched || best.is_some_and(|(_, v)| v >= 50) {
+            if searched || best.is_some_and(|(_, v, _, _)| v >= 50) {
                 break;
             }
             searched = true;
@@ -500,22 +511,23 @@ fn step(a: &[Grey], b: &[Grey], guesses: &[(f64, f64)]) -> ([f64; 3], bool) {
                 _ => break,
             }
         }
-        if let Some((p, votes)) = attempt(a, b, starts[i], reach_extra)
-            && best.is_none_or(|(_, v)| votes > v)
+        if let Some((p, votes, spread, share)) = attempt(a, b, starts[i], reach_extra)
+            && best.is_none_or(|(_, v, _, _)| votes > v)
         {
-            best = Some((p, votes));
+            best = Some((p, votes, spread, share));
         }
         i += 1;
     }
-    let Some(&fallback) = starts.last() else { return ([0.0; 3], false) };
+    let Some(&fallback) = starts.last() else { return ([0.0; 3], false, false, 0.0) };
     match best {
-        Some((p, _)) => (p, true),
-        None => ([fallback.0 as f64, fallback.1 as f64, 0.0], false),
+        Some((p, _, spread, share)) => (p, true, spread, share),
+        None => ([fallback.0 as f64, fallback.1 as f64, 0.0], false, false, 0.0),
     }
 }
 
 /// Blocks matched around `(x, y)`, and the motion most of them agree with (and how many do).
-fn attempt(a: &[Grey], b: &[Grey], (x, y): (i32, i32), reach_extra: i32) -> Option<([f64; 3], usize)> {
+/// And whether the blocks that agree spread over the picture ([`spread_over`]).
+fn attempt(a: &[Grey], b: &[Grey], (x, y): (i32, i32), reach_extra: i32) -> Option<([f64; 3], usize, bool, f64)> {
     let (a0, b0) = (&a[0], &b[0]);
     let half_size = a.get(1).zip(b.get(1));
     let (w, h) = (a0.w as i32, a0.h as i32);
@@ -536,7 +548,10 @@ fn attempt(a: &[Grey], b: &[Grey], (x, y): (i32, i32), reach_extra: i32) -> Opti
         }
     }
     let centre = (w as f64 / 2.0, h as f64 / 2.0);
-    consensus(&fields, centre)
+    let (p, votes) = consensus(&fields, centre)?;
+    let agree: Vec<(f64, f64)> = fields.iter().filter(|f| disagreement(f, &p, centre) <= 1.0).map(|f| f.at).collect();
+    let share = votes as f64 / (nx * ny) as f64;
+    Some((p, votes, crate::track::spread_over(&agree, w as f64, h as f64), share))
 }
 
 /// The whole-pixel shift from scratch: coarse to fine over the pyramid.
@@ -702,6 +717,11 @@ fn solve3(m: [[f64; 3]; 3], r: [f64; 3]) -> Option<[f64; 3]> {
     Some(out)
 }
 
+/// Tracks that must be followed into a frame for the features to be taken over the blocks.
+const MIN_TRACKED: usize = 30;
+/// The share of all blocks that must agree, spread over the picture, for the blocks to be taken.
+const BLOCK_SHARE: f64 = 0.1;
+
 /// How far an analysis has got; returning `false` from it stops the analysis.
 pub type Progress<'a> = &'a mut dyn FnMut(usize, usize) -> bool;
 
@@ -748,8 +768,18 @@ pub fn analyze(path: &Path, source_in: f64, source_out: f64, progress: Progress<
     let scale = k as f64;
     let mut steps = Vec::with_capacity(total);
     let mut tripod = Vec::with_capacity(total);
+    // Two estimates each frame: tracked features (`track`) and blocks matched over the whole
+    // picture. The features where their inliers cover the picture and the picture is clean; the
+    // blocks where the frame has little texture or much grain (few well-matched features: a dim
+    // room), when the blocks that agree spread over the picture; else no motion.
     let mut previous: Option<Vec<Grey>> = None;
+    let mut reference: Option<Vec<Grey>> = None;
     let mut tracker: Option<crate::track::Tracker> = None;
+    let mut estimator = String::with_capacity(2 * total);
+    let mut blocks_history: Vec<bool> = Vec::new();
+    let mut blocks_were_strong = true;
+    let mut pose_were_strong = true;
+    let mut pose_history: Vec<bool> = Vec::new();
     let mut pose = [0.0f64; 3];
     let mut pose_sure = true;
     let mut frame = dec.seek_frame(first as u64).map_err(|e| e.to_string())?;
@@ -761,17 +791,93 @@ pub fn analyze(path: &Path, source_in: f64, source_out: f64, progress: Progress<
             };
         }
         let g = grey(&frame, k)?;
-        // The whole picture's shift (coarse to fine), where the tracks start looking.
-        let levels = pyramid(Grey { w: g.w, h: g.h, v: g.v.clone() });
-        let guess = previous.as_ref().and_then(|p| coarse(p, &levels)).map_or((0.0, 0.0), |(x, y)| (x as f64, y as f64));
+        // The blocks work on pictures under 480 across at twice their size; their answers are
+        // brought back to the picture's own pixels (`d`).
+        let d = if width < 480 { 2.0 } else { 1.0 };
+        let levels = pyramid(if width < 480 { g.double() } else { Grey { w: g.w, h: g.h, v: g.v.clone() } });
+        let by_blocks = previous.as_ref().map(|p| {
+            let (m, sure, spread, share) = step_votes(p, &levels, &[]);
+            if std::env::var_os("SPLICE_DIAG").is_some() {
+                eprintln!("BLOCKS {:?} sure {sure} spread {spread} share {share:.2}", m.map(|v| (v * 10.0).round() / 10.0));
+            }
+            ([m[0] / d, m[1] / d, m[2]], sure, spread && share >= BLOCK_SHARE)
+        });
+        // The tracks start looking where the blocks put the frame (a big shake on a small
+        // picture), else where they were.
+        let guess = match by_blocks {
+            Some((m, true, _)) => (m[0], m[1]),
+            _ => (0.0, 0.0),
+        };
         let t = tracker.get_or_insert_with(|| crate::track::Tracker::new(g.w, g.h));
         let measured = t.measure(crate::track::Img { w: g.w, h: g.h, v: g.v }, guess);
-        let (mut s, sure) = (measured.step, measured.step_sure);
+        let features_strong = measured.step_sure && measured.tracked >= MIN_TRACKED;
+        // The blocks are taken when they are strong this frame and were the frame before (blocks
+        // spread over a plain wall by chance now and then, never for long), or when the features
+        // are strong too and agree with them within a pixel (then the blocks are the finer).
+        // (Hysteresis: blocks strong in two of the last three frames carry a frame where they
+        // are sure but not spread.)
+        let blocks_strong = matches!(by_blocks, Some((_, true, true)));
+        let agree = |a: &[f64; 3], b: &[f64; 3]| (a[0] - b[0]).hypot(a[1] - b[1]) <= 1.0;
+        let lately = blocks_history.iter().filter(|&&x| x).count() >= 2;
+        // The features saying clearly that the camera is still outweigh blocks that disagree (a
+        // person walking past: the blocks follow the person).
+        let features_still = features_strong && measured.step == [0.0; 3];
+        let (mut s, sure, which) = match by_blocks {
+            None => ([0.0; 3], true, '-'),
+            Some((m, _, _)) if features_still && !agree(&m, &measured.step) => (measured.step, true, 'f'),
+            Some((m, true, true))
+                if blocks_were_strong || (features_strong && agree(&m, &measured.step)) =>
+            {
+                (m, true, 'b')
+            }
+            Some(_) if features_strong => (measured.step, true, 'f'),
+            Some((m, true, _)) if lately => (m, true, 'b'),
+            Some(_) => ([0.0; 3], false, 'n'),
+        };
+        if by_blocks.is_some() {
+            blocks_were_strong = blocks_strong;
+            blocks_history.push(blocks_strong && which == 'b');
+            if blocks_history.len() > 3 {
+                blocks_history.remove(0);
+            }
+        }
+        estimator.push(which);
         // Against the first frame, from where the steps put it.
         let (rx, ry) = rotate(s[2], pose[0], pose[1]);
         let predicted = [rx + s[0], ry + s[1], pose[2] + s[2]];
-        // (`s` and `pose` are in the analysis image's pixels until they are stored.)
-        let (direct, direct_sure) = (measured.pose, measured.pose_sure);
+        // (`s` and `pose` are in the analysis picture's pixels until they are stored.)
+        let pose_strong = measured.pose_sure && measured.tracked >= MIN_TRACKED;
+        let (direct, direct_sure, which) = if reference.is_none() {
+            ([0.0; 3], true, '-')
+        } else {
+            let r = reference.as_ref().expect("a reference after the first frame");
+            let (m, sure, spread, share) =
+                step_votes(r, &levels, &[(predicted[0] * d, predicted[1] * d), (pose[0] * d, pose[1] * d)]);
+            let m = [m[0] / d, m[1] / d, m[2]];
+            let strong = sure && spread && share >= BLOCK_SHARE;
+            // Of the two, the one nearer where the steps put the frame (over a long pan the blocks
+            // lose the first frame; past an object both hold); the blocks' alone only when they
+            // were strong the frame before too; else where the steps put the frame.
+            let off = |a: &[f64; 3]| (a[0] - predicted[0]).hypot(a[1] - predicted[1]);
+            let was = pose_were_strong;
+            pose_were_strong = strong;
+            let lately = pose_history.iter().filter(|&&x| x).count() >= 2;
+            let chosen = if pose_strong && strong && off(&m) <= off(&measured.pose) {
+                (m, true, 'b')
+            } else if pose_strong {
+                (measured.pose, true, 'f')
+            } else if (strong && was) || (sure && lately) {
+                (m, true, 'b')
+            } else {
+                ([0.0; 3], false, 'n')
+            };
+            pose_history.push(strong && chosen.2 == 'b');
+            if pose_history.len() > 3 {
+                pose_history.remove(0);
+            }
+            chosen
+        };
+        estimator.push(which);
         if !sure && direct_sure && pose_sure {
             // The step from the two frames' places against the first frame.
             let da = direct[2] - pose[2];
@@ -783,6 +889,9 @@ pub fn analyze(path: &Path, source_in: f64, source_out: f64, progress: Progress<
         t.commit(&pose);
         steps.push([s[0] * scale, s[1] * scale, s[2]]);
         tripod.push([pose[0] * scale, pose[1] * scale, pose[2]]);
+        if reference.is_none() {
+            reference = Some(levels.clone());
+        }
         previous = Some(levels);
         if !progress(n + 1, total) {
             return Err(CANCELLED.into());
@@ -804,6 +913,7 @@ pub fn analyze(path: &Path, source_in: f64, source_out: f64, progress: Progress<
         steps,
         tripod,
         shake,
+        estimator,
     })
 }
 

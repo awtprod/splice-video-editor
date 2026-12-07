@@ -98,9 +98,9 @@ fn pyramid(img: Img) -> Vec<Level> {
         }
     }
     let mut levels = vec![Level::new(w, h, v)];
-    while levels.len() < 4 {
+    while levels.len() < 6 {
         let last = levels.last().expect("one");
-        if last.w.min(last.h) < 80 {
+        if last.w.min(last.h) < 40 {
             break;
         }
         let next = last.half();
@@ -109,24 +109,32 @@ fn pyramid(img: Img) -> Vec<Level> {
     levels
 }
 
-/// The picture's noise (a robust spread of each pixel against its neighbours' mean, about the
-/// noise's own spread for grain that changes from pixel to pixel), 0..1.
+/// The picture's noise: the spread of each pixel against its neighbours' mean in the flattest
+/// tenth of 8 × 8 tiles (texture raises it elsewhere; in the flattest tiles what is left is
+/// grain), scaled to the noise's own spread for grain that changes from pixel to pixel; 0..1.
 fn noise(img: &Img) -> f64 {
     let (w, h) = (img.w, img.h);
-    let mut d = Vec::new();
-    for y in (1..h.saturating_sub(1)).step_by(3) {
-        for x in (1..w.saturating_sub(1)).step_by(3) {
-            let i = y * w + x;
-            let mean = 0.25 * (img.v[i - 1] + img.v[i + 1] + img.v[i - w] + img.v[i + w]);
-            d.push((img.v[i] - mean).abs() as f64);
+    let mut tiles = Vec::new();
+    for ty in (1..h.saturating_sub(9)).step_by(8) {
+        for tx in (1..w.saturating_sub(9)).step_by(8) {
+            let mut d: Vec<f64> = Vec::with_capacity(64);
+            for y in ty..ty + 8 {
+                for x in tx..tx + 8 {
+                    let i = y * w + x;
+                    let mean = 0.25 * (img.v[i - 1] + img.v[i + 1] + img.v[i - w] + img.v[i + w]);
+                    d.push((img.v[i] - mean).abs() as f64);
+                }
+            }
+            let (_, m, _) = d.select_nth_unstable_by(32, f64::total_cmp);
+            tiles.push(*m);
         }
     }
-    if d.is_empty() {
+    if tiles.is_empty() {
         return 0.0;
     }
-    let mid = d.len() / 2;
+    let tenth = tiles.len() / 10;
     // |x − mean of four| has a spread of σ·√1.25 for independent noise.
-    1.4826 * *d.select_nth_unstable_by(mid, f64::total_cmp).1 / 1.25f64.sqrt()
+    1.4826 * *tiles.select_nth_unstable_by(tenth, f64::total_cmp).1 / 1.25f64.sqrt()
 }
 
 /// Half the patch side.
@@ -359,35 +367,9 @@ fn fit(pairs: &[((f64, f64), (f64, f64))], w: f64, h: f64, tol: f64, seed: u64, 
         }
     }
     let inliers_of = |m: &Motion| pairs.iter().map(|p| err(m, p) < tol).collect::<Vec<bool>>();
-    // Inliers across the picture: from the 5th to the 95th percentile they span half its width
-    // and half its height (a person walking past, as tall as the picture, spans a third of the
-    // width).
     let spread = |inl: &[bool]| {
-        let mut xs: Vec<f64> = pairs.iter().zip(inl).filter(|(_, i)| **i).map(|(p, _)| p.1.0).collect();
-        let mut ys: Vec<f64> = pairs.iter().zip(inl).filter(|(_, i)| **i).map(|(p, _)| p.1.1).collect();
-        if xs.len() < MIN_INLIERS {
-            return false;
-        }
-        let extent = |v: &mut Vec<f64>| {
-            v.sort_by(f64::total_cmp);
-            let n = v.len() - 1;
-            v[(n as f64 * 0.95).round() as usize] - v[(n as f64 * 0.05).round() as usize]
-        };
-        // And a fair share of them on each side, both ways (a few stray points do not stretch
-        // an object across the picture).
-        let share = |v: &[f64], mid: f64| {
-            let low = v.iter().filter(|&&x| x < mid).count() as f64 / v.len() as f64;
-            low.min(1.0 - low) >= SIDE_SHARE
-        };
-        let pts: Vec<(f64, f64)> = xs.iter().copied().zip(ys.iter().copied()).collect();
-        let across = share(&xs, w / 2.0) && share(&ys, h / 2.0) && extent(&mut xs) >= SPREAD * w && extent(&mut ys) >= SPREAD * h;
-        if std::env::var_os("SPLICE_DIAG").is_some() {
-            let lowx = xs.iter().filter(|&&x| x < w / 2.0).count();
-            let lowy = ys.iter().filter(|&&y| y < h / 2.0).count();
-            eprintln!("  SPREAD n {} left {} top {} x {:.0}-{:.0} y {:.0}-{:.0} ok {}", xs.len(), lowx, lowy, xs[0], xs[xs.len() - 1], ys[0], ys[ys.len() - 1], across);
-        }
-        let _ = &pts;
-        across
+        let pts: Vec<(f64, f64)> = pairs.iter().zip(inl).filter(|(_, i)| **i).map(|(p, _)| p.1).collect();
+        pts.len() >= MIN_INLIERS && spread_over(&pts, w, h)
     };
     let (moved_inl, still_inl) = (inliers_of(&m), inliers_of(&zero));
     let still = spread(&still_inl);
@@ -452,6 +434,27 @@ fn fit(pairs: &[((f64, f64), (f64, f64))], w: f64, h: f64, tol: f64, seed: u64, 
     }
 }
 
+/// Whether points spread over a `w`×`h` picture: from the 5th to the 95th percentile they span
+/// [`SPREAD`] of its width and of its height (a person walking past, as tall as the picture,
+/// spans a third of the width), with [`SIDE_SHARE`] of them on each side of the middle, both
+/// ways (a few stray points do not stretch an object across the picture).
+pub(crate) fn spread_over(pts: &[(f64, f64)], w: f64, h: f64) -> bool {
+    if pts.len() < 3 {
+        return false;
+    }
+    let (mut xs, mut ys): (Vec<f64>, Vec<f64>) = pts.iter().copied().unzip();
+    let extent = |v: &mut Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        let n = v.len() - 1;
+        v[(n as f64 * 0.95).round() as usize] - v[(n as f64 * 0.05).round() as usize]
+    };
+    let share = |v: &[f64], mid: f64| {
+        let low = v.iter().filter(|&&x| x < mid).count() as f64 / v.len() as f64;
+        low.min(1.0 - low) >= SIDE_SHARE
+    };
+    share(&xs, w / 2.0) && share(&ys, h / 2.0) && extent(&mut xs) >= SPREAD * w && extent(&mut ys) >= SPREAD * h
+}
+
 /// What a frame's measurement says ([`Tracker::measure`]).
 pub(crate) struct Measured {
     /// The motion since the frame before, and whether it is believed (moved, or clearly still).
@@ -460,6 +463,10 @@ pub(crate) struct Measured {
     /// The pose against the first frame, measured directly, and whether it is believed.
     pub pose: Motion,
     pub pose_sure: bool,
+    /// Tracks followed into this frame (well matched, both ways).
+    pub tracked: usize,
+    /// The picture is grainy (features are found on a coarser level).
+    pub grainy: bool,
 }
 
 /// The cells of the feature grid across the picture, and the features kept in each.
@@ -506,7 +513,7 @@ impl Tracker {
         self.frame += 1;
         let Some(previous) = self.previous.take() else {
             self.current = Some(levels);
-            return Measured { step: [0.0; 3], step_sure: true, pose: [0.0; 3], pose_sure: true };
+            return Measured { step: [0.0; 3], step_sure: true, pose: [0.0; 3], pose_sure: true, tracked: 0, grainy: self.finest > 0 };
         };
         // Track every point forward, then back.
         let chunk = self.tracks.len().div_ceil(self.threads).max(16);
@@ -571,7 +578,15 @@ impl Tracker {
         self.tracks = kept;
         self.previous = Some(previous);
         self.current = Some(levels);
-        Measured { step: step.motion, step_sure: step.moved || step.still, pose: pose.motion, pose_sure: pose.moved || pose.still }
+        let tracked = self.tracks.len();
+        Measured {
+            step: step.motion,
+            step_sure: step.moved || step.still,
+            pose: pose.motion,
+            pose_sure: pose.moved || pose.still,
+            tracked,
+            grainy: self.finest > 0,
+        }
     }
 
     /// Takes the frame measured last as the one to measure the next against, its pose against
