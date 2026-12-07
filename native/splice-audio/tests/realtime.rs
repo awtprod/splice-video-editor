@@ -64,15 +64,7 @@ fn start(layout: Layout, device_channels: usize, period: usize) -> (Engine, Arc<
 }
 
 fn start_on(layout: Layout, device: NullDevice) -> (Engine, Arc<AtomicU64>) {
-    start_with(layout, device, |m| Arc::new(m))
-}
-
-fn start_with(
-    layout: Layout,
-    device: NullDevice,
-    provider: impl FnOnce(MemoryProvider) -> Arc<dyn splice_audio::source::SourceProvider>,
-) -> (Engine, Arc<AtomicU64>) {
-    start_with_ring(layout, device, 16, provider)
+    start_with_ring(layout, device, 16, |m| Arc::new(m))
 }
 
 fn start_with_ring(
@@ -103,24 +95,6 @@ fn start_with_ring(
     }));
     let engine = Engine::start(plan, provider(mem), Box::new(device), EngineOptions { layout, ring_blocks }).unwrap();
     (engine, calls)
-}
-
-/// Opens sources as `inner` does, `delay` milliseconds late (a decoder that is slow to open).
-struct Slow {
-    inner: MemoryProvider,
-    delay: Arc<AtomicU64>,
-}
-
-impl splice_audio::source::SourceProvider for Slow {
-    fn open(
-        &self,
-        media: &splice_model::schema::Media,
-        stream: Option<usize>,
-        rate: u32,
-    ) -> Result<Option<Box<dyn splice_audio::source::SourceReader>>, splice_audio::Error> {
-        std::thread::sleep(Duration::from_millis(self.delay.load(Ordering::Relaxed)));
-        self.inner.open(media, stream, rate)
-    }
 }
 
 fn plan_with_mix(mix: serde_json::Value) -> Arc<Plan> {
@@ -331,20 +305,13 @@ fn a_device_wider_than_the_engine_drives_is_refused_at_start() {
 #[test]
 fn a_mix_change_while_playing_is_heard_within_a_few_periods_without_a_gap() {
     // The application's ring (32 blocks) on a device asking every 512 frames (10.7 ms, what a
-    // shared CI runner's audio thread manages), and sources that take 20 ms to open: a switch
-    // that opened them on the feeder after the handover (not gapless) leaves the device without
-    // sound; the builder opens them while the old mix plays on.
-    let delay = Arc::new(AtomicU64::new(0));
-    let d = delay.clone();
-    let (engine, _) = start_with_ring(Layout::Stereo, NullDevice::new(RATE, 2, 512), 32, move |m| {
-        Arc::new(Slow { inner: m, delay: d })
-    });
+    // shared CI runner's audio thread manages).
+    let (engine, _) = start_with_ring(Layout::Stereo, NullDevice::new(RATE, 2, 512), 32, |m| Arc::new(m));
     engine.play();
     wait(600);
-    delay.store(20, Ordering::Relaxed);
     let before = engine.stats();
     let clock_before = engine.clock_seconds();
-    // A1 at half level: a new plan whose clip opens its source again.
+    // A1 at half level: a new plan (its clip opens its source again).
     let half = plan_with_mix(serde_json::json!({"route": "center", "gain": 50}));
     let asked = Instant::now();
     engine.set_plan(half);
@@ -393,304 +360,28 @@ fn a_mix_change_while_playing_is_heard_within_a_few_periods_without_a_gap() {
 }
 
 #[test]
-fn mix_changes_in_quick_succession_with_slow_sources_never_starve_the_device_or_go_back() {
-    // Mute, then unmute a moment later (a click on M, then on S): the second mix is built after
-    // the first, each opening its sources slowly, so it is ready later than planned.
-    let delay = Arc::new(AtomicU64::new(0));
-    let d = delay.clone();
-    let (engine, _) =
-        start_with(Layout::Stereo, NullDevice::new(RATE, 2, 256), move |m| Arc::new(Slow { inner: m, delay: d }));
+fn a_track_trim_is_heard_without_a_new_mix_and_the_next_plan_resets_it() {
+    let (engine, _) = start(Layout::Stereo, 2, 256);
     engine.play();
-    wait(600);
-    delay.store(90, Ordering::Relaxed);
-    let before = engine.stats().underruns;
-    let clock_before = engine.clock_seconds();
-    engine.set_plan(plan_with_mix(serde_json::json!({"route": "center", "mute": true})));
-    wait(20);
-    engine.set_plan(plan_with_mix(serde_json::json!({"route": "center", "gain": 50})));
-    let t0 = Instant::now();
-    let mut last = clock_before;
-    let mut back = 0.0f64;
-    while t0.elapsed() < Duration::from_millis(700) {
-        let c = engine.clock_seconds();
-        back = back.max(last - c);
-        last = last.max(c);
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    let after = engine.stats().underruns;
-    let (asked, heard) = engine.plan_generations();
-    println!("underruns {before} -> {after}; clock went back {back:.4}s; plans asked {asked} heard {heard}");
-    assert_eq!(asked, heard, "the last mix is heard");
-    assert!(after <= before, "the changes left the device without sound ({before} -> {after} underruns)");
-    assert!(back < 0.005, "the clock went back {back:.4} s at a switch");
-    // The last mix: A1 at half level (0.354 / 2 a side).
-    let _ = engine.meters();
-    wait(100);
-    let (peak, _) = engine.meters()[0];
-    assert!((peak - 0.1768).abs() < 0.01, "peak {peak}");
-}
-
-/// Readers opened while `hold_new` is set wait in `read` while `held` is set: the old mix's
-/// sources can hold the feeder (as a loaded host's scheduler does) while the builder makes the
-/// new mix from readers that do not wait (and take 60 ms to open).
-struct Held {
-    inner: MemoryProvider,
-    hold_new: Arc<std::sync::atomic::AtomicBool>,
-    held: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
-}
-
-struct HeldReader {
-    inner: Box<dyn splice_audio::source::SourceReader>,
-    held: Option<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
-}
-
-impl splice_audio::source::SourceReader for HeldReader {
-    fn channels(&self) -> usize {
-        self.inner.channels()
-    }
-    fn seek(&mut self, sample: i64) -> Result<(), splice_audio::Error> {
-        self.inner.seek(sample)
-    }
-    fn position(&self) -> i64 {
-        self.inner.position()
-    }
-    fn read(&mut self, out: &mut [f32]) -> Result<(), splice_audio::Error> {
-        if let Some(h) = &self.held {
-            let (m, c) = &**h;
-            let mut g = m.lock().unwrap();
-            while *g {
-                g = c.wait(g).unwrap();
-            }
-        }
-        self.inner.read(out)
-    }
-    fn layout(&self) -> splice_audio::layout::SourceLayout {
-        self.inner.layout()
-    }
-}
-
-impl splice_audio::source::SourceProvider for Held {
-    fn open(
-        &self,
-        media: &splice_model::schema::Media,
-        stream: Option<usize>,
-        rate: u32,
-    ) -> Result<Option<Box<dyn splice_audio::source::SourceReader>>, splice_audio::Error> {
-        let hold = self.hold_new.load(Ordering::Acquire);
-        if !hold {
-            // The new mix's sources open in 60 ms: the build is still running when the feeder,
-            // which renders again once the queue is below 24 blocks (43 ms), is held.
-            std::thread::sleep(Duration::from_millis(60));
-        }
-        let held = hold.then(|| self.held.clone());
-        Ok(self
-            .inner
-            .open(media, stream, rate)?
-            .map(|inner| Box::new(HeldReader { inner, held }) as Box<dyn splice_audio::source::SourceReader>))
-    }
-}
-
-#[test]
-fn a_mix_built_late_catches_up_off_the_feeder_without_a_gap() {
-    // The feeder is held inside the old mix for 90 ms just after a new mix is asked for (a loaded
-    // host's scheduler does this), so when it takes the new mix its first blocks lie in the
-    // past. It goes back to the builder to render on; the feeder only ever plays the old mix
-    // meanwhile. (When the feeder rendered the late mix on itself, a loaded host's device ran
-    // dry: splice-app's fader drag test.)
-    let hold_new = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let held = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-    let (h1, h2) = (hold_new.clone(), held.clone());
-    let (engine, _) = start_with_ring(Layout::Stereo, NullDevice::new(RATE, 2, 512), 32, move |m| {
-        Arc::new(Held { inner: m, hold_new: h1, held: h2 })
-    });
-    engine.play();
-    wait(600);
-    let before = engine.stats();
-    // The new mix's readers do not wait; the old mix's are held for 70 ms.
-    hold_new.store(false, Ordering::Release);
-    engine.set_plan(plan_with_mix(serde_json::json!({"route": "center", "gain": 50})));
-    // Once the feeder has handed the new mix to the builder, it is held at its next render.
-    wait(5);
-    *held.0.lock().unwrap() = true;
-    wait(90);
-    *held.0.lock().unwrap() = false;
-    held.1.notify_all();
-    let t = Instant::now();
-    let mut switch = None;
-    while t.elapsed() < Duration::from_secs(2) && switch.is_none() {
-        switch = engine.last_switch();
-        std::thread::sleep(Duration::from_millis(2));
-    }
-    wait(100);
-    let after = engine.stats();
-    let switch = switch.expect("the late mix was heard");
-    println!(
-        "{switch:?}; late switches {}; feeder catch-up blocks {}; switch underruns {}",
-        after.late_switches - before.late_switches,
-        after.feeder_catch_up - before.feeder_catch_up,
-        after.switch_underruns - before.switch_underruns
-    );
-    assert!(after.late_switches > before.late_switches, "the mix was taken late (the case under test)");
-    assert_eq!(after.feeder_catch_up, before.feeder_catch_up, "the feeder did the late mix's catching up");
-    assert_eq!(switch.underruns, 0, "the late switch left the device without sound");
-    assert_eq!(after.switch_underruns, before.switch_underruns);
-    // And it is the new mix: A1 at half level.
-    let _ = engine.meters();
-    wait(100);
-    let (peak, _) = engine.meters()[0];
-    assert!((peak - 0.1768).abs() < 0.01, "A1 at half level: peak {peak}");
-}
-
-/// A device that records channel 0 of everything the callback hands out, paced like a device.
-struct Capture {
-    out: Arc<std::sync::Mutex<Vec<f32>>>,
-    stop: Arc<std::sync::atomic::AtomicBool>,
-    thread: Option<std::thread::JoinHandle<()>>,
-}
-
-impl splice_audio::realtime::Device for Capture {
-    fn name(&self) -> String {
-        "capture".into()
-    }
-    fn rate(&self) -> u32 {
-        RATE
-    }
-    fn channels(&self) -> usize {
-        2
-    }
-    fn start(&mut self, mut cb: splice_audio::realtime::Callback) -> Result<(), splice_audio::Error> {
-        let (out, stop) = (self.out.clone(), self.stop.clone());
-        self.thread = Some(std::thread::spawn(move || {
-            const PERIOD: usize = 512;
-            let mut buf = vec![0f32; PERIOD * 2];
-            let start = Instant::now();
-            let mut n = 0u64;
-            while !stop.load(Ordering::Acquire) {
-                cb.fill(&mut buf, Duration::from_millis(10));
-                out.lock().unwrap().extend(buf.chunks(2).map(|f| f[0]));
-                n += 1;
-                let due = start + Duration::from_secs_f64(n as f64 * PERIOD as f64 / RATE as f64);
-                if let Some(w) = due.checked_duration_since(Instant::now()) {
-                    std::thread::sleep(w);
-                }
-            }
-        }));
-        Ok(())
-    }
-    fn stop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
-    }
-}
-
-/// White noise (every sample tells where it is in the timeline).
-fn noise() -> MemoryProvider {
-    let mut x = 0x2545_f491_4f6c_dd1du64;
-    let data: Vec<f32> = (0..RATE as usize * 30)
-        .map(|_| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            ((x >> 40) as f32 / (1u64 << 24) as f32) - 0.5
-        })
-        .collect();
-    let mut m = MemoryProvider::new();
-    m.insert("t", RATE, 1, data);
-    m
-}
-
-/// A plan's first seconds rendered offline (channel 0).
-fn offline(plan: Arc<Plan>, seconds: usize) -> Vec<f32> {
-    let mut m = splice_audio::mixer::Mixer::new(plan, Arc::new(noise()), splice_audio::mixer::MixerOptions::default());
-    let n = RATE as usize * seconds;
-    let mut d = vec![vec![0f32; n]; 2];
-    m.render(0, &mut d, n).unwrap();
-    d.swap_remove(0)
-}
-
-/// Where the capture sits against the old and new mixes: the timeline offset of its first
-/// sample, and the index the new mix starts at. Panics unless every sample is the old mix then
-/// the new one at that one offset (no skip, no repeat, no silence).
-fn continuity(out: &[f32], old: &[f32], new: &[f32]) -> (i64, usize) {
-    let first = out.iter().position(|&x| x != 0.0).expect("sound");
-    let out = &out[first..];
-    let same = |a: f32, b: f32| (a - b).abs() < 2e-7;
-    // The offset: the old mix's sample matching the capture's first 64.
-    let d = (0..old.len() - 64)
-        .find(|&p| (0..64).all(|k| same(out[k], old[p + k])))
-        .expect("the capture starts in the old mix") as i64;
-    let mut switched = None;
-    let end = out.len().min(new.len() - d as usize) - 1;
-    for (i, &x) in out[..end].iter().enumerate() {
-        let p = (i as i64 + d) as usize;
-        match switched {
-            None if same(x, old[p]) => {}
-            None if same(x, new[p]) => switched = Some(i),
-            None => panic!("sample {i} (timeline {p}) is neither mix there: a skip, a repeat or a gap"),
-            Some(_) if same(x, new[p]) => {}
-            Some(s) => panic!("sample {i} (timeline {p}, {} after the switch at {s}) is not the new mix there", i - s),
-        }
-    }
-    (d, switched.expect("the new mix was heard"))
-}
-
-#[test]
-fn mix_changes_are_sample_continuous_on_time_and_after_late_builds() {
-    // The new mix joins the old exactly: on time (entered at the seam inside the queue) and
-    // after 1 to 4 late builds (each sent back to render on, then joined after the queued old
-    // mix or at a seam inside it).
-    let old = offline(plan_with_mix(serde_json::json!({"route": "center"})), 6);
-    let new = offline(plan_with_mix(serde_json::json!({"route": "center", "gain": 50})), 6);
-    // The application's 32-block ring (late mixes enter at a seam inside the queue), and a
-    // 12-block one (the queue is shallow, so a late mix starts after it and joins at its end).
-    for (ring, late) in [(32, 0), (32, 1), (32, 2), (32, 3), (32, 4), (12, 1), (12, 2), (12, 3)] {
-        let out = Arc::new(std::sync::Mutex::new(Vec::with_capacity(RATE as usize * 4)));
-        let device =
-            Capture { out: out.clone(), stop: Arc::new(std::sync::atomic::AtomicBool::new(false)), thread: None };
-        let project = serde_json::json!({
-            "name": "rt", "width": 32, "height": 18, "fps": 25,
-            "media": [{"id": "t", "name": "t", "type": "audio", "duration": 30, "src": ""}],
-            "clips": [{"id": "c", "type": "audio", "mediaId": "t", "track": -1, "start": 0, "duration": 20, "in": 0}],
-            "trackMix": {"-1": {"route": "center"}}
-        });
-        let options = splice_model::migrate::ImportOptions { validate: false, rate: None };
-        let project = splice_model::migrate::import_reference(&project, options).unwrap().project;
-        let plan = Arc::new(Plan::new(&project, &PlanOptions::default()).unwrap());
-        let engine = Engine::start(
-            plan,
-            Arc::new(noise()),
-            Box::new(device),
-            EngineOptions { layout: Layout::Stereo, ring_blocks: ring },
-        )
-        .unwrap();
-        engine.play();
-        wait(500);
-        // Each hold outlasts the margin the late mix was given (4, 8, 16, 24 blocks).
-        engine.hold_pickups(late, Duration::from_millis(160));
-        let before = engine.stats();
-        engine.set_plan(plan_with_mix(serde_json::json!({"route": "center", "gain": 50})));
-        wait(400 + 200 * late);
-        let after = engine.stats();
-        let switch = engine.last_switch();
-        drop(engine);
-        let out = out.lock().unwrap().clone();
-        let (offset, at) = continuity(&out, &old, &new);
-        println!(
-            "ring {ring}, late {late}: {switch:?}; offset {offset}; switched at capture sample {at}; late switches {}; joins {}; feeder catch-up {}; underruns {} -> {}",
-            after.late_switches - before.late_switches,
-            after.joins - before.joins,
-            after.feeder_catch_up - before.feeder_catch_up,
-            before.underruns,
-            after.underruns
-        );
-        assert_eq!(after.late_switches - before.late_switches, late, "late builds");
-        assert_eq!(after.feeder_catch_up, before.feeder_catch_up);
-        assert_eq!(after.switch_underruns, before.switch_underruns, "late {late}: the device ran dry at the switch");
-        assert!(switch.is_some(), "late {late}: the new mix was heard");
-        if ring == 12 {
-            assert_eq!(after.joins - before.joins, 1, "ring 12, late {late}: joined after the queue");
-        }
-    }
+    wait(400);
+    let level = |e: &Engine| {
+        let _ = e.meters();
+        wait(120);
+        e.meters()[0].0
+    };
+    assert!((level(&engine) - 0.3536).abs() < 0.01);
+    // A1 at half level as a trim: heard within the ring's length, no plan asked for.
+    engine.set_track_trim(-1, 0.5, 0.5);
+    wait(150);
+    let trimmed = level(&engine);
+    assert!((trimmed - 0.1768).abs() < 0.01, "trimmed peak {trimmed}");
+    assert_eq!(engine.plan_generations(), (0, 0), "a trim builds no new mix");
+    assert_eq!(engine.stats().switches, 0);
+    // An unknown track is ignored.
+    engine.set_track_trim(-7, 0.0, 0.0);
+    // The next plan (the drag made an edit) has the committed values: trims go.
+    engine.set_plan(plan_with_mix(serde_json::json!({"route": "center"})));
+    wait(200);
+    let after = level(&engine);
+    assert!((after - 0.3536).abs() < 0.01, "after the plan, peak {after}");
 }

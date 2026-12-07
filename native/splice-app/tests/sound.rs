@@ -214,17 +214,15 @@ fn dragging_a_fader_while_playing_never_leaves_the_device_without_sound() {
     let after = stats(&app);
     let log = format!(
         "{frames} drag frames; mix changes asked during the drag {}; release {switch:?}; \
-         the engine: switch underruns {} -> {}, underruns {} -> {}, last build {} us with a {} us lead, \
-         {} blocks queued at the swap, {} late switches, worst block {} us; zero heard after {silenced:?}; {}",
+         the engine: switch underruns {} -> {}, switches {} -> {}, underruns {} -> {}, worst block {} us; \
+         zero heard after {silenced:?}; {}",
         asked_drag - asked_before,
         before.switch_underruns,
         after.switch_underruns,
+        before.switches,
+        after.switches,
         before.underruns,
         after.underruns,
-        after.last_build_us,
-        after.switch_lead_us,
-        after.queued_at_switch,
-        after.late_switches,
         after.worst_block_us,
         app.program.audio.diagnostics()
     );
