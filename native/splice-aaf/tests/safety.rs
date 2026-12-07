@@ -135,6 +135,10 @@ fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (usize, u64)> {
     while let Some(d) = stack.pop() {
         for entry in std::fs::read_dir(&d).unwrap() {
             let p = entry.unwrap().path();
+            // The publish lock each publishing export leaves in a folder holds nothing.
+            if p.file_name().is_some_and(|n| n == ".splice-aaf-publish.lock") {
+                continue;
+            }
             if p.is_dir() {
                 stack.push(p);
             } else {

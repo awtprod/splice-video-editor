@@ -14,7 +14,17 @@
 //! moves, removes or restores anything outside its own staging folder. A staging folder is
 //! known to be live by a lock its export holds on its `lock` file for as long as it runs (an OS
 //! lock: `flock` on Unix, `LockFileEx` on Windows, released when the process ends, however it
-//! ends); a folder whose lock is held is never touched or reported.
+//! ends); a folder whose lock is held is never touched or reported, and one whose lock cannot be
+//! tested is reported as possibly in use, never as safe to delete. The folder is made under
+//! another name (`.splice-aaf-init-*`) and given its staging name only once its lock is held.
+//!
+//! Publishing is serialised per destination folder: from the first move to the end of any
+//! rollback, an export holds an OS lock on `.splice-aaf-publish.lock` in each folder it publishes
+//! into (taken in one order, so two exports cannot deadlock; the file is left in place, as
+//! removing a lock file would let two exports hold "the" lock at once). Two exports into one
+//! folder therefore publish one after the other, and a rollback undoes only the moves its own
+//! export made. Across file systems a file is copied beside its destination under a new, unique
+//! name (created new, never one already there) and renamed into place.
 
 use std::path::{Path, PathBuf};
 
@@ -36,6 +46,8 @@ pub struct Staging {
     /// Test hook: stop as a crash would before the `n`th move into place (nothing put back, the
     /// staging folder left).
     pub crash_publish_at: Option<usize>,
+    /// Test hook: publish as across file systems (copy beside the destination, then rename).
+    pub copy_publish: bool,
     /// Earlier exports' leftovers in the folder ([`leftovers`]), for the report.
     pub leftovers: Vec<String>,
 }
@@ -47,17 +59,28 @@ impl Staging {
         std::fs::create_dir_all(folder).map_err(|e| io(folder, e))?;
         let leftovers = leftovers(folder);
         let seed = crate::ids::text(&crate::ids::random_seed());
-        let root = folder.join(format!(".splice-aaf-staging-{}", &seed[..13]));
-        std::fs::create_dir(&root).map_err(|e| io(&root, e))?;
+        // Made under a name the scan for leftovers reads as "being made", locked, then renamed:
+        // a staging folder is never seen without its lock held.
+        let init = folder.join(format!("{INIT}{}", &seed[..13]));
+        std::fs::create_dir(&init).map_err(|e| io(&init, e))?;
         // Held until this is dropped or the process ends: the folder is live while it is held.
-        let lock_path = root.join(LOCK);
-        let lock = std::fs::OpenOptions::new()
+        let lock_path = init.join(LOCK);
+        let locked = std::fs::OpenOptions::new()
             .create_new(true)
             .read(true)
             .write(true)
             .open(&lock_path)
-            .map_err(|e| io(&lock_path, e))?;
-        lock.lock().map_err(|e| io(&lock_path, e))?;
+            .and_then(|f| f.lock().map(|_| f));
+        let root = folder.join(format!("{STAGING}{}", &seed[..13]));
+        let lock = match locked.and_then(|f| std::fs::rename(&init, &root).map(|_| f)) {
+            Ok(f) => f,
+            Err(e) => {
+                // Only the folder this made, with at most its lock file.
+                let _ = std::fs::remove_file(&lock_path);
+                let _ = std::fs::remove_dir(&init);
+                return Err(io(&lock_path, e));
+            }
+        };
         let media = root.join("media");
         std::fs::create_dir(&media).map_err(|e| io(&media, e))?;
         std::fs::create_dir(root.join("previous")).map_err(|e| io(&root, e))?;
@@ -71,6 +94,7 @@ impl Staging {
             published: false,
             fail_publish_at: None,
             crash_publish_at: None,
+            copy_publish: false,
             leftovers,
         })
     }
@@ -94,19 +118,51 @@ impl Staging {
         Ok(path)
     }
 
-    /// Moves every `(staged, destination)` into place, all or none.
+    /// Moves every `(staged, destination)` into place, all or none, holding the publish lock of
+    /// every destination folder from the first move to the end of any rollback.
     pub fn publish(mut self, files: &[(PathBuf, PathBuf)]) -> Result<(), String> {
-        // (destination, the earlier file moved aside, the folder made for it)
-        let mut done: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+        // (destination, the earlier file moved aside, whether this export's file was put there)
+        let mut done: Vec<(PathBuf, Option<PathBuf>, bool)> = Vec::new();
         let mut made_dirs: Vec<PathBuf> = Vec::new();
+        let mut locks = Vec::new();
         let result = (|| -> Result<(), String> {
-            for (n, (staged, destination)) in files.iter().enumerate() {
-                if let Some(parent) = destination.parent()
-                    && !parent.exists()
-                {
-                    std::fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
-                    made_dirs.push(parent.to_path_buf());
+            let mut folders = Vec::new();
+            for (_, destination) in files {
+                let parent = match destination.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                    _ => PathBuf::from("."),
+                };
+                if !parent.exists() {
+                    // Outermost first, so a rollback can take back each folder this made.
+                    let mut missing: Vec<PathBuf> =
+                        parent.ancestors().take_while(|a| !a.exists()).map(Path::to_path_buf).collect();
+                    missing.reverse();
+                    for d in missing {
+                        match std::fs::create_dir(&d) {
+                            Ok(()) => made_dirs.push(d),
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                            Err(e) => return Err(io(&d, e)),
+                        }
+                    }
                 }
+                folders.push(std::fs::canonicalize(&parent).map_err(|e| io(&parent, e))?);
+            }
+            // One order for every export (the canonical paths, sorted), so none waits in a cycle.
+            folders.sort();
+            folders.dedup();
+            for folder in &folders {
+                let path = folder.join(PUBLISH_LOCK);
+                let f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .map_err(|e| io(&path, e))?;
+                f.lock().map_err(|e| io(&path, e))?;
+                locks.push(f);
+            }
+            for (n, (staged, destination)) in files.iter().enumerate() {
                 let existing = std::fs::symlink_metadata(destination).ok();
                 if existing.as_ref().is_some_and(|m| !m.is_file()) {
                     return Err(format!("{} is in the way: it is not a file", destination.display()));
@@ -122,11 +178,14 @@ impl Staging {
                 } else {
                     None
                 };
-                done.push((destination.clone(), previous));
+                done.push((destination.clone(), previous, false));
                 if self.fail_publish_at == Some(n + 1) {
                     return Err(format!("simulated failure publishing {}", destination.display()));
                 }
-                place(staged, destination)?;
+                place(staged, destination, self.copy_publish)?;
+                if let Some(last) = done.last_mut() {
+                    last.2 = true;
+                }
             }
             Ok(())
         })();
@@ -138,8 +197,11 @@ impl Staging {
                 self.root = PathBuf::new();
                 return Err(e);
             }
-            for (destination, previous) in done.iter().rev() {
-                let _ = std::fs::remove_file(destination);
+            // Still holding the publish locks: only this export's own moves are undone.
+            for (destination, previous, placed) in done.iter().rev() {
+                if *placed {
+                    let _ = std::fs::remove_file(destination);
+                }
                 if let Some(p) = previous {
                     let _ = std::fs::rename(p, destination);
                 }
@@ -147,8 +209,10 @@ impl Staging {
             for d in made_dirs.iter().rev() {
                 let _ = std::fs::remove_dir(d);
             }
+            drop(locks);
             return Err(e);
         }
+        drop(locks);
         self.published = true;
         Ok(())
     }
@@ -158,6 +222,11 @@ impl Staging {
 const CRASHED: &str = "simulated crash while publishing";
 /// The file in a staging folder its export holds locked while it runs.
 const LOCK: &str = "lock";
+/// A staging folder's name, and its name while it is being made (before its lock is held).
+const STAGING: &str = ".splice-aaf-staging-";
+const INIT: &str = ".splice-aaf-init-";
+/// The file in each destination folder an export holds locked while it publishes there.
+pub const PUBLISH_LOCK: &str = ".splice-aaf-publish.lock";
 /// The file in a staging folder noting where each earlier file moved aside came from, one
 /// `<n>\t<destination>` line each (for the report only).
 const JOURNAL: &str = "journal";
@@ -172,31 +241,40 @@ fn note(root: &Path, n: usize, destination: &Path) {
 }
 
 /// Earlier exports' leftovers in `folder`, described for the report, changing nothing: each
-/// `.splice-aaf-staging-*` folder (a real folder, not a link) whose lock no export holds, with the
-/// earlier files it holds (`previous/<n>`) and, where its journal says, where each was. A folder
-/// whose lock is held belongs to an export still running (this process's or another's, whatever
-/// path it was opened by) and is left out.
+/// staging folder (`.splice-aaf-staging-*`, or `.splice-aaf-init-*` for one being made; a real
+/// folder, not a link) whose lock no export holds, with the earlier files it holds
+/// (`previous/<n>`) and, where its journal says, where each was. A folder whose lock is held
+/// belongs to an export still running (this process's or another's, whatever path it was opened
+/// by) and is left out. A folder whose lock cannot be tested (no lock file, or one that cannot be
+/// opened or locked) may belong to a running export: it is reported as such, never as safe to
+/// delete.
 pub fn leftovers(folder: &Path) -> Vec<String> {
     let mut notes = Vec::new();
     let Ok(entries) = std::fs::read_dir(folder) else { return notes };
     let mut found: Vec<PathBuf> = entries
         .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with(".splice-aaf-staging-"))
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with(STAGING) || name.starts_with(INIT)
+        })
         .map(|e| e.path())
         .filter(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))
         .collect();
     found.sort();
     for root in found {
         let lock = root.join(LOCK);
-        if let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(&lock) {
-            match f.try_lock() {
-                // Free: the export that made it has ended. Released at once (nothing is done).
-                Ok(()) => drop(f),
+        // None: free (the export that made it has ended); Some(why): it could not be tested.
+        let unknown = match std::fs::OpenOptions::new().read(true).write(true).open(&lock) {
+            Ok(f) => match f.try_lock() {
+                // Released at once (nothing is done).
+                Ok(()) => None,
                 // Held: an export is using it.
                 Err(std::fs::TryLockError::WouldBlock) => continue,
-                Err(std::fs::TryLockError::Error(_)) => {}
-            }
-        }
+                Err(std::fs::TryLockError::Error(e)) => Some(format!("its lock could not be tested: {e}")),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some("it has no lock file".to_string()),
+            Err(e) => Some(format!("its lock file could not be opened: {e}")),
+        };
         let journal = std::fs::read_to_string(root.join(JOURNAL)).unwrap_or_default();
         let from = |n: &str| {
             journal.lines().find_map(|l| l.split_once('\t').filter(|(k, _)| *k == n).map(|(_, d)| d.to_string()))
@@ -215,36 +293,63 @@ pub fn leftovers(folder: &Path) -> Vec<String> {
             })
             .unwrap_or_default();
         kept.sort();
-        notes.push(if kept.is_empty() {
-            format!(
+        let holding = if kept.is_empty() {
+            String::new()
+        } else {
+            format!(", holding {} earlier file(s) it had moved aside: {}", kept.len(), kept.join("; "))
+        };
+        notes.push(match unknown {
+            Some(why) => format!(
+                "A staging folder of an AAF export is in this folder and could not be checked ({why}): {}{holding}. An export may still be using it. Nothing was changed: leave it while any AAF export into this folder runs{}.",
+                root.display(),
+                if kept.is_empty() { "" } else { "; once none does, put back what is needed" }
+            ),
+            None if kept.is_empty() => format!(
                 "An earlier AAF export into this folder did not finish and left its staging folder {}. Nothing was changed; it can be deleted.",
                 root.display()
-            )
-        } else {
-            format!(
-                "An earlier AAF export into this folder did not finish and left its staging folder {}, holding {} earlier file(s) it had moved aside: {}. Nothing was changed: put back what is needed, then delete the folder.",
-                root.display(),
-                kept.len(),
-                kept.join("; ")
-            )
+            ),
+            None => format!(
+                "An earlier AAF export into this folder did not finish and left its staging folder {}{holding}. Nothing was changed: put back what is needed, then delete the folder.",
+                root.display()
+            ),
         });
     }
     notes
 }
 
-/// Moves `staged` to `destination`; across file systems, copies beside it and renames.
-fn place(staged: &Path, destination: &Path) -> Result<(), String> {
-    if std::fs::rename(staged, destination).is_ok() {
+/// Moves `staged` to `destination` (`destination` is free: any earlier file was moved aside).
+/// Across file systems (or with `copy`, the test hook), copies it into a new file beside the
+/// destination, under a unique name created new (never a name already there), and renames that
+/// into place; on a failure only that file is removed.
+fn place(staged: &Path, destination: &Path, copy: bool) -> Result<(), String> {
+    if !copy && std::fs::rename(staged, destination).is_ok() {
         return Ok(());
     }
     let name = destination.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let beside = destination.with_file_name(format!(".{name}.splice-aaf-partial"));
-    let copied = std::fs::copy(staged, &beside).and_then(|_| std::fs::rename(&beside, destination));
-    if let Err(e) = copied {
-        let _ = std::fs::remove_file(&beside);
-        return Err(io(destination, e));
+    for _ in 0..16 {
+        let seed = crate::ids::text(&crate::ids::random_seed());
+        let beside = destination.with_file_name(format!(".{name}.{}.splice-aaf-partial", &seed[..13]));
+        let mut out = match std::fs::OpenOptions::new().write(true).create_new(true).open(&beside) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(io(&beside, e)),
+        };
+        let copied = std::fs::File::open(staged)
+            .and_then(|mut input| std::io::copy(&mut input, &mut out))
+            .and_then(|_| out.sync_all())
+            .and_then(|_| {
+                drop(out);
+                std::fs::rename(&beside, destination)
+            });
+        return match copied {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = std::fs::remove_file(&beside);
+                Err(io(destination, e))
+            }
+        };
     }
-    Ok(())
+    Err(format!("{}: no free name beside it for the copy", destination.display()))
 }
 
 impl Drop for Staging {
@@ -349,6 +454,117 @@ mod tests {
         assert!(s.leftovers[0].contains("previous"), "{:?}", s.leftovers);
         drop(s);
         assert_eq!(fs::read_to_string(old.join("previous").join("0")).unwrap(), "earlier");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// The review's reproduction: export A publishes many files and fails on its last; while it
+    /// runs, export B publishes into the same folder and succeeds. A's rollback must not undo B's
+    /// publish (it put the original back over B's file). With the publish lock B waits for A.
+    #[test]
+    fn two_exports_into_one_folder_publish_one_after_the_other() {
+        let d = scratch("overlap");
+        let dst = d.join("mix.aaf");
+        fs::write(&dst, "original").unwrap();
+        let mut first = Staging::new(&d, "media").unwrap();
+        let mut files = vec![(first.stage_bytes("first", b"first export").unwrap(), dst.clone())];
+        for i in 0..500 {
+            let n = i.to_string();
+            files.push((first.stage_bytes(&n, b"x").unwrap(), d.join(n)));
+        }
+        first.fail_publish_at = Some(files.len());
+        let (second_result, first_result) = std::thread::scope(|s| {
+            let t = s.spawn(|| first.publish(&files));
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while fs::read(&dst).ok().as_deref() != Some(b"first export".as_slice()) && !t.is_finished() {
+                assert!(std::time::Instant::now() < until);
+                std::thread::yield_now();
+            }
+            let second = Staging::new(&d, "media").unwrap();
+            let staged = second.stage_bytes("second", b"second export").unwrap();
+            (second.publish(&[(staged, dst.clone())]), t.join().unwrap())
+        });
+        assert!(first_result.is_err());
+        assert!(second_result.is_ok(), "{second_result:?}");
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "second export", "the successful export's file stays");
+        assert!(!d.join("0").exists(), "the failed export's own files were taken back");
+        let _ = fs::remove_dir_all(d);
+    }
+
+    /// A folder on another file system when there is one (Linux: `/dev/shm`), else the test
+    /// hook that publishes as across file systems.
+    fn elsewhere(name: &str) -> (PathBuf, bool) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let shm = Path::new("/dev/shm");
+            let here = fs::metadata(std::env::temp_dir()).map(|m| m.dev()).ok();
+            if shm.is_dir() && fs::metadata(shm).map(|m| m.dev()).ok() != here {
+                let d = shm.join(format!("splice-aaf-across-{name}-{}", std::process::id()));
+                let _ = fs::remove_dir_all(&d);
+                if fs::create_dir_all(&d).is_ok() {
+                    return (d, false);
+                }
+            }
+        }
+        (scratch(&format!("across-{name}")), true)
+    }
+
+    /// The review's reproduction: publishing across file systems copied into the fixed name
+    /// `.notes.splice-aaf-partial` beside the destination, then renamed it away, taking a user's
+    /// file of that name. The copy now goes to a new, unique name, and nothing else beside the
+    /// destination is touched.
+    #[test]
+    fn a_copy_across_file_systems_never_takes_a_name_already_there() {
+        let folder = scratch("across-src");
+        let (out, hook) = elsewhere("dst");
+        let dst = out.join("notes");
+        let partial = out.join(".notes.splice-aaf-partial");
+        fs::write(&partial, "user file").unwrap();
+        let mut s = Staging::new(&folder, "media").unwrap();
+        s.copy_publish = hook;
+        let staged = s.stage_bytes("mix", b"export").unwrap();
+        s.publish(&[(staged, dst.clone())]).unwrap();
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "export");
+        assert_eq!(fs::read_to_string(&partial).unwrap(), "user file", "the user's file is untouched");
+        let mut names: Vec<String> =
+            fs::read_dir(&out).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, [".notes.splice-aaf-partial", PUBLISH_LOCK, "notes"], "no copy left beside it");
+        let _ = fs::remove_dir_all(folder);
+        let _ = fs::remove_dir_all(out);
+    }
+
+    /// The review's reproduction: a live export's lock file made unreadable (read-only, so a
+    /// second export cannot open it to test the lock) was reported as safe to delete. A lock that
+    /// cannot be tested, or a staging folder with no lock file, is never called safe.
+    #[test]
+    fn a_lock_that_cannot_be_tested_is_never_called_safe() {
+        let dir = scratch("untestable");
+        let live = Staging::new(&dir, "media").unwrap();
+        let lock = live.root.join(LOCK);
+        let mut p = fs::metadata(&lock).unwrap().permissions();
+        p.set_readonly(true);
+        fs::set_permissions(&lock, p).unwrap();
+        let other = Staging::new(&dir, "media").unwrap();
+        // (As root the file still opens and the held lock leaves it out.)
+        for note in &other.leftovers {
+            assert!(!note.contains("can be deleted"), "{note}");
+            assert!(note.contains("could not be checked") && note.contains("may still be using it"), "{note}");
+        }
+        drop(other);
+        // No lock file at all (an older version's folder, or one whose lock was lost).
+        let bare = dir.join(".splice-aaf-staging-fedcba9876543");
+        fs::create_dir(&bare).unwrap();
+        let third = Staging::new(&dir, "media").unwrap();
+        let notes: Vec<&String> = third.leftovers.iter().filter(|n| n.contains(&bare.display().to_string())).collect();
+        assert_eq!(notes.len(), 1, "{:?}", third.leftovers);
+        assert!(!notes[0].contains("can be deleted") && notes[0].contains("no lock file"), "{}", notes[0]);
+        drop(third);
+        let mut p = fs::metadata(&lock).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        p.set_readonly(false);
+        let _ = fs::set_permissions(&lock, p);
+        drop(live);
         let _ = fs::remove_dir_all(dir);
     }
 }
