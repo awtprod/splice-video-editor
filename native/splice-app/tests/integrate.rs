@@ -120,25 +120,30 @@ fn mute_a2(h: &mut Harness<'_, SpliceApp>) -> Mute {
 
 /// A mute is prompt when:
 /// - it reaches the engine within 250 ms of the click (the interface's part);
-/// - the engine has rendered the first blocks of the muted mix within 250 ms of being asked, on
-///   its own feeder-side timeline (device scheduling does not move this; a slow or stalled
-///   feeder or builder does, and fails it);
-/// - it is presented (the device callback takes the first muted block) within 1 s of being
-///   asked: a looser bound, since a loaded runner can starve the device thread. Nothing is
-///   subtracted for underruns: they cannot tell runner starvation from a slow mute.
+/// - the engine's side of the switch is within 250 ms: from the request to the feeder handing
+///   the first block of the muted mix to the ring, read from the very block the callback took.
+///   Every engine stall is in it (the build, the render, the feeder picking the mix up); the
+///   device's scheduling is not;
+/// - it is presented (the callback takes that block) within 1 s of the request: a looser bound,
+///   since a loaded runner can starve the device thread.
+///
+/// The callback's own lateness against its schedule (the runner's) is reported beside them and
+/// never subtracted.
 fn mute_check(m: &Mute) -> Result<String, String> {
     let asked = m.asked_after.ok_or("the mute never reached the engine")?;
     let s = m.switch.ok_or("the engine never switched to the muted mix")?;
-    let rendered = s.rendered_after.ok_or("the muted mix was never rendered")?.as_secs_f64();
+    let handed = s.handed_after.as_secs_f64();
     let heard = s.heard_after.as_secs_f64();
     let shown = format!(
-        "asked {:.1} ms after the click, rendered {:.1} ms and heard {:.1} ms after that, {} underruns",
+        "asked {:.1} ms after the click; engine side {:.1} ms (rendered {:.1} ms); heard {:.1} ms; device late {:.1} ms; {} underruns",
         asked * 1e3,
-        rendered * 1e3,
+        handed * 1e3,
+        s.rendered_after.map_or(f64::NAN, |r| r.as_secs_f64() * 1e3),
         heard * 1e3,
+        s.device_late.as_secs_f64() * 1e3,
         s.underruns
     );
-    if asked < 0.25 && rendered < 0.25 && heard < 1.0 { Ok(shown) } else { Err(shown) }
+    if asked < 0.25 && handed < 0.25 && heard < 1.0 { Ok(shown) } else { Err(shown) }
 }
 
 #[test]
@@ -227,9 +232,9 @@ fn play_follows_the_sound_clock_with_meters_and_mute_is_heard_at_once() {
     shoot(&mut h, "int-02-stopped-meters");
 }
 
-/// The mute check catches a slow sound feeder: one that stalls 400 ms on taking the new mix
-/// (what a debugger pause there showed passing the old check, at 455 ms with 23 underruns
-/// subtracted to 210 ms) fails it.
+/// The mute check catches a slow engine wherever the feeder stalls: 400 ms on taking the new
+/// plan (before the build), and 400 ms on picking up the built mix (after the render, before its
+/// blocks reach the ring: what passed the render-time check at 504 ms heard). Each fails it.
 #[test]
 fn a_stalled_sound_feeder_fails_the_mute_check() {
     let _serial = serial();
@@ -245,14 +250,23 @@ fn a_stalled_sound_feeder_fails_the_mute_check() {
     while started.elapsed() < Duration::from_millis(600) {
         h.step();
     }
-    h.state().program.audio.stall_feeder_once(Duration::from_millis(400));
-    let mute = mute_a2(&mut h);
+    for (place, stall) in [
+        (
+            "taking the new plan",
+            &(|a: &SpliceApp| a.program.audio.stall_feeder_once(Duration::from_millis(400))) as &dyn Fn(&SpliceApp),
+        ),
+        ("picking up the built mix", &|a: &SpliceApp| a.program.audio.stall_pickup_once(Duration::from_millis(400))),
+    ] {
+        stall(h.state());
+        // (A second click unmutes: a mix change all the same.)
+        let mute = mute_a2(&mut h);
+        let result = mute_check(&mute);
+        println!("with the feeder stalled {place}: {result:?}");
+        let e = result.expect_err("a 400 ms feeder stall fails the check");
+        let handed = mute.switch.map(|s| s.handed_after).expect("switched at last");
+        assert!(handed >= Duration::from_millis(400), "the stall is on the engine's side ({place}): {e}");
+    }
     h.state_mut().stop_program();
-    let result = mute_check(&mute);
-    println!("with the feeder stalled: {result:?}");
-    let e = result.expect_err("a 400 ms feeder stall fails the check");
-    let rendered = mute.switch.and_then(|s| s.rendered_after).expect("rendered at last");
-    assert!(rendered >= Duration::from_millis(400), "the stall is on the engine's timeline: {e}");
 }
 
 #[test]

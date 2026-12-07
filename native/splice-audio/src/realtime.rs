@@ -85,6 +85,8 @@ pub struct Block {
     /// a mix change does not): within one epoch at normal speed the timeline is continuous, so
     /// blocks of different generations join where the audio handed out got to.
     epoch: u64,
+    /// When the feeder handed it to the ring (the engine's clock, ns).
+    handed_ns: i64,
     data: [f32; BLOCK_FRAMES * MAX_CHANNELS],
 }
 
@@ -99,6 +101,7 @@ impl Default for Block {
             tracks: [0.0; METER_TRACKS],
             plan: 0,
             epoch: 0,
+            handed_ns: 0,
             data: [0.0; BLOCK_FRAMES * MAX_CHANNELS],
         }
     }
@@ -181,8 +184,14 @@ pub struct Shared {
     /// paused), and when: the mix switch on the engine's own side, before any device scheduling.
     rendered_plan: AtomicU64,
     rendered_ns: AtomicI64,
-    /// Tests: the feeder stalls this long (µs) once, when it next takes a new plan.
+    /// Tests: the feeder stalls this long (µs) once, when it next takes a new plan, or when it
+    /// next picks up a mix the builder finished.
     stall_next_plan_us: AtomicU64,
+    stall_next_pickup_us: AtomicU64,
+    /// The block the last mix change was heard from: when the feeder handed it to the ring,
+    /// and how late the callback that took it ran against its schedule (ns).
+    switch_handed_ns: AtomicI64,
+    switch_late_ns: AtomicI64,
     /// The last mix the builder made: how long it took (µs), the lead it was asked for (µs),
     /// the blocks still queued when it was swapped in, and the switches built too late to play
     /// from their first block (feeder).
@@ -284,6 +293,9 @@ impl Shared {
             rendered_plan: AtomicU64::new(0),
             rendered_ns: AtomicI64::new(0),
             stall_next_plan_us: AtomicU64::new(0),
+            stall_next_pickup_us: AtomicU64::new(0),
+            switch_handed_ns: AtomicI64::new(0),
+            switch_late_ns: AtomicI64::new(0),
             build_us: AtomicU64::new(0),
             lead_us: AtomicU64::new(0),
             queued_at_switch: AtomicU64::new(0),
@@ -488,6 +500,11 @@ pub struct Callback {
     /// Most blocks one callback may pop: the ring's capacity and two more. Stale blocks past
     /// that wait for the next callback, so a seek racing the feeder cannot stretch one call.
     max_pops: usize,
+    /// When this device buffer's callback began and the previous one did, and the buffer's
+    /// length (ns): the schedule a callback's lateness is measured against.
+    cb_now: i64,
+    cb_prev: i64,
+    cb_period_ns: i64,
 }
 
 impl Callback {
@@ -510,6 +527,7 @@ impl Callback {
         let chunk_frames = CONVERT_SAMPLES / dch;
         // The device's period is the whole buffer in frames, not the chunks it is converted in.
         let frames = out.len() / dch;
+        self.begin_buffer(frames);
         let frame_ns = 1e9 / self.shared.rate;
         let Some(mut scratch) = self.scratch.take() else { return };
         for (k, chunk) in out.chunks_mut(chunk_frames * dch).enumerate() {
@@ -527,7 +545,27 @@ impl Callback {
     /// first frame is heard.
     pub fn fill(&mut self, out: &mut [f32], latency: Duration) {
         let frames = out.len() / self.map.device_channels.max(1);
+        self.begin_buffer(frames);
         self.fill_frames(out, latency, frames);
+    }
+
+    /// A device buffer of `frames` begins now: the schedule's next point.
+    fn begin_buffer(&mut self, frames: usize) {
+        self.cb_prev = self.cb_now;
+        self.cb_now = self.shared.now_ns();
+        self.cb_period_ns = (frames as f64 * 1e9 / self.shared.rate) as i64;
+    }
+
+    /// How late this buffer's callback ran (ns): against the first point of the schedule (the
+    /// previous callback, then every period) at or after `ready`, when the block it takes was
+    /// handed over. Zero for the first callback.
+    fn lateness(&self, ready: i64) -> i64 {
+        if self.cb_prev == 0 || self.cb_period_ns <= 0 {
+            return 0;
+        }
+        let from = ready.max(self.cb_prev);
+        let k = ((from - self.cb_prev) as f64 / self.cb_period_ns as f64).ceil().max(1.0) as i64;
+        (self.cb_now - (self.cb_prev + k * self.cb_period_ns)).max(0)
     }
 
     /// [`Callback::fill`] for part of a device buffer of `period` frames (the device's period,
@@ -648,6 +686,8 @@ impl Callback {
                         shared.switches.fetch_add(1, Ordering::Relaxed);
                         shared.underruns_at_switch.store(shared.underruns.load(Ordering::Relaxed), Ordering::Relaxed);
                         shared.switched_ns.store(now, Ordering::Relaxed);
+                        shared.switch_handed_ns.store(b.handed_ns, Ordering::Relaxed);
+                        shared.switch_late_ns.store(self.lateness(b.handed_ns), Ordering::Relaxed);
                         shared.switched_plan.store(b.plan, Ordering::Release);
                     }
                     self.heard_plan = self.heard_plan.max(b.plan);
@@ -939,6 +979,15 @@ pub struct SwitchReport {
     /// builder, ready to be handed to the device): the switch on the engine's own timeline,
     /// which device scheduling does not change.
     pub rendered_after: Option<Duration>,
+    /// The engine's side of the change: from [`Engine::set_plan`] to the feeder handing the
+    /// first block of the new mix to the ring, read from the block the callback took. Every
+    /// stall of the engine (building, rendering, the feeder picking the mix up) is in it; the
+    /// device's own scheduling is not.
+    pub handed_after: Duration,
+    /// The device's side: how late the callback that took that block ran against its schedule
+    /// (the previous callback and one period later). The runner's lateness, not the engine's;
+    /// it is reported, never subtracted.
+    pub device_late: Duration,
 }
 
 /// Seconds of audio a scrub plays at each position.
@@ -1043,6 +1092,9 @@ impl Engine {
             clock: ClockPoint::still(0.0, 0),
             was_playing: false,
             seek_seen: 0,
+            cb_now: 0,
+            cb_prev: 0,
+            cb_period_ns: 0,
             heard_plan: 0,
             heard_to: f64::NAN,
             clock_epoch: u64::MAX,
@@ -1143,6 +1195,13 @@ impl Engine {
         self.shared.stall_next_plan_us.store(d.as_micros() as u64, Ordering::Relaxed);
     }
 
+    /// Tests: the feeder stalls for `d` once, when it next picks up a mix the builder finished
+    /// (after the build, before its blocks go to the ring).
+    #[doc(hidden)]
+    pub fn stall_pickup_once(&self, d: Duration) {
+        self.shared.stall_next_pickup_us.store(d.as_micros() as u64, Ordering::Relaxed);
+    }
+
     /// Test hook (feature `test-hooks`, off by default): every time the feeder reads the
     /// device's period, it becomes the other of `a` and `b` (frames), as if a callback with that
     /// period landed right after the read: a period change at any point of the feeder's work.
@@ -1169,6 +1228,8 @@ impl Engine {
             plan,
             heard_after: Duration::from_nanos(heard.max(0) as u64),
             rendered_after: rendered,
+            handed_after: Duration::from_nanos((s.switch_handed_ns.load(Ordering::Relaxed) - asked).max(0) as u64),
+            device_late: Duration::from_nanos(s.switch_late_ns.load(Ordering::Relaxed).max(0) as u64),
             underruns: s
                 .underruns_at_switch
                 .load(Ordering::Relaxed)
@@ -1781,6 +1842,10 @@ fn feed(
         // A new mix the builder finished: it replaces the old one as soon as there is room in
         // the ring for its first blocks (so the device finds them the moment it is switched).
         while let Ok(b) = built_rx.try_recv() {
+            let stall = shared.stall_next_pickup_us.swap(0, Ordering::Relaxed);
+            if stall > 0 {
+                std::thread::sleep(Duration::from_micros(stall));
+            }
             if b.number == plan_gen {
                 ready = Some(b);
             }
@@ -1964,7 +2029,8 @@ fn feed(
                         let ids = (generation + 1, transport_gen);
                         stage(&mut prepared, &mut block, &mut mixer, (&b.data, 0), b.number, ids, &mut pos, ch);
                         while free(&tx, pf) > 0 {
-                            let Some(first) = prepared.pop_front() else { break };
+                            let Some(mut first) = prepared.pop_front() else { break };
+                            first.handed_ns = shared.now_ns();
                             let _ = tx.push(first);
                         }
                         bump(&mut generation, &shared, b.start as f64, transport_gen);
@@ -1988,11 +2054,12 @@ fn feed(
         // The rest of a new mix's first blocks go in before anything is rendered.
         if !prepared.is_empty() {
             while free(&tx, pf) > 0 {
-                let Some(first) = prepared.pop_front() else { break };
+                let Some(mut first) = prepared.pop_front() else { break };
                 if first.generation != generation {
                     prepared.clear();
                     break;
                 }
+                first.handed_ns = shared.now_ns();
                 let _ = tx.push(first);
             }
             if !prepared.is_empty() {
@@ -2123,6 +2190,7 @@ fn feed(
         let us = t0.elapsed().as_micros() as u64;
         worst = worst.max(us);
         rendered += 1;
+        block.handed_ns = shared.now_ns();
         if tx.push(block).is_err() {
             // The ring filled meanwhile; the block is dropped and re-rendered next time.
             pos = block.position;
@@ -2306,6 +2374,9 @@ mod tests {
             clock: ClockPoint::still(0.0, 0),
             was_playing: false,
             seek_seen: 0,
+            cb_now: 0,
+            cb_prev: 0,
+            cb_period_ns: 0,
             heard_plan: 0,
             heard_to: f64::NAN,
             clock_epoch: u64::MAX,

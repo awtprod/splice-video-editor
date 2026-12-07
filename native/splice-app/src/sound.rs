@@ -434,6 +434,12 @@ impl AudioMonitor for MixAudio {
         }
     }
 
+    fn stall_pickup_once(&self, d: std::time::Duration) {
+        if let Some(e) = &self.engine {
+            e.stall_pickup_once(d);
+        }
+    }
+
     fn mix_generations(&self) -> Option<(u64, u64)> {
         self.engine.as_ref().map(Engine::plan_generations)
     }
