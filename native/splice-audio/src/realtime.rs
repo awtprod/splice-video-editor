@@ -52,6 +52,8 @@ pub const CONVERT_SAMPLES: usize = 4096;
 pub const MAX_DEVICE_CHANNELS: usize = 64;
 /// A device that has not asked for audio for this long while playing is reported stalled.
 pub const STALL: Duration = Duration::from_millis(250);
+/// Generations whose start and epoch are kept for the callback ([`Shared::accepted`]).
+const GEN_SLOTS: usize = 8;
 
 /// One block of program audio in the ring.
 #[derive(Clone, Copy)]
@@ -68,6 +70,10 @@ pub struct Block {
     tracks: [f32; METER_TRACKS],
     /// The plan (mix) this block was rendered from: [`Engine::set_plan`] calls so far.
     plan: u64,
+    /// The transport epoch it belongs to (seeks, play, pause, shuttle and scrub start a new one;
+    /// a mix change does not): within one epoch at normal speed the timeline is continuous, so
+    /// blocks of different generations join where the audio handed out got to.
+    epoch: u64,
     data: [f32; BLOCK_FRAMES * MAX_CHANNELS],
 }
 
@@ -81,6 +87,7 @@ impl Default for Block {
             end: false,
             tracks: [0.0; METER_TRACKS],
             plan: 0,
+            epoch: 0,
             data: [0.0; BLOCK_FRAMES * MAX_CHANNELS],
         }
     }
@@ -157,11 +164,12 @@ pub struct Shared {
     /// Blocks the feeder itself rendered to bring a late mix up to its queue (the fallback when
     /// the builder could not catch up).
     feeder_catch_up: AtomicU64,
-    /// A mix swap's seam: blocks of generation `seam_gen` continue the old mix's audio at timeline
-    /// sample `seam_at` (f64 bits). The callback plays the old generation up to that sample and
-    /// enters the new one where the old left off: nothing is skipped or repeated.
-    seam_gen: AtomicU64,
-    seam_at: AtomicU64,
+    /// Each generation's first timeline sample (f64 bits) and transport epoch, in slot
+    /// `generation % GEN_SLOTS`, written before `accept` names it ([`Shared::accepted`]). For a
+    /// mix swap the start is its seam: the callback plays older generations of the same epoch up
+    /// to it and enters the new one where the audio handed out got to.
+    gen_start: [AtomicU64; GEN_SLOTS],
+    gen_epoch: [AtomicU64; GEN_SLOTS],
     /// Mixes that joined after the queued old mix (same generation, nothing dropped).
     joins: AtomicU64,
     /// Test hook ([`Engine::hold_pickups`], feature `test-hooks`): built mixes the feeder leaves
@@ -172,11 +180,11 @@ pub struct Shared {
     hold_pickup_us: AtomicU64,
     /// Frames the device asked for in its last callback (its period).
     period_frames: AtomicU64,
-    /// The generation of the block the clock was last published from (callback), and the
-    /// timeline sample the accepted generation starts at (feeder, stored before `accept`): a clock
-    /// from an older generation says nothing about where the device is in this one.
-    clock_generation: AtomicU64,
-    accept_start: AtomicU64,
+    /// The transport epoch of the block the clock was last published from (callback): a clock
+    /// from another epoch says nothing about where the device is in this one.
+    clock_epoch: AtomicU64,
+    /// Blocks taken that started past the audio handed out within one epoch (a gap; always 0).
+    continuity_gaps: AtomicU64,
     /// Callbacks that stopped at the loop bound (0: every fill makes progress).
     fill_bound_hits: AtomicU64,
     /// Blocks of an old generation the callback dropped, and callbacks that hit the per-call
@@ -231,16 +239,16 @@ impl Shared {
             queued_at_switch: AtomicU64::new(0),
             late_switches: AtomicU64::new(0),
             feeder_catch_up: AtomicU64::new(0),
-            seam_gen: AtomicU64::new(0),
+            gen_start: std::array::from_fn(|_| AtomicU64::new(0f64.to_bits())),
+            gen_epoch: std::array::from_fn(|_| AtomicU64::new(0)),
             joins: AtomicU64::new(0),
-            seam_at: AtomicU64::new(0f64.to_bits()),
             #[cfg(feature = "test-hooks")]
             hold_pickups: AtomicU64::new(0),
             #[cfg(feature = "test-hooks")]
             hold_pickup_us: AtomicU64::new(0),
             period_frames: AtomicU64::new(0),
-            clock_generation: AtomicU64::new(u64::MAX),
-            accept_start: AtomicU64::new(0f64.to_bits()),
+            clock_epoch: AtomicU64::new(u64::MAX),
+            continuity_gaps: AtomicU64::new(0),
             fill_bound_hits: AtomicU64::new(0),
             stale_dropped: AtomicU64::new(0),
             pop_bound_hits: AtomicU64::new(0),
@@ -312,12 +320,38 @@ impl Shared {
     /// speed): the earliest a block pushed now can still be played from. What is heard lags it by
     /// the output latency and a period. Before the device has played this generation, its start.
     fn handed_end(&self) -> f64 {
-        let generation = self.accept.load(Ordering::Acquire);
-        if self.clock_generation.load(Ordering::Acquire) == generation {
-            self.read().end
-        } else {
-            f64::from_bits(self.accept_start.load(Ordering::Acquire))
+        let (_, start, epoch) = self.accepted();
+        if self.clock_epoch.load(Ordering::Acquire) == epoch { self.read().end } else { start }
+    }
+
+    /// Names generation `g`, whose blocks start at timeline sample `start` in transport epoch
+    /// `epoch` (feeder only).
+    fn announce(&self, g: u64, start: f64, epoch: u64) {
+        let k = (g % GEN_SLOTS as u64) as usize;
+        self.gen_start[k].store(start.to_bits(), Ordering::Release);
+        self.gen_epoch[k].store(epoch, Ordering::Release);
+        self.accept.store(g, Ordering::Release);
+    }
+
+    /// The accepted generation, its first timeline sample and its epoch, read together (lock-free:
+    /// read again if `accept` moved meanwhile, a bounded number of times).
+    fn accepted(&self) -> (u64, f64, u64) {
+        let mut g = self.accept.load(Ordering::Acquire);
+        let mut out = (g, 0.0, 0);
+        for _ in 0..4 {
+            let k = (g % GEN_SLOTS as u64) as usize;
+            out = (
+                g,
+                f64::from_bits(self.gen_start[k].load(Ordering::Acquire)),
+                self.gen_epoch[k].load(Ordering::Acquire),
+            );
+            let again = self.accept.load(Ordering::Acquire);
+            if again == g {
+                break;
+            }
+            g = again;
         }
+        out
     }
 }
 
@@ -383,8 +417,10 @@ pub struct Callback {
     clock: ClockPoint,
     was_playing: bool,
     seek_seen: u64,
-    /// The generation of the block the clock was last published from.
-    clock_gen: u64,
+    /// The transport epoch the clock was last published in.
+    clock_epoch: u64,
+    /// The transport epoch of `heard_to`.
+    heard_epoch: u64,
     /// The plan of the last block taken.
     heard_plan: u64,
     /// The timeline sample after the last frame handed to the device (NaN: none yet).
@@ -439,11 +475,9 @@ impl Callback {
         let heard_at = now + latency.as_nanos() as i64;
         shared.latency_ns.store(latency.as_nanos() as u64, Ordering::Relaxed);
         shared.period_frames.store(frames as u64, Ordering::Relaxed);
-        let accept = shared.accept.load(Ordering::Acquire);
-        // A mix swap announced with a seam (stored before `accept`): the outgoing mix plays on up
-        // to it. Read once with `accept`, so one fill sees one swap.
-        let seam_gen = shared.seam_gen.load(Ordering::Acquire);
-        let seam_at = f64::from_bits(shared.seam_at.load(Ordering::Acquire));
+        // The accepted generation, where it starts (a mix swap's seam) and its transport epoch,
+        // read once together: one fill sees one swap.
+        let (accept, seam, epoch) = shared.accepted();
         let mut playing = shared.playing.load(Ordering::Acquire);
         if self.was_playing && !playing {
             // Paused: hold the position being heard now.
@@ -465,6 +499,11 @@ impl Callback {
         let mut heard_end = self.clock.end;
         let mut ended = false;
         let mut i = 0;
+        // An older generation of the accepted one's epoch at normal speed: the same timeline, so
+        // it plays on up to the newer mix's seam (also an intermediate mix of a burst of changes).
+        let before_seam = |b: &Block, used: usize| {
+            b.generation < accept && b.step == 1.0 && b.epoch == epoch && b.position + (used as f64) < seam
+        };
         // Every pass takes a frame or pops a block (at most `max_pops`); the bound is a backstop.
         let mut passes = frames + self.max_pops + 2;
         while playing && i < frames {
@@ -481,64 +520,76 @@ impl Callback {
                 ended = true;
                 break;
             }
-            let before_seam = |b: &Block, used: usize| {
-                seam_gen == accept && b.generation < accept && b.step == 1.0 && b.position + (used as f64) < seam_at
-            };
             if !self.have
                 || self.used >= self.current.frames
                 || (self.current.generation < accept && !before_seam(&self.current, self.used))
             {
-                // Next block of the accepted generation (stale ones are dropped).
+                // The next block to play: entered where the audio handed out got to when it
+                // continues it (same epoch, normal speed), else from its start; stale ones (another
+                // epoch, past a newer mix's seam, or already handed out) are dropped.
                 let mut found = false;
                 while pops < self.max_pops {
                     let Ok(b) = self.rx.pop() else { break };
                     pops += 1;
-                    // The outgoing mix's next block, up to the seam.
-                    if b.generation < accept
-                        && before_seam(&b, 0)
-                        && (self.heard_to.is_nan() || b.position == self.heard_to)
-                    {
-                        self.current = b;
-                        self.used = 0;
-                        self.have = true;
-                        found = true;
-                        break;
-                    }
-                    // A newer generation than announced is a new mix pushed just before it is
-                    // announced (generations only grow): it is taken, not dropped. A swap's
-                    // blocks are entered where the old mix's audio got to (`heard_to`).
-                    if b.generation >= accept {
-                        let skip = if b.generation == seam_gen && b.step == 1.0 && self.heard_to > b.position {
-                            (self.heard_to - b.position).round() as usize
+                    let continues = b.step == 1.0 && b.epoch == self.heard_epoch && !self.heard_to.is_nan();
+                    // Where it meets what was handed out: Some(frames to skip), None if all of it was
+                    // handed out already; Err if it starts past that (a gap).
+                    let meet = || -> Result<Option<usize>, ()> {
+                        if b.position + b.frames as f64 <= self.heard_to + 0.5 {
+                            Ok(None)
+                        } else if b.position <= self.heard_to + 0.5 {
+                            Ok(Some((self.heard_to - b.position).round().max(0.0) as usize))
                         } else {
-                            0
-                        };
-                        if skip >= b.frames {
-                            shared.stale_dropped.fetch_add(1, Ordering::Relaxed);
-                            continue;
+                            Err(())
                         }
-                        self.current = b;
-                        self.used = skip;
-                        self.have = true;
-                        found = true;
-                        shared.plan_heard.store(b.plan, Ordering::Relaxed);
-                        if b.plan > self.heard_plan {
-                            shared.switches.fetch_add(1, Ordering::Relaxed);
-                            shared
-                                .underruns_at_switch
-                                .store(shared.underruns.load(Ordering::Relaxed), Ordering::Relaxed);
-                            shared.switched_ns.store(now, Ordering::Relaxed);
-                            shared.switched_plan.store(b.plan, Ordering::Release);
+                    };
+                    let entry = if b.generation < accept {
+                        if !before_seam(&b, 0) {
+                            None
+                        } else if !continues {
+                            Some(0)
+                        } else {
+                            // Never one that starts past what was handed out: a newer generation
+                            // behind it may continue from there.
+                            meet().ok().flatten().filter(|u| before_seam(&b, *u))
                         }
-                        self.heard_plan = b.plan;
-                        for (meter, peak) in shared.track_peak.iter().zip(b.tracks) {
-                            if peak > 0.0 {
-                                meter.fetch_max(peak.to_bits(), Ordering::Relaxed);
+                    } else if continues && b.epoch == epoch {
+                        // A newer generation than announced is a new mix pushed just before it is
+                        // announced (generations only grow): taken, not dropped.
+                        match meet() {
+                            Ok(u) => u,
+                            Err(()) => {
+                                // Nothing older is left to bridge to it (it was dropped or never
+                                // queued): it plays from its start rather than not at all.
+                                shared.continuity_gaps.fetch_add(1, Ordering::Relaxed);
+                                Some(0)
                             }
                         }
-                        break;
+                    } else {
+                        Some(0)
+                    };
+                    let Some(used) = entry else {
+                        shared.stale_dropped.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    };
+                    self.current = b;
+                    self.used = used;
+                    self.have = true;
+                    found = true;
+                    shared.plan_heard.store(b.plan, Ordering::Relaxed);
+                    if b.plan > self.heard_plan {
+                        shared.switches.fetch_add(1, Ordering::Relaxed);
+                        shared.underruns_at_switch.store(shared.underruns.load(Ordering::Relaxed), Ordering::Relaxed);
+                        shared.switched_ns.store(now, Ordering::Relaxed);
+                        shared.switched_plan.store(b.plan, Ordering::Release);
                     }
-                    shared.stale_dropped.fetch_add(1, Ordering::Relaxed);
+                    self.heard_plan = self.heard_plan.max(b.plan);
+                    for (meter, peak) in shared.track_peak.iter().zip(b.tracks) {
+                        if peak > 0.0 {
+                            meter.fetch_max(peak.to_bits(), Ordering::Relaxed);
+                        }
+                    }
+                    break;
                 }
                 if !found && pops >= self.max_pops {
                     shared.pop_bound_hits.fetch_add(1, Ordering::Relaxed);
@@ -555,14 +606,14 @@ impl Callback {
             }
             let b = &self.current;
             if first.is_none() {
-                first = Some((b.position + self.used as f64 * b.step, b.step, b.generation));
+                first = Some((b.position + self.used as f64 * b.step, b.step, b.epoch));
             }
             let pc = self.program_channels;
             let mut take = (b.frames - self.used).min(frames - i);
-            if b.generation < accept && seam_gen == accept && b.step == 1.0 {
+            if before_seam(b, self.used) {
                 // Up to the seam: at least a frame while short of it (a position between samples,
                 // after a shuttle, may lie less than half a sample short).
-                let left = (seam_at - (b.position + self.used as f64)).ceil().max(0.0) as usize;
+                let left = (seam - (b.position + self.used as f64)).ceil().max(1.0) as usize;
                 take = take.min(left);
             }
             for k in 0..take {
@@ -574,19 +625,21 @@ impl Callback {
             i += take;
             heard_end = b.position + self.used as f64 * b.step;
             self.heard_to = heard_end;
+            self.heard_epoch = b.epoch;
         }
         for x in &mut out[i * dch..] {
             *x = 0.0;
         }
-        if let Some((pos, step, generation)) = first {
+        if let Some((pos, step, block_epoch)) = first {
             // Heard from `heard_at`, up to the last frame handed over (a grain that ended
-            // stops the clock there). Within one generation the clock continues from what is
-            // being heard; a new generation (a seek, scrub or rate change) starts at its block.
-            let from = if generation == self.clock_gen { self.clock.at(now, shared.rate) } else { pos };
-            self.clock_gen = generation;
+            // stops the clock there). Within one transport epoch the clock continues from what is
+            // being heard (a mix change keeps the timeline, and what the device holds still
+            // plays); a new epoch (a seek, play, scrub or rate change) starts at its block.
+            let from = if block_epoch == self.clock_epoch { self.clock.at(now, shared.rate) } else { pos };
+            self.clock_epoch = block_epoch;
             self.clock = ClockPoint { pos, wall: heard_at, step, from, end: heard_end };
             shared.publish(self.clock);
-            shared.clock_generation.store(generation, Ordering::Release);
+            shared.clock_epoch.store(block_epoch, Ordering::Release);
         }
         // A grain that ended has its clock run out at its end: no pause freeze next time.
         self.was_playing = playing && !ended;
@@ -792,6 +845,9 @@ pub struct Stats {
     pub pop_bound_hits: u64,
     /// Callbacks that stopped at the loop bound (always 0: a backstop).
     pub fill_bound_hits: u64,
+    /// Blocks taken that started past the audio handed out within one transport epoch, with
+    /// nothing older left to bridge to them (a gap; always 0).
+    pub continuity_gaps: u64,
     pub callbacks: u64,
     pub blocks_rendered: u64,
     /// Longest render of one block, microseconds.
@@ -885,7 +941,8 @@ impl Engine {
             seek_seen: 0,
             heard_plan: 0,
             heard_to: f64::NAN,
-            clock_gen: u64::MAX,
+            clock_epoch: u64::MAX,
+            heard_epoch: u64::MAX,
             scratch: Some(Box::new([0.0; CONVERT_SAMPLES])),
             max_pops: ring + 2,
         };
@@ -1071,6 +1128,7 @@ impl Engine {
         s.stale_dropped = self.shared.stale_dropped.load(Ordering::Relaxed);
         s.pop_bound_hits = self.shared.pop_bound_hits.load(Ordering::Relaxed);
         s.fill_bound_hits = self.shared.fill_bound_hits.load(Ordering::Relaxed);
+        s.continuity_gaps = self.shared.continuity_gaps.load(Ordering::Relaxed);
         s.callbacks = self.shared.callbacks.load(Ordering::Relaxed);
         s.output_latency_ms = self.shared.latency_ns.load(Ordering::Relaxed) as f64 / 1e6;
         s
@@ -1187,23 +1245,24 @@ fn spawn_builder(
     (ask_tx, built_rx)
 }
 
-/// Queues a built mix's first blocks (planar `data` from `pos`) as blocks of `generation`,
-/// advancing `pos` past them.
+/// Queues a built mix's first blocks (planar `data`), from block `first` on, at `pos` as blocks
+/// of `generation` in transport epoch `epoch`, advancing `pos` past them.
 #[allow(clippy::too_many_arguments)]
 fn stage(
     prepared: &mut std::collections::VecDeque<Block>,
     block: &mut Block,
     mixer: &mut Mixer,
-    data: &[Vec<f32>],
+    (data, first): (&[Vec<f32>], usize),
     plan: u64,
-    generation: u64,
+    (generation, epoch): (u64, u64),
     pos: &mut f64,
     ch: usize,
 ) {
     mixer.take_track_peaks(&mut block.tracks);
     prepared.clear();
-    for k in 0..BUILT_BLOCKS {
+    for k in first..BUILT_BLOCKS {
         block.generation = generation;
+        block.epoch = epoch;
         block.plan = plan;
         block.frames = BLOCK_FRAMES;
         block.position = *pos;
@@ -1265,11 +1324,10 @@ fn feed(
     let mut block = Block::default();
     let mut rendered = 0u64;
     let mut worst = 0u64;
-    // A new generation, whose blocks start at timeline sample `start`.
-    let bump = |g: &mut u64, shared: &Shared, start: f64| {
+    // A new generation, whose blocks start at timeline sample `start` in transport epoch `epoch`.
+    let bump = |g: &mut u64, shared: &Shared, start: f64, epoch: u64| {
         *g += 1;
-        shared.accept_start.store(start.to_bits(), Ordering::Release);
-        shared.accept.store(*g, Ordering::Release);
+        shared.announce(*g, start, epoch);
     };
     // Blocks the device takes per callback (at least one), and the room a new mix's first blocks
     // need in the ring before it is swapped in: enough for the callback that reaches its seam to
@@ -1311,7 +1369,7 @@ fn feed(
                         playing = true;
                         scrub = None;
                         rate = 1.0;
-                        bump(&mut generation, &shared, pos);
+                        bump(&mut generation, &shared, pos, transport_gen);
                         shared.playing.store(true, Ordering::Release);
                     }
                     Command::Pause => {
@@ -1322,7 +1380,7 @@ fn feed(
                         scrub = None;
                         sought = false;
                         shared.playing.store(false, Ordering::Release);
-                        bump(&mut generation, &shared, pos);
+                        bump(&mut generation, &shared, pos, transport_gen);
                     }
                     Command::Seek(s) => {
                         // A transport change starts a generation of its own (a mix being built
@@ -1330,7 +1388,7 @@ fn feed(
                         transport_gen += 1;
                         pos = s as f64;
                         sought = true;
-                        bump(&mut generation, &shared, pos);
+                        bump(&mut generation, &shared, pos, transport_gen);
                         shared.seek_pos.store(pos.to_bits(), Ordering::Release);
                         shared.seek_gen.store(generation, Ordering::Release);
                     }
@@ -1353,7 +1411,7 @@ fn feed(
                             sought = false;
                             shared.playing.store(true, Ordering::Release);
                         }
-                        bump(&mut generation, &shared, pos);
+                        bump(&mut generation, &shared, pos, transport_gen);
                     }
                     Command::Scrub(s) => {
                         // A transport change starts a generation of its own (a mix being built
@@ -1364,7 +1422,7 @@ fn feed(
                         pos = s as f64;
                         sought = true;
                         scrub = Some((s, (SCRUB_SECONDS * mixer.rate() as f64) as usize));
-                        bump(&mut generation, &shared, pos);
+                        bump(&mut generation, &shared, pos, transport_gen);
                         shared.playing.store(true, Ordering::Release);
                     }
                     Command::Plan(mut p) => {
@@ -1395,7 +1453,12 @@ fn feed(
                             let wait_blocks = need(&shared).saturating_sub(tx.slots());
                             let room_frames = (wait_blocks.div_ceil(pb) * pb * BLOCK_FRAMES) as f64;
                             let lead = (switch_lead * mixer.rate() as f64).max(room_frames);
-                            let start = (shared.handed_end() + lead).round() as i64;
+                            // On the queue's block grid: the old mix then reaches it with whole
+                            // blocks (a short one at a join would leave a small ring less than a
+                            // period), and a seam falls between two blocks.
+                            let from = shared.handed_end() + lead;
+                            let grid = BLOCK_FRAMES as f64;
+                            let start = (pos + ((from - pos) / grid).ceil() * grid).round() as i64;
                             let ask = BuildAsk {
                                 plan: p,
                                 opts,
@@ -1418,7 +1481,7 @@ fn feed(
                             mixer = Mixer::new(p, provider.clone(), opts);
                             mixer_plan = plan_gen;
                             chunk_start = i64::MIN;
-                            bump(&mut generation, &shared, pos);
+                            bump(&mut generation, &shared, pos, transport_gen);
                         }
                     }
                     Command::Stop => return,
@@ -1463,7 +1526,12 @@ fn feed(
         let held = false;
         // Room for the first blocks the device will need past the seam (see `need`).
         let room = tx.slots() >= need(&shared);
-        if !held && let Some(mut b) = ready.take() {
+        // Not while the last new mix's first blocks are still going in: `pos` is already past
+        // them, and staging another would drop them.
+        if !held
+            && prepared.is_empty()
+            && let Some(mut b) = ready.take()
+        {
             let usable = playing && rate == 1.0 && scrub.is_none() && b.transport == transport_gen && b.ok.is_ok();
             // Built later than planned (another change was building first, its sources were slow
             // to open, or this thread was held up): its first blocks would sound from a time
@@ -1471,7 +1539,30 @@ fn feed(
             // Judged from what the device was handed, not what is heard (that lags by the output
             // latency and a period).
             let late = usable && (b.start as f64) < shared.handed_end();
-            if late && b.catch_ups < 4 {
+            // A ring too small to hold two periods of the old mix and room for the new one's
+            // first blocks (a period and a block): waiting for room would drain it. A new mix
+            // that starts inside the queue joins from the queue's end instead, with its blocks
+            // from there (no room needed); if they do not reach that far it renders on first.
+            let small = ring_capacity < need(&shared) + 2 * period_blocks(&shared);
+            let built_end = (b.start + (BLOCK_FRAMES * BUILT_BLOCKS) as i64) as f64;
+            let inside = usable && !late && (b.start as f64) < pos;
+            let tail_join = inside && small && pos < built_end;
+            if inside && small && !tail_join {
+                // Back to the builder to render on until it starts past the queue.
+                let ask = BuildAsk {
+                    plan: b.mixer.plan().clone(),
+                    opts: b.mixer.options().clone(),
+                    number: b.number,
+                    start: b.start,
+                    transport: b.transport,
+                    rate,
+                    resume: Some(Box::new(b)),
+                    margin: ring_capacity,
+                };
+                if build_tx.send(ask).is_err() {
+                    return;
+                }
+            } else if late && b.catch_ups < 4 {
                 // Back to the builder to render on (with a wider margin each time), while this
                 // thread keeps the device fed with the old mix: it never does a build's work.
                 shared.late_switches.fetch_add(1, Ordering::Relaxed);
@@ -1489,7 +1580,7 @@ fn feed(
                 if build_tx.send(ask).is_err() {
                     return;
                 }
-            } else if usable && !late && !room && (b.start as f64) < pos {
+            } else if inside && !small && !room {
                 // Waiting for room for its first blocks: the device drains what is queued.
                 ready = Some(b);
                 std::thread::sleep(Duration::from_micros(500));
@@ -1514,16 +1605,31 @@ fn feed(
                     mixer = b.mixer;
                     mixer_plan = b.number;
                     chunk_start = i64::MIN;
-                    if late {
-                        shared.late_switches.fetch_add(1, Ordering::Relaxed);
+                    if late || tail_join {
+                        if late {
+                            shared.late_switches.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            shared.joins.fetch_add(1, Ordering::Relaxed);
+                        }
                         // Still late after rendering on several times (a host too loaded to keep
-                        // up): the new mix goes on from where the queued blocks end: nothing is
-                        // dropped, so there is no gap and no step back; it is heard once those
-                        // have played. Its mixer renders on to there (sequentially: nothing is
-                        // opened again).
+                        // up), or in a small ring: the new mix goes on from where the queued
+                        // blocks end: nothing is dropped, so there is no gap and no step back; it
+                        // is heard once those have played. Its mixer renders on to there if its
+                        // blocks do not reach it (sequentially: nothing is opened again).
                         prepared.clear();
                         let mut at = b.start + (BLOCK_FRAMES * BUILT_BLOCKS) as i64;
                         let target = pos.round() as i64;
+                        if at > target {
+                            // Its blocks reach past the queued end (a shallow queue): the ones
+                            // from there join after it (on the grid, so whole blocks), not a jump
+                            // to their end.
+                            let skip = (target - b.start).max(0) as usize;
+                            let first = skip.div_ceil(BLOCK_FRAMES);
+                            pos = (b.start + (first * BLOCK_FRAMES) as i64) as f64;
+                            let ids = (generation, transport_gen);
+                            stage(&mut prepared, &mut block, &mut mixer, (&b.data, first), b.number, ids, &mut pos, ch);
+                            at = pos as i64;
+                        }
                         while at < target {
                             let n = ((target - at) as usize).min(BLOCK_FRAMES);
                             if let Err(e) = mixer.render(at, &mut planar, n) {
@@ -1541,19 +1647,23 @@ fn feed(
                         // seam and enters the new one where the old left off. Pushed first,
                         // announced after: a callback in between finds them (it takes a newer
                         // generation than announced) instead of an empty ring.
-                        shared.seam_at.store((b.start as f64).to_bits(), Ordering::Release);
-                        shared.seam_gen.store(generation + 1, Ordering::Release);
                         pos = b.start as f64;
-                        stage(&mut prepared, &mut block, &mut mixer, &b.data, b.number, generation + 1, &mut pos, ch);
+                        let ids = (generation + 1, transport_gen);
+                        stage(&mut prepared, &mut block, &mut mixer, (&b.data, 0), b.number, ids, &mut pos, ch);
                         while tx.slots() > 0 {
                             let Some(first) = prepared.pop_front() else { break };
                             let _ = tx.push(first);
                         }
-                        bump(&mut generation, &shared, b.start as f64);
+                        bump(&mut generation, &shared, b.start as f64, transport_gen);
                     } else if playing {
-                        // The position moved meanwhile: the new mix goes on from what is heard.
-                        pos = shared.heard_now().round();
-                        bump(&mut generation, &shared, pos);
+                        // The transport moved meanwhile (a seek, play or shuttle the queue already
+                        // follows): the new mix goes on from what the device has not been handed
+                        // in the new position, never from the clock published before the move.
+                        pos = shared.handed_end();
+                        if rate == 1.0 {
+                            pos = pos.round();
+                        }
+                        bump(&mut generation, &shared, pos, transport_gen);
                     }
                 }
             }
@@ -1584,7 +1694,16 @@ fn feed(
             mixer = j.mixer;
             mixer_plan = j.number;
             chunk_start = i64::MIN;
-            stage(&mut prepared, &mut block, &mut mixer, &j.data, j.number, generation, &mut pos, ch);
+            stage(
+                &mut prepared,
+                &mut block,
+                &mut mixer,
+                (&j.data, 0),
+                j.number,
+                (generation, transport_gen),
+                &mut pos,
+                ch,
+            );
             continue;
         }
         // While a new mix is being built, room is kept in the ring for its first blocks (the
@@ -1604,6 +1723,7 @@ fn feed(
         // A mix switch's first block belongs to the next generation; the callback is told to
         // take it (dropping the old mix's queued blocks) only once it is ready.
         block.generation = generation;
+        block.epoch = transport_gen;
         block.plan = mixer_plan;
         block.frames = n;
         block.position = pos;
@@ -1867,7 +1987,8 @@ mod tests {
             seek_seen: 0,
             heard_plan: 0,
             heard_to: f64::NAN,
-            clock_gen: u64::MAX,
+            clock_epoch: u64::MAX,
+            heard_epoch: u64::MAX,
             scratch: Some(Box::new([0.0; CONVERT_SAMPLES])),
             max_pops: ring + 2,
         };
@@ -1907,7 +2028,7 @@ mod tests {
         // The old mix at a position between samples (after a shuttle at 0.7x), and a new mix
         // whose seam lies 0.3 samples past what was handed out: the callback finishes the fill.
         let (mut cb, mut prod, shared) = callback(8, 2);
-        shared.accept.store(1, Ordering::Release);
+        shared.announce(1, 1000.7, 0);
         shared.playing.store(true, Ordering::Release);
         let old = Block { generation: 1, frames: BLOCK_FRAMES, position: 1000.7, ..Block::default() };
         let _ = prod.push(old);
@@ -1916,9 +2037,7 @@ mod tests {
         assert_eq!(cb.heard_to, 1100.7);
         let new = Block { generation: 2, frames: BLOCK_FRAMES, position: 1101.0, ..Block::default() };
         let _ = prod.push(new);
-        shared.seam_at.store(1101f64.to_bits(), Ordering::Release);
-        shared.seam_gen.store(2, Ordering::Release);
-        shared.accept.store(2, Ordering::Release);
+        shared.announce(2, 1101.0, 0);
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut out = vec![0f32; 1024];

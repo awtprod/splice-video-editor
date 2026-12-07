@@ -623,6 +623,23 @@ fn switch_on_capture(
     before_change: impl FnOnce(&Engine),
     settle_ms: u64,
 ) -> Switched {
+    let half = vec![plan_with_mix(serde_json::json!({"route": "center", "gain": 50}))];
+    changes_on_capture(ring, period, latency_ms, provider, before_change, half, 0, settle_ms)
+}
+
+/// Mix changes to `plans`, `gap_ms` apart, while noise plays on a capture device (see
+/// [`switch_on_capture`]).
+#[allow(clippy::too_many_arguments)]
+fn changes_on_capture(
+    ring: usize,
+    period: usize,
+    latency_ms: u64,
+    provider: Arc<dyn splice_audio::source::SourceProvider>,
+    before_change: impl FnOnce(&Engine),
+    plans: Vec<Arc<Plan>>,
+    gap_ms: u64,
+    settle_ms: u64,
+) -> Switched {
     let (device, out) = Capture::new(period, latency_ms);
     let engine = Engine::start(
         plan_with_mix(serde_json::json!({"route": "center"})),
@@ -635,8 +652,14 @@ fn switch_on_capture(
     wait(500);
     before_change(&engine);
     let before = engine.stats();
+    // Anchored before the first request: everything from here is checked.
     let from = out.lock().unwrap().len();
-    engine.set_plan(plan_with_mix(serde_json::json!({"route": "center", "gain": 50})));
+    for (k, p) in plans.into_iter().enumerate() {
+        if k > 0 {
+            wait(gap_ms);
+        }
+        engine.set_plan(p);
+    }
     wait(settle_ms);
     let after = engine.stats();
     let switch = engine.last_switch();
@@ -671,33 +694,51 @@ fn offline(plan: Arc<Plan>, seconds: usize) -> Vec<f32> {
 }
 
 /// Where the capture sits against the old and new mixes: the timeline offset of its first
-/// sample, and the index the new mix starts at. Panics unless every sample is the old mix then
-/// the new one at that one offset (no skip, no repeat, no silence), up to 100 ms after the switch
-/// (gaps later, like any before the capture starts, are a loaded host's, not the switch's).
+/// sample, and the index the new mix starts at (see [`continuity_through`]).
 fn continuity(out: &[f32], old: &[f32], new: &[f32]) -> (i64, usize) {
+    let (d, edges) = continuity_through(out, &[old.to_vec(), new.to_vec()]);
+    (d, edges[0].1)
+}
+
+/// Where a capture sits against `mixes` (changed to in that order; any but the last may be
+/// passed over, as a newer change replaces one not yet heard): the timeline offset of its first
+/// sample and, for each mix entered, its index and the capture sample it starts at. Panics unless
+/// every sample from the first is one of the mixes at that one offset, never an earlier one than
+/// the sample before (no skip, no repeat, no silence, no step back at any edge), until 100 ms
+/// into the last mix.
+fn continuity_through(out: &[f32], mixes: &[Vec<f32>]) -> (i64, Vec<(usize, usize)>) {
     let first = out.iter().position(|&x| x != 0.0).expect("sound");
     let out = &out[first..];
     let same = |a: f32, b: f32| (a - b).abs() < 2e-7;
-    // The offset: the old mix's sample matching the capture's first 64.
+    let old = &mixes[0];
+    let last = mixes.len() - 1;
+    // The offset: the first mix's sample matching the capture's first 64.
     let d = (0..old.len() - 64)
         .find(|&p| (0..64).all(|k| same(out[k], old[p + k])))
         .expect("the capture starts in the old mix") as i64;
-    let mut switched = None;
-    let end = out.len().min(new.len() - d as usize) - 1;
+    let mut cur = 0;
+    let mut edges = Vec::new();
+    let end = out.len().min(old.len() - d as usize) - 1;
     for (i, &x) in out[..end].iter().enumerate() {
         let p = (i as i64 + d) as usize;
-        if switched.is_some_and(|s| i > s + RATE as usize / 10) {
-            break;
+        if same(x, mixes[cur][p]) {
+            if cur == last && edges.last().is_some_and(|&(_, at)| i > at + RATE as usize / 10) {
+                break;
+            }
+            continue;
         }
-        match switched {
-            None if same(x, old[p]) => {}
-            None if same(x, new[p]) => switched = Some(i),
-            None => panic!("sample {i} (timeline {p}) is neither mix there: a skip, a repeat or a gap"),
-            Some(_) if same(x, new[p]) => {}
-            Some(s) => panic!("sample {i} (timeline {p}, {} after the switch at {s}) is not the new mix there", i - s),
+        match (cur + 1..mixes.len()).find(|&k| same(x, mixes[k][p])) {
+            Some(k) => {
+                cur = k;
+                edges.push((k, i));
+            }
+            None => panic!(
+                "sample {i} (timeline {p}) is not mix {cur} there nor a later one: a skip, a repeat, a gap or a step back (edges so far {edges:?})"
+            ),
         }
     }
-    (d, switched.expect("the new mix was heard"))
+    assert_eq!(cur, last, "the last mix was heard (edges {edges:?})");
+    (d, edges)
 }
 
 #[test]
@@ -777,29 +818,170 @@ fn slow_noise(delay: &Arc<AtomicU64>) -> Arc<dyn splice_audio::source::SourcePro
 }
 
 #[test]
-fn a_small_ring_keeps_playing_through_a_mix_change() {
-    // Rings of 2 to 8 blocks (`EngineOptions` takes any size): the new mix is heard and the
-    // device keeps sounding, also when its source takes 30 ms to open.
+fn a_small_ring_changes_the_mix_without_a_gap() {
+    // Rings down to one device period (`EngineOptions` takes any size; below a period a device
+    // starves anyway), also when the new mix's source takes 30 ms to open: every sample from
+    // before the change is the old mix or the new one in place (a short block at a join once left
+    // 96 silent frames at ring 2 / period 512 and ring 4 / period 1024).
+    let old = offline(plan_with_mix(serde_json::json!({"route": "center"})), 6);
+    let new = offline(plan_with_mix(serde_json::json!({"route": "center", "gain": 50})), 6);
     let mut failures = Vec::new();
-    for ring in [2, 3, 4, 6, 8] {
-        for period in [256, 512] {
-            if period / 256 > ring {
-                continue;
-            }
+    for (ring, period) in [(2, 256), (2, 512), (3, 512), (4, 512), (4, 1024), (6, 256), (6, 1024), (8, 512), (8, 2048)]
+    {
+        for delay_ms in [0, 30] {
             let delay = Arc::new(AtomicU64::new(0));
             let d = delay.clone();
-            let run =
-                switch_on_capture(ring, period, 10, slow_noise(&delay), move |_| d.store(30, Ordering::Relaxed), 1500);
-            // The last 300 ms handed out: noise is never exactly 0, silence is.
-            let tail = &run.out[run.out.len().saturating_sub(RATE as usize * 3 / 10)..];
-            let sounding = tail.iter().filter(|x| **x != 0.0).count() as f64 / tail.len().max(1) as f64;
-            println!("ring {ring}, period {period}: {:?}; sounding at the end {:.0}%", run.switch, sounding * 100.0);
-            if run.switch.is_none() || sounding < 0.5 {
-                failures.push((ring, period));
+            let run = switch_on_capture(
+                ring,
+                period,
+                10,
+                slow_noise(&delay),
+                move |_| d.store(delay_ms, Ordering::Relaxed),
+                600,
+            );
+            let joined = std::panic::catch_unwind(|| continuity(&run.out, &old, &new));
+            println!(
+                "ring {ring}, period {period}, open {delay_ms} ms: {:?}; {}",
+                run.switch,
+                if joined.is_ok() { "continuous" } else { "NOT continuous" }
+            );
+            if joined.is_err() || run.switch.is_none() {
+                failures.push((ring, period, delay_ms));
             }
         }
     }
-    assert!(failures.is_empty(), "silent or never switched at (ring, period): {failures:?}");
+    assert!(failures.is_empty(), "a gap, a skip or no switch at (ring, period, open ms): {failures:?}");
+}
+
+#[test]
+fn a_burst_of_mix_changes_is_continuous_at_every_edge() {
+    // Gains 90, 80, 70 ... asked for 12 ms apart (a fader released and grabbed again): seams
+    // overlap, so the callback must play each intermediate mix on until the next one's seam
+    // (three changes at ring 6 / period 128 once skipped 1,024 frames with no underrun).
+    let gains = [100, 90, 80, 70, 60, 50];
+    let mixes: Vec<Vec<f32>> =
+        gains.iter().map(|g| offline(plan_with_mix(serde_json::json!({"route": "center", "gain": g})), 6)).collect();
+    let mut failures = Vec::new();
+    for (ring, period, changes, latency) in [
+        (6, 128, 3, 10),
+        (8, 128, 2, 10),
+        (12, 256, 4, 10),
+        (16, 512, 5, 40),
+        (32, 128, 5, 0),
+        (32, 512, 5, 80),
+        (32, 2048, 3, 20),
+    ] {
+        let plans = gains[1..=changes]
+            .iter()
+            .map(|g| plan_with_mix(serde_json::json!({"route": "center", "gain": g})))
+            .collect();
+        let run = changes_on_capture(ring, period, latency, Arc::new(noise()), |_| {}, plans, 12, 500);
+        let joined = std::panic::catch_unwind(|| continuity_through(&run.out, &mixes[..=changes]));
+        let gaps = run.after.continuity_gaps - run.before.continuity_gaps;
+        println!(
+            "ring {ring}, period {period}, {changes} changes, latency {latency} ms: {:?}; continuity gaps {gaps}; {}",
+            run.switch,
+            match &joined {
+                Ok((_, edges)) => format!("continuous, edges {edges:?}"),
+                Err(_) => "NOT continuous".into(),
+            }
+        );
+        if joined.is_err() || gaps > 0 {
+            failures.push((ring, period, changes, latency));
+        }
+    }
+    assert!(failures.is_empty(), "a skip, a repeat or a gap at (ring, period, changes, latency): {failures:?}");
+}
+
+#[test]
+fn a_seek_while_a_new_mix_is_building_plays_from_the_seek() {
+    // The new mix's sources are held while it builds; a seek comes meanwhile (the app's pause,
+    // seek, play after a device stall does the same). When the build lands, the transport has
+    // moved: the new mix goes on from the seek, not from the clock published before it (it once
+    // resumed near sample 19,950 instead of 2,400).
+    let old = offline(plan_with_mix(serde_json::json!({"route": "center"})), 6);
+    let new = offline(plan_with_mix(serde_json::json!({"route": "center", "gain": 50})), 6);
+    for to in [2400usize, 192_000] {
+        let hold_new = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let held = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let (device, out) = Capture::new(2048, 20);
+        let provider = Held { inner: noise(), hold_new: hold_new.clone(), held: held.clone() };
+        let engine = Engine::start(
+            plan_with_mix(serde_json::json!({"route": "center"})),
+            Arc::new(provider),
+            Box::new(device),
+            EngineOptions { layout: Layout::Stereo, ring_blocks: 32 },
+        )
+        .unwrap();
+        engine.play();
+        wait(400);
+        hold_new.store(true, Ordering::Release);
+        *held.0.lock().unwrap() = true;
+        engine.set_plan(plan_with_mix(serde_json::json!({"route": "center", "gain": 50})));
+        wait(60);
+        // Just after a callback, so the seek lands before the device asks again.
+        let n = out.lock().unwrap().len();
+        let t = Instant::now();
+        while out.lock().unwrap().len() == n && t.elapsed() < Duration::from_millis(80) {
+            wait(1);
+        }
+        let mark = out.lock().unwrap().len();
+        engine.seek(to as i64);
+        wait(5);
+        *held.0.lock().unwrap() = false;
+        held.1.notify_all();
+        wait(220);
+        drop(engine);
+        let out = out.lock().unwrap()[mark..].to_vec();
+        // Where the first sound after the seek is in the timeline (either mix).
+        let first = out.iter().position(|&x| x != 0.0).expect("sound after the seek");
+        let w = &out[first..first + 32];
+        let at = |mix: &[f32]| mix.windows(32).position(|q| q == w);
+        let found = at(&old).map(|p| ("old", p)).or_else(|| at(&new).map(|p| ("new", p)));
+        println!("seek to {to}: the first sound after it (capture sample {first}) is {found:?}");
+        let (_, p) = found.expect("the sound after the seek is one of the mixes");
+        assert_eq!(p - first, to, "the sound after the seek starts at the seek");
+    }
+}
+
+#[test]
+fn a_mix_change_does_not_move_the_clock_ahead() {
+    // The clock (which the picture follows) reads what is being heard; a mix change keeps the
+    // timeline, and what the device holds still plays, so it moves with the wall clock through
+    // the change (it once jumped ahead by the output latency: 79 ms at 80 ms).
+    for latency in [20, 80] {
+        let (device, _out) = Capture::new(512, latency);
+        let engine = Engine::start(
+            plan_with_mix(serde_json::json!({"route": "center"})),
+            Arc::new(noise()),
+            Box::new(device),
+            EngineOptions { layout: Layout::Stereo, ring_blocks: 32 },
+        )
+        .unwrap();
+        engine.play();
+        wait(500);
+        let mut worst = 0f64;
+        let sample = |worst: &mut f64, ms: u64| {
+            let t = Instant::now();
+            let (mut c0, mut t0) = (engine.clock_seconds(), Instant::now());
+            while t.elapsed() < Duration::from_millis(ms) {
+                std::thread::sleep(Duration::from_micros(500));
+                let (c, now) = (engine.clock_seconds(), Instant::now());
+                *worst = worst.max((c - c0) - now.duration_since(t0).as_secs_f64());
+                (c0, t0) = (c, now);
+            }
+        };
+        let mut steady = 0f64;
+        sample(&mut steady, 150);
+        engine.set_plan(plan_with_mix(serde_json::json!({"route": "center", "gain": 50})));
+        sample(&mut worst, 300);
+        let heard = engine.plan_generations();
+        println!(
+            "latency {latency} ms: clock ahead of the wall clock at most {worst:.4} s (steady {steady:.4} s); plans {heard:?}"
+        );
+        assert_eq!(heard.0, heard.1, "the change was heard");
+        assert!(worst < 0.008, "latency {latency} ms: the clock jumped {worst:.4} s ahead at the mix change");
+    }
 }
 
 #[test]
