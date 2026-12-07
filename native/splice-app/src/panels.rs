@@ -59,6 +59,8 @@ pub struct InspectorState {
     pub y: f64,
     pub rotation: f64,
     pub speed: f64,
+    /// A title's fields being edited.
+    pub title: crate::title_ui::TitleBuffer,
 }
 
 fn duration_text(t: Time, rate: splice_model::FrameRate) -> String {
@@ -136,6 +138,9 @@ impl SpliceApp {
             chip.dnd_set_drag_payload(crate::timeline::AdjustmentDrag);
             if chip.clicked() {
                 self.pending.push(Command::Action(Action::NewAdjustmentClip));
+            }
+            if ui.button("Title").on_hover_text("A new title at the playhead (Ctrl+T)").clicked() {
+                self.pending.push(Command::Action(Action::NewTitle));
             }
             ui.separator();
             let list = !self.prefs.bin_thumbnails;
@@ -716,6 +721,8 @@ impl SpliceApp {
         if let Some(rect) = self.program_rect {
             self.draw_split(ui, rect);
             self.effects_overlay(ui, rect);
+            self.safe_area_overlay(ui, rect);
+            self.captions_overlay(ui, rect);
         }
         if r.clicked() {
             self.focus = Focus::Program;
@@ -805,6 +812,7 @@ impl SpliceApp {
                 y: t.as_ref().and_then(|t| t.y).unwrap_or(0.0),
                 rotation: t.as_ref().and_then(|t| t.rotation).unwrap_or(0.0),
                 speed: clip.speed() * 100.0,
+                title: Default::default(),
             };
         }
         let tc = p.timecode();
@@ -822,18 +830,23 @@ impl SpliceApp {
         let local = self.clip_local(&clip);
         let mut keyed: Vec<(&'static str, f64)> = Vec::new();
         let mut key_rows: Vec<(&'static crate::grade::Prop, egui::Rect)> = Vec::new();
+        // A title's text is its name: edited under Title (several lines); its picture is placed by
+        // its anchor, not a transform, and it has no speed.
+        let title = clip.kind == ClipKind::Title;
         egui::Grid::new("inspector").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
-            let l = ui.label("Name");
-            let r = ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.inspector.name)
-                        .hint_text(media.as_ref().map_or("", |m| m.name.as_str())),
-                )
-                .labelled_by(l.id);
-            if r.lost_focus() && self.inspector.name != clip.title.clone().unwrap_or_default() {
-                look.name = Some(self.inspector.name.clone());
+            if !title {
+                let l = ui.label("Name");
+                let r = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.inspector.name)
+                            .hint_text(media.as_ref().map_or("", |m| m.name.as_str())),
+                    )
+                    .labelled_by(l.id);
+                if r.lost_focus() && self.inspector.name != clip.title.clone().unwrap_or_default() {
+                    look.name = Some(self.inspector.name.clone());
+                }
+                ui.end_row();
             }
-            ui.end_row();
             ui.label("Source");
             ui.label(media.as_ref().map_or("—".to_string(), |m| m.name.clone()));
             ui.end_row();
@@ -860,7 +873,9 @@ impl SpliceApp {
             }
             ui.end_row();
             let l = ui.label("Speed");
-            if clip.ramp().is_some() {
+            if title {
+                ui.label(RichText::new("—").color(theme::MUTED));
+            } else if clip.ramp().is_some() {
                 // `inspector.js`: a ramp sets the speed.
                 ui.add(
                     egui::Label::new(
@@ -882,7 +897,7 @@ impl SpliceApp {
             // edit sets a keyframe there.
             let group =
                 if clip.kind == ClipKind::Audio { crate::grade::Group::Sound } else { crate::grade::Group::Picture };
-            for prop in crate::grade::PROPS.iter().filter(|p| p.group == group) {
+            for prop in crate::grade::PROPS.iter().filter(|p| p.group == group && (!title || p.name == "opacity")) {
                 let animated = crate::grade::animated(&clip, prop);
                 let l = ui.label(prop.label);
                 let mut v = if animated {
@@ -939,7 +954,9 @@ impl SpliceApp {
             self.pending.push(Command::Key { clip: id.clone(), prop: name, edit: crate::commands::KeyEdit::Value(v) });
             self.inspector.clip = None;
         }
-        if ui.button("Reset position").clicked() {
+        if title {
+            self.title_ui(ui, &clip);
+        } else if ui.button("Reset position").clicked() {
             look = ClipLook {
                 scale: Some(100.0),
                 x: Some(0.0),

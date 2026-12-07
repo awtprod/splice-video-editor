@@ -54,6 +54,18 @@ pub fn label_color(name: &str) -> Option<Color32> {
     })
 }
 
+/// The captions' typeface (`#monitor-caption`).
+const CAPTION_FAMILY: &str = "DM Sans";
+
+/// The captions' font at `size` points: DM Sans once the theme is applied (else the interface's).
+pub fn caption_font(ctx: &egui::Context, size: f32) -> FontId {
+    if ctx.data(|d| d.get_temp::<bool>(egui::Id::unique(CAPTION_FAMILY))).unwrap_or(false) {
+        FontId::new(size, egui::FontFamily::Name(CAPTION_FAMILY.into()))
+    } else {
+        FontId::proportional(size)
+    }
+}
+
 /// Applies the theme to a context.
 pub fn apply(ctx: &egui::Context) {
     let mut v = Visuals::dark();
@@ -82,6 +94,18 @@ pub fn apply(ctx: &egui::Context) {
     v.widgets.active.weak_bg_fill = ACCENT_DARK;
     v.widgets.active.fg_stroke = Stroke::new(1.0, ACCENT);
     ctx.set_visuals(v);
+    // DM Sans (the bundled title face) for the monitor's captions, the interface's fonts behind
+    // it for anything it lacks.
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        CAPTION_FAMILY.into(),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!("../../../assets/fonts/dm-sans.ttf"))),
+    );
+    let mut family = vec![CAPTION_FAMILY.to_string()];
+    family.extend(fonts.families.get(&egui::FontFamily::Proportional).cloned().unwrap_or_default());
+    fonts.families.insert(egui::FontFamily::Name(CAPTION_FAMILY.into()), family);
+    ctx.set_fonts(fonts);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(CAPTION_FAMILY), true));
     ctx.global_style_mut(|s| {
         s.spacing.item_spacing = egui::vec2(6.0, 4.0);
         s.spacing.button_padding = egui::vec2(6.0, 2.0);

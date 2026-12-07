@@ -26,6 +26,7 @@ use splice_audio::loudness::{Normalization, Run};
 use splice_audio::render::{MixSource, PcmSource};
 use splice_engine::encode::{AudioSource, Container, OutputColor, VideoCodec};
 use splice_engine::{Engine, EngineOptions, ExportOptions, ExportReport};
+use splice_model::edit::captions::CaptionFile;
 use splice_model::{FrameRate, Time, ValidProject};
 
 /// The presets offered, with a plain name: (codec name, label).
@@ -158,6 +159,8 @@ pub struct ExportSettings {
     pub replace: Option<PathBuf>,
     /// The existing file the dialog last asked about: its Replace button confirms that one.
     pub asked: Option<PathBuf>,
+    /// Caption files written beside the export (`captionFiles`): SubRip and/or WebVTT.
+    pub caption_files: Vec<CaptionFile>,
 }
 
 impl ExportSettings {
@@ -178,6 +181,7 @@ impl ExportSettings {
             ceiling: Some(-1.0),
             replace: None,
             asked: None,
+            caption_files: Vec::new(),
         }
     }
 
@@ -340,6 +344,39 @@ fn export_project(project: &ValidProject, s: &ExportSettings) -> Result<ValidPro
         p.frame_rate = r;
     }
     ValidProject::check(p).map_err(|e| format!("The sequence cannot be exported at that size or rate: {}", e.message))
+}
+
+/// Writes the export's caption files beside `path` (`render_movie.py`): each kind asked for, as
+/// `<name>.srt` / `<name>.vtt`, the cues cut to the range and timed from its first frame. The
+/// file itself carries no subtitle track, so when there are captions and none was asked for,
+/// SubRip is written anyway, with a notice (the reference's rule for a container without one).
+/// Returns the notices.
+pub fn write_caption_files(
+    path: &Path,
+    cues: &[(f64, f64, String)],
+    asked: &[CaptionFile],
+) -> Result<Vec<String>, String> {
+    let mut wanted: Vec<CaptionFile> = asked.to_vec();
+    wanted.dedup();
+    let mut notes = Vec::new();
+    if wanted.is_empty() && !cues.is_empty() {
+        wanted.push(CaptionFile::Srt);
+        notes.push(
+            "This file carries no subtitle track: the captions were written to a sidecar SRT file beside it.".into(),
+        );
+    }
+    if cues.is_empty() {
+        return Ok(notes);
+    }
+    for kind in wanted {
+        let mut name = path.with_extension("").into_os_string();
+        name.push(".");
+        name.push(kind.extension());
+        let target = PathBuf::from(name);
+        let text = splice_model::edit::captions::sidecar_text(cues, kind);
+        std::fs::write(&target, text).map_err(|e| format!("Could not write {}: {e}", target.display()))?;
+    }
+    Ok(notes)
 }
 
 /// The range to export.
@@ -527,6 +564,8 @@ pub fn start(
         return Err("Choose where to write the file.".into());
     }
     let range = span_range(project, settings.span, selection)?;
+    let (from, to) = range.unwrap_or((Time::ZERO, project.timeline_end()));
+    let cues = splice_model::edit::captions::cues_in(project, from, to);
     let seq = export_project(project, &settings)?;
     let (first, stop) = splice_engine::export::export_range(&seq, range).map_err(|e| e.to_string())?;
     let cancel = Arc::new(AtomicBool::new(false));
@@ -591,7 +630,8 @@ pub fn start(
                 );
                 let report = splice_engine::export(&mut engine, &gpu, &seq, &settings.path, options)
                     .map_err(|e| e.to_string())?;
-                let warnings = report.notices.iter().map(ToString::to_string).collect();
+                let mut warnings: Vec<String> = report.notices.iter().map(ToString::to_string).collect();
+                warnings.extend(write_caption_files(&settings.path, &cues, &settings.caption_files)?);
                 Ok(ExportOutcome {
                     path: settings.path.clone(),
                     report,

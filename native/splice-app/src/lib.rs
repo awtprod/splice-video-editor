@@ -11,6 +11,7 @@
 pub mod about;
 pub mod app;
 pub mod background;
+pub mod captions;
 pub mod colour;
 pub mod commands;
 pub mod dialogs;
@@ -45,6 +46,7 @@ pub mod strips;
 pub mod theme;
 pub mod timeline;
 pub mod timeline_io;
+pub mod title_ui;
 pub mod trim;
 pub mod writer;
 

@@ -52,6 +52,10 @@ pub enum Purpose {
     ExportMarkers,
     /// A timeline file to import (FCPXML, FCP 7 XML, EDL, OTIO).
     ImportTimeline,
+    /// A SubRip file of captions to add.
+    ImportCaptions,
+    /// Where to write the captions.
+    ExportCaptions,
 }
 
 impl Purpose {
@@ -69,11 +73,13 @@ impl Purpose {
             Purpose::LutFolder => "Choose a folder of LUTs",
             Purpose::ExportMarkers => "Export markers",
             Purpose::ImportTimeline => "Import a timeline",
+            Purpose::ImportCaptions => "Import SubRip captions",
+            Purpose::ExportCaptions => "Export captions",
         }
     }
     /// A file is written under a typed name (asks before replacing one).
     pub fn saves(&self) -> bool {
-        matches!(self, Purpose::SaveAs | Purpose::ExportMarkers)
+        matches!(self, Purpose::SaveAs | Purpose::ExportMarkers | Purpose::ExportCaptions)
     }
     fn folders_only(&self) -> bool {
         matches!(self, Purpose::ImportFolder | Purpose::RelinkFolder | Purpose::LutFolder)
@@ -88,6 +94,10 @@ impl Purpose {
             Purpose::Lut(_) => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cube")),
             Purpose::ExportMarkers => {
                 path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("txt"))
+            }
+            Purpose::ImportCaptions => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("srt")),
+            Purpose::ExportCaptions => {
+                path.extension().is_some_and(|e| e.eq_ignore_ascii_case("srt") || e.eq_ignore_ascii_case("vtt"))
             }
             Purpose::ImportTimeline => path
                 .extension()
@@ -257,6 +267,9 @@ impl SpliceApp {
         if b.purpose == Purpose::ExportMarkers {
             b.name = format!("{} markers.csv", self.doc.project().name);
         }
+        if b.purpose == Purpose::ExportCaptions {
+            b.name = format!("{}.srt", self.doc.project().name);
+        }
         self.dialog = Some(Dialog::File(Box::new(b)));
     }
 
@@ -401,6 +414,48 @@ impl SpliceApp {
                     self.dialog = Some(Dialog::Unsaved(Then::ImportTimeline(p)));
                 } else {
                     self.pending.push(Command::ImportTimeline(p));
+                }
+            }
+            Purpose::ImportCaptions => {
+                let Some(p) = chosen.into_iter().find(|p| p.is_file()) else {
+                    b.error = Some("Choose a SubRip (.srt) file.".into());
+                    return false;
+                };
+                if let Err(e) = self.run(Command::ImportCaptions(p)) {
+                    b.error = Some(e);
+                    return false;
+                }
+            }
+            Purpose::ExportCaptions => {
+                let name = b.name.trim();
+                if name.is_empty() {
+                    b.error = Some("Type a file name.".into());
+                    return false;
+                }
+                let mut target = b.dir.join(name);
+                if target.extension().is_none() {
+                    target.set_extension("srt");
+                }
+                let target = match self.guard().check(&target, None) {
+                    Ok(crate::guard::Dest::New(t)) => t,
+                    Ok(crate::guard::Dest::Replaces(t)) => {
+                        if !(replace && b.confirm_replace.as_ref() == Some(&t)) {
+                            b.confirm_replace = Some(t);
+                            b.error = None;
+                            return false;
+                        }
+                        t
+                    }
+                    Err(e) => {
+                        b.error = Some(e);
+                        b.confirm_replace = None;
+                        return false;
+                    }
+                };
+                let consent = b.confirm_replace.take().filter(|_| replace);
+                if let Err(e) = self.run(Command::ExportCaptions(target, consent)) {
+                    b.error = Some(e);
+                    return false;
                 }
             }
             Purpose::ExportMarkers => {
@@ -609,7 +664,8 @@ impl SpliceApp {
                             Purpose::OpenPremiere | Purpose::OpenResolve => "Read",
                             Purpose::Lut(_) => "Apply",
                             Purpose::LutFolder => "Browse this folder",
-                            Purpose::ExportMarkers => "Export",
+                            Purpose::ExportMarkers | Purpose::ExportCaptions => "Export",
+                            Purpose::ImportCaptions => "Import",
                             Purpose::ImportTimeline => "Import",
                         };
                         if ui.button(ok).clicked() {

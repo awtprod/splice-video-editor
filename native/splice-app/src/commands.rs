@@ -102,6 +102,21 @@ pub enum Command {
         lane: Option<TrackRef>,
         at: Time,
     },
+    /// A new title at `at` (the playhead), above every video track; it is selected.
+    NewTitle {
+        at: Time,
+    },
+    /// A title's text and style changed.
+    SetTitle(ClipId, Box<splice_model::edit::titles::TitlePatch>),
+    /// A new caption at the playhead.
+    AddCaption,
+    /// A caption changed, or (`None`) removed.
+    EditCaption(String, Option<Box<splice_model::edit::captions::CaptionPatch>>),
+    /// Add the cues of a SubRip file.
+    ImportCaptions(PathBuf),
+    /// Write the captions to a file (SubRip, or WebVTT for `.vtt`); `replace` names the existing
+    /// file the user agreed to replace.
+    ExportCaptions(PathBuf, Option<PathBuf>),
     Seek(Time),
     Select(Vec<ClipId>, SelectMode),
     MoveClips(Vec<Move>),
@@ -239,6 +254,20 @@ impl SpliceApp {
                 self.notify_error(e);
             }
         }
+    }
+
+    /// A new title (`engine.js` `addTitle`), selected once made.
+    pub fn new_title(&mut self, at: Time) -> Result<(), String> {
+        let mut made: Option<splice_model::ClipId> = None;
+        self.edit(|p, ctx, ids| {
+            let clip: splice_model::ClipId = ids.fresh();
+            made = Some(clip.clone());
+            splice_model::edit::titles::add_title(p, clip, at, ctx)
+        })?;
+        if let Some(id) = made.filter(|id| self.doc.project().clip(id).is_some()) {
+            self.run(Command::Select(vec![id], SelectMode::Replace))?;
+        }
+        Ok(())
     }
 
     /// Runs an edit through the session: one undo step when it changes the project.
@@ -393,6 +422,26 @@ impl SpliceApp {
             Command::SourceMark(edge, at) => self.set_source_mark(edge, at)?,
             Command::PlaceAt { lane, at, insert } => self.place_at(lane, at, insert)?,
             Command::NewAdjustment { lane, at } => self.new_adjustment(lane, at)?,
+            Command::NewTitle { at } => self.new_title(at)?,
+            Command::SetTitle(id, patch) => {
+                self.edit(|p, c, _| splice_model::edit::titles::set_title(p, id.as_str(), &patch, c))?;
+            }
+            Command::AddCaption => {
+                let at = self.doc.editor.time;
+                self.edit(|p, c, ids| splice_model::edit::captions::add_caption(p, ids.fresh(), at, c))?;
+            }
+            Command::EditCaption(id, patch) => {
+                self.edit(|p, c, _| match patch {
+                    Some(patch) => splice_model::edit::captions::update_caption(p, &id, &patch, c),
+                    None => splice_model::edit::captions::remove_caption(p, &id, c),
+                })?;
+            }
+            Command::ImportCaptions(path) => {
+                self.import_captions(&path)?;
+            }
+            Command::ExportCaptions(path, replace) => {
+                self.export_captions(&path, replace.as_deref())?;
+            }
             Command::SetTargets { picture, sound } => {
                 self.source.picture_target = picture;
                 self.source.sound_target = sound;
@@ -872,6 +921,10 @@ impl SpliceApp {
                 if let Some(t) = t {
                     self.seek(t);
                 }
+            }
+            Action::NewTitle => {
+                let at = self.doc.editor.time;
+                self.new_title(at)?;
             }
             Action::NewAdjustmentClip => {
                 let at = self.doc.editor.time;

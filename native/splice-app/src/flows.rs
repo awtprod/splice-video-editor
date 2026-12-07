@@ -413,6 +413,22 @@ impl SpliceApp {
                             s.ceiling = cap.then_some(c);
                         });
                         ui.end_row();
+                        ui.label("Caption files");
+                        ui.horizontal(|ui| {
+                            use splice_model::edit::captions::CaptionFile;
+                            for (kind, label) in
+                                [(CaptionFile::Srt, "SubRip (.srt)"), (CaptionFile::Vtt, "WebVTT (.vtt)")]
+                            {
+                                let mut on = s.caption_files.contains(&kind);
+                                if ui.checkbox(&mut on, label).changed() {
+                                    s.caption_files.retain(|k| *k != kind);
+                                    if on {
+                                        s.caption_files.push(kind);
+                                    }
+                                }
+                            }
+                        });
+                        ui.end_row();
                     });
                     if let Some(e) = &error {
                         ui.colored_label(theme::WARN, e);

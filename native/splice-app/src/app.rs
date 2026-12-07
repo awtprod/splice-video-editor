@@ -34,6 +34,8 @@ pub enum Tab {
     Colour,
     Scopes,
     Markers,
+    /// Timed text on the caption track.
+    Captions,
     Mixer,
     Multicam,
     /// The effect controls (crop, masks, key, blend, stabilisation).
@@ -42,7 +44,7 @@ pub enum Tab {
 
 impl Tab {
     /// Every panel.
-    pub const ALL: [Tab; 11] = [
+    pub const ALL: [Tab; 12] = [
         Tab::Bins,
         Tab::Source,
         Tab::Program,
@@ -51,6 +53,7 @@ impl Tab {
         Tab::Colour,
         Tab::Scopes,
         Tab::Markers,
+        Tab::Captions,
         Tab::Mixer,
         Tab::Multicam,
         Tab::Effects,
@@ -66,6 +69,7 @@ impl Tab {
             Tab::Colour => "Colour",
             Tab::Scopes => "Scopes",
             Tab::Markers => "Markers",
+            Tab::Captions => "Captions",
             Tab::Mixer => "Mixer",
             Tab::Multicam => "Multicam",
             Tab::Effects => "Effect controls",
@@ -82,7 +86,11 @@ pub fn default_layout() -> DockState<Tab> {
     let [top, bottom] = s.split_below(NodeIndex::root(), 0.52, vec![Tab::Timeline]);
     let [source, right] = s.split_right(top, 0.40, vec![Tab::Program]);
     let _ = source;
-    s.split_right(right, 0.68, vec![Tab::Inspector, Tab::Effects, Tab::Colour, Tab::Markers, Tab::Mixer]);
+    s.split_right(
+        right,
+        0.68,
+        vec![Tab::Inspector, Tab::Effects, Tab::Colour, Tab::Markers, Tab::Captions, Tab::Mixer],
+    );
     s.split_left(bottom, 0.26, vec![Tab::Bins]);
     d
 }
@@ -306,6 +314,9 @@ pub struct SpliceApp {
     /// Trim mode, when on.
     pub trim: Option<crate::trim::TrimMode>,
     pub markers: crate::markers::MarkersView,
+    pub captions: crate::captions::CaptionsView,
+    /// The title and action safe areas show on the program monitor.
+    pub safe_areas: bool,
     /// Where the source picture was drawn last frame.
     pub source_rect: Option<egui::Rect>,
     /// Saves, autosaves and folder listings running off the interface thread.
@@ -441,6 +452,8 @@ impl SpliceApp {
             scopes: Default::default(),
             trim: None,
             markers: Default::default(),
+            captions: Default::default(),
+            safe_areas: false,
             source_rect: None,
             background: Default::default(),
             generation: 0,
@@ -1427,6 +1440,7 @@ impl SpliceApp {
                 self.menu_item(ui, "Extract", Action::Extract);
                 self.menu_item(ui, "Add default transition", Action::DefaultTransition);
                 ui.separator();
+                self.menu_item(ui, "New title", Action::NewTitle);
                 self.menu_item(ui, "New adjustment clip", Action::NewAdjustmentClip);
             });
             ui.menu_button("Sequence", |ui| {
@@ -1612,7 +1626,7 @@ impl TabViewer for Tabs<'_> {
 
     fn scroll_bars(&self, tab: &Tab) -> [bool; 2] {
         match tab {
-            Tab::Inspector | Tab::Markers => [false, true],
+            Tab::Inspector | Tab::Markers | Tab::Captions => [false, true],
             // The effect controls scroll themselves.
             Tab::Effects => [false, false],
             Tab::Mixer => [true, false],
@@ -1632,6 +1646,7 @@ impl TabViewer for Tabs<'_> {
             Tab::Colour => self.app.colour_ui(ui),
             Tab::Scopes => self.app.scopes_ui(ui),
             Tab::Markers => self.app.markers_ui(ui),
+            Tab::Captions => self.app.captions_ui(ui),
             Tab::Mixer => self.app.mixer_ui(ui),
             Tab::Multicam => self.app.multicam_ui(ui),
             Tab::Effects => self.app.effects_ui(ui),
