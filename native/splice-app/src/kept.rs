@@ -223,8 +223,16 @@ impl crate::app::SpliceApp {
         }
         let mut refs = references_of(&files);
         refs.unreadable.extend(unlisted);
-        let doc = splice_model::migrate::export_reference(self.doc.project());
-        references_in(&doc, &mut refs.shas);
+        // Every level of the project, the sequences around an open nest included.
+        let levels: Vec<splice_model::ValidProject> = match self.doc.root_project() {
+            Ok(root) => vec![root],
+            Err(_) => {
+                self.doc.nests.iter().map(|f| f.parent.project().clone()).chain([self.doc.project().clone()]).collect()
+            }
+        };
+        for p in &levels {
+            references_in(&splice_model::migrate::export_reference(p), &mut refs.shas);
+        }
         refs
     }
 

@@ -10,13 +10,16 @@
 //! `validateProject`, the lock check, the link check, the overlap check and the transition
 //! handle check, in that order. [`session::Editor`] keeps the history for undo and redo.
 
+pub mod captions;
 pub mod checks;
 pub mod curves;
 pub mod multicam;
+pub mod nest;
 pub mod ops;
 pub mod project_ops;
 pub mod ramp;
 pub mod session;
+pub mod titles;
 
 use std::sync::Arc;
 
@@ -82,6 +85,9 @@ impl Ids {
             }
         }
         for id in project.markers.iter().flatten().filter_map(|marker| marker.id.as_ref()) {
+            self.reserve(id);
+        }
+        for id in project.captions.iter().flatten().filter_map(|caption| caption.id.as_ref()) {
             self.reserve(id);
         }
     }

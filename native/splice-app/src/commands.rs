@@ -102,6 +102,27 @@ pub enum Command {
         lane: Option<TrackRef>,
         at: Time,
     },
+    /// A new title at `at` (the playhead), above every video track; it is selected.
+    NewTitle {
+        at: Time,
+    },
+    /// A title's text and style changed.
+    SetTitle(ClipId, Box<splice_model::edit::titles::TitlePatch>),
+    /// Nest the selected clips as a sequence of this name (blank: the next free name).
+    Nest(String),
+    /// Step into the nested sequence held by this media item.
+    EnterNest(MediaId),
+    /// Step out of open nests until this many are open.
+    ExitNest(usize),
+    /// A new caption at the playhead.
+    AddCaption,
+    /// A caption changed, or (`None`) removed.
+    EditCaption(String, Option<Box<splice_model::edit::captions::CaptionPatch>>),
+    /// Add the cues of a SubRip file.
+    ImportCaptions(PathBuf),
+    /// Write the captions to a file (SubRip, or WebVTT for `.vtt`); `replace` names the existing
+    /// file the user agreed to replace.
+    ExportCaptions(PathBuf, Option<PathBuf>),
     Seek(Time),
     Select(Vec<ClipId>, SelectMode),
     MoveClips(Vec<Move>),
@@ -241,7 +262,14 @@ fn remember_command_paths(c: &Command) {
         | Command::Relink(_, p)
         | Command::OpenForeign(p, _)
         | Command::LoadLut(_, p)
-        | Command::ImportTimeline(p) => remember(p),
+        | Command::ImportTimeline(p)
+        | Command::ImportCaptions(p) => remember(p),
+        Command::ExportCaptions(p, q) => {
+            remember(p);
+            if let Some(q) = q {
+                remember(q);
+            }
+        }
         Command::ExportMarkers(p, q) => {
             remember(p);
             if let Some(q) = q {
@@ -267,6 +295,9 @@ fn failure_title(c: &Command) -> Option<&'static str> {
         Command::SavePremiere | Command::SavePremiereNow => "Could not save the Premiere project",
         Command::Export(_) => "Could not export",
         Command::Turnover(_) => "Could not write the turnover",
+        // Stepping out of a nest that cannot be written back: the work is kept in recovery, and
+        // the reason says so.
+        Command::ExitNest(_) => "Could not step out of the nested sequence",
         _ => return None,
     })
 }
@@ -292,6 +323,20 @@ impl SpliceApp {
         }
     }
 
+    /// A new title (`engine.js` `addTitle`), selected once made.
+    pub fn new_title(&mut self, at: Time) -> Result<(), String> {
+        let mut made: Option<splice_model::ClipId> = None;
+        self.edit(|p, ctx, ids| {
+            let clip: splice_model::ClipId = ids.fresh();
+            made = Some(clip.clone());
+            splice_model::edit::titles::add_title(p, clip, at, ctx)
+        })?;
+        if let Some(id) = made.filter(|id| self.doc.project().clip(id).is_some()) {
+            self.run(Command::Select(vec![id], SelectMode::Replace))?;
+        }
+        Ok(())
+    }
+
     /// Runs an edit through the session: one undo step when it changes the project.
     /// A new adjustment clip (`color-wheels.js` `addAdjustmentClip`), selected once made.
     pub fn new_adjustment(&mut self, lane: Option<TrackRef>, at: Time) -> Result<(), String> {
@@ -313,6 +358,9 @@ impl SpliceApp {
         let changed = self.doc.editor.apply(f).map_err(|e| e.message)?;
         if changed {
             self.after_change();
+            // Work inside nests that no longer write back into the project is kept at once, every
+            // open sequence as its own recovery file (Save and Back refuse it until it is fixed).
+            self.keep_unmergeable_work();
         }
         Ok(changed)
     }
@@ -348,6 +396,14 @@ impl SpliceApp {
             Command::Action(a) => crate::crashlog::note_command(&format!("Action {a:?}")),
             c => crate::crashlog::note_command(crate::crashlog::command_kind(&format!("{c:?}"))),
         }
+        let r = self.run_command(cmd);
+        // Whatever the command did (an undo or redo, stepping in or out, a recovery), the state
+        // now is checked: unmergeable nest work is kept in recovery.
+        self.keep_unmergeable_work();
+        r
+    }
+
+    fn run_command(&mut self, cmd: Command) -> Result<(), String> {
         let frame = self.doc.project().frame_rate.frame();
         match cmd {
             Command::Action(a) => return self.action(a),
@@ -384,7 +440,13 @@ impl SpliceApp {
                 }
                 self.start_save(None, None)?;
             }
-            Command::SaveAs(path) => self.start_save(Some(path), None)?,
+            Command::SaveAs(path) => {
+                // The open document takes the new folder's media paths: from the main sequence.
+                if self.doc.path.as_deref().and_then(Path::parent) != path.parent() {
+                    self.exit_to_depth(0)?;
+                }
+                self.start_save(Some(path), None)?
+            }
             Command::Recover(i) => {
                 let entry = self.recoveries.get(i).cloned().ok_or("That autosave is gone.")?;
                 let d = Document::recover(&entry)?;
@@ -451,6 +513,29 @@ impl SpliceApp {
             Command::SourceMark(edge, at) => self.set_source_mark(edge, at)?,
             Command::PlaceAt { lane, at, insert } => self.place_at(lane, at, insert)?,
             Command::NewAdjustment { lane, at } => self.new_adjustment(lane, at)?,
+            Command::NewTitle { at } => self.new_title(at)?,
+            Command::SetTitle(id, patch) => {
+                self.edit(|p, c, _| splice_model::edit::titles::set_title(p, id.as_str(), &patch, c))?;
+            }
+            Command::Nest(name) => self.nest_selection(&name)?,
+            Command::EnterNest(media) => self.enter_nest(&media)?,
+            Command::ExitNest(depth) => self.exit_to_depth(depth)?,
+            Command::AddCaption => {
+                let at = self.doc.editor.time;
+                self.edit(|p, c, ids| splice_model::edit::captions::add_caption(p, ids.fresh(), at, c))?;
+            }
+            Command::EditCaption(id, patch) => {
+                self.edit(|p, c, _| match patch {
+                    Some(patch) => splice_model::edit::captions::update_caption(p, &id, &patch, c),
+                    None => splice_model::edit::captions::remove_caption(p, &id, c),
+                })?;
+            }
+            Command::ImportCaptions(path) => {
+                self.import_captions(&path)?;
+            }
+            Command::ExportCaptions(path, replace) => {
+                self.export_captions(&path, replace.as_deref())?;
+            }
             Command::SetTargets { picture, sound } => {
                 self.source.picture_target = picture;
                 self.source.sound_target = sound;
@@ -930,6 +1015,17 @@ impl SpliceApp {
                 if let Some(t) = t {
                     self.seek(t);
                 }
+            }
+            Action::Nest => {
+                if self.selection.is_empty() && self.doc.editor.selected.is_none() {
+                    return Err("Select one or more clips on the timeline to nest.".into());
+                }
+                let name = splice_model::edit::nest::next_nest_name(self.doc.project());
+                self.dialog = Some(crate::dialogs::Dialog::Nest { name, error: None });
+            }
+            Action::NewTitle => {
+                let at = self.doc.editor.time;
+                self.new_title(at)?;
             }
             Action::NewAdjustmentClip => {
                 let at = self.doc.editor.time;

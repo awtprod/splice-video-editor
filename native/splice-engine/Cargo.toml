@@ -20,6 +20,8 @@ serde_json.workspace = true
 log.workspace = true
 # Title glyphs from the bundled fonts (Apache-2.0).
 ab_glyph = "0.2"
+# The Unicode bidirectional algorithm for titles (MIT OR Apache-2.0).
+unicode-bidi = "0.3"
 
 [dev-dependencies]
 splice-testmedia.workspace = true

@@ -44,6 +44,9 @@ pub struct TimelineExport {
     pub in_out: bool,
     /// The files the user agreed to replace (as the system resolves them).
     pub replace: Vec<PathBuf>,
+    /// Only the nested sequence open, chosen in the dialog (else the whole project, every open
+    /// nest written back).
+    pub this_sequence: bool,
 }
 
 impl TimelineExport {
@@ -55,6 +58,7 @@ impl TimelineExport {
             audio_edl: false,
             in_out: false,
             replace: Vec::new(),
+            this_sequence: false,
         }
     }
 }
@@ -131,7 +135,8 @@ impl SpliceApp {
             .map(Path::to_path_buf)
             .or_else(|| self.prefs.last_folder.clone())
             .unwrap_or_else(|| PathBuf::from("."));
-        let s = TimelineExport::new(&self.doc.project().name, &folder);
+        let name = self.doc.root_project().map_or_else(|_| self.doc.project().name.clone(), |r| r.name.clone());
+        let s = TimelineExport::new(&name, &folder);
         self.dialog = Some(Dialog::TimelineExport(Box::new(s), None));
     }
 
@@ -144,7 +149,7 @@ impl SpliceApp {
             return Err("Choose at least one timeline format.".into());
         }
         check_name(&s.name)?;
-        let p = self.doc.project().clone();
+        let p = self.exported_project(s.this_sequence)?;
         let base = self.doc.base_dir().map(Path::to_path_buf);
         let mut options = json!({"formats": s.formats, "audioEdl": s.audio_edl, "unknownTimecode": "zero"});
         if s.in_out {
@@ -293,7 +298,8 @@ impl SpliceApp {
         // The library is written into only by adding a new project; the rule still applies to
         // the folder itself (never a media file's folder, never inside a project).
         self.guard().check_library(Path::new(library))?;
-        let p = self.doc.project().clone();
+        // A project is saved whole, whatever nest is open.
+        let p = self.doc.root_project()?;
         let mut timeline = crate::interchange::reference_json(&p, self.doc.base_dir());
         let source = timeline.get("resolveSource").cloned();
         let seed = match &source {
@@ -453,6 +459,19 @@ impl SpliceApp {
                             s.replace.clear();
                         }
                         ui.end_row();
+                        if !self.doc.nests.is_empty() {
+                            ui.label("Sequence");
+                            ui.vertical(|ui| {
+                                ui.radio_value(&mut s.this_sequence, false, "The whole project (main sequence)");
+                                let open = self.doc.nests.last().map(|f| f.name.clone()).unwrap_or_default();
+                                ui.radio_value(
+                                    &mut s.this_sequence,
+                                    true,
+                                    format!("Only this nested sequence ({open})"),
+                                );
+                            });
+                            ui.end_row();
+                        }
                         ui.label("Formats");
                         ui.vertical(|ui| {
                             for (key, label, _) in FORMATS {
