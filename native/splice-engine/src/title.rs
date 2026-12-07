@@ -8,6 +8,10 @@
 //! * a black shadow 3 pixels right and down, always; a border of `trunc(strokeWidth · H / 180)`
 //!   pixels in the stroke colour; then the fill.
 //!
+//! The size is the em, as FreeType takes it ([`em_scale`]), and each line is laid out in display
+//! order by the Unicode bidirectional algorithm ([`visual_order`]), as `drawtext` does with
+//! FriBidi.
+//!
 //! Glyphs come from the bundled fonts (DM Sans and IBM Plex Mono, SIL Open Font Licence, in
 //! `assets/fonts` with their licences) through `ab_glyph`; the reference uses FreeType, so edge
 //! pixels differ slightly (hinting and anti-aliasing), not positions or colours.
@@ -48,17 +52,36 @@ struct Line {
     cov: Vec<f32>,
 }
 
+/// The scale for a `px`-pixel font as FreeType sizes it (`drawtext`'s `fontsize` is the em):
+/// `ab_glyph`'s [`PxScale`] is the ascent-to-descent height instead, which for DM Sans is about
+/// 1.3 em, so `PxScale::from(px)` drew titles about a quarter smaller than the reference.
+pub fn em_scale(font: &FontRef<'_>, px: f32) -> PxScale {
+    let em = font.units_per_em().unwrap_or(1000.0);
+    PxScale::from(px * font.height_unscaled() / em)
+}
+
+/// A line in display order (`drawtext` with FriBidi: the Unicode bidirectional algorithm, a
+/// left-to-right paragraph): right-to-left runs reversed in place, numbers kept left to right.
+pub fn visual_order(text: &str) -> String {
+    let info = unicode_bidi::BidiInfo::new(text, Some(unicode_bidi::Level::ltr()));
+    if !info.has_rtl() {
+        return text.to_string();
+    }
+    info.paragraphs.iter().map(|para| info.reorder_line(para, para.range.clone()).into_owned()).collect()
+}
+
 fn rasterize_line(font: &FontRef<'_>, px: f32, text: &str) -> Option<Line> {
-    let scaled = font.as_scaled(PxScale::from(px));
+    let scale = em_scale(font, px);
+    let scaled = font.as_scaled(scale);
     let mut glyphs = Vec::new();
     let mut caret = 0.0f32;
     let mut last = None;
-    for ch in text.chars() {
+    for ch in visual_order(text).chars() {
         let id = scaled.glyph_id(ch);
         if let Some(prev) = last {
             caret += scaled.kern(prev, id);
         }
-        let g = id.with_scale_and_position(PxScale::from(px), ab_glyph::point(caret, scaled.ascent()));
+        let g = id.with_scale_and_position(scale, ab_glyph::point(caret, scaled.ascent()));
         caret += scaled.h_advance(id);
         last = Some(id);
         glyphs.push(g);
