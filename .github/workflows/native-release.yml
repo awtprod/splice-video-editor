@@ -1,0 +1,410 @@
+name: Native release
+
+# Installable native Splice (docs/native/architecture.md, Phase 7; native/packaging/README.md):
+# the Windows installer (Inno Setup) and the Linux .deb and portable tarball, each with the
+# programs, Splice's LGPL FFmpeg libraries beside them, and every licence file. Each package is
+# installed and used in a clean machine (a 1 s ProRes export, the editor's first frame on a
+# software GPU, a project opened through its file type, an upgrade, an uninstall that keeps the
+# user's files). A version tag (v0.1.0, matching native/Cargo.toml) also makes a draft release
+# with the packages, the FFmpeg sources and checksums.
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - 'native/packaging/**'
+      - 'native/ffmpeg/**'
+      - 'native/deny.toml'
+      - 'native/splice-app/src/about.rs'
+      - '.github/workflows/native-release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-release-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+  CARGO_DENY_VERSION: 0.22.2
+  CARGO_ABOUT_VERSION: 0.9.3
+  SPLICE_REQUIRE_LGPL_FFMPEG: '1'
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # The version (one source: native/Cargo.toml), the licence gate and the Rust crates' notices,
+  # shared by both platforms' packages.
+  notices:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      next: ${{ steps.version.outputs.next }}
+      date: ${{ steps.version.outputs.date }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Version
+        id: version
+        run: |
+          set -euo pipefail
+          if [[ $GITHUB_REF == refs/tags/* ]]; then
+            version=$(python3 native/packaging/version.py --check-tag "$GITHUB_REF")
+          else
+            version=$(python3 native/packaging/version.py)
+          fi
+          # The upgrade test installs this version over the real one.
+          IFS=. read -r major minor patch <<<"$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "next=$major.$minor.$((patch + 1))" >> "$GITHUB_OUTPUT"
+          echo "date=$(git log -1 --format=%cs)" >> "$GITHUB_OUTPUT"
+          echo "Splice $version"
+      - name: Rust toolchain (pinned in native/rust-toolchain.toml)
+        working-directory: native
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal
+          test "$(rustc --version | cut -d' ' -f2)" = "$channel"
+      - name: Advisories, licences, bans, sources (cargo-deny)
+        working-directory: native
+        env:
+          CARGO_DENY_SHA256: 9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf
+        run: |
+          set -euo pipefail
+          name="cargo-deny-$CARGO_DENY_VERSION-x86_64-unknown-linux-musl"
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/cargo-deny.tgz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/$CARGO_DENY_VERSION/$name.tar.gz"
+          echo "$CARGO_DENY_SHA256  $RUNNER_TEMP/cargo-deny.tgz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/cargo-deny.tgz" -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$name/cargo-deny" check advisories licenses bans sources
+      - name: Rust crates' licence texts (cargo-about, under deny.toml's allow list)
+        working-directory: native
+        env:
+          CARGO_ABOUT_SHA256: 3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4
+        run: |
+          set -euo pipefail
+          python3 packaging/licenses/check_allowlist.py
+          name="cargo-about-$CARGO_ABOUT_VERSION-x86_64-unknown-linux-musl"
+          curl -sSfL --retry 3 -o "$RUNNER_TEMP/cargo-about.tgz" \
+            "https://github.com/EmbarkStudios/cargo-about/releases/download/$CARGO_ABOUT_VERSION/$name.tar.gz"
+          echo "$CARGO_ABOUT_SHA256  $RUNNER_TEMP/cargo-about.tgz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/cargo-about.tgz" -C "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/notices"
+          # --fail: a crate whose licence cannot be read or is not accepted stops the release.
+          "$RUNNER_TEMP/$name/cargo-about" generate --locked --fail -c packaging/licenses/about.toml \
+            packaging/licenses/about.hbs -o "$RUNNER_TEMP/notices/THIRD-PARTY-RUST.txt"
+          sed -n '1,20p' "$RUNNER_TEMP/notices/THIRD-PARTY-RUST.txt"
+          # Nothing copyleft slipped in through a crate.
+          ! grep -E '^(GNU|Mozilla Public)' "$RUNNER_TEMP/notices/THIRD-PARTY-RUST.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: splice-notices
+          path: ${{ runner.temp }}/notices
+          if-no-files-found: error
+          retention-days: 14
+
+  linux:
+    needs: notices
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./native/ffmpeg
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: splice-notices
+          path: ${{ runner.temp }}/notices
+      - name: Build the .deb and the tarball in Debian 12 (glibc 2.36)
+        env:
+          SPLICE_BUILD_COMMIT: ${{ github.sha }}
+          SPLICE_BUILD_DATE: ${{ needs.notices.outputs.date }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/packages"
+          # The image the FFmpeg SDK is built in (native/ffmpeg/action.yml).
+          docker run --rm -v "$GITHUB_WORKSPACE:/src" -v "$RUNNER_TEMP/lgpl:/sdk:ro" \
+            -v "$RUNNER_TEMP/notices:/notices:ro" -v "$RUNNER_TEMP/packages:/out" \
+            -v /etc/ssl/certs/ca-certificates.crt:/bootstrap-ca.pem:ro \
+            -e SPLICE_BUILD_COMMIT -e SPLICE_BUILD_DATE -e CARGO_TERM_COLOR -e CARGO_TARGET_DIR=/target \
+            debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e \
+            bash /src/native/packaging/linux/build-release.sh /sdk /notices/THIRD-PARTY-RUST.txt /out
+          test -s "$RUNNER_TEMP/packages/splice-video-editor_${{ needs.notices.outputs.version }}_amd64.deb"
+          dpkg-deb -I "$RUNNER_TEMP/packages/"*.deb
+          tar -C "$RUNNER_TEMP/lgpl" -czf "$RUNNER_TEMP/packages/splice-${{ needs.notices.outputs.version }}-ffmpeg-source-linux.tar.gz" source
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: splice-package-linux-x64
+          path: ${{ runner.temp }}/packages
+          if-no-files-found: error
+          retention-days: 14
+
+  linux-smoke:
+    needs: [notices, linux]
+    strategy:
+      fail-fast: false
+      matrix:
+        # Pinned by digest: the clean machines are the same every run. Their test tools (Xvfb,
+        # lavapipe, the MIME tools) and Splice's dependencies come from each distribution's
+        # current archive, as a person installing the .deb would get them.
+        include:
+          - name: debian-bookworm
+            image: debian:bookworm@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75
+          - name: ubuntu-24-04
+            image: ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+    runs-on: ubuntu-latest
+    container: ${{ matrix.image }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: splice-package-linux-x64
+          # Inside the workspace: in a job container runner.temp names the host's folder.
+          path: packages
+      - name: Install, use, upgrade and remove the .deb (lavapipe, Xvfb, no sound card)
+        run: |
+          native/packaging/linux/smoke.sh "packages/splice-video-editor_${{ needs.notices.outputs.version }}_amd64.deb" smoke-out \
+            "packages/splice-video-editor-${{ needs.notices.outputs.version }}-linux-x64.tar.xz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: splice-linux-smoke-${{ matrix.name }}
+          path: smoke-out
+          if-no-files-found: warn
+          retention-days: 14
+
+  windows:
+    needs: notices
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      WGPU_BACKEND: dx12
+      # Code signing: on tags and manual runs, when the owner has added the certificate secrets.
+      # Only whether they exist is known here; the secrets themselves reach one step.
+      SIGNING: ${{ github.event_name != 'pull_request' && secrets.WINDOWS_SIGNING_CERT_BASE64 != '' }}
+      INNO_VERSION: 6.7.4
+      INNO_SHA256: a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Rust toolchain (pinned in native/rust-toolchain.toml)
+        working-directory: native
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal
+          test "$(rustc --version | cut -d' ' -f2)" = "$channel"
+      - uses: ./native/ffmpeg
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: splice-notices
+          path: ${{ runner.temp }}/notices
+      - name: Release build (static MSVC runtime)
+        working-directory: native
+        env:
+          SPLICE_BUILD_COMMIT: ${{ github.sha }}
+          SPLICE_BUILD_DATE: ${{ needs.notices.outputs.date }}
+          # The C and C++ runtime linked in: nothing to install beside Splice (no VC++ redistributable).
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: |
+          set -euo pipefail
+          export FFMPEG_DIR=$(cygpath -w "$RUNNER_TEMP/lgpl")
+          cargo build --locked --release -p splice-app -p splice-cli -p splice-audio -p splice-aaf \
+            -p splice-interchange -p splice-nleprojects -p splice-player
+      - name: Record the build tools (the runner image's MSVC, LLVM and Windows SDK cannot be pinned)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/installer"
+          {
+            echo "runner image: ${ImageOS:-?} ${ImageVersion:-?}"
+            rustc -vV
+            "C:/Program Files/LLVM/bin/clang.exe" --version | sed -n 1p
+            vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+            echo "Visual Studio: $("$vswhere" -latest -property catalog_productDisplayVersion) $("$vswhere" -latest -property installationVersion)"
+            echo "Windows SDKs: $(ls "/c/Program Files (x86)/Windows Kits/10/bin" | grep '^10\.' | tr '\n' ' ')"
+            if [ -f "$RUNNER_TEMP/msys2-installed.txt" ]; then echo "MSYS2 packages (FFmpeg SDK built in this run):"; cat "$RUNNER_TEMP/msys2-installed.txt"; fi
+          } | tee "$RUNNER_TEMP/installer/build-tools-windows.txt"
+      - name: No MSVC runtime DLL imported
+        working-directory: native
+        run: |
+          set -euo pipefail
+          for exe in splice-app splice splice-audio splice-aaf splice-interchange splice-nleprojects splice-player; do
+            dlls=$("C:/Program Files/LLVM/bin/llvm-objdump.exe" -p "target/release/$exe.exe" | sed -n 's/.*DLL Name: //p' | tr 'A-Z' 'a-z' | sort -u)
+            echo "$exe.exe: $(echo $dlls)"
+            if grep -E '^(vcruntime|msvcp|concrt|ucrtbase|api-ms-win-crt)' <<<"$dlls"; then
+              echo "::error::$exe.exe imports the MSVC runtime"; exit 1
+            fi
+          done
+      - name: Stage the package tree
+        working-directory: native
+        run: |
+          set -euo pipefail
+          python packaging/stage.py --platform windows --target-dir target --ffmpeg "$(cygpath -w "$RUNNER_TEMP/lgpl")" \
+            --rust-notices "$(cygpath -w "$RUNNER_TEMP/notices/THIRD-PARTY-RUST.txt")" --out "$(cygpath -w "$RUNNER_TEMP/stage")"
+          ls -l "$RUNNER_TEMP/stage"
+      - name: Inno Setup (pinned by checksum)
+        shell: pwsh
+        run: |
+          $setup = Join-Path $env:RUNNER_TEMP "innosetup-$env:INNO_VERSION.exe"
+          Invoke-WebRequest "https://github.com/jrsoftware/issrc/releases/download/is-$($env:INNO_VERSION.Replace('.', '_'))/innosetup-$env:INNO_VERSION.exe" -OutFile $setup
+          if ((Get-FileHash $setup -Algorithm SHA256).Hash -ne $env:INNO_SHA256) { throw 'Inno Setup checksum mismatch' }
+          $dir = Join-Path $env:RUNNER_TEMP 'inno'
+          $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/CURRENTUSER', "/DIR=$dir" -PassThru
+          $null = $p.Handle
+          if (!$p.WaitForExit(300000)) { & taskkill.exe /T /F /PID $p.Id; throw 'Inno Setup''s own installer did not finish in 300 s' }
+          if ($p.ExitCode) { exit $p.ExitCode }
+          "ISCC=$(Join-Path $dir 'ISCC.exe')" >> $env:GITHUB_ENV
+      - name: Sign the programs and build the signed installer (the only step with the signing secrets)
+        if: env.SIGNING == 'true'
+        shell: pwsh
+        env:
+          SIGN_PFX: ${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}
+          SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+          SIGN_TIMESTAMP: http://timestamp.digicert.com
+        run: |
+          ./native/packaging/windows/sign-and-build.ps1 -Stage (Join-Path $env:RUNNER_TEMP 'stage') `
+            -Out (Join-Path $env:RUNNER_TEMP 'installer') -Iscc $env:ISCC -Iss native\packaging\windows\splice.iss `
+            -Version '${{ needs.notices.outputs.version }}'
+      - name: Build the installer, unsigned
+        if: env.SIGNING != 'true'
+        shell: pwsh
+        run: |
+          Write-Host '::notice::Windows code signing skipped (pull request, or no WINDOWS_SIGNING_CERT_BASE64 secret); the installer is unsigned.'
+          & $env:ISCC /Q "/DAppVersion=${{ needs.notices.outputs.version }}" "/DStage=$(Join-Path $env:RUNNER_TEMP 'stage')" `
+            "/DOutDir=$(Join-Path $env:RUNNER_TEMP 'installer')" native\packaging\windows\splice.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: A newer version for the upgrade test (unsigned, not shipped)
+        shell: pwsh
+        run: |
+          & $env:ISCC /Q "/DAppVersion=${{ needs.notices.outputs.next }}" "/DStage=$(Join-Path $env:RUNNER_TEMP 'stage')" `
+            "/DOutDir=$(Join-Path $env:RUNNER_TEMP 'installer-next')" native\packaging\windows\splice.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Get-ChildItem (Join-Path $env:RUNNER_TEMP 'installer'), (Join-Path $env:RUNNER_TEMP 'installer-next') | Select-Object Name, Length
+      - name: Install, use, upgrade and uninstall (WARP, no sound card)
+        shell: pwsh
+        # Each installer run inside is capped at 5 minutes; the whole smoke test at 30.
+        timeout-minutes: 30
+        run: |
+          $v = '${{ needs.notices.outputs.version }}'
+          $n = '${{ needs.notices.outputs.next }}'
+          ./native/packaging/windows/smoke.ps1 `
+            -Setup (Join-Path $env:RUNNER_TEMP "installer\Splice-$v-windows-x64-setup.exe") `
+            -NextSetup (Join-Path $env:RUNNER_TEMP "installer-next\Splice-$n-windows-x64-setup.exe") `
+            -Version $v -NextVersion $n -Out (Join-Path $env:RUNNER_TEMP 'smoke')
+      - name: FFmpeg source for the release
+        run: |
+          set -euo pipefail
+          # Git Bash's GNU tar reads "D:\..." as a remote host: POSIX paths and --force-local.
+          tar --force-local -C "$(cygpath -u "$RUNNER_TEMP/lgpl")" \
+            -czf "$(cygpath -u "$RUNNER_TEMP/installer")/splice-${{ needs.notices.outputs.version }}-ffmpeg-source-windows.tar.gz" source
+          tar --force-local -tzf "$(cygpath -u "$RUNNER_TEMP/installer")/splice-${{ needs.notices.outputs.version }}-ffmpeg-source-windows.tar.gz" > "$RUNNER_TEMP/source-list.txt"
+          grep 'source/ffmpeg-.*\.tar\.xz$' "$RUNNER_TEMP/source-list.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: splice-package-windows-x64
+          path: ${{ runner.temp }}/installer
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: splice-windows-smoke
+          path: ${{ runner.temp }}/smoke
+          if-no-files-found: warn
+          retention-days: 14
+
+  # A version tag: a draft release with both platforms' packages, the FFmpeg sources (LGPL) and
+  # checksums. Publishing the draft stays a person's decision.
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [notices, linux, linux-smoke, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GPG_SIGNING: ${{ secrets.SPLICE_RELEASE_GPG_KEY != '' }}
+    steps:
+      # Before anything is built into a release: a published release is never changed by a rerun.
+      - name: Refuse to touch a published release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if draft=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2> /dev/null); then
+            if [ "$draft" != true ]; then
+              echo "::error::Release $TAG is published; a rerun does not replace its files. Tag a new version instead."
+              exit 1
+            fi
+            echo "Release $TAG is a draft: its files will be replaced."
+          else
+            echo "No release for $TAG yet: a draft will be made."
+          fi
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: splice-package-*
+          path: assets
+          merge-multiple: true
+      - name: Checksums
+        working-directory: assets
+        run: |
+          set -euo pipefail
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Sign the checksums (the only step with the release key)
+        if: env.GPG_SIGNING == 'true'
+        working-directory: assets
+        env:
+          GPG_KEY: ${{ secrets.SPLICE_RELEASE_GPG_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.SPLICE_RELEASE_GPG_PASSPHRASE }}
+        run: |
+          set -euo pipefail
+          export GNUPGHOME=$(mktemp -d)
+          trap 'gpgconf --kill all; rm -rf "$GNUPGHOME"' EXIT
+          echo "$GPG_KEY" | gpg --batch --import
+          gpg --batch --pinentry-mode loopback --passphrase-fd 0 --armor --detach-sign SHA256SUMS <<< "$GPG_PASSPHRASE"
+          gpg --batch --verify SHA256SUMS.asc SHA256SUMS
+      - name: Checksums unsigned
+        if: env.GPG_SIGNING != 'true'
+        run: echo "::notice::SHA256SUMS not signed (no SPLICE_RELEASE_GPG_KEY secret)."
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.notices.outputs.version }}
+        run: |
+          set -euo pipefail
+          cat > notes.md <<EOF
+          Splice $VERSION (native), built from $GITHUB_SHA.
+
+          - Windows 10/11 x64: \`Splice-$VERSION-windows-x64-setup.exe\` (per-user; all users from its first page or \`/ALLUSERS\`)
+          - Debian 12+ / Ubuntu 24.04+ (amd64): \`splice-video-editor_${VERSION}_amd64.deb\`
+          - Other Linux x64 (glibc 2.36+): \`splice-video-editor-$VERSION-linux-x64.tar.xz\`
+
+          FFmpeg is used under the LGPL 2.1 as replaceable shared libraries; the \`*-ffmpeg-source-*\` archives
+          are the complete source and build recipe of the libraries in these packages.
+          EOF
+          if draft=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2> /dev/null); then
+            # Checked again just before uploading: it may have been published meanwhile.
+            [ "$draft" = true ] || { echo "::error::Release $TAG was published during this run; nothing uploaded."; exit 1; }
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber assets/*
+          else
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --verify-tag --title "Splice $VERSION" \
+              --notes-file notes.md assets/*
+          fi

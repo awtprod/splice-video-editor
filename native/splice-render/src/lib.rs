@@ -26,6 +26,7 @@ pub mod fx;
 mod gpu;
 mod present;
 pub mod scopes;
+mod submit_gate;
 pub mod text;
 mod timer;
 pub mod upload;
@@ -41,6 +42,7 @@ pub use fx::{AdjustWindow, Key, LayerFx, Mask, MaskShape, Stabilised};
 pub use gpu::{AdapterSummary, Gpu, GpuOptions};
 pub use present::{PresentStats, Presenter};
 pub use scopes::{ScopeData, ScopeSettings, Scopes};
+pub use submit_gate::SubmitGate;
 pub use timer::GpuTimer;
 pub use upload::{GpuFrame, UploadCounters, UploadTimings, Uploader};
 

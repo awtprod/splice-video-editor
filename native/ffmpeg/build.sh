@@ -11,7 +11,7 @@ jobs=${JOBS:-$(nproc)}
 export SOURCE_DATE_EPOCH=1704067200 LC_ALL=C TZ=UTC
 mkdir "$out"
 mkdir -p "$src" "$deps/lib" "$deps/include" "$out/notices"
-cp "$here"/{build.sh,sources.lock,README.md,action.yml,debian.sources,check-imports.sh,THIRD-PARTY-NOTICES.md,windows-time.patch} "$src/"
+cp "$here"/{build.sh,sources.lock,README.md,action.yml,debian.sources,check-imports.sh,THIRD-PARTY-NOTICES.md,windows-time.patch,msys2-packages.lock,msys2-lock.py} "$src/"
 cp -r "$here/tests" "$src/"
 cp "$here/THIRD-PARTY-NOTICES.md" "$out/"
 while read -r target name hash url; do

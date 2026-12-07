@@ -1161,6 +1161,11 @@ impl SpliceApp {
                     self.dialog = Some(Dialog::About);
                     ui.close();
                 }
+                if ui.button("Licences…").clicked() {
+                    let dir = crate::about::licenses_dir();
+                    self.dialog = Some(Dialog::Licences(Box::new(crate::about::LicenceViewer::open(dir))));
+                    ui.close();
+                }
             });
         });
     }
