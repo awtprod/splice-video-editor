@@ -55,6 +55,13 @@ struct Source {
     last: Option<u64>,
     /// When it was last used (the engine's use counter), for evicting the oldest.
     used: u64,
+    /// The file's stamp when it was opened (`splice_raw::sequence::stamp`: size, modification
+    /// time and the file system's identity with its change time). Checked on every use: a file
+    /// overwritten in place, even with its size and time put back, is opened again and its
+    /// cached frames dropped.
+    stamp: Option<splice_raw::sequence::Stamp>,
+    /// The engine frame its stamp was last checked in (once per frame, however often it is used).
+    checked: u64,
 }
 
 /// Sources kept open at once; the least recently used goes back to the decoder pool (whose own
@@ -129,6 +136,7 @@ impl NestCache {
 /// depends on beyond the media item (the clip's RAW settings, the DNG sequence's fingerprint
 /// of every member, the debayer scale of the monitor or export; see
 /// [`Engine::raw_identities`]).
+#[allow(clippy::too_many_arguments)]
 fn nest_key(
     child: &Project,
     plan: &FramePlan,
@@ -137,6 +145,8 @@ fn nest_key(
     program: Option<crate::colour::Program>,
     resolve: &dyn Fn(&splice_model::schema::Media) -> Option<PathBuf>,
     raw: &[u64],
+    stamp: &dyn Fn(&Path) -> Option<splice_raw::sequence::Stamp>,
+    unstamped: &std::cell::Cell<bool>,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     type H = std::collections::hash_map::DefaultHasher;
@@ -148,11 +158,14 @@ fn nest_key(
     // colour (grade values and keyframe mix at this frame, LUT content digests, blend mode,
     // adjustment layers) is in the plan's `Debug` form above.
     format!("{program:?}").hash(&mut h);
+    type Stamper<'a> = &'a dyn Fn(&Path) -> Option<splice_raw::sequence::Stamp>;
     fn sources(
         seq: &Project,
         plan: &FramePlan,
         h: &mut H,
         resolve: &dyn Fn(&splice_model::schema::Media) -> Option<PathBuf>,
+        stamp: Stamper<'_>,
+        unstamped: &std::cell::Cell<bool>,
     ) {
         for l in plan.layers() {
             match &l.content {
@@ -162,9 +175,19 @@ fn nest_key(
                         // its samples, which would be formatted on every frame).
                         let mut item: splice_model::schema::Media = (**m).clone();
                         let lut = item.input_lut.take().map(|l| crate::colour::lut_digest(&l));
+                        // The file's stamp: a file overwritten in place (its path, name and item
+                        // unchanged) draws its new pictures, not a cached nest frame of the old.
+                        let path = resolve(m);
+                        let stamp = path.as_deref().map(|p| {
+                            let s = stamp(p);
+                            // A file that cannot be stamped is never served from the cache.
+                            if s.is_none() {
+                                unstamped.set(true);
+                            }
+                            s
+                        });
                         format!(
-                            "{:?}|{:?}|{:?}|{item:?}|{lut:?}",
-                            resolve(m),
+                            "{path:?}|{stamp:?}|{:?}|{:?}|{item:?}|{lut:?}",
                             color_interpretation(m),
                             forced_interpretation(m)
                         )
@@ -175,14 +198,14 @@ fn nest_key(
                 Content::Nested { media, plan } => {
                     if let Some(c) = seq.media_by_id(media).and_then(|m| m.nested_project.as_deref()) {
                         "nest".hash(h);
-                        sources(c, plan, h, resolve);
+                        sources(c, plan, h, resolve, stamp, unstamped);
                     }
                 }
                 _ => {}
             }
         }
     }
-    sources(child, plan, &mut h, resolve);
+    sources(child, plan, &mut h, resolve, stamp, unstamped);
     h.finish()
 }
 
@@ -261,7 +284,15 @@ pub struct Engine {
     uses: u64,
     warned: HashSet<Notice>,
     /// Frames supplied by a playback session's read-ahead (source path, frame number).
-    pub(crate) prefetched: HashMap<(PathBuf, u64), VideoFrame>,
+    /// Each frame carries the stamp of the file version it was decoded from; it is used only
+    /// while the file still has that stamp.
+    pub(crate) prefetched: HashMap<(PathBuf, u64), (VideoFrame, Option<splice_raw::sequence::Stamp>)>,
+    /// Files' stamps, taken once per engine frame (`frame`) and shared by everything that
+    /// draws or decodes ahead in it.
+    stamps: std::cell::RefCell<HashMap<PathBuf, (u64, Option<splice_raw::sequence::Stamp>)>>,
+    frame: std::cell::Cell<u64>,
+    /// A playback session has begun this frame (its look-ahead and render share one frame).
+    pub(crate) in_session: bool,
     /// Camera RAW sources (decoded and developed outside the FFmpeg decoder pool).
     pub(crate) raw: crate::raw::RawState,
     /// Source frames a RAW source's decode-ahead reads after the one drawn (negative: reverse).
@@ -324,6 +355,9 @@ impl Engine {
             uses: 0,
             warned: HashSet::new(),
             prefetched: HashMap::new(),
+            stamps: Default::default(),
+            frame: std::cell::Cell::new(1),
+            in_session: false,
             raw: crate::raw::RawState::new(cache_bytes),
             raw_step: 1,
             chains: Default::default(),
@@ -415,6 +449,28 @@ impl Engine {
             Some(r) => r(media),
             None => resolve_media(media, self.options.media_root.as_deref()),
         }
+    }
+
+    /// Starts an engine frame: files are stamped again (once each) in it.
+    pub(crate) fn begin_frame(&self) {
+        self.frame.set(self.frame.get() + 1);
+        if self.stamps.borrow().len() > 4096 {
+            self.stamps.borrow_mut().clear();
+        }
+    }
+
+    /// A file's stamp (`splice_raw::sequence::stamp`), taken at most once per engine frame;
+    /// `None` when it cannot be read (counted as changed).
+    pub(crate) fn stamp_of(&self, path: &Path) -> Option<splice_raw::sequence::Stamp> {
+        let frame = self.frame.get();
+        if let Some(&(f, s)) = self.stamps.borrow().get(path)
+            && f == frame
+        {
+            return s;
+        }
+        let s = splice_raw::sequence::stamp(path);
+        self.stamps.borrow_mut().insert(path.to_path_buf(), (frame, s));
+        s
     }
 
     /// Closes decoders and drops cached frames (after media changed on disk, or to free memory).
@@ -605,6 +661,9 @@ impl Engine {
         target: &wgpu::Texture,
     ) -> Result<(FrameReport, wgpu::Texture)> {
         let t0 = Instant::now();
+        if !self.in_session {
+            self.begin_frame();
+        }
         self.drawing = strict;
         let plan = plan::plan_frame(seq, frame, strict)?;
         let mut report = FrameReport { frame, ..Default::default() };
@@ -659,8 +718,18 @@ impl Engine {
         let stabilizer = self.stabilizer.clone();
         let loaded = &self.stab_ready;
         let ready = |id: &str| loaded.contains(id) || stabilizer.as_ref().is_some_and(|s| s.finished(id));
-        let mut key =
-            nest_key(child, plan, self.options.blend, self.transparent_background(), self.program, &resolve, &raw);
+        let unstamped = std::cell::Cell::new(false);
+        let mut key = nest_key(
+            child,
+            plan,
+            self.options.blend,
+            self.transparent_background(),
+            self.program,
+            &resolve,
+            &raw,
+            &|p: &Path| self.stamp_of(p),
+            &unstamped,
+        );
         {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -680,7 +749,7 @@ impl Engine {
         // changed since the nest frame was drawn): a stabilised nest is drawn again, not reused.
         let mut stabilised = false;
         stabilised_layers(plan, &mut |_| stabilised = true);
-        let cacheable = !(stabilised && self.drawing == Strictness::Export);
+        let cacheable = !(stabilised && self.drawing == Strictness::Export) && !unstamped.get();
         if let Some(hit) = if cacheable { self.nests.get(key) } else { None } {
             report.sources.extend(prefix(&hit.sources));
             // The draw's notices again, on the clip showing it now.
@@ -1001,7 +1070,8 @@ impl Engine {
                 if export { st::MISSING } else { "stabilization needs the project's media folder" },
             );
         };
-        let identity = st::FileIdentity::of(path).map_err(EngineError::Io)?;
+        // A file whose identity cannot be read counts as changed.
+        let Ok(identity) = st::FileIdentity::of(path) else { return refuse(self, report, st::UNREADABLE) };
         let key = (s.analysis.clone(), s.settings.key(), w, h, identity.clone());
         let entry = match self.stab.get(&key) {
             Some(e) => e.clone(),
@@ -1080,7 +1150,15 @@ impl Engine {
                 return Err(EngineError::Plan(st::TRIMMED.into()));
             }
         }
-        Ok(n.checked_sub(*first).and_then(|i| transforms.get(i as usize)).copied())
+        let inner = n.checked_sub(*first).and_then(|i| transforms.get(i as usize)).copied();
+        if let Some(t) = inner
+            && st::shown(&t, w, h) < 0.5
+        {
+            // Never silently: a frame moved mostly out of the picture (a wrong analysis, or
+            // settings that ask for it) is reported on the monitor and in the export.
+            warn(self, report, st::MOSTLY_OUT);
+        }
+        Ok(inner)
     }
 
     /// A layer's colour chain at this frame (built on first use).
@@ -1537,6 +1615,26 @@ impl Engine {
     fn open(&mut self, path: &Path) -> Result<&mut Source> {
         self.uses += 1;
         let uses = self.uses;
+        let frame = self.frame.get();
+        let stamp = self.stamp_of(path);
+        // A file changed since it was opened (or whose stamp cannot be read, which counts as
+        // changed), checked once per engine frame: its decoder (closed, not pooled), its index,
+        // its decoded and prefetched frames go; it is opened again.
+        if let Some(src) = self.sources.get_mut(path)
+            && src.checked != frame
+        {
+            src.checked = frame;
+            if stamp.is_none() || src.stamp != stamp {
+                let id = src.id;
+                drop(self.sources.remove(path));
+                self.pool.forget(path);
+                self.cache.forget(id);
+                self.prefetched.retain(|(p, _), _| p != path);
+                // Uploaded frames are keyed with each media item's colour reading: all go (a
+                // rare event; they are uploaded again as they are shown).
+                self.gpu_frames.entries.clear();
+            }
+        }
         if !self.sources.contains_key(path) {
             while self.sources.len() >= MAX_OPEN_SOURCES {
                 let oldest = self.sources.iter().min_by_key(|(_, s)| s.used).map(|(p, _)| p.clone());
@@ -1552,8 +1650,10 @@ impl Engine {
             let start_offset = info.start_offset.to_time_nearest().unwrap_or(Time::ZERO);
             let frames = info.frame_count as u64;
             let id = decoder.source_id().unwrap_or_else(|| SourceId::for_path(path).unwrap_or(SourceId(0)));
-            self.sources
-                .insert(path.to_path_buf(), Source { decoder, id, start_offset, frames, last: None, used: uses });
+            self.sources.insert(
+                path.to_path_buf(),
+                Source { decoder, id, start_offset, frames, last: None, used: uses, stamp, checked: frame },
+            );
         }
         let src = self.sources.get_mut(path).expect("inserted");
         src.used = uses;
@@ -1563,7 +1663,10 @@ impl Engine {
     /// Decodes (or finds) the frame of `path` shown at source `time`.
     fn source_frame(&mut self, path: &Path, time: Time, pick: Pick) -> Result<(VideoFrame, SourceId, u64)> {
         let (id, n) = self.locate(path, time, pick)?;
-        if let Some(f) = self.prefetched.remove(&(path.to_path_buf(), n)) {
+        if let Some((f, decoded)) = self.prefetched.remove(&(path.to_path_buf(), n))
+            && decoded.is_some()
+            && decoded == self.stamp_of(path)
+        {
             self.cache.insert(id, &f);
             return Ok((f, id, n));
         }

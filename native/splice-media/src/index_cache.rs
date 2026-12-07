@@ -1,8 +1,9 @@
 //! A persistent on-disk cache of frame indexes, so a long-GOP file is scanned once.
 //!
 //! **Key.** An entry is keyed by the file's identity, not its path: size, modification time,
-//! change time (Unix `ctime`, which no user-space call can set back) or creation time
-//! (Windows), inode, and a hash of the first and last 64 KiB. The entry stores the identity it
+//! change time (Unix `ctime`, Windows `ChangeTime`: every write moves it, and no ordinary call
+//! sets it back), the file's number on its volume (Unix inode, Windows volume serial
+//! and file index), and a hash of the first and last 64 KiB. The entry stores the identity it
 //! was built for and is only used when the current file matches it exactly, so a file that is
 //! replaced in place (even with the same size and its old modification time restored) is
 //! scanned again, never served a stale index. Entries also record the format version and the
@@ -77,7 +78,9 @@ impl FileIdentity {
             use std::os::unix::fs::MetadataExt;
             (meta.ctime() as i128 * 1_000_000_000 + meta.ctime_nsec() as i128, meta.ino())
         };
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        let (changed_ns, inode) = windows_change(&file)?;
+        #[cfg(not(any(unix, windows)))]
         let (changed_ns, inode) = (ns_since_epoch(meta.created()), 0u64);
         let modified_ns = ns_since_epoch(meta.modified());
         let mut buf = vec![0u8; BLOCK as usize];
@@ -103,6 +106,40 @@ impl FileIdentity {
             h = fnv(h, part);
         }
         h
+    }
+}
+
+/// Windows: `ChangeTime` (100 ns units) and the volume serial number with the 64-bit file
+/// index; an error when either query fails (no identity: nothing is shared or cached for the
+/// file, rather than a weaker identity).
+#[cfg(windows)]
+fn windows_change(file: &std::fs::File) -> std::io::Result<(i128, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
+    };
+    let h = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+    // SAFETY: `h` is an open handle owned by `file` for this call; both structures are zeroed,
+    // sized and written only by the calls.
+    unsafe {
+        let mut info: BY_HANDLE_FILE_INFORMATION = std::mem::zeroed();
+        if GetFileInformationByHandle(h, &mut info) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut basic: FILE_BASIC_INFO = std::mem::zeroed();
+        if GetFileInformationByHandleEx(
+            h,
+            FileBasicInfo,
+            &mut basic as *mut FILE_BASIC_INFO as *mut core::ffi::c_void,
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        let index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+        let node = index ^ ((info.dwVolumeSerialNumber as u64) << 32).rotate_left(17);
+        Ok((basic.ChangeTime as i128 * 100, node))
     }
 }
 

@@ -88,6 +88,9 @@ impl Engine {
         target: &wgpu::Texture,
     ) -> Result<GridReport> {
         let started = Instant::now();
+        if !self.in_session {
+            self.begin_frame();
+        }
         let seq = plan::sequence(project, sequence)?;
         let media = seq
             .media_by_id(&position.media)
