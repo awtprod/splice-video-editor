@@ -274,6 +274,14 @@ function Cancel-AtClosePrompt($setupExe, $log) {
         if ($w) {
             $seen = ($w.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) |
                     ForEach-Object { $_.Current.Name } | Where-Object { $_ }) -join ' | '
+            # Cancel asks "Exit Setup?" in a dialog that UI Automation shows inside the wizard's
+            # own tree, not as a top-level window: answer Yes there, then wait for Setup to exit.
+            if ($prompted -and $seen -match 'Exit Setup\?') {
+                $yes = Press $w '^Yes$'
+                if ($yes) { Write-Host '  answered "Exit Setup?" with Yes' }
+                Start-Sleep -Milliseconds 700
+                continue
+            }
             if ($seen -match 'are using files that need to be updated') {
                 if (!$prompted) { Write-Host 'Setup lists Splice as running; cancelling at that prompt' }
                 $prompted = $true
