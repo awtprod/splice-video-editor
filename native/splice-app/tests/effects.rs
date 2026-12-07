@@ -438,14 +438,15 @@ fn wait_state(
 fn stabilisation_analyses_in_the_background_cancels_finishes_and_is_reused_after_reopening() {
     let _serial = serial();
     let dir = common::scratch("fx-stab");
-    // Ten seconds of a moving pattern: long enough to cancel while it runs.
+    // A second of a shaking pattern: a debug build analyses it in some seconds, long enough
+    // to cancel it while it runs.
     let shaky = dir.join("shaky.mp4");
     if !shaky.exists() {
         splice_testmedia::ffmpeg(&[
             "-f",
             "lavfi",
             "-i",
-            "testsrc2=s=640x360:r=24000/1001:d=10",
+            "testsrc2=s=640x360:r=24000/1001:d=1.2",
             "-vf",
             "crop=600:330:20+12*sin(t*7):15+10*cos(t*9),scale=640:360",
             "-c:v",

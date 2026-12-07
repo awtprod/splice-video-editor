@@ -1001,11 +1001,11 @@ impl SpliceApp {
         let multicam = self.multicam_ask(&p);
         let before = if multicam.is_none() { self.before_project(&p) } else { None };
         // The eyedropper draws the selected clip alone as the second picture.
-        let sample = match (&multicam, self.effects.picking, self.effects_clip()) {
+        let effects_open = self.visible.contains(&Tab::Effects) || self.visible_before.contains(&Tab::Effects);
+        let sample = match (&multicam, self.effects.picking && effects_open, self.effects_clip()) {
             (None, true, Some(c)) => self.sample_project(&p, &c.id).map(|s| (c.id.clone(), s)),
             _ => None,
         };
-        let effects_open = self.visible.contains(&Tab::Effects) || self.visible_before.contains(&Tab::Effects);
         let matte = if self.effects.matte && effects_open { self.effects_clip().map(|c| c.id.clone()) } else { None };
         if (before.is_some() || sample.is_some())
             && let Err(e) = self.program.extra_view.ensure(&gpu, size.0, size.1)

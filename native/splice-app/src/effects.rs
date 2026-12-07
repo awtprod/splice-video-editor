@@ -52,6 +52,15 @@ pub const BLEND_MODES: [(&str, &str); 10] = [
     ("difference", "Difference"),
 ];
 
+/// A chroma key value's field.
+type KeyField = fn(&mut ChromaKey) -> &mut Option<f64>;
+/// A stabilisation setting's field.
+type StabiliseField = fn(&mut Stabilize) -> &mut Option<f64>;
+
+/// A value row's label width, and the stopwatch's.
+const LABEL_W: f32 = 104.0;
+const KEYS_W: f32 = 34.0;
+
 /// The most corners a polygon mask has (`effects.js` `MAX_POLYGON_POINTS`).
 pub const MAX_POLYGON_POINTS: usize = 16;
 
@@ -134,6 +143,10 @@ pub struct EffectsPanel {
     pub picked: Option<String>,
     /// The interface, to redraw when a cancel has finished.
     repaint: Option<egui::Context>,
+    /// The panel's right edge (rows are laid out to it).
+    panel_right: f32,
+    /// The eyedropper's picture project, and what it was made from.
+    sample_cache: Option<(ValidProject, ClipId, ValidProject)>,
 }
 
 /// Where a clip's picture lands on the program monitor at the playhead: picture UV (0..1 across
@@ -502,8 +515,9 @@ impl SpliceApp {
         let fx = ClipFx::of(&clip);
         let e = clip.effects.clone().unwrap_or_default();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            // Sliders as wide as the panel allows beside their label and keyframe buttons.
-            ui.spacing_mut().slider_width = (ui.available_width() - 260.0).clamp(80.0, 260.0);
+            self.effects.panel_right = ui.max_rect().right();
+            // Slider rails (and check boxes) that show at any value.
+            ui.visuals_mut().widgets.inactive.bg_fill = theme::LINE;
             ui.horizontal(|ui| {
                 let mut bypass = e.bypass == Some(true);
                 if ui.checkbox(&mut bypass, "Bypass effects").changed() {
@@ -543,8 +557,19 @@ impl SpliceApp {
         let frame = self.doc.project().frame_rate.frame();
         let shown = fx.on(clip);
         let mut v = grade::value_at(&shown, prop, local);
+        // The keyframe buttons wrap below the slider when the panel is narrow (an animated value
+        // has four and the easing).
+        // Widths from the panel's (a row wider than the panel would widen every row after it).
+        let row = (self.effects.panel_right - ui.cursor().min.x).max(LABEL_W + 120.0);
+        let animated = grade::animated(clip, prop);
+        let mut keys = false;
         ui.horizontal(|ui| {
-            ui.add_sized([86.0, 18.0], egui::Label::new(prop.label).truncate());
+            ui.add_sized([LABEL_W, 18.0], egui::Label::new(prop.label).truncate());
+            let gaps = 4.0 * ui.spacing().item_spacing.x;
+            // Beside the slider: its value, and the stopwatch unless animated (the keyframe
+            // buttons then go below).
+            let after = 70.0 + if animated { 0.0 } else { KEYS_W };
+            ui.spacing_mut().slider_width = (row - LABEL_W - after - gaps).clamp(40.0, 260.0);
             let r = ui.add(
                 egui::Slider::new(&mut v, range.0..=range.1)
                     .trailing_fill(true)
@@ -558,11 +583,20 @@ impl SpliceApp {
                 let done = r.drag_stopped() || (r.changed() && !r.dragged());
                 self.fx_change(&clip.id, ClipFx::of(&c), done);
             }
-            let base = self.doc.project().clip(&clip.id).cloned();
-            if let Some(base) = base {
+            keys = true;
+            if !animated && let Some(base) = self.doc.project().clip(&clip.id).cloned() {
                 self.key_buttons(ui, &clip.id, &base, prop, local);
             }
         });
+        if keys && animated {
+            ui.horizontal(|ui| {
+                // Indented a little: four buttons and the easing fit a narrow panel.
+                ui.add_space(24.0);
+                if let Some(base) = self.doc.project().clip(&clip.id).cloned() {
+                    self.key_buttons(ui, &clip.id, &base, prop, local);
+                }
+            });
+        }
     }
 
     fn group(ui: &mut Ui, title: &str, badge: Option<String>, open: bool, body: impl FnOnce(&mut Ui)) {
@@ -621,7 +655,7 @@ impl SpliceApp {
                 ui.label(egui::RichText::new("A clip has at most 8 masks.").color(theme::MUTED));
             }
             for (n, m) in masks.iter().enumerate() {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let editing = self.effects.mask == Some(n);
                     let label = format!("Mask {} · {}", n + 1, m.shape);
                     if ui
@@ -717,7 +751,7 @@ impl SpliceApp {
             } else {
                 "Drag the handles on the monitor: the centre moves, corners size, the stem rotates, polygon corners move, the right handle feathers, the lower one expands."
             };
-            ui.label(egui::RichText::new(help).small().color(theme::MUTED));
+            ui.add(egui::Label::new(egui::RichText::new(help).color(theme::MUTED)).wrap());
         });
     }
 
@@ -756,7 +790,7 @@ impl SpliceApp {
                 }
             });
             if key.is_some() {
-                let sliders: [(&str, f64, fn(&mut ChromaKey) -> &mut Option<f64>); 5] = [
+                let sliders: [(&str, f64, KeyField); 5] = [
                     ("Similarity", 20.0, |k| &mut k.similarity),
                     ("Smoothness", 10.0, |k| &mut k.smoothness),
                     ("Spill suppression", 50.0, |k| &mut k.spill),
@@ -767,7 +801,8 @@ impl SpliceApp {
                     let mut kk = k.clone();
                     let mut v = field(&mut kk).unwrap_or(default);
                     ui.horizontal(|ui| {
-                        ui.add_sized([86.0, 18.0], egui::Label::new(label).truncate());
+                        ui.add_sized([LABEL_W, 18.0], egui::Label::new(label).truncate());
+                        ui.spacing_mut().slider_width = (ui.available_width() - 70.0).clamp(40.0, 260.0);
                         let r = ui
                             .add(egui::Slider::new(&mut v, 0.0..=100.0).trailing_fill(true).step_by(1.0).suffix(" %"));
                         if r.changed() || r.drag_stopped() {
@@ -811,10 +846,14 @@ impl SpliceApp {
                     }
                 });
             });
-            ui.label(
-                egui::RichText::new("Blends with the layers beneath, after this clip's grade, opacity, masks and key.")
-                    .small()
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "Blends with the layers beneath, after this clip's grade, opacity, masks and key.",
+                    )
                     .color(theme::MUTED),
+                )
+                .wrap(),
             );
         });
     }
@@ -982,7 +1021,7 @@ impl SpliceApp {
                         }
                     }
                 });
-                let rows: [(&str, f64, f64, f64, &str, fn(&mut Stabilize) -> &mut Option<f64>); 3] = [
+                let rows: [(&str, f64, f64, f64, &str, StabiliseField); 3] = [
                     ("Smoothing", 1.0, 120.0, 15.0, " frames", |s| &mut s.smoothing),
                     ("Max shift", -1.0, 500.0, -1.0, " px", |s| &mut s.max_shift),
                     ("Zoom", -50.0, 100.0, 0.0, " %", |s| &mut s.zoom),
@@ -991,7 +1030,8 @@ impl SpliceApp {
                     let mut ss = st.clone();
                     let mut v = field(&mut ss).unwrap_or(default);
                     ui.horizontal(|ui| {
-                        ui.add_sized([86.0, 18.0], egui::Label::new(label).truncate());
+                        ui.add_sized([LABEL_W, 18.0], egui::Label::new(label).truncate());
+                        ui.spacing_mut().slider_width = (ui.available_width() - 80.0).clamp(40.0, 260.0);
                         let r =
                             ui.add(egui::Slider::new(&mut v, lo..=hi).trailing_fill(true).step_by(1.0).suffix(suffix));
                         if label == "Max shift" {
@@ -1042,6 +1082,11 @@ impl SpliceApp {
         }
         let resp = ui.interact(rect, egui::Id::unique("fx-overlay"), Sense::click_and_drag());
         if self.effects.picking {
+            // Escape puts the eyedropper away.
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.effects.picking = false;
+                return;
+            }
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             if resp.clicked()
                 && let Some(p) = resp.interact_pointer_pos()
@@ -1223,7 +1268,19 @@ impl SpliceApp {
 
     /// The project the eyedropper samples: only clip `id` drawn, without its grade, opacity and
     /// effects (as the reference re-renders it), in its place on the frame.
-    pub fn sample_project(&self, shown: &ValidProject, id: &ClipId) -> Option<ValidProject> {
+    pub fn sample_project(&mut self, shown: &ValidProject, id: &ClipId) -> Option<ValidProject> {
+        if let Some((base, cid, made)) = &self.effects.sample_cache
+            && ValidProject::ptr_eq(base, shown)
+            && cid == id
+        {
+            return Some(made.clone());
+        }
+        let made = self.make_sample(shown, id)?;
+        self.effects.sample_cache = Some((shown.clone(), id.clone(), made.clone()));
+        Some(made)
+    }
+
+    fn make_sample(&self, shown: &ValidProject, id: &ClipId) -> Option<ValidProject> {
         let mut next = shown.to_project();
         for i in 0..next.clips.len() {
             let mut c = next.clips.make_mut(i);
