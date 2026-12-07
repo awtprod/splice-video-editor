@@ -132,6 +132,14 @@ recent = json.load(open(sys.argv[1]))["recent"]
 assert recent and recent[0] == sys.argv[2], recent
 print("opened and remembered:", recent[0])
 PY
+step "resize stress: 20 window resizes while the program monitor plays (no wgpu validation error allowed)"
+xvfb-run -a -s '-screen 0 1600x960x24' timeout 180 splice-app "$project" --no-recovery --config "$work/stress-config" \
+    --size 1280x800 --resize-stress 20 > "$out/resize-stress.out" 2> "$out/resize-stress.log" ||
+    { cat "$out/resize-stress.log"; fail "the resize stress"; }
+clean_log "$out/resize-stress.log"
+grep -E '^resize stress: 20 resizes, [1-9][0-9]* program frames presented$' "$out/resize-stress.out" ||
+    fail "resize stress did not finish 20 resizes with program frames: $(cat "$out/resize-stress.out")"
+
 # A crash-recovery file stands in for one left by a crash: removing Splice must keep it, byte
 # for byte, with the settings and the project.
 mkdir -p "$config/autosave"

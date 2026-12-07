@@ -26,38 +26,13 @@ pub struct GpuContext {
     pub render_state: egui_wgpu::RenderState,
     encoder: Arc<DisplayEncoder>,
     uploader: Arc<Mutex<Uploader>>,
-    /// False while the window is still being shown (see [`GpuContext::hold_until_window_ready`]).
-    window_ready: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl GpuContext {
     /// Wraps a device and egui's render state made on it.
     pub fn new(gpu: Arc<Gpu>, render_state: egui_wgpu::RenderState) -> GpuContext {
         let encoder = Arc::new(DisplayEncoder::new(&gpu.device));
-        GpuContext {
-            gpu,
-            render_state,
-            encoder,
-            uploader: Arc::new(Mutex::new(Uploader::new())),
-            window_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-        }
-    }
-
-    /// Holds back the program monitor's render thread until [`GpuContext::set_window_ready`].
-    /// The Windows editor uses it: eframe shows the window after its first frame, which resizes
-    /// and reconfigures the surface, and wgpu fails a surface configure while another thread
-    /// submits work ("Failed to wait for GPU to come idle"). Everything else starts at once.
-    pub fn hold_until_window_ready(&self) {
-        self.window_ready.store(false, std::sync::atomic::Ordering::Release);
-    }
-
-    pub fn set_window_ready(&self) {
-        self.window_ready.store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    /// Whether background GPU work may start (always, unless held).
-    pub fn window_ready(&self) -> bool {
-        self.window_ready.load(std::sync::atomic::Ordering::Acquire)
+        GpuContext { gpu, render_state, encoder, uploader: Arc::new(Mutex::new(Uploader::new())) }
     }
 
     /// Uploads a decoded frame (one ring of staging buffers for the whole application).
@@ -184,7 +159,7 @@ fn encode_pass(ctx: &GpuContext, display: &wgpu::Texture, bind: &wgpu::BindGroup
         pass.set_bind_group(0, bind, &[]);
         pass.draw(0..3, 0..1);
     }
-    ctx.gpu.queue.submit([enc.finish()]);
+    ctx.gpu.submit([enc.finish()]);
 }
 
 /// A monitor's textures.
@@ -317,7 +292,7 @@ impl MonitorView {
                 multiview_mask: None,
             });
         }
-        ctx.gpu.queue.submit([enc.finish()]);
+        ctx.gpu.submit([enc.finish()]);
         self.encode(ctx);
     }
 
@@ -346,7 +321,7 @@ impl MonitorView {
             },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
-        ctx.gpu.queue.submit([enc.finish()]);
+        ctx.gpu.submit([enc.finish()]);
         let slice = buf.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         ctx.gpu.wait();

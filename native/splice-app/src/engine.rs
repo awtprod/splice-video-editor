@@ -374,10 +374,6 @@ impl ProgramRenderer for EngineRenderer {
         {
             *b = req.base.map(Path::to_path_buf);
         }
-        // Held only while the Windows editor's window is being shown (GpuContext::window_ready).
-        if !self.started && !ctx.window_ready() {
-            return Drawn::Waiting;
-        }
         self.start(ctx);
         self.take(ctx, view);
         let playing = req.playing.filter(|r| *r != 0.0 && r.is_finite());

@@ -40,6 +40,10 @@ egui_dock = { version = "=0.22.0", features = ["serde"] }
 # egui_dock's state holds NaN rectangles, which JSON cannot read back; RON keeps them.
 ron = "0.12"
 
+# eframe runs on the editor's own event loop, so surface reconfigures can be guarded
+# (src/surface_guard.rs); the same winit eframe uses.
+winit = { version = "0.30", default-features = false }
+
 # The editor is a GUI-subsystem program on Windows; started from a console it attaches to it.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }

@@ -159,6 +159,15 @@ if (!(Test-Path (Join-Path $Out 'sample-project.png'))) { Fail 'no screenshot of
 $recent = (Get-Content (Join-Path $config 'preferences.json') -Raw | ConvertFrom-Json).recent
 if ($recent[0] -ne $project) { Fail "recent projects: $recent" }
 Write-Host "opened and remembered: $($recent[0])"
+Step 'resize stress: 20 window resizes while the program monitor plays (no wgpu validation error allowed)'
+Run-App $exe @((Quote $project), '--no-recovery', '--config', (Quote (Join-Path $work 'stress-config')), '--size', '1280x800',
+    '--resize-stress', '20') 'resize-stress'
+$stress = Get-Content (Join-Path $Out 'resize-stress.log.out') | Select-String 'resize stress: (\d+) resizes, (\d+) program frames presented'
+if (!$stress -or $stress.Matches[0].Groups[1].Value -ne '20' -or [int]$stress.Matches[0].Groups[2].Value -lt 1) {
+    Fail "resize stress did not finish 20 resizes with program frames: $stress"
+}
+Write-Host $stress.Line
+
 # A crash-recovery file stands in for one left by a crash: the uninstaller must keep it.
 $recovery = Join-Path $config 'autosave\smoke-recovery.splice'
 New-Item -ItemType Directory -Force (Split-Path $recovery) | Out-Null

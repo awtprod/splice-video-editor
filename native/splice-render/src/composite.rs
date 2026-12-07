@@ -1548,7 +1548,7 @@ impl Compositor {
                 drop(pass);
                 start = end;
             }
-            let submission = gpu.queue.submit([encoder.finish()]);
+            let submission = gpu.submit([encoder.finish()]);
             for layer in layers {
                 layer.frame.mark_used(&submission);
             }
@@ -1700,7 +1700,7 @@ impl Compositor {
                 pass.set_bind_group(3, bd_bind, &[]);
                 pass.draw(0..3, 0..1);
             }
-            Ok(gpu.queue.submit([encoder.finish()]))
+            Ok(gpu.submit([encoder.finish()]))
         })();
         scopes.pop()?;
         result

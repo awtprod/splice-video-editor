@@ -241,7 +241,7 @@ pub fn read_texture(gpu: &Gpu, tex: &wgpu::Texture) -> Result<(u32, u32, Vec<f32
         },
         wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     );
-    gpu.queue.submit([encoder.finish()]);
+    gpu.submit([encoder.finish()]);
     let slice = buffer.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |r| {
