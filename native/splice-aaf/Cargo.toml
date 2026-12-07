@@ -4,7 +4,8 @@ description = "AAF turnover to sound post: the compound-file container, the AAF 
 version.workspace = true
 license.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# File::lock and try_lock (the staging folder's owner lock) are stable from Rust 1.89.
+rust-version = "1.89"
 repository.workspace = true
 publish.workspace = true
 

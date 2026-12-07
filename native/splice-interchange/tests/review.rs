@@ -343,3 +343,27 @@ fn an_empty_edl_does_not_stop_the_other_formats() {
     let error = api::export_timeline(&project, &alone, &env).expect_err("an EDL alone has nothing to list");
     assert!(error.message.contains("no clips an EDL can list"), "{}", error.message);
 }
+
+/// A clip whose id is another hidden clip's id plus "-sound" (the id its sound copy takes): the
+/// copy takes an id no clip has, the export succeeds and every sound comes back in each format
+/// (two events shared an id and the export failed).
+#[test]
+fn a_hidden_clips_sound_copy_never_takes_another_clips_id() {
+    let roots = MediaRoots::default();
+    let env = common::env(&roots);
+    let mut project = hidden_with_sound();
+    let mut named = project["clips"][0].clone();
+    named["id"] = json!("v1-a-sound");
+    named["start"] = json!(10.0);
+    project["clips"].as_array_mut().unwrap().push(named);
+    let options = json!({"formats": ["fcpxml", "xmeml", "otio"], "unknownTimecode": "zero"});
+    let exported = api::export_timeline(&project, &options, &env).expect("exports");
+    for (suffix, name) in [(".fcpxml", "t.fcpxml"), (".xml", "t.xml"), (".otio", "t.otio")] {
+        let back = import(name, file(&exported, suffix));
+        let clips = back["clips"].as_array().unwrap();
+        let sounds = clips.iter().filter(|c| c["type"] == "audio" && c["enabled"] != json!(false)).count();
+        assert_eq!(sounds, 2, "{name}: both hidden pictures' camera sound plays: {clips:#?}");
+        let ids: std::collections::HashSet<_> = clips.iter().map(|c| c["id"].to_string()).collect();
+        assert_eq!(ids.len(), clips.len(), "{name}: every clip has its own id");
+    }
+}

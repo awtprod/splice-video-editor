@@ -222,6 +222,120 @@ fn a_failed_turnover_leaves_an_earlier_one_untouched() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+/// Everything in a folder, folders and hidden files included.
+fn everything(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_dir() {
+                stack.push(p.clone());
+            }
+            out.push(p);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A turnover folder holds the deliverables and nothing else (no lock, staging or partial file,
+/// which would travel to the sound house with it), and a failed turnover into a new folder
+/// leaves no folder behind.
+#[test]
+fn only_the_deliverables_land_in_the_destination() {
+    let dir = scratch("deliverables");
+    let sources = dir.join("sources");
+    std::fs::create_dir_all(&sources).unwrap();
+    let failed = dir.join("failed");
+    let result = turnover::consolidated(
+        &three_sources(&sources, 0),
+        &export(Hooks { fail_publish_at: Some(3), ..Hooks::default() }),
+        &failed,
+        "Audio Files",
+        Some(&failed.join("Mix.aaf")),
+        &AudioSource,
+    );
+    assert!(result.is_err());
+    assert!(!failed.exists(), "a failed turnover into a new folder leaves no folder: {:?}", everything(&dir));
+    let package = dir.join("package");
+    let aaf = package.join("Mix.aaf");
+    let (_, _, wavs) = turnover::consolidated(
+        &three_sources(&sources, 0),
+        &export(Hooks::default()),
+        &package,
+        "Audio Files",
+        Some(&aaf),
+        &AudioSource,
+    )
+    .unwrap();
+    let mut expected: Vec<PathBuf> = wavs.clone();
+    expected.push(aaf.clone());
+    expected.push(package.join("Audio Files"));
+    expected.sort();
+    assert_eq!(everything(&package), expected);
+    // And again over it (the earlier files replaced): still only the deliverables.
+    turnover::consolidated(
+        &three_sources(&sources, 0),
+        &export(Hooks::default()),
+        &package,
+        "Audio Files",
+        Some(&aaf),
+        &AudioSource,
+    )
+    .unwrap();
+    assert_eq!(everything(&package), expected);
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// An export that crashed mid-publish (the process killed: nothing put back, the staging folder
+/// left with the earlier files in it as numbered files) is reported by the next export into the
+/// folder, with the paths of what it left, and nothing outside the next export's own staging is
+/// changed: not the files the crash left in place, not the leftovers.
+#[test]
+fn an_export_that_crashed_mid_publish_is_reported_by_the_next() {
+    let dir = scratch("crashed");
+    let sources = dir.join("sources");
+    std::fs::create_dir_all(&sources).unwrap();
+    let package = dir.join("package");
+    let aaf = package.join("Crashed.aaf");
+    let run = |seed, hooks: Hooks<'static>| {
+        turnover::consolidated(
+            &three_sources(&sources, seed),
+            &export(hooks),
+            &package,
+            "Audio Files",
+            Some(&aaf),
+            &AudioSource,
+        )
+    };
+    run(0, Hooks::default()).unwrap();
+    counter_wav(&sources.join("src0.wav"), 4, 2, 77);
+    // Crash before the fourth move: three earlier files moved aside, three new ones in place.
+    assert!(run(77, Hooks { crash_publish_at: Some(4), ..Hooks::default() }).is_err());
+    let staging = |p: &Path| -> Vec<PathBuf> {
+        std::fs::read_dir(p)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".splice-aaf-staging-"))
+            .map(|e| e.path())
+            .collect()
+    };
+    let left = staging(&package);
+    assert_eq!(left.len(), 1, "the crash leaves its staging folder");
+    let after_crash = snapshot(&package);
+    // A next export that fails changes nothing the crash left.
+    assert!(run(77, Hooks { fail_at: Some(2), ..Hooks::default() }).is_err());
+    assert_eq!(snapshot(&package), after_crash, "nothing outside the failed export's own staging changed");
+    // A good export replaces the turnover as always, and its report names what the crash left.
+    let (_, plan, _) = run(77, Hooks::default()).unwrap();
+    let text = turnover::report_text(&plan, &[]);
+    assert!(text.contains("did not finish") && text.contains(&left[0].display().to_string()), "{text}");
+    assert!(text.contains("previous"), "the earlier files' paths are given: {text}");
+    assert_eq!(staging(&package), left, "the leftovers stay where they are");
+    std::fs::remove_dir_all(dir).ok();
+}
+
 fn gain_at(gain: &Option<Param>, at: i64, length: i64) -> f64 {
     let ratio = |(n, d): (i32, i32)| n as f64 / d as f64;
     match gain {

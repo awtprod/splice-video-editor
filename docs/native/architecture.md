@@ -161,6 +161,8 @@ The reference's sound tests run against `splice-audio` through a renderer-under-
 | Sound clips on picture track numbers (tests do this) | Played, keyed by the positive number | Moved to spare sound tracks (−501…) on import, with their mixer settings | `splice-model` refuses sound on picture tracks |
 | Mono programs and devices | None | Stereo folds to mono as `0.7071·(L + R)` | New; a centred mono source comes back at unity |
 | Source layouts other than mono, stereo and FFmpeg's named surround layouts | Any layout FFmpeg's resampler can fold | Front, centre, LFE, back, side, back-centre and left/right-of-centre speakers, folded with FFmpeg's default coefficients (measured); any other speaker is refused with an error | Refusing beats a silent wrong fold; top and wide speakers are rare in editing sources |
+| A WAV whose data size is the streaming sentinel (0xFFFFFFFF) | FFmpeg reads samples to the end of the file, a chunk after them (`LIST`, `JUNK`) included | The same: to the end of the file, the last partial frame left out | Same as FFmpeg and the reference; a streamed file says nothing about where its samples end. Test: `wav::tests::a_zero_length_data_chunk_is_empty_and_a_streamed_one_runs_to_the_end` |
+| A WAV whose data chunk declares 0 bytes | FFmpeg reads to the end of the file | Empty, unless the RIFF size is also unknown (0xFFFFFFFF or 0): then streamed, read to the end | Zero means zero: a valid empty chunk followed by `JUNK` must not become sound. Same test |
 
 Not ported yet: selecting or mixing several audio streams of one file (`splice-media` opens the default stream), waveform/timecode sync, AAC delivery (encoder slice). AAF consolidation is `splice-aaf`'s, through `splice-audio`'s source readers (below).
 
@@ -180,6 +182,7 @@ The reference's AAF tests run against `splice-aaf` through a writer-under-test s
 | Media linked in place (`/media/linked/...`) | Resolved through the server's link registry | Named by the item's `sourcePath`/`path`; `src` resolved under `--media-root` | No server |
 | Cut notes for picture (camera RAW decode overrides, named Splice effects) | In the report | Not written | Not sound; the shared cut builder is `splice-interchange`'s to port |
 | Eased volume keys inside a trimmed nested clip | Windowed keeping the ease | Windowed linearly | Rare; the clip-gain envelope is linear anyway |
+| Two exports into one folder at the same time | (no locking) | Serialised on one machine: each holds an OS lock (`flock`, `LockFileEx`) on a file in the user's lock folder (`$XDG_RUNTIME_DIR/splice/locks`, else the cache folder, on Linux; `%LOCALAPPDATA%\Splice\locks` on Windows), named by a hash of the folder's canonical path, from its first move to the end of any rollback; nothing but the deliverables lands in the turnover folder. Two machines exporting into one network folder at once are not serialised: the locks are each machine's own | A known limit: export into a shared folder from one machine at a time |
 | Reading AAF | None (writer only) | `inspect` and `import` into a `splice-model` project | New |
 
 The AAF plan builds its own copy of the reference's cut (`splice-aaf/src/cut.rs`, the subset the AAF reads). When `splice-interchange` lands its cut builder, the AAF plan should take that one instead.
@@ -205,6 +208,8 @@ The reference's interchange suites run against `splice-interchange` through a sw
 | Frame counts past ±2^62 | Python integers, unbounded | saturate at ±2^62 | Only timelines over a billion years long differ |
 | A picture track hidden in Splice (`trackState["video:N"].hidden`) | ignored: the track is turned over as visible | the picture is exported disabled (FCPXML `enabled="0"`, FCP 7 XML and OTIO `enabled` on clip and track; an EDL leaves it out) and a clip's own camera sound, which a hidden track still plays in Splice, is written as its own enabled clip on a spare sound track, linked to the picture; the report names the track and the sound track | Hiding is picture only: the receiving app, and Splice reopening the file, show no picture and play the sound |
 | An EDL asked for with other formats when no clip is left to list (every picture hidden or disabled) | the whole export is refused ("The timeline has no clips an EDL can list") | the other formats are written and the report says no EDL was; an EDL asked for alone is still refused | One empty format should not cost the others |
+| A dip to black on a hidden picture track, its clip playing its own camera sound | (no sound copies: the hidden track is turned over as visible) | the sound copy carries the clip's transition as a crossfade; reopened (any format) the sound crossfades through the cut, where Splice dips it | An audio clip carries crossfades only, here and in the reference: its import reads every audio dip as a dissolve. The picture keeps its dip in OTIO (FCP 7 XML and FCPXML write every dip as a cross dissolve, as the reference does) |
+| An EDL holding only locators (a timeline with markers and no clip on the listed track) | written as an EDL of `* LOC:` lines; refused on import ("The EDL contains no events") | the same: written, and refused on import with the same words | Not a divergence: recorded because the round trip fails in both. The differential fuzz requires the same refusals |
 | A sequence start of `0` (or `0.0`) | falsy, so 01:00:00:00 | 00:00:00:00, the same as the label `"00:00:00:00"`; a whole float is a frame count like an integer; a fractional one is refused; only an absent, null or empty value means 01:00:00:00 | One start, whatever its spelling |
 | A source reel the EDL must shorten (`LONG_REEL_NAME` → `LONG_REE`) | the `* REEL` comment names only the file | the comment also names the whole reel (`* REEL LONG_REE = Source.mov (reel LONG_REEL_NAME)`) and the report lists each shortened reel | A conform by reel needs the original identifier |
 | More than 2,000 keys on one property | the rest dropped silently (on export and in every reader) | the same 2,000 kept; the rest reported with their count and times, on export and on import (the readers pass every key to the project builder, which reports) | Nothing is dropped silently |
@@ -235,6 +240,10 @@ switches; effects and unwritten edits; the same without the opt-in; a crossfade'
 an out-of-evidence length; a deletion keeping a graded clip; a check; a template; a `.drp` seed
 with and without the opt-in) give the reference's report and the same rows in every table of the
 written project, random ids masked.
+
+| Case | Reference | splice-nleprojects | Why |
+|---|---|---|---|
+| Project size limits | Premiere: 50 MiB on disk, 250 MiB expanded, 70 MiB of base64 for a project to save over (`premiere.py`). Resolve: a `.drp` up to 256 MiB, 20,000 members, 128 MiB per XML member, 384 MiB of XML in all, 3,000,000 elements; a library database up to 512 MiB, 600,000 rows (`resolve/source.py`) | The same limits, byte for byte; a larger file is refused by its size on disk before it is read | Same as reference |
 
 Resolve saving never writes a `.drp` and never changes an existing project, in the reference and
 here alike: a save adds a new project folder to the library, built from a copy of the seed in the

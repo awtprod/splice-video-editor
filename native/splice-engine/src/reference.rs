@@ -2,14 +2,15 @@
 //!
 //! The reference reads every source whose stream carries no matrix tag as BT.601 (unless the
 //! media item's `colorMatrix` says otherwise), and maps sources tagged SMPTE 240M or FCC to
-//! BT.601 as well (`color_grade.py` `source_matrix`). This engine's own default for untagged
+//! BT.601 as well on its grade path (`color_grade.py` `source_matrix`). This engine's own default for untagged
 //! sources is the industry convention (BT.709 from 720 lines, BT.601 below; see
 //! `docs/native/architecture.md`, "Untagged colour"). So when a reference project is opened or
 //! converted, [`apply_reference_colour_rule`] writes the reference's reading into the project:
 //!
 //! * an untagged Y'CbCr source with no `colorMatrix` gets `colorMatrix: "bt601"` (which the
 //!   engine applies to what the stream leaves untagged, as the reference does);
-//! * a source tagged 240M or FCC gets `colorMatrixOverride: "bt601"`, which replaces the tag;
+//! * a source tagged 240M or FCC gets `colorMatrixOverride: "bt601"`, which replaces the tag
+//!   where the clip is graded (the reference's grade path; ungraded, FFmpeg reads the tag);
 //! * an R'G'B' movie (QuickTime Animation, an R'G'B' screen recording) with no `colorTransfer`
 //!   gets `colorTransfer: "bt709"`: the reference reads its code values as the Rec. 709 signal,
 //!   where the engine would guess sRGB below 720 lines (a 128 grey read as 115). A transfer the

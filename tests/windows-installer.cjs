@@ -81,6 +81,26 @@ async function windowForEditor(userFolders = []) {
 
 // The file is there, partly written and held open, long before the download is done: wait for
 // Electron to say it finished. Each finished download is taken once.
+// ffprobe on the exported file. On a loaded Windows runner the first probe has failed while the
+// file was still held (a virus scan, the download's handle), right after an aborted connection;
+// it is tried three times, 0.5, 1 and 2 s apart, and the last error is thrown as it was.
+async function probeWithRetry(file) {
+  const args = ['-v', 'error', '-show_entries', 'stream=codec_name,nb_frames,width,height', '-of', 'json', file]
+  let last
+  for (const wait of [0, 500, 1000, 2000]) {
+    if (wait) await new Promise(resolve => setTimeout(resolve, wait))
+    try {
+      const out = execFileSync(ffprobe, args, { encoding: 'utf8', timeout: 30000 })
+      JSON.parse(out)
+      return out
+    } catch (error) {
+      last = error
+      console.error(`ffprobe of ${path.basename(file)} failed (${error.message.split('\n')[0]}); ${wait < 2000 ? 'retrying' : 'giving up'}.`)
+    }
+  }
+  throw last
+}
+
 async function waitForDownload(app, file) {
   for (let attempt = 0; attempt < 250; attempt++) {
     const state = await app.evaluate((electronModule, file) => {
@@ -156,9 +176,7 @@ async function main() {
     const status = await page.locator('.render-state').textContent()
     assert.ok(status.startsWith('MP4 exported'), status)
     await waitForDownload(app, rendered)
-    const { streams } = JSON.parse(execFileSync(ffprobe, [
-      '-v', 'error', '-show_entries', 'stream=codec_name,nb_frames,width,height', '-of', 'json', rendered
-    ], { encoding: 'utf8', timeout: 10000 }))
+    const { streams } = JSON.parse(await probeWithRetry(rendered))
     assert.deepEqual(streams[0], { codec_name: 'h264', width: 640, height: 360, nb_frames: '176' })
     assert.equal(streams[1].codec_name, 'aac')
     await page.screenshot({ path: path.join(proof, 'Windows-export.png') })

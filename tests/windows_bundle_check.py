@@ -54,6 +54,18 @@ def main(resources, report_path):
 
     import runtime_check
     problem = runtime_check.startup_problem(strict=True)
+    if problem and 'did not answer' in problem:
+        # A freshly installed ffmpeg.exe is scanned on its first runs, which on a loaded runner
+        # has taken longer than the startup limit. Warm it once and check again with the shipped
+        # limits: a real hang still fails, and the cold start is recorded, not hidden.
+        report['ffmpeg_cold_start'] = problem
+        for flag in ('-version', '-filters'):
+            try:
+                subprocess.run(['ffmpeg', '-hide_banner', flag], stdin=subprocess.DEVNULL, capture_output=True,
+                               timeout=120)
+            except subprocess.TimeoutExpired:
+                break
+        problem = runtime_check.startup_problem(strict=True)
     report['ffmpeg_features'] = problem or 'all required and optional features present'
     if problem:
         failures.append(problem)

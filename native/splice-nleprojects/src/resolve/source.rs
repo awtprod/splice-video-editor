@@ -55,7 +55,7 @@ pub struct Source {
     pub members: Vec<String>,
 }
 
-fn lim(name: &str, default: usize) -> usize {
+pub(crate) fn lim(name: &str, default: usize) -> usize {
     super::limits::size(name, default)
 }
 
@@ -226,16 +226,23 @@ fn is_seq_member(name: &str) -> bool {
     })
 }
 
+/// The refusal of a `.drp` larger than [`MAX_DRP_BYTES`] (or the `--limit` value), and that limit.
+pub fn drp_limit() -> usize {
+    lim("MAX_DRP_BYTES", MAX_DRP_BYTES)
+}
+
+/// The words a `.drp` over [`drp_limit`] is refused with.
+pub fn drp_too_large() -> Error {
+    Error::invalid(format!("The project file is larger than Splice opens ({} MB).", drp_limit() / (1024 * 1024)))
+}
+
 /// Read a `.drp` archive.
 pub fn load_drp(data: &[u8]) -> Result<Source> {
     if data.is_empty() {
         return Err(Error::invalid("The file is empty."));
     }
-    if data.len() > lim("MAX_DRP_BYTES", MAX_DRP_BYTES) {
-        return Err(Error::invalid(format!(
-            "The project file is larger than Splice opens ({} MB).",
-            lim("MAX_DRP_BYTES", MAX_DRP_BYTES) / (1024 * 1024)
-        )));
+    if data.len() > drp_limit() {
+        return Err(drp_too_large());
     }
     if data.starts_with(SQLITE_MAGIC) {
         return Err(Error::invalid("This is a Resolve library database. Use File → Open from Resolve library."));
@@ -868,7 +875,12 @@ pub fn load_library(path: &Path, scratch: Option<&Path>, keep: Option<Keep>) -> 
     let path = if path.is_dir() { path.join("Project.db") } else { path.to_path_buf() };
     let folder = scratch_dir(scratch)?;
     let (copy, digest) = snapshot(&path, &folder.0, 6, Duration::from_millis(500))?;
-    let head = std::fs::read(&copy).map(|b| b.get(..16).map(<[u8]>::to_vec).unwrap_or_default()).unwrap_or_default();
+    // The header only (the snapshot may be hundreds of megabytes).
+    let head = {
+        use std::io::Read;
+        let mut head = [0u8; 16];
+        std::fs::File::open(&copy).and_then(|mut f| f.read_exact(&mut head)).map(|()| head.to_vec()).unwrap_or_default()
+    };
     if head != SQLITE_MAGIC {
         return Err(Error::invalid(format!("{} is not a Resolve project database.", file_name(&path))));
     }

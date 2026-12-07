@@ -56,10 +56,15 @@ fn header_length(data: &[u8]) -> Result<usize> {
     Ok(pos)
 }
 
+/// The words a project over [`MAX_PROJECT_BYTES`] is refused with (the reference's).
+pub fn too_large() -> Error {
+    Error::invalid("Premiere project is too large")
+}
+
 /// The project bytes as XML plus framing (`None` for an uncompressed file), bounded.
 pub fn decompress(data: &[u8]) -> Result<(Vec<u8>, Option<Framing>)> {
     if data.len() > MAX_PROJECT_BYTES {
-        return Err(Error::invalid("Premiere project is too large"));
+        return Err(too_large());
     }
     if !data.starts_with(&[0x1f, 0x8b]) {
         return Ok((data.to_vec(), None));

@@ -122,12 +122,17 @@ def _new_projects(camera):
 
 
 def _normal(p):
+    """``p`` with the identifiers each side draws numbered in first-seen order: media item UIDs
+    in media order, link groups in clip order. Which clips share a group, and which media share a
+    UID, still has to match (one value for every group hid a wrong link)."""
     p = strip(p)
+    uids, groups = {}, {}
     for m in p.get('media', []):
-        m.pop('premiereItemUID', None)
+        if m.get('premiereItemUID'):
+            m['premiereItemUID'] = uids.setdefault(m['premiereItemUID'], f'<uid{len(uids) + 1}>')
     for c in p.get('clips', []):
         if c.get('linkGroup'):
-            c['linkGroup'] = 'linked'
+            c['linkGroup'] = groups.setdefault(c['linkGroup'], f'<group{len(groups) + 1}>')
     return p
 
 
