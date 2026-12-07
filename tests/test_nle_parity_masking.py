@@ -28,6 +28,35 @@ class ParityMasking(unittest.TestCase):
         out = resolve_parity.canonical(blob)
         self.assertEqual(out['Bin'][0][0], out['Media'][0][0].encode('utf-16-be'))
 
+    def test_resolve_numbering_does_not_depend_on_row_order(self):
+        # The review's case: two id-only rows, referenced by a red and a blue row; reversing the
+        # id-only rows (SQL promises no order) changes nothing.
+        wired = {'A': [(A,), (B,)], 'B': [(A, 'red'), (B, 'blue')]}
+        reversed_rows = {'A': [(B,), (A,)], 'B': [(A, 'red'), (B, 'blue')]}
+        self.assertEqual(resolve_parity.canonical(wired), resolve_parity.canonical(reversed_rows))
+        # Every table reversed, and fresh ids, as well.
+        fresh = {'A': [(C,), (A,)], 'B': [(A, 'blue'), (C, 'red')]}
+        self.assertEqual(resolve_parity.canonical(wired), resolve_parity.canonical(fresh))
+        # Rewired (red and blue on one id) still differs, in either order.
+        shared = {'A': [(A,), (B,)], 'B': [(A, 'red'), (A, 'blue')]}
+        self.assertNotEqual(resolve_parity.canonical(wired), resolve_parity.canonical(shared))
+        self.assertNotEqual(resolve_parity.canonical(reversed_rows), resolve_parity.canonical(shared))
+        # Ties only the next table breaks: a chain of id-only rows, told apart two links away.
+        D = '0e1a7c2e-4444-4aaa-bbbb-000000000004'
+        chain = {'A': [(A,), (B,)], 'L': [(A, C), (B, D)], 'T': [(C, 'red'), (D, 'blue')]}
+        flipped = {'A': [(B,), (A,)], 'L': [(B, D), (A, C)], 'T': [(D, 'blue'), (C, 'red')]}
+        swapped = {'A': [(A,), (B,)], 'L': [(A, D), (B, C)], 'T': [(C, 'red'), (D, 'blue')]}
+        self.assertEqual(resolve_parity.canonical(chain), resolve_parity.canonical(flipped))
+        # (Swapping which link leads where is the same graph up to renaming: equal too.)
+        self.assertEqual(resolve_parity.canonical(chain), resolve_parity.canonical(swapped))
+        # Both links leading to one id is different wiring, found two links away.
+        joined = {'A': [(A,), (B,)], 'L': [(A, C), (B, C)], 'T': [(C, 'red'), (D, 'blue')]}
+        self.assertNotEqual(resolve_parity.canonical(chain), resolve_parity.canonical(joined))
+        # An id in a UTF-16 blob counts as the same id while refining.
+        blob = {'A': [(A,), (B,)], 'B': [(A.encode('utf-16-be'), 'red'), (B.encode('utf-16-be'), 'blue')]}
+        blob_rev = {'A': [(B,), (A,)], 'B': [(B.encode('utf-16-be'), 'blue'), (A.encode('utf-16-be'), 'red')]}
+        self.assertEqual(resolve_parity.canonical(blob), resolve_parity.canonical(blob_rev))
+
     def test_premiere_link_groups_keep_who_is_linked_with_whom(self):
         clips = lambda *groups: {'clips': [{'id': f'c{i}', 'linkGroup': g} for i, g in enumerate(groups)], 'media': []}
         self.assertNotEqual(nle_premiere_parity._normal(clips('a', 'a', 'b', 'b')),

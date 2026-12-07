@@ -44,30 +44,58 @@ def mask(value):
     return value
 
 
+def _relabel(value, label):
+    """``value`` with every random id (text, bytes, UTF-16 bytes) replaced by ``label(id)``."""
+    if isinstance(value, str):
+        return UUID.sub(lambda m: label(m.group(0)), value)
+    if isinstance(value, bytes):
+        value = UUID_16.sub(lambda m: label(m.group(0).decode('utf-16-be', 'replace')).encode('utf-16-be'), value)
+        return UUID_B.sub(lambda m: label(m.group(0).decode()).encode(), value)
+    return value
+
+
 def canonical(raw):
-    """Every table's rows with the random ids numbered in first-seen order (``<id1>``, ``<id2>``,
-    ...; the same id in text, bytes and UTF-16 blobs gets the same number): rows are put in a
-    stable order with the ids masked, then numbered table by table, row by row. Equal ids stay
-    equal and different ids stay different, so a row pointing at the wrong id differs (a single
-    ``<id>`` for every id hid that)."""
+    """Every table's rows with the random ids numbered by their wiring (``<id1>``, ``<id2>``,
+    ...; the same id in text, bytes and UTF-16 blobs gets the same number). Equal ids stay equal
+    and different ids stay different, so a row pointing at the wrong id differs (a single
+    ``<id>`` for every id hid that).
+
+    The numbering does not depend on the order of the rows (SQL gives none): ids are told apart
+    by the masked content of the rows that hold them, then by those rows with the other ids they
+    hold told apart the same way, round after round until nothing more separates (colour
+    refinement, as Weisfeiler-Leman). Ids still alike after that sit in rows that are alike, so
+    numbering them either way gives the same tables."""
+    rows = [(name, row) for name in sorted(raw) for row in raw[name]]
+    holders = {}
+    for i, (_, row) in enumerate(rows):
+        for v in row:
+            _relabel(v, lambda text, i=i: holders.setdefault(text, set()).add(i) or text)
+    colour = dict.fromkeys(holders, '')
+
+    def seen(i, me=None):
+        name, row = rows[i]
+        return repr((name, tuple(_relabel(v, lambda t: '<self>' if t == me else f'<{colour[t]}>') for v in row)))
+
+    while True:
+        signature = {t: (colour[t], tuple(sorted(seen(i, t) for i in holders[t]))) for t in holders}
+        ranks = {s: str(n) for n, s in enumerate(sorted(set(signature.values())))}
+        refined = {t: ranks[signature[t]] for t in holders}
+        if len(set(refined.values())) == len(set(colour.values())):
+            break
+        colour = refined
+    # Rows in an order fixed by their content (ids as their colours), then ids numbered as met.
     numbers = {}
 
     def number(text):
         return numbers.setdefault(text, f'<id{len(numbers) + 1}>')
 
-    def renumber(value):
-        if isinstance(value, str):
-            return UUID.sub(lambda m: number(m.group(0)), value)
-        if isinstance(value, bytes):
-            value = UUID_16.sub(lambda m: number(m.group(0).decode('utf-16-be', 'replace'))
-                                .encode('utf-16-be'), value)
-            return UUID_B.sub(lambda m: number(m.group(0).decode()).encode(), value)
-        return value
-
-    out = {}
-    for name in sorted(raw):
-        rows = sorted(raw[name], key=lambda r: repr(tuple(mask(v) for v in r)))
-        out[name] = [tuple(renumber(v) for v in r) for r in rows]
+    order = sorted(range(len(rows)), key=lambda i: (rows[i][0], seen(i)))
+    out = {name: [] for name in sorted(raw)}
+    for i in order:
+        name, row = rows[i]
+        out[name].append(tuple(_relabel(v, number) for v in row))
+    for name in out:
+        out[name].sort(key=repr)
     return out
 
 
