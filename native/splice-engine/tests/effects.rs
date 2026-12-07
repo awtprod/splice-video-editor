@@ -470,6 +470,20 @@ fn still_scenes_analyse_as_still() {
             "color=c=black:s=320x192:r=25:d=1,format=yuv420p,drawbox=x=180:y=0:w=16:h=192:color=white:t=fill"
                 .to_owned(),
         ),
+        // A title card (letter strokes as boxes: no font needed), every frame identical (a sub-pixel
+        // fit had moved it 0.52 px).
+        (
+            "title",
+            format!(
+                "color=c=gray:{base},drawbox=x=120:y=90:w=6:h=40:color=white:t=fill,drawbox=x=120:y=90:w=24:h=6:color=white:t=fill,drawbox=x=150:y=90:w=6:h=40:color=white:t=fill,drawbox=x=150:y=127:w=20:h=6:color=white:t=fill,drawbox=x=180:y=96:w=18:h=34:color=white:t=fill,drawbox=x=210:y=90:w=6:h=40:color=white:t=fill,drawbox=x=228:y=90:w=24:h=6:color=white:t=fill"
+            ),
+        ),
+        // Shading with an exposure change of five codes every other frame (it read as 12 px of
+        // motion each frame).
+        (
+            "flicker",
+            "nullsrc=s=320x192:r=24:d=1,geq=lum='40+0.4*X+0.3*Y+5*mod(N\\,2)':cb=128:cr=128,format=yuv420p".to_owned(),
+        ),
     ];
     let mut wrong = Vec::new();
     for (i, (name, graph)) in scenes.iter().enumerate() {
@@ -503,32 +517,38 @@ fn still_scenes_analyse_as_still() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// The export never reuses a cached stabilised nest: exported, its file replaced at the same
-/// path, exported again, the analysis no longer matches and the export refuses (served from the
-/// nest cache, the second export showed the old file's frame).
+/// The export never reuses a cached stabilised nest: exported twice, then the nested clip
+/// lengthened past its analysis, the export refuses (served from the nest cache, the frame
+/// already drawn came back and the export went ahead).
 #[test]
 fn a_stabilised_nest_is_checked_again_on_every_export() {
     let Some(gpu) = common::gpu() else { return };
     let dir = tm::scratch("fx-stabilize-nest-export");
     let shaky = pattern(&dir, "a.mkv", true, 3);
-    let still = pattern(&dir, "b.mkv", false, 3);
     let store = dir.join("store");
     let stabilizer = Stabilizer::new(Store::new(&store));
     let id = stabilizer.start(&shaky, 0.4, 1.6).expect("starts");
     assert!(matches!(stabilizer.wait(&id), Status::Done { .. }));
-    let child = json!({"name": "child", "width": 320, "height": 192, "fps": 25,
-        "media": [{"id": "m", "name": "m", "src": s(&shaky), "type": "video", "duration": 3}],
-        "clips": [{"id": "k", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 0.9, "in": 0.6,
-                   "effects": {"stabilize": {"analysis": id}}}]});
-    let p = project(json!({"name": "top", "width": 320, "height": 192, "fps": 25,
-        "media": [{"id": "n", "name": "n", "src": "", "type": "video", "duration": 0.9, "nestedSequence": "s-n", "nestedProject": child}],
-        "clips": [{"id": "c", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 0.9, "in": 0}]}));
+    // The nested clip, `duration` seconds from 0.6 s into the file.
+    let make = |duration: f64| {
+        let child = json!({"name": "child", "width": 320, "height": 192, "fps": 25,
+            "media": [{"id": "m", "name": "m", "src": s(&shaky), "type": "video", "duration": 3}],
+            "clips": [{"id": "k", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": duration, "in": 0.6,
+                       "effects": {"stabilize": {"analysis": id}}}]});
+        project(json!({"name": "top", "width": 320, "height": 192, "fps": 25,
+            "media": [{"id": "n", "name": "n", "src": "", "type": "video", "duration": 0.9, "nestedSequence": "s-n", "nestedProject": child}],
+            "clips": [{"id": "c", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 0.9, "in": 0}]}))
+    };
     let mut e = Engine::new(&gpu, EngineOptions { stabilize_store: Some(store), ..Default::default() });
+    let p = make(0.9);
     e.render_frame(&gpu, &p, 3, 320, 192, Strictness::Export).expect("first export");
     e.render_frame(&gpu, &p, 3, 320, 192, Strictness::Export).expect("second export");
-    std::fs::copy(&still, &shaky).unwrap();
-    let err = e.render_frame(&gpu, &p, 3, 320, 192, Strictness::Export).expect_err("refused after the file changed");
-    assert_eq!(err.to_string(), splice_engine::stabilize::MISSING);
+    // The nested clip now runs to 1.8 s, past the analysed 0.4–1.6 s.
+    let p = make(1.2);
+    let err = e
+        .render_frame(&gpu, &p, 3, 320, 192, Strictness::Export)
+        .expect_err("refused once the clip outruns its analysis");
+    assert_eq!(err.to_string(), splice_engine::stabilize::TRIMMED);
 }
 
 /// A transform that moves a frame mostly out of the picture is never drawn silently: the frame
@@ -567,6 +587,64 @@ fn a_frame_moved_mostly_out_of_the_picture_is_reported() {
     }
     let (_, _, early) = e.render_frame(&gpu, &p, 0, 320, 192, Strictness::Monitor).unwrap();
     assert!(!early.notices.iter().any(|n| n.to_string().contains("mostly out")), "{:?}", early.notices);
+    // Just under half shown (159 of 320 columns, 49.69 %) is reported too (it was not).
+    let id = "0123456789abcdef0123456789abcdef";
+    let motion = splice_engine::stabilize::Motion {
+        steps: (0..n).map(|i| if i == 1 { [161.0, 0.0, 0.0] } else { [0.0; 3] }).collect(),
+        tripod: (0..n).map(|i| if i == 0 { [0.0; 3] } else { [161.0, 0.0, 0.0] }).collect(),
+        ..motion
+    };
+    store.save(id, &motion).unwrap();
+    let p = one_clip(&clip, json!({"stabilize": {"analysis": id, "tripod": true, "autoZoom": 0}}));
+    let (_, _, report) = e.render_frame(&gpu, &p, 20, 320, 192, Strictness::Monitor).unwrap();
+    assert!(report.notices.iter().any(|n| n.to_string().contains("mostly out of the frame")), "{:?}", report.notices);
+}
+
+/// A pan over smooth, low-texture shading (no corner or edge any block is sure of): the whole
+/// picture's shift is the evidence, so the pan is measured (it was taken as no motion, and the
+/// tripod export left the pan in); the review's fixture, 4 pixels a frame.
+#[test]
+fn a_low_texture_pan_is_measured() {
+    let dir = tm::scratch("fx-hills-pan");
+    let path = dir.join("hills.mkv");
+    tm::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "nullsrc=s=420x192:r=24:d=1,geq=lum='110+10*sin(X/67)+8*cos((X+Y)/56)+5*sin(Y/26)':cb=128:cr=128,crop=320:192:4*n:0,format=yuv444p",
+        "-c:v",
+        "ffv1",
+        &s(&path),
+    ]);
+    let m = splice_engine::stabilize::analyze(&path, 0.0, 0.5, &mut |_, _| true).expect("analyses");
+    for (i, (st, pose)) in m.steps.iter().zip(&m.tripod).enumerate().skip(1) {
+        assert!((st[0] + 4.0).abs() < 0.3 && st[1].abs() < 0.3, "step {i}: {st:?}");
+        assert!((pose[0] + 4.0 * i as f64).abs() < 0.6 && pose[1].abs() < 0.6, "tripod {i}: {pose:?}");
+    }
+}
+
+/// The largest step (a quarter of the picture's smaller side between neighbouring frames) holds
+/// for every stored step, including one derived from the first-frame measurements (58 px
+/// passed a 48 px limit).
+#[test]
+fn no_stored_step_passes_the_limit() {
+    let dir = tm::scratch("fx-step-cap");
+    let path = dir.join("cap.mkv");
+    // A still noise field cropped at x 80, 112, 54, 80, 112, 54, ...
+    tm::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "nullsrc=s=480x192:r=24:d=1,geq=lum='random(1)*255':cb=128:cr=128,trim=end_frame=1,loop=loop=24:size=1,setpts=N/24/TB,crop=320:192:x='80+32*eq(mod(n\\,3)\\,1)-26*eq(mod(n\\,3)\\,2)':y=0,format=yuv444p",
+        "-c:v",
+        "ffv1",
+        &s(&path),
+    ]);
+    let m = splice_engine::stabilize::analyze(&path, 0.0, 0.9, &mut |_, _| true).expect("analyses");
+    let limit = 0.25 * 192.0 + 1e-9;
+    for (i, st) in m.steps.iter().enumerate() {
+        assert!(st[0].hypot(st[1]) <= limit, "step {i}: {st:?} passes {limit} px");
+    }
 }
 
 /// A long-lived engine draws a file overwritten in place (same path, same media item) with its
@@ -602,5 +680,55 @@ fn a_file_overwritten_in_place_is_drawn_anew() {
         let px = render(&mut e, &gpu, p, 3);
         let c = at(&px, 64, 32, 16);
         assert!(c[2] > 0.9 && c[0] < 0.3, "{name}: the new (blue) picture, not the cached red: {c:?}");
+    }
+}
+
+/// Review of #55, item 1: playback (one `PlaybackSession`, decode-ahead workers) of a file
+/// overwritten in place with one of the same size, its modification time put back: from the
+/// frame it changes on, every frame shows the new picture, flat and nested (frame 4 turned blue,
+/// frame 5 showed the old red again from the worker's queue).
+#[test]
+fn playback_follows_a_file_overwritten_in_place() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("fx-overwrite-play");
+    let red = flat(&dir, "red.mkv", "0xff2020", 64, 32);
+    let blue = flat(&dir, "blue.mkv", "0x2020ff", 64, 32);
+    // The same size: the smaller one padded at its end (the container ignores it).
+    let (mut r, mut b) = (std::fs::read(&red).unwrap(), std::fs::read(&blue).unwrap());
+    let len = r.len().max(b.len());
+    r.resize(len, 0);
+    b.resize(len, 0);
+    for (nested, name) in [(false, "flat"), (true, "nested")] {
+        let shown = dir.join(format!("shown-{name}.mkv"));
+        std::fs::write(&shown, &r).unwrap();
+        let clip = json!({"id": "k", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0});
+        let p = if nested {
+            let child = json!({"name": "child", "width": 64, "height": 32, "fps": 24, "media": [media("m", &shown)], "clips": [clip]});
+            project(json!({"name": "top", "width": 64, "height": 32, "fps": 24,
+                "media": [{"id": "n", "name": "n", "src": "", "type": "video", "duration": 2, "nestedSequence": "s-n", "nestedProject": child}],
+                "clips": [{"id": "c", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0}]}))
+        } else {
+            project(
+                json!({"name": "flat", "width": 64, "height": 32, "fps": 24, "media": [media("m", &shown)], "clips": [clip]}),
+            )
+        };
+        let target = splice_render::Compositor::target(&gpu, 64, 32).unwrap();
+        let mut e = Engine::new(&gpu, EngineOptions::default());
+        let mut session = splice_engine::PlaybackSession::new(splice_engine::SequenceId::Main, 1.0);
+        for n in 0..14 {
+            if n == 4 {
+                let t = std::fs::metadata(&shown).unwrap().modified().unwrap();
+                std::fs::write(&shown, &b).unwrap();
+                std::fs::File::options().write(true).open(&shown).unwrap().set_modified(t).unwrap();
+            }
+            session.render(&mut e, &gpu, &p, p.frame_rate.frames(n), &target).unwrap();
+            let px = splice_render::read_texture(&gpu, &target).unwrap().2;
+            let c = at(&px, 64, 32, 16);
+            if n < 4 {
+                assert!(c[0] > 0.9 && c[2] < 0.3, "{name} frame {n}: red before the overwrite {c:?}");
+            } else {
+                assert!(c[2] > 0.9 && c[0] < 0.3, "{name} frame {n}: the new (blue) picture {c:?}");
+            }
+        }
     }
 }

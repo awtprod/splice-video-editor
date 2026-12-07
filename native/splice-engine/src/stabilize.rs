@@ -507,6 +507,21 @@ fn clearly_best(best: f32, next: f32) -> bool {
 /// direction it can tell) wins, so objects moving on their own are outliers, and a translation
 /// plus rotation is fitted to the blocks that agree.
 fn step(a: &[Grey], b: &[Grey], guesses: &[(f64, f64)]) -> ([f64; 3], bool) {
+    let raw = b;
+    let same = matched(a, raw, (0, 0));
+    let (a0, w, h) = (&a[0], a[0].w as i32, a[0].h as i32);
+    let unmoved = |b: &[Grey]| cost(a0, &b[0], 0, 0, 0, 0, w, h, 1).unwrap_or(f32::INFINITY);
+    let (as_is, matched_still) = (unmoved(raw), unmoved(&same));
+    // The same picture, its brightness apart (within a fortieth of a code on average): exactly
+    // no motion, not a sub-pixel fit's drift.
+    if matched_still <= 1e-4 {
+        return ([0.0; 3], true);
+    }
+    // Brightness matched (one gain and offset) only when a change of brightness, not motion,
+    // is most of the difference between the frames: matching two frames of a large move by
+    // their whole pictures' means and spreads biases the match.
+    let brightness = matched_still < 0.5 * as_is;
+    let mut b = if brightness { &same } else { raw };
     // Where to look: the guesses (the tripod pass: where the steps put the frame, and where the
     // last frame was), and a search from scratch.
     let mut starts: Vec<(i32, i32)> = guesses.iter().map(|g| (g.0.round() as i32, g.1.round() as i32)).collect();
@@ -515,8 +530,19 @@ fn step(a: &[Grey], b: &[Grey], guesses: &[(f64, f64)]) -> ([f64; 3], bool) {
     // And a search from scratch, when it finds a shift clearly better than not moving.
     // Not moving is always a candidate, and so is the whole picture's shift when it is clearly
     // better than not moving.
-    let whole = coarse(a, b);
-    for candidate in [Some((0, 0)), whole].into_iter().flatten() {
+    let mut whole = coarse(a, b);
+    // Brightness matched again over the part both frames show at that shift (new content coming
+    // in at one edge moves the whole pictures' means, and on smooth shading that bias moves the
+    // shift).
+    let rematched;
+    if let Some(w) = whole
+        && brightness
+    {
+        rematched = matched(a, raw, w.at);
+        b = &rematched;
+        whole = coarse(a, b);
+    }
+    for candidate in [Some((0, 0)), whole.map(|w| w.at)].into_iter().flatten() {
         if !starts.contains(&candidate) {
             starts.push(candidate);
         }
@@ -541,12 +567,14 @@ fn step(a: &[Grey], b: &[Grey], guesses: &[(f64, f64)]) -> ([f64; 3], bool) {
         .filter(|f| f.1.0 * 10 >= most * 6)
         .min_by(|x, y| whole_cost(&x.0).total_cmp(&whole_cost(&y.0)).then(y.1.cmp(&x.1)))
         .copied();
-    // Without blocks that agree: the whole picture's shift when it is clearly better than not
-    // moving (a frame with few corners), else no motion (a still, flat, striped or grainy
-    // picture), marked unsure.
+    // Without blocks that agree: the whole picture's shift when it is clear evidence on its own
+    // (a pan over smooth shading, a frame with few corners); else its whole-pixel shift, marked
+    // unsure (the tripod pass measures such a frame against the first); else no motion (a
+    // still, flat, striped or grainy picture), marked unsure.
     match (best, whole) {
         (Some((p, _)), _) => (p, true),
-        (None, Some(c)) => ([c.0 as f64, c.1 as f64, 0.0], false),
+        (None, Some(Whole { evidence: Some(e), .. })) => ([e[0], e[1], 0.0], true),
+        (None, Some(w)) => ([w.at.0 as f64, w.at.1 as f64, 0.0], false),
         (None, None) => ([0.0; 3], false),
     }
 }
@@ -577,9 +605,14 @@ fn attempt(a: &[Grey], b: &[Grey], (x, y): (i32, i32), reach_extra: i32) -> Opti
     consensus(&fields, centre)
 }
 
-/// The whole-pixel shift from scratch, coarse to fine over the pyramid, when it is clearly better
-/// than not moving.
-fn coarse(a: &[Grey], b: &[Grey]) -> Option<(i32, i32)> {
+/// The whole picture's shift from scratch, coarse to fine over the pyramid to full size: a place
+/// for blocks to start looking when it is clearly better than not moving at the coarsest level
+/// (15 %), and evidence of motion on its own, refined to a fraction of a pixel, when at full
+/// size it is 30 % better than not moving and its cost is pinned in both directions around it
+/// (a pan over smooth, low-texture shading moves the whole picture this way while no block is
+/// sure on its own; a still stripe, or shading in one direction only, is not pinned along
+/// itself).
+fn coarse(a: &[Grey], b: &[Grey]) -> Option<Whole> {
     let top = a.len() - 1;
     let (tw, th) = (a[top].w as i32, a[top].h as i32);
     let r = (tw.min(th) / 4).max(4);
@@ -588,12 +621,8 @@ fn coarse(a: &[Grey], b: &[Grey]) -> Option<(i32, i32)> {
     let rect = (r, r, tw - r, th - r);
     let found = search_full(&a[top], &b[top], (0, 0), r, rect, 1)?;
     let still = cost(&a[top], &b[top], 0, 0, rect.0, rect.1, rect.2, rect.3, 1)?;
-    // Only a shift clearly better than not moving, and with no twin, is a place to start from: a
-    // repeated pattern (a checkerboard) makes another local minimum a period away that costs
-    // nearly as much; a valley along vertical bars, rising away from its lowest point, does not.
-    if found.at == (0, 0) || still - found.cost < (0.15 * still).max(0.002) {
-        return None;
-    }
+    // Where blocks start looking: a shift clearly better than not moving at the coarsest level.
+    let start = found.at != (0, 0) && still - found.cost >= (0.15 * still).max(0.002);
     let (mut x, mut y) = found.at;
     for level in (0..top).rev() {
         let (w, h) = (a[level].w as i32, a[level].h as i32);
@@ -608,7 +637,72 @@ fn coarse(a: &[Grey], b: &[Grey]) -> Option<(i32, i32)> {
             None => (x * 2, y * 2),
         };
     }
-    Some((x, y))
+    if (x, y) == (0, 0) {
+        return None;
+    }
+    let evidence = (|| {
+        let (a0, b0) = (&a[0], &b[0]);
+        let (w, h) = (a0.w as i32, a0.h as i32);
+        let m = x.abs().max(y.abs()) + 4;
+        if w - 2 * m < 16 || h - 2 * m < 16 {
+            return None;
+        }
+        let step = if w > 480 { 2 } else { 1 };
+        let c = |dx: i32, dy: i32| cost(a0, b0, x + dx, y + dy, m, m, w - m, h - m, step).map(f64::from);
+        let (best, still) = (c(0, 0)?, cost(a0, b0, 0, 0, m, m, w - m, h - m, step).map(f64::from)?);
+        // Relative, so smooth low-contrast shading counts as well as texture; noise that
+        // changes every frame never improves this much by shifting.
+        if still < 1e-4 || still - best < 0.3 * still {
+            return None;
+        }
+        let (l, r_, u, d) = (c(-1, 0)?, c(1, 0)?, c(0, -1)?, c(0, 1)?);
+        let (cxx, cyy) = (l + r_ - 2.0 * best, u + d - 2.0 * best);
+        let cxy = (c(1, 1)? + c(-1, -1)? - c(1, -1)? - c(-1, 1)?) / 4.0;
+        let root = ((cxx - cyy).powi(2) + 4.0 * cxy * cxy).sqrt();
+        let (least, most) = (0.5 * (cxx + cyy - root), 0.5 * (cxx + cyy + root));
+        if most <= 1e-5 || least < 0.15 * most {
+            return None;
+        }
+        let sub = |l: f64, r: f64, k: f64| if k > 1e-12 { (0.5 * (l - r) / k).clamp(-0.5, 0.5) } else { 0.0 };
+        Some([x as f64 + sub(l, r_, cxx), y as f64 + sub(u, d, cyy)])
+    })();
+    (start || evidence.is_some()).then_some(Whole { at: (x, y), evidence })
+}
+
+/// The whole picture's shift ([`coarse`]): the whole pixel (where blocks start looking), and,
+/// when it is evidence on its own, refined.
+#[derive(Clone, Copy)]
+struct Whole {
+    at: (i32, i32),
+    evidence: Option<[f64; 2]>,
+}
+
+/// `b` with its brightness matched to `a` (one gain and offset, from their means and spreads over
+/// the part both show when `a`'s content is at `(dx, dy)` in `b`): a change of exposure between
+/// frames is not motion.
+fn matched(a: &[Grey], b: &[Grey], (dx, dy): (i32, i32)) -> Vec<Grey> {
+    let (a0, b0) = (&a[0], &b[0]);
+    let (lx, ly) = ((-dx).max(0), (-dy).max(0));
+    let (hx, hy) = ((b0.w as i32 - dx).min(a0.w as i32), (b0.h as i32 - dy).min(a0.h as i32));
+    let stats = |g: &Grey, ox: i32, oy: i32| {
+        let (mut n, mut sum, mut sq) = (0usize, 0.0f64, 0.0f64);
+        for y in ly..hy.max(ly) {
+            let row = (y + oy) as usize * g.w;
+            for x in lx..hx.max(lx) {
+                let v = g.v[row + (x + ox) as usize] as f64;
+                (n, sum, sq) = (n + 1, sum + v, sq + v * v);
+            }
+        }
+        let n = n.max(1) as f64;
+        let mean = sum / n;
+        (mean, (sq / n - mean * mean).max(0.0).sqrt())
+    };
+    let ((ma, sa), (mb, sb)) = (stats(a0, 0, 0), stats(b0, dx, dy));
+    let gain = if sb > 1e-6 && sa > 1e-6 { (sa / sb).clamp(0.5, 2.0) } else { 1.0 };
+    let offset = ma - gain * mb;
+    b.iter()
+        .map(|g| Grey { w: g.w, h: g.h, v: g.v.iter().map(|&v| (gain * v as f64 + offset) as f32).collect() })
+        .collect()
 }
 
 /// A block's motion.
@@ -873,6 +967,10 @@ pub fn analyze(path: &Path, source_in: f64, source_out: f64, progress: Progress<
             let da = direct[2] - pose[2];
             let (qx, qy) = rotate(da, pose[0], pose[1]);
             s = [direct[0] - qx, direct[1] - qy, da];
+            if !plausible(&s, 1.0) {
+                // The same limit on a step derived from the first-frame measurements.
+                s = [0.0; 3];
+            }
         }
         pose = if direct_sure { direct } else { predicted };
         pose_sure = direct_sure;
@@ -1055,21 +1153,47 @@ pub fn transforms(m: &Motion, s: &Settings, width: u32, height: u32) -> Vec<Affi
     (0..n).map(|i| to.then(inner(i, magnify(zooms[i]))).then(back)).collect()
 }
 
-/// The share of a `w`×`h` stabilised picture that shows the source through `inner` (the rest
-/// is black), measured on a 16 × 16 grid of pixel centres.
+/// The share of a `w`×`h` stabilised picture that shows the source through `inner` (the rest is
+/// black): the exact area of the picture whose source position lies inside the source (the
+/// source rectangle taken back through `inner`, clipped to the picture).
 pub fn shown(inner: &Affine, w: u32, h: u32) -> f64 {
     let (fw, fh) = (w as f64, h as f64);
-    let mut inside = 0;
-    for j in 0..16 {
-        for i in 0..16 {
-            let (x, y) = ((i as f64 + 0.5) * fw / 16.0, (j as f64 + 0.5) * fh / 16.0);
-            let (sx, sy) = inner.apply(x, y);
-            if (0.0..=fw).contains(&sx) && (0.0..=fh).contains(&sy) {
-                inside += 1;
+    let Some(back) = inner.inverse() else { return 0.0 };
+    let mut poly: Vec<(f64, f64)> =
+        [(0.0, 0.0), (fw, 0.0), (fw, fh), (0.0, fh)].iter().map(|&(x, y)| back.apply(x, y)).collect();
+    // Sutherland–Hodgman against the picture's four edges.
+    // How far inside edge `e` (left, right, top, bottom) a point is.
+    let inside = |e: usize, p: &(f64, f64)| match e {
+        0 => p.0,
+        1 => fw - p.0,
+        2 => p.1,
+        _ => fh - p.1,
+    };
+    for e in 0..4 {
+        let mut out = Vec::with_capacity(poly.len() + 4);
+        for k in 0..poly.len() {
+            let (a, b) = (poly[k], poly[(k + 1) % poly.len()]);
+            let (da, db) = (inside(e, &a), inside(e, &b));
+            if da >= 0.0 {
+                out.push(a);
+            }
+            if (da >= 0.0) != (db >= 0.0) {
+                let t = da / (da - db);
+                out.push((a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t));
             }
         }
+        poly = out;
+        if poly.is_empty() {
+            return 0.0;
+        }
     }
-    inside as f64 / 256.0
+    let twice: f64 = (0..poly.len())
+        .map(|k| {
+            let (a, b) = (poly[k], poly[(k + 1) % poly.len()]);
+            a.0 * b.1 - b.0 * a.1
+        })
+        .sum();
+    (twice.abs() / 2.0 / (fw * fh)).clamp(0.0, 1.0)
 }
 
 // ------------------------------------------------------------------------------- jobs
@@ -1384,6 +1508,20 @@ mod tests {
         let t = transforms(&m, &limited, 320, 192);
         let (x, _) = t[30].apply(160.0, 96.0);
         assert!((x - 161.0).abs() < 1e-6, "{x}");
+    }
+
+    /// The review's boundary: a picture moved 161 of 320 pixels shows 159/320 = 49.7 % of the
+    /// source (the earlier 16-column sampler said exactly half, and no warning came).
+    #[test]
+    fn the_shown_share_is_exact() {
+        let t = Affine::translate(161.0, 0.0);
+        assert!((shown(&t, 320, 192) - 159.0 / 320.0).abs() < 1e-12);
+        assert!(shown(&t, 320, 192) < 0.5);
+        assert_eq!(shown(&Affine::IDENTITY, 320, 192), 1.0);
+        assert_eq!(shown(&Affine::translate(400.0, 0.0), 320, 192), 0.0);
+        // Zoomed out by half about the centre: a quarter of the picture shows the source.
+        let half = Affine { a: 2.0, b: 0.0, c: -160.0, d: 0.0, e: 2.0, f: -96.0 };
+        assert!((shown(&half, 320, 192) - 0.25).abs() < 1e-12);
     }
 
     #[test]

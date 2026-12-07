@@ -296,7 +296,7 @@ Items 1–4 and 6 are built, and the Linux half of 5; numbers, tests and what is
 - **Frames.** `VideoFrame::pixels` is `Pixels::Cpu` (the decoder's reference-counted `AVFrame` planes, read in place) or `Pixels::Hardware` (VAAPI surface, D3D11 texture). Conversions and downloads use buffer pools. No `Vec` copy of a picture anywhere.
 - **Upload.** One CPU copy, `AVFrame` rows → a ring of four mapped staging buffers (several threads for large frames) → plane textures in the source format, packed two or four samples per 4-byte texel because 2-byte texels copy four times slower on the UHD 630. Uploads are submitted ahead of the composite.
 - **Compositor.** Per layer, a fragment shader generated for the pixel layout converts at output resolution into a premultiplied linear `Rgba16Float` target; chroma via `textureGather`, exact weights in f32. No full-size intermediate. UHD ProRes into a 1080p monitor: 2.6 ms GPU (was 20 ms), upload + composite pipelined 6.5 ms per frame (was 26.5 ms).
-- **Pool and index.** `DecoderPool` (LRU, one thread budget, shared indexes), `IndexCache` keyed by file identity (size, mtime, ctime/creation time, inode, head/tail hashes), MXF index tables for intra-only essence. Seeks go by the keyframe's PTS (from the DTS they decoded an extra GOP on B-frame MP4s). Slice threads for intra codecs up to about 1080p.
+- **Pool and index.** `DecoderPool` (LRU, one thread budget, shared indexes), `IndexCache` keyed by file identity (size, mtime, change time, the file's number on its volume, head/tail hashes; Unix ctime and inode, Windows `ChangeTime` and volume serial with file index, so a same-size overwrite with its time put back is a new file on both), MXF index tables for intra-only essence. Seeks go by the keyframe's PTS (from the DTS they decoded an extra GOP on B-frame MP4s). Slice threads for intra codecs up to about 1080p.
 - **Decode-ahead.** `ReadAhead` + `FrameCache`: forward, reverse by GOP/chunk through the cache with prefetch, shuttle steps, generations so no stale or out-of-order frame is handed out.
 - **Audio.** `AudioReader`: exact pass-through at the source rate, `rubato` at the exact ratio otherwise, each stream placed by its own start time.
 - **Zero-copy.** Linux: DMA-BUF import into `GpuFrame` with acquire/release ownership transfers through `VK_QUEUE_FAMILY_EXTERNAL` (wgpu-hal 30 does not enable `VK_EXT_queue_family_foreign`); identical to the copy path on ANV; still off by default. Windows D3D11 → DX12: not built.
@@ -566,7 +566,7 @@ before; this phase draws the rest (details in `native/splice-engine/README.md`, 
 | Adjustment-clip windows | `Compositor::adjust_in` | Crop and masks in frame coordinates scale the grade's mix (`adjustment_alpha`) |
 | Stabilisation | `splice-engine` `stabilize.rs`, `splice stabilize` | Splice's own analysis (below), kept per analysis id under the media root's `.effects/stabilize` with the identity of the file it was made from (real path, size, modification time, and the file system's identity of the file with its change time: device, inode and ctime on Unix; volume serial number, 64-bit file index and `ChangeTime` on Windows, camera RAW's `splice_raw::sequence::stamp`; a stamp that cannot be read counts as a changed file) and its range; drawn only for a clip whose file is that file (the disk record and the engine's cache both check the file the clip resolves to: a relinked clip is refused on export and shown as shot on the monitor, a file replaced at its path is analysed again or refused); a damaged record (no frames, mismatched lengths) counts as missing; a per-frame transform drawn in the layer's pass; background jobs with progress and cancel for the app, every waiter seeing the same outcome |
 | Nests, multicam | unchanged paths | Effects inside a nest draw as flat; the nest cache key holds every effect value at the frame, whether each analysis was ready and each source file's stamp; a multicam clip's effects reach its angle clips |
-| Files changed on disk | `splice-engine` `render.rs` | An open source is re-stamped on every use: a file overwritten in place (even with its size and time put back), or whose stamp cannot be read, is opened again and its decoded, prefetched and uploaded frames dropped, so a long-lived engine draws the new pictures |
+| Files changed on disk | `splice-engine` `render.rs`, `playback.rs` | An open source is re-stamped once per engine frame (one stamp per file however many layers, nests or playback workers read it): a file overwritten in place (even with its size and time put back), or whose stamp cannot be read, is opened again, its playback worker restarted, its decoder closed rather than pooled, its index forgotten, and its decoded, prefetched and uploaded frames dropped, so a long-lived engine draws the new pictures in a still frame and during playback; a nest reading a file whose stamp cannot be read is not cached |
 
 **Stabilisation is not libvidstab.** The reference analyses with libvidstab (`vidstabdetect`, then
 `vidstabtransform` into an intermediate file). libvidstab is GPL and Splice's FFmpeg build is
@@ -584,18 +584,37 @@ LGPL, so the engine has its own analysis with the reference's settings and contr
   not moved. A block votes only if its match is unique in the directions it can tell: no other
   place, two pixels or more away (across the edge for an edge block), costs nearly as little, so
   grain that changes every frame, flat areas and repeated patterns do not vote. A motion needs
-  three agreeing corner-like blocks and an eighth of all blocks. The whole picture's shift is used
-  only when it is clearly better than not moving (15 % lower cost); "not moving" is always a
-  candidate; among candidates nearly as well supported (60 % of the best), the one the whole
-  picture matches best wins (a pattern's alias a period away loses to the rest of the picture).
-  A frame with no confident answer is taken as not moving, and more than a quarter of the
-  picture's smaller side (or 0.1 radian) between neighbouring frames is taken as a failed match.
-  A transform that leaves less than half of a frame showing the source is reported on that frame
-  ("moves this clip's picture mostly out of the frame"), on the monitor and in the export.
-  Tested: a still stripe, bars, bars with grain, a box on black, a flat colour, flat grain and a
-  still test pattern give no motion (every step and tripod position under 0.5 px, every
-  transform within 0.5 px of the identity; `still_scenes_analyse_as_still`); before, they gave
-  up to 3,237 px.
+  three agreeing corner-like blocks and an eighth of all blocks. The whole picture's shift is a
+  start for the blocks only when it is clearly better than not moving (15 % lower cost);
+  "not moving" is always a candidate; among candidates nearly as well supported (60 % of the
+  best), the one the whole picture matches best wins (a pattern's alias a period away loses to
+  the rest of the picture).
+- **Brightness is not motion.** Two frames that are the same picture apart from one gain and
+  offset (within a fortieth of a code on average) have not moved, exactly. When a change of
+  brightness rather than motion is most of the difference between two frames, they are compared
+  with the brightness matched (gain and offset from the means and spreads over the part both
+  show at the found shift); otherwise as they are (matching the whole pictures of a large move
+  biases the match).
+- **Smooth shading still moves.** When no blocks agree, the whole picture's shift counts as
+  the motion if at full size it is 30 % better than not moving and its cost is pinned in both
+  directions (a pan over low-texture shading, where no block is sure on its own); it is refined to
+  a fraction of a pixel. Otherwise its whole-pixel shift is kept, marked unsure, and the tripod
+  pass measures that frame against the first; with no shift at all the frame has not moved.
+  More than a quarter of the picture's smaller side (or 0.1 radian) between neighbouring frames
+  is a failed match, for steps measured directly and for steps derived from the tripod pass.
+  A transform that leaves less than half of a frame showing the source (its exact area: the
+  source rectangle taken through the transform and clipped to the picture) is reported on that
+  frame ("moves this clip's picture mostly out of the frame"), on the monitor and in the export.
+  Tested: a still stripe, bars, bars with grain, a box on black, a flat colour, flat grain, a
+  still test pattern, a title card and a gradient whose exposure flickers by 5 codes give no
+  motion (every step and tripod position under 0.5 px, every transform within 0.5 px of the
+  identity; `still_scenes_analyse_as_still`); before, they gave up to 3,237 px (the title card
+  0.5 px, the flicker 12 px after the first fixes). A 4 px-a-frame pan over smooth shading
+  measures within 0.3 px a step and 0.6 px of its tripod position
+  (`a_low_texture_pan_is_measured`; it was taken as not moving); no stored step passes the
+  limit (`no_stored_step_passes_the_limit`: a 58 px step passed a 48 px limit); 159 of 320
+  columns shown is reported (`a_frame_moved_mostly_out_of_the_picture_is_reported`; it was
+  not).
 - A second measurement compares every frame with the first analysed frame (vidstab's tripod pass),
   started from where the steps put it, from the frame before, and from scratch; the best-supported
   start wins. Tripod mode uses it, so errors do not add up along the clip.
@@ -614,7 +633,7 @@ LGPL, so the engine has its own analysis with the reference's settings and contr
   here they follow from drawing the source frame the plain clip shows). Bilinear resampling, the
   engine's one resample, where vidstab uses bicubic.
 - On the reference's test (`test_stabilization_reduces_shake_and_honours_the_trim`, its own
-  measure, pixels per frame at 160 across): shake 9.84 becomes 4.06 smoothed (30 frames) and
+  measure, pixels per frame at 160 across): shake 9.84 becomes 4.02 smoothed (30 frames) and
   4.20 tripod; the reference's vidstab gives 9.86, 4.57 and 5.98. (The first analyser, without
   the evidence rules above, gave 2.49 and 2.49 on this clip; testsrc2's repeated checkerboard
   costs the stricter one some frames, which it takes as not moving rather than guessing.) On a still pattern shaken at

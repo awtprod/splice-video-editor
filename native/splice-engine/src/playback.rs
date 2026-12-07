@@ -30,6 +30,10 @@ pub struct PlaybackStats {
 
 struct Worker {
     ahead: ReadAhead,
+    /// The stamp of the file version it decodes, and the cache key its frames go under: a file
+    /// overwritten in place gets a new worker, and the old one's frames are forgotten.
+    stamp: Option<splice_raw::sequence::Stamp>,
+    source: Option<splice_media::SourceId>,
     generation: u64,
     direction: Direction,
     step: u64,
@@ -104,6 +108,9 @@ impl PlaybackSession {
         let rate = seq.frame_rate;
         let frame = rate.frame_floor(time);
         let now = Instant::now();
+        // One engine frame for the look-ahead and the render: each file is stamped once.
+        engine.begin_frame();
+        engine.in_session = true;
         // What is needed now, and what will be needed `lookahead` from now.
         let ahead_frames = (rate.frame_round(self.lookahead) as f64 * self.rate.abs()).round().max(1.0) as i64;
         let ahead = frame + if self.rate < 0.0 { -ahead_frames } else { ahead_frames };
@@ -133,10 +140,11 @@ impl PlaybackSession {
                 }
             }
         }
-        self.feed(engine, &wanted, rate, now)?;
+        let fed = self.feed(engine, &wanted, rate, now);
         self.stats.frames += 1;
-        let report = engine.render(gpu, project, &self.sequence, time, target);
+        let report = fed.and_then(|()| engine.render(gpu, project, &self.sequence, time, target));
         engine.prefetched.clear();
+        engine.in_session = false;
         report
     }
 
@@ -154,6 +162,8 @@ impl PlaybackSession {
         let seq = plan::sequence(project, &self.sequence)?;
         let rate = seq.frame_rate;
         let now = Instant::now();
+        engine.begin_frame();
+        engine.in_session = true;
         let clip = seq.clip(&position.clip);
         let speed = clip.map_or(1.0, |c| c.speed());
         let backwards = clip.is_some_and(|c| c.is_reverse()) != (self.rate < 0.0);
@@ -181,10 +191,11 @@ impl PlaybackSession {
                 }
             }
         }
-        self.feed(engine, &wanted, rate, now)?;
+        let fed = self.feed(engine, &wanted, rate, now);
         let playing = true;
-        let report = engine.render_multicam(gpu, project, &self.sequence, position, playing, target);
+        let report = fed.and_then(|()| engine.render_multicam(gpu, project, &self.sequence, position, playing, target));
         engine.prefetched.clear();
+        engine.in_session = false;
         report
     }
 
@@ -199,6 +210,20 @@ impl PlaybackSession {
     ) -> Result<()> {
         for (path, n, step, backwards, current) in wanted {
             let direction = if *backwards { Direction::Reverse } else { Direction::Forward };
+            // A file overwritten in place (or whose stamp cannot be read) since its worker
+            // started: the worker and every frame it decoded go, and its decoder is not reused.
+            let stamp = engine.stamp_of(path);
+            if let Some(w) = self.workers.get(path)
+                && (stamp.is_none() || w.stamp != stamp)
+            {
+                let source = w.source;
+                drop(self.workers.remove(path));
+                engine.pool.forget(path);
+                if let Some(id) = source {
+                    engine.cache.forget(id);
+                }
+                engine.prefetched.retain(|(p, _), _| p != path);
+            }
             let restart = match self.workers.get(path) {
                 Some(w)
                     if !current && w.shown_at.is_some_and(|t| now.duration_since(t) < Duration::from_millis(250)) =>
@@ -209,14 +234,15 @@ impl PlaybackSession {
                 None => true,
             };
             if restart {
-                let worker = match self.workers.remove(path) {
-                    Some(w) => w.ahead,
+                let (worker, source) = match self.workers.remove(path) {
+                    Some(w) => (w.ahead, w.source),
                     None => {
                         let decoder = engine
                             .pool
                             .checkout(path)
                             .map_err(|e| crate::EngineError::Media(path.display().to_string(), e))?;
-                        ReadAhead::for_decoder(decoder, engine.cache.clone(), self.depth)?
+                        let source = decoder.identity().map(splice_media::SourceId::of);
+                        (ReadAhead::for_decoder(decoder, engine.cache.clone(), self.depth)?, source)
                     }
                 };
                 let generation = worker.play(*n, direction, *step);
@@ -225,6 +251,8 @@ impl PlaybackSession {
                     path.clone(),
                     Worker {
                         ahead: worker,
+                        stamp,
+                        source,
                         generation,
                         direction,
                         step: *step,
@@ -254,7 +282,7 @@ impl PlaybackSession {
             if let Some(f) = got {
                 self.stats.ready += 1;
                 w.handed = Some(*n);
-                engine.prefetched.insert((path.clone(), *n), f);
+                engine.prefetched.insert((path.clone(), *n), (f, w.stamp));
             } else {
                 self.stats.missed += 1;
             }
