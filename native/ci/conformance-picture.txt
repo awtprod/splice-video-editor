@@ -115,3 +115,28 @@ sound: test_multicam_nested.MulticamNestedExportTests.test_multicam_timecode_syn
 sound: test_multicam_nested.MulticamNestedExportTests.test_subclip_export_uses_parent_at_exact_offset
 sound: test_render_enabled.DisabledClips.test_disabled_clips_inside_nested_material
 sound: test_effects.QueueAndMulticam.test_effects_on_a_multicam_clip_apply_to_the_shown_camera
+
+# Effects (phase 3c): masks (keyframed, on adjustment clips, on a nest), the chroma key (spill,
+# choke, soft edges), the refusals' wording, and stabilisation (the stabilised clip shows the
+# plain clip's frames on MP4, MOV, MPEG-TS, variable frame rate and MXF; shake reduced; tripod;
+# the clip's own sound through dissolves and dips). The stabilisation tests make their analysis
+# with the reference's analyser, which needs an FFmpeg with libvidstab (they skip without it);
+# the native engine analyses the range that analysis names itself. Parity where the reference's
+# picture is comparable; not for the key (its matte edge follows swscale's chroma upsampling,
+# 2.27 codes on average on its frames) or nests (the reference renders the nest's intermediate
+# through the switched module). See docs/native/architecture.md ("Phase 3c").
+parity: test_effects.EffectRenders.test_crop_masks_and_a_masked_adjustment_clip
+test_effects.EffectRenders.test_chroma_key_with_spill_and_real_alpha_in_prores_4444
+test_effects.EffectRenders.test_nested_sequences_apply_outer_effects_to_the_composite
+test_effects.EffectRenders.test_stabilization_reduces_shake_and_honours_the_trim
+parity: test_effects_regressions.AlphaDelivery.test_a_soft_key_edge_keeps_the_source_colour
+parity: test_effects_regressions.WindowsAndKeys.test_the_export_honours_the_keys_choke
+parity: test_effects_regressions.WindowsAndKeys.test_a_mask_switched_off_draws_nothing
+test_effects_regressions.ExportRefusals.test_refusals_match_the_editor
+test_effects_regressions.StabilizedFrames.test_the_stabilized_clip_shows_the_plain_clips_frames
+test_effects_regressions.StabilizedTiming.test_a_variable_frame_rate_clip_keeps_every_frame_time
+test_effects_regressions.StabilizedTiming.test_a_long_gop_transport_stream_stabilizes_the_range_asked_for
+test_effects_regressions.StabilizedTiming.test_a_mxf_whose_time_base_is_the_frame_duration_keeps_its_last_analyzed_frame
+sound: test_effects_regressions.StabilizedSound.test_a_dissolve_crossfades_the_stabilized_clips_sound
+sound: test_effects_regressions.StabilizedSound.test_a_dip_fades_the_stabilized_clips_sound_out
+sound: test_effects.EffectRenders.test_speed_ramp_sound_follows_the_same_curve

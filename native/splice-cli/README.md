@@ -13,6 +13,7 @@ uses. Tests and CI drive it; the reference application's render tests run agains
 | `splice convert <reference.splice.json> <out.json>` | A reference project in the native, versioned format (writes only a file that opens again). |
 | `splice plan <project> --at <time>` | The frame plan, for debugging. |
 | `splice bench <project> [--frames N] [--at T] [--size WxH] [--mode playback\|seek]` | Monitor rendering timed per frame with the GPU waited for: mean, p95, frames over the slot. |
+| `splice stabilize <media> --in S --out S [--store DIR]`, `splice stabilize --analysis ID` | A stabilisation analysis of a source range (or of the range a reference project's analysis names) into the store (`--store`, else `<media root>/.effects/stabilize`); prints the analysis id, frames, offset and shake as JSON, progress on stderr. The id is what a clip's `effects.stabilize.analysis` holds. |
 | `splice raw probe <file>` | What a camera RAW file records (size, rate, frames, timecode, reel, camera, look, what Splice had to estimate) and its decoder, as JSON. |
 | `splice raw meta <dng>` | One DNG frame's metadata in the shape of the reference's `parse_dng` (the RAW conformance shim reads it). |
 | `splice raw develop <dng> <out.rgb48> [--settings JSON] [--defaults JSON] [--format ID] [--scale 1\|2\|4\|8] [--cpu]` | One frame developed (GPU, or the CPU oracle with `--cpu`) as little-endian 16-bit RGB; `--json` prints the size. |

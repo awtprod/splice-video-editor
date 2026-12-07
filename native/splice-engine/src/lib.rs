@@ -9,6 +9,7 @@
 //! for the API and for what is not rendered yet.
 
 pub mod colour;
+pub mod effects;
 pub mod export;
 pub mod geometry;
 pub mod multicam;
@@ -17,6 +18,7 @@ pub mod plan;
 mod playback;
 pub mod reference;
 mod render;
+pub mod stabilize;
 pub mod title;
 
 use std::path::PathBuf;
@@ -39,8 +41,9 @@ pub use splice_render::BlendSpace;
 /// logged once per clip and feature).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
 pub enum NoticeKind {
-    /// A feature of a later phase (colour grade, LUT, key, mask, effect, nesting, multicam,
-    /// RAW): the clip is drawn without it, and its settings are kept untouched in the project.
+    /// A feature not drawn yet (camera RAW, Premiere time remapping, other Premiere generators,
+    /// effects a newer build wrote): the clip is drawn without it, and its settings are kept
+    /// untouched in the project.
     NotRenderedYet(String),
     /// Drawn differently from what was asked (a font fallback, an offline file on the monitor).
     Warning(String),
@@ -135,6 +138,9 @@ pub struct EngineOptions {
     /// frame, slow motion, a redraw, the same nest twice) is not drawn again while its plan is
     /// unchanged.
     pub nest_frames: usize,
+    /// Where stabilisation analyses are kept (`None`: `<media_root>/.effects/stabilize`, the
+    /// reference's store; without a media root either, stabilisation is not drawn).
+    pub stabilize_store: Option<PathBuf>,
     /// How [`Engine::render`] turns the composite into light for a monitor (blending on the
     /// signal): the camera curve undone (scene light, the default), or a BT.1886 display's
     /// light (gamma 2.4), the SDR viewing rule an editor's monitor and a display conversion of
@@ -162,6 +168,7 @@ impl Default for EngineOptions {
             cache_bytes: 512 << 20,
             gpu_frames: 24,
             nest_frames: 8,
+            stabilize_store: None,
             monitor: MonitorLight::Scene,
         }
     }
@@ -176,6 +183,7 @@ impl std::fmt::Debug for EngineOptions {
             .field("cache_bytes", &self.cache_bytes)
             .field("gpu_frames", &self.gpu_frames)
             .field("nest_frames", &self.nest_frames)
+            .field("stabilize_store", &self.stabilize_store)
             .field("monitor", &self.monitor)
             .finish()
     }

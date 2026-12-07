@@ -371,7 +371,7 @@ fn scopes_of_a_display_monitor_target_count_the_export_signal() {
 }
 
 #[test]
-fn colour_is_no_longer_reported_but_masks_and_keys_still_are() {
+fn colour_masks_and_keys_are_drawn_and_not_reported() {
     let p = project(json!({
         "name": "notices", "width": 64, "height": 64, "fps": 24,
         "media": [{"id": "m", "name": "m", "src": "/nowhere/m.mov", "type": "video", "duration": 2, "colorTransfer": "bt709", "colorPrimaries": "bt709",
@@ -391,9 +391,11 @@ fn colour_is_no_longer_reported_but_masks_and_keys_still_are() {
             _ => None,
         })
         .collect();
-    assert_eq!(not, ["chroma key", "masks"]);
+    assert!(not.is_empty(), "{not:?}");
     let l = plan.layers().next().unwrap();
     assert_eq!(l.mode, BlendMode::Screen);
+    let fx = l.fx.as_ref().expect("effects planned");
+    assert_eq!((fx.masks.len(), fx.key.is_some()), (1, true));
     assert!(l.colour.as_ref().is_some_and(|c| c.input.is_some()));
 }
 

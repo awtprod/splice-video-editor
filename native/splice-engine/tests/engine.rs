@@ -365,9 +365,9 @@ fn titles_draw_their_text_and_later_phase_features_are_reported() {
             _ => None,
         })
         .collect();
-    // Colour and blend modes are drawn now (phase 3a); masks are still reported.
-    assert_eq!(not_yet, ["masks"], "{not_yet:?}");
-    // The grade and masks are kept in the project, untouched, and the picture is still drawn.
+    // Colour and blend modes are drawn (phase 3a), and masks (phase 3c): nothing is reported.
+    assert!(not_yet.is_empty(), "{not_yet:?}");
+    // The grade and masks are kept in the project, untouched; the picture is drawn inside the mask.
     assert!(p.clip("pic").unwrap().color.as_ref().unwrap().grade.is_some());
     let mut e = engine(&gpu);
     let (_, _, px) = render(&mut e, &gpu, &p, 0);
@@ -379,7 +379,8 @@ fn titles_draw_their_text_and_later_phase_features_are_reported() {
         })
         .count();
     assert!(yellow > 150, "the title's yellow text is drawn around the centre: {yellow} pixels");
-    assert!(pixel(&px, 320, 5, 5)[2] > 0.3, "the picture under it is drawn");
+    assert!(pixel(&px, 320, 85, 90)[2] > 0.3, "the picture inside the mask is drawn");
+    assert!(pixel(&px, 320, 5, 5).iter().all(|v| *v < 0.01), "outside the ellipse mask: black");
 }
 
 #[test]
