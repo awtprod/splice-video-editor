@@ -111,38 +111,43 @@ impl PlaybackSession {
         // One engine frame for the look-ahead and the render: each file is stamped once.
         engine.begin_frame();
         engine.in_session = true;
-        // What is needed now, and what will be needed `lookahead` from now.
-        let ahead_frames = (rate.frame_round(self.lookahead) as f64 * self.rate.abs()).round().max(1.0) as i64;
-        let ahead = frame + if self.rate < 0.0 { -ahead_frames } else { ahead_frames };
-        // (source, frame number, step, backwards, needed for the frame shown now)
-        let mut wanted: Vec<(PathBuf, u64, u64, bool, bool)> = Vec::new();
-        for (f, current) in [(frame, true), (ahead, false)] {
-            if f < 0 {
-                continue;
-            }
-            let plan = plan::plan_frame(seq, f, Strictness::Monitor)?;
-            // Sources inside nested sequences too, at the speed and direction through every level.
-            for (owner, layer, speed, reverse) in crate::nest::video_layers(seq, &plan) {
-                if let Content::Video { media, time, pick, .. } = &layer.content {
-                    let Some(m) = owner.media_by_id(media) else { continue };
-                    let Some(path) = engine.resolve(m) else { continue };
-                    let step = (speed * self.rate.abs()).round().max(1.0) as u64;
-                    let backwards = reverse != (self.rate < 0.0);
-                    // Camera RAW reads ahead on its own workers (not the FFmpeg decoder pool).
-                    let signed = if backwards { -(step as i64) } else { step as i64 };
-                    if engine.raw_ahead(m, &path, *time, *pick, signed).is_some() {
-                        continue;
-                    }
-                    let Ok((_, n)) = engine.locate(&path, *time, *pick) else { continue };
-                    if current || !wanted.iter().any(|w| w.0 == path) {
-                        wanted.push((path, n, step, backwards, current));
+        let report = (|| {
+            // What is needed now, and what will be needed `lookahead` from now.
+            let ahead_frames = (rate.frame_round(self.lookahead) as f64 * self.rate.abs()).round().max(1.0) as i64;
+            let ahead = frame + if self.rate < 0.0 { -ahead_frames } else { ahead_frames };
+            // (source, frame number, step, backwards, needed for the frame shown now)
+            let mut wanted: Vec<(PathBuf, u64, u64, bool, bool)> = Vec::new();
+            for (f, current) in [(frame, true), (ahead, false)] {
+                if f < 0 {
+                    continue;
+                }
+                let plan = plan::plan_frame(seq, f, Strictness::Monitor)?;
+                // Sources inside nested sequences too, at the speed and direction through every level.
+                for (owner, layer, speed, reverse) in crate::nest::video_layers(seq, &plan) {
+                    if let Content::Video { media, time, pick, .. } = &layer.content {
+                        let Some(m) = owner.media_by_id(media) else { continue };
+                        let Some(path) = engine.resolve(m) else { continue };
+                        let step = (speed * self.rate.abs()).round().max(1.0) as u64;
+                        let backwards = reverse != (self.rate < 0.0);
+                        // Camera RAW reads ahead on its own workers (not the FFmpeg decoder pool).
+                        let signed = if backwards { -(step as i64) } else { step as i64 };
+                        if engine.raw_ahead(m, &path, *time, *pick, signed).is_some() {
+                            continue;
+                        }
+                        let Ok((_, n)) = engine.locate(&path, *time, *pick) else { continue };
+                        if current || !wanted.iter().any(|w| w.0 == path) {
+                            wanted.push((path, n, step, backwards, current));
+                        }
                     }
                 }
             }
-        }
-        let fed = self.feed(engine, &wanted, rate, now);
-        self.stats.frames += 1;
-        let report = fed.and_then(|()| engine.render(gpu, project, &self.sequence, time, target));
+            self.feed(engine, &wanted, rate, now)?;
+            self.stats.frames += 1;
+            engine.render(gpu, project, &self.sequence, time, target)
+        })();
+        // On every way out (a frame that fails to plan included): otherwise the engine would
+        // stay "in a session", never start a new stamp frame, and keep drawing an overwritten
+        // file's old picture on the paused monitor.
         engine.prefetched.clear();
         engine.in_session = false;
         report

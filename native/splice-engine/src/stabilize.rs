@@ -538,11 +538,11 @@ fn step(a: &[Grey], b: &[Grey], guesses: &[(f64, f64)]) -> ([f64; 3], bool) {
     if let Some(w) = whole
         && brightness
     {
-        rematched = matched(a, raw, w.at);
+        rematched = matched(a, raw, w);
         b = &rematched;
         whole = coarse(a, b);
     }
-    for candidate in [Some((0, 0)), whole.map(|w| w.at)].into_iter().flatten() {
+    for candidate in [Some((0, 0)), whole].into_iter().flatten() {
         if !starts.contains(&candidate) {
             starts.push(candidate);
         }
@@ -551,9 +551,12 @@ fn step(a: &[Grey], b: &[Grey], guesses: &[(f64, f64)]) -> ([f64; 3], bool) {
     // those nearly as well supported as the best, the one the whole picture matches best: a
     // repeated pattern (a checkerboard) agrees as well with a shift a period away, the rest of
     // the picture does not.
-    let found: Vec<([f64; 3], (usize, usize))> =
-        starts.iter().filter_map(|&start| attempt(a, b, start, reach_extra)).collect();
-    let most = found.iter().map(|f| f.1.0).max().unwrap_or(0);
+    let found: Vec<(usize, [f64; 3], (usize, usize))> = starts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &start)| attempt(a, b, start, reach_extra).map(|(p, n)| (i, p, n)))
+        .collect();
+    let most = found.iter().map(|f| f.2.0).max().unwrap_or(0);
     let level = a.len().min(2) - 1;
     let k = (1u32 << level) as f64;
     let whole_cost = |p: &[f64; 3]| {
@@ -562,20 +565,120 @@ fn step(a: &[Grey], b: &[Grey], guesses: &[(f64, f64)]) -> ([f64; 3], bool) {
         let m = dx.abs().max(dy.abs()) + 2;
         cost(g, h, dx, dy, m, m, g.w as i32 - m, g.h as i32 - m, 1).unwrap_or(f32::INFINITY)
     };
-    let best = found
+    let supported: Vec<_> = found.iter().filter(|f| f.2.0 * 10 >= most * 6).collect();
+    let cheapest = supported
         .iter()
-        .filter(|f| f.1.0 * 10 >= most * 6)
-        .min_by(|x, y| whole_cost(&x.0).total_cmp(&whole_cost(&y.0)).then(y.1.cmp(&x.1)))
-        .copied();
+        .min_by(|x, y| whole_cost(&x.1).total_cmp(&whole_cost(&y.1)).then(y.2.cmp(&x.2)))
+        .map(|f| (f.1, f.2));
+    // The tripod pass: where the steps put the frame wins unless another place is clearly
+    // better (a repeated pattern matches nearly as well a period away).
+    let predicted = supported.iter().find(|f| f.0 == 0 && !guesses.is_empty()).map(|f| (f.1, f.2));
+    let best = match (predicted, cheapest) {
+        (Some(p), Some(c)) if whole_cost(&p.0) <= 1.15 * whole_cost(&c.0) => Some(p),
+        (_, c) => c,
+    };
     // Without blocks that agree: the whole picture's shift when it is clear evidence on its own
     // (a pan over smooth shading, a frame with few corners); else its whole-pixel shift, marked
     // unsure (the tripod pass measures such a frame against the first); else no motion (a
     // still, flat, striped or grainy picture), marked unsure.
-    match (best, whole) {
-        (Some((p, _)), _) => (p, true),
-        (None, Some(Whole { evidence: Some(e), .. })) => ([e[0], e[1], 0.0], true),
-        (None, Some(w)) => ([w.at.0 as f64, w.at.1 as f64, 0.0], false),
-        (None, None) => ([0.0; 3], false),
+    // Blurred (about 3 pixels): 8-bit shading is a staircase whose steps move when the light
+    // changes, which a fit would take for motion.
+    let (a0, r0) = (&blurred(&a[0]), &blurred(&raw[0]));
+    // Fitted free from every place worth starting at (where the steps put the frame, the
+    // whole-pixel search, not moving, the blocks' answer); the best fit is the whole picture's
+    // motion (a fit started near an object moving on its own settles on the object).
+    let mut starts_w: Vec<[f64; 2]> = guesses.iter().map(|g| [g.0, g.1]).collect();
+    starts_w.extend(whole.map(|(x, y)| [x as f64, y as f64]));
+    if guesses.is_empty() {
+        // (The tripod pass starts where the steps put the frame.)
+        starts_w.extend(shared_shift(a, raw).map(|(x, y)| [x as f64, y as f64]));
+    }
+    starts_w.push([0.0; 2]);
+    starts_w.extend(best.map(|(p, _)| [p[0], p[1]]));
+    // One set of samples for every fit of the pair (the whole picture but a thin border); two
+    // fits are compared on the samples both see.
+    let border = 4;
+    let mut fits: Vec<Fit> = Vec::new();
+    for s in starts_w {
+        if fits.iter().any(|f: &Fit| (f.d[0] - s[0]).hypot(f.d[1] - s[1]) < 0.5) {
+            continue;
+        }
+        fits.push(fit(a0, r0, s, true, border));
+    }
+    let still = fit(a0, r0, [0.0; 2], false, border);
+    let tau = (3.0 * fits.iter().map(|f| f.scale).fold(still.scale, f64::min)).max(1.5 / 255.0);
+    // The best free fit.
+    let mut pick = 0;
+    for i in 1..fits.len() {
+        let (x, y) = compare(&fits[i], &fits[pick], None, tau);
+        if x < y {
+            pick = i;
+        }
+    }
+    let free = fits.swap_remove(pick);
+    // And clearly better than every other place a fit settled (two pixels or more away): a
+    // repeated pattern fits nearly as well a period away, and then no place is evidence.
+    let unique = fits.iter().all(|o| {
+        (o.d[0] - free.d[0]).hypot(o.d[1] - free.d[1]) < 2.0 || {
+            let (mine, theirs) = compare(&free, o, None, tau);
+            mine <= DOMINANT * theirs
+        }
+    });
+    let (l1_free, l1_still) = compare(&free, &still, None, tau);
+    let (l2_free, l2_still, n) = compare_sq(&free, &still, tau);
+    let chi = (l2_still - l2_free) / (l2_free / n.max(1) as f64).max(1e-12);
+    // Compared over the part of the picture the shift explains (an object moving on its own fits
+    // neither, and would make any shift look little better than none).
+    let (l1_free_in, l1_still_in) = compare(&free, &still, Some(&free), tau);
+    let likely = free.clear && chi >= CHI && l1_free_in <= MARGIN * l1_still_in && free.d[0].hypot(free.d[1]) >= 0.05;
+    // Evidence enough to overrule the blocks (it must also explain more of the picture than
+    // their motion does, below), and, between neighbouring frames, enough on its own. Against
+    // the first frame (the tripod pass) the whole picture alone is not believed: the light may
+    // have changed a lot (8-bit shading's steps then move as a shift would) and a repeated
+    // pattern has had time to line up a period away; the steps carry such a frame.
+    let evidence = likely && unique;
+    let alone = guesses.is_empty() && evidence;
+    let moved = [free.d[0], free.d[1], 0.0];
+    match best {
+        Some((p, _)) => {
+            let at = fit(a0, r0, [p[0], p[1]], false, border);
+            let (l1_at, l1_free_at) = compare(&at, &free, None, tau);
+            let (l1_still_at, l1_at_still) = compare(&still, &at, None, tau);
+            let far = |d: [f64; 2]| (d[0] - p[0]).hypot(d[1] - p[1]) > 1.0;
+            // The blocks' motion, or the whole picture's where it clearly explains more of the
+            // picture (an object moving on its own over a background with little texture;
+            // else the blocks, which see texture a fit can alias).
+            let mut chosen = None;
+            if evidence && guesses.is_empty() && far(free.d) && l1_free_at <= DOMINANT * l1_at {
+                chosen = Some(moved);
+            }
+            // In the tripod pass, where the steps put the frame, when it clearly explains more
+            // of the picture than the blocks' place (the blocks on an object moving on its own).
+            if let Some(g) = guesses.first()
+                && far([g.0, g.1])
+            {
+                let there = fit(a0, r0, [g.0, g.1], false, border);
+                let (mine, theirs) = compare(&there, &at, None, tau);
+                if mine <= DOMINANT * theirs {
+                    chosen = Some([g.0, g.1, p[2]]);
+                }
+            }
+            // And not moving, where it clearly explains more (a still camera, an object moving
+            // across the picture).
+            let still_wins = far([0.0; 2])
+                && match chosen {
+                    Some(_) => l1_still <= DOMINANT * l1_free,
+                    None => l1_still_at <= DOMINANT * l1_at_still,
+                };
+            if still_wins { ([0.0; 3], true) } else { (chosen.unwrap_or(p), true) }
+        }
+        None => {
+            if alone {
+                (moved, true)
+            } else {
+                ([0.0; 3], false)
+            }
+        }
     }
 }
 
@@ -612,7 +715,7 @@ fn attempt(a: &[Grey], b: &[Grey], (x, y): (i32, i32), reach_extra: i32) -> Opti
 /// (a pan over smooth, low-texture shading moves the whole picture this way while no block is
 /// sure on its own; a still stripe, or shading in one direction only, is not pinned along
 /// itself).
-fn coarse(a: &[Grey], b: &[Grey]) -> Option<Whole> {
+fn coarse(a: &[Grey], b: &[Grey]) -> Option<(i32, i32)> {
     let top = a.len() - 1;
     let (tw, th) = (a[top].w as i32, a[top].h as i32);
     let r = (tw.min(th) / 4).max(4);
@@ -640,7 +743,9 @@ fn coarse(a: &[Grey], b: &[Grey]) -> Option<Whole> {
     if (x, y) == (0, 0) {
         return None;
     }
-    let evidence = (|| {
+    if !start {
+        // Or a shift clearly better than not moving at full size (30 %, relative, so smooth
+        // low-contrast shading counts as well as texture).
         let (a0, b0) = (&a[0], &b[0]);
         let (w, h) = (a0.w as i32, a0.h as i32);
         let m = x.abs().max(y.abs()) + 4;
@@ -648,34 +753,382 @@ fn coarse(a: &[Grey], b: &[Grey]) -> Option<Whole> {
             return None;
         }
         let step = if w > 480 { 2 } else { 1 };
-        let c = |dx: i32, dy: i32| cost(a0, b0, x + dx, y + dy, m, m, w - m, h - m, step).map(f64::from);
-        let (best, still) = (c(0, 0)?, cost(a0, b0, 0, 0, m, m, w - m, h - m, step).map(f64::from)?);
-        // Relative, so smooth low-contrast shading counts as well as texture; noise that
-        // changes every frame never improves this much by shifting.
+        let best = cost(a0, b0, x, y, m, m, w - m, h - m, step)?;
+        let still = cost(a0, b0, 0, 0, m, m, w - m, h - m, step)?;
         if still < 1e-4 || still - best < 0.3 * still {
             return None;
         }
-        let (l, r_, u, d) = (c(-1, 0)?, c(1, 0)?, c(0, -1)?, c(0, 1)?);
-        let (cxx, cyy) = (l + r_ - 2.0 * best, u + d - 2.0 * best);
-        let cxy = (c(1, 1)? + c(-1, -1)? - c(1, -1)? - c(-1, 1)?) / 4.0;
-        let root = ((cxx - cyy).powi(2) + 4.0 * cxy * cxy).sqrt();
-        let (least, most) = (0.5 * (cxx + cyy - root), 0.5 * (cxx + cyy + root));
-        if most <= 1e-5 || least < 0.15 * most {
-            return None;
-        }
-        let sub = |l: f64, r: f64, k: f64| if k > 1e-12 { (0.5 * (l - r) / k).clamp(-0.5, 0.5) } else { 0.0 };
-        Some([x as f64 + sub(l, r_, cxx), y as f64 + sub(u, d, cyy)])
-    })();
-    (start || evidence.is_some()).then_some(Whole { at: (x, y), evidence })
+    }
+    Some((x, y))
 }
 
-/// The whole picture's shift ([`coarse`]): the whole pixel (where blocks start looking), and,
-/// when it is evidence on its own, refined.
-#[derive(Clone, Copy)]
-struct Whole {
-    at: (i32, i32),
-    evidence: Option<[f64; 2]>,
+/// Mean of |a − b shifted by (dx, dy)|, each difference limited to `cap`, over the rectangle
+/// (`None` when under a quarter of it overlaps).
+#[allow(clippy::too_many_arguments)]
+fn capped_cost(a: &Grey, b: &Grey, dx: i32, dy: i32, rect: (i32, i32, i32, i32), step: usize, cap: f32) -> Option<f32> {
+    let (x0, y0, x1, y1) = rect;
+    let (lx, ly) = (x0.max(-dx).max(0), y0.max(-dy).max(0));
+    let (hx, hy) = (x1.min(b.w as i32 - dx).min(a.w as i32), y1.min(b.h as i32 - dy).min(a.h as i32));
+    if hx <= lx || hy <= ly || ((hx - lx) * (hy - ly)) * 4 < (x1 - x0) * (y1 - y0) {
+        return None;
+    }
+    let (mut s, mut n) = (0.0f32, 0u32);
+    for y in (ly..hy).step_by(step) {
+        let (ra, rb) = (y as usize * a.w, (y + dy) as usize * b.w);
+        for x in (lx..hx).step_by(step) {
+            s += (a.v[ra + x as usize] - b.v[rb + (x + dx) as usize]).abs().min(cap);
+            n += 1;
+        }
+    }
+    (n > 0).then(|| s / n as f32)
 }
+
+/// The whole-pixel shift most of the picture shares: like [`coarse`], each pixel's difference
+/// limited to a few codes, so an object moving on its own (a dark square over pale shading)
+/// does not decide the match by its contrast.
+fn shared_shift(a: &[Grey], b: &[Grey]) -> Option<(i32, i32)> {
+    let cap = 6.0 / 255.0;
+    let top = a.len() - 1;
+    let (tw, th) = (a[top].w as i32, a[top].h as i32);
+    let r = (tw.min(th) / 4).max(4);
+    let rect = (r, r, tw - r, th - r);
+    let mut best: Option<((i32, i32), f32)> = None;
+    for dy in -r..=r {
+        for dx in -r..=r {
+            if let Some(c) = capped_cost(&a[top], &b[top], dx, dy, rect, 1, cap)
+                && best.is_none_or(|b| c < b.1 || (c == b.1 && dx.abs() + dy.abs() < b.0.0.abs() + b.0.1.abs()))
+            {
+                best = Some(((dx, dy), c));
+            }
+        }
+    }
+    let ((mut x, mut y), _) = best?;
+    for level in (0..top).rev() {
+        let (w, h) = (a[level].w as i32, a[level].h as i32);
+        let m = (2 * x).abs().max((2 * y).abs()) + 4;
+        if w - 2 * m < 16 || h - 2 * m < 16 {
+            (x, y) = (2 * x, 2 * y);
+            continue;
+        }
+        let step = if w > 480 { 2 } else { 1 };
+        let (cx, cy) = (2 * x, 2 * y);
+        let mut here: Option<((i32, i32), f32)> = None;
+        for dy in cy - 2..=cy + 2 {
+            for dx in cx - 2..=cx + 2 {
+                if let Some(c) = capped_cost(&a[level], &b[level], dx, dy, (m, m, w - m, h - m), step, cap)
+                    && here.is_none_or(|h| c < h.1)
+                {
+                    here = Some(((dx, dy), c));
+                }
+            }
+        }
+        (x, y) = here.map_or((cx, cy), |h| h.0);
+    }
+    Some((x, y))
+}
+
+/// A whole-picture fit ([`fit`]).
+struct Fit {
+    /// Where `a`'s content is in `b`.
+    d: [f64; 2],
+    /// |residual| at each sample (the same samples in every fit of a pair of frames; a sample
+    /// whose place falls outside `b` is infinite).
+    res: Vec<f32>,
+    /// The residuals' robust spread (1.4826 × their median).
+    scale: f64,
+    /// The shift can be told apart from the change of light, in both directions.
+    clear: bool,
+}
+
+/// `g` blurred: a box of 7 pixels three times over (about a Gaussian of σ 3.5).
+fn blurred(g: &Grey) -> Grey {
+    let (w, h) = (g.w, g.h);
+    let r = 3usize;
+    let mut v = g.v.clone();
+    let mut tmp = vec![0.0f32; w * h];
+    for _ in 0..3 {
+        for y in 0..h {
+            let row = &v[y * w..(y + 1) * w];
+            let mut acc: f32 = (0..=r.min(w - 1)).map(|x| row[x]).sum::<f32>() + r as f32 * row[0];
+            for x in 0..w {
+                tmp[y * w + x] = acc / (2 * r + 1) as f32;
+                let (add, sub) = ((x + r + 1).min(w - 1), x.saturating_sub(r));
+                acc += row[add] - row[sub];
+            }
+        }
+        for x in 0..w {
+            let mut acc: f32 = (0..=r.min(h - 1)).map(|y| tmp[y * w + x]).sum::<f32>() + r as f32 * tmp[x];
+            for y in 0..h {
+                v[y * w + x] = acc / (2 * r + 1) as f32;
+                let (add, sub) = ((y + r + 1).min(h - 1), y.saturating_sub(r));
+                acc += tmp[add * w + x] - tmp[sub * w + x];
+            }
+        }
+    }
+    Grey { w, h, v }
+}
+
+/// Two fits' mean residuals (each limited to `tau`) over the samples both see, and, when `on` is
+/// given, that it fits within `tau`.
+fn compare(x: &Fit, y: &Fit, on: Option<&Fit>, tau: f64) -> (f64, f64) {
+    let (mut sx, mut sy, mut n) = (0.0, 0.0, 0usize);
+    for (i, (&rx, &ry)) in x.res.iter().zip(&y.res).enumerate() {
+        if !(rx.is_finite() && ry.is_finite()) || on.is_some_and(|o| (o.res[i] as f64) >= tau) {
+            continue;
+        }
+        sx += (rx as f64).min(tau);
+        sy += (ry as f64).min(tau);
+        n += 1;
+    }
+    if n == 0 {
+        return (f64::INFINITY, f64::INFINITY);
+    }
+    (sx / n as f64, sy / n as f64)
+}
+
+/// Two fits' sums of squared residuals (each limited to `tau`) over the samples both see, and
+/// how many those are.
+fn compare_sq(x: &Fit, y: &Fit, tau: f64) -> (f64, f64, usize) {
+    let (mut sx, mut sy, mut n) = (0.0, 0.0, 0usize);
+    for (&rx, &ry) in x.res.iter().zip(&y.res) {
+        if rx.is_finite() && ry.is_finite() {
+            sx += (rx as f64).min(tau).powi(2);
+            sy += (ry as f64).min(tau).powi(2);
+            n += 1;
+        }
+    }
+    (sx, sy, n)
+}
+
+/// `g` at (x, y), bilinear; `None` outside.
+fn bilinear(g: &Grey, x: f64, y: f64) -> Option<f64> {
+    if !(x >= 0.0 && y >= 0.0 && x <= (g.w - 1) as f64 && y <= (g.h - 1) as f64) {
+        return None;
+    }
+    let (x0, y0) = (x.floor() as usize, y.floor() as usize);
+    let (x1, y1) = ((x0 + 1).min(g.w - 1), (y0 + 1).min(g.h - 1));
+    let (fx, fy) = (x - x0 as f64, y - y0 as f64);
+    let top = g.at(x0, y0) as f64 * (1.0 - fx) + g.at(x1, y0) as f64 * fx;
+    let bottom = g.at(x0, y1) as f64 * (1.0 - fx) + g.at(x1, y1) as f64 * fx;
+    Some(top * (1.0 - fy) + bottom * fy)
+}
+
+/// Solves the `n`×`n` system (partial pivoting); `None` when it is singular.
+fn solve_n(mut m: [[f64; 8]; 8], mut r: [f64; 8], n: usize) -> Option<[f64; 8]> {
+    let big = (0..n).map(|i| m[i][i].abs()).fold(0.0, f64::max);
+    if big <= 0.0 || !big.is_finite() {
+        return None;
+    }
+    for c in 0..n {
+        let p = (c..n).max_by(|&i, &j| m[i][c].abs().total_cmp(&m[j][c].abs()))?;
+        if m[p][c].abs() <= 1e-13 * big {
+            return None;
+        }
+        m.swap(c, p);
+        r.swap(c, p);
+        for i in c + 1..n {
+            let f = m[i][c] / m[c][c];
+            for j in c..n {
+                m[i][j] -= f * m[c][j];
+            }
+            r[i] -= f * r[c];
+        }
+    }
+    let mut x = [0.0; 8];
+    for i in (0..n).rev() {
+        let s: f64 = (i + 1..n).map(|j| m[i][j] * x[j]).sum();
+        x[i] = (r[i] - s) / m[i][i];
+    }
+    x.iter().all(|v| v.is_finite()).then_some(x)
+}
+
+/// How much of the shift's information is left once the change of light is fitted: the least
+/// eigenvalue of Hdd⁻¹·S (S the shift's Schur complement, Hdd its own block; 0: in some
+/// direction the shift is a change of light, as on a ramp or under a lamp's fall-off; 1:
+/// independent), and how evenly the picture constrains the two directions (Hdd's eigenvalues'
+/// ratio; 0: a straight edge or a ramp, along which nothing can be told).
+fn shift_share(h: &[[f64; 8]; 8]) -> (f64, f64, f64) {
+    let mut htt = [[0.0; 8]; 8];
+    for i in 0..6 {
+        for j in 0..6 {
+            htt[i][j] = h[i + 2][j + 2];
+        }
+    }
+    let mut s = [[h[0][0], h[0][1]], [h[1][0], h[1][1]]];
+    for k in 0..2 {
+        let mut col = [0.0; 8];
+        for i in 0..6 {
+            col[i] = h[i + 2][k];
+        }
+        let Some(x) = solve_n(htt, col, 6) else { return (0.0, 0.0, 0.0) };
+        for (row, s_row) in s.iter_mut().enumerate() {
+            s_row[k] -= (0..6).map(|i| h[row][i + 2] * x[i]).sum::<f64>();
+        }
+    }
+    let dd = [[h[0][0], h[0][1]], [h[1][0], h[1][1]]];
+    let det = dd[0][0] * dd[1][1] - dd[0][1] * dd[1][0];
+    let eig = |m: [[f64; 2]; 2]| {
+        let (t, d) = (m[0][0] + m[1][1], m[0][0] * m[1][1] - m[0][1] * m[1][0]);
+        let root = (0.25 * t * t - d).max(0.0).sqrt();
+        (0.5 * t - root, 0.5 * t + root)
+    };
+    let (least, most) = eig(dd);
+    if det <= 0.0 || most <= 0.0 {
+        return (0.0, 0.0, 0.0);
+    }
+    let inv = [[dd[1][1] / det, -dd[0][1] / det], [-dd[1][0] / det, dd[0][0] / det]];
+    let m = [
+        [inv[0][0] * s[0][0] + inv[0][1] * s[1][0], inv[0][0] * s[0][1] + inv[0][1] * s[1][1]],
+        [inv[1][0] * s[0][0] + inv[1][1] * s[1][0], inv[1][0] * s[0][1] + inv[1][1] * s[1][1]],
+    ];
+    ((eig(m).0).max(0.0), (least / most).max(0.0), eig(s).0.max(0.0))
+}
+
+/// Fits `b` at x + d to `a` with the light changed smoothly: b(x + d) = (g₀ + g₁u + g₂v)·a(x) +
+/// o₀ + o₁u + o₂v (u, v across the picture, −1..1), so a change of exposure, a light from one
+/// side or a fade is not motion. Gauss–Newton from `start` (the shift fixed there when not
+/// `free`), every pixel weighed by Tukey's biweight on its residual, so pixels that fit badly (an
+/// object moving on its own, new content at an edge) do not pull the fit: the motion most of the
+/// picture shares.
+fn fit(a: &Grey, b: &Grey, start: [f64; 2], free: bool, border: usize) -> Fit {
+    let (w, h) = (a.w, a.h);
+    let border = border.max(1).min(w.min(h) / 2 - 2);
+    let stride = ((((w - 2 * border) * (h - 2 * border)) as f64 / 16_000.0).sqrt() as usize).max(1);
+    let (cx, cy) = (w as f64 / 2.0, h as f64 / 2.0);
+    // (x, y, gradient x, gradient y, the light terms)
+    let mut samples: Vec<(f64, f64, f64, f64, [f64; 6])> = Vec::new();
+    let nx = (border..w - border).step_by(stride).count();
+    for y in (border..h - border).step_by(stride) {
+        for x in (border..w - border).step_by(stride) {
+            let av = a.at(x, y) as f64;
+            let gx = 0.5 * (a.at(x + 1, y) - a.at(x - 1, y)) as f64;
+            let gy = 0.5 * (a.at(x, y + 1) - a.at(x, y - 1)) as f64;
+            let (u, v) = ((x as f64 - cx) / cx, (y as f64 - cy) / cy);
+            samples.push((x as f64, y as f64, gx, gy, [av, u * av, v * av, 1.0, u, v]));
+        }
+    }
+    let n = if free { 8 } else { 6 };
+    let limit = MAX_STEP * w.min(h) as f64 * 2.0;
+    let mut d = start;
+    let mut light = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let mut scale;
+    let mut normal = [[0.0; 8]; 8];
+    let mut solved = false;
+    let mut weight = 0.0;
+    let mut res = vec![f32::INFINITY; samples.len()];
+    let residuals = |d: [f64; 2], light: &[f64; 6], res: &mut Vec<f32>| -> f64 {
+        let mut finite: Vec<f32> = Vec::with_capacity(res.len());
+        for (r, s) in res.iter_mut().zip(&samples) {
+            *r = match bilinear(b, s.0 + d[0], s.1 + d[1]) {
+                Some(bv) => (bv - (0..6).map(|i| s.4[i] * light[i]).sum::<f64>()).abs() as f32,
+                None => f32::INFINITY,
+            };
+            if r.is_finite() {
+                finite.push(*r);
+            }
+        }
+        if finite.is_empty() {
+            return f64::INFINITY;
+        }
+        let mid = finite.len() / 2;
+        let (_, m, _) = finite.select_nth_unstable_by(mid, f32::total_cmp);
+        (1.4826 * *m as f64).max(0.2 / 255.0)
+    };
+    for it in 0..20 {
+        // Weighed from the start: an object moving on its own is let go before it pulls the
+        // first solution (a change of light the start does not model makes every residual
+        // large, so the first solution is then a plain least-squares one).
+        scale = residuals(d, &light, &mut res);
+        let c = 4.685 * scale;
+        let tukey: Vec<f64> = res
+            .iter()
+            .map(|&r| {
+                let q = r as f64 / c;
+                if !r.is_finite() || q >= 1.0 { 0.0 } else { (1.0 - q * q).powi(2) }
+            })
+            .collect();
+        // A sample next to one let go goes too (within about the blur's reach): the blur
+        // spreads an object's edge into the background around it, just under the cut.
+        let ny = samples.len() / nx.max(1);
+        let reach = (10 / stride).max(1);
+        let rejected = |i: usize| res[i].is_finite() && tukey[i] == 0.0;
+        let mut near = vec![false; samples.len()];
+        for j in 0..ny {
+            for i in 0..nx {
+                if rejected(j * nx + i) {
+                    for jj in j.saturating_sub(reach)..(j + reach + 1).min(ny) {
+                        for ii in i.saturating_sub(reach)..(i + reach + 1).min(nx) {
+                            near[jj * nx + ii] = true;
+                        }
+                    }
+                }
+            }
+        }
+        let weights: Vec<f64> = (0..samples.len()).map(|i| if near[i] { 0.0 } else { tukey[i] }).collect();
+        let mut m = [[0.0; 8]; 8];
+        let mut rhs = [0.0; 8];
+        for ((r, s), &wt) in res.iter().zip(&samples).zip(&weights) {
+            if !r.is_finite() || wt == 0.0 {
+                continue;
+            }
+            let bv = bilinear(b, s.0 + d[0], s.1 + d[1]).unwrap_or(0.0);
+            let mut row = [0.0; 8];
+            if free {
+                row[0] = -s.2;
+                row[1] = -s.3;
+                row[2..].copy_from_slice(&s.4);
+            } else {
+                row[..6].copy_from_slice(&s.4);
+            }
+            for i in 0..n {
+                let wi = wt * row[i];
+                rhs[i] += wi * bv;
+                for j in i..n {
+                    m[i][j] += wi * row[j];
+                }
+            }
+        }
+        for i in 0..n {
+            for j in 0..i {
+                m[i][j] = m[j][i];
+            }
+        }
+        weight = weights.iter().sum::<f64>();
+        let Some(z) = solve_n(m, rhs, n) else { break };
+        normal = m;
+        solved = true;
+        let moved = if free {
+            light.copy_from_slice(&z[2..8]);
+            d = [d[0] + z[0], d[1] + z[1]];
+            z[0].hypot(z[1])
+        } else {
+            light.copy_from_slice(&z[..6]);
+            0.0
+        };
+        if !(d[0] - start[0]).hypot(d[1] - start[1]).is_finite() || (d[0] - start[0]).hypot(d[1] - start[1]) > limit {
+            solved = false;
+            break;
+        }
+        if it >= 3 && moved < 0.001 {
+            break;
+        }
+    }
+    let scale = residuals(d, &light, &mut res);
+    let (kept, even, least) = if free && solved { shift_share(&normal) } else { (0.0, 0.0, 0.0) };
+    let energy = (least / weight.max(1.0)).sqrt();
+    let clear = free && solved && kept >= SHIFT_KEPT && even >= SHIFT_EVEN && energy >= MIN_GRADIENT;
+    Fit { d, res, scale, clear }
+}
+
+/// For the whole picture's shift to be evidence ([`shift_share`]): the least share of its
+/// information left once the change of light is fitted, in its weakest direction...
+const SHIFT_KEPT: f64 = 0.2;
+/// ...and the least ratio of the information in the two directions.
+const SHIFT_EVEN: f64 = 1e-3;
+/// ...and the least gradient left in its weakest direction (0.015 codes a pixel, after the blur:
+/// a picture faded nearly to black is 8-bit steps, which move as the light changes; smooth
+/// shading such as `a_low_texture_pan_is_measured`'s has about 0.035).
+const MIN_GRADIENT: f64 = 0.015 / 255.0;
 
 /// `b` with its brightness matched to `a` (one gain and offset, from their means and spreads over
 /// the part both show when `a`'s content is at `(dx, dy)` in `b`): a change of exposure between
@@ -853,6 +1306,15 @@ fn consensus(fields: &[Field], c: (f64, f64)) -> Option<([f64; 3], (usize, usize
 
 /// Blocks sure in both directions that must agree before a frame is taken as moving.
 const MIN_SURE_BLOCKS: usize = 3;
+/// The whole picture's shift is evidence of motion when it lowers the squared residual by this
+/// many times the residual's variance per sample (noise alone: about 2)...
+const CHI: f64 = 25.0;
+/// ...and its mean residual to this share of not moving's (a change of light the fit cannot
+/// model is not taken up by a shift).
+const MARGIN: f64 = 0.8;
+/// Where blocks and the whole picture disagree, the motion that leaves this share of the other's
+/// residual or less (most of the picture moves with it) wins; else neither is believed.
+const DOMINANT: f64 = 0.85;
 /// The largest motion believed between neighbouring frames, as a fraction of the picture's
 /// smaller side, and the largest rotation (radians); more is taken as a failed match.
 const MAX_STEP: f64 = 0.25;
@@ -972,8 +1434,17 @@ pub fn analyze(path: &Path, source_in: f64, source_out: f64, progress: Progress<
                 s = [0.0; 3];
             }
         }
+        // A sure chain of steps is not wrong by an eighth of the picture: a first-frame
+        // measurement that far from it is a repeated pattern's alias (or an object that moved
+        // across the picture), not a correction.
+        if direct_sure && sure && pose_sure && (direct[0] - predicted[0]).hypot(direct[1] - predicted[1]) > 0.125 * side
+        {
+            direct_sure = false;
+        }
         pose = if direct_sure { direct } else { predicted };
-        pose_sure = direct_sure;
+        // Where the frame is, is known when measured against the first frame, or reached by a
+        // sure step from a known place.
+        pose_sure = direct_sure || (pose_sure && sure);
         steps.push([s[0] * scale, s[1] * scale, s[2]]);
         tripod.push([pose[0] * scale, pose[1] * scale, pose[2]]);
         if reference.is_none() {

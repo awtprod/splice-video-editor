@@ -517,6 +517,117 @@ fn still_scenes_analyse_as_still() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The largest move of the picture's corners and centre under a clip's transforms (default
+/// settings, then tripod), for a still clip.
+fn largest_move(m: &splice_engine::stabilize::Motion) -> [f64; 2] {
+    let (w, h) = (m.width as f64, m.height as f64);
+    [false, true].map(|tripod| {
+        let settings = splice_engine::stabilize::Settings { tripod, ..Default::default() };
+        splice_engine::stabilize::transforms(m, &settings, m.width, m.height)
+            .iter()
+            .flat_map(|t| {
+                [(0.5, 0.5), (w / 2.0, h / 2.0), (w - 0.5, h - 0.5), (w - 0.5, 0.5), (0.5, h - 0.5)].map(|(x, y)| {
+                    let (u, v) = t.apply(x, y);
+                    (u - x).hypot(v - y)
+                })
+            })
+            .fold(0.0, f64::max)
+    })
+}
+
+/// A still camera while the light changes slowly over a smooth background is still (the
+/// review's clips, 2 s: they moved up to 101 px under tripod, a whole-picture shift taken for
+/// the change of light; vidstab leaves them still).
+#[test]
+fn a_still_camera_under_changing_light_stays_still() {
+    let dir = tm::scratch("fx-still-light");
+    let still = "nullsrc=s=320x192:r=24,format=yuv444p";
+    let hold = "trim=end_frame=1,loop=loop=-1:size=1,setpts=N/24/TB";
+    let scenes = [
+        // A plain wall lit by a lamp, the light from one side rising 10 %, light grain.
+        (
+            "lamp-lit wall",
+            format!(
+                "{still},geq=lum='150-60*(pow((X-120)/320,2)+pow((Y-70)/192,2))':cb=128:cr=128,{hold},geq=lum='lum(X,Y)*(1+0.10*N/48*X/W)':cb=128:cr=128,noise=alls=3:allf=t"
+            ),
+        ),
+        // A soft sky with a pale cloud, 30 codes brighter by the end, grain.
+        (
+            "sky brightening",
+            format!(
+                "{still},geq=lum='200-0.35*Y+6*exp(-(pow(X-220,2)+pow(Y-60,2))/3000)':cb=128:cr=128,{hold},geq=lum='lum(X,Y)+30*N/48':cb=128:cr=128,noise=alls=8:allf=t"
+            ),
+        ),
+        // The same sky lit from one side, 10 % more at the far edge.
+        (
+            "sky lit from one side",
+            format!(
+                "{still},geq=lum='200-0.35*Y+6*exp(-(pow(X-220,2)+pow(Y-60,2))/3000)':cb=128:cr=128,{hold},geq=lum='lum(X,Y)*(1+0.10*N/48*X/W)':cb=128:cr=128,noise=alls=8:allf=t"
+            ),
+        ),
+        // Low-texture shading lit from one side, 20 % more at the far edge, no grain.
+        (
+            "shading lit from one side",
+            format!(
+                "{still},geq=lum='110+10*sin(X/67)+8*cos((X+Y)/56)+5*sin(Y/26)':cb=128:cr=128,{hold},geq=lum='clip(lum(X,Y)*(1+0.2*N/48*X/W),0,255)':cb=128:cr=128"
+            ),
+        ),
+        // A linear ramp lit from one side (a shift and a change of light are the same there).
+        (
+            "ramp lit from one side",
+            format!(
+                "{still},geq=lum='40+0.3*X+0.2*Y':cb=128:cr=128,{hold},geq=lum='lum(X,Y)*(1+0.10*N/48*X/W)':cb=128:cr=128"
+            ),
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (i, (name, graph)) in scenes.iter().enumerate() {
+        let path = dir.join(format!("{i}.mkv"));
+        tm::ffmpeg(&["-f", "lavfi", "-i", graph, "-frames:v", "48", "-c:v", "ffv1", &s(&path)]);
+        let m = splice_engine::stabilize::analyze(&path, 0.0, 2.0, &mut |_, _| true).expect("analyses");
+        let [smoothed, tripod] = largest_move(&m);
+        if smoothed >= 0.5 || tripod >= 0.5 {
+            wrong.push(format!("{name}: a pixel moved {smoothed:.2} px smoothed, {tripod:.2} px tripod"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A pan over smooth shading with a dark square crossing it the other way: the background is
+/// the camera (the tripod pass followed the square, 146 px off); both directions, 1 px a frame.
+#[test]
+fn a_pan_with_an_object_crossing_follows_the_background() {
+    let dir = tm::scratch("fx-pan-object");
+    let hold = "trim=end_frame=1,loop=loop=-1:size=1,setpts=N/24/TB";
+    let hills = "nullsrc=s=1476x776:r=24,format=yuv444p,geq=lum='110+10*sin(X/268)+8*cos((X+Y)/224)+5*sin(Y/104)':cb=128:cr=128";
+    for (way, crop, object, per_frame) in [("left", "4*n", "240-4*n", -1.0), ("right", "188-4*n", "24+4*n", 1.0)] {
+        let path = dir.join(format!("{way}.mkv"));
+        let graph = format!(
+            "{hills},{hold},crop=w=1280:h=768:x='{crop}':y=0,scale=320:192:flags=area,format=yuv444p[bg];color=c=0x202020:s=56x56:r=24[o];[bg][o]overlay=x='{object}':y='80+n':shortest=1,format=yuv444p"
+        );
+        tm::ffmpeg(&[
+            "-filter_complex",
+            &format!("{graph}[out]"),
+            "-map",
+            "[out]",
+            "-frames:v",
+            "48",
+            "-c:v",
+            "ffv1",
+            &s(&path),
+        ]);
+        let m = splice_engine::stabilize::analyze(&path, 0.0, 2.0, &mut |_, _| true).expect("analyses");
+        for (i, (st, pose)) in m.steps.iter().zip(&m.tripod).enumerate().skip(1) {
+            assert!((st[0] - per_frame).abs() < 0.3 && st[1].abs() < 0.3, "{way}, step {i}: {st:?}");
+            let want = per_frame * i as f64;
+            assert!(
+                (pose[0] - want).abs() < 1.0 && pose[1].abs() < 1.0,
+                "{way}, tripod {i}: {pose:?}, not ({want}, 0)"
+            );
+        }
+    }
+}
+
 /// The export never reuses a cached stabilised nest: exported twice, then the nested clip
 /// lengthened past its analysis, the export refuses (served from the nest cache, the frame
 /// already drawn came back and the export went ahead).
@@ -681,6 +792,51 @@ fn a_file_overwritten_in_place_is_drawn_anew() {
         let c = at(&px, 64, 32, 16);
         assert!(c[2] > 0.9 && c[0] < 0.3, "{name}: the new (blue) picture, not the cached red: {c:?}");
     }
+}
+
+/// A playback frame that fails to plan (a clip naming missing media) does not leave the engine
+/// in a playback session: the paused monitor then still follows a file overwritten in place
+/// (it kept the old red picture until another playback frame succeeded).
+#[test]
+fn a_failed_playback_frame_leaves_the_paused_monitor_following_the_file() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("fx-overwrite-paused");
+    let red = flat(&dir, "red.mkv", "0xff2020", 64, 32);
+    let blue = flat(&dir, "blue.mkv", "0x2020ff", 64, 32);
+    let (mut r, mut b) = (std::fs::read(&red).unwrap(), std::fs::read(&blue).unwrap());
+    let len = r.len().max(b.len());
+    r.resize(len, 0);
+    b.resize(len, 0);
+    let shown = dir.join("shown.mkv");
+    std::fs::write(&shown, &r).unwrap();
+    let mut p = project(json!({"name": "p", "width": 64, "height": 32, "fps": 24, "media": [media("m", &shown)],
+        "clips": [{"id": "k", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]}));
+    // A clip after the first second that names media the project lacks (as an edit in progress
+    // can leave it; the file format refuses it).
+    let mut broken = (*p.clips[0]).clone();
+    broken.id = "broken".into();
+    broken.media_id = Some("gone".into());
+    broken.start = p.frame_rate.frames(24);
+    p.clips.push(std::sync::Arc::new(broken));
+    let target = splice_render::Compositor::target(&gpu, 64, 32).unwrap();
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let mut session = splice_engine::PlaybackSession::new(splice_engine::SequenceId::Main, 1.0);
+    // Playback from the start: its look-ahead reaches the broken clip, and the frame fails.
+    assert!(
+        session.render(&mut e, &gpu, &p, p.frame_rate.frames(0), &target).is_err(),
+        "the broken clip fails to plan"
+    );
+    let paused = |e: &mut Engine| {
+        e.render(&gpu, &p, &splice_engine::SequenceId::Main, p.frame_rate.frames(2), &target).unwrap();
+        at(&splice_render::read_texture(&gpu, &target).unwrap().2, 64, 32, 16)
+    };
+    let c = paused(&mut e);
+    assert!(c[0] > 0.9 && c[2] < 0.3, "red before the overwrite {c:?}");
+    let t = std::fs::metadata(&shown).unwrap().modified().unwrap();
+    std::fs::write(&shown, &b).unwrap();
+    std::fs::File::options().write(true).open(&shown).unwrap().set_modified(t).unwrap();
+    let c = paused(&mut e);
+    assert!(c[2] > 0.9 && c[0] < 0.3, "the paused monitor shows the new (blue) picture {c:?}");
 }
 
 /// Review of #55, item 1: playback (one `PlaybackSession`, decode-ahead workers) of a file
