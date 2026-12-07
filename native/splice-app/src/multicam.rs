@@ -575,7 +575,8 @@ impl SpliceApp {
         let (outer, r) = ui.allocate_exact_size(vec2(ui.available_width(), size.y), Sense::click());
         let rect = Rect::from_center_size(outer.center(), size);
         ui.painter().rect_filled(outer, 0.0, Color32::BLACK);
-        if let Some(tex) = self.program.extra_view.texture_id {
+        // Only a picture drawn for this document (never the previous one's angles).
+        if let Some(tex) = self.program.extra_view.texture_id.filter(|_| self.program.renderer.extra_ready()) {
             ui.painter().image(tex, rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
         }
         let (grid, error) = self.program.renderer.grid();

@@ -636,6 +636,10 @@ impl ProgramRenderer for EngineRenderer {
         self.grid_now()
     }
 
+    fn extra_ready(&self) -> bool {
+        self.extra_shown.is_some()
+    }
+
     fn stop(&mut self) {
         self.ask(|a| a.stop = true);
     }

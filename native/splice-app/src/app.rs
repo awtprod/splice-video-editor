@@ -479,6 +479,11 @@ impl SpliceApp {
         self.prober.cancel_all();
         self.program.renderer.reset();
         self.program.aux = None;
+        // The second picture (multicam angles, the colour page's "before") held the old
+        // document's frame: black until the new one draws its own.
+        if let Some(g) = self.gpu.clone() {
+            self.program.extra_view.clear(&g);
+        }
         self.trim = None;
         self.colour.preview = None;
         self.generation += 1;
@@ -524,6 +529,17 @@ impl SpliceApp {
 
     /// Opens a media item in the source monitor (at `at`, or where it was).
     pub fn open_source(&mut self, id: &MediaId, at: Option<Time>) -> Result<(), String> {
+        self.open_source_from(id, at, None)
+    }
+
+    /// Opens a source as [`SpliceApp::open_source`]; from a timeline clip (Match Frame) a RAW
+    /// original is developed with that clip's RAW settings.
+    pub fn open_source_from(
+        &mut self,
+        id: &MediaId,
+        at: Option<Time>,
+        from: Option<&splice_model::schema::Clip>,
+    ) -> Result<(), String> {
         let p = self.doc.project().clone();
         let m = p.media_by_id(id).ok_or("Media is unavailable.")?;
         // A subclip plays from its root file (positions are the root's own time).
@@ -560,7 +576,12 @@ impl SpliceApp {
         let raw = self.source.file.as_deref().is_some_and(|f| splice_raw::vendor::detect(f).is_some())
             || item.raw == Some(true);
         let engine = if raw && video {
-            match self.source_project(item, rate.unwrap_or(p.frame_rate), duration) {
+            match self.source_project(
+                item,
+                rate.unwrap_or(p.frame_rate),
+                duration,
+                from.and_then(|c| c.raw_settings.clone()),
+            ) {
                 Ok(sp) => Some(sp),
                 Err(e) => {
                     self.source.status = e;
@@ -582,6 +603,7 @@ impl SpliceApp {
         item: &Media,
         rate: FrameRate,
         duration: Time,
+        raw_settings: Option<splice_model::schema::RawSettings>,
     ) -> Result<splice_model::ValidProject, String> {
         let full = splice_model::migrate::export_reference(self.doc.project());
         let m = full
@@ -610,7 +632,13 @@ impl SpliceApp {
         });
         let imported = splice_model::migrate::import_reference(&json, splice_model::migrate::ImportOptions::default())
             .map_err(|e| format!("{}: {}", item.name, e.message))?;
-        imported.valid().map_err(|e| format!("{}: {}", item.name, e.message))
+        let mut project = imported.valid().map_err(|e| format!("{}: {}", item.name, e.message))?.into_project();
+        if raw_settings.is_some()
+            && let Some(i) = project.clips.position("source")
+        {
+            project.clips.make_mut(i).raw_settings = raw_settings;
+        }
+        splice_model::ValidProject::check(project).map_err(|e| format!("{}: {}", item.name, e.message))
     }
 
     /// Waits until every probe and background job has finished and been taken in (tests, and

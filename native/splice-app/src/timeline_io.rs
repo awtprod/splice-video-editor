@@ -95,16 +95,16 @@ pub struct ResolveSave {
     pub running: bool,
 }
 
-fn write_atomic(dest: &Path, data: &[u8]) -> Result<(), String> {
-    let tmp = dest.with_file_name(format!(
-        ".{}.splice-tmp",
-        dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
-    ));
-    std::fs::write(&tmp, data).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    std::fs::rename(&tmp, dest).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("{}: {e}", dest.display())
-    })
+/// An export's name: one file name (no folder in it).
+fn check_name(name: &str) -> Result<&str, String> {
+    let n = name.trim();
+    if n.is_empty() {
+        return Err("Name the export.".into());
+    }
+    if n.contains(['/', '\\']) || n == "." || n == ".." || n.contains('\0') {
+        return Err(format!("\"{n}\" is not a file name: name the export without a folder (choose the folder above)."));
+    }
+    Ok(n)
 }
 
 /// Path map lines (`from => to`) as the interchange's rules.
@@ -143,9 +143,7 @@ impl SpliceApp {
         if s.formats.is_empty() {
             return Err("Choose at least one timeline format.".into());
         }
-        if s.name.trim().is_empty() {
-            return Err("Name the export.".into());
-        }
+        check_name(&s.name)?;
         let p = self.doc.project().clone();
         let base = self.doc.base_dir().map(Path::to_path_buf);
         let mut options = json!({"formats": s.formats, "audioEdl": s.audio_edl, "unknownTimecode": "zero"});
@@ -190,7 +188,7 @@ impl SpliceApp {
         let guard = self.guard();
         let mut plan = Vec::new();
         let mut existing = Vec::new();
-        let report_name = format!("{}-REPORT.txt", made.settings.name.trim());
+        let report_name = format!("{}-REPORT.txt", check_name(&made.settings.name)?);
         let all: Vec<(String, &[u8])> = made
             .files
             .iter()
@@ -198,15 +196,17 @@ impl SpliceApp {
             .chain(std::iter::once((report_name, made.report.as_bytes())))
             .collect();
         for (name, _) in &all {
-            match guard.check(&made.settings.folder.join(name), None)? {
-                crate::guard::Dest::New(p) => plan.push(p),
-                crate::guard::Dest::Replaces(p) => {
-                    if !made.settings.replace.iter().any(|r| crate::guard::same_file(r, &p)) {
-                        existing.push(p.clone());
-                    }
-                    plan.push(p);
-                }
+            // Every file is one name in the chosen folder.
+            if Path::new(name).components().count() != 1 {
+                return Err(format!("\"{name}\" is not a file name in the chosen folder."));
             }
+            let dest = guard.check(&made.settings.folder.join(name), None)?;
+            if let crate::guard::Dest::Replaces(p) = &dest
+                && !made.settings.replace.iter().any(|r| crate::guard::same_file(r, p))
+            {
+                existing.push(p.clone());
+            }
+            plan.push(dest);
         }
         if !existing.is_empty() {
             let mut s = made.settings.clone();
@@ -216,9 +216,11 @@ impl SpliceApp {
             self.dialog = Some(Dialog::TimelineExport(Box::new(s), Some(why)));
             return Err("Some of the files already exist.".into());
         }
+        let mut written = Vec::new();
         for (dest, (_, data)) in plan.iter().zip(&all) {
-            write_atomic(dest, data)?;
+            written.push(crate::guard::publish(dest, data)?);
         }
+        let plan = written;
         let mut lines: Vec<String> = made.report.lines().map(str::to_string).collect();
         lines.insert(
             0,
@@ -277,6 +279,11 @@ impl SpliceApp {
         self.dialog = Some(Dialog::ResolveSave(Box::new(s)));
     }
 
+    /// Where copies of Resolve library projects are kept as they were opened.
+    pub fn resolve_originals(&self) -> PathBuf {
+        self.config_dir.join("resolve-originals")
+    }
+
     /// The Resolve save request (`confirm`: save, else check).
     pub fn resolve_request(&self, s: &ResolveSave, confirm: bool) -> Result<Json, String> {
         let library = s.library.trim();
@@ -325,9 +332,17 @@ impl SpliceApp {
         }
         let scratch = self.config_dir.join("resolve-scratch");
         let drp = source.as_ref().and_then(|s| s.get("kind")).and_then(Json::as_str) == Some("drp");
+        // The library project as it was opened, kept then (the save seeds from it, in this
+        // library or another).
+        let kept = source
+            .as_ref()
+            .filter(|s| s.get("kind").and_then(Json::as_str) == Some("library"))
+            .and_then(|s| s.get("sha256").and_then(Json::as_str))
+            .and_then(|sha| crate::interchange::kept_original(&self.resolve_originals(), sha))
+            .filter(|p| p.is_file());
         Ok(json!({
             "payload": payload,
-            "originals": {"library": Json::Null, "drp": Json::Null},
+            "originals": {"library": kept.map(|p| Json::from(p.display().to_string())).unwrap_or(Json::Null), "drp": Json::Null},
             "scratch": scratch.display().to_string(),
             "media": media,
             "drpSeed": drp && s.allow_unproven,
@@ -340,10 +355,11 @@ impl SpliceApp {
             return Err("A turnover or project conversion is already running.".into());
         }
         let request = self.resolve_request(s, confirm)?;
+        // The inputs this run is for (library, name, seed, timeline, options), as a check asks.
+        let asked = self.resolve_request(s, false)?;
         if confirm {
             match &s.checked {
-                Some((asked, Ok(r)))
-                    if *asked == self.resolve_request(s, false)? && r.get("ok") == Some(&Json::Bool(true)) => {}
+                Some((checked, Ok(r))) if *checked == asked && r.get("ok") == Some(&Json::Bool(true)) => {}
                 _ => return Err("Check the save first: the settings changed since the last check.".into()),
             }
         }
@@ -354,7 +370,7 @@ impl SpliceApp {
         self.notify(format!("{what}…"));
         self.interchange = Some(crate::interchange::Job::spawn(what, move || {
             let r = splice_nleprojects::cli::resolve_save(&request).map_err(|e| e.message.clone());
-            Outcome::ResolveSaved(r, confirm)
+            Outcome::ResolveSaved(r, confirm, asked)
         }));
         Ok(())
     }
@@ -393,18 +409,15 @@ impl SpliceApp {
                     Err(e) => self.notify_error(format!("Import timeline: {e}")),
                 }
             }
-            Outcome::ResolveSaved(r, confirm) => {
-                let settings = match &self.dialog {
-                    Some(Dialog::ResolveSave(s)) => Some((**s).clone()),
-                    _ => None,
-                };
-                let asked = settings.as_ref().map(|s| self.resolve_request(s, false).unwrap_or(Json::Null));
+            Outcome::ResolveSaved(r, confirm, asked) => {
                 if let Some(Dialog::ResolveSave(s)) = self.dialog.as_mut() {
                     s.running = false;
                     if confirm {
                         s.saved = Some(r.clone());
                     } else {
-                        s.checked = Some((asked.unwrap_or(Json::Null), r.clone()));
+                        // Bound to the request the check ran: a setting changed meanwhile
+                        // leaves the shown settings unchecked.
+                        s.checked = Some((asked, r.clone()));
                     }
                 }
                 match (&r, confirm) {

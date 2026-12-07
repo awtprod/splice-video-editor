@@ -90,6 +90,11 @@ pub trait ProgramRenderer {
     fn scopes(&self) -> Option<(std::sync::Arc<splice_render::ScopeData>, u64)> {
         None
     }
+    /// Whether the second picture ([`ProgramRenderer::set_aux`]) on screen was drawn for the open
+    /// document (never one asked for the document before it).
+    fn extra_ready(&self) -> bool {
+        false
+    }
     /// The multicam grid on screen (tiles for labels and clicks), and why it failed if it did.
     fn grid(&self) -> (Option<&splice_engine::GridReport>, Option<&str>) {
         (None, None)

@@ -146,8 +146,9 @@ impl SpliceApp {
             return Err("A turnover or project conversion is already running.".into());
         }
         let shown = path.display().to_string();
+        let keep = self.resolve_originals();
         self.interchange = Some(crate::interchange::Job::spawn(format!("Opening {shown}"), move || {
-            Outcome::Opened(crate::interchange::open(&path, index))
+            Outcome::Opened(crate::interchange::open(&path, index, Some(&keep)))
         }));
         // The user has chosen to replace this document: it takes no more edits until the new
         // one is in (or the open fails and it is given back).

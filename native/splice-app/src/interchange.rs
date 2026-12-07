@@ -76,8 +76,10 @@ pub enum Outcome {
     TimelineExported(Result<Box<crate::timeline_io::Made>, String>),
     /// A timeline file read as a project.
     TimelineImported(Result<Box<crate::timeline_io::Imported>, String>),
-    /// A Resolve save's report (`true`: saved; `false`: checked).
-    ResolveSaved(Result<serde_json::Value, String>, bool),
+    /// A Resolve save's report (`true`: saved; `false`: checked), with the check request it was
+    /// run for (what a check approves is exactly that request, not the settings shown when it
+    /// finished).
+    ResolveSaved(Result<serde_json::Value, String>, bool, serde_json::Value),
     /// The worker stopped without a result (it could not start, or it failed).
     Failed(String),
 }
@@ -173,11 +175,47 @@ pub fn inspect(path: &Path) -> Result<Inspected, String> {
     })
 }
 
-/// Opens sequence or timeline `index` of a project (blocking).
-pub fn open(path: &Path, index: i64) -> Result<Opened, String> {
+/// Where the copy of a Resolve library project kept when it was opened goes: named by the
+/// SHA-256 it was opened with (the Resolve save seeds from it, wherever it saves).
+pub fn kept_original(folder: &Path, sha256: &str) -> Option<PathBuf> {
+    let ok = sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase());
+    ok.then(|| folder.join(format!("{sha256}.db")))
+}
+
+/// Keeps a copy of the library project `db` as it was opened (`sha256`), in `folder`.
+fn keep_original(db: &Path, sha256: &str, folder: &Path) -> Result<(), String> {
+    let dest = kept_original(folder, sha256).ok_or("not a SHA-256")?;
+    if dest.is_file() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    let (copy, digest) =
+        splice_nleprojects::resolve::source::snapshot(db, folder, 6, std::time::Duration::from_millis(200))
+            .map_err(|e| e.to_string())?;
+    if digest != sha256 {
+        // Resolve wrote the project since it was read: no copy of what was opened is kept.
+        let _ = std::fs::remove_file(&copy);
+        return Err("the project changed since it was read".into());
+    }
+    std::fs::rename(&copy, &dest).map_err(|e| {
+        let _ = std::fs::remove_file(&copy);
+        e.to_string()
+    })
+}
+
+/// Opens sequence or timeline `index` of a project (blocking). A library project is kept as it
+/// was opened in `keep` (see [`kept_original`]).
+pub fn open(path: &Path, index: i64, keep: Option<&Path>) -> Result<Opened, String> {
     let kind = kind_of(path)?;
     let value =
         splice_nleprojects::cli::open_any(path, &options(index)).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let (Kind::Resolve, Some(folder)) = (kind, keep)
+        && path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("project.db"))
+        && let Some(sha) = value.pointer("/resolveSource/sha256").and_then(Json::as_str)
+        && let Err(e) = keep_original(path, sha, folder)
+    {
+        log::warn!("no copy of {} kept for a Resolve save: {e}", path.display());
+    }
     let mut notes = strings(value.get("compatibilityWarnings"));
     let imported = splice_model::migrate::import_reference(&value, splice_model::migrate::ImportOptions::default())
         .map_err(|e| format!("{}: {}", path.display(), e.message))?;

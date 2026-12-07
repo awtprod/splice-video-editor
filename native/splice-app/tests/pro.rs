@@ -860,6 +860,7 @@ fn timelines_export_to_every_format_through_the_guard_and_import_back() {
         let link = out.join("Linked.fcpxml");
         let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(&m.h264, &link).unwrap();
+        let media_before = std::fs::read(&m.h264).unwrap();
         let s = splice_app::timeline_io::TimelineExport {
             name: "Linked".into(),
             replace: vec![link.clone()],
@@ -867,10 +868,11 @@ fn timelines_export_to_every_format_through_the_guard_and_import_back() {
         };
         h.state_mut().run(Command::ExportTimeline(Box::new(s))).unwrap();
         wait_job(&mut h);
+        // The media file is byte for byte what it was, and the link still points at it.
+        assert!(std::fs::read(&m.h264).unwrap() == media_before, "the media file was written over");
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link is untouched");
         let err = h.state().status.as_ref().map(|s| s.text.clone()).unwrap_or_default();
         assert!(err.contains("Splice will not write over it"), "{err}");
-        assert_eq!(std::fs::read(&m.h264).unwrap().len() as u64, std::fs::metadata(&m.h264).unwrap().len());
-        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link is untouched");
     }
     // Import the FCPXML back: a new project with the same cut.
     let clips = h.state().doc.project().clips.len();
@@ -889,13 +891,34 @@ fn timelines_export_to_every_format_through_the_guard_and_import_back() {
 
 /// The reference's synthetic Resolve library (Python 3 and FFmpeg), or `None` (skipped unless
 /// the fixtures are required).
+/// Every file under a folder with its bytes.
+fn tree(dir: &Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                out.insert(p.clone(), std::fs::read(&p).unwrap_or_default());
+            }
+        }
+    }
+    out
+}
+
 fn resolve_library(dir: &Path) -> Option<serde_json::Value> {
-    let _ = std::fs::remove_dir_all(dir.join("library"));
+    resolve_library_in(dir, "library", "media")
+}
+
+fn resolve_library_in(dir: &Path, library: &str, media: &str) -> Option<serde_json::Value> {
+    let _ = std::fs::remove_dir_all(dir.join(library));
     let out = std::process::Command::new(if cfg!(windows) { "python" } else { "python3" })
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/resolve_fixtures.py"))
         .arg("show")
-        .arg(dir.join("library"))
-        .arg(dir.join("media"))
+        .arg(dir.join(library))
+        .arg(dir.join(media))
         .output();
     match out {
         Ok(o) if o.status.success() => Some(serde_json::from_slice(&o.stdout).unwrap()),
@@ -938,14 +961,37 @@ fn save_to_resolve_library_checks_then_saves_a_new_project_and_refuses_plainly()
         }
         _ => panic!("the Resolve save dialog"),
     }
+    // Saved into another library, chosen in the dialog (a library seed may go anywhere).
+    let Some(_) = resolve_library_in(&dir, "other-library", "other-media") else { return };
+    let chosen = dir.join("other-library").canonicalize().unwrap();
+    let seed_library = library.canonicalize().unwrap();
+    let tree_before = tree(&seed_library);
     if let Some(splice_app::dialogs::Dialog::ResolveSave(s)) = h.state_mut().dialog.as_mut() {
+        s.library = chosen.display().to_string();
         s.name = "From Splice".into();
         s.path_map = format!("{} => E:\\Show", dir.join("media").display());
     }
     h.step();
     h.get_by_label("Check").click();
     h.step();
+    // The name changes while the check runs: the check approves the name it checked, not this.
+    if let Some(splice_app::dialogs::Dialog::ResolveSave(s)) = h.state_mut().dialog.as_mut() {
+        assert!(s.running, "the check is running");
+        s.name = "Changed meanwhile".into();
+    }
     wait_job(&mut h);
+    let meanwhile = match &h.state().dialog {
+        Some(splice_app::dialogs::Dialog::ResolveSave(s)) => (**s).clone(),
+        _ => panic!("the dialog stays"),
+    };
+    let checked_name = meanwhile.checked.as_ref().and_then(|c| c.0.pointer("/payload/name").cloned());
+    assert_eq!(checked_name, Some(serde_json::json!("From Splice")), "the check is bound to what it checked");
+    let e = h.state_mut().start_resolve_save(&meanwhile, true).unwrap_err();
+    assert!(e.starts_with("Check the save first"), "a name never checked is not saved: {e}");
+    if let Some(splice_app::dialogs::Dialog::ResolveSave(s)) = h.state_mut().dialog.as_mut() {
+        s.name = "From Splice".into();
+    }
+    h.step();
     let checked = match &h.state().dialog {
         Some(splice_app::dialogs::Dialog::ResolveSave(s)) => s.checked.clone().expect("checked"),
         _ => panic!("the dialog stays"),
@@ -970,12 +1016,12 @@ fn save_to_resolve_library_checks_then_saves_a_new_project_and_refuses_plainly()
         _ => panic!("the dialog stays"),
     };
     let report = saved.unwrap_or_else(|e| panic!("the save was refused: {e}"));
-    let path = std::path::PathBuf::from(report["project"]["path"].as_str().unwrap());
-    assert!(
-        path.is_file() && path.starts_with(library.canonicalize().unwrap_or(library.clone())) || path.is_file(),
-        "{path:?}"
-    );
-    assert!(path.to_string_lossy().contains("From Splice"));
+    let path = std::path::PathBuf::from(report["project"]["path"].as_str().unwrap()).canonicalize().unwrap();
+    // In the library chosen, as a new project there; the library it came from is unchanged.
+    assert!(path.starts_with(&chosen), "{path:?} is not in the chosen library {chosen:?}");
+    assert!(!path.starts_with(&seed_library), "{path:?} went into the seed's library");
+    assert!(path.ends_with("From Splice/Project.db"), "{path:?}");
+    assert!(tree(&seed_library) == tree_before, "the seed's library was changed");
     shoot(&mut h, "pro-resolve-saved");
     // The same name again: refused in plain words, nothing changed.
     let mut again = changed.clone();
@@ -1132,4 +1178,184 @@ fn idle_fixture() {
     app.show_tab(if front == "multicam" { Tab::Multicam } else { Tab::Scopes });
     app.show_tab(Tab::Colour);
     app.save_layout();
+}
+
+// Review of #53.
+
+#[test]
+fn exports_never_touch_files_at_their_staging_names_and_never_place_over_a_late_file() {
+    let _serial = serial();
+    let dir = common::scratch("pro-staging");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let _ = bars(&mut app, &m, 1);
+    app.run(Command::Action(splice_app::keymap::Action::AddMarker)).unwrap();
+    let out = dir.join("staging");
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out).unwrap();
+    // Unrelated files with the names a temporary file of these exports used to take.
+    let sentinels = [".Cut.fcpxml.splice-tmp", ".Cut-REPORT.txt.splice-tmp", "notes.splice-tmp"];
+    for (i, n) in sentinels.iter().enumerate() {
+        std::fs::write(out.join(n), format!("private {i}")).unwrap();
+    }
+    let mut h = harness(app, Some(rs), [1600.0, 1000.0]);
+    let s = splice_app::timeline_io::TimelineExport::new("Cut", &out);
+    h.state_mut().run(Command::ExportTimeline(Box::new(s))).unwrap();
+    wait_job(&mut h);
+    h.state_mut().run(Command::ExportMarkers(out.join("notes.csv"), None)).unwrap();
+    for (i, n) in sentinels.iter().enumerate() {
+        assert_eq!(std::fs::read_to_string(out.join(n)).ok(), Some(format!("private {i}")), "{n} was touched");
+    }
+    let mut names: Vec<String> =
+        std::fs::read_dir(&out).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    let mut want: Vec<String> = ["Cut-REPORT.txt", "Cut.fcpxml", "notes.csv"].iter().map(|s| s.to_string()).collect();
+    want.extend(sentinels.iter().map(|s| s.to_string()));
+    want.sort();
+    assert_eq!(names, want, "only the exports and the untouched files; no temporary file is left");
+    // A file that appears at a new destination after it was checked is never replaced.
+    let late = out.join("late.csv");
+    let dest = splice_app::guard::Dest::New(late.clone());
+    std::fs::write(&late, "arrived meanwhile").unwrap();
+    let e = splice_app::guard::publish(&dest, b"mine").unwrap_err();
+    assert!(e.contains("appeared while it was being written"), "{e}");
+    assert_eq!(std::fs::read_to_string(&late).unwrap(), "arrived meanwhile");
+    // An export name is one file name: a folder in it is refused before anything is written.
+    let s = splice_app::timeline_io::TimelineExport::new("sub/Cut", &out);
+    let e = h.state_mut().run(Command::ExportTimeline(Box::new(s))).unwrap_err();
+    assert!(e.contains("is not a file name"), "{e}");
+    assert!(!out.join("sub").exists() && !out.join("sub-Cut.fcpxml").exists());
+}
+
+#[test]
+fn every_frame_of_a_raw_sequence_is_protected_and_nothing_joins_it() {
+    let _serial = serial();
+    let dir = common::scratch("pro-raw-guard");
+    let seq = dir.join("A002");
+    let _ = std::fs::remove_dir_all(&seq);
+    let files =
+        splice_raw::fixtures::write_sequence(&seq, "A002_", 12, &splice_raw::fixtures::DngSpec::default()).unwrap();
+    std::fs::write(seq.join("A002.wav"), b"RIFF").unwrap();
+    let mut app = common::app(&dir);
+    app.run(Command::NewProject { name: "Raw".into(), width: 1280, height: 720, rate: rate() }).unwrap();
+    app.run(Command::Import(vec![files[0].clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let g = app.guard();
+    for f in [&files[0], &files[1], &files[11]] {
+        let e = g.check(f, None).unwrap_err();
+        assert!(e.contains("Splice will not write over it"), "{}: {e}", f.display());
+    }
+    // A new name that would be read as another frame of it.
+    let e = g.check(&seq.join("A002_000013.dng"), None).unwrap_err();
+    assert!(e.contains("would be a frame of"), "{e}");
+    // Other names in that folder are fine.
+    assert!(matches!(g.check(&seq.join("notes.csv"), None), Ok(splice_app::guard::Dest::New(_))));
+    // Through the markers export, with consent for the very file: still refused, bytes kept.
+    let before = std::fs::read(&files[1]).unwrap();
+    let e = app.run(Command::ExportMarkers(files[1].clone(), Some(files[1].clone()))).unwrap_err();
+    assert!(e.contains("Splice will not write over it"), "{e}");
+    assert!(std::fs::read(&files[1]).unwrap() == before);
+}
+
+#[test]
+fn opening_another_project_never_shows_the_previous_projects_angles() {
+    let _serial = serial();
+    let dir = common::scratch("pro-multicam-doc");
+    let a_dir = dir.join("a");
+    std::fs::create_dir_all(&a_dir).unwrap();
+    let (a, b) = angles(&a_dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let r24 = FrameRate::new(24, 1).unwrap();
+    app.run(Command::NewProject { name: "A".into(), width: 1280, height: 720, rate: r24 }).unwrap();
+    app.run(Command::Import(vec![a.clone(), b.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let ids = vec![common::media_id(&app, &a), common::media_id(&app, &b)];
+    app.run(Command::CreateMulticam {
+        media: ids,
+        sync: splice_app::multicam::SyncBy::InPoints,
+        audio: splice_model::schema::AudioMode::Follow,
+        name: None,
+    })
+    .unwrap();
+    let mc = multicam_media(&app);
+    app.run(Command::OpenSource(mc.id.clone())).unwrap();
+    app.run(Command::Place(PlaceMode::Overwrite)).unwrap();
+    app.run(Command::Seek(r24.frames(30))).unwrap();
+    let pa = dir.join("a.splice");
+    app.run(Command::SaveAs(pa.clone())).unwrap();
+    app.wait_background(Duration::from_secs(60));
+    // B: the same cut with its footage offline.
+    let text = std::fs::read_to_string(&pa)
+        .unwrap()
+        .replace(&a_dir.display().to_string(), &dir.join("gone").display().to_string());
+    let pb = dir.join("b.splice");
+    std::fs::write(&pb, text).unwrap();
+    app.show_tab(Tab::Multicam);
+    let mut h = harness(app, Some(rs), [1600.0, 1000.0]);
+    step_until(&mut h, "A's angles", |a| a.program.renderer.extra_ready() && a.program.renderer.grid().0.is_some());
+    settle(&mut h);
+    let gpu = h.state().gpu.clone().unwrap();
+    let lit =
+        |px: &(u32, u32, Vec<u8>)| px.2.as_chunks::<4>().0.iter().filter(|p| p[..3].iter().any(|v| *v > 40)).count();
+    assert!(lit(&h.state().program.extra_view.read_display(&gpu).unwrap()) > 1000, "A's angles are on screen");
+    h.state_mut().run(Command::Open(pb)).unwrap();
+    // Before B's first frame: nothing of A's angles is shown or kept.
+    assert!(!h.state().program.renderer.extra_ready(), "no second picture of B yet");
+    assert_eq!(lit(&h.state().program.extra_view.read_display(&gpu).unwrap()), 0, "A's angles still in the viewer");
+    h.step();
+    assert!(h.state().program.renderer.grid().0.is_none() || h.state().program.renderer.extra_ready());
+}
+
+#[test]
+fn match_frame_develops_a_raw_clip_with_its_own_settings() {
+    let _serial = serial();
+    let dir = common::scratch("pro-raw-match");
+    let seq = dir.join("A003");
+    let _ = std::fs::remove_dir_all(&seq);
+    let files =
+        splice_raw::fixtures::write_sequence(&seq, "A003_", 6, &splice_raw::fixtures::DngSpec::default()).unwrap();
+    let mut app = common::app(&dir);
+    let r24 = FrameRate::new(24, 1).unwrap();
+    app.run(Command::NewProject { name: "Raw".into(), width: 1280, height: 720, rate: r24 }).unwrap();
+    app.run(Command::Import(vec![files[0].clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let id = common::media_id(&app, &files[0]);
+    app.run(Command::OpenSource(id.clone())).unwrap();
+    app.run(Command::Place(PlaceMode::Overwrite)).unwrap();
+    let clip = app.doc.project().clips.iter().find(|c| c.kind == ClipKind::Video).unwrap().id.clone();
+    // The clip's own development: exposure +2, decoded with the clip's settings.
+    let settings: splice_model::schema::RawSettings =
+        serde_json::from_value(serde_json::json!({"decodeUsing": "clip", "exposure": 2.0})).unwrap();
+    app.edit(|p, c, _| splice_app::grade::edit_clip(p, &clip, c, |cl| cl.raw_settings = Some(settings.clone())))
+        .unwrap();
+    app.run(Command::OpenSource(id.clone())).unwrap();
+    let source_settings = |a: &SpliceApp| {
+        a.source.engine.as_ref().and_then(|e| e.project.clips.iter().next().and_then(|c| c.raw_settings.clone()))
+    };
+    assert_eq!(source_settings(&app), None, "opened from the bin: the item's defaults");
+    app.run(Command::MatchFrameOf(clip)).unwrap();
+    assert_eq!(source_settings(&app), Some(settings), "matched from the clip: its own settings");
+}
+
+#[test]
+fn the_colour_page_fits_a_1400_by_900_window() {
+    let _serial = serial();
+    let dir = common::scratch("pro-colour-1400");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let clips = bars(&mut app, &m, 1);
+    app.run(Command::Select(vec![clips[0].clone()], SelectMode::Replace)).unwrap();
+    app.show_tab(Tab::Colour);
+    let mut h = harness(app, Some(rs), [1400.0, 900.0]);
+    h.step();
+    h.step();
+    let panel = h.state().panel_rects[&Tab::Colour];
+    for label in ["Master", "Red", "Green", "Blue", "Hue vs sat"] {
+        let r = h.get_by_label(label).rect();
+        assert!(
+            r.max.x <= panel.max.x + 0.5 && r.min.x >= panel.min.x - 0.5,
+            "{label} at {r:?} is cut off by the panel {panel:?}"
+        );
+    }
+    shoot(&mut h, "pro-colour-1400x900");
 }

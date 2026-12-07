@@ -393,7 +393,7 @@ impl SpliceApp {
                 }
             });
             egui::CollapsingHeader::new("Curves").default_open(true).show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for k in CurveKind::ALL {
                         ui.selectable_value(&mut self.colour.curve, k, k.label());
                     }
@@ -677,7 +677,9 @@ impl SpliceApp {
     /// the monitor rectangle, with the handle.
     pub fn draw_split(&mut self, ui: &mut Ui, rect: Rect) {
         let Some(s) = self.colour.split else { return };
-        let Some(tex) = self.program.extra_view.texture_id else { return };
+        let Some(tex) = self.program.extra_view.texture_id.filter(|_| self.program.renderer.extra_ready()) else {
+            return;
+        };
         if self.program.aux_before.is_none() {
             return;
         }

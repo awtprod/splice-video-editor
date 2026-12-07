@@ -157,21 +157,21 @@ impl SpliceApp {
     /// to name it).
     pub fn export_markers(&mut self, path: &Path, replace: Option<&Path>) -> Result<PathBuf, String> {
         let dest = match self.guard().check(path, None)? {
-            crate::guard::Dest::New(p) => p,
-            crate::guard::Dest::Replaces(p) if replace.is_some_and(|r| crate::guard::same_file(r, &p)) => p,
+            crate::guard::Dest::New(p) => crate::guard::Dest::New(p),
+            crate::guard::Dest::Replaces(p) if replace.is_some_and(|r| crate::guard::same_file(r, &p)) => {
+                crate::guard::Dest::Replaces(p)
+            }
             crate::guard::Dest::Replaces(p) => {
                 return Err(format!("{} already exists: confirm to replace it.", p.display()));
             }
         };
-        let csv = !dest.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt"));
+        let path = match &dest {
+            crate::guard::Dest::New(p) | crate::guard::Dest::Replaces(p) => p.clone(),
+        };
+        let csv = !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt"));
         let p = self.doc.project().clone();
         let text = export_text(&p, &rows(&p), csv);
-        let tmp = dest.with_extension("splice-tmp");
-        std::fs::write(&tmp, text).map_err(|e| format!("{}: {e}", tmp.display()))?;
-        std::fs::rename(&tmp, &dest).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("{}: {e}", dest.display())
-        })?;
+        let dest = crate::guard::publish(&dest, text.as_bytes())?;
         self.notify(format!("Wrote the markers to {}.", dest.display()));
         Ok(dest)
     }

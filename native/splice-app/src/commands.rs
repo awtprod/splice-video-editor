@@ -932,7 +932,7 @@ impl SpliceApp {
         let media = clip.media_id.clone().ok_or("Titles have no source.")?;
         let local = (t - clip.start).clamp_to(Time::ZERO, clip.duration);
         let at = ops::source_at(&p, &clip, local);
-        self.open_source(&media, Some(at))?;
+        self.open_source_from(&media, Some(at), Some(&clip))?;
         let marks = SourceMarks {
             mark_in: Some(clip.source_in),
             mark_out: Some(clip.source_in + splice_model::edit::scale(clip.duration, clip.speed())),
