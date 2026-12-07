@@ -1,5 +1,6 @@
 """Shared grade contract for the browser monitor and FFmpeg tables."""
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -16,17 +17,21 @@ from interchange.cut import build_cut  # noqa: E402
 from render_movie import REC709, _picture_grade  # noqa: E402
 from renderer_under_test import render_to_file  # noqa: E402
 
+# One-frame decodes of small clips take well under a second; a loaded CI runner has been seen
+# to take over 30 s. A hang still fails, after this long (SPLICE_TEST_FFMPEG_TIMEOUT overrides).
+FFMPEG_TIMEOUT = float(os.environ.get('SPLICE_TEST_FFMPEG_TIMEOUT', '180'))
+
 
 def _ffmpeg(*arguments):
     subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-y', '-threads', '1', *map(str, arguments)],
-                   check=True, timeout=60)
+                   check=True, timeout=FFMPEG_TIMEOUT)
 
 
 def _frame_rgb(path, seconds):
     pixel = subprocess.check_output(
         ['ffmpeg', '-nostdin', '-v', 'error', '-ss', f'{seconds:.3f}', '-i', str(path),
          '-frames:v', '1', '-vf', 'scale=1:1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'],
-        timeout=30)
+        timeout=FFMPEG_TIMEOUT)
     return list(pixel[:3])
 
 
@@ -174,7 +179,7 @@ class ColorRenderParityTests(unittest.TestCase):
                 output = Path(self.temp.name)/f'still-{reverse}.mov'
                 render_to_file(self._project(media, [background, {**clip, 'reverse': reverse}]), output, options={'codec': 'prores'})
                 planes = subprocess.check_output(['ffmpeg', '-v', 'error', '-i', str(output), '-f', 'rawvideo',
-                                                  '-pix_fmt', 'rgb24', 'pipe:1'], timeout=30)
+                                                  '-pix_fmt', 'rgb24', 'pipe:1'], timeout=FFMPEG_TIMEOUT)
                 self.assertEqual(len(planes), 25*64*36*3)
                 def sample(frame, x):
                     return planes[((frame*36+18)*64+x)*3]
@@ -192,7 +197,7 @@ class ColorRenderParityTests(unittest.TestCase):
             output = Path(self.temp.name) / (name + '.mov')
             render_to_file(self._project(media, [{**clip, 'color': color}]), output, options=options.copy())
             frames = subprocess.check_output(['ffmpeg', '-v', 'error', '-i', str(output), '-map', '0:v:0',
-                                              '-pix_fmt', 'yuv422p10le', '-f', 'rawvideo', '-'], timeout=30)
+                                              '-pix_fmt', 'yuv422p10le', '-f', 'rawvideo', '-'], timeout=FFMPEG_TIMEOUT)
             self.assertTrue(frames)
             if reference is None:
                 reference = frames
