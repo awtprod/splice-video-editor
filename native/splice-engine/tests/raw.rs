@@ -506,3 +506,33 @@ fn a_filled_gap_and_an_appended_frame_show_in_the_same_engine() {
     assert_eq!(at_frame(&mut e, 8), 8, "the appended frame shows");
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Stabilisation of a camera RAW clip is refused, as in the reference (the model refuses it when
+/// a project opens; a project made in code is refused when drawn, never drawn unstabilised
+/// without a word), and the analyser refuses a RAW file.
+#[test]
+fn stabilising_a_raw_clip_is_refused_clearly() {
+    let Some(gpu) = common::gpu() else { return };
+    let d = dir("stabilize");
+    let files = write_sequence(&d, "A001_", 4, &DngSpec::default()).unwrap();
+    let mut p = sequence_project(&files[0], json!(null));
+    // The model refuses this on opening; made in code here.
+    let mut clip = (**p.clips.get(0).unwrap()).clone();
+    let mut effects = clip.effects.clone().unwrap_or_default();
+    effects.stabilize = Some(splice_model::schema::Stabilize {
+        analysis: Some("0123456789abcdef0123456789abcdef".into()),
+        ..Default::default()
+    });
+    clip.effects = Some(effects);
+    p.clips.set(0, std::sync::Arc::new(clip));
+    let mut e = engine(&gpu);
+    let err = e.render_frame(&gpu, &p, 1, p.width, p.height, Strictness::Export).expect_err("refused");
+    assert_eq!(err.to_string(), splice_model::validate::features::STABILIZE_RAW);
+    let (_, _, notices) = render(&mut e, &gpu, &p, 1, Strictness::Monitor);
+    assert!(
+        notices.iter().any(|n| n.to_string().contains(splice_model::validate::features::STABILIZE_RAW)),
+        "{notices:?}"
+    );
+    let refused = splice_engine::stabilize::analyze(&files[0], 0.0, 0.1, &mut |_, _| true).expect_err("refused");
+    assert_eq!(refused, splice_model::validate::features::STABILIZE_RAW);
+}

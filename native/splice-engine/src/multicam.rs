@@ -141,6 +141,9 @@ impl Engine {
                         // program's (its angle clips carry it, see `plan`).
                         colour: None,
                         mode: splice_render::BlendMode::Normal,
+                        // The viewer shows the angles' own pictures (no masks, key or
+                        // stabilisation of the multicam clip).
+                        fx: None,
                     };
                     let before = frame_report.sources.len();
                     let p = self.picture_for(gpu, seq, &frame_plan, &layer, &mut frame_report)?;
