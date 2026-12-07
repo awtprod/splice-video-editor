@@ -20,6 +20,7 @@ pub mod reference;
 mod render;
 pub mod stabilize;
 pub mod title;
+mod track;
 
 use std::path::PathBuf;
 use std::sync::Arc;

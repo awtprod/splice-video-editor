@@ -46,7 +46,7 @@ use splice_media::{Rational, VideoDecoder, VideoFrame, VideoOptions};
 use splice_render::Affine;
 
 /// The native analysis format's version.
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 /// The reference analyser's format version (`effects_engine.STABILIZE_VERSION`): older records
 /// are outdated there too.
 pub const REFERENCE_VERSION: &str = "vidstab-4";
@@ -745,12 +745,11 @@ pub fn analyze(path: &Path, source_in: f64, source_out: f64, progress: Progress<
     let total = last - first + 1;
     let (width, height) = (dec.info().width, dec.info().height);
     let k = width.div_ceil(ANALYSIS_WIDTH).max(1);
-    // Pictures under 480 pixels across are analysed at twice their size.
-    let scale = if width < 480 { 0.5 } else { k as f64 };
+    let scale = k as f64;
     let mut steps = Vec::with_capacity(total);
     let mut tripod = Vec::with_capacity(total);
     let mut previous: Option<Vec<Grey>> = None;
-    let mut reference: Option<Vec<Grey>> = None;
+    let mut tracker: Option<crate::track::Tracker> = None;
     let mut pose = [0.0f64; 3];
     let mut pose_sure = true;
     let mut frame = dec.seek_frame(first as u64).map_err(|e| e.to_string())?;
@@ -762,19 +761,17 @@ pub fn analyze(path: &Path, source_in: f64, source_out: f64, progress: Progress<
             };
         }
         let g = grey(&frame, k)?;
-        let levels = pyramid(if width < 480 { g.double() } else { g });
-        let (mut s, sure) = match &previous {
-            Some(p) => step(p, &levels, &[]),
-            None => ([0.0; 3], true),
-        };
+        // The whole picture's shift (coarse to fine), where the tracks start looking.
+        let levels = pyramid(Grey { w: g.w, h: g.h, v: g.v.clone() });
+        let guess = previous.as_ref().and_then(|p| coarse(p, &levels)).map_or((0.0, 0.0), |(x, y)| (x as f64, y as f64));
+        let t = tracker.get_or_insert_with(|| crate::track::Tracker::new(g.w, g.h));
+        let measured = t.measure(crate::track::Img { w: g.w, h: g.h, v: g.v }, guess);
+        let (mut s, sure) = (measured.step, measured.step_sure);
         // Against the first frame, from where the steps put it.
         let (rx, ry) = rotate(s[2], pose[0], pose[1]);
         let predicted = [rx + s[0], ry + s[1], pose[2] + s[2]];
         // (`s` and `pose` are in the analysis image's pixels until they are stored.)
-        let (direct, direct_sure) = match &reference {
-            Some(r) => step(r, &levels, &[(predicted[0], predicted[1]), (pose[0], pose[1])]),
-            None => ([0.0; 3], true),
-        };
+        let (direct, direct_sure) = (measured.pose, measured.pose_sure);
         if !sure && direct_sure && pose_sure {
             // The step from the two frames' places against the first frame.
             let da = direct[2] - pose[2];
@@ -783,11 +780,9 @@ pub fn analyze(path: &Path, source_in: f64, source_out: f64, progress: Progress<
         }
         pose = if direct_sure { direct } else { predicted };
         pose_sure = direct_sure;
+        t.commit(&pose);
         steps.push([s[0] * scale, s[1] * scale, s[2]]);
         tripod.push([pose[0] * scale, pose[1] * scale, pose[2]]);
-        if reference.is_none() {
-            reference = Some(levels.clone());
-        }
         previous = Some(levels);
         if !progress(n + 1, total) {
             return Err(CANCELLED.into());
