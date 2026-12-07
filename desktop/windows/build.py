@@ -217,6 +217,9 @@ def stage(output, cache):
         shutil.copy2(distribution / "LICENSE", codec / "LICENSE.txt")
         shutil.copy2(distribution / "README.txt", codec / "BUILD-CONFIGURATION.txt")
     shutil.copy2(HERE / "Third-party.txt", payload / "Third-party.txt")
+    # Splice's own licence and notice, beside the third-party list.
+    shutil.copy2(ROOT / "LICENSE", payload / "LICENSE.txt")
+    shutil.copy2(ROOT / "NOTICE", payload / "NOTICE.txt")
 
     editor = resources / "splice"
     for path in source_files():

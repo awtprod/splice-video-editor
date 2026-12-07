@@ -1,12 +1,24 @@
 Splice
 Copyright 2026 the Splice contributors
 
-The native editor in native/ is licensed under the Apache License, Version
-2.0 (see LICENSE). The reference application (the files outside native/) is
-not relicensed by this: it keeps its existing terms, and vendored components
-keep their own licences.
+This repository, the native editor (native/) and the reference application
+alike, is licensed under the Apache License, Version 2.0 (see LICENSE).
 
-The native editor is distributed with FFmpeg libraries, which are licensed
-under the GNU Lesser General Public License, version 2.1 or later, not under
-the Apache License. Each package lists every third-party component with its
-licence and says where the FFmpeg source is.
+Third-party components keep their own licences, not the Apache License:
+
+- FFmpeg. The native editor's packages ship FFmpeg's libraries under the
+  GNU Lesser General Public License, version 2.1 or later, with their full
+  source and how to replace them. The reference application's Windows installer
+  bundles a GPL v3 FFmpeg build, run as a separate program
+  (desktop/windows/Third-party.txt).
+- py-premiere, vendored in vendor/py_premiere, with the Adobe-authored effect
+  and title templates and test projects from the same corpus: MIT License
+  (vendor/py-premiere-LICENSE).
+- The AAF object model tables derived from pyaaf2 1.7.1: MIT License (the
+  notice at the top of interchange/aaf/baseline.py).
+- DM Sans and IBM Plex Mono: SIL Open Font License 1.1 (assets/fonts).
+- The Rust crates compiled into the native editor: each crate's own licence,
+  listed with its text in the packages (licenses/THIRD-PARTY-RUST.txt).
+- The runtimes the reference application's Windows installer bundles
+  (Electron, Python, NSIS): their own licences, listed in
+  desktop/windows/Third-party.txt.

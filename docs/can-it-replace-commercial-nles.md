@@ -44,4 +44,4 @@ A realistic way to use it today: **cut in Splice, and finish or check in Resolve
 
 ## The licence
 
-The native editor (`native/`) is licensed under the Apache License 2.0. The licence of the reference application this page describes (the files outside `native/`) has **not been decided yet**; see [License](../README.md#license). If you need certainty about what you may do with that code, wait for that decision.
+Splice, this reference application and the native editor alike, is licensed under the Apache License 2.0; third-party components keep their own licences. See [License](../README.md#license) and `NOTICE`.

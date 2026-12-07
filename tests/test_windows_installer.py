@@ -1156,6 +1156,12 @@ class InstallerStaging(unittest.TestCase):
         self.assertTrue((payload / 'Splice.exe').is_file())
         self.assertFalse((resources / 'default_app.asar').exists())
         self.assertTrue((payload / 'Third-party.txt').is_file())
+        # Splice's own licence and notice: the repository's, Apache 2.0 for the whole of it.
+        root = Path(self.build.ROOT)
+        self.assertEqual((payload / 'LICENSE.txt').read_bytes(), (root / 'LICENSE').read_bytes())
+        self.assertEqual((payload / 'NOTICE.txt').read_bytes(), (root / 'NOTICE').read_bytes())
+        self.assertIn('Apache License, Version 2.0', (payload / 'Third-party.txt').read_text())
+        self.assertIn('the reference application', (payload / 'NOTICE.txt').read_text())
         self.assertEqual((resources / 'python' / 'python314._pth').read_text().splitlines()[-1], '../splice')
         self.assertEqual(sorted(p.name for p in (resources / 'ffmpeg').iterdir()),
                          ['BUILD-CONFIGURATION.txt', 'LICENSE.txt', 'avfilter-12.dll', 'ffmpeg.exe', 'ffprobe.exe'])

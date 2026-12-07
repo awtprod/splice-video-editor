@@ -3,6 +3,7 @@
   "productName": "Splice",
   "version": "0.3.0-preview.1",
   "private": true,
+  "license": "Apache-2.0",
   "main": "main.cjs",
   "devDependencies": {
     "@electron/fuses": "2.1.3"
