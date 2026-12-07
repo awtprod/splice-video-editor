@@ -190,6 +190,33 @@ fn peak_rss_kib() -> Option<u64> {
     status.lines().find(|l| l.starts_with("VmHWM:"))?.split_whitespace().nth(1)?.parse().ok()
 }
 
+/// An oversize file given to `open_any` (and `inspect`) is refused without being read: the kind
+/// is told from its first bytes and it is read only to that kind's limit (it was read up to
+/// 600 MB first). Sparse files: no disk is used.
+#[test]
+fn an_oversize_project_is_refused_without_reading_it_whole() {
+    let dir = std::env::temp_dir().join(format!("splice-nle-oversize-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let options = splice_nleprojects::cli::Options::default();
+    for (name, head) in [("big.prproj", &b"\x1f\x8b"[..]), ("big.drp", &b"PK\x03\x04"[..])] {
+        let path = dir.join(name);
+        let f = std::fs::File::create(&path).unwrap();
+        use std::io::Write;
+        (&f).write_all(head).unwrap();
+        f.set_len(700 << 20).unwrap();
+        drop(f);
+        let before = peak_rss_kib();
+        let e = splice_nleprojects::cli::open_any(&path, &options).expect_err("refused");
+        let text = e.to_string();
+        assert!(text.contains("too large") || text.contains("larger than"), "{name}: {text}");
+        if let (Some(a), Some(b)) = (before, peak_rss_kib()) {
+            // The kind's limit at most (a .drp's 256 MB), never the whole 700 MB or the old 600 MB.
+            assert!(b.saturating_sub(a) < 300 << 10, "{name}: peak memory grew {} MiB", (b - a) >> 10);
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn a_block_decompressing_past_the_block_maximum_is_refused_without_allocating_it() {
     // RUSTSEC-2026-0344: one compressed block whose sequences expand far past

@@ -55,7 +55,7 @@ pub struct Source {
     pub members: Vec<String>,
 }
 
-fn lim(name: &str, default: usize) -> usize {
+pub(crate) fn lim(name: &str, default: usize) -> usize {
     super::limits::size(name, default)
 }
 
@@ -868,7 +868,12 @@ pub fn load_library(path: &Path, scratch: Option<&Path>, keep: Option<Keep>) -> 
     let path = if path.is_dir() { path.join("Project.db") } else { path.to_path_buf() };
     let folder = scratch_dir(scratch)?;
     let (copy, digest) = snapshot(&path, &folder.0, 6, Duration::from_millis(500))?;
-    let head = std::fs::read(&copy).map(|b| b.get(..16).map(<[u8]>::to_vec).unwrap_or_default()).unwrap_or_default();
+    // The header only (the snapshot may be hundreds of megabytes).
+    let head = {
+        use std::io::Read;
+        let mut head = [0u8; 16];
+        std::fs::File::open(&copy).and_then(|mut f| f.read_exact(&mut head)).map(|()| head.to_vec()).unwrap_or_default()
+    };
     if head != SQLITE_MAGIC {
         return Err(Error::invalid(format!("{} is not a Resolve project database.", file_name(&path))));
     }
