@@ -29,8 +29,14 @@ impl SpliceApp {
         }
         let linked = self.prefs.linked_selection;
         let open = self.doc.nests.len();
+        // Every id of the whole project, the sequences around this one included.
+        let mut taken = std::collections::HashSet::new();
+        for f in &self.doc.nests {
+            nest::all_ids(f.parent.project(), &mut taken);
+            taken.extend(f.sequence.clone());
+        }
         let mut made = None;
-        self.edit(|p, ctx, fresh| nest::nest_selection(p, &ids, linked, name, open, fresh, &mut made, ctx))?;
+        self.edit(|p, ctx, fresh| nest::nest_selection(p, &ids, linked, name, open, &taken, fresh, &mut made, ctx))?;
         if let Some(n) = made {
             self.run(Command::Select(n.clips.iter().take(1).cloned().collect(), SelectMode::Replace))?;
             self.notify(format!("Created nested sequence \"{}\".", n.name));
@@ -51,6 +57,10 @@ impl SpliceApp {
         if self.doc.nests.len() >= MAX_NEST_DEPTH {
             return Err(format!("Maximum nesting depth is {MAX_NEST_DEPTH} levels."));
         }
+        let sequence = item.nested_sequence.as_ref().and_then(|v| v.as_str()).map(str::to_string);
+        if self.doc.nests.iter().any(|f| f.sequence.is_some() && f.sequence == sequence) {
+            return Err("Circular nested sequence reference.".into());
+        }
         let child = item.nested_project.as_deref().cloned().expect("a nest");
         let child =
             ValidProject::check(child).map_err(|e| format!("This nested sequence cannot be opened: {}", e.message))?;
@@ -66,6 +76,7 @@ impl SpliceApp {
             name: item.name.clone(),
             entered: child,
             selection: self.selection.iter().cloned().collect(),
+            sequence,
         });
         self.selection = self.doc.editor.selected.iter().cloned().collect();
         self.sequence_swapped();
@@ -84,17 +95,17 @@ impl SpliceApp {
         }
         self.stop_program();
         let frame = self.doc.nests.pop().expect("one open");
-        let NestFrame { parent, media, name, entered, selection } = frame;
+        let NestFrame { parent, media, name, entered, selection, sequence } = frame;
         let child = std::mem::replace(&mut self.doc.editor, parent);
         // Ids made inside stay taken.
         self.doc.editor.ids = child.ids.clone();
         let changed = !ValidProject::ptr_eq(child.project(), &entered) && *child.project() != entered;
         if changed {
-            let sequence = child.project().to_project();
-            if let Err(e) = self.edit(|p, ctx, _| nest::write_back(p, &media, &sequence, ctx)) {
+            let written = child.project().to_project();
+            if let Err(e) = self.edit(|p, ctx, _| nest::write_back(p, &media, &written, ctx)) {
                 // Nothing is lost: back into the nest as it was.
                 let parent = std::mem::replace(&mut self.doc.editor, child);
-                self.doc.nests.push(NestFrame { parent, media, name, entered, selection });
+                self.doc.nests.push(NestFrame { parent, media, name, entered, selection, sequence });
                 return Err(e);
             }
         }

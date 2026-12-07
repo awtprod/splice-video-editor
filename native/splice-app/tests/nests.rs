@@ -188,7 +188,7 @@ fn a_selection_is_nested_stepped_into_edited_saved_and_stepped_out_of() {
     assert_eq!(h.state().doc.project().clips.len(), 3);
     assert_eq!(h.state().doc.editor.undo_depth(), 0, "its own history");
     assert!(h.query_by_label("Back").is_some() && h.query_by_label_contains("Depth 1/4").is_some(), "the breadcrumb");
-    assert_eq!(h.state().doc.root_project(), outside, "the whole project is unchanged by stepping in");
+    assert_eq!(h.state().doc.root_project().unwrap(), outside, "the whole project is unchanged by stepping in");
     // An edit inside: the camera at half opacity. The monitor shows the nest's sequence.
     let cam = h.state().doc.project().clips.iter().find(|c| c.kind == ClipKind::Video).unwrap().id.clone();
     h.state_mut().run(Command::SetLook(cam.clone(), ClipLook { opacity: Some(50.0), ..Default::default() })).unwrap();
@@ -275,4 +275,166 @@ fn nests_go_four_levels_deep_and_no_deeper() {
     app.run(Command::ExitNest(0)).unwrap();
     assert!(app.doc.nests.is_empty());
     assert!(!app.doc.dirty() || app.doc.path.is_none());
+}
+
+/// The ancestor's sequence id (`nest-id-5`) is what deriving one from the next media id (`id-5`)
+/// would give: a nest made inside it must get ids of its own, and the edit must save.
+#[test]
+fn a_nest_made_inside_a_nest_never_reuses_an_id_of_the_project_and_its_edit_saves() {
+    let _serial = serial();
+    let dir = common::scratch("nests-ids");
+    let path = dir.join("collision.splice");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/sequence-id-collision.splice"), &path).unwrap();
+    let mut app = common::app(&dir);
+    app.run(Command::Open(path.clone())).unwrap();
+    app.run(Command::EnterNest(MediaId::from("id-3".to_string()))).unwrap();
+    app.run(Command::Select(vec![ClipId::from("id-2".to_string())], SelectMode::Replace)).unwrap();
+    app.run(Command::Nest("INNER EDIT".into())).unwrap();
+    // Every id in the whole project is still unique.
+    let root = app.doc.root_project().expect("the open nest writes back");
+    let mut seen = std::collections::HashSet::new();
+    fn walk(p: &splice_model::schema::Project, seen: &mut std::collections::HashSet<String>) {
+        for m in &p.media {
+            assert!(seen.insert(m.id.as_str().to_string()), "media id {} twice", m.id.as_str());
+            if let Some(s) = m.nested_sequence.as_ref().and_then(|v| v.as_str()) {
+                assert!(seen.insert(s.to_string()), "sequence id {s} twice");
+            }
+            if let Some(n) = m.nested_project.as_deref() {
+                walk(n, seen);
+            }
+        }
+        for c in p.clips.iter() {
+            assert!(seen.insert(c.id.as_str().to_string()), "clip id {} twice", c.id.as_str());
+        }
+    }
+    walk(&root.to_project(), &mut seen);
+    assert!(app.doc.dirty(), "the edit is unsaved");
+    app.run(Command::Save).unwrap();
+    common::settle(&mut app);
+    assert!(!app.doc.dirty(), "saved");
+    let mut again = common::app(&dir);
+    again.run(Command::Open(path)).unwrap();
+    let text = splice_model::migrate::save_native(&again.doc.project().to_project());
+    assert!(text.contains("INNER EDIT"), "the nest made inside was saved");
+    // And Back writes it back.
+    app.run(Command::ExitNest(0)).unwrap();
+    assert!(app.doc.nests.is_empty());
+}
+
+/// Work inside a nest that cannot be written back into the project stays unsaved: Save refuses
+/// (the file keeps what it had), no autosave or recovery claims it, and nothing reports clean.
+#[test]
+fn work_that_cannot_be_written_back_is_never_marked_saved() {
+    let _serial = serial();
+    let dir = common::scratch("nests-unmergeable");
+    let path = dir.join("collision.splice");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/sequence-id-collision.splice"), &path).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let mut app = common::app(&dir);
+    app.run(Command::Open(path.clone())).unwrap();
+    app.run(Command::EnterNest(MediaId::from("id-3".to_string()))).unwrap();
+    // A sequence that is valid alone but nests its own ancestor (the same sequence id).
+    let ancestor = app.doc.nests[0].parent.project().media[0].clone();
+    let mut child = app.doc.project().to_project();
+    child.media.push(ancestor);
+    let child = splice_model::ValidProject::check(child).expect("valid on its own");
+    app.doc.editor.push_history(app.doc.project().clone());
+    app.doc.editor.replace_current(child);
+    assert!(app.doc.root_project().is_err(), "it does not write back");
+    assert!(app.doc.dirty(), "unsaved");
+    let e = app.run(Command::Save).unwrap_err();
+    assert!(e.contains("cannot be written back"), "Save says why: {e}");
+    common::settle(&mut app);
+    assert!(app.doc.dirty(), "still unsaved");
+    assert_eq!(std::fs::read(&path).unwrap(), before, "the file keeps what it had");
+    assert!(app.doc.take_autosave().is_none() && app.doc.recovery_job().is_none(), "no write claims it");
+}
+
+/// A project with a title on the main timeline at 8 s and a nest holding another, the nest open
+/// and edited.
+fn main_and_open_nest(dir: &std::path::Path) -> SpliceApp {
+    let mut app = common::app(dir);
+    let rate = FrameRate::new(25, 1).unwrap();
+    app.run(Command::NewProject { name: "MainShow".into(), width: 640, height: 360, rate }).unwrap();
+    app.run(Command::NewTitle { at: Time::from_secs(8) }).unwrap();
+    app.run(Command::NewTitle { at: Time::ZERO }).unwrap();
+    app.run(Command::Nest("InnerNest".into())).unwrap();
+    let media = nests(&app)[0].clone();
+    app.run(Command::EnterNest(media)).unwrap();
+    let title = app.doc.project().clips.first().unwrap().id.clone();
+    let patch = splice_model::edit::titles::TitlePatch { text: Some("edited inside".into()), ..Default::default() };
+    app.run(Command::SetTitle(title, Box::new(patch))).unwrap();
+    app
+}
+
+/// Timeline and AAF exports write the whole project whatever nest is open (the nest's edit
+/// included), and the open nest alone only when chosen.
+#[test]
+fn interchange_exports_write_the_whole_project_while_a_nest_is_open() {
+    let _serial = serial();
+    let dir = common::scratch("nests-interchange");
+    let mut app = main_and_open_nest(&dir);
+    let out = dir.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let export = |app: &mut SpliceApp, name: &str, this_sequence: bool| -> String {
+        let s = splice_app::timeline_io::TimelineExport {
+            formats: vec!["fcpxml".into()],
+            this_sequence,
+            ..splice_app::timeline_io::TimelineExport::new(name, &out)
+        };
+        app.run(Command::ExportTimeline(Box::new(s))).unwrap();
+        app.wait_background(Duration::from_secs(60));
+        std::fs::read_to_string(out.join(format!("{name}.fcpxml"))).expect("the FCPXML")
+    };
+    let whole = export(&mut app, "Whole", false);
+    // The main sequence: 12 s long, its own title at 8 s (the FCPXML writer leaves a nest's
+    // contents out, as on dev).
+    assert!(whole.contains(r#"<sequence format="r1" duration="12s""#), "the main sequence: {whole}");
+    assert!(whole.contains(r#"offset="3608s""#), "its title at 8 s: {whole}");
+    let only = export(&mut app, "Only", true);
+    assert!(only.contains(r#"duration="4s""#) && !only.contains("3608s"), "the nest alone when chosen: {only}");
+    assert!(only.contains("edited inside"), "with its edit: {only}");
+    // The AAF names its composition for what it turned over.
+    let utf16 = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+    let has = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+    let turnover = |app: &mut SpliceApp, name: &str, this_sequence: bool| -> Vec<u8> {
+        let mut s = splice_app::interchange::AafSettings::new(name, &out, FrameRate::new(25, 1).unwrap());
+        s.this_sequence = this_sequence;
+        let path = s.path.clone();
+        app.run(Command::Turnover(Box::new(s))).unwrap();
+        app.wait_background(Duration::from_secs(60));
+        std::fs::read(path).expect("the AAF")
+    };
+    let aaf = turnover(&mut app, "whole", false);
+    assert!(has(&aaf, &utf16("MainShow")) || has(&aaf, b"MainShow"), "the AAF is the main sequence");
+    let aaf = turnover(&mut app, "only", true);
+    assert!(!has(&aaf, &utf16("MainShow")) && !has(&aaf, b"MainShow"), "the nest alone when chosen");
+    assert_eq!(app.doc.nests.len(), 1, "still inside");
+}
+
+/// The write rule protects every file the whole project reads while a nest is open: a source
+/// only the main sequence uses still cannot be written over.
+#[test]
+fn a_nest_open_keeps_the_main_sequences_media_protected() {
+    let _serial = serial();
+    let dir = common::scratch("nests-guard");
+    let m = common::media(&dir);
+    let mut app = common::app(&dir);
+    let rate = FrameRate::new(24000, 1001).unwrap();
+    app.run(Command::NewProject { name: "Guarded".into(), width: 640, height: 360, rate }).unwrap();
+    app.run(Command::Import(vec![m.h264.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let id = common::media_id(&app, &m.h264);
+    app.run(Command::OpenSource(id)).unwrap();
+    app.run(Command::Place(PlaceMode::Append)).unwrap();
+    app.run(Command::NewTitle { at: Time::from_secs(10) }).unwrap();
+    app.run(Command::Nest(String::new())).unwrap();
+    assert!(app.guard().check(&m.h264, None).is_err(), "protected outside");
+    let nest = app.doc.project().media.iter().find(|x| nest::is_nest(x)).unwrap().id.clone();
+    app.run(Command::EnterNest(nest)).unwrap();
+    let src = m.h264.to_string_lossy().into_owned();
+    assert!(app.doc.project().media.iter().all(|x| x.src != src), "the nest does not use it");
+    let e = app.guard().check(&m.h264, None).expect_err("still protected inside the nest");
+    assert!(e.contains("will not write over it"), "{e}");
+    assert!(app.confirmed_destination(&m.h264, Some(&m.h264)).is_err(), "even with consent");
 }

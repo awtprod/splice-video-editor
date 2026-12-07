@@ -142,6 +142,31 @@ fn free_track(
     None
 }
 
+/// Adds every id in `p` and in the sequences nested in it to `out`: media, clips, link groups,
+/// markers, captions and nested-sequence ids.
+pub fn all_ids(p: &Project, out: &mut HashSet<String>) {
+    let text = |v: &Option<Value>| match v {
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    };
+    for m in &p.media {
+        out.insert(m.id.as_str().to_string());
+        out.extend(text(&m.nested_sequence));
+        if let Some(n) = m.nested_project.as_deref() {
+            all_ids(n, out);
+        }
+    }
+    for c in p.clips.iter() {
+        out.insert(c.id.as_str().to_string());
+        out.extend(c.link_group.as_ref().map(|g| g.as_str().to_string()));
+        out.extend(text(&c.nested_sequence));
+        out.extend(c.markers.iter().flatten().filter_map(|m| m.id.as_ref().map(|i| i.as_str().to_string())));
+    }
+    out.extend(p.markers.iter().flatten().filter_map(|m| m.id.as_ref().map(|i| i.as_str().to_string())));
+    out.extend(p.captions.iter().flatten().filter_map(|c| c.id.clone()));
+}
+
 /// What [`nest_selection`] made.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Nested {
@@ -158,7 +183,8 @@ pub struct Nested {
 /// depth limit counts them). Refused: nothing selected, a clip on a locked track, more than
 /// [`MAX_NEST_DEPTH`] levels, or no free track for the nest's picture or its sound (a sound
 /// track must be at unity: unmuted, no gain, pan, effects or automation). One edit; `made`
-/// says what was made.
+/// says what was made. `taken` holds every id of the whole project (see [`all_ids`]: the
+/// sequences around this one and inside other nests too); no new id is one of them.
 #[allow(clippy::too_many_arguments)]
 pub fn nest_selection(
     p: &ValidProject,
@@ -166,6 +192,7 @@ pub fn nest_selection(
     linked: bool,
     name: &str,
     open: usize,
+    taken: &HashSet<String>,
     fresh: &mut Ids,
     made: &mut Option<Nested>,
     ctx: Ctx,
@@ -245,8 +272,28 @@ pub fn nest_selection(
     }
     let has_video = selected.iter().any(|c| c.kind != ClipKind::Audio);
     let has_audio = sequence_has_audio(&child);
-    let media_id: MediaId = fresh.fresh();
-    let seq = format!("nest-{}", media_id.as_str());
+    let mut taken = taken.clone();
+    all_ids(&project, &mut taken);
+    let mut unique = |taken: &mut HashSet<String>| -> String {
+        loop {
+            let id: String = fresh.fresh();
+            if taken.insert(id.clone()) {
+                return id;
+            }
+        }
+    };
+    let media_id = MediaId::from(unique(&mut taken));
+    let seq = {
+        let mut n = 0u32;
+        loop {
+            let s =
+                if n == 0 { format!("nest-{}", media_id.as_str()) } else { format!("nest-{}-{n}", media_id.as_str()) };
+            if taken.insert(s.clone()) {
+                break s;
+            }
+            n += 1;
+        }
+    };
     let mut item: Media = serde_json::from_value(json!({
         "id": media_id, "name": name, "src": "", "type": if has_video { "video" } else { "audio" },
         "duration": span, "fps": rate.as_f64(), "width": p.width, "height": p.height,
@@ -314,7 +361,7 @@ pub fn nest_selection(
     } else {
         None
     };
-    let link = (video_track.is_some() && audio_track.is_some()).then(|| fresh.fresh::<String>());
+    let link = (video_track.is_some() && audio_track.is_some()).then(|| unique(&mut taken));
     let mut created: Vec<Arc<Clip>> = Vec::new();
     let base = |kind: &str, track: TrackRef, id: ClipId| {
         json!({
@@ -327,7 +374,7 @@ pub fn nest_selection(
         serde_json::from_value(v).map_err(|e| crate::error::ModelError::new(Code::Refused, e.to_string()))
     };
     if let Some(t) = video_track {
-        let mut v = base("video", t, fresh.fresh());
+        let mut v = base("video", t, ClipId::from(unique(&mut taken)));
         v["color"] = json!({"brightness": 100, "contrast": 100, "saturation": 100});
         if link.is_some() || !has_audio {
             v["embeddedAudio"] = json!(false);
@@ -338,7 +385,7 @@ pub fn nest_selection(
         created.push(Arc::new(to_clip(v)?));
     }
     if let Some(t) = audio_track {
-        let mut v = base("audio", t, fresh.fresh());
+        let mut v = base("audio", t, ClipId::from(unique(&mut taken)));
         if let Some(g) = &link {
             v["linkGroup"] = json!(g);
         }

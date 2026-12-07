@@ -161,6 +161,14 @@ pub struct ExportSettings {
     pub asked: Option<PathBuf>,
     /// Caption files written beside the export (`captionFiles`): SubRip and/or WebVTT.
     pub caption_files: Vec<CaptionFile>,
+    /// Existing caption files the user agreed to replace (as the system resolves them).
+    pub caption_replace: Vec<PathBuf>,
+    /// Existing caption files the user chose to keep: not written.
+    pub caption_keep: Vec<PathBuf>,
+    /// The caption files the dialog last asked about.
+    pub caption_asked: Vec<PathBuf>,
+    /// The caption files to write, checked when the export starts ([`crate::flows`]).
+    pub caption_targets: Vec<CaptionTarget>,
 }
 
 impl ExportSettings {
@@ -182,6 +190,10 @@ impl ExportSettings {
             replace: None,
             asked: None,
             caption_files: Vec::new(),
+            caption_replace: Vec::new(),
+            caption_keep: Vec::new(),
+            caption_asked: Vec::new(),
+            caption_targets: Vec::new(),
         }
     }
 
@@ -346,35 +358,71 @@ fn export_project(project: &ValidProject, s: &ExportSettings) -> Result<ValidPro
     ValidProject::check(p).map_err(|e| format!("The sequence cannot be exported at that size or rate: {}", e.message))
 }
 
-/// Writes the export's caption files beside `path` (`render_movie.py`): each kind asked for, as
-/// `<name>.srt` / `<name>.vtt`, the cues cut to the range and timed from its first frame. The
-/// file itself carries no subtitle track, so when there are captions and none was asked for,
-/// SubRip is written anyway, with a notice (the reference's rule for a container without one).
-/// Returns the notices.
-pub fn write_caption_files(
-    path: &Path,
-    cues: &[(f64, f64, String)],
-    asked: &[CaptionFile],
-) -> Result<Vec<String>, String> {
-    let mut wanted: Vec<CaptionFile> = asked.to_vec();
-    wanted.dedup();
-    let mut notes = Vec::new();
-    if wanted.is_empty() && !cues.is_empty() {
+/// A caption file beside an export: its kind, where, and whether it replaces a file there the
+/// user agreed to replace.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaptionTarget {
+    pub kind: CaptionFile,
+    pub path: PathBuf,
+    pub replaces: bool,
+}
+
+/// `<path without its extension>.<srt|vtt>` (a dotted name keeps its dots: `cut.rev.srt`).
+pub fn sidecar_path(path: &Path, kind: CaptionFile) -> PathBuf {
+    let mut name = path.with_extension("").into_os_string();
+    name.push(".");
+    name.push(kind.extension());
+    PathBuf::from(name)
+}
+
+/// The caption files an export to `path` writes (`render_movie.py`): each kind asked for; when
+/// none is but there are captions in the range, SubRip anyway (the file carries no subtitle
+/// track: the reference's rule for a container without one). Nothing without captions.
+pub fn caption_kinds(asked: &[CaptionFile], has_cues: bool) -> Vec<CaptionFile> {
+    if !has_cues {
+        return Vec::new();
+    }
+    let mut wanted: Vec<CaptionFile> = Vec::new();
+    for k in asked {
+        if !wanted.contains(k) {
+            wanted.push(*k);
+        }
+    }
+    if wanted.is_empty() {
         wanted.push(CaptionFile::Srt);
+    }
+    wanted
+}
+
+/// Writes the export's caption files (`targets`, checked before the export started), the cues
+/// cut to the range and timed from its first frame; a file that appeared at a new target since
+/// is never replaced. Returns the notices: SubRip written unasked, existing files kept.
+pub fn write_caption_files(
+    cues: &[(f64, f64, String)],
+    targets: &[CaptionTarget],
+    asked: &[CaptionFile],
+    kept: &[PathBuf],
+) -> Result<Vec<String>, String> {
+    let mut notes = Vec::new();
+    if cues.is_empty() {
+        return Ok(notes);
+    }
+    if asked.is_empty() && targets.iter().any(|t| t.kind == CaptionFile::Srt) {
         notes.push(
             "This file carries no subtitle track: the captions were written to a sidecar SRT file beside it.".into(),
         );
     }
-    if cues.is_empty() {
-        return Ok(notes);
+    for t in targets {
+        let dest = if t.replaces {
+            crate::guard::Dest::Replaces(t.path.clone())
+        } else {
+            crate::guard::Dest::New(t.path.clone())
+        };
+        let text = splice_model::edit::captions::sidecar_text(cues, t.kind);
+        crate::guard::publish(&dest, text.as_bytes())?;
     }
-    for kind in wanted {
-        let mut name = path.with_extension("").into_os_string();
-        name.push(".");
-        name.push(kind.extension());
-        let target = PathBuf::from(name);
-        let text = splice_model::edit::captions::sidecar_text(cues, kind);
-        std::fs::write(&target, text).map_err(|e| format!("Could not write {}: {e}", target.display()))?;
+    for k in kept {
+        notes.push(format!("{} already exists and was kept: the captions were not written to it.", k.display()));
     }
     Ok(notes)
 }
@@ -631,7 +679,12 @@ pub fn start(
                 let report = splice_engine::export(&mut engine, &gpu, &seq, &settings.path, options)
                     .map_err(|e| e.to_string())?;
                 let mut warnings: Vec<String> = report.notices.iter().map(ToString::to_string).collect();
-                warnings.extend(write_caption_files(&settings.path, &cues, &settings.caption_files)?);
+                warnings.extend(write_caption_files(
+                    &cues,
+                    &settings.caption_targets,
+                    &settings.caption_files,
+                    &settings.caption_keep,
+                )?);
                 Ok(ExportOutcome {
                     path: settings.path.clone(),
                     report,

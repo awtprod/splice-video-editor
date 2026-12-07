@@ -205,3 +205,59 @@ fn captions_are_added_edited_shown_imported_exported_undone_removed_saved_and_re
     assert_eq!(*again.doc.project(), saved, "reopened as saved");
     assert_eq!(cues(&again), cues(h.state()));
 }
+
+/// An existing caption file beside an export is never replaced unasked: the dialog asks, as for
+/// the movie; kept, it is untouched and the report says so; replaced, it is written. SubRip
+/// written unasked (both boxes clear) and WebVTT both follow the rule.
+#[test]
+fn an_existing_caption_file_beside_an_export_is_replaced_only_when_confirmed() {
+    let _serial = serial();
+    let dir = common::scratch("captions-sidecar-guard");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let rate = FrameRate::new(25, 1).unwrap();
+    app.run(Command::NewProject { name: "Sidecar".into(), width: 320, height: 180, rate }).unwrap();
+    app.run(Command::NewTitle { at: Time::ZERO }).unwrap();
+    app.run(Command::AddCaption).unwrap();
+    let srt = dir.join("plain.srt");
+    let vtt = dir.join("plain.vtt");
+    std::fs::write(&srt, "Translator original").unwrap();
+    std::fs::write(&vtt, "WEBVTT\n\nTranslator VTT").unwrap();
+    let mut s = ExportSettings::new("plain", &dir);
+    s.path = dir.join("plain.mov");
+    s.mixdown = Mixdown::None;
+    // Both boxes clear: the SubRip it would write unasked is asked about; nothing starts.
+    let e = app.start_export(s.clone()).unwrap_err();
+    assert!(e.contains("plain.srt") && e.ends_with("Replace the caption files?"), "{e}");
+    assert!(app.export.is_none() && !s.path.exists(), "nothing started");
+    assert_eq!(std::fs::read_to_string(&srt).unwrap(), "Translator original");
+    // Through the dialog: Export asks; "Keep them" exports without touching it.
+    app.dialog = Some(splice_app::dialogs::Dialog::Export(Box::new(s.clone()), None));
+    let mut h = harness(app, Some(rs), [1400.0, 1000.0]);
+    h.step();
+    h.step();
+    h.get_all_by_role_and_label(egui::accesskit::Role::Button, "Export").last().expect("the button").click();
+    h.step();
+    h.step();
+    assert!(h.query_by_label_contains("Replace the caption files?").is_some(), "the dialog asks");
+    shoot(&mut h, "cap-02-sidecar-asked");
+    h.get_by_label("Keep them (no caption files)").click_accesskit();
+    h.step();
+    h.step();
+    step_until(&mut h, "the export", |a| a.export.is_none());
+    h.step();
+    assert!(s.path.is_file(), "the movie was written");
+    assert_eq!(std::fs::read_to_string(&srt).unwrap(), "Translator original", "kept");
+    assert!(h.query_by_label_contains("was kept").is_some(), "the report says so");
+    h.state_mut().dialog = None;
+    // SubRip and WebVTT ticked, the movie replaced: both are asked about; confirmed, written.
+    s.caption_files = vec![CaptionFile::Srt, CaptionFile::Vtt];
+    s.replace = Some(s.path.clone());
+    let e = h.state_mut().start_export(s.clone()).unwrap_err();
+    assert!(e.contains("plain.srt") && e.contains("plain.vtt"), "both asked about: {e}");
+    let (_, asked) = h.state().caption_plan(&s).unwrap();
+    s.caption_replace = asked;
+    h.state_mut().start_export(s).unwrap();
+    step_until(&mut h, "the export", |a| a.export.is_none());
+    assert!(std::fs::read_to_string(&srt).unwrap().starts_with("1\n00:00:00,000 --> "), "replaced as confirmed");
+    assert!(std::fs::read_to_string(&vtt).unwrap().starts_with("WEBVTT\n\n1\n"), "replaced as confirmed");
+}

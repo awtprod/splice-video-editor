@@ -343,6 +343,20 @@ impl crate::app::SpliceApp {
         if let Some(p) = &self.doc.source_path {
             open.push((p.clone(), "the project this one was opened from".to_string()));
         }
-        Guard::new(self.doc.project(), self.doc.base_dir(), &open)
+        // The whole project, every open nest written back (the sequence open alone would leave
+        // out media only the sequences around it use); every level when they do not write back.
+        let levels: Vec<splice_model::ValidProject> = match self.doc.root_project() {
+            Ok(root) => vec![root],
+            Err(_) => {
+                self.doc.nests.iter().map(|f| f.parent.project().clone()).chain([self.doc.project().clone()]).collect()
+            }
+        };
+        let mut guard = Guard::default();
+        for p in &levels {
+            let g = Guard::new(p, self.doc.base_dir(), &open);
+            guard.protected.extend(g.protected);
+            guard.sequences.extend(g.sequences);
+        }
+        guard
     }
 }

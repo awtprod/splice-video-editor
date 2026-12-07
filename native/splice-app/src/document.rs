@@ -73,8 +73,11 @@ pub struct Document {
     /// sequence, and each frame the sequence around it (`nested.js`'s stack).
     pub nests: Vec<NestFrame>,
     /// The whole project with every open nest written back, for the levels it was made from.
-    root_cache: std::cell::RefCell<Option<(Vec<ValidProject>, ValidProject)>>,
+    root_cache: std::cell::RefCell<Option<RootCache>>,
 }
+
+/// The levels a merged project was made from, and what merging them gave.
+type RootCache = (Vec<ValidProject>, Result<ValidProject, String>);
 
 /// A nested sequence stepped into: the sequence around it as it was left.
 pub struct NestFrame {
@@ -88,6 +91,8 @@ pub struct NestFrame {
     pub entered: ValidProject,
     /// The clips selected around it.
     pub selection: Vec<splice_model::ClipId>,
+    /// The nest's sequence id (`nestedSequence`).
+    pub sequence: Option<String>,
 }
 
 /// What [`Document::apply_colour_rule`] needs to know about a probed source: the engine's
@@ -177,10 +182,12 @@ impl Document {
     }
 
     /// The whole project: the sequence open, written back into every nest around it (what is
-    /// saved). Kept for the levels it was made from, so the same state is the same value.
-    pub fn root_project(&self) -> ValidProject {
+    /// saved, exported as a whole and checked against). Kept for the levels it was made from, so
+    /// the same state is the same value. An error when the open nests do not write back: then
+    /// nothing counts as saved and nothing is written (never an older state in its place).
+    pub fn root_project(&self) -> Result<ValidProject, String> {
         if self.nests.is_empty() {
-            return self.project().clone();
+            return Ok(self.project().clone());
         }
         let levels: Vec<ValidProject> =
             self.nests.iter().map(|f| f.parent.project().clone()).chain([self.project().clone()]).collect();
@@ -194,18 +201,20 @@ impl Document {
         for f in self.nests.iter().rev() {
             child = splice_model::edit::nest::with_nest(&f.parent.project().to_project(), &f.media, &child);
         }
-        let root = ValidProject::check(child).unwrap_or_else(|e| {
+        let root = ValidProject::check(child).map_err(|e| {
             log::warn!("the open nests do not write back: {}", e.message);
-            self.nests[0].parent.project().clone()
+            format!("The open nested sequences cannot be written back into the project: {}", e.message)
         });
         *self.root_cache.borrow_mut() = Some((levels, root.clone()));
         root
     }
 
-    /// Unsaved changes (in any open nest too).
+    /// Unsaved changes (in any open nest too). Work that cannot be written back is unsaved.
     pub fn dirty(&self) -> bool {
-        let root = self.root_project();
-        !ValidProject::ptr_eq(&root, &self.saved) && root != self.saved
+        match self.root_project() {
+            Ok(root) => !ValidProject::ptr_eq(&root, &self.saved) && root != self.saved,
+            Err(_) => true,
+        }
     }
 
     /// The window title's name.
@@ -262,17 +271,22 @@ impl Document {
     }
 
     /// A snapshot of the current state with a new, higher generation.
-    fn snapshot(&mut self) -> (u64, ValidProject) {
+    fn snapshot(&mut self) -> Result<(u64, ValidProject), String> {
+        let project = self.root_project()?;
         let generation = crate::writer::next_generation();
         self.next_generation = generation;
-        (generation, self.root_project())
+        Ok((generation, project))
     }
 
     /// The writer job for a save of the current state to `target` (from [`Document::save_target`]):
     /// a new generation, the recovery files a successful save makes stale, and where the saved
     /// generation is recorded.
-    pub fn save_job(&mut self, target: PathBuf, then: Option<crate::dialogs::Then>) -> crate::writer::WriteJob {
-        let (generation, project) = self.snapshot();
+    pub fn save_job(
+        &mut self,
+        target: PathBuf,
+        then: Option<crate::dialogs::Then>,
+    ) -> Result<crate::writer::WriteJob, String> {
+        let (generation, project) = self.snapshot()?;
         self.saving = Some(project.clone());
         // Saving into another folder: the copy written has its relative media paths rewritten
         // to name the same files from there. The open document changes only once the write has
@@ -288,18 +302,18 @@ impl Document {
         recovery.sort();
         recovery.dedup();
         let record = self.autosave_dir.join(format!("{key}.saved.json"));
-        crate::writer::WriteJob {
+        Ok(crate::writer::WriteJob {
             kind: crate::writer::JobKind::Save { then, recovery, adopted: self.adopted.clone(), record },
             path: target,
             generation,
             project,
-        }
+        })
     }
 
     /// Saves synchronously through a writer of its own (tests and tools).
     pub fn save(&mut self, path: Option<&Path>) -> Result<PathBuf, String> {
         let target = self.save_target(path)?;
-        let job = self.save_job(target.clone(), None);
+        let job = self.save_job(target.clone(), None)?;
         let mut w = crate::writer::Writer::new(None);
         w.send(job);
         match w.wait(Duration::from_secs(60)) {
@@ -348,7 +362,8 @@ impl Document {
     }
 
     fn needs_autosave(&self) -> bool {
-        let root = self.root_project();
+        // Nothing to write when the open nests do not write back (it stays unsaved).
+        let Ok(root) = self.root_project() else { return false };
         let same = |s: &Option<ValidProject>| s.as_ref().is_some_and(|a| ValidProject::ptr_eq(a, &root));
         self.dirty() && !same(&self.autosaved) && !same(&self.saving)
     }
@@ -365,7 +380,7 @@ impl Document {
         if !self.needs_autosave() {
             return None;
         }
-        let (generation, project) = self.snapshot();
+        let (generation, project) = self.snapshot().ok()?;
         let file = self.autosave_dir.join(format!("{}.{EXTENSION}", self.autosave_key));
         let marker = Recovery {
             project: self.path.clone(),
@@ -395,8 +410,8 @@ impl Document {
         if !self.dirty() {
             return None;
         }
+        let project = self.root_project().ok()?;
         let generation = crate::writer::next_generation();
-        let project = self.root_project();
         let marker = Recovery {
             project: self.path.clone(),
             saved_at: unix_now(),
@@ -536,7 +551,7 @@ impl Document {
     /// Whether the recovery file holds the current state (an autosave of exactly this state
     /// was written, or is queued and has not failed).
     pub fn recovery_holds_current(&self) -> bool {
-        self.autosaved.as_ref().is_some_and(|a| ValidProject::ptr_eq(a, &self.root_project()))
+        self.autosaved.as_ref().is_some_and(|a| self.root_project().is_ok_and(|r| ValidProject::ptr_eq(a, &r)))
     }
 
     /// Applies the reference colour rule to a probed source (reference imports only), through

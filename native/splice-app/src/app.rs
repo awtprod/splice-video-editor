@@ -748,13 +748,16 @@ impl SpliceApp {
         let target = match self.guard().check(&target, self.doc.path.as_deref())? {
             crate::guard::Dest::New(p) | crate::guard::Dest::Replaces(p) => p,
         };
+        // Made before anything else: work that cannot be written back is refused, never
+        // replaced by an older state.
+        self.doc.root_project()?;
         if then.is_some() {
             self.doc.editor.edit_block = Some("Saving before continuing…".into());
             self.start_autosave();
             self.dialog = Some(Dialog::Saving(target.clone()));
         }
+        let job = self.doc.save_job(target.clone(), then)?;
         self.notify(format!("Saving {}…", target.display()));
-        let job = self.doc.save_job(target, then);
         self.writer.send(job);
         Ok(())
     }
