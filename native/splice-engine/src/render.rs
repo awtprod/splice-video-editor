@@ -55,6 +55,11 @@ struct Source {
     last: Option<u64>,
     /// When it was last used (the engine's use counter), for evicting the oldest.
     used: u64,
+    /// The file's stamp when it was opened (`splice_raw::sequence::stamp`: size, modification
+    /// time and the file system's identity with its change time). Checked on every use: a file
+    /// overwritten in place, even with its size and time put back, is opened again and its
+    /// cached frames dropped.
+    stamp: Option<splice_raw::sequence::Stamp>,
 }
 
 /// Sources kept open at once; the least recently used goes back to the decoder pool (whose own
@@ -162,9 +167,12 @@ fn nest_key(
                         // its samples, which would be formatted on every frame).
                         let mut item: splice_model::schema::Media = (**m).clone();
                         let lut = item.input_lut.take().map(|l| crate::colour::lut_digest(&l));
+                        // The file's stamp: a file overwritten in place (its path, name and item
+                        // unchanged) draws its new pictures, not a cached nest frame of the old.
+                        let path = resolve(m);
+                        let stamp = path.as_deref().map(splice_raw::sequence::stamp);
                         format!(
-                            "{:?}|{:?}|{:?}|{item:?}|{lut:?}",
-                            resolve(m),
+                            "{path:?}|{stamp:?}|{:?}|{:?}|{item:?}|{lut:?}",
                             color_interpretation(m),
                             forced_interpretation(m)
                         )
@@ -1001,7 +1009,8 @@ impl Engine {
                 if export { st::MISSING } else { "stabilization needs the project's media folder" },
             );
         };
-        let identity = st::FileIdentity::of(path).map_err(EngineError::Io)?;
+        // A file whose identity cannot be read counts as changed.
+        let Ok(identity) = st::FileIdentity::of(path) else { return refuse(self, report, st::UNREADABLE) };
         let key = (s.analysis.clone(), s.settings.key(), w, h, identity.clone());
         let entry = match self.stab.get(&key) {
             Some(e) => e.clone(),
@@ -1545,6 +1554,20 @@ impl Engine {
     fn open(&mut self, path: &Path) -> Result<&mut Source> {
         self.uses += 1;
         let uses = self.uses;
+        let stamp = splice_raw::sequence::stamp(path);
+        // A file changed since it was opened (or whose stamp cannot be read, which counts as
+        // changed): its decoder, its decoded and prefetched frames go; it is opened again.
+        if let Some(src) = self.sources.get(path)
+            && (stamp.is_none() || src.stamp != stamp)
+        {
+            let id = src.id;
+            self.sources.remove(path);
+            self.cache.forget(id);
+            self.prefetched.retain(|(p, _), _| p != path);
+            // Uploaded frames are keyed with each media item's colour reading: all go (a rare
+            // event; they are uploaded again as they are shown).
+            self.gpu_frames.entries.clear();
+        }
         if !self.sources.contains_key(path) {
             while self.sources.len() >= MAX_OPEN_SOURCES {
                 let oldest = self.sources.iter().min_by_key(|(_, s)| s.used).map(|(p, _)| p.clone());
@@ -1560,8 +1583,10 @@ impl Engine {
             let start_offset = info.start_offset.to_time_nearest().unwrap_or(Time::ZERO);
             let frames = info.frame_count as u64;
             let id = decoder.source_id().unwrap_or_else(|| SourceId::for_path(path).unwrap_or(SourceId(0)));
-            self.sources
-                .insert(path.to_path_buf(), Source { decoder, id, start_offset, frames, last: None, used: uses });
+            self.sources.insert(
+                path.to_path_buf(),
+                Source { decoder, id, start_offset, frames, last: None, used: uses, stamp },
+            );
         }
         let src = self.sources.get_mut(path).expect("inserted");
         src.used = uses;

@@ -46,7 +46,7 @@ use splice_media::{Rational, VideoDecoder, VideoFrame, VideoOptions};
 use splice_render::Affine;
 
 /// The native analysis format's version.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// The reference analyser's format version (`effects_engine.STABILIZE_VERSION`): older records
 /// are outdated there too.
 pub const REFERENCE_VERSION: &str = "vidstab-4";
@@ -66,6 +66,8 @@ pub const TOO_LONG: &str = "Stabilize a range of up to three hours";
 pub const CANCELLED: &str = "Analysis cancelled: analyze the clip again";
 pub const MOSTLY_OUT: &str =
     "stabilization moves this clip's picture mostly out of the frame: check its analysis and settings";
+pub const UNREADABLE: &str =
+    "This clip's file cannot be checked against its stabilization analysis: analyze the clip again";
 pub const OUTDATED: &str = "This clip's stabilization analysis is outdated: analyze the clip again";
 pub const OTHER_FILE: &str = "This clip's stabilization analysis was made from another file: analyze the clip again";
 
@@ -113,46 +115,33 @@ impl Settings {
 }
 
 /// The file an analysis was made from: its real path (links resolved), size, modification time
-/// and change time (Unix `ctime`; Windows, the creation time), so a relinked clip, or a file
-/// replaced at the same path, is never drawn with another picture's motion.
+/// and the file system's own identity of it with its change time (`splice_raw::sequence::stamp`,
+/// shared with camera RAW: device, inode and ctime on Unix; volume serial number, 64-bit file
+/// index and `ChangeTime` on Windows, read through a handle opened with backup semantics), so a
+/// relinked clip, or a file overwritten in place even with its size and time put back, is never
+/// drawn with another picture's motion.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FileIdentity {
     pub path: String,
     pub size: u64,
-    pub modified_ns: u128,
-    pub changed_ns: u128,
+    pub modified_ns: i128,
+    pub node: u64,
 }
 
 impl FileIdentity {
+    /// The identity of the file at `path`; an error when its stamp cannot be read (which callers
+    /// treat as a changed file).
     pub fn of(path: &Path) -> std::io::Result<FileIdentity> {
         let real = std::fs::canonicalize(path)?;
-        let meta = std::fs::metadata(&real)?;
-        let modified_ns =
-            meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+        let stamp = splice_raw::sequence::stamp(&real)
+            .ok_or_else(|| std::io::Error::other(format!("{}: the file's identity cannot be read", real.display())))?;
         Ok(FileIdentity {
             path: real.display().to_string(),
-            size: meta.len(),
-            modified_ns,
-            changed_ns: changed_ns(&meta),
+            size: stamp.len,
+            modified_ns: stamp.modified_ns,
+            node: stamp.node,
         })
     }
-}
-
-#[cfg(unix)]
-fn changed_ns(meta: &std::fs::Metadata) -> u128 {
-    use std::os::unix::fs::MetadataExt;
-    (meta.ctime().max(0) as u128) * 1_000_000_000 + meta.ctime_nsec().max(0) as u128
-}
-
-#[cfg(windows)]
-fn changed_ns(meta: &std::fs::Metadata) -> u128 {
-    use std::os::windows::fs::MetadataExt;
-    meta.creation_time() as u128 * 100
-}
-
-#[cfg(not(any(unix, windows)))]
-fn changed_ns(_: &std::fs::Metadata) -> u128 {
-    0
 }
 
 /// One analysed range.
@@ -216,7 +205,7 @@ pub struct ReferenceMeta {
 pub fn analysis_id(file: &FileIdentity, source_in: f64, source_out: f64) -> String {
     let text = format!(
         "splice-stabilize-{VERSION}|{}|{}|{}|{}|{source_in:.6}|{source_out:.6}",
-        file.path, file.size, file.modified_ns, file.changed_ns
+        file.path, file.size, file.modified_ns, file.node
     );
     let mut h: u128 = 0x6c62272e07bb014262b821756295c58d;
     for b in text.bytes() {
@@ -1252,7 +1241,7 @@ mod tests {
     fn motion(steps: Vec<[f64; 3]>) -> Motion {
         Motion {
             version: VERSION,
-            file: FileIdentity { path: String::new(), size: 0, modified_ns: 0, changed_ns: 0 },
+            file: FileIdentity { path: String::new(), size: 0, modified_ns: 0, node: 0 },
             width: 320,
             height: 192,
             first: 0,
@@ -1318,6 +1307,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A file rewritten in place with its size and modification time put back has another
+    /// identity (Unix: the change time; Windows: `ChangeTime` with the volume's file index, as
+    /// camera RAW stamps files), so its analysis is no longer used.
+    #[test]
+    fn a_file_rewritten_in_place_with_its_time_put_back_is_another_file() {
+        let dir = std::env::temp_dir().join(format!("splice-stab-rewrite-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("clip.bin");
+        std::fs::write(&file, [1u8; 64]).unwrap();
+        let before = FileIdentity::of(&file).unwrap();
+        let store = Store::new(dir.join("store"));
+        let id = "0123456789abcdef0123456789abcdef";
+        store
+            .save(id, &Motion { file: before.clone(), tripod: vec![[0.0; 3]; 3], ..motion(vec![[0.0; 3]; 3]) })
+            .unwrap();
+        assert!(store.load(id).unwrap().is_some());
+        let t = std::fs::metadata(&file).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        std::fs::write(&file, [2u8; 64]).unwrap();
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(t).unwrap();
+        let after = FileIdentity::of(&file).unwrap();
+        assert_eq!((after.size, after.modified_ns), (before.size, before.modified_ns));
+        assert_ne!(after, before, "an in-place rewrite is another file");
+        assert!(store.load(id).unwrap().is_none(), "its analysis is not used");
+        // A file whose identity cannot be read is an error (callers treat it as changed).
+        assert!(FileIdentity::of(&dir.join("gone.bin")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Settings are quantised as the reference passes them to vidstab, so one key is one
     /// transform (the review: a largest shift of 0.01 and of 0.49 shared a key, not a transform).
     #[test]
@@ -1370,7 +1388,7 @@ mod tests {
 
     #[test]
     fn ids_are_stable_hex() {
-        let f = FileIdentity { path: "/a/b.mov".into(), size: 10, modified_ns: 5, changed_ns: 7 };
+        let f = FileIdentity { path: "/a/b.mov".into(), size: 10, modified_ns: 5, node: 7 };
         let id = analysis_id(&f, 1.0, 2.0);
         assert!(valid_id(&id), "{id}");
         assert_eq!(id, analysis_id(&f, 1.0, 2.0));

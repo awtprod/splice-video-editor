@@ -568,3 +568,39 @@ fn a_frame_moved_mostly_out_of_the_picture_is_reported() {
     let (_, _, early) = e.render_frame(&gpu, &p, 0, 320, 192, Strictness::Monitor).unwrap();
     assert!(!early.notices.iter().any(|n| n.to_string().contains("mostly out")), "{:?}", early.notices);
 }
+
+/// A long-lived engine draws a file overwritten in place (same path, same media item) with its
+/// new pictures, flat and inside a nested sequence: open sources are re-stamped on every use and
+/// the nest cache key holds each source's stamp (the engine kept drawing the old file's cached
+/// frames).
+#[test]
+fn a_file_overwritten_in_place_is_drawn_anew() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("fx-overwrite");
+    let shown = dir.join("shown.mkv");
+    let red = flat(&dir, "red.mkv", "0xff2020", 64, 32);
+    let blue = flat(&dir, "blue.mkv", "0x2020ff", 64, 32);
+    std::fs::copy(&red, &shown).unwrap();
+    let flat_p = project(json!({"name": "flat", "width": 64, "height": 32, "fps": 24, "media": [media("m", &shown)],
+        "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]}));
+    let child = json!({"name": "child", "width": 64, "height": 32, "fps": 24, "media": [media("m", &shown)],
+        "clips": [{"id": "k", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]});
+    let nested = project(json!({"name": "top", "width": 64, "height": 32, "fps": 24,
+        "media": [{"id": "n", "name": "n", "src": "", "type": "video", "duration": 1, "nestedSequence": "s-n", "nestedProject": child}],
+        "clips": [{"id": "c", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]}));
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    for p in [&flat_p, &nested] {
+        let px = render(&mut e, &gpu, p, 3);
+        assert!(at(&px, 64, 32, 16)[0] > 0.9 && at(&px, 64, 32, 16)[2] < 0.3, "red first");
+    }
+    // Overwritten in place, its modification time put back.
+    let t = std::fs::metadata(&shown).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    std::fs::write(&shown, std::fs::read(&blue).unwrap()).unwrap();
+    std::fs::File::options().write(true).open(&shown).unwrap().set_modified(t).unwrap();
+    for (name, p) in [("flat", &flat_p), ("nested", &nested)] {
+        let px = render(&mut e, &gpu, p, 3);
+        let c = at(&px, 64, 32, 16);
+        assert!(c[2] > 0.9 && c[0] < 0.3, "{name}: the new (blue) picture, not the cached red: {c:?}");
+    }
+}
