@@ -193,6 +193,11 @@ pub struct Shared {
     /// to this many microseconds.
     #[cfg(feature = "test-hooks")]
     wait_grain_us: AtomicU64,
+    /// Test hook ([`Engine::flip_period_on_read`]): two periods (high and low 32 bits); each
+    /// time the feeder reads the device's period it is changed to the other, as if a callback
+    /// with that period landed right after the read.
+    #[cfg(feature = "test-hooks")]
+    flip_period: AtomicU64,
     /// Frames the device asked for in its last callback (its period).
     period_frames: AtomicU64,
     /// The transport epoch of the block the clock was last published from (callback): a clock
@@ -229,6 +234,10 @@ pub struct Shared {
     trim_l: [AtomicU32; METER_TRACKS],
     trim_r: [AtomicU32; METER_TRACKS],
     trim_gen: AtomicU64,
+    /// The plans asked for ([`Shared::plan_asked`]) when each trim was set: a trim applies to
+    /// mixes of plans asked for up to then (a new plan has the committed values), never to a
+    /// later plan's; set after a request, it applies to that plan's mix too.
+    trim_plan: [AtomicU64; METER_TRACKS],
     /// Output latency the device reports, nanoseconds.
     latency_ns: AtomicU64,
     /// 0 none, 1 device lost, 2 another stream error.
@@ -268,6 +277,8 @@ impl Shared {
             hold_pickup_us: AtomicU64::new(0),
             #[cfg(feature = "test-hooks")]
             wait_grain_us: AtomicU64::new(0),
+            #[cfg(feature = "test-hooks")]
+            flip_period: AtomicU64::new(0),
             period_frames: AtomicU64::new(0),
             clock_epoch: AtomicU64::new(u64::MAX),
             continuity_gaps: AtomicU64::new(0),
@@ -290,6 +301,7 @@ impl Shared {
             trim_l: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
             trim_r: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
             trim_gen: AtomicU64::new(0),
+            trim_plan: std::array::from_fn(|_| AtomicU64::new(0)),
             latency_ns: AtomicU64::new(0),
             device_error: AtomicU32::new(0),
             last_read: Mutex::new(None),
@@ -475,12 +487,14 @@ impl Callback {
             return;
         }
         let chunk_frames = CONVERT_SAMPLES / dch;
+        // The device's period is the whole buffer in frames, not the chunks it is converted in.
+        let frames = out.len() / dch;
         let frame_ns = 1e9 / self.shared.rate;
         let Some(mut scratch) = self.scratch.take() else { return };
         for (k, chunk) in out.chunks_mut(chunk_frames * dch).enumerate() {
             let n = chunk.len();
             let offset = Duration::from_nanos(((k * chunk_frames) as f64 * frame_ns) as u64);
-            self.fill(&mut scratch[..n], latency + offset);
+            self.fill_frames(&mut scratch[..n], latency + offset, frames);
             for (o, x) in chunk.iter_mut().zip(scratch[..n].iter()) {
                 *o = T::from_f32(*x);
             }
@@ -491,6 +505,13 @@ impl Callback {
     /// Fills an interleaved `f32` device buffer. `latency` is the time from now until its
     /// first frame is heard.
     pub fn fill(&mut self, out: &mut [f32], latency: Duration) {
+        let frames = out.len() / self.map.device_channels.max(1);
+        self.fill_frames(out, latency, frames);
+    }
+
+    /// [`Callback::fill`] for part of a device buffer of `period` frames (the device's period,
+    /// whatever part of it this is).
+    fn fill_frames(&mut self, out: &mut [f32], latency: Duration, period: usize) {
         let shared = &*self.shared;
         let now = shared.now_ns();
         shared.callbacks.fetch_add(1, Ordering::Relaxed);
@@ -499,7 +520,7 @@ impl Callback {
         let frames = out.len() / dch;
         let heard_at = now + latency.as_nanos() as i64;
         shared.latency_ns.store(latency.as_nanos() as u64, Ordering::Relaxed);
-        shared.period_frames.store(frames as u64, Ordering::Relaxed);
+        shared.period_frames.store(period as u64, Ordering::Relaxed);
         // The accepted generation, where it starts (a mix swap's seam) and its transport epoch,
         // read once together: one fill sees one swap.
         let (accept, seam, epoch) = shared.accepted();
@@ -1088,6 +1109,15 @@ impl Engine {
         self.shared.wait_grain_us.store(grain.as_micros() as u64, Ordering::Relaxed);
     }
 
+    /// Test hook (feature `test-hooks`, off by default): every time the feeder reads the
+    /// device's period, it becomes the other of `a` and `b` (frames), as if a callback with that
+    /// period landed right after the read: a period change at any point of the feeder's work.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn flip_period_on_read(&self, a: u32, b: u32) {
+        self.shared.flip_period.store((a as u64) << 32 | b as u64, Ordering::Relaxed);
+    }
+
     /// The last mix change, once its first block was played: how long after
     /// [`Engine::set_plan`] that was (as the device callback took it) and the underruns in
     /// between. `None` until the last plan asked for is heard.
@@ -1137,6 +1167,9 @@ impl Engine {
         let order = self.track_order.lock().map(|o| o.clone()).unwrap_or_default();
         let Some(i) = order.iter().position(|k| *k == key).filter(|i| *i < METER_TRACKS) else { return };
         let clean = |v: f32| if v.is_finite() { v.clamp(0.0, 8.0) } else { 1.0 };
+        // Stamped with the plans asked for so far: `set_plan` counts its request before sending
+        // it, so a trim set after it applies to its mix, whenever the feeder takes the plan.
+        self.shared.trim_plan[i].store(self.shared.plan_asked.load(Ordering::Acquire), Ordering::Relaxed);
         self.shared.trim_l[i].store(clean(left).to_bits(), Ordering::Relaxed);
         self.shared.trim_r[i].store(clean(right).to_bits(), Ordering::Relaxed);
         self.shared.trim_gen.fetch_add(1, Ordering::Release);
@@ -1376,25 +1409,40 @@ fn stage(
     }
 }
 
-/// Every realtime trim back to unity (a new plan has the committed values). The mixer playing
-/// keeps the trims it has (what is heard) until it is replaced.
-fn reset_trims(shared: &Shared, seen: &mut u64) {
-    for i in 0..METER_TRACKS {
-        shared.trim_l[i].store(1f32.to_bits(), Ordering::Relaxed);
-        shared.trim_r[i].store(1f32.to_bits(), Ordering::Relaxed);
+/// The device's period as the feeder reads it: once per pass, so every decision in a pass (the
+/// ring's size, the room a swap needs, what is queued) agrees, whenever the device changes it.
+fn feeder_period(shared: &Shared) -> usize {
+    let period = shared.period_frames.load(Ordering::Relaxed);
+    #[cfg(feature = "test-hooks")]
+    {
+        let flip = shared.flip_period.load(Ordering::Relaxed);
+        if flip != 0 {
+            let (a, b) = (flip >> 32, flip & 0xffff_ffff);
+            shared.period_frames.store(if period == a { b } else { a }, Ordering::Relaxed);
+        }
     }
-    *seen = shared.trim_gen.load(Ordering::Acquire);
+    period as usize
 }
 
-/// The realtime trims as set now, given to `mixer` (also a mixer just swapped in: a trim set while
-/// it was building carries over its seam).
-fn apply_trims(shared: &Shared, mixer: &mut Mixer, trims: &mut [(f32, f32); METER_TRACKS], seen: &mut u64) {
+/// The realtime trims as set now, given to `mixer`, the mix of plan `plan` (also a mixer just
+/// swapped in): those set since that plan was asked for; older ones belong to the mixes before
+/// its committed values (the next plan clears every trim), so it plays at unity there.
+fn apply_trims(
+    shared: &Shared,
+    (mixer, plan): (&mut Mixer, u64),
+    trims: &mut [(f32, f32); METER_TRACKS],
+    seen: &mut u64,
+) {
     *seen = shared.trim_gen.load(Ordering::Acquire);
     for (i, t) in trims.iter_mut().enumerate() {
-        *t = (
-            f32::from_bits(shared.trim_l[i].load(Ordering::Relaxed)),
-            f32::from_bits(shared.trim_r[i].load(Ordering::Relaxed)),
-        );
+        *t = if shared.trim_plan[i].load(Ordering::Relaxed) >= plan {
+            (
+                f32::from_bits(shared.trim_l[i].load(Ordering::Relaxed)),
+                f32::from_bits(shared.trim_r[i].load(Ordering::Relaxed)),
+            )
+        } else {
+            (1.0, 1.0)
+        };
     }
     mixer.set_trims(trims);
 }
@@ -1411,15 +1459,10 @@ fn feed(
     let ch = mixer.output_layout().channels();
     // The ring allocated, and the part of it the feeder fills (grown to the device's period).
     let physical = tx.buffer().capacity();
-    let cap = |shared: &Shared| {
-        if fit_period {
-            ring_for_period(shared.period_frames.load(Ordering::Relaxed) as usize).max(ring_blocks).min(physical)
-        } else {
-            physical
-        }
-    };
+    // Both from the period read for the pass (`pf`, see `feeder_period`).
+    let cap = |pf: usize| if fit_period { ring_for_period(pf).max(ring_blocks).min(physical) } else { physical };
     // Free slots in that part.
-    let free = |tx: &rtrb::Producer<Block>, shared: &Shared| tx.slots().saturating_sub(physical - cap(shared));
+    let free = |tx: &rtrb::Producer<Block>, pf: usize| tx.slots().saturating_sub(physical - cap(pf));
     let mut generation = 0u64;
     let mut plan_gen = 0u64;
     // A mix change waiting for its first block, and how far ahead (seconds) such a block is
@@ -1467,17 +1510,16 @@ fn feed(
     // Blocks the device takes per callback (at least one), and the room a new mix's first blocks
     // need in the ring before it is swapped in: enough for the callback that reaches its seam to
     // find a whole period of it past a seam inside a block, never the whole ring.
-    let period_blocks =
-        |shared: &Shared| (shared.period_frames.load(Ordering::Relaxed) as usize).div_ceil(BLOCK_FRAMES).max(1);
-    let need = |shared: &Shared| (period_blocks(shared) + 1).min(BUILT_BLOCKS).min(cap(shared) - 1).max(1);
+    let period_blocks = |pf: usize| pf.div_ceil(BLOCK_FRAMES).max(1);
+    let need = |pf: usize| (period_blocks(pf) + 1).min(BUILT_BLOCKS).min(cap(pf) - 1).max(1);
     // Where a new mix starts: past what the device was handed, by the build's lead (`lead`
     // frames), or by the time the device takes to make room for its first blocks if that is
     // longer (the ring is kept from filling meanwhile); on the queue's block grid, so the old mix
     // reaches it with whole blocks (a short one at a join would leave a small ring less than a
     // period) and a seam falls between two blocks.
-    let seam_start = |shared: &Shared, pos: f64, slots: usize, lead: f64| {
-        let pb = period_blocks(shared);
-        let wait_blocks = need(shared).saturating_sub(slots);
+    let seam_start = |shared: &Shared, pf: usize, pos: f64, slots: usize, lead: f64| {
+        let pb = period_blocks(pf);
+        let wait_blocks = need(pf).saturating_sub(slots);
         let room_frames = (wait_blocks.div_ceil(pb) * pb * BLOCK_FRAMES) as f64;
         let from = shared.handed_end() + lead.max(room_frames);
         let grid = BLOCK_FRAMES as f64;
@@ -1486,7 +1528,7 @@ fn feed(
     // The room kept free while a mix is building: that much, but never so much that less than two
     // periods of the old mix are queued (a small ring would run dry while it waits on a loaded
     // host). Room for the swap then comes as the device takes its next period.
-    let reserve = |shared: &Shared| need(shared).min(cap(shared).saturating_sub(2 * period_blocks(shared)));
+    let reserve = |pf: usize| need(pf).min(cap(pf).saturating_sub(2 * period_blocks(pf)));
     let fail = |e: Error, shared: &Shared| {
         log::error!("audio playback stopped: {e}");
         if let Ok(mut slot) = error.lock() {
@@ -1495,12 +1537,14 @@ fn feed(
         shared.playing.store(false, Ordering::Release);
     };
     loop {
+        // The device's period for this pass (see `feeder_period`).
+        let pf = feeder_period(&shared);
         // Commands first (never wait while there is room and something to play).
         let active = playing || scrub.is_some();
         let next = match deferred.take() {
             Some(cmd) => Ok(cmd),
             // Room and something to play: never wait.
-            None if active && free(&tx, &shared) > 0 => wait_for(&rx, Duration::ZERO, 0),
+            None if active && free(&tx, pf) > 0 => wait_for(&rx, Duration::ZERO, 0),
             // A full ring while playing: look for a command, then sleep a fraction of the device's
             // period. Not a timed wait for the command: Windows ends those only on its scheduler
             // tick (about 15.6 ms, longer than a small ring holds), while its sleeps are precise.
@@ -1508,7 +1552,7 @@ fn feed(
                 Ok(cmd) => Ok(cmd),
                 Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
                 Err(mpsc::TryRecvError::Empty) => {
-                    let period = shared.period_frames.load(Ordering::Relaxed) as f64 / mixer.rate() as f64;
+                    let period = pf as f64 / mixer.rate() as f64;
                     std::thread::sleep(
                         Duration::from_secs_f64(period / 4.0)
                             .clamp(Duration::from_micros(250), Duration::from_millis(2)),
@@ -1612,8 +1656,6 @@ fn feed(
                         }
                         plan_gen += 1;
                         let opts = mixer.options().clone();
-                        // The new mix has the committed values: the trims of a drag go.
-                        reset_trims(&shared, &mut trims_seen);
                         if playing {
                             // Gapless and off this thread: the builder makes the new mixer and
                             // renders its first block at what will be heard by then, while this
@@ -1621,7 +1663,7 @@ fn feed(
                             // Past what the device was handed (and its next period), by the build's
                             // lead, or by the time the device takes to make room for the first
                             // blocks if that is longer (the ring is kept from filling meanwhile).
-                            let start = seam_start(&shared, pos, free(&tx, &shared), switch_lead * mixer.rate() as f64);
+                            let start = seam_start(&shared, pf, pos, free(&tx, pf), switch_lead * mixer.rate() as f64);
                             let ask = BuildAsk {
                                 plan: p,
                                 opts,
@@ -1644,7 +1686,7 @@ fn feed(
                             // Paused: nothing is playing, so the new mix simply replaces the old.
                             mixer = Mixer::new(p, provider.clone(), opts);
                             mixer_plan = plan_gen;
-                            apply_trims(&shared, &mut mixer, &mut trims, &mut trims_seen);
+                            apply_trims(&shared, (&mut mixer, mixer_plan), &mut trims, &mut trims_seen);
                             chunk_start = i64::MIN;
                             bump(&mut generation, &shared, pos, transport_gen);
                         }
@@ -1673,7 +1715,7 @@ fn feed(
             building = false;
             mixer = j.mixer;
             mixer_plan = j.number;
-            apply_trims(&shared, &mut mixer, &mut trims, &mut trims_seen);
+            apply_trims(&shared, (&mut mixer, mixer_plan), &mut trims, &mut trims_seen);
             chunk_start = i64::MIN;
         }
         // The test hook: a built mix waits (the old mix plays on) as if this thread were held up.
@@ -1691,7 +1733,7 @@ fn feed(
         #[cfg(not(feature = "test-hooks"))]
         let held = false;
         // Room for the first blocks the device will need past the seam (see `need`).
-        let room = free(&tx, &shared) >= need(&shared);
+        let room = free(&tx, pf) >= need(pf);
         // Not while the last new mix's first blocks are still going in: `pos` is already past
         // them, and staging another would drop them.
         if !held
@@ -1714,7 +1756,7 @@ fn feed(
             // position, while the queue (already the new position's) plays on with the old mix;
             // nothing queued is dropped.
             let moved = playing && rate == 1.0 && scrub.is_none() && b.transport != transport_gen && b.ok.is_ok();
-            let small = cap(&shared) < need(&shared) + 2 * period_blocks(&shared);
+            let small = cap(pf) < need(pf) + 2 * period_blocks(pf);
             let built_end = (b.start + (BLOCK_FRAMES * BUILT_BLOCKS) as i64) as f64;
             let inside = usable && !late && (b.start as f64) < pos;
             let tail_join = inside && small && pos < built_end;
@@ -1723,7 +1765,7 @@ fn feed(
                     plan: b.mixer.plan().clone(),
                     opts: b.mixer.options().clone(),
                     number: b.number,
-                    start: seam_start(&shared, pos, free(&tx, &shared), switch_lead * mixer.rate() as f64),
+                    start: seam_start(&shared, pf, pos, free(&tx, pf), switch_lead * mixer.rate() as f64),
                     transport: transport_gen,
                     rate,
                     resume: Some(Box::new(b)),
@@ -1744,7 +1786,7 @@ fn feed(
                     transport: b.transport,
                     rate,
                     resume: Some(Box::new(b)),
-                    margin: cap(&shared),
+                    margin: cap(pf),
                 };
                 if build_tx.send(ask).is_err() {
                     return;
@@ -1775,7 +1817,9 @@ fn feed(
             } else {
                 shared.build_us.store((b.took * 1e6) as u64, Ordering::Relaxed);
                 shared.lead_us.store((switch_lead * 1e6) as u64, Ordering::Relaxed);
-                shared.queued_at_switch.store((cap(&shared) - free(&tx, &shared)) as u64, Ordering::Relaxed);
+                // What the ring really holds (not the part in use less its free slots: that part
+                // follows the period, which the device may change at any time).
+                shared.queued_at_switch.store((physical - tx.slots()) as u64, Ordering::Relaxed);
                 switch_lead = (0.5 * switch_lead + 0.5 * b.took * 1.5).clamp(0.005, 0.5);
                 if let Err(e) = std::mem::replace(&mut b.ok, Ok(())) {
                     playing = false;
@@ -1792,7 +1836,7 @@ fn feed(
                     building = false;
                     mixer = b.mixer;
                     mixer_plan = b.number;
-                    apply_trims(&shared, &mut mixer, &mut trims, &mut trims_seen);
+                    apply_trims(&shared, (&mut mixer, mixer_plan), &mut trims, &mut trims_seen);
                     chunk_start = i64::MIN;
                     if late || tail_join {
                         if late {
@@ -1839,7 +1883,7 @@ fn feed(
                         pos = b.start as f64;
                         let ids = (generation + 1, transport_gen);
                         stage(&mut prepared, &mut block, &mut mixer, (&b.data, 0), b.number, ids, &mut pos, ch);
-                        while free(&tx, &shared) > 0 {
+                        while free(&tx, pf) > 0 {
                             let Some(first) = prepared.pop_front() else { break };
                             let _ = tx.push(first);
                         }
@@ -1863,7 +1907,7 @@ fn feed(
         }
         // The rest of a new mix's first blocks go in before anything is rendered.
         if !prepared.is_empty() {
-            while free(&tx, &shared) > 0 {
+            while free(&tx, pf) > 0 {
                 let Some(first) = prepared.pop_front() else { break };
                 if first.generation != generation {
                     prepared.clear();
@@ -1882,7 +1926,7 @@ fn feed(
             building = false;
             mixer = j.mixer;
             mixer_plan = j.number;
-            apply_trims(&shared, &mut mixer, &mut trims, &mut trims_seen);
+            apply_trims(&shared, (&mut mixer, mixer_plan), &mut trims, &mut trims_seen);
             chunk_start = i64::MIN;
             stage(
                 &mut prepared,
@@ -1900,15 +1944,13 @@ fn feed(
         // producer cannot take queued blocks back out).
         // (Not for a mix built for a transport that has moved: the room would starve the new
         // position, and that mix is built again for it.)
-        if free(&tx, &shared) == 0
-            || (building && build_transport == transport_gen && free(&tx, &shared) <= reserve(&shared))
-        {
+        if free(&tx, pf) == 0 || (building && build_transport == transport_gen && free(&tx, pf) <= reserve(pf)) {
             std::thread::sleep(Duration::from_micros(500));
             continue;
         }
         // Realtime trims (a fader or pan being dragged), read when they change.
         if shared.trim_gen.load(Ordering::Acquire) != trims_seen {
-            apply_trims(&shared, &mut mixer, &mut trims, &mut trims_seen);
+            apply_trims(&shared, (&mut mixer, mixer_plan), &mut trims, &mut trims_seen);
         }
         let t0 = Instant::now();
         // Up to a joining mix's start (a short block at the seam).

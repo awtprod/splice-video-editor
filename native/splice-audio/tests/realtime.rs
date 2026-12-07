@@ -1208,3 +1208,135 @@ fn a_device_with_long_periods_gets_a_ring_that_keeps_mix_changes_on_the_seam_pat
         );
     }
 }
+
+#[test]
+fn the_period_is_the_device_buffer_in_frames_whatever_its_sample_format() {
+    // A device that takes 16-bit samples gets them converted a chunk at a time: the period (and
+    // so the ring) is still the whole buffer in frames (it once read a 4,096-frame stereo i16
+    // callback as 2,048 and gave the ring 32 blocks instead of 56).
+    for format in [NullFormat::F32, NullFormat::I16, NullFormat::U16] {
+        for channels in [1, 2] {
+            for period in [4096usize, 6144] {
+                let mut device = NullDevice::new(RATE, channels, period);
+                device.format = format;
+                let (engine, _) = start_on(Layout::Stereo, device);
+                engine.play();
+                wait(400);
+                let s = engine.stats();
+                let want = splice_audio::realtime::ring_for_period(period) as u64;
+                println!(
+                    "{format:?}, {channels} channel(s), {period}-frame buffer: period {} ring {}",
+                    s.period_frames, s.ring_blocks
+                );
+                assert_eq!(s.period_frames, period as u64, "{format:?} x{channels}: the period read");
+                assert_eq!(s.ring_blocks, want, "{format:?} x{channels}: the ring for a {period}-frame period");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_trim_set_right_after_a_new_plan_applies_to_that_plan() {
+    // The plan's request is asynchronous: a trim set the moment after it (a fader grabbed again at
+    // once) must not be cleared when the feeder takes the plan (it once was, for good).
+    for _ in 0..3 {
+        let (engine, _) = start(Layout::Stereo, 2, 256);
+        engine.play();
+        wait(400);
+        engine.set_plan(plan_with_mix(serde_json::json!({"route": "center", "gain": 50})));
+        engine.set_track_trim(-1, 0.5, 0.5);
+        let t = Instant::now();
+        while engine.plan_generations().1 < 1 && t.elapsed() < Duration::from_secs(2) {
+            wait(5);
+        }
+        // Past the queue and the blocks built ahead.
+        wait(300);
+        let _ = engine.meters();
+        wait(120);
+        let (peak, _) = engine.meters()[0];
+        println!("plans {:?}; peak {peak}", engine.plan_generations());
+        assert_eq!(engine.plan_generations(), (1, 1));
+        assert!((peak - 0.0884).abs() < 0.01, "the trim set after the plan was lost: peak {peak} (plan alone 0.1768)");
+    }
+}
+
+/// A device whose period changes every callback (as some drivers do on a route change), asking
+/// as fast as it can: what it publishes as its period changes all the time.
+struct Restless {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl splice_audio::realtime::Device for Restless {
+    fn name(&self) -> String {
+        "restless".into()
+    }
+    fn rate(&self) -> u32 {
+        RATE
+    }
+    fn channels(&self) -> usize {
+        2
+    }
+    fn start(&mut self, mut cb: splice_audio::realtime::Callback) -> Result<(), splice_audio::Error> {
+        let stop = self.stop.clone();
+        self.thread = Some(std::thread::spawn(move || {
+            let mut small = vec![0f32; 512 * 2];
+            let mut large = vec![0f32; 8192 * 2];
+            while !stop.load(Ordering::Acquire) {
+                cb.fill(&mut small, Duration::ZERO);
+                cb.fill(&mut large, Duration::ZERO);
+                std::thread::yield_now();
+            }
+        }));
+        Ok(())
+    }
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[test]
+fn mix_swaps_survive_the_device_period_changing_at_any_moment() {
+    // The ring's size follows the period; a swap read it more than once and, when the period
+    // changed in between, counted fewer free blocks than queued ones: the queued count underflowed
+    // (a panic on the feeder with overflow checks, a wrapped count without). Every plan must still
+    // be heard, with the feeder alive and the counts sane.
+    let device = Restless { stop: Arc::new(std::sync::atomic::AtomicBool::new(false)), thread: None };
+    let engine = Engine::start(
+        plan_with_mix(serde_json::json!({"route": "center"})),
+        Arc::new(noise()),
+        Box::new(device),
+        EngineOptions::default(),
+    )
+    .unwrap();
+    // And deterministically: the period changes right after every read the feeder makes of it
+    // (between any two reads of one decision).
+    engine.flip_period_on_read(512, 8192);
+    engine.play();
+    wait(100);
+    let mut worst_queued = 0;
+    for k in 0..300 {
+        let gain = if k % 2 == 0 { 50 } else { 100 };
+        engine.set_plan(plan_with_mix(serde_json::json!({"route": "center", "gain": gain})));
+        wait(3);
+        worst_queued = worst_queued.max(engine.stats().queued_at_switch);
+    }
+    let t = Instant::now();
+    while engine.plan_generations().0 != engine.plan_generations().1 && t.elapsed() < Duration::from_secs(3) {
+        wait(5);
+    }
+    let (asked, heard) = engine.plan_generations();
+    let rendered = engine.stats().blocks_rendered;
+    wait(200);
+    let alive = engine.stats().blocks_rendered > rendered || engine.stats().callbacks > 0;
+    println!("plans asked {asked} heard {heard}; most blocks queued at a swap {worst_queued}");
+    assert_eq!(asked, heard, "the feeder stopped taking plans (it panicked?)");
+    assert!(alive);
+    assert!(
+        worst_queued <= splice_audio::realtime::MAX_RING_BLOCKS as u64,
+        "queued at a swap {worst_queued}: an underflow"
+    );
+}
