@@ -104,6 +104,7 @@ impl AudioDecoder {
         options: &InputOptions,
     ) -> Result<AudioDecoder> {
         crate::init();
+        crate::redact::remember(path.as_ref());
         let mut input = crate::input::open(path.as_ref(), options)?;
         let mut stream = input.streams().best(ff::media::Type::Audio).ok_or(Error::NoAudio)?.index();
         // MOV/MP4 edit lists are applied here, to the sample: FFmpeg applies them to whole

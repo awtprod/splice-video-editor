@@ -2,6 +2,7 @@
 name = "splice-render"
 description = "GPU conversion of decoded frames to 16-bit float linear light, and presentation."
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true

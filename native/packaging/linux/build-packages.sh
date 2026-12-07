@@ -91,19 +91,23 @@ ln -s "../../../lib/$name/licenses" "$root/usr/share/doc/$name/licenses"
 cat > "$root/usr/share/doc/$name/copyright" <<EOF
 Splice $version
 
-Splice's own licence has not been chosen yet: see licenses/SPLICE-LICENSE.txt (a placeholder).
+Splice's own code is licensed under the Apache License, Version 2.0: licenses/SPLICE-LICENSE.txt
+(also /usr/share/common-licenses/Apache-2.0).
 The third-party components' licences and notices (Rust crates, FFmpeg under LGPL 2.1 or later
 with its full source, fonts) are in /usr/lib/$name/licenses, linked here as licenses/.
 EOF
 normalise "$root" "$root/usr/lib/$name"
 installed=$(du -sk --apparent-size "$root/usr" | cut -f1)
+# Debian sorts a pre-release before its release only with "~" (0.2.0~alpha.1 < 0.2.0); the file
+# names keep the workspace version.
+deb_version=${version/-/\~}
 cat > "$root/DEBIAN/control" <<EOF
 Package: $name
-Version: $version
+Version: $deb_version
 Architecture: amd64
 Section: video
 Priority: optional
-Maintainer: Splice project <https://github.com/awtprod/splice-video-editor/issues>
+Maintainer: Splice maintainers <3433736+awtprod@users.noreply.github.com>
 Homepage: https://github.com/awtprod/splice-video-editor
 Installed-Size: $installed
 Depends: $depends

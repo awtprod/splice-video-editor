@@ -144,6 +144,7 @@ pub(crate) fn open_with_options(
     extra: &[(&str, &str)],
 ) -> Result<MediaInput> {
     crate::init();
+    crate::redact::remember(path);
     let text = path.to_str().ok_or_else(|| Error::Unsupported(format!("non-UTF-8 path {}", path.display())))?;
     let url = if options.extra_protocols.is_empty() || !text.contains("://") {
         let meta = std::fs::metadata(path).map_err(|e| Error::Io(path.to_path_buf(), e.kind()))?;

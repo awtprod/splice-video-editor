@@ -1,0 +1,38 @@
+Splice
+Copyright 2026 the Splice contributors
+
+This repository, the native editor (native/) and the reference application
+alike, is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party components keep their own licences, not the Apache License:
+
+- FFmpeg. The native editor's packages ship FFmpeg's libraries under the
+  GNU Lesser General Public License, version 2.1 or later, with their full
+  source and how to replace them. The reference application's Windows installer
+  bundles a GPL v3 FFmpeg build, run as a separate program
+  (desktop/windows/Third-party.txt).
+- py-premiere, vendored in vendor/py_premiere, with the Adobe-authored effect
+  and title templates and test projects from the same corpus: MIT License
+  (vendor/py-premiere-LICENSE).
+- The AAF object model tables derived from pyaaf2 1.7.1: MIT License (the
+  notice at the top of interchange/aaf/baseline.py).
+- DM Sans and IBM Plex Mono: SIL Open Font License 1.1 (assets/fonts).
+- The sample footage's four landscape photographs, from Unsplash, under the
+  Unsplash License (https://unsplash.com/license: free to copy, modify and
+  distribute, commercial use included; not to be sold without significant
+  modification), with the sample clips made from them:
+    assets/ridge.jpg, assets/ridge.mp4
+      https://images.unsplash.com/photo-1464822759023-fed622ff2c3b
+    assets/valley.jpg, assets/valley.mp4
+      https://images.unsplash.com/photo-1472396961693-142e6e269027
+    assets/forest.jpg, assets/forest.mp4
+      https://images.unsplash.com/photo-1441974231531-c6227db76b6e
+    assets/lake.jpg, assets/lake.mp4
+      https://images.unsplash.com/photo-1476514525535-07fb3b4ae5f1
+  The sample score (assets/score.wav) was synthesized for this project and is
+  Splice's own.
+- The Rust crates compiled into the native editor: each crate's own licence,
+  listed with its text in the packages (licenses/THIRD-PARTY-RUST.txt).
+- The runtimes the reference application's Windows installer bundles
+  (Electron, Python, NSIS): their own licences, listed in
+  desktop/windows/Third-party.txt.

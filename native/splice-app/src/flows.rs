@@ -286,15 +286,14 @@ impl SpliceApp {
                 self.notify(format!("Wrote {}", report.aaf.display()));
                 self.dialog = Some(Dialog::TurnoverDone(report.text));
             }
-            Outcome::Inspected(Err(e)) | Outcome::Opened(Err(e)) | Outcome::PremiereSaved(Err(e)) => {
-                self.notify_error(e)
-            }
+            Outcome::Inspected(Err(e)) | Outcome::Opened(Err(e)) => self.show_error("Could not open the project", e),
+            Outcome::PremiereSaved(Err(e)) => self.show_error("Could not save the Premiere project", e),
             Outcome::Failed(e) => {
                 self.doc.editor.edit_block = None;
                 if matches!(self.dialog, Some(Dialog::Busy(_))) {
                     self.dialog = None;
                 }
-                self.notify_error(e);
+                self.show_error("The operation failed", e);
             }
             Outcome::TimelineExported(_) | Outcome::TimelineImported(_) | Outcome::ResolveSaved(..) => {}
             Outcome::Turnover(Err(e)) => {

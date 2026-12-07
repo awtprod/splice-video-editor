@@ -243,7 +243,11 @@ impl crate::app::SpliceApp {
             log::info!(
                 "kept Resolve projects: none removed, {} project files could not be read ({})",
                 refs.unreadable.len(),
-                refs.unreadable.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+                refs.unreadable
+                    .iter()
+                    .map(|p| splice_media::redact::Redacted(p).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             );
         }
         let p = prune(

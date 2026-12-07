@@ -44,4 +44,4 @@ A realistic way to use it today: **cut in Splice, and finish or check in Resolve
 
 ## The licence
 
-Splice's own licence has **not been decided yet**; see [License](../README.md#license). If you need certainty about what you may do with the code, wait for that decision.
+Splice, this reference application and the native editor alike, is licensed under the Apache License 2.0; third-party components keep their own licences. See [License](../README.md#license) and `NOTICE`.

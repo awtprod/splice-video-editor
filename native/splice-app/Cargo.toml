@@ -2,9 +2,9 @@
 name = "splice-app"
 description = "The Splice editor: docked bins, source and program monitors, timeline and inspector (egui on wgpu)."
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-# No licence field: Splice's licence has not been chosen yet.
 repository.workspace = true
 publish.workspace = true
 
@@ -51,9 +51,13 @@ winit = { version = "0.30", default-features = false }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Console",
+    # The session's end (src/session_end.rs); the crash message box, opening folders and links,
+    # the Windows version and the drive list (src/crashlog.rs, src/places.rs).
     "Win32_System_Shutdown",
-    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_System_Registry",
+    "Win32_Storage_FileSystem",
 ] }
 # The editor's window, to hear the session end (src/session_end.rs); the version eframe uses.
 raw-window-handle = "0.6"

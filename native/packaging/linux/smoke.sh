@@ -37,6 +37,9 @@ apt-get install -y -q --no-install-recommends xvfb xauth mesa-vulkan-drivers sha
 step "install $(basename "$deb")"
 apt-get install -y -q --no-install-recommends "$deb" | tail -3
 version=$(dpkg-query -W -f '${Version}' $name)
+# The programs' version: the package's without the smoke suffix, "~" back to "-" (0.2.0~alpha.1).
+app_version=${version%%+*}
+app_version=${app_version//\~/-}
 echo "installed $name $version"
 for p in splice-app splice splice-audio splice-aaf splice-interchange splice-nleprojects splice-player; do
     [ -x "/usr/bin/$p" ] || fail "/usr/bin/$p missing"
@@ -48,12 +51,20 @@ done
 # The FFmpeg it loads is the private LGPL build, not a system one.
 ldd /usr/lib/$name/splice-app | grep -E 'avcodec' | tee /dev/stderr | grep -q "/usr/lib/$name/lib/libavcodec-splice" ||
     fail "splice-app does not load the bundled FFmpeg"
-for f in licenses/SPLICE-LICENSE.txt licenses/THIRD-PARTY-RUST.txt licenses/ffmpeg/COPYING.LGPLv2.1 \
+for f in licenses/SPLICE-LICENSE.txt licenses/NOTICE licenses/THIRD-PARTY-RUST.txt licenses/ffmpeg/COPYING.LGPLv2.1 \
     licenses/ffmpeg/REPLACING-FFMPEG.txt licenses/fonts/egui-OFL.txt licenses/fonts/egui-UFL.txt \
     licenses/embedded/py-premiere-LICENSE.txt; do
     [ -s "/usr/lib/$name/$f" ] || fail "$f missing"
 done
 ls /usr/lib/$name/licenses/ffmpeg/source/ffmpeg-*.tar.xz > /dev/null || fail "FFmpeg source missing"
+# Splice's licence, its NOTICE and FFmpeg's LGPL, each the real text.
+licences_ok() {
+    grep -q 'Apache License' "$1/licenses/SPLICE-LICENSE.txt" || fail "$1: SPLICE-LICENSE.txt is not the Apache License"
+    grep -q 'Copyright 2026 the Splice contributors' "$1/licenses/NOTICE" || fail "$1: NOTICE missing or incomplete"
+    grep -q 'GNU Lesser General Public License' "$1/licenses/NOTICE" || fail "$1: NOTICE does not name FFmpeg's licence"
+    grep -q 'GNU LESSER GENERAL PUBLIC LICENSE' "$1/licenses/ffmpeg/COPYING.LGPLv2.1" || fail "$1: FFmpeg's LGPL text missing"
+}
+licences_ok "/usr/lib/$name"
 grep -q 'Permission is hereby granted' /usr/lib/$name/licenses/embedded/py-premiere-LICENSE.txt || fail "py-premiere notice incomplete"
 # The notice's agreed statements, each a whole line (packaging/stage.py renders them).
 notice=/usr/lib/$name/licenses/ffmpeg/REPLACING-FFMPEG.txt
@@ -66,7 +77,7 @@ done
 [ -s /usr/share/doc/$name/copyright ] || fail "copyright missing"
 splice --version
 splice-app --version | tee "$out/version.txt"
-grep -q "^splice-app ${version%%+*} " "$out/version.txt" || fail "splice-app --version does not say $version"
+grep -q "^splice-app $app_version " "$out/version.txt" || fail "splice-app --version does not say $app_version"
 
 step "file type and menu entry"
 desktop-file-validate /usr/share/applications/$id.desktop
@@ -205,8 +216,9 @@ if [ -n "$tarball" ]; then
     dir="$work/portable & test \$HOME \"q\" 100%"
     mkdir -p "$dir"
     tar -xJf "$tarball" -C "$dir"
-    top="$dir/$name-${version%%+*}"
-    [ -x "$top/splice-app" ] || fail "no splice-app in the tarball's $name-${version%%+*} folder"
+    top="$dir/$name-$app_version"
+    [ -x "$top/splice-app" ] || fail "no splice-app in the tarball's $name-$app_version folder"
+    licences_ok "$top"
     xdg=$work/portable-data
     XDG_DATA_HOME="$xdg" "$top/desktop-integration.sh" install
     entry=$xdg/applications/$id.desktop

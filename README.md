@@ -4,7 +4,7 @@ Splice is a local, single-user video editor for Windows, Linux and macOS. It cut
 
 The editor runs in a Chromium window (Electron on Windows, Chrome, Chromium or Edge elsewhere) and talks to a Python server on `127.0.0.1` that uses FFmpeg for decoding and rendering. It opens with **Alpine Passage**, a 32-second sample sequence.
 
-> **Status: pre-release.** The features described here are on the `dev` branch. No published release contains them yet, Splice's own licence has not been decided (see [License](#license)), and several features are verified only by Splice's own tests. Read [Limitations and known issues](#limitations-and-known-issues) before relying on it for paid work.
+> **Status: pre-release.** The features described here are on the `dev` branch. No published release contains them yet (Splice is licensed under the [Apache License 2.0](#license)), and several features are verified only by Splice's own tests. Read [Limitations and known issues](#limitations-and-known-issues) before relying on it for paid work.
 
 ## Contents
 
@@ -143,7 +143,7 @@ Each page in [docs](#documentation) ends with its own known limits.
 
 ## License
 
-**Splice's licence has not been decided yet.** The repository has no LICENSE file, so no licence to copy, modify or redistribute Splice's own code is granted at the moment, even though the repository is public. This section will change when the maintainers choose a licence.
+**Splice is licensed under the [Apache License 2.0](LICENSE)**: the whole repository, this reference application and the native editor in [`native/`](native/) alike. See also [`NOTICE`](NOTICE), which lists the third-party components that keep their own licences. The native editor's packages ship FFmpeg's libraries under the GNU LGPL 2.1, listed with every other third-party component in the package's notices.
 
 Third-party components keep their own licences:
 
@@ -154,7 +154,7 @@ Third-party components keep their own licences:
 
 The Premiere bridge vendors the MIT-licensed py-premiere library at commit ce75c9935cbf75f8b7492eb7c92ffed66d32677a. The bundled Adobe-authored test projects and isolated native effect templates come from the same MIT-licensed upstream corpus; they are attributed in `tests/test_adobe_corpus.py`. Splice adds standard timecode-format mappings. [py-premiere](https://github.com/Pouf/py-premiere) · [Adobe time display constants](https://github.com/Adobe-CEP/Samples/blob/master/PProPanel/jsx/PPRO/Premiere.jsx)
 
-DM Sans and IBM Plex Mono are distributed under the SIL Open Font License; their licences accompany the fonts. Install the bundled DM Sans on a Premiere workstation for the sample title's original appearance. The sample footage animates four landscape photographs, and the score was synthesized for this project. [Ridge](https://images.unsplash.com/photo-1464822759023-fed622ff2c3b) · [Valley](https://images.unsplash.com/photo-1472396961693-142e6e269027) · [Forest](https://images.unsplash.com/photo-1441974231531-c6227db76b6e) · [Lake](https://images.unsplash.com/photo-1476514525535-07fb3b4ae5f1)
+DM Sans and IBM Plex Mono are distributed under the SIL Open Font License; their licences accompany the fonts. Install the bundled DM Sans on a Premiere workstation for the sample title's original appearance. The sample footage animates four landscape photographs from Unsplash, used under the [Unsplash License](https://unsplash.com/license) (listed in `NOTICE`), and the score was synthesized for this project. [Ridge](https://images.unsplash.com/photo-1464822759023-fed622ff2c3b) · [Valley](https://images.unsplash.com/photo-1472396961693-142e6e269027) · [Forest](https://images.unsplash.com/photo-1441974231531-c6227db76b6e) · [Lake](https://images.unsplash.com/photo-1476514525535-07fb3b4ae5f1)
 
 ## Documentation
 

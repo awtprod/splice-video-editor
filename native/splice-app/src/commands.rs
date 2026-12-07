@@ -249,15 +249,76 @@ pub enum Command {
     TrimNext(bool),
 }
 
+/// Notes the files and folders a command names ([`splice_media::redact::remember`]).
+fn remember_command_paths(c: &Command) {
+    use splice_media::redact::remember;
+    match c {
+        // Folders: their whole path, and their own name, are folder names.
+        Command::ImportFolder(p) | Command::RelinkFolder(p) | Command::BrowseLuts(p) => {
+            splice_media::redact::remember_folder(p)
+        }
+        Command::Open(p)
+        | Command::SaveAs(p)
+        | Command::Relink(_, p)
+        | Command::OpenForeign(p, _)
+        | Command::LoadLut(_, p)
+        | Command::ImportTimeline(p)
+        | Command::ImportCaptions(p) => remember(p),
+        Command::ExportCaptions(p, q) => {
+            remember(p);
+            if let Some(q) = q {
+                remember(q);
+            }
+        }
+        Command::ExportMarkers(p, q) => {
+            remember(p);
+            if let Some(q) = q {
+                remember(q);
+            }
+        }
+        Command::Import(ps) => ps.iter().for_each(|p| remember(p)),
+        Command::Export(s) => remember(&s.path),
+        Command::Turnover(s) => remember(&s.path),
+        _ => {}
+    }
+}
+
+/// The dialog title for a command whose failure is a failed operation on files (shown in a
+/// dialog); `None` for edits, whose refusals stay in the status bar.
+fn failure_title(c: &Command) -> Option<&'static str> {
+    Some(match c {
+        Command::Open(_) | Command::OpenForeign(..) => "Could not open the project",
+        Command::Save | Command::SaveAs(_) => "Could not save the project",
+        Command::Recover(_) => "Could not recover the autosave",
+        Command::Import(_) | Command::ImportFolder(_) => "Could not import",
+        Command::Relink(..) | Command::RelinkFolder(_) => "Could not relink",
+        Command::SavePremiere | Command::SavePremiereNow => "Could not save the Premiere project",
+        Command::Export(_) => "Could not export",
+        Command::Turnover(_) => "Could not write the turnover",
+        // Stepping out of a nest that cannot be written back: the work is kept in recovery, and
+        // the reason says so.
+        Command::ExitNest(_) => "Could not step out of the nested sequence",
+        _ => return None,
+    })
+}
+
 impl SpliceApp {
     /// Runs the commands queued by this frame's panels.
     pub fn run_pending(&mut self) {
         let pending = std::mem::take(&mut self.pending);
         for c in pending {
-            let label = format!("{c:?}");
+            // Its arguments as file names only (folders and a user's text not at all); its error
+            // is scrubbed of the paths Splice knows when it is logged.
+            let shown = splice_media::redact::redacted_debug(&format!("{c:?}"));
+            let failure = failure_title(&c);
             if let Err(e) = self.run(c) {
-                log::info!("refused {}: {e}", label.chars().take(80).collect::<String>());
-                self.notify_error(e);
+                log::info!("refused {shown}: {e}");
+                match failure {
+                    // An operation on files failed: a dialog says why.
+                    Some(title) => self.show_error(title, e),
+                    // An edit was refused (nothing selected, a locked track): the status bar.
+                    None => self.notify_error(e),
+                }
             }
         }
     }
@@ -328,6 +389,13 @@ impl SpliceApp {
 
     /// Runs one command.
     pub fn run(&mut self, cmd: Command) -> Result<(), String> {
+        // The paths it names: logged from now on by their file names only.
+        remember_command_paths(&cmd);
+        // For crash reports: the kind of command only (an action's name), nothing of the project.
+        match &cmd {
+            Command::Action(a) => crate::crashlog::note_command(&format!("Action {a:?}")),
+            c => crate::crashlog::note_command(crate::crashlog::command_kind(&format!("{c:?}"))),
+        }
         let r = self.run_command(cmd);
         // Whatever the command did (an undo or redo, stepping in or out, a recovery), the state
         // now is checked: unmergeable nest work is kept in recovery.
@@ -1203,7 +1271,7 @@ impl SpliceApp {
         let mut queued = 0;
         for path in paths {
             if !path.is_file() {
-                self.notify_error(format!("{} is not a file.", path.display()));
+                self.show_error("Could not import", format!("{} is not a file.", path.display()));
                 continue;
             }
             self.prober.probe(path, None);

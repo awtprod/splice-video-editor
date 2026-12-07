@@ -229,7 +229,10 @@ impl SourceProvider for MediaProvider {
         };
         if stream.is_some_and(|s| s > 0) {
             // splice-media opens the default stream only (see the crate README's limits).
-            log::warn!("{}: audio stream {stream:?} requested; playing the default stream", media.name);
+            log::warn!(
+                "{}: audio stream {stream:?} requested; playing the default stream",
+                splice_media::redact::Redacted::name(&media.name)
+            );
         }
         let origin = if media.kind == splice_model::schema::MediaKind::Video { self.origin(&path) } else { None };
         match splice_media::AudioReader::open(&path, origin, rate) {

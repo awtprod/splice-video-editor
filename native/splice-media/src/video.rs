@@ -404,6 +404,8 @@ impl VideoDecoder {
     pub fn open(path: impl AsRef<Path>, options: &VideoOptions) -> Result<VideoDecoder> {
         crate::init();
         let path = path.as_ref().to_path_buf();
+        // Its name, never its folders, in what is logged from now on (FFmpeg's errors included).
+        crate::redact::remember(&path);
         for _ in 0..3 {
             let before = identity_of(&path);
             let mut dec = Self::open_once(path.clone(), options, before.as_ref())?;
@@ -411,7 +413,7 @@ impl VideoDecoder {
                 dec.identity = before;
                 return Ok(dec);
             }
-            log::warn!("{} changed while it was being opened; opening it again", path.display());
+            log::warn!("{} changed while it was being opened; opening it again", crate::redact::Redacted(&path));
         }
         Err(Error::Unsupported(format!("{} kept changing while it was being opened", path.display())))
     }

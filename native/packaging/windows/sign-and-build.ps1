@@ -2,7 +2,7 @@
 # release workflow runs this in the only step that receives the signing secrets.
 #
 #   SIGN_PFX (base64 PFX), SIGN_PASSWORD, SIGN_TIMESTAMP in the environment;
-#   pwsh native/packaging/windows/sign-and-build.ps1 -Stage DIR -Out DIR -Iscc ISCC.exe -Iss splice.iss -Version 0.1.0
+#   pwsh native/packaging/windows/sign-and-build.ps1 -Stage DIR -Out DIR -Iscc ISCC.exe -Iss splice.iss -Version 0.2.0-alpha.1
 #
 # The certificate goes into the user's certificate store (not exportable) and the PFX file is
 # deleted at once, so signtool is given a thumbprint rather than a file and a password on its

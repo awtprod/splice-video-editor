@@ -2,6 +2,7 @@
 name = "splice-model"
 description = "Splice's project model: typed, versioned project format, exact time, validation, edit operations and undo"
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 # No licence field: Splice's licence has not been chosen yet.

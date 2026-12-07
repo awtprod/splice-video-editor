@@ -2,6 +2,7 @@
 name = "splice-cli"
 description = "The `splice` command: validate, probe, render a frame, export and convert projects, headless."
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 # No licence field: Splice's licence has not been chosen yet.

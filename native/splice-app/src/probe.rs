@@ -168,21 +168,38 @@ pub fn is_media_file(path: &Path) -> bool {
         .is_some_and(|e| MEDIA_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
-/// Media files in a folder and its subfolders (to a depth of 8), sorted.
+/// Camera RAW formats stored one file per frame: a numbered run of them is one clip.
+const SEQUENCE_RAW: &[&str] = &[".dng", ".ari", ".arx"];
+
+/// Media files in a folder and its subfolders (to a depth of 8), sorted. A numbered run of
+/// CinemaDNG or ARRIRAW frames in one folder is one item, its first frame (which stands for the
+/// whole sequence when probed), as the reference's `media_links.folder_files` does.
 pub fn media_in_folder(dir: &Path) -> Vec<PathBuf> {
     fn walk(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
         let Ok(rd) = std::fs::read_dir(dir) else { return };
         let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
         entries.sort();
+        // (prefix, extension) of the sequences already listed from this folder.
+        let mut sequences = std::collections::HashSet::new();
         for p in entries {
             if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
                 continue;
             }
+            // A linked folder is not followed (a link back up would list its media again), as the
+            // reference's `os.walk` does not.
+            let linked = std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink());
             if p.is_dir() {
-                if depth < 8 {
+                if depth < 8 && !linked {
                     walk(&p, depth + 1, out);
                 }
             } else if is_media_file(&p) {
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                if let Some((prefix, _, ext)) = splice_raw::sequence::sequence_pattern(&name)
+                    && SEQUENCE_RAW.contains(&ext.as_str())
+                    && !sequences.insert((prefix.to_string(), ext))
+                {
+                    continue;
+                }
                 out.push(p);
             }
         }
@@ -397,4 +414,68 @@ pub fn thumbnail(f: &VideoFrame, width: u32) -> Option<Thumb> {
         }
     }
     Some(Thumb { width: w, height: h, rgba })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A CinemaDNG folder is one item per sequence (it was one per frame, each the whole
+    /// sequence); other media, single DNG stills and sequences in other folders stay separate.
+    #[test]
+    fn a_dng_sequence_folder_lists_one_item_per_sequence() {
+        let dir = std::env::temp_dir().join(format!("splice-app-dngfolder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("B002")).unwrap();
+        let files = [
+            "A001_C001_0001.dng",
+            "A001_C001_0002.dng",
+            "A001_C001_0003.DNG",
+            "A001_C001.wav",
+            "A001_C002_0001.dng",
+            "A001_C002_0002.dng",
+            "still.dng",
+            "clip.mov",
+            "B002/A001_C001_0001.dng",
+            "B002/A001_C001_0002.dng",
+            "R1_000010.ari",
+            "R1_000011.ari",
+        ];
+        for f in files {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let found: Vec<String> = media_in_folder(&dir)
+            .iter()
+            .map(|p| p.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "A001_C001.wav",
+                "A001_C001_0001.dng",
+                "A001_C002_0001.dng",
+                "B002/A001_C001_0001.dng",
+                "R1_000010.ari",
+                "clip.mov",
+                "still.dng",
+            ]
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A link back to a folder already listed is not followed (it listed the same sequences
+    /// again, up to the depth limit: 18 items for 2).
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_link_is_not_followed() {
+        let dir = std::env::temp_dir().join(format!("splice-app-dnglink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("A")).unwrap();
+        for f in ["A/C1_0001.dng", "A/C1_0002.dng", "A/C2_0001.dng", "A/C2_0002.dng"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        std::os::unix::fs::symlink(&dir, dir.join("A").join("loop")).unwrap();
+        assert_eq!(media_in_folder(&dir).len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

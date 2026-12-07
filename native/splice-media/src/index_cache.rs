@@ -277,7 +277,7 @@ impl IndexCache {
                 self.count(|s| s.stores += 1);
                 self.prune();
             }
-            Err(e) => log::warn!("index cache {}: {e}", self.dir.display()),
+            Err(e) => log::warn!("index cache {}: {e}", crate::redact::Redacted(&self.dir)),
         }
     }
 

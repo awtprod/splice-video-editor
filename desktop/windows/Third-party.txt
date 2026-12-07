@@ -1,5 +1,8 @@
-Splice for Windows (x64) - bundled third-party software
-=======================================================
+Splice for Windows (x64) - its licence and bundled third-party software
+=========================================================================
+
+Splice itself is licensed under the Apache License, Version 2.0: LICENSE.txt
+and NOTICE.txt beside this file. The components below keep their own licences.
 
 The installer contains three unmodified upstream distributions. Splice runs
 Python and FFmpeg as separate programs; it does not link to them. The

@@ -2,6 +2,7 @@
 name = "splice-aaf"
 description = "AAF turnover to sound post: the compound-file container, the AAF object model, linked and consolidated AAF with Broadcast WAV media, and reading AAF back into a splice-model project."
 version.workspace = true
+license.workspace = true
 edition.workspace = true
 # File::lock and try_lock (the staging folder's owner lock) are stable from Rust 1.89.
 rust-version = "1.89"

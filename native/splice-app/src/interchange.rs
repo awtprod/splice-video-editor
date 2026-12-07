@@ -223,7 +223,7 @@ pub fn open(path: &Path, index: i64, keep: Option<&Path>) -> Result<Opened, Stri
         && let Some(sha) = value.pointer("/resolveSource/sha256").and_then(Json::as_str)
         && let Err(e) = keep_original(path, sha, folder)
     {
-        log::warn!("no copy of {} kept for a Resolve save: {e}", path.display());
+        log::warn!("no copy of {} kept for a Resolve save: {e}", splice_media::redact::Redacted(path));
     }
     let mut notes = strings(value.get("compatibilityWarnings"));
     let imported = splice_model::migrate::import_reference(&value, splice_model::migrate::ImportOptions::default())

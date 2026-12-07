@@ -211,6 +211,23 @@ impl PartialEq for AuxKey {
     }
 }
 
+/// Notes the paths a document names (its file, its media) so that what is logged names only
+/// their file names ([`splice_media::redact`]).
+pub fn remember_document_paths(d: &Document) {
+    use splice_media::redact::remember;
+    if let Some(p) = &d.path {
+        remember(p);
+    }
+    for m in &d.project().media {
+        for s in [Some(m.src.as_str()), m.path.as_deref(), m.original_src.as_deref()].into_iter().flatten() {
+            let s = s.strip_prefix("file://").or_else(|| s.strip_prefix("file:")).unwrap_or(s);
+            if !s.is_empty() {
+                remember(std::path::Path::new(s));
+            }
+        }
+    }
+}
+
 /// A status-bar message.
 #[derive(Clone, Debug)]
 pub struct Status {
@@ -288,6 +305,12 @@ pub struct SpliceApp {
     pub tool: Tool,
     pub focus: Focus,
     pub recoveries: Vec<RecoveryEntry>,
+    /// The logs folder: the log file and crash reports ([`crate::crashlog`]).
+    pub log_dir: PathBuf,
+    /// Failures to show in a dialog once no other dialog is open (title, reason).
+    pub errors: std::collections::VecDeque<(String, String)>,
+    /// Tests: folders and addresses to open are recorded here instead of opened.
+    pub record_opens: Option<Vec<String>>,
     /// Commands queued by panels this frame.
     pub pending: Vec<Command>,
     pub frame_stats: FrameStats,
@@ -358,6 +381,8 @@ pub struct Startup {
     /// Opens the sound output (default: the device in the preferences through `cpal`; tests
     /// use a paced null device).
     pub audio: Option<crate::sound::DeviceOpener>,
+    /// The logs folder (default: [`crate::crashlog::logs_dir_for`] the settings folder).
+    pub log_dir: Option<PathBuf>,
 }
 
 impl SpliceApp {
@@ -370,6 +395,8 @@ impl SpliceApp {
 
     /// The application, with or without a GPU (without one, the monitors show nothing).
     pub fn new(startup: Startup, gpu: Option<GpuContext>) -> SpliceApp {
+        let log_dir =
+            startup.log_dir.clone().unwrap_or_else(|| crate::crashlog::logs_dir_for(startup.config_dir.as_deref()));
         let config_dir = startup.config_dir.unwrap_or_else(crate::prefs::config_dir);
         let _ = std::fs::create_dir_all(&config_dir);
         let prefs = Prefs::load(&config_dir);
@@ -436,6 +463,9 @@ impl SpliceApp {
             tool: Tool::Select,
             focus: Focus::Program,
             recoveries: Vec::new(),
+            log_dir,
+            errors: std::collections::VecDeque::new(),
+            record_opens: None,
             pending: Vec::new(),
             frame_stats: FrameStats::default(),
             saved_layout: None,
@@ -471,11 +501,12 @@ impl SpliceApp {
             if !app.recoveries.is_empty() {
                 app.dialog = Some(Dialog::Recover);
             }
+            app.offer_crash_report();
         }
         if let Some(p) = startup.project
             && let Err(e) = app.run(Command::Open(p))
         {
-            app.notify_error(e);
+            app.show_error("Could not open the project", e);
         }
         // Kept Resolve projects no project refers to any more are bounded in age and size.
         app.prune_kept();
@@ -523,6 +554,62 @@ impl SpliceApp {
         self.status = Some(Status { text: text.into(), error: true, at: Instant::now() });
     }
 
+    /// A failed operation (a project that would not open or save, media that would not import,
+    /// an export or turnover that failed): in the status bar and in a dialog with the reason,
+    /// shown at once or as soon as the dialog open now closes.
+    pub fn show_error(&mut self, title: &str, reason: impl Into<String>) {
+        let reason = reason.into();
+        log::warn!("{title}: {reason}");
+        self.notify_error(format!("{title}: {reason}"));
+        self.errors.push_back((title.to_string(), reason));
+        if matches!(self.dialog, None | Some(Dialog::Busy(_)) | Some(Dialog::Saving(_)))
+            && let Some((t, r)) = self.errors.pop_front()
+        {
+            self.dialog = Some(Dialog::Error(t, r));
+        }
+    }
+
+    /// A crash report the last session left (see [`crate::crashlog`]): offered once, before the
+    /// autosaves (closing it shows them).
+    pub fn offer_crash_report(&mut self) {
+        if let Some(report) = crate::crashlog::pending_report(&self.log_dir) {
+            crate::crashlog::clear_pending(&self.log_dir);
+            // Read once here, at the start: the dialog shows exactly what Copy report copies.
+            // Redacted again: a report written by an older version may name folders.
+            let text = std::fs::read_to_string(&report)
+                .map(|t| crate::crashlog::redact(&t))
+                .unwrap_or_else(|e| format!("(could not read the report: {e})"));
+            self.dialog = Some(Dialog::Crashed(report, text));
+        }
+    }
+
+    /// Opens a folder or web address with the system (recorded instead in tests).
+    pub fn open_external(&mut self, target: &str) {
+        if let Some(r) = self.record_opens.as_mut() {
+            r.push(target.to_string());
+            return;
+        }
+        if let Err(e) = crate::crashlog::open_external(target) {
+            self.show_error("Could not open it", format!("{e}. Open {target} yourself."));
+        }
+    }
+
+    /// Help → Report a bug…: the logs folder (crash reports) and a pre-filled GitHub issue in
+    /// the browser. Nothing is sent: the person writes and submits the issue.
+    pub fn report_bug(&mut self, ctx: &egui::Context) {
+        let _ = std::fs::create_dir_all(&self.log_dir);
+        let folder = self.log_dir.display().to_string();
+        self.open_external(&folder);
+        // The page is opened with headings only; the machine's details go on the clipboard, for
+        // the person to paste (and see).
+        let gpu = self.gpu.as_ref().map(|g| format!("{} ({})", g.gpu.summary.name, g.gpu.summary.backend));
+        ctx.copy_text(crate::crashlog::details_text(gpu.as_deref()));
+        self.open_external(&crate::crashlog::issue_url());
+        self.notify(format!(
+            "Opened the logs folder ({folder}) and a new GitHub issue. Splice's details are copied: paste them into it."
+        ));
+    }
+
     /// Writes the preferences.
     pub fn save_prefs(&mut self) {
         if let Err(e) = self.prefs.save(&self.config_dir) {
@@ -542,6 +629,7 @@ impl SpliceApp {
 
     /// Makes `d` the open document (the caller has dealt with unsaved changes).
     pub fn replace_document(&mut self, d: Document) {
+        remember_document_paths(&d);
         self.stop_program();
         // Only this run's own autosaves of the old document go (another run's recovered file
         // stays until saved or discarded).
@@ -827,7 +915,7 @@ impl SpliceApp {
                         }
                     }
                     Err(e) => {
-                        self.notify_error(e);
+                        self.show_error("Could not save the project", e);
                         self.doc.save_failed();
                         if let Some(then) = then {
                             self.end_blocking_save();
@@ -840,7 +928,8 @@ impl SpliceApp {
                                 } else {
                                     // Neither the project nor its recovery copy could be
                                     // written: closing would lose the work. Stay open.
-                                    self.notify_error(
+                                    self.show_error(
+                                        "Could not save the project",
                                         "The project could not be saved and no recovery copy could be written. \
                                          Splice stays open: save to another folder before quitting.",
                                     );
@@ -870,7 +959,7 @@ impl SpliceApp {
                     }
                     match purpose {
                         Listing::Import if files.is_empty() => {
-                            self.notify_error(format!("No media files in {}", dir.display()))
+                            self.show_error("Nothing to import", format!("No media files in {}", dir.display()))
                         }
                         Listing::Import => self.import(files),
                         Listing::Relink => self.relink_from(&files),
@@ -1162,7 +1251,7 @@ impl SpliceApp {
             }
         }
         if !failures.is_empty() {
-            self.notify_error(failures.join("; "));
+            self.show_error("Some media could not be imported", failures.join("\n"));
         }
     }
 
@@ -1271,9 +1360,10 @@ impl SpliceApp {
             self.session_recovery_for = Some(project);
         }
         if end.committed.swap(false, Ordering::AcqRel) {
-            // A committed end: no prompt (any open one closes); the unsaved work stays in its
-            // recovery file.
+            // A committed end: no prompt and no failure waiting to be shown (any open dialog
+            // closes); the unsaved work stays in its recovery file.
             self.dialog = None;
+            self.errors.clear();
             self.session_prompt = false;
             self.close_now = true;
             return;
@@ -1535,6 +1625,10 @@ impl SpliceApp {
                 self.menu_item(ui, "Zoom to fit", Action::ZoomFit);
             });
             ui.menu_button("Help", |ui| {
+                if ui.button("Report a bug…").clicked() {
+                    self.report_bug(ui.ctx());
+                    ui.close();
+                }
                 if ui.button("Keyboard shortcuts…").clicked() {
                     self.dialog = Some(Dialog::Keymap(self.keymap_text.clone(), None));
                     ui.close();
@@ -1563,10 +1657,8 @@ impl SpliceApp {
 
     fn status_bar(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            if let Some(s) = &self.status {
-                let color = if s.error { crate::theme::WARN } else { crate::theme::MUTED };
-                ui.label(egui::RichText::new(&s.text).color(color));
-            }
+            // The project's figures on the right; the message fills what is left, cut short
+            // (the whole text on hover) rather than running under them.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let p = self.doc.project();
                 ui.label(
@@ -1584,6 +1676,13 @@ impl SpliceApp {
                 if self.prober.pending() > 0 {
                     ui.spinner();
                     ui.label(format!("probing {}", self.prober.pending()));
+                }
+                if let Some(s) = &self.status {
+                    let color = if s.error { crate::theme::WARN } else { crate::theme::MUTED };
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(egui::RichText::new(&s.text).color(color)).truncate())
+                            .on_hover_text(&s.text);
+                    });
                 }
             });
         });

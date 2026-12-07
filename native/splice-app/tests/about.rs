@@ -32,11 +32,16 @@ fn about_shows_version_and_folders_and_licences_lists_the_packaged_files() {
     h.step();
     h.step();
     assert!(matches!(h.state().dialog, Some(Dialog::About)));
+    // A new modal sizes itself over its first frames (wider rows take one more).
+    for _ in 0..4 {
+        h.step();
+    }
     let version = splice_app::about::build_info().line();
     assert!(version.starts_with(env!("CARGO_PKG_VERSION")));
     h.get_by_label(&version);
     h.get_by_label(&config.display().to_string());
     h.get_by_label(&config.join("autosave").display().to_string());
+    h.get_by_label(&config.join("logs").display().to_string());
     h.get_by_label(&licences.display().to_string());
     shoot(&mut h, "about");
 

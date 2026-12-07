@@ -32,13 +32,17 @@ pub struct Prefs {
     pub audio_device: Option<String>,
     /// The folder the file browser opens in.
     pub last_folder: Option<PathBuf>,
+    /// The folder each kind of file browser was last in (by [`crate::dialogs::Purpose::key`]).
+    pub last_folders: std::collections::BTreeMap<String, PathBuf>,
+    /// Folders files were last chosen in, newest first (the browser's Recent folders).
+    pub recent_folders: Vec<PathBuf>,
 }
 
 impl Default for Prefs {
     fn default() -> Prefs {
         Prefs {
             recent: Vec::new(),
-            autosave_seconds: 60,
+            autosave_seconds: 30,
             snapping: true,
             ripple: false,
             linked_selection: true,
@@ -47,6 +51,8 @@ impl Default for Prefs {
             audio: true,
             audio_device: None,
             last_folder: None,
+            last_folders: std::collections::BTreeMap::new(),
+            recent_folders: Vec::new(),
         }
     }
 }

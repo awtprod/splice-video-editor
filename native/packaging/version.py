@@ -1,8 +1,8 @@
 """Prints Splice's version: native/Cargo.toml's [workspace.package] version, the single source
 for the programs (CARGO_PKG_VERSION), the Windows installer and the Linux packages.
 
-    python3 native/packaging/version.py            # 0.1.0
-    python3 native/packaging/version.py --check-tag v0.1.0   # fails unless the tag matches
+    python3 native/packaging/version.py            # 0.2.0-alpha.1
+    python3 native/packaging/version.py --check-tag v0.2.0-alpha.1   # fails unless the tag matches
 """
 
 import sys

@@ -1,7 +1,8 @@
 Licences and notices for Splice
 ===============================
 
-SPLICE-LICENSE.txt     Splice's own licence (a placeholder until the project chooses one)
+SPLICE-LICENSE.txt     Splice's own licence: the Apache License, Version 2.0
+NOTICE                 Splice's notice: its copyright, what the licence covers, FFmpeg's licence
 THIRD-PARTY-RUST.txt   every Rust crate compiled into the programs, with its licence text
 ffmpeg/                FFmpeg's LGPL 2.1 notices, the libraries' build information, the
                        licences of what FFmpeg was built with, and the exact source and recipe

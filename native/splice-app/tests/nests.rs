@@ -359,6 +359,20 @@ fn work_that_cannot_be_written_back_is_kept_in_recovery_level_by_level() {
         assert!(e.contains("kept in recovery") && e.contains("Undo the edit"), "the refusal says what to do: {e}");
     }
     assert_eq!(app.doc.nests.len(), 1, "still inside");
+    // Back from the nest's breadcrumbs (a queued command): the refusal is an error dialog,
+    // word for word what it says above.
+    let said = app.run(Command::ExitNest(0)).unwrap_err();
+    app.pending.push(Command::ExitNest(0));
+    app.run_pending();
+    match &app.dialog {
+        Some(splice_app::dialogs::Dialog::Error(title, reason)) => {
+            assert_eq!(title, "Could not step out of the nested sequence");
+            assert_eq!(*reason, said, "the dialog says exactly what the refusal says");
+        }
+        _ => panic!("Back's refusal is shown in a dialog"),
+    }
+    app.dialog = None;
+    app.errors.clear();
     common::settle(&mut app);
     assert_eq!(std::fs::read(&path).unwrap(), before, "the file keeps what it had");
     assert!(app.doc.dirty(), "still unsaved");
@@ -369,6 +383,45 @@ fn work_that_cannot_be_written_back_is_kept_in_recovery_level_by_level() {
     assert_eq!(levels, vec![0, 1], "the main project and the open nest: {found:?}");
     let session_jobs = app.doc.recovery_job();
     assert_eq!(session_jobs.len(), 2, "a session end keeps both too");
+    // The next launch after a crash: the crash report is offered first, then every recovery
+    // entry (the main project and the open nest), none hidden by the other.
+    let logs = dir.join("config").join("logs");
+    let report = splice_app::crashlog::write_report(&logs, "Splice crash report\n", true).unwrap();
+    let next = SpliceApp::new(
+        splice_app::Startup {
+            project: None,
+            config_dir: Some(dir.join("config")),
+            no_recovery: false,
+            audio: Some(splice_app::sound::null_opener(48_000, 2)),
+            log_dir: None,
+        },
+        None,
+    );
+    assert!(
+        matches!(&next.dialog, Some(splice_app::dialogs::Dialog::Crashed(p, _)) if *p == report),
+        "the crash first"
+    );
+    assert_eq!(next.recoveries.len(), 2, "both recovery entries are waiting behind it");
+    let mut h = harness(next, None, [1400.0, 900.0]);
+    for _ in 0..4 {
+        h.step();
+    }
+    h.get_by_label("Unsaved work from that session is offered next.");
+    h.get_by_label("Close").click();
+    for _ in 0..5 {
+        h.step();
+    }
+    assert!(matches!(h.state().dialog, Some(splice_app::dialogs::Dialog::Recover)), "then the recovery offer");
+    let offered: Vec<String> = h.state().recoveries.iter().map(|r| r.info.name.clone()).collect();
+    assert!(offered.iter().any(|n| n.contains("Inside")), "the nest's own entry is offered: {offered:?}");
+    for name in &offered {
+        let name = if name.is_empty() { "Untitled" } else { name.as_str() };
+        assert!(
+            h.query_all_by_label_contains(&format!("Recover {name}")).count() >= 1,
+            "{name} has its Recover button"
+        );
+    }
+    drop(h);
     for e in &found {
         let d = splice_app::document::Document::recover(e).expect("offered back");
         if e.info.level == 0 {
@@ -519,6 +572,7 @@ fn restart(dir: &std::path::Path) -> SpliceApp {
             config_dir: Some(dir.join("config")),
             no_recovery: false,
             audio: Some(splice_app::sound::null_opener(48_000, 2)),
+            log_dir: None,
         },
         None,
     )

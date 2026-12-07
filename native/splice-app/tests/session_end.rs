@@ -113,4 +113,20 @@ fn the_session_ending_quits_as_the_editor_does_and_never_loses_unsaved_work() {
     assert!(h.query_by_label("Don't save").is_none(), "the prompt closed");
     assert!(h.state().allow_close, "the editor quit");
     assert_eq!(recovery_files(&h).len(), 1);
+    drop(h);
+
+    // The committed end while a failure is shown and another waits behind it (the error
+    // dialogs): neither holds up the end, and nothing is shown after it.
+    let (mut h, _) = dirty("session-end-error-open");
+    h.state_mut().show_error("Could not import", "first");
+    h.state_mut().show_error("Could not export", "second");
+    steps(&mut h, 4);
+    assert!(h.query_by_label("OK").is_some(), "the first failure shows");
+    assert_eq!(h.state().errors.len(), 1, "the second waits");
+    end.ending();
+    steps(&mut h, 3);
+    assert!(h.query_by_label("OK").is_none(), "no failure dialog after a committed end");
+    assert!(h.state().errors.is_empty(), "nothing left to show");
+    assert!(h.state().allow_close, "the editor quit");
+    assert_eq!(recovery_files(&h).len(), 1, "the unsaved work in its recovery file");
 }

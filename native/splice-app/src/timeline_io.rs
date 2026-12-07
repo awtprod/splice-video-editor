@@ -388,11 +388,11 @@ impl SpliceApp {
                 if let Err(e) = self.write_timeline_export(*made)
                     && !matches!(self.dialog, Some(Dialog::TimelineExport(..)))
                 {
-                    self.notify_error(e);
+                    self.show_error("Could not export the timeline", e);
                 }
             }
             Outcome::TimelineExported(Err(e)) => {
-                self.notify_error(format!("Export timeline: {e}"));
+                self.show_error("Could not export the timeline", e);
             }
             Outcome::TimelineImported(r) => {
                 self.doc.editor.edit_block = None;
@@ -412,7 +412,7 @@ impl SpliceApp {
                             ));
                         }
                     }
-                    Err(e) => self.notify_error(format!("Import timeline: {e}")),
+                    Err(e) => self.show_error("Could not import the timeline", e),
                 }
             }
             Outcome::ResolveSaved(r, confirm, asked) => {

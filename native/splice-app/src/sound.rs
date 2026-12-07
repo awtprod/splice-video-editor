@@ -222,6 +222,12 @@ impl MixAudio {
             EngineOptions { layout: Layout::Stereo, ring_blocks: RING_BLOCKS, fit_period: true },
         ) {
             Ok(e) => {
+                log::info!(
+                    "sound: {} at {} Hz{}",
+                    e.device_name(),
+                    e.rate(),
+                    if self.silent.is_some() { " (silent)" } else { "" }
+                );
                 self.engine = Some(e);
                 true
             }
