@@ -1403,12 +1403,26 @@ fn trim_states(out: &[f32], tracks: &[(i32, Vec<f32>)], states: &[Vec<f32>]) -> 
     let d = (0..RATE as usize * 3)
         .find(|&p| (0..64).all(|k| (out[k] - at(&states[0], p + k)).abs() < 1e-5))
         .expect("the capture starts in the first state");
+    // A trim changed while playing ramps across one block (on the timeline's block grid) from
+    // one valid state to another: such a sample is that ramp at its place in the block.
+    let ramp = |a: &[f32], b: &[f32], p: usize| {
+        let block = splice_audio::realtime::BLOCK_FRAMES;
+        let f = ((p % block) + 1) as f32 / block as f32;
+        tracks.iter().zip(a.iter().zip(b)).map(|((_, r), (ga, gb))| r[p] * (ga + (gb - ga) * f)).sum::<f32>()
+    };
     let mut seen = vec![0usize; states.len()];
     let n = out.len().min(RATE as usize * 5 - d);
     for (i, &x) in out.iter().enumerate().take(n) {
-        match states.iter().position(|s| (x - at(s, d + i)).abs() < 1e-5) {
+        let p = d + i;
+        match states.iter().position(|s| (x - at(s, p)).abs() < 1e-5) {
             Some(k) => seen[k] += 1,
-            None => panic!("sample {i} (timeline {}) is no valid state: {x} (states {states:?})", d + i),
+            None => {
+                let on_ramp = states.iter().any(|a| states.iter().any(|b| a != b && (x - ramp(a, b, p)).abs() < 1e-5));
+                assert!(
+                    on_ramp,
+                    "sample {i} (timeline {p}) is no valid state nor a ramp between two: {x} (states {states:?})"
+                );
+            }
         }
     }
     let last = (0..states.len()).rev().find(|&k| (n - 2048..n).all(|i| (out[i] - at(&states[k], d + i)).abs() < 1e-5));
@@ -1518,4 +1532,144 @@ fn a_trim_applies_to_its_track_by_key_while_a_mix_with_other_tracks_builds() {
         let end = last.map(|k| &states[k]);
         assert_eq!(end, Some(&states[2]), "the new mix plays with the trim on {key} at the end");
     }
+}
+
+#[test]
+fn a_fader_drag_ramps_each_trim_change_and_never_steps_the_signal() {
+    // Trims (a fader or pan being dragged) once stepped the gain at a block's edge: a click per
+    // move (zipper noise). On a constant signal any step is the click itself: each change now
+    // ramps across one block, so no two neighbouring samples differ by more than a ramp's step.
+    let mut dc = MemoryProvider::new();
+    dc.insert("t", RATE, 1, vec![0.5; RATE as usize * 30]);
+    let (device, out) = Capture::new(512, 10);
+    let engine = Engine::start(
+        plan_with_mix(serde_json::json!({"route": "center"})),
+        Arc::new(dc),
+        Box::new(device),
+        EngineOptions { layout: Layout::Stereo, ring_blocks: 32, fit_period: false },
+    )
+    .unwrap();
+    system_timing(&engine);
+    engine.play();
+    wait(300);
+    // A drag: down to silence and back, a move every 8 ms, then two jumps of the whole range.
+    for i in 0..40 {
+        let g = (1.0 - (i as f32 / 20.0 - 1.0).abs()).max(0.0);
+        engine.set_track_trim(-1, g, g);
+        wait(8);
+    }
+    for g in [0.0, 1.0] {
+        engine.set_track_trim(-1, g, g);
+        wait(120);
+    }
+    wait(200);
+    drop(engine);
+    let out = out.lock().unwrap().clone();
+    let first = out.iter().position(|&x| x != 0.0).expect("sound");
+    let out = &out[first..];
+    let (worst, at) = out
+        .windows(2)
+        .enumerate()
+        .map(|(i, w)| ((w[1] - w[0]).abs(), i))
+        .fold((0f32, 0usize), |a, b| if b.0 > a.0 { b } else { a });
+    let level = out[..256].iter().fold(0f32, |m, x| m.max(x.abs()));
+    println!("level {level}, largest step between samples {worst} at {at} of {}", out.len());
+    // A full-range ramp moves at most level / 256 a sample; a step would be up to the level.
+    assert!(level > 0.3, "the signal plays: {level}");
+    assert!(worst <= 0.01, "a step of {worst} at sample {at} (level {level}): a click");
+}
+
+/// A device whose callback the test calls itself (stalls, any period).
+struct Manual(Arc<std::sync::Mutex<Option<splice_audio::realtime::Callback>>>);
+
+impl splice_audio::realtime::Device for Manual {
+    fn name(&self) -> String {
+        "manual".into()
+    }
+    fn rate(&self) -> u32 {
+        RATE
+    }
+    fn channels(&self) -> usize {
+        2
+    }
+    fn start(&mut self, cb: splice_audio::realtime::Callback) -> Result<(), splice_audio::Error> {
+        *self.0.lock().unwrap() = Some(cb);
+        Ok(())
+    }
+    fn stop(&mut self) {}
+}
+
+type Manually = Arc<std::sync::Mutex<Option<splice_audio::realtime::Callback>>>;
+
+/// Noise played on a [`Manual`] device with the application's ring (32 blocks, grown to the
+/// period).
+fn manual() -> (Engine, Manually) {
+    let c: Manually = Arc::new(std::sync::Mutex::new(None));
+    let e = Engine::start(
+        plan_with_mix(serde_json::json!({"route": "center"})),
+        Arc::new(noise()),
+        Box::new(Manual(c.clone())),
+        EngineOptions { layout: Layout::Stereo, ring_blocks: 32, ..Default::default() },
+    )
+    .unwrap();
+    (e, c)
+}
+
+/// One callback of `n` frames (channel 0).
+fn take(c: &Manually, n: usize) -> Vec<f32> {
+    let mut data = vec![0.0; 2 * n];
+    c.lock().unwrap().as_mut().unwrap().fill(&mut data, Duration::ZERO);
+    data.chunks_exact(2).map(|v| v[0]).collect()
+}
+
+#[test]
+fn a_device_that_stalls_and_comes_back_with_a_much_longer_period_hears_no_silence() {
+    // 512 frames at a time, a stall (300 ms without a callback), then 10,240 frames: the ring was
+    // filled only to the 512-frame period's part (8,192 frames), so the first callback after the
+    // stall ended in 2,048 frames of silence.
+    let old = offline(plan_with_mix(serde_json::json!({"route": "center"})), 2);
+    let (e, c) = manual();
+    e.play();
+    wait(110);
+    assert_eq!(take(&c, 512), old[..512], "plays from the start");
+    wait(300);
+    assert_eq!(e.health(), Health::Stalled);
+    let before = e.stats();
+    let out = take(&c, 10_240);
+    let good = out.iter().zip(&old[512..]).take_while(|(a, b)| a == b).count();
+    println!("after the stall: {good} of 10240 frames continuous, ring {} blocks", e.stats().ring_blocks);
+    assert_eq!(good, 10_240, "the first callback after the stall is continuous");
+    assert_eq!(e.stats().underruns, before.underruns, "no underrun");
+    // It plays on continuously at the new period, and at the old one again.
+    let mut pos = 512 + 10_240;
+    for n in [10_240, 512, 512, 512] {
+        wait(n as u64 * 1000 / RATE as u64 + 1);
+        let o = take(&c, n);
+        assert_eq!(o, old[pos..pos + n], "continuous at {pos}");
+        pos += n;
+    }
+    assert_eq!(e.stats().fill_bound_hits, 0);
+}
+
+#[test]
+fn a_seek_from_a_full_ring_is_heard_from_the_first_callback() {
+    // The queue full of the old position, a seek: the first callback once dropped the old blocks
+    // and found none of the new position yet (the feeder had had no room), a period of silence.
+    let old = offline(plan_with_mix(serde_json::json!({"route": "center"})), 6);
+    let (e, c) = manual();
+    e.play();
+    wait(100);
+    let _ = take(&c, 512);
+    wait(30);
+    e.seek(192_000);
+    wait(30);
+    let before = e.stats();
+    let mut out = take(&c, 512);
+    wait(11);
+    out.extend(take(&c, 512));
+    let silent = out.iter().take_while(|&&x| x == 0.0).count();
+    println!("after the seek: {silent} silent frames, underruns {}", e.stats().underruns - before.underruns);
+    assert_eq!(silent, 0, "the first callback after the seek is silent");
+    assert_eq!(out, old[192_000..192_000 + out.len()], "from the seek's target, continuous");
+    assert_eq!(e.stats().underruns, before.underruns);
 }

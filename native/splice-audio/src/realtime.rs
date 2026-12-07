@@ -453,6 +453,9 @@ impl DeviceSample for i32 {
 /// The device-thread side: owns the ring's consumer and the block being played.
 pub struct Callback {
     rx: rtrb::Consumer<Block>,
+    /// The seek lane: a new position's first blocks, queued while the ring is still full of the
+    /// old one (see [`SEEK_LANE_BLOCKS`]); taken before the ring.
+    lane: rtrb::Consumer<Block>,
     shared: Arc<Shared>,
     map: DeviceMap,
     program_channels: usize,
@@ -587,7 +590,9 @@ impl Callback {
                 // epoch, past a newer mix's seam, or already handed out) are dropped.
                 let mut found = false;
                 while pops < self.max_pops {
-                    let Ok(b) = self.rx.pop() else { break };
+                    // A new position's first blocks (the seek lane) come before the ring.
+                    let from_lane = !self.lane.is_empty();
+                    let Ok(b) = (if from_lane { self.lane.pop() } else { self.rx.pop() }) else { break };
                     pops += 1;
                     let continues = b.step == 1.0 && b.epoch == self.heard_epoch && !self.heard_to.is_nan();
                     // Where it meets what was handed out: Some(frames to skip), None if all of it was
@@ -634,6 +639,20 @@ impl Callback {
                     self.used = used;
                     self.have = true;
                     found = true;
+                    if from_lane {
+                        // The ring's blocks of the old position are dropped now (not when it is
+                        // next read), so the feeder has room to queue what follows the lane's
+                        // blocks before the next callback.
+                        while pops < self.max_pops {
+                            let stale = self.rx.peek().is_ok_and(|q| q.generation < accept && !before_seam(q, 0));
+                            if !stale {
+                                break;
+                            }
+                            let _ = self.rx.pop();
+                            pops += 1;
+                            shared.stale_dropped.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                     shared.plan_heard.store(b.plan, Ordering::Relaxed);
                     if b.plan > self.heard_plan {
                         shared.switches.fetch_add(1, Ordering::Relaxed);
@@ -968,6 +987,13 @@ impl Default for EngineOptions {
     }
 }
 
+/// Blocks of the seek lane: a second, small queue for a new position's (a seek's, a play's)
+/// first blocks while the ring is still full of the old position's. The feeder cannot take
+/// queued blocks back out, so a seek from a full ring once found no room for its first block and
+/// the next callback played a period of silence before it. Enough for the longest period the
+/// ring is sized for (10,240 frames) and a block.
+pub const SEEK_LANE_BLOCKS: usize = 48;
+
 /// The least ring the engine sizes ([`ring_for_period`]): 32 blocks, 170 ms at 48 kHz.
 pub const MIN_RING_BLOCKS: usize = 32;
 /// The most blocks a ring sized from the device's period holds (fits periods up to 10,240
@@ -1014,9 +1040,11 @@ impl Engine {
         let ring =
             if options.fit_period { MAX_RING_BLOCKS.max(options.ring_blocks) } else { options.ring_blocks.max(2) };
         let (prod, cons) = rtrb::RingBuffer::<Block>::new(ring);
+        let (lane_prod, lane_cons) = rtrb::RingBuffer::<Block>::new(SEEK_LANE_BLOCKS);
         let device_channels = device.channels();
         let callback = Callback {
             rx: cons,
+            lane: lane_cons,
             shared: shared.clone(),
             map: DeviceMap { program: layout, device_channels },
             program_channels: layout.channels(),
@@ -1033,7 +1061,7 @@ impl Engine {
             clock_epoch: u64::MAX,
             heard_epoch: u64::MAX,
             scratch: Some(Box::new([0.0; CONVERT_SAMPLES])),
-            max_pops: ring + 2,
+            max_pops: ring + SEEK_LANE_BLOCKS + 2,
         };
         let ring_ask = (options.ring_blocks.max(2), options.fit_period);
         let (tx, rx) = mpsc::channel();
@@ -1048,7 +1076,7 @@ impl Engine {
             let error = error.clone();
             std::thread::Builder::new()
                 .name("splice-audio-feeder".into())
-                .spawn(move || feed(mixer, provider, prod, (rx, ring_ask), shared, stats, error))
+                .spawn(move || feed(mixer, provider, (prod, lane_prod), (rx, ring_ask), shared, stats, error))
                 .map_err(Error::Io)?
         };
         device.start(callback)?;
@@ -1459,18 +1487,28 @@ fn feeder_period(shared: &Shared) -> usize {
 /// ones belong to the mixes before its committed values (the next plan clears every trim), so it
 /// plays at unity there. Read whole under the lock (never in the device callback).
 fn apply_trims(shared: &Shared, (mixer, plan): (&mut Mixer, u64), seen: &mut u64) {
+    trims_to(shared, (mixer, plan), seen, false);
+}
+
+/// As [`apply_trims`] for a trim changed while playing: the next block ramps to it.
+fn ramp_trims(shared: &Shared, (mixer, plan): (&mut Mixer, u64), seen: &mut u64) {
+    trims_to(shared, (mixer, plan), seen, true);
+}
+
+fn trims_to(shared: &Shared, (mixer, plan): (&mut Mixer, u64), seen: &mut u64, ramp: bool) {
     let Ok(trims) = shared.trims.lock() else { return };
     *seen = shared.trim_gen.load(Ordering::Acquire);
-    mixer.set_trims_by(|key| match trims.get(&key) {
+    let of = |key| match trims.get(&key) {
         Some(t) if t.plan >= plan => (t.left, t.right),
         _ => (1.0, 1.0),
-    });
+    };
+    if ramp { mixer.set_trims_by(of) } else { mixer.prime_trims_by(of) }
 }
 
 fn feed(
     mut mixer: Mixer,
     provider: Arc<dyn SourceProvider>,
-    mut tx: rtrb::Producer<Block>,
+    (mut tx, mut lane): (rtrb::Producer<Block>, rtrb::Producer<Block>),
     (rx, (ring_blocks, fit_period)): (mpsc::Receiver<Command>, (usize, bool)),
     shared: Arc<Shared>,
     stats: Arc<Mutex<Stats>>,
@@ -1479,8 +1517,18 @@ fn feed(
     let ch = mixer.output_layout().channels();
     // The ring allocated, and the part of it the feeder fills (grown to the device's period).
     let physical = tx.buffer().capacity();
-    // Both from the period read for the pass (`pf`, see `feeder_period`).
-    let cap = |pf: usize| if fit_period { ring_for_period(pf).max(ring_blocks).min(physical) } else { physical };
+    // Both from the period read for the pass (`pf`, see `feeder_period`). While the device is
+    // stalled (playing, no callback for `STALL`) the whole ring is filled: a device that comes
+    // back asking for a much longer period (512 frames, then 10,240) finds that much queued in
+    // its first callback, not silence after the part sized for the old period. Played on, the
+    // queue drains back to the period's part (nothing is pushed while it is over).
+    let stalled = std::cell::Cell::new(false);
+    // A new position (seek, play) whose first blocks go to the seek lane while the ring has no
+    // room: open from the transport change until its first block goes into the ring.
+    let mut lane_open = false;
+    let cap = |pf: usize| {
+        if !fit_period || stalled.get() { physical } else { ring_for_period(pf).max(ring_blocks).min(physical) }
+    };
     // Free slots in that part.
     let free = |tx: &rtrb::Producer<Block>, pf: usize| tx.slots().saturating_sub(physical - cap(pf));
     let mut generation = 0u64;
@@ -1558,6 +1606,8 @@ fn feed(
     loop {
         // The device's period for this pass (see `feeder_period`).
         let pf = feeder_period(&shared);
+        let since = shared.now_ns() - shared.last_callback.load(Ordering::Acquire);
+        stalled.set(shared.playing.load(Ordering::Acquire) && since > STALL.as_nanos() as i64);
         // Commands first (never wait while there is room and something to play).
         let active = playing || scrub.is_some();
         let next = match deferred.take() {
@@ -1604,6 +1654,7 @@ fn feed(
                         rate = 1.0;
                         bump(&mut generation, &shared, pos, transport_gen);
                         shared.playing.store(true, Ordering::Release);
+                        lane_open = true;
                     }
                     Command::Pause => {
                         // A transport change starts a generation of its own (a mix being built
@@ -1624,6 +1675,7 @@ fn feed(
                         bump(&mut generation, &shared, pos, transport_gen);
                         shared.seek_pos.store(pos.to_bits(), Ordering::Release);
                         shared.seek_gen.store(generation, Ordering::Release);
+                        lane_open = true;
                     }
                     Command::Rate(r) => {
                         // A transport change starts a generation of its own (a mix being built
@@ -1963,13 +2015,28 @@ fn feed(
         // producer cannot take queued blocks back out).
         // (Not for a mix built for a transport that has moved: the room would starve the new
         // position, and that mix is built again for it.)
-        if free(&tx, pf) == 0 || (building && build_transport == transport_gen && free(&tx, pf) <= reserve(pf)) {
+        // A new position's first blocks, the ring full of the old one: the seek lane (at normal
+        // speed; up to a period and a block, as much as the next callback can take).
+        let to_lane = lane_open
+            && free(&tx, pf) == 0
+            && rate == 1.0
+            && scrub.is_none()
+            && join.is_none()
+            && lane.slots() > 0
+            && SEEK_LANE_BLOCKS - lane.slots() < period_blocks(pf) + 1;
+        if lane_open && free(&tx, pf) > 0 {
+            lane_open = false;
+        }
+        if !to_lane
+            && (free(&tx, pf) == 0 || (building && build_transport == transport_gen && free(&tx, pf) <= reserve(pf)))
+        {
             std::thread::sleep(Duration::from_micros(500));
             continue;
         }
-        // Realtime trims (a fader or pan being dragged), read when they change.
+        // Realtime trims (a fader or pan being dragged), read when they change: ramped across
+        // the next block, so a drag does not click.
         if shared.trim_gen.load(Ordering::Acquire) != trims_seen {
-            apply_trims(&shared, (&mut mixer, mixer_plan), &mut trims_seen);
+            ramp_trims(&shared, (&mut mixer, mixer_plan), &mut trims_seen);
         }
         let t0 = Instant::now();
         // Up to a joining mix's start (a short block at the seam).
@@ -2061,7 +2128,8 @@ fn feed(
         let us = t0.elapsed().as_micros() as u64;
         worst = worst.max(us);
         rendered += 1;
-        if tx.push(block).is_err() {
+        let pushed = if to_lane { lane.push(block) } else { tx.push(block) };
+        if pushed.is_err() {
             // The ring filled meanwhile; the block is dropped and re-rendered next time.
             pos = block.position;
         }
@@ -2231,8 +2299,10 @@ mod tests {
     fn callback(ring: usize, device_channels: usize) -> (Callback, rtrb::Producer<Block>, Arc<Shared>) {
         let shared = Arc::new(Shared::new(48000));
         let (prod, cons) = rtrb::RingBuffer::<Block>::new(ring);
+        let (_, lane) = rtrb::RingBuffer::<Block>::new(SEEK_LANE_BLOCKS);
         let cb = Callback {
             rx: cons,
+            lane,
             shared: shared.clone(),
             map: DeviceMap { program: Layout::Stereo, device_channels },
             program_channels: 2,

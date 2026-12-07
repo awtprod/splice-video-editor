@@ -251,6 +251,9 @@ struct TrackBus {
     /// A realtime trim on the track's sum (left, right), before its effects: what a fader or
     /// pan being dragged changes until the change is planned ([`Mixer::set_trims`]).
     trim: (f32, f32),
+    /// The trim the last rendered block ended at: a changed trim ramps from it across the next
+    /// block (a step would click: the zipper noise of a fader drag).
+    applied: (f32, f32),
 }
 
 /// Renders the mix of a [`Plan`].
@@ -296,6 +299,7 @@ impl Mixer {
                     buf: [vec![0.0; BLOCK], vec![0.0; BLOCK]],
                     peak: 0.0,
                     trim: (1.0, 1.0),
+                    applied: (1.0, 1.0),
                 },
             );
         }
@@ -334,10 +338,20 @@ impl Mixer {
         self.tracks.keys().copied().collect()
     }
 
-    /// Sets each track's realtime trim (left, right) by its key. Does not allocate.
+    /// Sets each track's realtime trim (left, right) by its key: the next rendered block ramps
+    /// to it from where the last one ended. Does not allocate.
     pub fn set_trims_by(&mut self, mut trim: impl FnMut(TrackKey) -> (f32, f32)) {
         for (key, bus) in self.tracks.iter_mut() {
             bus.trim = trim(*key);
+        }
+    }
+
+    /// As [`Mixer::set_trims_by`], at once (no ramp): a mixer that takes over from another plays
+    /// on at the trims already heard. Does not allocate.
+    pub fn prime_trims_by(&mut self, mut trim: impl FnMut(TrackKey) -> (f32, f32)) {
+        for (key, bus) in self.tracks.iter_mut() {
+            bus.trim = trim(*key);
+            bus.applied = bus.trim;
         }
     }
 
@@ -492,7 +506,19 @@ impl Mixer {
             c[..n].fill(0.0);
         }
         for bus in self.tracks.values_mut() {
-            if bus.trim != (1.0, 1.0) {
+            if bus.applied != bus.trim && n > 0 {
+                // Linear from the last block's end to the new trim, reached on this block's last
+                // sample.
+                let ((al, ar), (tl, tr)) = (bus.applied, bus.trim);
+                let step = 1.0 / n as f32;
+                for (i, x) in bus.buf[0][..n].iter_mut().enumerate() {
+                    *x *= al + (tl - al) * (i + 1) as f32 * step;
+                }
+                for (i, x) in bus.buf[1][..n].iter_mut().enumerate() {
+                    *x *= ar + (tr - ar) * (i + 1) as f32 * step;
+                }
+                bus.applied = bus.trim;
+            } else if bus.trim != (1.0, 1.0) {
                 let (tl, tr) = bus.trim;
                 bus.buf[0][..n].iter_mut().for_each(|x| *x *= tl);
                 bus.buf[1][..n].iter_mut().for_each(|x| *x *= tr);
