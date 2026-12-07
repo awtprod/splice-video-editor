@@ -38,6 +38,8 @@ pub struct Gpu {
     pub(crate) frame_layout: wgpu::BindGroupLayout,
     /// Nearest, clamp-to-edge: gathers and loads of integer plane textures.
     pub(crate) nearest: wgpu::Sampler,
+    /// Set by an application whose window shares this device (see [`Gpu::set_submit_gate`]).
+    submit_gate: std::sync::OnceLock<std::sync::Arc<crate::SubmitGate>>,
 }
 
 impl Gpu {
@@ -114,7 +116,7 @@ impl Gpu {
         };
         let frame_layout = crate::composite::frame_bind_layout(&device);
         let nearest = Self::nearest_sampler(&device);
-        Ok(Gpu { instance, adapter, device, queue, summary, frame_layout, nearest })
+        Ok(Gpu { instance, adapter, device, queue, summary, frame_layout, nearest, submit_gate: Default::default() })
     }
 
     /// Wraps a device someone else made (the application's window toolkit), so the engine
@@ -139,7 +141,20 @@ impl Gpu {
         };
         let frame_layout = crate::composite::frame_bind_layout(&device);
         let nearest = Self::nearest_sampler(&device);
-        Gpu { instance, adapter, device, queue, summary, frame_layout, nearest }
+        Gpu { instance, adapter, device, queue, summary, frame_layout, nearest, submit_gate: Default::default() }
+    }
+
+    /// Makes every [`Gpu::submit`] on another thread wait while `gate` is raised (the window's
+    /// surface is being reconfigured). Once per device; false if one was already set.
+    pub fn set_submit_gate(&self, gate: std::sync::Arc<crate::SubmitGate>) -> bool {
+        self.submit_gate.set(gate).is_ok()
+    }
+
+    /// Submits command buffers, after waiting while a [`crate::SubmitGate`] is raised. Every
+    /// submission Splice makes goes through here.
+    pub fn submit<I: IntoIterator<Item = wgpu::CommandBuffer>>(&self, buffers: I) -> wgpu::SubmissionIndex {
+        let _entered = self.submit_gate.get().and_then(|g| g.enter());
+        self.queue.submit(buffers)
     }
 
     fn nearest_sampler(device: &wgpu::Device) -> wgpu::Sampler {

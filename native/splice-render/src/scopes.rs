@@ -271,7 +271,7 @@ impl Scopes {
             pass.dispatch_workgroups(grid.0.div_ceil(16), grid.1.div_ceil(16), 1);
         }
         encoder.copy_buffer_to_buffer(&counts, 0, &read, 0, bytes);
-        gpu.queue.submit([encoder.finish()]);
+        gpu.submit([encoder.finish()]);
         let slice = read.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {

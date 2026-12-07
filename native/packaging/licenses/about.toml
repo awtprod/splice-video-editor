@@ -1,0 +1,31 @@
+# cargo-about: the licence texts of every Rust crate compiled into Splice's packages
+# (packaging/licenses/generate.sh writes THIRD-PARTY-RUST.txt from it).
+#
+# `accepted` must match deny.toml's `allow` list, and the per-crate table its `exceptions`;
+# packaging/licenses/check_allowlist.py fails CI when they drift apart. No GPL, LGPL, AGPL or
+# MPL crate: FFmpeg is not a crate and has its own notices (licenses/ffmpeg).
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "WTFPL",
+    "Unicode-3.0",
+]
+
+# Both shipped platforms, so the Windows-only crates (windows-sys, ...) are listed too.
+targets = ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+
+# Test-only crates are not shipped.
+ignore-dev-dependencies = true
+# Build scripts and proc macros run at build time; nothing of them is in the binaries.
+ignore-build-dependencies = true
+# Splice's own crates: their licence is the project's (licenses/SPLICE-LICENSE.txt).
+private = { ignore = true }
+
+# egui's bundled interface fonts, as in deny.toml's exceptions.
+[epaint_default_fonts]
+accepted = ["OFL-1.1", "Ubuntu-font-1.0"]

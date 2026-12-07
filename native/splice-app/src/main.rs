@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! splice-app [project.splice]      open a project (or a reference .splice.json)
+//!   --version                      print the version and build, then quit
 //!   --size WxH                     window size
 //!   --config DIR                   settings folder (default: the user's configuration folder)
 //!   --no-recovery                  do not offer to recover autosaves
@@ -9,9 +10,13 @@
 //!   --bench-timeline N             frame-time measurement: N clips, scripted zoom/scroll/drag
 //!   --bench-out FILE               write the measurement as JSON
 //!   --screenshot FILE              save a PNG of the window after --screenshot-after frames, then quit
+//!   --resize-stress N              play and resize the window N times, then quit (tests)
 //! ```
 //! `SPLICE_GPU=software` picks the software adapter (lavapipe, WARP); `SPLICE_GPU_ADAPTER=Intel`
 //! picks one by name.
+
+// No console window behind the editor on Windows (release builds; debug builds keep it).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,6 +26,7 @@ use splice_app::monitor::GpuContext;
 use splice_render::{Gpu, GpuOptions};
 
 mod bench;
+mod surface_guard;
 
 struct Args {
     project: Option<PathBuf>,
@@ -32,6 +38,65 @@ struct Args {
     screenshot: Option<PathBuf>,
     screenshot_after: u32,
     open_source: Option<String>,
+    resize_stress: Option<u32>,
+}
+
+/// `--resize-stress N`: plays the program monitor (restarting at the end) and resizes the window
+/// N times, a few frames apart, then reports and quits. Any wgpu validation error it provokes
+/// is in the log (CI fails on one).
+struct Stress {
+    left: u32,
+    done: u32,
+    next: u32,
+    size: (f32, f32),
+    presented_at_start: Option<u64>,
+}
+
+impl Stress {
+    const START: u32 = 30;
+    const EVERY: u32 = 6;
+    const SETTLE: u32 = 30;
+
+    fn new(n: u32, size: (f32, f32)) -> Stress {
+        Stress { left: n, done: 0, next: Self::START, size, presented_at_start: None }
+    }
+
+    /// Returns true when done.
+    fn step(
+        &mut self,
+        app: &mut SpliceApp,
+        ctx: &egui::Context,
+        frame_no: u32,
+        guard: &surface_guard::SurfaceGuard,
+    ) -> bool {
+        use splice_app::keymap::Action;
+        ctx.request_repaint();
+        if frame_no < self.next {
+            return false;
+        }
+        if self.presented_at_start.is_none() {
+            self.presented_at_start = Some(app.program.view.presented);
+        }
+        if self.left == 0 {
+            let presented = app.program.view.presented - self.presented_at_start.unwrap_or(0);
+            println!("resize stress: {} resizes, {presented} program frames presented", self.done);
+            eprintln!("resize stress: {} resizes, {presented} program frames presented", self.done);
+            return true;
+        }
+        // Keep the program monitor rendering: play, and start again from the top at the end.
+        if app.transport.rate == 0.0 {
+            let _ = app.action(Action::GoStart);
+            let _ = app.action(Action::PlayPause);
+        }
+        let k = if self.done.is_multiple_of(2) { 0.75 } else { 1.0 };
+        // eframe applies the size after this frame's paint and reconfigures there.
+        guard.changed();
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(self.size.0 * k, self.size.1 * k)));
+        self.done += 1;
+        self.left -= 1;
+        self.next = frame_no + if self.left == 0 { Self::SETTLE } else { Self::EVERY };
+        false
+    }
 }
 
 fn parse() -> Result<Args, String> {
@@ -45,6 +110,7 @@ fn parse() -> Result<Args, String> {
         screenshot: None,
         screenshot_after: 30,
         open_source: None,
+        resize_stress: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -58,6 +124,9 @@ fn parse() -> Result<Args, String> {
             "--config" => a.config = Some(PathBuf::from(value("--config")?)),
             "--no-recovery" => a.no_recovery = true,
             "--open-source" => a.open_source = Some(value("--open-source")?),
+            "--resize-stress" => {
+                a.resize_stress = Some(value("--resize-stress")?.parse().map_err(|_| "bad resize count")?)
+            }
             "--bench-timeline" => {
                 a.bench_clips = Some(value("--bench-timeline")?.parse().map_err(|_| "bad clip count")?)
             }
@@ -66,9 +135,13 @@ fn parse() -> Result<Args, String> {
             "--screenshot-after" => {
                 a.screenshot_after = value("--screenshot-after")?.parse().map_err(|_| "bad frame count")?
             }
+            "-V" | "--version" => {
+                println!("splice-app {}", splice_app::about::build_info().line());
+                std::process::exit(0);
+            }
             "-h" | "--help" => {
                 println!(
-                    "splice-app [project] [--size WxH] [--config DIR] [--no-recovery] [--bench-timeline N --bench-out FILE] [--screenshot FILE [--screenshot-after N]]"
+                    "splice-app [project] [--version] [--resize-stress N] [--size WxH] [--config DIR] [--no-recovery] [--bench-timeline N --bench-out FILE] [--screenshot FILE [--screenshot-after N]]"
                 );
                 std::process::exit(0);
             }
@@ -81,6 +154,10 @@ fn parse() -> Result<Args, String> {
 
 struct App {
     app: SpliceApp,
+    /// Holds background GPU submissions while the surface may be reconfigured.
+    guard: Arc<surface_guard::SurfaceGuard>,
+    /// `--resize-stress`: resizes the window while the program monitor plays.
+    stress: Option<Stress>,
     bench: Option<bench::Driver>,
     frames: u32,
     screenshot: Option<(PathBuf, u32)>,
@@ -98,7 +175,15 @@ impl eframe::App for App {
         if let (Some(b), Some(cpu)) = (self.bench.as_mut(), frame.info().cpu_usage) {
             b.record_cpu(cpu as f64 * 1000.0);
         }
+        self.guard.begin_frame(ui.ctx());
         self.app.frame(ui);
+        if let Some(st) = &mut self.stress
+            && st.step(&mut self.app, ui.ctx(), self.frames, &self.guard)
+        {
+            self.stress = None;
+            self.app.allow_close = true;
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         self.frames += 1;
         let ctx = ui.ctx().clone();
         if let Some(b) = self.bench.as_mut() {
@@ -143,7 +228,23 @@ impl eframe::App for App {
     }
 }
 
+/// A GUI-subsystem program has no console: when started from one (and its output is not already
+/// redirected), print there, so `--help`, `--version` and errors are seen.
+#[cfg(windows)]
+fn attach_console() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE};
+    // SAFETY: plain Win32 calls with constant arguments; a null handle means none was inherited.
+    unsafe {
+        if GetStdHandle(STD_ERROR_HANDLE).is_null() {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn main() {
+    splice_app::about::started();
+    #[cfg(windows)]
+    attach_console();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args = match parse() {
         Ok(a) => a,
@@ -163,14 +264,31 @@ fn main() {
     };
     eprintln!("gpu: {} ({}, {})", gpu.summary.name, gpu.summary.backend, gpu.summary.device_type);
     let mut options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("Splice").with_inner_size([args.size.0, args.size.1]),
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Splice")
+            .with_app_id(splice_app::about::APP_ID)
+            .with_icon(Arc::new(splice_app::about::window_icon()))
+            .with_inner_size([args.size.0, args.size.1]),
         ..Default::default()
     };
     options.wgpu_options.wgpu_setup = GpuContext::wgpu_setup(&gpu);
     if args.bench_clips.is_some() {
         options.wgpu_options.surface.present_mode = egui_wgpu::wgpu::PresentMode::AutoNoVsync;
     }
-    let result = eframe::run_native(
+    // Every background GPU submission waits while the window's surface may be reconfigured
+    // (src/surface_guard.rs): eframe runs on this event loop inside `Guarded`.
+    let gate = Arc::new(splice_render::SubmitGate::new());
+    gpu.set_submit_gate(gate.clone());
+    let guard = surface_guard::SurfaceGuard::new(gate);
+    let event_loop = match winit::event_loop::EventLoop::<eframe::UserEvent>::with_user_event().build() {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("splice-app: no event loop: {e}");
+            std::process::exit(1);
+        }
+    };
+    let frame_guard = guard.clone();
+    let inner = eframe::create_native(
         "Splice",
         options,
         Box::new(move |cc| {
@@ -195,9 +313,20 @@ fn main() {
             }
             let bench = args.bench_clips.map(|n| bench::Driver::new(&mut app, n, args.bench_out.clone()));
             let screenshot = args.screenshot.clone().map(|p| (p, args.screenshot_after));
-            Ok(Box::new(App { app, bench, frames: 0, screenshot, shot: Default::default() }))
+            let stress = args.resize_stress.map(|n| Stress::new(n, args.size));
+            Ok(Box::new(App {
+                app,
+                guard: frame_guard,
+                stress,
+                bench,
+                frames: 0,
+                screenshot,
+                shot: Default::default(),
+            }))
         }),
+        &event_loop,
     );
+    let result = event_loop.run_app(&mut surface_guard::Guarded { inner, guard });
     if let Err(e) = result {
         eprintln!("splice-app: {e}");
         std::process::exit(1);

@@ -36,8 +36,11 @@ can still interpose symbols. Give development test commands their own library se
 keep the system FFmpeg CLI on its normal runtime path.
 
 The Linux image digest is in action.yml. Its apt sources use the timestamp in
-debian.sources. Windows uses rolling MSYS2 packages; bump toolchain-epoch in
-sources.lock to invalidate cached SDKs after a toolchain change. BUILD-INFO
+debian.sources. Windows starts from setup-msys2's pinned MSYS2 base installer and
+installs exact package files from msys2-packages.lock, each checked by SHA-256 (no
+rolling repository); regenerate the lock with msys2-lock.py to change the toolchain.
+FFmpeg's source is unmodified except on Windows, where windows-time.patch changes
+configure to disable clock_gettime and nanosleep (dated in the patch). BUILD-INFO
 records the tool versions and Windows package versions. Each cache restore
 checks the source inputs against the checkout's lock, library licences and
 Windows DLL imports.

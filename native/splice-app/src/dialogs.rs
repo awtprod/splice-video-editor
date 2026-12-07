@@ -192,6 +192,8 @@ pub enum Dialog {
     Preferences(Box<Prefs>),
     Keymap(String, Option<String>),
     About,
+    /// Help → Licences: the licence files installed beside the program.
+    Licences(Box<crate::about::LicenceViewer>),
     File(Box<FileBrowser>),
     /// A Premiere or Resolve project inspected: choose the sequence or timeline to open.
     ForeignPick(Box<crate::interchange::Inspected>, usize),
@@ -842,23 +844,68 @@ impl SpliceApp {
                 Dialog::Recover
             }
             Dialog::About => {
+                let gpu = self.gpu.as_ref().map(|g| format!("{} ({})", g.gpu.summary.name, g.gpu.summary.backend));
+                let rows = crate::about::details(
+                    &self.config_dir,
+                    &self.doc.autosave_dir,
+                    gpu.as_deref(),
+                    self.program.renderer.name(),
+                );
+                // What the kept Resolve copies hold (the settings and autosave folders are rows).
+                let kept: Vec<String> = self.about_folders().into_iter().skip(2).collect();
+                let mut licences = false;
                 egui::Modal::new(Id::unique("about")).show(ctx, |ui| {
                     ui.heading("Splice");
                     ui.label("The native editor (preview).");
-                    if let Some(g) = &self.gpu {
-                        ui.label(format!("GPU: {} ({})", g.gpu.summary.name, g.gpu.summary.backend));
-                    }
-                    ui.label(format!("Program renderer: {}", self.program.renderer.name()));
-                    ui.separator();
-                    ui.label(RichText::new("Folders").strong());
-                    for line in self.about_folders() {
+                    ui.add_space(6.0);
+                    egui::Grid::new("about-details").num_columns(2).spacing([12.0, 2.0]).show(ui, |ui| {
+                        for (k, v) in &rows {
+                            ui.label(RichText::new(k).weak());
+                            ui.label(v);
+                            ui.end_row();
+                        }
+                    });
+                    for line in &kept {
                         ui.label(RichText::new(line).small());
                     }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Licences…").clicked() {
+                            licences = true;
+                        }
+                        if ui.button("Copy details").clicked() {
+                            let text: Vec<String> = rows.iter().map(|(k, v)| format!("{k}\t{v}")).collect();
+                            ui.ctx().copy_text(text.join("\n"));
+                        }
+                        if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                });
+                if licences {
+                    keep = false;
+                    self.dialog = Some(Dialog::Licences(Box::new(crate::about::LicenceViewer::open(
+                        crate::about::licenses_dir(),
+                    ))));
+                }
+                Dialog::About
+            }
+            Dialog::Licences(mut viewer) => {
+                egui::Modal::new(Id::unique("licences")).show(ctx, |ui| {
+                    ui.heading("Licences");
+                    if let Some(d) = &viewer.dir {
+                        ui.label(RichText::new(d.display().to_string()).weak());
+                    }
+                    let size = ui.ctx().content_rect().size();
+                    ui.set_width((size.x * 0.8).clamp(480.0, 1100.0));
+                    let height = (size.y * 0.7).clamp(240.0, 800.0);
+                    ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| viewer.ui(ui));
+                    ui.add_space(6.0);
                     if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         keep = false;
                     }
                 });
-                Dialog::About
+                Dialog::Licences(viewer)
             }
         };
         if keep && self.dialog.is_none() {

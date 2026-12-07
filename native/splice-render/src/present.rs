@@ -368,6 +368,6 @@ impl Presenter {
             pass.set_bind_group(0, &bind, &[]);
             pass.draw(0..3, 0..1);
         }
-        Ok(gpu.queue.submit([encoder.finish()]))
+        Ok(gpu.submit([encoder.finish()]))
     }
 }

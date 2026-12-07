@@ -313,7 +313,7 @@ impl Canvas {
             }
             pass.draw(0..3, 0..1);
         }
-        gpu.queue.submit([encoder.finish()])
+        gpu.submit([encoder.finish()])
     }
 
     /// `dst = src · weight + dst · (1 − weight)`: a dissolve between two composites of the same
@@ -339,7 +339,7 @@ impl Canvas {
         let scopes = crate::convert::Scopes::push(gpu);
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         encoder.copy_texture_to_texture(src.as_image_copy(), dst.as_image_copy(), src.size());
-        let s = gpu.queue.submit([encoder.finish()]);
+        let s = gpu.submit([encoder.finish()]);
         scopes.pop()?;
         Ok(s)
     }
@@ -448,7 +448,7 @@ impl Canvas {
             pass.set_bind_group(0, bind, &[]);
             pass.draw(0..3, 0..1);
         }
-        gpu.queue.submit([encoder.finish()])
+        gpu.submit([encoder.finish()])
     }
 
     fn encode_pipeline(&mut self, gpu: &Gpu, alpha: bool, lw: u8, lh: u8, chroma: bool) -> &wgpu::RenderPipeline {
@@ -755,7 +755,7 @@ fn submit_rg16_pair(gpu: &Gpu, a: &wgpu::Texture, b: &wgpu::Texture) -> PendingP
             wgpu::Extent3d { width: tex.width(), height: tex.height(), depth_or_array_layers: 1 },
         );
     }
-    let submission = gpu.queue.submit([encoder.finish()]);
+    let submission = gpu.submit([encoder.finish()]);
     let (tx, rx) = std::sync::mpsc::channel();
     buffer.slice(..).map_async(wgpu::MapMode::Read, move |r| {
         let _ = tx.send(r);

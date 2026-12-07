@@ -642,7 +642,7 @@ impl Uploader {
                 wgpu::Extent3d { width: pp.width, height: pp.height, depth_or_array_layers: 1 },
             );
         }
-        let submission = gpu.queue.submit([encoder.finish()]);
+        let submission = gpu.submit([encoder.finish()]);
         staging.submission = Some(submission.clone());
         staging.state.store(PENDING, Ordering::Release);
         let state = staging.state.clone();

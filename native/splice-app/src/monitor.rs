@@ -159,7 +159,7 @@ fn encode_pass(ctx: &GpuContext, display: &wgpu::Texture, bind: &wgpu::BindGroup
         pass.set_bind_group(0, bind, &[]);
         pass.draw(0..3, 0..1);
     }
-    ctx.gpu.queue.submit([enc.finish()]);
+    ctx.gpu.submit([enc.finish()]);
 }
 
 /// A monitor's textures.
@@ -292,7 +292,7 @@ impl MonitorView {
                 multiview_mask: None,
             });
         }
-        ctx.gpu.queue.submit([enc.finish()]);
+        ctx.gpu.submit([enc.finish()]);
         self.encode(ctx);
     }
 
@@ -321,7 +321,7 @@ impl MonitorView {
             },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
-        ctx.gpu.queue.submit([enc.finish()]);
+        ctx.gpu.submit([enc.finish()]);
         let slice = buf.slice(..);
         slice.map_async(wgpu::MapMode::Read, |_| {});
         ctx.gpu.wait();

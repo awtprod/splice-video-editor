@@ -454,7 +454,7 @@ impl Debayer {
             draw(&mut encoder, &out_view, &self.mhc, &bind(&lin_view));
             linear_plane = Some(plane_tex);
         }
-        let submission = gpu.queue.submit([encoder.finish()]);
+        let submission = gpu.submit([encoder.finish()]);
         scopes.pop()?;
         self.last = DebayerTimings { upload_ms, submit_ms: t1.elapsed().as_secs_f64() * 1e3 };
         // The input goes back to the pool when dropped here; the queue orders a later reuse
@@ -515,7 +515,7 @@ pub fn read_developed(gpu: &Gpu, frame: &GpuFrame) -> Result<Vec<u16>> {
         },
         wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
     );
-    gpu.queue.submit([encoder.finish()]);
+    gpu.submit([encoder.finish()]);
     let slice = buffer.slice(..);
     let (tx, rx) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |r| {
