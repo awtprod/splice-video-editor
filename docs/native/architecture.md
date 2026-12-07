@@ -296,7 +296,7 @@ Items 1–4 and 6 are built, and the Linux half of 5; numbers, tests and what is
 - **Frames.** `VideoFrame::pixels` is `Pixels::Cpu` (the decoder's reference-counted `AVFrame` planes, read in place) or `Pixels::Hardware` (VAAPI surface, D3D11 texture). Conversions and downloads use buffer pools. No `Vec` copy of a picture anywhere.
 - **Upload.** One CPU copy, `AVFrame` rows → a ring of four mapped staging buffers (several threads for large frames) → plane textures in the source format, packed two or four samples per 4-byte texel because 2-byte texels copy four times slower on the UHD 630. Uploads are submitted ahead of the composite.
 - **Compositor.** Per layer, a fragment shader generated for the pixel layout converts at output resolution into a premultiplied linear `Rgba16Float` target; chroma via `textureGather`, exact weights in f32. No full-size intermediate. UHD ProRes into a 1080p monitor: 2.6 ms GPU (was 20 ms), upload + composite pipelined 6.5 ms per frame (was 26.5 ms).
-- **Pool and index.** `DecoderPool` (LRU, one thread budget, shared indexes), `IndexCache` keyed by file identity (size, mtime, ctime/creation time, inode, head/tail hashes), MXF index tables for intra-only essence. Seeks go by the keyframe's PTS (from the DTS they decoded an extra GOP on B-frame MP4s). Slice threads for intra codecs up to about 1080p.
+- **Pool and index.** `DecoderPool` (LRU, one thread budget, shared indexes), `IndexCache` keyed by file identity (size, mtime, change time, the file's number on its volume, head/tail hashes; Unix ctime and inode, Windows `ChangeTime` and volume serial with file index, so a same-size overwrite with its time put back is a new file on both), MXF index tables for intra-only essence. Seeks go by the keyframe's PTS (from the DTS they decoded an extra GOP on B-frame MP4s). Slice threads for intra codecs up to about 1080p.
 - **Decode-ahead.** `ReadAhead` + `FrameCache`: forward, reverse by GOP/chunk through the cache with prefetch, shuttle steps, generations so no stale or out-of-order frame is handed out.
 - **Audio.** `AudioReader`: exact pass-through at the source rate, `rubato` at the exact ratio otherwise, each stream placed by its own start time.
 - **Zero-copy.** Linux: DMA-BUF import into `GpuFrame` with acquire/release ownership transfers through `VK_QUEUE_FAMILY_EXTERNAL` (wgpu-hal 30 does not enable `VK_EXT_queue_family_foreign`); identical to the copy path on ANV; still off by default. Windows D3D11 → DX12: not built.
@@ -564,8 +564,9 @@ before; this phase draws the rest (details in `native/splice-engine/README.md`, 
 | Chroma key | the same | Similarity, smoothness, spill suppression, choke, matte feather, invert; on the sampled Cb/Cr in the reference's units, the key colour through the source's matrix; despilled chroma before the grade |
 | Matte view | `Engine::set_matte_view` | The layer's alpha as opaque grey over the whole picture (what a crop removes is black, not the track below), monitor only (`effects-ui.js`); the nest cache keys monitor-only drawing apart from the export's, and the export never reuses a cached stabilised nest |
 | Adjustment-clip windows | `Compositor::adjust_in` | Crop and masks in frame coordinates scale the grade's mix (`adjustment_alpha`) |
-| Stabilisation | `splice-engine` `stabilize.rs`, `splice stabilize` | Splice's own analysis (below), kept per analysis id under the media root's `.effects/stabilize` with the identity of the file it was made from (real path, size, modification and change times) and its range; drawn only for a clip whose file is that file (the disk record and the engine's cache both check the file the clip resolves to: a relinked clip is refused on export and shown as shot on the monitor, a file replaced at its path is analysed again or refused); a damaged record (no frames, mismatched lengths) counts as missing; a per-frame transform drawn in the layer's pass; background jobs with progress and cancel for the app, every waiter seeing the same outcome |
-| Nests, multicam | unchanged paths | Effects inside a nest draw as flat; the nest cache key holds every effect value at the frame and whether each analysis was ready; a multicam clip's effects reach its angle clips |
+| Stabilisation | `splice-engine` `stabilize.rs`, `splice stabilize` | Splice's own analysis (below), kept per analysis id under the media root's `.effects/stabilize` with the identity of the file it was made from (real path, size, modification time, and the file system's identity of the file with its change time: device, inode and ctime on Unix; volume serial number, 64-bit file index and `ChangeTime` on Windows, camera RAW's `splice_raw::sequence::stamp`; a stamp that cannot be read counts as a changed file) and its range; drawn only for a clip whose file is that file (the disk record and the engine's cache both check the file the clip resolves to: a relinked clip is refused on export and shown as shot on the monitor, a file replaced at its path is analysed again or refused); a damaged record (no frames, mismatched lengths) counts as missing; a per-frame transform drawn in the layer's pass; background jobs with progress and cancel for the app, every waiter seeing the same outcome |
+| Nests, multicam | unchanged paths | Effects inside a nest draw as flat; the nest cache key holds every effect value at the frame, whether each analysis was ready and each source file's stamp; a multicam clip's effects reach its angle clips |
+| Files changed on disk | `splice-engine` `render.rs`, `playback.rs` | An open source is re-stamped once per engine frame (one stamp per file however many layers, nests or playback workers read it): a file overwritten in place (even with its size and time put back), or whose stamp cannot be read, is opened again, its playback worker restarted, its decoder closed rather than pooled, its index forgotten, and its decoded, prefetched and uploaded frames dropped, so a long-lived engine draws the new pictures in a still frame and during playback; a nest reading a file whose stamp cannot be read is not cached |
 
 **Stabilisation is not libvidstab.** The reference analyses with libvidstab (`vidstabdetect`, then
 `vidstabtransform` into an intermediate file). libvidstab is GPL and Splice's FFmpeg build is
@@ -608,6 +609,21 @@ LGPL, so the engine has its own analysis with the reference's settings and contr
   crop of it the steps follow the band in y for about 16 frames, and tripod mode then follows it
   too (shake 21.4 plain, 2.9 smoothed, 18.5 tripod); from 1.0 s, the reference test's range,
   every step is right. At 160 × 96 the band dominates more often.
+- A transform that leaves less than half of a frame showing the source (its exact area: the
+  source rectangle taken through the transform and clipped to the picture) is reported on that
+  frame ("moves this clip's picture mostly out of the frame"), on the monitor and in the export
+  (`a_frame_moved_mostly_out_of_the_picture_is_reported`: 159 of 320 columns is reported).
+- **Known limits of the estimation** (the estimation is the code of phase 3c; stricter rules for
+  still pictures, a step limit and a whole-picture fit robust to changes of light were tried in
+  PR #55 and removed, because on ordinary shots some came out worse: a person walking past a
+  locked-off camera moved the picture by hundreds of pixels in tripod mode, and slow pans over
+  grainy walls were stored as no motion). A still picture with little texture (a lone stripe, a
+  ramp, a sky) or whose light changes can read as motion, and an object crossing a plain wall is
+  followed; vidstab does better on those (its tripod pass holds a box on a plain wall for a while
+  and then lets go, and its picture stays on screen). Tested against regressions:
+  `a_person_walking_past_a_locked_off_camera_is_not_motion` (the review's plaster wall and
+  person; tripod within 1 px) and `a_slow_pan_over_grainy_plaster_is_measured` (a quarter pixel
+  a frame, every tripod position within 1 px).
 - Reference projects: an analysis made by the reference (its `analysis.json`, the file and range)
   is analysed again natively from that range the first time it is drawn (the export waits; the
   monitor shows the clip as shot with a notice meanwhile) and kept beside it. Its `.trf` files are
