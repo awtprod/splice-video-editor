@@ -44,14 +44,40 @@ def mask(value):
     return value
 
 
+def canonical(raw):
+    """Every table's rows with the random ids numbered in first-seen order (``<id1>``, ``<id2>``,
+    ...; the same id in text, bytes and UTF-16 blobs gets the same number): rows are put in a
+    stable order with the ids masked, then numbered table by table, row by row. Equal ids stay
+    equal and different ids stay different, so a row pointing at the wrong id differs (a single
+    ``<id>`` for every id hid that)."""
+    numbers = {}
+
+    def number(text):
+        return numbers.setdefault(text, f'<id{len(numbers) + 1}>')
+
+    def renumber(value):
+        if isinstance(value, str):
+            return UUID.sub(lambda m: number(m.group(0)), value)
+        if isinstance(value, bytes):
+            value = UUID_16.sub(lambda m: number(m.group(0).decode('utf-16-be', 'replace'))
+                                .encode('utf-16-be'), value)
+            return UUID_B.sub(lambda m: number(m.group(0).decode()).encode(), value)
+        return value
+
+    out = {}
+    for name in sorted(raw):
+        rows = sorted(raw[name], key=lambda r: repr(tuple(mask(v) for v in r)))
+        out[name] = [tuple(renumber(v) for v in r) for r in rows]
+    return out
+
+
 def tables(db):
     conn = sqlite3.connect(f'file:{db}?mode=ro&immutable=1', uri=True)
     try:
-        out = {}
+        raw = {}
         for (name,) in conn.execute("SELECT name FROM sqlite_master WHERE type='table'"):
-            rows = conn.execute(f'SELECT * FROM "{name}"').fetchall()
-            out[name] = sorted((tuple(mask(v) for v in r) for r in rows), key=repr)
-        return out
+            raw[name] = conn.execute(f'SELECT * FROM "{name}"').fetchall()
+        return canonical(raw)
     finally:
         conn.close()
 
