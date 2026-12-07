@@ -29,10 +29,10 @@ export DEBIAN_FRONTEND=noninteractive SPLICE_GPU=software SPLICE_AUDIO_DEVICE=nu
 step() { echo; echo "== $*"; }
 fail() { echo "smoke: FAILED: $*" >&2; exit 1; }
 
-step "test tools (not Splice's dependencies): Xvfb, lavapipe, MIME and desktop databases, python"
+step "test tools (not Splice's dependencies): Xvfb, lavapipe, MIME and desktop databases, python, xz"
 apt-get update -q
 apt-get install -y -q --no-install-recommends xvfb xauth mesa-vulkan-drivers shared-mime-info \
-    desktop-file-utils xdg-utils libfile-mimeinfo-perl python3 > /dev/null
+    desktop-file-utils xdg-utils libfile-mimeinfo-perl python3 xz-utils > /dev/null
 
 step "install $(basename "$deb")"
 apt-get install -y -q --no-install-recommends "$deb" | tail -3
