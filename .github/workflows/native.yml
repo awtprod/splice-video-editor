@@ -184,10 +184,11 @@ jobs:
 
   linux:
     runs-on: ubuntu-latest
-    # 40: the run that added the engine took 17m40s with the FFmpeg SDK cached (tests 8.6 min,
-    # leak check 2.7, release build 2.4, engine and reference picture tests 1.2); a cold SDK
-    # build adds about 4 minutes.
-    timeout-minutes: 40
+    # Build, lint, tests, leak check, smoke tests and the package; the reference conformance
+    # suites run in linux-conformance from this job's binaries. 55: about 1.5 x the slowest
+    # measured run of these steps (36 min on a loaded runner, 2026-12-07: clippy 3.5, tests 22,
+    # leak check 3.1, release build 6.3); a cold SDK build adds about 4 minutes.
+    timeout-minutes: 55
     env:
       GPL_SHA256: 41e9c565594c390622cf968d82fa4135d9e9a11d06c1515644288cbc844e3380
     steps:
@@ -288,7 +289,9 @@ jobs:
         env:
           # The shipped binary finds the FFmpeg libraries in lib/ beside it.
           RUSTFLAGS: -C link-arg=-Wl,-rpath,$ORIGIN/lib
-        run: cargo build --locked --release -p splice-player -p splice-cli -p splice-app -p splice-audio
+        run: |
+          cargo build --locked --release -p splice-player -p splice-cli -p splice-app -p splice-audio \
+            -p splice-interchange -p splice-aaf
       - name: Editor smoke test (window under Xvfb on lavapipe; 10,000-clip timeline frame times)
         working-directory: native
         env:
@@ -330,68 +333,20 @@ jobs:
             --stats-json "$media/window.json" "$media/clip.mov"
           cat "$media/window.json"
           python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['presented'] >= 24, d" "$media/window.json"
-      - name: Engine smoke test and the reference picture tests against splice and splice-audio (lavapipe; H.264/HEVC requests encoded as ProRes)
-        working-directory: native
+      - name: Conformance kit (the release binaries and the FFmpeg libraries they load)
         run: |
           set -euo pipefail
-          splice="$PWD/target/release/splice"
-          ci/engine_smoke.sh "$splice" "$SPLICE_TEST_FFMPEG" "$RUNNER_TEMP/engine"
-          # The reference's tests make media with `ffmpeg` and read it with `ffprobe`; H.264 is
-          # stood in for by ProRes (no hardware encoder on the runner).
-          # "sound:" entries mix their sound with splice-audio (nested sequences, multicam, subclips).
-          PATH="$(dirname "$SPLICE_TEST_FFMPEG"):$PATH" SPLICE_NATIVE_CLI="$splice" SPLICE_NATIVE_H264=prores_hq \
-            SPLICE_AUDIO_RENDERER="$PWD/target/release/splice-audio" \
-            SPLICE_DATA_DIR="$RUNNER_TEMP/splice-data" python3 ci/conformance.py
-          # The reference's camera RAW tests against `splice raw` and `splice export`
-          # (ci/conformance-raw.txt; each must call the native command).
-          PATH="$(dirname "$SPLICE_TEST_FFMPEG"):$PATH" SPLICE_NATIVE_CLI="$splice" SPLICE_NATIVE_H264=prores_hq \
-            SPLICE_DATA_DIR="$RUNNER_TEMP/splice-raw-data" python3 ci/conformance_raw.py
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+          kit="$RUNNER_TEMP/conformance-kit"; mkdir -p "$kit/release" "$kit/lib"
+          for b in splice splice-audio splice-interchange splice-aaf; do cp "native/target/release/$b" "$kit/release/"; done
+          find "$RUNNER_TEMP/lgpl/lib" -regextype posix-extended \
+            -regex '.*/lib(avcodec|avformat|avutil|swresample|swscale)-splice\.so\.[0-9]+' -exec cp -L {} "$kit/lib/" \;
+          ls -l "$kit/release" "$kit/lib"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          python-version: '3.14'
-      - name: Sound conformance (the reference's sound tests against splice-audio)
-        env:
-          LD_LIBRARY_PATH: ${{ runner.temp }}/lgpl/lib
-        run: |
-          set -euo pipefail
-          (cd native && cargo build --locked --release -p splice-audio)
-          # The tests make their media and read results with the GPL ffmpeg (x264, soxr).
-          export PATH="$RUNNER_TEMP/gpl/bin:$PATH" SPLICE_DATA_DIR="$RUNNER_TEMP/splice-audio-data"
-          export SPLICE_AUDIO_RENDERER="$PWD/native/target/release/splice-audio"
-          python -m unittest -v tests.test_audio_mixing tests.test_audio_effects tests.test_audio_loudness \
-            tests.test_audio_defects tests.test_render_audio_mix tests.test_effects_ramp_sound 2>&1 \
-            | tee "$RUNNER_TEMP/sound-conformance.log"
-      - name: Interchange conformance (the reference's interchange tests and a differential fuzz against splice-interchange)
-        run: |
-          set -euo pipefail
-          (cd native && cargo build --locked --release -p splice-interchange)
-          # The tests make their media with the GPL ffmpeg; both implementations probe it with ffprobe.
-          export PATH="$RUNNER_TEMP/gpl/bin:$PATH" SPLICE_DATA_DIR="$RUNNER_TEMP/splice-interchange-data"
-          exe="$PWD/native/target/release/splice-interchange"
-          # the runner must catch a deliberately wrong native answer in a subtest
-          python tests/interchange_conformance.py "$exe" --self-test
-          python tests/interchange_conformance.py "$exe" --json "$RUNNER_TEMP/interchange-conformance.json" 2>&1 \
-            | tee "$RUNNER_TEMP/interchange-conformance.log"
-          python tests/interchange_native_diff.py "$exe" 200 1 | tail -40
-      - name: AAF conformance (the reference's AAF tests against splice-aaf)
-        env:
-          LD_LIBRARY_PATH: ${{ runner.temp }}/lgpl/lib
-        run: |
-          set -euo pipefail
-          (cd native && cargo build --locked --release -p splice-aaf)
-          # pyaaf2 and olefile (test-only, pinned by hash) read back every AAF the binary writes.
-          python -m venv "$RUNNER_TEMP/aaf-venv"
-          "$RUNNER_TEMP/aaf-venv/bin/pip" install --require-hashes -r tests/aaf-test-requirements.txt
-          # The tests make their media with the GPL ffmpeg; the fade test's mix is splice-audio's.
-          export PATH="$RUNNER_TEMP/gpl/bin:$PATH" SPLICE_DATA_DIR="$RUNNER_TEMP/splice-aaf-data"
-          export SPLICE_AUDIO_RENDERER="$PWD/native/target/release/splice-audio"
-          export SPLICE_AAF_WRITER="$PWD/native/target/release/splice-aaf"
-          # One test at a time, counting the binary's runs per test. The gate fails on a missing
-          # reader, a missing or unexpected test, any failure, any skip but the opt-in 470 MB test,
-          # and a pass that did not start the binary.
-          python native/splice-aaf/tools/conformance.py --self-test
-          "$RUNNER_TEMP/aaf-venv/bin/python" native/splice-aaf/tools/conformance.py "$RUNNER_TEMP/aaf-conformance.jsonl" \
-            2>&1 | tee "$RUNNER_TEMP/aaf-conformance.log"
+          name: conformance-kit-linux
+          path: ${{ runner.temp }}/conformance-kit
+          if-no-files-found: error
+          retention-days: 1
       - name: Package
         if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
         run: |
@@ -415,9 +370,157 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # The reference conformance suites against the linux job's release binaries, in shards that run
+  # side by side, each with its own time limit; every shard must pass. The shards together run
+  # exactly what the linux job ran before (ci/conformance-picture.txt split by its plain, parity
+  # and sound groups; the RAW, sound, interchange and AAF suites).
+  linux-conformance:
+    needs: linux
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: picture-plain
+            timeout: 20
+          - shard: picture-parity-sound
+            timeout: 20
+          - shard: raw-sound-interchange-aaf
+            timeout: 20
+    name: linux-conformance (${{ matrix.shard }})
+    env:
+      GPL_SHA256: 41e9c565594c390622cf968d82fa4135d9e9a11d06c1515644288cbc844e3380
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: System packages (run time only)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          # lavapipe (software Vulkan), the Vulkan loader and ALSA for the release binaries.
+          sudo apt-get install -y -q --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools libva-drm2 \
+            libasound2-dev
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/downloads
+          key: ffmpeg-linux-${{ env.GPL_SHA256 }}
+      - name: GPL test commands, checksums verified
+        run: |
+          set -euo pipefail
+          dl="$RUNNER_TEMP/downloads"; mkdir -p "$dl"
+          fetch() { [ -f "$dl/$1" ] || curl -sSfL --retry 3 -o "$dl/$1" "$FFMPEG_RELEASE/$1"; echo "$2  $dl/$1" | sha256sum -c -; }
+          fetch "$FFMPEG_BUILD-linux64-gpl-8.1.tar.xz" "$GPL_SHA256"
+          mkdir -p "$RUNNER_TEMP/lgpl" "$RUNNER_TEMP/gpl"
+          tar xJf "$dl/$FFMPEG_BUILD-linux64-gpl-8.1.tar.xz" -C "$RUNNER_TEMP/gpl" --strip-components=1
+          {
+            echo "FFMPEG_DIR=$RUNNER_TEMP/lgpl"
+            echo "SPLICE_TEST_FFMPEG=$RUNNER_TEMP/gpl/bin/ffmpeg"
+            echo "SPLICE_TEST_FFPROBE=$RUNNER_TEMP/gpl/bin/ffprobe"
+            echo "SPLICE_TEST_TMP=$RUNNER_TEMP/splice-tests"
+          } >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/splice-tests"
+      - name: Software GPU
+        run: |
+          set -euo pipefail
+          vulkaninfo --summary 2>&1 | grep -E 'deviceName|driverName|apiVersion' | head -6
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: conformance-kit-linux
+          path: ${{ runner.temp }}/conformance-kit
+      - name: The build job's binaries and FFmpeg libraries in place
+        run: |
+          set -euo pipefail
+          kit="$RUNNER_TEMP/conformance-kit"
+          mkdir -p native/target/release "$RUNNER_TEMP/lgpl/lib"
+          cp "$kit"/release/* native/target/release/
+          chmod +x native/target/release/*
+          cp "$kit"/lib/* "$RUNNER_TEMP/lgpl/lib/"
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/lgpl/lib" >> "$GITHUB_ENV"
+          native/target/release/splice codecs > /dev/null
+      - name: Engine smoke test and the reference picture tests, plain (lavapipe; H.264/HEVC requests encoded as ProRes)
+        if: matrix.shard == 'picture-plain'
+        working-directory: native
+        run: |
+          set -euo pipefail
+          splice="$PWD/target/release/splice"
+          ci/engine_smoke.sh "$splice" "$SPLICE_TEST_FFMPEG" "$RUNNER_TEMP/engine"
+          # The reference's tests make media with `ffmpeg` and read it with `ffprobe`; H.264 is
+          # stood in for by ProRes (no hardware encoder on the runner).
+          PATH="$(dirname "$SPLICE_TEST_FFMPEG"):$PATH" SPLICE_NATIVE_CLI="$splice" SPLICE_NATIVE_H264=prores_hq \
+            SPLICE_DATA_DIR="$RUNNER_TEMP/splice-data" python3 ci/conformance.py --only plain
+      - name: The reference picture tests in parity with the reference export, and with the sound mixed by splice-audio
+        if: matrix.shard == 'picture-parity-sound'
+        working-directory: native
+        run: |
+          set -euo pipefail
+          # "sound:" entries mix their sound with splice-audio (nested sequences, multicam, subclips).
+          PATH="$(dirname "$SPLICE_TEST_FFMPEG"):$PATH" SPLICE_NATIVE_CLI="$PWD/target/release/splice" SPLICE_NATIVE_H264=prores_hq \
+            SPLICE_AUDIO_RENDERER="$PWD/target/release/splice-audio" \
+            SPLICE_DATA_DIR="$RUNNER_TEMP/splice-data" python3 ci/conformance.py --only parity,sound
+      - name: The reference camera RAW tests against splice raw and splice export
+        if: matrix.shard == 'raw-sound-interchange-aaf'
+        working-directory: native
+        run: |
+          set -euo pipefail
+          # ci/conformance-raw.txt; each must call the native command.
+          PATH="$(dirname "$SPLICE_TEST_FFMPEG"):$PATH" SPLICE_NATIVE_CLI="$PWD/target/release/splice" SPLICE_NATIVE_H264=prores_hq \
+            SPLICE_DATA_DIR="$RUNNER_TEMP/splice-raw-data" python3 ci/conformance_raw.py
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        if: matrix.shard == 'raw-sound-interchange-aaf'
+        with:
+          python-version: '3.14'
+      - name: Sound conformance (the reference's sound tests against splice-audio)
+        if: matrix.shard == 'raw-sound-interchange-aaf'
+        env:
+          LD_LIBRARY_PATH: ${{ runner.temp }}/lgpl/lib
+        run: |
+          set -euo pipefail
+          # The tests make their media and read results with the GPL ffmpeg (x264, soxr).
+          export PATH="$RUNNER_TEMP/gpl/bin:$PATH" SPLICE_DATA_DIR="$RUNNER_TEMP/splice-audio-data"
+          export SPLICE_AUDIO_RENDERER="$PWD/native/target/release/splice-audio"
+          python -m unittest -v tests.test_audio_mixing tests.test_audio_effects tests.test_audio_loudness \
+            tests.test_audio_defects tests.test_render_audio_mix tests.test_effects_ramp_sound 2>&1 \
+            | tee "$RUNNER_TEMP/sound-conformance.log"
+      - name: Interchange conformance (the reference's interchange tests and a differential fuzz against splice-interchange)
+        if: matrix.shard == 'raw-sound-interchange-aaf'
+        run: |
+          set -euo pipefail
+          # The tests make their media with the GPL ffmpeg; both implementations probe it with ffprobe.
+          export PATH="$RUNNER_TEMP/gpl/bin:$PATH" SPLICE_DATA_DIR="$RUNNER_TEMP/splice-interchange-data"
+          exe="$PWD/native/target/release/splice-interchange"
+          # the runner must catch a deliberately wrong native answer in a subtest
+          python tests/interchange_conformance.py "$exe" --self-test
+          python tests/interchange_conformance.py "$exe" --json "$RUNNER_TEMP/interchange-conformance.json" 2>&1 \
+            | tee "$RUNNER_TEMP/interchange-conformance.log"
+          python tests/interchange_native_diff.py "$exe" 200 1 | tail -40
+      - name: AAF conformance (the reference's AAF tests against splice-aaf)
+        if: matrix.shard == 'raw-sound-interchange-aaf'
+        env:
+          LD_LIBRARY_PATH: ${{ runner.temp }}/lgpl/lib
+        run: |
+          set -euo pipefail
+          # pyaaf2 and olefile (test-only, pinned by hash) read back every AAF the binary writes.
+          python -m venv "$RUNNER_TEMP/aaf-venv"
+          "$RUNNER_TEMP/aaf-venv/bin/pip" install --require-hashes -r tests/aaf-test-requirements.txt
+          # The tests make their media with the GPL ffmpeg; the fade test's mix is splice-audio's.
+          export PATH="$RUNNER_TEMP/gpl/bin:$PATH" SPLICE_DATA_DIR="$RUNNER_TEMP/splice-aaf-data"
+          export SPLICE_AUDIO_RENDERER="$PWD/native/target/release/splice-audio"
+          export SPLICE_AAF_WRITER="$PWD/native/target/release/splice-aaf"
+          # One test at a time, counting the binary's runs per test. The gate fails on a missing
+          # reader, a missing or unexpected test, any failure, any skip but the opt-in 470 MB test,
+          # and a pass that did not start the binary.
+          python native/splice-aaf/tools/conformance.py --self-test
+          "$RUNNER_TEMP/aaf-venv/bin/python" native/splice-aaf/tools/conformance.py "$RUNNER_TEMP/aaf-conformance.jsonl" \
+            2>&1 | tee "$RUNNER_TEMP/aaf-conformance.log"
+
   windows:
     runs-on: windows-latest
-    timeout-minutes: 75
+    # Build, lint, tests, smoke test and the package; the reference conformance suites run in
+    # windows-conformance from this job's binaries. 65: about 1.5 x the slowest measured run of
+    # these steps (43 min, 2026-12-06/07: clippy 5.2, tests 26.8, release build 9.6).
+    timeout-minutes: 65
     env:
       GPL_SHA256: 401dffcf14c301082e1fc03b0bc876b92ea676bfc521fc56e80a1537d137034f
       # bindgen's libclang (LLVM is on the runner image).
@@ -492,7 +595,7 @@ jobs:
         run: cargo test --locked -- --nocapture 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: Release build
         working-directory: native
-        run: cargo build --locked --release -p splice-player -p splice-cli -p splice-app -p splice-audio
+        run: cargo build --locked --release -p splice-player -p splice-cli -p splice-app -p splice-audio -p splice-interchange
       - name: Upload editor screenshots
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -512,34 +615,19 @@ jobs:
           "$player" --info "$(cygpath -w "$media/clip.mov")"
           "$player" --headless --frames 0,23,47 --out "$(cygpath -w "$media/headless")" "$(cygpath -w "$media/clip.mov")"
           ls -l "$media/headless"
-      - name: Engine smoke test and the reference picture tests against splice and splice-audio (WARP; H.264/HEVC requests encoded as ProRes)
-        working-directory: native
+      - name: Conformance kit (the release binaries and the FFmpeg DLLs they load)
         run: |
           set -euo pipefail
-          ci/engine_smoke.sh target/release/splice.exe "$SPLICE_TEST_FFMPEG" "$RUNNER_TEMP/engine"
-          gpl=$(dirname "$(cygpath -u "$SPLICE_TEST_FFMPEG")")
-          PATH="$gpl:$PATH" SPLICE_NATIVE_CLI="$(cygpath -w "$PWD/target/release/splice.exe")" SPLICE_NATIVE_H264=prores_hq \
-            SPLICE_AUDIO_RENDERER="$(cygpath -w "$PWD/target/release/splice-audio.exe")" \
-            SPLICE_DATA_DIR="$(cygpath -w "$RUNNER_TEMP/splice-data")" python ci/conformance.py
-          PATH="$gpl:$PATH" SPLICE_NATIVE_CLI="$(cygpath -w "$PWD/target/release/splice.exe")" SPLICE_NATIVE_H264=prores_hq \
-            SPLICE_DATA_DIR="$(cygpath -w "$RUNNER_TEMP/splice-raw-data")" python ci/conformance_raw.py
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+          kit="$RUNNER_TEMP/conformance-kit"; mkdir -p "$kit/release" "$kit/bin"
+          for b in splice splice-audio splice-interchange; do cp "native/target/release/$b.exe" "$kit/release/"; done
+          cp "$RUNNER_TEMP"/lgpl/bin/*.dll "$kit/bin/"
+          ls -l "$kit/release" "$kit/bin"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          python-version: '3.14'
-      - name: Interchange conformance (the reference's interchange tests and a differential fuzz against splice-interchange)
-        run: |
-          set -euo pipefail
-          (cd native && cargo build --locked --release -p splice-interchange)
-          export PATH="$RUNNER_TEMP/gpl-zip/$FFMPEG_BUILD-win64-gpl-8.1/bin:$PATH"
-          export SPLICE_DATA_DIR="$(cygpath -w "$RUNNER_TEMP/splice-interchange-data")"
-          # The reference's interchange suites never ran on Windows before: --baseline fails only for
-          # tests the reference passes here and the port does not.
-          exe="$(cygpath -w "$PWD/native/target/release/splice-interchange.exe")"
-          # the runner must catch a deliberately wrong native answer in a subtest
-          python tests/interchange_conformance.py "$exe" --self-test
-          python tests/interchange_conformance.py "$exe" --baseline --json "$RUNNER_TEMP/interchange-conformance.json" 2>&1 \
-            | tee "$RUNNER_TEMP/interchange-conformance.log"
-          python tests/interchange_native_diff.py "$exe" 200 1 | tail -40
+          name: conformance-kit-windows
+          path: ${{ runner.temp }}/conformance-kit
+          if-no-files-found: error
+          retention-days: 1
       - name: Package
         if: github.event_name == 'push' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)
         run: |
@@ -559,3 +647,99 @@ jobs:
           path: ${{ runner.temp }}/splice-player-windows-x64
           if-no-files-found: error
           retention-days: 14
+
+  # The reference conformance suites against the windows job's release binaries, in two shards
+  # side by side; every shard must pass. Together they run what the windows job ran before.
+  windows-conformance:
+    needs: windows
+    runs-on: windows-latest
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: picture-plain
+            timeout: 25
+          - shard: picture-parity-sound-raw-interchange
+            timeout: 25
+    name: windows-conformance (${{ matrix.shard }})
+    env:
+      GPL_SHA256: 401dffcf14c301082e1fc03b0bc876b92ea676bfc521fc56e80a1537d137034f
+      # The software adapter is WARP through Direct3D 12.
+      WGPU_BACKEND: dx12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/downloads
+          key: ffmpeg-windows-${{ env.GPL_SHA256 }}
+      - name: GPL test commands, checksums verified
+        run: |
+          set -euo pipefail
+          dl="$RUNNER_TEMP/downloads"; mkdir -p "$dl"
+          fetch() { [ -f "$dl/$1" ] || curl -sSfL --retry 3 -o "$dl/$1" "$FFMPEG_RELEASE/$1"; echo "$2  $dl/$1" | sha256sum -c -; }
+          fetch "$FFMPEG_BUILD-win64-gpl-8.1.zip" "$GPL_SHA256"
+          unzip -q "$dl/$FFMPEG_BUILD-win64-gpl-8.1.zip" -d "$RUNNER_TEMP/gpl-zip"
+          lgpl=$(cygpath -w "$RUNNER_TEMP/lgpl")
+          gpl=$(cygpath -w "$RUNNER_TEMP/gpl-zip/$FFMPEG_BUILD-win64-gpl-8.1")
+          {
+            echo "FFMPEG_DIR=$lgpl"
+            echo "SPLICE_TEST_FFMPEG=$gpl\\bin\\ffmpeg.exe"
+            echo "SPLICE_TEST_FFPROBE=$gpl\\bin\\ffprobe.exe"
+            echo "SPLICE_TEST_TMP=$(cygpath -w "$RUNNER_TEMP/splice-tests")"
+          } >> "$GITHUB_ENV"
+          # The LGPL DLLs on PATH for the test binaries.
+          echo "$lgpl\\bin" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/splice-tests"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: conformance-kit-windows
+          path: ${{ runner.temp }}/conformance-kit
+      - name: The build job's binaries and FFmpeg DLLs in place
+        run: |
+          set -euo pipefail
+          kit="$RUNNER_TEMP/conformance-kit"
+          mkdir -p native/target/release "$RUNNER_TEMP/lgpl/bin"
+          cp "$kit"/release/*.exe native/target/release/
+          cp "$kit"/bin/*.dll "$RUNNER_TEMP/lgpl/bin/"
+          native/target/release/splice.exe codecs > /dev/null
+      - name: Engine smoke test and the reference picture tests, plain (WARP; H.264/HEVC requests encoded as ProRes)
+        if: matrix.shard == 'picture-plain'
+        working-directory: native
+        run: |
+          set -euo pipefail
+          ci/engine_smoke.sh target/release/splice.exe "$SPLICE_TEST_FFMPEG" "$RUNNER_TEMP/engine"
+          gpl=$(dirname "$(cygpath -u "$SPLICE_TEST_FFMPEG")")
+          PATH="$gpl:$PATH" SPLICE_NATIVE_CLI="$(cygpath -w "$PWD/target/release/splice.exe")" SPLICE_NATIVE_H264=prores_hq \
+            SPLICE_DATA_DIR="$(cygpath -w "$RUNNER_TEMP/splice-data")" python ci/conformance.py --only plain
+      - name: The reference picture tests in parity and with splice-audio's sound, and the camera RAW tests (WARP)
+        if: matrix.shard == 'picture-parity-sound-raw-interchange'
+        working-directory: native
+        run: |
+          set -euo pipefail
+          gpl=$(dirname "$(cygpath -u "$SPLICE_TEST_FFMPEG")")
+          PATH="$gpl:$PATH" SPLICE_NATIVE_CLI="$(cygpath -w "$PWD/target/release/splice.exe")" SPLICE_NATIVE_H264=prores_hq \
+            SPLICE_AUDIO_RENDERER="$(cygpath -w "$PWD/target/release/splice-audio.exe")" \
+            SPLICE_DATA_DIR="$(cygpath -w "$RUNNER_TEMP/splice-data")" python ci/conformance.py --only parity,sound
+          PATH="$gpl:$PATH" SPLICE_NATIVE_CLI="$(cygpath -w "$PWD/target/release/splice.exe")" SPLICE_NATIVE_H264=prores_hq \
+            SPLICE_DATA_DIR="$(cygpath -w "$RUNNER_TEMP/splice-raw-data")" python ci/conformance_raw.py
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        if: matrix.shard == 'picture-parity-sound-raw-interchange'
+        with:
+          python-version: '3.14'
+      - name: Interchange conformance (the reference's interchange tests and a differential fuzz against splice-interchange)
+        if: matrix.shard == 'picture-parity-sound-raw-interchange'
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/gpl-zip/$FFMPEG_BUILD-win64-gpl-8.1/bin:$PATH"
+          export SPLICE_DATA_DIR="$(cygpath -w "$RUNNER_TEMP/splice-interchange-data")"
+          # The reference's interchange suites never ran on Windows before: --baseline fails only for
+          # tests the reference passes here and the port does not.
+          exe="$(cygpath -w "$PWD/native/target/release/splice-interchange.exe")"
+          # the runner must catch a deliberately wrong native answer in a subtest
+          python tests/interchange_conformance.py "$exe" --self-test
+          python tests/interchange_conformance.py "$exe" --baseline --json "$RUNNER_TEMP/interchange-conformance.json" 2>&1 \
+            | tee "$RUNNER_TEMP/interchange-conformance.log"
+          python tests/interchange_native_diff.py "$exe" 200 1 | tail -40
