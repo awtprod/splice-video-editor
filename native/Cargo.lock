@@ -3796,6 +3796,7 @@ dependencies = [
  "serde_json",
  "splice-model",
  "splice-testmedia",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -251,7 +251,29 @@ impl DecoderPool {
         }
     }
 
-    /// Closes every idle decoder.
+    /// Closes the idle decoders of `path` and forgets their indexes: the file changed in a way
+    /// a caller's stronger check saw and the pool's own identity may not (on Windows a same-size
+    /// overwrite confined to the middle of a file, with its modification time put back, keeps
+    /// the size, times and end-block hashes the pool compares). Its next checkout opens and
+    /// indexes the file afresh.
+    pub fn forget(&self, path: &Path) {
+        let mut inner = self.lock();
+        let mut freed = 0;
+        let mut identities = Vec::new();
+        inner.idle.retain(|d| {
+            let stale = d.path == path;
+            if stale {
+                freed += d.threads;
+                identities.extend(d.decoder.identity().copied());
+            }
+            !stale
+        });
+        inner.threads -= freed;
+        for id in identities {
+            inner.indexes.remove(&id);
+        }
+    }
+
     /// Closes every idle decoder and forgets every index.
     pub fn clear_idle(&self) {
         let mut inner = self.lock();
