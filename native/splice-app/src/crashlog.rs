@@ -492,7 +492,21 @@ pub fn redact(text: &str) -> String {
 
 /// [`redact`] with the home folder and user name given.
 pub fn redact_with(text: &str, home: Option<&str>, user: Option<&str>) -> String {
-    let known = splice_media::redact::scrub_known(text);
+    redact_in(text, None, home, user)
+}
+
+/// [`redact_with`] against `registry` (`None`: the editor's own known paths). Tests give their
+/// own, so they cannot see each other's paths.
+pub fn redact_in(
+    text: &str,
+    registry: Option<&splice_media::redact::Registry>,
+    home: Option<&str>,
+    user: Option<&str>,
+) -> String {
+    let known = match registry {
+        Some(r) => r.scrub_known(text),
+        None => splice_media::redact::scrub_known(text),
+    };
     let mut t = String::with_capacity(known.len());
     for line in known.split_inclusive('\n') {
         t.push_str(&shorten_paths(line));
@@ -561,6 +575,13 @@ fn token_start(w: &str) -> (usize, bool) {
             return (i, true);
         }
         let Some(first) = w[i..].find(is_sep).map(|p| i + p) else { return (i, known) };
+        // A rooted path right after a delimiter before the first separator (`lut="D:\\a`: the
+        // drive's colon is not where it starts).
+        if let Some(j) =
+            (i + 1..first).filter(|&j| w.is_char_boundary(j)).find(|&j| w[..j].ends_with(delimiter) && rooted(&w[j..]))
+        {
+            return (j, true);
+        }
         match w[i..first].rfind(delimiter) {
             Some(p) => {
                 i += p + 1;
@@ -804,6 +825,24 @@ mod windows {
 mod tests {
     use super::*;
 
+    /// [`redact_with`] against a registry of its own (the editor's is shared by every test here).
+    fn redact_fresh(text: &str, home: Option<&str>, user: Option<&str>) -> String {
+        redact_in(text, Some(&splice_media::redact::Registry::new()), home, user)
+    }
+
+    /// The final pass alone, with nothing known: a Windows path with a space in a folder name.
+    #[test]
+    fn the_final_pass_alone_cuts_a_windows_path_with_spaces() {
+        for (line, want) in [
+            ("C:\\srv\\looks\\Restricted Client LUTs\\a.cube", "a.cube"),
+            ("open C:\\srv\\looks\\Restricted Client LUTs\\a.cube failed", "open a.cube failed"),
+            ("\\\\nas\\Client Share\\Restricted Client LUTs\\a.cube: denied", "a.cube: denied"),
+            ("lut=\"D:\\Grading\\Restricted Client LUTs\\look.cube\"", "lut=\"look.cube\""),
+        ] {
+            assert_eq!(shorten_paths(line), want, "from {line:?}");
+        }
+    }
+
     fn scratch(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("splice-crashlog-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -900,7 +939,7 @@ mod tests {
             "   4: splice_app::main\n             at /home/ReviewUser/src/splice/native/splice-app/src/main.rs:268:9";
         let text =
             report_text("index out of range in ReviewUser's cut", "src/x.rs:1:2", "main", bt, Some("Open"), &[line]);
-        let out = redact_with(&text, Some(home), Some("ReviewUser"));
+        let out = redact_fresh(&text, Some(home), Some("ReviewUser"));
         for leak in ["/home", "ReviewUser", "Films", "Client X", "/src/splice"] {
             assert!(!out.contains(leak), "{leak:?} left in:\n{out}");
         }
@@ -909,7 +948,7 @@ mod tests {
         assert!(out.contains("at main.rs:268:9"), "{out}");
         assert!(out.contains("<user>'s cut"), "{out}");
         // Windows paths, a home folder mentioned on its own, and things that are not paths.
-        let w = redact_with(
+        let w = redact_fresh(
             "open C:\\Users\\ed\\Desktop\\a.mov; home C:\\Users\\ed; rate 1/8; at src/app.rs:3",
             Some("C:\\Users\\ed"),
             Some("ed"),
@@ -982,7 +1021,7 @@ mod tests {
             "Acme North America/clip.mov",
         ];
         for line in lines {
-            let out = redact_with(line, Some(home), Some("ReviewUser"));
+            let out = redact_fresh(line, Some(home), Some("ReviewUser"));
             for leak in [
                 "vault",
                 "ReviewUser",
@@ -1010,22 +1049,22 @@ mod tests {
                 assert!(!out.contains(leak), "{leak:?} left in {out:?} (from {line:?})");
             }
         }
-        let out = redact_with(lines[0], Some(home), Some("ReviewUser"));
+        let out = redact_fresh(lines[0], Some(home), Some("ReviewUser"));
         assert!(
             out.contains("refused Open(\"<user>Cut.splice\"): Could not read <user>Cut.splice: No such file"),
             "{out}"
         );
-        let out = redact_with(lines[2], Some(home), Some("ReviewUser"));
+        let out = redact_fresh(lines[2], Some(home), Some("ReviewUser"));
         assert_eq!(out, "Error opening input file <user>Cut.mov.");
         // Not paths: fractions, web addresses, plain words.
-        let out = redact_with(lines[8], Some(home), Some("ReviewUser"));
+        let out = redact_fresh(lines[8], Some(home), Some("ReviewUser"));
         assert_eq!(out, "Error opening input file ReviewCut.mov.");
-        let out = redact_with(lines[10], Some(home), Some("ReviewUser"));
+        let out = redact_fresh(lines[10], Some(home), Some("ReviewUser"));
         assert!(out.ends_with("Could not import: Cut.mov: not a media file"), "{out}");
-        assert_eq!(redact_with(lines[12], None, None), "clip.mov");
+        assert_eq!(redact_fresh(lines[12], None, None), "clip.mov");
         // A folder the known paths took out already (`<folder>/`) goes with the rest.
-        assert_eq!(redact_with("file <folder>/Cut.mov.", None, None), "file Cut.mov.");
+        assert_eq!(redact_fresh("file <folder>/Cut.mov.", None, None), "file Cut.mov.");
         let keep = "rate 25/1, aspect 16/9, see https://example.com/x and the end";
-        assert_eq!(redact_with(keep, None, None), keep);
+        assert_eq!(redact_fresh(keep, None, None), keep);
     }
 }
