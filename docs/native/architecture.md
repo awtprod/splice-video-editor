@@ -595,11 +595,26 @@ LGPL, so the engine has its own analysis with the reference's settings and contr
   with the brightness matched (gain and offset from the means and spreads over the part both
   show at the found shift); otherwise as they are (matching the whole pictures of a large move
   biases the match).
-- **Smooth shading still moves.** When no blocks agree, the whole picture's shift counts as
-  the motion if at full size it is 30 % better than not moving and its cost is pinned in both
-  directions (a pan over low-texture shading, where no block is sure on its own); it is refined to
-  a fraction of a pixel. Otherwise its whole-pixel shift is kept, marked unsure, and the tripod
-  pass measures that frame against the first; with no shift at all the frame has not moved.
+- **The whole picture: light changes are not motion, the background is the camera.** The whole
+  picture's motion is a robust fit (Gauss–Newton, Tukey's biweight) of the frame to the one before,
+  on both pictures blurred (σ ≈ 3.5 px, so 8-bit shading's steps, which move with the light, do not
+  count), with the light changing smoothly: gain and offset, each varying linearly across the
+  picture. Pixels that fit badly, and their neighbours within the blur's reach, are weighed out, so
+  an object moving on its own does not pull the fit. Fits start from where the steps put the frame,
+  the whole-pixel search, a whole-pixel search with each pixel's difference capped at 6 codes (a
+  dark object does not decide it), not moving, and the blocks' answer; the best fit wins. Its shift
+  is evidence only when it can be told apart from the change of light in both directions (at least
+  20 % of its information left once the light is fitted, in its weakest direction), enough gradient
+  is left (0.015 codes a pixel), it lowers the squared residual by more than 25 times the noise
+  variance, it leaves at most 80 % of not moving's residual on the part of the picture it explains,
+  and no other place two pixels or more away fits nearly as well. When no blocks agree, such
+  evidence between neighbouring frames is the step (a pan over low-texture shading); against the
+  first frame the whole picture alone is never believed (the steps carry the frame). Where blocks
+  and the whole picture disagree, the motion that leaves 85 % or less of the other's residual wins,
+  else the blocks; not moving wins where it clearly explains more (a still camera, an object
+  crossing). In the tripod pass, where the steps put the frame wins over the blocks when it
+  clearly explains more, and a sure chain of steps is not overruled by a measurement an eighth of
+  the picture away (a repeated pattern's alias).
   More than a quarter of the picture's smaller side (or 0.1 radian) between neighbouring frames
   is a failed match, for steps measured directly and for steps derived from the tripod pass.
   A transform that leaves less than half of a frame showing the source (its exact area: the
@@ -614,7 +629,16 @@ LGPL, so the engine has its own analysis with the reference's settings and contr
   (`a_low_texture_pan_is_measured`; it was taken as not moving); no stored step passes the
   limit (`no_stored_step_passes_the_limit`: a 58 px step passed a 48 px limit); 159 of 320
   columns shown is reported (`a_frame_moved_mostly_out_of_the_picture_is_reported`; it was
-  not).
+  not). The review's still clips under a slow light change (a lamp-lit wall, a soft sky
+  brightening or lit from one side, low-texture shading and a ramp lit from one side; up to
+  101 px under tripod before) stay within 0.5 px (`a_still_camera_under_changing_light_stays_still`);
+  a 1 px-a-frame pan over smooth shading with a dark square crossing it the other way follows the
+  background, within 0.3 px a step and 1 px of every tripod position, both directions
+  (`a_pan_with_an_object_crossing_follows_the_background`; 146 px off before). On the review's 160
+  probe clips: 5 stills move (a strongly noisy photo 0.6 px, fades to black on a pattern and a
+  title 0.7 and 1.25 px, as before; a box or a large square crossing a flat wall with a still
+  camera is followed, as vidstab does) and 1 motion clip is off (a 0.5 px-a-frame diagonal pan
+  with grain 8 and a crossing square over smooth shading, off before too).
 - A second measurement compares every frame with the first analysed frame (vidstab's tripod pass),
   started from where the steps put it, from the frame before, and from scratch; the best-supported
   start wins. Tripod mode uses it, so errors do not add up along the clip.
@@ -633,8 +657,10 @@ LGPL, so the engine has its own analysis with the reference's settings and contr
   here they follow from drawing the source frame the plain clip shows). Bilinear resampling, the
   engine's one resample, where vidstab uses bicubic.
 - On the reference's test (`test_stabilization_reduces_shake_and_honours_the_trim`, its own
-  measure, pixels per frame at 160 across): shake 9.84 becomes 4.02 smoothed (30 frames) and
-  4.20 tripod; the reference's vidstab gives 9.86, 4.57 and 5.98. (The first analyser, without
+  measure, pixels per frame at 160 across): shake 9.84 becomes 4.49 smoothed (30 frames) and
+  4.31 tripod; the reference's vidstab gives 9.86, 4.57 and 5.98. (Before the whole-picture fit
+  above, 4.02 and 4.20: testsrc2's band and bars fit nearly as well a few pixels off, and some
+  frames it settled are now left as not moving.) (The first analyser, without
   the evidence rules above, gave 2.49 and 2.49 on this clip; testsrc2's repeated checkerboard
   costs the stricter one some frames, which it takes as not moving rather than guessing.) On a still pattern shaken at
   random (`splice-engine/tests/effects.rs`): 20.9 becomes 0.05 and 0.00 on lavapipe, 0.00 and 0.00
