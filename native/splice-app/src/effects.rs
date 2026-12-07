@@ -62,31 +62,54 @@ type StabiliseField = fn(&mut Stabilize) -> &mut Option<f64>;
 const LABEL_W: f32 = 104.0;
 const KEYS_W: f32 = 34.0;
 /// A slider's value beside it.
-const VALUE_W: f32 = 70.0;
+const VALUE_W: f32 = 60.0;
 /// A narrow panel's rows: indented under their label.
 const INDENT: f32 = 8.0;
 /// The narrowest slider in a one-line row (narrower: the label goes above it).
-const SLIDER_MIN: f32 = 90.0;
+const SLIDER_MIN: f32 = 56.0;
 
-/// A labelled row laid out from the panel's usable width (`right`: its right edge): label,
-/// slider and `after` points beside it on one line, or (narrow) the label above an indented
-/// slider; no row is wider than the panel. `body` adds the slider (its width set) and what is
-/// beside it.
-fn labelled(ui: &mut Ui, right: f32, label: &str, after: f32, body: impl FnOnce(&mut Ui)) {
+/// A label `width` points wide, left-aligned, cut short with an ellipsis if it is longer.
+fn fixed_label(ui: &mut Ui, width: f32, text: &str) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 18.0), Sense::hover());
+    ui.scope_builder(
+        egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)),
+        |ui| {
+            ui.add(egui::Label::new(text).truncate());
+        },
+    );
+}
+
+/// What [`labelled`] asks its row to add.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    /// The slider (its width set) and its value.
+    Slider,
+    /// What goes beside it (`keys` points wide: the keyframe buttons).
+    Keys,
+}
+
+/// A labelled row laid out from the panel's usable width (`right`: its right edge), no wider
+/// than the panel: label, slider and its `keys` on one line, or (narrow) the label and the keys
+/// on one line and the slider, indented, under them. `add` adds each part.
+fn labelled(ui: &mut Ui, right: f32, label: &str, keys: f32, mut add: impl FnMut(&mut Ui, Part)) {
     let avail = (right - ui.cursor().min.x - 4.0).max(0.0);
     let gaps = 3.0 * ui.spacing().item_spacing.x;
-    if avail >= LABEL_W + SLIDER_MIN + after + gaps {
+    if avail >= LABEL_W + SLIDER_MIN + VALUE_W + keys + gaps {
         ui.horizontal(|ui| {
-            ui.add_sized([LABEL_W, 18.0], egui::Label::new(label).truncate());
-            ui.spacing_mut().slider_width = (avail - LABEL_W - after - gaps).min(260.0);
-            body(ui);
+            fixed_label(ui, LABEL_W, label);
+            ui.spacing_mut().slider_width = (avail - LABEL_W - VALUE_W - keys - gaps).min(260.0);
+            add(ui, Part::Slider);
+            add(ui, Part::Keys);
         });
     } else {
-        ui.add_sized([avail.max(1.0), 18.0], egui::Label::new(label).truncate());
+        ui.horizontal(|ui| {
+            fixed_label(ui, (avail - keys - gaps).max(1.0), label);
+            add(ui, Part::Keys);
+        });
         ui.horizontal(|ui| {
             ui.add_space(INDENT);
-            ui.spacing_mut().slider_width = (avail - INDENT - after - gaps).max(20.0);
-            body(ui);
+            ui.spacing_mut().slider_width = (avail - INDENT - VALUE_W - gaps).max(24.0);
+            add(ui, Part::Slider);
         });
     }
 }
@@ -397,11 +420,14 @@ impl MaskAt {
         }
     }
 
-    /// How an expansion moves a polygon's corner (the miter of its two edges' outward normals).
-    fn miter(&self, aspect: f64, i: usize) -> (f64, f64) {
+    /// Where an expansion moves polygon corner `i` (the mask's own space): out along the corner's
+    /// bisector by the expansion where the expanded edge rounds the corner (an outward corner
+    /// grown, an inward one shrunk), to the two offset edges' meeting point otherwise.
+    fn corner_shift(&self, aspect: f64, i: usize) -> (f64, f64) {
+        let e = self.expansion / 100.0;
         let p = self.shape_points(aspect);
         let n = p.len();
-        if n < 3 {
+        if n < 3 || e == 0.0 {
             return (0.0, 0.0);
         }
         // Orientation: outward normals point away from the inside.
@@ -412,11 +438,29 @@ impl MaskAt {
             let l = dx.hypot(dy).max(1e-12);
             (sign * dy / l, -sign * dx / l)
         };
-        let n1 = normal(p[(i + n - 1) % n], p[i]);
-        let n2 = normal(p[i], p[(i + 1) % n]);
+        let (a, c, b) = (p[(i + n - 1) % n], p[i], p[(i + 1) % n]);
+        let (n1, n2) = (normal(a, c), normal(c, b));
         let (mx, my) = (n1.0 + n2.0, n1.1 + n2.1);
-        let d = 1.0 + n1.0 * n2.0 + n1.1 * n2.1;
-        if d < 1e-3 { (n1.0, n1.1) } else { (mx / d, my / d) }
+        let len = mx.hypot(my);
+        if len < 1e-9 {
+            return (e * n1.0, e * n1.1);
+        }
+        // An outward (convex) corner turns the same way as the outline.
+        let turn = (c.0 - a.0) * (b.1 - c.1) - (c.1 - a.1) * (b.0 - c.0);
+        let convex = turn * area >= 0.0;
+        if convex == (e > 0.0) {
+            (e * mx / len, e * my / len)
+        } else {
+            let d = 1.0 + n1.0 * n2.0 + n1.1 * n2.1;
+            (e * mx / d.max(1e-3), e * my / d.max(1e-3))
+        }
+    }
+
+    /// How far a rectangle's size handles sit out from the box's corners along each axis: on
+    /// the rounded corner a grown rectangle has, at the shrunk one's sharp corner.
+    fn box_shift(&self) -> f64 {
+        let e = self.expansion / 100.0;
+        if e > 0.0 { e * std::f64::consts::FRAC_1_SQRT_2 } else { e }
     }
 
     /// Where the rendered edge is from the centre along `dir` (the mask's own space).
@@ -457,8 +501,8 @@ impl MaskAt {
             "polygon" => {
                 for (i, p) in self.points.iter().enumerate() {
                     let c = self.corner(aspect, *p);
-                    let m = self.miter(aspect, i);
-                    v.push((Handle::Point(i), (c.0 + e * m.0, c.1 + e * m.1)));
+                    let m = self.corner_shift(aspect, i);
+                    v.push((Handle::Point(i), (c.0 + m.0, c.1 + m.1)));
                 }
             }
             "ellipse" => {
@@ -468,7 +512,8 @@ impl MaskAt {
                 }
             }
             _ => {
-                let (ax, ay) = ((hx + e).max(0.0), (hy + e).max(0.0));
+                let d = self.box_shift();
+                let (ax, ay) = ((hx + d).max(0.0), (hy + d).max(0.0));
                 for (sx, sy) in [(1.0, 1.0), (-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0)] {
                     v.push((Handle::Size(sx, sy), (sx * ax, sy * ay)));
                 }
@@ -764,8 +809,15 @@ impl SpliceApp {
         let mut keys = false;
         // Beside the slider: its value, and the stopwatch unless animated (the keyframe buttons
         // then go below).
-        let after = VALUE_W + if animated { 0.0 } else { KEYS_W };
-        labelled(ui, self.effects.panel_right, prop.label, after, |ui| {
+        let after = if animated { 0.0 } else { KEYS_W };
+        labelled(ui, self.effects.panel_right, prop.label, after, |ui, part| {
+            if part == Part::Keys {
+                keys = true;
+                if !animated && let Some(base) = self.doc.project().clip(&clip.id).cloned() {
+                    self.key_buttons(ui, &clip.id, &base, prop, local);
+                }
+                return;
+            }
             let r = ui.add(
                 egui::Slider::new(&mut v, range.0..=range.1)
                     .trailing_fill(true)
@@ -778,10 +830,6 @@ impl SpliceApp {
                 grade::set_value(&mut c, prop, local, v, frame);
                 let done = r.drag_stopped() || (r.changed() && !r.dragged());
                 self.fx_change(&clip.id, ClipFx::of(&c), done);
-            }
-            keys = true;
-            if !animated && let Some(base) = self.doc.project().clip(&clip.id).cloned() {
-                self.key_buttons(ui, &clip.id, &base, prop, local);
             }
         });
         if keys && animated {
@@ -1002,13 +1050,16 @@ impl SpliceApp {
                 for (label, default, field) in sliders {
                     let mut kk = k.clone();
                     let mut v = field(&mut kk).unwrap_or(default);
-                    labelled(ui, self.effects.panel_right, label, VALUE_W, |ui| {
+                    labelled(ui, self.effects.panel_right, label, 0.0, |ui, part| {
+                        if part == Part::Keys {
+                            return;
+                        }
                         let r = ui
                             .add(egui::Slider::new(&mut v, 0.0..=100.0).trailing_fill(true).step_by(1.0).suffix(" %"));
                         if r.changed() || r.drag_stopped() {
                             *field(&mut kk) = ((v - default).abs() > 1e-9).then_some(v);
                             let mut f = fx.clone();
-                            f.effects.get_or_insert_with(Default::default).key = Some(kk);
+                            f.effects.get_or_insert_with(Default::default).key = Some(kk.clone());
                             let done = r.drag_stopped() || (r.changed() && !r.dragged());
                             self.fx_change(&clip.id, f, done);
                         }
@@ -1221,7 +1272,10 @@ impl SpliceApp {
                 for (label, lo, hi, default, suffix, field) in rows {
                     let mut ss = st.clone();
                     let mut v = field(&mut ss).unwrap_or(default);
-                    labelled(ui, self.effects.panel_right, label, VALUE_W + 10.0, |ui| {
+                    labelled(ui, self.effects.panel_right, label, 10.0, |ui, part| {
+                        if part == Part::Keys {
+                            return;
+                        }
                         let r =
                             ui.add(egui::Slider::new(&mut v, lo..=hi).trailing_fill(true).step_by(1.0).suffix(suffix));
                         if label == "Max shift" {
@@ -1230,7 +1284,7 @@ impl SpliceApp {
                         if r.changed() || r.drag_stopped() {
                             *field(&mut ss) = ((v - default).abs() > 1e-9).then_some(v);
                             let mut f = fx.clone();
-                            f.effects.get_or_insert_with(Default::default).stabilize = Some(ss);
+                            f.effects.get_or_insert_with(Default::default).stabilize = Some(ss.clone());
                             let done = r.drag_stopped() || (r.changed() && !r.dragged());
                             self.fx_change(&clip.id, f, done);
                         }
@@ -1387,6 +1441,10 @@ impl SpliceApp {
     pub fn mask_handles(&mut self) -> Option<Vec<(Handle, Pos2)>> {
         let rect = self.program_rect?;
         let n = self.effects.mask?;
+        // Only while the Masks group is open (the overlay draws them only then).
+        if !self.effects.masks_open {
+            return None;
+        }
         let clip0 = self.effects_clip()?;
         let clip = self.fx_clip(&clip0);
         let map = self.picture_map(&clip.id, rect)?;
@@ -1400,6 +1458,32 @@ impl SpliceApp {
                 })
                 .collect(),
         )
+    }
+
+    /// The edited mask's outline on the program monitor, as the overlay draws it (closed lines).
+    pub fn mask_outline(&mut self) -> Option<Vec<Vec<Pos2>>> {
+        let rect = self.program_rect?;
+        let n = self.effects.mask?;
+        let clip0 = self.effects_clip()?;
+        let clip = self.fx_clip(&clip0);
+        let map = self.picture_map(&clip.id, rect)?;
+        let m = MaskAt::of(&clip, n, self.clip_local(&clip))?;
+        let screen = |q: (f64, f64)| {
+            let (u, v) = m.to_uv(map.aspect, q.0, q.1);
+            map.screen(u, v)
+        };
+        Some(m.outline(map.aspect).into_iter().map(|l| l.into_iter().map(screen).collect()).collect())
+    }
+
+    /// How many analysis status questions the worker has answered (none while the group is
+    /// folded).
+    pub fn stabilise_answers(&self) -> u64 {
+        self.effects.analyses.as_ref().map_or(0, Analyses::answered)
+    }
+
+    /// The analyses running now.
+    pub fn analyses_running(&self) -> Vec<String> {
+        self.effects.analyses.as_ref().map(Analyses::running).unwrap_or_default()
     }
 
     /// Where picture UV `(u, v)` of the selected clip is on the program monitor.
@@ -1556,8 +1640,8 @@ pub fn drag_mask(
                     (qx.abs() / k, qy.abs() / k)
                 }
                 _ => {
-                    let e = m.expansion / 100.0;
-                    ((qx.abs() - e).max(0.0), (qy.abs() - e).max(0.0))
+                    let d = m.box_shift();
+                    ((qx.abs() - d).max(0.0), (qy.abs() - d).max(0.0))
                 }
             };
             set(&mut c, "width", tenth(hx * 2.0 / aspect * 100.0).clamp(0.0, 400.0));
@@ -1565,9 +1649,8 @@ pub fn drag_mask(
         }
         Handle::Point(i) => {
             let (sx, sy) = (m.width / 100.0 * aspect, m.height / 100.0);
-            let (mx, my) = m.miter(aspect, i);
-            let e = m.expansion / 100.0;
-            let (qx, qy) = (qx - e * mx, qy - e * my);
+            let (mx, my) = m.corner_shift(aspect, i);
+            let (qx, qy) = (qx - mx, qy - my);
             if sx > 1e-9
                 && sy > 1e-9
                 && let Some(pt) = c

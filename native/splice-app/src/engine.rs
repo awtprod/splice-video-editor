@@ -578,9 +578,16 @@ fn render_thread(
                         }
                     }
                     Extra::Before { project: before } => {
-                        // Always in normal view (the eyedropper samples the picture, not a matte).
+                        // Always in normal view (the eyedropper samples the picture, not a matte),
+                        // on a transparent background: the eyedropper refuses a spot the clip
+                        // does not cover (`effects-ui.js` reads its probe canvas's alpha). Shown
+                        // as the "before" picture it is drawn over black as before.
                         engine.set_matte_view(None);
-                        match engine.render(&gpu, before, &SequenceId::Main, key.time, &t) {
+                        let opaque = !engine.transparent_background();
+                        engine.set_transparent_background(true);
+                        let drawn = engine.render(&gpu, before, &SequenceId::Main, key.time, &t);
+                        engine.set_transparent_background(!opaque);
+                        match drawn {
                             Ok(_) => (None, None),
                             Err(e) => (None, Some(e.to_string())),
                         }

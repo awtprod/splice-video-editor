@@ -434,12 +434,9 @@ fn wait_state(
     }
 }
 
-#[test]
-fn stabilisation_analyses_in_the_background_cancels_finishes_and_is_reused_after_reopening() {
-    let _serial = serial();
-    let dir = common::scratch("fx-stab");
-    // A second of a shaking pattern: a debug build analyses it in some seconds, long enough
-    // to cancel it while it runs.
+/// A second of a shaking pattern: a debug build analyses it in some seconds, long enough to
+/// cancel it while it runs.
+fn shaky(dir: &std::path::Path) -> std::path::PathBuf {
     let shaky = dir.join("shaky.mp4");
     if !shaky.exists() {
         splice_testmedia::ffmpeg(&[
@@ -458,6 +455,30 @@ fn stabilisation_analyses_in_the_background_cancels_finishes_and_is_reused_after
             shaky.to_str().unwrap(),
         ]);
     }
+    shaky
+}
+
+/// The clip's stabilisation state once the worker has answered (not "checking").
+fn answered_state(
+    app: &mut SpliceApp,
+    c: &splice_model::schema::Clip,
+    until: impl Fn(&StabiliseState) -> bool,
+) -> StabiliseState {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let s = app.stabilise_state(c);
+        if (s != StabiliseState::Checking && until(&s)) || Instant::now() > deadline {
+            return s;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn stabilisation_analyses_in_the_background_cancels_finishes_and_is_reused_after_reopening() {
+    let _serial = serial();
+    let dir = common::scratch("fx-stab");
+    let shaky = shaky(&dir);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
     let clip = one_clip(&mut app, &shaky);
     let mut h = harness(app, Some(rs), [1600.0, 1200.0]);
@@ -520,20 +541,598 @@ fn stabilisation_analyses_in_the_background_cancels_finishes_and_is_reused_after
     again.show_tab(Tab::Effects);
     let c = again.doc.project().clip(&clip).cloned().unwrap();
     // Asked off the interface thread: checking, then the cached analysis.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let state = loop {
-        let s = again.stabilise_state(&c);
-        if s != StabiliseState::Checking || Instant::now() > deadline {
-            break s;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let state = answered_state(&mut again, &c, |_| true);
     assert!(matches!(state, StabiliseState::Done(_)), "the cached analysis is used: {state:?}");
+    // A clip trimmed inside the analysed range uses it as it is.
+    let mut inner = (*c).clone();
+    inner.source_in += rate().frames(5);
+    inner.duration -= rate().frames(10);
+    let state = answered_state(&mut again, &inner, |_| true);
+    assert!(matches!(state, StabiliseState::Done(_)), "a range inside the analysed one: {state:?}");
     let mut h = harness(again, Some(rs), [1600.0, 1200.0]);
+    // Folded, the panel asks nothing about the analysis (it once read the motion file every
+    // frame on the interface thread).
+    for _ in 0..4 {
+        h.step();
+    }
+    let asked = h.state().stabilise_answers();
+    for _ in 0..30 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(h.state().stabilise_answers(), asked, "asked while folded");
     open_group(&mut h, "Stabilization");
     settle(&mut h);
     h.get_by_label("Analyze again");
     let after = std::fs::metadata(store.join(&id).join("native-motion.json")).unwrap().modified().unwrap();
     assert_eq!(mtime, after, "not analysed again");
+    step_until(&mut h, "a question once open", |a| a.stabilise_answers() > asked);
     shoot(&mut h, "fx-08-reopened");
+    // The file replaced in place (the same path, the same bytes, another file): stale, not
+    // "never analysed".
+    let copy = dir.join("shaky-copy.mp4");
+    std::fs::copy(&shaky, &copy).unwrap();
+    std::fs::rename(&copy, &shaky).unwrap();
+    let c = h.state().doc.project().clip(&clip).cloned().unwrap();
+    let state = answered_state(h.state_mut(), &c, |s| matches!(s, StabiliseState::Stale(_)));
+    println!("after the file was replaced: {state:?}");
+    assert!(
+        matches!(&state, StabiliseState::Stale(why) if why.contains("changed")),
+        "the source changed since it was analysed: {state:?}"
+    );
+}
+
+#[test]
+fn a_shared_analysis_stops_only_when_no_clip_uses_it_and_a_locked_clip_starts_none() {
+    // Two clips of one file and range share one analysis: resetting one once cancelled the
+    // other's; resetting every effect of the last left it running.
+    let _serial = serial();
+    let dir = common::scratch("fx-stab-shared");
+    let shaky = shaky(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let a = one_clip(&mut app, &shaky);
+    app.run(Command::Place(PlaceMode::Append)).unwrap();
+    let b = app
+        .doc
+        .project()
+        .clips
+        .iter()
+        .filter(|c| c.kind == ClipKind::Video)
+        .map(|c| c.id.clone())
+        .find(|id| *id != a)
+        .unwrap();
+    // A locked track: Analyze starts nothing (the edit is refused first).
+    let third = like(&app, &a, serde_json::json!({"id": "locked-v2", "track": 2, "linkGroup": null}));
+    reshape(&mut app, &[], vec![third], vec![], &["video:2"]);
+    let locked = ClipId::from("locked-v2");
+    assert!(app.run(Command::Analyse(locked.clone())).is_err(), "a locked clip is not changed");
+    assert!(app.analyses_running().is_empty(), "nothing started for a refused edit");
+    app.run(Command::Analyse(a.clone())).unwrap();
+    app.run(Command::Analyse(b.clone())).unwrap();
+    let id = |app: &SpliceApp, c: &ClipId| {
+        app.doc.project().clip(c).and_then(|c| c.effects.clone()).and_then(|e| e.stabilize).and_then(|s| s.analysis)
+    };
+    let shared = id(&app, &a).unwrap();
+    assert_eq!(id(&app, &b).as_deref(), Some(shared.as_str()));
+    // Reset A's stabilisation from its panel: B's analysis runs on.
+    app.run(Command::Select(vec![a.clone()], SelectMode::Replace)).unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 1200.0]);
+    open_group(&mut h, "Stabilization");
+    h.get_by_label("Reset").click();
+    for _ in 0..10 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(id(h.state(), &a), None);
+    assert_eq!(h.state().analyses_running(), vec![shared.clone()], "B still uses it");
+    let cb = h.state().doc.project().clip(&b).cloned().unwrap();
+    let state = h.state_mut().stabilise_state(&cb);
+    assert!(matches!(state, StabiliseState::Running(_) | StabiliseState::Checking), "B: {state:?}");
+    // Reset every effect of B, the last to use it: the analysis stops.
+    h.state_mut().run(Command::Select(vec![b.clone()], SelectMode::Replace)).unwrap();
+    for _ in 0..4 {
+        h.step();
+    }
+    h.get_by_label("Reset effects").click();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !h.state().analyses_running().is_empty() {
+        assert!(Instant::now() < deadline, "the analysis no clip uses still runs");
+        h.step();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let st = h.state_mut().shared_stabilizer().status(&shared);
+    assert!(!matches!(st, splice_engine::stabilize::Status::Running { .. }), "{st:?}");
+}
+
+#[test]
+fn reset_effects_removes_every_effect_and_keeps_the_speed_keys() {
+    // `effects-ui.js` removes the whole effects object (its sound-during-ramp choice too) and
+    // keeps the speed keyframes.
+    let _serial = serial();
+    let dir = common::scratch("fx-reset");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let clip = one_clip(&mut app, &m.prores);
+    let zero = serde_json::to_value(Time::ZERO).unwrap();
+    let one = serde_json::to_value(rate().frames(24)).unwrap();
+    reshape(
+        &mut app,
+        &[(
+            &clip,
+            serde_json::json!({
+                "effects": {"speedAudio": "mute", "blend": "screen", "masks": [{"shape": "ellipse"}]},
+                "keyframes": {"speed": [{"time": zero, "value": 100.0}, {"time": one, "value": 50.0}],
+                              "mask.0.x": [{"time": zero, "value": 20.0}]}
+            }),
+        )],
+        vec![],
+        vec![],
+        &[],
+    );
+    let mut h = harness(app, Some(rs), [1600.0, 1200.0]);
+    settle(&mut h);
+    h.get_by_label("Reset effects").click();
+    h.step();
+    h.step();
+    let c = h.state().doc.project().clip(&clip).cloned().unwrap();
+    assert!(c.effects.is_none(), "every effect gone, the sound during the ramp too: {:?}", c.effects);
+    let k = c.keyframes.clone().unwrap_or_default();
+    assert_eq!(k.get("speed").map(Vec::len), Some(2), "the speed keys stay: {k:?}");
+    assert!(!k.contains_key("mask.0.x"));
+}
+
+/// Every control of the effect panel ends inside it (the window's right edge: the panel is
+/// the rightmost).
+fn panel_overflow(h: &Harness<'_, SpliceApp>, width: f32) -> Vec<String> {
+    // The panel's body, under its tab bar (the dock's, scrolled by it).
+    let tab = h.get_by_label("Inspector").rect();
+    let (left, top) = (tab.min.x - 6.0, tab.max.y + 2.0);
+    let mut out = Vec::new();
+    use egui_kittest::kittest::NodeT as _;
+    for n in h.query_all(egui_kittest::kittest::by().predicate(|_| true)) {
+        let Some(b) = n.accesskit_node().bounding_box() else { continue };
+        if b.x0 as f32 >= left && b.y0 as f32 >= top && b.x1 > b.x0 && b.x1 as f32 > width + 0.5 {
+            out.push(format!("{n:?} ends at {:.0}", b.x1));
+        }
+    }
+    out
+}
+
+#[test]
+fn the_effect_panel_lays_its_rows_out_to_its_width_narrow_and_normal() {
+    // At the narrowest dock the values, keyframe buttons, Reset effects and + Polygon once ran
+    // past the panel (rows kept a width of their own).
+    let _serial = serial();
+    let dir = common::scratch("fx-narrow");
+    let m = common::media(&dir);
+    for (name, size) in [("narrow", [900.0, 1000.0]), ("normal", [1600.0, 1200.0])] {
+        let Some((mut app, rs)) = gpu_app(&dir) else { return };
+        let clip = one_clip(&mut app, &m.prores);
+        let zero = serde_json::to_value(Time::ZERO).unwrap();
+        let one = serde_json::to_value(rate().frames(24)).unwrap();
+        reshape(
+            &mut app,
+            &[(
+                &clip,
+                serde_json::json!({
+                    "effects": {"crop": {"left": 10}, "key": {"color": "#00ff00"},
+                                "masks": [{"shape": "polygon", "width": 100, "height": 100,
+                                           "points": [[-30, -30], [30, -30], [30, 30], [-30, 30]]}]},
+                    "keyframes": {"mask.0.width": [{"time": zero, "value": 100.0}, {"time": one, "value": 60.0}]}
+                }),
+            )],
+            vec![],
+            vec![],
+            &[],
+        );
+        app.run(Command::Select(vec![clip.clone()], SelectMode::Replace)).unwrap();
+        app.effects.mask = Some(0);
+        let mut h = harness(app, Some(rs), size);
+        settle(&mut h);
+        let panel = h.get_by_label("Bypass effects").rect().min.x;
+        println!("{name}: the panel from x {panel:.0} to {}", size[0]);
+        // Down the panel, group by group (what is scrolled out of view has no nodes).
+        let mut over = Vec::new();
+        for (i, (group, last)) in [
+            ("Crop", "Edge feather"),
+            ("Masks", "Opacity"),
+            ("Chroma key", "Invert matte"),
+            ("Stabilization", "Analyze"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let head = h.get_all_by_label_contains(group).next().expect("the group");
+            head.scroll_to_me();
+            for _ in 0..3 {
+                h.step();
+            }
+            if h.query_by_label(last).is_none() {
+                h.get_all_by_label_contains(group).next().unwrap().click();
+                for _ in 0..4 {
+                    h.step();
+                }
+            }
+            if let Some(n) = h.query_by_label(last) {
+                n.scroll_to_me();
+            }
+            for _ in 0..3 {
+                h.step();
+            }
+            shoot(&mut h, &format!("fx-12-panel-{name}-{i}-{}", group.to_lowercase().replace(' ', "-")));
+            over.extend(panel_overflow(&h, size[0]).into_iter().map(|o| format!("{group}: {o}")));
+        }
+        assert!(over.is_empty(), "{name}: controls past the panel's edge: {over:#?}");
+    }
+}
+
+#[test]
+fn a_still_explains_why_it_cannot_be_stabilised_instead_of_offering_analyze() {
+    let _serial = serial();
+    let dir = common::scratch("fx-still");
+    let still = dir.join("still.png");
+    if !still.exists() {
+        splice_testmedia::ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=640x360:d=1",
+            "-frames:v",
+            "1",
+            still.to_str().unwrap(),
+        ]);
+    }
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let _clip = one_clip(&mut app, &still);
+    let mut h = harness(app, Some(rs), [1600.0, 1200.0]);
+    settle(&mut h);
+    open_group(&mut h, "Stabilization");
+    assert!(h.query_by_label("Analyze").is_none(), "no Analyze for a still");
+    let why = splice_model::validate::features::STABILIZE_SOURCE;
+    let head: String = why.chars().take(24).collect();
+    assert!(h.query_by_label_contains(&head).is_some(), "the reason is shown: {why}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The review's cases: transformed and anamorphic pictures, the eyedropper's source, expanded
+// masks, shared and stale analyses, the reset, the narrow panel.
+
+/// The project changed outside the interface (a clip's fields as JSON; clips and media added;
+/// tracks locked): one replacement of the current project.
+fn reshape(
+    app: &mut SpliceApp,
+    clips: &[(&ClipId, serde_json::Value)],
+    add: Vec<serde_json::Value>,
+    media: Vec<serde_json::Value>,
+    locked: &[&str],
+) {
+    let mut p = app.doc.project().to_project();
+    for (id, fields) in clips {
+        let i = p.clips.position(id).unwrap();
+        let mut v = serde_json::to_value(&**p.clips.get(i).unwrap()).unwrap();
+        for (k, x) in fields.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        p.clips.set(i, std::sync::Arc::new(serde_json::from_value(v).unwrap()));
+    }
+    for m in media {
+        p.media.push(std::sync::Arc::new(serde_json::from_value(m).unwrap()));
+    }
+    for c in add {
+        p.clips.push(std::sync::Arc::new(serde_json::from_value(c).unwrap()));
+    }
+    for t in locked {
+        let s = p.track_state.get_or_insert_with(Default::default);
+        s.insert((*t).to_string(), serde_json::from_value(serde_json::json!({"locked": true})).unwrap());
+    }
+    let next = splice_model::ValidProject::check(p).unwrap();
+    app.doc.editor.replace_current(next);
+}
+
+/// A clip's JSON with `fields` changed (a new clip like it).
+fn like(app: &SpliceApp, id: &ClipId, fields: serde_json::Value) -> serde_json::Value {
+    let c = app.doc.project().clip(id).cloned().unwrap();
+    let mut v = serde_json::to_value(&*c).unwrap();
+    for (k, x) in fields.as_object().unwrap() {
+        v[k] = x.clone();
+    }
+    v
+}
+
+/// The source's own R'G'B' codes at picture fractions `(u, v)` (its first frame).
+fn source_rgb(path: &std::path::Path, (w, h): (usize, usize), u: f64, v: f64) -> [u8; 3] {
+    let rgb = splice_testmedia::ffmpeg_output(&[
+        "-v",
+        "error",
+        "-i",
+        path.to_str().unwrap(),
+        "-frames:v",
+        "1",
+        "-vf",
+        "scale=in_color_matrix=bt709:in_range=tv:out_range=pc:flags=accurate_rnd+full_chroma_int,format=rgb24",
+        "-f",
+        "rawvideo",
+        "-",
+    ]);
+    let i = (((v * h as f64) as usize) * w + (u * w as f64) as usize) * 3;
+    [rgb[i], rgb[i + 1], rgb[i + 2]]
+}
+
+/// The program monitor's display code at screen point `p`.
+fn monitor_at(h: &Harness<'_, SpliceApp>, monitor: &(u32, u32, Vec<u8>), p: Pos2) -> [u8; 3] {
+    let rect = h.state().program_rect.unwrap();
+    let (w, hh, px) = monitor;
+    let x = (((p.x - rect.min.x) / rect.width()) * *w as f32).clamp(0.0, *w as f32 - 1.0) as usize;
+    let y = (((p.y - rect.min.y) / rect.height()) * *hh as f32).clamp(0.0, *hh as f32 - 1.0) as usize;
+    let i = (y * *w as usize + x) * 4;
+    [px[i], px[i + 1], px[i + 2]]
+}
+
+/// Picks the key colour at picture `(u, v)` of the selected clip with the eyedropper (the
+/// Chroma key group open): the colour picked, if any.
+fn eyedrop(h: &mut Harness<'_, SpliceApp>, u: f64, v: f64) -> Option<String> {
+    if !h.state().effects.picking {
+        h.get_by_label("Eyedropper").click();
+        h.step();
+    }
+    settle(h);
+    // The clip's own picture (the second one) is drawn for the eyedropper.
+    step_until(h, "the eyedropper's picture", |a| a.program.renderer.extra_ready());
+    settle(h);
+    let before = h.state().effects.picked.clone();
+    h.state_mut().effects.picked = None;
+    let at = h.state_mut().picture_point(u, v).unwrap();
+    click_at(h, at);
+    let picked = h.state().effects.picked.clone();
+    if picked.is_none() {
+        h.state_mut().effects.picked = before;
+    }
+    picked
+}
+
+/// A clip scaled to 65 % and turned 35° (no grade, no effects, no opacity), and a second clip on
+/// a locked V2 track above it.
+fn turned_beside_a_locked_track(app: &mut SpliceApp, clip: &ClipId) {
+    let other = like(
+        app,
+        clip,
+        serde_json::json!({"id": "locked-v2", "track": 2, "transform": {"scale": 20, "x": -40, "y": -40}, "linkGroup": null}),
+    );
+    reshape(
+        app,
+        &[(clip, serde_json::json!({"transform": {"scale": 65, "rotation": 35}, "color": null}))],
+        vec![other],
+        vec![],
+        &["video:2"],
+    );
+    app.run(Command::Select(vec![clip.clone()], SelectMode::Replace)).unwrap();
+}
+
+#[test]
+fn the_eyedropper_picks_from_an_ungraded_scaled_and_turned_clip_beside_a_locked_track() {
+    // An ungraded clip's own picture is the clip as it is drawn: making it was once an edit that
+    // changed nothing, so it never came and the eyedropper asked for a click forever (and a
+    // locked track could refuse it).
+    let _serial = serial();
+    let dir = common::scratch("fx-pick-turned");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let clip = one_clip(&mut app, &m.h264);
+    turned_beside_a_locked_track(&mut app, &clip);
+    let c = app.doc.project().clip(&clip).cloned().unwrap();
+    assert!(c.color.is_none() && c.effects.is_none() && c.opacity.is_none());
+    let mut h = harness(app, Some(rs), [1600.0, 1200.0]);
+    settle(&mut h);
+    open_group(&mut h, "Chroma key");
+    let depth = h.state().doc.editor.undo_depth();
+    // The yellow bar (second of seven, upper part).
+    let (u, v) = (0.125 + 0.75 * (1.5 / 7.0), 0.3);
+    let picked = eyedrop(&mut h, u, v);
+    let status = h.state().status.clone().map(|s| s.text);
+    println!("picked {picked:?} (status {status:?})");
+    let got = splice_app::effects::parse_hex(&picked.expect("a colour was picked"));
+    let want = source_rgb(&m.h264, (1280, 720), u, v);
+    println!("source {want:?}, picked {got:?}");
+    assert!((0..3).all(|k| got[k].abs_diff(want[k]) <= 6), "picked {got:?}, the source has {want:?}");
+    assert!(got[0] > 150 && got[1] > 150 && got[2] < 60, "yellow: {got:?}");
+    assert_eq!(h.state().doc.editor.undo_depth(), depth + 1, "one edit");
+    shoot(&mut h, "fx-09-picked-turned");
+}
+
+#[test]
+fn the_eyedropper_samples_the_source_in_normal_view_and_refuses_a_transparent_spot() {
+    // The matte view once turned the sample white (the eyedropper's picture was drawn as the
+    // matte); a hole in the clip's alpha is no colour (`effects-ui.js`: a mostly transparent
+    // 3 × 3 block).
+    let _serial = serial();
+    let dir = common::scratch("fx-pick-alpha");
+    let src = dir.join("holed.mov");
+    if !src.exists() {
+        splice_testmedia::ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0xe01818:s=640x360:r=24000/1001:d=2,format=rgba,drawbox=x=200:y=100:w=240:h=160:color=black@0:t=fill:replace=1",
+            "-c:v",
+            "prores_ks",
+            "-profile:v",
+            "4444",
+            "-pix_fmt",
+            "yuva444p10le",
+            src.to_str().unwrap(),
+        ]);
+    }
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let _clip = one_clip(&mut app, &src);
+    let mut h = harness(app, Some(rs), [1600.0, 1200.0]);
+    settle(&mut h);
+    open_group(&mut h, "Chroma key");
+    h.state_mut().effects.matte = true;
+    let depth = h.state().doc.editor.undo_depth();
+    // The hole: refused, nothing changes, the eyedropper still out.
+    let picked = eyedrop(&mut h, 0.5, 0.5);
+    let status = h.state().status.clone().map(|s| s.text).unwrap_or_default();
+    println!("hole: picked {picked:?}, status {status:?}");
+    assert_eq!(picked, None, "a transparent spot is no colour");
+    assert!(status.contains("Click inside the selected clip"), "{status}");
+    assert_eq!(h.state().doc.editor.undo_depth(), depth);
+    // The red, with the matte view on: red, not the matte's white.
+    let picked = eyedrop(&mut h, 0.1, 0.1).expect("a colour was picked");
+    let got = splice_app::effects::parse_hex(&picked);
+    println!("red: picked {got:?}");
+    assert!(got[0] > 190 && got[1] < 50 && got[2] < 50, "the source's red, not the matte: {got:?}");
+    assert_eq!(h.state().doc.editor.undo_depth(), depth + 1, "one edit");
+    assert!(h.state().effects.matte, "the matte view stays on");
+}
+
+/// Waits until the monitor shows the matte view (grey: r = g = b at the picture's centre).
+fn matte(h: &mut Harness<'_, SpliceApp>) -> (u32, u32, Vec<u8>) {
+    h.state_mut().effects.matte = true;
+    let gpu = h.state().gpu.clone().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        h.step();
+        let m = h.state().program.view.read_display(&gpu).unwrap();
+        let c = h.state_mut().picture_point(0.5, 0.5).unwrap();
+        let px = monitor_at(h, &m, c);
+        if px[0] == px[1] && px[1] == px[2] && px[0] > 200 {
+            settle(h);
+            return h.state().program.view.read_display(&gpu).unwrap();
+        }
+        assert!(Instant::now() < deadline, "no matte view: {px:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn an_expanded_mask_s_outline_and_handles_are_on_the_edge_it_draws_and_hide_with_the_group() {
+    // Expansion moves the drawn edge (a grown rectangle rounds its corners); the outline and the
+    // handles once stayed on the box.
+    let _serial = serial();
+    let dir = common::scratch("fx-expand");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let clip = one_clip(&mut app, &m.prores);
+    turned_beside_a_locked_track(&mut app, &clip);
+    let mut h = harness(app, Some(rs), [1600.0, 1200.0]);
+    settle(&mut h);
+    open_group(&mut h, "Masks");
+    h.get_by_label("+ Rectangle").click();
+    h.step();
+    h.step();
+    for (prop, value) in [("mask.0.expansion", 24.0), ("mask.0.feather", 0.0)] {
+        h.state_mut().run(Command::Key { clip: clip.clone(), prop, edit: KeyEdit::Value(value) }).unwrap();
+    }
+    settle(&mut h);
+    let mon = matte(&mut h);
+    shoot(&mut h, "fx-10-expanded");
+    let centre = handle(&mut h, Handle::Move);
+    let at = |h: &Harness<'_, SpliceApp>, p: Pos2, d: f32| {
+        let dir = (p - centre).normalized();
+        (monitor_at(h, &mon, p - dir * d)[0], monitor_at(h, &mon, p + dir * d)[0])
+    };
+    let mut bad = Vec::new();
+    for which in [Handle::Size(1.0, 1.0), Handle::Size(-1.0, -1.0), Handle::Size(1.0, -1.0), Handle::Expansion] {
+        let p = handle(&mut h, which);
+        let (inside, outside) = at(&h, p, 5.0);
+        println!("{which:?} at {p:?}: inside {inside}, outside {outside}");
+        if inside < 200 || outside > 50 {
+            bad.push(format!("{which:?}: inside {inside}, outside {outside}"));
+        }
+    }
+    let outline = h.state_mut().mask_outline().expect("an outline");
+    let points: Vec<Pos2> = outline.iter().flatten().copied().step_by(7).collect();
+    assert!(points.len() > 20, "{} outline points", points.len());
+    for p in &points {
+        let (inside, outside) = at(&h, *p, 5.0);
+        if inside < 200 || outside > 50 {
+            bad.push(format!("outline {p:?}: inside {inside}, outside {outside}"));
+        }
+    }
+    assert!(bad.is_empty(), "handles or outline off the drawn edge: {bad:?}");
+    // A size drag from the grown corner keeps the box's size where the pointer is: no jump.
+    let w0 = mask_value(&h, &clip, "width");
+    let from = handle(&mut h, Handle::Size(1.0, 1.0));
+    drag(&mut h, from, from + egui::vec2(0.5, 0.0));
+    let w1 = mask_value(&h, &clip, "width");
+    assert!((w1 - w0).abs() < 1.0, "grabbing the corner moved the width from {w0} to {w1}");
+    // Folded: no handles, and a drag where one was changes nothing.
+    open_group(&mut h, "Masks");
+    assert!(h.state_mut().mask_handles().is_none(), "the handles hide with the Masks group");
+    let depth = h.state().doc.editor.undo_depth();
+    drag(&mut h, from, from + egui::vec2(60.0, 40.0));
+    assert_eq!(h.state().doc.editor.undo_depth(), depth, "no handle to drag");
+    assert_eq!(mask_value(&h, &clip, "width"), w1);
+}
+
+#[test]
+fn the_overlay_maps_anamorphic_pictures_and_adjustment_windows_as_the_compositor_draws_them() {
+    // 720 × 576 at 64:45 is a 16:9 picture: it fills a 1280 × 720 frame (once mapped at square
+    // pixels, 900 wide). An adjustment's masks are in the frame, whatever its own transform.
+    let _serial = serial();
+    let dir = common::scratch("fx-anamorphic");
+    let src = dir.join("pal-wide.mov");
+    if !src.exists() {
+        splice_testmedia::ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=720x576:r=25:d=2,setsar=64/45",
+            "-c:v",
+            "prores_ks",
+            "-profile:v",
+            "1",
+            src.to_str().unwrap(),
+        ]);
+    }
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let clip = one_clip(&mut app, &src);
+    let mut h = harness(app, Some(rs), [1600.0, 1200.0]);
+    settle(&mut h);
+    open_group(&mut h, "Masks");
+    h.get_by_label("+ Rectangle").click();
+    h.step();
+    h.step();
+    h.state_mut().run(Command::Key { clip: clip.clone(), prop: "mask.0.feather", edit: KeyEdit::Value(0.0) }).unwrap();
+    settle(&mut h);
+    let rect = h.state().program_rect.unwrap();
+    let left = h.state_mut().picture_point(0.0, 0.5).unwrap();
+    let right = h.state_mut().picture_point(1.0, 0.5).unwrap();
+    println!("monitor {rect:?}; picture from {left:?} to {right:?}");
+    assert!((right.x - left.x - rect.width()).abs() <= 2.0, "the picture fills the frame's width");
+    let corner = handle(&mut h, Handle::Size(1.0, 1.0));
+    assert!((corner.x - (rect.min.x + 0.75 * rect.width())).abs() <= 2.0, "a half-width mask: {corner:?}");
+    // The drawn edge is there too.
+    let mon = matte(&mut h);
+    let y = rect.min.y + 0.5 * rect.height();
+    let (inside, outside) = (
+        monitor_at(&h, &mon, Pos2::new(rect.min.x + 0.72 * rect.width(), y))[0],
+        monitor_at(&h, &mon, Pos2::new(rect.min.x + 0.78 * rect.width(), y))[0],
+    );
+    assert!(inside > 200 && outside < 50, "drawn edge at three quarters: {inside} {outside}");
+    h.state_mut().effects.matte = false;
+    // An adjustment clip above, scaled and moved, its mask a window of the frame.
+    let hour = serde_json::to_value(Time::from_secs_f64(3600.0).unwrap()).unwrap();
+    let adj = serde_json::json!({"id": "adj", "name": "Adjustment", "src": "", "type": "video", "duration": hour,
+        "nativeGenerator": 1414680150, "adjustment": true});
+    let layer = like(
+        h.state(),
+        &clip,
+        serde_json::json!({"id": "adj-1", "mediaId": "adj", "track": 2, "linkGroup": null,
+            "transform": {"scale": 50, "x": 20, "y": 10}, "color": {"saturation": 0},
+            "effects": {"masks": [{"shape": "rectangle", "x": 50, "y": 50, "width": 50, "height": 50, "feather": 0}]}}),
+    );
+    reshape(h.state_mut(), &[], vec![layer], vec![adj], &[]);
+    let adj_id = ClipId::from("adj-1");
+    h.state_mut().run(Command::Select(vec![adj_id], SelectMode::Replace)).unwrap();
+    h.state_mut().effects.mask = Some(0);
+    settle(&mut h);
+    for _ in 0..4 {
+        h.step();
+    }
+    let corner = handle(&mut h, Handle::Size(1.0, 1.0));
+    let want = Pos2::new(rect.min.x + 0.75 * rect.width(), rect.min.y + 0.75 * rect.height());
+    println!("adjustment window corner {corner:?}, the frame's three quarters {want:?}");
+    assert!(corner.distance(want) <= 2.0, "the window is in the frame, not the adjustment's transform");
+    shoot(&mut h, "fx-11-adjustment-window");
 }
