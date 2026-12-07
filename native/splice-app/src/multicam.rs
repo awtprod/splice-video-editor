@@ -74,7 +74,12 @@ pub struct AngleSpec {
 pub fn timecode_seconds(tc: &str, fps: f64) -> Option<f64> {
     let t = tc.trim();
     let parts: Vec<&str> = t.split([':', ';']).collect();
-    if parts.len() != 4 || parts[1..].iter().any(|p| p.len() != 2) || parts[0].is_empty() || parts[0].len() > 2 {
+    if parts.len() != 4
+        || parts[1..].iter().any(|p| p.len() != 2)
+        || parts[0].is_empty()
+        || parts[0].len() > 2
+        || !parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_digit()))
+    {
         return None;
     }
     let n: Vec<i64> = parts.iter().map(|p| p.parse().ok()).collect::<Option<_>>()?;
@@ -93,11 +98,73 @@ pub fn timecode_seconds(tc: &str, fps: f64) -> Option<f64> {
     Some(frames.max(0) as f64 / rate)
 }
 
-/// The first marker of a source: its own (`markers` stored with the item), else a sequence
-/// marker over a clip of it, in source time.
+/// A value as JavaScript's `Number()` reads it (the reference reads marker times and
+/// timecodes so): numbers, numeric text (trimmed; empty is 0; decimal with an exponent, or
+/// `0x`/`0o`/`0b` integers), `true`/`false`, `null` (0). Anything else is NaN.
+pub fn js_number(v: Option<&serde_json::Value>) -> f64 {
+    use serde_json::Value;
+    match v {
+        None => f64::NAN,
+        Some(Value::Null) => 0.0,
+        Some(Value::Bool(b)) => f64::from(u8::from(*b)),
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(f64::NAN),
+        Some(Value::String(s)) => js_string_number(s),
+        Some(_) => f64::NAN,
+    }
+}
+
+fn js_string_number(s: &str) -> f64 {
+    let t = s.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    if t.is_empty() {
+        return 0.0;
+    }
+    for (prefix, radix) in [("0x", 16), ("0X", 16), ("0o", 8), ("0O", 8), ("0b", 2), ("0B", 2)] {
+        if let Some(d) = t.strip_prefix(prefix) {
+            return if !d.is_empty() && d.chars().all(|c| c.is_digit(radix)) {
+                d.chars().fold(0.0, |a, c| a * f64::from(radix) + f64::from(c.to_digit(radix).unwrap_or(0)))
+            } else {
+                f64::NAN
+            };
+        }
+    }
+    let body = t.strip_prefix(['+', '-']).unwrap_or(t);
+    if body == "Infinity" {
+        return if t.starts_with('-') { f64::NEG_INFINITY } else { f64::INFINITY };
+    }
+    let (mantissa, exponent) = match body.find(['e', 'E']) {
+        Some(i) => (&body[..i], Some(&body[i + 1..])),
+        None => (body, None),
+    };
+    let digits = mantissa.bytes().filter(u8::is_ascii_digit).count();
+    let dots = mantissa.bytes().filter(|b| *b == b'.').count();
+    let mantissa_ok = digits > 0 && dots <= 1 && mantissa.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    let exponent_ok = exponent.is_none_or(|e| {
+        let e = e.strip_prefix(['+', '-']).unwrap_or(e);
+        !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit())
+    });
+    if mantissa_ok && exponent_ok { t.parse().unwrap_or(f64::NAN) } else { f64::NAN }
+}
+
+/// A source's start timecode in seconds as the reference reads it (`parseTimecodeSeconds`): a
+/// number is frames at `fps`, text is `HH:MM:SS:FF` (`;` before frames: drop frame).
+pub fn timecode_value(v: &serde_json::Value, fps: f64) -> Option<f64> {
+    let rate = if fps > 0.0 { fps } else { 25.0 };
+    match v {
+        serde_json::Value::Number(n) => n.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f / rate),
+        serde_json::Value::String(s) => timecode_seconds(s, rate),
+        _ => None,
+    }
+}
+
+/// The first marker of a source: its own (`markers` stored with the item, times read as the
+/// reference reads them), else a sequence marker over a clip of it, in source time.
 fn first_marker(p: &Project, m: &Media) -> Option<f64> {
     let own = m.extra.get("markers").and_then(|v| v.as_array()).and_then(|list| {
-        list.iter().filter_map(|k| k.get("time").and_then(|t| t.as_f64())).filter(|t| *t >= 0.0).reduce(f64::min)
+        list.iter()
+            .filter(|k| k.is_object())
+            .map(|k| js_number(k.get("time")))
+            .filter(|t| t.is_finite() && *t >= 0.0)
+            .reduce(f64::min)
     });
     if own.is_some() {
         return own;
@@ -147,11 +214,14 @@ pub fn compute_angles(
         SyncBy::Timecode => {
             let mut at = Vec::new();
             for m in items {
-                let tc = timecodes
-                    .get(&m.id)
-                    .cloned()
-                    .or_else(|| m.extra.get("timecode").and_then(|v| v.as_str()).map(String::from));
-                let s = tc.and_then(|t| timecode_seconds(&t, m.fps.unwrap_or(fps))).ok_or(format!(
+                // `item.timecode ?? item.sourceStartTimecode`, as the reference reads them (the
+                // timecode probed at import stands for the `timecode` the reference stores then).
+                let present = |k: &str| m.extra.get(k).filter(|v| !v.is_null()).cloned();
+                let tc = present("timecode")
+                    .or_else(|| timecodes.get(&m.id).map(|t| serde_json::Value::from(t.as_str())))
+                    .or_else(|| present("sourceStartTimecode"));
+                let item_fps = m.fps.filter(|f| *f > 0.0).unwrap_or(fps);
+                let s = tc.and_then(|t| timecode_value(&t, item_fps)).ok_or(format!(
                     "\"{}\" has no valid source timecode. Set Start TC or choose Start / Marker sync.",
                     m.name
                 ))?;

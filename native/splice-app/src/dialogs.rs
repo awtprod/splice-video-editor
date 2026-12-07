@@ -849,6 +849,11 @@ impl SpliceApp {
                         ui.label(format!("GPU: {} ({})", g.gpu.summary.name, g.gpu.summary.backend));
                     }
                     ui.label(format!("Program renderer: {}", self.program.renderer.name()));
+                    ui.separator();
+                    ui.label(RichText::new("Folders").strong());
+                    for line in self.about_folders() {
+                        ui.label(RichText::new(line).small());
+                    }
                     if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         keep = false;
                     }

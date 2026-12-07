@@ -1359,3 +1359,130 @@ fn the_colour_page_fits_a_1400_by_900_window() {
     }
     shoot(&mut h, "pro-colour-1400x900");
 }
+
+/// Multicam sync from item metadata against the reference's own results: `cases.json` run
+/// through the reference's `multicam.js` `computeAngles` gives `expected.json`
+/// (`node tests/data/multicam-sync/reference.mjs ../../multicam.js` regenerates it).
+mod multicam_sync {
+    use std::collections::HashMap;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    use splice_app::multicam::{SyncBy, compute_angles};
+    use splice_model::FrameRate;
+
+    fn run(case: &str) {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/multicam-sync");
+        let read = |n: &str| -> serde_json::Value {
+            serde_json::from_str(&std::fs::read_to_string(dir.join(n)).unwrap()).unwrap()
+        };
+        let (cases, expected) = (read("cases.json"), read("expected.json"));
+        let c = &cases[case];
+        let want = &expected[case];
+        let fps = c["fps"].as_f64().unwrap();
+        let frame_rate = c.get("frameRate").and_then(|v| v.as_str()).map(String::from).unwrap_or(format!("{fps}/1"));
+        // Items as a project stores them (with a file field, here empty).
+        let media: Vec<serde_json::Value> = c["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                let mut i = i.clone();
+                i["src"] = serde_json::json!("");
+                i
+            })
+            .collect();
+        let project = serde_json::json!({
+            "name": "Sync", "width": 640, "height": 360, "fps": fps, "frameRate": frame_rate,
+            "media": media, "clips": c.get("clips").cloned().unwrap_or(serde_json::json!([])),
+            "markers": c.get("markers").cloned().unwrap_or(serde_json::json!([])),
+        });
+        let p = splice_model::migrate::import_reference(&project, splice_model::migrate::ImportOptions::default())
+            .unwrap()
+            .valid()
+            .unwrap();
+        let items: Vec<Arc<splice_model::schema::Media>> = c["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| p.media.iter().find(|m| m.id.as_str() == i["id"].as_str().unwrap()).unwrap().clone())
+            .collect();
+        let by = match c["method"].as_str().unwrap() {
+            "timecode" => SyncBy::Timecode,
+            "marker" => SyncBy::Marker,
+            _ => SyncBy::InPoints,
+        };
+        let rate: FrameRate = p.frame_rate;
+        let got = compute_angles(&p, &items, by, &HashMap::new(), None);
+        match (want.get("error"), got) {
+            (Some(e), Err(g)) => assert_eq!(g, e.as_str().unwrap()),
+            (Some(e), Ok(g)) => panic!("{case}: the reference refuses ({e}); native gave {g:?}"),
+            (None, Err(g)) => panic!("{case}: the reference syncs; native refused: {g}"),
+            (None, Ok(angles)) => {
+                let want = want["angles"].as_array().unwrap();
+                assert_eq!(angles.len(), want.len(), "{case}");
+                for (a, w) in angles.iter().zip(want) {
+                    assert_eq!(a.media.as_str(), w["mediaId"].as_str().unwrap(), "{case}");
+                    let frames = (w["offset"].as_f64().unwrap() * rate.as_f64()).round() as i64;
+                    assert_eq!(a.offset, rate.frames(frames), "{case}: {} offset", a.name);
+                    assert!((a.source_in.as_secs_f64() - w["in"].as_f64().unwrap()).abs() < 1e-6, "{case}: in");
+                    assert!(
+                        (a.duration.as_secs_f64() - w["duration"].as_f64().unwrap()).abs() < 1e-6,
+                        "{case}: duration"
+                    );
+                }
+            }
+        }
+    }
+
+    macro_rules! cases {
+        ($($name:ident),* $(,)?) => { $( #[test] fn $name() { run(stringify!($name)); } )* };
+    }
+
+    cases!(
+        timecode_text,
+        timecode_frames,
+        timecode_frames_at_the_items_rate,
+        source_start_timecode_text,
+        source_start_timecode_frames,
+        null_timecode_falls_to_source_start,
+        unreadable_timecode_is_not_replaced,
+        drop_frame_timecode,
+        marker_numbers,
+        marker_numeric_text,
+        marker_text_forms,
+        marker_null_and_negative,
+        unreadable_markers_fall_to_the_sequence,
+    );
+}
+
+#[test]
+fn kept_resolve_projects_are_bounded_at_startup_and_shown_in_about() {
+    let dir = common::scratch("pro-kept");
+    let config = dir.join("config");
+    let _ = std::fs::remove_dir_all(&config);
+    let kept = config.join("resolve-originals");
+    std::fs::create_dir_all(&kept).unwrap();
+    let (a, b, c) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+    let old = std::time::SystemTime::now() - Duration::from_secs(90 * 86_400);
+    for sha in [&a, &b, &c] {
+        let p = kept.join(format!("{sha}.db"));
+        std::fs::write(&p, vec![0u8; 1000]).unwrap();
+        std::fs::File::options().write(true).open(&p).unwrap().set_modified(old).unwrap();
+    }
+    // A recent project refers to `a`, an autosave to `c`; nothing refers to `b`.
+    let recent = dir.join("recent.splice");
+    std::fs::write(&recent, serde_json::json!({"name": "R", "resolveSource": {"sha256": a}}).to_string()).unwrap();
+    std::fs::create_dir_all(config.join("autosave")).unwrap();
+    std::fs::write(config.join("autosave/x.splice"), serde_json::json!({"resolveSource": {"sha256": c}}).to_string())
+        .unwrap();
+    let prefs = splice_app::prefs::Prefs { recent: vec![recent], ..Default::default() };
+    prefs.save(&config).unwrap();
+    let app = common::app(&dir);
+    assert!(kept.join(format!("{a}.db")).exists(), "referred to by a recent project");
+    assert!(kept.join(format!("{c}.db")).exists(), "referred to by an autosave");
+    assert!(!kept.join(format!("{b}.db")).exists(), "referred to by nothing and 90 days old");
+    let about = app.about_folders().join("\n");
+    assert!(about.contains("2 copies (2 referred to by a project)"), "{about}");
+    assert!(about.contains(&kept.display().to_string()), "{about}");
+}

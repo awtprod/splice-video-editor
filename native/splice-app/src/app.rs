@@ -438,7 +438,29 @@ impl SpliceApp {
         {
             app.notify_error(e);
         }
+        // Kept Resolve projects no project refers to any more are bounded in age and size.
+        app.prune_kept();
         app
+    }
+
+    /// The folders Help > About lists, with what they hold.
+    pub fn about_folders(&self) -> Vec<String> {
+        let folder = self.resolve_originals();
+        let u = crate::kept::usage(&folder, &self.kept_references());
+        vec![
+            format!("Settings: {}", self.config_dir.display()),
+            format!("Autosaves: {}", self.doc.autosave_dir.display()),
+            format!(
+                "Resolve projects kept as opened (for Save to Resolve library): {}, {} cop{} ({} referred to by a project), {} of {}; others go after {} days",
+                folder.display(),
+                u.files,
+                if u.files == 1 { "y" } else { "ies" },
+                u.referenced,
+                crate::kept::size_text(u.bytes),
+                crate::kept::size_text(crate::kept::KEEP_CAP),
+                crate::kept::KEEP_DAYS
+            ),
+        ]
     }
 
     /// Shows a message in the status bar.

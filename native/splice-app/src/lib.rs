@@ -21,6 +21,7 @@ pub mod grade;
 pub mod guard;
 pub mod icons;
 pub mod interchange;
+pub mod kept;
 pub mod keymap;
 pub mod markers;
 pub mod mixer;
