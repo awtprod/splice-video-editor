@@ -39,11 +39,31 @@ pub struct FrameTimings {
 pub struct FrameReport {
     pub frame: i64,
     pub layers: usize,
+    /// Where each layer's picture was placed: what an interface drawing over the frame (mask
+    /// handles, an eyedropper) maps through, so it matches the composite exactly.
+    #[serde(skip)]
+    pub placed: Vec<Placement>,
     pub dissolves: usize,
     /// Source frames by clip: (clip id, file, frame number).
     pub sources: Vec<(String, String, u64)>,
     pub notices: Vec<Notice>,
     pub timings: FrameTimings,
+}
+
+/// Where a layer's picture landed in a frame the engine drew.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Placement {
+    pub clip: splice_model::ClipId,
+    /// The picture's size in pixels (an adjustment layer's is the frame's: its masks and crop
+    /// are in frame coordinates).
+    pub picture: (u32, u32),
+    /// Picture pixels to the output's pixels (fit, pixel aspect ratio and transform).
+    pub to_output: splice_render::Affine,
+    /// The output's size the map is to.
+    pub output: (u32, u32),
+    /// The picture's display aspect (width × pixel aspect ÷ height): what its masks and crop
+    /// feather are drawn with.
+    pub aspect: f64,
 }
 
 /// An open source: its decoder (from the pool) and the last frame it gave.
@@ -339,6 +359,10 @@ impl Engine {
     }
 
     fn with_stabilizer(mut self) -> Engine {
+        if let Some(s) = &self.options.stabilizer {
+            self.stabilizer = Some(s.clone());
+            return self;
+        }
         let store = match (&self.options.stabilize_store, &self.options.media_root) {
             (Some(dir), _) => Some(crate::stabilize::Store::new(dir.clone())),
             (None, Some(root)) => Some(crate::stabilize::Store::under_media_root(root)),
@@ -818,6 +842,14 @@ impl Engine {
                 self.compositor.compose(gpu, target, &[])?;
                 *cleared = true;
             }
+            // Its window is in frame coordinates, whatever its transform.
+            report.placed.push(Placement {
+                clip: adj.clip.clone(),
+                picture: (plan.width, plan.height),
+                to_output: output_map(plan.width, plan.height, ow, oh),
+                output: (ow, oh),
+                aspect: f64::from(plan.width) / f64::from(plan.height.max(1)),
+            });
             if let Some(colour) = self.colour(seq, &adj, &frame.frame)?
                 && adj.opacity > 0.0
             {
@@ -853,6 +885,18 @@ impl Engine {
             .zip(fxs)
             .map(|(((l, p), colour), fx)| Layer { colour, fx, ..self.layer(plan, l, &p.frame, p.origin, ow, oh) })
             .collect();
+        for ((l, _), layer) in pending.iter().zip(&layers) {
+            report.placed.push(Placement {
+                clip: l.clip.clone(),
+                picture: (layer.frame.width, layer.frame.height),
+                to_output: layer.transform,
+                output: (ow, oh),
+                aspect: {
+                    let par = layer.frame.sample_aspect_ratio.map_or(1.0, |r| r.to_f64()).clamp(0.01, 100.0);
+                    f64::from(layer.frame.width) * par / f64::from(layer.frame.height.max(1))
+                },
+            });
+        }
         if *cleared {
             self.compositor.compose_over(gpu, target, &layers)?;
         } else {

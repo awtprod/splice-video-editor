@@ -520,7 +520,7 @@ impl SpliceApp {
         let frame = self.doc.project().frame_rate.frame();
         let animated = grade::animated(clip, prop);
         let here = grade::key_index(clip, prop, local, frame);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             use crate::icons::{Icon, button};
             ui.spacing_mut().item_spacing.x = 2.0;
             let tip = if animated {

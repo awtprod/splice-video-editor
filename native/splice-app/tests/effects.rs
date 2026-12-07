@@ -483,6 +483,19 @@ fn stabilisation_analyses_in_the_background_cancels_finishes_and_is_reused_after
     println!("analysed in {:.1} s", started.elapsed().as_secs_f64());
     let store = h.state().stabilize_store();
     assert!(store.join(&id).join("native-motion.json").is_file(), "kept by its file and range");
+    // The paused monitor draws the finished analysis without a change to the project.
+    let depth = h.state().doc.editor.undo_depth();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        h.step();
+        let notices: Vec<String> = h.state().program.renderer.notices().iter().map(ToString::to_string).collect();
+        if h.state().program.last == Drawn::Picture && !notices.iter().any(|n| n.to_lowercase().contains("stabili")) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the monitor still shows the frame before the analysis: {notices:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(h.state().doc.editor.undo_depth(), depth, "the project did not change");
     // Tripod mode and smoothing: edits of the settings, not new analyses.
     h.get_by_label("Tripod").click();
     h.step();
@@ -506,8 +519,16 @@ fn stabilisation_analyses_in_the_background_cancels_finishes_and_is_reused_after
     again.run(Command::Select(vec![clip.clone()], SelectMode::Replace)).unwrap();
     again.show_tab(Tab::Effects);
     let c = again.doc.project().clip(&clip).cloned().unwrap();
-    let state = again.stabilise_state(&c);
-    assert!(matches!(state, StabiliseState::Done(_)), "the cached analysis is used at once");
+    // Asked off the interface thread: checking, then the cached analysis.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let state = loop {
+        let s = again.stabilise_state(&c);
+        if s != StabiliseState::Checking || Instant::now() > deadline {
+            break s;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(matches!(state, StabiliseState::Done(_)), "the cached analysis is used: {state:?}");
     let mut h = harness(again, Some(rs), [1600.0, 1200.0]);
     open_group(&mut h, "Stabilization");
     settle(&mut h);

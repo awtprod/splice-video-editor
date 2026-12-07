@@ -31,7 +31,8 @@ pub use plan::{FramePlan, SequenceId, Strictness, plan_frame};
 pub use playback::{PlaybackSession, PlaybackStats};
 pub(crate) mod raw;
 pub use render::{
-    Engine, FrameReport, FrameTimings, MAX_OPEN_SOURCES, MAX_TARGET_SIZES, apply_interpretation, color_interpretation,
+    Engine, FrameReport, FrameTimings, MAX_OPEN_SOURCES, MAX_TARGET_SIZES, Placement, apply_interpretation,
+    color_interpretation,
 };
 pub use splice_media::{Time, encode};
 pub use splice_model::ClipId;
@@ -141,6 +142,10 @@ pub struct EngineOptions {
     /// Where stabilisation analyses are kept (`None`: `<media_root>/.effects/stabilize`, the
     /// reference's store; without a media root either, stabilisation is not drawn).
     pub stabilize_store: Option<PathBuf>,
+    /// The analyses to use, shared with whoever starts them (an application's panel, another
+    /// engine); `None`: the engine makes its own on `stabilize_store`. One shared stabiliser
+    /// means a finished analysis is seen at once by every engine drawing it.
+    pub stabilizer: Option<std::sync::Arc<crate::stabilize::Stabilizer>>,
     /// How [`Engine::render`] turns the composite into light for a monitor (blending on the
     /// signal): the camera curve undone (scene light, the default), or a BT.1886 display's
     /// light (gamma 2.4), the SDR viewing rule an editor's monitor and a display conversion of
@@ -169,6 +174,7 @@ impl Default for EngineOptions {
             gpu_frames: 24,
             nest_frames: 8,
             stabilize_store: None,
+            stabilizer: None,
             monitor: MonitorLight::Scene,
         }
     }
@@ -184,6 +190,7 @@ impl std::fmt::Debug for EngineOptions {
             .field("gpu_frames", &self.gpu_frames)
             .field("nest_frames", &self.nest_frames)
             .field("stabilize_store", &self.stabilize_store)
+            .field("stabilizer", &self.stabilizer.is_some())
             .field("monitor", &self.monitor)
             .finish()
     }

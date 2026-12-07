@@ -115,6 +115,9 @@ struct Key {
     /// The document it was asked for ([`ProgramRenderer::reset`] starts a new one): a frame of
     /// an earlier document is never shown.
     epoch: u64,
+    /// Asked again for the same project and time ([`ProgramRenderer::redraw`]: what it reads
+    /// outside the project changed, such as a finished stabilisation analysis).
+    redraws: u64,
     aux: Aux,
 }
 
@@ -122,6 +125,7 @@ impl Key {
     fn same(&self, other: &Key) -> bool {
         self.time == other.time
             && self.epoch == other.epoch
+            && self.redraws == other.redraws
             && ValidProject::ptr_eq(&self.project, &other.project)
             && self.size == other.size
             && self.playing.is_some() == other.playing.is_some()
@@ -186,10 +190,11 @@ pub struct EngineRenderer {
     asked: Option<Key>,
     notices: Vec<Notice>,
     epoch: u64,
+    redraws: u64,
     /// Finds media files instead of the application's lookup (tests: a slow source).
     resolver: Option<splice_engine::MediaResolver>,
-    /// Where stabilisation analyses are kept.
-    stabilize_store: Option<PathBuf>,
+    /// The stabilisation analyses (shared with the panel).
+    stabilizer: Option<Arc<splice_engine::stabilize::Stabilizer>>,
     aux: Aux,
     /// The newest scopes measured (kept while frames without them are shown).
     scopes: Option<Arc<ScopeData>>,
@@ -229,9 +234,10 @@ impl EngineRenderer {
             recycle_tx: None,
             shown: None,
             asked: None,
-            stabilize_store: None,
+            stabilizer: None,
             notices: Vec::new(),
             epoch: 0,
+            redraws: 0,
             resolver: None,
             aux: Aux::default(),
             scopes: None,
@@ -265,7 +271,8 @@ impl EngineRenderer {
             cache_bytes: self.cache_bytes,
             // The SDR viewing rule: the monitor shows what a display shows of the export.
             monitor: splice_engine::MonitorLight::Display,
-            stabilize_store: self.stabilize_store.clone(),
+            stabilize_store: self.stabilizer.as_ref().map(|s| s.store().root().to_path_buf()),
+            stabilizer: self.stabilizer.clone(),
             ..Default::default()
         };
         let spawned = std::thread::Builder::new()
@@ -386,6 +393,7 @@ impl EngineRenderer {
             size,
             playing,
             epoch: self.epoch,
+            redraws: self.redraws,
             aux: self.aux.clone(),
         };
         if !self.asked.as_ref().is_some_and(|k| k.same(&key)) {
@@ -570,6 +578,8 @@ fn render_thread(
                         }
                     }
                     Extra::Before { project: before } => {
+                        // Always in normal view (the eyedropper samples the picture, not a matte).
+                        engine.set_matte_view(None);
                         match engine.render(&gpu, before, &SequenceId::Main, key.time, &t) {
                             Ok(_) => (None, None),
                             Err(e) => (None, Some(e.to_string())),
@@ -643,10 +653,19 @@ impl ProgramRenderer for EngineRenderer {
         self.aux_set(aux);
     }
 
-    fn set_stabilize_store(&mut self, path: &std::path::Path) {
+    fn redraw(&mut self) {
+        self.redraws += 1;
+    }
+
+    fn set_stabilizer(&mut self, s: &Arc<splice_engine::stabilize::Stabilizer>) {
         if !self.started {
-            self.stabilize_store = Some(path.to_path_buf());
+            self.stabilizer = Some(s.clone());
         }
+    }
+
+    fn placement(&self, clip: &splice_model::ClipId) -> Option<splice_engine::Placement> {
+        let report = self.shown.as_ref()?.report.as_ref().ok()?;
+        report.placed.iter().find(|p| &p.clip == clip).cloned()
     }
 
     fn scopes(&self) -> Option<(Arc<ScopeData>, u64)> {

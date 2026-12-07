@@ -992,8 +992,11 @@ impl SpliceApp {
     pub fn update_program(&mut self) -> bool {
         let Some(gpu) = self.gpu.clone() else { return false };
         let Some(size) = self.program.view.size() else { return false };
-        let store = self.stabilize_store();
-        self.program.renderer.set_stabilize_store(&store);
+        let stabilizer = self.shared_stabilizer();
+        self.program.renderer.set_stabilizer(&stabilizer);
+        self.effects_housekeeping();
+        // The eyedropper reads the second picture's alpha.
+        self.program.extra_view.keep_alpha = self.effects.picking;
         let p = self.shown_project();
         let t = self.doc.editor.time;
         // What the open panels want beside the frame.

@@ -22,12 +22,11 @@
 //!   again. Smoothed or tripod (locked to the first frame), smoothing, largest shift, zoom and
 //!   automatic zoom.
 
-use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use egui::{Color32, Pos2, Rect, Sense, Shape, Stroke, Ui, vec2};
-use splice_engine::stabilize::{self, Stabilizer, Status};
+use splice_engine::stabilize::{self, Stabilizer};
 use splice_model::ValidProject;
 use splice_model::schema::{ChromaKey, Clip, ClipKind, Crop, Effects, Keyframes, Mask, Stabilize};
 use splice_model::{ClipId, Time};
@@ -36,6 +35,8 @@ use splice_render::Affine;
 use crate::app::SpliceApp;
 use crate::commands::Command;
 use crate::grade::{self, Prop};
+pub use crate::stabilise::StabiliseState;
+use crate::stabilise::{Analyses, Ask};
 use crate::theme;
 
 /// The blend modes in the reference's order (`effects.js` `BLEND_MODES`): (name, label).
@@ -60,6 +61,35 @@ type StabiliseField = fn(&mut Stabilize) -> &mut Option<f64>;
 /// A value row's label width, and the stopwatch's.
 const LABEL_W: f32 = 104.0;
 const KEYS_W: f32 = 34.0;
+/// A slider's value beside it.
+const VALUE_W: f32 = 70.0;
+/// A narrow panel's rows: indented under their label.
+const INDENT: f32 = 8.0;
+/// The narrowest slider in a one-line row (narrower: the label goes above it).
+const SLIDER_MIN: f32 = 90.0;
+
+/// A labelled row laid out from the panel's usable width (`right`: its right edge): label,
+/// slider and `after` points beside it on one line, or (narrow) the label above an indented
+/// slider; no row is wider than the panel. `body` adds the slider (its width set) and what is
+/// beside it.
+fn labelled(ui: &mut Ui, right: f32, label: &str, after: f32, body: impl FnOnce(&mut Ui)) {
+    let avail = (right - ui.cursor().min.x - 4.0).max(0.0);
+    let gaps = 3.0 * ui.spacing().item_spacing.x;
+    if avail >= LABEL_W + SLIDER_MIN + after + gaps {
+        ui.horizontal(|ui| {
+            ui.add_sized([LABEL_W, 18.0], egui::Label::new(label).truncate());
+            ui.spacing_mut().slider_width = (avail - LABEL_W - after - gaps).min(260.0);
+            body(ui);
+        });
+    } else {
+        ui.add_sized([avail.max(1.0), 18.0], egui::Label::new(label).truncate());
+        ui.horizontal(|ui| {
+            ui.add_space(INDENT);
+            ui.spacing_mut().slider_width = (avail - INDENT - after - gaps).max(20.0);
+            body(ui);
+        });
+    }
+}
 
 /// The most corners a polygon mask has (`effects.js` `MAX_POLYGON_POINTS`).
 pub const MAX_POLYGON_POINTS: usize = 16;
@@ -70,6 +100,8 @@ const OVERLAY: Color32 = Color32::from_rgb(0xf5, 0xd7, 0x6e);
 const GRAB: f32 = 9.0;
 /// The rotate stem's length, picture heights (`effects-ui.js`).
 const STEM: f64 = 0.08;
+/// The feather handle's distance beyond the feather's outer edge, picture heights.
+const FEATHER_GAP: f64 = 0.02;
 
 /// What an effect edit replaces on a clip: its effects and its keyframes (removing a mask
 /// renumbers the later masks' keyframes, so both change together).
@@ -119,9 +151,6 @@ struct Drag {
     start: ClipFx,
 }
 
-/// An analysis being cancelled (cancelling waits for the job, so it runs off the interface).
-type Cancelling = Arc<Mutex<HashSet<String>>>;
-
 /// The effect controls panel's state.
 #[derive(Default)]
 pub struct EffectsPanel {
@@ -136,15 +165,16 @@ pub struct EffectsPanel {
     pub preview: Option<(ClipId, ClipFx)>,
     cache: Option<(ValidProject, ClipId, ClipFx, ValidProject)>,
     drag: Option<Drag>,
-    /// The analyses (created on first use, on the stabilisation store).
-    stabilizer: Option<Arc<Stabilizer>>,
-    cancelling: Cancelling,
+    /// The stabilisation analyses and their worker (made on first use).
+    analyses: Option<Analyses>,
+    /// The Masks group is open (the handles show only then, as the reference's).
+    masks_open: bool,
     /// The colour the eyedropper took last (`#rrggbb`).
     pub picked: Option<String>,
-    /// The interface, to redraw when a cancel has finished.
-    repaint: Option<egui::Context>,
     /// The panel's right edge (rows are laid out to it).
     panel_right: f32,
+    /// The interface (to watch running analyses).
+    repaint_ctx: Option<egui::Context>,
     /// The eyedropper's picture project, and what it was made from.
     sample_cache: Option<(ValidProject, ClipId, ValidProject)>,
 }
@@ -161,15 +191,6 @@ pub struct PictureMap {
 
 fn apply(a: &Affine, x: f64, y: f64) -> (f64, f64) {
     (a.a * x + a.b * y + a.c, a.d * x + a.e * y + a.f)
-}
-
-fn inverse(a: &Affine) -> Option<Affine> {
-    let det = a.a * a.e - a.b * a.d;
-    if det.abs() < 1e-12 {
-        return None;
-    }
-    let (ia, ib, id, ie) = (a.e / det, -a.b / det, -a.d / det, a.a / det);
-    Some(Affine { a: ia, b: ib, c: -(ia * a.c + ib * a.f), d: id, e: ie, f: -(id * a.c + ie * a.f) })
 }
 
 impl PictureMap {
@@ -243,48 +264,218 @@ impl MaskAt {
         (p[0] / 100.0 * self.width / 100.0 * aspect, p[1] / 100.0 * self.height / 100.0)
     }
 
-    /// The outline in the mask's own space.
-    fn outline(&self, aspect: f64) -> Vec<(f64, f64)> {
+    /// The mask as the renderer draws it (`splice_engine::effects::render_mask`), its edge
+    /// wherever coverage is one half, whatever its feather (the overlay's outline and handles
+    /// follow it: expansion included).
+    fn rendered(&self) -> splice_render::Mask {
+        splice_engine::effects::render_mask(&splice_engine::effects::MaskPlan {
+            shape: self.shape.clone(),
+            x: self.x,
+            y: self.y,
+            width: self.width,
+            height: self.height,
+            rotation: self.rotation,
+            feather: self.feather,
+            expansion: self.expansion,
+            opacity: 100.0,
+            invert: false,
+            points: self.points.clone(),
+        })
+    }
+
+    /// Coverage at a point of the mask's own space.
+    fn coverage(&self, r: &splice_render::Mask, aspect: f64, q: (f64, f64)) -> f64 {
+        let (u, v) = self.to_uv(aspect, q.0, q.1);
+        r.coverage(u, v, aspect)
+    }
+
+    /// Where the coverage falls to `level` going from the centre along `dir` (the mask's own
+    /// space): the distance, if the centre is inside.
+    fn edge_along(&self, r: &splice_render::Mask, aspect: f64, dir: (f64, f64), level: f64) -> Option<f64> {
+        if self.coverage(r, aspect, (0.0, 0.0)) <= level {
+            return None;
+        }
+        let far = 4.0;
+        let steps = 400;
+        let mut prev = 0.0;
+        for i in 1..=steps {
+            let t = far * f64::from(i) / f64::from(steps);
+            if self.coverage(r, aspect, (dir.0 * t, dir.1 * t)) <= level {
+                let (mut lo, mut hi) = (prev, t);
+                for _ in 0..30 {
+                    let mid = 0.5 * (lo + hi);
+                    if self.coverage(r, aspect, (dir.0 * mid, dir.1 * mid)) > level {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                return Some(0.5 * (lo + hi));
+            }
+            prev = t;
+        }
+        None
+    }
+
+    /// The mask's edge as the renderer draws it (coverage one half: expansion included), traced
+    /// on the renderer's own coverage: closed lines in the mask's own space.
+    fn outline(&self, aspect: f64) -> Vec<Vec<(f64, f64)>> {
+        let r = self.rendered();
+        let (rx, ry) = self.reach(aspect);
+        let margin = self.expansion.abs() / 100.0 + 0.05;
+        let (ex, ey) = (rx + margin, ry + margin);
+        let n = 96usize;
+        let at = |i: usize, j: usize| -> (f64, f64) {
+            (-ex + 2.0 * ex * i as f64 / n as f64, -ey + 2.0 * ey * j as f64 / n as f64)
+        };
+        let mut v = vec![0.0f64; (n + 1) * (n + 1)];
+        for j in 0..=n {
+            for i in 0..=n {
+                v[j * (n + 1) + i] = self.coverage(&r, aspect, at(i, j)) - 0.5;
+            }
+        }
+        let val = |i: usize, j: usize| v[j * (n + 1) + i];
+        // A crossing is named by its grid edge (horizontal 0 / vertical 1, i, j): each is
+        // computed once, so neighbouring cells join exactly.
+        type Edge = (u8, usize, usize);
+        let point = |e: Edge| -> (f64, f64) {
+            let (a, b) = if e.0 == 0 { ((e.1, e.2), (e.1 + 1, e.2)) } else { ((e.1, e.2), (e.1, e.2 + 1)) };
+            let (va, vb) = (val(a.0, a.1), val(b.0, b.1));
+            let t = if (va - vb).abs() < 1e-12 { 0.5 } else { va / (va - vb) };
+            let (pa, pb) = (at(a.0, a.1), at(b.0, b.1));
+            (pa.0 + (pb.0 - pa.0) * t, pa.1 + (pb.1 - pa.1) * t)
+        };
+        let mut next: std::collections::HashMap<Edge, Vec<Edge>> = std::collections::HashMap::new();
+        for j in 0..n {
+            for i in 0..n {
+                let corners = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)];
+                let edges: [Edge; 4] = [(0, i, j), (1, i + 1, j), (0, i, j + 1), (1, i, j)];
+                let mut hit = Vec::with_capacity(4);
+                for k in 0..4 {
+                    let (a, b) = (corners[k], corners[(k + 1) % 4]);
+                    if (val(a.0, a.1) > 0.0) != (val(b.0, b.1) > 0.0) {
+                        hit.push(edges[k]);
+                    }
+                }
+                for pair in hit.as_chunks::<2>().0 {
+                    next.entry(pair[0]).or_default().push(pair[1]);
+                    next.entry(pair[1]).or_default().push(pair[0]);
+                }
+            }
+        }
+        let mut lines = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut starts: Vec<Edge> = next.keys().copied().collect();
+        starts.sort_unstable();
+        for start in starts {
+            if !seen.insert(start) {
+                continue;
+            }
+            let mut line = vec![point(start)];
+            let mut here = start;
+            while let Some(&to) = next.get(&here).and_then(|v| v.iter().find(|e| !seen.contains(*e))) {
+                seen.insert(to);
+                line.push(point(to));
+                here = to;
+            }
+            if next.get(&here).is_some_and(|v| v.contains(&start)) {
+                line.push(line[0]);
+            }
+            if line.len() > 2 {
+                lines.push(line);
+            }
+        }
+        lines
+    }
+
+    /// The outline of the mask's box or corners (no expansion), in the mask's own space.
+    fn shape_points(&self, aspect: f64) -> Vec<(f64, f64)> {
         let (hx, hy) = self.half(aspect);
         match self.shape.as_str() {
-            "ellipse" => (0..64)
-                .map(|i| {
-                    let t = i as f64 / 64.0 * std::f64::consts::TAU;
-                    (hx * t.cos(), hy * t.sin())
-                })
-                .collect(),
             "polygon" => self.points.iter().map(|p| self.corner(aspect, *p)).collect(),
             _ => vec![(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy)],
         }
     }
 
-    /// How far the outline reaches right and down (for the feather and expansion handles).
+    /// How an expansion moves a polygon's corner (the miter of its two edges' outward normals).
+    fn miter(&self, aspect: f64, i: usize) -> (f64, f64) {
+        let p = self.shape_points(aspect);
+        let n = p.len();
+        if n < 3 {
+            return (0.0, 0.0);
+        }
+        // Orientation: outward normals point away from the inside.
+        let area: f64 = (0..n).map(|k| p[k].0 * p[(k + 1) % n].1 - p[(k + 1) % n].0 * p[k].1).sum();
+        let sign = if area >= 0.0 { 1.0 } else { -1.0 };
+        let normal = |a: (f64, f64), b: (f64, f64)| {
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let l = dx.hypot(dy).max(1e-12);
+            (sign * dy / l, -sign * dx / l)
+        };
+        let n1 = normal(p[(i + n - 1) % n], p[i]);
+        let n2 = normal(p[i], p[(i + 1) % n]);
+        let (mx, my) = (n1.0 + n2.0, n1.1 + n2.1);
+        let d = 1.0 + n1.0 * n2.0 + n1.1 * n2.1;
+        if d < 1e-3 { (n1.0, n1.1) } else { (mx / d, my / d) }
+    }
+
+    /// Where the rendered edge is from the centre along `dir` (the mask's own space).
+    fn edge(&self, aspect: f64, dir: (f64, f64)) -> f64 {
+        let (rx, ry) = self.reach(aspect);
+        let e = self.expansion / 100.0;
+        self.edge_along(&self.rendered(), aspect, dir, 0.5).unwrap_or(if dir.0 != 0.0 { rx + e } else { ry + e })
+    }
+
+    /// The ellipse's scale for its expansion (the renderer's distance: `(|q/h| − 1)·min(h)`).
+    fn ellipse_scale(&self, aspect: f64) -> f64 {
+        let (hx, hy) = self.half(aspect);
+        1.0 + self.expansion / 100.0 / hx.min(hy).max(1e-6)
+    }
+
+    /// How far the shape (no expansion) reaches right and down.
     fn reach(&self, aspect: f64) -> (f64, f64) {
         if self.shape == "polygon" {
-            let o = self.outline(aspect);
-            (o.iter().map(|p| p.0).fold(0.0, f64::max), o.iter().map(|p| p.1).fold(0.0, f64::max))
+            let o = self.shape_points(aspect);
+            (o.iter().map(|p| p.0.abs()).fold(0.0, f64::max), o.iter().map(|p| p.1.abs()).fold(0.0, f64::max))
         } else {
             self.half(aspect)
         }
     }
 
-    /// Every handle and where it is, in the mask's own space.
+    /// Every handle and where it is, in the mask's own space: on the edge the renderer draws
+    /// (expanded), the feather handle at the feather's outer edge.
     fn handles(&self, aspect: f64) -> Vec<(Handle, (f64, f64))> {
+        let r = self.rendered();
         let (hx, hy) = self.half(aspect);
-        let mut v = vec![(Handle::Move, (0.0, 0.0)), (Handle::Rotate, (0.0, -hy - STEM))];
-        if self.shape == "polygon" {
-            for (i, p) in self.points.iter().enumerate() {
-                v.push((Handle::Point(i), self.corner(aspect, *p)));
+        let e = self.expansion / 100.0;
+        let (rx, ry) = self.reach(aspect);
+        let up = self.edge_along(&r, aspect, (0.0, -1.0), 0.5).unwrap_or(ry + e);
+        let down = self.edge_along(&r, aspect, (0.0, 1.0), 0.5).unwrap_or(ry + e);
+        let right = self.edge_along(&r, aspect, (1.0, 0.0), 0.5).unwrap_or(rx + e);
+        let mut v = vec![(Handle::Move, (0.0, 0.0)), (Handle::Rotate, (0.0, -up - STEM))];
+        match self.shape.as_str() {
+            "polygon" => {
+                for (i, p) in self.points.iter().enumerate() {
+                    let c = self.corner(aspect, *p);
+                    let m = self.miter(aspect, i);
+                    v.push((Handle::Point(i), (c.0 + e * m.0, c.1 + e * m.1)));
+                }
             }
-        } else {
-            for (sx, sy) in [(1.0, 1.0), (-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0)] {
-                v.push((Handle::Size(sx, sy), (sx * hx, sy * hy)));
+            "ellipse" => {
+                let k = self.ellipse_scale(aspect);
+                for (sx, sy) in [(1.0, 1.0), (-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0)] {
+                    v.push((Handle::Size(sx, sy), (sx * hx * k, sy * hy * k)));
+                }
+            }
+            _ => {
+                let (ax, ay) = ((hx + e).max(0.0), (hy + e).max(0.0));
+                for (sx, sy) in [(1.0, 1.0), (-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0)] {
+                    v.push((Handle::Size(sx, sy), (sx * ax, sy * ay)));
+                }
             }
         }
-        let (rx, ry) = self.reach(aspect);
-        let (e, f) = (self.expansion / 100.0, self.feather / 100.0);
-        v.push((Handle::Feather, (rx + e + f + 0.02, 0.0)));
-        v.push((Handle::Expansion, (0.0, ry + e)));
+        v.push((Handle::Feather, (right + self.feather / 200.0 + FEATHER_GAP, 0.0)));
+        v.push((Handle::Expansion, (0.0, down)));
         v
     }
 }
@@ -337,11 +528,10 @@ pub fn remove_mask(fx: &mut ClipFx, n: usize) {
     }
 }
 
-/// Every effect gone, with its keyframes (the ramp's `speed` and the other keys stay:
-/// `effects-ui.js` "Reset effects").
+/// Every effect gone (the whole effects object, `speedAudio` too) with the effects' keyframes;
+/// the ramp's `speed` keys and the other properties' stay (`effects-ui.js` "Reset effects").
 pub fn reset_effects(fx: &mut ClipFx) {
-    let speed_audio = fx.effects.as_ref().and_then(|e| e.speed_audio.clone());
-    fx.effects = speed_audio.map(|s| Effects { speed_audio: Some(s), ..Default::default() });
+    fx.effects = None;
     if let Some(k) = fx.keyframes.as_mut() {
         k.retain(|name, _| !(name.starts_with("crop.") || name.starts_with("mask.")));
     }
@@ -387,25 +577,51 @@ pub fn clip_source_range(c: &Clip) -> (f64, f64) {
     (start, start + span)
 }
 
-/// The stabilisation status as the panel words it.
-pub enum StabiliseState {
-    None,
-    Running(f64),
-    Done(String),
-    /// The analysis is for another range or another file (trimmed, relinked, replaced).
-    Stale,
-    Failed(String),
-}
-
 impl SpliceApp {
     /// Where stabilisation analyses are kept (the engine's store, by file identity and range).
     pub fn stabilize_store(&self) -> PathBuf {
         self.config_dir.join("stabilize")
     }
 
-    fn stabilizer(&mut self) -> Arc<Stabilizer> {
+    /// The analyses and their worker.
+    pub fn analyses(&mut self) -> &mut Analyses {
         let root = self.stabilize_store();
-        self.effects.stabilizer.get_or_insert_with(|| Stabilizer::new(stabilize::Store::new(root))).clone()
+        self.effects.analyses.get_or_insert_with(|| Analyses::new(root))
+    }
+
+    /// The stabiliser the program monitor, the export and the panel share.
+    pub fn shared_stabilizer(&mut self) -> Arc<Stabilizer> {
+        self.analyses().stabilizer()
+    }
+
+    /// Each frame: a finished, failed or cancelled analysis has the monitor draw its frame again
+    /// (it was drawn without it); one no clip uses any more is stopped (`effects-ui.js`
+    /// `release`).
+    pub fn effects_housekeeping(&mut self) {
+        let Some(a) = self.effects.analyses.as_mut() else { return };
+        if !a.take_ended().is_empty() {
+            // The paused monitor's frame was drawn without the analysis (or with one now gone).
+            self.program.renderer.redraw();
+            self.program_force = true;
+        }
+        let running = a.running();
+        if running.is_empty() {
+            return;
+        }
+        let used: std::collections::HashSet<String> = self
+            .doc
+            .project()
+            .clips
+            .iter()
+            .filter_map(|c| c.effects.as_ref()?.stabilize.as_ref()?.analysis.clone())
+            .collect();
+        for id in running.into_iter().filter(|id| !used.contains(id)) {
+            self.analyses().cancel(&id);
+        }
+        if let Some(ctx) = self.effects.repaint_ctx.clone() {
+            // Watch the running ones even with the panel folded.
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
     }
 
     /// The selected clip's media file (the original's path).
@@ -442,35 +658,18 @@ impl SpliceApp {
         made
     }
 
-    /// The clip's picture on the monitor's `rect` at the playhead (`None`: not on screen).
-    pub fn picture_map(&self, project: &ValidProject, id: &ClipId, rect: Rect) -> Option<PictureMap> {
-        let p: &splice_model::schema::Project = project;
-        let frame = p.frame_rate.frame_floor(self.doc.editor.time);
-        let plan = splice_engine::plan_frame(p, frame, splice_engine::Strictness::Monitor).ok()?;
-        let layer = plan.layers().find(|l| &l.clip == id)?;
-        let (w, h) = (p.width, p.height);
-        let (iw, ih) = match &layer.content {
-            splice_engine::plan::Content::Adjustment => (w, h),
-            _ => {
-                let c = p.clip(id)?;
-                let m = p.media_of(c)?;
-                let probed = self.probed.get(&m.id);
-                let dim = |k: &str, v: Option<u32>, fallback: u32| {
-                    v.filter(|v| *v > 0)
-                        .or_else(|| m.extra.get(k).and_then(|v| v.as_u64()).map(|v| v as u32))
-                        .unwrap_or(fallback)
-                };
-                (dim("width", probed.map(|i| i.width), w), dim("height", probed.map(|i| i.height), h))
-            }
-        };
-        let to_frame = splice_engine::geometry::layer_affine(iw, ih, 1.0, w, h, &layer.transform, w, h);
-        let sx = f64::from(rect.width()) / f64::from(w);
-        let sy = f64::from(rect.height()) / f64::from(h);
-        let to_screen = Affine::scale(f64::from(iw), f64::from(ih))
-            .then(to_frame)
-            .then(Affine::scale(sx, sy))
+    /// The clip's picture on the monitor's `rect`, where the compositor last placed it (its own
+    /// fit, pixel aspect and transform; an adjustment's window is the frame): one mapping for the
+    /// overlay, the handles and the eyedropper.
+    pub fn picture_map(&self, id: &ClipId, rect: Rect) -> Option<PictureMap> {
+        let pl = self.program.renderer.placement(id)?;
+        let (pw, ph) = (f64::from(pl.picture.0.max(1)), f64::from(pl.picture.1.max(1)));
+        let (ow, oh) = (f64::from(pl.output.0.max(1)), f64::from(pl.output.1.max(1)));
+        let to_screen = Affine::scale(pw, ph)
+            .then(pl.to_output)
+            .then(Affine::scale(f64::from(rect.width()) / ow, f64::from(rect.height()) / oh))
             .then(Affine::translate(f64::from(rect.min.x), f64::from(rect.min.y)));
-        Some(PictureMap { to_screen, to_picture: inverse(&to_screen)?, aspect: f64::from(iw) / f64::from(ih) })
+        Some(PictureMap { to_screen, to_picture: to_screen.inverse()?, aspect: pl.aspect })
     }
 
     /// The clip the effect controls show (a picture clip that is selected).
@@ -499,7 +698,8 @@ impl SpliceApp {
 
     /// The effect controls panel.
     pub fn effects_ui(&mut self, ui: &mut Ui) {
-        self.effects.repaint = Some(ui.ctx().clone());
+        self.effects.repaint_ctx = Some(ui.ctx().clone());
+        self.analyses().set_repaint(ui.ctx());
         let Some(clip0) = self.effects_clip() else {
             self.effects.picking = false;
             ui.label(egui::RichText::new("Select a picture clip to see its effects.").color(theme::MUTED));
@@ -518,7 +718,7 @@ impl SpliceApp {
             self.effects.panel_right = ui.max_rect().right();
             // Slider rails (and check boxes) that show at any value.
             ui.visuals_mut().widgets.inactive.bg_fill = theme::LINE;
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let mut bypass = e.bypass == Some(true);
                 if ui.checkbox(&mut bypass, "Bypass effects").changed() {
                     let mut f = fx.clone();
@@ -560,16 +760,12 @@ impl SpliceApp {
         // The keyframe buttons wrap below the slider when the panel is narrow (an animated value
         // has four and the easing).
         // Widths from the panel's (a row wider than the panel would widen every row after it).
-        let row = (self.effects.panel_right - ui.cursor().min.x).max(LABEL_W + 120.0);
         let animated = grade::animated(clip, prop);
         let mut keys = false;
-        ui.horizontal(|ui| {
-            ui.add_sized([LABEL_W, 18.0], egui::Label::new(prop.label).truncate());
-            let gaps = 4.0 * ui.spacing().item_spacing.x;
-            // Beside the slider: its value, and the stopwatch unless animated (the keyframe
-            // buttons then go below).
-            let after = 70.0 + if animated { 0.0 } else { KEYS_W };
-            ui.spacing_mut().slider_width = (row - LABEL_W - after - gaps).clamp(40.0, 260.0);
+        // Beside the slider: its value, and the stopwatch unless animated (the keyframe buttons
+        // then go below).
+        let after = VALUE_W + if animated { 0.0 } else { KEYS_W };
+        labelled(ui, self.effects.panel_right, prop.label, after, |ui| {
             let r = ui.add(
                 egui::Slider::new(&mut v, range.0..=range.1)
                     .trailing_fill(true)
@@ -589,9 +785,8 @@ impl SpliceApp {
             }
         });
         if keys && animated {
-            ui.horizontal(|ui| {
-                // Indented a little: four buttons and the easing fit a narrow panel.
-                ui.add_space(24.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(INDENT);
                 if let Some(base) = self.doc.project().clip(&clip.id).cloned() {
                     self.key_buttons(ui, &clip.id, &base, prop, local);
                 }
@@ -599,12 +794,18 @@ impl SpliceApp {
         }
     }
 
-    fn group(ui: &mut Ui, title: &str, badge: Option<String>, open: bool, body: impl FnOnce(&mut Ui)) {
+    /// Whether the group's body showed.
+    fn group(ui: &mut Ui, title: &str, badge: Option<String>, open: bool, body: impl FnOnce(&mut Ui)) -> bool {
         let head = match badge {
             Some(b) => format!("{title}  ·  {b}"),
             None => title.to_string(),
         };
-        egui::CollapsingHeader::new(head).id_salt(("fx", title)).default_open(open).show(ui, body);
+        egui::CollapsingHeader::new(head)
+            .id_salt(("fx", title))
+            .default_open(open)
+            .show(ui, body)
+            .body_returned
+            .is_some()
     }
 
     fn crop_ui(&mut self, ui: &mut Ui, clip: &Clip, fx: &ClipFx) {
@@ -633,9 +834,9 @@ impl SpliceApp {
         let masks = clip.effects.as_ref().and_then(|e| e.masks.clone()).unwrap_or_default();
         let badge = (!masks.is_empty()).then(|| masks.len().to_string());
         let open = self.effects.mask.is_some();
-        Self::group(ui, "Masks", badge, open, |ui| {
+        let shown = Self::group(ui, "Masks", badge, open, |ui| {
             if masks.len() < grade::MAX_MASKS {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for (shape, label) in
                         [("rectangle", "+ Rectangle"), ("ellipse", "+ Ellipse"), ("polygon", "+ Polygon")]
                     {
@@ -707,7 +908,7 @@ impl SpliceApp {
                     }
                     if m.shape == "polygon" {
                         let count = m.points.as_ref().map_or(0, Vec::len);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui
                                 .add_enabled(count < MAX_POLYGON_POINTS, egui::Button::new("Add corner"))
                                 .on_hover_text("A corner halfway along the longest side")
@@ -753,6 +954,7 @@ impl SpliceApp {
             };
             ui.add(egui::Label::new(egui::RichText::new(help).color(theme::MUTED)).wrap());
         });
+        self.effects.masks_open = shown;
     }
 
     fn key_ui(&mut self, ui: &mut Ui, clip: &Clip, fx: &ClipFx) {
@@ -768,7 +970,7 @@ impl SpliceApp {
                 self.fx_change(&clip.id, f, true);
             }
             let k = key.clone().unwrap_or_default();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Key colour");
                 let c = parse_hex(k.color.as_deref().unwrap_or("#00ff00"));
                 let mut col = Color32::from_rgb(c[0], c[1], c[2]);
@@ -800,9 +1002,7 @@ impl SpliceApp {
                 for (label, default, field) in sliders {
                     let mut kk = k.clone();
                     let mut v = field(&mut kk).unwrap_or(default);
-                    ui.horizontal(|ui| {
-                        ui.add_sized([LABEL_W, 18.0], egui::Label::new(label).truncate());
-                        ui.spacing_mut().slider_width = (ui.available_width() - 70.0).clamp(40.0, 260.0);
+                    labelled(ui, self.effects.panel_right, label, VALUE_W, |ui| {
                         let r = ui
                             .add(egui::Slider::new(&mut v, 0.0..=100.0).trailing_fill(true).step_by(1.0).suffix(" %"));
                         if r.changed() || r.drag_stopped() {
@@ -858,60 +1058,69 @@ impl SpliceApp {
         });
     }
 
-    /// The stabilisation's state for clip `c`.
-    pub fn stabilise_state(&mut self, c: &Clip) -> StabiliseState {
-        let Some(s) = c.effects.as_ref().and_then(|e| e.stabilize.as_ref()) else { return StabiliseState::None };
-        let Some(id) = s.analysis.clone() else { return StabiliseState::None };
-        if self.effects.cancelling.lock().is_ok_and(|c| c.contains(&id)) {
-            return StabiliseState::Failed("Cancelling…".into());
+    /// Why clip `c` cannot be stabilised, if it cannot (the validator's own words: stills,
+    /// generators, nested and multicam clips, camera RAW).
+    pub fn stabilise_refusal(&self, c: &Clip) -> Option<&'static str> {
+        use splice_model::validate::features::{STABILIZE_RAW, STABILIZE_SOURCE};
+        if c.kind != ClipKind::Video || self.is_adjustment(c) {
+            return Some(STABILIZE_SOURCE);
         }
-        let st = self.stabilizer().status(&id);
-        match st {
-            Status::Running { progress } => StabiliseState::Running(progress),
-            Status::Done { frames, shake, .. } => {
-                // Done, but for this clip's range and file now?
-                let (a, b) = clip_source_range(c);
-                let current = self
-                    .clip_path(c)
-                    .and_then(|p| stabilize::FileIdentity::of(&p).ok())
-                    .map(|f| stabilize::analysis_id(&f, a, b));
-                if current.is_some_and(|cur| cur != id) {
-                    return StabiliseState::Stale;
-                }
-                let mut t = format!("Analysed {frames} frames");
-                if shake.is_finite() {
-                    t.push_str(&format!(" · measured shake {shake:.1} px/frame"));
-                }
-                t.push('.');
-                StabiliseState::Done(t)
-            }
-            Status::Failed(e) => StabiliseState::Failed(e),
-            Status::Cancelled => StabiliseState::Failed("Analysis cancelled: analyse the clip again.".into()),
-            Status::Unknown => {
-                StabiliseState::Failed("This clip has not been analysed on this computer: analyse it again.".into())
-            }
+        let Some(m) = self.doc.project().media_of(c) else { return Some(STABILIZE_SOURCE) };
+        let generator = m.extra.get("nativeGenerator").is_some_and(|v| !v.is_null());
+        if m.still == Some(true) || m.nested_project.is_some() || m.multicam.is_some() || generator {
+            return Some(STABILIZE_SOURCE);
         }
+        if m.raw == Some(true) {
+            return Some(STABILIZE_RAW);
+        }
+        None
     }
 
-    /// Starts analysing clip `id`'s motion (one edit: the analysis it uses).
+    /// The stabilisation's state for clip `c`, as the worker last found it (asked again now and
+    /// then; nothing is read from disk here).
+    pub fn stabilise_state(&mut self, c: &Clip) -> StabiliseState {
+        if let Some(why) = self.stabilise_refusal(c) {
+            return StabiliseState::Ineligible(why.to_string());
+        }
+        let Some(id) = c.effects.as_ref().and_then(|e| e.stabilize.as_ref()).and_then(|s| s.analysis.clone()) else {
+            return StabiliseState::None;
+        };
+        let Some(path) = self.clip_path(c) else {
+            return StabiliseState::Failed("This clip's media is offline.".into());
+        };
+        let ask = Ask::new(&id, &path, clip_source_range(c));
+        self.analyses().state(&ask)
+    }
+
+    /// Starts analysing clip `id`'s motion: the edit (the analysis it uses) first, so a refused
+    /// edit (a locked track) starts nothing; the worker then runs it.
     pub fn analyse(&mut self, id: &ClipId) -> Result<(), String> {
         let c = self.doc.project().clip(id).cloned().ok_or("That clip is gone.")?;
-        if c.kind != ClipKind::Video || self.is_adjustment(&c) {
-            return Err("Stabilize a video clip.".into());
+        if let Some(why) = self.stabilise_refusal(&c) {
+            return Err(format!("{why}."));
         }
         let path = self.clip_path(&c).ok_or("This clip's media is offline.")?;
         let (a, b) = clip_source_range(&c);
-        let analysis = self.stabilizer().start(&path, a, b)?;
+        if !(a.is_finite() && b.is_finite()) || b <= a || a < 0.0 {
+            return Err("The clip's source range cannot be analyzed.".into());
+        }
+        if b - a > stabilize::MAX_RANGE_SECONDS {
+            return Err(format!("{}.", stabilize::TOO_LONG));
+        }
+        // The analysis's id names the file (its identity) and the range.
+        let file = stabilize::FileIdentity::of(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let analysis = stabilize::analysis_id(&file, a, b);
         let mut fx = ClipFx::of(&c);
         let ef = fx.effects.get_or_insert_with(Default::default);
         let s = ef.stabilize.get_or_insert_with(Stabilize::default);
-        s.analysis = Some(analysis);
+        s.analysis = Some(analysis.clone());
         s.source = Some([a, b]);
         self.edit(|p, ctx, _| grade::edit_clip(p, id, ctx, |clip| fx.apply(clip)))?;
+        self.analyses().start(&path, (a, b), &analysis);
         Ok(())
     }
 
-    /// Stops clip `id`'s analysis (waits for it off the interface).
+    /// Stops clip `id`'s analysis (the worker waits for it).
     pub fn cancel_analysis(&mut self, id: &ClipId) -> Result<(), String> {
         let c = self.doc.project().clip(id).cloned().ok_or("That clip is gone.")?;
         let analysis = c
@@ -919,38 +1128,23 @@ impl SpliceApp {
             .as_ref()
             .and_then(|e| e.stabilize.as_ref())
             .and_then(|s| s.analysis.clone())
-            .ok_or("Nothing is being analysed.")?;
-        let st = self.stabilizer();
-        let cancelling = self.effects.cancelling.clone();
-        if let Ok(mut set) = cancelling.lock() {
-            set.insert(analysis.clone());
-        }
-        let ctx = self.effects.repaint.clone();
-        std::thread::Builder::new()
-            .name("splice-stabilize-cancel".into())
-            .spawn(move || {
-                st.cancel(&analysis);
-                if let Ok(mut set) = cancelling.lock() {
-                    set.remove(&analysis);
-                }
-                if let Some(ctx) = ctx {
-                    ctx.request_repaint();
-                }
-            })
-            .map_err(|e| e.to_string())?;
+            .ok_or("Nothing is being analyzed.")?;
+        self.analyses().cancel(&analysis);
         Ok(())
     }
 
     fn stabilise_ui(&mut self, ui: &mut Ui, clip: &Clip, fx: &ClipFx) {
         let s = clip.effects.as_ref().and_then(|e| e.stabilize.clone());
-        let state = self.stabilise_state(clip);
         let badge = s.as_ref().and_then(|s| s.analysis.as_ref()).map(|_| "on".to_string());
-        let running = matches!(state, StabiliseState::Running(_));
-        if running {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
-        }
-        Self::group(ui, "Stabilization", badge, running, |ui| {
-            ui.horizontal(|ui| {
+        // The state is asked for only while the group is open.
+        Self::group(ui, "Stabilization", badge, false, |ui| {
+            let state = self.stabilise_state(clip);
+            if let StabiliseState::Ineligible(why) = &state {
+                ui.add(egui::Label::new(egui::RichText::new(format!("{why}.")).color(theme::MUTED)).wrap());
+                return;
+            }
+            let running = matches!(state, StabiliseState::Running(_));
+            ui.horizontal_wrapped(|ui| {
                 let again = s.as_ref().and_then(|s| s.analysis.as_ref()).is_some();
                 if ui
                     .add_enabled(!running, egui::Button::new(if again { "Analyze again" } else { "Analyze" }))
@@ -971,9 +1165,7 @@ impl SpliceApp {
                         self.fx_change(&clip.id, f, true);
                     }
                     if ui.button("Reset").on_hover_text("Remove the stabilization").clicked() {
-                        if running {
-                            self.pending.push(Command::CancelAnalysis(clip.id.clone()));
-                        }
+                        // Its analysis stops once no clip uses it (`effects_housekeeping`).
                         let mut f = fx.clone();
                         if let Some(e) = f.effects.as_mut() {
                             e.stabilize = None;
@@ -986,17 +1178,17 @@ impl SpliceApp {
                 StabiliseState::None => {
                     ui.label(egui::RichText::new("Not analyzed.").color(theme::MUTED));
                 }
+                StabiliseState::Checking | StabiliseState::Ineligible(_) => {
+                    ui.label(egui::RichText::new("Checking the analysis…").color(theme::MUTED));
+                }
                 StabiliseState::Running(p) => {
                     ui.add(egui::ProgressBar::new(*p as f32).text(format!("Analyzing motion… {:.0} %", p * 100.0)));
                 }
                 StabiliseState::Done(t) => {
                     ui.label(t.as_str());
                 }
-                StabiliseState::Stale => {
-                    ui.colored_label(
-                        theme::WARN,
-                        "The clip was trimmed or its file changed since it was analyzed: analyze it again.",
-                    );
+                StabiliseState::Stale(why) => {
+                    ui.colored_label(theme::WARN, why.as_str());
                 }
                 StabiliseState::Failed(e) => {
                     ui.colored_label(theme::WARN, e.as_str());
@@ -1004,7 +1196,7 @@ impl SpliceApp {
             }
             if let Some(st) = &s {
                 let settings = stabilize::Settings::of(st);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Mode");
                     for (tripod, label) in [(false, "Smoothed"), (true, "Tripod")] {
                         if ui
@@ -1029,9 +1221,7 @@ impl SpliceApp {
                 for (label, lo, hi, default, suffix, field) in rows {
                     let mut ss = st.clone();
                     let mut v = field(&mut ss).unwrap_or(default);
-                    ui.horizontal(|ui| {
-                        ui.add_sized([LABEL_W, 18.0], egui::Label::new(label).truncate());
-                        ui.spacing_mut().slider_width = (ui.available_width() - 80.0).clamp(40.0, 260.0);
+                    labelled(ui, self.effects.panel_right, label, VALUE_W + 10.0, |ui| {
                         let r =
                             ui.add(egui::Slider::new(&mut v, lo..=hi).trailing_fill(true).step_by(1.0).suffix(suffix));
                         if label == "Max shift" {
@@ -1076,7 +1266,7 @@ impl SpliceApp {
         let Some(clip0) = self.effects_clip() else { return };
         let inside = self.doc.editor.time >= clip0.start && self.doc.editor.time < clip0.start + clip0.duration;
         // Only while picking or editing a mask over the clip: the monitor's own clicks otherwise.
-        if !self.effects.picking && (self.effects.mask.is_none() || !inside) {
+        if !self.effects.picking && (self.effects.mask.is_none() || !inside || !self.effects.masks_open) {
             self.effects.drag = None;
             return;
         }
@@ -1101,8 +1291,7 @@ impl SpliceApp {
             return;
         }
         let clip = self.fx_clip(&clip0);
-        let shown = self.shown_project();
-        let Some(map) = self.picture_map(&shown, &clip.id, rect) else { return };
+        let Some(map) = self.picture_map(&clip.id, rect) else { return };
         let local = self.clip_local(&clip);
         let Some(m) = MaskAt::of(&clip, n, local) else {
             self.effects.mask = None;
@@ -1115,14 +1304,15 @@ impl SpliceApp {
         };
         // Outline and handles.
         let painter = ui.painter_at(rect);
-        let mut outline: Vec<Pos2> = m.outline(aspect).into_iter().map(to_screen).collect();
-        if let Some(f) = outline.first().copied() {
-            outline.push(f);
+        for line in m.outline(aspect) {
+            let pts: Vec<Pos2> = line.into_iter().map(to_screen).collect();
+            painter.extend(Shape::dashed_line(&pts, Stroke::new(1.5, OVERLAY), 5.0, 3.0));
         }
-        painter.extend(Shape::dashed_line(&outline, Stroke::new(1.5, OVERLAY), 5.0, 3.0));
-        let (_, hy) = m.half(aspect);
-        painter.line_segment([to_screen((0.0, -hy)), to_screen((0.0, -hy - STEM))], Stroke::new(1.2, OVERLAY));
         let handles = m.handles(aspect);
+        if let Some((_, top)) = handles.iter().find(|(h, _)| *h == Handle::Rotate) {
+            let edge = (top.0, top.1 + STEM);
+            painter.line_segment([to_screen(edge), to_screen(*top)], Stroke::new(1.2, OVERLAY));
+        }
         for (h, q) in &handles {
             let at = to_screen(*q);
             let fill = Color32::from_rgb(0x11, 0x16, 0x0f);
@@ -1199,8 +1389,7 @@ impl SpliceApp {
         let n = self.effects.mask?;
         let clip0 = self.effects_clip()?;
         let clip = self.fx_clip(&clip0);
-        let shown = self.shown_project();
-        let map = self.picture_map(&shown, &clip.id, rect)?;
+        let map = self.picture_map(&clip.id, rect)?;
         let m = MaskAt::of(&clip, n, self.clip_local(&clip))?;
         Some(
             m.handles(map.aspect)
@@ -1217,8 +1406,7 @@ impl SpliceApp {
     pub fn picture_point(&mut self, u: f64, v: f64) -> Option<Pos2> {
         let rect = self.program_rect?;
         let clip = self.effects_clip()?;
-        let shown = self.shown_project();
-        Some(self.picture_map(&shown, &clip.id, rect)?.screen(u, v))
+        Some(self.picture_map(&clip.id, rect)?.screen(u, v))
     }
 
     /// Samples the clip's own picture (no grade, no effects) at `at` (fractions of the frame) for
@@ -1234,9 +1422,8 @@ impl SpliceApp {
             return Err("The clip's picture is still being drawn: click again in a moment.".into());
         }
         // Inside the clip's picture?
-        let shown = self.shown_project();
         let unit = Rect::from_min_size(Pos2::ZERO, vec2(1.0, 1.0));
-        let map = self.picture_map(&shown, id, unit).ok_or("The clip is not on the monitor.")?;
+        let map = self.picture_map(id, unit).ok_or("The clip is not on the monitor.")?;
         let (u, v) = map.picture(Pos2::new(at[0], at[1]));
         if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
             return Err("Click inside the selected clip to sample its colour.".into());
@@ -1245,14 +1432,20 @@ impl SpliceApp {
         let (w, h, px) = self.program.extra_view.read_display(&gpu).ok_or("The clip's picture is not drawn yet.")?;
         let cx = ((at[0] * w as f32) as i64).clamp(1, i64::from(w) - 2);
         let cy = ((at[1] * h as f32) as i64).clamp(1, i64::from(h) - 2);
-        let mut sum = [0.0f64; 3];
+        // A mostly transparent block is no colour (`effects-ui.js`: alpha summed under 9 × 128).
+        let (mut sum, mut alpha) = ([0.0f64; 3], 0.0f64);
         for dy in -1..=1 {
             for dx in -1..=1 {
                 let i = (((cy + dy) * i64::from(w) + cx + dx) * 4) as usize;
+                let a = f64::from(px[i + 3]);
+                alpha += a;
                 for (k, s) in sum.iter_mut().enumerate() {
                     *s += signal_code(f64::from(px[i + k]));
                 }
             }
+        }
+        if alpha < 9.0 * 128.0 {
+            return Err("Click inside the selected clip to sample its colour.".into());
         }
         let rgb = sum.map(|s| (s / 9.0).round().clamp(0.0, 255.0) as u8);
         let colour = hex(rgb);
@@ -1301,9 +1494,8 @@ impl SpliceApp {
                 }
             }
         }
-        let ctx =
-            splice_model::edit::ops::Ctx { time: self.doc.editor.time, selected: None, linking: false, block: None };
-        splice_model::edit::commit(shown, next, ctx).ok().flatten()
+        // Not an edit: a no-op change or a locked track must not stop the sample.
+        ValidProject::try_from(next).ok()
     }
 }
 
@@ -1357,11 +1549,25 @@ pub fn drag_mask(
             set(&mut c, "rotation", tenth(deg).clamp(-360.0, 360.0));
         }
         Handle::Size(..) => {
-            set(&mut c, "width", tenth(qx.abs() * 2.0 / aspect * 100.0).clamp(0.0, 400.0));
-            set(&mut c, "height", tenth(qy.abs() * 2.0 * 100.0).clamp(0.0, 400.0));
+            // The handle sits on the expanded edge: take the expansion back off.
+            let (hx, hy) = match m.shape.as_str() {
+                "ellipse" => {
+                    let k = m.ellipse_scale(aspect).max(1e-6);
+                    (qx.abs() / k, qy.abs() / k)
+                }
+                _ => {
+                    let e = m.expansion / 100.0;
+                    ((qx.abs() - e).max(0.0), (qy.abs() - e).max(0.0))
+                }
+            };
+            set(&mut c, "width", tenth(hx * 2.0 / aspect * 100.0).clamp(0.0, 400.0));
+            set(&mut c, "height", tenth(hy * 2.0 * 100.0).clamp(0.0, 400.0));
         }
         Handle::Point(i) => {
             let (sx, sy) = (m.width / 100.0 * aspect, m.height / 100.0);
+            let (mx, my) = m.miter(aspect, i);
+            let e = m.expansion / 100.0;
+            let (qx, qy) = (qx - e * mx, qy - e * my);
             if sx > 1e-9
                 && sy > 1e-9
                 && let Some(pt) = c
@@ -1376,13 +1582,21 @@ pub fn drag_mask(
             }
         }
         Handle::Feather => {
-            let (rx, _) = m.reach(aspect);
-            let f = (qx - rx - m.expansion / 100.0 - 0.02) * 100.0;
+            // The handle is at the feather's outer edge: half the feather beyond the edge.
+            let right = m.edge(aspect, (1.0, 0.0));
+            let f = (qx - right - FEATHER_GAP) * 200.0;
             set(&mut c, "feather", tenth(f).clamp(0.0, 100.0));
         }
         Handle::Expansion => {
-            let (_, ry) = m.reach(aspect);
-            set(&mut c, "expansion", tenth((qy - ry) * 100.0).clamp(-100.0, 100.0));
+            // The edge below the centre moves with the expansion at the shape's own rate there
+            // (one for a box side, more where an ellipse or a slanted side is crossed).
+            let e = m.expansion / 100.0;
+            let down = m.edge(aspect, (0.0, 1.0));
+            let step = 0.01;
+            let mut more = m.clone();
+            more.expansion += step * 100.0;
+            let rate = ((more.edge(aspect, (0.0, 1.0)) - down) / step).max(1e-3);
+            set(&mut c, "expansion", tenth((e + (qy - down) / rate) * 100.0).clamp(-100.0, 100.0));
         }
     }
     ClipFx::of(&c)
