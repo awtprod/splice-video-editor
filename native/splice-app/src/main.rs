@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! splice-app [project.splice]      open a project (or a reference .splice.json)
+//!   --version                      print the version and build, then quit
 //!   --size WxH                     window size
 //!   --config DIR                   settings folder (default: the user's configuration folder)
 //!   --no-recovery                  do not offer to recover autosaves
@@ -12,6 +13,9 @@
 //! ```
 //! `SPLICE_GPU=software` picks the software adapter (lavapipe, WARP); `SPLICE_GPU_ADAPTER=Intel`
 //! picks one by name.
+
+// No console window behind the editor on Windows (release builds; debug builds keep it).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -66,9 +70,13 @@ fn parse() -> Result<Args, String> {
             "--screenshot-after" => {
                 a.screenshot_after = value("--screenshot-after")?.parse().map_err(|_| "bad frame count")?
             }
+            "-V" | "--version" => {
+                println!("splice-app {}", splice_app::about::build_info().line());
+                std::process::exit(0);
+            }
             "-h" | "--help" => {
                 println!(
-                    "splice-app [project] [--size WxH] [--config DIR] [--no-recovery] [--bench-timeline N --bench-out FILE] [--screenshot FILE [--screenshot-after N]]"
+                    "splice-app [project] [--version] [--size WxH] [--config DIR] [--no-recovery] [--bench-timeline N --bench-out FILE] [--screenshot FILE [--screenshot-after N]]"
                 );
                 std::process::exit(0);
             }
@@ -143,7 +151,22 @@ impl eframe::App for App {
     }
 }
 
+/// A GUI-subsystem program has no console: when started from one (and its output is not already
+/// redirected), print there, so `--help`, `--version` and errors are seen.
+#[cfg(windows)]
+fn attach_console() {
+    use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE};
+    // SAFETY: plain Win32 calls with constant arguments; a null handle means none was inherited.
+    unsafe {
+        if GetStdHandle(STD_ERROR_HANDLE).is_null() {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    attach_console();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args = match parse() {
         Ok(a) => a,
@@ -163,7 +186,11 @@ fn main() {
     };
     eprintln!("gpu: {} ({}, {})", gpu.summary.name, gpu.summary.backend, gpu.summary.device_type);
     let mut options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("Splice").with_inner_size([args.size.0, args.size.1]),
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Splice")
+            .with_app_id(splice_app::about::APP_ID)
+            .with_icon(Arc::new(splice_app::about::window_icon()))
+            .with_inner_size([args.size.0, args.size.1]),
         ..Default::default()
     };
     options.wgpu_options.wgpu_setup = GpuContext::wgpu_setup(&gpu);

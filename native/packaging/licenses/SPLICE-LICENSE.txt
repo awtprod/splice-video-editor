@@ -1,0 +1,17 @@
+PLACEHOLDER - SPLICE'S OWN LICENCE HAS NOT BEEN CHOSEN YET
+==========================================================
+
+The licence for Splice's own code is an open decision for the project's owner. Until it is made,
+this file stands in for it in every package, and nothing in this package grants a licence to
+Splice's own code beyond what the repository says.
+
+The third-party components in this package are under their own licences, which are not
+affected by this placeholder:
+
+  THIRD-PARTY-RUST.txt  the Rust crates compiled into the programs
+  ffmpeg/               FFmpeg (LGPL 2.1 or later): notices, build recipe and full source
+  fonts/                the interface and title fonts
+
+To replace this placeholder: put the chosen licence text in
+native/packaging/licenses/SPLICE-LICENSE.txt and add the `license` field to native/Cargo.toml's
+[workspace.package] (see native/packaging/README.md).

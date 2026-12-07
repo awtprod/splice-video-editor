@@ -11,6 +11,7 @@
 //! splice codecs                                     export presets and which encoders this build has
 //! splice bench <project> [--frames N] [--mode playback|seek]   time per frame, GPU waited for
 //! splice raw probe|develop|decoders|bench ...       camera RAW without a project (see `raw.rs`)
+//! splice --version                                  the version (the workspace's) and build
 //! ```
 //!
 //! Common options: `--sequence <main|media id>`, `--media-root <dir>` (where the reference's
@@ -607,6 +608,12 @@ fn main() -> ExitCode {
     )
     .init();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.as_slice(), [a] if a == "--version" || a == "-V") {
+        let commit = option_env!("SPLICE_BUILD_COMMIT").filter(|c| !c.is_empty());
+        let commit = commit.map(|c| format!("commit {}", &c[..c.len().min(12)])).unwrap_or("local build".into());
+        println!("splice {} ({commit})", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     match run(&args) {
         Ok(code) => code,
         Err(Fail(code, msg)) => {

@@ -1,0 +1,26 @@
+FFmpeg in Splice: source, rebuilding and replacing the libraries
+================================================================
+
+Splice uses the FFmpeg libraries libavcodec, libavformat, libavutil, libswresample and
+libswscale, licensed under the GNU Lesser General Public License version 2.1 or later
+(COPYING.LGPLv2.1). Splice links them dynamically and does not modify them.
+
+Source. The complete corresponding source is in the `source` folder next to this file: the
+signed FFmpeg release tarball, every other input of the build, and the build script
+(source/build.sh) with its pinned checksums (source/sources.lock). BUILD-INFO.txt records the
+exact configure command, tool versions and enabled components. The same files are attached to
+each Splice release on the project's GitHub releases page.
+
+Replacing the libraries. You may replace them with your own build, for example one rebuilt from
+modified FFmpeg source with source/build.sh:
+
+  Windows  the DLLs next to splice-app.exe in the installation folder:
+           avcodec-*.dll, avformat-*.dll, avutil-*.dll, swresample-*.dll, swscale-*.dll
+  Linux    the files in the `lib` folder next to the programs
+           (/usr/lib/splice-video-editor/lib for the .deb):
+           libavcodec-splice.so.N, libavformat-splice.so.N, libavutil-splice.so.N,
+           libswresample-splice.so.N, libswscale-splice.so.N
+
+A replacement must keep the same major versions (the N in the file names) and be ABI-compatible
+with the FFmpeg release named in BUILD-INFO.txt. Help -> About in the editor shows the version
+and licence of the libraries it loaded.

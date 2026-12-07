@@ -8,6 +8,7 @@
 //! Everything the interface changes goes through [`commands::Command`], which the interface
 //! tests and the edit fuzzer drive directly.
 
+pub mod about;
 pub mod app;
 pub mod background;
 pub mod commands;
