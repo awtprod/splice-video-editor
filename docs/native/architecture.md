@@ -161,6 +161,8 @@ The reference's sound tests run against `splice-audio` through a renderer-under-
 | Sound clips on picture track numbers (tests do this) | Played, keyed by the positive number | Moved to spare sound tracks (−501…) on import, with their mixer settings | `splice-model` refuses sound on picture tracks |
 | Mono programs and devices | None | Stereo folds to mono as `0.7071·(L + R)` | New; a centred mono source comes back at unity |
 | Source layouts other than mono, stereo and FFmpeg's named surround layouts | Any layout FFmpeg's resampler can fold | Front, centre, LFE, back, side, back-centre and left/right-of-centre speakers, folded with FFmpeg's default coefficients (measured); any other speaker is refused with an error | Refusing beats a silent wrong fold; top and wide speakers are rare in editing sources |
+| A WAV whose data size is the streaming sentinel (0xFFFFFFFF) | FFmpeg reads samples to the end of the file, a chunk after them (`LIST`, `JUNK`) included | The same: to the end of the file, the last partial frame left out | Same as FFmpeg and the reference; a streamed file says nothing about where its samples end. Test: `wav::tests::a_zero_length_data_chunk_is_empty_and_a_streamed_one_runs_to_the_end` |
+| A WAV whose data chunk declares 0 bytes | FFmpeg reads to the end of the file | Empty, unless the RIFF size is also unknown (0xFFFFFFFF or 0): then streamed, read to the end | Zero means zero: a valid empty chunk followed by `JUNK` must not become sound. Same test |
 
 Not ported yet: selecting or mixing several audio streams of one file (`splice-media` opens the default stream), waveform/timecode sync, AAC delivery (encoder slice). AAF consolidation is `splice-aaf`'s, through `splice-audio`'s source readers (below).
 
@@ -237,6 +239,10 @@ switches; effects and unwritten edits; the same without the opt-in; a crossfade'
 an out-of-evidence length; a deletion keeping a graded clip; a check; a template; a `.drp` seed
 with and without the opt-in) give the reference's report and the same rows in every table of the
 written project, random ids masked.
+
+| Case | Reference | splice-nleprojects | Why |
+|---|---|---|---|
+| Project size limits | Premiere: 50 MiB on disk, 250 MiB expanded, 70 MiB of base64 for a project to save over (`premiere.py`). Resolve: a `.drp` up to 256 MiB, 20,000 members, 128 MiB per XML member, 384 MiB of XML in all, 3,000,000 elements; a library database up to 512 MiB, 600,000 rows (`resolve/source.py`) | The same limits, byte for byte; a larger file is refused by its size on disk before it is read | Same as reference |
 
 Resolve saving never writes a `.drp` and never changes an existing project, in the reference and
 here alike: a save adds a new project folder to the library, built from a copy of the seed in the
