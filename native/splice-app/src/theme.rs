@@ -91,3 +91,23 @@ pub fn apply(ctx: &egui::Context) {
         s.text_styles.insert(TextStyle::Monospace, FontId::monospace(13.0));
     });
 }
+
+/// Text from another library's report in characters the interface font has (arrows and ticks
+/// spelled out), so nothing shows as a box.
+pub fn shown(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '→' | '⟶' => out.push_str("->"),
+            '←' | '⟵' => out.push_str("<-"),
+            '⇒' => out.push_str("=>"),
+            '↔' => out.push_str("<->"),
+            '✓' | '✔' => out.push_str("ok"),
+            '✗' | '✘' => out.push('x'),
+            '≤' => out.push_str("<="),
+            '≥' => out.push_str(">="),
+            _ => out.push(c),
+        }
+    }
+    out
+}

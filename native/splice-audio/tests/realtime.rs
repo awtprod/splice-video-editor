@@ -358,3 +358,30 @@ fn a_mix_change_while_playing_is_heard_within_a_few_periods_without_a_gap() {
     let (peak, _) = engine.meters()[0];
     assert!((peak - 0.1768).abs() < 0.01, "A1 at half level: peak {peak}");
 }
+
+#[test]
+fn a_track_trim_is_heard_without_a_new_mix_and_the_next_plan_resets_it() {
+    let (engine, _) = start(Layout::Stereo, 2, 256);
+    engine.play();
+    wait(400);
+    let level = |e: &Engine| {
+        let _ = e.meters();
+        wait(120);
+        e.meters()[0].0
+    };
+    assert!((level(&engine) - 0.3536).abs() < 0.01);
+    // A1 at half level as a trim: heard within the ring's length, no plan asked for.
+    engine.set_track_trim(-1, 0.5, 0.5);
+    wait(150);
+    let trimmed = level(&engine);
+    assert!((trimmed - 0.1768).abs() < 0.01, "trimmed peak {trimmed}");
+    assert_eq!(engine.plan_generations(), (0, 0), "a trim builds no new mix");
+    assert_eq!(engine.stats().switches, 0);
+    // An unknown track is ignored.
+    engine.set_track_trim(-7, 0.0, 0.0);
+    // The next plan (the drag made an edit) has the committed values: trims go.
+    engine.set_plan(plan_with_mix(serde_json::json!({"route": "center"})));
+    wait(200);
+    let after = level(&engine);
+    assert!((after - 0.3536).abs() < 0.01, "after the plan, peak {after}");
+}

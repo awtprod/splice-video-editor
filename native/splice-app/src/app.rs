@@ -31,11 +31,27 @@ pub enum Tab {
     Program,
     Timeline,
     Inspector,
+    Colour,
+    Scopes,
+    Markers,
+    Mixer,
+    Multicam,
 }
 
 impl Tab {
     /// Every panel.
-    pub const ALL: [Tab; 5] = [Tab::Bins, Tab::Source, Tab::Program, Tab::Timeline, Tab::Inspector];
+    pub const ALL: [Tab; 10] = [
+        Tab::Bins,
+        Tab::Source,
+        Tab::Program,
+        Tab::Timeline,
+        Tab::Inspector,
+        Tab::Colour,
+        Tab::Scopes,
+        Tab::Markers,
+        Tab::Mixer,
+        Tab::Multicam,
+    ];
     /// The panel's title.
     pub fn title(self) -> &'static str {
         match self {
@@ -44,19 +60,25 @@ impl Tab {
             Tab::Program => "Program",
             Tab::Timeline => "Timeline",
             Tab::Inspector => "Inspector",
+            Tab::Colour => "Colour",
+            Tab::Scopes => "Scopes",
+            Tab::Markers => "Markers",
+            Tab::Mixer => "Mixer",
+            Tab::Multicam => "Multicam",
         }
     }
 }
 
 /// The default layout: source and program monitors side by side with the inspector, bins and
-/// timeline below.
+/// timeline below. The multicam angles and the scopes are tabs beside the source monitor; the
+/// colour page, markers and mixer beside the inspector.
 pub fn default_layout() -> DockState<Tab> {
-    let mut d = DockState::new(vec![Tab::Source]);
+    let mut d = DockState::new(vec![Tab::Source, Tab::Multicam, Tab::Scopes]);
     let s = d.main_surface_mut();
     let [top, bottom] = s.split_below(NodeIndex::root(), 0.52, vec![Tab::Timeline]);
     let [source, right] = s.split_right(top, 0.40, vec![Tab::Program]);
     let _ = source;
-    s.split_right(right, 0.68, vec![Tab::Inspector]);
+    s.split_right(right, 0.68, vec![Tab::Inspector, Tab::Colour, Tab::Markers, Tab::Mixer]);
     s.split_left(bottom, 0.26, vec![Tab::Bins]);
     d
 }
@@ -141,6 +163,32 @@ pub struct ProgramMonitor {
     pub audio: Box<dyn AudioMonitor>,
     pub last: Drawn,
     rendered: Option<(Time, splice_model::ValidProject, (u32, u32))>,
+    /// The second picture the panels asked for (a multicam grid, the colour page's "before").
+    pub extra_view: MonitorView,
+    /// What was asked of the renderer beside the frame, last time.
+    aux: Option<AuxKey>,
+    /// The "before" picture is being drawn (the colour page's split is on).
+    pub aux_before: Option<()>,
+}
+
+/// What the panels asked for beside the program frame (to notice a change).
+#[derive(Clone)]
+struct AuxKey {
+    scopes: bool,
+    multicam: Option<(splice_engine::MulticamPosition, (u32, u32))>,
+    before: Option<splice_model::ValidProject>,
+}
+
+impl PartialEq for AuxKey {
+    fn eq(&self, o: &AuxKey) -> bool {
+        self.scopes == o.scopes
+            && self.multicam == o.multicam
+            && match (&self.before, &o.before) {
+                (None, None) => true,
+                (Some(a), Some(b)) => splice_model::ValidProject::ptr_eq(a, b),
+                _ => false,
+            }
+    }
 }
 
 /// A status-bar message.
@@ -203,7 +251,7 @@ pub struct SpliceApp {
     pub strips: crate::strips::Strips,
     /// A track fader or pan being dragged: the project with it applied, which the sound plays
     /// until the drag ends and the change is made (one undo step).
-    pub mix_preview: Option<(u16, splice_model::edit::project_ops::MixPatch, splice_model::ValidProject)>,
+    pub mix_preview: Option<(u16, splice_model::edit::project_ops::MixPatch)>,
     /// The playhead time the sound last heard while paused (a change scrubs).
     scrubbed: Option<Time>,
     /// Sound output devices (listed when the preferences are first opened).
@@ -232,6 +280,15 @@ pub struct SpliceApp {
     pub program_force: bool,
     /// Where each panel was drawn last frame (tests crop screenshots with them).
     pub panel_rects: HashMap<Tab, egui::Rect>,
+    /// The panels drawn this frame (the front tab of each group).
+    pub visible: std::collections::HashSet<Tab>,
+    /// Where the program picture was drawn last frame.
+    pub program_rect: Option<egui::Rect>,
+    pub colour: crate::colour::ColourPage,
+    pub scopes: crate::scopes::ScopesView,
+    /// Trim mode, when on.
+    pub trim: Option<crate::trim::TrimMode>,
+    pub markers: crate::markers::MarkersView,
     /// Where the source picture was drawn last frame.
     pub source_rect: Option<egui::Rect>,
     /// Saves, autosaves and folder listings running off the interface thread.
@@ -272,6 +329,13 @@ pub struct Startup {
 }
 
 impl SpliceApp {
+    /// Brings a panel to the front of its group.
+    pub fn show_tab(&mut self, tab: Tab) {
+        if let Some(path) = self.dock.find_tab(&tab) {
+            let _ = self.dock.set_active_tab(path);
+        }
+    }
+
     /// The application, with or without a GPU (without one, the monitors show nothing).
     pub fn new(startup: Startup, gpu: Option<GpuContext>) -> SpliceApp {
         let config_dir = startup.config_dir.unwrap_or_else(crate::prefs::config_dir);
@@ -321,6 +385,9 @@ impl SpliceApp {
                 audio: Box::new(audio),
                 last: Drawn::Black,
                 rendered: None,
+                extra_view: MonitorView::default(),
+                aux: None,
+                aux_before: None,
             },
             levels: Levels::default(),
             strips: crate::strips::Strips::default(),
@@ -344,6 +411,12 @@ impl SpliceApp {
             close_now: false,
             program_force: true,
             panel_rects: HashMap::new(),
+            visible: Default::default(),
+            program_rect: None,
+            colour: Default::default(),
+            scopes: Default::default(),
+            trim: None,
+            markers: Default::default(),
             source_rect: None,
             background: Default::default(),
             generation: 0,
@@ -365,7 +438,40 @@ impl SpliceApp {
         {
             app.notify_error(e);
         }
+        // Kept Resolve projects no project refers to any more are bounded in age and size.
+        app.prune_kept();
         app
+    }
+
+    /// The folders Help > About lists, with what they hold.
+    pub fn about_folders(&self) -> Vec<String> {
+        let folder = self.resolve_originals();
+        let refs = self.kept_references();
+        let u = crate::kept::usage(&folder, &refs.shas);
+        let mut lines = vec![
+            format!("Settings: {}", self.config_dir.display()),
+            format!("Autosaves: {}", self.doc.autosave_dir.display()),
+            format!(
+                "Resolve projects kept as opened (for Save to Resolve library): {}, {} cop{} ({} referred to by a project), {} of {}; others go after {} days",
+                folder.display(),
+                u.files,
+                if u.files == 1 { "y" } else { "ies" },
+                u.referenced,
+                crate::kept::size_text(u.bytes),
+                crate::kept::size_text(crate::kept::KEEP_CAP),
+                crate::kept::KEEP_DAYS
+            ),
+        ];
+        if !refs.unreadable.is_empty() {
+            lines.push(format!(
+                "None of them is removed while {} recent project{} or autosave{} cannot be read: {}",
+                refs.unreadable.len(),
+                if refs.unreadable.len() == 1 { "" } else { "s" },
+                if refs.unreadable.len() == 1 { "" } else { "s" },
+                refs.unreadable.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        lines
     }
 
     /// Shows a message in the status bar.
@@ -405,6 +511,14 @@ impl SpliceApp {
         // nor a frame of its picture.
         self.prober.cancel_all();
         self.program.renderer.reset();
+        self.program.aux = None;
+        // The second picture (multicam angles, the colour page's "before") held the old
+        // document's frame: black until the new one draws its own.
+        if let Some(g) = self.gpu.clone() {
+            self.program.extra_view.clear(&g);
+        }
+        self.trim = None;
+        self.colour.preview = None;
         self.generation += 1;
         // The old writer finishes what it was given; the new document gets its own.
         self.writer = crate::writer::Writer::new(self.write_hook.clone());
@@ -448,6 +562,17 @@ impl SpliceApp {
 
     /// Opens a media item in the source monitor (at `at`, or where it was).
     pub fn open_source(&mut self, id: &MediaId, at: Option<Time>) -> Result<(), String> {
+        self.open_source_from(id, at, None)
+    }
+
+    /// Opens a source as [`SpliceApp::open_source`]; from a timeline clip (Match Frame) a RAW
+    /// original is developed with that clip's RAW settings.
+    pub fn open_source_from(
+        &mut self,
+        id: &MediaId,
+        at: Option<Time>,
+        from: Option<&splice_model::schema::Clip>,
+    ) -> Result<(), String> {
         let p = self.doc.project().clone();
         let m = p.media_by_id(id).ok_or("Media is unavailable.")?;
         // A subclip plays from its root file (positions are the root's own time).
@@ -479,8 +604,74 @@ impl SpliceApp {
         );
         self.source.shift = shift;
         self.source.proxy = proxy;
+        // Camera RAW originals have no FFmpeg decoder: the engine develops them, in a project of
+        // this one clip (its RAW settings and colour reading as the program would use them).
+        let raw = self.source.file.as_deref().is_some_and(|f| splice_raw::vendor::detect(f).is_some())
+            || item.raw == Some(true);
+        let engine = if raw && video {
+            match self.source_project(
+                item,
+                rate.unwrap_or(p.frame_rate),
+                duration,
+                from.and_then(|c| c.raw_settings.clone()),
+            ) {
+                Ok(sp) => Some(sp),
+                Err(e) => {
+                    self.source.status = e;
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        self.source.use_engine(engine, self.doc.base_dir().map(Path::to_path_buf));
         self.frame_sync();
         Ok(())
+    }
+
+    /// A project of one clip showing a media item whole, at its own rate and size (the source
+    /// monitor draws RAW originals through the engine with it).
+    pub fn source_project(
+        &self,
+        item: &Media,
+        rate: FrameRate,
+        duration: Time,
+        raw_settings: Option<splice_model::schema::RawSettings>,
+    ) -> Result<splice_model::ValidProject, String> {
+        let full = splice_model::migrate::export_reference(self.doc.project());
+        let m = full
+            .get("media")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.iter().find(|x| x.get("id").and_then(|i| i.as_str()) == Some(item.id.as_str())))
+            .cloned()
+            .ok_or("Media is unavailable.")?;
+        let probed = self.probed.get(&item.id);
+        let dim = |k: &str, probed: Option<u32>, fallback: u32| {
+            probed
+                .filter(|v| *v > 0)
+                .or_else(|| item.extra.get(k).and_then(|v| v.as_u64()).map(|v| v as u32))
+                .unwrap_or(fallback)
+        };
+        let p = self.doc.project();
+        let (w, h) =
+            (dim("width", probed.map(|i| i.width), p.width), dim("height", probed.map(|i| i.height), p.height));
+        let (d, n) = rate.frame().as_ratio();
+        let frames = rate.frame_round(duration).max(1);
+        let json = serde_json::json!({
+            "name": item.name, "width": w, "height": h, "fps": rate.as_f64(), "frameRate": format!("{n}/{d}"),
+            "media": [m],
+            "clips": [{"id": "source", "mediaId": item.id.as_str(), "type": "video", "track": 1, "start": 0,
+                       "duration": rate.frames(frames).as_secs_f64(), "in": 0}],
+        });
+        let imported = splice_model::migrate::import_reference(&json, splice_model::migrate::ImportOptions::default())
+            .map_err(|e| format!("{}: {}", item.name, e.message))?;
+        let mut project = imported.valid().map_err(|e| format!("{}: {}", item.name, e.message))?.into_project();
+        if raw_settings.is_some()
+            && let Some(i) = project.clips.position("source")
+        {
+            project.clips.make_mut(i).raw_settings = raw_settings;
+        }
+        splice_model::ValidProject::check(project).map_err(|e| format!("{}: {}", item.name, e.message))
     }
 
     /// Waits until every probe and background job has finished and been taken in (tests, and
@@ -735,7 +926,7 @@ impl SpliceApp {
             }
         }
         let base = self.doc.base_dir().map(Path::to_path_buf);
-        let sound = self.mix_preview.as_ref().map(|(_, _, q)| q.clone()).unwrap_or_else(|| p.clone());
+        let sound = p.clone();
         let req = RenderRequest { project: &sound, time: t, playing: Some(self.transport.rate), base: base.as_deref() };
         self.program.audio.play(&req);
         self.scrubbed = Some(t);
@@ -744,18 +935,20 @@ impl SpliceApp {
     /// A track fader or pan is being dragged: the sound plays the project with `patch` applied
     /// to track `n` until the drag ends (when it becomes one edit).
     pub fn preview_mix(&mut self, n: u16, patch: splice_model::edit::project_ops::MixPatch) {
-        let mut merged = self.mix_preview.as_ref().filter(|(t, _, _)| *t == n).map(|(_, p, _)| *p).unwrap_or_default();
+        let mut merged = self.mix_preview.as_ref().filter(|(t, _)| *t == n).map(|(_, p)| *p).unwrap_or_default();
         if patch.gain.is_some() {
             merged.gain = patch.gain;
         }
         if patch.pan.is_some() {
             merged.pan = patch.pan;
         }
-        let ctx =
-            splice_model::edit::ops::Ctx { time: self.doc.editor.time, selected: None, linking: true, block: None };
-        if let Ok(Some(next)) = splice_model::edit::project_ops::set_track_mix(self.doc.project(), n, merged, ctx) {
-            self.mix_preview = Some((n, merged, next));
-        }
+        let mix =
+            self.doc.project().track_mix.as_ref().and_then(|m| m.get(&format!("-{n}"))).cloned().unwrap_or_default();
+        let gain = merged.gain.unwrap_or(mix.gain.unwrap_or(100.0));
+        let pan = merged.pan.unwrap_or(mix.pan.unwrap_or(0.0));
+        // Heard at once as a realtime trim on the track (no new mix is built while dragging).
+        self.program.audio.preview_track(n, gain, pan);
+        self.mix_preview = Some((n, merged));
     }
 
     /// Runs the scrub step now (tests; the frame loop runs it every frame).
@@ -782,8 +975,29 @@ impl SpliceApp {
     pub fn update_program(&mut self) -> bool {
         let Some(gpu) = self.gpu.clone() else { return false };
         let Some(size) = self.program.view.size() else { return false };
-        let p = self.doc.project().clone();
+        let p = self.shown_project();
         let t = self.doc.editor.time;
+        // What the open panels want beside the frame.
+        let scopes = self.visible.contains(&Tab::Scopes);
+        let multicam = self.multicam_ask(&p);
+        let before = if multicam.is_none() { self.before_project(&p) } else { None };
+        if before.is_some()
+            && let Err(e) = self.program.extra_view.ensure(&gpu, size.0, size.1)
+        {
+            log::warn!("before/after picture: {e}");
+        }
+        let key = AuxKey { scopes, multicam: multicam.clone(), before: before.clone() };
+        if self.program.aux.as_ref() != Some(&key) {
+            let extra = match (multicam, before) {
+                (Some((position, size)), _) => Some(crate::engine::Extra::Multicam { position, size }),
+                (None, Some(project)) => Some(crate::engine::Extra::Before { project }),
+                _ => None,
+            };
+            self.program.aux_before = key.before.as_ref().map(|_| ());
+            self.program.renderer.set_aux(crate::engine::Aux { scopes, extra });
+            self.program.aux = Some(key);
+            self.program_force = true;
+        }
         let same = self
             .program
             .rendered
@@ -796,7 +1010,8 @@ impl SpliceApp {
         let playing = (self.transport.rate != 0.0).then_some(self.transport.rate);
         let base = self.doc.base_dir().map(Path::to_path_buf);
         let req = RenderRequest { project: &p, time: t, playing, base: base.as_deref() };
-        let drawn = self.program.renderer.render(&gpu, &req, &mut self.program.view);
+        let drawn =
+            self.program.renderer.render_with(&gpu, &req, &mut self.program.view, Some(&mut self.program.extra_view));
         let waiting = drawn == Drawn::Waiting;
         self.program.last = drawn;
         // While playing the picture on screen may be an earlier frame than `t` (the newest one
@@ -886,6 +1101,7 @@ impl SpliceApp {
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        self.visible.clear();
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let mut dock = std::mem::replace(&mut self.dock, DockState::new(vec![]));
             DockArea::new(&mut dock)
@@ -991,6 +1207,11 @@ impl SpliceApp {
                 .collect()
         });
         for (key, physical, mods) in presses {
+            // Keys of a mode (multicam angles, trim mode) come first.
+            if !typing && let Some(c) = self.mode_key(key, mods) {
+                self.pending.push(c);
+                continue;
+            }
             let Some(action) = self.keymap.lookup(key, physical, mods) else { continue };
             // While a text field has focus only the project commands with Ctrl work.
             let anywhere = matches!(
@@ -1002,6 +1223,11 @@ impl SpliceApp {
             }
             self.pending.push(Command::Action(action));
         }
+    }
+
+    /// A key a mode takes before the keymap.
+    fn mode_key(&mut self, key: egui::Key, mods: egui::Modifiers) -> Option<Command> {
+        self.trim_key(key, mods).or_else(|| self.multicam_key(key, mods))
     }
 
     fn menu_bar(&mut self, ui: &mut Ui) {
@@ -1059,6 +1285,20 @@ impl SpliceApp {
                 if ui.add_enabled(self.interchange.is_none(), egui::Button::new("AAF turnover for sound…")).clicked()
                 {
                     self.open_aaf_dialog();
+                    ui.close();
+                }
+                ui.separator();
+                if ui.add_enabled(self.interchange.is_none(), egui::Button::new("Import timeline…")).clicked() {
+                    self.open_file_dialog(crate::dialogs::Purpose::ImportTimeline);
+                    ui.close();
+                }
+                if ui.add_enabled(self.interchange.is_none(), egui::Button::new("Export timeline…")).clicked() {
+                    self.open_timeline_export();
+                    ui.close();
+                }
+                if ui.add_enabled(self.interchange.is_none(), egui::Button::new("Save to Resolve library…")).clicked()
+                {
+                    self.open_resolve_save();
                     ui.close();
                 }
                 ui.separator();
@@ -1241,6 +1481,19 @@ pub fn media_item(id: &MediaId, info: &ProbeInfo, bin: Option<String>) -> Media 
     }
     m.fps = info.fps();
     m.bin = bin;
+    if let Some((format, defaults)) = &info.raw {
+        // A camera original: the engine develops it (`splice-raw`), with these as the clip's
+        // RAW settings until changed.
+        m.raw = Some(true);
+        m.extra.insert("rawFormat".into(), format.clone().into());
+        if !defaults.is_null() {
+            m.extra.insert("rawDefaults".into(), defaults.clone());
+        }
+        if info.width > 0 && info.height > 0 {
+            m.extra.insert("width".into(), info.width.into());
+            m.extra.insert("height".into(), info.height.into());
+        }
+    }
     m
 }
 
@@ -1266,19 +1519,26 @@ impl TabViewer for Tabs<'_> {
 
     fn scroll_bars(&self, tab: &Tab) -> [bool; 2] {
         match tab {
-            Tab::Inspector => [false, true],
+            Tab::Inspector | Tab::Markers => [false, true],
+            Tab::Mixer => [true, false],
             _ => [false, false],
         }
     }
 
     fn ui(&mut self, ui: &mut Ui, tab: &mut Tab) {
         self.app.panel_rects.insert(*tab, ui.max_rect());
+        self.app.visible.insert(*tab);
         match tab {
             Tab::Bins => self.app.bins_ui(ui),
             Tab::Source => self.app.source_ui(ui),
             Tab::Program => self.app.program_ui(ui),
             Tab::Timeline => self.app.timeline_ui(ui),
             Tab::Inspector => self.app.inspector_ui(ui),
+            Tab::Colour => self.app.colour_ui(ui),
+            Tab::Scopes => self.app.scopes_ui(ui),
+            Tab::Markers => self.app.markers_ui(ui),
+            Tab::Mixer => self.app.mixer_ui(ui),
+            Tab::Multicam => self.app.multicam_ui(ui),
         }
     }
 }

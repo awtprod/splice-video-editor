@@ -146,8 +146,9 @@ impl SpliceApp {
             return Err("A turnover or project conversion is already running.".into());
         }
         let shown = path.display().to_string();
+        let keep = self.resolve_originals();
         self.interchange = Some(crate::interchange::Job::spawn(format!("Opening {shown}"), move || {
-            Outcome::Opened(crate::interchange::open(&path, index))
+            Outcome::Opened(crate::interchange::open(&path, index, Some(&keep)))
         }));
         // The user has chosen to replace this document: it takes no more edits until the new
         // one is in (or the open fails and it is given back).
@@ -184,6 +185,10 @@ impl SpliceApp {
     pub fn take_interchange(&mut self) {
         let Some(outcome) = self.interchange.as_ref().and_then(|j| j.take()) else { return };
         self.interchange = None;
+        if matches!(outcome, Outcome::TimelineExported(_) | Outcome::TimelineImported(_) | Outcome::ResolveSaved(..)) {
+            self.take_timeline_outcome(outcome);
+            return;
+        }
         if matches!(outcome, Outcome::Opened(_)) {
             self.doc.editor.edit_block = None;
             if matches!(self.dialog, Some(Dialog::Busy(_))) {
@@ -232,6 +237,7 @@ impl SpliceApp {
                 }
                 self.notify_error(e);
             }
+            Outcome::TimelineExported(_) | Outcome::TimelineImported(_) | Outcome::ResolveSaved(..) => {}
             Outcome::Turnover(Err(e)) => {
                 self.notify_error(format!("AAF turnover: {e}"));
                 self.dialog = Some(Dialog::TurnoverDone(format!("The turnover was not written.\n\n{e}")));
@@ -289,7 +295,7 @@ impl SpliceApp {
                     ui.heading(&title);
                     egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
                         for l in &lines {
-                            ui.label(RichText::new(l).small());
+                            ui.label(RichText::new(crate::theme::shown(l)).small());
                         }
                     });
                     if ui.button("Close").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {

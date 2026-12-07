@@ -61,6 +61,27 @@ pub fn devices() -> Vec<(String, String)> {
         .collect()
 }
 
+/// The trim (left, right) that takes a track planned at `from_gain`/`from_pan` to
+/// `to_gain`/`to_pan`: the fader ratio times the change in stereo balance (unity in the centre,
+/// the far side falling to silence). The exact pan law is applied when the change is planned.
+/// `None` when it cannot be reached by scaling (the planned gain or a side is silent).
+pub fn trim(from_gain: f64, from_pan: f64, to_gain: f64, to_pan: f64) -> Option<(f32, f32)> {
+    let balance = |p: f64| ((1.0 - p / 100.0).clamp(0.0, 1.0), (1.0 + p / 100.0).clamp(0.0, 1.0));
+    let (fl, fr) = balance(from_pan);
+    let (tl, tr) = balance(to_pan);
+    if from_gain <= 0.0 || (fl == 0.0 && tl > 0.0) || (fr == 0.0 && tr > 0.0) {
+        return None;
+    }
+    let g = to_gain / from_gain;
+    let side = |t: f64, f: f64| if f == 0.0 { 0.0 } else { t / f };
+    Some(((g * side(tl, fl)) as f32, (g * side(tr, fr)) as f32))
+}
+
+/// Blocks of sound rendered ahead (32 × 256 frames: 170 ms at 48 kHz). A mix change, seek or
+/// play switches generations and is heard at once whatever this is; a deeper ring only keeps
+/// the device fed while a new mix's first block is rendered.
+const RING_BLOCKS: usize = 32;
+
 /// The furthest the device clock may be from the wall clock (at the play rate) and still lead.
 const CLOCK_TOLERANCE: f64 = 0.5;
 /// How long the picture waits at the start for the sound to be heard (building the mix,
@@ -198,7 +219,7 @@ impl MixAudio {
             plan,
             self.provider.clone(),
             device,
-            EngineOptions { layout: Layout::Stereo, ring_blocks: 16 },
+            EngineOptions { layout: Layout::Stereo, ring_blocks: RING_BLOCKS },
         ) {
             Ok(e) => {
                 self.engine = Some(e);
@@ -381,6 +402,32 @@ impl AudioMonitor for MixAudio {
         self.engine.as_ref().map(Engine::clock_seconds)
     }
 
+    fn preview_track(&mut self, track: u16, gain: f64, pan: f64) {
+        let (Some(engine), Some(planned)) = (&self.engine, &self.planned) else { return };
+        let mix = planned.track_mix.as_ref().and_then(|m| m.get(&format!("-{track}"))).cloned().unwrap_or_default();
+        // Automated volume or pan replaces the fader: a trim against the fader would be wrong;
+        // it is heard once the drag ends and the change is planned.
+        if mix.keyframes.is_some() {
+            return;
+        }
+        let (planned_gain, planned_pan) = (mix.gain.unwrap_or(100.0), mix.pan.unwrap_or(0.0));
+        if let Some((l, r)) = trim(planned_gain, planned_pan, gain, pan) {
+            engine.set_track_trim(-i32::from(track), l, r);
+        }
+    }
+
+    fn underruns(&self) -> Option<u64> {
+        self.engine.as_ref().map(|e| e.stats().underruns)
+    }
+
+    fn engine_stats(&self) -> Option<splice_audio::realtime::Stats> {
+        self.engine.as_ref().map(Engine::stats)
+    }
+
+    fn last_switch(&self) -> Option<splice_audio::realtime::SwitchReport> {
+        self.engine.as_ref().and_then(Engine::last_switch)
+    }
+
     fn mix_generations(&self) -> Option<(u64, u64)> {
         self.engine.as_ref().map(Engine::plan_generations)
     }
@@ -398,5 +445,23 @@ impl AudioMonitor for MixAudio {
             s.worst_block_us,
             s.output_latency_ms
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trim;
+
+    #[test]
+    fn fader_and_balance_trims() {
+        assert_eq!(trim(100.0, 0.0, 50.0, 0.0), Some((0.5, 0.5)));
+        assert_eq!(trim(50.0, 0.0, 100.0, 0.0), Some((2.0, 2.0)));
+        // Panned fully left from the centre: the right side falls silent, the left is unity.
+        assert_eq!(trim(100.0, 0.0, 100.0, -100.0), Some((1.0, 0.0)));
+        // From half left back to the centre: the right side comes back up to unity.
+        assert_eq!(trim(100.0, -50.0, 100.0, 0.0), Some((1.0, 2.0)));
+        // Nothing to scale from: planned at zero, or a silent side brought back.
+        assert_eq!(trim(0.0, 0.0, 100.0, 0.0), None);
+        assert_eq!(trim(100.0, -100.0, 100.0, 0.0), None);
     }
 }

@@ -169,6 +169,11 @@ pub struct Shared {
     /// Plans handed to the engine, and the plan of the block being heard.
     plan_asked: AtomicU64,
     plan_heard: AtomicU64,
+    /// Realtime trims per track (left, right gain as f32 bits, in the mixer's track order) and a
+    /// counter bumped when they change ([`Engine::set_track_trim`]).
+    trim_l: [AtomicU32; METER_TRACKS],
+    trim_r: [AtomicU32; METER_TRACKS],
+    trim_gen: AtomicU64,
     /// Output latency the device reports, nanoseconds.
     latency_ns: AtomicU64,
     /// 0 none, 1 device lost, 2 another stream error.
@@ -209,6 +214,9 @@ impl Shared {
             track_peak: std::array::from_fn(|_| AtomicU32::new(0)),
             plan_asked: AtomicU64::new(0),
             plan_heard: AtomicU64::new(0),
+            trim_l: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
+            trim_r: std::array::from_fn(|_| AtomicU32::new(1f32.to_bits())),
+            trim_gen: AtomicU64::new(0),
             latency_ns: AtomicU64::new(0),
             device_error: AtomicU32::new(0),
             last_read: Mutex::new(None),
@@ -864,6 +872,19 @@ impl Engine {
         let _ = self.tx.send(Command::Plan(plan));
     }
 
+    /// A realtime trim on track `key`'s sum (linear gain left and right, before its effects),
+    /// applied to the next blocks rendered without changing the plan: what a fader or pan being
+    /// dragged sets. The next [`Engine::set_plan`] (the change made an edit) clears every trim.
+    /// Tracks the mixer does not have, or past [`METER_TRACKS`], are ignored.
+    pub fn set_track_trim(&self, key: TrackKey, left: f32, right: f32) {
+        let order = self.track_order.lock().map(|o| o.clone()).unwrap_or_default();
+        let Some(i) = order.iter().position(|k| *k == key).filter(|i| *i < METER_TRACKS) else { return };
+        let clean = |v: f32| if v.is_finite() { v.clamp(0.0, 8.0) } else { 1.0 };
+        self.shared.trim_l[i].store(clean(left).to_bits(), Ordering::Relaxed);
+        self.shared.trim_r[i].store(clean(right).to_bits(), Ordering::Relaxed);
+        self.shared.trim_gen.fetch_add(1, Ordering::Release);
+    }
+
     /// Each track's peak (linear) in what was heard since the last call, by track key; at most
     /// [`METER_TRACKS`] tracks (the lowest keys). Just after a plan change the first blocks may
     /// still be the old plan's.
@@ -943,6 +964,15 @@ impl Drop for Engine {
 }
 
 /// The feeder: renders blocks for the transport and keeps the ring full.
+/// Every realtime trim back to unity (a new mix has the committed values).
+fn reset_trims(shared: &Shared, seen: &mut u64) {
+    for i in 0..METER_TRACKS {
+        shared.trim_l[i].store(1f32.to_bits(), Ordering::Relaxed);
+        shared.trim_r[i].store(1f32.to_bits(), Ordering::Relaxed);
+    }
+    *seen = shared.trim_gen.load(Ordering::Acquire);
+}
+
 fn feed(
     mut mixer: Mixer,
     provider: Arc<dyn SourceProvider>,
@@ -957,6 +987,9 @@ fn feed(
     let mut plan_gen = 0u64;
     // A mix change waiting for its first block, and how far ahead (seconds) such a block is
     // rendered (learned from previous switches).
+    // The trims last applied (see `Engine::set_track_trim`).
+    let mut trims_seen = u64::MAX;
+    let mut trims = [(1f32, 1f32); METER_TRACKS];
     let mut switching = false;
     let mut switch_lead = 0.03f64;
     let mut playing = false;
@@ -1054,6 +1087,8 @@ fn feed(
                         let opts = mixer.options().clone();
                         mixer = Mixer::new(p, provider.clone(), opts);
                         chunk_start = i64::MIN;
+                        // The new mix has the committed values: the trims of a drag go.
+                        reset_trims(&shared, &mut trims_seen);
                         if playing {
                             // Gapless: the blocks already queued keep playing while the new
                             // mix's first block is rendered at what will be heard by then; the
@@ -1080,6 +1115,18 @@ fn feed(
         }
         let t0 = Instant::now();
         let n = BLOCK_FRAMES;
+        // Realtime trims (a fader or pan being dragged), read when they change.
+        let tg = shared.trim_gen.load(Ordering::Acquire);
+        if tg != trims_seen {
+            trims_seen = tg;
+            for (i, t) in trims.iter_mut().enumerate() {
+                *t = (
+                    f32::from_bits(shared.trim_l[i].load(Ordering::Relaxed)),
+                    f32::from_bits(shared.trim_r[i].load(Ordering::Relaxed)),
+                );
+            }
+            mixer.set_trims(&trims);
+        }
         // A mix switch's first block belongs to the next generation; the callback is told to
         // take it (dropping the old mix's queued blocks) only once it is ready.
         block.generation = if switching { generation + 1 } else { generation };

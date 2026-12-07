@@ -27,6 +27,14 @@ pub enum Icon {
     Folder,
     Sound,
     Picture,
+    /// A keyframe at the playhead.
+    Key,
+    /// No keyframe at the playhead.
+    KeyEmpty,
+    PrevKey,
+    NextKey,
+    /// Animate a property (the stopwatch).
+    Animate,
 }
 
 fn tri(p: &Painter, a: Pos2, b: Pos2, c: Pos2, color: Color32) {
@@ -141,6 +149,27 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, color: Color32) {
             p.circle_filled(pos2(c.x - s * 0.4, c.y + s * 0.55), s * 0.38, color);
             p.line_segment([pos2(c.x - s * 0.05, c.y + s * 0.55), pos2(c.x - s * 0.05, c.y - s)], line);
             p.line_segment([pos2(c.x - s * 0.05, c.y - s), pos2(c.x + s * 0.7, c.y - s * 0.6)], line);
+        }
+        Icon::Key | Icon::KeyEmpty => {
+            let pts = vec![pos2(c.x, c.y - s), pos2(c.x + s, c.y), pos2(c.x, c.y + s), pos2(c.x - s, c.y)];
+            if icon == Icon::Key {
+                p.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+            } else {
+                p.add(Shape::closed_line(pts, line));
+            }
+        }
+        Icon::PrevKey => {
+            left(c.x - s * 0.2);
+            bar(c.x - s * 0.9);
+        }
+        Icon::NextKey => {
+            right(c.x + s * 0.2);
+            bar(c.x + s * 0.9);
+        }
+        Icon::Animate => {
+            p.circle_stroke(c + vec2(0.0, s * 0.15), s * 0.85, line);
+            p.line_segment([c + vec2(0.0, s * 0.15), c + vec2(0.0, -s * 0.45)], line);
+            p.line_segment([c + vec2(-s * 0.3, -s * 1.05), c + vec2(s * 0.3, -s * 1.05)], line);
         }
         Icon::Picture => {
             let r2 = Rect::from_center_size(c, vec2(s * 2.0, s * 1.5));

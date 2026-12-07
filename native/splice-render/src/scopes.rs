@@ -24,11 +24,14 @@ pub struct ScopeSettings {
     /// The picture is sampled on a grid of at most this many columns and rows (the reference
     /// reads at most 960 × 540).
     pub max_samples: (u32, u32),
+    /// An [`Encoding::Linear`] picture is display light (a monitor target drawn for a BT.1886
+    /// display, γ 2.4) rather than scene light: its signal is `light^(1/2.4)`.
+    pub display_light: bool,
 }
 
 impl Default for ScopeSettings {
     fn default() -> Self {
-        ScopeSettings { columns: 480, levels: 256, vector_cells: 128, max_samples: (960, 540) }
+        ScopeSettings { columns: 480, levels: 256, vector_cells: 128, max_samples: (960, 540), display_light: false }
     }
 }
 
@@ -57,7 +60,7 @@ pub struct ScopeData {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
 struct Params {
-    /// columns, levels, cells, mode (0 linear, 1 signal, 2 signal display)
+    /// columns, levels, cells, mode (0 linear, 1 signal, 2 signal display, 3 display light)
     a: [u32; 4],
     /// width, height, step x, step y
     b: [u32; 4],
@@ -88,6 +91,7 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let t = textureLoad(src, vec2<i32>(i32(x), i32(y)), 0);
     var rgb = t.rgb;
     if (p.a.w == 0u) { rgb = vec3<f32>(bt709_oetf(rgb.r), bt709_oetf(rgb.g), bt709_oetf(rgb.b)); }
+    if (p.a.w == 3u) { rgb = sign(rgb) * pow(abs(rgb), vec3<f32>(1.0 / 2.4)); }
     // Signal and display-referred signal already hold the R'G'B' signal: counted as they are.
     let columns = p.a.x;
     let levels = p.a.y;
@@ -219,6 +223,7 @@ impl Scopes {
             return Err(Error::TooLarge(format!("scopes of {columns} columns × {levels} levels")));
         }
         let mode = match encoding {
+            Encoding::Linear if settings.display_light => 3,
             Encoding::Linear => 0,
             Encoding::Signal => 1,
             Encoding::SignalDisplay => 2,
