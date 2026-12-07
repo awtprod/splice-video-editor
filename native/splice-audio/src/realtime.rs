@@ -147,6 +147,16 @@ pub struct Shared {
     switched_ns: AtomicI64,
     underruns_at_switch: AtomicU64,
     switched_plan: AtomicU64,
+    /// The last mix the builder made: how long it took (µs), the lead it was asked for (µs),
+    /// the blocks still queued when it was swapped in, and the switches built too late to play
+    /// from their first block (feeder).
+    build_us: AtomicU64,
+    lead_us: AtomicU64,
+    queued_at_switch: AtomicU64,
+    late_switches: AtomicU64,
+    /// Blocks the feeder itself rendered to bring a late mix up to its queue (the fallback when
+    /// the builder could not catch up).
+    feeder_catch_up: AtomicU64,
     /// Blocks of an old generation the callback dropped, and callbacks that hit the per-call
     /// pop bound (a feeder refilling faster than a seek settles).
     stale_dropped: AtomicU64,
@@ -199,6 +209,11 @@ impl Shared {
             switched_ns: AtomicI64::new(0),
             underruns_at_switch: AtomicU64::new(0),
             switched_plan: AtomicU64::new(0),
+            build_us: AtomicU64::new(0),
+            lead_us: AtomicU64::new(0),
+            queued_at_switch: AtomicU64::new(0),
+            late_switches: AtomicU64::new(0),
+            feeder_catch_up: AtomicU64::new(0),
             stale_dropped: AtomicU64::new(0),
             pop_bound_hits: AtomicU64::new(0),
             callbacks: AtomicU64::new(0),
@@ -671,6 +686,17 @@ pub struct Stats {
     /// Underruns between a mix change being asked for and the first block of the new mix being
     /// played: what the change itself cost (0 for a gapless switch).
     pub switch_underruns: u64,
+    /// The last mix built off the feeder: how long the builder took and the lead it was given
+    /// (µs), and the blocks still queued for the device when it was swapped in; times a mix was
+    /// taken too late to play from its first block (sent back to render on, or continued after
+    /// the queued blocks).
+    pub last_build_us: u64,
+    pub switch_lead_us: u64,
+    pub queued_at_switch: u64,
+    pub late_switches: u64,
+    /// Blocks the feeder rendered to bring a late mix up to its queue (0 unless the builder
+    /// could not catch up after several tries).
+    pub feeder_catch_up: u64,
     /// Old-generation blocks the callback dropped after seeks.
     pub stale_dropped: u64,
     /// Callbacks that stopped popping at the per-call bound.
@@ -947,6 +973,11 @@ impl Engine {
         s.underruns = self.shared.underruns.load(Ordering::Relaxed);
         s.switches = self.shared.switches.load(Ordering::Relaxed);
         s.switch_underruns = self.shared.switch_underruns.load(Ordering::Relaxed);
+        s.last_build_us = self.shared.build_us.load(Ordering::Relaxed);
+        s.switch_lead_us = self.shared.lead_us.load(Ordering::Relaxed);
+        s.queued_at_switch = self.shared.queued_at_switch.load(Ordering::Relaxed);
+        s.late_switches = self.shared.late_switches.load(Ordering::Relaxed);
+        s.feeder_catch_up = self.shared.feeder_catch_up.load(Ordering::Relaxed);
         s.stale_dropped = self.shared.stale_dropped.load(Ordering::Relaxed);
         s.pop_bound_hits = self.shared.pop_bound_hits.load(Ordering::Relaxed);
         s.callbacks = self.shared.callbacks.load(Ordering::Relaxed);
@@ -976,6 +1007,10 @@ struct BuildAsk {
     transport: u64,
     /// The play rate when asked (a late build catches up only at normal speed).
     rate: f64,
+    /// A mix built too late to play from its first blocks, to render on from where it is (off
+    /// the feeder) until it is `margin` blocks ahead of what is heard.
+    resume: Option<Box<Built>>,
+    margin: usize,
 }
 
 /// Blocks of a new mix the builder renders before it is swapped in: after the swap the device
@@ -992,6 +1027,8 @@ struct Built {
     took: f64,
     transport: u64,
     ok: Result<(), Error>,
+    /// Times it was sent back to render on (built too late).
+    catch_ups: u32,
 }
 
 /// The builder thread: newest ask first (older ones queued behind it are skipped).
@@ -1008,17 +1045,23 @@ fn spawn_builder(
                 ask = newer;
             }
             let t0 = Instant::now();
-            let mut mixer = Mixer::new(ask.plan, provider.clone(), ask.opts);
-            let mut data = vec![vec![0f32; BLOCK_FRAMES * BUILT_BLOCKS]; ch];
-            let mut start = ask.start;
-            let mut ok = mixer.render(start, &mut data, BLOCK_FRAMES * BUILT_BLOCKS);
+            let (mut mixer, mut data, mut start, mut ok, catch_ups, before) = match ask.resume.take() {
+                // Built too late: it renders on from where it is (nothing is opened again).
+                Some(b) => (b.mixer, b.data, b.start, b.ok, b.catch_ups + 1, b.took),
+                None => {
+                    let mut mixer = Mixer::new(ask.plan.clone(), provider.clone(), ask.opts.clone());
+                    let mut data = vec![vec![0f32; BLOCK_FRAMES * BUILT_BLOCKS]; ch];
+                    let ok = mixer.render(ask.start, &mut data, BLOCK_FRAMES * BUILT_BLOCKS);
+                    (mixer, data, ask.start, ok, 0, 0.0)
+                }
+            };
             // Built later than planned (another change was building first, or its sources were
             // slow to open): render on until its blocks lie ahead of what is heard. Rendering on
             // is sequential, so nothing is opened again; the change is heard a little later
             // instead of from a time already heard.
             // A block at a time: the blocks kept are always the last ones rendered, so the
             // change is heard at most a block later than it could be.
-            let margin = (BLOCK_FRAMES * 4) as f64;
+            let margin = (BLOCK_FRAMES * ask.margin) as f64;
             let mut one = vec![vec![0f32; BLOCK_FRAMES]; ch];
             for _ in 0..(BUILT_BLOCKS * 2000) {
                 if ok.is_err() || ask.rate != 1.0 || start as f64 >= shared.heard_now() + margin {
@@ -1037,9 +1080,10 @@ fn spawn_builder(
                 number: ask.number,
                 start,
                 data,
-                took: t0.elapsed().as_secs_f64(),
+                took: before + t0.elapsed().as_secs_f64(),
                 transport: ask.transport,
                 ok,
+                catch_ups,
             };
             if built_tx.send(built).is_err() {
                 return;
@@ -1071,6 +1115,7 @@ fn feed(
     error: Arc<Mutex<Option<String>>>,
 ) {
     let ch = mixer.output_layout().channels();
+    let ring_capacity = tx.buffer().capacity();
     let mut generation = 0u64;
     let mut plan_gen = 0u64;
     // A mix change waiting for its first block, and how far ahead (seconds) such a block is
@@ -1209,8 +1254,16 @@ fn feed(
                             // renders its first block at what will be heard by then, while this
                             // thread keeps the device fed with the old mix (and its trims).
                             let start = (shared.heard_now() + switch_lead * mixer.rate() as f64 * rate).round() as i64;
-                            let ask =
-                                BuildAsk { plan: p, opts, number: plan_gen, start, transport: transport_gen, rate };
+                            let ask = BuildAsk {
+                                plan: p,
+                                opts,
+                                number: plan_gen,
+                                start,
+                                transport: transport_gen,
+                                rate,
+                                resume: None,
+                                margin: 4,
+                            };
                             if build_tx.send(ask).is_err() {
                                 return;
                             }
@@ -1240,19 +1293,47 @@ fn feed(
             }
         }
         let room = tx.slots() >= 2;
+        // A mix built too late to play from its first blocks goes back to the builder to render
+        // on (with a wider margin each time), while this thread keeps the device fed with the
+        // old mix: this thread never does a build's work.
+        if let Some(b) = ready.take_if(|b| {
+            let usable = playing && rate == 1.0 && scrub.is_none() && b.transport == transport_gen && b.ok.is_ok();
+            usable && b.catch_ups < 4 && (b.start as f64) < shared.heard_now() + BLOCK_FRAMES as f64
+        }) {
+            shared.late_switches.fetch_add(1, Ordering::Relaxed);
+            let margin = (4usize << (b.catch_ups + 1)).min(BUILT_BLOCKS * 3);
+            let ask = BuildAsk {
+                plan: b.mixer.plan().clone(),
+                opts: b.mixer.options().clone(),
+                number: b.number,
+                start: b.start,
+                transport: b.transport,
+                rate,
+                resume: Some(Box::new(b)),
+                margin,
+            };
+            if build_tx.send(ask).is_err() {
+                return;
+            }
+        }
         if let Some(b) = ready.take_if(|_| room) {
             building = false;
             mixer = b.mixer;
             mixer_plan = b.number;
             chunk_start = i64::MIN;
             reset_trims(&shared, &mut trims_seen);
+            shared.build_us.store((b.took * 1e6) as u64, Ordering::Relaxed);
+            shared.lead_us.store((switch_lead * 1e6) as u64, Ordering::Relaxed);
+            shared.queued_at_switch.store((ring_capacity - tx.slots()) as u64, Ordering::Relaxed);
             switch_lead = (0.5 * switch_lead + 0.5 * b.took * 1.5).clamp(0.005, 0.5);
             let usable = playing && rate == 1.0 && scrub.is_none() && b.transport == transport_gen && b.ok.is_ok();
             // Built later than planned (another change was building first, or the sources were
             // slow to open): its first blocks would sound from a time already heard.
             let late = (b.start as f64) < shared.heard_now() + BLOCK_FRAMES as f64;
             if usable && late {
-                // The new mix goes on from where the queued blocks end: nothing is dropped, so
+                shared.late_switches.fetch_add(1, Ordering::Relaxed);
+                // Still late after rendering on several times (a host too loaded to keep up):
+                // the new mix goes on from where the queued blocks end: nothing is dropped, so
                 // there is no gap and no step back; it is heard once those have played. Its
                 // mixer renders on to there (sequentially: nothing is opened again).
                 prepared.clear();
@@ -1265,6 +1346,7 @@ fn feed(
                         fail(e, &shared);
                         break;
                     }
+                    shared.feeder_catch_up.fetch_add(1, Ordering::Relaxed);
                     at += n as i64;
                 }
                 pos = at as f64;

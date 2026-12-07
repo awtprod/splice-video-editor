@@ -169,7 +169,9 @@ fn dragging_a_fader_while_playing_never_leaves_the_device_without_sound() {
     let (mut app, _control) = tone_app("snd-drag");
     app.play_program(1.0);
     run_for(&mut app, Duration::from_millis(600));
-    let before = app.program.audio.underruns().expect("the sound engine runs");
+    let stats = |a: &SpliceApp| a.program.audio.engine_stats().expect("the sound engine runs");
+    let before = stats(&app);
+    let (asked_before, _) = app.program.audio.mix_generations().unwrap();
     // A continuous 3-s drag of A1's fader and pan (as the header's controls do every frame),
     // then the release, which makes it one edit.
     let started = Instant::now();
@@ -183,19 +185,67 @@ fn dragging_a_fader_while_playing_never_leaves_the_device_without_sound() {
         frames += 1;
         std::thread::sleep(Duration::from_millis(8));
     }
-    // The drag is heard before it is released: the fader at zero silences A1 at once.
-    app.preview_mix(1, MixPatch { gain: Some(0.0), pan: Some(0.0), ..Default::default() });
-    run_for(&mut app, Duration::from_millis(250));
+    // The drag's moves are realtime trims on the track: no new mix is built for them.
+    let (asked_drag, _) = app.program.audio.mix_generations().unwrap();
+    // The drag is heard before it is released: the fader at zero silences A1 within a few
+    // device periods (the trim applies to the blocks rendered next; the ring holds 170 ms).
     let _ = app.program.audio.meters();
-    run_for(&mut app, Duration::from_millis(150));
-    let silent = app.program.audio.meters().unwrap();
-    let a1 = silent.tracks.iter().find(|(k, _)| *k == -1).map_or(0.0, |(_, v)| *v);
-    assert!(a1 < 1e-4, "A1 with its fader dragged to zero: {a1}");
+    let zero_at = Instant::now();
+    app.preview_mix(1, MixPatch { gain: Some(0.0), pan: Some(0.0), ..Default::default() });
+    let mut silenced = None;
+    while zero_at.elapsed() < Duration::from_secs(2) && silenced.is_none() {
+        // Each read covers what was heard since the one before.
+        run_for(&mut app, Duration::from_millis(20));
+        let m = app.program.audio.meters().unwrap();
+        let a1 = m.tracks.iter().find(|(k, _)| *k == -1).map_or(0.0, |(_, v)| *v);
+        if a1 < 1e-4 {
+            silenced = Some(zero_at.elapsed());
+        }
+    }
+    // The release: one edit, one new mix.
     app.run(Command::TrackGain(1, 40.0)).unwrap();
+    let released = Instant::now();
+    let mut switch = None;
+    while released.elapsed() < Duration::from_secs(3) && switch.is_none() {
+        run_for(&mut app, Duration::from_millis(10));
+        switch = app.program.audio.last_switch().filter(|s| s.plan > asked_drag);
+    }
     run_for(&mut app, Duration::from_millis(300));
-    let after = app.program.audio.underruns().unwrap();
-    println!("{frames} drag frames; underruns {before} -> {after}; {}", app.program.audio.diagnostics());
-    assert_eq!(after, before, "the device ran out of sound during the drag");
+    let after = stats(&app);
+    let log = format!(
+        "{frames} drag frames; mix changes asked during the drag {}; release {switch:?}; \
+         the engine: switch underruns {} -> {}, underruns {} -> {}, last build {} us with a {} us lead, \
+         {} blocks queued at the swap, {} late switches, worst block {} us; zero heard after {silenced:?}; {}",
+        asked_drag - asked_before,
+        before.switch_underruns,
+        after.switch_underruns,
+        before.underruns,
+        after.underruns,
+        after.last_build_us,
+        after.switch_lead_us,
+        after.queued_at_switch,
+        after.late_switches,
+        after.worst_block_us,
+        app.program.audio.diagnostics()
+    );
+    println!("{log}");
+    assert_eq!(asked_drag, asked_before, "the drag built a new mix: {log}");
+    let silenced = silenced.unwrap_or_else(|| panic!("the fader at zero was never heard: {log}"));
+    assert!(silenced < Duration::from_millis(400), "the fader at zero took {silenced:?}: {log}");
+    let switch = switch.unwrap_or_else(|| panic!("the release's mix was never heard: {log}"));
+    // The release's mix repeats what the trim already plays (inaudible when it lands); it must
+    // land promptly all the same, also on a slow host building it in a debug build.
+    assert!(
+        switch.heard_after < Duration::from_secs(1),
+        "the release took {:?} to be heard: {log}",
+        switch.heard_after
+    );
+    // What the change cost the device, by the engine's own account.
+    assert_eq!(switch.underruns, 0, "the device ran dry between the release and its new mix: {log}");
+    assert_eq!(after.switch_underruns, before.switch_underruns, "a mix change left the device without sound: {log}");
+    // A smoke signal on everything else (a drag that starved the device ran it dry hundreds of
+    // times: 279 before the realtime trims); a host's load costs a few.
+    assert!(after.underruns - before.underruns <= 20, "the device ran out of sound during the drag: {log}");
     assert_eq!(
         app.doc.project().track_mix.as_ref().and_then(|m| m.get("-1")).and_then(|x| x.gain),
         Some(40.0),

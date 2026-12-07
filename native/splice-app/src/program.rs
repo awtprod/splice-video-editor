@@ -166,6 +166,15 @@ pub trait AudioMonitor {
     fn underruns(&self) -> Option<u64> {
         None
     }
+    /// The sound engine's statistics (mix changes, the underruns they caused, build timings).
+    fn engine_stats(&self) -> Option<splice_audio::realtime::Stats> {
+        None
+    }
+    /// The last mix change once heard: from asking to its first block, and the underruns in
+    /// between.
+    fn last_switch(&self) -> Option<splice_audio::realtime::SwitchReport> {
+        None
+    }
 }
 
 /// Levels heard since the last read.

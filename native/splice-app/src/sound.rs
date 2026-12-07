@@ -420,6 +420,14 @@ impl AudioMonitor for MixAudio {
         self.engine.as_ref().map(|e| e.stats().underruns)
     }
 
+    fn engine_stats(&self) -> Option<splice_audio::realtime::Stats> {
+        self.engine.as_ref().map(Engine::stats)
+    }
+
+    fn last_switch(&self) -> Option<splice_audio::realtime::SwitchReport> {
+        self.engine.as_ref().and_then(Engine::last_switch)
+    }
+
     fn mix_generations(&self) -> Option<(u64, u64)> {
         self.engine.as_ref().map(Engine::plan_generations)
     }

@@ -429,3 +429,114 @@ fn mix_changes_in_quick_succession_with_slow_sources_never_starve_the_device_or_
     let (peak, _) = engine.meters()[0];
     assert!((peak - 0.1768).abs() < 0.01, "peak {peak}");
 }
+
+/// Readers opened while `hold_new` is set wait in `read` while `held` is set: the old mix's
+/// sources can hold the feeder (as a loaded host's scheduler does) while the builder makes the
+/// new mix from readers that do not wait (and take 60 ms to open).
+struct Held {
+    inner: MemoryProvider,
+    hold_new: Arc<std::sync::atomic::AtomicBool>,
+    held: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+}
+
+struct HeldReader {
+    inner: Box<dyn splice_audio::source::SourceReader>,
+    held: Option<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
+}
+
+impl splice_audio::source::SourceReader for HeldReader {
+    fn channels(&self) -> usize {
+        self.inner.channels()
+    }
+    fn seek(&mut self, sample: i64) -> Result<(), splice_audio::Error> {
+        self.inner.seek(sample)
+    }
+    fn position(&self) -> i64 {
+        self.inner.position()
+    }
+    fn read(&mut self, out: &mut [f32]) -> Result<(), splice_audio::Error> {
+        if let Some(h) = &self.held {
+            let (m, c) = &**h;
+            let mut g = m.lock().unwrap();
+            while *g {
+                g = c.wait(g).unwrap();
+            }
+        }
+        self.inner.read(out)
+    }
+    fn layout(&self) -> splice_audio::layout::SourceLayout {
+        self.inner.layout()
+    }
+}
+
+impl splice_audio::source::SourceProvider for Held {
+    fn open(
+        &self,
+        media: &splice_model::schema::Media,
+        stream: Option<usize>,
+        rate: u32,
+    ) -> Result<Option<Box<dyn splice_audio::source::SourceReader>>, splice_audio::Error> {
+        let hold = self.hold_new.load(Ordering::Acquire);
+        if !hold {
+            // The new mix's sources open in 60 ms: the build is still running when the feeder,
+            // which renders again once the queue is below 24 blocks (43 ms), is held.
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        let held = hold.then(|| self.held.clone());
+        Ok(self
+            .inner
+            .open(media, stream, rate)?
+            .map(|inner| Box::new(HeldReader { inner, held }) as Box<dyn splice_audio::source::SourceReader>))
+    }
+}
+
+#[test]
+fn a_mix_built_late_catches_up_off_the_feeder_without_a_gap() {
+    // The feeder is held inside the old mix for 90 ms just after a new mix is asked for (a loaded
+    // host's scheduler does this), so when it takes the new mix its first blocks lie in the
+    // past. It goes back to the builder to render on; the feeder only ever plays the old mix
+    // meanwhile. (When the feeder rendered the late mix on itself, a loaded host's device ran
+    // dry: splice-app's fader drag test.)
+    let hold_new = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let held = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let (h1, h2) = (hold_new.clone(), held.clone());
+    let (engine, _) = start_with_ring(Layout::Stereo, NullDevice::new(RATE, 2, 512), 32, move |m| {
+        Arc::new(Held { inner: m, hold_new: h1, held: h2 })
+    });
+    engine.play();
+    wait(600);
+    let before = engine.stats();
+    // The new mix's readers do not wait; the old mix's are held for 70 ms.
+    hold_new.store(false, Ordering::Release);
+    engine.set_plan(plan_with_mix(serde_json::json!({"route": "center", "gain": 50})));
+    // Once the feeder has handed the new mix to the builder, it is held at its next render.
+    wait(5);
+    *held.0.lock().unwrap() = true;
+    wait(90);
+    *held.0.lock().unwrap() = false;
+    held.1.notify_all();
+    let t = Instant::now();
+    let mut switch = None;
+    while t.elapsed() < Duration::from_secs(2) && switch.is_none() {
+        switch = engine.last_switch();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    wait(100);
+    let after = engine.stats();
+    let switch = switch.expect("the late mix was heard");
+    println!(
+        "{switch:?}; late switches {}; feeder catch-up blocks {}; switch underruns {}",
+        after.late_switches - before.late_switches,
+        after.feeder_catch_up - before.feeder_catch_up,
+        after.switch_underruns - before.switch_underruns
+    );
+    assert!(after.late_switches > before.late_switches, "the mix was taken late (the case under test)");
+    assert_eq!(after.feeder_catch_up, before.feeder_catch_up, "the feeder did the late mix's catching up");
+    assert_eq!(switch.underruns, 0, "the late switch left the device without sound");
+    assert_eq!(after.switch_underruns, before.switch_underruns);
+    // And it is the new mix: A1 at half level.
+    let _ = engine.meters();
+    wait(100);
+    let (peak, _) = engine.meters()[0];
+    assert!((peak - 0.1768).abs() < 0.01, "A1 at half level: peak {peak}");
+}
