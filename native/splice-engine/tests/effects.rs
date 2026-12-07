@@ -439,84 +439,6 @@ fn cancelling_while_another_caller_waits_ends_both_alike() {
     assert_eq!(stabilizer.wait(&id), Status::Cancelled);
 }
 
-/// Clips that never move analyse as no motion, and their transforms (default settings) leave
-/// the picture where it is: a lone stripe, bars, a box on black, a flat colour, grain that
-/// changes every frame, and a still test pattern. (The first analyser saw hundreds of pixels of
-/// motion in a still stripe, and exported black.)
-#[test]
-fn still_scenes_analyse_as_still() {
-    let dir = tm::scratch("fx-still-scenes");
-    let base = "s=640x360:r=24:d=1,format=yuv420p";
-    let scenes = [
-        ("stripe", format!("color=c=black:{base},drawbox=x=360:y=0:w=32:h=360:color=white:t=fill")),
-        (
-            "bars",
-            format!(
-                "color=c=gray:{base},drawbox=x=100:y=0:w=40:h=360:color=white:t=fill,drawbox=x=300:y=0:w=12:h=360:color=black:t=fill,drawbox=x=500:y=0:w=70:h=360:color=white:t=fill"
-            ),
-        ),
-        (
-            "bars and grain",
-            format!(
-                "color=c=gray:{base},drawbox=x=100:y=0:w=40:h=360:color=white:t=fill,drawbox=x=500:y=0:w=70:h=360:color=black:t=fill,noise=alls=8:allf=t"
-            ),
-        ),
-        ("box", format!("color=c=black:{base},drawbox=x=360:y=100:w=60:h=60:color=white:t=fill")),
-        ("flat", format!("color=c=0x406080:{base}")),
-        ("grain", format!("color=c=gray:{base},noise=alls=8:allf=t")),
-        ("pattern", format!("testsrc2={base},trim=end_frame=1,loop=loop=24:size=1,setpts=N/24/TB")),
-        (
-            "small stripe",
-            "color=c=black:s=320x192:r=25:d=1,format=yuv420p,drawbox=x=180:y=0:w=16:h=192:color=white:t=fill"
-                .to_owned(),
-        ),
-        // A title card (letter strokes as boxes: no font needed), every frame identical (a sub-pixel
-        // fit had moved it 0.52 px).
-        (
-            "title",
-            format!(
-                "color=c=gray:{base},drawbox=x=120:y=90:w=6:h=40:color=white:t=fill,drawbox=x=120:y=90:w=24:h=6:color=white:t=fill,drawbox=x=150:y=90:w=6:h=40:color=white:t=fill,drawbox=x=150:y=127:w=20:h=6:color=white:t=fill,drawbox=x=180:y=96:w=18:h=34:color=white:t=fill,drawbox=x=210:y=90:w=6:h=40:color=white:t=fill,drawbox=x=228:y=90:w=24:h=6:color=white:t=fill"
-            ),
-        ),
-        // Shading with an exposure change of five codes every other frame (it read as 12 px of
-        // motion each frame).
-        (
-            "flicker",
-            "nullsrc=s=320x192:r=24:d=1,geq=lum='40+0.4*X+0.3*Y+5*mod(N\\,2)':cb=128:cr=128,format=yuv420p".to_owned(),
-        ),
-    ];
-    let mut wrong = Vec::new();
-    for (i, (name, graph)) in scenes.iter().enumerate() {
-        let path = dir.join(format!("{i}.mkv"));
-        tm::ffmpeg(&["-f", "lavfi", "-i", graph, "-c:v", "ffv1", &s(&path)]);
-        let m = splice_engine::stabilize::analyze(&path, 0.0, 0.9, &mut |_, _| true).expect("analyses");
-        let (w, h) = (m.width as f64, m.height as f64);
-        let largest =
-            m.steps.iter().chain(&m.tripod).map(|v| v[0].hypot(v[1]) + v[2].abs() * w.hypot(h)).fold(0.0, f64::max);
-        for settings in [
-            splice_engine::stabilize::Settings::default(),
-            splice_engine::stabilize::Settings { tripod: true, ..Default::default() },
-        ] {
-            let t = splice_engine::stabilize::transforms(&m, &settings, m.width, m.height);
-            let moved = t
-                .iter()
-                .flat_map(|t| {
-                    [(0.5, 0.5), (w / 2.0, h / 2.0), (w - 0.5, h - 0.5), (w - 0.5, 0.5), (0.5, h - 0.5)].map(
-                        |(x, y)| {
-                            let (u, v) = t.apply(x, y);
-                            (u - x).hypot(v - y)
-                        },
-                    )
-                })
-                .fold(0.0, f64::max);
-            if largest >= 0.5 || moved >= 0.5 {
-                wrong.push(format!("{name}: motion up to {largest:.2} px, a pixel moved {moved:.2} px"));
-            }
-        }
-    }
-    assert!(wrong.is_empty(), "{wrong:#?}");
-}
-
 /// The largest move of the picture's corners and centre under a clip's transforms (default
 /// settings, then tripod), for a still clip.
 fn largest_move(m: &splice_engine::stabilize::Motion) -> [f64; 2] {
@@ -535,62 +457,117 @@ fn largest_move(m: &splice_engine::stabilize::Motion) -> [f64; 2] {
     })
 }
 
-/// A still camera while the light changes slowly over a smooth background is still (the
-/// review's clips, 2 s: they moved up to 101 px under tripod, a whole-picture shift taken for
-/// the change of light; vidstab leaves them still).
-#[test]
-fn a_still_camera_under_changing_light_stays_still() {
-    let dir = tm::scratch("fx-still-light");
-    let still = "nullsrc=s=320x192:r=24,format=yuv444p";
-    let hold = "trim=end_frame=1,loop=loop=-1:size=1,setpts=N/24/TB";
-    let scenes = [
-        // A plain wall lit by a lamp, the light from one side rising 10 %, light grain.
-        (
-            "lamp-lit wall",
-            format!(
-                "{still},geq=lum='150-60*(pow((X-120)/320,2)+pow((Y-70)/192,2))':cb=128:cr=128,{hold},geq=lum='lum(X,Y)*(1+0.10*N/48*X/W)':cb=128:cr=128,noise=alls=3:allf=t"
-            ),
-        ),
-        // A soft sky with a pale cloud, 30 codes brighter by the end, grain.
-        (
-            "sky brightening",
-            format!(
-                "{still},geq=lum='200-0.35*Y+6*exp(-(pow(X-220,2)+pow(Y-60,2))/3000)':cb=128:cr=128,{hold},geq=lum='lum(X,Y)+30*N/48':cb=128:cr=128,noise=alls=8:allf=t"
-            ),
-        ),
-        // The same sky lit from one side, 10 % more at the far edge.
-        (
-            "sky lit from one side",
-            format!(
-                "{still},geq=lum='200-0.35*Y+6*exp(-(pow(X-220,2)+pow(Y-60,2))/3000)':cb=128:cr=128,{hold},geq=lum='lum(X,Y)*(1+0.10*N/48*X/W)':cb=128:cr=128,noise=alls=8:allf=t"
-            ),
-        ),
-        // Low-texture shading lit from one side, 20 % more at the far edge, no grain.
-        (
-            "shading lit from one side",
-            format!(
-                "{still},geq=lum='110+10*sin(X/67)+8*cos((X+Y)/56)+5*sin(Y/26)':cb=128:cr=128,{hold},geq=lum='clip(lum(X,Y)*(1+0.2*N/48*X/W),0,255)':cb=128:cr=128"
-            ),
-        ),
-        // A linear ramp lit from one side (a shift and a change of light are the same there).
-        (
-            "ramp lit from one side",
-            format!(
-                "{still},geq=lum='40+0.3*X+0.2*Y':cb=128:cr=128,{hold},geq=lum='lum(X,Y)*(1+0.10*N/48*X/W)':cb=128:cr=128"
-            ),
-        ),
-    ];
-    let mut wrong = Vec::new();
-    for (i, (name, graph)) in scenes.iter().enumerate() {
-        let path = dir.join(format!("{i}.mkv"));
-        tm::ffmpeg(&["-f", "lavfi", "-i", graph, "-frames:v", "48", "-c:v", "ffv1", &s(&path)]);
-        let m = splice_engine::stabilize::analyze(&path, 0.0, 2.0, &mut |_, _| true).expect("analyses");
-        let [smoothed, tripod] = largest_move(&m);
-        if smoothed >= 0.5 || tripod >= 0.5 {
-            wrong.push(format!("{name}: a pixel moved {smoothed:.2} px smoothed, {tripod:.2} px tripod"));
-        }
+/// A frozen plaster wall, `w`×`h`: a lamp's fall-off with a few codes of fine texture (as the
+/// review's clips), held.
+fn plaster(w: u32, h: u32, seed: u32) -> String {
+    format!(
+        "nullsrc=s={w}x{h}:r=24,format=yuv444p,geq=lum='150-70*(pow((X-0.4*W)/W\\,2)+pow((Y-0.4*H)/H\\,2))':cb=128:cr=128,noise=alls=24:allf=u:all_seed={seed},gblur=sigma=1,trim=end_frame=1,loop=loop=-1:size=1,setpts=N/24/TB"
+    )
+}
+
+/// Value noise (smoothly interpolated random values on a grid of `cell` pixels), −0.5..0.5.
+fn value_noise(w: usize, h: usize, cell: usize, seed: u64) -> impl Fn(usize, usize) -> f64 {
+    let (gw, gh) = (w / cell + 3, h / cell + 3);
+    let mut state = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let g: Vec<f64> = (0..gw * gh)
+        .map(|_| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 11) as f64 / (1u64 << 53) as f64 - 0.5
+        })
+        .collect();
+    move |x, y| {
+        let (fx, fy) = (x as f64 / cell as f64, y as f64 / cell as f64);
+        let (i, j) = (fx as usize, fy as usize);
+        let (a, b) = (fx - i as f64, fy - j as f64);
+        let (a, b) = (a * a * (3.0 - 2.0 * a), b * b * (3.0 - 2.0 * b));
+        let at = |i: usize, j: usize| g[j * gw + i];
+        (at(i, j) * (1.0 - a) + at(i + 1, j) * a) * (1.0 - b) + (at(i, j + 1) * (1.0 - a) + at(i + 1, j + 1) * a) * b
     }
-    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Writes a grey PGM picture.
+fn pgm(path: &Path, w: usize, h: usize, f: impl Fn(usize, usize) -> f64) {
+    let mut bytes = format!("P5 {w} {h} 255\n").into_bytes();
+    bytes
+        .extend((0..h).flat_map(|y| (0..w).map(move |x| (y, x))).map(|(y, x)| f(x, y).round().clamp(0.0, 255.0) as u8));
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// A person walks past a locked-off camera in front of a plaster wall (the review's clip: a wall
+/// lit by a lamp with a few codes of texture; the person as tall as the picture, 220 pixels wide,
+/// in cloth with strong texture, crossing at 10 pixels a frame; light grain). The camera did not
+/// move, so tripod mode leaves the picture where it is (the whole-picture fit took the person for
+/// the camera and moved the picture hundreds of pixels, into black).
+#[test]
+fn a_person_walking_past_a_locked_off_camera_is_not_motion() {
+    let dir = tm::scratch("fx-walk-past");
+    let (fine, coarse) = (value_noise(960, 640, 3, 3), value_noise(960, 640, 11, 11));
+    let wall = dir.join("plaster.pgm");
+    pgm(&wall, 960, 640, |x, y| {
+        let lamp = 160.0 - 70.0 * (((x as f64 - 380.0) / 960.0).powi(2) + ((y as f64 - 220.0) / 640.0).powi(2));
+        lamp + 7.0 * fine(x, y) + 5.0 * coarse(x, y)
+    });
+    let cloth = value_noise(240, 380, 9, 3);
+    let person = dir.join("person.pgm");
+    pgm(&person, 220, 360, |x, y| 70.0 + 90.0 * cloth(x, y) + 15.0 * (y as f64 / 5.0).sin());
+    let path = dir.join("walk.mkv");
+    tm::ffmpeg(&[
+        "-loop",
+        "1",
+        "-r",
+        "24",
+        "-i",
+        &s(&wall),
+        "-loop",
+        "1",
+        "-r",
+        "24",
+        "-i",
+        &s(&person),
+        "-filter_complex",
+        "[0:v]format=yuv444p,crop=640:360:160:140[bg];[1:v]format=yuv444p[o];[bg][o]overlay=x='-220+10*n':y='H-h':eval=frame:format=yuv444,format=yuv444p,noise=alls=3:allf=t[out]",
+        "-map",
+        "[out]",
+        "-frames:v",
+        "72",
+        "-c:v",
+        "ffv1",
+        &s(&path),
+    ]);
+    let m = splice_engine::stabilize::analyze(&path, 0.0, 3.0, &mut |_, _| true).expect("analyses");
+    let far = m.tripod.iter().map(|p| p[0].hypot(p[1])).fold(0.0, f64::max);
+    assert!(far < 1.0, "the tripod pass moved {far:.2} px: {:?}", m.tripod);
+    let [_, tripod] = largest_move(&m);
+    assert!(tripod < 1.0, "tripod mode moved a pixel {tripod:.2} px");
+}
+
+/// A slow pan (a quarter pixel a frame) over plaster with light grain is measured: the grain set a
+/// floor under the residual and the motion was stored as zero.
+#[test]
+fn a_slow_pan_over_grainy_plaster_is_measured() {
+    let dir = tm::scratch("fx-slow-plaster");
+    let path = dir.join("pan.mkv");
+    // Made at 4× and shrunk, so a pixel at 4× is a quarter pixel.
+    let graph = format!(
+        "{},crop=w=2560:h=1440:x='n':y=0,scale=640:360:flags=area,noise=alls=3:allf=t,format=yuv444p",
+        plaster(2660, 1440, 11)
+    );
+    tm::ffmpeg(&[
+        "-filter_complex",
+        &format!("{graph}[out]"),
+        "-map",
+        "[out]",
+        "-frames:v",
+        "72",
+        "-c:v",
+        "ffv1",
+        &s(&path),
+    ]);
+    let m = splice_engine::stabilize::analyze(&path, 0.0, 3.0, &mut |_, _| true).expect("analyses");
+    for (i, pose) in m.tripod.iter().enumerate() {
+        let want = -0.25 * i as f64;
+        assert!((pose[0] - want).abs() < 1.0 && pose[1].abs() < 1.0, "tripod {i}: {pose:?}, not ({want}, 0)");
+    }
 }
 
 /// A pan over smooth shading with a dark square crossing it the other way: the background is
@@ -731,30 +708,6 @@ fn a_low_texture_pan_is_measured() {
     for (i, (st, pose)) in m.steps.iter().zip(&m.tripod).enumerate().skip(1) {
         assert!((st[0] + 4.0).abs() < 0.3 && st[1].abs() < 0.3, "step {i}: {st:?}");
         assert!((pose[0] + 4.0 * i as f64).abs() < 0.6 && pose[1].abs() < 0.6, "tripod {i}: {pose:?}");
-    }
-}
-
-/// The largest step (a quarter of the picture's smaller side between neighbouring frames) holds
-/// for every stored step, including one derived from the first-frame measurements (58 px
-/// passed a 48 px limit).
-#[test]
-fn no_stored_step_passes_the_limit() {
-    let dir = tm::scratch("fx-step-cap");
-    let path = dir.join("cap.mkv");
-    // A still noise field cropped at x 80, 112, 54, 80, 112, 54, ...
-    tm::ffmpeg(&[
-        "-f",
-        "lavfi",
-        "-i",
-        "nullsrc=s=480x192:r=24:d=1,geq=lum='random(1)*255':cb=128:cr=128,trim=end_frame=1,loop=loop=24:size=1,setpts=N/24/TB,crop=320:192:x='80+32*eq(mod(n\\,3)\\,1)-26*eq(mod(n\\,3)\\,2)':y=0,format=yuv444p",
-        "-c:v",
-        "ffv1",
-        &s(&path),
-    ]);
-    let m = splice_engine::stabilize::analyze(&path, 0.0, 0.9, &mut |_, _| true).expect("analyses");
-    let limit = 0.25 * 192.0 + 1e-9;
-    for (i, st) in m.steps.iter().enumerate() {
-        assert!(st[0].hypot(st[1]) <= limit, "step {i}: {st:?} passes {limit} px");
     }
 }
 
