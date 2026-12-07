@@ -198,7 +198,7 @@ end;
   copy in %TEMP%, so wait for its entry to go. }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Uninstaller: String;
+  Uninstaller, UninstallLog: String;
   Code, Waited: Integer;
 begin
   Result := CheckDir(ExpandConstant('{app}'));
@@ -222,5 +222,22 @@ begin
     Waited := Waited + 1;
   end;
   if RegKeyExists(HKA, UninstallKey) then
+  begin
     Result := 'The installed version of Splice did not finish uninstalling.';
+    exit;
+  end;
+  { Its last step deletes the uninstaller itself (unins000.exe and .dat). Wait for that too:
+    otherwise this install finds them, writes unins001 beside them, and the folder ends up
+    with two uninstallers and is never left empty. }
+  UninstallLog := ChangeFileExt(Uninstaller, '.dat');
+  Waited := 0;
+  while (FileExists(Uninstaller) or FileExists(UninstallLog)) and (Waited < 240) do
+  begin
+    Sleep(500);
+    Waited := Waited + 1;
+  end;
+  if FileExists(Uninstaller) or FileExists(UninstallLog) then
+    Result := 'The installed version of Splice did not finish removing its uninstaller.'
+  else
+    Log('The installed version is removed, uninstaller included');
 end;

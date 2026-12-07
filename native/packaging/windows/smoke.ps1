@@ -41,11 +41,20 @@ function Run-Uninstaller($root, $app) {
     $exe = $key.UninstallString.Trim('"')
     $p = Start-Process $exe -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
     if ($p.ExitCode) { Fail "the uninstaller exited with $($p.ExitCode)" }
-    # The uninstaller continues from a copy in %TEMP%: wait for it to finish.
+    # The uninstaller continues from a copy in %TEMP% and deletes itself last: wait for that,
+    # then for the folder, which it removes once empty.
     $deadline = (Get-Date).AddSeconds(120)
-    while ((Test-Path (Uninstall-Key $root)) -or (Test-Path (Join-Path $app 'splice-app.exe'))) {
+    while ((Test-Path (Uninstall-Key $root)) -or (Test-Path (Join-Path $app 'splice-app.exe')) -or (Test-Path $exe) -or
+        (Test-Path ([IO.Path]::ChangeExtension($exe, '.dat')))) {
         if ((Get-Date) -gt $deadline) { Fail 'the uninstaller did not finish in 120 s' }
         Start-Sleep -Milliseconds 500
+    }
+    $deadline = (Get-Date).AddSeconds(15)
+    while ((Test-Path $app) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
+    if (Test-Path $app) {
+        Write-Host "left in $($app):"
+        Get-ChildItem $app -Recurse -Force | ForEach-Object { Write-Host "  $($_.FullName) $($_.Length) $($_.LastWriteTime.ToString('o'))" }
+        Fail "$app is still there after uninstalling"
     }
 }
 function Run-App($exe, [string[]] $arguments, $name) {
@@ -196,6 +205,10 @@ $splices = @(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Unin
         Where-Object { (Get-ItemProperty $_.PSPath).DisplayName -eq 'Splice' })
 if ($splices.Count -ne 1) { Fail "$($splices.Count) Splice entries in Add/Remove Programs" }
 if ($entry.InstallLocation.TrimEnd('\') -ne $app) { Fail "the upgrade went to $($entry.InstallLocation)" }
+# Exactly one uninstaller, the new version's own.
+$uninstallers = @(Get-ChildItem $app -Filter 'unins*' | Sort-Object Name | ForEach-Object Name)
+Write-Host "uninstaller files after the upgrade: $($uninstallers -join ', ')"
+if (($uninstallers -join ',') -ne 'unins000.dat,unins000.exe') { Fail "expected one uninstaller after the upgrade, found: $($uninstallers -join ', ')" }
 & $splice --version; if ($LASTEXITCODE) { Fail 'splice --version after the upgrade' }
 if (!(Select-String -Path (Join-Path $Out 'upgrade.log') -Pattern 'Removing the installed version first' -Quiet)) {
     Fail 'the upgrade did not remove the old version with its own uninstaller'
