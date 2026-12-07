@@ -5,13 +5,16 @@ Splice uses the FFmpeg libraries libavcodec, libavformat, libavutil, libswresamp
 libswscale, licensed under the GNU Lesser General Public License version 2.1 or later
 (COPYING.LGPLv2.1). Splice links them dynamically.
 
-Changes. The Linux libraries are built from the unmodified FFmpeg 8.1.3 release. The Windows
-libraries are built from the same release with one change, made by the Splice project on
-2026-11-29: source/windows-time.patch adds one line (with a dated comment) to FFmpeg's
-`configure` script that disables its use of clock_gettime and nanosleep for MinGW targets,
-so the Windows build uses FFmpeg's own Windows time functions instead of the separate
-winpthreads runtime. The patch carries that notice and date, and source/build.sh applies it
-before configuring. Nothing else in FFmpeg's source is changed.
+Changes:
+The Linux libraries are built from the unmodified FFmpeg {ffmpeg_version} release.
+The Windows libraries have one change, made by the Splice project on 2026-11-29:
+source/windows-time.patch adds one line (with a dated comment) to FFmpeg's `configure` script
+that disables its use of clock_gettime and nanosleep for MinGW targets, so the Windows build
+uses FFmpeg's own Windows time functions instead of the separate winpthreads runtime. The
+patch carries that notice and date, and source/build.sh applies it before configuring.
+Nothing else in FFmpeg's source is changed.
+
+This package: {this_package}
 
 Source. The complete corresponding source is in the `source` folder next to this file: the
 signed FFmpeg release tarball, every other input of the build, the patch above, and the build
@@ -20,13 +23,14 @@ tools are pinned in source/msys2-packages.lock). BUILD-INFO.txt records the exac
 command, tool versions and enabled components. The same files are attached to each Splice
 release on the project's GitHub releases page.
 
-GPL components in the source archive. The source archive contains GPL-licensed components
-that this build does not enable. source/ffmpeg-8.1.3.tar.xz is FFmpeg's complete upstream
-release, shipped whole as the corresponding source. The build is configured without
---enable-gpl, --enable-version3 or --enable-nonfree and builds only the five libraries above
-(no libavfilter, libavdevice or programs), so no GPL-licensed code is compiled into anything
-Splice ships. Each library's licence string ("LGPL version 2.1 or later", shown
-in Help -> About) and its embedded configure line in BUILD-INFO.txt confirm this.
+GPL components in the source archive:
+The source archive contains GPL-licensed components that this build does not enable.
+source/ffmpeg-{ffmpeg_version}.tar.xz is FFmpeg's complete upstream release, shipped whole as
+the corresponding source. The build is configured without --enable-gpl, --enable-version3 or
+--enable-nonfree and builds only the five libraries above (no libavfilter, libavdevice or
+programs), so no GPL-licensed code is compiled into anything Splice ships. Each library's
+licence string ("LGPL version 2.1 or later", shown in Help -> About) and its embedded configure
+line in BUILD-INFO.txt confirm this.
 
 Replacing the libraries. You may replace them with your own build, for example one rebuilt from
 modified FFmpeg source with source/build.sh:

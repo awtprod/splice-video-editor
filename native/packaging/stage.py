@@ -53,6 +53,9 @@ from the py-premiere project and its corpus (https://github.com/Pouf/py-premiere
 commit ce75c9935cbf75f8b7492eb7c92ffed66d32677a), under the following licence:
 
 """
+# Lines the FFmpeg notice must hold verbatim on every platform (the smoke tests match them).
+GPL_SOURCE_SENTENCE = "The source archive contains GPL-licensed components that this build does not enable."
+LINUX_UNMODIFIED = "The Linux libraries are built from the unmodified FFmpeg {version} release."
 FFMPEG_NOTICES = ["LICENSE.md", "CREDITS", "COPYING.LGPLv2.1", "BUILD-INFO.txt", "THIRD-PARTY-NOTICES.md"]
 
 
@@ -109,7 +112,30 @@ def stage_ffmpeg(platform: str, sdk: Path, out: Path) -> None:
         copy(p, dest / p.name)
 
 
-def stage_licences(sdk: Path, rust_notices: Path, out: Path) -> None:
+def ffmpeg_notice(platform: str, sdk: Path) -> str:
+    """REPLACING-FFMPEG.txt for one platform, from the one template both platforms share. The
+    required statements must each be a whole line of the result (the smoke tests match them
+    exactly)."""
+    tarballs = sorted((sdk / "source").glob("ffmpeg-*.tar.xz"))
+    if len(tarballs) != 1:
+        fail(f"expected one FFmpeg source tarball in {sdk / 'source'}, found {[t.name for t in tarballs]}")
+    version = tarballs[0].name.removeprefix("ffmpeg-").removesuffix(".tar.xz")
+    this = {
+        "linux": "Linux; its libraries are the unmodified release (windows-time.patch is not applied).",
+        "windows": "Windows; its libraries include the windows-time.patch change above.",
+    }[platform]
+    text = (PACKAGING / "licenses" / "REPLACING-FFMPEG.txt.in").read_text(encoding="utf-8")
+    text = text.replace("{ffmpeg_version}", version).replace("{this_package}", this)
+    lines = text.splitlines()
+    for required in [GPL_SOURCE_SENTENCE, LINUX_UNMODIFIED.format(version=version)]:
+        if required not in lines:
+            fail(f"the FFmpeg notice lacks the line {required!r}")
+    if "{" in text:
+        fail("the FFmpeg notice has an unfilled placeholder")
+    return text
+
+
+def stage_licences(platform: str, sdk: Path, rust_notices: Path, out: Path) -> None:
     lic = out / "licenses"
     for name in ["README.txt", "SPLICE-LICENSE.txt"]:
         copy(PACKAGING / "licenses" / name, lic / name)
@@ -121,7 +147,8 @@ def stage_licences(sdk: Path, rust_notices: Path, out: Path) -> None:
     ff = lic / "ffmpeg"
     for name in FFMPEG_NOTICES:
         copy(sdk / name, ff / name)
-    copy(PACKAGING / "licenses" / "REPLACING-FFMPEG.txt", ff / "REPLACING-FFMPEG.txt")
+    (ff / "REPLACING-FFMPEG.txt").parent.mkdir(parents=True, exist_ok=True)
+    (ff / "REPLACING-FFMPEG.txt").write_text(ffmpeg_notice(platform, sdk), encoding="utf-8", newline="\n")
     for folder in ["notices", "source"]:
         if not (sdk / folder).is_dir():
             fail(f"missing {sdk / folder}")
@@ -190,7 +217,7 @@ def main() -> None:
     a.out.mkdir(parents=True, exist_ok=True)
     stage_programs(a.platform, a.target_dir / "release", a.out)
     stage_ffmpeg(a.platform, a.ffmpeg, a.out)
-    stage_licences(a.ffmpeg, a.rust_notices, a.out)
+    stage_licences(a.platform, a.ffmpeg, a.rust_notices, a.out)
     if a.platform == "windows":
         copy(PACKAGING / "icons" / "splice.ico", a.out / "splice.ico")
     (a.out / "README.txt").write_text(readme(a.platform, version()), encoding="utf-8", newline="\n")

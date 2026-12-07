@@ -55,8 +55,14 @@ for f in licenses/SPLICE-LICENSE.txt licenses/THIRD-PARTY-RUST.txt licenses/ffmp
 done
 ls /usr/lib/$name/licenses/ffmpeg/source/ffmpeg-*.tar.xz > /dev/null || fail "FFmpeg source missing"
 grep -q 'Permission is hereby granted' /usr/lib/$name/licenses/embedded/py-premiere-LICENSE.txt || fail "py-premiere notice incomplete"
-grep -q 'contains GPL-licensed components that this build does not enable' /usr/lib/$name/licenses/ffmpeg/REPLACING-FFMPEG.txt ||
-    fail "the FFmpeg notice does not say what the source archive holds"
+# The notice's agreed statements, each a whole line (packaging/stage.py renders them).
+notice=/usr/lib/$name/licenses/ffmpeg/REPLACING-FFMPEG.txt
+ffmpeg_version=$(basename /usr/lib/$name/licenses/ffmpeg/source/ffmpeg-*.tar.xz .tar.xz)
+for line in "The source archive contains GPL-licensed components that this build does not enable." \
+    "The Linux libraries are built from the unmodified FFmpeg ${ffmpeg_version#ffmpeg-} release." \
+    "This package: Linux; its libraries are the unmodified release (windows-time.patch is not applied)."; do
+    grep -qFx "$line" "$notice" || fail "the FFmpeg notice lacks the line: $line"
+done
 [ -s /usr/share/doc/$name/copyright ] || fail "copyright missing"
 splice --version
 splice-app --version | tee "$out/version.txt"

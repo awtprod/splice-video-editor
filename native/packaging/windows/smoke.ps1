@@ -77,6 +77,14 @@ foreach ($lib in 'avcodec', 'avformat', 'avutil', 'swresample', 'swscale') {
 if (!(Get-ChildItem (Join-Path $app 'licenses\ffmpeg\source') -Filter 'ffmpeg-*.tar.xz')) { Fail 'FFmpeg source missing' }
 if (!(Select-String -Path (Join-Path $app 'licenses\embedded\py-premiere-LICENSE.txt') -Pattern 'Permission is hereby granted' -Quiet)) { Fail 'py-premiere notice incomplete' }
 if (!(Select-String -Path (Join-Path $app 'licenses\ffmpeg\source\windows-time.patch') -Pattern 'Changed by the Splice project on' -Quiet)) { Fail 'the shipped patch has no change notice' }
+# The notice's agreed statements, each a whole line (packaging/stage.py renders them).
+$notice = Get-Content (Join-Path $app 'licenses\ffmpeg\REPLACING-FFMPEG.txt')
+$ffmpegVersion = (Get-ChildItem (Join-Path $app 'licenses\ffmpeg\source') -Filter 'ffmpeg-*.tar.xz').Name -replace '^ffmpeg-', '' -replace '\.tar\.xz$', ''
+foreach ($line in @('The source archive contains GPL-licensed components that this build does not enable.',
+        "The Linux libraries are built from the unmodified FFmpeg $ffmpegVersion release.",
+        'This package: Windows; its libraries include the windows-time.patch change above.')) {
+    if ($notice -notcontains $line) { Fail "the FFmpeg notice lacks the line: $line" }
+}
 $lnk = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Splice.lnk'
 if (!(Test-Path $lnk)) { Fail 'no Start menu shortcut' }
 $target = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk).TargetPath
