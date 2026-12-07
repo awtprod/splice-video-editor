@@ -510,11 +510,12 @@ fn sound(
     Ok((Box::new(MixAudio::new(mix, finish.gain_db, finish.runs)), report))
 }
 
-/// Starts exporting `project` on a worker thread, on the application's device.
+/// Starts exporting `project` on a worker thread, on the application's device; stabilised clips
+/// use `stabilizer`'s analyses (the monitor's).
 pub fn start(
     gpu: Arc<splice_render::Gpu>,
     project: &ValidProject,
-    base: Option<PathBuf>,
+    (base, stabilizer): (Option<PathBuf>, Option<Arc<splice_engine::stabilize::Stabilizer>>),
     selection: &[splice_model::ClipId],
     settings: ExportSettings,
 ) -> Result<ExportJob, String> {
@@ -579,7 +580,15 @@ pub fn start(
                     t.store(all, Ordering::Relaxed);
                     splice_engine::ExportControl::Continue
                 }));
-                let mut engine = Engine::new(&gpu, EngineOptions { resolver: Some(resolver), ..Default::default() });
+                let mut engine = Engine::new(
+                    &gpu,
+                    EngineOptions {
+                        resolver: Some(resolver),
+                        stabilize_store: stabilizer.as_ref().map(|s| s.store().root().to_path_buf()),
+                        stabilizer,
+                        ..Default::default()
+                    },
+                );
                 let report = splice_engine::export(&mut engine, &gpu, &seq, &settings.path, options)
                     .map_err(|e| e.to_string())?;
                 let warnings = report.notices.iter().map(ToString::to_string).collect();

@@ -81,11 +81,14 @@ pub struct Aux {
     /// Measure scopes of each frame.
     pub scopes: bool,
     pub extra: Option<Extra>,
+    /// Show this clip's alpha matte (monitor only).
+    pub matte: Option<splice_model::ClipId>,
 }
 
 impl Aux {
     fn same(&self, other: &Aux) -> bool {
         self.scopes == other.scopes
+            && self.matte == other.matte
             && match (&self.extra, &other.extra) {
                 (None, None) => true,
                 (Some(a), Some(b)) => a.same(b),
@@ -112,6 +115,9 @@ struct Key {
     /// The document it was asked for ([`ProgramRenderer::reset`] starts a new one): a frame of
     /// an earlier document is never shown.
     epoch: u64,
+    /// Asked again for the same project and time ([`ProgramRenderer::redraw`]: what it reads
+    /// outside the project changed, such as a finished stabilisation analysis).
+    redraws: u64,
     aux: Aux,
 }
 
@@ -119,6 +125,7 @@ impl Key {
     fn same(&self, other: &Key) -> bool {
         self.time == other.time
             && self.epoch == other.epoch
+            && self.redraws == other.redraws
             && ValidProject::ptr_eq(&self.project, &other.project)
             && self.size == other.size
             && self.playing.is_some() == other.playing.is_some()
@@ -183,8 +190,11 @@ pub struct EngineRenderer {
     asked: Option<Key>,
     notices: Vec<Notice>,
     epoch: u64,
+    redraws: u64,
     /// Finds media files instead of the application's lookup (tests: a slow source).
     resolver: Option<splice_engine::MediaResolver>,
+    /// The stabilisation analyses (shared with the panel).
+    stabilizer: Option<Arc<splice_engine::stabilize::Stabilizer>>,
     aux: Aux,
     /// The newest scopes measured (kept while frames without them are shown).
     scopes: Option<Arc<ScopeData>>,
@@ -224,8 +234,10 @@ impl EngineRenderer {
             recycle_tx: None,
             shown: None,
             asked: None,
+            stabilizer: None,
             notices: Vec::new(),
             epoch: 0,
+            redraws: 0,
             resolver: None,
             aux: Aux::default(),
             scopes: None,
@@ -259,6 +271,8 @@ impl EngineRenderer {
             cache_bytes: self.cache_bytes,
             // The SDR viewing rule: the monitor shows what a display shows of the export.
             monitor: splice_engine::MonitorLight::Display,
+            stabilize_store: self.stabilizer.as_ref().map(|s| s.store().root().to_path_buf()),
+            stabilizer: self.stabilizer.clone(),
             ..Default::default()
         };
         let spawned = std::thread::Builder::new()
@@ -379,6 +393,7 @@ impl EngineRenderer {
             size,
             playing,
             epoch: self.epoch,
+            redraws: self.redraws,
             aux: self.aux.clone(),
         };
         if !self.asked.as_ref().is_some_and(|k| k.same(&key)) {
@@ -526,6 +541,7 @@ fn render_thread(
         let Some(texture) = pool.get(&gpu, size, &recycle) else { return };
         let started = Instant::now();
         let project: &splice_model::schema::Project = &key.project;
+        engine.set_matte_view(key.aux.matte.clone());
         let result = match key.playing {
             Some(rate) => {
                 let s = session.get_or_insert_with(|| PlaybackSession::new(SequenceId::Main, rate));
@@ -562,7 +578,16 @@ fn render_thread(
                         }
                     }
                     Extra::Before { project: before } => {
-                        match engine.render(&gpu, before, &SequenceId::Main, key.time, &t) {
+                        // Always in normal view (the eyedropper samples the picture, not a matte),
+                        // on a transparent background: the eyedropper refuses a spot the clip
+                        // does not cover (`effects-ui.js` reads its probe canvas's alpha). Shown
+                        // as the "before" picture it is drawn over black as before.
+                        engine.set_matte_view(None);
+                        let opaque = !engine.transparent_background();
+                        engine.set_transparent_background(true);
+                        let drawn = engine.render(&gpu, before, &SequenceId::Main, key.time, &t);
+                        engine.set_transparent_background(!opaque);
+                        match drawn {
                             Ok(_) => (None, None),
                             Err(e) => (None, Some(e.to_string())),
                         }
@@ -633,6 +658,21 @@ impl ProgramRenderer for EngineRenderer {
 
     fn set_aux(&mut self, aux: Aux) {
         self.aux_set(aux);
+    }
+
+    fn redraw(&mut self) {
+        self.redraws += 1;
+    }
+
+    fn set_stabilizer(&mut self, s: &Arc<splice_engine::stabilize::Stabilizer>) {
+        if !self.started {
+            self.stabilizer = Some(s.clone());
+        }
+    }
+
+    fn placement(&self, clip: &splice_model::ClipId) -> Option<splice_engine::Placement> {
+        let report = self.shown.as_ref()?.report.as_ref().ok()?;
+        report.placed.iter().find(|p| &p.clip == clip).cloned()
     }
 
     fn scopes(&self) -> Option<(Arc<ScopeData>, u64)> {

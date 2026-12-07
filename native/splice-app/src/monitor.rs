@@ -62,6 +62,9 @@ impl GpuContext {
 /// Linear float → sRGB-encoded 8-bit, the form egui samples ("gamma" textures).
 struct DisplayEncoder {
     pipeline: wgpu::RenderPipeline,
+    /// The same with the picture's alpha kept (colour unpremultiplied): a picture read back
+    /// for its colours where the source is transparent matters (the eyedropper).
+    alpha_pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
 }
 
@@ -81,6 +84,12 @@ fn encode(c: f32) -> f32 {
 @fragment fn fs(v: VOut) -> @location(0) vec4<f32> {
     let c = textureLoad(src, vec2<i32>(v.pos.xy), 0);
     return vec4<f32>(encode(c.r), encode(c.g), encode(c.b), 1.0);
+}
+@fragment fn fs_alpha(v: VOut) -> @location(0) vec4<f32> {
+    let c = textureLoad(src, vec2<i32>(v.pos.xy), 0);
+    let a = clamp(c.a, 0.0, 1.0);
+    let rgb = select(vec3<f32>(0.0), c.rgb / a, a > 0.0);
+    return vec4<f32>(encode(rgb.r), encode(rgb.g), encode(rgb.b), a);
 }
 "#;
 
@@ -108,37 +117,41 @@ impl DisplayEncoder {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("monitor encode"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-        DisplayEncoder { pipeline, layout }
+        let make = |entry: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("monitor encode"),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = make("fs");
+        let alpha_pipeline = make("fs_alpha");
+        DisplayEncoder { pipeline, alpha_pipeline, layout }
     }
 }
 
 /// Encodes the texture bound in `bind` into `display` (sRGB-encoded 8-bit for egui).
-fn encode_pass(ctx: &GpuContext, display: &wgpu::Texture, bind: &wgpu::BindGroup) {
+fn encode_pass(ctx: &GpuContext, display: &wgpu::Texture, bind: &wgpu::BindGroup, alpha: bool) {
     let view = display.create_view(&Default::default());
     let mut enc = ctx.gpu.device.create_command_encoder(&Default::default());
     {
@@ -155,7 +168,7 @@ fn encode_pass(ctx: &GpuContext, display: &wgpu::Texture, bind: &wgpu::BindGroup
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(&ctx.encoder.pipeline);
+        pass.set_pipeline(if alpha { &ctx.encoder.alpha_pipeline } else { &ctx.encoder.pipeline });
         pass.set_bind_group(0, bind, &[]);
         pass.draw(0..3, 0..1);
     }
@@ -174,11 +187,22 @@ pub struct MonitorView {
     pub presented: u64,
     /// Time spent composing and encoding the last picture, ms.
     pub last_ms: f64,
+    /// Keep the picture's alpha in the display texture (unpremultiplied colour; a picture read
+    /// back, not shown).
+    pub keep_alpha: bool,
 }
 
 impl Default for MonitorView {
     fn default() -> MonitorView {
-        MonitorView { target: None, display: None, bind: None, texture_id: None, presented: 0, last_ms: 0.0 }
+        MonitorView {
+            target: None,
+            display: None,
+            bind: None,
+            texture_id: None,
+            presented: 0,
+            last_ms: 0.0,
+            keep_alpha: false,
+        }
     }
 }
 
@@ -256,7 +280,7 @@ impl MonitorView {
                 resource: wgpu::BindingResource::TextureView(&source.create_view(&Default::default())),
             }],
         });
-        encode_pass(ctx, display, &bind);
+        encode_pass(ctx, display, &bind, self.keep_alpha);
         self.presented += 1;
         self.last_ms = ms;
     }
@@ -298,7 +322,7 @@ impl MonitorView {
 
     fn encode(&self, ctx: &GpuContext) {
         let (Some(display), Some(bind)) = (&self.display, &self.bind) else { return };
-        encode_pass(ctx, display, bind);
+        encode_pass(ctx, display, bind, self.keep_alpha);
     }
 
     /// Reads the display texture back (tests): RGBA8, row-major.

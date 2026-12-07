@@ -36,11 +36,13 @@ pub enum Tab {
     Markers,
     Mixer,
     Multicam,
+    /// The effect controls (crop, masks, key, blend, stabilisation).
+    Effects,
 }
 
 impl Tab {
     /// Every panel.
-    pub const ALL: [Tab; 10] = [
+    pub const ALL: [Tab; 11] = [
         Tab::Bins,
         Tab::Source,
         Tab::Program,
@@ -51,6 +53,7 @@ impl Tab {
         Tab::Markers,
         Tab::Mixer,
         Tab::Multicam,
+        Tab::Effects,
     ];
     /// The panel's title.
     pub fn title(self) -> &'static str {
@@ -65,20 +68,21 @@ impl Tab {
             Tab::Markers => "Markers",
             Tab::Mixer => "Mixer",
             Tab::Multicam => "Multicam",
+            Tab::Effects => "Effect controls",
         }
     }
 }
 
 /// The default layout: source and program monitors side by side with the inspector, bins and
 /// timeline below. The multicam angles and the scopes are tabs beside the source monitor; the
-/// colour page, markers and mixer beside the inspector.
+/// effect controls, colour page, markers and mixer beside the inspector.
 pub fn default_layout() -> DockState<Tab> {
     let mut d = DockState::new(vec![Tab::Source, Tab::Multicam, Tab::Scopes]);
     let s = d.main_surface_mut();
     let [top, bottom] = s.split_below(NodeIndex::root(), 0.52, vec![Tab::Timeline]);
     let [source, right] = s.split_right(top, 0.40, vec![Tab::Program]);
     let _ = source;
-    s.split_right(right, 0.68, vec![Tab::Inspector, Tab::Colour, Tab::Markers, Tab::Mixer]);
+    s.split_right(right, 0.68, vec![Tab::Inspector, Tab::Effects, Tab::Colour, Tab::Markers, Tab::Mixer]);
     s.split_left(bottom, 0.26, vec![Tab::Bins]);
     d
 }
@@ -162,32 +166,40 @@ pub struct ProgramMonitor {
     pub renderer: Box<dyn ProgramRenderer>,
     pub audio: Box<dyn AudioMonitor>,
     pub last: Drawn,
-    rendered: Option<(Time, splice_model::ValidProject, (u32, u32))>,
+    pub(crate) rendered: Option<(Time, splice_model::ValidProject, (u32, u32))>,
     /// The second picture the panels asked for (a multicam grid, the colour page's "before").
     pub extra_view: MonitorView,
     /// What was asked of the renderer beside the frame, last time.
-    aux: Option<AuxKey>,
+    pub(crate) aux: Option<AuxKey>,
     /// The "before" picture is being drawn (the colour page's split is on).
     pub aux_before: Option<()>,
 }
 
 /// What the panels asked for beside the program frame (to notice a change).
 #[derive(Clone)]
-struct AuxKey {
+pub(crate) struct AuxKey {
     scopes: bool,
     multicam: Option<(splice_engine::MulticamPosition, (u32, u32))>,
     before: Option<splice_model::ValidProject>,
+    /// The eyedropper's picture: the clip alone, without its grade and effects.
+    pub(crate) sample: Option<(ClipId, splice_model::ValidProject)>,
+    /// The clip whose alpha matte the monitor shows.
+    matte: Option<ClipId>,
 }
 
 impl PartialEq for AuxKey {
     fn eq(&self, o: &AuxKey) -> bool {
+        let same = |a: &Option<splice_model::ValidProject>, b: &Option<splice_model::ValidProject>| match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => splice_model::ValidProject::ptr_eq(a, b),
+            _ => false,
+        };
         self.scopes == o.scopes
             && self.multicam == o.multicam
-            && match (&self.before, &o.before) {
-                (None, None) => true,
-                (Some(a), Some(b)) => splice_model::ValidProject::ptr_eq(a, b),
-                _ => false,
-            }
+            && same(&self.before, &o.before)
+            && self.sample.as_ref().map(|s| &s.0) == o.sample.as_ref().map(|s| &s.0)
+            && same(&self.sample.as_ref().map(|s| s.1.clone()), &o.sample.as_ref().map(|s| s.1.clone()))
+            && self.matte == o.matte
     }
 }
 
@@ -282,9 +294,12 @@ pub struct SpliceApp {
     pub panel_rects: HashMap<Tab, egui::Rect>,
     /// The panels drawn this frame (the front tab of each group).
     pub visible: std::collections::HashSet<Tab>,
+    /// The panels drawn the frame before (a panel drawn before another this frame asks it).
+    pub visible_before: std::collections::HashSet<Tab>,
     /// Where the program picture was drawn last frame.
     pub program_rect: Option<egui::Rect>,
     pub colour: crate::colour::ColourPage,
+    pub effects: crate::effects::EffectsPanel,
     pub scopes: crate::scopes::ScopesView,
     /// Trim mode, when on.
     pub trim: Option<crate::trim::TrimMode>,
@@ -412,8 +427,10 @@ impl SpliceApp {
             program_force: true,
             panel_rects: HashMap::new(),
             visible: Default::default(),
+            visible_before: Default::default(),
             program_rect: None,
             colour: Default::default(),
+            effects: Default::default(),
             scopes: Default::default(),
             trim: None,
             markers: Default::default(),
@@ -558,6 +575,8 @@ impl SpliceApp {
         self.program.renderer.forget(path);
         self.strips.forget(path);
         self.program.rendered = None;
+        // Stabilisation answers about it are worked out again.
+        self.refresh_analyses();
     }
 
     /// Opens a media item in the source monitor (at `at`, or where it was).
@@ -975,26 +994,45 @@ impl SpliceApp {
     pub fn update_program(&mut self) -> bool {
         let Some(gpu) = self.gpu.clone() else { return false };
         let Some(size) = self.program.view.size() else { return false };
+        let stabilizer = self.shared_stabilizer();
+        self.program.renderer.set_stabilizer(&stabilizer);
+        self.effects_housekeeping();
+        // The eyedropper reads the second picture's alpha.
+        self.program.extra_view.keep_alpha = self.effects.picking;
         let p = self.shown_project();
         let t = self.doc.editor.time;
         // What the open panels want beside the frame.
         let scopes = self.visible.contains(&Tab::Scopes);
         let multicam = self.multicam_ask(&p);
         let before = if multicam.is_none() { self.before_project(&p) } else { None };
-        if before.is_some()
+        // The eyedropper draws the selected clip alone as the second picture.
+        let effects_open = self.visible.contains(&Tab::Effects) || self.visible_before.contains(&Tab::Effects);
+        let sample = match (&multicam, self.effects.picking && effects_open, self.effects_clip()) {
+            (None, true, Some(c)) => self.sample_project(&p, &c.id).map(|s| (c.id.clone(), s)),
+            _ => None,
+        };
+        let matte = if self.effects.matte && effects_open { self.effects_clip().map(|c| c.id.clone()) } else { None };
+        if (before.is_some() || sample.is_some())
             && let Err(e) = self.program.extra_view.ensure(&gpu, size.0, size.1)
         {
             log::warn!("before/after picture: {e}");
         }
-        let key = AuxKey { scopes, multicam: multicam.clone(), before: before.clone() };
+        let key = AuxKey {
+            scopes,
+            multicam: multicam.clone(),
+            before: before.clone(),
+            sample: sample.clone(),
+            matte: matte.clone(),
+        };
         if self.program.aux.as_ref() != Some(&key) {
-            let extra = match (multicam, before) {
-                (Some((position, size)), _) => Some(crate::engine::Extra::Multicam { position, size }),
-                (None, Some(project)) => Some(crate::engine::Extra::Before { project }),
+            let extra = match (multicam, sample, before) {
+                (Some((position, size)), ..) => Some(crate::engine::Extra::Multicam { position, size }),
+                (None, Some((_, project)), _) => Some(crate::engine::Extra::Before { project }),
+                (None, None, Some(project)) => Some(crate::engine::Extra::Before { project }),
                 _ => None,
             };
             self.program.aux_before = key.before.as_ref().map(|_| ());
-            self.program.renderer.set_aux(crate::engine::Aux { scopes, extra });
+            self.program.renderer.set_aux(crate::engine::Aux { scopes, extra, matte });
             self.program.aux = Some(key);
             self.program_force = true;
         }
@@ -1101,7 +1139,7 @@ impl SpliceApp {
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
-        self.visible.clear();
+        self.visible_before = std::mem::take(&mut self.visible);
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let mut dock = std::mem::replace(&mut self.dock, DockState::new(vec![]));
             DockArea::new(&mut dock)
@@ -1520,6 +1558,8 @@ impl TabViewer for Tabs<'_> {
     fn scroll_bars(&self, tab: &Tab) -> [bool; 2] {
         match tab {
             Tab::Inspector | Tab::Markers => [false, true],
+            // The effect controls scroll themselves.
+            Tab::Effects => [false, false],
             Tab::Mixer => [true, false],
             _ => [false, false],
         }
@@ -1539,6 +1579,7 @@ impl TabViewer for Tabs<'_> {
             Tab::Markers => self.app.markers_ui(ui),
             Tab::Mixer => self.app.mixer_ui(ui),
             Tab::Multicam => self.app.multicam_ui(ui),
+            Tab::Effects => self.app.effects_ui(ui),
         }
     }
 }

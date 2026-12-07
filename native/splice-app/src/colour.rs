@@ -169,8 +169,15 @@ fn tidy_grade(g: Grade) -> Option<Grade> {
 }
 
 impl SpliceApp {
-    /// The project the program monitor shows: the document's, with a dragged grade applied.
+    /// The project the program monitor shows: the document's, with a dragged grade and a
+    /// dragged effect applied.
     pub fn shown_project(&mut self) -> ValidProject {
+        let graded = self.graded_project();
+        self.effects_shown(graded)
+    }
+
+    /// The document's project with a dragged grade applied.
+    fn graded_project(&mut self) -> ValidProject {
         let p = self.doc.project().clone();
         let Some((id, colour)) = self.colour.preview.clone() else {
             self.colour.preview_cache = None;
@@ -486,7 +493,14 @@ impl SpliceApp {
                     });
                 }
             });
-            self.effects_seam(ui, &clip);
+            ui.separator();
+            if ui
+                .button("Effect controls…")
+                .on_hover_text("Crop, masks, chroma key, blend mode and stabilisation")
+                .clicked()
+            {
+                self.show_tab(crate::app::Tab::Effects);
+            }
         });
         let dragging = drag.is_some();
         if let Some(c) = commit {
@@ -500,17 +514,13 @@ impl SpliceApp {
         }
     }
 
-    /// Effects (masks, keys, stabilisation) join the colour page here once the effects work
-    /// lands; nothing is drawn yet.
-    fn effects_seam(&mut self, _ui: &mut Ui, _clip: &Clip) {}
-
     /// Add or remove a key at the playhead, previous and next key, the stopwatch, and the
     /// easing of the key at the playhead.
     pub fn key_buttons(&mut self, ui: &mut Ui, id: &ClipId, clip: &Clip, prop: &'static Prop, local: Time) {
         let frame = self.doc.project().frame_rate.frame();
         let animated = grade::animated(clip, prop);
         let here = grade::key_index(clip, prop, local, frame);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             use crate::icons::{Icon, button};
             ui.spacing_mut().item_spacing.x = 2.0;
             let tip = if animated {

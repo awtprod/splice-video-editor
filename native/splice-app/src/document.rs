@@ -690,6 +690,24 @@ pub struct MediaFile {
 /// folder); `file://` URLs are read as paths. When only the proxy exists it is used and marked
 /// as a fallback. `None` when no candidate is a file here (offline).
 pub fn resolve_media(m: &splice_model::schema::Media, base: Option<&Path>) -> Option<MediaFile> {
+    let original = m.original_src.as_deref().filter(|o| !o.is_empty() && *o != m.src);
+    resolve_names(original, m.path.as_deref(), &m.src, base)
+}
+
+thread_local! {
+    static RESOLVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has looked for media files on disk ([`resolve_names`]; tests
+/// check the interface thread does not on a redraw).
+pub fn resolved_on_this_thread() -> u64 {
+    RESOLVED.with(std::cell::Cell::get)
+}
+
+/// [`resolve_media`] from a media item's names: its original (when not `src`), its `path`
+/// and its `src`, relative ones under `base`.
+pub fn resolve_names(original: Option<&str>, path: Option<&str>, src: &str, base: Option<&Path>) -> Option<MediaFile> {
+    RESOLVED.with(|c| c.set(c.get() + 1));
     let as_file = |s: &str| -> Option<PathBuf> {
         let s = s.strip_prefix("file://").unwrap_or(s);
         if s.is_empty() || s.starts_with("/media/") && !Path::new(s).is_file() {
@@ -699,14 +717,13 @@ pub fn resolve_media(m: &splice_model::schema::Media, base: Option<&Path>) -> Op
         let p = if p.is_absolute() { p } else { base?.join(p) };
         p.is_file().then_some(p)
     };
-    let original = m.original_src.as_deref().filter(|o| !o.is_empty() && *o != m.src);
     if let Some(p) = original.and_then(as_file) {
         return Some(MediaFile { path: p, proxy: false });
     }
-    if let Some(p) = m.path.as_deref().and_then(as_file) {
+    if let Some(p) = path.and_then(as_file) {
         return Some(MediaFile { path: p, proxy: false });
     }
-    as_file(&m.src).map(|path| MediaFile { path, proxy: original.is_some() })
+    as_file(src).map(|path| MediaFile { path, proxy: original.is_some() })
 }
 
 /// [`resolve_media`] without a project folder (absolute paths only).

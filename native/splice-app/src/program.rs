@@ -68,6 +68,9 @@ pub trait ProgramRenderer {
     fn set_waker(&mut self, _ctx: &egui::Context) {}
     /// Another document replaces the open one: nothing drawn or asked for it is shown.
     fn reset(&mut self) {}
+    /// Draw the frame again though the project and time are the same (something it reads from
+    /// outside the project changed); the picture on screen stays until the new one is ready.
+    fn redraw(&mut self) {}
     /// The frame on the monitor: the sequence time it was drawn for, and whether it was drawn
     /// while playing (tests check a paused monitor shows the playhead's own frame).
     fn shown(&self) -> Option<(Time, bool)> {
@@ -86,6 +89,13 @@ pub trait ProgramRenderer {
     }
     /// What to draw beside the program frame: scopes, a multicam grid, the frame before a grade.
     fn set_aux(&mut self, _aux: crate::engine::Aux) {}
+    /// The stabilisation analyses to draw with (shared with the panel that starts them; before
+    /// the first frame is drawn).
+    fn set_stabilizer(&mut self, _s: &std::sync::Arc<splice_engine::stabilize::Stabilizer>) {}
+    /// Where clip `clip`'s picture is in the frame on screen (as the compositor placed it).
+    fn placement(&self, _clip: &splice_model::ClipId) -> Option<splice_engine::Placement> {
+        None
+    }
     /// The newest scopes, with a count that changes when new ones arrive.
     fn scopes(&self) -> Option<(std::sync::Arc<splice_render::ScopeData>, u64)> {
         None

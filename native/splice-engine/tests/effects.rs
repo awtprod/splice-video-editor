@@ -439,6 +439,32 @@ fn cancelling_while_another_caller_waits_ends_both_alike() {
     assert_eq!(stabilizer.wait(&id), Status::Cancelled);
 }
 
+#[test]
+fn an_analysis_that_cannot_publish_its_record_fails_and_leaves_no_partial_file() {
+    // The record's name is taken (a folder that is not empty): the rename fails. The job ends
+    // as a failed analysis, with nothing half-written in the store.
+    let dir = tm::scratch("fx-stabilize-publish-fails");
+    let clip = pattern(&dir, "short.mkv", true, 2);
+    let root = dir.join("store");
+    let _ = std::fs::remove_dir_all(&root);
+    let file = splice_engine::stabilize::FileIdentity::of(&clip).unwrap();
+    let id = splice_engine::stabilize::analysis_id(&file, 0.0, 1.0);
+    let blocked = root.join(&id).join("native-motion.json");
+    std::fs::create_dir_all(blocked.join("taken")).unwrap();
+    let stabilizer = Stabilizer::new(Store::new(&root));
+    assert_eq!(stabilizer.start(&clip, 0.0, 1.0).expect("starts"), id);
+    let st = stabilizer.wait(&id);
+    println!("{st:?}");
+    assert!(matches!(st, Status::Failed(_)), "a failed analysis: {st:?}");
+    let parts: Vec<_> = std::fs::read_dir(root.join(&id))
+        .unwrap()
+        .flatten()
+        .filter(|f| f.path().extension().is_some_and(|e| e == "part"))
+        .map(|f| f.file_name())
+        .collect();
+    assert!(parts.is_empty(), "partial files left: {parts:?}");
+}
+
 /// The largest move of the picture's corners and centre under a clip's transforms (default
 /// settings, then tripod), for a still clip.
 fn largest_move(m: &splice_engine::stabilize::Motion) -> [f64; 2] {
