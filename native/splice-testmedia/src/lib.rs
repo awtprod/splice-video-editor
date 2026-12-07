@@ -192,3 +192,89 @@ impl Rng {
         self.next_u64() % n.max(1)
     }
 }
+
+/// `path` as a value inside an FFmpeg filter graph, such as `drawtext`'s `fontfile=` or
+/// `textfile=` (`render_movie.py` `_filter_path`). FFmpeg reads a graph's option values twice:
+/// the graph parser unescapes `\ ' [ ] , ;`, then the option parser unescapes `\ ' :`. So the
+/// path is escaped for the option level first, then for the graph. On Windows its separators
+/// become forward slashes first (the drive colon is then escaped like any other).
+pub fn filter_path(path: &Path) -> String {
+    filter_path_text(&path.to_string_lossy(), cfg!(windows))
+}
+
+/// [`filter_path`] for a path's text, written as on Windows (`windows`) or not.
+pub fn filter_path_text(path: &str, windows: bool) -> String {
+    let posix = if windows { path.replace('\\', "/") } else { path.to_string() };
+    let escape = |text: &str, special: &str| {
+        let mut out = String::with_capacity(text.len() * 2);
+        for c in text.chars() {
+            if special.contains(c) {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out
+    };
+    escape(&escape(&posix, "\\':"), "\\'[],;")
+}
+
+#[cfg(test)]
+mod filter_path_tests {
+    use super::*;
+
+    #[test]
+    fn windows_paths_are_escaped_as_the_reference_escapes_them() {
+        // The values `render_movie.py` `_filter_path` gives for these paths (`PureWindowsPath`).
+        assert_eq!(filter_path_text(r"C:\fonts\dm-sans.ttf", true), r"C\\:/fonts/dm-sans.ttf");
+        assert_eq!(filter_path_text(r"D:\a\_temp\x [1],y;z\'q.txt", true), r"D\\:/a/_temp/x \[1\]\,y\;z/\\\'q.txt");
+        // Not Windows: a backslash is part of a file name, kept (escaped).
+        assert_eq!(filter_path_text("/tmp/a\\b:c", false), r"/tmp/a\\\\b\\:c");
+    }
+
+    #[test]
+    fn ffmpeg_reads_an_escaped_path_back() {
+        let has_drawtext = Command::new(ffmpeg_program())
+            .args(["-hide_banner", "-filters"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("drawtext"))
+            .unwrap_or(false);
+        if !has_drawtext {
+            eprintln!("this FFmpeg has no drawtext: skipped");
+            return;
+        }
+        // A folder named with every character the graph and option levels treat specially
+        // (a colon only where file names may have one).
+        let name = if cfg!(windows) { "odd [1],a;b'c" } else { "odd [1],a;b'c:d" };
+        let dir = scratch("filter-path").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = dir.join("line.txt");
+        std::fs::write(&text, "Splice").unwrap();
+        let font = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets")
+            .join("fonts")
+            .join("dm-sans.ttf");
+        let graph = format!(
+            "drawtext=fontfile={}:textfile={}:expansion=none:fontsize=40:fontcolor=white:x=10:y=10",
+            filter_path(&font),
+            filter_path(&text)
+        );
+        let px = ffmpeg_output(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=black:s=160x60:d=1",
+            "-vf",
+            &graph,
+            "-frames:v",
+            "1",
+            "-pix_fmt",
+            "gray",
+            "-f",
+            "rawvideo",
+            "-",
+        ]);
+        assert!(px.iter().any(|v| *v > 128), "the text from the escaped path was drawn");
+    }
+}

@@ -1,5 +1,6 @@
 //! Titles against the reference export: the engine's rasteriser and FFmpeg's `drawtext` with
-//! the filter `render_movie.py` `_draw_title` builds (same font, size, anchor and shadow), on a
+//! the filter `render_movie.py` `_draw_title` builds (same font, size, anchor and shadow; paths
+//! escaped for the filter graph as it does, [`splice_testmedia::filter_path`]), on a
 //! black 640×360 frame. The ink (pixels over 64) must have the same bounds within 2 pixels on
 //! every edge and overlap mostly: a size off by the em-to-height factor (about 1.3) or a
 //! right-to-left run left in logical order fails it. Skipped (said) when the FFmpeg found has no
@@ -22,8 +23,8 @@ fn has_drawtext() -> bool {
         .unwrap_or(false)
 }
 
-fn font_file() -> String {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/dm-sans.ttf").to_string_lossy().into_owned()
+fn font_file() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..").join("assets").join("fonts").join("dm-sans.ttf")
 }
 
 /// The reference's picture of `text` (white, default style: 8 %, x 50, y 78, centred), grey.
@@ -42,8 +43,8 @@ fn reference(dir: &Path, name: &str, text: &str) -> Vec<u8> {
             "drawtext=fontfile={}:textfile={}:expansion=none:fontsize={size}:fontcolor=0xffffff:borderw=0:\
              bordercolor=0x000000:shadowcolor=black:shadowx=3:shadowy=3:x=w*0.50000-text_w/2:\
              y=h*0.78000+({offset:.3})-text_h/2",
-            font_file(),
-            file.display()
+            tm::filter_path(&font_file()),
+            tm::filter_path(&file)
         ));
     }
     tm::ffmpeg_output(&[
