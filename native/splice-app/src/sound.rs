@@ -77,9 +77,9 @@ pub fn trim(from_gain: f64, from_pan: f64, to_gain: f64, to_pan: f64) -> Option<
     Some(((g * side(tl, fl)) as f32, (g * side(tr, fr)) as f32))
 }
 
-/// Blocks of sound rendered ahead (32 × 256 frames: 170 ms at 48 kHz). A mix change, seek or
-/// play switches generations and is heard at once whatever this is; a deeper ring only keeps
-/// the device fed while a new mix's first block is rendered.
+/// Blocks of sound rendered ahead, at least (32 × 256 frames: 170 ms at 48 kHz); the engine grows
+/// the ring to the device's period (`realtime::ring_for_period`), so a mix change always enters
+/// at a seam inside what is queued. A seek or play is heard at once whatever this is.
 const RING_BLOCKS: usize = 32;
 
 /// The furthest the device clock may be from the wall clock (at the play rate) and still lead.
@@ -219,7 +219,7 @@ impl MixAudio {
             plan,
             self.provider.clone(),
             device,
-            EngineOptions { layout: Layout::Stereo, ring_blocks: RING_BLOCKS },
+            EngineOptions { layout: Layout::Stereo, ring_blocks: RING_BLOCKS, fit_period: true },
         ) {
             Ok(e) => {
                 self.engine = Some(e);

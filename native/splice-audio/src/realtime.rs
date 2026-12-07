@@ -52,6 +52,17 @@ pub const CONVERT_SAMPLES: usize = 4096;
 pub const MAX_DEVICE_CHANNELS: usize = 64;
 /// A device that has not asked for audio for this long while playing is reported stalled.
 pub const STALL: Duration = Duration::from_millis(250);
+/// A timed wait for a command, as the system grants it: `grain_us` (a test hook) emulates a
+/// system that wakes such waits only on its scheduler tick (Windows: about 15.6 ms).
+fn wait_for<T>(rx: &mpsc::Receiver<T>, wait: Duration, grain_us: u64) -> Result<T, mpsc::RecvTimeoutError> {
+    let wait = if grain_us == 0 || wait.is_zero() {
+        wait
+    } else {
+        Duration::from_micros((wait.as_micros() as u64).div_ceil(grain_us) * grain_us)
+    };
+    rx.recv_timeout(wait)
+}
+
 /// Generations whose start and epoch are kept for the callback ([`Shared::accepted`]).
 const GEN_SLOTS: usize = 8;
 
@@ -178,6 +189,10 @@ pub struct Shared {
     hold_pickups: AtomicU64,
     #[cfg(feature = "test-hooks")]
     hold_pickup_us: AtomicU64,
+    /// Test hook ([`Engine::set_wait_grain`]): the feeder's timed waits for commands rounded up
+    /// to this many microseconds.
+    #[cfg(feature = "test-hooks")]
+    wait_grain_us: AtomicU64,
     /// Frames the device asked for in its last callback (its period).
     period_frames: AtomicU64,
     /// The transport epoch of the block the clock was last published from (callback): a clock
@@ -251,6 +266,8 @@ impl Shared {
             hold_pickups: AtomicU64::new(0),
             #[cfg(feature = "test-hooks")]
             hold_pickup_us: AtomicU64::new(0),
+            #[cfg(feature = "test-hooks")]
+            wait_grain_us: AtomicU64::new(0),
             period_frames: AtomicU64::new(0),
             clock_epoch: AtomicU64::new(u64::MAX),
             continuity_gaps: AtomicU64::new(0),
@@ -861,6 +878,10 @@ pub struct Stats {
     /// Longest render of one block, microseconds.
     pub worst_block_us: u64,
     pub output_latency_ms: f64,
+    /// Blocks of the ring in use (grown to the device's period, see [`ring_for_period`]), and the
+    /// device's period in frames (0 before its first callback).
+    pub ring_blocks: u64,
+    pub period_frames: u64,
 }
 
 /// A mix change as the device callback saw it ([`Engine::last_switch`]).
@@ -890,6 +911,9 @@ pub struct Engine {
     device_channels: usize,
     /// The tracks [`Engine::track_meters`] reports, in the order the feeder sends them.
     track_order: Mutex<Vec<TrackKey>>,
+    /// The ring asked for (blocks, grown to the period) and allocated.
+    ring_ask: (usize, bool),
+    ring_physical: usize,
 }
 
 /// How the engine plays.
@@ -897,14 +921,35 @@ pub struct Engine {
 pub struct EngineOptions {
     /// The program layout (stereo, or 5.1 to monitor surround on a 6+ channel device).
     pub layout: Layout,
-    /// Ring depth in blocks (latency of the feeder's lead).
+    /// Ring depth in blocks (the feeder's lead). With `fit_period` the least it is.
     pub ring_blocks: usize,
+    /// Grow the ring to the device's period once its first callback says what that is
+    /// ([`ring_for_period`]), so a mix change always takes the seam path. Off only to test a
+    /// ring of exactly `ring_blocks`.
+    pub fit_period: bool,
 }
 
 impl Default for EngineOptions {
     fn default() -> EngineOptions {
-        EngineOptions { layout: Layout::Stereo, ring_blocks: 16 }
+        EngineOptions { layout: Layout::Stereo, ring_blocks: MIN_RING_BLOCKS, fit_period: true }
     }
+}
+
+/// The least ring the engine sizes ([`ring_for_period`]): 32 blocks, 170 ms at 48 kHz.
+pub const MIN_RING_BLOCKS: usize = 32;
+/// The most blocks a ring sized from the device's period holds (fits periods up to 10,240
+/// frames on the seam path; a device asking for more still plays, joining mixes at the queue's
+/// end).
+pub const MAX_RING_BLOCKS: usize = 128;
+
+/// The ring (in blocks) for a device that asks for `period_frames` at a time: two periods of the
+/// old mix queued, room for a period and a block of a new one (the swap's room), and a period
+/// more, so a mix change always enters at a seam inside the queue (never the queue-end join,
+/// which adds a period); at least [`MIN_RING_BLOCKS`], at most [`MAX_RING_BLOCKS`].
+pub fn ring_for_period(period_frames: usize) -> usize {
+    let pb = period_frames.div_ceil(BLOCK_FRAMES).max(1);
+    let room = (pb + 1).min(BUILT_BLOCKS);
+    (room + 3 * pb).clamp(MIN_RING_BLOCKS, MAX_RING_BLOCKS)
 }
 
 impl Engine {
@@ -931,7 +976,10 @@ impl Engine {
             )));
         }
         let shared = Arc::new(Shared::new(rate));
-        let ring = options.ring_blocks.max(2);
+        // Sized from the device's period, the ring is allocated at its largest and the feeder
+        // fills as much of it as the period needs (known from the first callback).
+        let ring =
+            if options.fit_period { MAX_RING_BLOCKS.max(options.ring_blocks) } else { options.ring_blocks.max(2) };
         let (prod, cons) = rtrb::RingBuffer::<Block>::new(ring);
         let device_channels = device.channels();
         let callback = Callback {
@@ -954,6 +1002,7 @@ impl Engine {
             scratch: Some(Box::new([0.0; CONVERT_SAMPLES])),
             max_pops: ring + 2,
         };
+        let ring_ask = (options.ring_blocks.max(2), options.fit_period);
         let (tx, rx) = mpsc::channel();
         let stats = Arc::new(Mutex::new(Stats::default()));
         let error = Arc::new(Mutex::new(None));
@@ -966,7 +1015,7 @@ impl Engine {
             let error = error.clone();
             std::thread::Builder::new()
                 .name("splice-audio-feeder".into())
-                .spawn(move || feed(mixer, provider, prod, rx, shared, stats, error))
+                .spawn(move || feed(mixer, provider, prod, (rx, ring_ask), shared, stats, error))
                 .map_err(Error::Io)?
         };
         device.start(callback)?;
@@ -981,6 +1030,8 @@ impl Engine {
             layout,
             device_channels,
             track_order,
+            ring_ask,
+            ring_physical: ring,
         })
     }
 
@@ -1026,6 +1077,15 @@ impl Engine {
     pub fn hold_pickups(&self, count: u64, each: Duration) {
         self.shared.hold_pickup_us.store(each.as_micros() as u64, Ordering::Relaxed);
         self.shared.hold_pickups.store(count, Ordering::Release);
+    }
+
+    /// Test hook (feature `test-hooks`, off by default): the feeder's timed waits for commands
+    /// wake only every `grain` (Windows wakes them on its scheduler tick, about 15.6 ms; Linux
+    /// at once), to reproduce that timing anywhere.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn set_wait_grain(&self, grain: Duration) {
+        self.shared.wait_grain_us.store(grain.as_micros() as u64, Ordering::Relaxed);
     }
 
     /// The last mix change, once its first block was played: how long after
@@ -1154,6 +1214,13 @@ impl Engine {
         s.continuity_gaps = self.shared.continuity_gaps.load(Ordering::Relaxed);
         s.callbacks = self.shared.callbacks.load(Ordering::Relaxed);
         s.output_latency_ms = self.shared.latency_ns.load(Ordering::Relaxed) as f64 / 1e6;
+        s.period_frames = self.shared.period_frames.load(Ordering::Relaxed);
+        let (blocks, fit) = self.ring_ask;
+        s.ring_blocks = if fit {
+            ring_for_period(s.period_frames as usize).max(blocks).min(self.ring_physical)
+        } else {
+            self.ring_physical
+        } as u64;
         s
     }
 }
@@ -1218,6 +1285,13 @@ fn spawn_builder(
             }
             let t0 = Instant::now();
             let (mut mixer, mut data, mut start, mut ok, catch_ups, before) = match ask.resume.take() {
+                // Built for a transport that has moved since (a seek while it built): the same
+                // mixer renders afresh from the new start (nothing is opened again).
+                Some(b) if b.start != ask.start => {
+                    let (mut mixer, mut data) = (b.mixer, b.data);
+                    let ok = b.ok.and_then(|()| mixer.render(ask.start, &mut data, BLOCK_FRAMES * BUILT_BLOCKS));
+                    (mixer, data, ask.start, ok, b.catch_ups, b.took)
+                }
                 // Built too late: it renders on from where it is (nothing is opened again).
                 Some(b) => (b.mixer, b.data, b.start, b.ok, b.catch_ups + 1, b.took),
                 None => {
@@ -1329,13 +1403,23 @@ fn feed(
     mut mixer: Mixer,
     provider: Arc<dyn SourceProvider>,
     mut tx: rtrb::Producer<Block>,
-    rx: mpsc::Receiver<Command>,
+    (rx, (ring_blocks, fit_period)): (mpsc::Receiver<Command>, (usize, bool)),
     shared: Arc<Shared>,
     stats: Arc<Mutex<Stats>>,
     error: Arc<Mutex<Option<String>>>,
 ) {
     let ch = mixer.output_layout().channels();
-    let ring_capacity = tx.buffer().capacity();
+    // The ring allocated, and the part of it the feeder fills (grown to the device's period).
+    let physical = tx.buffer().capacity();
+    let cap = |shared: &Shared| {
+        if fit_period {
+            ring_for_period(shared.period_frames.load(Ordering::Relaxed) as usize).max(ring_blocks).min(physical)
+        } else {
+            physical
+        }
+    };
+    // Free slots in that part.
+    let free = |tx: &rtrb::Producer<Block>, shared: &Shared| tx.slots().saturating_sub(physical - cap(shared));
     let mut generation = 0u64;
     let mut plan_gen = 0u64;
     // A mix change waiting for its first block, and how far ahead (seconds) such a block is
@@ -1344,6 +1428,8 @@ fn feed(
     // so far, and the builder of new mixes (see `BuildAsk`).
     let mut mixer_plan = 0u64;
     let mut building = false;
+    // The transport the mix being built is for: room is kept for it only while that holds.
+    let mut build_transport = 0u64;
     let mut ready: Option<Built> = None;
     // A new mix that starts at or after the end of the queued old mix: the old mix renders on
     // up to its start, and its blocks follow in the same generation (nothing dropped).
@@ -1383,11 +1469,24 @@ fn feed(
     // find a whole period of it past a seam inside a block, never the whole ring.
     let period_blocks =
         |shared: &Shared| (shared.period_frames.load(Ordering::Relaxed) as usize).div_ceil(BLOCK_FRAMES).max(1);
-    let need = |shared: &Shared| (period_blocks(shared) + 1).min(BUILT_BLOCKS).min(ring_capacity - 1).max(1);
+    let need = |shared: &Shared| (period_blocks(shared) + 1).min(BUILT_BLOCKS).min(cap(shared) - 1).max(1);
+    // Where a new mix starts: past what the device was handed, by the build's lead (`lead`
+    // frames), or by the time the device takes to make room for its first blocks if that is
+    // longer (the ring is kept from filling meanwhile); on the queue's block grid, so the old mix
+    // reaches it with whole blocks (a short one at a join would leave a small ring less than a
+    // period) and a seam falls between two blocks.
+    let seam_start = |shared: &Shared, pos: f64, slots: usize, lead: f64| {
+        let pb = period_blocks(shared);
+        let wait_blocks = need(shared).saturating_sub(slots);
+        let room_frames = (wait_blocks.div_ceil(pb) * pb * BLOCK_FRAMES) as f64;
+        let from = shared.handed_end() + lead.max(room_frames);
+        let grid = BLOCK_FRAMES as f64;
+        (pos + ((from - pos) / grid).ceil() * grid).round() as i64
+    };
     // The room kept free while a mix is building: that much, but never so much that less than two
     // periods of the old mix are queued (a small ring would run dry while it waits on a loaded
     // host). Room for the swap then comes as the device takes its next period.
-    let reserve = |shared: &Shared| need(shared).min(ring_capacity.saturating_sub(2 * period_blocks(shared)));
+    let reserve = |shared: &Shared| need(shared).min(cap(shared).saturating_sub(2 * period_blocks(shared)));
     let fail = |e: Error, shared: &Shared| {
         log::error!("audio playback stopped: {e}");
         if let Ok(mut slot) = error.lock() {
@@ -1397,11 +1496,33 @@ fn feed(
     };
     loop {
         // Commands first (never wait while there is room and something to play).
-        let wait =
-            if (playing || scrub.is_some()) && tx.slots() > 0 { Duration::ZERO } else { Duration::from_millis(2) };
+        let active = playing || scrub.is_some();
         let next = match deferred.take() {
             Some(cmd) => Ok(cmd),
-            None => rx.recv_timeout(wait),
+            // Room and something to play: never wait.
+            None if active && free(&tx, &shared) > 0 => wait_for(&rx, Duration::ZERO, 0),
+            // A full ring while playing: look for a command, then sleep a fraction of the device's
+            // period. Not a timed wait for the command: Windows ends those only on its scheduler
+            // tick (about 15.6 ms, longer than a small ring holds), while its sleeps are precise.
+            None if active => match rx.try_recv() {
+                Ok(cmd) => Ok(cmd),
+                Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
+                Err(mpsc::TryRecvError::Empty) => {
+                    let period = shared.period_frames.load(Ordering::Relaxed) as f64 / mixer.rate() as f64;
+                    std::thread::sleep(
+                        Duration::from_secs_f64(period / 4.0)
+                            .clamp(Duration::from_micros(250), Duration::from_millis(2)),
+                    );
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                }
+            },
+            None => {
+                #[cfg(feature = "test-hooks")]
+                let grain = shared.wait_grain_us.load(Ordering::Relaxed);
+                #[cfg(not(feature = "test-hooks"))]
+                let grain = 0;
+                wait_for(&rx, Duration::from_millis(2), grain)
+            }
         };
         match next {
             Ok(cmd) => {
@@ -1500,16 +1621,7 @@ fn feed(
                             // Past what the device was handed (and its next period), by the build's
                             // lead, or by the time the device takes to make room for the first
                             // blocks if that is longer (the ring is kept from filling meanwhile).
-                            let pb = period_blocks(&shared);
-                            let wait_blocks = need(&shared).saturating_sub(tx.slots());
-                            let room_frames = (wait_blocks.div_ceil(pb) * pb * BLOCK_FRAMES) as f64;
-                            let lead = (switch_lead * mixer.rate() as f64).max(room_frames);
-                            // On the queue's block grid: the old mix then reaches it with whole
-                            // blocks (a short one at a join would leave a small ring less than a
-                            // period), and a seam falls between two blocks.
-                            let from = shared.handed_end() + lead;
-                            let grid = BLOCK_FRAMES as f64;
-                            let start = (pos + ((from - pos) / grid).ceil() * grid).round() as i64;
+                            let start = seam_start(&shared, pos, free(&tx, &shared), switch_lead * mixer.rate() as f64);
                             let ask = BuildAsk {
                                 plan: p,
                                 opts,
@@ -1526,6 +1638,7 @@ fn feed(
                                 return;
                             }
                             building = true;
+                            build_transport = transport_gen;
                             ready = None;
                         } else {
                             // Paused: nothing is playing, so the new mix simply replaces the old.
@@ -1578,7 +1691,7 @@ fn feed(
         #[cfg(not(feature = "test-hooks"))]
         let held = false;
         // Room for the first blocks the device will need past the seam (see `need`).
-        let room = tx.slots() >= need(&shared);
+        let room = free(&tx, &shared) >= need(&shared);
         // Not while the last new mix's first blocks are still going in: `pos` is already past
         // them, and staging another would drop them.
         if !held
@@ -1596,11 +1709,32 @@ fn feed(
             // first blocks (a period and a block): waiting for room would drain it. A new mix
             // that starts inside the queue joins from the queue's end instead, with its blocks
             // from there (no room needed); if they do not reach that far it renders on first.
-            let small = ring_capacity < need(&shared) + 2 * period_blocks(&shared);
+            // Built for a transport that has moved since (a seek or play while it built), and
+            // playing at normal speed now: it goes back to the builder to render from the new
+            // position, while the queue (already the new position's) plays on with the old mix;
+            // nothing queued is dropped.
+            let moved = playing && rate == 1.0 && scrub.is_none() && b.transport != transport_gen && b.ok.is_ok();
+            let small = cap(&shared) < need(&shared) + 2 * period_blocks(&shared);
             let built_end = (b.start + (BLOCK_FRAMES * BUILT_BLOCKS) as i64) as f64;
             let inside = usable && !late && (b.start as f64) < pos;
             let tail_join = inside && small && pos < built_end;
-            if inside && small && !tail_join {
+            if moved {
+                let ask = BuildAsk {
+                    plan: b.mixer.plan().clone(),
+                    opts: b.mixer.options().clone(),
+                    number: b.number,
+                    start: seam_start(&shared, pos, free(&tx, &shared), switch_lead * mixer.rate() as f64),
+                    transport: transport_gen,
+                    rate,
+                    resume: Some(Box::new(b)),
+                    margin: 1,
+                };
+                if build_tx.send(ask).is_err() {
+                    return;
+                }
+                building = true;
+                build_transport = transport_gen;
+            } else if inside && small && !tail_join {
                 // Back to the builder to render on until it starts past the queue.
                 let ask = BuildAsk {
                     plan: b.mixer.plan().clone(),
@@ -1610,7 +1744,7 @@ fn feed(
                     transport: b.transport,
                     rate,
                     resume: Some(Box::new(b)),
-                    margin: ring_capacity,
+                    margin: cap(&shared),
                 };
                 if build_tx.send(ask).is_err() {
                     return;
@@ -1641,7 +1775,7 @@ fn feed(
             } else {
                 shared.build_us.store((b.took * 1e6) as u64, Ordering::Relaxed);
                 shared.lead_us.store((switch_lead * 1e6) as u64, Ordering::Relaxed);
-                shared.queued_at_switch.store((ring_capacity - tx.slots()) as u64, Ordering::Relaxed);
+                shared.queued_at_switch.store((cap(&shared) - free(&tx, &shared)) as u64, Ordering::Relaxed);
                 switch_lead = (0.5 * switch_lead + 0.5 * b.took * 1.5).clamp(0.005, 0.5);
                 if let Err(e) = std::mem::replace(&mut b.ok, Ok(())) {
                     playing = false;
@@ -1652,6 +1786,7 @@ fn feed(
                     // to its start (a short block at the seam), then its blocks follow in the
                     // same generation. Room stays kept for them meanwhile.
                     building = true;
+                    build_transport = b.transport;
                     join = Some(b);
                 } else {
                     building = false;
@@ -1704,7 +1839,7 @@ fn feed(
                         pos = b.start as f64;
                         let ids = (generation + 1, transport_gen);
                         stage(&mut prepared, &mut block, &mut mixer, (&b.data, 0), b.number, ids, &mut pos, ch);
-                        while tx.slots() > 0 {
+                        while free(&tx, &shared) > 0 {
                             let Some(first) = prepared.pop_front() else { break };
                             let _ = tx.push(first);
                         }
@@ -1728,7 +1863,7 @@ fn feed(
         }
         // The rest of a new mix's first blocks go in before anything is rendered.
         if !prepared.is_empty() {
-            while tx.slots() > 0 {
+            while free(&tx, &shared) > 0 {
                 let Some(first) = prepared.pop_front() else { break };
                 if first.generation != generation {
                     prepared.clear();
@@ -1763,7 +1898,11 @@ fn feed(
         }
         // While a new mix is being built, room is kept in the ring for its first blocks (the
         // producer cannot take queued blocks back out).
-        if tx.slots() == 0 || (building && tx.slots() <= reserve(&shared)) {
+        // (Not for a mix built for a transport that has moved: the room would starve the new
+        // position, and that mix is built again for it.)
+        if free(&tx, &shared) == 0
+            || (building && build_transport == transport_gen && free(&tx, &shared) <= reserve(&shared))
+        {
             std::thread::sleep(Duration::from_micros(500));
             continue;
         }

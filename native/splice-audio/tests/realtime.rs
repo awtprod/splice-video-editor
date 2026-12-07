@@ -101,7 +101,10 @@ fn start_with_ring(
         DEVICE_THREAD.with(|d| d.set(true));
         c.fetch_add(1, Ordering::Relaxed);
     }));
-    let engine = Engine::start(plan, provider(mem), Box::new(device), EngineOptions { layout, ring_blocks }).unwrap();
+    let engine =
+        Engine::start(plan, provider(mem), Box::new(device), EngineOptions { layout, ring_blocks, fit_period: true })
+            .unwrap();
+    system_timing(&engine);
     (engine, calls)
 }
 
@@ -133,6 +136,14 @@ fn plan_with_mix(mix: serde_json::Value) -> Arc<Plan> {
     let options = splice_model::migrate::ImportOptions { validate: false, rate: None };
     let project = splice_model::migrate::import_reference(&project, options).unwrap().project;
     Arc::new(Plan::new(&project, &PlanOptions::default()).unwrap())
+}
+
+/// The scheduler granularity of the feeder's timed waits, as on Windows (about 15.6 ms), when
+/// `SPLICE_TEST_WAIT_GRAIN_US` asks for it: every test can then be run under Windows timing.
+fn system_timing(engine: &Engine) {
+    if let Some(us) = std::env::var("SPLICE_TEST_WAIT_GRAIN_US").ok().and_then(|v| v.parse().ok()) {
+        engine.set_wait_grain(Duration::from_micros(us));
+    }
 }
 
 fn wait(ms: u64) {
@@ -554,6 +565,8 @@ struct Capture {
     thread: Option<std::thread::JoinHandle<()>>,
     period: usize,
     latency: Duration,
+    /// Wake-ups only on this scheduler tick (µs): callbacks late, then back to back.
+    grain: Option<u64>,
 }
 
 impl Capture {
@@ -565,6 +578,7 @@ impl Capture {
             thread: None,
             period,
             latency: Duration::from_millis(latency_ms),
+            grain: std::env::var("SPLICE_TEST_DEVICE_GRAIN_US").ok().and_then(|v| v.parse::<u64>().ok()),
         };
         (device, out)
     }
@@ -582,6 +596,10 @@ impl splice_audio::realtime::Device for Capture {
     }
     fn start(&mut self, mut cb: splice_audio::realtime::Callback) -> Result<(), splice_audio::Error> {
         let (out, stop, period, latency) = (self.out.clone(), self.stop.clone(), self.period, self.latency);
+        // A device thread woken only on a coarse scheduler tick (`grain`, or
+        // `SPLICE_TEST_DEVICE_GRAIN_US`): its callbacks come late, then back to back as it
+        // catches up (a loaded Windows host).
+        let grain = self.grain;
         self.thread = Some(std::thread::spawn(move || {
             let mut buf = vec![0f32; period * 2];
             let start = Instant::now();
@@ -592,6 +610,10 @@ impl splice_audio::realtime::Device for Capture {
                 n += 1;
                 let due = start + Duration::from_secs_f64(n as f64 * period as f64 / RATE as f64);
                 if let Some(w) = due.checked_duration_since(Instant::now()) {
+                    let w = match grain {
+                        Some(g) if g > 0 => Duration::from_micros((w.as_micros() as u64).div_ceil(g) * g),
+                        _ => w,
+                    };
                     std::thread::sleep(w);
                 }
             }
@@ -645,9 +667,10 @@ fn changes_on_capture(
         plan_with_mix(serde_json::json!({"route": "center"})),
         provider,
         Box::new(device),
-        EngineOptions { layout: Layout::Stereo, ring_blocks: ring },
+        EngineOptions { layout: Layout::Stereo, ring_blocks: ring, fit_period: false },
     )
     .unwrap();
+    system_timing(&engine);
     engine.play();
     wait(500);
     before_change(&engine);
@@ -819,6 +842,18 @@ fn slow_noise(delay: &Arc<AtomicU64>) -> Arc<dyn splice_audio::source::SourcePro
 
 #[test]
 fn a_small_ring_changes_the_mix_without_a_gap() {
+    small_ring_changes(None);
+}
+
+#[test]
+fn a_small_ring_changes_the_mix_without_a_gap_on_windows_timing() {
+    // The feeder's timed waits end only on a 15.6 ms tick (Windows), longer than a ring of 2 or
+    // 3 blocks holds: it must not wait that way while the ring is full (rings 2 and 3 once ran dry
+    // on Windows here).
+    small_ring_changes(Some(15_625));
+}
+
+fn small_ring_changes(wait_grain_us: Option<u64>) {
     // Rings down to one device period (`EngineOptions` takes any size; below a period a device
     // starves anyway), also when the new mix's source takes 30 ms to open: every sample from
     // before the change is the old mix or the new one in place (a short block at a join once left
@@ -836,7 +871,12 @@ fn a_small_ring_changes_the_mix_without_a_gap() {
                 period,
                 10,
                 slow_noise(&delay),
-                move |_| d.store(delay_ms, Ordering::Relaxed),
+                move |e: &Engine| {
+                    if let Some(us) = wait_grain_us {
+                        e.set_wait_grain(Duration::from_micros(us));
+                    }
+                    d.store(delay_ms, Ordering::Relaxed)
+                },
                 600,
             );
             let joined = std::panic::catch_unwind(|| continuity(&run.out, &old, &new));
@@ -895,6 +935,18 @@ fn a_burst_of_mix_changes_is_continuous_at_every_edge() {
 
 #[test]
 fn a_seek_while_a_new_mix_is_building_plays_from_the_seek() {
+    seek_while_a_mix_builds(None, None);
+}
+
+#[test]
+fn a_seek_while_a_new_mix_is_building_plays_from_the_seek_on_windows_timing() {
+    // The feeder's timed waits end on a 15.6 ms tick and the device wakes on a 20 ms one, so a
+    // callback can come straight after the seek (on Windows the sound after it once started a
+    // period late: the room kept for the stale build starved the new position).
+    seek_while_a_mix_builds(Some(15_625), Some(20_000));
+}
+
+fn seek_while_a_mix_builds(wait_grain_us: Option<u64>, device_grain_us: Option<u64>) {
     // The new mix's sources are held while it builds; a seek comes meanwhile (the app's pause,
     // seek, play after a device stall does the same). When the build lands, the transport has
     // moved: the new mix goes on from the seek, not from the clock published before it (it once
@@ -904,15 +956,20 @@ fn a_seek_while_a_new_mix_is_building_plays_from_the_seek() {
     for to in [2400usize, 192_000] {
         let hold_new = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let held = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-        let (device, out) = Capture::new(2048, 20);
+        let (mut device, out) = Capture::new(2048, 20);
+        device.grain = device_grain_us.or(device.grain);
         let provider = Held { inner: noise(), hold_new: hold_new.clone(), held: held.clone() };
         let engine = Engine::start(
             plan_with_mix(serde_json::json!({"route": "center"})),
             Arc::new(provider),
             Box::new(device),
-            EngineOptions { layout: Layout::Stereo, ring_blocks: 32 },
+            EngineOptions { layout: Layout::Stereo, ring_blocks: 32, fit_period: true },
         )
         .unwrap();
+        system_timing(&engine);
+        if let Some(us) = wait_grain_us {
+            engine.set_wait_grain(Duration::from_micros(us));
+        }
         engine.play();
         wait(400);
         hold_new.store(true, Ordering::Release);
@@ -955,9 +1012,10 @@ fn a_mix_change_does_not_move_the_clock_ahead() {
             plan_with_mix(serde_json::json!({"route": "center"})),
             Arc::new(noise()),
             Box::new(device),
-            EngineOptions { layout: Layout::Stereo, ring_blocks: 32 },
+            EngineOptions { layout: Layout::Stereo, ring_blocks: 32, fit_period: true },
         )
         .unwrap();
+        system_timing(&engine);
         engine.play();
         wait(500);
         let mut worst = 0f64;
@@ -1040,9 +1098,10 @@ fn a_track_trim_is_heard_without_a_new_mix_and_the_next_plan_resets_it() {
         e.meters()[0].0
     };
     assert!((level(&engine) - 0.3536).abs() < 0.01);
-    // A1 at half level as a trim: heard within the ring's length, no plan asked for.
+    // A1 at half level as a trim: heard within the ring's length (32 blocks: 170 ms), no plan
+    // asked for.
     engine.set_track_trim(-1, 0.5, 0.5);
-    wait(150);
+    wait(250);
     let trimmed = level(&engine);
     assert!((trimmed - 0.1768).abs() < 0.01, "trimmed peak {trimmed}");
     assert_eq!(engine.plan_generations(), (0, 0), "a trim builds no new mix");
@@ -1076,7 +1135,8 @@ fn a_trim_set_while_a_new_mix_builds_carries_over_its_seam_and_moves_nothing_els
     let before = engine.stats();
     let c0 = engine.clock_seconds();
     engine.set_track_trim(-1, 0.5, 0.5);
-    wait(150);
+    // Heard once the queue (32 blocks: 170 ms) has played.
+    wait(250);
     let trimmed = level(&engine);
     let after = engine.stats();
     assert!((trimmed - 0.1768).abs() < 0.01, "trimmed peak {trimmed}");
@@ -1094,7 +1154,57 @@ fn a_trim_set_while_a_new_mix_builds_carries_over_its_seam_and_moves_nothing_els
         wait(5);
     }
     assert_eq!(engine.plan_generations(), (1, 1), "the new mix was heard");
-    wait(150);
+    // Its first blocks were built ahead with the plan's values; the trim is on the ones after.
+    wait(250);
     let carried = level(&engine);
     assert!((carried - 0.0884).abs() < 0.01, "the trim set while the mix built applies after its seam: peak {carried}");
+}
+
+#[test]
+fn a_device_with_long_periods_gets_a_ring_that_keeps_mix_changes_on_the_seam_path() {
+    // A 2,048-frame period on the 16-block ring the application once asked for: below the swap's
+    // room (two periods queued and a period and a block for the new mix), so every change joined at
+    // the queue's end, a period later (42.7 ms). The engine sizes the ring from the device's period:
+    // the change enters at a seam, and its first sample is no later than the old engine's (the
+    // callback after the request).
+    let old = offline(plan_with_mix(serde_json::json!({"route": "center"})), 6);
+    let new = offline(plan_with_mix(serde_json::json!({"route": "center", "gain": 50})), 6);
+    for _ in 0..3 {
+        let (device, out) = Capture::new(2048, 10);
+        let engine = Engine::start(
+            plan_with_mix(serde_json::json!({"route": "center"})),
+            Arc::new(noise()),
+            Box::new(device),
+            EngineOptions { layout: Layout::Stereo, ring_blocks: 16, fit_period: true },
+        )
+        .unwrap();
+        engine.play();
+        // Twenty periods, then a request just after a callback.
+        wait(900);
+        let n = out.lock().unwrap().len();
+        let t = Instant::now();
+        while out.lock().unwrap().len() == n && t.elapsed() < Duration::from_millis(80) {
+            wait(1);
+        }
+        let mark = out.lock().unwrap().len();
+        let before = engine.stats();
+        engine.set_plan(plan_with_mix(serde_json::json!({"route": "center", "gain": 50})));
+        wait(300);
+        let after = engine.stats();
+        drop(engine);
+        let out = out.lock().unwrap()[mark..].to_vec();
+        let (_, at) = continuity(&out, &old, &new);
+        println!(
+            "ring in use {} blocks for a {}-frame period; joins {}; the new mix from capture sample {at} after the request's callback",
+            after.ring_blocks,
+            after.period_frames,
+            after.joins - before.joins
+        );
+        assert!(after.ring_blocks >= 32, "the ring grew to the period: {}", after.ring_blocks);
+        assert_eq!(after.joins, before.joins, "the change entered at a seam, not at the queue's end");
+        assert!(
+            at <= 2048,
+            "the new mix was first heard {at} frames after the request's callback (the old engine: 2,048)"
+        );
+    }
 }
