@@ -540,3 +540,157 @@ fn a_mix_built_late_catches_up_off_the_feeder_without_a_gap() {
     let (peak, _) = engine.meters()[0];
     assert!((peak - 0.1768).abs() < 0.01, "A1 at half level: peak {peak}");
 }
+
+/// A device that records channel 0 of everything the callback hands out, paced like a device.
+struct Capture {
+    out: Arc<std::sync::Mutex<Vec<f32>>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl splice_audio::realtime::Device for Capture {
+    fn name(&self) -> String {
+        "capture".into()
+    }
+    fn rate(&self) -> u32 {
+        RATE
+    }
+    fn channels(&self) -> usize {
+        2
+    }
+    fn start(&mut self, mut cb: splice_audio::realtime::Callback) -> Result<(), splice_audio::Error> {
+        let (out, stop) = (self.out.clone(), self.stop.clone());
+        self.thread = Some(std::thread::spawn(move || {
+            const PERIOD: usize = 512;
+            let mut buf = vec![0f32; PERIOD * 2];
+            let start = Instant::now();
+            let mut n = 0u64;
+            while !stop.load(Ordering::Acquire) {
+                cb.fill(&mut buf, Duration::from_millis(10));
+                out.lock().unwrap().extend(buf.chunks(2).map(|f| f[0]));
+                n += 1;
+                let due = start + Duration::from_secs_f64(n as f64 * PERIOD as f64 / RATE as f64);
+                if let Some(w) = due.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(w);
+                }
+            }
+        }));
+        Ok(())
+    }
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// White noise (every sample tells where it is in the timeline).
+fn noise() -> MemoryProvider {
+    let mut x = 0x2545_f491_4f6c_dd1du64;
+    let data: Vec<f32> = (0..RATE as usize * 30)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            ((x >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+        })
+        .collect();
+    let mut m = MemoryProvider::new();
+    m.insert("t", RATE, 1, data);
+    m
+}
+
+/// A plan's first seconds rendered offline (channel 0).
+fn offline(plan: Arc<Plan>, seconds: usize) -> Vec<f32> {
+    let mut m = splice_audio::mixer::Mixer::new(plan, Arc::new(noise()), splice_audio::mixer::MixerOptions::default());
+    let n = RATE as usize * seconds;
+    let mut d = vec![vec![0f32; n]; 2];
+    m.render(0, &mut d, n).unwrap();
+    d.swap_remove(0)
+}
+
+/// Where the capture sits against the old and new mixes: the timeline offset of its first
+/// sample, and the index the new mix starts at. Panics unless every sample is the old mix then
+/// the new one at that one offset (no skip, no repeat, no silence).
+fn continuity(out: &[f32], old: &[f32], new: &[f32]) -> (i64, usize) {
+    let first = out.iter().position(|&x| x != 0.0).expect("sound");
+    let out = &out[first..];
+    let same = |a: f32, b: f32| (a - b).abs() < 2e-7;
+    // The offset: the old mix's sample matching the capture's first 64.
+    let d = (0..old.len() - 64)
+        .find(|&p| (0..64).all(|k| same(out[k], old[p + k])))
+        .expect("the capture starts in the old mix") as i64;
+    let mut switched = None;
+    let end = out.len().min(new.len() - d as usize) - 1;
+    for (i, &x) in out[..end].iter().enumerate() {
+        let p = (i as i64 + d) as usize;
+        match switched {
+            None if same(x, old[p]) => {}
+            None if same(x, new[p]) => switched = Some(i),
+            None => panic!("sample {i} (timeline {p}) is neither mix there: a skip, a repeat or a gap"),
+            Some(_) if same(x, new[p]) => {}
+            Some(s) => panic!("sample {i} (timeline {p}, {} after the switch at {s}) is not the new mix there", i - s),
+        }
+    }
+    (d, switched.expect("the new mix was heard"))
+}
+
+#[test]
+fn mix_changes_are_sample_continuous_on_time_and_after_late_builds() {
+    // The new mix joins the old exactly: on time (entered at the seam inside the queue) and
+    // after 1 to 4 late builds (each sent back to render on, then joined after the queued old
+    // mix or at a seam inside it).
+    let old = offline(plan_with_mix(serde_json::json!({"route": "center"})), 6);
+    let new = offline(plan_with_mix(serde_json::json!({"route": "center", "gain": 50})), 6);
+    // The application's 32-block ring (late mixes enter at a seam inside the queue), and a
+    // 12-block one (the queue is shallow, so a late mix starts after it and joins at its end).
+    for (ring, late) in [(32, 0), (32, 1), (32, 2), (32, 3), (32, 4), (12, 1), (12, 2), (12, 3)] {
+        let out = Arc::new(std::sync::Mutex::new(Vec::with_capacity(RATE as usize * 4)));
+        let device =
+            Capture { out: out.clone(), stop: Arc::new(std::sync::atomic::AtomicBool::new(false)), thread: None };
+        let project = serde_json::json!({
+            "name": "rt", "width": 32, "height": 18, "fps": 25,
+            "media": [{"id": "t", "name": "t", "type": "audio", "duration": 30, "src": ""}],
+            "clips": [{"id": "c", "type": "audio", "mediaId": "t", "track": -1, "start": 0, "duration": 20, "in": 0}],
+            "trackMix": {"-1": {"route": "center"}}
+        });
+        let options = splice_model::migrate::ImportOptions { validate: false, rate: None };
+        let project = splice_model::migrate::import_reference(&project, options).unwrap().project;
+        let plan = Arc::new(Plan::new(&project, &PlanOptions::default()).unwrap());
+        let engine = Engine::start(
+            plan,
+            Arc::new(noise()),
+            Box::new(device),
+            EngineOptions { layout: Layout::Stereo, ring_blocks: ring },
+        )
+        .unwrap();
+        engine.play();
+        wait(500);
+        // Each hold outlasts the margin the late mix was given (4, 8, 16, 24 blocks).
+        engine.hold_pickups(late, Duration::from_millis(160));
+        let before = engine.stats();
+        engine.set_plan(plan_with_mix(serde_json::json!({"route": "center", "gain": 50})));
+        wait(400 + 200 * late);
+        let after = engine.stats();
+        let switch = engine.last_switch();
+        drop(engine);
+        let out = out.lock().unwrap().clone();
+        let (offset, at) = continuity(&out, &old, &new);
+        println!(
+            "ring {ring}, late {late}: {switch:?}; offset {offset}; switched at capture sample {at}; late switches {}; joins {}; feeder catch-up {}; underruns {} -> {}",
+            after.late_switches - before.late_switches,
+            after.joins - before.joins,
+            after.feeder_catch_up - before.feeder_catch_up,
+            before.underruns,
+            after.underruns
+        );
+        assert_eq!(after.late_switches - before.late_switches, late, "late builds");
+        assert_eq!(after.feeder_catch_up, before.feeder_catch_up);
+        assert_eq!(after.switch_underruns, before.switch_underruns, "late {late}: the device ran dry at the switch");
+        assert!(switch.is_some(), "late {late}: the new mix was heard");
+        if ring == 12 {
+            assert_eq!(after.joins - before.joins, 1, "ring 12, late {late}: joined after the queue");
+        }
+    }
+}
