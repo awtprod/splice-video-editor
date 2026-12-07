@@ -7,14 +7,22 @@
 #   in the source monitor -> upgrade to a newer version in place -> uninstall, with settings,
 #   recovery files and projects still there -> all-users install and uninstall.
 #
+# Upgrading while Splice runs: cancelling at Setup's close-applications prompt, or a silent
+# install told not to close it (/NOCLOSEAPPLICATIONS), must leave the installed version exactly
+# as it was and working; the real upgrade then runs with Splice open (Setup closes it). With
+# -PrefixSetup (an installer built from the script before that was fixed) the same two cases
+# are run against it first and what they leave is reported, not asserted.
+#
 #   pwsh native/packaging/windows/smoke.ps1 -Setup Splice-0.1.0-windows-x64-setup.exe `
-#       -NextSetup Splice-0.1.1-windows-x64-setup.exe -Version 0.1.0 -NextVersion 0.1.1 -Out DIR
+#       -NextSetup Splice-0.1.1-windows-x64-setup.exe -Version 0.1.0 -NextVersion 0.1.1 -Out DIR `
+#       [-PrefixSetup Splice-0.1.1-prefix-setup.exe]
 param(
     [Parameter(Mandatory)] [string] $Setup,
     [Parameter(Mandatory)] [string] $NextSetup,
     [Parameter(Mandatory)] [string] $Version,
     [Parameter(Mandatory)] [string] $NextVersion,
-    [Parameter(Mandatory)] [string] $Out
+    [Parameter(Mandatory)] [string] $Out,
+    [string] $PrefixSetup
 )
 $ErrorActionPreference = 'Stop'
 $AppId = '{6C1E3F0A-5B2D-4C7E-9A41-2F8D3B6E7C15}_is1'
@@ -200,11 +208,181 @@ $recovery = Join-Path $config 'autosave\smoke-recovery.splice'
 New-Item -ItemType Directory -Force (Split-Path $recovery) | Out-Null
 Copy-Item $project $recovery
 
-Step "upgrade to $NextVersion in place"
+# --- Upgrading while Splice is running ---------------------------------------------------
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+$installedFiles = Hashes $app
+function Start-Splice($name) {
+    $p = Start-Process $exe -ArgumentList @((Quote $project), '--no-recovery', '--config', (Quote (Join-Path $work "running-$name")),
+        '--size', '1024x700') -RedirectStandardError (Join-Path $Out "running-$name.log") -RedirectStandardOutput (Join-Path $Out "running-$name.out") -PassThru
+    $null = $p.Handle
+    Start-Sleep -Seconds 8
+    if ($p.HasExited) { Get-Content (Join-Path $Out "running-$name.log"); Fail "Splice did not keep running ($name)" }
+    $p
+}
+function Stop-Splice($p) {
+    if ($p -and !$p.HasExited) { & taskkill.exe /T /F /PID $p.Id | Out-Null; $null = $p.WaitForExit(10000) }
+}
+# What an interrupted upgrade left: 'intact' (entry, version, every file byte for byte, and the
+# programs run), 'partial' (files or the entry changed or missing) or 'blocked' as well when the
+# next install refuses the folder.
+function Installed-State {
+    $key = Get-ItemProperty (Uninstall-Key 'HKCU') -ErrorAction SilentlyContinue
+    $diff = if (Test-Path $app) { Compare-Object $installedFiles (Hashes $app) } else { @('folder missing') }
+    $runs = $false
+    if (Test-Path $splice) { & $splice --version | Out-Null; $runs = ($LASTEXITCODE -eq 0) }
+    if ($key -and $key.DisplayVersion -eq $Version -and !$diff -and $runs) { return 'intact' }
+    $why = @()
+    if (!$key) { $why += 'no uninstall entry' } elseif ($key.DisplayVersion -ne $Version) { $why += "entry says $($key.DisplayVersion)" }
+    if ($diff) { $why += "$(@($diff).Count) file differences, e.g. $((@($diff) | Select-Object -First 3 | ForEach-Object { ($_.InputObject -split ' ')[0] }) -join '; ')" }
+    if (!$runs) { $why += 'splice.exe does not run' }
+    return "partial ($($why -join ', '))"
+}
+function Assert-Intact($label) {
+    $state = Installed-State
+    Write-Host "$($label): installed version $state"
+    if ($state -ne 'intact') { Fail "$label left the installed version $state" }
+}
+# Runs a (non-silent) Setup, clicks through to the Preparing to Install page and cancels there
+# when it lists running applications, then confirms "Exit Setup". Returns the exit code.
+function Cancel-AtClosePrompt($setupExe, $log) {
+    $p = Start-Process $setupExe -ArgumentList @('/CURRENTUSER', '/TASKS=associate', "/LOG=$log") -PassThru
+    $null = $p.Handle
+    $root = [Windows.Automation.AutomationElement]::RootElement
+    $buttons = New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [Windows.Automation.ControlType]::Button)
+    function Top($pattern) {
+        $root.FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition) |
+            Where-Object { $_.Current.Name -like $pattern } | Select-Object -First 1
+    }
+    function Press($window, $regex) {
+        foreach ($b in $window.FindAll([Windows.Automation.TreeScope]::Descendants, $buttons)) {
+            if ($b.Current.Name -match $regex -and $b.Current.IsEnabled -and !$b.Current.IsOffscreen) {
+                $b.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+                return $b.Current.Name
+            }
+        }
+        return $null
+    }
+    $deadline = (Get-Date).AddSeconds(240)
+    $prompted = $false
+    $seen = ''
+    while (!$p.HasExited -and (Get-Date) -lt $deadline) {
+        $exit = Top 'Exit Setup*'
+        if ($exit) { $null = Press $exit '^Yes$'; Start-Sleep -Milliseconds 500; continue }
+        $w = Top 'Setup - Splice*'
+        if ($w) {
+            $seen = ($w.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition) |
+                    ForEach-Object { $_.Current.Name } | Where-Object { $_ }) -join ' | '
+            # Cancel asks "Exit Setup?" in a dialog that UI Automation shows inside the wizard's
+            # own tree, not as a top-level window: answer Yes there, then wait for Setup to exit.
+            if ($prompted -and $seen -match 'Exit Setup\?') {
+                $yes = Press $w '^Yes$'
+                if ($yes) { Write-Host '  answered "Exit Setup?" with Yes' }
+                Start-Sleep -Milliseconds 700
+                continue
+            }
+            if ($seen -match 'are using files that need to be updated') {
+                if (!$prompted) { Write-Host 'Setup lists Splice as running; cancelling at that prompt' }
+                $prompted = $true
+                $null = Press $w '^Cancel$'
+            } elseif (!$prompted) {
+                $clicked = Press $w '^(Next|Install)'
+                if ($clicked) { Write-Host "  clicked $clicked" }
+            }
+        }
+        Start-Sleep -Milliseconds 700
+    }
+    if (!$p.HasExited) {
+        & taskkill.exe /T /F /PID $p.Id | Out-Null
+        Fail "Setup did not exit after cancelling (last page: $seen)"
+    }
+    if (!$prompted) { Fail "Setup never showed the close-applications prompt (last page: $seen; exit $($p.ExitCode))" }
+    return $p.ExitCode
+}
+function Restore-Installed {
+    # Only after the report on the old installer: put the original version back, whatever state
+    # that left (this is the test machine's own test folder).
+    try { if (Test-Path (Uninstall-Key 'HKCU')) { Run-Uninstaller 'HKCU' $app } } catch { Write-Host "  (uninstalling what was left: $_)" }
+    if (Test-Path $app) { Remove-Item -Recurse -Force $app }
+    Run-Setup $Setup @('/CURRENTUSER', '/TASKS=associate') (Join-Path $Out 'reinstall.log')
+    $script:installedFiles = Hashes $app
+    Assert-Intact 'reinstalling the original version'
+}
+
+if ($PrefixSetup) {
+    Step 'before the fix: what an upgrade attempt leaves when Splice is running (reported, not asserted)'
+    $running = $null
+    try {
+        $running = Start-Splice 'prefix-silent'
+        $code = Start-Bounded $PrefixSetup @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOCLOSEAPPLICATIONS', '/CURRENTUSER',
+            '/TASKS=associate', "/LOG=$(Join-Path $Out 'prefix-silent.log')") 'the pre-fix installer (silent)'
+        Stop-Splice $running
+        $state = Installed-State
+        # The same Setup run again, as a person would after closing Splice.
+        $retry = Start-Bounded $NextSetup @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', '/TASKS=associate',
+            "/LOG=$(Join-Path $Out 'prefix-silent-retry.log')") 'installing again with Splice closed'
+        Write-Host "REPORT pre-fix, silent, Splice running and not closed: setup exit $code; installed version $state; installing again afterwards: exit $retry"
+    } catch {
+        Write-Host "REPORT pre-fix, silent, Splice running and not closed: could not complete: $_"
+    } finally {
+        Stop-Splice $running
+        Restore-Installed
+    }
+    try {
+        $running = Start-Splice 'prefix-cancel'
+        $code = Cancel-AtClosePrompt $PrefixSetup (Join-Path $Out 'prefix-cancel.log')
+        Stop-Splice $running
+        $state = Installed-State
+        Write-Host "REPORT pre-fix, cancelled at the close-applications prompt: setup exit $code; installed version $state"
+    } catch {
+        Write-Host "REPORT pre-fix, cancelled at the close-applications prompt: could not complete: $_"
+    } finally {
+        Stop-Splice $running
+        Restore-Installed
+    }
+}
+
+Step 'upgrade with Splice running, silent, told not to close it: refused, installed version untouched'
+$running = Start-Splice 'silent'
+$code = Start-Bounded $NextSetup @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/NOCLOSEAPPLICATIONS', '/CURRENTUSER',
+    '/TASKS=associate', "/LOG=$(Join-Path $Out 'upgrade-running-silent.log')") 'the installer (Splice running, silent)'
+Select-String -Path (Join-Path $Out 'upgrade-running-silent.log') -Pattern 'still running|Cancelled with Splice running|Removing the installed' |
+    ForEach-Object { Write-Host $_.Line }
+if ($code -eq 0) { Fail 'Setup reported success although Splice was running and not closed' }
+if ($running.HasExited) { Fail 'Setup closed Splice although told not to' }
+Stop-Splice $running
+Assert-Intact "the refused silent upgrade (exit $code)"
+
+Step 'upgrade with Splice running, cancelled at the close-applications prompt: installed version untouched'
+$running = Start-Splice 'cancel'
+$code = Cancel-AtClosePrompt $NextSetup (Join-Path $Out 'upgrade-running-cancel.log')
+if ($code -eq 0) { Fail 'Setup reported success although it was cancelled' }
+if ($running.HasExited) { Fail 'Splice was closed although Setup was cancelled' }
+Stop-Splice $running
+Assert-Intact "the cancelled upgrade (exit $code)"
+
+Step "upgrade to $NextVersion in place, with Splice running (Setup closes it)"
+$running = Start-Splice 'upgrade'
 $upgradeLog = Join-Path $Out 'upgrade.log'
 try {
-    Run-Setup $NextSetup @('/CURRENTUSER', '/TASKS=associate') $upgradeLog
+    $code = Start-Bounded $NextSetup @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', '/TASKS=associate',
+        "/LOG=$upgradeLog") 'the upgrade (Splice running)'
+    if ($code -ne 0) {
+        # Setup could not close Splice: it must then have changed nothing. Close it and upgrade.
+        Get-Content $upgradeLog -Tail 15
+        if (!$running.HasExited) { Write-Host 'Setup could not close the running Splice (Restart Manager)' }
+        Stop-Splice $running
+        Assert-Intact "the upgrade Setup could not finish (exit $code)"
+        Write-Host 'upgrading again with Splice closed'
+        Run-Setup $NextSetup @('/CURRENTUSER', '/TASKS=associate') $upgradeLog
+    } elseif (!$running.HasExited) {
+        Fail 'the upgrade finished while the old Splice was still running from the folder'
+    } else {
+        Write-Host 'Setup closed the running Splice and upgraded'
+    }
 } finally {
+    Stop-Splice $running
     # The installer's own account of the folder check (key, location found, verdict).
     Select-String -Path $upgradeLog -Pattern 'Installed Splice:|Folder check:|Removing the installed version' | ForEach-Object { Write-Host $_.Line }
 }

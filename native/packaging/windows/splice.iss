@@ -14,9 +14,11 @@
 ;
 ; Nothing here deletes by name or wildcard, and Splice installs only into a new or empty folder
 ; or over itself (CheckDir below), so everything under {app} is the installer's. An upgrade
-; first runs the installed version's own uninstaller (PrepareToInstall below), which removes
-; exactly the files that version installed (its uninstall log): files a newer version no longer
-; has (an older FFmpeg DLL) do not linger, and nothing else is touched.
+; first runs the installed version's own uninstaller (RemoveInstalledVersion below), which
+; removes exactly the files that version installed (its uninstall log): files a newer version
+; no longer has (an older FFmpeg DLL) do not linger, and nothing else is touched. It runs only
+; once Splice is closed: after Setup's close-applications prompt, and never while any of its
+; programs or DLLs is in use, so cancelling at any point leaves the installed version working.
 ;
 ; Signing: when /DSign is given, the installer and its uninstaller are signed with the sign tool
 ; named "splicesign" (iscc /Ssplicesign=...); the workflow defines it only when the signing
@@ -199,27 +201,93 @@ begin
   end;
 end;
 
-{ Checks the folder again (a silent install's /DIR= skips the page), then removes an installed
-  Splice with its own uninstaller before the new files go in: it deletes exactly what it
-  installed and keeps settings, recovery files and projects. The uninstaller finishes from a
-  copy in %TEMP%, so wait for its entry to go. }
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+{ Programs and libraries in the installed folder that some process has open (a running
+  Splice, its command-line tools, or anything that loaded its FFmpeg DLLs): a file in use cannot
+  be opened for exclusive writing. }
+function FilesInUse(Dir: String): String;
 var
-  Uninstaller, UninstallLog: String;
-  Code, Waited: Integer;
+  F: TFindRec;
+  Path, Ext: String;
+  Stream: TFileStream;
+begin
+  Result := '';
+  if (Dir = '') or not FindFirst(AddBackslash(Dir) + '*', F) then
+    exit;
+  try
+    repeat
+      Ext := Lowercase(ExtractFileExt(F.Name));
+      if ((Ext = '.exe') or (Ext = '.dll')) and (Pos('unins', Lowercase(F.Name)) <> 1) then
+      begin
+        Path := AddBackslash(Dir) + F.Name;
+        try
+          Stream := TFileStream.Create(Path, fmOpenReadWrite or fmShareExclusive);
+          Stream.Free;
+        except
+          if Result <> '' then
+            Result := Result + ', ';
+          Result := Result + F.Name;
+        end;
+      end;
+    until not FindNext(F);
+  finally
+    FindClose(F);
+  end;
+end;
+
+{ Checks the folder again (a silent install's /DIR= skips the page). Nothing is changed here:
+  this runs before Setup's own check for running applications (CloseApplications), so the
+  installed version is removed later, in CurStepChanged(ssInstall), after the person has closed
+  Splice or cancelled. }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := CheckDir(ExpandConstant('{app}'));
-  if Result <> '' then
-    exit;
+end;
+
+{ Removes an installed Splice with its own uninstaller, which deletes exactly what it installed
+  and keeps settings, recovery files and projects. Runs after the Preparing to Install page:
+  Setup has already asked to close a running Splice (or closed it, when silent). If something
+  still has its files open (the person chose not to close it, or /NOCLOSEAPPLICATIONS), ask to
+  close it and retry; cancelling (the default when message boxes are suppressed) leaves the
+  installed version exactly as it was. The uninstaller finishes from a copy in %TEMP% and
+  deletes itself last, so wait for its entry and its files to go. }
+function RemoveInstalledVersion(): Boolean;
+var
+  Uninstaller, UninstallLog, Busy: String;
+  Code, Waited: Integer;
+begin
+  Result := True;
   if not RegQueryStringValue(HKA, UninstallKey, 'UninstallString', Uninstaller) then
     exit;
   Uninstaller := RemoveQuotes(Uninstaller);
   if not FileExists(Uninstaller) then
     exit;
+  { Setup may have just closed Splice (Restart Manager): give it a moment to let go. }
+  Busy := FilesInUse(InstalledDir());
+  Waited := 0;
+  while (Busy <> '') and (Waited < 20) do
+  begin
+    Sleep(500);
+    Waited := Waited + 1;
+    Busy := FilesInUse(InstalledDir());
+  end;
+  while Busy <> '' do
+  begin
+    Log('Splice is still running (in use: ' + Busy + ')');
+    if SuppressibleMsgBox('Splice is still running (in use: ' + Busy + ').' + #13#10#13#10 +
+      'Close Splice, then click Retry. Cancel stops Setup and leaves the installed version as it is.',
+      mbError, MB_RETRYCANCEL, IDCANCEL) <> IDRETRY then
+    begin
+      Log('Cancelled with Splice running: the installed version is untouched');
+      Result := False;
+      exit;
+    end;
+    Busy := FilesInUse(InstalledDir());
+  end;
   Log('Removing the installed version first: ' + Uninstaller);
   if not Exec(Uninstaller, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', '', SW_HIDE, ewWaitUntilTerminated, Code) then
   begin
-    Result := 'The installed version of Splice could not be removed: ' + SysErrorMessage(Code);
+    Log('The installed version of Splice could not be removed: ' + SysErrorMessage(Code));
+    Result := False;
     exit;
   end;
   Waited := 0;
@@ -228,23 +296,27 @@ begin
     Sleep(500);
     Waited := Waited + 1;
   end;
-  if RegKeyExists(HKA, UninstallKey) then
-  begin
-    Result := 'The installed version of Splice did not finish uninstalling.';
-    exit;
-  end;
   { Its last step deletes the uninstaller itself (unins000.exe and .dat). Wait for that too:
     otherwise this install finds them, writes unins001 beside them, and the folder ends up
     with two uninstallers and is never left empty. }
   UninstallLog := ChangeFileExt(Uninstaller, '.dat');
-  Waited := 0;
-  while (FileExists(Uninstaller) or FileExists(UninstallLog)) and (Waited < 240) do
+  while (FileExists(Uninstaller) or FileExists(UninstallLog)) and (Waited < 480) do
   begin
     Sleep(500);
     Waited := Waited + 1;
   end;
-  if FileExists(Uninstaller) or FileExists(UninstallLog) then
-    Result := 'The installed version of Splice did not finish removing its uninstaller.'
+  if RegKeyExists(HKA, UninstallKey) or FileExists(Uninstaller) or FileExists(UninstallLog) then
+  begin
+    Log('The installed version of Splice did not finish uninstalling');
+    Result := False;
+  end
   else
     Log('The installed version is removed, uninstaller included');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  { Abort here stops Setup before anything is installed (an allowed place for it). }
+  if (CurStep = ssInstall) and not RemoveInstalledVersion() then
+    Abort;
 end;

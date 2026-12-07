@@ -32,7 +32,7 @@ fail() { echo "smoke: FAILED: $*" >&2; exit 1; }
 step "test tools (not Splice's dependencies): Xvfb, lavapipe, MIME and desktop databases, python, xz"
 apt-get update -q
 apt-get install -y -q --no-install-recommends xvfb xauth mesa-vulkan-drivers shared-mime-info \
-    desktop-file-utils xdg-utils libfile-mimeinfo-perl python3 xz-utils > /dev/null
+    desktop-file-utils xdg-utils libfile-mimeinfo-perl python3 xz-utils procps > /dev/null
 
 step "install $(basename "$deb")"
 apt-get install -y -q --no-install-recommends "$deb" | tail -3
@@ -146,12 +146,46 @@ mkdir -p "$config/autosave"
 cp "$project" "$config/autosave/smoke-recovery.splice"
 kept_sums=$(sha256sum "$project" "$config/preferences.json" "$config/autosave/smoke-recovery.splice")
 
-step "upgrade: a newer version replaces this one"
+step "upgrade with the editor running: it keeps working on the old files, the next launch is the new version"
+# dpkg unpacks each new file beside the old one and renames it over it: a running program keeps
+# the old file it has open and mapped, so it carries on, and nothing is left half-installed.
 next=$work/next
 dpkg-deb -R "$deb" "$next"
 sed -i "s/^Version: .*/Version: $version+smoke1/" "$next/DEBIAN/control"
 dpkg-deb --root-owner-group -Zxz -b "$next" "$work/next.deb" > /dev/null
+xvfb-run -a -s '-screen 0 1280x800x24' splice-app "$project" --no-recovery --config "$work/running-config" \
+    --size 1024x700 > "$out/running.out" 2> "$out/running.log" &
+runner=$!
+app_pid=
+for _ in $(seq 60); do
+    app_pid=$(pgrep -x splice-app | head -1 || true)
+    [ -n "$app_pid" ] && break
+    sleep 0.5
+done
+[ -n "$app_pid" ] || { cat "$out/running.log"; fail "the editor did not start"; }
+sleep 5
+kill -0 "$app_pid" 2> /dev/null || { cat "$out/running.log"; fail "the editor exited before the upgrade"; }
+before=$(readlink "/proc/$app_pid/exe")
 apt-get install -y -q --no-install-recommends "$work/next.deb" | tail -2
+sleep 3
+kill -0 "$app_pid" 2> /dev/null || { cat "$out/running.log"; fail "the running editor died during the upgrade"; }
+after=$(readlink "/proc/$app_pid/exe")
+echo "running editor's program: $before -> $after"
+case $after in *' (deleted)') ;; *) fail "dpkg did not replace the running editor's program file ($after)" ;; esac
+echo "running editor still maps $(grep -c ' (deleted)$' "/proc/$app_pid/maps") replaced file mappings (its old program and libraries)"
+kill -TERM "$app_pid"
+wait "$runner" || true
+for _ in $(seq 20); do kill -0 "$app_pid" 2> /dev/null || break; sleep 0.5; done
+! kill -0 "$app_pid" 2> /dev/null || fail "the editor did not stop after the upgrade"
+clean_log "$out/running.log"
+dpkg --audit | tee "$out/dpkg-audit.txt"
+[ ! -s "$out/dpkg-audit.txt" ] || fail "dpkg reports half-installed or unconfigured packages"
+ls /usr/lib/$name/*.dpkg-new /usr/lib/$name/lib/*.dpkg-new 2> /dev/null && fail "dpkg left .dpkg-new files" || true
+xvfb-run -a -s '-screen 0 1280x800x24' timeout 120 splice-app --no-recovery --config "$work/after-upgrade-config" \
+    --size 1280x800 --screenshot "$out/after-upgrade.png" --screenshot-after 20 2> "$out/after-upgrade.log" ||
+    { cat "$out/after-upgrade.log"; fail "the upgraded editor"; }
+clean_log "$out/after-upgrade.log"
+[ -s "$out/after-upgrade.png" ] || fail "no first frame from the upgraded editor"
 [ "$(dpkg-query -W -f '${Version}' $name)" = "$version+smoke1" ] || fail "the upgrade did not replace $version"
 [ "$(dpkg-query -W -f '${binary:Package}\n' 'splice*' | wc -l)" = 1 ] || fail "two Splice packages installed"
 splice --version
