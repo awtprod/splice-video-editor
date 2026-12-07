@@ -135,10 +135,6 @@ fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (usize, u64)> {
     while let Some(d) = stack.pop() {
         for entry in std::fs::read_dir(&d).unwrap() {
             let p = entry.unwrap().path();
-            // The publish lock each publishing export leaves in a folder holds nothing.
-            if p.file_name().is_some_and(|n| n == ".splice-aaf-publish.lock") {
-                continue;
-            }
             if p.is_dir() {
                 stack.push(p);
             } else {
@@ -223,6 +219,72 @@ fn a_failed_turnover_leaves_an_earlier_one_untouched() {
         after[&package.join("Audio Files").join("src0.A1.wav")],
         before[&package.join("Audio Files").join("src0.A1.wav")]
     );
+    std::fs::remove_dir_all(dir).ok();
+}
+
+/// Everything in a folder, folders and hidden files included.
+fn everything(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_dir() {
+                stack.push(p.clone());
+            }
+            out.push(p);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// A turnover folder holds the deliverables and nothing else (no lock, staging or partial file,
+/// which would travel to the sound house with it), and a failed turnover into a new folder
+/// leaves no folder behind.
+#[test]
+fn only_the_deliverables_land_in_the_destination() {
+    let dir = scratch("deliverables");
+    let sources = dir.join("sources");
+    std::fs::create_dir_all(&sources).unwrap();
+    let failed = dir.join("failed");
+    let result = turnover::consolidated(
+        &three_sources(&sources, 0),
+        &export(Hooks { fail_publish_at: Some(3), ..Hooks::default() }),
+        &failed,
+        "Audio Files",
+        Some(&failed.join("Mix.aaf")),
+        &AudioSource,
+    );
+    assert!(result.is_err());
+    assert!(!failed.exists(), "a failed turnover into a new folder leaves no folder: {:?}", everything(&dir));
+    let package = dir.join("package");
+    let aaf = package.join("Mix.aaf");
+    let (_, _, wavs) = turnover::consolidated(
+        &three_sources(&sources, 0),
+        &export(Hooks::default()),
+        &package,
+        "Audio Files",
+        Some(&aaf),
+        &AudioSource,
+    )
+    .unwrap();
+    let mut expected: Vec<PathBuf> = wavs.clone();
+    expected.push(aaf.clone());
+    expected.push(package.join("Audio Files"));
+    expected.sort();
+    assert_eq!(everything(&package), expected);
+    // And again over it (the earlier files replaced): still only the deliverables.
+    turnover::consolidated(
+        &three_sources(&sources, 0),
+        &export(Hooks::default()),
+        &package,
+        "Audio Files",
+        Some(&aaf),
+        &AudioSource,
+    )
+    .unwrap();
+    assert_eq!(everything(&package), expected);
     std::fs::remove_dir_all(dir).ok();
 }
 

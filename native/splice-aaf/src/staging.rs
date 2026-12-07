@@ -18,12 +18,14 @@
 //! tested is reported as possibly in use, never as safe to delete. The folder is made under
 //! another name (`.splice-aaf-init-*`) and given its staging name only once its lock is held.
 //!
-//! Publishing is serialised per destination folder: from the first move to the end of any
-//! rollback, an export holds an OS lock on `.splice-aaf-publish.lock` in each folder it publishes
-//! into (taken in one order, so two exports cannot deadlock; the file is left in place, as
-//! removing a lock file would let two exports hold "the" lock at once). Two exports into one
-//! folder therefore publish one after the other, and a rollback undoes only the moves its own
-//! export made. Across file systems a file is copied beside its destination under a new, unique
+//! Publishing is serialised per destination folder on this machine: from the first move to the
+//! end of any rollback, an export holds an OS lock on a file in the user's own lock folder
+//! ([`lock_folder`]), named by a hash of the canonical path of each folder it publishes into, so a
+//! folder reached through `alias/..` or a symbolic link is the same lock. Nothing but the
+//! deliverables lands in a destination. The locks are taken in one order, so two exports cannot
+//! deadlock; the lock files are kept (removing one would let two exports hold "the" lock at
+//! once). Two exports into one folder therefore publish one after the other, and a rollback undoes
+//! only the moves its own export made. Across file systems a file is copied beside its destination under a new, unique
 //! name (created new, never one already there) and renamed into place.
 
 use std::path::{Path, PathBuf};
@@ -154,11 +156,12 @@ impl Staging {
                 }
                 folders.push(std::fs::canonicalize(&parent).map_err(|e| io(&parent, e))?);
             }
-            // One order for every export (the canonical paths, sorted), so none waits in a cycle.
-            folders.sort();
-            folders.dedup();
-            for folder in &folders {
-                let path = folder.join(PUBLISH_LOCK);
+            let locks_in = lock_folder()?;
+            // One order for every export (the lock files' names, sorted), so none waits in a cycle.
+            let mut paths: Vec<PathBuf> = folders.iter().map(|f| publish_lock(&locks_in, f)).collect();
+            paths.sort();
+            paths.dedup();
+            for path in paths {
                 let f = std::fs::OpenOptions::new()
                     .create(true)
                     .truncate(false)
@@ -232,8 +235,46 @@ const LOCK: &str = "lock";
 /// A staging folder's name, and its name while it is being made (before its lock is held).
 const STAGING: &str = ".splice-aaf-staging-";
 const INIT: &str = ".splice-aaf-init-";
-/// The file in each destination folder an export holds locked while it publishes there.
-pub const PUBLISH_LOCK: &str = ".splice-aaf-publish.lock";
+/// The user's folder for publish locks, made if missing: `$XDG_RUNTIME_DIR/splice/locks` on
+/// Linux and other Unix systems (else the cache folder, `$XDG_CACHE_HOME` or `~/.cache`, then
+/// the temporary folder), `%LOCALAPPDATA%\\Splice\\locks` on Windows (else the temporary folder).
+pub fn lock_folder() -> Result<PathBuf, String> {
+    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+    #[cfg(windows)]
+    let base = env("LOCALAPPDATA").map(|d| d.join("Splice"));
+    #[cfg(not(windows))]
+    let base = env("XDG_RUNTIME_DIR")
+        .or_else(|| env("XDG_CACHE_HOME"))
+        .or_else(|| env("HOME").map(|h| h.join(".cache")))
+        .map(|d| d.join("splice"));
+    let folder = base.unwrap_or_else(|| std::env::temp_dir().join("splice")).join("locks");
+    std::fs::create_dir_all(&folder).map_err(|e| io(&folder, e))?;
+    Ok(folder)
+}
+
+/// The lock file in `locks` for publishing into `folder` (a canonical path): its name is a hash
+/// of the path (FNV-1a, 64 bits; two folders sharing a hash only wait for each other).
+pub fn publish_lock(locks: &Path, folder: &Path) -> PathBuf {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |b: u8| {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    #[cfg(unix)]
+    for &b in std::os::unix::ffi::OsStrExt::as_bytes(folder.as_os_str()) {
+        eat(b);
+    }
+    #[cfg(windows)]
+    for w in std::os::windows::ffi::OsStrExt::encode_wide(folder.as_os_str()) {
+        eat(w as u8);
+        eat((w >> 8) as u8);
+    }
+    #[cfg(not(any(unix, windows)))]
+    for b in folder.to_string_lossy().bytes() {
+        eat(b);
+    }
+    locks.join(format!("publish-{h:016x}.lock"))
+}
 /// The file in a staging folder noting where each earlier file moved aside came from, one
 /// `<n>\t<destination>` line each (for the report only).
 const JOURNAL: &str = "journal";
@@ -472,6 +513,7 @@ mod tests {
         let d = scratch("overlap");
         let dst = d.join("mix.aaf");
         fs::write(&dst, "original").unwrap();
+        fs::create_dir(d.join("alias")).unwrap();
         let mut first = Staging::new(&d, "media").unwrap();
         let mut files = vec![(first.stage_bytes("first", b"first export").unwrap(), dst.clone())];
         for i in 0..500 {
@@ -486,9 +528,10 @@ mod tests {
                 assert!(std::time::Instant::now() < until);
                 std::thread::yield_now();
             }
+            // Through another path to the same folder: the same lock.
             let second = Staging::new(&d, "media").unwrap();
             let staged = second.stage_bytes("second", b"second export").unwrap();
-            (second.publish(&[(staged, dst.clone())]), t.join().unwrap())
+            (second.publish(&[(staged, d.join("alias").join("..").join("mix.aaf"))]), t.join().unwrap())
         });
         assert!(first_result.is_err());
         assert!(second_result.is_ok(), "{second_result:?}");
@@ -536,7 +579,7 @@ mod tests {
         let mut names: Vec<String> =
             fs::read_dir(&out).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         names.sort();
-        assert_eq!(names, [".notes.splice-aaf-partial", PUBLISH_LOCK, "notes"], "no copy left beside it");
+        assert_eq!(names, [".notes.splice-aaf-partial", "notes"], "nothing but the deliverable lands beside it");
         let _ = fs::remove_dir_all(folder);
         let _ = fs::remove_dir_all(out);
     }
@@ -573,5 +616,25 @@ mod tests {
         let _ = fs::set_permissions(&lock, p);
         drop(live);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// One folder is one publish lock however its path is written (`alias/..`, a symbolic link),
+    /// and the lock is in the user's lock folder, never in the folder published into.
+    #[test]
+    fn the_publish_lock_is_one_per_folder_however_it_is_reached() {
+        let d = scratch("lockname");
+        fs::create_dir_all(d.join("alias")).unwrap();
+        fs::create_dir_all(d.join("other")).unwrap();
+        let locks = lock_folder().unwrap();
+        let of = |p: &Path| publish_lock(&locks, &fs::canonicalize(p).unwrap());
+        assert_eq!(of(&d), of(&d.join("alias").join("..")));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&d, d.join("other").join("link")).unwrap();
+            assert_eq!(of(&d), of(&d.join("other").join("link")));
+        }
+        assert_ne!(of(&d), of(&d.join("other")));
+        assert!(!of(&d).starts_with(&d), "the lock is outside the destination");
+        let _ = fs::remove_dir_all(d);
     }
 }
