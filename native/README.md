@@ -246,6 +246,8 @@ Tests (`splice-engine/tests/engine.rs`, lavapipe/WARP): every timeline frame of 
 
 Splice's own code has **no licence yet**: the project's licence is the owner's open decision (see the repository README), so the crates here declare none. `cargo-deny` runs on Linux and Windows CI with **advisories**, licences, bans and sources: only MIT, Apache-2.0 (with the LLVM exception), BSD-2/3, ISC, Zlib, WTFPL and Unicode-3.0, only crates.io, and no crate with a RustSec advisory or a yanked version.
 
+The Windows installer and the Linux packages carry every licence file: the Rust crates' texts (cargo-about, under the same allow list), FFmpeg's notices with its full source, and the fonts' licences, with a placeholder for Splice's own licence. See [packaging](packaging/README.md).
+
 Splice builds its own LGPL-2.1-or-later shared FFmpeg libraries for Linux and Windows. Each player artifact includes the exact source inputs, build script, notices and licence. The GPL command used to generate test media is separate. Codec patent licensing is a separate consideration for H.264, HEVC, AAC, AC-3 and ProRes, among others. See the [SDK build instructions](ffmpeg/README.md).
 
 ## Known gaps

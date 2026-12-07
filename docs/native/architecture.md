@@ -561,7 +561,9 @@ H.264 plays live with room to spare; four ProRes 422 HQ 1080p59.94 angles miss r
 | 4. Sound | Mix, dynamics, loudness, sync, 5.1 monitoring, stems | Loudness and sample-exact audio tests pass |
 | 5. Application | Timeline, monitors, inspector, bins, markers, trim mode, export and turnover dialogs | An editor can cut a short end to end. Starts once phase 1 and the toolkit decision are done, alongside 2–4 |
 | 6. Interchange | Rust ports of every format. Until then the application calls the existing Python interchange as a bundled helper, not a server | Round-trip and corpus tests pass |
-| 7. Release | Installers for Windows and Linux, signing, licence files | |
+| 7. Release | Installers for Windows and Linux, signing, licence files | Each package installs, opens a project, exports and uninstalls on a clean machine in CI |
+
+Phase 7 status (2026-12-07): the Windows installer (Inno Setup; per-user or all users, Start menu, `.splice` file type, in-place upgrades, an uninstaller that keeps settings, recovery files and projects, a static MSVC runtime, the LGPL FFmpeg DLLs beside the programs) and the Linux `.deb` and tarball (built on Debian 12; private FFmpeg under `$ORIGIN/lib`; desktop file, icons, MIME type), each with the Rust crates' licence texts (cargo-about under `deny.toml`'s allow list), FFmpeg's notices and full source, and the fonts' licences. Help → About shows the version, build, FFmpeg libraries and the settings and recovery folders; Help → Licences shows the files. `.github/workflows/native-release.yml` builds both, installs and uses each on a clean machine, and drafts a release on version tags. Signing is wired to secrets and skipped without them; Splice's own licence is still a placeholder. See `native/packaging/README.md`.
 
 Phase 3b status (2026-12-06): nested sequences, multicam clips (picture, sound, angle switching, the multi-angle viewer) and subclip sound; see "Phase 3b" above.
 

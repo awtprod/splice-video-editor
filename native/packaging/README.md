@@ -1,0 +1,110 @@
+# Packaging (Phase 7)
+
+How native Splice becomes the Windows installer and the Linux packages. CI does all of it:
+[`.github/workflows/native-release.yml`](../../.github/workflows/native-release.yml) runs on
+version tags (`v0.1.0`, which must match `native/Cargo.toml`), manual runs and pull requests that
+touch this folder. A tag also makes a **draft** GitHub release; publishing it is a person's call.
+
+## What ships
+
+| Package | Installs to | For |
+|---|---|---|
+| `Splice-<v>-windows-x64-setup.exe` | `%LOCALAPPDATA%\Programs\Splice` (per user, default) or `C:\Program Files\Splice` (all users) | Windows 10 1809+ x64 |
+| `splice-video-editor_<v>_amd64.deb` | `/usr/lib/splice-video-editor`, links in `/usr/bin` | Debian 12+, Ubuntu 24.04+ |
+| `splice-video-editor-<v>-linux-x64.tar.xz` | anywhere (run `./splice-app`; `./desktop-integration.sh install` adds the menu entry and file type for the user) | x64 Linux with glibc 2.36+ |
+| `splice-<v>-ffmpeg-source-{linux,windows}.tar.gz` | — | the FFmpeg libraries' complete source and recipe (also inside every package) |
+| `SHA256SUMS` (+ `.asc` when the release key is configured) | — | checksums |
+
+Every package has the same tree:
+
+```text
+splice-app  splice  splice-audio  splice-aaf  splice-interchange  splice-nleprojects  splice-player
+lib/lib{avcodec,avformat,avutil,swresample,swscale}-splice.so.N    Linux ($ORIGIN/lib rpath)
+{avcodec,avformat,avutil,swresample,swscale}-N.dll                 Windows, next to the programs
+README.txt
+licenses/
+  README.txt  SPLICE-LICENSE.txt (placeholder)  THIRD-PARTY-RUST.txt
+  ffmpeg/  COPYING.LGPLv2.1 LICENSE.md CREDITS BUILD-INFO.txt THIRD-PARTY-NOTICES.md
+           REPLACING-FFMPEG.txt notices/ source/
+  fonts/   egui's (Ubuntu Font Licence, OFL, Hack, emoji) and the title fonts' (DM Sans, IBM Plex Mono)
+```
+
+The editor finds `licenses/` beside itself (Help → Licences; `SPLICE_LICENSES_DIR` overrides).
+
+## Where Splice keeps the user's files
+
+| | Windows | Linux |
+|---|---|---|
+| Settings, panel layout, shortcuts (`preferences.json`, `layout.ron`, `keymap.txt`) | `%APPDATA%\Splice` | `$XDG_CONFIG_HOME/splice` (default `~/.config/splice`) |
+| Crash-recovery autosaves | `%APPDATA%\Splice\autosave` | `$XDG_CONFIG_HOME/splice/autosave` |
+
+`SPLICE_CONFIG_DIR` or `splice-app --config DIR` moves both. Help → About shows the folders in
+use. Uninstalling (Windows uninstaller, `apt remove`) never touches them or the projects.
+
+## Files here
+
+| File | Does |
+|---|---|
+| `version.py` | prints the workspace version, the only version source; `--check-tag` for tags |
+| `stage.py` | lays out one platform's tree from the release build, the FFmpeg SDK and the notices; runs the FFmpeg licence guard on it |
+| `licenses/about.toml`, `about.hbs` | cargo-about's configuration and plain-text template for `THIRD-PARTY-RUST.txt` |
+| `licenses/check_allowlist.py` | fails when `about.toml` and `deny.toml` accept different licences |
+| `licenses/SPLICE-LICENSE.txt` | the placeholder for Splice's own licence |
+| `icons/` | the icon (from `assets/icon.svg`) as PNGs and `.ico`; `make_icons.py` regenerates them |
+| `linux/build-release.sh` | the Linux build inside Debian 12 (pinned rustup, the toolchain in `rust-toolchain.toml`), then staging and packaging |
+| `linux/build-packages.sh` | the .deb and tarball from a staged tree; derives `Depends` from the programs |
+| `linux/smoke.sh` | installs and exercises the .deb in a clean container |
+| `linux/io.github.awtprod.Splice.{desktop,xml}` | menu entry and the `application/x-splice-project` type (`*.splice`) |
+| `windows/splice.iss` | the Inno Setup script |
+| `windows/smoke.ps1` | installs and exercises the installer on the runner |
+
+## Choices
+
+- **Inno Setup 6.7.4** (pinned by SHA-256, downloaded in CI). One installer does per-user
+  (no administrator) and all-users installs (`PrivilegesRequiredOverridesAllowed`), upgrades
+  are keyed on a fixed `AppId`, it signs the uninstaller as well as the installer, and it is free
+  for any use. WiX v6+ ships under a maintenance-fee EULA for commercial users and makes the
+  dual-scope MSI awkward; NSIS needs the MultiUser plugin and more script for the same result.
+- **Static MSVC runtime** (`-C target-feature=+crt-static`): nothing to install alongside Splice.
+  CI fails if any program imports `vcruntime*`, `msvcp*` or the UCRT DLLs. The FFmpeg DLLs use
+  the Windows 10 UCRT, which is part of the system.
+- **Built on Debian 12**: the FFmpeg SDK is built there too, so the packages need glibc 2.36 at
+  most. Building on the Ubuntu runner would require its much newer glibc.
+- **`Depends` from the binaries**: every `DT_NEEDED` library must be one of the bundled FFmpeg
+  libraries or be listed in `build-packages.sh` (an unknown one fails the build). The libc
+  version is the newest symbol version used. The Vulkan loader, xkbcommon, X11 and Wayland libraries
+  are opened at run time (winit, wgpu), so they are listed by hand.
+- **FFmpeg replaceable**: the DLLs sit beside the programs and the Linux libraries in `lib/`;
+  `licenses/ffmpeg/REPLACING-FFMPEG.txt` says how, and the full source is in every package.
+
+## Decisions left to the owner
+
+- **Splice's licence.** Replace `licenses/SPLICE-LICENSE.txt` and set `license` in
+  `native/Cargo.toml`'s `[workspace.package]` (then `private = { ignore = true }` in `about.toml`
+  and `[licenses.private]` in `deny.toml` can go). For a licence page in the installer, add
+  `LicenseFile={#Stage}\licenses\SPLICE-LICENSE.txt` to `windows/splice.iss`.
+- **Windows code signing.** Add the repository secrets `WINDOWS_SIGNING_CERT_BASE64` (the PFX,
+  base64) and `WINDOWS_SIGNING_CERT_PASSWORD`. The programs, the installer and the uninstaller are
+  then signed with a timestamp; without them the step is skipped with a notice. A cloud signing
+  service (Azure Trusted Signing and the like) would replace the `signtool` command in the
+  workflow and the `/Ssplicesign=` sign tool.
+- **Release checksums signature** (optional): `SPLICE_RELEASE_GPG_KEY` (armoured private key) and
+  `SPLICE_RELEASE_GPG_PASSPHRASE`.
+- **The .deb `Maintainer`** field names the project's issue tracker; set a real address if the
+  package is ever published to a repository.
+
+## Building locally
+
+Linux, with Docker, from the repository root (the SDK from the `native/ffmpeg` action or its
+README, the notices from cargo-about):
+
+```sh
+cargo about generate --locked --fail -c native/packaging/licenses/about.toml \
+    native/packaging/licenses/about.hbs -o /tmp/notices/THIRD-PARTY-RUST.txt   # in native/
+docker run --rm -v "$PWD:/src" -v "$SDK:/sdk:ro" -v /tmp/notices:/notices:ro -v /tmp/out:/out \
+    -e CARGO_TARGET_DIR=/target debian:bookworm-slim \
+    bash /src/native/packaging/linux/build-release.sh /sdk /notices/THIRD-PARTY-RUST.txt /out
+```
+
+Windows: see the `windows` job in the workflow (release build with `crt-static`, `stage.py
+--platform windows`, then `iscc /DAppVersion=… /DStage=… /DOutDir=… native\packaging\windows\splice.iss`).
