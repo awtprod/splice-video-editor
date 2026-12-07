@@ -14,6 +14,10 @@
 //! * `daemon/*`: double-forks a helper the way a daemon does (a middle process starts it in a
 //!   new session and exits at once, so it is re-parented away from the decoder), writes the
 //!   decoder's and the helper's process ids to `pids`, then sleeps.
+//! * `cleandaemon/*`: the same, but the helper starts with an empty environment (nothing the
+//!   decoder was given reaches it).
+//! * `copied/*`: writes its own environment to `env` (one `name=value` per line) and its
+//!   process id to `pids`, then sleeps (a test starts an unrelated process with that copy).
 //! * `stream*/*`: starts a helper outside its group, writes `ready`, then streams frames
 //!   until its output is closed (a cancel while frames flow).
 //! * `churn*/*`: starts a helper outside its group that keeps starting short-lived workers
@@ -40,10 +44,11 @@ pub fn run_if_mock() {
         // The middle of a double fork: start the helper detached (Unix: its own session;
         // Windows: a new process group, no console), note its id, exit.
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
-        cmd.arg("--hold")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
+        cmd.arg("--hold");
+        if args.get(3).map(String::as_str) == Some("clean") {
+            cmd.env_clear();
+        }
+        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -139,10 +144,21 @@ pub fn run_if_mock() {
         std::thread::sleep(Duration::from_secs(60));
         std::process::exit(0);
     }
-    if folder == "daemon" {
+    if folder == "copied" {
+        let env: String = std::env::vars_os()
+            .filter_map(|(k, v)| Some(format!("{}={}\n", k.into_string().ok()?, v.into_string().ok()?)))
+            .collect();
+        std::fs::write(dir.join("env"), env).unwrap();
+        std::fs::write(dir.join("pids.tmp"), std::process::id().to_string()).unwrap();
+        std::fs::rename(dir.join("pids.tmp"), dir.join("pids")).unwrap();
+        std::thread::sleep(Duration::from_secs(60));
+        std::process::exit(0);
+    }
+    if folder == "daemon" || folder == "cleandaemon" {
         let note = dir.join("helper");
+        let clean = if folder == "cleandaemon" { "clean" } else { "env" };
         let mut middle = std::process::Command::new(&exe)
-            .args(["--middle", &note.to_string_lossy()])
+            .args(["--middle", &note.to_string_lossy(), clean])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

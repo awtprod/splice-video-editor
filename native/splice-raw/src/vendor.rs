@@ -979,24 +979,183 @@ struct ProcessTree {
     job: windows_sys::Win32::Foundation::HANDLE,
     #[cfg(unix)]
     group: i32,
-    /// The decoder itself, pinned while it is our unreaped child (Linux).
+    /// The decoder's supervisor ([`supervisor`]), pinned while it is our unreaped child (Linux).
     #[cfg(target_os = "linux")]
     root: Option<linux_tree::Pidfd>,
-    /// The value of [`TREE_TOKEN`] in the decoder's environment, which everything it starts
-    /// inherits (Linux): a helper it double-forked, no longer its descendant, is found by it.
+    /// Our end of the supervisor's cancel pipe (Linux): closing it ends the decoder's tree.
     #[cfg(target_os = "linux")]
-    token: String,
+    cancel: std::sync::Mutex<Option<std::os::fd::OwnedFd>>,
 }
 
-/// The environment variable marking every process a decoder starts ([`ProcessTree`]).
-const TREE_TOKEN: &str = "SPLICE_RAW_TREE";
+/// Linux: each decoder runs under a supervisor of its own, a process that makes itself a child
+/// subreaper (`PR_SET_CHILD_SUBREAPER`) and then starts the tool. Whatever the tool starts stays
+/// in the supervisor's tree even after its parent exits: a helper double-forked away (a daemon,
+/// in a new session, with a clean environment) is re-parented to the supervisor, not to init, so
+/// the tree walk from it ([`linux_tree::kill`]) finds it. When the tool exits, or when our end of
+/// its cancel pipe closes (a cancel, or this process ending, however it ends), the supervisor
+/// kills everything left in its tree, then exits as the tool did. It never touches a process
+/// outside its own tree: the app's other children are not its.
+///
+/// It is made in `pre_exec`: the child `Command` forks becomes the supervisor and forks once
+/// more; the grandchild returns and goes on to exec the tool with the standard input and output
+/// already set up. Only async-signal-safe system calls run after the fork.
+#[cfg(target_os = "linux")]
+mod supervisor {
+    /// In the forked child: becomes the supervisor (never returns there), or, in its child,
+    /// returns to exec the tool.
+    pub fn split(cancel: i32) -> std::io::Result<()> {
+        // SAFETY: prctl/fork/close in a freshly forked child, as `pre_exec` allows.
+        unsafe {
+            if libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let tool = libc::fork();
+            if tool < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if tool == 0 {
+                libc::close(cancel);
+                return Ok(());
+            }
+            supervise(tool, cancel)
+        }
+    }
 
-/// A token unique to one decoder run of this process.
-fn tree_token() -> String {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-    format!("{}-{n}-{t:x}", std::process::id())
+    /// Waits for the tool to exit or the cancel pipe to close, ends the tree, exits as the tool.
+    unsafe fn supervise(tool: i32, cancel: i32) -> ! {
+        // SAFETY: raw system calls on our own descriptors and children.
+        unsafe {
+            // Only the cancel pipe stays open (a pipe of the app's held here would keep it waiting).
+            for fd in 0..cancel {
+                libc::close(fd);
+            }
+            if libc::syscall(libc::SYS_close_range, cancel as u32 + 1, u32::MAX, 0) != 0 {
+                for fd in cancel + 1..4096 {
+                    libc::close(fd);
+                }
+            }
+            // Woken at once by the tool's exit (its pidfd) or the pipe closing; without a pidfd
+            // (an old kernel), checks every 20 ms.
+            let tool_fd = libc::syscall(libc::SYS_pidfd_open, tool, 0) as i32;
+            let mut tool_status: Option<i32> = None;
+            loop {
+                reap(tool, &mut tool_status);
+                if tool_status.is_some() {
+                    break;
+                }
+                let mut p = [
+                    libc::pollfd { fd: cancel, events: libc::POLLIN, revents: 0 },
+                    libc::pollfd { fd: tool_fd, events: libc::POLLIN, revents: 0 },
+                ];
+                let wait = if tool_fd >= 0 { -1 } else { 20 };
+                if libc::poll(p.as_mut_ptr(), 2, wait) > 0 && p[0].revents != 0 {
+                    break;
+                }
+            }
+            end_tree(tool, &mut tool_status);
+            match tool_status {
+                Some(st) if libc::WIFEXITED(st) => libc::_exit(libc::WEXITSTATUS(st)),
+                Some(st) if libc::WIFSIGNALED(st) => {
+                    let sig = libc::WTERMSIG(st);
+                    libc::signal(sig, libc::SIG_DFL);
+                    libc::kill(libc::getpid(), sig);
+                    libc::_exit(128 + sig)
+                }
+                _ => libc::_exit(125),
+            }
+        }
+    }
+
+    /// Reaps every exited child, noting the tool's status.
+    unsafe fn reap(tool: i32, tool_status: &mut Option<i32>) -> bool {
+        let mut any = false;
+        loop {
+            let mut st = 0;
+            // SAFETY: waitpid on our own children.
+            let r = unsafe { libc::waitpid(-1, &mut st, libc::WNOHANG) };
+            if r <= 0 {
+                return any;
+            }
+            any = true;
+            if r == tool {
+                *tool_status = Some(st);
+            }
+        }
+    }
+
+    /// Kills every process in our tree: our children (the tool, and orphans re-parented to us),
+    /// round after round, as killing a parent hands its children to us, until none is left.
+    unsafe fn end_tree(tool: i32, tool_status: &mut Option<i32>) {
+        let mut path = [0u8; 64];
+        let mut n = 0;
+        for &b in b"/proc/self/task/" {
+            path[n] = b;
+            n += 1;
+        }
+        // SAFETY: getpid has no preconditions; one thread here, so the task id is the pid.
+        let mut pid = unsafe { libc::getpid() } as u32;
+        let mut digits = [0u8; 10];
+        let mut d = 0;
+        loop {
+            digits[d] = b'0' + (pid % 10) as u8;
+            d += 1;
+            pid /= 10;
+            if pid == 0 {
+                break;
+            }
+        }
+        while d > 0 {
+            d -= 1;
+            path[n] = digits[d];
+            n += 1;
+        }
+        for &b in b"/children\0" {
+            path[n] = b;
+            n += 1;
+        }
+        for _ in 0..2000 {
+            let mut buf = [0u8; 4096];
+            // SAFETY: open/read/close on a NUL-terminated path in a local buffer.
+            let got = unsafe {
+                let fd = libc::open(path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC);
+                if fd < 0 {
+                    0
+                } else {
+                    let r = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
+                    libc::close(fd);
+                    r.max(0) as usize
+                }
+            };
+            let mut killed = false;
+            let mut value: i32 = 0;
+            let mut in_number = false;
+            for &b in &buf[..got] {
+                if b.is_ascii_digit() {
+                    value = value * 10 + (b - b'0') as i32;
+                    in_number = true;
+                } else if in_number {
+                    // SAFETY: kill(2) on our own child.
+                    unsafe { libc::kill(value, libc::SIGKILL) };
+                    killed = true;
+                    value = 0;
+                    in_number = false;
+                }
+            }
+            // SAFETY: as above.
+            let reaped = unsafe { reap(tool, tool_status) };
+            if !killed && !reaped {
+                let mut st = 0;
+                // SAFETY: waitpid on our own children.
+                let r = unsafe { libc::waitpid(-1, &mut st, libc::WNOHANG) };
+                if r < 0 {
+                    return; // no child left
+                }
+            }
+            let mut none = libc::pollfd { fd: -1, events: 0, revents: 0 };
+            // SAFETY: a 2 ms sleep.
+            unsafe { libc::poll(&mut none, 1, 2) };
+        }
+    }
 }
 
 /// Linux: a decoder's whole tree, followed through `/proc/<pid>/task/*/children`, so a
@@ -1055,45 +1214,6 @@ mod linux_tree {
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
         // pid (comm) state ppid ...: the name may hold spaces and parentheses.
         stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
-    }
-
-    /// Whether process `pid`'s environment holds `name=value` (readable for our own user's
-    /// processes; another user's are not ours to end).
-    fn carries(pid: i32, entry: &[u8]) -> bool {
-        std::fs::read(format!("/proc/{pid}/environ")).is_ok_and(|env| env.split(|&b| b == 0).any(|e| e == entry))
-    }
-
-    /// Kills every process whose environment carries `name=value` (each pinned, then checked
-    /// again, so a reused pid is never hit), and waits at most `limit` until each has exited.
-    pub fn sweep(name: &str, value: &str, limit: Duration) {
-        let entry = format!("{name}={value}").into_bytes();
-        let own = std::process::id() as i32;
-        let mut pinned = Vec::new();
-        // A few passes: a process still starting others as the first is ended.
-        for _ in 0..4 {
-            let Ok(procs) = std::fs::read_dir("/proc") else { return };
-            let mut found = 0;
-            for p in procs.flatten() {
-                let Some(pid) = p.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else { continue };
-                if pid == own || !carries(pid, &entry) {
-                    continue;
-                }
-                let Some(fd) = Pidfd::open(pid) else { continue };
-                if !carries(pid, &entry) {
-                    continue;
-                }
-                fd.signal(libc::SIGKILL);
-                pinned.push(fd);
-                found += 1;
-            }
-            if found == 0 {
-                break;
-            }
-        }
-        let until = Instant::now() + limit;
-        for fd in &pinned {
-            fd.exited(until.saturating_duration_since(Instant::now()));
-        }
     }
 
     /// Stops the tree under `root` (each parent before its children are read, so their pids
@@ -1186,8 +1306,7 @@ impl ProcessTree {
     /// suspended (see [`run`]): it is put in a new kill-on-close job object and only then
     /// resumed, so nothing it starts can escape the job; any failure on the way kills it and
     /// fails the decode.
-    fn adopt(child: &mut std::process::Child, label: &str, token: &str) -> Result<ProcessTree> {
-        let _ = token;
+    fn adopt(child: &mut std::process::Child, label: &str) -> Result<ProcessTree> {
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
@@ -1266,7 +1385,7 @@ impl ProcessTree {
                 #[cfg(target_os = "linux")]
                 root: linux_tree::Pidfd::open(child.id() as i32),
                 #[cfg(target_os = "linux")]
-                token: token.to_string(),
+                cancel: std::sync::Mutex::new(None),
             })
         }
         #[cfg(not(any(unix, windows)))]
@@ -1283,12 +1402,19 @@ impl ProcessTree {
             unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.job, 1) };
         }
         #[cfg(target_os = "linux")]
-        if let Some(root) = &self.root {
-            linux_tree::kill(root, self.group, self.group, Duration::from_secs(2));
-            // And what escaped the tree: a helper double-forked away (re-parented to init or a
-            // subreaper), found by the token it inherited.
-            linux_tree::sweep(TREE_TOKEN, &self.token, Duration::from_secs(2));
-            return;
+        {
+            // The supervisor ends its tree once the pipe closes, then exits as the tool did (its
+            // status is the decoder's). Given a moment for that; if it is stuck, the walk from it
+            // (everything the tool started is in its tree) ends the lot.
+            let closed = self.cancel.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(root) = &self.root {
+                if closed.is_some() {
+                    drop(closed);
+                    root.exited(Duration::from_secs(2));
+                }
+                linux_tree::kill(root, self.group, self.group, Duration::from_secs(2));
+                return;
+            }
         }
         #[cfg(unix)]
         if self.group > 0 {
@@ -1478,16 +1604,42 @@ fn run(
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
+    // Linux: the tool runs under a supervisor of its own ([`supervisor`]), told to end the tree
+    // when our end of this pipe closes.
+    #[cfg(target_os = "linux")]
+    let cancel_pipe = {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::process::CommandExt;
+        let mut fds = [0i32; 2];
+        // SAFETY: pipe2(2) into a local array.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(Error::Decoder(format!("Could not start {label}: {}", std::io::Error::last_os_error())));
+        }
+        // SAFETY: both descriptors are new and ours.
+        let (read, write) =
+            unsafe { (std::os::fd::OwnedFd::from_raw_fd(fds[0]), std::os::fd::OwnedFd::from_raw_fd(fds[1])) };
+        let read_fd = fds[0];
+        // SAFETY: `split` makes only async-signal-safe system calls (see `supervisor`).
+        unsafe {
+            cmd.pre_exec(move || supervisor::split(read_fd));
+        }
+        (read, write)
+    };
     #[cfg(windows)]
     {
         // Suspended until it is in its job object (`ProcessTree::adopt`).
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
     }
-    let token = tree_token();
-    cmd.env(TREE_TOKEN, &token);
     let mut child = cmd.spawn().map_err(|e| Error::Decoder(format!("Could not start {label}: {e}")))?;
-    let tree = ProcessTree::adopt(&mut child, label, &token)?;
+    #[allow(unused_mut)]
+    let mut tree = ProcessTree::adopt(&mut child, label)?;
+    #[cfg(target_os = "linux")]
+    {
+        let (read, write) = cancel_pipe;
+        drop(read);
+        tree.cancel = std::sync::Mutex::new(Some(write));
+    }
     let stderr = child.stderr.take().map(|e| std::thread::spawn(move || drain_tail(e)));
     let deadline = Instant::now() + timeout;
     let mut frames = Vec::new();
