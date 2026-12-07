@@ -1016,7 +1016,9 @@ pub struct Engine {
 pub struct EngineOptions {
     /// The program layout (stereo, or 5.1 to monitor surround on a 6+ channel device).
     pub layout: Layout,
-    /// Ring depth in blocks (the feeder's lead). With `fit_period` the least it is.
+    /// Ring depth in blocks (the feeder's lead). With `fit_period` the least it is; without it,
+    /// it must hold at least two device periods (one period runs dry when the device takes two
+    /// callbacks back to back, as a device thread that woke late does).
     pub ring_blocks: usize,
     /// Grow the ring to the device's period once its first callback says what that is
     /// ([`ring_for_period`]), so a mix change always takes the seam path. Off only to test a

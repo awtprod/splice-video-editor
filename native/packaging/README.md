@@ -68,6 +68,14 @@ use. Uninstalling (Windows uninstaller, `apt remove`) never touches them or the 
   upgrade runs the installed version's own uninstaller first, which removes exactly what that
   version installed, then installs the new files; settings, recovery files and projects are
   never in the installation folder. CI checks a refused folder stays byte-for-byte unchanged.
+- **Upgrading while Splice runs.** Windows: Setup's close-applications check (Restart Manager)
+  comes after `PrepareToInstall`, so the installed version is removed later, in
+  `CurStepChanged(ssInstall)`, and only when none of its programs or DLLs is in use. Setup asks to
+  close Splice (silent installs close it, unless `/NOCLOSEAPPLICATIONS`), then asks again to
+  close and retry; cancelling at either point, or a silent install that may not close it, stops
+  before anything changes. Linux: dpkg writes each new file beside the old one and renames it
+  over it, so a running Splice carries on with the files it has open and the next launch is the
+  new version. Both smoke tests upgrade with Splice running.
 - **Portable menu entry.** `desktop-integration.sh` quotes the folder in `Exec` as the Desktop
   Entry Specification says (`\ " ` $` escaped inside double quotes, `%` doubled, then the
   value's backslashes doubled), reads the written entry back and runs the launcher it names.
