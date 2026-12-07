@@ -2,7 +2,7 @@
 # Builds the Linux packages from a staged tree (packaging/stage.py --platform linux):
 #
 #   splice-video-editor_<version>_amd64.deb        installs to /usr/lib/splice-video-editor
-#   splice-video-editor-<version>-linux-x64.tar.gz  portable: run splice-app from the folder
+#   splice-video-editor-<version>-linux-x64.tar.xz  portable: run splice-app from the folder
 #
 #   native/packaging/linux/build-packages.sh STAGE_DIR OUT_DIR [VERSION]
 #
@@ -68,12 +68,12 @@ for s in 16 24 32 48 64 128 256 512; do
 done
 install -Dm644 "$here/../icons/splice.svg" "$share/icons/hicolor/scalable/apps/$id.svg"
 
-normalise() { # owner-independent modes: directories and programs 755, everything else 644
+normalise() { # TREE PROGRAM_DIR: directories, programs and scripts 755, everything else 644
     find "$1" -type d -exec chmod 755 {} +
     find "$1" -type f -exec chmod 644 {} +
     for f in "${elves[@]}"; do
         rel=${f#"$stage"/}
-        [ -f "$1/$rel" ] && case $rel in lib/*) ;; *) chmod 755 "$1/$rel" ;; esac
+        case $rel in lib/*) ;; *) chmod 755 "$2/$rel" ;; esac
     done
     find "$1" -name '*.sh' -exec chmod 755 {} +
 }
@@ -95,7 +95,7 @@ Splice's own licence has not been chosen yet: see licenses/SPLICE-LICENSE.txt (a
 The third-party components' licences and notices (Rust crates, FFmpeg under LGPL 2.1 or later
 with its full source, fonts) are in /usr/lib/$name/licenses, linked here as licenses/.
 EOF
-normalise "$root"
+normalise "$root" "$root/usr/lib/$name"
 installed=$(du -sk --apparent-size "$root/usr" | cut -f1)
 cat > "$root/DEBIAN/control" <<EOF
 Package: $name
@@ -125,7 +125,7 @@ mkdir -p "$tree"
 cp -a "$stage/." "$tree/"
 cp -a "$share" "$tree/share"
 install -m755 "$here/desktop-integration.sh" "$tree/desktop-integration.sh"
-normalise "$tree"
-tarball="$out/$name-$version-linux-x64.tar.gz"
-tar --sort=name --owner=0 --group=0 --numeric-owner -C "$work/tar" -czf "$tarball" "$top"
+normalise "$tree" "$tree"
+tarball="$out/$name-$version-linux-x64.tar.xz"
+tar --sort=name --owner=0 --group=0 --numeric-owner -C "$work/tar" -cJf "$tarball" "$top"
 echo "build-packages: $tarball"
