@@ -38,9 +38,77 @@
 #define ProgId "Splice.Project"
 
 [Setup]
-; AppGuid in braces (the [Code]
+; AppGuid in braces (the Code section names the same uninstall key).
+AppId={{6C1E3F0A-5B2D-4C7E-9A41-2F8D3B6E7C15}
+AppName={#AppName}
+AppVersion={#AppVersion}
+AppVerName={#AppName} {#AppVersion}
+AppPublisher=Splice project
+AppPublisherURL=https://github.com/awtprod/splice-video-editor
+AppSupportURL=https://github.com/awtprod/splice-video-editor/issues
+VersionInfoVersion={#AppVersion}
+VersionInfoProductName={#AppName}
+DefaultDirName={autopf}\{#AppName}
+DefaultGroupName={#AppName}
+DisableProgramGroupPage=yes
+; Per-user unless the person (dialog) or the command line (/ALLUSERS) asks for all users.
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog commandline
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+MinVersion=10.0.17763
+OutputDir={#OutDir}
+OutputBaseFilename=Splice-{#AppVersion}-windows-x64-setup
+SetupIconFile={#Stage}\splice.ico
+UninstallDisplayIcon={app}\splice-app.exe
+UninstallDisplayName={#AppName}
+Compression=lzma2/max
+SolidCompression=yes
+WizardStyle=modern
+ChangesAssociations=yes
+; A running Splice holds its DLLs open: ask to close it (Restart Manager) before replacing them.
+CloseApplications=yes
+RestartApplications=no
+; No licence page: Splice's own licence is not chosen yet (licenses\SPLICE-LICENSE.txt is a
+; placeholder). Add LicenseFile= here when it is.
+#ifdef Sign
+SignTool=splicesign
+SignedUninstaller=yes
+#endif
+
+[Languages]
+Name: "english"; MessagesFile: "compiler:Default.isl"
+
+[Tasks]
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "associate"; Description: "Open .splice projects with Splice"; GroupDescription: "File types:"
+
+[Files]
+; Everything in the staged tree: programs, FFmpeg DLLs, icon, README, licences (with FFmpeg's
+; source). The uninstaller removes exactly these (and their folders only when left empty).
+Source: "{#Stage}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[Icons]
+Name: "{autoprograms}\{#AppName}"; Filename: "{app}\splice-app.exe"; IconFilename: "{app}\splice.ico"; Comment: "Splice video editor"
+Name: "{autodesktop}\{#AppName}"; Filename: "{app}\splice-app.exe"; IconFilename: "{app}\splice.ico"; Tasks: desktopicon
+
+[Registry]
+; .splice -> Splice.Project, in HKCU for a per-user install and HKLM for all users (HKA).
+Root: HKA; Subkey: "Software\Classes\.splice"; ValueType: string; ValueName: ""; ValueData: "{#ProgId}"; Flags: uninsdeletevalue; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\.splice"; ValueType: string; ValueName: "Content Type"; ValueData: "application/x-splice-project"; Flags: uninsdeletevalue; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\.splice\OpenWithProgids"; ValueType: string; ValueName: "{#ProgId}"; ValueData: ""; Flags: uninsdeletevalue; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\{#ProgId}"; ValueType: string; ValueName: ""; ValueData: "Splice project"; Flags: uninsdeletekey; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\{#ProgId}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\splice.ico,0"; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\{#ProgId}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\splice-app.exe"" ""%1"""; Tasks: associate
+Root: HKA; Subkey: "Software\Classes\Applications\splice-app.exe\SupportedTypes"; ValueType: string; ValueName: ".splice"; ValueData: ""; Flags: uninsdeletekey
+
+[Run]
+Filename: "{app}\splice-app.exe"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
+
+[Code]
 const
-  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{{#AppGuid}}_is1';
+  // ISPP writes the whole key name: the uninstall key of AppGuid, in braces, with _is1.
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#"{" + AppGuid + "}_is1"}';
 
 { The folder of the Splice already installed in this install mode, if any. }
 function InstalledDir(): String;
