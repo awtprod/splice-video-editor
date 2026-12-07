@@ -15,6 +15,7 @@ pub mod colour;
 pub mod commands;
 pub mod dialogs;
 pub mod document;
+pub mod easing_ui;
 pub mod effects;
 pub mod engine;
 pub mod export;

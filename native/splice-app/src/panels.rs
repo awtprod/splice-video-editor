@@ -330,7 +330,10 @@ impl SpliceApp {
                 // As the worker last found it (not known yet: neither offline nor a proxy).
                 let base = self.doc.base_dir().map(std::path::Path::to_path_buf);
                 let resolved = self.media_files.file(&m, base.as_deref());
-                let offline = matches!(resolved, Some(None)) && m.nested_project.is_none() && m.multicam.is_none();
+                // Generated items (an adjustment clip's) have no file to miss.
+                let generated = m.native_generator.is_some() || m.adjustment == Some(true);
+                let offline =
+                    matches!(resolved, Some(None)) && m.nested_project.is_none() && m.multicam.is_none() && !generated;
                 let proxy = resolved.flatten().is_some_and(|f| f.proxy);
                 let selected = self.bins.selected.contains(&m.id);
                 let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
@@ -435,7 +438,9 @@ impl SpliceApp {
                         let resolved = self.media_files.file(m, base.as_deref());
                         let offline = (matches!(resolved, Some(None)) || resolved.flatten().is_some_and(|f| f.proxy))
                             && m.nested_project.is_none()
-                            && m.multicam.is_none();
+                            && m.multicam.is_none()
+                            && m.native_generator.is_none()
+                            && m.adjustment != Some(true);
                         let name_rect = egui::Rect::from_min_size(
                             egui::pos2(rect.min.x + 5.0, pic.max.y + 3.0),
                             vec2(cell.x - 10.0, 20.0),

@@ -117,6 +117,8 @@ fn an_adjustment_clip_is_made_from_the_menu_the_shortcut_and_a_drag_each_one_edi
     assert_eq!(made[2].1, TrackRef::video(4).unwrap(), "on the track it was dropped on");
     assert!((made[2].2.as_secs_f64() - 1.0).abs() < 0.05, "at the drop time: {:?}", made[2].2);
     assert_eq!(h.state().doc.editor.undo_depth(), depth + 3, "one edit each");
+    // Its media item has no file, and is not offline for that.
+    assert!(h.query_by_label_contains("(offline)").is_none(), "an adjustment clip's media is not offline");
     shoot(&mut h, "adj-01-made");
     for _ in 0..3 {
         h.state_mut().run(Command::Action(splice_app::keymap::Action::Undo)).unwrap();

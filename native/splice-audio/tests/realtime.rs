@@ -1619,7 +1619,7 @@ fn manual() -> (Engine, Manually) {
 fn take(c: &Manually, n: usize) -> Vec<f32> {
     let mut data = vec![0.0; 2 * n];
     c.lock().unwrap().as_mut().unwrap().fill(&mut data, Duration::ZERO);
-    data.chunks_exact(2).map(|v| v[0]).collect()
+    data.as_chunks::<2>().0.iter().map(|v| v[0]).collect()
 }
 
 #[test]

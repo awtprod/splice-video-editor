@@ -200,6 +200,15 @@ pub struct EffectsPanel {
     panel_right: f32,
     /// The interface (to watch running analyses).
     repaint_ctx: Option<egui::Context>,
+    /// The keyframe easing group's property and segment (key i to key i + 1).
+    pub easing_key: Option<String>,
+    pub easing_index: usize,
+    /// Where the easing curve's square (its inner frame: 0–1 across and up) and its handles
+    /// (outgoing first) were last drawn.
+    pub easing_square: Option<egui::Rect>,
+    pub easing_handles: Vec<(bool, egui::Pos2)>,
+    /// A curve handle being dragged or typed.
+    pub handle_edit: Option<crate::easing_ui::HandleEdit>,
     /// A speed key's value being dragged or typed.
     pub knot_edit: Option<crate::ramp_ui::KnotEdit>,
     /// The Stabilization group was open last frame.
@@ -755,7 +764,7 @@ impl SpliceApp {
     }
 
     /// Shows `fx` on the monitor while a control is dragged, or makes it one edit when `done`.
-    fn fx_change(&mut self, id: &ClipId, fx: ClipFx, done: bool) {
+    pub(crate) fn fx_change(&mut self, id: &ClipId, fx: ClipFx, done: bool) {
         if done {
             self.effects.preview = None;
             self.pending.push(Command::SetFx(id.clone(), Box::new(fx)));
@@ -776,6 +785,8 @@ impl SpliceApp {
                 egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     self.effects.panel_right = ui.max_rect().right();
                     self.speed_ramp_ui(ui, &c);
+                    let shown = self.fx_clip(&c);
+                    self.easing_ui(ui, &shown);
                 });
                 return;
             }
@@ -813,6 +824,7 @@ impl SpliceApp {
             if !adjustment {
                 self.speed_ramp_ui(ui, &clip0);
             }
+            self.easing_ui(ui, &clip);
             self.crop_ui(ui, &clip, &fx);
             self.masks_ui(ui, &clip, &fx, adjustment);
             if !adjustment {
