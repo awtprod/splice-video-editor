@@ -106,15 +106,33 @@ Root: HKA; Subkey: "Software\Classes\Applications\splice-app.exe\SupportedTypes"
 Filename: "{app}\splice-app.exe"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
 
 [Code]
+#if AppGuid != "6C1E3F0A-5B2D-4C7E-9A41-2F8D3B6E7C15"
+  #error UninstallKey below must name AppId's uninstall key
+#endif
 const
-  // ISPP writes the whole key name: the uninstall key of AppGuid, in braces, with _is1.
-  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{#"{" + AppGuid + "}_is1"}';
+  // AppId's uninstall key, written out: Inno names it after AppId ({GUID}) plus _is1.
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{6C1E3F0A-5B2D-4C7E-9A41-2F8D3B6E7C15}_is1';
 
-{ The folder of the Splice already installed in this install mode, if any. }
-function InstalledDir(): String;
+function NormalDir(Dir: String): String;
 begin
-  if not RegQueryStringValue(HKA, UninstallKey, 'InstallLocation', Result) then
-    Result := '';
+  Result := Lowercase(RemoveBackslashUnlessRoot(Trim(RemoveQuotes(Dir))));
+end;
+
+{ The folder of the Splice already installed in this install mode (HKCU per user, HKLM for
+  all users), or '' when there is none: Inno's own "App Path", else InstallLocation, else the
+  uninstaller's folder. }
+function InstalledDir(): String;
+var
+  Value: String;
+begin
+  Result := '';
+  if RegQueryStringValue(HKA, UninstallKey, 'Inno Setup: App Path', Value) and (Trim(Value) <> '') then
+    Result := Value
+  else if RegQueryStringValue(HKA, UninstallKey, 'InstallLocation', Value) and (Trim(Value) <> '') then
+    Result := Value
+  else if RegQueryStringValue(HKA, UninstallKey, 'UninstallString', Value) and (Trim(Value) <> '') then
+    Result := ExtractFileDir(RemoveQuotes(Value));
+  Log('Installed Splice: key ' + UninstallKey + ' -> "' + Result + '"');
 end;
 
 function IsEmptyDir(Dir: String): Boolean;
@@ -140,12 +158,19 @@ end;
   installation folder is the installer's, and installing or uninstalling never overwrites or
   deletes anything the person put there. }
 function CheckDir(Dir: String): String;
+var
+  Installed: String;
 begin
   Result := '';
   if not DirExists(Dir) then
     exit;
-  if (InstalledDir() <> '') and (CompareText(AddBackslash(InstalledDir()), AddBackslash(Dir)) = 0) then
+  Installed := InstalledDir();
+  if (Installed <> '') and (NormalDir(Installed) = NormalDir(Dir)) then
+  begin
+    Log('Folder check: ' + Dir + ' is the installed Splice (an upgrade)');
     exit;
+  end;
+  Log('Folder check: ' + Dir + ' is not the installed Splice ("' + Installed + '")');
   if not IsEmptyDir(Dir) then
     Result := 'The folder ' + Dir + ' already has files in it. Choose a new or empty folder for Splice, ' +
       'so that installing and uninstalling never touch them.';

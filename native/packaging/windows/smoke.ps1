@@ -92,6 +92,12 @@ if ($target -ne (Join-Path $app 'splice-app.exe')) { Fail "the shortcut points a
 $entry = Get-ItemProperty (Uninstall-Key 'HKCU')
 if ($entry.DisplayVersion -ne $Version) { Fail "Add/Remove Programs says $($entry.DisplayVersion)" }
 Write-Host "installed $($entry.DisplayName) $($entry.DisplayVersion) in $app (per user)"
+# What the next installer's folder check reads to recognise this installation.
+Write-Host "uninstall key: $(Uninstall-Key 'HKCU')"
+Write-Host "  Inno Setup: App Path = $($entry.'Inno Setup: App Path')"
+Write-Host "  InstallLocation      = $($entry.InstallLocation)"
+Write-Host "  UninstallString      = $($entry.UninstallString)"
+if ($entry.'Inno Setup: App Path'.TrimEnd('\') -ne $app) { Fail "the uninstall key records $($entry.'Inno Setup: App Path'), not $app" }
 & (Join-Path $app 'splice.exe') --version
 if ($LASTEXITCODE) { Fail 'splice --version' }
 Run-App (Join-Path $app 'splice-app.exe') @('--version') 'version'
@@ -174,7 +180,16 @@ New-Item -ItemType Directory -Force (Split-Path $recovery) | Out-Null
 Copy-Item $project $recovery
 
 Step "upgrade to $NextVersion in place"
-Run-Setup $NextSetup @('/CURRENTUSER', '/TASKS=associate') (Join-Path $Out 'upgrade.log')
+$upgradeLog = Join-Path $Out 'upgrade.log'
+try {
+    Run-Setup $NextSetup @('/CURRENTUSER', '/TASKS=associate') $upgradeLog
+} finally {
+    # The installer's own account of the folder check (key, location found, verdict).
+    Select-String -Path $upgradeLog -Pattern 'Installed Splice:|Folder check:|Removing the installed version' | ForEach-Object { Write-Host $_.Line }
+}
+if (!(Select-String -Path $upgradeLog -Pattern 'is the installed Splice \(an upgrade\)' -Quiet)) {
+    Fail 'the upgrade did not recognise the installed Splice'
+}
 $entry = Get-ItemProperty (Uninstall-Key 'HKCU')
 if ($entry.DisplayVersion -ne $NextVersion) { Fail "after the upgrade Add/Remove Programs says $($entry.DisplayVersion)" }
 $splices = @(Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' |
@@ -212,6 +227,8 @@ if ($p.ExitCode -eq 0) { Fail "the installer installed into $busy, which already
 if (Test-Path (Join-Path $busy 'splice-app.exe')) { Fail "files were installed into $busy" }
 if (Compare-Object $before (Hashes $busy)) { Fail "the refused install changed $busy" }
 if (Test-Path (Uninstall-Key 'HKCU')) { Fail 'a refused install registered an uninstaller' }
+Select-String -Path $log -Pattern 'Installed Splice:|Folder check:' | ForEach-Object { Write-Host $_.Line }
+if (!(Select-String -Path $log -Pattern 'is not the installed Splice' -Quiet)) { Fail 'the refusal did not come from the folder check' }
 Write-Host "refused (exit $($p.ExitCode)); $busy unchanged"
 
 Step 'a new folder of the person''s choosing'
