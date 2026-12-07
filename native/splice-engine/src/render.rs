@@ -66,6 +66,13 @@ pub const MAX_TARGET_SIZES: usize = 2;
 /// nest of another size does not push the monitor's or the export's out).
 pub const MAX_NEST_SIZES: usize = 4;
 
+/// A stabilisation ready to draw: the first analysed frame, one transform per analysed frame, and
+/// the source range analysed.
+type StabEntry = (u64, Vec<splice_render::Affine>, [f64; 2]);
+/// What a stabilisation is drawn from: the analysis, the settings, the picture size and the file
+/// the clip resolves to (a relinked or replaced file never reuses another file's transforms).
+type StabKey = (String, String, u32, u32, crate::stabilize::FileIdentity);
+
 /// Source frames a frame showed: (clip id, file, frame number).
 type Sources = Vec<(String, String, u64)>;
 
@@ -185,11 +192,25 @@ fn nest_key(
 struct Picture {
     frame: Arc<GpuFrame>,
     origin: (f64, f64),
+    /// The file and source frame number it shows (files only; stabilisation looks its
+    /// transform up, for that file).
+    number: Option<u64>,
+    path: Option<PathBuf>,
+    /// A camera RAW frame (developed): stabilisation is refused for it, as in the reference.
+    raw: bool,
 }
 
 impl Picture {
     fn at(frame: Arc<GpuFrame>) -> Picture {
-        Picture { frame, origin: (0.0, 0.0) }
+        Picture { frame, origin: (0.0, 0.0), number: None, path: None, raw: false }
+    }
+
+    fn source(frame: Arc<GpuFrame>, number: u64, path: &Path) -> Picture {
+        Picture { frame, origin: (0.0, 0.0), number: Some(number), path: Some(path.to_path_buf()), raw: false }
+    }
+
+    fn developed(frame: Arc<GpuFrame>) -> Picture {
+        Picture { raw: true, ..Picture::at(frame) }
     }
 }
 
@@ -250,6 +271,18 @@ pub struct Engine {
     scopes: Option<splice_render::Scopes>,
     /// An HDR program being exported (`None`: SDR BT.709, HDR sources tone mapped).
     program: Option<crate::colour::Program>,
+    /// Stabilisation analyses (`None` without a store or media root).
+    stabilizer: Option<Arc<crate::stabilize::Stabilizer>>,
+    /// Per-frame stabilising transforms by (analysis, settings, picture size): the first analysed
+    /// frame, one transform per analysed frame, and the source range analysed.
+    stab: HashMap<StabKey, Arc<StabEntry>>,
+    /// Analyses loaded (for the nest cache key: a nest drawn before its analysis was ready is
+    /// drawn again once it is).
+    stab_ready: HashSet<String>,
+    /// The clip whose alpha matte the monitor shows (`effects-ui.js`'s "View alpha matte").
+    matte_view: Option<splice_model::ClipId>,
+    /// How strictly the frame being drawn is planned (the export waits for analyses).
+    drawing: Strictness,
 }
 
 /// What a RAW source gives a layer.
@@ -296,7 +329,34 @@ impl Engine {
             chains: Default::default(),
             scopes: None,
             program: None,
+            stabilizer: None,
+            stab: HashMap::new(),
+            stab_ready: HashSet::new(),
+            matte_view: None,
+            drawing: Strictness::Monitor,
         }
+        .with_stabilizer()
+    }
+
+    fn with_stabilizer(mut self) -> Engine {
+        let store = match (&self.options.stabilize_store, &self.options.media_root) {
+            (Some(dir), _) => Some(crate::stabilize::Store::new(dir.clone())),
+            (None, Some(root)) => Some(crate::stabilize::Store::under_media_root(root)),
+            _ => None,
+        };
+        self.stabilizer = store.map(crate::stabilize::Stabilizer::new);
+        self
+    }
+
+    /// Background stabilisation analyses (start, progress, cancel) on the engine's store.
+    pub fn stabilizer(&self) -> Option<Arc<crate::stabilize::Stabilizer>> {
+        self.stabilizer.clone()
+    }
+
+    /// Shows one clip's alpha matte (opaque grey: its crop, masks, key and opacity) instead of
+    /// its picture, on the monitor (`None`: off). Exports never draw it.
+    pub fn set_matte_view(&mut self, clip: Option<splice_model::ClipId>) {
+        self.matte_view = clip;
     }
 
     pub fn options(&self) -> &EngineOptions {
@@ -370,6 +430,8 @@ impl Engine {
         self.prefetched.clear();
         self.chains.clear();
         self.compositor.release_colour();
+        self.stab.clear();
+        self.stab_ready.clear();
         self.cache.clear();
         self.pool.clear_idle();
         self.raw.release();
@@ -543,6 +605,7 @@ impl Engine {
         target: &wgpu::Texture,
     ) -> Result<(FrameReport, wgpu::Texture)> {
         let t0 = Instant::now();
+        self.drawing = strict;
         let plan = plan::plan_frame(seq, frame, strict)?;
         let mut report = FrameReport { frame, ..Default::default() };
         report.timings.plan_ms = t0.elapsed().as_secs_f64() * 1e3;
@@ -593,9 +656,32 @@ impl Engine {
         };
         let mut raw = Vec::new();
         self.raw_identities(child, plan, strict, &mut raw)?;
-        let key =
+        let stabilizer = self.stabilizer.clone();
+        let loaded = &self.stab_ready;
+        let ready = |id: &str| loaded.contains(id) || stabilizer.as_ref().is_some_and(|s| s.finished(id));
+        let mut key =
             nest_key(child, plan, self.options.blend, self.transparent_background(), self.program, &resolve, &raw);
-        if let Some(hit) = self.nests.get(key) {
+        {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            key.hash(&mut h);
+            stabilised_layers(plan, &mut |id| ready(id).hash(&mut h));
+            // What the monitor draws and the export does not: the matte view, and a
+            // stabilised clip drawn as shot (with a notice) where the export refuses.
+            format!(
+                "{:?}|{:?}",
+                self.drawing,
+                self.matte_view.as_ref().filter(|_| self.drawing == Strictness::Monitor)
+            )
+            .hash(&mut h);
+            key = h.finish();
+        }
+        // The export checks every stabilisation it draws (the analysis may have gone or its file
+        // changed since the nest frame was drawn): a stabilised nest is drawn again, not reused.
+        let mut stabilised = false;
+        stabilised_layers(plan, &mut |_| stabilised = true);
+        let cacheable = !(stabilised && self.drawing == Strictness::Export);
+        if let Some(hit) = if cacheable { self.nests.get(key) } else { None } {
             report.sources.extend(prefix(&hit.sources));
             // The draw's notices again, on the clip showing it now.
             for n in &hit.notices {
@@ -642,7 +728,9 @@ impl Engine {
         report.timings.composite_ms += sub.timings.composite_ms;
         report.dissolves += sub.dissolves;
         report.sources.extend(prefix(&sub.sources));
-        self.nests.put(key, NestEntry { frame: frame.clone(), sources: sub.sources, notices: sub.notices });
+        if cacheable {
+            self.nests.put(key, NestEntry { frame: frame.clone(), sources: sub.sources, notices: sub.notices });
+        }
         Ok(Some(Picture::at(frame)))
     }
 
@@ -683,13 +771,13 @@ impl Engine {
                     // nothing below, both start from the background and nothing is copied.
                     let below = cleared || !pending.is_empty();
                     if below {
-                        self.flush(gpu, seq, plan, &cur, &mut pending, &mut cleared, ow, oh)?;
+                        self.flush(gpu, seq, plan, &cur, &mut pending, &mut cleared, ow, oh, report)?;
                         self.canvas.copy(gpu, &other, &cur)?;
                     }
                     let (mut a, mut b): (Vec<_>, Vec<_>) = (o.into_iter().collect(), i.into_iter().collect());
                     let (mut ca, mut cb) = (below, below);
-                    self.flush(gpu, seq, plan, &cur, &mut a, &mut ca, ow, oh)?;
-                    self.flush(gpu, seq, plan, &other, &mut b, &mut cb, ow, oh)?;
+                    self.flush(gpu, seq, plan, &cur, &mut a, &mut ca, ow, oh, report)?;
+                    self.flush(gpu, seq, plan, &other, &mut b, &mut cb, ow, oh, report)?;
                     self.canvas.mix(gpu, &other, &cur, 1.0 - progress)?;
                     std::mem::swap(&mut cur, &mut other);
                     cleared = true;
@@ -697,7 +785,7 @@ impl Engine {
                 }
             }
         }
-        self.flush(gpu, seq, plan, &cur, &mut pending, &mut cleared, ow, oh)?;
+        self.flush(gpu, seq, plan, &cur, &mut pending, &mut cleared, ow, oh, report)?;
         if !cleared {
             self.compositor.compose(gpu, &cur, &[])?;
         }
@@ -715,6 +803,7 @@ impl Engine {
         cleared: &mut bool,
         ow: u32,
         oh: u32,
+        report: &mut FrameReport,
     ) -> Result<()> {
         if pending.is_empty() && *cleared {
             return Ok(());
@@ -724,7 +813,7 @@ impl Engine {
         if let Some(i) = pending.iter().position(|(l, _)| l.content == Content::Adjustment) {
             let mut rest = pending.split_off(i + 1);
             let (adj, frame) = pending.pop().expect("found");
-            self.flush(gpu, seq, plan, target, pending, cleared, ow, oh)?;
+            self.flush(gpu, seq, plan, target, pending, cleared, ow, oh, report)?;
             if !*cleared {
                 self.compositor.compose(gpu, target, &[])?;
                 *cleared = true;
@@ -732,20 +821,37 @@ impl Engine {
             if let Some(colour) = self.colour(seq, &adj, &frame.frame)?
                 && adj.opacity > 0.0
             {
-                self.compositor.adjust(gpu, target, &colour, adj.opacity as f32)?;
+                // Its crop and masks are a window in frame coordinates (a power window).
+                let masks: Vec<_> = adj
+                    .fx
+                    .as_ref()
+                    .map(|f| f.masks.iter().map(crate::effects::render_mask).collect())
+                    .unwrap_or_default();
+                let window = (adj.crop.is_some() || !masks.is_empty()).then(|| splice_render::AdjustWindow {
+                    crop: adj.crop.map(|c| [c.left, c.right, c.top, c.bottom, c.feather]),
+                    masks,
+                    to_frame: output_map(plan.width, plan.height, ow, oh)
+                        .inverse()
+                        .unwrap_or(splice_render::Affine::IDENTITY),
+                    frame: (plan.width, plan.height),
+                });
+                self.compositor.adjust_in(gpu, target, &colour, adj.opacity as f32, window.as_ref())?;
             }
-            self.flush(gpu, seq, plan, target, &mut rest, cleared, ow, oh)?;
+            self.flush(gpu, seq, plan, target, &mut rest, cleared, ow, oh, report)?;
             pending.clear();
             return Ok(());
         }
         let mut colours = Vec::with_capacity(pending.len());
+        let mut fxs = Vec::with_capacity(pending.len());
         for (l, p) in pending.iter() {
             colours.push(self.colour(seq, l, &p.frame)?);
+            fxs.push(self.layer_fx(seq, l, p, report)?);
         }
         let layers: Vec<Layer<'_>> = pending
             .iter()
             .zip(colours)
-            .map(|((l, p), colour)| Layer { colour, ..self.layer(plan, l, &p.frame, p.origin, ow, oh) })
+            .zip(fxs)
+            .map(|(((l, p), colour), fx)| Layer { colour, fx, ..self.layer(plan, l, &p.frame, p.origin, ow, oh) })
             .collect();
         if *cleared {
             self.compositor.compose_over(gpu, target, &layers)?;
@@ -805,6 +911,176 @@ impl Engine {
             });
         }
         layer
+    }
+
+    /// A layer's masks, key and stabilisation at this frame, in `splice-render`'s terms.
+    fn layer_fx(
+        &mut self,
+        seq: &Project,
+        l: &LayerPlan,
+        p: &Picture,
+        report: &mut FrameReport,
+    ) -> Result<Option<splice_render::LayerFx>> {
+        let matte = self.drawing == Strictness::Monitor && self.matte_view.as_ref() == Some(&l.clip);
+        let Some(plan) = l.fx.as_deref() else {
+            return Ok(matte.then(|| splice_render::LayerFx { matte_view: true, ..Default::default() }));
+        };
+        let mut fx = splice_render::LayerFx {
+            masks: plan.masks.iter().map(crate::effects::render_mask).collect(),
+            matte_view: matte,
+            ..Default::default()
+        };
+        if let Some(k) = &plan.key {
+            let media = match &l.content {
+                Content::Video { media, .. } | Content::Still { media, .. } => seq.media_by_id(media),
+                _ => None,
+            };
+            // A nest is keyed as the reference keys its intermediate (BT.709 Y'CbCr).
+            let matrix = match &l.content {
+                Content::Nested { .. } => "bt709",
+                _ => crate::effects::key_matrix(p.frame.color.matrix, media.and_then(|m| m.color_matrix.as_deref())),
+            };
+            fx.key = Some(crate::effects::render_key(k, matrix));
+        }
+        if plan.stabilize.is_some() && p.raw {
+            // The model refuses this when a project opens; a project made in code is refused
+            // here, never drawn unstabilised without a word.
+            if self.drawing == Strictness::Export {
+                return Err(EngineError::Plan(splice_model::validate::features::STABILIZE_RAW.into()));
+            }
+            let notice = Notice {
+                clip: Some(l.clip.clone()),
+                kind: NoticeKind::Warning(splice_model::validate::features::STABILIZE_RAW.into()),
+            };
+            self.note(std::slice::from_ref(&notice));
+            report.notices.push(notice);
+        }
+        if let Some(s) = &plan.stabilize
+            && let (Some(n), Some(path)) = (p.number, p.path.as_deref())
+        {
+            fx.stabilised = self
+                .stabilised(seq, l, s, (path, n), p.frame.width, p.frame.height, report)?
+                .map(|inner| splice_render::Stabilised { inner });
+        }
+        Ok((!fx.is_empty()).then_some(fx))
+    }
+
+    /// The stabilising transform of frame `n` of `path` (`None`: drawn as it is, with a notice on
+    /// the monitor when the analysis is missing, still running or made from another file; the
+    /// export refuses those).
+    #[allow(clippy::too_many_arguments)]
+    fn stabilised(
+        &mut self,
+        seq: &Project,
+        l: &LayerPlan,
+        s: &crate::effects::StabilizePlan,
+        (path, n): (&Path, u64),
+        w: u32,
+        h: u32,
+        report: &mut FrameReport,
+    ) -> Result<Option<splice_render::Affine>> {
+        use crate::stabilize as st;
+        let export = self.drawing == Strictness::Export;
+        let warn = |engine: &mut Engine, report: &mut FrameReport, what: &str| {
+            let notice = Notice { clip: Some(l.clip.clone()), kind: NoticeKind::Warning(what.to_owned()) };
+            engine.note(std::slice::from_ref(&notice));
+            report.notices.push(notice);
+        };
+        // Refused on export; on the monitor, drawn as shot with the reason.
+        let refuse = |engine: &mut Engine, report: &mut FrameReport, what: &str| {
+            if export {
+                return Err(EngineError::Plan(what.to_owned()));
+            }
+            warn(engine, report, what);
+            Ok(None)
+        };
+        let Some(stabilizer) = self.stabilizer.clone() else {
+            return refuse(
+                self,
+                report,
+                if export { st::MISSING } else { "stabilization needs the project's media folder" },
+            );
+        };
+        let identity = st::FileIdentity::of(path).map_err(EngineError::Io)?;
+        let key = (s.analysis.clone(), s.settings.key(), w, h, identity.clone());
+        let entry = match self.stab.get(&key) {
+            Some(e) => e.clone(),
+            None => {
+                let store = stabilizer.store();
+                // The reference's record of the analysis applies only to the file it names.
+                let reference = store.reference(&s.analysis).map_err(EngineError::Plan)?;
+                let reference_state = reference.as_ref().map(|r| {
+                    if r.version.as_deref() != Some(st::REFERENCE_VERSION) {
+                        Err(st::OUTDATED)
+                    } else if st::FileIdentity::of(Path::new(&r.path)).ok().as_ref() != Some(&identity) {
+                        Err(st::OTHER_FILE)
+                    } else {
+                        Ok(())
+                    }
+                });
+                let mut motion = store.load(&s.analysis).map_err(EngineError::Plan)?;
+                if motion.as_ref().is_some_and(|m| m.file != identity) {
+                    // An analysis of another file (a relink): analysed again only when the
+                    // reference's record names this clip's file.
+                    if reference_state != Some(Ok(())) {
+                        return refuse(self, report, st::OTHER_FILE);
+                    }
+                    store.forget(&s.analysis).map_err(EngineError::Plan)?;
+                    motion = None;
+                }
+                if motion.is_none() {
+                    match reference_state {
+                        Some(Err(why)) => return refuse(self, report, why),
+                        Some(Ok(())) => stabilizer.start_reference(&s.analysis).map_err(EngineError::Plan)?,
+                        None if matches!(stabilizer.status(&s.analysis), st::Status::Running { .. }) => {}
+                        None => return refuse(self, report, st::MISSING),
+                    }
+                    if !export {
+                        warn(
+                            self,
+                            report,
+                            "stabilization is being analyzed; the clip is shown as shot until it is ready",
+                        );
+                        return Ok(None);
+                    }
+                    log::info!("analysing stabilization {} for the export", s.analysis);
+                    match stabilizer.wait(&s.analysis) {
+                        st::Status::Done { .. } => {}
+                        st::Status::Failed(e) => return Err(EngineError::Plan(e)),
+                        _ => return Err(EngineError::Plan(st::MISSING.into())),
+                    }
+                    motion = store.load(&s.analysis).map_err(EngineError::Plan)?;
+                }
+                let Some(m) = motion else { return refuse(self, report, st::MISSING) };
+                if m.file != identity {
+                    return refuse(self, report, st::OTHER_FILE);
+                }
+                log::info!(
+                    "stabilization {}: {} frames from frame {} ({})",
+                    s.analysis,
+                    m.frames(),
+                    m.first,
+                    s.settings.key()
+                );
+                let e = Arc::new((m.first, st::transforms(&m, &s.settings, w, h), m.source));
+                self.stab_ready.insert(s.analysis.clone());
+                self.stab.insert(key, e.clone());
+                e
+            }
+        };
+        let (first, transforms, range) = (&entry.0, &entry.1, entry.2);
+        if export && let Some(clip) = seq.clip(&l.clip) {
+            // The reference's check: the clip reads only what was analysed.
+            let span = match splice_model::edit::curves::ramp_points(clip) {
+                Some(p) => splice_model::edit::curves::ramp_source(&p, clip.duration.as_secs_f64()),
+                None => clip.duration.as_secs_f64() * clip.speed(),
+            };
+            let source_in = clip.source_in.as_secs_f64();
+            if source_in < range[0] - 0.02 || source_in + span > range[1] + 0.05 {
+                return Err(EngineError::Plan(st::TRIMMED.into()));
+            }
+        }
+        Ok(n.checked_sub(*first).and_then(|i| transforms.get(i as usize)).copied())
     }
 
     /// A layer's colour chain at this frame (built on first use).
@@ -871,6 +1147,9 @@ impl Engine {
                         Some(Picture {
                             frame: Arc::new(self.uploader.upload(gpu, &f)?),
                             origin: (img.x as f64, img.y as f64),
+                            number: None,
+                            path: None,
+                            raw: false,
                         })
                     }
                     None => None,
@@ -924,7 +1203,7 @@ impl Engine {
             let forced = forced_interpretation(m);
             let id = SourceId::with_color(SourceId::with_color(id, &interpretation), &forced);
             if let Some(g) = self.gpu_frames.get((id, n)) {
-                return Ok(Some(Picture::at(g)));
+                return Ok(Some(Picture::source(g, n, &path)));
             }
             let mut frame = frame;
             if !forced.is_empty() {
@@ -935,7 +1214,7 @@ impl Engine {
             let g = Arc::new(self.uploader.upload(gpu, &frame)?);
             report.timings.upload_ms += t2.elapsed().as_secs_f64() * 1e3;
             self.gpu_frames.put((id, n), g.clone());
-            Ok(Some(Picture::at(g)))
+            Ok(Some(Picture::source(g, n, &path)))
         }
     }
 
@@ -1000,11 +1279,11 @@ impl Engine {
             report.notices.push(n);
             let key = (SourceId(identity ^ 0x51a7e), 0);
             if let Some(g) = self.gpu_frames.get(key) {
-                return Ok(RawPicture::Drawn(Some(Picture::at(g))));
+                return Ok(RawPicture::Drawn(Some(Picture::developed(g))));
             }
             let g = Arc::new(self.uploader.upload(gpu, &raw::slate(m))?);
             self.gpu_frames.put(key, g.clone());
-            return Ok(RawPicture::Drawn(Some(Picture::at(g))));
+            return Ok(RawPicture::Drawn(Some(Picture::developed(g))));
         }
         let settings = match raw::settings_for(clip, m, format) {
             Ok(s) => s,
@@ -1063,7 +1342,7 @@ impl Engine {
             }
             report.sources.push((layer.clip.to_string(), path.display().to_string(), n));
             if let Some(g) = self.gpu_frames.get((id, n)) {
-                return Ok(RawPicture::Drawn(Some(Picture::at(g))));
+                return Ok(RawPicture::Drawn(Some(Picture::developed(g))));
             }
             let frame = self.raw.vendor_frame(path, &settings, quality, n, if export { 24 } else { 12 })?;
             report.timings.decode_ms += t0.elapsed().as_secs_f64() * 1e3;
@@ -1071,14 +1350,14 @@ impl Engine {
             let g = Arc::new(self.uploader.upload(gpu, &frame)?);
             report.timings.upload_ms += t2.elapsed().as_secs_f64() * 1e3;
             self.gpu_frames.put((id, n), g.clone());
-            return Ok(RawPicture::Drawn(Some(Picture::at(g))));
+            return Ok(RawPicture::Drawn(Some(Picture::developed(g))));
         }
         let step = if export { 1 } else { settings.debayer.scale() };
         if format == splice_raw::RawFormat::ProresRaw {
             let id = raw::source_id(identity ^ 0x9e0, &settings, step);
             report.sources.push((layer.clip.to_string(), path.display().to_string(), n));
             if let Some(g) = self.gpu_frames.get((id, n)) {
-                return Ok(RawPicture::Drawn(Some(Picture::at(g))));
+                return Ok(RawPicture::Drawn(Some(Picture::developed(g))));
             }
             let f = self.raw.bayer_frame(path, n, if export { 24 } else { 12 })?;
             report.timings.decode_ms += t0.elapsed().as_secs_f64() * 1e3;
@@ -1093,7 +1372,7 @@ impl Engine {
             let g = Arc::new(debayer.develop(gpu, &plane, &develop, n)?);
             report.timings.upload_ms += t2.elapsed().as_secs_f64() * 1e3;
             self.gpu_frames.put((id, n), g.clone());
-            return Ok(RawPicture::Drawn(Some(Picture::at(g))));
+            return Ok(RawPicture::Drawn(Some(Picture::developed(g))));
         }
         // CinemaDNG, decoded and developed here.
         if self.raw.refresh_if_changed(m, path, n)? {
@@ -1110,7 +1389,7 @@ impl Engine {
             .collect();
         if let Some(g) = self.gpu_frames.get((id, n)) {
             self.raw.prefetch(path, &ahead);
-            return Ok(RawPicture::Drawn(Some(Picture::at(g))));
+            return Ok(RawPicture::Drawn(Some(Picture::developed(g))));
         }
         let decoded = self.raw.plane(path, n, &ahead)?;
         let d = decoded.as_ref().as_ref().map_err(|e| EngineError::Plan(e.clone()))?;
@@ -1132,7 +1411,7 @@ impl Engine {
         let g = Arc::new(debayer.develop(gpu, &d.plane, &develop, n)?);
         report.timings.upload_ms += t2.elapsed().as_secs_f64() * 1e3;
         self.gpu_frames.put((id, n), g.clone());
-        Ok(RawPicture::Drawn(Some(Picture::at(g))))
+        Ok(RawPicture::Drawn(Some(Picture::developed(g))))
     }
 
     /// What every camera RAW layer of `plan` (nests inside included) develops from: its
@@ -1333,6 +1612,18 @@ impl Engine {
         let rate = src.decoder.info().model_frame_rate();
         let one = rate.map(|r| r.frame()).unwrap_or(Time::ZERO);
         Ok((src.frames, src.start_offset + end + one))
+    }
+}
+
+/// Every stabilised layer's analysis in a plan, nests inside included.
+fn stabilised_layers(plan: &FramePlan, f: &mut dyn FnMut(&str)) {
+    for l in plan.layers() {
+        if let Some(s) = l.fx.as_ref().and_then(|x| x.stabilize.as_ref()) {
+            f(&s.analysis);
+        }
+        if let Content::Nested { plan, .. } = &l.content {
+            stabilised_layers(plan, f);
+        }
     }
 }
 

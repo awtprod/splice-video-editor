@@ -133,6 +133,59 @@ fn segment_fraction(kind: Kind, u: f64) -> f64 {
     }
 }
 
+/// A curve as the reference export draws it (`effects_engine.linear_knots`): straight lines
+/// through knots, eased segments sampled every `step` seconds from each segment's start (so
+/// off-grid keys keep their own grid), held segments jumping just before their end, every knot
+/// clamped to `[low, high]`. An eased segment whose handles overshoot the bounds stays inside
+/// them, as in the export.
+pub fn export_knots(points: &[Point], step: f64, low: f64, high: f64) -> Vec<(f64, f64)> {
+    let o = ordered(points);
+    let clamp = |v: f64| v.max(low).min(high);
+    let mut knots = Vec::new();
+    for w in o.windows(2) {
+        let (a, b) = (&w[0], &w[1]);
+        let kind = segment_kind(a, b);
+        let span = b.time - a.time;
+        match kind.0 {
+            "linear" => knots.push((a.time, clamp(a.value))),
+            "hold" => {
+                knots.push((a.time, clamp(a.value)));
+                knots.push((b.time - (span / 4.0).min(1e-6), clamp(a.value)));
+            }
+            _ => {
+                let count = ((span / step).ceil() as i64).clamp(2, 4000);
+                for index in 0..count {
+                    let u = index as f64 / count as f64;
+                    knots.push((a.time + span * u, clamp(a.value + (b.value - a.value) * segment_fraction(kind, u))));
+                }
+            }
+        }
+    }
+    if let Some(last) = o.last() {
+        knots.push((last.time, clamp(last.value)));
+    }
+    knots
+}
+
+/// The value of [`export_knots`] at `t`: held before the first and after the last knot,
+/// straight between them (`effects_engine._tree`).
+pub fn knots_value(knots: &[(f64, f64)], t: f64) -> Option<f64> {
+    let (first, last) = (knots.first()?, knots.last()?);
+    if t <= first.0 {
+        return Some(first.1);
+    }
+    if t >= last.0 {
+        return Some(last.1);
+    }
+    // The segment [k, k + 1] with knots[k].0 <= t < knots[k + 1].0.
+    let k = knots.partition_point(|p| p.0 <= t).saturating_sub(1);
+    let ((x0, y0), (x1, y1)) = (knots[k], knots[(k + 1).min(knots.len() - 1)]);
+    if (y1 - y0).abs() < 1e-12 || x1 <= x0 {
+        return Some(y0);
+    }
+    Some(y0 + (y1 - y0) * (t - x0) / (x1 - x0))
+}
+
 /// Points with finite times and values, in time order (a stable sort, as `Array.sort`).
 pub fn ordered(points: &[Point]) -> Vec<Point> {
     let mut out: Vec<Point> = points.iter().filter(|p| p.time.is_finite() && p.value.is_finite()).cloned().collect();
@@ -510,6 +563,46 @@ mod ordered_tests {
 
 #[cfg(test)]
 mod tests {
+
+    /// `export_knots` against the reference's `effects_engine.linear_knots` (values printed by the
+    /// reference for this curve: off-grid keys, ease, hold, overshooting bezier handles, clamp to
+    /// ±60, a 25 fps grid).
+    #[test]
+    fn export_knots_follow_the_reference() {
+        let key = |time: f64, value: f64, interp: Option<&str>, i: Option<[f64; 2]>, o: Option<[f64; 2]>| Point {
+            interp: interp.map(str::to_owned),
+            in_handle: i,
+            out_handle: o,
+            ..Point::bare(time, value)
+        };
+        let p = [
+            key(0.013, 10.0, Some("easeInOut"), None, None),
+            key(0.41, -80.0, Some("hold"), None, None),
+            key(0.7, 50.0, Some("bezier"), None, Some([0.2, 2.5])),
+            key(1.05, 90.0, None, Some([0.7, -1.5]), None),
+            key(1.3, 20.0, None, None, None),
+        ];
+        let k = export_knots(&p, 1.0 / 25.0, -60.0, 60.0);
+        assert_eq!(k.len(), 23);
+        let want = [
+            (0.0, 10.0),
+            (0.2, -30.617123565),
+            (0.4099, -60.0),
+            (0.41, -60.0),
+            (0.55, -60.0),
+            (0.69, -60.0),
+            (0.8, 60.0),
+            (0.93, 57.112993656),
+            (1.1, 52.0),
+            (1.2, 36.0),
+            (2.0, 20.0),
+        ];
+        for (t, v) in want {
+            let got = knots_value(&k, t).unwrap();
+            assert!((got - v).abs() < 1e-6, "t {t}: {got} vs {v}");
+        }
+    }
+
     use super::*;
 
     fn linear(points: &[(f64, f64)]) -> Vec<Point> {

@@ -227,6 +227,8 @@ pub struct Layer<'a> {
     /// working signal; in an HDR program it is sRGB light with 203 cd/m² as white
     /// (`render_movie._hdr_still_filter`). A tagged transfer is read as tagged.
     pub graphic: bool,
+    /// Masks, the chroma key, the stabilised picture, the matte view ([`crate::fx`]).
+    pub fx: Option<crate::fx::LayerFx>,
 }
 
 impl<'a> Layer<'a> {
@@ -243,6 +245,7 @@ impl<'a> Layer<'a> {
             colour: None,
             mode: BlendMode::Normal,
             graphic: false,
+            fx: None,
         }
     }
 }
@@ -362,6 +365,13 @@ pub(crate) struct ShaderKey {
     /// through two `pow`s, so a picture drawn twice, as a nested sequence is, lands on the same
     /// 16-bit float values as drawn once).
     passthrough: bool,
+    /// The chroma key: 0 none, 1 on the Y'CbCr samples, 2 on R'G'B' (converted to Cb/Cr).
+    fx_key: u8,
+    fx_masks: bool,
+    /// Reads through a stabilised picture's per-frame transform.
+    fx_stab: bool,
+    /// Draws the alpha as opaque grey.
+    fx_matte: bool,
 }
 
 impl ShaderKey {
@@ -429,6 +439,10 @@ impl ShaderKey {
         if family == 0 && color.matrix.coefficients().is_none() {
             return Err(Error::Unsupported(format!("{:?} matrix", color.matrix)));
         }
+        let fx = layer.fx.as_ref();
+        let fx_matte = fx.is_some_and(|f| f.matte_view) && settings.output == OutputMode::Linear;
+        let fx_stab = fx.is_some_and(|f| f.stabilised.is_some());
+        let stab_exact = fx.and_then(|f| f.stabilised).is_none_or(|s| s.inner.is_pixel_exact());
         Ok(ShaderKey {
             family,
             slots,
@@ -438,26 +452,35 @@ impl ShaderKey {
                 .zip(&frame.pack)
                 .map(|(p, &pack)| PlaneKey { lw: p.log2_w, lh: p.log2_h, pack, channels: p.channels })
                 .collect(),
-            pixel_exact: transform.is_pixel_exact(),
+            pixel_exact: transform.is_pixel_exact() && stab_exact,
             premultiplied: frame.alpha == AlphaMode::Premultiplied,
             transfer: color.transfer,
             display: settings.linearize == Linearize::Display,
             output: settings.output,
             blend,
             blend_space: settings.blend_space,
-            colour: layer.colour.as_ref().is_some_and(|c| !c.chain.is_identity()),
-            tone_map: settings.signal == SignalCurve::Sdr
+            colour: !fx_matte && layer.colour.as_ref().is_some_and(|c| !c.chain.is_identity()),
+            tone_map: !fx_matte
+                && settings.signal == SignalCurve::Sdr
                 && settings.tone_map.is_some()
                 && matches!(color.transfer, Transfer::Pq | Transfer::Hlg),
-            mode: layer.mode,
+            mode: if fx_matte { BlendMode::Normal } else { layer.mode },
             signal: settings.signal,
-            graphic: layer.graphic && !matches!(color.transfer, Transfer::Pq | Transfer::Hlg),
+            graphic: !fx_matte && layer.graphic && !matches!(color.transfer, Transfer::Pq | Transfer::Hlg),
             target_primaries: !color.guessed.primaries && color.primaries == settings.target_primaries,
             passthrough: settings.blend_space == BlendSpace::Signal
                 && settings.signal == SignalCurve::Sdr
                 && settings.output == OutputMode::Linear
                 && color.transfer == Transfer::Bt709
                 && (color.guessed.primaries || color.primaries == settings.target_primaries),
+            fx_key: match fx.and_then(|f| f.key.as_ref()) {
+                None => 0,
+                Some(_) if family == 0 => 1,
+                Some(_) => 2,
+            },
+            fx_masks: fx.is_some_and(|f| !f.masks.is_empty()),
+            fx_stab,
+            fx_matte,
         })
     }
 }
@@ -498,9 +521,12 @@ struct LayerParams {
     /// HDR programs: rows of BT.709 → the target's primaries (a graded HDR layer is graded in
     /// BT.709 linear light, as the reference grades it; `prim` then goes to BT.709).
     prim2: [[f32; 4]; 3],
+    /// Masks, key and stabilisation ([`crate::fx`]).
+    fx: crate::fx::FxParams,
 }
 
-const PARAM_STRIDE: u64 = 512;
+const PARAM_STRIDE: u64 = 2048;
+const _: () = assert!(std::mem::size_of::<LayerParams>() as u64 <= PARAM_STRIDE);
 
 fn params(layer: &Layer<'_>, out_w: u32, out_h: u32, settings: &ComposeSettings) -> Result<LayerParams> {
     let frame = layer.frame;
@@ -512,10 +538,14 @@ fn params(layer: &Layer<'_>, out_w: u32, out_h: u32, settings: &ComposeSettings)
     let crop = Rect { x0: crop.x0.max(0.0), y0: crop.y0.max(0.0), x1: crop.x1.min(w), y1: crop.y1.min(h) };
     let ndc = |(x, y): (f64, f64)| [(2.0 * x / out_w as f64 - 1.0) as f32, (1.0 - 2.0 * y / out_h as f64) as f32];
     let t = &layer.transform;
-    let c0 = ndc(t.apply(crop.x0, crop.y0));
-    let c1 = ndc(t.apply(crop.x1, crop.y0));
-    let c2 = ndc(t.apply(crop.x0, crop.y1));
-    let c3 = ndc(t.apply(crop.x1, crop.y1));
+    // The matte view draws the whole picture: what the crop removes is opaque black there (as
+    // `gl-preview.js`), not the layers below.
+    let matte = layer.fx.as_ref().is_some_and(|f| f.matte_view) && settings.output == OutputMode::Linear;
+    let quad = if matte { Rect { x0: 0.0, y0: 0.0, x1: w, y1: h } } else { crop };
+    let c0 = ndc(t.apply(quad.x0, quad.y0));
+    let c1 = ndc(t.apply(quad.x1, quad.y0));
+    let c2 = ndc(t.apply(quad.x0, quad.y1));
+    let c3 = ndc(t.apply(quad.x1, quad.y1));
     let gbr = layout.family == Family::Yuv && color.matrix == Matrix::Rgb;
     let as_rgb = layout.family == Family::Rgb || gbr;
     let mut p = LayerParams {
@@ -532,9 +562,18 @@ fn params(layer: &Layer<'_>, out_w: u32, out_h: u32, settings: &ComposeSettings)
     if let Some(e) = layer.edge {
         p.edge = [e.normal[0] as f32, e.normal[1] as f32, e.offset as f32, e.softness.max(0.0) as f32];
     }
+    let par = frame.sample_aspect_ratio.map_or(1.0, |r| r.to_f64()).clamp(0.01, 100.0);
     if layer.crop_feather > 0.0 && layer.crop_feather.is_finite() {
-        let par = frame.sample_aspect_ratio.map_or(1.0, |r| r.to_f64()).clamp(0.01, 100.0);
         p.soft = [layer.crop_feather, (w * par / h) as f32, 0.0, 0.0];
+    }
+    if let Some(fx) = &layer.fx {
+        p.fx.masks(&fx.masks, w * par / h);
+        if let Some(k) = &fx.key {
+            p.fx.key(k, layout.family != Family::Yuv || gbr);
+        }
+        if let Some(s) = &fx.stabilised {
+            p.fx.stabilised(s);
+        }
     }
     let hdr_graded =
         settings.signal != SignalCurve::Sdr && layer.colour.as_ref().is_some_and(|c| !c.chain.is_identity());
@@ -677,6 +716,7 @@ const CHANNEL: [char; 4] = ['x', 'y', 'z', 'w'];
 /// Generates the WGSL for one key.
 pub(crate) fn generate(key: &ShaderKey) -> String {
     let mut s = String::new();
+    s.push_str(crate::fx::FX_STRUCT);
     s.push_str(
         r#"struct L {
     inv0: vec4<f32>,
@@ -700,6 +740,7 @@ pub(crate) fn generate(key: &ShaderKey) -> String {
     soft: vec4<f32>,
     tm: vec4<f32>,
     prim2: array<vec4<f32>, 3>,
+    fx: F,
 }
 @group(0) @binding(0) var p0: texture_2d<u32>;
 @group(0) @binding(1) var p1: texture_2d<u32>;
@@ -719,6 +760,9 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 }
 "#,
     );
+    if key.fx_key != 0 || key.fx_masks {
+        s.push_str(&crate::fx::fx_fns("l.fx"));
+    }
     if key.output == OutputMode::Linear {
         s.push_str(TRANSFER_FNS);
         let _ = writeln!(s, "fn linearize(e: f32) -> f32 {{ {} }}", linearize_body(key.transfer, key.display));
@@ -769,16 +813,18 @@ fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
             }
         }
     }
+    let _ = writeln!(s, "const MATTE_VIEW: bool = {};", key.fx_matte);
     s.push_str(
         r#"
 @fragment
 fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let o = vec3<f32>(pos.xy, 1.0);
-    // Source luma pixel position (centres at +0.5).
-    let s = vec2<f32>(dot(l.inv0.xyz, o), dot(l.inv1.xyz, o));
-    if (s.x < l.crop.x || s.y < l.crop.y || s.x >= l.crop.z || s.y >= l.crop.w) { discard; }
+    // The picture's pixel position (centres at +0.5): the source's, or a stabilised picture's.
+    let sp = vec2<f32>(dot(l.inv0.xyz, o), dot(l.inv1.xyz, o));
+    let cropped = sp.x < l.crop.x || sp.y < l.crop.y || sp.x >= l.crop.z || sp.y >= l.crop.w;
+    if (cropped && !MATTE_VIEW) { discard; }
     // Coverage: the edge mask (wipes) and the soft crop.
-    var cov = 1.0;
+    var cov = select(1.0, 0.0, cropped);
     if (l.edge.x != 0.0 || l.edge.y != 0.0) {
         let e = dot(l.edge.xy, pos.xy);
         if (l.edge.w > 0.0) {
@@ -790,14 +836,21 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     if (l.soft.x > 0.0) {
         let fw = l.plane_size[0].z;
         let fh = l.plane_size[0].w;
-        let d = min(min((s.x - l.crop.x) / fw * l.soft.y, (l.crop.z - s.x) / fw * l.soft.y),
-                    min((s.y - l.crop.y) / fh, (l.crop.w - s.y) / fh));
+        let d = min(min((sp.x - l.crop.x) / fw * l.soft.y, (l.crop.z - sp.x) / fw * l.soft.y),
+                    min((sp.y - l.crop.y) / fh, (l.crop.w - sp.y) / fh));
         cov = cov * clamp(d / l.soft.x, 0.0, 1.0);
     }
-    // Sample-index coordinates: sample i sits at q = i.
-    let q = s - vec2<f32>(0.5);
 "#,
     );
+    if key.fx_stab {
+        // Through the frame's stabilising transform into the source; outside it, opaque black.
+        s.push_str(
+            "    let s = vec2<f32>(dot(l.fx.stab0.xyz, vec3<f32>(sp, 1.0)), dot(l.fx.stab1.xyz, vec3<f32>(sp, 1.0)));\n    let outside = s.x < 0.0 || s.y < 0.0 || s.x > l.plane_size[0].z || s.y > l.plane_size[0].w;\n",
+        );
+    } else {
+        s.push_str("    let s = sp;\n");
+    }
+    s.push_str("    // Sample-index coordinates: sample i sits at q = i.\n    let q = s - vec2<f32>(0.5);\n");
     // Per plane: either a direct load (1:1 and not subsampled) or the coordinates of a 2×2
     // footprint for gathers.
     let used_planes: Vec<u8> = {
@@ -949,17 +1002,69 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
             let _ = writeln!(s, "    let c{k} = dot(t{k}, W{pl});");
         }
     }
+    // The key's matte (1 without a key).
+    s.push_str("    var keyed = 1.0;\n");
+    let a3 = if key.slots[3].is_some() { "c3" } else { "1.0" };
     match key.family {
-        0 => s.push_str(
-            "    let ycc = vec3<f32>(c0, c1, c2);\n    var rgb = vec3<f32>(dot(l.m_r.xyz, ycc), dot(l.m_g.xyz, ycc), dot(l.m_b.xyz, ycc));\n",
-        ),
-        1 => s.push_str("    var rgb = vec3<f32>(c0, c1, c2);\n"),
-        _ => s.push_str("    var rgb = vec3<f32>(c0, c0, c0);\n"),
+        0 => {
+            s.push_str("    var ycc = vec3<f32>(c0, c1, c2);\n");
+            if key.fx_stab {
+                s.push_str("    if (outside) { ycc = vec3<f32>(0.0); }\n");
+            }
+            if key.fx_key == 1 {
+                // On the chroma as 8-bit video-range codes / 255 (the reference's units).
+                s.push_str(
+                    "    let kk = fx_key(vec2<f32>(128.0 / 255.0) + ycc.yz * (224.0 / 255.0));\n    keyed = kk.x;\n    ycc = vec3<f32>(ycc.x, (kk.yz - vec2<f32>(128.0 / 255.0)) * (255.0 / 224.0));\n",
+                );
+            }
+            s.push_str("    var rgb = vec3<f32>(dot(l.m_r.xyz, ycc), dot(l.m_g.xyz, ycc), dot(l.m_b.xyz, ycc));\n");
+        }
+        1 => {
+            s.push_str("    var rgb = vec3<f32>(c0, c1, c2);\n");
+            if key.fx_stab {
+                s.push_str("    if (outside) { rgb = vec3<f32>(0.0); }\n");
+            }
+        }
+        _ => {
+            s.push_str("    var rgb = vec3<f32>(c0, c0, c0);\n");
+            if key.fx_stab {
+                s.push_str("    if (outside) { rgb = vec3<f32>(0.0); }\n");
+            }
+        }
     }
-    if key.slots[3].is_some() {
-        s.push_str("    let alpha = c3 * cov;\n");
+    if key.fx_key == 2 {
+        // R'G'B' (or grey): keyed through Cb/Cr under the key's matrix; a premultiplied source
+        // is keyed on its straight colour.
+        if key.premultiplied && key.slots[3].is_some() {
+            s.push_str(&format!(
+                "    let ka = {a3};\n    let kr = fx_key_rgb(select(rgb, rgb / ka, ka > 0.0));\n    keyed = kr.w;\n    rgb = kr.xyz * ka;\n"
+            ));
+        } else {
+            s.push_str("    let kr = fx_key_rgb(rgb);\n    keyed = kr.w;\n    rgb = kr.xyz;\n");
+        }
+    }
+    let base = if key.fx_stab { format!("select({a3}, 1.0, outside)") } else { a3.to_owned() };
+    // The source's own alpha: a premultiplied source's colour is divided by it (not by the
+    // coverage, crop feather, masks or key, which multiply the alpha only).
+    s.push_str(&format!("    let src_a = {base};\n"));
+    if key.fx_masks {
+        s.push_str("    let uv = sp / vec2<f32>(l.plane_size[0].z, l.plane_size[0].w);\n");
+        s.push_str(&format!("    let alpha = {base} * cov * keyed * fx_masks(uv);\n"));
     } else {
-        s.push_str("    let alpha = cov;\n");
+        s.push_str(&format!("    let alpha = {base} * cov * keyed;\n"));
+    }
+    if key.fx_matte {
+        // The matte view: the layer's alpha (crop, masks, key, opacity) as opaque grey, on the
+        // signal (linearised when the target holds linear light).
+        s.push_str("    let mv = alpha * l.opacity;\n");
+        match (key.output, key.blend_space, key.display) {
+            (OutputMode::Signal, _, _) | (_, BlendSpace::Signal, _) => {
+                s.push_str("    return vec4<f32>(vec3<f32>(mv), 1.0);\n}\n")
+            }
+            (_, _, true) => s.push_str("    return vec4<f32>(vec3<f32>(pow(mv, 2.4)), 1.0);\n}\n"),
+            _ => s.push_str("    return vec4<f32>(vec3<f32>(bt709_inverse_oetf(mv)), 1.0);\n}\n"),
+        }
+        return s;
     }
     if key.working() {
         working_body(&mut s, key);
@@ -967,7 +1072,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     }
     s.push_str("    rgb = rgb * l.gain;\n");
     if key.premultiplied {
-        s.push_str("    if (alpha > 0.0) { rgb = rgb / alpha; }\n");
+        s.push_str("    if (src_a > 0.0) { rgb = rgb / src_a; }\n");
     }
     match key.output {
         OutputMode::Signal => s.push_str("    return vec4<f32>(rgb, alpha);\n}\n"),
@@ -1049,7 +1154,7 @@ fn mobius(lin: vec3<f32>) -> vec3<f32> {
 /// sources on SDR timelines), the colour chain, the dip gain, out to the blend space, blended.
 fn working_body(s: &mut String, key: &ShaderKey) {
     if key.premultiplied {
-        s.push_str("    if (alpha > 0.0) { rgb = rgb / alpha; }\n");
+        s.push_str("    if (src_a > 0.0) { rgb = rgb / src_a; }\n");
     }
     if key.signal != SignalCurve::Sdr {
         // An HDR program: light with reference white (203 cd/m²) at 1.0. HDR sources as zimg
@@ -1160,7 +1265,7 @@ fn blend_out(s: &mut String, key: &ShaderKey) {
 
 /// The adjustment pass: the backdrop's straight colour into the working signal, the chain, back,
 /// mixed by the opacity, premultiplied again.
-fn adjust_shader(space: BlendSpace, display: bool) -> String {
+fn adjust_shader(space: BlendSpace, display: bool, windowed: bool) -> String {
     let mut s = String::from(TRANSFER_FNS);
     s.push_str(if display {
         "fn encode_w(l: f32) -> f32 { return sgn(l) * pow(abs(l), 1.0 / 2.4); }\nfn decode_w(e: f32) -> f32 { return sgn(e) * pow(abs(e), 2.4); }\n"
@@ -1176,10 +1281,29 @@ fn adjust_shader(space: BlendSpace, display: bool) -> String {
             "vec3<f32>(decode_w(g.r), decode_w(g.g), decode_w(g.b))",
         )
     };
+    s.push_str(crate::fx::FX_STRUCT);
+    // The window (crop and masks in frame coordinates): 1 without one.
+    let window = if windowed {
+        s.push_str(&crate::fx::fx_fns("adj.fx"));
+        r#"    let fp = vec2<f32>(dot(adj.t0.xyz, vec3<f32>(pos.xy, 1.0)), dot(adj.t1.xyz, vec3<f32>(pos.xy, 1.0)));
+    let uv = fp / adj.frame.xy;
+    var win = fx_masks(uv);
+    if (adj.fx.head.z >= 4.0) {
+        let c = adj.fx.crop;
+        let aspect = adj.frame.x / adj.frame.y;
+        let d = min(min((uv.x - c.x) * aspect, (1.0 - c.y - uv.x) * aspect), min(uv.y - c.z, 1.0 - c.w - uv.y));
+        var cw = select(0.0, 1.0, d >= 0.0);
+        if (adj.fx.head.w > 0.0) { cw = clamp(d / adj.fx.head.w, 0.0, 1.0); }
+        win = win * cw;
+    }
+"#
+    } else {
+        "    let win = 1.0;\n"
+    };
     let _ = write!(
         s,
         r#"
-struct A {{ v: vec4<f32> }}
+struct A {{ v: vec4<f32>, t0: vec4<f32>, t1: vec4<f32>, frame: vec4<f32>, fx: F }}
 @group(1) @binding(0) var<uniform> adj: A;
 @group(3) @binding(0) var backdrop: texture_2d<f32>;
 @vertex
@@ -1192,13 +1316,24 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{
     let bd = textureLoad(backdrop, vec2<i32>(pos.xy), 0);
     if (bd.a <= 0.0) {{ return bd; }}
     let straight = bd.rgb / bd.a;
-    let g = colour_chain({to_w}, adj.v.y);
+{window}    let g = colour_chain({to_w}, adj.v.y);
     let out = {from_w};
-    return vec4<f32>((straight + (out - straight) * adj.v.x) * bd.a, bd.a);
+    return vec4<f32>((straight + (out - straight) * (adj.v.x * win)) * bd.a, bd.a);
 }}
 "#
     );
     s
+}
+
+/// [`Compositor::adjust_in`]'s uniform block.
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct AdjustParams {
+    v: [f32; 4],
+    t0: [f32; 4],
+    t1: [f32; 4],
+    frame: [f32; 4],
+    fx: crate::fx::FxParams,
 }
 
 /// Draws layers into a 16-bit float target. Pipelines are generated per pixel layout and kept.
@@ -1212,8 +1347,8 @@ pub struct Compositor {
     backdrop_layout: wgpu::BindGroupLayout,
     /// A copy of the target under a blend-mode layer, and its bind group.
     backdrop: Option<(wgpu::Texture, wgpu::BindGroup)>,
-    /// Adjustment passes by (blend space, display-referred).
-    adjust: HashMap<(BlendSpace, bool), wgpu::RenderPipeline>,
+    /// Adjustment passes by (blend space, display-referred, windowed).
+    adjust: HashMap<(BlendSpace, bool, bool), wgpu::RenderPipeline>,
     adjust_layout: wgpu::PipelineLayout,
     adjust_uniform_layout: wgpu::BindGroupLayout,
     empty_bind: wgpu::BindGroup,
@@ -1614,18 +1749,32 @@ impl Compositor {
         colour: &LayerColour,
         opacity: f32,
     ) -> Result<wgpu::SubmissionIndex> {
+        self.adjust_in(gpu, target, colour, opacity, None)
+    }
+
+    /// [`Compositor::adjust`] inside a window: the grade is mixed in by `opacity` times the
+    /// window's crop and masks (frame coordinates), as the reference's masked adjustment clips
+    /// (power windows) are.
+    pub fn adjust_in(
+        &mut self,
+        gpu: &Gpu,
+        target: &wgpu::Texture,
+        colour: &LayerColour,
+        opacity: f32,
+        window: Option<&crate::fx::AdjustWindow>,
+    ) -> Result<wgpu::SubmissionIndex> {
         if target.format() != TARGET_FORMAT || !target.usage().contains(wgpu::TextureUsages::COPY_SRC) {
             return Err(Error::Unsupported("an adjustment needs an Rgba16Float target that can be copied from".into()));
         }
         let (w, h) = (target.width(), target.height());
         let settings = self.settings;
-        let key = (settings.blend_space, settings.linearize == Linearize::Display);
+        let key = (settings.blend_space, settings.linearize == Linearize::Display, window.is_some());
         let scopes = crate::convert::Scopes::push(gpu);
         let result = (|| {
             let bind = self.colour.bind(gpu, &colour.chain)?;
             self.ensure_backdrop(gpu, w, h);
             if !self.adjust.contains_key(&key) {
-                let source = adjust_shader(key.0, key.1);
+                let source = adjust_shader(key.0, key.1, key.2);
                 let module = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("adjust"),
                     source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -1657,14 +1806,32 @@ impl Compositor {
                 });
                 self.adjust.insert(key, pipeline);
             }
+            let mut p = AdjustParams {
+                v: [opacity.clamp(0.0, 1.0), colour.mix.clamp(0.0, 1.0), 0.0, 0.0],
+                t0: [1.0, 0.0, 0.0, 0.0],
+                t1: [0.0, 1.0, 0.0, 0.0],
+                frame: [w as f32, h as f32, 0.0, 0.0],
+                fx: Default::default(),
+            };
+            if let Some(win) = window {
+                let t = &win.to_frame;
+                p.t0 = [t.a as f32, t.b as f32, t.c as f32, 0.0];
+                p.t1 = [t.d as f32, t.e as f32, t.f as f32, 0.0];
+                p.frame = [win.frame.0.max(1) as f32, win.frame.1.max(1) as f32, 0.0, 0.0];
+                p.fx.masks(&win.masks, win.frame.0.max(1) as f64 / win.frame.1.max(1) as f64);
+                if let Some([l, r, t, b, f]) = win.crop {
+                    p.fx.head[2] = 4.0;
+                    p.fx.head[3] = f as f32;
+                    p.fx.crop = [l as f32, r as f32, t as f32, b as f32];
+                }
+            }
             let uniform = gpu.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("adjust params"),
-                size: 16,
+                size: std::mem::size_of::<AdjustParams>() as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
-            let v = [opacity.clamp(0.0, 1.0), colour.mix.clamp(0.0, 1.0), 0.0, 0.0];
-            gpu.queue.write_buffer(&uniform, 0, bytemuck::cast_slice(&v));
+            gpu.queue.write_buffer(&uniform, 0, bytemuck::bytes_of(&p));
             let ubind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("adjust params"),
                 layout: &self.adjust_uniform_layout,

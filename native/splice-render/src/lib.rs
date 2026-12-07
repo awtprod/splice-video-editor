@@ -22,6 +22,7 @@ pub mod debayer;
 /// see the module documentation for what is not sound yet.
 #[cfg(all(target_os = "linux", feature = "zero-copy"))]
 pub mod dmabuf;
+pub mod fx;
 mod gpu;
 mod present;
 pub mod scopes;
@@ -37,6 +38,7 @@ pub use composite::{
 };
 pub use convert::{ConvertSettings, ConvertTimings, Converter, Linearize, MAX_PIXELS, Output, read_texture};
 pub use debayer::{Debayer, DebayerTimings};
+pub use fx::{AdjustWindow, Key, LayerFx, Mask, MaskShape, Stabilised};
 pub use gpu::{AdapterSummary, Gpu, GpuOptions};
 pub use present::{PresentStats, Presenter};
 pub use scopes::{ScopeData, ScopeSettings, Scopes};
