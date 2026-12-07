@@ -52,7 +52,7 @@ impl GpuTimer {
         self.next += 1;
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         encoder.write_timestamp(&self.set, i);
-        gpu.queue.submit([encoder.finish()]);
+        gpu.submit([encoder.finish()]);
         Ok(i)
     }
 
@@ -67,7 +67,7 @@ impl GpuTimer {
         let mut encoder = gpu.device.create_command_encoder(&Default::default());
         encoder.resolve_query_set(&self.set, 0..n, &self.resolve, 0);
         encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.read, 0, n as u64 * 8);
-        gpu.queue.submit([encoder.finish()]);
+        gpu.submit([encoder.finish()]);
         let slice = self.read.slice(..n as u64 * 8);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |r| {

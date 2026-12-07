@@ -10,6 +10,16 @@ use splice_render::{Affine, Compositor, Layer};
 
 use crate::commands::SoundTarget;
 use crate::monitor::{GpuContext, MonitorView, StreamState, Streams};
+use crate::program::{Drawn, ProgramRenderer, RenderRequest};
+
+/// A source the engine draws (camera RAW): a project of that one clip, rendered as the program
+/// is ([`crate::engine::EngineRenderer`], on a thread of its own).
+pub struct EngineSource {
+    pub project: splice_model::ValidProject,
+    renderer: crate::engine::EngineRenderer,
+    base: Option<PathBuf>,
+    pub last: Drawn,
+}
 
 /// The source monitor's state.
 pub struct SourceMonitor {
@@ -53,6 +63,8 @@ pub struct SourceMonitor {
     /// The original is missing and its proxy is playing.
     pub proxy: bool,
     audio_failed: bool,
+    /// Drawn by the engine instead of a decoder (camera RAW originals).
+    pub engine: Option<EngineSource>,
 }
 
 impl SourceMonitor {
@@ -86,7 +98,30 @@ impl SourceMonitor {
             shift: Time::ZERO,
             proxy: false,
             audio_failed: false,
+            engine: None,
         }
+    }
+
+    /// Draws the open source through the engine with `project` (a project of that one clip),
+    /// or (`None`) through its decoder.
+    pub fn use_engine(&mut self, project: Option<splice_model::ValidProject>, base: Option<PathBuf>) {
+        self.engine = project.map(|project| match self.engine.take() {
+            // The engine (and what it has open) is kept from one source to the next.
+            Some(mut e) => {
+                e.project = project;
+                e.base = base.clone();
+                e.last = Drawn::Waiting;
+                e.renderer.reset();
+                e
+            }
+            None => EngineSource {
+                project,
+                renderer: crate::engine::EngineRenderer::new(128),
+                base: base.clone(),
+                last: Drawn::Waiting,
+            },
+        });
+        self.redraw = true;
     }
 
     /// Shows a source.
@@ -126,6 +161,7 @@ impl SourceMonitor {
     /// Shows nothing.
     pub fn close(&mut self) {
         self.set_rate(0.0);
+        self.engine = None;
         self.media = None;
         self.file = None;
         self.name.clear();
@@ -139,6 +175,9 @@ impl SourceMonitor {
     }
 
     fn stream(&mut self) -> Option<&mut crate::monitor::Stream> {
+        if self.engine.is_some() {
+            return None;
+        }
         let f = self.file.clone().filter(|_| self.video)?;
         match self.streams.get(&f, self.color) {
             StreamState::Ready(s) => Some(s),
@@ -236,6 +275,9 @@ impl SourceMonitor {
     /// soon (playing, or a frame still decoding).
     pub fn update(&mut self, gpu: Option<&GpuContext>) -> bool {
         let Some(file) = self.file.clone() else { return false };
+        if self.engine.is_some() {
+            return self.update_engine(gpu);
+        }
         if !self.video {
             if let Some((at, from)) = self.anchor {
                 let t = Time::from_secs_f64(from.as_secs_f64() + at.elapsed().as_secs_f64() * self.rate)
@@ -313,6 +355,37 @@ impl SourceMonitor {
                 }
             }
         }
+        self.rate != 0.0 || waiting
+    }
+
+    /// The engine-drawn source: the position follows the wall clock while playing, and the
+    /// frame there is asked of the engine (the previous one stays until it is drawn).
+    fn update_engine(&mut self, gpu: Option<&GpuContext>) -> bool {
+        if let Some((at, from)) = self.anchor {
+            let t =
+                Time::from_secs_f64(from.as_secs_f64() + at.elapsed().as_secs_f64() * self.rate).unwrap_or(Time::ZERO);
+            let last = if self.duration > self.frame() { self.duration - self.frame() } else { Time::ZERO };
+            self.pos = t.clamp_to(Time::ZERO, last);
+            if (self.rate > 0.0 && t >= last) || (self.rate < 0.0 && self.pos == Time::ZERO) {
+                self.set_rate(0.0);
+            }
+        }
+        let (Some(ctx), Some(e)) = (gpu, self.engine.as_mut()) else { return false };
+        let t = self.frame_rate.frames(self.frame_rate.frame_floor(self.pos));
+        let playing = (self.rate != 0.0).then_some(self.rate);
+        let req = RenderRequest { project: &e.project, time: t, playing, base: e.base.as_deref() };
+        let drawn = e.renderer.render(ctx, &req, &mut self.view);
+        match &drawn {
+            Drawn::Unavailable(w) => self.status = w.clone(),
+            Drawn::Picture => {
+                self.status.clear();
+                self.shown = Some(self.frame_rate.frame_floor(t).max(0) as u64);
+                self.redraw = false;
+            }
+            _ => {}
+        }
+        let waiting = drawn == Drawn::Waiting;
+        e.last = drawn;
         self.rate != 0.0 || waiting
     }
 

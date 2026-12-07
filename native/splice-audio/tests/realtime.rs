@@ -1028,3 +1028,73 @@ fn a_mix_change_after_shuttling_at_any_rate_keeps_the_device_running() {
         }
     }
 }
+
+#[test]
+fn a_track_trim_is_heard_without_a_new_mix_and_the_next_plan_resets_it() {
+    let (engine, _) = start(Layout::Stereo, 2, 256);
+    engine.play();
+    wait(400);
+    let level = |e: &Engine| {
+        let _ = e.meters();
+        wait(120);
+        e.meters()[0].0
+    };
+    assert!((level(&engine) - 0.3536).abs() < 0.01);
+    // A1 at half level as a trim: heard within the ring's length, no plan asked for.
+    engine.set_track_trim(-1, 0.5, 0.5);
+    wait(150);
+    let trimmed = level(&engine);
+    assert!((trimmed - 0.1768).abs() < 0.01, "trimmed peak {trimmed}");
+    assert_eq!(engine.plan_generations(), (0, 0), "a trim builds no new mix");
+    assert_eq!(engine.stats().switches, 0);
+    // An unknown track is ignored.
+    engine.set_track_trim(-7, 0.0, 0.0);
+    // The next plan (the drag made an edit) has the committed values: trims go.
+    engine.set_plan(plan_with_mix(serde_json::json!({"route": "center"})));
+    wait(200);
+    let after = level(&engine);
+    assert!((after - 0.3536).abs() < 0.01, "after the plan, peak {after}");
+}
+
+#[test]
+fn a_trim_set_while_a_new_mix_builds_carries_over_its_seam_and_moves_nothing_else() {
+    // A fader released (a new plan, slow to open) and grabbed again before that mix is heard:
+    // the trim applies to the old mix now and to the new one after its seam. A trim is mix-only:
+    // nothing queued is dropped (no new transport epoch) and the clock goes on.
+    let delay = Arc::new(AtomicU64::new(0));
+    let d = delay.clone();
+    let (engine, _) =
+        start_with(Layout::Stereo, NullDevice::new(RATE, 2, 256), move |m| Arc::new(Slow { inner: m, delay: d }));
+    engine.play();
+    wait(500);
+    let level = |e: &Engine| {
+        let _ = e.meters();
+        wait(120);
+        e.meters()[0].0
+    };
+    // A trim alone: heard, nothing dropped, the clock steady.
+    let before = engine.stats();
+    let c0 = engine.clock_seconds();
+    engine.set_track_trim(-1, 0.5, 0.5);
+    wait(150);
+    let trimmed = level(&engine);
+    let after = engine.stats();
+    assert!((trimmed - 0.1768).abs() < 0.01, "trimmed peak {trimmed}");
+    assert_eq!(after.stale_dropped, before.stale_dropped, "a trim dropped queued blocks (a new transport epoch)");
+    assert_eq!(after.switches, before.switches);
+    assert!(engine.clock_seconds() > c0, "the clock went on");
+    // A new plan (the committed values: unity) whose source opens in 80 ms; the fader is grabbed
+    // again at once.
+    delay.store(80, Ordering::Relaxed);
+    engine.set_plan(plan_with_mix(serde_json::json!({"route": "center"})));
+    wait(5);
+    engine.set_track_trim(-1, 0.25, 0.25);
+    let t = Instant::now();
+    while engine.plan_generations().1 < 1 && t.elapsed() < Duration::from_secs(2) {
+        wait(5);
+    }
+    assert_eq!(engine.plan_generations(), (1, 1), "the new mix was heard");
+    wait(150);
+    let carried = level(&engine);
+    assert!((carried - 0.0884).abs() < 0.01, "the trim set while the mix built applies after its seam: peak {carried}");
+}

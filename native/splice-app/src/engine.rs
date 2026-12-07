@@ -18,18 +18,24 @@
 //! * Media files are found as the application finds them ([`crate::document::resolve_media`]).
 //! * Each frame's notices (features not rendered yet, offline files, fallbacks) are kept for the
 //!   status line; a relinked file closes every source ([`Engine::release`]).
+//! * Beside the program the thread draws what the panels ask for ([`Aux`]): the scopes of the
+//!   frame (measured from the monitor target, at most every [`SCOPES_EVERY`] while playing), the
+//!   multicam's angles ([`Engine::render_multicam`]), or the frame without a clip's grade (the
+//!   colour page's before and after).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use splice_engine::{
-    Engine, EngineOptions, FrameReport, Notice, NoticeKind, PlaybackSession, PlaybackStats, SequenceId,
+    Engine, EngineOptions, FrameReport, GridReport, MulticamPosition, Notice, NoticeKind, PlaybackSession,
+    PlaybackStats, SequenceId,
 };
 use splice_model::{Time, ValidProject};
 use splice_render::wgpu;
+use splice_render::{Encoding, ScopeData, ScopeSettings};
 
 use crate::monitor::{GpuContext, MonitorView};
 use crate::program::{Drawn, ProgramRenderer, RenderRequest};
@@ -46,6 +52,56 @@ pub fn resolver(base: SharedBase) -> splice_engine::MediaResolver {
     })
 }
 
+/// While playing, scopes are measured at most this often (measuring waits for the GPU).
+pub const SCOPES_EVERY: Duration = Duration::from_millis(100);
+
+/// A second picture drawn with the program frame.
+#[derive(Clone, Debug)]
+pub enum Extra {
+    /// The multicam's angles in a grid of this size.
+    Multicam { position: MulticamPosition, size: (u32, u32) },
+    /// The frame as `project` shows it (the program's project without a grade), at the
+    /// program's size.
+    Before { project: ValidProject },
+}
+
+impl Extra {
+    fn same(&self, other: &Extra) -> bool {
+        match (self, other) {
+            (Extra::Multicam { position: a, size: x }, Extra::Multicam { position: b, size: y }) => a == b && x == y,
+            (Extra::Before { project: a }, Extra::Before { project: b }) => ValidProject::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+/// What the panels ask the render thread for beside the program frame.
+#[derive(Clone, Debug, Default)]
+pub struct Aux {
+    /// Measure scopes of each frame.
+    pub scopes: bool,
+    pub extra: Option<Extra>,
+}
+
+impl Aux {
+    fn same(&self, other: &Aux) -> bool {
+        self.scopes == other.scopes
+            && match (&self.extra, &other.extra) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.same(b),
+                _ => false,
+            }
+    }
+}
+
+/// The second picture of a frame.
+pub struct ExtraFrame {
+    pub texture: wgpu::Texture,
+    /// The grid's tiles (a multicam), for labels and clicks.
+    pub grid: Option<GridReport>,
+    pub error: Option<String>,
+}
+
 /// What a frame was drawn for: the time, the project state, the size, playing or not.
 #[derive(Clone)]
 struct Key {
@@ -56,6 +112,7 @@ struct Key {
     /// The document it was asked for ([`ProgramRenderer::reset`] starts a new one): a frame of
     /// an earlier document is never shown.
     epoch: u64,
+    aux: Aux,
 }
 
 impl Key {
@@ -65,6 +122,7 @@ impl Key {
             && ValidProject::ptr_eq(&self.project, &other.project)
             && self.size == other.size
             && self.playing.is_some() == other.playing.is_some()
+            && self.aux.same(&other.aux)
     }
 }
 
@@ -75,6 +133,8 @@ struct Done {
     report: Result<FrameReport, String>,
     ms: f64,
     stats: Option<PlaybackStats>,
+    scopes: Option<Arc<ScopeData>>,
+    extra: Option<ExtraFrame>,
 }
 
 /// What the interface asks the render thread for.
@@ -113,6 +173,8 @@ pub struct EngineRenderer {
     base: SharedBase,
     cache_bytes: usize,
     started: bool,
+    /// Whether a frame has been shown yet (the start-up time is logged once).
+    first_shown: bool,
     done_rx: Option<Receiver<Done>>,
     recycle_tx: Option<Sender<wgpu::Texture>>,
     /// The frame on screen (its texture is handed back when a newer one is shown).
@@ -123,6 +185,16 @@ pub struct EngineRenderer {
     epoch: u64,
     /// Finds media files instead of the application's lookup (tests: a slow source).
     resolver: Option<splice_engine::MediaResolver>,
+    aux: Aux,
+    /// The newest scopes measured (kept while frames without them are shown).
+    scopes: Option<Arc<ScopeData>>,
+    /// Counts scope measurements taken in (the scopes panel redraws on a change).
+    pub scopes_seen: u64,
+    /// The newest second picture's grid (a multicam).
+    grid: Option<GridReport>,
+    extra_error: Option<String>,
+    /// The second picture on screen (its texture goes back to the pool when replaced).
+    extra_shown: Option<wgpu::Texture>,
 }
 
 impl Drop for EngineRenderer {
@@ -147,6 +219,7 @@ impl EngineRenderer {
             base: Arc::new(RwLock::new(None)),
             cache_bytes: cache_mib.max(64) << 20,
             started: false,
+            first_shown: false,
             done_rx: None,
             recycle_tx: None,
             shown: None,
@@ -154,6 +227,12 @@ impl EngineRenderer {
             notices: Vec::new(),
             epoch: 0,
             resolver: None,
+            aux: Aux::default(),
+            scopes: None,
+            scopes_seen: 0,
+            grid: None,
+            extra_error: None,
+            extra_shown: None,
         }
     }
 
@@ -197,33 +276,173 @@ impl EngineRenderer {
         self.shared.wake.notify_one();
     }
 
+    fn recycle(&self, t: wgpu::Texture) {
+        if let Some(tx) = &self.recycle_tx {
+            let _ = tx.send(t);
+        }
+    }
+
     /// Takes in finished frames: the newest is shown, older ones go back to the pool.
-    fn take(&mut self, ctx: &GpuContext, view: &mut MonitorView) {
+    fn take(&mut self, ctx: &GpuContext, view: &mut MonitorView, extra_view: Option<&mut MonitorView>) {
         let Some(rx) = &self.done_rx else { return };
         let mut newest: Option<Done> = None;
-        while let Ok(d) = rx.try_recv() {
+        let mut olds = Vec::new();
+        while let Ok(mut d) = rx.try_recv() {
             // A frame of an earlier document (asked before New or Open) is never shown.
             let current = d.key.epoch == self.epoch;
+            if current && let Some(s) = d.scopes.take() {
+                self.scopes = Some(s);
+                self.scopes_seen += 1;
+            }
             let replaced = if current { newest.replace(d) } else { Some(d) };
-            if let Some(old) = replaced
-                && let Some(tx) = &self.recycle_tx
-            {
-                let _ = tx.send(old.texture);
+            if let Some(old) = replaced {
+                olds.push(old);
             }
         }
-        let Some(done) = newest else { return };
+        for old in olds {
+            self.recycle(old.texture);
+            if let Some(x) = old.extra {
+                self.recycle(x.texture);
+            }
+        }
+        let Some(mut done) = newest else { return };
+        if let Some(x) = done.extra.take() {
+            match extra_view {
+                Some(v) if x.error.is_none() => v.present_from(ctx, &x.texture, 0.0),
+                Some(v) => v.clear(ctx),
+                None => {}
+            }
+            self.grid = x.grid;
+            self.extra_error = x.error;
+            if let Some(old) = self.extra_shown.replace(x.texture) {
+                self.recycle(old);
+            }
+        } else if done.key.aux.extra.is_none() {
+            self.grid = None;
+            self.extra_error = None;
+        }
         match &done.report {
             Ok(_) => view.present_from(ctx, &done.texture, done.ms),
             // A failed render leaves an older frame in the reused texture: show black (its
             // reason is in the status line), never stale pixels.
             Err(_) => view.clear(ctx),
         }
+        if !self.first_shown {
+            self.first_shown = true;
+            log::info!(target: "splice_app::startup", "first program picture {} ms after start", crate::about::uptime_ms());
+        }
         self.notices = done.report.as_ref().map(|r| r.notices.clone()).unwrap_or_default();
         // The display pass that reads the old frame is submitted: its texture can be reused.
-        if let Some(old) = self.shown.replace(done)
-            && let Some(tx) = &self.recycle_tx
+        if let Some(old) = self.shown.replace(done) {
+            self.recycle(old.texture);
+        }
+    }
+
+    /// What the panels want drawn beside the program from now on.
+    fn aux_set(&mut self, aux: Aux) {
+        if !aux.scopes {
+            self.scopes = None;
+        }
+        self.aux = aux;
+    }
+
+    /// The newest scopes measured, if the scopes are on.
+    fn scopes_now(&self) -> Option<Arc<ScopeData>> {
+        self.scopes.clone()
+    }
+
+    /// The multicam grid on screen and why the second picture failed, if it did.
+    fn grid_now(&self) -> (Option<&GridReport>, Option<&str>) {
+        (self.grid.as_ref(), self.extra_error.as_deref())
+    }
+
+    /// Like [`ProgramRenderer::render`], presenting the second picture (if asked) in `extra`.
+    fn render_both(
+        &mut self,
+        ctx: &GpuContext,
+        req: &RenderRequest<'_>,
+        view: &mut MonitorView,
+        extra: Option<&mut MonitorView>,
+    ) -> Drawn {
+        let Some(size) = view.size() else { return Drawn::Waiting };
+        if let Ok(mut b) = self.base.write()
+            && b.as_deref() != req.base
         {
-            let _ = tx.send(old.texture);
+            *b = req.base.map(Path::to_path_buf);
+        }
+        self.start(ctx);
+        self.take(ctx, view, extra);
+        let playing = req.playing.filter(|r| *r != 0.0 && r.is_finite());
+        let key = Key {
+            time: req.time,
+            project: req.project.clone(),
+            size,
+            playing,
+            epoch: self.epoch,
+            aux: self.aux.clone(),
+        };
+        if !self.asked.as_ref().is_some_and(|k| k.same(&key)) {
+            self.asked = Some(key.clone());
+            self.ask(|a| a.frame = Some(key.clone()));
+        }
+        match &self.shown {
+            // The frame asked for is on screen.
+            Some(d) if d.key.same(&key) => drawn(d),
+            // While playing the newest finished frame is the picture (the next is on its way).
+            Some(d) if playing.is_some() && d.key.size == size => drawn(d),
+            // Still drawing: the previous picture stays.
+            _ => Drawn::Waiting,
+        }
+    }
+}
+
+/// Textures by size, handed out and taken back (a frame and its second picture each take one).
+struct Pool {
+    sizes: std::collections::HashMap<(u32, u32), (Vec<wgpu::Texture>, usize)>,
+}
+
+impl Pool {
+    /// At most this many textures of one size (on screen, on their way, being drawn).
+    const PER_SIZE: usize = 6;
+
+    fn put(&mut self, t: wgpu::Texture) {
+        // A size no longer drawn is dropped.
+        if let Some(e) = self.sizes.get_mut(&(t.width(), t.height())) {
+            e.0.push(t);
+        }
+    }
+
+    /// Keeps only these sizes.
+    fn keep(&mut self, sizes: &[(u32, u32)]) {
+        self.sizes.retain(|s, _| sizes.contains(s));
+        for s in sizes {
+            self.sizes.entry(*s).or_insert_with(|| (Vec::new(), 0));
+        }
+    }
+
+    fn get(
+        &mut self,
+        gpu: &splice_render::Gpu,
+        size: (u32, u32),
+        recycle: &Receiver<wgpu::Texture>,
+    ) -> Option<wgpu::Texture> {
+        for t in recycle.try_iter() {
+            self.put(t);
+        }
+        loop {
+            let e = self.sizes.entry(size).or_insert_with(|| (Vec::new(), 0));
+            if let Some(t) = e.0.pop() {
+                return Some(t);
+            }
+            if e.1 < Self::PER_SIZE {
+                e.1 += 1;
+                return frame_texture(gpu, size.0, size.1);
+            }
+            // Every texture is on screen or on its way: wait for one to come back.
+            match recycle.recv() {
+                Ok(t) => self.put(t),
+                Err(_) => return None,
+            }
         }
     }
 }
@@ -270,9 +489,8 @@ fn render_thread(
 ) {
     let mut engine = Engine::new(&gpu, options);
     let mut session: Option<PlaybackSession> = None;
-    let mut pool: Vec<wgpu::Texture> = Vec::new();
-    let mut made = 0usize;
-    let mut size = (0, 0);
+    let mut pool = Pool { sizes: Default::default() };
+    let mut last_scopes: Option<Instant> = None;
     loop {
         let key = {
             let Ok(mut a) = shared.asks.lock() else { return };
@@ -298,29 +516,14 @@ fn render_thread(
                 };
             }
         };
-        if key.size != size {
-            // Textures of the old size are dropped as they come back.
-            size = key.size;
-            pool.clear();
-            made = 0;
-        }
-        pool.extend(recycle.try_iter().filter(|t| (t.width(), t.height()) == size));
-        let texture = match pool.pop() {
-            Some(t) => t,
-            None if made < 3 => match frame_texture(&gpu, size.0, size.1) {
-                Some(t) => {
-                    made += 1;
-                    t
-                }
-                None => continue,
-            },
-            // Every texture is on screen or on its way: wait for one to come back.
-            None => match recycle.recv() {
-                Ok(t) if (t.width(), t.height()) == size => t,
-                Ok(_) => continue,
-                Err(_) => return,
-            },
+        let size = key.size;
+        let extra_size = match &key.aux.extra {
+            Some(Extra::Multicam { size, .. }) => *size,
+            _ => size,
         };
+        // Textures of other sizes are dropped as they come back.
+        pool.keep(&[size, extra_size]);
+        let Some(texture) = pool.get(&gpu, size, &recycle) else { return };
         let started = Instant::now();
         let project: &splice_model::schema::Project = &key.project;
         let result = match key.playing {
@@ -335,9 +538,63 @@ fn render_thread(
             }
         };
         let ms = started.elapsed().as_secs_f64() * 1e3;
-        let stats = session.as_ref().map(PlaybackSession::stats);
         let ok = result.is_ok();
-        let frame = Done { key: key.clone(), texture, report: result.map_err(|e| e.to_string()), ms, stats };
+        let extra = match &key.aux.extra {
+            None => None,
+            Some(x) => {
+                let Some(t) = pool.get(&gpu, extra_size, &recycle) else { return };
+                let (grid, error) = match x {
+                    Extra::Multicam { position, .. } => {
+                        let r = match (key.playing, session.as_mut()) {
+                            (Some(_), Some(s)) => s.render_multicam(&mut engine, &gpu, project, position, &t),
+                            _ => engine.render_multicam(
+                                &gpu,
+                                project,
+                                &SequenceId::Main,
+                                position,
+                                key.playing.is_some(),
+                                &t,
+                            ),
+                        };
+                        match r {
+                            Ok(g) => (Some(g), None),
+                            Err(e) => (None, Some(e.to_string())),
+                        }
+                    }
+                    Extra::Before { project: before } => {
+                        match engine.render(&gpu, before, &SequenceId::Main, key.time, &t) {
+                            Ok(_) => (None, None),
+                            Err(e) => (None, Some(e.to_string())),
+                        }
+                    }
+                };
+                Some(ExtraFrame { texture: t, grid, error })
+            }
+        };
+        let due = key.playing.is_none() || last_scopes.is_none_or(|t| t.elapsed() >= SCOPES_EVERY);
+        let scopes = if key.aux.scopes && ok && due {
+            last_scopes = Some(Instant::now());
+            let settings = ScopeSettings {
+                columns: 256,
+                levels: 256,
+                vector_cells: 128,
+                max_samples: (480, 270),
+                // The monitor target holds what a BT.1886 display shows.
+                display_light: true,
+            };
+            match engine.scopes(&gpu, &texture, Encoding::Linear, settings) {
+                Ok(d) => Some(Arc::new(d)),
+                Err(e) => {
+                    log::warn!("scopes: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let stats = session.as_ref().map(PlaybackSession::stats);
+        let frame =
+            Done { key: key.clone(), texture, report: result.map_err(|e| e.to_string()), ms, stats, scopes, extra };
         if done.send(frame).is_err() {
             return;
         }
@@ -361,28 +618,33 @@ impl ProgramRenderer for EngineRenderer {
     }
 
     fn render(&mut self, ctx: &GpuContext, req: &RenderRequest<'_>, view: &mut MonitorView) -> Drawn {
-        let Some(size) = view.size() else { return Drawn::Waiting };
-        if let Ok(mut b) = self.base.write()
-            && b.as_deref() != req.base
-        {
-            *b = req.base.map(Path::to_path_buf);
-        }
-        self.start(ctx);
-        self.take(ctx, view);
-        let playing = req.playing.filter(|r| *r != 0.0 && r.is_finite());
-        let key = Key { time: req.time, project: req.project.clone(), size, playing, epoch: self.epoch };
-        if !self.asked.as_ref().is_some_and(|k| k.same(&key)) {
-            self.asked = Some(key.clone());
-            self.ask(|a| a.frame = Some(key.clone()));
-        }
-        match &self.shown {
-            // The frame asked for is on screen.
-            Some(d) if d.key.same(&key) => drawn(d),
-            // While playing the newest finished frame is the picture (the next is on its way).
-            Some(d) if playing.is_some() && d.key.size == size => drawn(d),
-            // Still drawing: the previous picture stays.
-            _ => Drawn::Waiting,
-        }
+        self.render_both(ctx, req, view, None)
+    }
+
+    fn render_with(
+        &mut self,
+        ctx: &GpuContext,
+        req: &RenderRequest<'_>,
+        view: &mut MonitorView,
+        extra: Option<&mut MonitorView>,
+    ) -> Drawn {
+        self.render_both(ctx, req, view, extra)
+    }
+
+    fn set_aux(&mut self, aux: Aux) {
+        self.aux_set(aux);
+    }
+
+    fn scopes(&self) -> Option<(Arc<ScopeData>, u64)> {
+        self.scopes_now().map(|s| (s, self.scopes_seen))
+    }
+
+    fn grid(&self) -> (Option<&GridReport>, Option<&str>) {
+        self.grid_now()
+    }
+
+    fn extra_ready(&self) -> bool {
+        self.extra_shown.is_some()
     }
 
     fn stop(&mut self) {
@@ -393,10 +655,14 @@ impl ProgramRenderer for EngineRenderer {
         self.epoch += 1;
         self.asked = None;
         self.notices.clear();
-        if let Some(old) = self.shown.take()
-            && let Some(tx) = &self.recycle_tx
-        {
-            let _ = tx.send(old.texture);
+        self.scopes = None;
+        self.grid = None;
+        self.extra_error = None;
+        if let Some(old) = self.shown.take() {
+            self.recycle(old.texture);
+        }
+        if let Some(old) = self.extra_shown.take() {
+            self.recycle(old);
         }
         self.ask(|a| {
             a.frame = None;

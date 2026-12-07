@@ -8,28 +8,38 @@
 //! Everything the interface changes goes through [`commands::Command`], which the interface
 //! tests and the edit fuzzer drive directly.
 
+pub mod about;
 pub mod app;
 pub mod background;
+pub mod colour;
 pub mod commands;
 pub mod dialogs;
 pub mod document;
 pub mod engine;
 pub mod export;
 pub mod flows;
+pub mod grade;
 pub mod guard;
 pub mod icons;
 pub mod interchange;
+pub mod kept;
 pub mod keymap;
+pub mod markers;
+pub mod mixer;
 pub mod monitor;
+pub mod multicam;
 pub mod panels;
 pub mod prefs;
 pub mod probe;
 pub mod program;
+pub mod scopes;
 pub mod sound;
 pub mod source;
 pub mod strips;
 pub mod theme;
 pub mod timeline;
+pub mod timeline_io;
+pub mod trim;
 pub mod writer;
 
 pub use app::{SpliceApp, Startup};

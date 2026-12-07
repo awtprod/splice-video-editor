@@ -33,6 +33,59 @@ pub enum Dest {
 #[derive(Clone, Debug, Default)]
 pub struct Guard {
     protected: Vec<(PathBuf, String)>,
+    /// Camera RAW sequences the project reads: (folder, the frames' name prefix, extension,
+    /// what it is). A file named as one of its frames would join it, so none is written there.
+    sequences: Vec<(PathBuf, String, String, String)>,
+}
+
+/// Writes `data` as the file `dest` names (a checked destination, [`Guard::check`]): staged in
+/// a temporary file of this write alone (created new beside it, never a path that exists),
+/// synced, then put in place. A new file is placed only if still nothing is there (a file that
+/// appeared since the check is never replaced); a replacement goes over the file the user
+/// agreed to replace.
+pub fn publish(dest: &Dest, data: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let (path, replace) = match dest {
+        Dest::New(p) => (p, false),
+        Dest::Replaces(p) => (p, true),
+    };
+    let dir = path.parent().ok_or(format!("{} has no folder", path.display()))?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut tries = 0;
+    let (tmp, mut file) = loop {
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".{name}.splice-{}-{stamp:x}-{n}.tmp", std::process::id()));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 16 => tries += 1,
+            Err(e) => return Err(format!("{}: {e}", tmp.display())),
+        }
+    };
+    let done = (|| -> Result<(), String> {
+        file.write_all(data).and_then(|_| file.sync_all()).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        drop(file);
+        if replace {
+            return std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()));
+        }
+        // Placed only where nothing is: a hard link fails if the name is taken.
+        match std::fs::hard_link(&tmp, path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
+                "{} appeared while it was being written: nothing was replaced; export again to choose.",
+                path.display()
+            )),
+            // A file system without hard links: the name is checked once more, then renamed.
+            Err(_) if !path.exists() && path.symlink_metadata().is_err() => {
+                std::fs::rename(&tmp, path).map_err(|e| format!("{}: {e}", path.display()))
+            }
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    done.map(|_| path.clone())
 }
 
 fn is_library_name(name: &str) -> bool {
@@ -146,7 +199,7 @@ impl Guard {
     /// The files `project` (with relative media paths against `base`) reads, plus `open`: the
     /// project files the document is or came from, with what each is.
     pub fn new(project: &Project, base: Option<&Path>, open: &[(PathBuf, String)]) -> Guard {
-        let mut g = Guard { protected: open.to_vec() };
+        let mut g = Guard { protected: open.to_vec(), sequences: Vec::new() };
         g.add_media(project, base);
         g
     }
@@ -167,6 +220,21 @@ impl Guard {
                 self.protected.push((p, what.clone()));
             }
             if let Some(f) = crate::document::resolve_media(m, base) {
+                // A camera RAW source reads more files than the one it names: every frame of
+                // its sequence (and its sound file), and any frame later added beside them.
+                if (m.raw == Some(true) || splice_raw::vendor::detect(&f.path).is_some())
+                    && let Ok(seq) = splice_raw::sequence::Sequence::detect(&f.path)
+                {
+                    for p in seq.members.iter().chain(seq.audio_path.iter()) {
+                        self.protected.push((p.clone(), what.clone()));
+                    }
+                    let name = f.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    if let (Some(dir), Some((prefix, _, ext))) =
+                        (f.path.parent().and_then(|d| resolve(d).ok()), splice_raw::sequence::sequence_pattern(&name))
+                    {
+                        self.sequences.push((dir, prefix.to_string(), ext, what.clone()));
+                    }
+                }
                 self.protected.push((f.path, what.clone()));
             }
             if let Some(nested) = m.nested_project.as_deref() {
@@ -202,7 +270,37 @@ impl Guard {
                 }
             }
         }
+        // A new name among a RAW sequence's frames would become one of them.
+        if let Some(dir) = real.parent() {
+            for (folder, prefix, ext, what) in &self.sequences {
+                let joins =
+                    splice_raw::sequence::sequence_pattern(&name).is_some_and(|(p, _, e)| p == prefix && e == *ext);
+                if joins && same_name(dir, folder) {
+                    return Err(format!(
+                        "{shown} would be a frame of {what}'s sequence: choose another name, Splice will not write among the frames it reads."
+                    ));
+                }
+            }
+        }
         if real.exists() && !mine { Ok(Dest::Replaces(real)) } else { Ok(Dest::New(real)) }
+    }
+
+    /// Checks a Resolve library a new project is added to (the only way Splice writes into
+    /// one): a folder, not inside a project, and not one the project's media live in.
+    pub fn check_library(&self, library: &Path) -> Result<PathBuf, String> {
+        let f = resolve(library)?;
+        if !f.is_dir() {
+            return Err(format!("{} is not a folder.", library.display()));
+        }
+        if f.ancestors().any(|d| d.join("Project.db").exists()) {
+            return Err(format!("{} is inside a Resolve project: choose the library folder.", library.display()));
+        }
+        for (p, what) in &self.protected {
+            if same_file(&f, p) {
+                return Err(format!("{} is {what}, not a Resolve library.", library.display()));
+            }
+        }
+        Ok(f)
     }
 
     /// Checks a folder that new files are published into (a consolidated AAF's media folder),

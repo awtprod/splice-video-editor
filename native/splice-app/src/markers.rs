@@ -1,0 +1,318 @@
+//! The markers panel: the sequence's markers and its clips' markers in timeline order, with a
+//! colour and kind filter and an "N of M" count; each row's colour, name, timecode (a click
+//! goes there), kind, length in frames and note can be changed, and the row removed. Markers
+//! are exported as a CSV or text list (through the write guard), and leave in every timeline
+//! format (File > Export timeline).
+
+use std::path::{Path, PathBuf};
+
+use egui::{Color32, RichText, Ui};
+use splice_model::edit::ops::MarkerPatch;
+use splice_model::schema::{MARKER_COLORS, Project};
+use splice_model::{ClipId, Time};
+
+use crate::app::SpliceApp;
+use crate::commands::Command;
+use crate::theme;
+
+/// The colour a marker colour name is drawn in.
+pub fn swatch(name: Option<&str>) -> Color32 {
+    match name.unwrap_or("green") {
+        "red" => Color32::from_rgb(220, 70, 70),
+        "purple" => Color32::from_rgb(160, 100, 220),
+        "orange" => Color32::from_rgb(235, 140, 50),
+        "yellow" => Color32::from_rgb(235, 210, 60),
+        "white" => Color32::from_gray(235),
+        "blue" => Color32::from_rgb(80, 130, 235),
+        "cyan" => Color32::from_rgb(70, 210, 220),
+        _ => Color32::from_rgb(90, 200, 100),
+    }
+}
+
+/// One marker as the panel lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub id: String,
+    /// Where it is on the timeline.
+    pub at: Time,
+    pub name: String,
+    pub color: Option<String>,
+    pub note: Option<String>,
+    pub duration: Option<Time>,
+    /// The clip a clip marker is on.
+    pub clip: Option<ClipId>,
+}
+
+/// Every marker with an id, in timeline order: sequence markers, and clip markers at the
+/// timeline time their source time shows (none when outside the clip).
+pub fn rows(p: &Project) -> Vec<Row> {
+    let mut v: Vec<Row> = p
+        .markers
+        .iter()
+        .flatten()
+        .filter_map(|m| {
+            Some(Row {
+                id: m.id.clone()?.to_string(),
+                at: m.time,
+                name: m.name.clone(),
+                color: m.color.clone(),
+                note: m.note.clone(),
+                duration: m.duration,
+                clip: None,
+            })
+        })
+        .collect();
+    for c in p.clips.iter() {
+        for m in c.markers.iter().flatten() {
+            let Some(id) = m.id.clone() else { continue };
+            if m.time < c.source_in {
+                continue;
+            }
+            let local = (m.time - c.source_in).as_secs_f64() / c.speed().max(1e-9);
+            let Some(local) = Time::from_secs_f64(local) else { continue };
+            if local > c.duration {
+                continue;
+            }
+            v.push(Row {
+                id: id.to_string(),
+                at: c.start + local,
+                name: m.name.clone(),
+                color: m.color.clone(),
+                note: m.note.clone(),
+                duration: m.duration,
+                clip: Some(c.id.clone()),
+            });
+        }
+    }
+    v.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.name.cmp(&b.name)));
+    v
+}
+
+/// Which markers the panel lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum Scope {
+    #[default]
+    All,
+    Sequence,
+    Clips,
+}
+
+/// The panel's state.
+#[derive(Default)]
+pub struct MarkersView {
+    /// Only this colour (`None`: every colour).
+    pub color: Option<String>,
+    pub scope: Scope,
+    /// A row being edited: (marker id, name, note) as typed.
+    pub editing: Option<(String, String, String)>,
+}
+
+/// A marker list for other applications: `csv` (Name, In, Out, Duration, Colour, Kind, Note)
+/// or a text list.
+pub fn export_text(p: &Project, rows: &[Row], csv: bool) -> String {
+    let tc = p.timecode();
+    let rate = p.frame_rate;
+    let quote = |s: &str| {
+        if s.contains([',', '"', '\n']) { format!("\"{}\"", s.replace('"', "\"\"")) } else { s.to_string() }
+    };
+    let mut out = String::new();
+    if csv {
+        out.push_str("Name,In,Out,Duration (frames),Colour,Kind,Note\n");
+    } else {
+        out.push_str(&format!("Markers of {}\n\n", p.name));
+    }
+    for r in rows {
+        let frames = r.duration.map_or(0, |d| rate.frame_round(d));
+        let out_tc = tc.label(r.at + r.duration.unwrap_or(Time::ZERO));
+        let kind = if r.clip.is_some() { "clip" } else { "sequence" };
+        let colour = r.color.clone().unwrap_or_else(|| "green".into());
+        let note = r.note.clone().unwrap_or_default();
+        if csv {
+            out.push_str(&format!(
+                "{},{},{},{},{},{},{}\n",
+                quote(&r.name),
+                tc.label(r.at),
+                out_tc,
+                frames,
+                colour,
+                kind,
+                quote(&note)
+            ));
+        } else {
+            out.push_str(&format!("{}  {:<8} {:<8} {}", tc.label(r.at), colour, kind, r.name));
+            if frames > 0 {
+                out.push_str(&format!("  ({frames} frames)"));
+            }
+            if !note.is_empty() {
+                out.push_str(&format!("\n    {}", note.replace('\n', "\n    ")));
+            }
+            out.push('\n');
+        }
+    }
+    out
+}
+
+impl SpliceApp {
+    /// Writes the markers list (the file must pass the write guard; replacing one needs `replace`
+    /// to name it).
+    pub fn export_markers(&mut self, path: &Path, replace: Option<&Path>) -> Result<PathBuf, String> {
+        let dest = match self.guard().check(path, None)? {
+            crate::guard::Dest::New(p) => crate::guard::Dest::New(p),
+            crate::guard::Dest::Replaces(p) if replace.is_some_and(|r| crate::guard::same_file(r, &p)) => {
+                crate::guard::Dest::Replaces(p)
+            }
+            crate::guard::Dest::Replaces(p) => {
+                return Err(format!("{} already exists: confirm to replace it.", p.display()));
+            }
+        };
+        let path = match &dest {
+            crate::guard::Dest::New(p) | crate::guard::Dest::Replaces(p) => p.clone(),
+        };
+        let csv = !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("txt"));
+        let p = self.doc.project().clone();
+        let text = export_text(&p, &rows(&p), csv);
+        let dest = crate::guard::publish(&dest, text.as_bytes())?;
+        self.notify(format!("Wrote the markers to {}.", dest.display()));
+        Ok(dest)
+    }
+
+    /// The markers panel.
+    pub fn markers_ui(&mut self, ui: &mut Ui) {
+        let p = self.doc.project().clone();
+        let all = rows(&p);
+        let shown: Vec<&Row> = all
+            .iter()
+            .filter(|r| self.markers.color.as_ref().is_none_or(|c| r.color.as_deref().unwrap_or("green") == c))
+            .filter(|r| match self.markers.scope {
+                Scope::All => true,
+                Scope::Sequence => r.clip.is_none(),
+                Scope::Clips => r.clip.is_some(),
+            })
+            .collect();
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Add marker").on_hover_text("A sequence marker at the playhead (M)").clicked() {
+                self.pending.push(Command::Action(crate::keymap::Action::AddMarker));
+            }
+            if ui
+                .button("Add clip marker")
+                .on_hover_text("A marker on the selected clip at the playhead (Alt+M)")
+                .clicked()
+            {
+                self.pending.push(Command::Action(crate::keymap::Action::AddClipMarker));
+            }
+            if ui.button("Previous").on_hover_text("Go to the previous marker ([)").clicked() {
+                self.pending.push(Command::Action(crate::keymap::Action::PrevMarker));
+            }
+            if ui.button("Next").on_hover_text("Go to the next marker (])").clicked() {
+                self.pending.push(Command::Action(crate::keymap::Action::NextMarker));
+            }
+            if ui
+                .add_enabled(!all.is_empty(), egui::Button::new("Export…"))
+                .on_hover_text("Write the markers as a CSV or text list")
+                .clicked()
+            {
+                self.open_file_dialog(crate::dialogs::Purpose::ExportMarkers);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            let label = self.markers.color.clone().unwrap_or_else(|| "Every colour".into());
+            egui::ComboBox::from_id_salt("marker-colour-filter").selected_text(label).show_ui(ui, |ui| {
+                if ui.selectable_label(self.markers.color.is_none(), "Every colour").clicked() {
+                    self.markers.color = None;
+                }
+                for c in MARKER_COLORS {
+                    if ui
+                        .selectable_label(
+                            self.markers.color.as_deref() == Some(c),
+                            RichText::new(c).color(swatch(Some(c))),
+                        )
+                        .clicked()
+                    {
+                        self.markers.color = Some(c.to_string());
+                    }
+                }
+            });
+            ui.selectable_value(&mut self.markers.scope, Scope::All, "All");
+            ui.selectable_value(&mut self.markers.scope, Scope::Sequence, "Sequence");
+            ui.selectable_value(&mut self.markers.scope, Scope::Clips, "Clips");
+            ui.label(RichText::new(format!("{} of {}", shown.len(), all.len())).small().color(theme::MUTED));
+        });
+        ui.separator();
+        if all.is_empty() {
+            ui.label(RichText::new("No markers. M adds one at the playhead.").color(theme::MUTED));
+            return;
+        }
+        let tc = p.timecode();
+        let rate = p.frame_rate;
+        egui::Grid::new("markers").num_columns(6).striped(true).spacing([8.0, 4.0]).show(ui, |ui| {
+            for r in shown {
+                let colour = r.color.clone().unwrap_or_else(|| "green".into());
+                egui::ComboBox::from_id_salt(("marker-colour", r.id.as_str()))
+                    .selected_text(RichText::new(&colour).color(swatch(Some(&colour))))
+                    .width(64.0)
+                    .show_ui(ui, |ui| {
+                        for c in MARKER_COLORS {
+                            if ui.selectable_label(c == colour, RichText::new(c).color(swatch(Some(c)))).clicked() {
+                                let patch = MarkerPatch { color: Some(c.to_string()), ..Default::default() };
+                                self.pending.push(Command::EditMarker(r.id.clone(), Some(Box::new(patch))));
+                            }
+                        }
+                    });
+                let editing = self.markers.editing.as_ref().is_some_and(|e| e.0 == r.id);
+                if editing {
+                    let mut save = false;
+                    let mut cancel = false;
+                    ui.vertical(|ui| {
+                        let (_, name, note) = self.markers.editing.as_mut().expect("editing");
+                        let l = ui.label(RichText::new("Name").small());
+                        let r = ui.add(egui::TextEdit::singleline(name).desired_width(140.0)).labelled_by(l.id);
+                        save |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let l = ui.label(RichText::new("Note").small());
+                        ui.add(egui::TextEdit::multiline(note).desired_rows(2).desired_width(140.0)).labelled_by(l.id);
+                        ui.horizontal(|ui| {
+                            save |= ui.small_button("Save").clicked();
+                            cancel |= ui.small_button("Cancel").clicked();
+                        });
+                    });
+                    if save {
+                        let (id, name, note) = self.markers.editing.take().expect("editing");
+                        let patch =
+                            MarkerPatch { name: Some(name.trim().to_string()), note: Some(note), ..Default::default() };
+                        self.pending.push(Command::EditMarker(id, Some(Box::new(patch))));
+                    } else if cancel {
+                        self.markers.editing = None;
+                    }
+                } else {
+                    let resp = ui.add(
+                        egui::Label::new(if r.name.is_empty() { "(unnamed)" } else { r.name.as_str() })
+                            .sense(egui::Sense::click()),
+                    );
+                    if resp.on_hover_text("Double-click to rename or add a note").double_clicked() {
+                        self.markers.editing = Some((r.id.clone(), r.name.clone(), r.note.clone().unwrap_or_default()));
+                    }
+                }
+                if ui.link(RichText::new(tc.label(r.at)).monospace()).on_hover_text("Go to the marker").clicked() {
+                    self.pending.push(Command::Seek(r.at));
+                }
+                ui.label(RichText::new(if r.clip.is_some() { "clip" } else { "sequence" }).small().color(theme::MUTED));
+                let mut frames = r.duration.map_or(0, |d| rate.frame_round(d));
+                let resp = ui.add(egui::DragValue::new(&mut frames).range(0..=86_400).suffix(" fr").speed(0.2));
+                if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+                    let patch = MarkerPatch { duration: Some(rate.frames(frames)), ..Default::default() };
+                    self.pending.push(Command::EditMarker(r.id.clone(), Some(Box::new(patch))));
+                }
+                if ui.small_button("x").on_hover_text("Remove the marker").clicked() {
+                    self.pending.push(Command::EditMarker(r.id.clone(), None));
+                }
+                ui.end_row();
+                if let Some(note) = &r.note
+                    && !note.is_empty()
+                {
+                    ui.label("");
+                    ui.label(RichText::new(note).small().color(theme::MUTED));
+                    ui.end_row();
+                }
+            }
+        });
+    }
+}

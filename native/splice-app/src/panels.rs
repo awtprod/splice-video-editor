@@ -40,6 +40,13 @@ pub struct BinsView {
     pub renaming: Option<(MediaId, String)>,
 }
 
+impl BinsView {
+    /// The selected media items, in the pool's order.
+    pub fn selected_media(&self, p: &splice_model::schema::Project) -> Vec<MediaId> {
+        p.media.iter().filter(|m| self.selected.contains(&m.id)).map(|m| m.id.clone()).collect()
+    }
+}
+
 /// The inspector's edit buffer for the selected clip.
 #[derive(Default)]
 pub struct InspectorState {
@@ -485,7 +492,9 @@ impl SpliceApp {
             r.dnd_set_drag_payload(crate::timeline::SourceDrag(id));
         }
         let rect = egui::Rect::from_center_size(outer.center(), size);
-        if !program {
+        if program {
+            self.program_rect = Some(rect);
+        } else {
             self.source_rect = Some(rect);
         }
         ui.painter().rect_filled(outer, 0.0, Color32::BLACK);
@@ -680,8 +689,12 @@ impl SpliceApp {
                 }
             });
         });
+        self.trim_bar(ui);
         let aspect = p.width as f32 / p.height.max(1) as f32;
         let r = self.monitor_image(ui, true, aspect, 2.0);
+        if let Some(rect) = self.program_rect {
+            self.draw_split(ui, rect);
+        }
         if r.clicked() {
             self.focus = Focus::Program;
         }
@@ -784,7 +797,10 @@ impl SpliceApp {
         let mut look = ClipLook::default();
         let mut speed_change = None;
         let mut enable_change = None;
-        egui::Grid::new("inspector").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+        let local = self.clip_local(&clip);
+        let mut keyed: Vec<(&'static str, f64)> = Vec::new();
+        let mut key_rows: Vec<(&'static crate::grade::Prop, egui::Rect)> = Vec::new();
+        egui::Grid::new("inspector").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
             let l = ui.label("Name");
             let r = ui
                 .add(
@@ -829,35 +845,67 @@ impl SpliceApp {
                 speed_change = Some(self.inspector.speed / 100.0);
             }
             ui.end_row();
-            if clip.kind != ClipKind::Audio {
-                let field = |ui: &mut Ui,
-                             label: &str,
-                             v: &mut f64,
-                             range: std::ops::RangeInclusive<f64>,
-                             suffix: &str|
-                 -> bool {
-                    let l = ui.label(label);
-                    let r = ui.add(egui::DragValue::new(v).range(range).suffix(suffix).speed(0.5)).labelled_by(l.id);
-                    ui.end_row();
-                    r.drag_stopped() || (r.lost_focus() && !r.dragged()) || (r.changed() && !r.dragged())
+            // Keyframeable properties: an animated one shows its value at the playhead and an
+            // edit sets a keyframe there.
+            let group =
+                if clip.kind == ClipKind::Audio { crate::grade::Group::Sound } else { crate::grade::Group::Picture };
+            for prop in crate::grade::PROPS.iter().filter(|p| p.group == group) {
+                let animated = crate::grade::animated(&clip, prop);
+                let l = ui.label(prop.label);
+                let mut v = if animated {
+                    crate::grade::value_at(&clip, prop, local)
+                } else {
+                    match prop.name {
+                        "opacity" => self.inspector.opacity,
+                        "scale" => self.inspector.scale,
+                        "x" => self.inspector.x,
+                        "y" => self.inspector.y,
+                        "rotation" => self.inspector.rotation,
+                        _ => crate::grade::static_value(&clip, prop),
+                    }
                 };
-                if field(ui, "Opacity", &mut self.inspector.opacity, 0.0..=100.0, " %") {
-                    look.opacity = Some(self.inspector.opacity);
+                let r = ui
+                    .add(egui::DragValue::new(&mut v).range(prop.min..=prop.max).suffix(prop.suffix).speed(0.5))
+                    .labelled_by(l.id);
+                let done = r.drag_stopped() || (r.lost_focus() && !r.dragged()) || (r.changed() && !r.dragged());
+                if !animated {
+                    match prop.name {
+                        "opacity" => self.inspector.opacity = v,
+                        "scale" => self.inspector.scale = v,
+                        "x" => self.inspector.x = v,
+                        "y" => self.inspector.y = v,
+                        "rotation" => self.inspector.rotation = v,
+                        _ => {}
+                    }
                 }
-                if field(ui, "Scale", &mut self.inspector.scale, 10.0..=400.0, " %") {
-                    look.scale = Some(self.inspector.scale);
+                if done {
+                    if animated || prop.name == "volume" {
+                        keyed.push((prop.name, v));
+                    } else {
+                        match prop.name {
+                            "opacity" => look.opacity = Some(v),
+                            "scale" => look.scale = Some(v),
+                            "x" => look.x = Some(v),
+                            "y" => look.y = Some(v),
+                            _ => look.rotation = Some(v),
+                        }
+                    }
                 }
-                if field(ui, "Horizontal", &mut self.inspector.x, -100.0..=100.0, " %") {
-                    look.x = Some(self.inspector.x);
-                }
-                if field(ui, "Vertical", &mut self.inspector.y, -100.0..=100.0, " %") {
-                    look.y = Some(self.inspector.y);
-                }
-                if field(ui, "Rotation", &mut self.inspector.rotation, -180.0..=180.0, "°") {
-                    look.rotation = Some(self.inspector.rotation);
-                }
+                let (cell, _) =
+                    ui.allocate_exact_size(egui::vec2(170.0, ui.spacing().interact_size.y), egui::Sense::hover());
+                key_rows.push((prop, cell));
+                ui.end_row();
             }
         });
+        for (prop, cell) in key_rows {
+            let mut child =
+                ui.new_child(egui::UiBuilder::new().max_rect(cell).layout(egui::Layout::left_to_right(Align::Center)));
+            self.key_buttons(&mut child, &id, &clip, prop, local);
+        }
+        for (name, v) in keyed {
+            self.pending.push(Command::Key { clip: id.clone(), prop: name, edit: crate::commands::KeyEdit::Value(v) });
+            self.inspector.clip = None;
+        }
         if ui.button("Reset position").clicked() {
             look = ClipLook {
                 scale: Some(100.0),

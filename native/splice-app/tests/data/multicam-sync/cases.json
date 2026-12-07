@@ -1,0 +1,44 @@
+{
+  "timecode_text": {"method": "timecode", "fps": 24, "items": [
+    {"id": "a", "name": "A", "type": "video", "duration": 4, "fps": 24, "timecode": "01:00:00:12"},
+    {"id": "b", "name": "B", "type": "video", "duration": 4, "fps": 24, "timecode": "01:00:00:00"}]},
+  "timecode_frames": {"method": "timecode", "fps": 24, "items": [
+    {"id": "a", "name": "A", "type": "video", "duration": 4, "fps": 24, "timecode": 86412},
+    {"id": "b", "name": "B", "type": "video", "duration": 4, "fps": 24, "timecode": 86400}]},
+  "timecode_frames_at_the_items_rate": {"method": "timecode", "fps": 24, "items": [
+    {"id": "a", "name": "A", "type": "video", "duration": 4, "fps": 25, "timecode": 90025},
+    {"id": "b", "name": "B", "type": "video", "duration": 4, "fps": 25, "timecode": 90000}]},
+  "source_start_timecode_text": {"method": "timecode", "fps": 24, "items": [
+    {"id": "a", "name": "A", "type": "video", "duration": 4, "fps": 24, "sourceStartTimecode": "00:00:10:00"},
+    {"id": "b", "name": "B", "type": "video", "duration": 4, "fps": 24, "sourceStartTimecode": "00:00:09:12"}]},
+  "source_start_timecode_frames": {"method": "timecode", "fps": 24, "items": [
+    {"id": "a", "name": "A", "type": "video", "duration": 4, "fps": 24, "sourceStartTimecode": 240},
+    {"id": "b", "name": "B", "type": "video", "duration": 4, "fps": 24, "sourceStartTimecode": 252}]},
+  "null_timecode_falls_to_source_start": {"method": "timecode", "fps": 24, "items": [
+    {"id": "a", "name": "A", "type": "video", "duration": 4, "fps": 24, "timecode": null, "sourceStartTimecode": "00:00:01:00"},
+    {"id": "b", "name": "B", "type": "video", "duration": 4, "fps": 24, "timecode": "00:00:00:00"}]},
+  "unreadable_timecode_is_not_replaced": {"method": "timecode", "fps": 24, "items": [
+    {"id": "a", "name": "A", "type": "video", "duration": 4, "fps": 24, "timecode": "soon", "sourceStartTimecode": "00:00:01:00"},
+    {"id": "b", "name": "B", "type": "video", "duration": 4, "fps": 24, "timecode": "00:00:00:00"}]},
+  "drop_frame_timecode": {"method": "timecode", "fps": 29.97, "frameRate": "30000/1001", "items": [
+    {"id": "a", "name": "A", "type": "video", "duration": 4, "fps": 29.97, "timecode": "00:01:00;02"},
+    {"id": "b", "name": "B", "type": "video", "duration": 4, "fps": 29.97, "timecode": "00:00:59;20"}]},
+  "marker_numbers": {"method": "marker", "fps": 24, "items": [
+    {"id": "a", "name": "A", "type": "video", "duration": 4, "fps": 24, "markers": [{"time": 2.5}, {"time": 2}]},
+    {"id": "b", "name": "B", "type": "video", "duration": 4, "fps": 24, "markers": [{"time": 1.5}]}]},
+  "marker_numeric_text": {"method": "marker", "fps": 24, "items": [
+    {"id": "a", "name": "A", "type": "video", "duration": 4, "fps": 24, "markers": [{"time": "2"}]},
+    {"id": "b", "name": "B", "type": "video", "duration": 4, "fps": 24, "markers": [{"time": " 1.5 "}]}]},
+  "marker_text_forms": {"method": "marker", "fps": 24, "items": [
+    {"id": "a", "name": "A", "type": "video", "duration": 4, "fps": 24, "markers": [{"time": "0x2"}, {"time": "3e0"}]},
+    {"id": "b", "name": "B", "type": "video", "duration": 4, "fps": 24, "markers": [{"time": "1.25e0"}, {"time": "Infinity"}]}]},
+  "marker_null_and_negative": {"method": "marker", "fps": 24, "items": [
+    {"id": "a", "name": "A", "type": "video", "duration": 4, "fps": 24, "markers": [{"time": -1}, {"time": "1"}]},
+    {"id": "b", "name": "B", "type": "video", "duration": 4, "fps": 24, "markers": [{"time": null}, {"time": 0.5}]}]},
+  "unreadable_markers_fall_to_the_sequence": {"method": "marker", "fps": 24,
+    "clips": [{"id": "ca", "mediaId": "a", "type": "video", "track": 1, "start": 0, "duration": 4, "in": 1}],
+    "markers": [{"id": "m1", "name": "M", "time": 2}],
+    "items": [
+    {"id": "a", "name": "A", "type": "video", "duration": 6, "fps": 24, "markers": [{"time": "soon"}, {"name": "no time"}]},
+    {"id": "b", "name": "B", "type": "video", "duration": 4, "fps": 24, "markers": [{"time": 2.5}]}]}
+}

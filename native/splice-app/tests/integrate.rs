@@ -475,7 +475,7 @@ fn a_premiere_project_opens_read_only_and_saves_back_and_a_resolve_one_opens() {
         "the original is kept"
     );
     assert_ne!(std::fs::read(&prproj).unwrap(), original);
-    let reopened = splice_app::interchange::open(&prproj, foreign.index).unwrap();
+    let reopened = splice_app::interchange::open(&prproj, foreign.index, None).unwrap();
     let muted = reopened.project.track_mix.as_ref().and_then(|m| m.get("-1")).and_then(|x| x.mute) == Some(true);
     assert_eq!(muted, !a1, "the mute reached the Premiere project");
     // A Resolve project opens too (read only; there is no saving back to Resolve).
