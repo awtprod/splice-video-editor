@@ -10,6 +10,8 @@
 //! splice plan <project> --at <time>                 the frame plan as JSON (tests, debugging)
 //! splice codecs                                     export presets and which encoders this build has
 //! splice bench <project> [--frames N] [--mode playback|seek]   time per frame, GPU waited for
+//! splice stabilize <media> --in S --out S [--store DIR]   motion analysis of a source range
+//! splice stabilize --analysis ID [--store DIR]       analyse the range a reference analysis names
 //! splice raw probe|develop|decoders|bench ...       camera RAW without a project (see `raw.rs`)
 //! ```
 //!
@@ -43,6 +45,8 @@ const USAGE: &str = "usage:
   splice plan <project> --at <time>
   splice codecs
   splice bench <project> [--frames N] [--at TIME] [--size WxH] [--mode playback|seek]
+  splice stabilize <media> --in SECONDS --out SECONDS [--store DIR]
+  splice stabilize --analysis ID [--store DIR]
   splice raw probe <file> | raw decoders
   splice raw develop <dng> <out.rgb48> [--settings JSON] [--defaults JSON] [--format ID] [--scale 1|2|4|8] [--cpu] [--json]
   splice raw bench <dng> [--frames N] [--scale 1|2|4|8] [--settings JSON]
@@ -585,6 +589,58 @@ fn codecs() -> Result<ExitCode, Fail> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// A stabilisation analysis into the store (`--store`, else `<media root>/.effects/stabilize`):
+/// prints the analysis id and what it found as JSON; progress on stderr.
+fn stabilize(args: &Args) -> Result<ExitCode, Fail> {
+    use splice_engine::stabilize::{Status, Store};
+    let store = match (args.get("store"), media_root(args)) {
+        (Some(dir), _) => Store::new(dir),
+        (None, Some(root)) => Store::under_media_root(&root),
+        _ => return Err(usage("stabilize needs --store DIR or --media-root DIR")),
+    };
+    let stabilizer = splice_engine::stabilize::Stabilizer::new(store);
+    let id = match (args.positional.get(1), args.get("analysis")) {
+        (None, Some(id)) => {
+            stabilizer.start_reference(id).map_err(|e| Fail(1, e))?;
+            id.to_owned()
+        }
+        (Some(media), None) => {
+            let seconds = |name: &str| -> Result<f64, Fail> {
+                args.get(name)
+                    .ok_or_else(|| usage(&format!("stabilize needs --{name}")))?
+                    .parse()
+                    .map_err(|_| usage(&format!("--{name}: seconds")))
+            };
+            stabilizer.start(Path::new(media), seconds("in")?, seconds("out")?).map_err(|e| Fail(1, e))?
+        }
+        _ => return Err(usage("stabilize <media> --in S --out S, or stabilize --analysis ID")),
+    };
+    let mut last = -1.0;
+    let status = loop {
+        match stabilizer.status(&id) {
+            Status::Running { progress } => {
+                if progress - last >= 0.1 {
+                    eprintln!("stabilize {id}: {:.0} %", progress * 100.0);
+                    last = progress;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            other => break other,
+        }
+    };
+    match status {
+        Status::Done { frames, source, offset, shake } => {
+            print_json(&serde_json::json!({
+                "analysis": id, "state": "done", "frames": frames, "source": source, "offset": offset,
+                "shake": {"before": shake},
+            }));
+            Ok(ExitCode::SUCCESS)
+        }
+        Status::Failed(e) => Err(Fail(1, e)),
+        other => Err(Fail(1, format!("{other:?}"))),
+    }
+}
+
 fn run(raw: &[String]) -> Result<ExitCode, Fail> {
     let args = Args::parse(raw)?;
     match args.positional.first().map(String::as_str) {
@@ -596,6 +652,7 @@ fn run(raw: &[String]) -> Result<ExitCode, Fail> {
         Some("plan") => plan(&args),
         Some("codecs") => codecs(),
         Some("bench") => bench(&args),
+        Some("stabilize") => stabilize(&args),
         Some("raw") => raw::run(&args),
         _ => Err(usage("")),
     }
