@@ -9,8 +9,8 @@
 // never loaded; a server that exits shows its own message; the backend is started with the
 // launcher flags, the bundled FFmpeg folder first on PATH followed by the user's own entries
 // (Windows quoting, blank entries, no PATH, and "Path" vs "PATH" with one key passed on) and
-// SPLICE_FFMPEG_DIR; a RAW decoder on the user's PATH is found by raw_decode while ffmpeg stays
-// the bundled one; the default profile folder; the permission handlers; navigation,
+// SPLICE_FFMPEG_DIR on Windows, with the system tools on Linux; a RAW decoder on the user's PATH
+// is found by raw_decode; the default profile folder; the permission handlers; navigation,
 // window.open and <webview> are locked down.
 const assert = require('node:assert/strict')
 const { spawn, spawnSync } = require('node:child_process')
@@ -151,6 +151,7 @@ async function scenario(name) {
   mkdirSync(path.join(process.resourcesPath, 'splice'), { recursive: true }) // the server's working directory
   process.env.LOCALAPPDATA = path.join(work, 'Local')
   delete process.env.SPLICE_DATA_DIR
+  delete process.env.SPLICE_FFMPEG_DIR
   process.env.SPLICE_PORT = String(PORT)
   const bundled = path.join(process.resourcesPath, 'ffmpeg')
   mkdirSync(bundled)
@@ -185,16 +186,17 @@ async function scenario(name) {
   const server = JSON.parse(readFileSync(record, 'utf8'))
   const resources = process.resourcesPath
 
-  // Started as the launcher must start it: the bundled FFmpeg folder first on PATH, then the
-  // user's own entries, under exactly one PATH key ("Path" on Windows).
-  assert.equal(seen.command, path.join(resources, 'python', windows ? 'python.exe' : 'python3'))
+  assert.equal(seen.command, windows ? path.join(resources, 'python', 'python.exe') : '/usr/bin/python3')
   assert.deepEqual(server.args, ['-B', '-u', path.join(resources, 'splice', 'server.py'), '--port', String(PORT),
     '--exit-with-stdin', '--require-ffmpeg-features'])
-  const key = windows ? 'Path' : 'PATH'
-  assert.deepEqual(Object.keys(seen.env).filter(name => name.toLowerCase() === 'path'), [key], 'one PATH variable')
-  const separator = windows ? ';' : path.delimiter
-  assert.equal(seen.env[key], [bundled, ...userEntries].join(separator), 'PATH: the bundled FFmpeg, then the user\'s folders')
-  assert.equal(seen.env.SPLICE_FFMPEG_DIR, bundled)
+  assert.deepEqual(Object.keys(seen.env).filter(name => name.toLowerCase() === 'path'),
+    windows ? ['Path'] : Object.keys(paths))
+  if (windows) {
+    assert.equal(seen.env.Path, [bundled, ...userEntries].join(';'), 'PATH: the bundled FFmpeg, then the user\'s folders')
+  } else {
+    assert.equal(seen.env.PATH, paths.PATH, 'Linux inherits PATH')
+  }
+  assert.equal(seen.env.SPLICE_FFMPEG_DIR, windows ? bundled : undefined)
   if (spec.decoders) {
     const found = server.decoders
     assert.ok(found.status, `raw_decode did not run: ${found.error}`)
@@ -203,13 +205,15 @@ async function scenario(name) {
     assert.equal(braw.available, true, JSON.stringify(braw))
     assert.ok(same(realpathSync.native(braw.path), realpathSync.native(path.join(user, 'braw-decode' + (NATIVE_WINDOWS ? '.cmd' : '')))),
       `braw-decode on the user's PATH must be found, got ${braw.path}`)
-    assert.equal(found.ffmpeg, path.join(bundled, 'ffmpeg' + EXE), 'ffmpeg must be the bundled one')
-    assert.equal(found.ffprobe, path.join(bundled, 'ffprobe' + EXE), 'ffprobe must be the bundled one')
-    assert.equal(found.identity, path.join(bundled, 'ffmpeg' + EXE), 'delivery must probe the bundled ffmpeg')
-    assert.deepEqual(found.command, [path.join(bundled, 'ffmpeg' + EXE), '-version'], 'a bare "ffmpeg" must run the bundled one')
+    const ffmpeg = windows ? path.join(bundled, 'ffmpeg.exe') : path.join(user, 'ffmpeg')
+    const ffprobe = windows ? path.join(bundled, 'ffprobe.exe') : path.join(user, 'ffprobe')
+    assert.equal(found.ffmpeg, ffmpeg)
+    assert.equal(found.ffprobe, ffprobe)
+    assert.equal(found.identity, ffmpeg)
+    assert.deepEqual(found.command, [windows ? ffmpeg : 'ffmpeg', '-version'])
   }
   // Chromium's profile: %LOCALAPPDATA%\Splice\desktop unless --user-data-dir was given.
-  assert.equal(seen.userData, spec.userDataSwitch ? null : path.join(process.env.LOCALAPPDATA, 'Splice', 'desktop'))
+  assert.equal(seen.userData, windows && !spec.userDataSwitch ? path.join(process.env.LOCALAPPDATA, 'Splice', 'desktop') : null)
 
   if (spec.loads) {
     assert.deepEqual(seen.errors, [])

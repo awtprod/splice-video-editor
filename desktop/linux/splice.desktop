@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Splice
+Comment=Edit and export video
+Exec=splice
+Icon=splice
+Terminal=false
+Categories=AudioVideo;Video;AudioVideoEditing;
+StartupWMClass=splice

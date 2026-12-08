@@ -2,7 +2,7 @@
 
 Splice is a local, single-user video editor for Windows, Linux and macOS. It cuts, grades, mixes and delivers on your own machine, from camera originals it links in place rather than copies, and it exchanges work with Premiere Pro, DaVinci Resolve and other NLEs: Premiere `.prproj`, FCPXML, Final Cut Pro 7 XML, EDL, OpenTimelineIO, and Resolve projects and disk libraries.
 
-The editor runs in a Chromium window (Electron on Windows, Chrome, Chromium or Edge elsewhere) and talks to a Python server on `127.0.0.1` that uses FFmpeg for decoding and rendering. It opens with **Alpine Passage**, a 32-second sample sequence.
+The editor runs in a Chromium window (bundled Electron in the installers, Chrome, Chromium or Edge from source) and talks to a Python server on `127.0.0.1` that uses FFmpeg for decoding and rendering. It opens with **Alpine Passage**, a 32-second sample sequence.
 
 > **Status: pre-release.** The features described here are on the `dev` branch. No published release contains them yet (Splice is licensed under the [Apache License 2.0](#license)), and several features are verified only by Splice's own tests. Read [Limitations and known issues](#limitations-and-known-issues) before relying on it for paid work.
 
@@ -28,6 +28,12 @@ A single per-user EXE that bundles Python, FFmpeg and Electron, so nothing else 
 - Your data lives in `%LOCALAPPDATA%\Splice` and is kept when you uninstall.
 
 Full instructions and troubleshooting: [docs/windows.md](docs/windows.md).
+
+### Linux x86-64: the Debian package (`Splice-Linux-amd64.deb`)
+
+Open the package in your software installer and click **Install**, then start **Splice** from your app menu. The package targets Ubuntu 24.04 or newer and Debian 13 or newer. It bundles Electron, and the package manager installs Python and FFmpeg from your distribution. On desktops without a graphical package installer, use `sudo apt install ./Splice-Linux-amd64.deb`.
+
+Download the `Splice-Linux-amd64` artifact from the repository's *Linux installer* workflow. To build it locally, use `npm ci --prefix desktop/windows` followed by `python3 desktop/linux/build.py artifacts/installer`. Uninstalling the package keeps your projects, media, and desktop profile.
 
 ### Linux and macOS: run from source
 
