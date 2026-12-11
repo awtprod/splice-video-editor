@@ -562,7 +562,9 @@ jobs:
           dl="$RUNNER_TEMP/downloads"; mkdir -p "$dl"
           fetch() { [ -f "$dl/$1" ] || curl -sSfL --retry 3 -o "$dl/$1" "$FFMPEG_RELEASE/$1"; echo "$2  $dl/$1" | sha256sum -c -; }
           fetch "$FFMPEG_BUILD-win64-gpl-8.1.zip" "$GPL_SHA256"
-          unzip -q "$dl/$FFMPEG_BUILD-win64-gpl-8.1.zip" -d "$RUNNER_TEMP/gpl-zip"
+          # The runner image has no unzip; Windows' own tar (bsdtar) reads zip files.
+          mkdir -p "$RUNNER_TEMP/gpl-zip"
+          "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$dl/$FFMPEG_BUILD-win64-gpl-8.1.zip")" -C "$(cygpath -w "$RUNNER_TEMP/gpl-zip")"
           lgpl=$(cygpath -w "$RUNNER_TEMP/lgpl")
           gpl=$(cygpath -w "$RUNNER_TEMP/gpl-zip/$FFMPEG_BUILD-win64-gpl-8.1")
           {
@@ -693,7 +695,9 @@ jobs:
           dl="$RUNNER_TEMP/downloads"; mkdir -p "$dl"
           fetch() { [ -f "$dl/$1" ] || curl -sSfL --retry 3 -o "$dl/$1" "$FFMPEG_RELEASE/$1"; echo "$2  $dl/$1" | sha256sum -c -; }
           fetch "$FFMPEG_BUILD-win64-gpl-8.1.zip" "$GPL_SHA256"
-          unzip -q "$dl/$FFMPEG_BUILD-win64-gpl-8.1.zip" -d "$RUNNER_TEMP/gpl-zip"
+          # The runner image has no unzip; Windows' own tar (bsdtar) reads zip files.
+          mkdir -p "$RUNNER_TEMP/gpl-zip"
+          "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$dl/$FFMPEG_BUILD-win64-gpl-8.1.zip")" -C "$(cygpath -w "$RUNNER_TEMP/gpl-zip")"
           lgpl=$(cygpath -w "$RUNNER_TEMP/lgpl")
           gpl=$(cygpath -w "$RUNNER_TEMP/gpl-zip/$FFMPEG_BUILD-win64-gpl-8.1")
           {
