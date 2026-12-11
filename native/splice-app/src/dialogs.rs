@@ -101,14 +101,33 @@ impl Purpose {
     pub fn saves(&self) -> bool {
         matches!(self, Purpose::SaveAs | Purpose::ExportMarkers | Purpose::ExportCaptions)
     }
+    /// Whether a folder that is a Resolve library project (it holds a `Project.db`) is offered
+    /// as that project.
+    fn opens_projects(&self) -> bool {
+        matches!(self, Purpose::Open | Purpose::OpenResolve)
+    }
+    /// What this browser chooses, said under its title.
+    fn hint(&self) -> Option<&'static str> {
+        Some(match self {
+            Purpose::Open => {
+                "Splice projects, Premiere projects (.prproj), Resolve projects (.drp, or a project in a Resolve library) and FCPXML, XML, EDL or OTIO timelines."
+            }
+            Purpose::OpenResolve => {
+                "A Resolve project exported as .drp, or a project in a Resolve library (each is a folder holding Project.db; see Resolve projects under Places)."
+            }
+            Purpose::OpenPremiere => "A Premiere Pro project (.prproj).",
+            Purpose::ImportTimeline => "An FCPXML, FCP 7 XML, EDL or OTIO timeline.",
+            Purpose::Import => "Video, sound and still files. Ctrl+click to choose several.",
+            _ => return None,
+        })
+    }
     fn folders_only(&self) -> bool {
         matches!(self, Purpose::ImportFolder | Purpose::RelinkFolder | Purpose::LutFolder)
     }
     fn shows(&self, path: &Path) -> bool {
         match self {
-            Purpose::Open | Purpose::SaveAs => {
-                path.extension().is_some_and(|e| e == crate::document::EXTENSION || e == "json")
-            }
+            Purpose::Open => crate::interchange::OpenAs::of(path).is_some(),
+            Purpose::SaveAs => path.extension().is_some_and(|e| e == crate::document::EXTENSION || e == "json"),
             Purpose::Import | Purpose::Relink(_) => crate::probe::is_media_file(path),
             Purpose::ImportFolder | Purpose::RelinkFolder | Purpose::LutFolder => false,
             Purpose::Lut(_) => path.extension().is_some_and(|e| e.eq_ignore_ascii_case("cube")),
@@ -135,10 +154,96 @@ impl Purpose {
 pub struct Listing {
     /// The folder listed (`None`: a typed path that is not there; the browser stays put).
     pub dir: Option<PathBuf>,
-    pub entries: Vec<(PathBuf, bool)>,
+    pub entries: Vec<Entry>,
     pub error: Option<String>,
     /// A typed file: selected once its folder is listed.
     pub select: Option<PathBuf>,
+}
+
+/// What a listed file or folder is, for its icon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Group {
+    Folder,
+    Project,
+    Timeline,
+    Media,
+    Other,
+}
+
+/// A row of a folder's listing.
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub path: PathBuf,
+    pub name: String,
+    /// The name in lower case (the filter and the order by name).
+    key: String,
+    pub dir: bool,
+    /// A file this browser can choose (folders can always be gone into).
+    pub usable: bool,
+    /// A folder that is a Resolve library project: the `Project.db` it opens.
+    pub opens: Option<PathBuf>,
+    pub group: Group,
+    /// What it is, in words ("Resolve project", "MOV media", "Folder").
+    pub kind: String,
+    /// Bytes (files) and seconds since 1970 it was changed, for ordering.
+    pub bytes: u64,
+    pub mtime: i64,
+    /// The size and the change time as shown ("" when unknown).
+    pub size: String,
+    pub modified: String,
+}
+
+/// What a file or folder is, in words, and its group.
+fn describe(path: &Path, dir: bool, project: bool) -> (Group, String) {
+    if project {
+        return (Group::Project, "Resolve library project".into());
+    }
+    if dir {
+        return (Group::Folder, "Folder".into());
+    }
+    let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    if path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("project.db")) {
+        return (Group::Project, "Resolve library project".into());
+    }
+    let (group, kind) = match ext.as_str() {
+        e if e == crate::document::EXTENSION => (Group::Project, "Splice project"),
+        "prproj" => (Group::Project, "Premiere project"),
+        "drp" => (Group::Project, "Resolve project"),
+        "json" => (Group::Project, "Splice project (JSON)"),
+        "fcpxml" => (Group::Timeline, "FCPXML timeline"),
+        "xml" => (Group::Timeline, "XML timeline"),
+        "edl" => (Group::Timeline, "EDL timeline"),
+        "otio" => (Group::Timeline, "OTIO timeline"),
+        "cube" => (Group::Other, "Look (LUT)"),
+        "srt" | "vtt" => (Group::Other, "Captions"),
+        _ if crate::probe::is_media_file(path) => return (Group::Media, format!("{} media", ext.to_ascii_uppercase())),
+        "" => return (Group::Other, "File".into()),
+        _ => return (Group::Other, format!("{} file", ext.to_ascii_uppercase())),
+    };
+    (group, kind.into())
+}
+
+/// A size in bytes as people read it.
+pub fn size_text(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["bytes", "KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} bytes");
+    }
+    let mut v = bytes as f64;
+    let mut unit = 0;
+    while v >= 1024.0 && unit < UNITS.len() - 1 {
+        v /= 1024.0;
+        unit += 1;
+    }
+    if v < 10.0 { format!("{v:.1} {}", UNITS[unit]) } else { format!("{v:.0} {}", UNITS[unit]) }
+}
+
+/// A time (seconds since 1970) as a local date and time, `offset` seconds east of UTC.
+pub fn time_text(t: i64, offset: i64) -> String {
+    let local = t + offset;
+    let (y, m, d) = splice_nleprojects::resolve::rows::civil_from_days(local.div_euclid(86_400));
+    let secs = local.rem_euclid(86_400);
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", secs / 3600, (secs / 60) % 60)
 }
 
 /// The places and the recent folders that still exist, as read in the background.
@@ -187,6 +292,15 @@ fn read_off_thread<T: Send + 'static>(
     }
 }
 
+/// A column of the listing, to order it by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Column {
+    Name,
+    Kind,
+    Size,
+    Modified,
+}
+
 /// After this long a folder or the places still loading are said to be slow; after
 /// [`GIVE_UP`] they are given up as unavailable (the late answer is dropped).
 const SLOW: std::time::Duration = std::time::Duration::from_millis(1500);
@@ -202,8 +316,21 @@ pub struct FileBrowser {
     pub dir_text: String,
     /// The file name typed (save) or chosen.
     pub name: String,
-    pub entries: Vec<(PathBuf, bool)>,
+    pub entries: Vec<Entry>,
     pub selected: BTreeSet<PathBuf>,
+    /// The row the keyboard is on (a folder can be on it without being chosen).
+    pub cursor: Option<PathBuf>,
+    /// Only rows whose name holds this (any case).
+    pub filter: String,
+    /// Files of kinds this browser cannot choose are listed too (dimmed).
+    pub show_all: bool,
+    /// The listing's order: by which column, and whether reversed.
+    pub sort: (Column, bool),
+    /// The rows' scroll position and visible height last frame (to keep the cursor in view).
+    scroll_y: f32,
+    view_h: f32,
+    /// Move the scroll to this offset next frame.
+    scroll_to: Option<f32>,
     pub error: Option<String>,
     /// What to do after a successful save.
     pub then: Option<Then>,
@@ -246,6 +373,13 @@ impl FileBrowser {
             name: String::new(),
             entries: Vec::new(),
             selected: BTreeSet::new(),
+            cursor: None,
+            filter: String::new(),
+            show_all: false,
+            sort: (Column::Name, false),
+            scroll_y: 0.0,
+            view_h: 0.0,
+            scroll_to: None,
             error: None,
             then: None,
             confirm_replace: None,
@@ -328,7 +462,10 @@ impl FileBrowser {
                             self.dir = dir;
                             self.entries = l.entries;
                             self.selected.clear();
+                            self.cursor = None;
+                            self.scroll_to = Some(0.0);
                             if let Some(p) = l.select {
+                                self.cursor = Some(p.clone());
                                 self.selected.insert(p);
                             }
                             self.error = l.error;
@@ -386,7 +523,43 @@ impl FileBrowser {
 
     /// Whether `p` is a folder (`Some(true)`) or a file in the listing (`None`: not listed).
     pub fn entry_kind(&self, p: &Path) -> Option<bool> {
-        self.entries.iter().find(|(e, _)| e == p).map(|(_, d)| *d)
+        self.entries.iter().find(|e| e.path == p).map(|e| e.dir)
+    }
+
+    /// The project file a listed row opens: a file this browser can choose, or the
+    /// `Project.db` of a folder that is a Resolve library project.
+    pub fn file_to_open(&self, p: &Path) -> Option<PathBuf> {
+        let e = self.entries.iter().find(|e| e.path == p)?;
+        if e.dir { e.opens.clone() } else { e.usable.then(|| e.path.clone()) }
+    }
+
+    /// The rows shown, in order: indices into [`FileBrowser::entries`].
+    pub fn visible(&self) -> Vec<usize> {
+        let needle = self.filter.trim().to_lowercase();
+        let mut rows: Vec<usize> = (0..self.entries.len())
+            .filter(|&i| {
+                let e = &self.entries[i];
+                (e.dir || e.usable || self.show_all) && (needle.is_empty() || e.key.contains(&needle))
+            })
+            .collect();
+        let (column, reversed) = self.sort;
+        rows.sort_by(|&a, &b| {
+            let (a, b) = (&self.entries[a], &self.entries[b]);
+            let by = match column {
+                Column::Name => a.key.cmp(&b.key),
+                Column::Kind => a.kind.cmp(&b.kind).then_with(|| a.key.cmp(&b.key)),
+                Column::Size => a.bytes.cmp(&b.bytes).then_with(|| a.key.cmp(&b.key)),
+                Column::Modified => a.mtime.cmp(&b.mtime).then_with(|| a.key.cmp(&b.key)),
+            };
+            // Folders stay above files whichever way the rows are ordered.
+            b.dir.cmp(&a.dir).then(if reversed { by.reverse() } else { by })
+        });
+        rows
+    }
+
+    /// How many files of kinds this browser cannot choose are not shown.
+    pub fn hidden(&self) -> usize {
+        if self.show_all { 0 } else { self.entries.iter().filter(|e| !e.dir && !e.usable).count() }
     }
 
     /// Lists the current folder again.
@@ -402,6 +575,8 @@ impl FileBrowser {
         self.dir = dir.clone();
         self.entries.clear();
         self.selected.clear();
+        self.cursor = None;
+        self.filter.clear();
         self.error = None;
         self.ask(Want::First(vec![dir]));
     }
@@ -448,17 +623,48 @@ fn read_folder(dir: &Path, purpose: &Purpose, select: Option<PathBuf>) -> Listin
     splice_media::redact::remember_folder(dir);
     match std::fs::read_dir(dir) {
         Ok(rd) => {
-            let mut v: Vec<(PathBuf, bool)> = rd
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let offset = splice_nleprojects::resolve::facts::local_offset(now).unwrap_or(0);
+            let mut v: Vec<Entry> = rd
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
                 .map(|p| {
-                    let d = p.is_dir();
-                    (p, d)
+                    let meta = std::fs::metadata(&p).ok();
+                    let dir = meta.as_ref().is_some_and(std::fs::Metadata::is_dir);
+                    let opens = if dir && purpose.opens_projects() {
+                        Some(p.join("Project.db")).filter(|db| db.is_file())
+                    } else {
+                        None
+                    };
+                    let (group, kind) = describe(&p, dir, opens.is_some());
+                    let bytes = if dir { 0 } else { meta.as_ref().map_or(0, std::fs::Metadata::len) };
+                    let mtime = meta
+                        .as_ref()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_secs() as i64);
+                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    Entry {
+                        key: name.to_lowercase(),
+                        name,
+                        usable: !dir && purpose.shows(&p),
+                        opens,
+                        group,
+                        kind,
+                        size: if dir { String::new() } else { size_text(bytes) },
+                        modified: if mtime > 0 { time_text(mtime, offset) } else { String::new() },
+                        bytes,
+                        mtime,
+                        dir,
+                        path: p,
+                    }
                 })
-                .filter(|(p, d)| *d || purpose.shows(p))
                 .collect();
-            v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.file_name().cmp(&b.0.file_name())));
+            v.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.key.cmp(&b.key)));
             Listing { dir: Some(dir.to_path_buf()), entries: v, error: None, select }
         }
         Err(e) => Listing {
@@ -650,10 +856,14 @@ impl SpliceApp {
         self.save_prefs();
         match &b.purpose {
             Purpose::Open => {
-                let Some(p) = chosen.into_iter().find(|p| b.entry_kind(p) == Some(false)) else {
-                    b.error = Some("Choose a project file.".into());
+                let Some(p) = chosen.iter().find_map(|p| b.file_to_open(p)) else {
+                    b.error = Some("Choose a project or timeline file.".into());
                     return false;
                 };
+                // The unsaved-changes prompt was answered before this browser opened.
+                if crate::interchange::OpenAs::for_path(&p) == crate::interchange::OpenAs::Foreign {
+                    self.open_settled = Some(p.clone());
+                }
                 self.pending.push(Command::Open(p));
             }
             Purpose::SaveAs => {
@@ -812,7 +1022,7 @@ impl SpliceApp {
                 }
             }
             Purpose::OpenPremiere | Purpose::OpenResolve => {
-                let Some(p) = chosen.into_iter().find(|p| b.entry_kind(p) == Some(false)) else {
+                let Some(p) = chosen.iter().find_map(|p| b.file_to_open(p)) else {
                     b.error = Some("Choose a project file.".into());
                     return false;
                 };
@@ -892,206 +1102,7 @@ impl SpliceApp {
                 Dialog::RelinkChoices(choices)
             }
             Dialog::File(mut b) => {
-                // What the background reads found since the last frame (never a wait here); a
-                // read wakes the window when it answers, and a slow one is looked at again when
-                // it is due to be called slow or given up.
-                b.set_repaint(ctx);
-                b.poll();
-                if let Some(waited) = b.loading().or(b.places_loading()) {
-                    let next = if b.unwoken {
-                        std::time::Duration::from_millis(30)
-                    } else if waited < SLOW {
-                        SLOW - waited
-                    } else {
-                        GIVE_UP.saturating_sub(waited)
-                    };
-                    ctx.request_repaint_after(next.max(std::time::Duration::from_millis(30)));
-                } else {
-                    b.unwoken = false;
-                }
-                egui::Modal::new(Id::unique("file-browser")).show(ctx, |ui| {
-                    ui.set_width(820.0);
-                    ui.heading(b.purpose.title());
-                    ui.horizontal(|ui| {
-                        if ui.button("Up").clicked()
-                            && let Some(parent) = b.dir.parent().map(Path::to_path_buf)
-                        {
-                            b.enter(parent);
-                        }
-                        let l = ui.label("Folder");
-                        let r = ui
-                            .add(egui::TextEdit::singleline(&mut b.dir_text).desired_width(f32::INFINITY))
-                            .labelled_by(l.id);
-                        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                            b.go_to(PathBuf::from(b.dir_text.trim()));
-                        }
-                    });
-                    let mut go_into = None;
-                    let mut confirm = false;
-                    let mut replace = false;
-                    ui.horizontal_top(|ui| {
-                        // Places and recent folders: one click to another drive, card or project.
-                        ui.vertical(|ui| {
-                            ui.set_width(170.0);
-                            egui::ScrollArea::vertical()
-                                .id_salt("places")
-                                .max_height(360.0)
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    ui.label(RichText::new("Places").weak());
-                                    if b.places_loading().is_some() {
-                                        ui.horizontal(|ui| {
-                                            ui.spinner();
-                                            ui.label(RichText::new("Loading…").weak());
-                                        });
-                                    } else if b.places_unavailable {
-                                        ui.label(
-                                            RichText::new("Unavailable: a drive is not responding").color(theme::WARN),
-                                        );
-                                    }
-                                    for p in b.places.clone() {
-                                        let r = ui
-                                            .selectable_label(b.dir == p.path, &p.label)
-                                            .on_hover_text(p.path.display().to_string());
-                                        if r.clicked() {
-                                            go_into = Some(p.path.clone());
-                                        }
-                                    }
-                                    if !b.recent.is_empty() {
-                                        ui.add_space(6.0);
-                                        ui.label(RichText::new("Recent folders").weak());
-                                        for d in b.recent.clone() {
-                                            let name = d
-                                                .file_name()
-                                                .map(|n| n.to_string_lossy().into_owned())
-                                                .unwrap_or_else(|| d.display().to_string());
-                                            let r = ui
-                                                .selectable_label(b.dir == d, name)
-                                                .on_hover_text(d.display().to_string());
-                                            if r.clicked() {
-                                                go_into = Some(d.clone());
-                                            }
-                                        }
-                                    }
-                                });
-                        });
-                        // (Not a separator: in a row it takes the row's whole height, which
-                        // re-sizes the dialog every frame.)
-                        ui.add_space(10.0);
-                        ui.vertical(|ui| {
-                            egui::ScrollArea::vertical().max_height(360.0).auto_shrink([false, false]).show(ui, |ui| {
-                                if let Some(waited) = b.loading() {
-                                    ui.horizontal(|ui| {
-                                        ui.spinner();
-                                        if waited < SLOW {
-                                            ui.label(RichText::new("Loading…").weak());
-                                        } else {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "Still waiting for {} (a slow or disconnected drive?). You can choose another place.",
-                                                    b.dir.display()
-                                                ))
-                                                .color(theme::WARN),
-                                            );
-                                        }
-                                    });
-                                } else if b.entries.is_empty() && b.error.is_none() {
-                                    ui.label(
-                                        RichText::new(if b.purpose.folders_only() {
-                                            "No folders here. Choose this folder, or go to another."
-                                        } else {
-                                            "Nothing here Splice can use: no folders and no files of this kind."
-                                        })
-                                        .weak(),
-                                    );
-                                }
-                                for (path, dir) in b.entries.clone() {
-                                    let name =
-                                        path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                                    let label = if dir { format!("{name}/") } else { name.clone() };
-                                    let selected = b.selected.contains(&path);
-                                    let r = ui.selectable_label(selected, label);
-                                    if r.clicked() {
-                                        let multi = ui.input(|i| i.modifiers.command || i.modifiers.ctrl)
-                                            && b.purpose == Purpose::Import;
-                                        if !multi {
-                                            b.selected.clear();
-                                        }
-                                        if selected && multi {
-                                            b.selected.remove(&path);
-                                        } else if !dir || b.purpose.folders_only() {
-                                            b.selected.insert(path.clone());
-                                        }
-                                        if !dir && b.purpose.saves() {
-                                            b.name = name.clone();
-                                            b.selected.clear();
-                                            b.confirm_replace = None;
-                                        }
-                                    }
-                                    if r.double_clicked() {
-                                        if dir {
-                                            go_into = Some(path.clone());
-                                        } else {
-                                            b.selected.clear();
-                                            b.selected.insert(path.clone());
-                                            confirm = true;
-                                        }
-                                    }
-                                }
-                            });
-                        });
-                    });
-                    if let Some(d) = go_into {
-                        b.enter(d);
-                    }
-                    if b.purpose.saves() {
-                        ui.horizontal(|ui| {
-                            let l = ui.label("File name");
-                            ui.text_edit_singleline(&mut b.name).labelled_by(l.id);
-                        });
-                    }
-                    if let Some(e) = &b.error {
-                        ui.colored_label(theme::WARN, e);
-                    }
-                    if let Some(target) = b.confirm_replace.clone() {
-                        ui.horizontal(|ui| {
-                            let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                            ui.colored_label(theme::WARN, format!("{name} already exists. Replace it?"));
-                            if ui.button("Replace").clicked() {
-                                confirm = true;
-                                replace = true;
-                            }
-                            if ui.button("Don't replace").clicked() {
-                                b.confirm_replace = None;
-                            }
-                        });
-                    }
-                    ui.horizontal(|ui| {
-                        let ok = match b.purpose {
-                            Purpose::SaveAs => "Save",
-                            Purpose::Open => "Open",
-                            Purpose::ImportFolder => "Import this folder",
-                            Purpose::RelinkFolder => "Search this folder",
-                            Purpose::Relink(_) => "Relink",
-                            Purpose::Import => "Import",
-                            Purpose::OpenPremiere | Purpose::OpenResolve => "Read",
-                            Purpose::Lut(_) => "Apply",
-                            Purpose::LutFolder => "Browse this folder",
-                            Purpose::ExportMarkers | Purpose::ExportCaptions => "Export",
-                            Purpose::ImportCaptions => "Import",
-                            Purpose::ImportTimeline => "Import",
-                        };
-                        if ui.button(ok).clicked() {
-                            confirm = true;
-                        }
-                        if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                            keep = false;
-                        }
-                    });
-                    if confirm && self.choose(&mut b, replace) {
-                        keep = false;
-                    }
-                });
+                self.file_browser(ctx, &mut b, &mut keep);
                 Dialog::File(b)
             }
             Dialog::Unsaved(then) => {
@@ -1480,6 +1491,547 @@ impl SpliceApp {
         };
         if keep && self.dialog.is_none() {
             self.dialog = Some(dialog);
+        }
+    }
+}
+
+/// The browser's row height, and its columns' widths (the name takes the rest).
+const ROW_H: f32 = 24.0;
+const KIND_W: f32 = 150.0;
+const SIZE_W: f32 = 80.0;
+const MODIFIED_W: f32 = 128.0;
+
+/// Paints a listed row's icon in `r`.
+fn paint_entry_icon(p: &egui::Painter, r: egui::Rect, group: Group, dim: bool) {
+    use egui::{Stroke, pos2};
+    let color = match group {
+        Group::Folder => egui::Color32::from_rgb(0xc9, 0xa8, 0x55),
+        Group::Project => theme::ACCENT,
+        Group::Timeline => theme::CLIP_TITLE,
+        Group::Media => theme::CLIP_VIDEO,
+        Group::Other => theme::MUTED,
+    };
+    let color = if dim { color.gamma_multiply(0.45) } else { color };
+    if group == Group::Folder {
+        crate::icons::paint(p, r, crate::icons::Icon::Folder, color);
+        return;
+    }
+    // A page with a folded corner (a project's is filled).
+    let c = r.center();
+    let (w, h) = (r.height() * 0.30, r.height() * 0.38);
+    let fold = w * 0.7;
+    let pts = vec![
+        pos2(c.x - w, c.y - h),
+        pos2(c.x + w - fold, c.y - h),
+        pos2(c.x + w, c.y - h + fold),
+        pos2(c.x + w, c.y + h),
+        pos2(c.x - w, c.y + h),
+    ];
+    if group == Group::Project {
+        p.add(egui::Shape::convex_polygon(pts, color.gamma_multiply(0.35), Stroke::new(1.2, color)));
+    } else {
+        p.add(egui::Shape::closed_line(pts, Stroke::new(1.2, color)));
+    }
+}
+
+/// Paints a place's icon in `r`: a drive for a volume's root, else a folder.
+fn paint_place_icon(p: &egui::Painter, r: egui::Rect, place: &crate::places::Place) {
+    use egui::{Stroke, pos2};
+    if place.label == crate::places::RESOLVE_PROJECTS {
+        paint_entry_icon(p, r, Group::Project, false);
+    } else if place.path.parent().is_none() {
+        let c = r.center();
+        let (w, h) = (r.height() * 0.36, r.height() * 0.22);
+        let body = egui::Rect::from_center_size(c, egui::vec2(w * 2.0, h * 2.0));
+        p.rect_stroke(body, 2.0, Stroke::new(1.2, theme::MUTED), egui::StrokeKind::Inside);
+        p.circle_filled(pos2(body.right() - 4.0, c.y), 1.6, theme::ACCENT);
+    } else {
+        crate::icons::paint(p, r, crate::icons::Icon::Folder, egui::Color32::from_rgb(0xc9, 0xa8, 0x55));
+    }
+}
+
+/// A row in the browser's side bar: icon and label, the whole width clickable.
+fn place_row(ui: &mut egui::Ui, place: &crate::places::Place, label: &str, selected: bool) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), egui::Sense::click());
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
+    if ui.is_rect_visible(rect) {
+        let p = ui.painter_at(rect);
+        if selected {
+            p.rect_filled(rect, 3.0, theme::ACCENT_DARK);
+        } else if r.hovered() {
+            p.rect_filled(rect, 3.0, ui.visuals().widgets.hovered.weak_bg_fill);
+        }
+        let icon = egui::Rect::from_min_size(rect.min + egui::vec2(4.0, 3.0), egui::vec2(18.0, 18.0));
+        paint_place_icon(&p, icon, place);
+        p.text(
+            egui::pos2(rect.left() + 28.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::TextStyle::Body.resolve(ui.style()),
+            if selected { theme::ACCENT } else { theme::TEXT },
+        );
+    }
+    r.on_hover_text(place.path.display().to_string())
+}
+
+impl SpliceApp {
+    /// Draws the file browser (from [`SpliceApp::show_dialog`]).
+    fn file_browser(&mut self, ctx: &egui::Context, b: &mut FileBrowser, keep: &mut bool) {
+        // What the background reads found since the last frame (never a wait here); a read
+        // wakes the window when it answers, and a slow one is looked at again when it is due to
+        // be called slow or given up.
+        b.set_repaint(ctx);
+        b.poll();
+        if let Some(waited) = b.loading().or(b.places_loading()) {
+            let next = if b.unwoken {
+                std::time::Duration::from_millis(30)
+            } else if waited < SLOW {
+                SLOW - waited
+            } else {
+                GIVE_UP.saturating_sub(waited)
+            };
+            ctx.request_repaint_after(next.max(std::time::Duration::from_millis(30)));
+        } else {
+            b.unwoken = false;
+        }
+        let screen = ctx.content_rect();
+        let width = (screen.width() - 80.0).clamp(560.0, 1120.0);
+        let list_h = (screen.height() - 330.0).clamp(160.0, 560.0);
+        let mut go_into: Option<PathBuf> = None;
+        let mut confirm = false;
+        let mut replace = false;
+
+        // The keyboard, when no text field has it: arrows move, Enter opens, Backspace goes up.
+        let visible = b.visible();
+        let typing = ctx.memory(|m| m.focused().is_some());
+        if !typing && b.loading().is_none() {
+            let (down, up, enter, back, home, end) = ctx.input(|i| {
+                (
+                    i.key_pressed(egui::Key::ArrowDown),
+                    i.key_pressed(egui::Key::ArrowUp),
+                    i.key_pressed(egui::Key::Enter),
+                    i.key_pressed(egui::Key::Backspace),
+                    i.key_pressed(egui::Key::Home),
+                    i.key_pressed(egui::Key::End),
+                )
+            });
+            let at = b.cursor.as_ref().and_then(|c| visible.iter().position(|&i| &b.entries[i].path == c));
+            let target = match (at, down, up, home, end) {
+                (_, _, _, true, _) => Some(0),
+                (_, _, _, _, true) => visible.len().checked_sub(1),
+                (None, true, _, _, _) | (None, _, true, _, _) => Some(0),
+                (Some(a), true, _, _, _) => Some((a + 1).min(visible.len().saturating_sub(1))),
+                (Some(a), _, true, _, _) => Some(a.saturating_sub(1)),
+                _ => None,
+            };
+            if let Some(t) = target.filter(|_| !visible.is_empty()) {
+                let e = &b.entries[visible[t]];
+                b.cursor = Some(e.path.clone());
+                b.selected.clear();
+                if (!e.dir && e.usable) || e.opens.is_some() || (e.dir && b.purpose.folders_only()) {
+                    b.selected.insert(e.path.clone());
+                }
+                if !e.dir && e.usable && b.purpose.saves() {
+                    b.name = e.name.clone();
+                    b.selected.clear();
+                }
+                let top = t as f32 * ROW_H;
+                if top < b.scroll_y {
+                    b.scroll_to = Some(top);
+                } else if top + ROW_H > b.scroll_y + b.view_h {
+                    b.scroll_to = Some(top + ROW_H - b.view_h);
+                }
+            }
+            if enter {
+                let on = b.cursor.as_ref().and_then(|c| b.entries.iter().find(|e| &e.path == c));
+                // Enter on a folder goes into it; on a file or a Resolve project, chooses it.
+                match on {
+                    Some(e) if e.dir && e.opens.is_none() => go_into = Some(e.path.clone()),
+                    _ => confirm = true,
+                }
+            }
+            if back && let Some(parent) = b.dir.parent() {
+                go_into = Some(parent.to_path_buf());
+            }
+        }
+
+        egui::Modal::new(Id::unique("file-browser")).show(ctx, |ui| {
+            ui.set_width(width);
+            ui.heading(b.purpose.title());
+            if let Some(hint) = b.purpose.hint() {
+                ui.label(RichText::new(hint).weak());
+            }
+            ui.add_space(4.0);
+            // Up, the path as buttons, and the path to type.
+            ui.horizontal(|ui| {
+                let up = ui.add_enabled(b.dir.parent().is_some(), egui::Button::new("Up"));
+                if up.on_hover_text("The folder above (Backspace)").clicked()
+                    && let Some(parent) = b.dir.parent().map(Path::to_path_buf)
+                {
+                    go_into = Some(parent);
+                }
+                if ui.button("Refresh").on_hover_text("List this folder again").clicked() {
+                    go_into = Some(b.dir.clone());
+                }
+                let l = ui.label("Folder");
+                // (No hint text: egui names a text field by its hint, and this one is "Folder".)
+                let r = ui
+                    .add(egui::TextEdit::singleline(&mut b.dir_text).desired_width(f32::INFINITY))
+                    .labelled_by(l.id)
+                    .on_hover_text("Type or paste a folder or file path, then press Enter");
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    b.go_to(PathBuf::from(b.dir_text.trim()));
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let parts: Vec<PathBuf> = b.dir.ancestors().map(Path::to_path_buf).collect();
+                for (n, part) in parts.iter().rev().enumerate() {
+                    if n > 0 {
+                        ui.label(RichText::new("›").weak());
+                    }
+                    let name = part
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| part.display().to_string().trim_end_matches(['\\', '/']).to_string());
+                    let name = if name.is_empty() { "/".to_string() } else { name };
+                    let here = *part == b.dir;
+                    let text = if here { RichText::new(name).color(theme::ACCENT) } else { RichText::new(name) };
+                    if ui.add(egui::Button::new(text).frame(false)).clicked() && !here {
+                        go_into = Some(part.clone());
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal_top(|ui| {
+                // Places and recent folders: one click to another drive, card or project.
+                ui.vertical(|ui| {
+                    ui.set_width(190.0);
+                    ui.set_min_height(list_h + ROW_H + 6.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("places")
+                        .max_height(list_h + ROW_H + 6.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.label(RichText::new("Places").weak());
+                            if b.places_loading().is_some() {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(RichText::new("Loading…").weak());
+                                });
+                            } else if b.places_unavailable {
+                                ui.label(RichText::new("Unavailable: a drive is not responding").color(theme::WARN));
+                            }
+                            for p in b.places.clone() {
+                                if place_row(ui, &p, &p.label, b.dir == p.path).clicked() {
+                                    go_into = Some(p.path.clone());
+                                }
+                            }
+                            if !b.recent.is_empty() {
+                                ui.add_space(8.0);
+                                ui.label(RichText::new("Recent folders").weak());
+                                for d in b.recent.clone() {
+                                    let name = d
+                                        .file_name()
+                                        .map(|n| n.to_string_lossy().into_owned())
+                                        .unwrap_or_else(|| d.display().to_string());
+                                    let place = crate::places::Place { label: name.clone(), path: d.clone() };
+                                    if place_row(ui, &place, &name, b.dir == d).clicked() {
+                                        go_into = Some(d.clone());
+                                    }
+                                }
+                            }
+                        });
+                });
+                // (Not a separator: in a row it takes the row's whole height, which re-sizes the
+                // dialog every frame.)
+                ui.add_space(8.0);
+                ui.vertical(|ui| {
+                    let w = ui.available_width();
+                    let name_w = (w - KIND_W - SIZE_W - MODIFIED_W - 12.0).max(120.0);
+                    // The column headings: click to order by one, again to reverse.
+                    let (head, _) = ui.allocate_exact_size(egui::vec2(w, ROW_H), egui::Sense::hover());
+                    ui.painter().rect_filled(head, 3.0, theme::PANEL);
+                    let columns = [
+                        (Column::Name, "Name", head.left() + 30.0, name_w - 30.0),
+                        (Column::Kind, "Kind", head.left() + name_w, KIND_W),
+                        (Column::Size, "Size", head.left() + name_w + KIND_W, SIZE_W),
+                        (Column::Modified, "Modified", head.left() + name_w + KIND_W + SIZE_W, MODIFIED_W),
+                    ];
+                    for (column, title, x, cw) in columns {
+                        let rect = egui::Rect::from_min_size(egui::pos2(x, head.top()), egui::vec2(cw, ROW_H));
+                        let r = ui.interact(rect, Id::unique(("file-browser-column", title)), egui::Sense::click());
+                        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Order by {title}")));
+                        let color = if r.hovered() || b.sort.0 == column { theme::TEXT } else { theme::MUTED };
+                        let shown = ui.painter().text(
+                            egui::pos2(x, head.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            title,
+                            egui::TextStyle::Small.resolve(ui.style()),
+                            color,
+                        );
+                        // The order's direction, drawn (the interface font has no arrows).
+                        if b.sort.0 == column {
+                            let c = egui::pos2(shown.right() + 8.0, head.center().y);
+                            let (dx, dy) = (3.5, if b.sort.1 { 2.5 } else { -2.5 });
+                            let points =
+                                vec![egui::pos2(c.x - dx, c.y - dy), egui::pos2(c.x + dx, c.y - dy), egui::pos2(c.x, c.y + dy)];
+                            ui.painter().add(egui::Shape::convex_polygon(points, theme::ACCENT, egui::Stroke::NONE));
+                        }
+                        if r.clicked() {
+                            b.sort = (column, b.sort.0 == column && !b.sort.1);
+                        }
+                    }
+                    let mut area = egui::ScrollArea::vertical()
+                        .id_salt("file-browser-rows")
+                        .max_height(list_h)
+                        .auto_shrink([false, false]);
+                    if let Some(y) = b.scroll_to.take() {
+                        area = area.vertical_scroll_offset(y);
+                    }
+                    let empty = visible.is_empty();
+                    // The list takes its full height from the first frame: a modal's first frame
+                    // measures it, and a scroll area then shrinks to what it holds, so the dialog
+                    // would grow and move under the pointer once the folder is listed.
+                    let list_top = ui.cursor().top();
+                    let out = area.show_rows(ui, ROW_H, visible.len().max(1), |ui, range| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        if empty {
+                            if let Some(waited) = b.loading() {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    if waited < SLOW {
+                                        ui.label(RichText::new("Loading…").weak());
+                                    } else {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Still waiting for {} (a slow or disconnected drive?). You can choose another place.",
+                                                b.dir.display()
+                                            ))
+                                            .color(theme::WARN),
+                                        );
+                                    }
+                                });
+                            } else if b.error.is_none() {
+                                let text = if !b.filter.trim().is_empty() {
+                                    "Nothing here matches the filter."
+                                } else if b.purpose.folders_only() {
+                                    "No folders here. Choose this folder, or go to another."
+                                } else {
+                                    "Nothing here Splice can use: no folders and no files of this kind."
+                                };
+                                ui.label(RichText::new(text).weak());
+                            }
+                            return;
+                        }
+                        for &i in &visible[range] {
+                            let e = &b.entries[i];
+                            let chosen = b.selected.contains(&e.path);
+                            let on = b.cursor.as_ref() == Some(&e.path);
+                            let enabled = e.dir || e.usable;
+                            let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+                            let (rect, r) = ui.allocate_exact_size(egui::vec2(w, ROW_H), sense);
+                            let label = e.name.clone();
+                            r.widget_info(|| {
+                                egui::WidgetInfo::selected(egui::Role::Button, enabled, chosen, &label)
+                            });
+                            if ui.is_rect_visible(rect) {
+                                let p = ui.painter_at(rect);
+                                if chosen {
+                                    p.rect_filled(rect, 3.0, theme::ACCENT_DARK);
+                                } else if on {
+                                    p.rect_stroke(rect.shrink(0.5), 3.0, egui::Stroke::new(1.0, theme::LINE), egui::StrokeKind::Inside);
+                                } else if r.hovered() && enabled {
+                                    p.rect_filled(rect, 3.0, ui.visuals().widgets.hovered.weak_bg_fill);
+                                }
+                                let icon = egui::Rect::from_min_size(rect.min + egui::vec2(6.0, 3.0), egui::vec2(18.0, 18.0));
+                                paint_entry_icon(&p, icon, e.group, !enabled);
+                                let body = egui::TextStyle::Body.resolve(ui.style());
+                                let small = egui::TextStyle::Small.resolve(ui.style());
+                                let text = if !enabled {
+                                    theme::MUTED.gamma_multiply(0.7)
+                                } else if chosen {
+                                    theme::ACCENT
+                                } else {
+                                    theme::TEXT
+                                };
+                                let cell = |x: f32, cw: f32| {
+                                    egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(cw - 8.0, ROW_H))
+                                };
+                                let name_cell = cell(rect.left() + 30.0, name_w - 30.0);
+                                let galley = ui.painter().layout(e.name.clone(), body, text, f32::INFINITY);
+                                let clipped = galley.size().x > name_cell.width();
+                                p.with_clip_rect(name_cell).galley(
+                                    egui::pos2(name_cell.left(), rect.center().y - galley.size().y / 2.0),
+                                    galley,
+                                    text,
+                                );
+                                let muted = if enabled { theme::MUTED } else { theme::MUTED.gamma_multiply(0.6) };
+                                for (x, cw, value) in [
+                                    (rect.left() + name_w, KIND_W, &e.kind),
+                                    (rect.left() + name_w + KIND_W, SIZE_W, &e.size),
+                                    (rect.left() + name_w + KIND_W + SIZE_W, MODIFIED_W, &e.modified),
+                                ] {
+                                    let c = cell(x, cw);
+                                    p.with_clip_rect(c).text(
+                                        egui::pos2(c.left(), rect.center().y),
+                                        egui::Align2::LEFT_CENTER,
+                                        value,
+                                        small.clone(),
+                                        muted,
+                                    );
+                                }
+                                if clipped && r.hovered() {
+                                    r.clone().on_hover_text(e.name.clone());
+                                }
+                            }
+                            if !enabled {
+                                r.on_hover_text("Splice cannot use this kind of file here.");
+                                continue;
+                            }
+                            if r.clicked() {
+                                let multi =
+                                    ui.input(|i| i.modifiers.command || i.modifiers.ctrl) && b.purpose == Purpose::Import;
+                                if !multi {
+                                    b.selected.clear();
+                                }
+                                b.cursor = Some(e.path.clone());
+                                if chosen && multi {
+                                    b.selected.remove(&e.path);
+                                } else if !e.dir || e.opens.is_some() || b.purpose.folders_only() {
+                                    b.selected.insert(e.path.clone());
+                                }
+                                if !e.dir && b.purpose.saves() {
+                                    b.name = e.name.clone();
+                                    b.selected.clear();
+                                    b.confirm_replace = None;
+                                }
+                            }
+                            if r.double_clicked() {
+                                if e.dir && e.opens.is_none() {
+                                    go_into = Some(e.path.clone());
+                                } else {
+                                    b.selected.clear();
+                                    b.selected.insert(e.path.clone());
+                                    confirm = true;
+                                }
+                            }
+                        }
+                    });
+                    let used = ui.cursor().top() - list_top;
+                    if used < list_h {
+                        ui.add_space(list_h - used);
+                    }
+                    b.scroll_y = out.state.clamped_offset().y;
+                    b.view_h = out.inner_rect.height();
+                    // The filter, and what is not shown.
+                    ui.horizontal(|ui| {
+                        let l = ui.label("Filter");
+                        ui.add(egui::TextEdit::singleline(&mut b.filter).desired_width(200.0))
+                            .labelled_by(l.id)
+                            .on_hover_text("Only names holding this text (any case)");
+                        if !b.purpose.folders_only() {
+                            let hidden = b.hidden();
+                            ui.checkbox(&mut b.show_all, "Show all files").on_hover_text(
+                                "List files of other kinds too (dimmed): they show what is in the folder, but cannot be chosen here.",
+                            );
+                            if hidden > 0 {
+                                ui.label(RichText::new(format!(
+                                    "{hidden} {} of other kinds not shown",
+                                    if hidden == 1 { "file" } else { "files" }
+                                ))
+                                .weak());
+                            }
+                        }
+                    });
+                });
+            });
+            if let Some(d) = go_into.take() {
+                b.enter(d);
+            }
+            if b.purpose.saves() {
+                ui.horizontal(|ui| {
+                    let l = ui.label("File name");
+                    ui.add(egui::TextEdit::singleline(&mut b.name).desired_width(f32::INFINITY)).labelled_by(l.id);
+                });
+            }
+            if let Some(e) = &b.error {
+                ui.colored_label(theme::WARN, e);
+            }
+            if let Some(target) = b.confirm_replace.clone() {
+                ui.horizontal(|ui| {
+                    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    ui.colored_label(theme::WARN, format!("{name} already exists. Replace it?"));
+                    if ui.button("Replace").clicked() {
+                        confirm = true;
+                        replace = true;
+                    }
+                    if ui.button("Don't replace").clicked() {
+                        b.confirm_replace = None;
+                    }
+                });
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let ok = match b.purpose {
+                    Purpose::SaveAs => "Save",
+                    Purpose::Open => "Open",
+                    Purpose::ImportFolder => "Import this folder",
+                    Purpose::RelinkFolder => "Search this folder",
+                    Purpose::Relink(_) => "Relink",
+                    Purpose::Import => "Import",
+                    Purpose::OpenPremiere | Purpose::OpenResolve => "Read",
+                    Purpose::Lut(_) => "Apply",
+                    Purpose::LutFolder => "Browse this folder",
+                    Purpose::ExportMarkers | Purpose::ExportCaptions => "Export",
+                    Purpose::ImportCaptions => "Import",
+                    Purpose::ImportTimeline => "Import",
+                };
+                // What will be chosen, in words.
+                let summary = match b.selected.len() {
+                    0 if b.purpose.folders_only() => format!("This folder: {}", b.dir.display()),
+                    0 if b.purpose.saves() => String::new(),
+                    0 => "Nothing chosen: click a file (double-click opens it).".into(),
+                    1 => b.selected.iter().next().map(|p| p.display().to_string()).unwrap_or_default(),
+                    n => format!("{n} files chosen"),
+                };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        *keep = false;
+                    }
+                    let ready = !b.selected.is_empty() || b.purpose.folders_only() || b.purpose.saves();
+                    let text = if ready { RichText::new(ok).strong().color(theme::ACCENT) } else { RichText::new(ok) };
+                    let mut button = egui::Button::new(text).min_size(egui::vec2(84.0, 0.0));
+                    if ready {
+                        button = button.fill(theme::ACCENT_DARK).stroke(egui::Stroke::new(1.0, theme::ACCENT));
+                    }
+                    if ui.add(button).clicked() {
+                        confirm = true;
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(summary).weak()).truncate());
+                    });
+                });
+            });
+            if confirm {
+                // Open on a folder (not a project) goes into it.
+                let folder = b
+                    .selected
+                    .is_empty()
+                    .then(|| b.cursor.as_ref().and_then(|c| b.entries.iter().find(|e| &e.path == c)))
+                    .flatten()
+                    .filter(|e| e.dir && e.opens.is_none() && !b.purpose.folders_only() && !b.purpose.saves())
+                    .map(|e| e.path.clone());
+                if let Some(d) = folder {
+                    b.enter(d);
+                } else if self.choose(b, replace) {
+                    *keep = false;
+                }
+            }
+        });
+        if let Some(d) = go_into {
+            b.enter(d);
         }
     }
 }

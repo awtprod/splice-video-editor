@@ -411,6 +411,19 @@ impl SpliceApp {
                 self.replace_document(Document::new(&name, width, height, rate));
             }
             Command::Open(path) => {
+                // Open takes every kind of project: another application's is read through its
+                // reader (a timeline chosen first), a timeline file is imported.
+                match crate::interchange::OpenAs::for_path(&path) {
+                    crate::interchange::OpenAs::Foreign => {
+                        if self.interchange.is_some() {
+                            return Err("A turnover or project conversion is already running.".into());
+                        }
+                        self.inspect_foreign(path);
+                        return Ok(());
+                    }
+                    crate::interchange::OpenAs::Timeline => return self.import_timeline(path),
+                    crate::interchange::OpenAs::Splice => {}
+                }
                 let d = Document::open(&path)?;
                 let reference = d.origin == crate::document::Origin::Reference;
                 if !reference {

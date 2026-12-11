@@ -333,7 +333,8 @@ impl SpliceApp {
                     ui.horizontal(|ui| {
                         if ui.button("Open").clicked() {
                             let then = crate::dialogs::Then::OpenForeign(found.path.clone(), chosen as i64);
-                            if self.doc.dirty() {
+                            let settled = self.open_settled.take().is_some_and(|p| p == found.path);
+                            if self.doc.dirty() && !settled {
                                 self.dialog = Some(Dialog::Unsaved(then));
                             } else {
                                 self.continue_with(then);
@@ -341,6 +342,7 @@ impl SpliceApp {
                             *keep = false;
                         }
                         if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            self.open_settled = None;
                             *keep = false;
                         }
                     });

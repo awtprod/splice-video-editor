@@ -352,6 +352,9 @@ pub struct SpliceApp {
     pub session_prompt: bool,
     /// The project the session-end recovery write was made for.
     session_recovery_for: Option<splice_model::ValidProject>,
+    /// A Premiere or Resolve project chosen in File → Open, after the unsaved-changes prompt was
+    /// already answered: choosing its timeline does not ask again.
+    pub open_settled: Option<PathBuf>,
     /// The window title last sent.
     title: String,
     /// Holds project writes at chosen points (tests only; see [`SpliceApp::set_write_hook`]).
@@ -490,6 +493,7 @@ impl SpliceApp {
             discard_on_exit: false,
             session_prompt: false,
             session_recovery_for: None,
+            open_settled: None,
             title: String::new(),
             write_hook: None,
             writer: crate::writer::Writer::new(None),

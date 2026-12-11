@@ -71,7 +71,8 @@ pub fn apply(ctx: &egui::Context) {
     let mut v = Visuals::dark();
     v.override_text_color = Some(TEXT);
     v.panel_fill = PANEL;
-    v.window_fill = PANEL2;
+    // Dialogs and menus on the panel colour, so their buttons (`PANEL2`) stand out from them.
+    v.window_fill = PANEL;
     v.extreme_bg_color = BG;
     v.faint_bg_color = PANEL2;
     v.window_stroke = Stroke::new(1.0, LINE);
@@ -87,13 +88,20 @@ pub fn apply(ctx: &egui::Context) {
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, LINE);
     v.widgets.inactive.bg_fill = PANEL2;
     v.widgets.inactive.weak_bg_fill = PANEL2;
+    // Buttons, check boxes and fields keep an outline wherever they sit.
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0, LINE);
     v.widgets.hovered.bg_fill = Color32::from_rgb(0x2a, 0x31, 0x29);
     v.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x2a, 0x31, 0x29);
     v.widgets.hovered.fg_stroke = Stroke::new(1.0, ACCENT);
     v.widgets.active.bg_fill = ACCENT_DARK;
     v.widgets.active.weak_bg_fill = ACCENT_DARK;
     v.widgets.active.fg_stroke = Stroke::new(1.0, ACCENT);
-    ctx.set_visuals(v);
+    // Splice is dark whatever the system's setting: egui follows the system theme by default
+    // and keeps a style for each, so a light-mode system showed egui's stock light look (white
+    // dialogs, blue selections) instead of this palette. Both get the palette, and dark is fixed.
+    ctx.set_theme(egui::Theme::Dark);
+    ctx.set_visuals_of(egui::Theme::Dark, v.clone());
+    ctx.set_visuals_of(egui::Theme::Light, v);
     // DM Sans (the bundled title face) for the monitor's captions, the interface's fonts behind
     // it for anything it lacks.
     let mut fonts = egui::FontDefinitions::default();
@@ -106,7 +114,7 @@ pub fn apply(ctx: &egui::Context) {
     fonts.families.insert(egui::FontFamily::Name(CAPTION_FAMILY.into()), family);
     ctx.set_fonts(fonts);
     ctx.data_mut(|d| d.insert_temp(egui::Id::unique(CAPTION_FAMILY), true));
-    ctx.global_style_mut(|s| {
+    ctx.all_styles_mut(|s| {
         s.spacing.item_spacing = egui::vec2(6.0, 4.0);
         s.spacing.button_padding = egui::vec2(6.0, 2.0);
         s.text_styles.insert(TextStyle::Body, FontId::proportional(13.0));
