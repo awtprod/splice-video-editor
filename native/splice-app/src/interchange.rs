@@ -37,6 +37,39 @@ impl Kind {
     }
 }
 
+/// What File → Open does with a file, told from its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenAs {
+    /// A Splice project (`.splice`, or the reference application's `.json`).
+    Splice,
+    /// A Premiere project (`.prproj`), a Resolve export (`.drp`) or a Resolve library's
+    /// `Project.db`: inspected, then a sequence or timeline is chosen.
+    Foreign,
+    /// A timeline interchange file (FCPXML, FCP 7 XML, EDL, OTIO): imported as a new project.
+    Timeline,
+}
+
+impl OpenAs {
+    /// Whether a file of this kind is offered by File → Open.
+    pub fn of(path: &Path) -> Option<OpenAs> {
+        let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        let is_library = path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("project.db"));
+        match ext.as_str() {
+            _ if is_library => Some(OpenAs::Foreign),
+            "prproj" | "drp" => Some(OpenAs::Foreign),
+            "fcpxml" | "xml" | "edl" | "otio" => Some(OpenAs::Timeline),
+            e if e == crate::document::EXTENSION || e == "json" => Some(OpenAs::Splice),
+            _ => None,
+        }
+    }
+
+    /// What opening `path` does (a file of no known kind is tried as a Splice project, which
+    /// says why it cannot be read).
+    pub fn for_path(path: &Path) -> OpenAs {
+        OpenAs::of(path).unwrap_or(OpenAs::Splice)
+    }
+}
+
 /// The project a document was opened from.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Foreign {

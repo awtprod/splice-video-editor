@@ -316,6 +316,109 @@ fn the_file_browser_has_places_recent_folders_and_each_dialogs_own_folder() {
     assert!(h.state().dialog.is_none());
 }
 
+/// File → Open project lists Resolve and Premiere projects and timelines beside Splice's own,
+/// and a folder in a Resolve library is offered as the project it is; choosing one reads it and
+/// offers its timelines. Files of other kinds are counted, and listed dimmed on request.
+#[test]
+fn open_project_finds_and_opens_resolve_projects() {
+    let scratch = common::scratch("alpha-open-resolve");
+    let dir = scratch.join("projects");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../splice-nleprojects/tests/data");
+    std::fs::copy(data.join("sample.drp"), dir.join("sample.drp")).unwrap();
+    let show = dir.join("Resolve Projects").join("My Show");
+    std::fs::create_dir_all(&show).unwrap();
+    std::fs::copy(data.join("sample-library.db"), show.join("Project.db")).unwrap();
+    std::fs::create_dir_all(dir.join("Resolve Projects").join("Not a project")).unwrap();
+    std::fs::write(dir.join("notes.txt"), "not a project").unwrap();
+    let mut d = splice_app::document::Document::new("Mine", 1280, 720, splice_model::FrameRate::whole(25).unwrap());
+    d.save(Some(&dir.join("edit.splice"))).unwrap();
+    let mut app = common::app(&scratch);
+    app.prefs.last_folders.insert("open".into(), dir.clone());
+    app.open_file_dialog(Purpose::Open);
+    let mut h = harness(app, None, [1400.0, 900.0]);
+    settle_modal(&mut h);
+    browser_listed(&mut h);
+    {
+        let Some(Dialog::File(b)) = h.state_mut().dialog.as_mut() else { panic!("the browser is open") };
+        let shown: Vec<String> = b.visible().iter().map(|&i| b.entries[i].name.clone()).collect();
+        assert_eq!(shown, ["Resolve Projects", "edit.splice", "sample.drp"], "folders first, then what Open takes");
+        assert_eq!(b.hidden(), 1, "notes.txt is counted, not listed");
+        b.show_all = true;
+        let shown: Vec<String> = b.visible().iter().map(|&i| b.entries[i].name.clone()).collect();
+        assert!(shown.contains(&"notes.txt".to_string()), "{shown:?}");
+        let notes = b.entries.iter().find(|e| e.name == "notes.txt").unwrap();
+        assert!(!notes.usable, "listed on request, but it cannot be chosen");
+        b.show_all = false;
+        b.filter = "DRP".into();
+        let shown: Vec<String> = b.visible().iter().map(|&i| b.entries[i].name.clone()).collect();
+        assert_eq!(shown, ["sample.drp"], "the filter ignores case");
+        b.filter.clear();
+    }
+    settle_modal(&mut h);
+    shoot(&mut h, "alpha-open-resolve");
+    // A .drp: chosen in Open project, read, its timelines offered.
+    h.get_by_label("sample.drp").click();
+    h.step();
+    h.get_by_label("Open").click();
+    h.step();
+    h.state_mut().wait_background(Duration::from_secs(120));
+    h.step();
+    h.step();
+    let Some(Dialog::ForeignPick(found, _)) = &h.state().dialog else {
+        panic!("its timelines are offered: {:?}", h.state().errors)
+    };
+    assert_eq!(found.kind, splice_app::interchange::Kind::Resolve);
+    assert!(!found.sequences.is_empty());
+    h.state_mut().dialog = None;
+    h.state_mut().open_settled = None;
+
+    // A library project: the folder holding Project.db is offered as the project.
+    h.state_mut().open_file_dialog(Purpose::Open);
+    settle_modal(&mut h);
+    browser_listed(&mut h);
+    h.get_by_label("Resolve Projects").click();
+    h.step();
+    h.get_by_label("Open").click();
+    h.step();
+    browser_listed(&mut h);
+    {
+        let Some(Dialog::File(b)) = &h.state().dialog else { panic!("the browser is open") };
+        assert_eq!(b.dir, dir.join("Resolve Projects"), "Open on a folder goes into it");
+        let mine = b.entries.iter().find(|e| e.name == "My Show").unwrap();
+        assert_eq!(mine.opens.as_deref(), Some(show.join("Project.db").as_path()));
+        assert_eq!(mine.kind, "Resolve library project");
+        assert!(b.entries.iter().find(|e| e.name == "Not a project").unwrap().opens.is_none());
+    }
+    h.get_by_label("My Show").click();
+    h.step();
+    h.get_by_label("Open").click();
+    h.step();
+    h.state_mut().wait_background(Duration::from_secs(120));
+    h.step();
+    h.step();
+    let Some(Dialog::ForeignPick(found, _)) = &h.state().dialog else {
+        panic!("the library project's timelines are offered: {:?}", h.state().errors)
+    };
+    assert_eq!(found.path, show.join("Project.db"));
+    assert!(!found.sequences.is_empty());
+}
+
+/// The interface keeps its dark palette when the system is set to light mode (egui follows the
+/// system theme unless one is fixed, and showed its stock light look).
+#[test]
+fn the_theme_stays_dark_on_a_light_system() {
+    let ctx = egui::Context::default();
+    splice_app::theme::apply(&ctx);
+    let input = egui::RawInput { system_theme: Some(egui::Theme::Light), ..Default::default() };
+    let mut out = ctx.run_ui(input, |_| {});
+    out.textures_delta.clear();
+    assert_eq!(ctx.theme(), egui::Theme::Dark);
+    assert_eq!(ctx.global_style().visuals.panel_fill, splice_app::theme::PANEL);
+    assert_eq!(ctx.global_style().visuals.selection.bg_fill, splice_app::theme::ACCENT_DARK);
+}
+
 /// A CinemaDNG folder is one sequence item (it was one per frame), its sound beside it.
 #[test]
 fn a_cinemadng_folder_imports_as_one_sequence() {

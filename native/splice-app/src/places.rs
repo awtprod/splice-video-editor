@@ -14,9 +14,10 @@ fn place(label: impl Into<String>, path: impl Into<PathBuf>) -> Place {
     Place { label: label.into(), path: path.into() }
 }
 
-/// This machine's places, those that exist: Home, Desktop, Movies or Videos, Downloads, then the
-/// volumes (Windows: every drive letter; Linux: `/` and what is mounted under `/media`,
-/// `/run/media` and `/mnt`; macOS: `/Volumes`).
+/// This machine's places, those that exist: Home, Desktop, Documents, Movies or Videos,
+/// Downloads, the local DaVinci Resolve project library, then the volumes (Windows: every drive
+/// letter; Linux: `/` and what is mounted under `/media`, `/run/media` and `/mnt`; macOS:
+/// `/Volumes`).
 pub fn places() -> Vec<Place> {
     let mut out = Vec::new();
     let home = std::env::var_os("HOME")
@@ -32,7 +33,56 @@ pub fn places() -> Vec<Place> {
         let text = std::fs::read_to_string(user_dirs).unwrap_or_default();
         out.extend(standard_places(home, &text).into_iter().filter(|p| p.path.is_dir()));
     }
+    out.extend(resolve_projects(home.as_deref()));
     out.extend(volumes());
+    out
+}
+
+/// The label of the place that is this computer's DaVinci Resolve project library.
+pub const RESOLVE_PROJECTS: &str = "Resolve projects";
+
+/// This computer's local DaVinci Resolve project library, where Resolve keeps each project as a
+/// folder holding its `Project.db` (projects are not files a person saves, so they are hard to
+/// find): the one user's `Projects` folder, or the `Users` folder when there are several.
+pub fn resolve_projects(home: Option<&Path>) -> Option<Place> {
+    let users = resolve_library_roots(home)
+        .into_iter()
+        .map(|r| r.join("Resolve Projects").join("Users"))
+        .find(|u| u.is_dir())?;
+    let mut people: Vec<PathBuf> =
+        std::fs::read_dir(&users).ok()?.flatten().map(|e| e.path().join("Projects")).filter(|p| p.is_dir()).collect();
+    let path = if people.len() == 1 { people.remove(0) } else { users };
+    Some(place(RESOLVE_PROJECTS, path))
+}
+
+/// Where Resolve keeps its local project library on this system (the folders that may exist).
+fn resolve_library_roots(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        let support = PathBuf::from(appdata).join("Blackmagic Design").join("DaVinci Resolve").join("Support");
+        out.push(support.join("Resolve Project Library"));
+        out.push(support.join("Resolve Disk Database"));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut bases: Vec<PathBuf> = home.map(|h| h.join("Library")).into_iter().collect();
+        bases.push(PathBuf::from("/Library"));
+        for base in bases {
+            let support = base.join("Application Support").join("Blackmagic Design").join("DaVinci Resolve");
+            out.push(support.join("Resolve Project Library"));
+            out.push(support.join("Resolve Disk Database"));
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(h) = home {
+            out.push(h.join(".local/share/DaVinciResolve/Resolve Project Library"));
+            out.push(h.join(".local/share/DaVinciResolve/Resolve Disk Database"));
+        }
+        out.push(PathBuf::from("/opt/resolve/Resolve Disk Database"));
+    }
+    let _ = home;
     out
 }
 
@@ -54,6 +104,7 @@ pub fn standard_places(home: &Path, user_dirs: &str) -> Vec<Place> {
     vec![
         place("Home", home),
         place("Desktop", named("XDG_DESKTOP_DIR", "Desktop")),
+        place("Documents", named("XDG_DOCUMENTS_DIR", "Documents")),
         place(videos.0, named("XDG_VIDEOS_DIR", videos.1)),
         place("Downloads", named("XDG_DOWNLOAD_DIR", "Downloads")),
     ]
@@ -139,15 +190,18 @@ mod tests {
         let p = standard_places(home, "");
         let labels: Vec<&str> = p.iter().map(|p| p.label.as_str()).collect();
         let videos = if cfg!(target_os = "macos") { "Movies" } else { "Videos" };
-        assert_eq!(labels, ["Home", "Desktop", videos, "Downloads"]);
+        assert_eq!(labels, ["Home", "Desktop", "Documents", videos, "Downloads"]);
         assert_eq!(p[1].path, home.join("Desktop"));
+        assert_eq!(p[2].path, home.join("Documents"));
         let named = standard_places(
             home,
-            "# comment\nXDG_DESKTOP_DIR=\"$HOME/Schreibtisch\"\nXDG_VIDEOS_DIR=\"/data/Filme\"\nXDG_DOWNLOAD_DIR=\"$HOME\"\n",
+            "# comment\nXDG_DESKTOP_DIR=\"$HOME/Schreibtisch\"\nXDG_DOCUMENTS_DIR=\"$HOME/Dokumente\"\n\
+             XDG_VIDEOS_DIR=\"/data/Filme\"\nXDG_DOWNLOAD_DIR=\"$HOME\"\n",
         );
         assert_eq!(named[1].path, home.join("Schreibtisch"));
-        assert_eq!(named[2].path, Path::new("/data/Filme"));
-        assert_eq!(named[3].path, home.join("Downloads"), "a folder set to the home folder falls back");
+        assert_eq!(named[2].path, home.join("Dokumente"));
+        assert_eq!(named[3].path, Path::new("/data/Filme"));
+        assert_eq!(named[4].path, home.join("Downloads"), "a folder set to the home folder falls back");
     }
 
     #[test]
