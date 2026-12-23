@@ -3,19 +3,47 @@
 //! built while dragging) and becomes one edit on release; mute and solo are edits.
 //!
 //! The project has no master level of its own (its master section is the EQ and compressor of
-//! the export's mix), so the master strip meters what the device plays.
+//! the export's mix), so the master strip meters what the device plays. FX opens the effects of a
+//! track or the master ([`crate::sound_fx`]).
+//!
+//! The loudness meter measures the program as it was played at normal speed, with the
+//! measurement the export normalises by (`splice_audio::loudness`, BS.1770), until it is reset.
 
 use egui::{Align, Color32, Layout, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
+use splice_audio::loudness::TARGETS;
 use splice_model::edit::project_ops::{MixPatch, track_count};
 use splice_model::schema::TrackKind;
 
 use crate::app::SpliceApp;
 use crate::commands::Command;
+use crate::sound_fx::FxTarget;
 use crate::theme;
 
 /// Gain in percent as decibels.
 pub fn gain_db(percent: f64) -> String {
     if percent <= 0.0 { "-inf dB".into() } else { format!("{:+.1} dB", 20.0 * (percent / 100.0).log10()) }
+}
+
+/// A gain in percent typed as a percentage or in dB; a bare number is dB when `db`, else percent.
+pub fn parse_gain(text: &str, db: bool) -> Option<f64> {
+    let t = text.trim().to_lowercase().replace('\u{2212}', "-");
+    // ("50 % (-6.0 dB)", as a field shows it, is its percentage.)
+    let (number, db) = match t.split_once('%') {
+        Some((n, _)) => (n, false),
+        None => t.strip_suffix("db").map_or((t.as_str(), db), |n| (n, true)),
+    };
+    let number = number.trim();
+    let v: f64 = if number == "-inf" { f64::NEG_INFINITY } else { number.parse().ok()? };
+    let v = if db { 100.0 * 10f64.powf(v / 20.0) } else { v };
+    v.is_finite().then_some(v)
+}
+
+/// A volume field: "50 % (-6.0 dB)", typed as either.
+pub fn percent_db(d: egui::DragValue<'_>) -> egui::DragValue<'_> {
+    d.range(0.0..=200.0)
+        .speed(0.5)
+        .custom_formatter(|v, _| format!("{v:.0} % ({})", gain_db(v)))
+        .custom_parser(|t| parse_gain(t, false))
 }
 
 /// A level as a meter fraction: -60 dB to 0 dB.
@@ -47,6 +75,9 @@ impl SpliceApp {
     pub fn mixer_ui(&mut self, ui: &mut Ui) {
         let p = self.doc.project().clone();
         let n = track_count(&p, TrackKind::Audio) as u16;
+        // (In view whatever the tracks: they scroll sideways, under it.)
+        self.loudness_ui(ui);
+        ui.separator();
         let height = ui.available_height().clamp(180.0, 420.0);
         ui.horizontal_top(|ui| {
             for t in 1..=n {
@@ -82,7 +113,7 @@ impl SpliceApp {
                         self.pending.push(Command::TrackPan(t, pan));
                     }
                     // Fader and meter side by side.
-                    let fader_h = (height - 120.0).max(80.0);
+                    let fader_h = (height - 140.0).max(70.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().slider_width = fader_h;
                         let gr = ui
@@ -114,7 +145,24 @@ impl SpliceApp {
                             if level > 0.0 { format!("{:.1} dB", 20.0 * level.log10()) } else { "silent".into() }
                         ));
                     });
-                    ui.label(RichText::new(gain_db(gain)).small().monospace());
+                    ui.add_enabled_ui(!automated, |ui| {
+                        let f = crate::sound_fx::field(ui, ui.scope_id().with(("fader-db", t)), gain, |v| {
+                            v.range(0.0..=200.0)
+                                .speed(0.5)
+                                .custom_formatter(|v, _| gain_db(v))
+                                .custom_parser(|t| parse_gain(t, true))
+                        });
+                        f.response.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::SpinButton, true, format!("A{t} volume in dB"))
+                        });
+                        if f.response.dragged() && f.live != gain {
+                            self.preview_mix(t, MixPatch { gain: Some(f.live), ..Default::default() });
+                        }
+                        if let Some(v) = f.set {
+                            self.pending.push(Command::TrackGain(t, v));
+                        }
+                    });
+                    ui.label(RichText::new(format!("{gain:.0} %")).small().monospace());
                     ui.horizontal(|ui| {
                         let muted = mix.mute == Some(true);
                         let soloed = mix.solo == Some(true);
@@ -132,6 +180,7 @@ impl SpliceApp {
                         if s.clicked() {
                             self.pending.push(Command::TrackSolo(t, !soloed));
                         }
+                        self.fx_button(ui, FxTarget::Track(t), mix.fx.is_some(), &format!("A{t}"));
                     });
                 });
                 ui.separator();
@@ -140,7 +189,7 @@ impl SpliceApp {
             ui.allocate_ui_with_layout(vec2(90.0, height), Layout::top_down(Align::Center), |ui| {
                 ui.label(RichText::new("Master").strong());
                 ui.add_space(ui.spacing().interact_size.y + 4.0);
-                let fader_h = (height - 120.0).max(80.0);
+                let fader_h = (height - 140.0).max(70.0);
                 let chans = self.levels.master.clone();
                 let chans = if chans.is_empty() { vec![0.0, 0.0] } else { chans };
                 let w = (14.0 * chans.len() as f32).min(80.0);
@@ -159,9 +208,98 @@ impl SpliceApp {
                         .monospace()
                         .color(if peak >= 1.0 { theme::WARN } else { theme::MUTED }),
                 );
+                self.fx_button(ui, FxTarget::Master, p.master_fx.is_some(), "the master");
             });
         });
     }
+}
+
+impl SpliceApp {
+    fn fx_button(&mut self, ui: &mut Ui, target: FxTarget, on: bool, of: &str) {
+        let text = format!("Sound effects of {of}");
+        let r = ui.selectable_label(on, "FX").on_hover_text(&text);
+        r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, &text));
+        if r.clicked() {
+            self.pending.push(Command::OpenSoundFx(Some(target)));
+        }
+    }
+
+    /// The loudness meter (`audio-meter.js`).
+    fn loudness_ui(&mut self, ui: &mut Ui) {
+        let l = self.sound_fx.loudness;
+        ui.horizontal(|ui| {
+            let r = ui.label(RichText::new("Loudness").strong());
+            egui::ComboBox::from_id_salt("loudness-target")
+                .selected_text(target_name(self.sound_fx.loudness_target))
+                .show_ui(ui, |ui| {
+                    for i in 0..TARGETS.len() {
+                        ui.selectable_value(&mut self.sound_fx.loudness_target, i, target_name(i));
+                    }
+                })
+                .response
+                .labelled_by(r.id)
+                .on_hover_text("The target the integrated loudness is compared with");
+            let r = ui.button("Reset").on_hover_text("Measure from here on");
+            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Reset the loudness meter"));
+            if r.clicked() {
+                self.program.audio.reset_loudness();
+                self.sound_fx.loudness = None;
+            }
+        });
+        let (_, target) = TARGETS[self.sound_fx.loudness_target.min(TARGETS.len() - 1)];
+        let whole = l.map(|l| l.whole);
+        let over = whole.is_some_and(|w| w.integrated > target + 1.0);
+        let hot = whole.is_some_and(|w| w.true_peak > -1.0);
+        ui.horizontal(|ui| {
+            for (name, v, unit, warn, hint) in [
+                ("Momentary", l.map(|l| l.momentary), "LUFS", false, "The last 400 ms"),
+                ("Short-term", l.map(|l| l.short_term), "LUFS", false, "The last 3 s"),
+                ("Integrated", whole.map(|w| w.integrated), "LUFS", over, "Everything played since Reset"),
+                ("Range", whole.map(|w| w.range), "LU", false, "The spread between quiet and loud passages"),
+                ("True peak", whole.map(|w| w.true_peak), "dBTP", hot, "Above -1 dBTP a compressed copy may clip"),
+            ] {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    ui.set_min_width(54.0);
+                    ui.label(RichText::new(name).small().color(theme::MUTED));
+                    let text = v.filter(|v| v.is_finite()).map_or("–".to_string(), |v| format!("{v:.1}"));
+                    let colour = if warn { theme::WARN } else { theme::TEXT };
+                    let r = ui.label(RichText::new(&text).monospace().strong().color(colour));
+                    r.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{name} loudness {text} {unit}"))
+                    });
+                    r.on_hover_text(hint);
+                    ui.label(RichText::new(unit).small().color(theme::MUTED));
+                });
+            }
+        });
+        let against = whole.filter(|w| w.integrated.is_finite()).map(|w| match w.integrated - target {
+            d if d > 1.0 => format!("{d:.1} LU over the target; "),
+            d if d < -1.0 => format!("{:.1} LU under the target; ", -d),
+            _ => "on target, within 1 LU; ".into(),
+        });
+        let text = match l {
+            Some(l) if l.missed > 0.0 => format!("{:.1} s measured, {:.1} s missed", l.seconds, l.missed),
+            Some(l) => format!("{:.1} s measured", l.seconds),
+            None => "Play the sequence at normal speed to measure it.".into(),
+        };
+        let text = RichText::new(against.unwrap_or_default() + &text).small();
+        ui.label(text.color(if over { theme::WARN } else { theme::MUTED }));
+    }
+}
+
+/// A loudness target with its level.
+fn target_name(i: usize) -> String {
+    let (key, lufs) = TARGETS[i.min(TARGETS.len() - 1)];
+    let name = match key {
+        "streaming" => "Streaming",
+        "podcast" => "Podcast",
+        "ebu-r128" => "EBU R 128",
+        "atsc-a85" => "ATSC A/85",
+        "cinema-dialogue" => "Cinema dialogue",
+        other => other,
+    };
+    format!("{name} ({lufs:.0} LUFS)")
 }
 
 #[cfg(test)]
@@ -175,5 +313,10 @@ mod tests {
         assert_eq!(gain_db(0.0), "-inf dB");
         assert_eq!(meter_fraction(1.0), 1.0);
         assert_eq!(meter_fraction(0.0), 0.0);
+        let near = |t: &str, db: bool, v: f64| (parse_gain(t, db).unwrap() - v).abs() < 0.01;
+        assert!(near("-6 dB", false, 50.12) && near("-6", true, 50.12) && near("-6", false, -6.0));
+        assert!(near("50 % (-6.0 dB)", true, 50.0) && near("+6dB", false, 199.53) && near("-inf dB", true, 0.0));
+        assert_eq!(parse_gain("loud", true), None);
+        assert_eq!(parse_gain("9999 dB", true), None);
     }
 }

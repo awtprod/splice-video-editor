@@ -1,0 +1,297 @@
+//! Transitions on the timeline, with the pointer and the keyboard: selected, dragged by an edge
+//! and by the middle, removed without the clips, set in the inspector, the sound crossfade of
+//! Ctrl+Shift+D, a cut without unused footage, an imported transition, and the menu's entries.
+
+mod common;
+
+use common::gui::{gpu_app, harness, press, shoot};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, vec2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable as _;
+use splice_app::app::SpliceApp;
+use splice_app::commands::{Command, SelectMode, SoundTarget};
+use splice_app::transitions::{self, Look};
+use splice_model::edit::Edge;
+use splice_model::edit::ops::PlaceMode;
+use splice_model::schema::{AudioTransition, Clip, ClipKind, Transition};
+use splice_model::{ClipId, FrameRate, Time};
+
+fn rate() -> FrameRate {
+    FrameRate::new(24000, 1001).unwrap()
+}
+
+fn button(h: &mut Harness<'_, SpliceApp>, pos: Pos2, b: PointerButton, pressed: bool, modifiers: Modifiers) {
+    h.event_modifiers(Event::PointerButton { pos, button: b, pressed, modifiers }, modifiers);
+    h.step();
+}
+
+fn click(h: &mut Harness<'_, SpliceApp>, pos: Pos2, b: PointerButton) {
+    h.event(Event::PointerMoved(pos));
+    h.step();
+    button(h, pos, b, true, Modifiers::NONE);
+    button(h, pos, b, false, Modifiers::NONE);
+    h.step();
+}
+
+fn drag(h: &mut Harness<'_, SpliceApp>, from: Pos2, dx: f32, mods: Modifiers) {
+    h.event_modifiers(Event::PointerMoved(from), mods);
+    h.step();
+    button(h, from, PointerButton::Primary, true, mods);
+    for i in 1..=6 {
+        h.event_modifiers(Event::PointerMoved(from + vec2(dx * i as f32 / 6.0, 0.0)), mods);
+        h.step();
+    }
+    button(h, from + vec2(dx, 0.0), PointerButton::Primary, false, mods);
+    h.step();
+}
+
+/// Two shots of 1 s with linked sound, cut together at 1 s. `spare`: half a second of unused
+/// footage on both sides of each.
+fn cut(name: &str, spare: bool) -> Option<Harness<'static, SpliceApp>> {
+    let dir = common::scratch(name);
+    let m = common::media(&dir);
+    let (mut app, rs) = gpu_app(&dir)?;
+    app.run(Command::NewProject { name: "Cut".into(), width: 1280, height: 720, rate: rate() }).unwrap();
+    app.run(Command::Import(vec![m.prores.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let id = common::media_id(&app, &m.prores);
+    app.run(Command::OpenSource(id)).unwrap();
+    app.run(Command::SetTargets { picture: Some(1), sound: SoundTarget::Track(1) }).unwrap();
+    if spare {
+        app.run(Command::SourceMark(Edge::Start, Some(rate().frames(12)))).unwrap();
+        app.run(Command::SourceMark(Edge::End, Some(rate().frames(36)))).unwrap();
+    }
+    for _ in 0..2 {
+        app.run(Command::Place(PlaceMode::Append)).unwrap();
+    }
+    app.run(Command::Select(Vec::new(), SelectMode::Replace)).unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 900.0]);
+    h.step();
+    let at = second(&h, ClipKind::Video).start;
+    h.state_mut().run(Command::Seek(at)).unwrap();
+    h.state_mut().timeline.pps = 200.0;
+    h.step();
+    Some(h)
+}
+
+fn second(h: &Harness<'_, SpliceApp>, kind: ClipKind) -> Clip {
+    let p = h.state().doc.project();
+    p.clips.iter().filter(|c| c.kind == kind).max_by_key(|c| c.start).map(|c| (**c).clone()).unwrap()
+}
+
+/// (frames, frames before the cut) of the transition into the second clip.
+fn span(h: &Harness<'_, SpliceApp>, kind: ClipKind) -> Option<(i64, i64)> {
+    let s = transitions::shown(h.state().doc.project(), &second(h, kind))?;
+    Some((rate().frame_round(s.length), rate().frame_round(s.before)))
+}
+
+fn undo_depth(h: &Harness<'_, SpliceApp>) -> usize {
+    h.state().doc.editor.undo_depth()
+}
+
+#[test]
+fn a_transition_is_selected_dragged_and_deleted_on_the_timeline() {
+    let Some(mut h) = cut("tr-timeline", true) else { return };
+    press(&mut h, Modifiers::COMMAND, Key::D);
+    assert_eq!(span(&h, ClipKind::Video), Some((24, 12)));
+    let v = second(&h, ClipKind::Video).id;
+    let (at, half) = h.state().transition_center(&v).expect("drawn");
+    // A click selects it, and no clip; a click on the clip selects that instead.
+    click(&mut h, at, PointerButton::Primary);
+    assert_eq!(h.state().joins.selected, Some(v.clone()));
+    assert!(h.state().selection.is_empty());
+    assert!(h.query_by_label("Remove transition").is_some(), "the inspector shows it");
+    shoot(&mut h, "tr-01-selected");
+    let clip = h.state().timeline.clip_center(h.state().doc.project(), &v).unwrap();
+    click(&mut h, clip + vec2(60.0, 0.0), PointerButton::Primary);
+    assert_eq!(h.state().joins.selected, None);
+    assert!(h.state().selection.contains(&v));
+    // An edge pushed in by 6 frames: the other side of a centred one follows.
+    let px = 200.0 / rate().as_f64() as f32;
+    let depth = undo_depth(&h);
+    drag(&mut h, at + vec2(half - 2.0, 0.0), -6.0 * px, Modifiers::NONE);
+    assert_eq!(span(&h, ClipKind::Video), Some((12, 6)));
+    assert_eq!(undo_depth(&h), depth + 1, "one undo step");
+    // With Shift only the held side.
+    let (at, half) = h.state().transition_center(&v).unwrap();
+    drag(&mut h, at - vec2(half - 2.0, 0.0), -3.0 * px, Modifiers::SHIFT);
+    assert_eq!(span(&h, ClipKind::Video), Some((15, 9)));
+    // By the middle it moves over the cut.
+    let (at, _) = h.state().transition_center(&v).unwrap();
+    drag(&mut h, at, 4.0 * px, Modifiers::NONE);
+    assert_eq!(span(&h, ClipKind::Video), Some((15, 5)));
+    // Past the unused footage it stops, and says so.
+    let (at, half) = h.state().transition_center(&v).unwrap();
+    drag(&mut h, at + vec2(half - 2.0, 0.0), 80.0 * px, Modifiers::NONE);
+    assert_eq!(span(&h, ClipKind::Video), Some((17, 5)), "12 frames of the outgoing clip");
+    let status = h.state().status.clone().unwrap().text;
+    assert!(status.contains("no more unused footage"), "{status}");
+    // Delete takes the transition alone, in one step.
+    let clips = h.state().doc.project().clips.len();
+    let (at, _) = h.state().transition_center(&v).unwrap();
+    click(&mut h, at, PointerButton::Primary);
+    press(&mut h, Modifiers::NONE, Key::Delete);
+    assert_eq!(span(&h, ClipKind::Video), None);
+    assert_eq!(h.state().doc.project().clips.len(), clips);
+    assert_eq!(h.state().joins.selected, None);
+    press(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(span(&h, ClipKind::Video), Some((17, 5)));
+}
+
+/// Picks `item` in the list labelled `list`.
+fn choose(h: &mut Harness<'_, SpliceApp>, list: &str, item: &str) {
+    h.get_by_role_and_label(egui::accesskit::Role::ComboBox, list).click();
+    h.step();
+    h.step();
+    h.get_all_by_label(item).last().expect("the entry").click();
+    h.step();
+    h.step();
+}
+
+#[test]
+fn the_inspector_sets_type_length_and_alignment() {
+    let Some(mut h) = cut("tr-inspector", true) else { return };
+    press(&mut h, Modifiers::COMMAND, Key::D);
+    let v = second(&h, ClipKind::Video).id;
+    let (at, _) = h.state().transition_center(&v).unwrap();
+    click(&mut h, at, PointerButton::Primary);
+    choose(&mut h, "Type", "Wipe left to right");
+    assert_eq!(second(&h, ClipKind::Video).transition, Some(Transition::Wipe));
+    // 24 frames before the cut are more than the 12 unused there: refused, and it says so.
+    choose(&mut h, "Alignment", "Ends at the cut");
+    assert_eq!(span(&h, ClipKind::Video), Some((24, 12)));
+    assert!(h.state().joins.note.as_ref().is_some_and(|n| n.contains("incoming clip 12 frames")));
+    h.state_mut().run(Command::EditTransition(v, transitions::TransitionEdit::Length(12))).unwrap();
+    h.step();
+    choose(&mut h, "Alignment", "Ends at the cut");
+    assert_eq!(span(&h, ClipKind::Video), Some((12, 12)), "still 12 frames, now before the cut");
+    assert_eq!(h.state().joins.note, None);
+}
+
+#[test]
+fn a_typed_length_is_one_edit() {
+    let Some(mut h) = cut("tr-length", true) else { return };
+    press(&mut h, Modifiers::COMMAND, Key::D);
+    let v = second(&h, ClipKind::Video).id;
+    h.state_mut().run(Command::SelectTransition(Some(v))).unwrap();
+    h.step();
+    let depth = undo_depth(&h);
+    h.get_by_label("Length").click();
+    h.step();
+    h.step();
+    press(&mut h, Modifiers::COMMAND, Key::A);
+    common::gui::type_text(&mut h, "10");
+    press(&mut h, Modifiers::NONE, Key::Enter);
+    assert_eq!(span(&h, ClipKind::Video), Some((10, 5)));
+    assert_eq!(undo_depth(&h), depth + 1);
+}
+
+#[test]
+fn ctrl_shift_d_crossfades_the_sound_alone() {
+    let Some(mut h) = cut("tr-sound", true) else { return };
+    press(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::D);
+    assert_eq!(span(&h, ClipKind::Audio), Some((24, 12)));
+    assert_eq!(span(&h, ClipKind::Video), None, "the picture still cuts");
+    let a = second(&h, ClipKind::Audio);
+    assert_eq!(transitions::shown(h.state().doc.project(), &a).unwrap().look, Look::Crossfade);
+    // Selected and set to a dip, and back to a cut, from the inspector.
+    let (at, _) = h.state().transition_center(&a.id).unwrap();
+    click(&mut h, at, PointerButton::Primary);
+    shoot(&mut h, "tr-02-sound");
+    choose(&mut h, "Type", "Dip (out, then in)");
+    let now = second(&h, ClipKind::Audio);
+    assert_eq!(now.audio_transition, Some(AudioTransition::Dip));
+    assert_eq!(transitions::shown(h.state().doc.project(), &now).unwrap().look, Look::SoundDip);
+    press(&mut h, Modifiers::NONE, Key::Delete);
+    assert_eq!(span(&h, ClipKind::Audio), None);
+    // A picture dissolve is followed by its sound, whose own length is not to be set.
+    press(&mut h, Modifiers::COMMAND, Key::D);
+    let s = transitions::shown(h.state().doc.project(), &second(&h, ClipKind::Audio)).expect("follows");
+    assert_eq!(s.follows, Some(second(&h, ClipKind::Video).id));
+    assert!(!s.resizable());
+}
+
+#[test]
+fn a_cut_without_unused_footage_says_why_and_a_dip_needs_none() {
+    let Some(mut h) = cut("tr-room", false) else { return };
+    press(&mut h, Modifiers::COMMAND, Key::D);
+    let status = h.state().status.clone().expect("told");
+    assert!(status.error, "{}", status.text);
+    assert!(status.text.contains("A dip needs none."), "{}", status.text);
+    assert_eq!(span(&h, ClipKind::Video), None);
+    shoot(&mut h, "tr-03-no-footage");
+    let v = second(&h, ClipKind::Video).id;
+    h.state_mut().run(Command::AddTransition(v.clone(), Transition::Fade)).unwrap();
+    assert_eq!(second(&h, ClipKind::Video).transition, Some(Transition::Fade));
+    // Made a dissolve it is refused, and the inspector keeps the reason on screen.
+    h.state_mut().run(Command::SelectTransition(Some(v.clone()))).unwrap();
+    h.step();
+    choose(&mut h, "Type", "Cross dissolve");
+    assert_eq!(second(&h, ClipKind::Video).transition, Some(Transition::Fade));
+    let note = h.state().joins.note.clone().expect("the reason");
+    assert!(note.contains("Unused footage at the cut: outgoing clip 0 frames"), "{note}");
+}
+
+#[test]
+fn an_imported_transition_is_shown_and_only_removed() {
+    let Some(mut h) = cut("tr-imported", true) else { return };
+    let v = second(&h, ClipKind::Video).id;
+    h.state_mut()
+        .edit(|p, c, _| {
+            splice_app::grade::edit_clip(p, &v, c, |clip| {
+                clip.transition = Some(Transition::Native);
+                clip.transition_duration = Some(rate().frames(20));
+                clip.transition_match_name = Some("Vendor Zoom".into());
+            })
+        })
+        .unwrap();
+    h.step();
+    let (at, half) = h.state().transition_center(&v).expect("drawn");
+    drag(&mut h, at + vec2(half - 2.0, 0.0), -20.0, Modifiers::NONE);
+    assert_eq!(second(&h, ClipKind::Video).transition_duration, Some(rate().frames(20)), "its length stays");
+    assert_eq!(h.state().joins.selected, Some(v.clone()));
+    assert!(h.query_by_label("Not editable").is_some());
+    assert!(h.query_by_label_contains("Vendor Zoom was imported").is_some());
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::ComboBox, "Type").is_none());
+    shoot(&mut h, "tr-04-imported");
+    let items = transitions::menu_items(h.state().doc.project(), &v, Edge::Start);
+    assert_eq!(items.iter().map(|i| i.label.as_str()).collect::<Vec<_>>(), ["Remove transition"]);
+    press(&mut h, Modifiers::NONE, Key::Delete);
+    assert_eq!(span(&h, ClipKind::Video), None);
+}
+
+#[test]
+fn the_menu_of_a_cut_adds_changes_and_removes() {
+    let Some(mut h) = cut("tr-menu", true) else { return };
+    let v = second(&h, ClipKind::Video);
+    let first: ClipId = {
+        let p = h.state().doc.project();
+        p.clips.iter().find(|c| c.kind == ClipKind::Video && c.start == Time::ZERO).unwrap().id.clone()
+    };
+    // The end of the first clip and the start of the second are the same cut.
+    let of = |h: &Harness<'_, SpliceApp>, id: &ClipId, e| {
+        transitions::menu_items(h.state().doc.project(), id, e)
+            .into_iter()
+            .map(|i| (i.label, i.current))
+            .collect::<Vec<_>>()
+    };
+    let start = of(&h, &v.id, Edge::Start);
+    assert_eq!(start.len(), 3, "{start:?}");
+    assert_eq!(start, of(&h, &first, Edge::End));
+    assert!(of(&h, &v.id, Edge::End).is_empty(), "nothing comes in at the last clip's end");
+    let wipe = transitions::menu_items(h.state().doc.project(), &first, Edge::End).remove(1);
+    assert_eq!(wipe.label, "Wipe left to right");
+    h.state_mut().run(wipe.command).unwrap();
+    assert_eq!(second(&h, ClipKind::Video).transition, Some(Transition::Wipe));
+    assert_eq!(of(&h, &v.id, Edge::Start)[1], ("Wipe left to right".into(), true));
+    // The transition's own menu, by the right button.
+    h.step();
+    let (at, _) = h.state().transition_center(&v.id).unwrap();
+    click(&mut h, at, PointerButton::Secondary);
+    h.step();
+    shoot(&mut h, "tr-05-menu");
+    h.get_all_by_label("Remove transition").last().unwrap().click();
+    h.step();
+    h.step();
+    assert_eq!(span(&h, ClipKind::Video), None);
+}

@@ -43,6 +43,7 @@ pub mod ramp_ui;
 pub mod scopes;
 pub mod session_end;
 pub mod sound;
+pub mod sound_fx;
 pub mod source;
 pub mod stabilise;
 pub mod strips;
@@ -50,6 +51,7 @@ pub mod theme;
 pub mod timeline;
 pub mod timeline_io;
 pub mod title_ui;
+pub mod transitions;
 pub mod trim;
 pub mod writer;
 

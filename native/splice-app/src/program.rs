@@ -153,6 +153,12 @@ pub trait AudioMonitor {
     fn meters(&self) -> Option<Meters> {
         None
     }
+    /// The loudness of what was played at normal speed since the last reset.
+    fn loudness(&mut self) -> Option<Loudness> {
+        None
+    }
+    /// Starts the loudness measurement again.
+    fn reset_loudness(&mut self) {}
     /// The output device (the preference; `None`: the default).
     fn set_device(&mut self, _name: Option<String>) {}
     /// Where the sound engine is (seconds on the timeline), playing or not: what was heard last.
@@ -191,6 +197,19 @@ pub trait AudioMonitor {
     /// Tests: the feeder stalls for `d` once, when it next picks up a built mix.
     #[doc(hidden)]
     fn stall_pickup_once(&self, _d: std::time::Duration) {}
+}
+
+/// The loudness of what was played (`splice_audio::loudness`), LUFS.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Loudness {
+    /// The last 400 ms and the last 3 s.
+    pub momentary: f64,
+    pub short_term: f64,
+    /// The whole of it: integrated loudness, range, true peak.
+    pub whole: splice_audio::loudness::Measurement,
+    /// How much was measured, and how much of what was played was missed, in seconds.
+    pub seconds: f64,
+    pub missed: f64,
 }
 
 /// Levels heard since the last read.

@@ -1,0 +1,453 @@
+//! The sound controls, as used and as exported: fade handles, the effects panel for a clip, a
+//! track and the master, gain in dB and the boost, channels, and the loudness meter. What they do
+//! is measured in exported files with `ffmpeg`.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use common::gui::{gpu_app, harness, press, shoot, step_until, type_text};
+use egui::accesskit::Role;
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, vec2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable as _;
+use splice_app::app::{SpliceApp, Tab};
+use splice_app::commands::{Command, SelectMode, SoundTarget};
+use splice_app::export::{ExportSettings, Mixdown};
+use splice_app::sound_fx::FxTarget;
+use splice_model::edit::Edge;
+use splice_model::edit::ops::PlaceMode;
+use splice_model::edit::project_ops::ClipSound;
+use splice_model::schema::{AudioFx, ChannelMap, Clip};
+use splice_model::{FrameRate, Time};
+
+fn rate() -> FrameRate {
+    FrameRate::new(25, 1).unwrap()
+}
+
+/// `seconds` of sound made by an `aevalsrc` expression per channel, in stereo.
+fn tone(dir: &Path, name: &str, left: &str, right: &str, seconds: u32) -> PathBuf {
+    let out = dir.join(format!("{name}.wav"));
+    let src = format!("aevalsrc='{left}|{right}':s=48000:d={seconds}");
+    splice_testmedia::ffmpeg(&["-f", "lavfi", "-i", &src, "-c:a", "pcm_f32le", out.to_str().unwrap()]);
+    out
+}
+
+/// An application with `sound` on A1, selected.
+fn sounding(name: &str, left: &str, right: &str, seconds: u32) -> Option<(Harness<'static, SpliceApp>, PathBuf)> {
+    let dir = common::scratch(name);
+    let file = tone(&dir, "source", left, right, seconds);
+    let (mut app, rs) = gpu_app(&dir)?;
+    app.run(Command::NewProject { name: "Sound".into(), width: 640, height: 360, rate: rate() }).unwrap();
+    app.run(Command::Import(vec![file.clone()])).unwrap();
+    common::wait_probes(&mut app);
+    let id = common::media_id(&app, &file);
+    app.run(Command::OpenSource(id)).unwrap();
+    app.run(Command::SetTargets { picture: None, sound: SoundTarget::Track(1) }).unwrap();
+    app.run(Command::Place(PlaceMode::Append)).unwrap();
+    let clip = app.doc.project().clips.iter().next().unwrap().id.clone();
+    app.run(Command::Select(vec![clip], SelectMode::Replace)).unwrap();
+    app.run(Command::Seek(Time::ZERO)).unwrap();
+    let mut h = harness(app, Some(rs), [1800.0, 1000.0]);
+    h.step();
+    Some((h, dir))
+}
+
+fn clip(h: &Harness<'_, SpliceApp>) -> Clip {
+    (**h.state().doc.project().clips.iter().next().unwrap()).clone()
+}
+
+/// Exports the sequence and returns the file.
+fn export(h: &mut Harness<'_, SpliceApp>, dir: &Path, name: &str) -> PathBuf {
+    let mut s = ExportSettings::new(name, dir);
+    s.preset = "prores_proxy".into();
+    s.mixdown = Mixdown::Stereo;
+    let out = s.path.clone();
+    h.state_mut().run(Command::Export(Box::new(s))).unwrap();
+    step_until(h, "the export", |a| a.export.is_none());
+    h.state_mut().dialog = None;
+    h.step();
+    out
+}
+
+/// The exported sound, as (left, right) samples at 48 kHz.
+fn decoded(file: &Path) -> Vec<[f64; 2]> {
+    let raw = splice_testmedia::ffmpeg_output(&[
+        "-v",
+        "error",
+        "-i",
+        file.to_str().unwrap(),
+        "-map",
+        "0:a:0",
+        "-ac",
+        "2",
+        "-ar",
+        "48000",
+        "-f",
+        "f32le",
+        "-",
+    ]);
+    raw.chunks_exact(8)
+        .map(|b| [0, 4].map(|i| f64::from(f32::from_le_bytes(b[i..i + 4].try_into().unwrap()))))
+        .collect()
+}
+
+/// RMS in dBFS of a channel between two times.
+fn level(s: &[[f64; 2]], ch: usize, from: f64, to: f64) -> f64 {
+    let v = &s[(from * 48e3) as usize..(to * 48e3) as usize];
+    10.0 * (v.iter().map(|x| x[ch] * x[ch]).sum::<f64>() / v.len() as f64).max(1e-20).log10()
+}
+
+/// The level in dBFS (RMS) of frequency `f` in a channel between two times.
+fn level_at(s: &[[f64; 2]], ch: usize, f: f64, from: f64, to: f64) -> f64 {
+    let v = &s[(from * 48e3) as usize..(to * 48e3) as usize];
+    let (mut re, mut im) = (0.0, 0.0);
+    for (i, x) in v.iter().enumerate() {
+        let a = std::f64::consts::TAU * f * i as f64 / 48e3;
+        re += x[ch] * a.cos();
+        im += x[ch] * a.sin();
+    }
+    let amp = 2.0 * (re * re + im * im).sqrt() / v.len() as f64;
+    20.0 * (amp / 2f64.sqrt()).max(1e-10).log10()
+}
+
+fn drag(h: &mut Harness<'_, SpliceApp>, from: Pos2, to: Pos2) {
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    h.event(Event::PointerMoved(from));
+    h.step();
+    h.event(button(from, true));
+    h.step();
+    for i in 1..=6 {
+        h.event(Event::PointerMoved(from + (to - from) * (i as f32 / 6.0)));
+        h.step();
+    }
+    h.event(button(to, false));
+    h.step();
+    h.step();
+}
+
+/// Scrolls the panel until the control is in view and still.
+fn reveal(h: &mut Harness<'_, SpliceApp>, role: Role, label: &str) {
+    h.get_by_role_and_label(role, label).scroll_to_me();
+    let (mut at, mut still) = (egui::Rect::NOTHING, 0);
+    for _ in 0..60 {
+        h.step();
+        let now = h.get_by_role_and_label(role, label).rect();
+        still = if now == at { still + 1 } else { 0 };
+        if still == 3 {
+            return;
+        }
+        at = now;
+    }
+    panic!("{label} did not come to rest");
+}
+
+/// Types `text` into the number field labelled `label`.
+fn enter(h: &mut Harness<'_, SpliceApp>, label: &str, text: &str) {
+    reveal(h, Role::SpinButton, label);
+    h.get_by_role_and_label(Role::SpinButton, label).click();
+    h.step();
+    h.step();
+    press(h, Modifiers::COMMAND, Key::A);
+    type_text(h, text);
+    press(h, Modifiers::NONE, Key::Enter);
+    h.step();
+}
+
+fn check(h: &mut Harness<'_, SpliceApp>, label: &str) {
+    reveal(h, Role::CheckBox, label);
+    h.get_by_role_and_label(Role::CheckBox, label).click();
+    h.step();
+    h.step();
+}
+
+fn choose(h: &mut Harness<'_, SpliceApp>, list: &str, item: &str) {
+    reveal(h, Role::ComboBox, list);
+    h.get_by_role_and_label(Role::ComboBox, list).click();
+    h.step();
+    h.step();
+    h.get_all_by_label(item).last().expect("the entry").click();
+    h.step();
+    h.step();
+}
+
+const SINE: &str = "0.1*sin(2*PI*1000*t)";
+
+#[test]
+fn a_fade_handle_dragged_is_the_fade_exported() {
+    let Some((mut h, dir)) = sounding("fx-fade", SINE, SINE, 4) else { return };
+    h.state_mut().timeline.pps = 200.0;
+    h.step();
+    let id = clip(&h).id;
+    let depth = h.state().doc.editor.undo_depth();
+    let from = h.state().fade_handle(&id, Edge::Start).unwrap();
+    let x0 = h.state().timeline.rect.min.x + h.state().timeline.x_of(Time::ZERO);
+    drag(&mut h, from, from + vec2(200.0, 0.0));
+    let from = h.state().fade_handle(&id, Edge::End).unwrap();
+    drag(&mut h, from, from - vec2(100.0, 0.0));
+    let c = clip(&h);
+    assert_eq!(
+        (c.fade_in, c.fade_out),
+        (Some(Time::from_secs(1)), Some(rate().snap(Time::from_secs_f64(0.5).unwrap())))
+    );
+    assert_eq!((c.start, c.duration), (Time::ZERO, Time::from_secs(4)), "not trimmed or moved");
+    assert_eq!(h.state().doc.editor.undo_depth(), depth + 2);
+    // The handle is where the fade ends.
+    let at = h.state().fade_handle(&id, Edge::Start).unwrap();
+    assert!((at.x - x0 - 200.0).abs() < 0.6, "{at:?}");
+    shoot(&mut h, "fx-01-fades");
+    let s = decoded(&export(&mut h, &dir, "fades"));
+    let full = level(&s, 0, 1.5, 3.0);
+    let out = 4.0 - c.fade_out.unwrap().as_secs_f64() / 2.0;
+    let (half, late) = (level(&s, 0, 0.495, 0.505) - full, level(&s, 0, out - 0.005, out + 0.005) - full);
+    println!(
+        "fade in, half way: {half:.2} dB; fade out, half way: {late:.2} dB; start {:.1} dB",
+        level(&s, 0, 0.0, 0.01)
+    );
+    assert!((half + 6.02).abs() < 0.3 && (late + 6.02).abs() < 0.3, "{half} {late}");
+    assert!(level(&s, 0, 0.0, 0.01) < full - 35.0);
+}
+
+#[test]
+fn the_panel_shapes_a_clip_a_track_and_the_master_in_the_export() {
+    // Tones at 100 Hz and 1 kHz, 6 dB apart from full by 20 dB.
+    let mix = "0.1*sin(2*PI*100*t)+0.1*sin(2*PI*1000*t)";
+    let Some((mut h, dir)) = sounding("fx-panel", mix, mix, 4) else { return };
+    let before = decoded(&export(&mut h, &dir, "before"));
+    // The clip: the inspector's button opens the panel, which shows the selected clip.
+    reveal(&mut h, Role::Button, "Sound effects…");
+    h.get_by_label("Sound effects…").click();
+    h.step();
+    h.step();
+    assert!(h.state().visible.contains(&Tab::SoundFx));
+    h.get_by_label("Add band").click();
+    h.step();
+    h.step();
+    enter(&mut h, "Band 1 frequency", "100");
+    enter(&mut h, "Band 1 gain", "-12");
+    let eq = clip(&h).audio_fx.unwrap().eq.unwrap();
+    assert_eq!((eq.bands.len(), eq.bands[0].freq, eq.bands[0].gain), (1, 100.0, Some(-12.0)));
+    shoot(&mut h, "fx-02-clip-eq");
+    // The track, from its strip in the mixer: a boost of 10 dB.
+    h.state_mut().show_tab(Tab::Mixer);
+    h.step();
+    h.step();
+    h.get_by_label("Sound effects of A1").click();
+    h.step();
+    h.step();
+    assert_eq!(h.state().sound_fx.target, Some(FxTarget::Track(1)));
+    enter(&mut h, "Boost", "10");
+    let mixes = h.state().doc.project().track_mix.clone().unwrap();
+    assert_eq!(mixes.get("-1").unwrap().fx.as_ref().unwrap().boost, Some(10.0));
+    let s = decoded(&export(&mut h, &dir, "clip-and-track"));
+    let d = |f| level_at(&s, 0, f, 1.0, 3.0) - level_at(&before, 0, f, 1.0, 3.0);
+    let want = splice_app::sound_fx::response_db(&eq, 1000.0);
+    println!("100 Hz {:+.2} dB (want -2.00), 1 kHz {:+.2} dB (want {:+.2})", d(100.0), d(1000.0), 10.0 + want);
+    assert!((d(100.0) + 2.0).abs() < 0.05 && (d(1000.0) - 10.0 - want).abs() < 0.05);
+    // The master: EQ and compressor only.
+    choose(&mut h, "Effects of", "Master");
+    assert!(h.query_by_role_and_label(Role::CheckBox, "Gate").is_none());
+    assert!(h.query_by_role_and_label(Role::SpinButton, "Boost").is_none());
+    check(&mut h, "Compressor");
+    enter(&mut h, "Threshold", "-30");
+    enter(&mut h, "Ratio", "20");
+    shoot(&mut h, "fx-03-master-comp");
+    let t = decoded(&export(&mut h, &dir, "master"));
+    let (loud, held) = (level(&s, 0, 1.0, 3.0), level(&t, 0, 1.0, 3.0));
+    println!("master compressor: {loud:.2} dBFS held to {held:.2} dBFS");
+    assert!(held < loud - 8.0 && held > -36.0, "{loud} {held}");
+    // Off, the settings are kept and the sound is what it was; Reset puts the defaults back.
+    check(&mut h, "Compressor");
+    let comp = h.state().doc.project().master_fx.clone().unwrap().comp.unwrap();
+    assert_eq!((comp.enabled, comp.settings["threshold"].as_f64()), (Some(false), Some(-30.0)));
+    let u = decoded(&export(&mut h, &dir, "master-off"));
+    assert!((level(&u, 0, 1.0, 3.0) - loud).abs() < 0.001);
+    reveal(&mut h, Role::Button, "Reset Compressor");
+    h.get_by_label("Reset Compressor").click();
+    h.step();
+    h.step();
+    assert_eq!(h.state().doc.project().master_fx, None, "off and at its defaults: nothing stored");
+}
+
+#[test]
+fn a_gate_and_a_de_noise_work_in_the_export() {
+    // Half a second of tone, half a second of faint hiss, over and over.
+    let on_off = "if(lt(mod(t,1),0.5),0.2*sin(2*PI*1000*t),0)+0.002*(random(0)-0.5)";
+    let Some((mut h, dir)) = sounding("fx-gate", on_off, on_off, 6) else { return };
+    let before = decoded(&export(&mut h, &dir, "before"));
+    h.state_mut().run(Command::OpenSoundFx(None)).unwrap();
+    h.step();
+    h.step();
+    check(&mut h, "Gate");
+    enter(&mut h, "Range", "-40");
+    let gated = decoded(&export(&mut h, &dir, "gate"));
+    let d = |s: &[[f64; 2]], from| level(s, 0, from, from + 0.1) - level(&before, 0, from, from + 0.1);
+    println!("gate: tone {:+.2} dB, hiss {:+.2} dB", d(&gated, 3.2), d(&gated, 3.85));
+    assert!(d(&gated, 3.2).abs() < 0.1 && d(&gated, 3.85) < -20.0);
+    check(&mut h, "Gate");
+    check(&mut h, "De-noise");
+    enter(&mut h, "Noise floor", "-60");
+    let clean = decoded(&export(&mut h, &dir, "denoise"));
+    println!("de-noise: tone {:+.2} dB, hiss {:+.2} dB", d(&clean, 3.2), d(&clean, 3.85));
+    assert!(d(&clean, 3.2).abs() < 0.5 && d(&clean, 3.85) < -8.0);
+    shoot(&mut h, "fx-04-gate-denoise");
+    let c = clip(&h);
+    assert!(c.audio_fx.as_ref().unwrap().gate.as_ref().unwrap().enabled == Some(false));
+    reveal(&mut h, Role::Button, "Remove all effects");
+    h.get_by_label("Remove all effects").click();
+    h.step();
+    h.step();
+    assert_eq!(clip(&h).audio_fx, None);
+}
+
+#[test]
+fn channels_and_gain_in_db() {
+    let Some((mut h, dir)) = sounding("fx-gain", SINE, "0", 2) else { return };
+    let id = clip(&h).id;
+    choose(&mut h, "Channels", "Left to both channels");
+    assert_eq!(clip(&h).channel_map, Some(ChannelMap::Left));
+    // Volume typed in dB, and a boost past what the volume can do.
+    enter(&mut h, "Volume", "-6 dB");
+    assert!((clip(&h).volume.unwrap() - 50.119).abs() < 0.001, "{:?}", clip(&h).volume);
+    enter(&mut h, "Boost", "20");
+    let s = decoded(&export(&mut h, &dir, "gain"));
+    let (l, r) = (level(&s, 0, 0.5, 1.5), level(&s, 1, 0.5, 1.5));
+    println!("a -23.01 dBFS sine at -6 +20 dB: left {l:.2} right {r:.2} dBFS");
+    assert!((l + 9.01).abs() < 0.02 && (r + 9.01).abs() < 0.02);
+    shoot(&mut h, "fx-05-inspector");
+    // Out of bounds is refused with the mix's words and leaves the project as it was.
+    let before = clip(&h);
+    let fx = AudioFx { boost: Some(60.0), ..Default::default() };
+    let e = h.state_mut().run(Command::SoundFx(FxTarget::Clip(id.clone()), Some(Box::new(fx)))).unwrap_err();
+    assert!(e.contains("0 to 36"), "{e}");
+    let long = ClipSound { fade_in: Some(Time::from_secs(9)), ..Default::default() };
+    assert!(h.state_mut().run(Command::SetSound(id, Box::new(long))).is_err());
+    assert_eq!(clip(&h), before);
+    // The track in dB, in the mixer.
+    h.state_mut().show_tab(Tab::Mixer);
+    h.step();
+    h.step();
+    enter(&mut h, "A1 volume in dB", "-12");
+    let gain = h.state().doc.project().track_mix.as_ref().unwrap().get("-1").unwrap().gain.unwrap();
+    assert!((gain - 25.119).abs() < 0.001, "{gain}");
+    shoot(&mut h, "fx-06-mixer");
+}
+
+#[test]
+fn an_effect_changed_while_playing_is_heard_without_a_gap() {
+    let Some((mut h, _dir)) = sounding("fx-live", SINE, SINE, 20) else { return };
+    h.state_mut().show_tab(Tab::Mixer);
+    h.state_mut().play_program(1.0);
+    step_until(&mut h, "the sound", |a| a.levels.tracks.get(&-1).is_some_and(|l| *l > 0.05));
+    let run = |h: &mut Harness<'_, SpliceApp>, s: f64| {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_secs_f64(s) {
+            h.step();
+        }
+    };
+    run(&mut h, 0.5);
+    let level = |h: &Harness<'_, SpliceApp>| h.state().sound_fx.loudness.unwrap().momentary;
+    run(&mut h, 0.3);
+    let start = level(&h);
+    let stats = h.state().program.audio.engine_stats().unwrap();
+    let asked = h.state().program.audio.mix_generations().unwrap().0;
+    // (A boost of 12 dB on the clip, then a deep cut at the tone on the master.)
+    let id = clip(&h).id;
+    let fx = AudioFx { boost: Some(12.0), ..Default::default() };
+    h.state_mut().run(Command::SoundFx(FxTarget::Clip(id), Some(Box::new(fx)))).unwrap();
+    run(&mut h, 0.9);
+    let boosted = level(&h);
+    let cut = serde_json::json!({"eq": {"bands": [{"type": "peak", "freq": 1000, "q": 1, "gain": -24}]}});
+    let fx: AudioFx = serde_json::from_value(cut).unwrap();
+    h.state_mut().run(Command::SoundFx(FxTarget::Master, Some(Box::new(fx)))).unwrap();
+    run(&mut h, 0.9);
+    let lowered = level(&h);
+    let after = h.state().program.audio.engine_stats().unwrap();
+    println!(
+        "momentary {start:.1}, boosted {boosted:.1}, cut {lowered:.1} LUFS; {} switches with {} underruns in them",
+        after.switches - stats.switches,
+        after.switch_underruns - stats.switch_underruns
+    );
+    assert_eq!(h.state().program.audio.mix_generations(), Some((asked + 2, asked + 2)), "both heard");
+    assert!((boosted - start - 12.0).abs() < 0.3 && (lowered - boosted + 24.0).abs() < 0.5);
+    assert_eq!(after.switch_underruns, stats.switch_underruns, "no gap");
+    assert!(h.state().transport.rate == 1.0, "still playing");
+    h.state_mut().stop_program();
+}
+
+#[test]
+fn the_loudness_meter_reads_what_the_export_measures() {
+    // Loud and quiet passages, with an off-grid peak.
+    let voice = "0.35*sin(2*PI*997*t)*(0.25+0.75*lt(t,4))";
+    let Some((mut h, dir)) = sounding("fx-loudness", voice, voice, 9) else { return };
+    let fx = AudioFx { boost: Some(6.0), ..Default::default() };
+    h.state_mut().run(Command::SoundFx(FxTarget::Track(1), Some(Box::new(fx)))).unwrap();
+    h.state_mut().show_tab(Tab::Mixer);
+    h.step();
+    assert!(h.state().sound_fx.loudness.is_none(), "nothing measured yet");
+    h.state_mut().play_program(1.0);
+    step_until(&mut h, "the end", |a| a.transport.rate == 0.0);
+    h.step();
+    let l = h.state().sound_fx.loudness.expect("measured");
+    assert_eq!(l.missed, 0.0);
+    shoot(&mut h, "fx-07-loudness");
+    let file = export(&mut h, &dir, "loudness");
+    let out = std::process::Command::new(splice_testmedia::ffmpeg_program())
+        .args(["-hide_banner", "-nostats", "-i", file.to_str().unwrap(), "-af", "ebur128=peak=true", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stderr).into_owned();
+    let summary = text.split("Summary:").nth(1).expect("ebur128's summary");
+    let read = |key: &str| -> f64 {
+        let line = summary.lines().find(|l| l.trim().starts_with(key)).expect(key);
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    };
+    let (integrated, range, peak) = (read("I:"), read("LRA:"), read("Peak:"));
+    println!(
+        "meter I {:.2} LUFS, LRA {:.2} LU, TP {:.2} dBTP over {:.2} s; ffmpeg on the export I {integrated}, LRA {range}, TP {peak}",
+        l.whole.integrated, l.whole.range, l.whole.true_peak, l.seconds
+    );
+    assert!((l.whole.integrated - integrated).abs() <= 0.11);
+    assert!((l.whole.true_peak - peak).abs() <= 0.11);
+    assert!((l.whole.range - range).abs() <= 0.3);
+    // Reset starts again, and a scrub is not measured.
+    h.state_mut().show_tab(Tab::Mixer);
+    h.step();
+    h.step();
+    h.get_by_label("Reset the loudness meter").click();
+    h.step();
+    h.step();
+    assert!(h.state().sound_fx.loudness.is_none());
+    h.state_mut().run(Command::Seek(Time::from_secs(2))).unwrap();
+    for _ in 0..30 {
+        h.step();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(h.state().sound_fx.loudness.is_none(), "a scrub's grain is not the program");
+}
+
+#[test]
+fn a_layout_from_before_the_panel_keeps_its_places() {
+    let dir = common::scratch("fx-layout");
+    let config = dir.join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    // The layout as the last version wrote it, with the markers in front of the right side.
+    let mut dock = splice_app::app::default_layout();
+    let at = dock.find_tab(&Tab::SoundFx).unwrap();
+    dock.remove_tab(at).unwrap();
+    let markers = dock.find_tab(&Tab::Markers).unwrap();
+    dock.set_active_tab(markers).unwrap();
+    std::fs::write(config.join("layout.ron"), ron::to_string(&dock).unwrap()).unwrap();
+    let app = common::app(&dir);
+    let (fx, mixer) = (app.dock.find_tab(&Tab::SoundFx).unwrap(), app.dock.find_tab(&Tab::Mixer).unwrap());
+    assert_eq!(fx.node_path(), mixer.node_path(), "beside the mixer");
+    let mut h = harness(app, None, [1600.0, 900.0]);
+    h.step();
+    assert!(h.state().visible.contains(&Tab::Markers), "the tab in front stays");
+}

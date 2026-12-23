@@ -239,6 +239,18 @@ pub enum Command {
     ImportTimeline(PathBuf),
     /// Export the timeline (FCPXML, FCP 7 XML, EDL, OTIO).
     ExportTimeline(Box<crate::timeline_io::TimelineExport>),
+    /// Select a transition on the timeline by the clip that comes in with it (`None`: none).
+    SelectTransition(Option<ClipId>),
+    /// Change or remove a transition.
+    EditTransition(ClipId, crate::transitions::TransitionEdit),
+    /// Add a transition of a type at the cut a clip starts on.
+    AddTransition(ClipId, splice_model::schema::Transition),
+    /// A clip's fades, channels and volume.
+    SetSound(ClipId, Box<po::ClipSound>),
+    /// Show the sound effects panel, for a track or the master (`None`: the selected clip).
+    OpenSoundFx(Option<crate::sound_fx::FxTarget>),
+    /// The sound effects of a clip, a track or the master bus (`None`: none).
+    SoundFx(crate::sound_fx::FxTarget, Option<Box<splice_model::schema::AudioFx>>),
     /// Trim mode on (at the cut nearest the playhead) or off.
     TrimMode(bool),
     /// Trim mode's next trim type.
@@ -372,6 +384,7 @@ impl SpliceApp {
         if self.doc.editor.selected.as_deref().is_some_and(|id| !self.selection.contains(id)) {
             self.doc.editor.selected = self.selection.iter().next().cloned();
         }
+        self.check_transition();
     }
 
     fn selected_ids(&self) -> Vec<ClipId> {
@@ -698,6 +711,14 @@ impl SpliceApp {
             }
             Command::SwitchAngle { angle, cut } => self.switch_angle(angle, cut)?,
             Command::MulticamAudio { media, mode, angle } => self.set_multicam_audio(&media, mode, angle)?,
+            Command::SelectTransition(id) => self.select_transition(id),
+            Command::EditTransition(id, edit) => self.edit_transition(&id, &edit)?,
+            Command::AddTransition(id, kind) => self.add_transition(&id, &kind)?,
+            Command::SetSound(id, sound) => {
+                self.edit_sound(|p, c, _| po::set_clip_sound(p, &id, &sound, c))?;
+            }
+            Command::OpenSoundFx(target) => self.open_sound_fx(target),
+            Command::SoundFx(target, fx) => self.set_sound_fx(&target, fx.map(|f| *f))?,
             Command::TrimMode(on) => {
                 if on {
                     self.enter_trim()?;
@@ -769,6 +790,7 @@ impl SpliceApp {
 
     /// Changes the clip selection.
     pub fn select(&mut self, ids: Vec<ClipId>, mode: SelectMode) {
+        self.joins.selected = None;
         match mode {
             SelectMode::Replace => {
                 self.selection.clear();
@@ -983,6 +1005,10 @@ impl SpliceApp {
                 self.select(ids, SelectMode::Replace);
             }
             Action::Deselect => self.select(Vec::new(), SelectMode::Replace),
+            Action::Delete | Action::RippleDelete if self.joins.selected.is_some() => {
+                let id = self.joins.selected.clone().expect("checked");
+                self.edit_transition(&id, &crate::transitions::TransitionEdit::Remove)?;
+            }
             Action::Delete | Action::RippleDelete => {
                 let ripple = a == Action::RippleDelete || self.prefs.ripple;
                 self.run(Command::Delete { ids: self.selected_ids(), ripple })?;
@@ -1044,19 +1070,8 @@ impl SpliceApp {
                 let at = self.doc.editor.time;
                 self.new_adjustment(None, at)?;
             }
-            Action::DefaultTransition => {
-                let at = self.doc.editor.time;
-                let track = self
-                    .primary()
-                    .and_then(|id| p.clip(&id).map(|c| c.track))
-                    .filter(|t| !t.is_audio())
-                    .or_else(|| TrackRef::video(1))
-                    .ok_or("No video track.")?;
-                let length = Time::from_secs(1);
-                self.edit(|p, c, _| {
-                    ops::add_default_transition(p, false, length, track, at, c).map(|r| r.map(|(p, _)| p))
-                })?;
-            }
+            Action::DefaultTransition => self.default_transition(false)?,
+            Action::DefaultAudioTransition => self.default_transition(true)?,
             Action::ToggleSnap => self.prefs.snapping = !self.prefs.snapping,
             Action::ToggleRipple => self.prefs.ripple = !self.prefs.ripple,
             Action::ToolSelect => self.tool = Tool::Select,
