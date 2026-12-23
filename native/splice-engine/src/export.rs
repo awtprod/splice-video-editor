@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use splice_media::encode::{AudioSource, Container, EncodeReport, EncodeSettings, Encoder, VideoCodec};
+use splice_media::encode::{AudioCodec, AudioSource, Container, EncodeReport, EncodeSettings, Encoder, VideoCodec};
 use splice_media::{Rational, Time};
 use splice_model::{FrameRate, Project};
 use splice_render::{Gpu, PlaneFormat};
@@ -34,6 +34,10 @@ pub struct ExportOptions {
     pub quality: Option<u32>,
     /// A VAAPI render node for VAAPI encoders.
     pub hw_device: Option<String>,
+    /// The user's own FFmpeg, for H.264 and HEVC when no encoder in this build opens.
+    pub external: Option<splice_media::external::ExternalFfmpeg>,
+    /// Bits per second for AAC sound (MP4; other containers carry PCM). `None`: 256,000.
+    pub audio_bitrate: Option<u32>,
     /// The sound to write (`splice_audio::deliver::program` makes it from the sequence). An
     /// export without it is refused unless it is [`ExportOptions::picture_only`]: a file is never
     /// given a silent track in place of a mix nobody supplied.
@@ -304,6 +308,8 @@ impl ExportOptions {
             bitrate: None,
             quality: None,
             hw_device: None,
+            external: None,
+            audio_bitrate: None,
             audio: None,
             picture_only: false,
             alpha: false,
@@ -595,6 +601,11 @@ pub fn export(
     settings.bitrate = options.bitrate;
     settings.quality = options.quality;
     settings.hw_device = options.hw_device.clone();
+    settings.external = options.external.clone();
+    settings.cancel = options.cancel.clone();
+    if let (Some(AudioCodec::Aac(rate)), Some(asked)) = (&mut settings.audio, options.audio_bitrate) {
+        *rate = asked;
+    }
     if let Some(color) = options.color {
         settings.color = color;
     }
@@ -640,7 +651,11 @@ pub fn export(
     // Back as it was, whatever happened.
     engine.set_transparent_background(previous);
     let _ = engine.set_program(previous_program);
-    let (encode, mut report) = result?;
+    let (encode, mut report) = result.map_err(|e| match &options.cancel {
+        // A cancelled external encoder is killed: that is the cancel, not a failure of its own.
+        Some(c) if c.load(Ordering::Acquire) => EngineError::Cancelled,
+        _ => e,
+    })?;
     report.timecode = timecode;
     report.encode = encode;
     report.frames = report.encode.frames;

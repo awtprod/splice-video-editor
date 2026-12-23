@@ -494,6 +494,51 @@ pub(crate) fn set_codec_tag(output: &mut ff::format::context::Output, stream: us
     }
 }
 
+/// Labels a stream whose packets came from another program with the colour and pixel aspect it
+/// was asked to encode, and leaves its codec tag to the muxer.
+pub(crate) fn label_stream(
+    output: &mut ff::format::context::Output,
+    stream: usize,
+    (space, range, primaries, transfer): (
+        ff::color::Space,
+        ff::color::Range,
+        ff::color::Primaries,
+        ff::color::TransferCharacteristic,
+    ),
+    aspect: Option<crate::Rational>,
+) {
+    if let Some(mut s) = output.stream_mut(stream) {
+        // SAFETY: the stream belongs to `output`, whose header has not been written; its codec
+        // parameters are a valid AVCodecParameters owned by the stream, and these are plain
+        // integer fields the muxer reads when it writes the header.
+        unsafe {
+            let par = (*s.as_mut_ptr()).codecpar;
+            if !par.is_null() {
+                (*par).codec_tag = 0;
+                (*par).color_space = space.into();
+                (*par).color_range = range.into();
+                (*par).color_primaries = primaries.into();
+                (*par).color_trc = transfer.into();
+                if let Some(a) = aspect {
+                    (*par).sample_aspect_ratio = sys::AVRational { num: a.num as c_int, den: a.den as c_int };
+                    (*s.as_mut_ptr()).sample_aspect_ratio = (*par).sample_aspect_ratio;
+                }
+            }
+        }
+    }
+}
+
+/// Kills every process of a group this process made (`process_group(0)`), by its leader.
+#[cfg(unix)]
+pub(crate) fn kill_group(leader: u32) {
+    let Ok(id) = libc::pid_t::try_from(leader) else { return };
+    if id > 1 {
+        // SAFETY: kill(2) takes any process id and signal. The caller has just seen the leader
+        // running and has not reaped it, so its id still names that group.
+        unsafe { libc::kill(-id, libc::SIGKILL) };
+    }
+}
+
 /// Gives an encoder context that has not been opened yet the frames pool it encodes from.
 pub(crate) fn attach_hw_frames(ctx: &mut ff::encoder::video::Video, frames: &HwFrames) -> Result<(), ff::Error> {
     // SAFETY: the context is not open yet, so `hw_frames_ctx` may be set; the new reference is

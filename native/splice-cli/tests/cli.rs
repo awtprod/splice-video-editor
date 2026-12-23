@@ -291,3 +291,25 @@ fn a_silent_or_missing_sound_is_never_silent_about_it() {
     assert!(err.contains("sound") && err.contains("tone"), "{err}");
     assert_eq!(std::fs::read(&out).unwrap(), b"an earlier delivery");
 }
+
+#[test]
+fn h264_through_the_users_ffmpeg_carries_picture_sound_and_timecode() {
+    if !tm::has_encoder("libx264") {
+        eprintln!("SKIP: the test ffmpeg has no libx264");
+        return;
+    }
+    let dir = tm::scratch("cli-external");
+    let (wav, project) = with_sound(&dir);
+    let p = write(&dir, "p.json", &project);
+    let out = dir.join("out.mp4");
+    let o = splice(&["export", &s(&p), &s(&out), "--codec", "h264_ffmpeg", "--audio-bitrate", "320000", "--json"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let report: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert!(report["encode"]["encoder"].as_str().unwrap().starts_with("libx264"), "{report}");
+    assert_eq!((report["frames"].as_u64(), report["timecode"].as_str()), (Some(50), Some("01:00:00:00")));
+    assert_eq!(frames(&out), 50);
+    assert!((level(&out, 0.1, 0.9) - level(&wav, 0.1, 0.9)).abs() < 0.2);
+    // Turned off, the preset says why it cannot.
+    let o = splice(&["export", &s(&p), &s(&out), "--codec", "h264_ffmpeg", "--ffmpeg", "off"]);
+    assert_eq!(o.status.code(), Some(1), "{}", String::from_utf8_lossy(&o.stderr));
+}

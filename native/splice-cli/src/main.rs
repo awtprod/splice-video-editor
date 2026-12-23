@@ -43,7 +43,7 @@ const USAGE: &str = "usage:
   splice validate <project> [--sequence ID]
   splice probe <media>
   splice render-frame <project> <out.png|out.exr|out.rgba16f> --at <time> [--size WxH]
-  splice export <project> <out> [--codec NAME] [--container mov|mp4|mxf|mkv] [--range START:END] [--bitrate BPS] [--quality CRF] [--alpha] [--no-timecode] [--no-audio] [--audio-layout stereo|5.1|5.1-downmix|mono] [--loudness LUFS] [--ceiling DBTP|off] [--hw-device PATH] [--color-space source|rec709|pq|hlg]
+  splice export <project> <out> [--codec NAME] [--container mov|mp4|mxf|mkv] [--range START:END] [--bitrate BPS] [--quality CRF] [--alpha] [--no-timecode] [--no-audio] [--audio-layout stereo|5.1|5.1-downmix|mono] [--loudness LUFS] [--ceiling DBTP|off] [--audio-bitrate BPS] [--hw-device PATH] [--ffmpeg PATH|off] [--color-space source|rec709|pq|hlg]
   splice convert <reference.splice.json> <out.json>
   splice plan <project> --at <time>
   splice codecs
@@ -408,6 +408,20 @@ fn finishing(args: &Args) -> Result<splice_audio::deliver::Finishing, Fail> {
     Ok(f)
 }
 
+/// The user's own FFmpeg for H.264 and HEVC, should no other encoder open: `--ffmpeg PATH`, else
+/// the one on PATH.
+fn external(args: &Args, codec: VideoCodec) -> Result<Option<splice_media::external::ExternalFfmpeg>, Fail> {
+    use splice_media::external::{ExternalFfmpeg, PROBE_TIMEOUT, find_on_path};
+    if !codec.is_long_gop() {
+        return Ok(None);
+    }
+    match args.get("ffmpeg") {
+        Some("off") => Ok(None),
+        Some(path) => ExternalFfmpeg::probe(Path::new(path), PROBE_TIMEOUT).map(Some).map_err(|e| Fail(2, e)),
+        None => Ok(find_on_path().and_then(|p| ExternalFfmpeg::probe(&p, PROBE_TIMEOUT).ok())),
+    }
+}
+
 fn export(args: &Args) -> Result<ExitCode, Fail> {
     let [_, path, out] = args.positional.as_slice() else { return Err(usage("export <project> <out>")) };
     let imported = open(path, args)?;
@@ -431,6 +445,12 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
     options.bitrate = args.get("bitrate").map(|b| b.parse()).transpose().map_err(|_| usage("--bitrate BPS"))?;
     options.hw_device = args.get("hw-device").map(str::to_owned);
     options.quality = args.get("quality").map(|q| q.parse()).transpose().map_err(|_| usage("--quality N"))?;
+    options.audio_bitrate = args
+        .get("audio-bitrate")
+        .map(|b| b.parse().ok().filter(|b| (32_000..=512_000).contains(b)))
+        .map(|b| b.ok_or_else(|| usage("--audio-bitrate: 32000 to 512000")))
+        .transpose()?;
+    options.external = external(args, codec)?;
     options.picture_only = args.flag("no-audio");
     options.alpha = args.flag("alpha");
     options.timecode = !args.flag("no-timecode");

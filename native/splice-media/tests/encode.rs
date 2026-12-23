@@ -160,6 +160,11 @@ fn codecs_refuse_containers_that_cannot_hold_them_and_odd_sizes() {
 fn hardware_h264_and_hevc_where_a_device_opens() {
     let dir = tm::scratch("encode-hardware");
     let require = std::env::var_os("SPLICE_TEST_HW_ENCODE").is_some();
+    if cfg!(windows) {
+        // Windows has a software H.264 encoder: one always opens, graphics hardware or not.
+        let s = EncodeSettings::new(VideoCodec::parse("h264").unwrap(), Container::Mp4, W, H, FrameRate::FPS_29_97);
+        assert!(Encoder::create(dir.join("always.mp4"), s, None).is_ok(), "no H.264 encoder on Windows");
+    }
     for (preset, profile, pix_fmt) in
         [("h264", "High", "yuv420p"), ("hevc", "Main", "yuv420p"), ("hevc_10bit", "Main 10", "yuv420p10le")]
     {
@@ -201,6 +206,11 @@ fn hardware_h264_and_hevc_where_a_device_opens() {
         // Profiles, formats, tags and exact frame counts are checked where they were verified
         // (VAAPI); Media Foundation, AMF and NVENC choose their own and are only read back.
         let d = VideoDecoder::open(&path, &VideoOptions::default()).unwrap();
+        if name == "h264_mf" {
+            // Microsoft's software encoder, the one Windows machines without NVENC or AMF get:
+            // High profile (it writes Baseline unless told), every frame.
+            assert_eq!((&v["profile"], d.info().frame_count), (&"High".into(), 30), "{preset}: {name}");
+        }
         if !name.ends_with("_vaapi") {
             assert!(d.info().frame_count > 0, "{preset}: {name} wrote no frames");
             continue;

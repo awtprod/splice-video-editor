@@ -31,6 +31,7 @@ pub mod bayer;
 pub mod cache;
 pub mod color;
 pub mod encode;
+pub mod external;
 mod ffi;
 pub mod frame;
 pub mod index;
