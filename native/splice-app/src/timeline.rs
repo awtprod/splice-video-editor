@@ -666,7 +666,9 @@ impl SpliceApp {
                         crate::icons::paint(&lp, ir, crate::icons::Icon::Link, theme::TEXT);
                         text_x = 18.0;
                     }
-                    if c.speed() != 1.0 {
+                    if splice_model::edit::curves::is_frozen(c) {
+                        text.push_str("Freeze ");
+                    } else if c.speed() != 1.0 {
                         text.push_str(&format!("{:.0}% ", c.speed() * 100.0));
                     }
                     text.push_str(name);

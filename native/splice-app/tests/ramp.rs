@@ -269,7 +269,11 @@ fn a_freeze_shows_the_frame_under_the_playhead_on_the_monitor_and_in_the_export(
     let p = app.doc.project().clone();
     assert_eq!(p.timeline_end(), length, "nothing moved");
     assert_eq!(p.clips.iter().filter(|c| c.kind == ClipKind::Audio).count(), 1, "the sound plays on in one piece");
+    app.show_tab(Tab::Inspector);
     let mut h = harness(app, Some(rs), [1600.0, 1200.0]);
+    assert!(h.query_by_label_contains("A freeze frame").is_some(), "the inspector says what it is");
+    let source_out = format!("{:.3} s", rate().frames(20).as_secs_f64());
+    assert_eq!(h.get_all_by_label(&source_out).count(), 2, "it uses one instant of its source: In and Out");
     // The frame before, the first frozen one and the last: 19, 20 and 20.
     let last = rate().frame_round(length) - 1;
     for (at, source) in [(19, 19), (20, 20), (last, 20)] {

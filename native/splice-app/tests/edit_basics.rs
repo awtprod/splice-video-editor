@@ -6,7 +6,7 @@ mod common;
 
 use std::path::Path;
 
-use common::gui::{harness, press, shoot, type_text};
+use common::gui::{gpu_app, harness, press, shoot, step_until, type_text};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
@@ -166,6 +166,8 @@ fn copy_cut_and_paste_arrive_as_clipboard_events_and_text_fields_keep_them() {
     assert_ne!(new.link_group, p.clip(&clip).unwrap().link_group, "its own link, not the original's");
     assert_eq!(h.state().selection, [new.id.clone(), sound.id.clone()].into());
     assert_eq!(h.state().doc.editor.time, new.end());
+    let t = &h.state().timeline;
+    assert!(t.x_of(new.end()) < t.rect.width(), "the playhead stays in view");
     // So the next one follows it.
     paste(&mut h);
     assert_eq!(pictures(h.state().doc.project()).len(), 3);
@@ -490,7 +492,9 @@ fn the_first_clip_offers_its_format_once() {
     // Matched: the settings and the clip.
     press(&mut h, Modifiers::NONE, Key::Period);
     steps(&mut h, 2);
+    let zoom = h.state().timeline.pps;
     choose(&mut h, "Match the clip");
+    assert_eq!(h.state().timeline.pps, zoom, "the timeline keeps its zoom");
     let s = settings(h.state());
     assert_eq!((s.width, s.height, s.rate), (1280, 720, film()));
     assert_eq!(pictures(h.state().doc.project()).len(), 1);
@@ -582,6 +586,20 @@ fn replace_takes_the_source_from_its_in_mark_and_keeps_the_rest() {
     let e = h.state_mut().run(Command::Action(Action::ReplaceClip)).unwrap_err();
     assert!(e.contains("too short from its In mark"), "{e}");
     assert_eq!(*h.state().doc.project(), before);
+}
+
+#[test]
+fn a_source_opened_again_shows_its_picture() {
+    let dir = common::scratch("basics-reopen");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    project(&mut app, &[&m.prores, &m.h264]);
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    for file in [&m.prores, &m.h264, &m.prores] {
+        let id = common::media_id(h.state(), file);
+        h.state_mut().run(Command::OpenSource(id)).unwrap();
+        step_until(&mut h, "the source's picture", |a| a.source.shown == Some(0) && !a.source.redraw);
+    }
 }
 
 #[test]

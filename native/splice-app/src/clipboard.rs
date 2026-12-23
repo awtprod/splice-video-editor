@@ -164,6 +164,7 @@ impl SpliceApp {
                 // Ready for the next one, as after an insert from the source monitor.
                 if matches!(edit, ClipEdit::Paste(_)) {
                     self.doc.editor.time = frame.frames(frame.frame_ceil(made.pasted.end));
+                    self.timeline.reveal(self.doc.editor.time);
                 }
                 self.select(made.pasted.clips, SelectMode::Replace);
                 self.probe_new_media();
@@ -196,7 +197,6 @@ impl SpliceApp {
                 self.notify(format!("Replaced the clip with {name}.{sound}"));
             }
             ClipEdit::Sequence(_) if changed => {
-                self.timeline.zoom_to_fit(self.doc.project().timeline_end());
                 self.program_rerender();
                 let moved = match made.moved.len() {
                     0 => String::new(),

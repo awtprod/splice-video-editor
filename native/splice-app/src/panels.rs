@@ -888,7 +888,7 @@ impl SpliceApp {
             ui.label(RichText::new(format!("{:.3} s", clip.source_in.as_secs_f64())).monospace());
             ui.end_row();
             ui.label("Source Out");
-            let out = clip.source_in + splice_model::edit::scale(clip.duration, clip.speed());
+            let out = clip.source_in + splice_model::edit::curves::source_delta(&clip, Time::ZERO, clip.duration);
             ui.label(RichText::new(format!("{:.3} s", out.as_secs_f64())).monospace());
             ui.end_row();
             let l = ui.label("Enabled");
@@ -902,13 +902,12 @@ impl SpliceApp {
                 ui.label(RichText::new("—").color(theme::MUTED));
             } else if clip.ramp().is_some() {
                 // `inspector.js`: a ramp sets the speed.
-                ui.add(
-                    egui::Label::new(
-                        RichText::new("A speed ramp sets this clip's speed: edit it under Effects.")
-                            .color(theme::MUTED),
-                    )
-                    .wrap(),
-                );
+                let why = if splice_model::edit::curves::is_frozen(&clip) {
+                    "A freeze frame: remove its speed ramp under Effects to play it."
+                } else {
+                    "A speed ramp sets this clip's speed: edit it under Effects."
+                };
+                ui.add(egui::Label::new(RichText::new(why).color(theme::MUTED)).wrap());
             } else {
                 let r = ui
                     .horizontal(|ui| {

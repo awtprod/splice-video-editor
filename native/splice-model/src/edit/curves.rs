@@ -533,6 +533,11 @@ pub fn ramp_points(clip: &Clip) -> Option<Vec<Point>> {
     (points.len() == keys.len()).then_some(points)
 }
 
+/// Whether the clip is a freeze frame: a ramp that never plays.
+pub fn is_frozen(clip: &Clip) -> bool {
+    ramp_points(clip).is_some_and(|k| k.iter().all(|k| k.value == 0.0))
+}
+
 /// Source time between clip-local times `a` and `b` (`sourceDelta`): the ramp's integral, or
 /// `(b - a) × speed`.
 pub fn source_delta(clip: &Clip, a: Time, b: Time) -> Time {
