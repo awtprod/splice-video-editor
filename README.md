@@ -1,41 +1,106 @@
 # Splice
 
-Splice is a local, single-user video editor for Windows, Linux and macOS. It cuts, grades, mixes and delivers on your own machine, from camera originals it links in place rather than copies, and it exchanges work with Premiere Pro, DaVinci Resolve and other NLEs: Premiere `.prproj`, FCPXML, Final Cut Pro 7 XML, EDL, OpenTimelineIO, and Resolve projects and disk libraries.
+Splice is a video editor for Windows and Linux. It cuts, grades, mixes and delivers on your own machine, plays camera originals directly (no proxies to build first), and exchanges work with Premiere Pro, DaVinci Resolve and other editors.
 
-The editor runs in a Chromium window (bundled Electron in the installers, Chrome, Chromium or Edge from source) and talks to a Python server on `127.0.0.1` that uses FFmpeg for decoding and rendering. It opens with **Alpine Passage**, a 32-second sample sequence.
+This is the **native editor**: one Rust program that decodes with FFmpeg's libraries and draws on the graphics card. Its first public version is **[0.2.0-alpha.1](https://github.com/awtprod/splice-video-editor/releases/tag/v0.2.0-alpha.1)**. The older Electron and Python application it is being built from is still in this repository, as [the reference application](#the-reference-application).
 
-> **Status: pre-release.** The features described here are on the `dev` branch. No published release contains them yet (Splice is licensed under the [Apache License 2.0](#license)), and several features are verified only by Splice's own tests. Read [Limitations and known issues](#limitations-and-known-issues) before relying on it for paid work.
+> **Status: alpha.** It is for testers. Work on copies of Premiere and Resolve projects, keep copies of what matters, and read [what it lacks](#what-it-lacks) before relying on it for paid work.
 
 ## Contents
 
-- [Install](#install) · [Requirements](#requirements) · [Quick start](#quick-start)
-- [Features](#features)
-- [Interchange and round-trip](#interchange-and-round-trip)
+- [Install 0.2.0-alpha.1](#install-020-alpha1) · [What it does](#what-it-does) · [What it lacks](#what-it-lacks)
+- [H.264 and HEVC](#h264-and-hevc)
 - [Can it replace commercial software?](#can-it-replace-commercial-software)
-- [Limitations and known issues](#limitations-and-known-issues)
+- [The reference application](#the-reference-application)
 - [License](#license) · [Included materials](#included-materials)
 - [Documentation](#documentation) · [Contributing and tests](#contributing-and-tests)
 
-## Install
+## Install 0.2.0-alpha.1
 
-### Windows: the installer (`Splice-Setup-x64.exe`)
+Download from the [release page](https://github.com/awtprod/splice-video-editor/releases/tag/v0.2.0-alpha.1). FFmpeg's libraries come with every package. A graphics card with a Vulkan or DirectX 12 driver is expected.
+
+| System | File | How |
+|---|---|---|
+| Windows 10 (1809 or later) and 11, x64 | `Splice-0.2.0-alpha.1-windows-x64-setup.exe` | Run it. It installs for you alone, without administrator rights, unless you choose all users |
+| Ubuntu 24.04+, Debian 12+ (amd64) | `splice-video-editor_0.2.0-alpha.1_amd64.deb` | Open it in your software installer, or `sudo apt install ./splice-video-editor_0.2.0-alpha.1_amd64.deb` |
+| Other Linux, x64 (glibc 2.36+) | `splice-video-editor-0.2.0-alpha.1-linux-x64.tar.xz` | Unpack it and run `./splice-app`; `./desktop-integration.sh install` adds it to your menu |
+
+- **The Windows installer is not code-signed**, so SmartScreen says "Windows protected your PC": choose **More info**, check the file name, then **Run anyway**. `SHA256SUMS` on the release page lets you check what you downloaded.
+- There is no macOS build.
+- Uninstalling keeps your projects and settings.
+
+To build it from source (Rust 1.100.1 and FFmpeg development libraries): [native/README.md](native/README.md#build).
+
+## What it does
+
+This describes the `dev` branch. What 0.2.0-alpha.1 does not have yet is marked **(after alpha.1)**.
+
+| Area | What you get |
+|---|---|
+| Editing | Insert, overwrite and append from a source monitor; ripple, roll, slip and slide, by mouse, key or trim mode; razor; lift and extract; linked picture and sound; locks and sync locks; snapping; match frame; markers; speed changes and ramps; undo for everything; shortcuts you can change |
+| Organising | Bins with a list or thumbnails, search, relinking of offline media from a folder, nested sequences, multicam with 2 to 9 angles synced by In points, timecode, markers or sound |
+| Picture | Position, scale, rotation, opacity and crop with keyframes and easing; up to 8 masks; chroma key; blend modes; adjustment clips; stabilisation; titles; captions (SubRip in, SubRip and WebVTT out) |
+| Colour | Exposure, temperature, contrast, saturation; lift, gamma, gain and offset wheels; curves; hue against saturation; `.cube` looks; grade keyframes; waveform, parade, vectorscope and histogram |
+| Sound | A mixer with fader, pan, mute, solo and meters per track; clip volume with keyframes; playback with the sound card as the clock |
+| Delivery | ProRes, DNxHR and FFV1 on every machine; H.264 and HEVC ([see below](#h264-and-hevc)); SDR, or HDR masters in PQ and HLG; stereo, 5.1 or mono, normalised to a loudness target and held under a true-peak ceiling; timecode; caption files. **(After alpha.1)** a render queue that works while you edit; presets for YouTube and Vimeo, review copies and a ProRes master; picture quality or bit rate with the size to expect |
+| Premiere and Resolve | Opens `.prproj`, and saves back into the project it came from (keeping a copy of the original); opens Resolve `.drp` files and library projects read-only; adds new projects to a Resolve disk library; lists what did not carry over |
+| Other exchange | FCPXML, Final Cut Pro 7 XML, EDL and OpenTimelineIO in and out, with a loss report; AAF for sound post, linked or with consolidated Broadcast WAVs |
+| Camera RAW | CinemaDNG built in. Other makes need the maker's own tool, and no real camera file has been tried yet |
+| Safety | Autosave and crash recovery; every written file goes through a temporary one, and Splice never writes over media it reads |
+
+The `splice` command does the same work without a window (`splice export`, `render-frame`, `validate`, `probe`, `convert`). **(After alpha.1)** its exports carry the sequence's sound: in 0.2.0-alpha.1 `splice export` writes a silent track.
+
+## What it lacks
+
+- **Editing:** no copy and paste of clips, one transition (a one-second dissolve) in the menu, no subclip creation.
+- **Sound:** no controls for EQ, compression, noise reduction or track automation (a project that has them plays them), no recording. Sound is the least tested area.
+- **Colour:** primaries only. No secondaries or qualifiers, no motion tracking, no noise reduction. HDR is previewed tone-mapped on an SDR display.
+- **Delivery:** no AV1, image sequences, DCP, IMF, Dolby Vision or embedded broadcast captions. Exports waiting in the render queue are dropped, after a warning, when you quit.
+- **Also missing:** plug-ins, control surfaces, output to a reference monitor, shared projects, macOS.
+- **Not proven:** a real Windows desktop with a real graphics card and speakers (automated tests run there, on a software one); Splice's AAF files in Pro Tools, Fairlight or Nuendo; a Premiere project saved back by the native editor, in Premiere; vendor camera RAW with real files.
+
+Known problems and what to do about them: [docs/known-issues.md](docs/known-issues.md).
+
+## H.264 and HEVC
+
+The best software encoders for these, x264 and x265, are under the GPL, so Splice does not include them. It uses the first of these that opens, and **(after alpha.1)** the Export dialog says which one it will be:
+
+1. **Your graphics hardware's encoder**: NVENC, AMF or Media Foundation on Windows, VAAPI or NVENC on Linux.
+2. **On Windows, Microsoft's own H.264 encoder**, which comes with Windows and needs no graphics hardware. (The "N" editions need Microsoft's Media Feature Pack.) There is no such encoder for HEVC.
+3. **(After alpha.1) Your own FFmpeg**, if it has libx264 or libx265: the one on your `PATH`, or the one named in **File > Preferences**. On Ubuntu and Debian, `sudo apt install ffmpeg` is enough. It runs as a separate program; Splice still does the sound, timecode, colour tags and file handling.
+
+If none is there, ProRes, DNxHR and FFV1 always work.
+
+## Can it replace commercial software?
+
+Not yet, and not on a deadline. The candid comparison: [docs/can-it-replace-commercial-nles.md](docs/can-it-replace-commercial-nles.md).
+
+## The reference application
+
+The repository's root holds the application the native editor is being built from: a Chromium window (Electron in its installers, Chrome, Chromium or Edge from source) talking to a Python server on `127.0.0.1` that uses FFmpeg for decoding and rendering. It is **frozen**: it serves as the reference the native editor is tested against, and is not in 0.2.0-alpha.1. It does some things the native editor does not yet (sound effects controls, AV1 and image sequences, a render queue that survives restarts, turnover packages). It opens with **Alpine Passage**, a 32-second sample sequence.
+
+**Everything from here to [License](#license) is about the reference application only.**
+
+### Installing the reference application
+
+#### Windows: the installer (`Splice-Setup-x64.exe`)
 
 A single per-user EXE that bundles Python, FFmpeg and Electron, so nothing else needs installing. It installs to `%LOCALAPPDATA%\Programs\Splice\Application` without administrator rights and adds Splice to the Start menu.
 
 - **It is not code-signed, so Windows SmartScreen will warn** before it runs.
-- **No published release contains it yet.** Build it with `python desktop/windows/build.py artifacts/installer` on Windows, or take the `Splice-Windows-x64` artifact from the repository's *Windows installer* workflow.
+- **No published release has this installer**: 0.2.0-alpha.1 is the native editor. Build it with `python desktop/windows/build.py artifacts/installer` on Windows, or take the `Splice-Windows-x64` artifact from the repository's *Windows installer* workflow.
 - It has been verified only through GitHub's `windows-latest` CI runner.
 - Your data lives in `%LOCALAPPDATA%\Splice` and is kept when you uninstall.
 
 Full instructions and troubleshooting: [docs/windows.md](docs/windows.md).
 
-### Linux x86-64: the Debian package (`Splice-Linux-amd64.deb`)
+#### Linux x86-64: the Debian package (`Splice-Linux-amd64.deb`)
 
 Open the package in your software installer and click **Install**, then start **Splice** from your app menu. The package targets Ubuntu 24.04 or newer and Debian 13 or newer. It bundles Electron, and the package manager installs Python and FFmpeg from your distribution. On desktops without a graphical package installer, use `sudo apt install ./Splice-Linux-amd64.deb`.
 
 Download the `Splice-Linux-amd64` artifact from the repository's *Linux installer* workflow. To build it locally, use `npm ci --prefix desktop/windows` followed by `python3 desktop/linux/build.py artifacts/installer`. Uninstalling the package keeps your projects, media, and desktop profile.
 
-### Linux and macOS: run from source
+#### Linux and macOS: run from source
 
 1. Install Python 3.10 or newer, FFmpeg with ffprobe (see [Requirements](#requirements)), and Chrome, Chromium or Microsoft Edge.
 2. Clone this repository and check out `dev`.
@@ -45,9 +110,9 @@ Download the `Splice-Linux-amd64` artifact from the repository's *Linux installe
 
 No Python packages are needed. On macOS, `python3 package_desktop.py artifacts` builds an unsigned portable `Splice.app` that finds Homebrew's Python and FFmpeg in `/opt/homebrew/bin` or `/usr/local/bin`. **macOS has no CI and the features on `dev` have not been tested there.**
 
-The existing v0.1.0 release (portable ZIPs for Windows, macOS and Linux) predates almost everything in this README.
+The v0.1.0 release (portable ZIPs for Windows, macOS and Linux) is an early version of this application and predates almost everything below.
 
-## Requirements
+### Requirements
 
 - **Python 3.10 or newer** (development and the Windows build use 3.14; older versions are not covered by CI). Standard library only.
 - **A Chromium-based browser**: Chrome, Chromium or Edge. The monitor uses WebGL2 when available, with a Canvas fallback.
@@ -67,7 +132,7 @@ The existing v0.1.0 release (portable ZIPs for Windows, macOS and Linux) predate
   Ubuntu's packaged FFmpeg 8.0.1 passes the strict check. Other builds may lack zscale (libzimg) or vid.stab; run the check.
 - **The Windows installer bundles** gyan.dev's FFmpeg 9.1 "full_build-shared" (GPL v3, with vid.stab, Rubber Band, zimg, x264, x265, SVT-AV1 and the `prores_raw` decoder), embeddable Python 3.14.10 and Electron 45.5.0, each pinned by SHA-256. The app uses only its bundled FFmpeg and refuses to start, with a message, if that FFmpeg lacks a required feature. Versions and licences: [`desktop/windows/Third-party.txt`](desktop/windows/Third-party.txt).
 
-## Quick start
+### Quick start
 
 1. **File → New project…**: name, frame size and frame rate.
 2. **File → Link media in place…** to link camera originals where they are (nothing is copied), or **Import media** to copy files in.
@@ -78,7 +143,7 @@ The existing v0.1.0 release (portable ZIPs for Windows, macOS and Linux) predate
 
 **File → Keyboard and mouse** lists every shortcut.
 
-## Features
+### Features
 
 | Area | What you get | Docs |
 |---|---|---|
@@ -92,7 +157,7 @@ The existing v0.1.0 release (portable ZIPs for Windows, macOS and Linux) predate
 | Interchange | Premiere, FCPXML, FCP 7 XML, EDL, OTIO, Resolve read and write, with loss reports | [Interchange and Resolve round-trip](docs/interchange.md) |
 | Windows | Installer, data locations, troubleshooting | [Windows](docs/windows.md) |
 
-## Interchange and round-trip
+### Interchange and round-trip
 
 | Route | Read | Write |
 |---|---|---|
@@ -111,15 +176,11 @@ The existing v0.1.0 release (portable ZIPs for Windows, macOS and Linux) predate
 
 Details, per-format tables and what was checked in real Premiere and Resolve: [docs/interchange.md](docs/interchange.md).
 
-## Can it replace commercial software?
-
-Not yet as your only NLE. Splice can cut, grade, mix and deliver a short, documentary or feature-length timeline, and hand it to Premiere or Resolve with a written account of what did not travel. It is behind on verification in the other applications, vendor camera RAW, speed, colour beyond primaries, and packaging (no release, unsigned builds). It is missing motion tracking, advanced titling, DCP/IMF, Dolby Vision, CEA-608/708 captions, plug-ins and collaboration. The full, candid comparison: [docs/can-it-replace-commercial-nles.md](docs/can-it-replace-commercial-nles.md).
-
-## Limitations and known issues
+### Limitations and known issues
 
 **Release and platforms**
 
-- No published release contains these features. The Windows installer and `Splice.exe` are unsigned, so SmartScreen warns.
+- Its only published release, v0.1.0, predates these features. The Windows installer and `Splice.exe` are unsigned, so SmartScreen warns.
 - Windows is verified only by the GitHub `windows-latest` CI job. macOS has no CI and the current features are untested there. Day-to-day development and the test suites run on Linux.
 - Splice is single-user and local: the UI is a Chromium page talking to a server on `127.0.0.1`. Browsers send a cookie for `127.0.0.1` to every server on that address, whatever its port, so another local web server the same browser visits receives Splice's session cookie. That cookie alone gets only the static app page: every API request, reads included, also needs the per-launch page secret in an `X-Splice-Token` header, and media files and export downloads need a URL signed with that secret (an HMAC of the path with an expiry). Only the one-time launch link's response hands the secret out, into the sessionStorage of the tab that opened it: a reload of that tab keeps it, but another tab, window or frame (including a page on another local port that frames Splice) starts without it, and it is never written to localStorage, which every page of the origin shares. No request the cookie can make returns it. A new tab therefore needs a new launch link (press Enter in the `python3 server.py` terminal). The server also checks `Host`, `Origin` and `Sec-Fetch-Site`, serves the app page only at `/` and `/index.html` spelled exactly so (not percent-encoded, not after `//`, not in absolute form), serves only the app's own static files under their canonical paths (no HTML besides the app page; percent-encoding a file's name reaches the same file with the same headers), and sends `X-Frame-Options: DENY`, a `Content-Security-Policy` with `frame-ancestors 'none'` that allows only the app's own scripts, `Referrer-Policy: no-referrer` and `X-Content-Type-Options: nosniff` on every response. Anyone who can read your browser profile or attach a debugger to it as you can still act as you.
 
@@ -164,6 +225,15 @@ DM Sans and IBM Plex Mono are distributed under the SIL Open Font License; their
 
 ## Documentation
 
+The native editor:
+
+- [The editor, panel by panel](native/splice-app/README.md), [the workspace and how to build it](native/README.md), [packaging](native/packaging/README.md)
+- [Known issues](docs/known-issues.md)
+- [Can it replace Premiere, Resolve or Final Cut Pro?](docs/can-it-replace-commercial-nles.md)
+- [Architecture and plan](docs/native/architecture.md)
+
+The reference application:
+
 - [Editing](docs/editing.md): timeline, trims, ripple, linked sound, clip enable, timecode
 - [Multicam, nested sequences, subclips and bins](docs/multicam-nesting-bins.md)
 - [Colour finishing](docs/color.md): grading, LUTs, HDR, scopes, WebGL2 preview
@@ -173,10 +243,10 @@ DM Sans and IBM Plex Mono are distributed under the SIL Open Font License; their
 - [Effects](docs/effects.md)
 - [Interchange and the Resolve round-trip](docs/interchange.md), including the loss reports
 - [Windows: install and troubleshooting](docs/windows.md)
-- [Can it replace Premiere, Resolve or Final Cut Pro?](docs/can-it-replace-commercial-nles.md)
 - [Contributing: running from source and testing](docs/contributing.md)
-- [Native rewrite: architecture plan](docs/native/architecture.md) (proposed; Rust, Windows and Linux)
 
 ## Contributing and tests
 
-Run the Python suite in batches and the browser suites with Chrome or Chromium; use a dedicated `TMPDIR`. Instructions, environment variables and build commands: [docs/contributing.md](docs/contributing.md).
+The native editor's tests: `cd native && cargo test` ([what they need](native/README.md#build)).
+
+The reference application: run the Python suite in batches and the browser suites with Chrome or Chromium; use a dedicated `TMPDIR`. Instructions, environment variables and build commands: [docs/contributing.md](docs/contributing.md).
