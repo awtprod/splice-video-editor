@@ -70,6 +70,11 @@ pub fn state(format: &str, ffmpeg: Option<&Path>, ctx: &egui::Context) -> Option
     None
 }
 
+/// Whether it is already known that nothing here encodes `format` (never waits, asks nothing).
+pub fn known_missing(format: &str, ffmpeg: Option<&Path>) -> bool {
+    asked().iter().any(|a| a.format == format && a.ffmpeg.as_deref() == ffmpeg && matches!(a.answer, Some(Err(_))))
+}
+
 /// The encoder for `format`, found out now if it is not known (waits: not for the interface
 /// thread).
 pub fn find(format: &str, ffmpeg: Option<&Path>) -> Answer {

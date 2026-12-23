@@ -309,6 +309,11 @@ impl SpliceApp {
                             browse = ui.button("Browse…").clicked();
                         });
                         ui.end_row();
+                        // A long path runs out of its field: the name is what tells exports apart.
+                        ui.label("");
+                        let name = s.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        ui.label(RichText::new(format!("Named {name}")).small().color(theme::MUTED));
+                        ui.end_row();
                         ui.label("Range");
                         ui.horizontal(|ui| {
                             ui.radio_value(&mut s.span, Span::Whole, "Whole sequence");

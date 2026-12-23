@@ -130,6 +130,9 @@ impl SpliceApp {
         if self.queue.jobs.len() >= MAX_JOBS {
             return Err("The render queue is full: remove finished exports from it first.".into());
         }
+        if crate::encoders::known_missing(&settings.preset, self.prefs.ffmpeg.as_deref()) {
+            return Err("No encoder here can write this format: the Encoder line says how to get one.".into());
+        }
         let project = self.doc.project().clone();
         let selection: Vec<_> = self.selection.iter().cloned().collect();
         let guard = self.guard();
@@ -259,6 +262,8 @@ impl SpliceApp {
     /// Puts a failed or cancelled job back in line, replacing the files that stopped it when
     /// `replace` says so.
     fn retry(&mut self, i: usize, replace: bool) -> Result<(), String> {
+        // An encoder installed since is found.
+        crate::encoders::forget_missing();
         let writes: Vec<PathBuf> = self.queue.jobs[i].writes().map(Path::to_path_buf).collect();
         let taken = self.queue.jobs.iter().enumerate().any(|(k, other)| {
             k != i && other.unfinished() && other.writes().any(|o| writes.iter().any(|p| same_file(p, o)))
@@ -295,7 +300,6 @@ impl SpliceApp {
     pub fn queue_quit_dialog(&mut self, ctx: &egui::Context, keep: &mut bool) {
         egui::Modal::new(egui::Id::unique("queue-quit")).show(ctx, |ui| {
             ui.set_width(480.0);
-            ui.heading("Exports are not finished");
             let waiting = self.queue.waiting();
             let running = self.queue.unfinished() - waiting;
             let mut parts = Vec::new();
@@ -305,12 +309,13 @@ impl SpliceApp {
             if waiting > 0 {
                 parts.push(if waiting == 1 { "one is waiting".into() } else { format!("{waiting} are waiting") });
             }
+            ui.heading(if parts.is_empty() { "Exports finished" } else { "Exports are not finished" });
             ui.label(if parts.is_empty() {
-                "They have finished meanwhile.".to_string()
+                "Every export finished or stopped meanwhile: the render queue says how each ended.".to_string()
             } else {
                 format!(
-                    "In the render queue, {}. Quitting now drops them: they are not offered again next time, and no \
-                     unfinished file is left behind.",
+                    "In the render queue, {}. Quitting now drops what is not finished: it is not offered again next \
+                     time, and no half-written file is left behind.",
                     parts.join(" and ")
                 )
             });

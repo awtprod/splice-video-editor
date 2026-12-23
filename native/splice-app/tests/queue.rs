@@ -269,6 +269,23 @@ fn the_dialog_offers_presets_quality_and_a_size_and_remembers_them() {
     h.get_by_label("YouTube and Vimeo, 1080p").click();
     steps(&mut h, 2);
     assert_eq!(preset(&h).as_deref(), Some("YouTube and Vimeo, 1080p"));
+    // The list opens again (once with the encoder named beside it).
+    let ctx = h.ctx.clone();
+    step_until(&mut h, "the encoder check", |a| {
+        splice_app::encoders::state("h264", a.prefs.ffmpeg.as_deref(), &ctx).is_some()
+    });
+    steps(&mut h, 2);
+    h.get_by_role_and_label(Role::ComboBox, "Preset").click();
+    steps(&mut h, 4);
+    shoot(&mut h, "queue-06-presets-again");
+    h.get_by_label("Review copy (small, up to 720p)");
+    h.get_by_label("YouTube and Vimeo, 4K").click();
+    steps(&mut h, 2);
+    assert_eq!(dialog(&h).size, Some((3840, 2160)));
+    h.get_by_role_and_label(Role::ComboBox, "Preset").click();
+    steps(&mut h, 2);
+    h.get_by_label("YouTube and Vimeo, 1080p").click();
+    steps(&mut h, 2);
     let s = dialog(&h);
     assert_eq!((s.preset.as_str(), s.size), ("h264", Some((1920, 1080))));
     assert_eq!((s.quality, s.sound_rate), (VideoRate::Bits(16_000_000), 320_000));
@@ -334,6 +351,39 @@ fn the_dialog_offers_presets_quality_and_a_size_and_remembers_them() {
     assert!(splice_app::guard::same_file(s.path.parent().unwrap(), &folder), "{}", s.path.display());
     let again = common::app(&dir);
     assert_eq!(again.prefs.last_export, h.state().prefs.last_export);
+}
+
+/// With no encoder, the dialog refuses and stays open; nothing starts only to fail.
+#[test]
+fn an_export_with_no_encoder_is_refused_in_the_dialog() {
+    let _serial = serial();
+    let dir = common::scratch("queue-no-encoder");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &m, 1);
+    // Named, and not there: the one on PATH is not used instead.
+    app.prefs.ffmpeg = Some(dir.join("no-such-ffmpeg"));
+    if splice_app::encoders::find("h264", app.prefs.ffmpeg.as_deref()).is_ok() {
+        println!("skipped: this computer has its own H.264 encoder");
+        return;
+    }
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    open_export(&mut h);
+    let mut s = dialog(&h);
+    s.preset = "h264".into();
+    s.with_extension();
+    h.state_mut().dialog = Some(Dialog::Export(Box::new(s), None));
+    let ctx = h.ctx.clone();
+    step_until(&mut h, "the encoder check", |a| {
+        splice_app::encoders::state("h264", a.prefs.ffmpeg.as_deref(), &ctx).is_some()
+    });
+    for button in ["Export", "Add to queue"] {
+        click(&mut h, button);
+        assert!(h.state().queue.jobs.is_empty(), "{button} started nothing");
+        assert_eq!(dialog(&h).preset, "h264", "the dialog stays, as it was");
+        h.get_by_label_contains("No encoder here can write this format");
+    }
+    shoot(&mut h, "queue-07-no-encoder");
 }
 
 /// The bit rate and quality chosen reach the file, through whichever encoder is here.
