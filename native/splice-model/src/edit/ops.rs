@@ -107,7 +107,7 @@ fn first_video() -> TrackRef {
 fn first_audio() -> TrackRef {
     TrackRef::audio(1).expect("track 1 exists")
 }
-fn locked_message(kind: &ClipKind, track: TrackRef) -> String {
+pub(super) fn locked_message(kind: &ClipKind, track: TrackRef) -> String {
     format!("Unlock {} track {} before editing.", kind.as_str(), track.index())
 }
 /// `ensureEditable(clip, destination)`.
@@ -117,7 +117,7 @@ fn ensure_editable(p: &Project, clip: &Clip, destination: TrackRef) -> Result<()
     }
     Ok(())
 }
-fn ensure_linked_editable(p: &Project, clip: &Clip, linking: bool) -> Result<()> {
+pub(super) fn ensure_linked_editable(p: &Project, clip: &Clip, linking: bool) -> Result<()> {
     ensure_editable(p, clip, clip.track)?;
     for other in linked_clips(p, clip, linking) {
         ensure_editable(p, other, other.track)?;
@@ -288,7 +288,13 @@ pub fn split_clip_at(
 
 /// `splitClips`: cut the chosen clips at a frame; members of a cut link group wholly after the
 /// cut join the right-hand group.
-fn split_clips(base: &Project, source: &mut Project, chosen: &HashSet<ClipId>, cut: Time, ids: &mut Ids) -> Result<()> {
+pub(super) fn split_clips(
+    base: &Project,
+    source: &mut Project,
+    chosen: &HashSet<ClipId>,
+    cut: Time,
+    ids: &mut Ids,
+) -> Result<()> {
     let chosen_ids: Vec<&str> = chosen.iter().map(|c| c.as_str()).collect();
     let crossing_at: Vec<usize> = source
         .clips
@@ -540,7 +546,7 @@ fn clear_range(
 }
 
 /// `insertSpace`: open a gap on the target lanes and every sync-locked track.
-fn insert_space(
+pub(super) fn insert_space(
     base: &Project,
     source: &mut Project,
     lanes: &HashSet<Lane>,
@@ -763,7 +769,7 @@ pub fn source_selection(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn base_clip(
+pub(super) fn base_clip(
     id: ClipId,
     kind: ClipKind,
     track: TrackRef,
@@ -1502,7 +1508,7 @@ pub fn source_limit(p: &Project, c: &Clip) -> Option<Time> {
 
 /// Where in its source a clip with this In and length stops reading (`head`: how much of the
 /// timeline before its first frame a start trim moved, for ramps).
-fn source_end_used(c: &Clip, source_in: Time, duration: Time, head: Time) -> Time {
+pub(super) fn source_end_used(c: &Clip, source_in: Time, duration: Time, head: Time) -> Time {
     if c.ramp().is_some() {
         c.source_in + source_delta(c, Time::ZERO, head + duration)
     } else {

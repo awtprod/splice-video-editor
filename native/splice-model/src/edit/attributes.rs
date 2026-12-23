@@ -1,0 +1,198 @@
+//! Paste attributes: how a copied clip looks and sounds, put on other clips. The reference
+//! copies and pastes a grade only; this does the same for the rest of what a clip carries, in
+//! the groups an editor chooses from.
+
+use std::sync::Arc;
+
+use super::clipboard::ClipSet;
+use super::curves::{Point, float_time, ramp_points, ramp_source, source_delta};
+use super::ops::{ClipPatch, Ctx, Outcome, ensure_unblocked, set_clip_speed, update_clip};
+use super::ramp::set_speed_ramp;
+use super::{PRIMARY_COLOR_KEYS, commit, is_still, linked_clips};
+use crate::error::{Code, Result, fail};
+use crate::ids::ClipId;
+use crate::schema::{Clip, ClipKind, Effects, Keyframe};
+use crate::time::Time;
+use crate::valid::ValidProject;
+
+/// Which attributes to paste.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Attributes {
+    /// Position, scale and rotation.
+    pub motion: bool,
+    /// Opacity.
+    pub opacity: bool,
+    /// Crop, masks, chroma key and blend mode. (Not stabilisation: it is measured on one shot.)
+    pub effects: bool,
+    /// The grade and look.
+    pub colour: bool,
+    /// Speed, reverse or speed ramp (the clip keeps its source In and Out, so its length changes).
+    pub speed: bool,
+    /// Volume, pan and sound effects.
+    pub sound: bool,
+}
+
+impl Attributes {
+    /// Whether nothing is chosen.
+    pub fn none(self) -> bool {
+        self == Attributes::default()
+    }
+    fn picture(self) -> bool {
+        self.motion || self.opacity || self.effects || self.colour
+    }
+    /// Whether the keyframes of property `name` are among these.
+    fn has_key(self, name: &str) -> bool {
+        match name {
+            "x" | "y" | "scale" | "rotation" => self.motion,
+            "opacity" => self.opacity,
+            "volume" | "pan" => self.sound,
+            n if PRIMARY_COLOR_KEYS.contains(&n) => self.colour,
+            n => self.effects && (n.starts_with("crop.") || n.starts_with("mask.")),
+        }
+    }
+}
+
+/// The clips of `set` the attributes come from: its first picture (or title) and first sound.
+pub fn sources(set: &ClipSet) -> (Option<&Arc<Clip>>, Option<&Arc<Clip>>) {
+    (
+        set.clips.iter().find(|c| c.kind != ClipKind::Audio),
+        // A picture with its own camera sound has the sound's attributes itself.
+        set.clips
+            .iter()
+            .find(|c| c.kind == ClipKind::Audio)
+            .or_else(|| set.clips.iter().find(|c| c.kind == ClipKind::Video && c.embedded_audio != Some(false))),
+    )
+}
+
+/// Puts the chosen attributes of `set` on clips `to`: the picture's on pictures and titles, the
+/// sound's on sound clips and on pictures that play their own sound. An attribute the copied
+/// clip does not have is reset. Keyframes come along, their times stretched to each clip's
+/// length. One edit.
+pub fn paste_attributes(p: &ValidProject, set: &ClipSet, to: &[ClipId], what: Attributes, ctx: Ctx) -> Outcome {
+    ensure_unblocked(&ctx)?;
+    let targets: Vec<&Arc<Clip>> = p.clips.iter().filter(|c| to.contains(&c.id)).collect();
+    if targets.is_empty() {
+        return fail(Code::InvalidArgument, "Select the clips to paste attributes on.");
+    }
+    if what.none() {
+        return fail(Code::InvalidArgument, "Choose what to paste.");
+    }
+    let (picture, sound) = sources(set);
+    let mut now = p.clone();
+    if what.speed
+        && let Some(from) = picture.or(sound)
+    {
+        let mut done: Vec<ClipId> = Vec::new();
+        for c in &targets {
+            if done.contains(&c.id) || c.kind == ClipKind::Title || is_still(p, c) {
+                continue;
+            }
+            now = paste_speed(now, from, &c.id, ctx)?;
+            done.push(c.id.clone());
+            done.extend(linked_clips(p, c, ctx.linking).into_iter().map(|o| o.id.clone()));
+        }
+    }
+    let rate = p.frame_rate;
+    let mut next = now.to_project();
+    for t in &targets {
+        let Some(i) = next.clips.position(&t.id) else { continue };
+        let mut c = next.clips.make_mut(i);
+        let own_sound = c.kind == ClipKind::Audio || (c.kind == ClipKind::Video && c.embedded_audio != Some(false));
+        let from_picture = picture.filter(|_| c.kind != ClipKind::Audio && what.picture());
+        let from_sound = sound.filter(|_| own_sound && what.sound);
+        if let Some(f) = from_picture {
+            if what.motion {
+                c.transform = f.transform.clone();
+            }
+            if what.opacity {
+                c.opacity = f.opacity;
+            }
+            if what.colour {
+                c.color = f.color.clone();
+            }
+            if what.effects {
+                let theirs = f.effects.clone().unwrap_or_default();
+                let mine = c.effects.take().unwrap_or_default();
+                let fx = Effects {
+                    crop: theirs.crop,
+                    masks: theirs.masks,
+                    key: theirs.key,
+                    blend: theirs.blend,
+                    bypass: theirs.bypass,
+                    ..mine
+                };
+                c.effects = (fx != Effects::default()).then_some(fx);
+            }
+        }
+        if let Some(f) = from_sound {
+            c.volume = f.volume;
+            c.pan = f.pan;
+            c.audio_fx = f.audio_fx.clone();
+        }
+        let length = c.duration;
+        let mut keys = c.keyframes.clone().unwrap_or_default();
+        for (f, sound_keys) in [(from_picture, false), (from_sound, true)] {
+            let Some(f) = f else { continue };
+            let mine = |n: &str| what.has_key(n) && matches!(n, "volume" | "pan") == sound_keys;
+            keys.retain(|n, _| !mine(n));
+            let ratio = length.as_secs_f64() / f.duration.as_secs_f64();
+            for (n, list) in f.keyframes.iter().flatten().filter(|(n, l)| mine(n) && !l.is_empty()) {
+                let fitted =
+                    list.iter().map(|k| Keyframe { time: float_time(k.time.as_secs_f64() * ratio, rate), ..k.clone() });
+                keys.insert(n.clone(), fitted.collect());
+            }
+        }
+        c.keyframes = (!keys.is_empty()).then_some(keys);
+    }
+    commit(p, next, ctx)
+}
+
+/// `p` with `from`'s speed, direction or ramp on clip `id` (and its linked partners).
+fn paste_speed(p: ValidProject, from: &Clip, id: &ClipId, ctx: Ctx) -> Result<ValidProject> {
+    let mut now = p;
+    let step = |now: &mut ValidProject, r: Outcome| -> Result<()> {
+        if let Some(next) = r.map_err(|mut e| {
+            if e.code == Code::Overlap {
+                e.message = "The pasted speed makes a clip run into the one after it. Move that one away first, or leave Speed out.".into();
+            }
+            e
+        })? {
+            *now = next;
+        }
+        Ok(())
+    };
+    let ramped = now.clip(id).is_some_and(|c| c.ramp().is_some());
+    match ramp_points(from) {
+        Some(points) => {
+            let plain = ClipPatch { reverse: Some(false), ..Default::default() };
+            if now.clip(id).is_some_and(|c| c.is_reverse()) {
+                let r = update_clip(&now, id, &plain, ctx);
+                step(&mut now, r)?;
+            }
+            let Some(c) = now.clip(id) else { return Ok(now) };
+            let plays = ramp_source(&points, from.duration.as_secs_f64());
+            if plays <= 0.0 {
+                return fail(Code::InvalidSpeed, "A freeze frame's speed cannot be pasted. Leave Speed out.");
+            }
+            // Stretched so that it plays this clip's source range.
+            let k = source_delta(c, Time::ZERO, c.duration).as_secs_f64() / plays;
+            let points: Vec<Point> = points.into_iter().map(|q| Point { time: q.time * k, ..q }).collect();
+            let r = set_speed_ramp(&now, id, Some(points), false, ctx);
+            step(&mut now, r)?;
+        }
+        None => {
+            if ramped {
+                let r = set_speed_ramp(&now, id, None, false, ctx);
+                step(&mut now, r)?;
+            }
+            let r = set_clip_speed(&now, id, from.speed(), ctx);
+            step(&mut now, r)?;
+            if now.clip(id).is_some_and(|c| c.is_reverse() != from.is_reverse()) {
+                let r =
+                    update_clip(&now, id, &ClipPatch { reverse: Some(from.is_reverse()), ..Default::default() }, ctx);
+                step(&mut now, r)?;
+            }
+        }
+    }
+    Ok(now)
+}
