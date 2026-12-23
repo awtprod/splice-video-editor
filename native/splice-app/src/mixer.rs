@@ -15,6 +15,7 @@ use splice_model::edit::project_ops::{MixPatch, track_count};
 use splice_model::schema::TrackKind;
 
 use crate::app::SpliceApp;
+use crate::automation::Curve;
 use crate::commands::Command;
 use crate::sound_fx::FxTarget;
 use crate::theme;
@@ -92,8 +93,10 @@ impl SpliceApp {
                     ui.set_width(78.0);
                     ui.label(RichText::new(format!("A{t}")).strong());
                     // Pan.
+                    let pan_free = Curve::Pan.points(&p, t).is_empty();
                     let pr = ui
-                        .add(
+                        .add_enabled(
+                            pan_free,
                             egui::DragValue::new(&mut pan)
                                 .range(-100.0..=100.0)
                                 .speed(0.5)
@@ -104,7 +107,8 @@ impl SpliceApp {
                                     _ => "C".into(),
                                 }),
                         )
-                        .on_hover_text(format!("A{t} pan"));
+                        .on_hover_text(format!("A{t} pan"))
+                        .on_disabled_hover_text(automated_text(t, Curve::Pan));
                     pr.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, true, format!("A{t} pan")));
                     if pr.changed() {
                         self.preview_mix(t, MixPatch { pan: Some(pan), ..Default::default() });
@@ -121,11 +125,8 @@ impl SpliceApp {
                                 !automated,
                                 egui::Slider::new(&mut gain, 0.0..=200.0).vertical().show_value(false),
                             )
-                            .on_hover_text(if automated {
-                                format!("A{t} volume is automated")
-                            } else {
-                                format!("A{t} volume {gain:.0}% ({})", gain_db(gain))
-                            });
+                            .on_hover_text(format!("A{t} volume {gain:.0}% ({})", gain_db(gain)))
+                            .on_disabled_hover_text(automated_text(t, Curve::Volume));
                         gr.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, format!("A{t} fader")));
                         if gr.double_clicked() {
                             gain = 100.0;
@@ -162,7 +163,8 @@ impl SpliceApp {
                             self.pending.push(Command::TrackGain(t, v));
                         }
                     });
-                    ui.label(RichText::new(format!("{gain:.0} %")).small().monospace());
+                    let text = if automated { "automated".into() } else { format!("{gain:.0} %") };
+                    ui.label(RichText::new(text).small().monospace());
                     ui.horizontal(|ui| {
                         let muted = mix.mute == Some(true);
                         let soloed = mix.solo == Some(true);
@@ -212,6 +214,12 @@ impl SpliceApp {
             });
         });
     }
+}
+
+/// Why a track's fader or pan does nothing.
+pub(crate) fn automated_text(track: u16, curve: Curve) -> String {
+    let what = if curve.is_pan() { "pan" } else { "volume" };
+    format!("A{track} {what} is automated: the stopwatch in the track's header shows it")
 }
 
 impl SpliceApp {

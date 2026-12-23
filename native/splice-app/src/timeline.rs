@@ -923,7 +923,8 @@ impl SpliceApp {
                     .on_hover_text(format!(
                         "{name} volume: {gain:.0}%, {} (type a percentage or dB)",
                         crate::mixer::gain_db(gain)
-                    ));
+                    ))
+                    .on_disabled_hover_text(crate::mixer::automated_text(n, Curve::Volume));
                 let p = ui
                     .put(pr, |ui: &mut Ui| {
                         ui.add_enabled(
@@ -939,7 +940,8 @@ impl SpliceApp {
                                 }),
                         )
                     })
-                    .on_hover_text(format!("{name} pan"));
+                    .on_hover_text(format!("{name} pan"))
+                    .on_disabled_hover_text(crate::mixer::automated_text(n, Curve::Pan));
                 use splice_model::edit::project_ops::MixPatch;
                 if g.changed() {
                     self.preview_mix(n, MixPatch { gain: Some(gain), ..Default::default() });
