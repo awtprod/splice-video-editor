@@ -107,15 +107,16 @@ impl SpliceApp {
                     }
                 });
                 ui.end_row();
-                ui.label("Frame rate");
+                let l = ui.label("Frame rate");
                 let mut rate = f.settings.rate;
-                egui::ComboBox::from_id_salt("sequence-rate").selected_text(rate_name(rate)).show_ui(ui, |ui| {
+                let pick = egui::ComboBox::from_id_salt("sequence-rate").selected_text(rate_name(rate)).show_ui(ui, |ui| {
                     for (label, n, d) in RATES {
                         if let Some(r) = FrameRate::new(*n, *d) {
                             ui.selectable_value(&mut rate, r, *label);
                         }
                     }
                 });
+                pick.response.labelled_by(l.id);
                 ui.end_row();
                 if rate != f.settings.rate {
                     f.settings = f.settings.at_rate(rate);
@@ -162,7 +163,7 @@ impl SpliceApp {
                             if !lines.is_empty() {
                                 ui.add(
                                     egui::Label::new(
-                                        "Cuts move to the nearest frame of the new rate, by half a frame at most. Sound keeps playing at the times it does now.",
+                                        "Cuts move to the nearest frame of the new rate, by half a frame at most; a clip that uses its source to the last frame can end a frame early, leaving a gap. Sound keeps playing at the times it does now.",
                                     )
                                     .wrap(),
                                 );
@@ -257,7 +258,10 @@ impl SpliceApp {
                 ui.label(describe(&now));
                 ui.end_row();
             });
-            ui.label(RichText::new("You can change this later under File → Sequence settings.").color(theme::MUTED));
+            ui.label(
+                RichText::new("You can change this later in the File menu, under Sequence settings.")
+                    .color(theme::MUTED),
+            );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let change = ui.button("Match the clip").clicked();

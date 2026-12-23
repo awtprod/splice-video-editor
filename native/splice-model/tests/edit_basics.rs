@@ -358,6 +358,31 @@ fn a_new_rate_never_reads_past_a_source_and_shortens_a_transition_with_no_handle
 }
 
 #[test]
+fn a_new_rate_opens_no_gap_after_a_clip_that_plays_its_source_to_the_end() {
+    // Both first shots run to their source's last frame, with source to spare before their In.
+    let mut v = base();
+    for i in [0, 1] {
+        v["clips"][i]["start"] = json!(0.04);
+        v["clips"][i]["duration"] = json!(2.08);
+        v["clips"][i]["in"] = json!(57.92);
+    }
+    for i in [2, 3] {
+        v["clips"][i]["start"] = json!(2.12);
+        v["clips"][i]["duration"] = json!(40);
+    }
+    let p = open(&v);
+    for (n, d) in [(24, 1), (24000, 1001), (30000, 1001), (30, 1), (50, 1), (60, 1)] {
+        let rate = FrameRate::new(n, d).unwrap();
+        let next = set_sequence(&p, &settings(&p, rate), at(0.0), &mut Vec::new()).unwrap().unwrap();
+        reopens(&next);
+        let (a, b) = (next.clip("v1").unwrap(), next.clip("v2").unwrap());
+        assert_eq!(a.end(), b.start, "{rate}");
+        let plays_to = secs(a.source_in + source_delta(a, Time::ZERO, a.duration));
+        assert!(plays_to <= 60.0 + 1e-9 && secs(a.source_in) > 57.92 - 1.0 / rate.as_f64(), "{rate}: {plays_to}");
+    }
+}
+
+#[test]
 fn sequence_settings_are_refused_with_the_reason_when_they_cannot_hold_the_clips() {
     let mut v = base();
     v["fps"] = json!(50);

@@ -3,7 +3,8 @@
 //!
 //! A new rate has another frame grid, and every picture must start and end on it. Each cut
 //! goes to the nearest new frame, so clips that touched still touch. A picture keeps its
-//! first source frame; sound keeps playing at exactly the times it did (only where it starts
+//! first source frame, or starts a fraction of a frame earlier in its source when there is not
+//! enough left at the end (one that uses all of its source ends a frame early instead); sound keeps playing at exactly the times it did (only where it starts
 //! and ends moves), so continuous sound stays continuous over a cut. No clip reads past the
 //! end of its source because of the change. A clip that would have no frame left refuses it.
 
@@ -104,6 +105,12 @@ pub(super) fn refit_clip(p: &Project, c: &Clip, from: FrameRate, to: FrameRate) 
         next.source_in = (c.source_in + scale(shift, c.speed())).max(Time::ZERO);
     }
     if let Some(limit) = source_limit(p, c) {
+        // A picture near the end of its source starts a fraction of a frame earlier in it rather
+        // than losing a frame and leaving a gap before the next clip.
+        let over = source_end_used(&next, next.source_in, to.frames(frames), Time::ZERO) - limit;
+        if over > Time::ZERO && over <= next.source_in && c.kind != ClipKind::Audio && c.ramp().is_none() {
+            next.source_in = next.source_in - over;
+        }
         while frames > 1 && source_end_used(&next, next.source_in, to.frames(frames), Time::ZERO) > limit {
             frames -= 1;
         }
