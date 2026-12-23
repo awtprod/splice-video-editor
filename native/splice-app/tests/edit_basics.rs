@@ -151,8 +151,24 @@ fn copy_cut_and_paste_arrive_as_clipboard_events_and_text_fields_keep_them() {
     h.step();
     assert_eq!(*h.state().doc.project(), p, "copying changes nothing");
 
-    // Over the original: refused, nothing changed.
+    // Over the middle of the original: that part of it goes, in one undo step.
+    seek(&mut h, 6);
+    h.state_mut().run(Command::Razor { id: clip.clone(), at: film().frames(24), linked: true }).unwrap();
+    let cut = h.state().doc.project().clone();
+    let half = pictures(&cut)[1].id.clone();
+    h.state_mut().run(Command::Select(vec![half], SelectMode::Replace)).unwrap();
+    clipboard(&mut h, Event::Copy);
     paste(&mut h);
+    let q = h.state().doc.project().clone();
+    let (six, rest) = (film().frames(6), len - film().frames(24));
+    let v: Vec<_> = pictures(&q).iter().map(|c| (c.start, c.end())).collect();
+    assert_eq!(v, vec![(Time::ZERO, six), (six, six + rest), (six + rest, len)], "it lands across the cut");
+    assert_eq!(q.clips.len(), 6, "the sound the same");
+    undo(&mut h);
+    assert_eq!(*h.state().doc.project(), cut, "one undo step");
+    undo(&mut h);
+    h.state_mut().run(Command::Select(vec![clip.clone()], SelectMode::Replace)).unwrap();
+    clipboard(&mut h, Event::Copy);
     assert_eq!(*h.state().doc.project(), p);
     // At the end: both halves, linked to each other, selected, and the playhead after them.
     h.state_mut().run(Command::Seek(len)).unwrap();
@@ -368,6 +384,14 @@ fn the_right_click_menu_acts_on_the_clip_under_it_and_says_why_not() {
     assert!(h.query_by_label("Duplicate Ctrl+Alt+D").is_none(), "no clip there");
     choose(&mut h, "Paste Ctrl+V");
     assert_eq!(pictures(h.state().doc.project()).len(), 3);
+
+    // Paste is offered over a clip too: it overwrites.
+    h.state_mut().run(Command::Seek(film().frames(12))).unwrap();
+    menu_on(&mut h, &first);
+    assert!(!greyed(&h, "Paste Ctrl+V"));
+    choose(&mut h, "Paste Ctrl+V");
+    assert_eq!(pictures(h.state().doc.project())[1].start, film().frames(12));
+    undo(&mut h);
 
     // Disable, unlink, ripple delete.
     menu_on(&mut h, &first);
@@ -634,7 +658,7 @@ fn clips_paste_into_a_nested_sequence_but_a_nest_not_into_itself() {
     app.run(Command::EnterNest(nest)).unwrap();
     app.run(Command::Seek(app.doc.project().timeline_end())).unwrap();
     let before = app.doc.project().clone();
-    let e = app.run(ClipEdit::Paste(PasteMode::Place).into()).unwrap_err();
+    let e = app.run(ClipEdit::Paste(PasteMode::Overwrite).into()).unwrap_err();
     assert!(e.contains("itself"), "{e}");
     assert_eq!(*app.doc.project(), before);
 }

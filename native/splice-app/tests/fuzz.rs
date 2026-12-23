@@ -49,7 +49,15 @@ fn env(name: &str, default: u64) -> u64 {
 /// pressing the key. These steps are ordinary commands too.
 fn prepare(app: &mut splice_app::SpliceApp, rng: &mut Rng, a: Action) {
     let p = app.doc.project().clone();
-    let Some(c) = p.clips.get(rng.below(p.clips.len().max(1) as u64) as usize).cloned() else { return };
+    let Some(mut c) = p.clips.get(rng.below(p.clips.len().max(1) as u64) as usize).cloned() else { return };
+    // Rippling is mostly refused in the middle of a random sequence (linked clips that would
+    // part, a clip in the way): half the time, the clip with nothing after it.
+    if matches!(a, Action::RippleTrimStart | Action::RippleTrimEnd)
+        && rng.below(2) == 0
+        && let Some(last) = p.clips.iter().max_by_key(|c| c.end())
+    {
+        c = last.clone();
+    }
     let rate = p.frame_rate;
     let inside = c.start + rate.frames(rate.frame_round(c.duration) / 2);
     match a {
@@ -62,9 +70,6 @@ fn prepare(app: &mut splice_app::SpliceApp, rng: &mut Rng, a: Action) {
         Action::DefaultTransition => {
             let _ = app.run(Command::Select(vec![c.id.clone()], SelectMode::Replace));
             let _ = app.run(Command::Seek(c.start));
-        }
-        Action::Paste => {
-            let _ = app.run(Command::Seek(p.timeline_end()));
         }
         Action::MarkIn | Action::MarkOut | Action::ClearMarks | Action::AddMarker | Action::AddEditAll => {
             let _ = app.run(Command::Seek(inside));

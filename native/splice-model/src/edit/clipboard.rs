@@ -1,20 +1,20 @@
 //! Cut, copy and paste of timeline clips (`workspace.js` `withLinked`, `pasteClips`): the clips
 //! keep their tracks and the time between them, and land from the playhead with new ids and
-//! link groups of their own. As in the reference, a paste that would land on another clip is
-//! refused; [`PasteMode::Insert`] makes room instead.
+//! link groups of their own. A paste overwrites what it lands on, as the source monitor's
+//! Overwrite does (the reference refuses it); [`PasteMode::Insert`] makes room instead.
 //!
 //! Beyond the reference, a [`ClipSet`] carries the media its clips use, so it can be pasted
 //! into another project or into a sequence with another frame rate: media the target does not
 //! have comes along, and the clips move onto its frame grid as a sequence's do when its rate
 //! changes ([`super::sequence`]).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
 
 use super::nest::{media_depth, referenced_media};
-use super::ops::{Ctx, Outcome, ensure_unblocked, insert_space};
+use super::ops::{Ctx, Outcome, clear_range, ensure_unblocked, insert_space};
 use super::sequence::refit_clip;
 use super::{Ids, commit, linked_clips};
 use crate::error::{Code, Result, fail};
@@ -46,8 +46,9 @@ impl ClipSet {
 /// How a paste treats what is already at the playhead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PasteMode {
-    /// Refused where a clip is in the way.
-    Place,
+    /// What lies under a pasted clip on its own track goes: clips there are trimmed, split or
+    /// removed, and nothing else moves. What lies in a gap between pasted clips stays.
+    Overwrite,
     /// Later clips on the pasted tracks and on sync-locked tracks move along to make room.
     Insert,
 }
@@ -156,19 +157,57 @@ pub fn paste_clips(
         clips.push(Arc::new(c));
     }
     let end = clips.iter().map(|c| c.end()).max().unwrap_or(at);
-    if mode == PasteMode::Insert {
-        let lanes: HashSet<Lane> = clips.iter().map(|c| c.lane()).collect();
-        let length = p.frame_rate.frames(p.frame_rate.frame_ceil(end - at));
-        insert_space(p, &mut next, &lanes, at, length, ids)?;
-    }
     *made = Pasted { clips: clips.iter().map(|c| c.id.clone()).collect(), end, media: brought.names };
-    next.clips.extend(clips);
-    commit(p, next, ctx).map_err(|mut e| {
-        if e.code == Code::Overlap && mode == PasteMode::Place {
-            e.message.push_str(" Move the playhead to a gap, or use Paste insert to make room.");
+    // `at_ends`: transitions that start where a pasted stretch ends go too.
+    let place = |at_ends: bool, ids: &mut Ids| {
+        let mut next = next.clone();
+        match mode {
+            PasteMode::Insert => {
+                let lanes: HashSet<Lane> = clips.iter().map(|c| c.lane()).collect();
+                let length = p.frame_rate.frames(p.frame_rate.frame_ceil(end - at));
+                insert_space(p, &mut next, &lanes, at, length, ids)?;
+            }
+            PasteMode::Overwrite => {
+                for ((from, to), lanes) in extents(&clips) {
+                    clear_range(p, &mut next, &lanes, from, to, at_ends, ids)?.settle(&mut next);
+                }
+            }
         }
-        e
-    })
+        next.clips.extend(clips.iter().cloned());
+        commit(p, next, ctx)
+    };
+    let mut trial = ids.clone();
+    match place(false, &mut trial) {
+        // The clip after the paste dissolves in from the pasted one, which has no frames to
+        // spare for it: the dissolve goes, not the paste.
+        Err(e) if e.code == Code::TransitionHandles && mode == PasteMode::Overwrite => place(true, ids),
+        placed => {
+            *ids = trial;
+            placed
+        }
+    }
+}
+
+/// The stretches of time `clips` cover on their tracks, with the tracks each is on (a picture
+/// and its sound are cleared together, so the clips cut there keep their links).
+fn extents(clips: &[Arc<Clip>]) -> BTreeMap<(Time, Time), HashSet<Lane>> {
+    let mut lanes: HashMap<Lane, Vec<(Time, Time)>> = HashMap::new();
+    let mut ordered: Vec<&Arc<Clip>> = clips.iter().collect();
+    ordered.sort_by_key(|c| c.start);
+    for c in ordered {
+        let list = lanes.entry(c.lane()).or_default();
+        match list.last_mut().filter(|(_, to)| c.start <= *to) {
+            Some((_, to)) => *to = c.end().max(*to),
+            None => list.push((c.start, c.end())),
+        }
+    }
+    let mut out: BTreeMap<(Time, Time), HashSet<Lane>> = BTreeMap::new();
+    for (lane, list) in lanes {
+        for extent in list {
+            out.entry(extent).or_default().insert(lane);
+        }
+    }
+    out
 }
 
 /// The media of a [`ClipSet`] being matched to a project's, or added to it.
@@ -301,7 +340,8 @@ fn renew(m: &mut Media, ids: &mut Ids) {
 }
 
 /// Copies of clips `ids` right after them (after the last one's end), with their linked
-/// partners when linked selection is on. Later clips move along when they are in the way.
+/// partners when linked selection is on. Later clips move along when they are in the way: a
+/// duplicate never overwrites.
 pub fn duplicate_clips(
     p: &ValidProject,
     chosen: &[ClipId],
@@ -312,14 +352,14 @@ pub fn duplicate_clips(
 ) -> Outcome {
     let set = copy_clips(p, chosen, ctx.linking)?;
     let end = set.clips.iter().map(|c| c.end()).max().unwrap_or(Time::ZERO);
-    let ctx = Ctx { time: p.frame_rate.frames(p.frame_rate.frame_ceil(end)), ..ctx };
+    let at = p.frame_rate.frames(p.frame_rate.frame_ceil(end));
+    let shift = at - set.first();
+    let later: Vec<&Arc<Clip>> = p.clips.iter().filter(|o| o.end() > at).collect();
+    let in_the_way = set
+        .clips
+        .iter()
+        .any(|c| later.iter().any(|o| o.lane() == c.lane() && o.start < c.end() + shift && o.end() > c.start + shift));
+    let mode = if in_the_way { PasteMode::Insert } else { PasteMode::Overwrite };
     let target = Target { same_document: true, ..target };
-    let mut trial = ids.clone();
-    match paste_clips(p, &set, PasteMode::Place, target, ctx, &mut trial, made) {
-        Err(e) if e.code == Code::Overlap => paste_clips(p, &set, PasteMode::Insert, target, ctx, ids, made),
-        placed => {
-            *ids = trial;
-            placed
-        }
-    }
+    paste_clips(p, &set, mode, target, Ctx { time: at, ..ctx }, ids, made)
 }

@@ -6,11 +6,11 @@ use splice_model::edit::Ids;
 use splice_model::edit::attributes::{Attributes, paste_attributes};
 use splice_model::edit::clipboard::{ClipSet, PasteMode, Pasted, Target, copy_clips, duplicate_clips, paste_clips};
 use splice_model::edit::curves::{curve_value, ramp_points, source_delta};
-use splice_model::edit::ops::{Ctx, delete_clips};
+use splice_model::edit::ops::{Ctx, PlaceMode, Placement, delete_clips, place_source};
 use splice_model::edit::replace::{freeze_from, insert_freeze, replace_clip};
 use splice_model::edit::sequence::{SequenceSettings, set_sequence};
 use splice_model::migrate::{ImportOptions, import_reference, open_native, save_native};
-use splice_model::schema::{Clip, ClipKind};
+use splice_model::schema::{Clip, ClipKind, SourceMarks};
 use splice_model::{ClipId, Code, FrameRate, MediaId, Time, ValidProject};
 
 /// Two linked shots cut together on V1/A1 with a title over the cut, at 25 fps.
@@ -70,7 +70,7 @@ fn a_paste_keeps_tracks_timing_and_links_and_makes_new_clips() {
     // The picture alone is selected: its sound comes with it.
     let set = copy_clips(&p, &ids(&["v2", "t"]), true).unwrap();
     assert_eq!(set.clips.len(), 3);
-    let (next, made) = paste(&p, &set, PasteMode::Place, 10.0).unwrap();
+    let (next, made) = paste(&p, &set, PasteMode::Overwrite, 10.0).unwrap();
     assert_eq!(next.clips.len(), 8);
     let new: Vec<&Clip> = made.clips.iter().map(|i| next.clip(i).unwrap().as_ref()).collect();
     let mut places: Vec<_> = new.iter().map(|c| place(c)).collect();
@@ -85,17 +85,139 @@ fn a_paste_keeps_tracks_timing_and_links_and_makes_new_clips() {
     assert!(made.media.is_empty(), "the project has the media");
     // With linked selection off only what is selected is copied, and the copy is not half a link.
     let alone = copy_clips(&p, &ids(&["v2"]), false).unwrap();
-    let (next, made) = paste(&p, &alone, PasteMode::Place, 10.0).unwrap();
+    let (next, made) = paste(&p, &alone, PasteMode::Overwrite, 10.0).unwrap();
     assert_eq!(next.clip(&made.clips[0]).unwrap().link_group, None);
     assert_eq!(copy_clips(&p, &[], true).unwrap_err().code, Code::InvalidArgument);
 }
 
+/// The clips on `track`, in order: where each is and its source In.
+fn lane(p: &ValidProject, track: i32) -> Vec<(f64, f64, f64)> {
+    let mut v: Vec<_> = p.clips.iter().map(|c| place(c)).filter(|c| c.0 == track).map(|c| (c.1, c.2, c.3)).collect();
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v
+}
+
 #[test]
-fn a_paste_on_a_clip_is_refused_and_paste_insert_makes_room() {
+fn a_paste_overwrites_what_it_lands_on_and_moves_nothing_else() {
+    let mut v = base();
+    // A one-second shot with sound, to paste.
+    v["clips"].as_array_mut().unwrap().extend([
+        json!({"id": "v3", "mediaId": "m", "type": "video", "track": 1, "start": 10, "duration": 1, "in": 40, "linkGroup": "k", "embeddedAudio": false}),
+        json!({"id": "a3", "mediaId": "m", "type": "audio", "track": -1, "start": 10, "duration": 1, "in": 40, "linkGroup": "k"}),
+    ]);
+    let p = open(&v);
+    let set = copy_clips(&p, &ids(&["v3"]), true).unwrap();
+    let link = |p: &ValidProject, track: i32, start: f64| {
+        let c = p.clips.iter().find(|c| c.track.signed() == track && secs(c.start) == start);
+        c.unwrap_or_else(|| panic!("a clip on {track} at {start}")).link_group.clone().expect("linked")
+    };
+    // Inside the second shot: it is split around the paste, and each half keeps its own sound.
+    let (next, made) = paste(&p, &set, PasteMode::Overwrite, 3.0).unwrap();
+    for track in [1, -1] {
+        let want = [(0.0, 2.0, 1.0), (2.0, 1.0, 20.0), (3.0, 1.0, 40.0), (4.0, 1.0, 22.0), (10.0, 1.0, 40.0)];
+        assert_eq!(lane(&next, track), want, "track {track}");
+    }
+    let links: Vec<_> = [2.0, 3.0, 4.0].iter().map(|t| link(&next, 1, *t)).collect();
+    assert_eq!(links, [2.0, 3.0, 4.0].map(|t| link(&next, -1, t)));
+    assert!(links[0] != links[1] && links[1] != links[2] && links[0] != links[2]);
+    assert_eq!((made.clips.len(), secs(made.end)), (2, 4.0));
+    // The title is on a track nothing lands on.
+    assert_eq!(lane(&next, 2), [(1.0, 2.0, 0.0)]);
+    // Across the cut: the end of one and the start of the other go.
+    let (next, _) = paste(&p, &set, PasteMode::Overwrite, 1.52).unwrap();
+    for track in [1, -1] {
+        let want = [(0.0, 1.52, 1.0), (1.52, 1.0, 40.0), (2.52, 2.48, 20.52), (10.0, 1.0, 40.0)];
+        assert_eq!(lane(&next, track), want, "track {track}");
+    }
+    // Over a whole clip, exactly: it goes.
+    let first = copy_clips(&p, &ids(&["v1"]), true).unwrap();
+    let (next, _) = paste(&p, &first, PasteMode::Overwrite, 10.0).unwrap();
+    assert!(next.clip("v3").is_none() && next.clip("a3").is_none());
+    // The picture alone: the sound under it stays whole and linked, as Overwrite leaves it.
+    let picture = copy_clips(&p, &ids(&["v3"]), false).unwrap();
+    let (next, _) = paste(&p, &picture, PasteMode::Overwrite, 3.0).unwrap();
+    assert_eq!(lane(&next, -1), lane(&p, -1));
+    let marks =
+        SourceMarks { mark_in: Some(Time::from_secs(40)), mark_out: Some(Time::from_secs(41)), ..Default::default() };
+    let how = Placement {
+        mode: PlaceMode::Overwrite,
+        track: Some(1),
+        audio_track: None,
+        marks: Some(marks),
+        at: Some(Time::from_secs(3)),
+    };
+    let overwrite = place_source(&p, "m", &how, at(3.0), &mut Ids::counter("new-")).unwrap().unwrap();
+    assert_eq!(lane(&next, 1), lane(&overwrite, 1));
+    let partners = |p: &ValidProject| {
+        let g = p.clip("a2").unwrap().link_group.clone();
+        let mut s: Vec<_> = p.clips.iter().filter(|c| g.is_some() && c.link_group == g).map(|c| place(c)).collect();
+        s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        s
+    };
+    assert_eq!(partners(&next), partners(&overwrite));
+}
+
+#[test]
+fn a_gap_between_pasted_clips_overwrites_nothing() {
+    // The two shots with a second of nothing between them, over one long clip.
+    let mut v = base();
+    v["clips"][2]["start"] = json!(3);
+    v["clips"][3]["start"] = json!(3);
+    v["clips"].as_array_mut().unwrap().push(
+        json!({"id": "long", "mediaId": "m", "type": "video", "track": 1, "start": 10, "duration": 20, "in": 0, "embeddedAudio": false}),
+    );
+    let p = open(&v);
+    let set = copy_clips(&p, &ids(&["v1", "v2"]), true).unwrap();
+    let (next, made) = paste(&p, &set, PasteMode::Overwrite, 12.0).unwrap();
+    let want = [(10.0, 2.0, 0.0), (12.0, 2.0, 1.0), (14.0, 1.0, 4.0), (15.0, 3.0, 20.0), (18.0, 12.0, 8.0)];
+    assert_eq!(lane(&next, 1)[2..], want);
+    assert_eq!(made.clips.len(), 4);
+    // Two that touch are one stretch: the clip under both is cut twice, not three times.
+    let p = open(&{
+        let mut v = v.clone();
+        v["clips"][2]["start"] = json!(2);
+        v["clips"][3]["start"] = json!(2);
+        v
+    });
+    let set = copy_clips(&p, &ids(&["v1", "v2"]), true).unwrap();
+    let (next, _) = paste(&p, &set, PasteMode::Overwrite, 12.0).unwrap();
+    assert_eq!(lane(&next, 1)[2..], [(10.0, 2.0, 0.0), (12.0, 2.0, 1.0), (14.0, 3.0, 20.0), (17.0, 13.0, 7.0)]);
+}
+
+#[test]
+fn a_paste_over_a_dissolve_removes_it_and_is_never_refused_for_one() {
+    let mut v = base();
+    // The dissolve lies wholly in the second shot, from the cut on.
+    v["clips"][2]["transition"] = json!("dissolve");
+    v["clips"][2]["transitionDuration"] = json!(0.4);
+    v["clips"][2]["transitionBefore"] = json!(0);
+    // A shot with no source to spare after its end.
+    v["clips"].as_array_mut().unwrap().push(
+        json!({"id": "tail", "mediaId": "b", "type": "video", "track": 1, "start": 10, "duration": 1, "in": 9, "embeddedAudio": false}),
+    );
+    v["clips"].as_array_mut().unwrap().push(
+        json!({"id": "room", "mediaId": "b", "type": "video", "track": 1, "start": 12, "duration": 1, "in": 2, "embeddedAudio": false}),
+    );
+    let p = open(&v);
+    let kind = |t: f64, which: &str| {
+        let set = copy_clips(&p, &ids(&[which]), false).unwrap();
+        let (next, _) = paste(&p, &set, PasteMode::Overwrite, t).unwrap();
+        let c =
+            next.clips.iter().filter(|c| c.track.signed() == 1).find(|c| secs(c.source_in) >= 20.0).unwrap().clone();
+        c.transition_kind().as_str().to_string()
+    };
+    // On it: gone. Beside it, on the first shot's middle: untouched.
+    assert_eq!((kind(1.6, "room"), kind(2.2, "room")), ("none".into(), "none".into()));
+    assert_eq!(kind(0.4, "room"), "dissolve");
+    // Up to the cut: it comes from the pasted shot now, when that has the frames for it.
+    assert_eq!(kind(1.0, "room"), "dissolve");
+    assert_eq!(kind(1.0, "tail"), "none");
+}
+
+#[test]
+fn paste_insert_makes_room_and_a_locked_track_refuses_both() {
     let p = open(&base());
     let set = copy_clips(&p, &ids(&["v2"]), true).unwrap();
-    let e = paste(&p, &set, PasteMode::Place, 1.0).unwrap_err();
-    assert!(e.contains("track 1") && e.contains("Paste insert"), "{e}");
     // Between the shots: the second one and its sound move along; the title is cut there too
     // (its track is sync-locked) and its rest moves.
     let (next, made) = paste(&p, &set, PasteMode::Insert, 2.0).unwrap();
@@ -108,8 +230,11 @@ fn a_paste_on_a_clip_is_refused_and_paste_insert_makes_room() {
     let mut v = base();
     v["trackState"] = json!({"audio:-1": {"locked": true}});
     let locked = open(&v);
-    for mode in [PasteMode::Place, PasteMode::Insert] {
-        assert_eq!(paste(&locked, &set, mode, 10.0).unwrap_err(), "Unlock audio track 1 before editing.");
+    for mode in [PasteMode::Overwrite, PasteMode::Insert] {
+        // In the clear and over a clip.
+        for t in [10.0, 1.0] {
+            assert_eq!(paste(&locked, &set, mode, t).unwrap_err(), "Unlock audio track 1 before editing.");
+        }
     }
 }
 
@@ -122,7 +247,7 @@ fn a_transition_is_kept_only_with_the_clip_it_comes_from() {
     let alone = copy_clips(&p, &ids(&["v2"]), true).unwrap();
     let both = copy_clips(&p, &ids(&["v1", "v2"]), true).unwrap();
     let dissolves = |s: &ClipSet| {
-        let (n, m) = paste(&p, s, PasteMode::Place, 20.0).unwrap();
+        let (n, m) = paste(&p, s, PasteMode::Overwrite, 20.0).unwrap();
         m.clips.iter().filter(|i| n.clip(i).unwrap().transition_kind().as_str() == "dissolve").count()
     };
     assert_eq!((dissolves(&alone), dissolves(&both)), (0, 1));
@@ -158,7 +283,7 @@ fn clips_from_another_project_bring_their_media_and_never_take_a_strangers() {
     let mut made = Pasted::default();
     let there = Target { same_document: false, open: &[] };
     let mut new = Ids::counter("new-");
-    let next = paste_clips(&to, &set, PasteMode::Place, there, at(1.0), &mut new, &mut made).unwrap().unwrap();
+    let next = paste_clips(&to, &set, PasteMode::Overwrite, there, at(1.0), &mut new, &mut made).unwrap().unwrap();
     reopens(&next);
     assert_eq!(made.media, ["Interview"]);
     assert_eq!(next.media.len(), 2);
@@ -168,7 +293,7 @@ fn clips_from_another_project_bring_their_media_and_never_take_a_strangers() {
         assert_eq!((secs(c.start), secs(c.duration)), (1.0, 3.0));
     }
     // Pasted again: the media is there now.
-    let again = paste_clips(&next, &set, PasteMode::Place, there, at(5.0), &mut new, &mut made).unwrap().unwrap();
+    let again = paste_clips(&next, &set, PasteMode::Overwrite, there, at(5.0), &mut new, &mut made).unwrap().unwrap();
     assert_eq!((again.media.len(), made.media.len()), (2, 0));
 }
 
@@ -187,7 +312,7 @@ fn a_nest_from_another_project_is_a_nest_of_its_own_and_none_goes_into_itself() 
     let mut made = Pasted::default();
     let mut new = Ids::counter("new-");
     let there = Target { same_document: false, open: &[] };
-    let next = paste_clips(&two, &set, PasteMode::Place, there, at(4.0), &mut new, &mut made).unwrap().unwrap();
+    let next = paste_clips(&two, &set, PasteMode::Overwrite, there, at(4.0), &mut new, &mut made).unwrap().unwrap();
     reopens(&next);
     let c = next.clip(&made.clips[0]).unwrap();
     let m = next.media_of(c).unwrap();
@@ -195,13 +320,13 @@ fn a_nest_from_another_project_is_a_nest_of_its_own_and_none_goes_into_itself() 
     assert_ne!(m.nested_sequence, two.media[0].nested_sequence);
     assert_eq!(c.nested_sequence, m.nested_sequence);
     // In the same document it is the same nest.
-    let (next, _) = paste(&one, &set, PasteMode::Place, 4.0).unwrap();
+    let (next, _) = paste(&one, &set, PasteMode::Overwrite, 4.0).unwrap();
     assert_eq!(next.media.len(), 1);
     // Inside itself, and past four levels: refused.
     let inside = open(&json!({"name": "in", "width": 1920, "height": 1080, "fps": 25, "media": [], "clips": []}));
     let run = |open: &[String], new: &mut Ids| {
         let to = Target { same_document: true, open };
-        paste_clips(&inside, &set, PasteMode::Place, to, at(0.0), new, &mut Pasted::default()).unwrap_err().code
+        paste_clips(&inside, &set, PasteMode::Overwrite, to, at(0.0), new, &mut Pasted::default()).unwrap_err().code
     };
     assert_eq!(run(&["nest-n".into()], &mut new), Code::CircularNesting);
     assert_eq!(run(&["a".into(), "b".into(), "c".into(), "d".into()], &mut new), Code::NestingTooDeep);
@@ -503,6 +628,6 @@ fn a_cut_is_a_copy_and_a_delete() {
     let cut: Vec<ClipId> = set.clips.iter().map(|c| c.id.clone()).collect();
     let next = delete_clips(&p, &cut, false, at(0.0), &mut Ids::counter("new-")).unwrap().unwrap();
     assert_eq!(next.clips.len(), 3);
-    let (next, _) = paste(&next, &set, PasteMode::Place, 2.0).unwrap();
+    let (next, _) = paste(&next, &set, PasteMode::Overwrite, 2.0).unwrap();
     assert_eq!(next.clips.len(), 5);
 }

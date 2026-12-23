@@ -263,7 +263,7 @@ impl SpliceApp {
         let edit = match a {
             Action::Cut => ClipEdit::Cut(selected),
             Action::Copy => ClipEdit::Copy(selected),
-            Action::Paste => ClipEdit::Paste(PasteMode::Place),
+            Action::Paste => ClipEdit::Paste(PasteMode::Overwrite),
             Action::PasteInsert => ClipEdit::Paste(PasteMode::Insert),
             Action::Duplicate => ClipEdit::Duplicate(selected),
             Action::PasteAttributes => return self.ask_attributes(),

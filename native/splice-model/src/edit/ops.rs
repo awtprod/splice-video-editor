@@ -386,7 +386,7 @@ pub fn add_edit_all(p: &ValidProject, ctx: Ctx, ids: &mut Ids) -> Outcome {
 type Buckets = Vec<(i64, Vec<usize>)>;
 
 /// Link bookkeeping for edits that cut link groups apart (`linkSides`).
-struct LinkSides {
+pub(super) struct LinkSides {
     anchors: HashMap<ClipId, f64>,
     origins: HashMap<ClipId, LinkGroupId>,
     sides: BTreeMap<String, LinkGroupId>,
@@ -417,7 +417,7 @@ impl LinkSides {
         self.origins.insert(piece.id.clone(), origin);
         piece.link_group = Some(group);
     }
-    fn settle(&self, source: &mut Project) {
+    pub(super) fn settle(&self, source: &mut Project) {
         let owned: HashSet<&LinkGroupId> = self.sides.values().collect();
         let fps = source.frame_rate.as_f64();
         let mut buckets: Vec<(LinkGroupId, Buckets)> = Vec::new();
@@ -461,7 +461,7 @@ fn lane_in(lanes: &HashSet<Lane>, c: &Clip) -> bool {
 
 /// `clearRange`: remove material between two times on the given lanes, cutting clips that
 /// cross the range. Call `settle` on the result once the edit has moved what it moves.
-fn clear_range(
+pub(super) fn clear_range(
     base: &Project,
     source: &mut Project,
     lanes: &HashSet<Lane>,

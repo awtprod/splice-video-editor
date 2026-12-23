@@ -111,7 +111,7 @@ impl SpliceApp {
                 refused.push((item, w));
             }
         };
-        check(Item::Paste, self.why_not(&ClipEdit::Paste(PasteMode::Place)));
+        check(Item::Paste, self.why_not(&ClipEdit::Paste(PasteMode::Overwrite)));
         check(Item::PasteInsert, self.why_not(&ClipEdit::Paste(PasteMode::Insert)));
         if let Some(id) = &target.clip {
             check(Item::Copy, self.why_not(&ClipEdit::Copy(ids.clone())));
