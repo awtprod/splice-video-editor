@@ -482,7 +482,9 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         if: matrix.shard == 'raw-sound-interchange-aaf'
         with:
-          python-version: '3.14'
+          # Exact: the frozen reference is the oracle, and its XML errors come from Python's own
+          # expat (3.14.11 brought expat 2.11, which words two refusals differently).
+          python-version: '3.14.10'
       - name: Sound conformance (the reference's sound tests against splice-audio)
         if: matrix.shard == 'raw-sound-interchange-aaf'
         env:
@@ -752,7 +754,9 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         if: matrix.shard == 'picture-parity-sound-raw-interchange'
         with:
-          python-version: '3.14'
+          # Exact: the frozen reference is the oracle, and its XML errors come from Python's own
+          # expat (3.14.11 brought expat 2.11, which words two refusals differently).
+          python-version: '3.14.10'
       - name: Interchange conformance (the reference's interchange tests and a differential fuzz against splice-interchange)
         if: matrix.shard == 'picture-parity-sound-raw-interchange'
         run: |
