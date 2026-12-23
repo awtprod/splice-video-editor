@@ -109,7 +109,7 @@ pub(super) fn refit_clip(p: &Project, c: &Clip, from: FrameRate, to: FrameRate) 
         // than losing a frame and leaving a gap before the next clip.
         let over = source_end_used(&next, next.source_in, to.frames(frames), Time::ZERO) - limit;
         if over > Time::ZERO && over <= next.source_in && c.kind != ClipKind::Audio && c.ramp().is_none() {
-            next.source_in = next.source_in - over;
+            next.source_in -= over;
         }
         while frames > 1 && source_end_used(&next, next.source_in, to.frames(frames), Time::ZERO) > limit {
             frames -= 1;

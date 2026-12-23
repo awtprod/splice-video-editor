@@ -14,7 +14,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::nest::{media_depth, referenced_media};
-use super::ops::{Ctx, Outcome, ensure_unblocked, insert_space, locked_message};
+use super::ops::{Ctx, Outcome, ensure_unblocked, insert_space};
 use super::sequence::refit_clip;
 use super::{Ids, commit, linked_clips};
 use crate::error::{Code, Result, fail};
@@ -135,9 +135,6 @@ pub fn paste_clips(
     let mut links: HashMap<LinkGroupId, LinkGroupId> = HashMap::new();
     let mut clips = Vec::with_capacity(set.clips.len());
     for old in &set.clips {
-        if p.track_locked(&old.kind, old.track) {
-            return fail(Code::TrackLocked, locked_message(&old.kind, old.track));
-        }
         let mut c = (**old).clone();
         c.start -= first;
         if let Some(id) = &c.media_id {

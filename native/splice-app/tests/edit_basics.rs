@@ -240,9 +240,14 @@ fn clips_paste_into_another_project_with_their_media() {
     let m = common::media(&dir);
     let mut app = common::app(&dir);
     let clip = one_clip(&mut app, &[&m.prores]);
-    // Saved: the file names its media from its own folder.
-    app.run(Command::SaveAs(dir.join("first.splice"))).unwrap();
+    // A project that names its media from its own folder, as the reference's can.
+    let first = dir.join("first.splice");
+    app.run(Command::SaveAs(first.clone())).unwrap();
     common::settle(&mut app);
+    let text = std::fs::read_to_string(&first).unwrap();
+    std::fs::write(&first, text.replace(&*m.prores.to_string_lossy(), "camera-a.mov")).unwrap();
+    app.run(Command::Open(first)).unwrap();
+    assert!(Path::new(&app.doc.project().media[0].src).is_relative(), "{}", app.doc.project().media[0].src);
     app.run(Command::Select(vec![clip], SelectMode::Replace)).unwrap();
     app.run(Command::Action(Action::Copy)).unwrap();
 

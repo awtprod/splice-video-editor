@@ -107,7 +107,7 @@ fn first_video() -> TrackRef {
 fn first_audio() -> TrackRef {
     TrackRef::audio(1).expect("track 1 exists")
 }
-pub(super) fn locked_message(kind: &ClipKind, track: TrackRef) -> String {
+fn locked_message(kind: &ClipKind, track: TrackRef) -> String {
     format!("Unlock {} track {} before editing.", kind.as_str(), track.index())
 }
 /// `ensureEditable(clip, destination)`.
