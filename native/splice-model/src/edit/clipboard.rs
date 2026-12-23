@@ -189,7 +189,8 @@ pub fn paste_clips(
 }
 
 /// The stretches of time `clips` cover on their tracks, with the tracks each is on (a picture
-/// and its sound are cleared together, so the clips cut there keep their links).
+/// and its sound are cleared together, so the clips cut there keep their links). Clips that
+/// touch are one stretch: each one cleared costs a pass over the sequence.
 fn extents(clips: &[Arc<Clip>]) -> BTreeMap<(Time, Time), HashSet<Lane>> {
     let mut lanes: HashMap<Lane, Vec<(Time, Time)>> = HashMap::new();
     let mut ordered: Vec<&Arc<Clip>> = clips.iter().collect();

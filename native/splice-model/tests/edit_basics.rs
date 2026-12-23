@@ -172,7 +172,7 @@ fn a_gap_between_pasted_clips_overwrites_nothing() {
     let want = [(10.0, 2.0, 0.0), (12.0, 2.0, 1.0), (14.0, 1.0, 4.0), (15.0, 3.0, 20.0), (18.0, 12.0, 8.0)];
     assert_eq!(lane(&next, 1)[2..], want);
     assert_eq!(made.clips.len(), 4);
-    // Two that touch are one stretch: the clip under both is cut twice, not three times.
+    // Two that touch: the clip under both goes on after the second.
     let p = open(&{
         let mut v = v.clone();
         v["clips"][2]["start"] = json!(2);
@@ -270,7 +270,8 @@ fn a_duplicate_follows_the_original_and_pushes_only_what_is_in_the_way() {
     // The first: the second makes room.
     let (next, made) = run(&["v1"]);
     assert!(made.clips.iter().all(|i| secs(next.clip(i).unwrap().start) == 2.0));
-    assert_eq!(secs(next.clip("v2").unwrap().start), 4.0);
+    assert_eq!(place(next.clip("v2").unwrap()), (1, 4.0, 3.0, 20.0), "moved along whole, not overwritten");
+    assert_eq!(place(next.clip("a2").unwrap()), (-1, 4.0, 3.0, 20.0));
 }
 
 #[test]

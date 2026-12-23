@@ -260,8 +260,11 @@ fn clips_paste_into_another_project_with_their_media() {
     let first = dir.join("first.splice");
     app.run(Command::SaveAs(first.clone())).unwrap();
     common::settle(&mut app);
-    let text = std::fs::read_to_string(&first).unwrap();
-    std::fs::write(&first, text.replace(&*m.prores.to_string_lossy(), "camera-a.mov")).unwrap();
+    let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&first).unwrap()).unwrap();
+    let src = saved.pointer_mut("/media/0/src").expect("the saved file names its media");
+    assert_eq!(src.as_str().map(Path::new), Some(m.prores.as_path()));
+    *src = "camera-a.mov".into();
+    std::fs::write(&first, serde_json::to_vec(&saved).unwrap()).unwrap();
     app.run(Command::Open(first)).unwrap();
     assert!(Path::new(&app.doc.project().media[0].src).is_relative(), "{}", app.doc.project().media[0].src);
     app.run(Command::Select(vec![clip], SelectMode::Replace)).unwrap();
