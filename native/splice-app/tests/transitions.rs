@@ -283,13 +283,17 @@ fn the_menu_of_a_cut_adds_changes_and_removes() {
     assert_eq!(wipe.label, "Wipe left to right");
     h.state_mut().run(wipe.command).unwrap();
     assert_eq!(second(&h, ClipKind::Video).transition, Some(Transition::Wipe));
-    assert_eq!(of(&h, &v.id, Edge::Start)[1], ("Wipe left to right".into(), true));
+    let now = of(&h, &v.id, Edge::Start);
+    assert_eq!((now.len(), &now[1]), (4, &("Wipe left to right".into(), true)), "and Remove transition");
     // The transition's own menu, by the right button.
     h.step();
     let (at, _) = h.state().transition_center(&v.id).unwrap();
+    let elsewhere = h.query_all_by_label("Remove transition").count();
     click(&mut h, at, PointerButton::Secondary);
     h.step();
     shoot(&mut h, "tr-05-menu");
+    // (The right click selects the transition too: the inspector's button, and the menu's.)
+    assert_eq!((elsewhere, h.query_all_by_label("Remove transition").count()), (0, 2));
     h.get_all_by_label("Remove transition").last().unwrap().click();
     h.step();
     h.step();
