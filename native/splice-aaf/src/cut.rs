@@ -216,6 +216,9 @@ pub fn effects_named(fx: Option<&Json>) -> Vec<&'static str> {
             }
         }
     }
+    if fx.get("boost").and_then(Json::as_f64).is_some_and(|b| b != 0.0) {
+        out.push("boost");
+    }
     out
 }
 

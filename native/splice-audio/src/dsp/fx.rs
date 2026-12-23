@@ -1,6 +1,6 @@
 //! An effects insert (clip `audioFx`, track `trackMix[n].fx`, `masterFx`): validated settings
 //! (`audio_dsp.normalize`, its bounds, defaults and messages) and the processing chain in the
-//! reference's order: de-noise, gate, EQ, compressor.
+//! reference's order: de-noise, gate, EQ, compressor; a boost (native only) comes first.
 
 use serde_json::Value;
 use splice_model::schema::{AudioFx, Dynamics, Equalizer};
@@ -12,6 +12,83 @@ use crate::Error;
 
 /// At most this many EQ bands.
 pub const MAX_EQ_BANDS: usize = 8;
+
+/// The most a clip or track can be boosted, dB (the compressor's largest make-up gain).
+pub use splice_model::validate::features::MAX_BOOST_DB;
+/// An EQ band's limits: frequency (Hz), Q, gain (dB).
+pub const EQ_FREQ: (f64, f64) = (20.0, 20000.0);
+pub const EQ_Q: (f64, f64) = (0.1, 18.0);
+pub const EQ_GAIN: (f64, f64) = (-24.0, 24.0);
+/// The reference's default Q: the literal 0.7071, not √½.
+#[allow(clippy::approx_constant)]
+pub const EQ_DEFAULT_Q: f64 = 0.7071;
+
+/// One setting of a stage: its key in the project, what it is called, its unit, and the
+/// reference's bounds and default (`audio-dsp.js` `BOUNDS`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Param {
+    pub key: &'static str,
+    pub name: &'static str,
+    pub unit: &'static str,
+    pub min: f64,
+    pub max: f64,
+    pub default: f64,
+}
+
+/// A stage's settings.
+#[derive(Debug)]
+pub struct Stage {
+    pub name: &'static str,
+    pub params: &'static [Param],
+}
+
+const fn param(
+    key: &'static str,
+    name: &'static str,
+    unit: &'static str,
+    (min, max, default): (f64, f64, f64),
+) -> Param {
+    Param { key, name, unit, min, max, default }
+}
+
+pub static COMPRESSOR: Stage = Stage {
+    name: "compressor",
+    params: &[
+        param("threshold", "threshold", "dBFS", (-60.0, 0.0, -18.0)),
+        param("ratio", "ratio", ":1", (1.0, 20.0, 3.0)),
+        param("attack", "attack", "ms", (0.01, 2000.0, 10.0)),
+        param("release", "release", "ms", (0.01, 9000.0, 120.0)),
+        // 20·log10(8), the reference's bound.
+        param("knee", "knee", "dB", (0.0, 18.06179973983887, 6.0)),
+        param("makeup", "make-up gain", "dB", (0.0, 36.0, 0.0)),
+    ],
+};
+pub static GATE: Stage = Stage {
+    name: "gate",
+    params: &[
+        param("threshold", "threshold", "dBFS", (-80.0, 0.0, -50.0)),
+        param("range", "range", "dB", (-90.0, 0.0, -24.0)),
+        param("ratio", "ratio", ":1", (1.0, 9000.0, 4.0)),
+        param("attack", "attack", "ms", (0.01, 9000.0, 2.0)),
+        param("release", "release", "ms", (0.01, 9000.0, 120.0)),
+    ],
+};
+pub static DENOISE: Stage = Stage {
+    name: "de-noise",
+    params: &[
+        param("amount", "amount", "dB", (1.0, 40.0, 12.0)),
+        param("floor", "noise floor", "dBFS", (-80.0, -20.0, -50.0)),
+    ],
+};
+
+impl Stage {
+    /// The setting `key` of `d`: its default when absent, refused outside its bounds.
+    fn read(&self, d: &Dynamics, key: &str) -> Result<f64, Error> {
+        let p = self.params.iter().find(|p| p.key == key).expect("a setting of this stage");
+        let unit = if p.unit == ":1" { String::new() } else { format!(" ({})", p.unit) };
+        number(d, key, p.default, &format!("{} {}{unit}", self.name, p.name), p.min, p.max)
+    }
+}
 
 /// One enabled EQ band.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -25,6 +102,8 @@ pub struct Band {
 /// Validated settings; `None`/empty for stages that are off.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FxSettings {
+    /// Gain before everything else, dB (0: none).
+    pub boost: f64,
     pub denoise: Option<DenoiseSettings>,
     pub gate: Option<GateSettings>,
     pub eq: Vec<Band>,
@@ -34,7 +113,7 @@ pub struct FxSettings {
 impl FxSettings {
     /// True when no stage does anything.
     pub fn is_empty(&self) -> bool {
-        self.denoise.is_none() && self.gate.is_none() && self.eq.is_empty() && self.comp.is_none()
+        self.boost == 0.0 && self.denoise.is_none() && self.gate.is_none() && self.eq.is_empty() && self.comp.is_none()
     }
 
     /// Validates `fx`. `master` refuses gate and de-noise, which the master bus does not have.
@@ -46,23 +125,28 @@ impl FxSettings {
             return Err(Error::Invalid(format!("Invalid {label}: use {kinds}")));
         }
         let mut out = FxSettings::default();
+        if let Some(b) = fx.boost {
+            if master {
+                return Err(Error::Invalid(format!("Invalid {label}: use eq, comp")));
+            }
+            out.boost = check(b, "boost (dB)", 0.0, MAX_BOOST_DB)?;
+        }
         if let Some(d) = &fx.denoise
             && enabled(d, "de-noise")?
         {
-            out.denoise = Some(DenoiseSettings {
-                amount: number(d, "amount", 12.0, "de-noise amount (dB)", 1.0, 40.0)?,
-                floor: number(d, "floor", -50.0, "de-noise noise floor (dBFS)", -80.0, -20.0)?,
-            });
+            let v = |key| DENOISE.read(d, key);
+            out.denoise = Some(DenoiseSettings { amount: v("amount")?, floor: v("floor")? });
         }
         if let Some(g) = &fx.gate
             && enabled(g, "gate")?
         {
+            let v = |key| GATE.read(g, key);
             out.gate = Some(GateSettings {
-                threshold: number(g, "threshold", -50.0, "gate threshold (dBFS)", -80.0, 0.0)?,
-                ratio: number(g, "ratio", 4.0, "gate ratio", 1.0, 9000.0)?,
-                attack: number(g, "attack", 2.0, "gate attack (ms)", 0.01, 9000.0)?,
-                release: number(g, "release", 120.0, "gate release (ms)", 0.01, 9000.0)?,
-                range: number(g, "range", -24.0, "gate range (dB)", -90.0, 0.0)?,
+                threshold: v("threshold")?,
+                ratio: v("ratio")?,
+                attack: v("attack")?,
+                release: v("release")?,
+                range: v("range")?,
             });
         }
         if let Some(eq) = &fx.eq {
@@ -71,13 +155,14 @@ impl FxSettings {
         if let Some(c) = &fx.comp
             && enabled(c, "compressor")?
         {
+            let v = |key| COMPRESSOR.read(c, key);
             out.comp = Some(CompressorSettings {
-                threshold: number(c, "threshold", -18.0, "compressor threshold (dBFS)", -60.0, 0.0)?,
-                ratio: number(c, "ratio", 3.0, "compressor ratio", 1.0, 20.0)?,
-                attack: number(c, "attack", 10.0, "compressor attack (ms)", 0.01, 2000.0)?,
-                release: number(c, "release", 120.0, "compressor release (ms)", 0.01, 9000.0)?,
-                knee: number(c, "knee", 6.0, "compressor knee (dB)", 0.0, 20.0 * 8f64.log10())?,
-                makeup: number(c, "makeup", 0.0, "compressor make-up gain (dB)", 0.0, 36.0)?,
+                threshold: v("threshold")?,
+                ratio: v("ratio")?,
+                attack: v("attack")?,
+                release: v("release")?,
+                knee: v("knee")?,
+                makeup: v("makeup")?,
             });
         }
         Ok(out)
@@ -91,6 +176,9 @@ impl FxSettings {
     /// Plain words for a report (`audio_dsp.describe`).
     pub fn describe(&self) -> String {
         let mut parts = Vec::new();
+        if self.boost != 0.0 {
+            parts.push(format!("boost {} dB", fmt_g(self.boost)));
+        }
         if let Some(d) = &self.denoise {
             parts.push(format!("de-noise {} dB", fmt_g(d.amount)));
         }
@@ -161,11 +249,9 @@ fn eq_bands(eq: &Equalizer) -> Result<Vec<Band>, Error> {
         if band.enabled == Some(false) {
             continue;
         }
-        let freq = check(band.freq, "EQ frequency (Hz)", 20.0, 20000.0)?;
-        // The reference's default Q is the literal 0.7071, not √½.
-        #[allow(clippy::approx_constant)]
-        let q = check(band.q.unwrap_or(0.7071), "EQ Q", 0.1, 18.0)?;
-        let mut gain = check(band.gain.unwrap_or(0.0), "EQ gain (dB)", -24.0, 24.0)?;
+        let freq = check(band.freq, "EQ frequency (Hz)", EQ_FREQ.0, EQ_FREQ.1)?;
+        let q = check(band.q.unwrap_or(EQ_DEFAULT_Q), "EQ Q", EQ_Q.0, EQ_Q.1)?;
+        let mut gain = check(band.gain.unwrap_or(0.0), "EQ gain (dB)", EQ_GAIN.0, EQ_GAIN.1)?;
         if matches!(kind, BandKind::HighPass | BandKind::LowPass) {
             gain = 0.0;
         } else if gain.abs() < 1e-9 {
@@ -186,6 +272,8 @@ pub struct Reduction {
 /// A running chain for `channels` channels at `rate`. Processing allocates nothing.
 pub struct FxChain {
     settings: FxSettings,
+    /// The boost as a factor.
+    boost: f64,
     denoise: Option<Denoise>,
     gate: Option<Gate>,
     eq: Vec<Coefficients>,
@@ -201,6 +289,7 @@ impl FxChain {
         let r = rate as f64;
         let eq = settings.eq_sections(r);
         FxChain {
+            boost: if settings.boost == 0.0 { 1.0 } else { 10f64.powf(settings.boost / 20.0) },
             denoise: settings.denoise.as_ref().map(|s| Denoise::new(s, r, channels)),
             gate: settings.gate.as_ref().map(|s| Gate::new(s, r)),
             eq_state: vec![vec![biquad::State::default(); eq.len()]; channels],
@@ -227,7 +316,7 @@ impl FxChain {
         let nch = channels.len().min(self.scratch.len());
         for (c, data) in channels.iter().enumerate().take(nch) {
             for (s, x) in self.scratch[c][..frames].iter_mut().zip(data[..frames].iter()) {
-                *s = *x as f64;
+                *s = *x as f64 * self.boost;
             }
         }
         if let Some(d) = &mut self.denoise {

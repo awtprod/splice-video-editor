@@ -250,6 +250,24 @@ impl Meter {
         Ok(())
     }
 
+    /// The loudness of the last 400 ms and of the last 3 s, LUFS (`-inf` until the window has
+    /// filled, and for silence).
+    pub fn now(&self) -> (f64, f64) {
+        let after = |seconds: f64, v: Result<f64, ebur128::Error>| {
+            if self.elapsed as f64 >= self.rate as f64 * seconds {
+                v.map_or(f64::NEG_INFINITY, finite_or_ninf)
+            } else {
+                f64::NEG_INFINITY
+            }
+        };
+        (after(0.4, self.m.loudness_momentary()), after(3.0, self.m.loudness_shortterm()))
+    }
+
+    /// Seconds measured.
+    pub fn seconds(&self) -> f64 {
+        self.elapsed as f64 / self.rate as f64
+    }
+
     /// The measurements so far. The true peak includes the oversampled points after the last
     /// sample (as if silence followed): a peak on the final sample counts.
     pub fn measurement(&self) -> Measurement {

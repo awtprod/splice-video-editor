@@ -2341,6 +2341,31 @@ pub struct DefaultTransition {
     pub align: &'static str,
 }
 
+/// The unused footage at the cut `clip` starts on, in whole timeline frames up to `limit`:
+/// before `clip`'s In point, and after the Out point of `outgoing` (stills, offline media and no
+/// clip at all have as much as is asked for).
+pub fn transition_room(p: &ValidProject, clip: &Clip, outgoing: Option<&Clip>, limit: i64) -> (i64, i64) {
+    let rate = p.frame_rate;
+    let spare_frames = |c: &Clip, edge: Edge| {
+        let Some(item) = p.media_of(c) else { return limit };
+        if item.still == Some(true) || item.offline == Some(true) {
+            return limit;
+        }
+        let room = source_room(c, edge, rate.frames(limit), Some(item.duration));
+        let room = if edge == Edge::Start { room.min(c.start) } else { room };
+        ((room.as_secs_f64() * rate.as_f64() + 1e-6).floor().max(0.0) as i64).min(limit)
+    };
+    (spare_frames(clip, Edge::Start), outgoing.map_or(limit, |o| spare_frames(o, Edge::End)))
+}
+
+/// The clip that ends where `clip` starts, on the same track and of the same kind.
+pub fn clip_before<'a>(p: &'a Project, clip: &Clip) -> Option<&'a Arc<Clip>> {
+    let near = frame(p).ticks() / 2;
+    p.clips
+        .in_lane(clip.lane())
+        .find(|c| c.kind == clip.kind && c.id != clip.id && (c.end() - clip.start).abs().ticks() < near)
+}
+
 /// `Editor.addDefaultTransition(kind, length, {track, at})` (Ctrl+D, Ctrl+Shift+D): a cross
 /// dissolve (or crossfade) at the cut nearest `at` on `track`, `length` long and centred on the
 /// cut; without the handles for that it starts or ends at the cut, and only then gets shorter.
@@ -2353,7 +2378,6 @@ pub fn add_default_transition(
     ctx: Ctx,
 ) -> Result<Option<(ValidProject, DefaultTransition)>> {
     let rate = p.frame_rate;
-    let near = frame(p).ticks() / 2;
     let kind = if audio { ClipKind::Audio } else { ClipKind::Video };
     let name = format!("{}{}", if audio { "A" } else { "V" }, track.index());
     let lane: Vec<&Arc<Clip>> = p.clips.iter().filter(|c| c.kind == kind && c.track == track).collect();
@@ -2370,20 +2394,9 @@ pub fn add_default_transition(
         );
     };
     ensure_editable(p, incoming, incoming.track)?;
-    let outgoing = lane.iter().find(|c| !Arc::ptr_eq(c, incoming) && (c.end() - incoming.start).abs().ticks() < near);
-    let fps = rate.as_f64();
-    let wanted = rate.frame_round(length).clamp(1, (7200.0 * fps) as i64);
-    let spare_frames = |c: &Clip, edge: Edge| {
-        let Some(item) = p.media_of(c) else { return i64::MAX };
-        if item.still == Some(true) || item.offline == Some(true) {
-            return i64::MAX;
-        }
-        let room = source_room(c, edge, rate.frames(wanted), Some(item.duration));
-        let room = if edge == Edge::Start { room.min(c.start) } else { room };
-        (room.as_secs_f64() * fps + 1e-6).floor().max(0.0) as i64
-    };
-    let head_room = spare_frames(incoming, Edge::Start);
-    let tail_room = outgoing.map_or(i64::MAX, |o| spare_frames(o, Edge::End));
+    let outgoing = clip_before(p, incoming);
+    let wanted = rate.frame_round(length).clamp(1, (7200.0 * rate.as_f64()) as i64);
+    let (head_room, tail_room) = transition_room(p, incoming, outgoing.map(|o| &**o), wanted);
     let incoming_frames = rate.frame_round(incoming.duration).max(1);
     let modes: &[&'static str] = if outgoing.is_some() { &["center", "start", "end"] } else { &["start"] };
     for frames in (1..=wanted).rev() {

@@ -806,6 +806,7 @@ pub fn effects_named(fx: &Value) -> Vec<&'static str> {
     if !fx.is_object() {
         return Vec::new();
     }
+    let boost = get(fx, "boost").as_f64().is_some_and(|b| b != 0.0).then_some("boost");
     [("eq", "EQ"), ("comp", "compressor"), ("gate", "gate"), ("denoise", "de-noise")]
         .into_iter()
         .filter(|(key, _)| {
@@ -815,6 +816,7 @@ pub fn effects_named(fx: &Value) -> Vec<&'static str> {
                 && (*key != "eq" || py::truthy(get(effect, "bands")))
         })
         .map(|(_, name)| name)
+        .chain(boost)
         .collect()
 }
 

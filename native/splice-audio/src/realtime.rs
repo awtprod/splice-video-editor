@@ -168,6 +168,8 @@ pub struct Shared {
     seek_pos: AtomicU64,
     seek_gen: AtomicU64,
     underruns: AtomicU64,
+    /// Frames played that found the loudness tap full.
+    tap_dropped: AtomicU64,
     /// Mix changes heard (the first block of a new plan played), and underruns while a new
     /// plan was asked for and none of its blocks had been heard yet: the gaps a mix change
     /// caused, apart from any the device has for other reasons.
@@ -283,6 +285,7 @@ impl Shared {
             seek_pos: AtomicU64::new(0f64.to_bits()),
             seek_gen: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
+            tap_dropped: AtomicU64::new(0),
             switches: AtomicU64::new(0),
             switch_underruns: AtomicU64::new(0),
             asked_ns: AtomicI64::new(0),
@@ -474,6 +477,9 @@ impl DeviceSample for i32 {
 /// The device-thread side: owns the ring's consumer and the block being played.
 pub struct Callback {
     rx: rtrb::Consumer<Block>,
+    /// The program as it is played (interleaved, before the device's channel mapping), for the
+    /// loudness meter; what does not fit is dropped and counted.
+    tap: rtrb::Producer<f32>,
     shared: Arc<Shared>,
     map: DeviceMap,
     program_channels: usize,
@@ -727,6 +733,19 @@ impl Callback {
                 let src = &b.data[(self.used + k) * pc..(self.used + k + 1) * pc];
                 let dst = &mut out[(i + k) * dch..(i + k + 1) * dch];
                 self.map.map(src, dst);
+            }
+            // At normal speed only: a shuttle's sound is not the program's.
+            if b.step == 1.0 {
+                let src = &b.data[self.used * pc..(self.used + take) * pc];
+                if let Ok(mut chunk) = self.tap.write_chunk(src.len()) {
+                    let (head, tail) = chunk.as_mut_slices();
+                    let (h, t) = src.split_at(head.len());
+                    head.copy_from_slice(h);
+                    tail.copy_from_slice(t);
+                    chunk.commit_all();
+                } else {
+                    shared.tap_dropped.fetch_add(take as u64, Ordering::Relaxed);
+                }
             }
             self.used += take;
             i += take;
@@ -1004,6 +1023,9 @@ pub struct Engine {
     rate: u32,
     layout: Layout,
     device_channels: usize,
+    /// The reading end of the callback's tap ([`Engine::take_played`]); the callback never
+    /// touches this lock.
+    tap: Mutex<rtrb::Consumer<f32>>,
     /// The tracks [`Engine::track_meters`] reports, in the order the feeder sends them.
     track_order: Mutex<Vec<TrackKey>>,
     /// The ring asked for (blocks, grown to the period) and allocated.
@@ -1031,6 +1053,9 @@ impl Default for EngineOptions {
         EngineOptions { layout: Layout::Stereo, ring_blocks: MIN_RING_BLOCKS, fit_period: true }
     }
 }
+
+/// How long the played program is kept for [`Engine::take_played`].
+pub const TAP_SECONDS: f64 = 5.0;
 
 /// The least ring the engine sizes ([`ring_for_period`]): 32 blocks, 170 ms at 48 kHz.
 pub const MIN_RING_BLOCKS: usize = 32;
@@ -1078,9 +1103,12 @@ impl Engine {
         let ring =
             if options.fit_period { MAX_RING_BLOCKS.max(options.ring_blocks) } else { options.ring_blocks.max(2) };
         let (prod, cons) = rtrb::RingBuffer::<Block>::new(ring);
+        let tap = (TAP_SECONDS * rate as f64) as usize * layout.channels();
+        let (tap_in, tap_out) = rtrb::RingBuffer::<f32>::new(tap);
         let device_channels = device.channels();
         let callback = Callback {
             rx: cons,
+            tap: tap_in,
             shared: shared.clone(),
             map: DeviceMap { program: layout, device_channels },
             program_channels: layout.channels(),
@@ -1129,6 +1157,7 @@ impl Engine {
             rate,
             layout,
             device_channels,
+            tap: Mutex::new(tap_out),
             track_order,
             ring_ask,
             ring_physical: ring,
@@ -1333,6 +1362,22 @@ impl Engine {
     /// did. Playback stops when this is set.
     pub fn error(&self) -> Option<String> {
         self.error.lock().ok().and_then(|e| e.clone())
+    }
+
+    /// The program as it was played at normal speed since the last call (interleaved, in the
+    /// engine's layout), appended to `out`; returns the frames lost because nobody read for
+    /// longer than [`TAP_SECONDS`]. What a loudness meter measures.
+    pub fn take_played(&self, out: &mut Vec<f32>) -> u64 {
+        if let Ok(mut tap) = self.tap.lock() {
+            let n = tap.slots();
+            if let Ok(chunk) = tap.read_chunk(n) {
+                let (a, b) = chunk.as_slices();
+                out.extend_from_slice(a);
+                out.extend_from_slice(b);
+                chunk.commit_all();
+            }
+        }
+        self.shared.tap_dropped.swap(0, Ordering::Relaxed)
     }
 
     /// Peak (since the last call) and RMS (300 ms) per device channel, linear.
@@ -2363,6 +2408,7 @@ mod tests {
         let (prod, cons) = rtrb::RingBuffer::<Block>::new(ring);
         let cb = Callback {
             rx: cons,
+            tap: rtrb::RingBuffer::new(1024).0,
             shared: shared.clone(),
             map: DeviceMap { program: Layout::Stereo, device_channels },
             program_channels: 2,
