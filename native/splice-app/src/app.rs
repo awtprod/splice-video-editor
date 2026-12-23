@@ -40,11 +40,12 @@ pub enum Tab {
     Multicam,
     /// The effect controls (crop, masks, key, blend, stabilisation).
     Effects,
+    Queue,
 }
 
 impl Tab {
     /// Every panel.
-    pub const ALL: [Tab; 12] = [
+    pub const ALL: [Tab; 13] = [
         Tab::Bins,
         Tab::Source,
         Tab::Program,
@@ -57,6 +58,7 @@ impl Tab {
         Tab::Mixer,
         Tab::Multicam,
         Tab::Effects,
+        Tab::Queue,
     ];
     /// The panel's title.
     pub fn title(self) -> &'static str {
@@ -73,6 +75,7 @@ impl Tab {
             Tab::Mixer => "Mixer",
             Tab::Multicam => "Multicam",
             Tab::Effects => "Effect controls",
+            Tab::Queue => "Render queue",
         }
     }
 }
@@ -91,7 +94,7 @@ pub fn default_layout() -> DockState<Tab> {
         0.68,
         vec![Tab::Inspector, Tab::Effects, Tab::Colour, Tab::Markers, Tab::Captions, Tab::Mixer],
     );
-    s.split_left(bottom, 0.26, vec![Tab::Bins]);
+    s.split_left(bottom, 0.26, vec![Tab::Bins, Tab::Queue]);
     d
 }
 
@@ -295,6 +298,8 @@ pub struct SpliceApp {
     pub audio_devices: Option<Vec<(String, String)>>,
     /// The export running in the background, if any.
     pub export: Option<crate::export::ExportJob>,
+    /// Every export: running, waiting and finished.
+    pub queue: crate::queue::Queue,
     /// A turnover or project conversion running in the background, if any.
     pub interchange: Option<crate::interchange::Job>,
     pub source: SourceMonitor,
@@ -411,6 +416,7 @@ impl SpliceApp {
         let dock = std::fs::read_to_string(config_dir.join("layout.ron"))
             .ok()
             .and_then(|t| ron::from_str::<DockState<Tab>>(&t).ok())
+            .map(crate::queue::with_panel)
             .filter(|d| Tab::ALL.iter().all(|t| d.find_tab(t).is_some()))
             .unwrap_or_else(default_layout);
         let renderer: Box<dyn ProgramRenderer> = if gpu.is_some() {
@@ -457,6 +463,7 @@ impl SpliceApp {
             scrubbed: None,
             audio_devices: None,
             export: None,
+            queue: crate::queue::Queue::default(),
             interchange: None,
             source,
             bins: BinsView::default(),
@@ -928,7 +935,7 @@ impl SpliceApp {
                                     // Quit anyway, reporting failure; the recovery file keeps
                                     // the work.
                                     EXIT_CODE.store(1, std::sync::atomic::Ordering::Release);
-                                    self.close_now = true;
+                                    self.continue_with(then);
                                 } else {
                                     // Neither the project nor its recovery copy could be
                                     // written: closing would lose the work. Stay open.
@@ -1001,7 +1008,7 @@ impl SpliceApp {
     pub fn request_quit(&mut self) {
         if self.doc.dirty() {
             self.dialog = Some(Dialog::Unsaved(crate::dialogs::Then::Quit));
-        } else {
+        } else if !self.queue_holds_quit() {
             self.close_now = true;
         }
     }
@@ -1305,7 +1312,7 @@ impl SpliceApp {
 
         // Monitors: decode and draw after the panels have sized them.
         let mut busy = self.transport.rate != 0.0 || metering;
-        busy |= self.export.is_some() || self.interchange.is_some();
+        busy |= self.queue.unfinished() > 0 || self.interchange.is_some();
         self.program.renderer.set_waker(&ctx);
         busy |= self.update_program();
         phases.mark("program monitor");
@@ -1390,6 +1397,8 @@ impl SpliceApp {
             if self.doc.dirty() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.dialog = Some(Dialog::Unsaved(crate::dialogs::Then::Quit));
+            } else if self.queue_holds_quit() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             } else {
                 self.on_exit();
             }
@@ -1404,6 +1413,10 @@ impl SpliceApp {
 
     /// Clean exit: preferences, layout, keymap; the autosave goes when nothing is unsaved.
     pub fn on_exit(&mut self) {
+        if self.queue.waiting() > 0 {
+            log::warn!("{} exports were waiting and are dropped", self.queue.waiting());
+            self.queue.drop_waiting();
+        }
         // An export still running is stopped: its temporary file is removed and the destination
         // is left as it was.
         if let Some(job) = self.export.take() {
@@ -1509,7 +1522,7 @@ impl SpliceApp {
                     ui.close();
                 }
                 ui.separator();
-                if ui.add_enabled(self.export.is_none(), egui::Button::new("Export…")).clicked() {
+                if ui.button("Export…").clicked() {
                     self.open_export_dialog();
                     ui.close();
                 }
@@ -1677,6 +1690,12 @@ impl SpliceApp {
                     .color(crate::theme::MUTED)
                     .small(),
                 );
+                if let Some(job) = &self.export {
+                    let (done, total) = job.progress();
+                    let waiting = self.queue.waiting();
+                    let more = if waiting > 0 { format!(", {waiting} waiting") } else { String::new() };
+                    ui.label(format!("Exporting {}%{more}", done * 100 / total.max(1)));
+                }
                 if self.prober.pending() > 0 {
                     ui.spinner();
                     ui.label(format!("probing {}", self.prober.pending()));
@@ -1764,7 +1783,7 @@ impl TabViewer for Tabs<'_> {
 
     fn scroll_bars(&self, tab: &Tab) -> [bool; 2] {
         match tab {
-            Tab::Inspector | Tab::Markers | Tab::Captions => [false, true],
+            Tab::Inspector | Tab::Markers | Tab::Captions | Tab::Queue => [false, true],
             // The effect controls scroll themselves.
             Tab::Effects => [false, false],
             Tab::Mixer => [true, false],
@@ -1788,6 +1807,7 @@ impl TabViewer for Tabs<'_> {
             Tab::Mixer => self.app.mixer_ui(ui),
             Tab::Multicam => self.app.multicam_ui(ui),
             Tab::Effects => self.app.effects_ui(ui),
+            Tab::Queue => self.app.queue_ui(ui),
         }
     }
 }

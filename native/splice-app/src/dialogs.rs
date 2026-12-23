@@ -57,6 +57,10 @@ pub enum Purpose {
     ImportCaptions,
     /// Where to write the captions.
     ExportCaptions,
+    /// The Export dialog's Browse…: the file to export (goes back to that dialog).
+    ExportFile,
+    /// The FFmpeg program for H.264 and HEVC (goes back to the preferences).
+    FfmpegProgram,
 }
 
 impl Purpose {
@@ -77,6 +81,8 @@ impl Purpose {
             Purpose::ImportTimeline => "timeline",
             Purpose::ImportCaptions => "captions-import",
             Purpose::ExportCaptions => "captions-export",
+            Purpose::ExportFile => "export",
+            Purpose::FfmpegProgram => "ffmpeg",
         }
     }
     fn title(&self) -> &'static str {
@@ -95,11 +101,13 @@ impl Purpose {
             Purpose::ImportTimeline => "Import a timeline",
             Purpose::ImportCaptions => "Import SubRip captions",
             Purpose::ExportCaptions => "Export captions",
+            Purpose::ExportFile => "Export to",
+            Purpose::FfmpegProgram => "Choose the FFmpeg program",
         }
     }
     /// A file is written under a typed name (asks before replacing one).
     pub fn saves(&self) -> bool {
-        matches!(self, Purpose::SaveAs | Purpose::ExportMarkers | Purpose::ExportCaptions)
+        matches!(self, Purpose::SaveAs | Purpose::ExportMarkers | Purpose::ExportCaptions | Purpose::ExportFile)
     }
     /// Whether a folder that is a Resolve library project (it holds a `Project.db`) is offered
     /// as that project.
@@ -138,6 +146,10 @@ impl Purpose {
             Purpose::ExportCaptions => {
                 path.extension().is_some_and(|e| e.eq_ignore_ascii_case("srt") || e.eq_ignore_ascii_case("vtt"))
             }
+            Purpose::ExportFile => {
+                path.extension().is_some_and(|e| ["mov", "mp4", "mxf", "mkv"].iter().any(|x| e.eq_ignore_ascii_case(x)))
+            }
+            Purpose::FfmpegProgram => path.file_stem().is_some_and(|n| n.to_string_lossy().starts_with("ffmpeg")),
             Purpose::ImportTimeline => path
                 .extension()
                 .is_some_and(|e| ["fcpxml", "xml", "edl", "otio"].iter().any(|x| e.eq_ignore_ascii_case(x))),
@@ -334,6 +346,8 @@ pub struct FileBrowser {
     pub error: Option<String>,
     /// What to do after a successful save.
     pub then: Option<Then>,
+    /// The dialog this browser was opened from: it takes the choice and shows again.
+    pub back: Option<Box<Dialog>>,
     /// Save As chose an existing file: replace it only after the user says so.
     pub confirm_replace: Option<PathBuf>,
     /// Places to jump to (home, its usual folders, volumes or drives).
@@ -382,6 +396,7 @@ impl FileBrowser {
             scroll_to: None,
             error: None,
             then: None,
+            back: None,
             confirm_replace: None,
             places: Vec::new(),
             recent: Vec::new(),
@@ -712,6 +727,8 @@ pub enum Dialog {
     Export(Box<crate::export::ExportSettings>, Option<String>),
     /// An export running: progress and Cancel.
     ExportRunning,
+    /// Quit with exports unfinished in the render queue?
+    QueueQuit,
     /// An export finished (summary, warnings, whether it succeeded).
     ExportDone(String, Vec<String>, bool),
     /// The AAF turnover settings (and why the last start was refused).
@@ -822,7 +839,11 @@ impl SpliceApp {
     /// Carries on after the unsaved-changes prompt.
     pub fn continue_with(&mut self, then: Then) {
         match then {
-            Then::Quit => self.close_now = true,
+            Then::Quit => {
+                if !self.queue_holds_quit() {
+                    self.close_now = true;
+                }
+            }
             Then::Open(p) => self.pending.push(Command::Open(p)),
             Then::OpenDialog => self.open_file_dialog(Purpose::Open),
             Then::Recover(i) => self.pending.push(Command::Recover(i)),
@@ -1021,6 +1042,29 @@ impl SpliceApp {
                     return false;
                 }
             }
+            Purpose::ExportFile => {
+                let name = b.name.trim();
+                if name.is_empty() {
+                    b.error = Some("Type a file name.".into());
+                    return false;
+                }
+                // An existing file is asked about by the Export dialog, as for a typed path.
+                if let Some(Dialog::Export(s, error)) = b.back.as_deref_mut() {
+                    s.path = b.dir.join(name);
+                    s.with_extension();
+                    s.asked = None;
+                    *error = None;
+                }
+            }
+            Purpose::FfmpegProgram => {
+                let Some(p) = chosen.into_iter().find(|p| b.entry_kind(p) == Some(false)) else {
+                    b.error = Some("Choose the ffmpeg program.".into());
+                    return false;
+                };
+                if let Some(Dialog::Preferences(prefs)) = b.back.as_deref_mut() {
+                    prefs.ffmpeg = Some(p);
+                }
+            }
             Purpose::OpenPremiere | Purpose::OpenResolve => {
                 let Some(p) = chosen.iter().find_map(|p| b.file_to_open(p)) else {
                     b.error = Some("Choose a project file.".into());
@@ -1046,6 +1090,7 @@ impl SpliceApp {
             | Dialog::Notes(..)
             | Dialog::Export(..)
             | Dialog::ExportRunning
+            | Dialog::QueueQuit
             | Dialog::ExportDone(..)
             | Dialog::Aaf(..)
             | Dialog::TurnoverDone(..)
@@ -1103,6 +1148,9 @@ impl SpliceApp {
             }
             Dialog::File(mut b) => {
                 self.file_browser(ctx, &mut b, &mut keep);
+                if !keep && self.dialog.is_none() {
+                    self.dialog = b.back.take().map(|d| *d);
+                }
                 Dialog::File(b)
             }
             Dialog::Unsaved(then) => {
@@ -1217,6 +1265,9 @@ impl SpliceApp {
                         });
                         ui.end_row();
                     });
+                    if self.ffmpeg_preference(ui, &mut p) {
+                        keep = false;
+                    }
                     ui.label(
                         RichText::new(format!("Settings folder: {}", self.config_dir.display()))
                             .small()
@@ -1985,6 +2036,7 @@ impl SpliceApp {
                     Purpose::Lut(_) => "Apply",
                     Purpose::LutFolder => "Browse this folder",
                     Purpose::ExportMarkers | Purpose::ExportCaptions => "Export",
+                    Purpose::ExportFile | Purpose::FfmpegProgram => "Choose",
                     Purpose::ImportCaptions => "Import",
                     Purpose::ImportTimeline => "Import",
                 };

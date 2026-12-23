@@ -1,8 +1,10 @@
 //! Export: the sequence (or a range of it) rendered by `splice-engine` and encoded, with the
 //! sound mixed by `splice-audio`, on a worker thread with progress and Cancel.
 //!
-//! * Presets are `splice-media`'s codecs. H.264 and HEVC need a hardware encoder in this build
-//!   (no software encoder is shipped); [`hardware_note`] tries to open one and says why not.
+//! * Formats are `splice-media`'s codecs; [`crate::recipe`] holds the ready-made presets and the
+//!   picture and sound rates. H.264 and HEVC need an encoder Splice does not ship;
+//!   [`crate::encoders`] finds one and says which, or how to get one.
+//! * Every export is a job of the render queue ([`crate::queue`]), which calls [`start`].
 //! * Range: the whole sequence, In to Out, or the selected clips' span. Size and frame rate:
 //!   the sequence's, or another (the engine fits the picture into the new frame; the timeline is
 //!   sampled at the new rate). Colour: BT.709 limited (the default), BT.709 full range, BT.601.
@@ -21,12 +23,14 @@ use std::time::Instant;
 
 use splice_audio::deliver::Finishing;
 use splice_audio::render::Delivery;
-use splice_engine::encode::{Container, OutputColor, VideoCodec};
+use splice_engine::encode::{OutputColor, VideoCodec};
 use splice_engine::{Engine, EngineOptions, ExportOptions, ExportReport};
 use splice_model::edit::captions::CaptionFile;
 use splice_model::{FrameRate, Time, ValidProject};
 
-/// The presets offered, with a plain name: (codec name, label).
+use crate::recipe::VideoRate;
+
+/// The formats offered, with a plain name: (codec name, label).
 pub const PRESETS: &[(&str, &str)] = &[
     ("prores_proxy", "ProRes 422 Proxy (.mov)"),
     ("prores_lt", "ProRes 422 LT (.mov)"),
@@ -38,10 +42,15 @@ pub const PRESETS: &[(&str, &str)] = &[
     ("dnxhr_hq", "DNxHR HQ (.mxf)"),
     ("dnxhr_hqx", "DNxHR HQX 10-bit (.mxf)"),
     ("ffv1", "FFV1 lossless (.mkv)"),
-    ("h264", "H.264, hardware encoder (.mp4)"),
-    ("hevc", "HEVC, hardware encoder (.mp4)"),
-    ("hevc_10bit", "HEVC Main 10, hardware encoder (.mp4)"),
+    ("h264", "H.264 (.mp4)"),
+    ("hevc", "HEVC (.mp4)"),
+    ("hevc_10bit", "HEVC 10-bit (.mp4)"),
 ];
+
+/// A format's label.
+pub fn label(format: &str) -> &str {
+    PRESETS.iter().find(|(p, _)| *p == format).map_or(format, |(_, l)| l)
+}
 
 /// The file extension a preset writes.
 pub fn extension(preset: &str) -> &'static str {
@@ -159,6 +168,10 @@ pub struct ExportSettings {
     pub rate: Option<FrameRate>,
     pub colour: Colour,
     pub mixdown: Mixdown,
+    /// The H.264 or HEVC picture's quality or bit rate.
+    pub quality: VideoRate,
+    /// The AAC sound's bit rate (H.264 and HEVC files).
+    pub sound_rate: u32,
     /// Normalize to this integrated loudness (LUFS), gain only.
     pub loudness: Option<f64>,
     /// Hold true peaks under this (dBTP).
@@ -167,6 +180,8 @@ pub struct ExportSettings {
     pub replace: Option<PathBuf>,
     /// The existing file the dialog last asked about: its Replace button confirms that one.
     pub asked: Option<PathBuf>,
+    /// The dialog last asked for the queue, not for an export at once (Replace asks again).
+    pub queue: bool,
     /// Caption files written beside the export (`captionFiles`): SubRip and/or WebVTT.
     pub caption_files: Vec<CaptionFile>,
     /// Existing caption files the user agreed to replace (as the system resolves them).
@@ -194,10 +209,13 @@ impl ExportSettings {
             rate: None,
             colour: Colour::Source,
             mixdown: Mixdown::Stereo,
+            quality: VideoRate::Standard,
+            sound_rate: 256_000,
             loudness: None,
             ceiling: Some(-1.0),
             replace: None,
             asked: None,
+            queue: false,
             caption_files: Vec::new(),
             caption_replace: Vec::new(),
             caption_keep: Vec::new(),
@@ -206,9 +224,16 @@ impl ExportSettings {
         }
     }
 
-    /// The destination with the preset's extension.
+    /// The destination with the preset's extension (in place of another preset's; anything else
+    /// after a dot is part of the name: `cut v1.2`).
     pub fn with_extension(&mut self) {
-        self.path.set_extension(extension(&self.preset));
+        let wanted = extension(&self.preset);
+        let own = |e: &std::ffi::OsStr| ["mov", "mxf", "mkv", "mp4"].iter().any(|x| e.eq_ignore_ascii_case(x));
+        if self.path.extension().is_some_and(own) {
+            self.path.set_extension(wanted);
+        } else if self.path.file_name().is_some() {
+            self.path.as_mut_os_string().push(format!(".{wanted}"));
+        }
     }
 }
 
@@ -307,47 +332,6 @@ impl ExportJob {
     }
 }
 
-/// Whether a codec's encoder opens on this machine: `None` when it does, else why not, in plain
-/// words. Only H.264 and HEVC can be missing (they need a hardware encoder).
-pub fn hardware_note(preset: &str) -> Option<String> {
-    let codec = VideoCodec::parse(preset)?;
-    if !matches!(codec, VideoCodec::H264(_) | VideoCodec::Hevc { .. }) {
-        return None;
-    }
-    static CHECKED: Mutex<Vec<(String, Option<String>)>> = Mutex::new(Vec::new());
-    if let Ok(c) = CHECKED.lock()
-        && let Some((_, note)) = c.iter().find(|(p, _)| p == preset)
-    {
-        return note.clone();
-    }
-    let dir = std::env::temp_dir();
-    let probe = dir.join(format!(".splice-encoder-check-{}-{preset}.mp4", std::process::id()));
-    let mut settings = splice_media::encode::EncodeSettings::new(
-        codec,
-        Container::Mp4,
-        256,
-        144,
-        FrameRate::whole(25).expect("25 fps"),
-    );
-    settings.audio = None;
-    let note = match splice_media::encode::Encoder::create(&probe, settings, None) {
-        Ok(enc) => {
-            drop(enc);
-            None
-        }
-        Err(e) => Some(format!(
-            "No {} hardware encoder is available on this computer ({e}). Choose ProRes, DNxHR or FFV1, \
-             or export on a machine with a VAAPI, NVENC, AMF or Media Foundation encoder.",
-            if matches!(codec, VideoCodec::H264(_)) { "H.264" } else { "HEVC" }
-        )),
-    };
-    let _ = std::fs::remove_file(&probe);
-    if let Ok(mut c) = CHECKED.lock() {
-        c.push((preset.to_string(), note.clone()));
-    }
-    note
-}
-
 /// The sequence as exported: another size or rate when asked.
 fn export_project(project: &ValidProject, s: &ExportSettings) -> Result<ValidProject, String> {
     if s.size.is_none() && s.rate.is_none() {
@@ -401,6 +385,39 @@ pub fn caption_kinds(asked: &[CaptionFile], has_cues: bool) -> Vec<CaptionFile> 
         wanted.push(CaptionFile::Srt);
     }
     wanted
+}
+
+/// The caption files an export of `project` with `s` writes, checked by the write rule, and the
+/// existing ones the user has not yet decided about (replace or keep).
+pub fn caption_plan(
+    guard: &crate::guard::Guard,
+    project: &ValidProject,
+    selection: &[splice_model::ClipId],
+    s: &ExportSettings,
+) -> Result<(Vec<CaptionTarget>, Vec<PathBuf>), String> {
+    let range = span_range(project, s.span, selection)?;
+    let (from, to) = range.unwrap_or((Time::ZERO, project.timeline_end()));
+    let has_cues = !splice_model::edit::captions::cues_in(project, from, to).is_empty();
+    // "Keep them (no caption files)": none at all, new ones included.
+    if !s.caption_keep.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let mut targets = Vec::new();
+    let mut asked = Vec::new();
+    for kind in caption_kinds(&s.caption_files, has_cues) {
+        let path = sidecar_path(&s.path, kind);
+        match guard.check(&path, None)? {
+            crate::guard::Dest::New(p) => targets.push(CaptionTarget { kind, path: p, replaces: false }),
+            crate::guard::Dest::Replaces(p) => {
+                if s.caption_replace.iter().any(|r| crate::guard::same_file(r, &p)) {
+                    targets.push(CaptionTarget { kind, path: p, replaces: true });
+                } else {
+                    asked.push(p);
+                }
+            }
+        }
+    }
+    Ok((targets, asked))
 }
 
 /// Writes the export's caption files (`targets`, checked before the export started), the cues
@@ -467,27 +484,52 @@ pub fn span_range(
     }
 }
 
-/// Starts exporting `project` on a worker thread, on the application's device; stabilised clips
-/// use `stabilizer`'s analyses (the monitor's).
-pub fn start(
-    gpu: Arc<splice_render::Gpu>,
+/// What an export of `project` with `settings` is made of: the codec, the range, the sequence at
+/// its size and rate, and the frames; or why it cannot be made.
+#[allow(clippy::type_complexity)]
+fn plan(
     project: &ValidProject,
-    (base, stabilizer): (Option<PathBuf>, Option<Arc<splice_engine::stabilize::Stabilizer>>),
     selection: &[splice_model::ClipId],
-    settings: ExportSettings,
-) -> Result<ExportJob, String> {
+    settings: &ExportSettings,
+) -> Result<(VideoCodec, Option<(Time, Time)>, ValidProject, (i64, i64)), String> {
     let codec = VideoCodec::parse(&settings.preset).ok_or_else(|| format!("Unknown preset {}", settings.preset))?;
-    if let Some(note) = hardware_note(&settings.preset) {
-        return Err(note);
-    }
     if settings.path.as_os_str().is_empty() {
         return Err("Choose where to write the file.".into());
     }
     let range = span_range(project, settings.span, selection)?;
+    let seq = export_project(project, settings)?;
+    let frames = splice_engine::export::export_range(&seq, range).map_err(|e| e.to_string())?;
+    Ok((codec, range, seq, frames))
+}
+
+/// Whether an export can be made as asked (all that is known without starting it).
+pub fn check(
+    project: &ValidProject,
+    selection: &[splice_model::ClipId],
+    settings: &ExportSettings,
+) -> Result<(), String> {
+    plan(project, selection, settings).map(|_| ())
+}
+
+/// How long the export will be, in seconds (`None` when the range cannot be exported).
+pub fn seconds(project: &ValidProject, selection: &[splice_model::ClipId], settings: &ExportSettings) -> Option<f64> {
+    let (a, b) = span_range(project, settings.span, selection).ok()?.unwrap_or((Time::ZERO, project.timeline_end()));
+    Some((b - a).as_secs_f64())
+}
+
+/// Starts exporting `project` on a worker thread, on the application's device; stabilised clips
+/// use `stabilizer`'s analyses (the monitor's); `ffmpeg` is the program named in the preferences
+/// ([`crate::encoders`]).
+pub fn start(
+    gpu: Arc<splice_render::Gpu>,
+    project: &ValidProject,
+    (base, stabilizer, ffmpeg): (Option<PathBuf>, Option<Arc<splice_engine::stabilize::Stabilizer>>, Option<PathBuf>),
+    selection: &[splice_model::ClipId],
+    settings: ExportSettings,
+) -> Result<ExportJob, String> {
+    let (codec, range, seq, (first, stop)) = plan(project, selection, &settings)?;
     let (from, to) = range.unwrap_or((Time::ZERO, project.timeline_end()));
     let cues = splice_model::edit::captions::cues_in(project, from, to);
-    let seq = export_project(project, &settings)?;
-    let (first, stop) = splice_engine::export::export_range(&seq, range).map_err(|e| e.to_string())?;
     let cancel = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicU64::new(0));
     let total = Arc::new(AtomicU64::new((stop - first) as u64));
@@ -514,6 +556,12 @@ pub fn start(
                     Arc::new(splice_audio::source::MediaProvider::new(move |m| r(m)))
                 };
                 let mut options = ExportOptions::new(codec);
+                if codec.is_long_gop() {
+                    options.external = crate::encoders::find(&settings.preset, ffmpeg.as_deref())?.external;
+                    options.quality = settings.quality.quality(codec);
+                    options.bitrate = settings.quality.bits();
+                    options.audio_bitrate = Some(settings.sound_rate);
+                }
                 options.range = range;
                 options.color = settings.colour.output();
                 options.color_space = settings.colour.space();

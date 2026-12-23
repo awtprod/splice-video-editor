@@ -16,7 +16,7 @@ use crate::theme;
 
 impl SpliceApp {
     /// Where exports and turnovers go by default: the project's folder, the last folder, home.
-    fn delivery_folder(&self) -> PathBuf {
+    pub(crate) fn delivery_folder(&self) -> PathBuf {
         self.doc
             .base_dir()
             .map(Path::to_path_buf)
@@ -24,13 +24,6 @@ impl SpliceApp {
             .or_else(|| self.prefs.last_folder.clone().filter(|d| d.is_dir()))
             .or_else(|| std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("."))
-    }
-
-    /// File > Export…
-    pub fn open_export_dialog(&mut self) {
-        let name = self.doc.project().name.clone();
-        let s = ExportSettings::new(&name, &self.delivery_folder());
-        self.dialog = Some(Dialog::Export(Box::new(s), None));
     }
 
     /// File > AAF turnover for sound…
@@ -59,17 +52,7 @@ impl SpliceApp {
     /// project reads or was opened from; another existing file only once `replace` confirms it.
     /// Returns the file to write: the destination as the system resolves it.
     pub fn confirmed_destination(&self, path: &Path, replace: Option<&Path>) -> Result<PathBuf, String> {
-        match self.guard().check(path, None)? {
-            crate::guard::Dest::New(p) => Ok(p),
-            crate::guard::Dest::Replaces(p) => {
-                // Consent counts only for the very file it was given for.
-                if replace.is_some_and(|r| crate::guard::same_file(r, &p)) {
-                    Ok(p)
-                } else {
-                    Err(format!("{} already exists. Replace it?", p.display()))
-                }
-            }
-        }
+        self.guard().confirmed(path, replace)
     }
 
     /// What an interchange export writes: the whole project with every open nest written back,
@@ -82,87 +65,13 @@ impl SpliceApp {
         }
     }
 
-    /// The caption files an export with `s` writes, checked by the write rule, and the existing
-    /// ones the user has not yet decided about (replace or keep).
+    /// [`crate::export::caption_plan`] for the open sequence and selection.
     pub fn caption_plan(
         &self,
         s: &ExportSettings,
     ) -> Result<(Vec<crate::export::CaptionTarget>, Vec<PathBuf>), String> {
         let selection: Vec<_> = self.selection.iter().cloned().collect();
-        let p = self.doc.project();
-        let range = crate::export::span_range(p, s.span, &selection)?;
-        let (from, to) = range.unwrap_or((splice_model::Time::ZERO, p.timeline_end()));
-        let has_cues = !splice_model::edit::captions::cues_in(p, from, to).is_empty();
-        // "Keep them (no caption files)": none at all, new ones included.
-        if !s.caption_keep.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
-        }
-        let guard = self.guard();
-        let mut targets = Vec::new();
-        let mut asked = Vec::new();
-        for kind in crate::export::caption_kinds(&s.caption_files, has_cues) {
-            let path = crate::export::sidecar_path(&s.path, kind);
-            match guard.check(&path, None)? {
-                crate::guard::Dest::New(p) => {
-                    targets.push(crate::export::CaptionTarget { kind, path: p, replaces: false })
-                }
-                crate::guard::Dest::Replaces(p) => {
-                    if s.caption_replace.iter().any(|r| crate::guard::same_file(r, &p)) {
-                        targets.push(crate::export::CaptionTarget { kind, path: p, replaces: true });
-                    } else {
-                        asked.push(p);
-                    }
-                }
-            }
-        }
-        Ok((targets, asked))
-    }
-
-    /// Starts an export (the dialog's Export button, and tests).
-    pub fn start_export(&mut self, mut settings: ExportSettings) -> Result<(), String> {
-        if self.export.is_some() {
-            return Err("An export is already running.".into());
-        }
-        settings.path = self.confirmed_destination(&settings.path, settings.replace.as_deref())?;
-        // The caption files beside it get the same rule: an existing one is replaced only once
-        // confirmed, and one the user keeps is not written.
-        let (targets, asked) = self.caption_plan(&settings)?;
-        if !asked.is_empty() {
-            let names: Vec<String> = asked.iter().map(|p| p.display().to_string()).collect();
-            return Err(format!("{} already exists. Replace the caption files?", names.join(" and ")));
-        }
-        settings.caption_targets = targets;
-        let gpu = self.gpu.as_ref().map(|g| g.gpu.clone()).ok_or("Exporting needs a GPU (none was found).")?;
-        let selection: Vec<_> = self.selection.iter().cloned().collect();
-        let base = self.doc.base_dir().map(Path::to_path_buf);
-        let job = {
-            let stabilizer = Some(self.shared_stabilizer());
-            crate::export::start(gpu, self.doc.project(), (base, stabilizer), &selection, settings)?
-        };
-        self.notify(format!("Exporting {}…", job.settings.path.display()));
-        self.export = Some(job);
-        self.dialog = Some(Dialog::ExportRunning);
-        Ok(())
-    }
-
-    /// Takes in a finished export.
-    pub fn take_export(&mut self) {
-        let Some(result) = self.export.as_ref().and_then(|j| j.result()) else { return };
-        self.export = None;
-        let show = !matches!(self.dialog, Some(Dialog::Export(..)) | Some(Dialog::Aaf(..)));
-        let done = match result {
-            Ok(outcome) => {
-                self.notify(format!("Exported {}", outcome.path.display()));
-                Dialog::ExportDone(outcome.summary(), outcome.warnings, true)
-            }
-            Err(e) => {
-                self.notify_error(format!("Export: {e}"));
-                Dialog::ExportDone(e, Vec::new(), false)
-            }
-        };
-        if show {
-            self.dialog = Some(done);
-        }
+        crate::export::caption_plan(&self.guard(), self.doc.project(), &selection, s)
     }
 
     /// Starts an AAF turnover (the dialog's button, and tests).
@@ -368,9 +277,11 @@ impl SpliceApp {
                 egui::Modal::new(Id::unique("export")).show(ctx, |ui| {
                     ui.set_width(620.0);
                     ui.heading("Export");
+                    let mut browse = false;
                     egui::Grid::new("export-grid").num_columns(2).show(ui, |ui| {
+                        self.export_preset_row(ui, &mut s);
                         ui.label("Format");
-                        let label = PRESETS.iter().find(|(p, _)| *p == s.preset).map_or(s.preset.as_str(), |(_, l)| l);
+                        let label = crate::export::label(&s.preset).to_string();
                         egui::ComboBox::from_id_salt("export-preset").selected_text(label).width(320.0).show_ui(
                             ui,
                             |ui| {
@@ -378,26 +289,25 @@ impl SpliceApp {
                                     if ui.selectable_label(s.preset == *p, *l).clicked() {
                                         s.preset = (*p).to_string();
                                         s.with_extension();
+                                        s.asked = None;
                                     }
                                 }
                             },
                         );
                         ui.end_row();
-                        ui.label("");
-                        if let Some(note) = crate::export::hardware_note(&s.preset) {
-                            ui.label(RichText::new(note).small().color(theme::WARN));
-                        } else {
-                            ui.label("");
-                        }
-                        ui.end_row();
+                        self.export_encoder_row(ui, &s);
+                        self.export_quality_rows(ui, &mut s);
                         ui.label("File");
-                        let mut text = s.path.display().to_string();
-                        if ui.add(egui::TextEdit::singleline(&mut text).desired_width(440.0)).changed() {
-                            s.path = PathBuf::from(text);
-                            // A question about another file no longer applies.
-                            s.asked = None;
-                            error = None;
-                        }
+                        ui.horizontal(|ui| {
+                            let mut text = s.path.display().to_string();
+                            if ui.add(egui::TextEdit::singleline(&mut text).desired_width(400.0)).changed() {
+                                s.path = PathBuf::from(text);
+                                // A question about another file no longer applies.
+                                s.asked = None;
+                                error = None;
+                            }
+                            browse = ui.button("Browse…").clicked();
+                        });
                         ui.end_row();
                         ui.label("Range");
                         ui.horizontal(|ui| {
@@ -487,6 +397,10 @@ impl SpliceApp {
                         });
                         ui.end_row();
                     });
+                    if browse {
+                        self.browse_export_file(&s);
+                        *keep = false;
+                    }
                     if let Some(e) = &error {
                         ui.colored_label(theme::WARN, e);
                     }
@@ -504,7 +418,17 @@ impl SpliceApp {
                         });
                     }
                     ui.horizontal(|ui| {
-                        if ui.button("Export").clicked() {
+                        // One export runs at a time: while one does, the next goes in the queue.
+                        let now = ui
+                            .add_enabled(self.export.is_none(), egui::Button::new("Export"))
+                            .on_disabled_hover_text("An export is running: add this one to the queue.")
+                            .clicked();
+                        let later = ui
+                            .button("Add to queue")
+                            .on_hover_text("Exports it as it is now, after those before it, while you keep editing")
+                            .clicked();
+                        if now || later {
+                            s.queue = later;
                             s.replace = None;
                             s.caption_replace.clear();
                             s.caption_keep.clear();
@@ -515,7 +439,9 @@ impl SpliceApp {
                             retry = true;
                         }
                         if retry {
-                            match self.start_export((*s).clone()) {
+                            let started =
+                                if s.queue { self.queue_export((*s).clone()) } else { self.start_export((*s).clone()) };
+                            match started {
                                 Ok(()) => *keep = false,
                                 Err(e) => {
                                     // Remember which files were asked about: Replace confirms them.
@@ -544,6 +470,7 @@ impl SpliceApp {
                 Dialog::Export(s, error)
             }
             Dialog::ExportRunning => {
+                let mut to_queue = false;
                 egui::Modal::new(Id::unique("export-running")).show(ctx, |ui| {
                     ui.set_width(480.0);
                     match &self.export {
@@ -558,12 +485,24 @@ impl SpliceApp {
                             if cancel.clicked() {
                                 job.cancel();
                             }
+                            ui.label(RichText::new("Keep editing: the export goes on in the render queue.").small());
+                            if ui.button("Keep editing").clicked() {
+                                to_queue = true;
+                                *keep = false;
+                            }
                         }
                         None => *keep = false,
                     }
                 });
+                if to_queue {
+                    self.show_tab(crate::app::Tab::Queue);
+                }
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 Dialog::ExportRunning
+            }
+            Dialog::QueueQuit => {
+                self.queue_quit_dialog(ctx, keep);
+                Dialog::QueueQuit
             }
             Dialog::ExportDone(summary, warnings, ok) => {
                 egui::Modal::new(Id::unique("export-done")).show(ctx, |ui| {

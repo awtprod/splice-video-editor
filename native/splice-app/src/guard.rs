@@ -285,6 +285,27 @@ impl Guard {
         if real.exists() && !mine { Ok(Dest::Replaces(real)) } else { Ok(Dest::New(real)) }
     }
 
+    /// [`Guard::check`], and an existing file only once `replace` confirms it: the file to write.
+    pub fn confirmed(&self, path: &Path, replace: Option<&Path>) -> Result<PathBuf, String> {
+        match self.check(path, None)? {
+            Dest::New(p) => Ok(p),
+            Dest::Replaces(p) => {
+                // Consent counts only for the very file it was given for.
+                if replace.is_some_and(|r| same_file(r, &p)) {
+                    Ok(p)
+                } else {
+                    Err(format!("{} already exists. Replace it?", p.display()))
+                }
+            }
+        }
+    }
+
+    /// Protects what `other` protects too.
+    pub fn add(&mut self, other: &Guard) {
+        self.protected.extend(other.protected.iter().cloned());
+        self.sequences.extend(other.sequences.iter().cloned());
+    }
+
     /// Checks a Resolve library a new project is added to (the only way Splice writes into
     /// one): a folder, not inside a project, and not one the project's media live in.
     pub fn check_library(&self, library: &Path) -> Result<PathBuf, String> {
@@ -354,8 +375,7 @@ impl crate::app::SpliceApp {
         let mut guard = Guard::default();
         for p in &levels {
             let g = Guard::new(p, self.doc.base_dir(), &open);
-            guard.protected.extend(g.protected);
-            guard.sequences.extend(g.sequences);
+            guard.add(&g);
         }
         guard
     }
