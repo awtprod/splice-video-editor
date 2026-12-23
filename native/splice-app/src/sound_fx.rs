@@ -752,6 +752,8 @@ impl SpliceApp {
         let over = pointer.filter(|l| painter.clip_rect().contains((*l + o).to_pos2()));
         for (r, lane) in rows.iter().enumerate().filter(|(_, l)| l.is_audio()) {
             let h = self.timeline.height(*lane);
+            // (While a lane shows its automation, that is what it edits.)
+            let free = !self.automation.shown.contains_key(&lane.index());
             if tops[r] + h < crate::timeline::RULER_H || tops[r] > self.timeline.rect.height() {
                 continue;
             }
@@ -779,8 +781,8 @@ impl SpliceApp {
                         ));
                         painter.line_segment([foot, peak], Stroke::new(1.5, Color32::from_white_alpha(210)));
                     }
-                    let shown = mine.is_some() || (near && held.is_none() && self.tool == Tool::Select);
-                    if shown || fade > Time::ZERO {
+                    let shown = mine.is_some() || (near && free && held.is_none() && self.tool == Tool::Select);
+                    if shown || (free && fade > Time::ZERO) {
                         let lit = if shown { theme::ACCENT } else { Color32::from_white_alpha(210) };
                         painter.circle(at, 4.0, theme::BG, Stroke::new(1.8, lit));
                     }

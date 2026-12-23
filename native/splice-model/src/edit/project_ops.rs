@@ -11,8 +11,8 @@ use super::ops::{Ctx, Outcome, ensure_unblocked};
 use crate::error::{Code, Result, fail};
 use crate::ids::{ClipId, MediaId};
 use crate::schema::{
-    AudioFx, AudioTransition, ChannelMap, Clip, ClipKind, Media, Project, TrackCounts, TrackKind, TrackMix, TrackRef,
-    Transform,
+    AudioFx, AudioTransition, AutomationPoint, ChannelMap, Clip, ClipKind, Media, Project, TrackAutomation,
+    TrackCounts, TrackKind, TrackMix, TrackRef, Transform,
 };
 use crate::time::Time;
 use crate::valid::ValidProject;
@@ -355,6 +355,38 @@ pub fn set_clip_sound(p: &ValidProject, id: &str, sound: &ClipSound, ctx: Ctx) -
 pub fn set_track_fx(p: &ValidProject, track: u16, fx: Option<AudioFx>, ctx: Ctx) -> Outcome {
     change_mix(p, track, ctx, |mix| {
         mix.fx = fx.filter(|f| *f != AudioFx::default());
+        Ok(())
+    })
+}
+
+/// The most points a track's volume or pan automation has.
+pub const MAX_AUTOMATION_POINTS: usize = 2000;
+
+/// `Editor.setTrackAutomation(track, key, points)`: an audio track's volume (percent, 0 to 200) or
+/// pan (-100 to 100) points, in any order (none: the fader or pan applies again).
+pub fn set_track_automation(
+    p: &ValidProject,
+    track: u16,
+    pan: bool,
+    mut points: Vec<AutomationPoint>,
+    ctx: Ctx,
+) -> Outcome {
+    let (name, low, high) = if pan { ("Pan", -100.0, 100.0) } else { ("Volume", 0.0, 200.0) };
+    if points.len() > MAX_AUTOMATION_POINTS {
+        return fail(Code::InvalidArgument, format!("A track has at most {MAX_AUTOMATION_POINTS} automation points."));
+    }
+    if points.iter().any(|k| !(low..=high).contains(&k.value) || k.time < Time::ZERO) {
+        return fail(Code::InvalidArgument, format!("{name} automation is {low} to {high}."));
+    }
+    points.sort_by_key(|k| k.time);
+    if points.windows(2).any(|w| w[0].time == w[1].time) {
+        return fail(Code::InvalidArgument, "There is an automation point at that time already.");
+    }
+    change_mix(p, track, ctx, |mix| {
+        let mut all = mix.keyframes.take().unwrap_or_default();
+        let slot = if pan { &mut all.pan } else { &mut all.volume };
+        *slot = (!points.is_empty()).then_some(points);
+        mix.keyframes = (all != TrackAutomation::default()).then_some(all);
         Ok(())
     })
 }

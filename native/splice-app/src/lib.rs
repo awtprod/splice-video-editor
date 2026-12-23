@@ -10,6 +10,7 @@
 
 pub mod about;
 pub mod app;
+pub mod automation;
 pub mod background;
 pub mod captions;
 pub mod colour;

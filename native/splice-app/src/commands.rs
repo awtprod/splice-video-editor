@@ -249,6 +249,10 @@ pub enum Command {
     SetSound(ClipId, Box<po::ClipSound>),
     /// Show the sound effects panel, for a track or the master (`None`: the selected clip).
     OpenSoundFx(Option<crate::sound_fx::FxTarget>),
+    /// Show or hide a sound track's automation on the timeline.
+    ShowAutomation(u16, Option<crate::automation::Curve>),
+    /// A sound track's automation points.
+    SetAutomation(u16, crate::automation::Curve, Vec<splice_model::schema::AutomationPoint>),
     /// The sound effects of a clip, a track or the master bus (`None`: none).
     SoundFx(crate::sound_fx::FxTarget, Option<Box<splice_model::schema::AudioFx>>),
     /// Trim mode on (at the cut nearest the playhead) or off.
@@ -718,6 +722,10 @@ impl SpliceApp {
                 self.edit_sound(|p, c, _| po::set_clip_sound(p, &id, &sound, c))?;
             }
             Command::OpenSoundFx(target) => self.open_sound_fx(target),
+            Command::ShowAutomation(track, curve) => self.show_automation(track, curve),
+            Command::SetAutomation(track, curve, points) => {
+                self.edit_sound(|p, c, _| po::set_track_automation(p, track, curve.is_pan(), points, c))?;
+            }
             Command::SoundFx(target, fx) => self.set_sound_fx(&target, fx.map(|f| *f))?,
             Command::TrimMode(on) => {
                 if on {
@@ -791,6 +799,7 @@ impl SpliceApp {
     /// Changes the clip selection.
     pub fn select(&mut self, ids: Vec<ClipId>, mode: SelectMode) {
         self.joins.selected = None;
+        self.automation.selected = None;
         match mode {
             SelectMode::Replace => {
                 self.selection.clear();
@@ -1009,6 +1018,7 @@ impl SpliceApp {
                 let id = self.joins.selected.clone().expect("checked");
                 self.edit_transition(&id, &crate::transitions::TransitionEdit::Remove)?;
             }
+            Action::Delete | Action::RippleDelete if self.automation_point().is_some() => self.delete_automation()?,
             Action::Delete | Action::RippleDelete => {
                 let ripple = a == Action::RippleDelete || self.prefs.ripple;
                 self.run(Command::Delete { ids: self.selected_ids(), ripple })?;

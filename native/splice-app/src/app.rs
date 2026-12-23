@@ -349,6 +349,8 @@ pub struct SpliceApp {
     pub effects: crate::effects::EffectsPanel,
     /// The selected transition.
     pub joins: crate::transitions::State,
+    /// The tracks' volume and pan curves on the timeline.
+    pub automation: crate::automation::State,
     /// The sound effects panel and the loudness meter.
     pub sound_fx: crate::sound_fx::State,
     /// Where each media item's file is, found off the interface thread (the bins read it).
@@ -503,6 +505,7 @@ impl SpliceApp {
             colour: Default::default(),
             effects: Default::default(),
             joins: Default::default(),
+            automation: Default::default(),
             sound_fx: Default::default(),
             media_files: Default::default(),
             scopes: Default::default(),
@@ -688,6 +691,7 @@ impl SpliceApp {
         }
         self.selection.clear();
         self.joins = Default::default();
+        self.automation = Default::default();
         self.sound_fx = Default::default();
         self.program.audio.reset_loudness();
         self.source.close();

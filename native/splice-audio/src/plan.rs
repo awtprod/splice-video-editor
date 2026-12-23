@@ -144,7 +144,9 @@ fn fmt_g(v: f64) -> String {
     if v.fract() == 0.0 { format!("{}", v as i64) } else { format!("{v}") }
 }
 
-fn automation(
+/// A track's automation points as the mix plays them, in time order; refused outside `low` to
+/// `high`.
+pub fn automation(
     points: Option<&[splice_model::schema::AutomationPoint]>,
     label: &str,
     low: f64,

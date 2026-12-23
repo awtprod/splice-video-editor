@@ -799,7 +799,7 @@ impl SpliceApp {
 
     /// The inspector: the selected clip's properties, edited through the model.
     pub fn inspector_ui(&mut self, ui: &mut Ui) {
-        if self.transition_ui(ui) {
+        if self.transition_ui(ui) || self.automation_ui(ui) {
             return;
         }
         let p = self.doc.project().clone();

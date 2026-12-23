@@ -88,7 +88,9 @@ fn decoded(file: &Path) -> Vec<[f64; 2]> {
         "f32le",
         "-",
     ]);
-    raw.chunks_exact(8)
+    raw.as_chunks::<8>()
+        .0
+        .iter()
         .map(|b| [0, 4].map(|i| f64::from(f32::from_le_bytes(b[i..i + 4].try_into().unwrap()))))
         .collect()
 }
@@ -337,6 +339,63 @@ fn channels_and_gain_in_db() {
     let gain = h.state().doc.project().track_mix.as_ref().unwrap().get("-1").unwrap().gain.unwrap();
     assert!((gain - 25.119).abs() < 0.001, "{gain}");
     shoot(&mut h, "fx-06-mixer");
+}
+
+#[test]
+fn volume_automation_drawn_on_the_lane_is_what_is_exported() {
+    let Some((mut h, dir)) = sounding("fx-automation", SINE, SINE, 4) else { return };
+    h.state_mut().timeline.pps = 200.0;
+    h.step();
+    let before = decoded(&export(&mut h, &dir, "before"));
+    h.get_by_label("Show A1 volume and pan automation").click();
+    h.step();
+    h.step();
+    let points = |h: &Harness<'_, SpliceApp>| -> Vec<(f64, f64)> {
+        splice_app::automation::Curve::Volume
+            .points(h.state().doc.project(), 1)
+            .iter()
+            .map(|k| (k.time.as_secs_f64(), k.value))
+            .collect()
+    };
+    let at =
+        |h: &Harness<'_, SpliceApp>, t: i64, v: f64| h.state().automation_pos(1, Time::from_secs(t), v).expect("shown");
+    // A click adds a point on the curve, which changes nothing by itself; pressed and pulled down
+    // in one go, a second.
+    let depth = h.state().doc.editor.undo_depth();
+    let p = at(&h, 1, 100.0);
+    drag(&mut h, p, p);
+    assert_eq!(points(&h), [(1.0, 100.0)]);
+    let (p, q) = (at(&h, 3, 100.0), at(&h, 3, 0.0));
+    drag(&mut h, p, q);
+    assert_eq!(points(&h), [(1.0, 100.0), (3.0, 0.0)]);
+    assert_eq!(h.state().doc.editor.undo_depth(), depth + 2);
+    // The last one is selected: its value typed in the inspector, in dB.
+    enter(&mut h, "Volume", "-20 dB");
+    let v = points(&h)[1].1;
+    assert!((v - 10.0).abs() < 1e-6, "{v}");
+    shoot(&mut h, "fx-08-automation");
+    let s = decoded(&export(&mut h, &dir, "automated"));
+    let d = |t: f64| level(&s, 0, t - 0.01, t + 0.01) - level(&before, 0, t - 0.01, t + 0.01);
+    println!("automation: {:+.2} dB at 0.5 s, {:+.2} at 2 s, {:+.2} at 3.5 s", d(0.5), d(2.0), d(3.5));
+    assert!(d(0.5).abs() < 0.01 && (d(3.5) + 20.0).abs() < 0.01);
+    assert!((d(2.0) - 20.0 * 0.55f64.log10()).abs() < 0.05, "half way from 100 to 10 %");
+    // The fader has no say while there are points; Delete removes the selected one only.
+    press(&mut h, Modifiers::NONE, Key::Delete);
+    assert_eq!(points(&h), [(1.0, 100.0)]);
+    assert_eq!(h.state().doc.project().clips.len(), 1);
+    press(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(points(&h).len(), 2);
+    // The pan has a curve of its own.
+    h.get_by_label("A1 pan automation").click();
+    h.step();
+    h.step();
+    let p = at(&h, 2, 0.0);
+    let q = at(&h, 2, -100.0);
+    drag(&mut h, p, q);
+    let t = decoded(&export(&mut h, &dir, "panned"));
+    println!("panned: left {:.1} dBFS, right {:.1} dBFS", level(&t, 0, 0.2, 0.8), level(&t, 1, 0.2, 0.8));
+    assert!(level(&t, 1, 0.2, 0.8) < -80.0 && level(&t, 0, 0.2, 0.8) > -30.0);
+    assert_eq!(points(&h).len(), 2, "the volume is as it was");
 }
 
 #[test]
