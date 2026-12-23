@@ -1062,3 +1062,16 @@ fn separate_overlaps(cut: &mut Cut) {
 pub fn frames_of(seconds: Q, rate: Q) -> i64 {
     q_frames(seconds, rate)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_boost_is_named_among_the_effects_left_out() {
+        let fx = serde_json::json!({"boost": 24, "comp": {"enabled": true}});
+        assert_eq!(effects_named(Some(&fx)), ["compressor", "boost"]);
+        let fx = serde_json::json!({"boost": 0});
+        assert!(effects_named(Some(&fx)).is_empty());
+    }
+}

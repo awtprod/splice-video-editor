@@ -1548,3 +1548,16 @@ fn separate_overlaps(cut: &mut Cut) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_boost_is_named_among_the_effects_left_out() {
+        let fx = serde_json::json!({"boost": 24, "comp": {"enabled": true}});
+        assert_eq!(effects_named(&fx), ["compressor", "boost"]);
+        let fx = serde_json::json!({"boost": 0});
+        assert!(effects_named(&fx).is_empty());
+    }
+}

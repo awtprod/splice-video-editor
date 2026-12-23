@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use splice_audio::Layout;
 use splice_audio::mixer::{Master, Mixer, MixerOptions};
-use splice_audio::plan::{Plan, PlanOptions};
+use splice_audio::plan::{self, Plan, PlanOptions};
 use splice_audio::source::MemoryProvider;
 
 const RATE: u32 = 48000;
@@ -307,4 +307,76 @@ fn the_mix_does_not_depend_on_how_it_is_read() {
     for (pull, block) in [(Some(1300), 8192), (Some(997), 4800), (None, 333), (Some(1), 64)] {
         assert_eq!(read_all(pull, block), whole, "pull {pull:?} block {block}");
     }
+}
+
+#[test]
+fn a_boost_comes_before_the_effects_on_a_clip_and_on_a_track() {
+    let clip = |fx: Value| {
+        json!([{"id": "a", "type": "audio", "mediaId": "dc", "track": -1, "start": 0, "duration": 2, "in": 0,
+            "volume": 1, "audioFx": fx}])
+    };
+    // 0.5 at 1 % is 0.005 (-46 dBFS); 24 dB more is 0.0792 (-22 dBFS).
+    let up = 10f32.powf(24.0 / 20.0);
+    let level = |p: &splice_model::Project| render(p, Layout::Stereo, false, 48000, 480)[0][479];
+    let plain = level(&project(clip(json!({})), json!({})));
+    let boosted = level(&project(clip(json!({"boost": 24})), json!({})));
+    assert!((boosted / plain - up).abs() < 1e-3, "{plain} to {boosted}");
+    let track = level(&project(clip(json!({})), json!({"trackMix": {"-1": {"fx": {"boost": 24}}}})));
+    assert!((track / plain - up).abs() < 1e-3, "{plain} to {track}");
+    // A gate at -30 dBFS on the track shuts the plain sound and lets the boosted one through.
+    let gate = json!({"threshold": -30, "range": -90, "ratio": 9000, "release": 1});
+    let gated = |fx: Value| level(&project(clip(json!({})), json!({"trackMix": {"-1": {"fx": fx}}})));
+    let (shut, open) = (gated(json!({"gate": gate})), gated(json!({"gate": gate, "boost": 24})));
+    assert!(shut < plain * 0.01, "{shut}");
+    assert!((open / plain - up).abs() < 0.05, "{open}");
+}
+
+#[test]
+fn a_boost_out_of_range_or_on_the_master_bus_is_refused() {
+    let clip = |boost: Value| {
+        json!([{"id": "a", "type": "audio", "mediaId": "dc", "track": -1, "start": 0, "duration": 2, "in": 0,
+            "audioFx": {"boost": boost}}])
+    };
+    for (p, ok) in [
+        (project(clip(json!(36)), json!({})), true),
+        (project(clip(json!(36.1)), json!({})), false),
+        (project(clip(json!(-1)), json!({})), false),
+        (project(clip(json!(0)), json!({"masterFx": {"boost": 6}})), false),
+    ] {
+        assert_eq!(Plan::new(&p, &PlanOptions::default()).is_ok(), ok);
+    }
+}
+
+#[test]
+fn a_sounds_transition_is_its_own_or_its_linked_pictures() {
+    let p = |sound: Value| {
+        let mut b = json!({"id": "b", "type": "audio", "mediaId": "count", "track": -1, "start": 2, "duration": 2,
+            "in": 5, "linkGroup": "g"});
+        for (k, v) in sound.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        project(
+            json!([
+                {"id": "a", "type": "audio", "mediaId": "count", "track": -1, "start": 0, "duration": 2, "in": 0},
+                {"id": "v", "type": "video", "mediaId": "cam", "track": 1, "start": 2, "duration": 2, "in": 5,
+                 "embeddedAudio": false, "linkGroup": "g",
+                 "transition": "dissolve", "transitionDuration": 0.8, "transitionBefore": 0.4},
+                b
+            ]),
+            json!({}),
+        )
+    };
+    let sound = |v: Value| {
+        let p = p(v);
+        plan::sound_in(&p, p.clip("b").unwrap()).unwrap()
+    };
+    let follows = sound(json!({})).expect("the picture's dissolve crossfades its sound");
+    assert_eq!(follows.follows.as_deref(), Some("v"));
+    assert!(follows.crossfade);
+    assert_eq!((follows.duration.as_secs_f64(), follows.before.as_secs_f64()), (0.8, 0.4));
+    assert_eq!(sound(json!({"audioTransition": "cut"})), None);
+    let own = sound(json!({"transition": "dissolve", "transitionDuration": 0.4})).expect("its own");
+    assert_eq!((own.follows, own.duration.as_secs_f64()), (None, 0.4));
+    let p = p(json!({}));
+    assert_eq!(plan::sound_in(&p, p.clip("a").unwrap()).unwrap(), None);
 }

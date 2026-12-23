@@ -190,6 +190,37 @@ fn plays_without_allocating_on_the_device_thread_or_underrunning() {
 }
 
 #[test]
+fn what_was_played_is_handed_out_once_for_the_loudness_meter() {
+    let (engine, _) = start(Layout::Stereo, 2, 256);
+    let mut heard = Vec::new();
+    engine.play();
+    for _ in 0..5 {
+        wait(100);
+        assert_eq!(engine.take_played(&mut heard), 0, "nothing lost");
+    }
+    engine.pause();
+    wait(100);
+    engine.take_played(&mut heard);
+    // The tone of the clip, from its first sample, on both sides at the centre's level.
+    let frames = heard.len() / 2;
+    assert!((14_400..38_400).contains(&frames), "{frames} frames of about 24000");
+    for (i, f) in heard.as_chunks::<2>().0.iter().enumerate().take(12_000) {
+        let want = 0.5 * std::f64::consts::FRAC_1_SQRT_2 * (std::f64::consts::TAU * 1000.0 * i as f64 / 48000.0).sin();
+        assert!((f64::from(f[0]) - want).abs() < 1e-3 && f[0] == f[1], "frame {i}: {f:?}, not {want}");
+    }
+    // Paused: nothing more. A shuttle's sound is not the program's.
+    let before = heard.len();
+    wait(100);
+    engine.take_played(&mut heard);
+    assert_eq!(heard.len(), before);
+    engine.set_rate(4.0);
+    wait(300);
+    engine.take_played(&mut heard);
+    assert_eq!(heard.len(), before, "a shuttle is not measured");
+    assert_eq!(DEVICE_ALLOCS.load(Ordering::Relaxed), 0, "the device callback allocated");
+}
+
+#[test]
 fn seek_pause_shuttle_and_scrub_move_the_clock() {
     let (engine, _) = start(Layout::Stereo, 2, 256);
     engine.seek(RATE as i64 * 10);
