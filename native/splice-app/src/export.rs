@@ -8,10 +8,8 @@
 //!   sampled at the new rate). Colour: BT.709 limited (the default), BT.709 full range, BT.601.
 //! * Sound: the program mix in stereo, 5.1, 5.1 folded to stereo, or mono; optionally normalized
 //!   to a loudness target and/or held under a true-peak ceiling. The mix is measured first
-//!   (`splice_audio::loudness::finish`), then delivered through [`MixAudio`], which implements
-//!   the engine's `AudioSource` on the mix (see `splice-engine/README.md`): sample 0 is the first
-//!   exported frame, positions are export-relative, short reads are looped, the end is padded
-//!   with silence, planar becomes interleaved, and a mixing error fails the export.
+//!   (`splice_audio::loudness::finish`), then delivered by [`splice_audio::deliver`], the same
+//!   code `splice export` uses; a mixing error fails the export and a silent track is reported.
 //! * The file is written under a temporary name and moved into place only when complete
 //!   (`splice_engine::export`): a cancelled or failed export leaves the destination as it was.
 
@@ -21,10 +19,9 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use splice_audio::Layout;
-use splice_audio::loudness::{Normalization, Run};
-use splice_audio::render::{MixSource, PcmSource};
-use splice_engine::encode::{AudioSource, Container, OutputColor, VideoCodec};
+use splice_audio::deliver::Finishing;
+use splice_audio::render::Delivery;
+use splice_engine::encode::{Container, OutputColor, VideoCodec};
 use splice_engine::{Engine, EngineOptions, ExportOptions, ExportReport};
 use splice_model::edit::captions::CaptionFile;
 use splice_model::{FrameRate, Time, ValidProject};
@@ -137,6 +134,17 @@ impl Mixdown {
         (Mixdown::Mono, "Mono"),
         (Mixdown::None, "No sound"),
     ];
+
+    /// What the mixer delivers (`None`: no sound track).
+    fn delivery(self) -> Option<Delivery> {
+        Some(match self {
+            Mixdown::Stereo => Delivery::Stereo,
+            Mixdown::Surround51 => Delivery::Surround51,
+            Mixdown::Downmix51 => Delivery::Surround51Downmix,
+            Mixdown::Mono => Delivery::Mono,
+            Mixdown::None => return None,
+        })
+    }
 }
 
 /// Everything the export dialog chooses.
@@ -459,144 +467,6 @@ pub fn span_range(
     }
 }
 
-/// The program mix delivered to the encoder (see the module documentation).
-pub struct MixAudio {
-    mix: MixSource,
-    channels: usize,
-    runs: Vec<Run>,
-    gain: f64,
-    planar: Vec<Vec<f32>>,
-}
-
-impl MixAudio {
-    /// Delivers `mix` with a finish's gain (dB) and limiter envelope.
-    pub fn new(mix: MixSource, gain_db: f64, runs: Vec<Run>) -> MixAudio {
-        let channels = mix.layout().channels();
-        let gain = if gain_db != 0.0 { 10f64.powf(gain_db / 20.0) } else { 1.0 };
-        MixAudio { mix, channels, runs, gain, planar: vec![Vec::new(); channels] }
-    }
-}
-
-impl AudioSource for MixAudio {
-    fn rate(&self) -> u32 {
-        self.mix.rate()
-    }
-
-    fn channels(&self) -> u16 {
-        self.channels as u16
-    }
-
-    fn read(&mut self, start: i64, out: &mut [f32]) -> splice_media::Result<()> {
-        let ch = self.channels.max(1);
-        let frames = out.len() / ch;
-        let err = |e: splice_audio::Error| splice_media::Error::Unsupported(format!("sound: {e}"));
-        let start = start.max(0) as u64;
-        if self.mix.position() != start {
-            self.mix.seek(start).map_err(err)?;
-        }
-        let unity = self.runs.is_empty() && self.gain == 1.0;
-        let mut filled = 0;
-        while filled < frames {
-            for c in self.planar.iter_mut() {
-                c.resize(frames - filled, 0.0);
-            }
-            let n = self.mix.read(&mut self.planar).map_err(err)?;
-            if n == 0 {
-                break;
-            }
-            for i in 0..n {
-                let g = if unity {
-                    1.0
-                } else {
-                    splice_audio::loudness::finished_gain(&self.runs, self.gain, start + (filled + i) as u64)
-                };
-                for c in 0..ch {
-                    out[(filled + i) * ch + c] = self.planar[c][i] * g;
-                }
-            }
-            filled += n;
-        }
-        // Past the end of the mix: silence.
-        out[filled * ch..].fill(0.0);
-        Ok(())
-    }
-}
-
-/// A program read for measuring that stops (with an error) once the export is cancelled.
-struct Stoppable<'a> {
-    mix: &'a mut MixSource,
-    stop: &'a AtomicBool,
-}
-
-impl splice_audio::loudness::Program for Stoppable<'_> {
-    fn channels(&self) -> usize {
-        splice_audio::loudness::Program::channels(self.mix)
-    }
-    fn rate(&self) -> u32 {
-        splice_audio::loudness::Program::rate(self.mix)
-    }
-    fn frames(&self) -> u64 {
-        splice_audio::loudness::Program::frames(self.mix)
-    }
-    fn speakers(&self) -> Option<u64> {
-        splice_audio::loudness::Program::speakers(self.mix)
-    }
-    fn rewind(&mut self) -> Result<(), splice_audio::Error> {
-        splice_audio::loudness::Program::rewind(self.mix)
-    }
-    fn read(&mut self, out: &mut [Vec<f32>]) -> Result<usize, splice_audio::Error> {
-        if self.stop.load(Ordering::Acquire) {
-            return Err(splice_audio::Error::Invalid(splice_engine::EngineError::Cancelled.to_string()));
-        }
-        splice_audio::loudness::Program::read(self.mix, out)
-    }
-}
-
-/// The mix of `seq` for exported frames `[first, stop)`, measured and finished as asked.
-fn sound(
-    seq: &ValidProject,
-    first: i64,
-    stop: i64,
-    s: &ExportSettings,
-    provider: Arc<dyn splice_audio::source::SourceProvider>,
-    stage: &Mutex<String>,
-    cancel: &AtomicBool,
-) -> Result<(Box<dyn AudioSource>, Option<serde_json::Value>), String> {
-    use splice_audio::mixer::{Mixer, MixerOptions};
-    let rate = 48_000u32;
-    let plan = Arc::new(splice_audio::Plan::new(seq, &Default::default()).map_err(|e| e.to_string())?);
-    let (layout, fold_51) = match s.mixdown {
-        Mixdown::Surround51 => (Layout::Surround51, false),
-        Mixdown::Downmix51 => (Layout::Stereo, true),
-        Mixdown::Mono => (Layout::Mono, false),
-        _ => (Layout::Stereo, false),
-    };
-    let opts = MixerOptions { rate, layout, fold_51, preroll: rate as usize, strict: true, ..Default::default() };
-    let fps = seq.frame_rate;
-    let sample = |f: i64| -> i64 {
-        let n = f as i128 * rate as i128 * fps.den() as i128;
-        let d = fps.num() as i128;
-        let (q, r) = (n.div_euclid(d), n.rem_euclid(d));
-        (q + i128::from(2 * r > d || (2 * r == d && q % 2 != 0))) as i64
-    };
-    let (a, b) = (sample(first), sample(stop));
-    let mut mix = MixSource::new(Mixer::new(plan.clone(), provider.clone(), opts.clone()), a, b);
-    if s.loudness.is_none() && s.ceiling.is_none() {
-        return Ok((Box::new(MixAudio::new(mix, 0.0, Vec::new())), None));
-    }
-    if let Ok(mut st) = stage.lock() {
-        *st = "Measuring the sound…".into();
-    }
-    let normalization = s.loudness.map(|target| Normalization { target, limit: false });
-    let mut stoppable = Stoppable { mix: &mut mix, stop: cancel };
-    let finish = splice_audio::loudness::finish(&mut stoppable, s.ceiling, normalization).map_err(|e| {
-        if cancel.load(Ordering::Acquire) { splice_engine::EngineError::Cancelled.to_string() } else { e.to_string() }
-    })?;
-    let report = serde_json::to_value(&finish.report).ok();
-    let mix = MixSource::new(Mixer::new(plan, provider, opts), a, b);
-    Ok((Box::new(MixAudio::new(mix, finish.gain_db, finish.runs)), report))
-}
-
 /// Starts exporting `project` on a worker thread, on the application's device; stabilised clips
 /// use `stabilizer`'s analyses (the monitor's).
 pub fn start(
@@ -648,13 +518,28 @@ pub fn start(
                 options.color = settings.colour.output();
                 options.color_space = settings.colour.space();
                 options.cancel = Some(cancel.clone());
-                let mut audio_report = None;
-                if settings.mixdown == Mixdown::None {
-                    options.picture_only = true;
-                } else {
-                    let (a, r) = sound(&seq, first, stop, &settings, provider, &stage, &cancel)?;
-                    options.audio = Some(a);
-                    audio_report = r;
+                let (mut audio_report, mut heard) = (None, None);
+                match settings.mixdown.delivery() {
+                    None => options.picture_only = true,
+                    Some(delivery) => {
+                        let finishing = Finishing { delivery, loudness: settings.loudness, ceiling: settings.ceiling };
+                        let sound =
+                            splice_audio::deliver::program(&seq, (first, stop), finishing, provider, &cancel, || {
+                                if let Ok(mut st) = stage.lock() {
+                                    *st = "Measuring the sound…".into();
+                                }
+                            })
+                            .map_err(|e| {
+                                if cancel.load(Ordering::Acquire) {
+                                    splice_engine::EngineError::Cancelled.to_string()
+                                } else {
+                                    e.to_string()
+                                }
+                            })?;
+                        options.audio = Some(sound.source);
+                        audio_report = sound.report;
+                        heard = Some(sound.heard);
+                    }
                 }
                 if cancel.load(Ordering::Acquire) {
                     return Err(splice_engine::EngineError::Cancelled.to_string());
@@ -681,6 +566,9 @@ pub fn start(
                 let report = splice_engine::export(&mut engine, &gpu, &seq, &settings.path, options)
                     .map_err(|e| e.to_string())?;
                 let mut warnings: Vec<String> = report.notices.iter().map(ToString::to_string).collect();
+                if heard.is_some_and(|h| !h.load(Ordering::Relaxed)) {
+                    warnings.push(splice_audio::deliver::SILENT.into());
+                }
                 warnings.extend(write_caption_files(
                     &cues,
                     &settings.caption_targets,

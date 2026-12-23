@@ -14,12 +14,11 @@ Environment:
   ``h264``, which needs a hardware encoder; ``prores_hq`` writes ProRes into the same path, for
   machines without one).
 - ``SPLICE_NATIVE_SOUND=1`` (with ``SPLICE_AUDIO_RENDERER``, the ``splice-audio`` binary): the
-  sound is native too. ``splice export`` writes the picture (its sound track is silence until the
-  mix is plugged into the export), ``splice-audio render`` mixes the same project
-  (``tests/audio_renderer.py``), and FFmpeg replaces the silent track with the mix through the
+  sound is made with the test's own audio options: ``splice-audio render`` mixes the same project
+  (``tests/audio_renderer.py``), and FFmpeg replaces the export's sound track with that mix through the
   reference's encoders (24-bit PCM in MOV, AAC 320 kb/s in MP4); an audio-only ``wav`` delivery
   is the mix itself. Without it, ``wav`` raises ``NotImplementedError`` and picture exports carry
-  silence.
+  ``splice export``'s own stereo mix.
 
 Options the native export does not have yet (audio-only exports, image sequences, delivery
 resizing, burn-ins, loudness limiting) raise ``NotImplementedError``, so a test that needs them
@@ -51,8 +50,7 @@ _PRORES = {'proxy': 'prores_proxy', 'lt': 'prores_lt', 'standard': 'prores', '42
 _DNXHR = {'lb': 'dnxhr_lb', 'sq': 'dnxhr_sq', 'hq': 'dnxhr_hq', 'hqx': 'dnxhr_hqx', '444': 'dnxhr_444'}
 # Options that change only how the reference's encoder is tuned (rate control and quality),
 # metadata the native export does not write yet, or bookkeeping.
-# The audio limiter only shapes sound, which the native export does not mix yet (it writes
-# silence): it is passed by, and a test's audio assertions fail on their own.
+# The audio limiter's settings are not passed on (the export limits at its own default).
 _TUNING = {'crf', 'preset', 'speed', 'rateControl', 'videoBitrate', 'level', 'title', 'comment', 'reel',
            'audioBitrate', 'audioCodec', 'timecode', 'limiter', 'limiterCeiling'}
 # HDR10 static metadata (mastering display, light levels) is not written yet.
@@ -230,7 +228,7 @@ def _native_mix(project, output_path, options):
 
 
 def _mux_native_mix(project, output_path, options):
-    """Replaces the picture export's silent sound with the native mix."""
+    """Replaces the picture export's sound with the native mix made with the test's options."""
     output_path = Path(output_path)
     with tempfile.TemporaryDirectory(dir=output_path.parent) as tmp:
         mix = Path(tmp) / 'mix.wav'

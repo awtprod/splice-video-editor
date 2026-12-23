@@ -3741,6 +3741,7 @@ dependencies = [
  "png",
  "serde",
  "serde_json",
+ "splice-audio",
  "splice-engine",
  "splice-media",
  "splice-model",

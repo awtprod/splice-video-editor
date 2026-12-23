@@ -87,7 +87,7 @@ fn a_failed_or_cancelled_export_leaves_the_destination_untouched() {
     // An encoder that cannot open (a VAAPI device that is not one): refused, nothing touched.
     let out = dir.join("out.mp4");
     std::fs::write(&out, sentinel).unwrap();
-    let mut o = ExportOptions::new(VideoCodec::parse("h264_vaapi").unwrap());
+    let mut o = ExportOptions::picture(VideoCodec::parse("h264_vaapi").unwrap());
     o.hw_device = Some("/dev/null".into());
     assert!(splice_engine::export(&mut e, &gpu, &p, &out, o).is_err());
     assert_eq!(std::fs::read(&out).unwrap(), sentinel, "a failed export replaced the destination");
@@ -95,23 +95,38 @@ fn a_failed_or_cancelled_export_leaves_the_destination_untouched() {
     // Cancelled from the progress callback after two frames.
     let out = dir.join("out.mov");
     std::fs::write(&out, sentinel).unwrap();
-    let mut o = ExportOptions::new(VideoCodec::parse("prores_hq").unwrap());
+    let mut o = ExportOptions::picture(VideoCodec::parse("prores_hq").unwrap());
     o.progress = Some(Box::new(|done, _| if done >= 2 { ExportControl::Stop } else { ExportControl::Continue }));
     assert!(matches!(splice_engine::export(&mut e, &gpu, &p, &out, o), Err(EngineError::Cancelled)));
     assert_eq!(std::fs::read(&out).unwrap(), sentinel, "a cancelled export replaced the destination");
     no_partials(&dir);
     // Cancelled through the flag before it starts: nothing is created.
     let fresh = dir.join("fresh.mov");
-    let mut o = ExportOptions::new(VideoCodec::parse("prores_hq").unwrap());
+    let mut o = ExportOptions::picture(VideoCodec::parse("prores_hq").unwrap());
     o.cancel = Some(Arc::new(AtomicBool::new(true)));
     assert!(matches!(splice_engine::export(&mut e, &gpu, &p, &fresh, o), Err(EngineError::Cancelled)));
     assert!(!fresh.exists());
     no_partials(&dir);
     // A finished export replaces it.
-    let o = ExportOptions::new(VideoCodec::parse("prores_hq").unwrap());
+    let o = ExportOptions::picture(VideoCodec::parse("prores_hq").unwrap());
     let report = splice_engine::export(&mut e, &gpu, &p, &out, o).expect("export");
     assert_eq!(report.frames, 48);
     assert_ne!(std::fs::read(&out).unwrap(), sentinel);
+    no_partials(&dir);
+}
+
+#[test]
+fn an_export_asked_for_sound_without_any_is_refused_not_silent() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("review-no-sound");
+    let src = codes(&dir, "a.mkv", 64, 36, 120, 128, 128);
+    let p = project(simple(&src, 0.5));
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let out = dir.join("out.mov");
+    let o = ExportOptions::new(VideoCodec::parse("prores_hq").unwrap());
+    let refusal = splice_engine::export(&mut e, &gpu, &p, &out, o).expect_err("no mix supplied").to_string();
+    assert!(refusal.contains("asked for sound"), "{refusal}");
+    assert!(!out.exists());
     no_partials(&dir);
 }
 
@@ -130,7 +145,7 @@ fn a_cancel_up_to_the_last_frame_still_leaves_the_destination_untouched() {
         std::fs::write(&out, sentinel).unwrap();
         let flag = Arc::new(AtomicBool::new(false));
         let set = flag.clone();
-        let mut o = ExportOptions::new(VideoCodec::parse("prores_hq").unwrap());
+        let mut o = ExportOptions::picture(VideoCodec::parse("prores_hq").unwrap());
         o.cancel = Some(flag);
         o.progress = Some(Box::new(move |done, total| {
             if done + late >= total {
@@ -244,14 +259,14 @@ fn an_export_starting_after_midnight_carries_its_timecode() {
     let p = project(v);
     let mut e = Engine::new(&gpu, EngineOptions::default());
     let out = dir.join("tc.mov");
-    let mut o = ExportOptions::new(VideoCodec::parse("prores_proxy").unwrap());
+    let mut o = ExportOptions::picture(VideoCodec::parse("prores_proxy").unwrap());
     o.range = Some((p.frame_rate.frames(1), p.frame_rate.frames(4)));
     let report = splice_engine::export(&mut e, &gpu, &p, &out, o).expect("export");
     assert_eq!(report.timecode.as_deref(), Some("00:00:00:00"));
     let probe = tm::ffprobe_json(&["-show_streams", &s(&out)]);
     assert!(probe.contains("\"timecode\": \"00:00:00:00\""), "{probe}");
     // Without a timecode track the report has no label either.
-    let mut o = ExportOptions::new(VideoCodec::parse("prores_proxy").unwrap());
+    let mut o = ExportOptions::picture(VideoCodec::parse("prores_proxy").unwrap());
     o.timecode = false;
     let report = splice_engine::export(&mut e, &gpu, &p, &dir.join("none.mov"), o).expect("export");
     assert_eq!(report.timecode, None);
@@ -302,13 +317,13 @@ fn a_broken_file_outside_the_range_does_not_stop_the_export() {
         .push(json!({"id": "later", "mediaId": "b", "type": "video", "track": 1, "start": 2, "duration": 1, "in": 0}));
     let p = project(v);
     let mut e = Engine::new(&gpu, EngineOptions::default());
-    let mut o = ExportOptions::new(VideoCodec::parse("prores_proxy").unwrap());
+    let mut o = ExportOptions::picture(VideoCodec::parse("prores_proxy").unwrap());
     o.range = Some((p.frame_rate.frames(0), p.frame_rate.frames(5)));
     let report =
         splice_engine::export(&mut e, &gpu, &p, &dir.join("ok.mov"), o).expect("a range that does not use the file");
     assert_eq!(report.frames, 5);
     // The whole sequence does use it.
-    let o = ExportOptions::new(VideoCodec::parse("prores_proxy").unwrap());
+    let o = ExportOptions::picture(VideoCodec::parse("prores_proxy").unwrap());
     assert!(splice_engine::export(&mut e, &gpu, &p, &dir.join("all.mov"), o).is_err());
 }
 
@@ -343,13 +358,13 @@ fn caches_are_bounded_released_and_the_background_is_restored() {
     // An alpha export that fails part way restores the background; one that succeeds keeps a
     // transparent background that was already set.
     let out = dir.join("alpha.mov");
-    let mut o = ExportOptions::new(VideoCodec::parse("prores_4444").unwrap());
+    let mut o = ExportOptions::picture(VideoCodec::parse("prores_4444").unwrap());
     o.alpha = true;
     o.progress = Some(Box::new(|done, _| if done >= 1 { ExportControl::Stop } else { ExportControl::Continue }));
     assert!(splice_engine::export(&mut e, &gpu, &p, &out, o).is_err());
     assert!(!e.transparent_background(), "the failed alpha export left the background transparent");
     e.set_transparent_background(true);
-    let o = ExportOptions::new(VideoCodec::parse("prores_proxy").unwrap());
+    let o = ExportOptions::picture(VideoCodec::parse("prores_proxy").unwrap());
     splice_engine::export(&mut e, &gpu, &p, &dir.join("plain.mov"), o).unwrap();
     assert!(e.transparent_background(), "an export reset a background setting it did not own");
 }
@@ -407,12 +422,12 @@ fn a_broken_one_frame_clip_that_ended_before_the_range_does_not_stop_the_export(
     let mut e = Engine::new(&gpu, EngineOptions::default());
     let t = |s: f64| splice_media::Time::from_secs_f64(s).unwrap();
     for (a, b, frames) in [(0.2, 0.4, 5), (0.52, 0.56, 1)] {
-        let mut o = ExportOptions::new(VideoCodec::parse("prores_proxy").unwrap());
+        let mut o = ExportOptions::picture(VideoCodec::parse("prores_proxy").unwrap());
         o.range = Some((t(a), t(b)));
         let r = splice_engine::export(&mut e, &gpu, &p, &dir.join("r.mov"), o).expect("a range after the broken clip");
         assert_eq!(r.frames, frames, "{a}–{b}");
     }
-    let mut o = ExportOptions::new(VideoCodec::parse("prores_proxy").unwrap());
+    let mut o = ExportOptions::picture(VideoCodec::parse("prores_proxy").unwrap());
     o.range = Some((t(0.0), t(0.4)));
     assert!(splice_engine::export(&mut e, &gpu, &p, &dir.join("r.mov"), o).is_err(), "a range that uses it");
 }

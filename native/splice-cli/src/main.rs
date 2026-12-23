@@ -28,6 +28,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 mod raw;
 
@@ -41,7 +43,7 @@ const USAGE: &str = "usage:
   splice validate <project> [--sequence ID]
   splice probe <media>
   splice render-frame <project> <out.png|out.exr|out.rgba16f> --at <time> [--size WxH]
-  splice export <project> <out> [--codec NAME] [--container mov|mp4|mxf|mkv] [--range START:END] [--bitrate BPS] [--quality CRF] [--alpha] [--no-timecode] [--no-audio] [--hw-device PATH] [--color-space source|rec709|pq|hlg]
+  splice export <project> <out> [--codec NAME] [--container mov|mp4|mxf|mkv] [--range START:END] [--bitrate BPS] [--quality CRF] [--alpha] [--no-timecode] [--no-audio] [--audio-layout stereo|5.1|5.1-downmix|mono] [--loudness LUFS] [--ceiling DBTP|off] [--hw-device PATH] [--color-space source|rec709|pq|hlg]
   splice convert <reference.splice.json> <out.json>
   splice plan <project> --at <time>
   splice codecs
@@ -387,6 +389,25 @@ fn render_frame(args: &Args) -> Result<ExitCode, Fail> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// How `splice export` delivers the sound: stereo under -1 dBTP unless asked otherwise, as the
+/// application's dialog starts.
+fn finishing(args: &Args) -> Result<splice_audio::deliver::Finishing, Fail> {
+    let mut f = splice_audio::deliver::Finishing::default();
+    if let Some(l) = args.get("audio-layout") {
+        f.delivery =
+            splice_audio::render::Delivery::parse(l).map_err(|e| usage(&format!("--audio-layout {l}: {e}")))?;
+    }
+    let number = |name: &str, range: std::ops::RangeInclusive<f64>| -> Result<Option<f64>, Fail> {
+        let Some(text) = args.get(name) else { return Ok(None) };
+        let v = text.parse().ok().filter(|v| range.contains(v));
+        v.map(Some)
+            .ok_or_else(|| usage(&format!("--{name} {text}: a number from {} to {}", range.start(), range.end())))
+    };
+    f.loudness = number("loudness", -36.0..=-8.0)?;
+    f.ceiling = if args.get("ceiling") == Some("off") { None } else { number("ceiling", -24.0..=0.0)?.or(f.ceiling) };
+    Ok(f)
+}
+
 fn export(args: &Args) -> Result<ExitCode, Fail> {
     let [_, path, out] = args.positional.as_slice() else { return Err(usage("export <project> <out>")) };
     let imported = open(path, args)?;
@@ -398,6 +419,7 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
     splice_model::validate::export_limits(&splice_model::migrate::export_reference(project))
         .map_err(|e| Fail(1, e.message.clone()))?;
     let seq = splice_engine::plan::sequence(project, &sequence)?;
+    let finishing = finishing(args)?;
     let codec_name = args.get("codec").unwrap_or("prores_hq");
     let codec = VideoCodec::parse(codec_name).ok_or_else(|| usage(&format!("unknown codec {codec_name}")))?;
     let mut options = ExportOptions::new(codec);
@@ -424,22 +446,35 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
     }
     // Ctrl-C cancels: the export stops before its next frame, removes its partial file and
     // leaves the destination as it was; a second Ctrl-C exits at once.
-    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
     let _ = ctrlc::set_handler(move || {
-        if flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        if flag.swap(true, Ordering::SeqCst) {
             std::process::exit(130);
         }
     });
-    options.cancel = Some(cancel);
+    options.cancel = Some(cancel.clone());
+    let cancelled = || Fail(130, "export cancelled; nothing was written".into());
     let gpu = gpu()?;
     let mut engine = Engine::new(&gpu, engine_options(args)?);
+    let mut heard = None;
+    if !options.picture_only {
+        let root = media_root(args);
+        let provider =
+            splice_audio::source::MediaProvider::new(move |m| splice_engine::resolve_media(m, root.as_deref()));
+        let span = splice_engine::export::export_range(seq, options.range)?;
+        let sound = splice_audio::deliver::program(seq, span, finishing, Arc::new(provider), &cancel, || {})
+            .map_err(|e| if cancel.load(Ordering::SeqCst) { cancelled() } else { Fail(1, format!("sound: {e}")) })?;
+        options.audio = Some(sound.source);
+        heard = Some(sound.heard);
+    }
     let report = match splice_engine::export(&mut engine, &gpu, project, Path::new(out), options) {
-        Err(splice_engine::EngineError::Cancelled) => {
-            return Err(Fail(130, "export cancelled; nothing was written".into()));
-        }
+        Err(splice_engine::EngineError::Cancelled) => return Err(cancelled()),
         other => other?,
     };
+    if heard.is_some_and(|h| !h.load(Ordering::Relaxed)) {
+        eprintln!("warning: {}", splice_audio::deliver::SILENT);
+    }
     if let Some(file) = args.get("report") {
         std::fs::write(file, serde_json::to_string_pretty(&report).unwrap_or_default())
             .map_err(|e| Fail(2, format!("{file}: {e}")))?;

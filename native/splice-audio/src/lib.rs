@@ -15,6 +15,7 @@
 //! - [`loudness`]: BS.1770 / EBU R128 measurement, normalization and the true-peak limiter.
 //! - [`render`]: offline render of a program, stems and track isolations to WAV, and the pull
 //!   API an encoder reads ([`render::PcmSource`]).
+//! - `deliver`: the finished program as the sound of an export (`media` feature).
 //! - [`realtime`]: playback through a device ([`realtime::Engine`]): a lock-free device
 //!   callback that never allocates, a clock for the picture to follow, scrub, shuttle rates and
 //!   meters.
@@ -25,6 +26,8 @@
 // DSP loops index several parallel channel buffers by the same sample index.
 #![allow(clippy::needless_range_loop)]
 
+#[cfg(feature = "media")]
+pub mod deliver;
 pub mod dsp;
 pub mod layout;
 pub mod loudness;

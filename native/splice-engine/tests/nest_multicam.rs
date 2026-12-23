@@ -443,7 +443,7 @@ fn nests_with_the_same_ids_for_different_files_show_their_own_files() {
     assert_eq!(shown, ["red", "red", "red", "red", "red", "blue", "blue", "blue", "blue", "blue"]);
     // The export (the same engine and cache) writes the same.
     let out = dir.join("cut.mkv");
-    let o = splice_engine::ExportOptions::new(splice_media::encode::VideoCodec::parse("ffv1_444").unwrap());
+    let o = splice_engine::ExportOptions::picture(splice_media::encode::VideoCodec::parse("ffv1_444").unwrap());
     splice_engine::export(&mut e, &gpu, &p, &out, o).expect("export");
     let mut d = splice_media::VideoDecoder::open(&out, &Default::default()).expect("open");
     let mut colours = Vec::new();

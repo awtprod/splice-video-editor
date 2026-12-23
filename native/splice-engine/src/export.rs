@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use splice_media::encode::{AudioSource, Container, EncodeReport, EncodeSettings, Encoder, Silence, VideoCodec};
+use splice_media::encode::{AudioSource, Container, EncodeReport, EncodeSettings, Encoder, VideoCodec};
 use splice_media::{Rational, Time};
 use splice_model::{FrameRate, Project};
 use splice_render::{Gpu, PlaneFormat};
@@ -34,8 +34,9 @@ pub struct ExportOptions {
     pub quality: Option<u32>,
     /// A VAAPI render node for VAAPI encoders.
     pub hw_device: Option<String>,
-    /// The sound to write. `None` writes silence (the audio engine supplies the mix later);
-    /// use [`ExportOptions::picture_only`] for a file without sound.
+    /// The sound to write (`splice_audio::deliver::program` makes it from the sequence). An
+    /// export without it is refused unless it is [`ExportOptions::picture_only`]: a file is never
+    /// given a silent track in place of a mix nobody supplied.
     pub audio: Option<Box<dyn AudioSource>>,
     pub picture_only: bool,
     /// A transparent background, written to the codec's alpha (ProRes 4444, FFV1 with alpha);
@@ -312,6 +313,11 @@ impl ExportOptions {
             cancel: None,
             color_space: ColorSpace::Source,
         }
+    }
+
+    /// An export of the picture alone (no sound track).
+    pub fn picture(codec: VideoCodec) -> ExportOptions {
+        ExportOptions { picture_only: true, ..ExportOptions::new(codec) }
     }
 }
 
@@ -600,7 +606,11 @@ pub fn export(
     let audio: Option<Box<dyn AudioSource>> = match (settings.audio, options.audio.take()) {
         (None, _) => None,
         (Some(_), Some(a)) => Some(a),
-        (Some(_), None) => Some(Box::new(Silence::default())),
+        (Some(_), None) => {
+            return Err(EngineError::Plan(
+                "The export was asked for sound but was given none: supply the mix, or export the picture only.".into(),
+            ));
+        }
     };
     if options.alpha && !options.codec.planar().alpha {
         return Err(EngineError::Plan(format!(

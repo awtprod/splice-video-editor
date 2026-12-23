@@ -18,6 +18,8 @@ splice-model.workspace = true
 splice-media.workspace = true
 splice-render.workspace = true
 splice-engine.workspace = true
+# The mix `splice export` writes (no sound device).
+splice-audio = { path = "../splice-audio", default-features = false, features = ["media"] }
 splice-raw.workspace = true
 serde.workspace = true
 serde_json.workspace = true

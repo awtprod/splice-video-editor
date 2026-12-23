@@ -22,8 +22,8 @@
 //! (interleaving and upload only).
 //!
 //! Sound comes from an [`AudioSource`]: interleaved `f32` at a rate and channel count, read by
-//! sample position. [`Silence`] is the stand-in until the audio engine supplies the mix. Sound is
-//! written as 24-bit PCM in MOV and MXF and as AAC in MP4.
+//! sample position (`splice-audio`'s `deliver` makes it from a sequence's mix). Sound is written
+//! as 24-bit PCM in MOV and MXF and as AAC in MP4.
 
 use std::path::{Path, PathBuf};
 
@@ -308,8 +308,7 @@ pub enum AudioCodec {
 }
 
 /// A sound source for an export: interleaved `f32` samples at [`AudioSource::rate`], read by
-/// position. The render engine's audio slice implements it with the mix; [`Silence`] stands in
-/// until then.
+/// position. `splice-audio`'s `deliver` implements it with the mix.
 pub trait AudioSource: Send {
     fn rate(&self) -> u32;
     fn channels(&self) -> u16;
@@ -318,7 +317,7 @@ pub trait AudioSource: Send {
     fn read(&mut self, start: i64, out: &mut [f32]) -> Result<()>;
 }
 
-/// Digital silence.
+/// Digital silence (tests).
 #[derive(Clone, Copy, Debug)]
 pub struct Silence {
     pub rate: u32,

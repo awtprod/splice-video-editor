@@ -79,10 +79,7 @@ Stated in `layout.rs`, nowhere else:
 `read(&mut [Vec<f32>]) -> frames` (planar `f32`, any block size). `MixSource` implements it for a
 sample range of a mixer at any rate and layout. To deliver the finished program, measure first
 and wrap: `let f = loudness::finish(&mut mix, ceiling, normalization)?;` then read
-`loudness::Finished::new(&mut mix, f.runs, f.gain_db)` (it is a `loudness::Program`). `loudness::finished_gain(runs, gain, n)` is the same gain per sample for a caller that owns its program (`splice-app`'s export does). The
-integrator's `AudioSource` (in `splice-engine`, being written in parallel) plugs in by forwarding
-its read to `PcmSource::read` and its sample format and layout to `rate()`/`layout()`; the
-encoder pulls as fast as it likes. `export_span` gives the sample range of a timeline range
+`loudness::Finished::new(&mut mix, f.runs, f.gain_db)` (it is a `loudness::Program`). `deliver::program` does all of this for an encoder (`splice-media`'s `AudioSource`): both `splice-app`'s export and `splice export` get their sound from it. `export_span` gives the sample range of a timeline range
 snapped to frames as the reference does.
 
 ### Realtime

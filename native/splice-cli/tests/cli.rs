@@ -202,3 +202,92 @@ fn reference_projects_read_untagged_footage_as_the_reference_does() {
         assert!((got[k] - want).abs() <= 2, "native default: {got:?}");
     }
 }
+
+/// RMS level (dBFS) of a file's first sound channel between two times, measured by FFmpeg.
+fn level(path: &Path, from: f64, to: f64) -> f64 {
+    let raw = tm::ffmpeg_output(&[
+        "-i",
+        &s(path),
+        "-map",
+        "0:a:0",
+        "-af",
+        &format!("atrim={from}:{to},pan=mono|c0=c0"),
+        "-f",
+        "f32le",
+        "-",
+    ]);
+    let samples: Vec<f64> = raw.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b) as f64).collect();
+    assert!(!samples.is_empty(), "{} has no sound", path.display());
+    10.0 * (samples.iter().map(|v| v * v).sum::<f64>() / samples.len() as f64).log10()
+}
+
+/// Two seconds of picture and a 1 kHz tone at -20 dBFS, then silence, on A1.
+fn with_sound(dir: &Path) -> (PathBuf, Value) {
+    let src = source(dir, 2);
+    let wav = dir.join("tone.wav");
+    tm::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc='if(lt(t,1),0.14142*sin(2*PI*1000*t),0)|if(lt(t,1),0.14142*sin(2*PI*1000*t),0)':s=48000:d=2",
+        "-c:a",
+        "pcm_s24le",
+        &s(&wav),
+    ]);
+    let mut p = project(&src, 2.0);
+    p["media"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "s", "name": "tone", "src": s(&wav), "type": "audio", "duration": 2}));
+    p["clips"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "t", "mediaId": "s", "type": "audio", "track": -1, "start": 0, "duration": 2, "in": 0}));
+    (wav, p)
+}
+
+#[test]
+fn an_export_carries_the_mix_at_the_sources_level() {
+    let dir = tm::scratch("cli-sound");
+    let (wav, project) = with_sound(&dir);
+    let p = write(&dir, "p.json", &project);
+    let out = dir.join("out.mov");
+    let o = splice(&["export", &s(&p), &s(&out), "--codec", "prores_proxy"]);
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(o.status.success(), "{err}");
+    assert!(!err.contains("silent"), "{err}");
+    let (want, got) = (level(&wav, 0.1, 0.9), level(&out, 0.1, 0.9));
+    assert!((want + 20.0).abs() < 0.1 && (got - want).abs() < 0.05, "source {want:.2} dB, export {got:.2} dB");
+    assert!(level(&out, 1.1, 1.9) < -100.0, "the source's silent second is silent in the file");
+    // A range starts the sound where it starts the picture.
+    let o = splice(&["export", &s(&p), &s(&out), "--codec", "prores_proxy", "--range", "0.8:1.8"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!((level(&out, 0.0, 0.2) - want).abs() < 0.1 && level(&out, 0.21, 0.9) < -100.0);
+}
+
+#[test]
+fn a_silent_or_missing_sound_is_never_silent_about_it() {
+    let dir = tm::scratch("cli-no-sound");
+    let (wav, project) = with_sound(&dir);
+    let out = dir.join("out.mov");
+    // Nothing audible: written, and said.
+    let mut muted = project.clone();
+    muted["clips"].as_array_mut().unwrap().pop();
+    let p = write(&dir, "muted.json", &muted);
+    let o = splice(&["export", &s(&p), &s(&out), "--codec", "prores_proxy"]);
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(o.status.success() && err.contains("sound track is silent"), "{err}");
+    // No sound asked for: no track, nothing to warn about.
+    let o = splice(&["export", &s(&p), &s(&out), "--codec", "prores_proxy", "--no-audio"]);
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(o.status.success() && !err.contains("silent"), "{err}");
+    // The sound file is gone: refused, and the file already there is left alone.
+    std::fs::remove_file(&wav).unwrap();
+    std::fs::write(&out, b"an earlier delivery").unwrap();
+    let p = write(&dir, "gone.json", &project);
+    let o = splice(&["export", &s(&p), &s(&out), "--codec", "prores_proxy"]);
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert_eq!(o.status.code(), Some(1), "{err}");
+    assert!(err.contains("sound") && err.contains("tone"), "{err}");
+    assert_eq!(std::fs::read(&out).unwrap(), b"an earlier delivery");
+}
