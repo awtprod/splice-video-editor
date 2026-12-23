@@ -732,6 +732,12 @@ pub enum Dialog {
     Crashed(PathBuf, String),
     /// A failed operation: title and reason.
     Error(String, String),
+    /// Paste attributes, rename or speed, for clips on the timeline.
+    Clip(crate::clip_menu::ClipDialog),
+    /// The sequence's size, rate and timecode.
+    Sequence(Box<crate::sequence_ui::SequenceForm>),
+    /// Match an empty sequence to the first clip placed in it?
+    MatchSequence(Box<crate::sequence_ui::MatchOffer>),
     /// Nest the selected clips: the name (and why the last try was refused).
     Nest {
         name: String,
@@ -1053,6 +1059,9 @@ impl SpliceApp {
             | Dialog::Busy(..)) => self.delivery_dialog(ctx, d, &mut keep),
             d @ Dialog::Multicam(..) => self.pro_dialog(ctx, d, &mut keep),
             d @ (Dialog::TimelineExport(..) | Dialog::ResolveSave(..)) => self.timeline_dialog(ctx, d, &mut keep),
+            Dialog::Clip(d) => self.clip_dialog(ctx, d, &mut keep),
+            Dialog::Sequence(f) => self.sequence_dialog(ctx, f, &mut keep),
+            Dialog::MatchSequence(o) => self.match_dialog(ctx, o, &mut keep),
             Dialog::Saving(path) => {
                 egui::Modal::new(Id::unique("saving")).show(ctx, |ui| {
                     ui.horizontal(|ui| {

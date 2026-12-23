@@ -185,14 +185,19 @@ fn paste_speed(p: ValidProject, from: &Clip, id: &ClipId, ctx: Ctx) -> Result<Va
                 let r = set_speed_ramp(&now, id, None, false, ctx);
                 step(&mut now, r)?;
             }
-            let r = set_clip_speed(&now, id, from.speed(), ctx);
+            let r = retime(&now, id, from.speed(), from.is_reverse(), ctx);
             step(&mut now, r)?;
-            if now.clip(id).is_some_and(|c| c.is_reverse() != from.is_reverse()) {
-                let r =
-                    update_clip(&now, id, &ClipPatch { reverse: Some(from.is_reverse()), ..Default::default() }, ctx);
-                step(&mut now, r)?;
-            }
         }
     }
     Ok(now)
+}
+
+/// Gives clip `id` (and its linked partners) a constant speed and a direction. One edit.
+pub fn retime(p: &ValidProject, id: &str, speed: f64, reverse: bool, ctx: Ctx) -> Outcome {
+    let sped = set_clip_speed(p, id, speed, ctx)?;
+    let now = sped.as_ref().unwrap_or(p);
+    if now.clip(id).is_none_or(|c| c.is_reverse() == reverse) {
+        return Ok(sped);
+    }
+    update_clip(now, id, &ClipPatch { reverse: Some(reverse), ..Default::default() }, ctx)
 }

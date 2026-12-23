@@ -430,6 +430,18 @@ impl SpliceApp {
                 ui.ctx().set_cursor_icon(icon);
             }
         }
+        if resp.secondary_clicked()
+            && let Some(l) = local
+        {
+            self.open_clip_menu(crate::clip_menu::target_at(
+                &self.timeline,
+                l.x,
+                hit(&self.timeline, l),
+                &rows,
+                &project,
+            ));
+        }
+        resp.context_menu(|ui| self.clip_menu_ui(ui));
         // Repaint continuously only while dragging (egui repaints on input anyway).
         if self.timeline.drag.is_some() {
             ui.ctx().request_repaint();

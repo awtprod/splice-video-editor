@@ -38,6 +38,8 @@ pub struct BinsView {
     pub descending: bool,
     pub new_bin: String,
     pub renaming: Option<(MediaId, String)>,
+    /// Scroll to this item.
+    pub reveal: Option<MediaId>,
 }
 
 impl BinsView {
@@ -297,6 +299,22 @@ impl SpliceApp {
         }
     }
 
+    /// The media list's scroll area, scrolled to the item to reveal if there is one.
+    fn reveal_row(
+        &mut self,
+        ui: &Ui,
+        items: &[std::sync::Arc<Media>],
+        per_row: usize,
+        height: f32,
+    ) -> egui::ScrollArea {
+        let area = egui::ScrollArea::vertical().auto_shrink(false);
+        let row = self.bins.reveal.take().and_then(|id| items.iter().position(|m| m.id == id)).map(|i| i / per_row);
+        match row {
+            Some(r) => area.vertical_scroll_offset(r as f32 * (height + ui.spacing().item_spacing.y)),
+            None => area,
+        }
+    }
+
     fn bin_list(&mut self, ui: &mut Ui, items: &[std::sync::Arc<Media>]) {
         let rate = self.doc.project().frame_rate;
         let row_h = 20.0;
@@ -336,7 +354,8 @@ impl SpliceApp {
                 }
             }
         });
-        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, row_h, items.len(), |ui, range| {
+        let area = self.reveal_row(ui, items, 1, row_h);
+        area.show_rows(ui, row_h, items.len(), |ui, range| {
             for i in range {
                 let m = items[i].clone();
                 let info = self.probed.get(&m.id).cloned();
@@ -415,7 +434,8 @@ impl SpliceApp {
         let cell = vec2(150.0, 112.0);
         let per_row = ((ui.available_width() / (cell.x + 6.0)).floor() as usize).max(1);
         let rows = items.len().div_ceil(per_row);
-        egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, cell.y + 6.0, rows, |ui, range| {
+        let area = self.reveal_row(ui, items, per_row, cell.y + 6.0);
+        area.show_rows(ui, cell.y + 6.0, rows, |ui, range| {
             for row in range {
                 ui.horizontal(|ui| {
                     for m in items.iter().skip(row * per_row).take(per_row) {
@@ -891,8 +911,16 @@ impl SpliceApp {
                 );
             } else {
                 let r = ui
-                    .add(egui::DragValue::new(&mut self.inspector.speed).range(10.0..=1600.0).suffix(" %").speed(1.0))
-                    .labelled_by(l.id);
+                    .horizontal(|ui| {
+                        let speed = egui::DragValue::new(&mut self.inspector.speed);
+                        let r = ui.add(speed.range(10.0..=1600.0).suffix(" %").speed(1.0)).labelled_by(l.id);
+                        let mut back = clip.is_reverse();
+                        if !splice_model::edit::is_still(&p, &clip) && ui.checkbox(&mut back, "Reverse").changed() {
+                            self.pending.push(crate::clipboard::ClipEdit::Reverse(id.clone(), back).into());
+                        }
+                        r
+                    })
+                    .inner;
                 if (r.drag_stopped() || r.lost_focus()) && (self.inspector.speed - clip.speed() * 100.0).abs() > 1e-6 {
                     speed_change = Some(self.inspector.speed / 100.0);
                 }

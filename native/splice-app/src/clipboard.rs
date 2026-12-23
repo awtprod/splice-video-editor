@@ -1,0 +1,342 @@
+//! Cut, copy, paste and the other everyday edits of selected clips, as commands: every one is an
+//! operation of `splice-model` run through [`SpliceApp::edit`], and the same call tells the
+//! menus why it is not possible now ([`SpliceApp::why_not`]).
+//!
+//! The clip clipboard is the application's own: it outlives the project it was filled from, so
+//! clips paste into another project with the media they use. A line of text ("2 clips from
+//! Splice") goes on the system clipboard with it: the system then reports Ctrl+V as a paste
+//! (with nothing on its clipboard it reports nothing at all).
+
+use std::path::Path;
+use std::sync::Arc;
+
+use egui::{Event, Key, Modifiers};
+use splice_model::edit::attributes::{Attributes, paste_attributes, retime};
+use splice_model::edit::clipboard::{ClipSet, PasteMode, Pasted, Target, copy_clips, duplicate_clips, paste_clips};
+use splice_model::edit::ops::{self, ClipPatch, Ctx, Outcome};
+use splice_model::edit::sequence::{Moved, SequenceSettings, set_sequence};
+use splice_model::edit::{Ids, replace};
+use splice_model::schema::{ClipKind, Media};
+use splice_model::{ClipId, MediaId, Time, ValidProject};
+
+use crate::app::SpliceApp;
+use crate::commands::{Command, SelectMode};
+use crate::keymap::Action;
+
+/// How long an inserted freeze frame is.
+pub const FREEZE_LENGTH: Time = Time::from_secs(2);
+
+/// The copied clips.
+#[derive(Default)]
+pub struct ClipClipboard {
+    pub set: Option<Arc<ClipSet>>,
+    /// The document they came from ([`SpliceApp::generation`]).
+    document: u64,
+    /// Text on its way to the system clipboard.
+    announce: Option<String>,
+}
+
+/// An edit of timeline clips or of the sequence itself.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ClipEdit {
+    Cut(Vec<ClipId>),
+    Copy(Vec<ClipId>),
+    /// The copied clips at the playhead.
+    Paste(PasteMode),
+    /// Copies right after the clips.
+    Duplicate(Vec<ClipId>),
+    /// The copied clip's attributes on these clips.
+    Attributes(Vec<ClipId>, Attributes),
+    /// Play backwards, or not.
+    Reverse(ClipId, bool),
+    /// A constant speed (1: normal) and direction.
+    Speed(ClipId, f64, bool),
+    /// Hold the frame at the playhead from there to the clip's end.
+    Freeze(ClipId),
+    /// Two seconds of the frame at the playhead, the rest moved along.
+    InsertFreeze(ClipId),
+    /// The source monitor's clip in place of this one's source.
+    Replace(ClipId),
+    /// The sequence's size, rate and timecode.
+    Sequence(Box<SequenceSettings>),
+}
+
+/// What an edit made, for the selection and the status bar.
+#[derive(Default)]
+struct Made {
+    pasted: Pasted,
+    held: Option<ClipId>,
+    silent: bool,
+    moved: Vec<Moved>,
+}
+
+/// What the edits read besides the project.
+struct Surroundings {
+    set: Option<Arc<ClipSet>>,
+    same_document: bool,
+    open: Vec<String>,
+    source: Option<MediaId>,
+}
+
+impl Surroundings {
+    fn copied(&self) -> splice_model::Result<&ClipSet> {
+        self.set.as_deref().ok_or_else(|| {
+            splice_model::ModelError::new(splice_model::Code::InvalidArgument, "Copy clips on the timeline first.")
+        })
+    }
+
+    /// Runs `edit` on `p`.
+    fn apply(&self, edit: &ClipEdit, p: &ValidProject, ctx: Ctx, ids: &mut Ids, made: &mut Made) -> Outcome {
+        let target = Target { same_document: self.same_document, open: &self.open };
+        let now = ctx.time;
+        match edit {
+            ClipEdit::Copy(clips) => copy_clips(p, clips, ctx.linking).map(|_| None),
+            ClipEdit::Cut(clips) => {
+                let set = copy_clips(p, clips, ctx.linking)?;
+                let all: Vec<ClipId> = set.clips.iter().map(|c| c.id.clone()).collect();
+                ops::delete_clips(p, &all, false, ctx, ids)
+            }
+            ClipEdit::Paste(mode) => paste_clips(p, self.copied()?, *mode, target, ctx, ids, &mut made.pasted),
+            ClipEdit::Duplicate(clips) => duplicate_clips(p, clips, target, ctx, ids, &mut made.pasted),
+            ClipEdit::Attributes(clips, what) => paste_attributes(p, self.copied()?, clips, *what, ctx),
+            ClipEdit::Reverse(id, on) => {
+                ops::update_clip(p, id, &ClipPatch { reverse: Some(*on), ..Default::default() }, ctx)
+            }
+            ClipEdit::Speed(id, speed, back) => retime(p, id, *speed, *back, ctx),
+            ClipEdit::Freeze(id) => replace::freeze_from(p, id, now, ctx, ids, &mut made.held),
+            ClipEdit::InsertFreeze(id) => replace::insert_freeze(p, id, now, FREEZE_LENGTH, ctx, ids, &mut made.held),
+            ClipEdit::Replace(id) => match &self.source {
+                Some(media) => replace::replace_clip(p, id, media, ctx, &mut made.silent),
+                None => splice_model::error::fail(
+                    splice_model::Code::InvalidArgument,
+                    "Open the new clip in the source monitor first.",
+                ),
+            },
+            ClipEdit::Sequence(s) => set_sequence(p, s, ctx, &mut made.moved),
+        }
+    }
+}
+
+fn count(n: usize) -> String {
+    format!("{n} clip{}", if n == 1 { "" } else { "s" })
+}
+
+impl SpliceApp {
+    fn surroundings(&self) -> Surroundings {
+        Surroundings {
+            set: self.clips.set.clone(),
+            same_document: self.clips.document == self.generation,
+            open: self.doc.nests.iter().filter_map(|f| f.sequence.clone()).collect(),
+            source: self.source.media.clone(),
+        }
+    }
+
+    /// Runs one of the clip edits.
+    pub fn clip_edit(&mut self, edit: ClipEdit) -> Result<(), String> {
+        let around = self.surroundings();
+        // Copied first: a cut deletes what it copies.
+        let copied = match &edit {
+            ClipEdit::Copy(ids) | ClipEdit::Cut(ids) => {
+                Some(copy_clips(self.doc.project(), ids, self.prefs.linked_selection).map_err(|e| e.message)?)
+            }
+            _ => None,
+        };
+        let mut made = Made::default();
+        let changed = self.edit(|p, ctx, ids| around.apply(&edit, p, ctx, ids, &mut made))?;
+        if let Some(mut set) = copied {
+            let base = self.doc.base_dir().map(Path::to_path_buf);
+            for m in &mut set.media {
+                name_files_in_full(Arc::make_mut(m), base.as_deref());
+            }
+            let n = count(set.clips.len());
+            self.clips = ClipClipboard {
+                set: Some(Arc::new(set)),
+                document: self.generation,
+                announce: Some(format!("{n} from Splice")),
+            };
+            self.notify(format!("{} {n}.", if changed { "Cut" } else { "Copied" }));
+            return Ok(());
+        }
+        let frame = self.doc.project().frame_rate;
+        match edit {
+            ClipEdit::Paste(_) | ClipEdit::Duplicate(_) => {
+                let n = count(made.pasted.clips.len());
+                // Ready for the next one, as after an insert from the source monitor.
+                if matches!(edit, ClipEdit::Paste(_)) {
+                    self.doc.editor.time = frame.frames(frame.frame_ceil(made.pasted.end));
+                }
+                self.select(made.pasted.clips, SelectMode::Replace);
+                self.probe_new_media();
+                let brought = match made.pasted.media.len() {
+                    0 => String::new(),
+                    1 => format!(" {} came along into the bins.", made.pasted.media[0]),
+                    k => format!(" {k} media items came along into the bins."),
+                };
+                let verb = if matches!(edit, ClipEdit::Paste(_)) { "Pasted" } else { "Duplicated" };
+                self.notify(format!("{verb} {n}.{brought}"));
+            }
+            ClipEdit::Attributes(ids, _) => {
+                let n = count(ids.len());
+                self.notify(if changed {
+                    format!("Pasted attributes on {n}.")
+                } else {
+                    "These clips have those attributes already.".into()
+                });
+            }
+            ClipEdit::Freeze(_) | ClipEdit::InsertFreeze(_) => {
+                self.select(made.held.into_iter().collect(), SelectMode::Replace);
+                self.notify("Froze the frame at the playhead. Remove the speed ramp under Effects to play it again.");
+            }
+            ClipEdit::Replace(_) => {
+                let name = around
+                    .source
+                    .and_then(|m| self.doc.project().media_by_id(&m).map(|m| m.name.clone()))
+                    .unwrap_or_default();
+                let sound = if made.silent { " It has no sound: the old sound stays, unlinked." } else { "" };
+                self.notify(format!("Replaced the clip with {name}.{sound}"));
+            }
+            ClipEdit::Sequence(_) if changed => {
+                self.timeline.zoom_to_fit(self.doc.project().timeline_end());
+                self.program_rerender();
+                let moved = match made.moved.len() {
+                    0 => String::new(),
+                    n => format!(" {} moved to the nearest new frame.", count(n)),
+                };
+                self.notify(format!("Changed the sequence settings.{moved}"));
+            }
+            _ => {}
+        }
+        self.inspector.clip = None;
+        Ok(())
+    }
+
+    /// Why `edit` would be refused now (`None`: it would not).
+    pub fn why_not(&self, edit: &ClipEdit) -> Option<String> {
+        self.dry_run(|p, ctx, ids| self.surroundings().apply(edit, p, ctx, ids, &mut Made::default()))
+    }
+
+    /// Runs an operation without keeping its result: why it would be refused.
+    pub(crate) fn dry_run(&self, f: impl FnOnce(&ValidProject, Ctx, &mut Ids) -> Outcome) -> Option<String> {
+        let e = &self.doc.editor;
+        let ctx = Ctx {
+            time: e.time,
+            selected: e.selected.as_deref(),
+            linking: self.prefs.linked_selection,
+            block: e.edit_block.as_deref(),
+        };
+        f(self.doc.project(), ctx, &mut e.ids.clone()).err().map(|e| e.message)
+    }
+
+    /// Which clips new sequence settings would move, or why they are refused.
+    pub(crate) fn sequence_check(&self, s: &SequenceSettings) -> Result<Vec<Moved>, String> {
+        let mut moved = Vec::new();
+        match self.dry_run(|p, ctx, _| set_sequence(p, s, ctx, &mut moved)) {
+            Some(why) => Err(why),
+            None => Ok(moved),
+        }
+    }
+
+    /// The picture clip an edit "at the playhead" is about: a selected one there, else the top
+    /// one there, else the selected one.
+    pub(crate) fn picture_at_playhead(&self) -> Option<ClipId> {
+        let (p, t) = (self.doc.project(), self.doc.editor.time);
+        let picture = |id: &&ClipId| p.clip(id).is_some_and(|c| c.kind == ClipKind::Video);
+        let here = |id: &&ClipId| p.clip(id).is_some_and(|c| c.start <= t && t < c.end());
+        let selected = || self.selection.iter().filter(picture);
+        selected()
+            .find(here)
+            .cloned()
+            .or_else(|| splice_model::edit::clip_at(p, &ClipKind::Video, t).map(|c| c.id.clone()))
+            .or_else(|| selected().next().cloned())
+    }
+
+    /// The selected clip a replace is about: the picture of a linked pair.
+    pub(crate) fn clip_to_replace(&self) -> Option<ClipId> {
+        let p = self.doc.project();
+        let kind = |id: &&ClipId| p.clip(id).is_some_and(|c| c.kind == ClipKind::Video);
+        self.selection.iter().find(kind).or_else(|| self.selection.iter().next()).cloned()
+    }
+
+    /// Runs the clip edits' keyboard actions.
+    pub(crate) fn clip_action(&mut self, a: Action) -> Result<(), String> {
+        let selected: Vec<ClipId> = self.selection.iter().cloned().collect();
+        let edit = match a {
+            Action::Cut => ClipEdit::Cut(selected),
+            Action::Copy => ClipEdit::Copy(selected),
+            Action::Paste => ClipEdit::Paste(PasteMode::Place),
+            Action::PasteInsert => ClipEdit::Paste(PasteMode::Insert),
+            Action::Duplicate => ClipEdit::Duplicate(selected),
+            Action::PasteAttributes => return self.ask_attributes(),
+            Action::FreezeFrame => {
+                ClipEdit::Freeze(self.picture_at_playhead().ok_or("Move the playhead over a picture clip.")?)
+            }
+            Action::InsertFreezeFrame => {
+                ClipEdit::InsertFreeze(self.picture_at_playhead().ok_or("Move the playhead over a picture clip.")?)
+            }
+            Action::ReplaceClip => {
+                ClipEdit::Replace(self.clip_to_replace().ok_or("Select the clip on the timeline to replace.")?)
+            }
+            Action::SequenceSettings => {
+                self.ask_sequence_settings();
+                return Ok(());
+            }
+            _ => return Ok(()),
+        };
+        self.clip_edit(edit)
+    }
+
+    /// Probes media that came with pasted clips.
+    fn probe_new_media(&mut self) {
+        let new: Vec<_> = self
+            .doc
+            .project()
+            .media
+            .iter()
+            .filter(|m| !self.probed.contains_key(&m.id))
+            .filter_map(|m| self.resolve_media(m).map(|f| (m.id.clone(), f.path)))
+            .collect();
+        for (id, path) in new {
+            self.prober.probe(path, Some(id));
+        }
+    }
+
+    /// Puts the copied clips' line of text on the system clipboard.
+    pub(crate) fn announce_copy(&mut self, ctx: &egui::Context) {
+        if let Some(text) = self.clips.announce.take() {
+            ctx.copy_text(text);
+        }
+    }
+}
+
+/// The key press behind a clipboard event: the window system reports Ctrl+C, Ctrl+X and Ctrl+V
+/// (and Shift+Delete on Windows) as copy, cut and paste, not as keys.
+pub fn as_key(e: &Event, held: Modifiers) -> Option<(Key, Option<Key>, Modifiers)> {
+    Some(match e {
+        Event::Copy => (Key::C, None, Modifiers::COMMAND),
+        Event::Cut if held.shift && !held.command => (Key::Delete, None, Modifiers::SHIFT),
+        Event::Cut => (Key::X, None, Modifiers::COMMAND),
+        Event::Paste(_) => (Key::V, None, Modifiers::COMMAND),
+        _ => return None,
+    })
+}
+
+/// Names `m`'s files (and those of a sequence nested in it) by their whole paths, so they are the
+/// same files from any project's folder.
+fn name_files_in_full(m: &mut Media, base: Option<&Path>) {
+    if let Some(base) = base {
+        for field in [Some(&mut m.src), m.path.as_mut(), m.original_src.as_mut()].into_iter().flatten() {
+            if let Some(full) = crate::document::relative_file(field, base) {
+                *field = full.to_string_lossy().into_owned();
+            }
+        }
+    }
+    for inner in m.nested_project.iter_mut().flat_map(|n| &mut n.media) {
+        name_files_in_full(Arc::make_mut(inner), base);
+    }
+}
+
+impl From<ClipEdit> for Command {
+    fn from(e: ClipEdit) -> Command {
+        Command::Clip(e)
+    }
+}

@@ -313,6 +313,12 @@ pub struct SpliceApp {
     pub record_opens: Option<Vec<String>>,
     /// Commands queued by panels this frame.
     pub pending: Vec<Command>,
+    /// The copied clips.
+    pub clips: crate::clipboard::ClipClipboard,
+    /// The timeline's right-click menu.
+    pub clip_menu: crate::clip_menu::ClipMenu,
+    /// The document that was asked whether to match its first clip.
+    pub match_asked: Option<u64>,
     pub frame_stats: FrameStats,
     saved_layout: Option<String>,
     /// Set when the window may close (after the unsaved-changes prompt).
@@ -406,6 +412,7 @@ impl SpliceApp {
         let keymap_text = std::fs::read_to_string(config_dir.join("keymap.txt"))
             .ok()
             .filter(|t| Keymap::parse(t).is_ok())
+            .map(crate::keymap::with_added_actions)
             .unwrap_or_else(|| crate::keymap::DEFAULT_KEYMAP.to_string());
         let keymap = Keymap::parse(&keymap_text).unwrap_or_default();
         let dock = std::fs::read_to_string(config_dir.join("layout.ron"))
@@ -470,6 +477,9 @@ impl SpliceApp {
             errors: std::collections::VecDeque::new(),
             record_opens: None,
             pending: Vec::new(),
+            clips: Default::default(),
+            clip_menu: Default::default(),
+            match_asked: None,
             frame_stats: FrameStats::default(),
             saved_layout: None,
             allow_close: false,
@@ -1301,6 +1311,7 @@ impl SpliceApp {
         phases.mark("panels");
         self.show_dialog(&ctx);
         self.run_pending();
+        self.announce_copy(&ctx);
         phases.mark("dialogs");
 
         // Monitors: decode and draw after the panels have sized them.
@@ -1433,7 +1444,7 @@ impl SpliceApp {
                     egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
                         Some((*key, *physical_key, *modifiers))
                     }
-                    _ => None,
+                    e => crate::clipboard::as_key(e, i.modifiers),
                 })
                 .collect()
         });
@@ -1484,6 +1495,8 @@ impl SpliceApp {
                     self.offer_recoveries();
                     ui.close();
                 }
+                ui.separator();
+                self.menu_item(ui, "Sequence settings…", Action::SequenceSettings);
                 ui.separator();
                 self.menu_item(ui, "Import media…", Action::Import);
                 if ui.button("Import folder…").clicked() {
@@ -1554,6 +1567,13 @@ impl SpliceApp {
                 self.menu_item(ui, "Undo", Action::Undo);
                 self.menu_item(ui, "Redo", Action::Redo);
                 ui.separator();
+                self.menu_item(ui, "Cut", Action::Cut);
+                self.menu_item(ui, "Copy", Action::Copy);
+                self.menu_item(ui, "Paste", Action::Paste);
+                self.menu_item(ui, "Paste insert", Action::PasteInsert);
+                self.menu_item(ui, "Paste attributes…", Action::PasteAttributes);
+                self.menu_item(ui, "Duplicate", Action::Duplicate);
+                ui.separator();
                 self.menu_item(ui, "Delete", Action::Delete);
                 self.menu_item(ui, "Ripple delete", Action::RippleDelete);
                 self.menu_item(ui, "Select all", Action::SelectAll);
@@ -1576,6 +1596,9 @@ impl SpliceApp {
                 self.menu_item(ui, "Insert", Action::Insert);
                 self.menu_item(ui, "Overwrite", Action::Overwrite);
                 self.menu_item(ui, "Append", Action::Append);
+                self.menu_item(ui, "Replace selected clip", Action::ReplaceClip);
+                self.menu_item(ui, "Freeze frame from playhead", Action::FreezeFrame);
+                self.menu_item(ui, "Insert 2 s freeze frame", Action::InsertFreezeFrame);
                 ui.separator();
                 self.menu_item(ui, "Mark In", Action::MarkIn);
                 self.menu_item(ui, "Mark Out", Action::MarkOut);
@@ -1650,7 +1673,7 @@ impl SpliceApp {
         });
     }
 
-    fn menu_item(&mut self, ui: &mut Ui, label: &str, action: Action) {
+    pub(crate) fn menu_item(&mut self, ui: &mut Ui, label: &str, action: Action) {
         let keys = self.keymap.keys_of(action);
         let b = egui::Button::new(label).shortcut_text(keys);
         if ui.add(b).clicked() {
