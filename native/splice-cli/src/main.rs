@@ -273,10 +273,7 @@ fn validate(args: &Args) -> Result<ExitCode, Fail> {
                 Some(path) => {
                     length(m, &path)?;
                 }
-                None if m.offline == Some(true) => {
-                    return Err(splice_engine::EngineError::Plan(format!("Relink {} before exporting.", m.name)));
-                }
-                None => return Err(splice_engine::EngineError::Plan("Media file is unavailable".into())),
+                None => return Err(splice_engine::export::unavailable(m)),
             }
         }
         splice_engine::export::check_footage_with(seq, first, stop, &resolve, &mut length)
@@ -483,6 +480,8 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
         let provider =
             splice_audio::source::MediaProvider::new(move |m| splice_engine::resolve_media(m, root.as_deref()));
         let span = splice_engine::export::export_range(seq, options.range)?;
+        // Footage that is missing or too short is said as the picture's, before the sound is mixed.
+        splice_engine::export::check_footage(&mut engine, seq, span.0, span.1)?;
         let sound = splice_audio::deliver::program(seq, span, finishing, Arc::new(provider), &cancel, || {})
             .map_err(|e| if cancel.load(Ordering::SeqCst) { cancelled() } else { Fail(1, format!("sound: {e}")) })?;
         options.audio = Some(sound.source);

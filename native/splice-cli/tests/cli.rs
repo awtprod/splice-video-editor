@@ -289,6 +289,15 @@ fn a_silent_or_missing_sound_is_never_silent_about_it() {
     let err = String::from_utf8_lossy(&o.stderr).into_owned();
     assert_eq!(o.status.code(), Some(1), "{err}");
     assert!(err.contains("sound") && err.contains("tone"), "{err}");
+    // The picture's file is gone too: that is what is said, as before the export had sound.
+    for f in std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()) {
+        if f.extension().is_some_and(|e| e == "mov" || e == "mkv" || e == "mp4") && f != out {
+            std::fs::remove_file(f).unwrap();
+        }
+    }
+    let o = splice(&["export", &s(&p), &s(&out), "--codec", "prores_proxy"]);
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(o.status.code() == Some(1) && err.contains("Media file is unavailable"), "{err}");
     assert_eq!(std::fs::read(&out).unwrap(), b"an earlier delivery");
 }
 

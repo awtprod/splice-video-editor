@@ -388,10 +388,20 @@ pub fn check_sequence(seq: &Project) -> Result<()> {
     Ok(())
 }
 
-/// The reference export's footage checks, before anything is rendered: a picture clip may not
-/// read more than 50 ms past its source's end ("ends before this clip's out point"), and the
-/// clip before a dissolve or wipe must have the footage its tail plays ("needs ... of unused
-/// outgoing footage").
+/// Why an export stops at media with no file, in the reference's words: an offline item asks to
+/// relink; a file that is simply not there is unavailable.
+pub fn unavailable(m: &splice_model::schema::Media) -> EngineError {
+    EngineError::Plan(if m.offline == Some(true) {
+        format!("Relink {} before exporting.", m.name)
+    } else {
+        "Media file is unavailable".into()
+    })
+}
+
+/// The reference export's footage checks, before anything is rendered or mixed: an enabled
+/// picture clip has its file, a picture clip may not read more than 50 ms past its source's end
+/// ("ends before this clip's out point"), and the clip before a dissolve or wipe must have the
+/// footage its tail plays ("needs ... of unused outgoing footage").
 ///
 /// Only clips (and transition tails) that draw in timeline frames `[first, stop)` are checked:
 /// a broken file elsewhere in the sequence does not stop a range that does not use it.
@@ -475,6 +485,15 @@ pub fn check_footage_with(
         // the next clip's dissolve or wipe is checked with that clip (below), as the prior.
         if !overlaps(clip.start - before_time, clip.end()) {
             continue;
+        }
+        if clip.is_enabled()
+            && let Some(m) = clip.media_id.as_deref().and_then(|id| seq.media_by_id(id))
+        {
+            let (root, _) = plan::root_media(seq, m)?;
+            let made = root.nested_project.is_some() || root.native_generator.is_some() || root.multicam.is_some();
+            if !made && resolve(root).is_none() {
+                return Err(unavailable(root));
+            }
         }
         let Some((actual, name, sub_in)) = length(clip)? else { continue };
         let speed = clip.speed();
