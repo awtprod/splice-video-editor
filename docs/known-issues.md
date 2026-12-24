@@ -14,6 +14,11 @@ What is not built at all is listed under [What it lacks](../README.md#what-it-la
   after you choose them. On `dev` Splice can also use an FFmpeg you installed
   ([H.264 and HEVC](../README.md#h264-and-hevc)). Meanwhile, export ProRes or DNxHR and convert it.
 
+- **A Premiere project saved back on Windows names the media you added in a form other programs may
+  not find** (paths that begin with `\\?\`), and an AAF made from such a project can name them
+  wrongly too. `dev` writes ordinary paths, and corrects the old ones when it hands work over.
+  Meanwhile, relink those clips in Premiere if it says they are offline.
+
 ### In both
 
 - **Exports waiting in the render queue are not kept** (the queue is on `dev`). Quitting asks first;
