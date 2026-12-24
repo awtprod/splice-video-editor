@@ -141,6 +141,9 @@ impl SpliceApp {
                 Some((mut name, given)) => {
                     let mut typed = Limited(&mut name, MAX_NAME);
                     let field = egui::TextEdit::singleline(&mut typed).hint_text("Name of the look");
+                    // Escape is the field's, not the shortcut that deselects the title.
+                    let keys = egui::EventFilter { escape: true, ..field.get_event_filter() };
+                    let field = field.event_filter(keys);
                     let r = ui.add(field.desired_width(110.0));
                     field_limit(ui.ctx(), r.id, MAX_NAME);
                     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Name of the look"));

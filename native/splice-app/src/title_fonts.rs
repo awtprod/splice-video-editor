@@ -252,20 +252,17 @@ fn short(name: &str) -> String {
 }
 
 /// The typefaces a project's titles name (its nested sequences' too) that are not on this
-/// computer. Empty while the fonts are still being read.
-pub fn missing(p: &Project) -> BTreeSet<String> {
+/// computer. `None`: it names some, and the computer's are still being read.
+pub fn missing(p: &Project) -> Option<BTreeSet<String>> {
     let mut named = BTreeSet::new();
     names(p, &mut named);
     named.retain(|n| !TITLE_FONTS.contains(&n.as_str()));
-    if named.is_empty() {
-        return named;
+    if !named.is_empty() {
+        fonts::fonts().start();
+        let l = fonts::fonts().ready()?;
+        named.retain(|n| l.family(n).is_none());
     }
-    fonts::fonts().start();
-    match fonts::fonts().ready() {
-        Some(l) => named.retain(|n| l.family(n).is_none()),
-        None => named.clear(),
-    }
-    named
+    Some(named)
 }
 
 fn names(p: &Project, out: &mut BTreeSet<String>) {
@@ -279,7 +276,15 @@ fn names(p: &Project, out: &mut BTreeSet<String>) {
 
 /// Says in the export dialog which titles will not be drawn in their own typeface.
 pub(crate) fn export_warning(ui: &mut Ui, p: &Project) {
-    let missing = missing(p);
+    let Some(missing) = missing(p) else {
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
+        ui.colored_label(
+            theme::WARN,
+            "Reading this computer's fonts: whether it has the typefaces of the titles is not known yet. \
+             An export waits for them.",
+        );
+        return;
+    };
     if missing.is_empty() {
         return;
     }
@@ -293,4 +298,24 @@ pub(crate) fn export_warning(ui: &mut Ui, p: &Project) {
             TITLE_FONTS[0]
         ),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typefaces_of_titles_in_nested_sequences_are_named_too() {
+        let of = |font: &str, media: serde_json::Value| {
+            serde_json::json!({"name": "p", "width": 320, "height": 180, "fps": 25, "media": media, "clips": [
+                {"id": "t", "mediaId": null, "type": "title", "track": 1, "start": 0, "duration": 1, "in": 0, "title": "A",
+                    "titleStyle": {"fontFamily": font}}]})
+        };
+        let nest = |inner| serde_json::json!([{"id": "n", "name": "Nest", "src": "", "type": "video", "duration": 1, "nestedProject": inner}]);
+        let p = of("Outer Face", nest(of("Middle Face", nest(of("Inner Face", serde_json::json!([]))))));
+        let p = splice_model::migrate::open_any(&p.to_string()).unwrap().project;
+        let mut found = BTreeSet::new();
+        names(&p, &mut found);
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), ["Inner Face", "Middle Face", "Outer Face"]);
+    }
 }

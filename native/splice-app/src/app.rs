@@ -1248,7 +1248,9 @@ impl SpliceApp {
             .rendered
             .as_ref()
             .is_some_and(|(rt, rp, rs)| *rt == t && splice_model::ValidProject::ptr_eq(rp, &p) && *rs == size);
-        if same && !self.program_force && self.transport.rate == 0.0 && self.program.last != Drawn::Waiting {
+        // (Drawn again, too, once the fonts its titles were not drawn in have been read.)
+        let fonts = splice_engine::title::waiting(self.program.renderer.notices());
+        if same && !self.program_force && self.transport.rate == 0.0 && self.program.last != Drawn::Waiting && !fonts {
             return false;
         }
         self.program_force = false;
@@ -1373,6 +1375,9 @@ impl SpliceApp {
         busy |= self.queue.unfinished() > 0 || self.interchange.is_some();
         self.program.renderer.set_waker(&ctx);
         busy |= self.update_program();
+        if splice_engine::title::waiting(self.program.renderer.notices()) {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         phases.mark("program monitor");
         busy |= self.source.update(self.gpu.as_ref());
         phases.mark("source monitor");

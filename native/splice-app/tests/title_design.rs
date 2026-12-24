@@ -90,6 +90,16 @@ fn pointer(h: &mut Harness<'_, SpliceApp>, to: Pos2, pressed: Option<bool>, modi
     h.step();
 }
 
+/// A click. (Both halves in one step: the harness's clock moves a quarter second a frame.)
+fn click_at(h: &mut Harness<'_, SpliceApp>, at: Pos2) {
+    pointer(h, at, None, Modifiers::NONE);
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+    }
+    h.step();
+    h.step();
+}
+
 /// Drags the title by `by` points on the monitor, `modifiers` held.
 fn drag(h: &mut Harness<'_, SpliceApp>, id: &ClipId, by: Vec2, modifiers: Modifiers) {
     let from = middle(h, id);
@@ -232,6 +242,104 @@ fn a_look_is_saved_and_put_on_another_title_and_kept_for_the_next_session() {
 }
 
 #[test]
+fn escape_leaves_the_name_of_a_look_and_the_title_selected() {
+    let _serial = serial();
+    let Some((mut h, id)) = titled("title-look-escape", "Hello") else { return };
+    click(&mut h, "Save look…");
+    type_text(&mut h, "My look");
+    assert!(h.query_by_label("Name of the look").is_some());
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    h.step();
+    h.step();
+    assert!(h.query_by_label("Name of the look").is_none(), "cancelled");
+    assert!(
+        h.state().doc.editor.selected.as_ref() == Some(&id),
+        "the key was the field's, not the shortcut that deselects"
+    );
+    // The next name starts empty.
+    click(&mut h, "Save look…");
+    type_text(&mut h, "Second");
+    press(&mut h, Modifiers::NONE, Key::Enter);
+    h.step();
+    let names: Vec<&str> = h.state().prefs.title_looks.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names, ["Second"]);
+    // Without the field Escape is the shortcut again.
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    h.step();
+    assert!(h.state().doc.editor.selected.as_ref() != Some(&id));
+}
+
+#[test]
+fn the_title_look_whose_cross_is_clicked_is_removed() {
+    let _serial = serial();
+    let Some((mut h, id)) = titled("title-look-remove", "Hello") else { return };
+    let title = clip(&h, &id);
+    for name in ["One", "Two", "Three"] {
+        h.state_mut().save_title_look(&title, name).unwrap();
+    }
+    click(&mut h, "Looks");
+    h.get_all_by_label("×").nth(1).expect("a cross beside each").click();
+    h.step();
+    h.step();
+    let names: Vec<&str> = h.state().prefs.title_looks.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names, ["One", "Three"]);
+}
+
+#[test]
+fn the_title_on_top_is_the_one_picked() {
+    let _serial = serial();
+    let Some((mut h, below)) = titled("title-on-top", "Hello") else { return };
+    h.state_mut().run(Command::NewTitle { at: Time::ZERO }).unwrap();
+    let above = clip_ids(h.state()).into_iter().find(|c| *c != below).unwrap();
+    let patch = TitlePatch { text: Some("Hello".into()), y: Some(50.0), ..Default::default() };
+    h.state_mut().run(Command::SetTitle(above.clone(), Box::new(patch))).unwrap();
+    let track = |h: &Harness<'_, SpliceApp>, id: &ClipId| clip(h, id).track.index();
+    let (below, above) = if track(&h, &below) < track(&h, &above) { (below, above) } else { (above, below) };
+    for first in [&below, &above] {
+        h.state_mut().run(Command::Select(vec![first.clone()], SelectMode::Replace)).unwrap();
+        settle(&mut h);
+        let at = middle(&h, &above);
+        assert!((at - middle(&h, &below)).length() < 2.0, "one is on the other");
+        click_at(&mut h, at);
+        assert!(h.state().selection.contains(&above) && !h.state().selection.contains(&below));
+    }
+}
+
+#[test]
+fn a_paused_monitor_draws_a_title_again_once_the_fonts_are_read() {
+    let _serial = serial();
+    let Some((mut h, id)) = titled("title-late-fonts", "Hello") else { return };
+    // (Fonts that are never read until the test says so.)
+    let slow = Fonts::stuck(vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("../splice-engine/tests/fonts")]);
+    use_fonts(slow.clone());
+    let patch = TitlePatch { font: Some("Splice Test Sans".into()), ..Default::default() };
+    h.state_mut().run(Command::SetTitle(id.clone(), Box::new(patch))).unwrap();
+    settle(&mut h);
+    let waiting = |a: &SpliceApp| splice_engine::title::waiting(a.program.renderer.notices());
+    assert!(waiting(h.state()), "drawn in DM Sans meanwhile, and said");
+    // The export dialog does not know yet either, and says that.
+    open_export(&mut h);
+    h.step();
+    h.step();
+    assert!(h.query_all_by_label_contains("An export waits for them").next().is_some(), "in the export dialog");
+    assert!(h.query_all_by_label_contains("not on this computer").next().is_none());
+    h.state_mut().dialog = None;
+    h.step();
+    let before = h.state().title_corners(&id).unwrap();
+    let (time, edits) = (h.state().doc.editor.time, depth(&h));
+    slow.read_now();
+    step_until(&mut h, "the title in its own font", |a| !waiting(a));
+    settle(&mut h);
+    let after = h.state().title_corners(&id).unwrap();
+    assert!((after[1] - after[0]).length() != (before[1] - before[0]).length(), "another typeface, another width");
+    assert_eq!((h.state().doc.editor.time, depth(&h)), (time, edits), "nobody touched anything");
+    open_export(&mut h);
+    h.step();
+    h.step();
+    assert!(h.query_all_by_label_contains("this computer").next().is_none(), "nothing to say any more");
+}
+
+#[test]
 fn a_title_is_dragged_on_the_monitor_and_snaps() {
     let _serial = serial();
     let Some((mut h, id)) = titled("title-drag", "Hello") else { return };
@@ -241,13 +349,7 @@ fn a_title_is_dragged_on_the_monitor_and_snaps() {
     // The text stands on the middle of the frame; a click selects it and changes nothing.
     let before = depth(&h);
     let m = middle(&h, &id);
-    pointer(&mut h, m, None, Modifiers::NONE);
-    // (Both in one step: the harness's clock moves a quarter second a frame.)
-    for pressed in [true, false] {
-        h.event(Event::PointerButton { pos: m, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
-    }
-    h.step();
-    h.step();
+    click_at(&mut h, m);
     assert!(h.state().selection.contains(&id), "selected by a click");
     assert_eq!(depth(&h), before);
     // Away from any line: exactly as far as the pointer went, one edit.
@@ -376,7 +478,7 @@ fn an_export_warns_of_a_typeface_that_is_not_here() {
     open_export(&mut h);
     h.step();
     h.step();
-    assert!(h.query_by_label_contains("not on this computer").is_none());
+    assert!(h.query_all_by_label_contains("not on this computer").next().is_none());
     press(&mut h, Modifiers::NONE, Key::Escape);
     let patch = TitlePatch { font: Some("Fancy Script".into()), ..Default::default() };
     h.state_mut().dialog = None;
