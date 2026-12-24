@@ -531,9 +531,9 @@ jobs:
 
   windows:
     runs-on: windows-latest
-    # Build, lint, tests, smoke test and the package; the reference conformance suites run in
-    # windows-conformance from this job's binaries. 65: about 1.5 x the slowest measured run of
-    # these steps (43 min, 2026-12-06/07: clippy 5.2, tests 26.8, release build 9.6).
+    # Lint and tests; the release build, its smoke test and the package are in windows-release,
+    # beside this job. 65: the slowest measured run of these steps is 53 min (2026-12-24, a runner
+    # half as slow again as usual: clippy 5.3, test build 14, tests 33); usually about 30.
     timeout-minutes: 65
     env:
       GPL_SHA256: 401dffcf14c301082e1fc03b0bc876b92ea676bfc521fc56e80a1537d137034f
@@ -609,9 +609,6 @@ jobs:
           # splice-app's off-screen interface tests render on WARP and keep their screenshots.
           SPLICE_SCREENS: ${{ runner.temp }}/screens
         run: cargo test --locked -- --nocapture 2>&1 | tee "$RUNNER_TEMP/test.log"
-      - name: Release build
-        working-directory: native
-        run: cargo build --locked --release -p splice-player -p splice-cli -p splice-app -p splice-audio -p splice-interchange
       - name: Upload editor screenshots
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -620,6 +617,60 @@ jobs:
           path: ${{ runner.temp }}/screens
           if-no-files-found: error
           retention-days: 14
+
+  # The release build, its smoke test, the binaries windows-conformance runs and the package.
+  # Apart from the windows job because neither needs the other's output (`cargo test` builds the
+  # dev profile): one after the other they reached the 65 minute limit with every test passing.
+  windows-release:
+    runs-on: windows-latest
+    # 35: the build took 11.4 min on that same slow runner, setup and the rest about 2.
+    timeout-minutes: 35
+    env:
+      GPL_SHA256: 401dffcf14c301082e1fc03b0bc876b92ea676bfc521fc56e80a1537d137034f
+      # bindgen's libclang (LLVM is on the runner image).
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      # The software adapter is WARP through Direct3D 12.
+      WGPU_BACKEND: dx12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Rust toolchain (pinned in native/rust-toolchain.toml)
+        working-directory: native
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal
+          rustc --version
+          test "$(rustc --version | cut -d' ' -f2)" = "$channel"
+      - uses: ./native/ffmpeg
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/downloads
+          key: ffmpeg-windows-${{ env.GPL_SHA256 }}
+      - name: GPL test commands, checksums verified
+        run: |
+          set -euo pipefail
+          dl="$RUNNER_TEMP/downloads"; mkdir -p "$dl"
+          fetch() { [ -f "$dl/$1" ] || curl -sSfL --retry 3 -o "$dl/$1" "$FFMPEG_RELEASE/$1"; echo "$2  $dl/$1" | sha256sum -c -; }
+          fetch "$FFMPEG_BUILD-win64-gpl-8.1.zip" "$GPL_SHA256"
+          # The runner image has no unzip; Windows' own tar (bsdtar) reads zip files.
+          mkdir -p "$RUNNER_TEMP/gpl-zip"
+          "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$dl/$FFMPEG_BUILD-win64-gpl-8.1.zip")" -C "$(cygpath -w "$RUNNER_TEMP/gpl-zip")"
+          lgpl=$(cygpath -w "$RUNNER_TEMP/lgpl")
+          gpl=$(cygpath -w "$RUNNER_TEMP/gpl-zip/$FFMPEG_BUILD-win64-gpl-8.1")
+          {
+            echo "FFMPEG_DIR=$lgpl"
+            echo "SPLICE_TEST_FFMPEG=$gpl\\bin\\ffmpeg.exe"
+            echo "SPLICE_TEST_FFPROBE=$gpl\\bin\\ffprobe.exe"
+            echo "SPLICE_TEST_TMP=$(cygpath -w "$RUNNER_TEMP/splice-tests")"
+          } >> "$GITHUB_ENV"
+          # The LGPL DLLs on PATH for the binaries.
+          echo "$lgpl\\bin" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/splice-tests"
+      - name: Release build
+        working-directory: native
+        run: cargo build --locked --release -p splice-player -p splice-cli -p splice-app -p splice-audio -p splice-interchange
       - name: Player smoke test (headless, WARP)
         working-directory: native
         run: |
@@ -664,10 +715,10 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # The reference conformance suites against the windows job's release binaries, in two shards
+  # The reference conformance suites against windows-release's binaries, in two shards
   # side by side; every shard must pass. Together they run what the windows job ran before.
   windows-conformance:
-    needs: windows
+    needs: windows-release
     runs-on: windows-latest
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
@@ -722,7 +773,7 @@ jobs:
           mkdir -p native/target/release "$RUNNER_TEMP/lgpl/bin"
           cp "$kit"/release/*.exe native/target/release/
           # Beside the executables (Windows looks there first) and on PATH (lgpl\bin, as the
-          # windows job has them).
+          # windows-release job has them).
           cp "$kit"/bin/*.dll native/target/release/
           cp "$kit"/bin/*.dll "$RUNNER_TEMP/lgpl/bin/"
           ls -l native/target/release
