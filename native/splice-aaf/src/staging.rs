@@ -68,6 +68,7 @@ impl Staging {
         // Its final name, made new (fails if it exists), then locked before anything else is
         // written in it. A scan in between finds no lock file: "possibly in use", never "safe".
         let root = folder.join(format!("{STAGING}{}", &seed[..13]));
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut private = std::fs::DirBuilder::new();
         // What is staged may replace a file others cannot read.
         #[cfg(unix)]
