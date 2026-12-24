@@ -91,8 +91,9 @@ impl Clock {
     }
 
     /// This thread waits for something other than the clock (another thread's end) until the
-    /// returned value is dropped.
-    pub(crate) fn away(&self) -> Away<'_> {
+    /// returned value is dropped. The clock goes on without it from here: a device is told to stop
+    /// first, or it plays on for as long as this thread takes to say so.
+    pub fn away(&self) -> Away<'_> {
         #[cfg(feature = "test-hooks")]
         if let Some(s) = &self.steps {
             s.leave();
@@ -124,7 +125,7 @@ impl Drop for Working {
     }
 }
 
-pub(crate) struct Away<'a>(#[cfg_attr(not(feature = "test-hooks"), allow(dead_code))] &'a Clock);
+pub struct Away<'a>(#[cfg_attr(not(feature = "test-hooks"), allow(dead_code))] &'a Clock);
 
 impl Drop for Away<'_> {
     fn drop(&mut self) {

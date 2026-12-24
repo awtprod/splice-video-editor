@@ -961,6 +961,7 @@ impl Device for NullDevice {
     fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
+            let _away = self.clock.away();
             let _ = t.join();
         }
     }
@@ -1520,9 +1521,9 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.send(Command::Stop);
+        self.device.stop();
         let time = self.shared.time.clone();
         let _away = time.away();
-        self.device.stop();
         if let Some(t) = self.feeder.take() {
             let _ = t.join();
         }

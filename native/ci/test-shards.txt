@@ -4,8 +4,9 @@
 # workflow's lint jobs: add a new one to the shard that takes the least time.
 #
 # splice-app is split because its interface tests take half of the whole time. The other shards
-# build without it. Measured 2026-12-24 on Linux and Windows runners, tests alone: app-1 8 and
-# 10 min, app-2 8 and 10, engine 7 and 7, model 6 and 7.
+# build without it. The whole jobs on 2026-12-24, Linux and Windows: app-1 17 and 24 min, app-2 13
+# and 21, engine (Windows) 9, model 8 and 11. When an app shard nears 30, start an app-3 here and in
+# the workflow's two test jobs.
 
 [app-1]
 splice-app: effects edit_basics pro queue system_clipboard review fuzz edits_and_sound media_files session captions

@@ -743,6 +743,7 @@ impl splice_audio::realtime::Device for Capture {
     fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
+            let _away = self.clock.away();
             let _ = t.join();
         }
     }
@@ -1028,6 +1029,7 @@ fn a_late_a_lost_and_a_stalled_block_are_heard() {
         let after = engine.stats();
         drop(engine);
         let out = out.lock().unwrap();
+        assert_eq!(out.len(), 141 * 512, "{what}: a callback every 512 frames of 1.5 s, none after");
         let first = out.iter().position(|&x| x != 0.0).expect("sound");
         let follows = out[first..].iter().zip(&want).take_while(|(a, b)| a == b).count();
         let counted = after.underruns + after.continuity_gaps - before.underruns - before.continuity_gaps;
@@ -1535,6 +1537,7 @@ impl splice_audio::realtime::Device for Restless {
     fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
+            let _away = self.clock.away();
             let _ = t.join();
         }
     }
