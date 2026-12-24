@@ -26,8 +26,8 @@
 // DSP loops index several parallel channel buffers by the same sample index.
 #![allow(clippy::needless_range_loop)]
 
-#[cfg(feature = "media")]
 pub mod clock;
+#[cfg(feature = "media")]
 pub mod deliver;
 pub mod dsp;
 pub mod follow;

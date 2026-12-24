@@ -308,7 +308,7 @@ jobs:
   linux-tests:
     needs: linux-sdk
     runs-on: ubuntu-latest
-    # 40: at most 9 min to build, 8 of tests and 2 to set up (2026-12-24, from the times of the one
+    # 40: at most 10 min to build, 8 of tests and 2 to set up (2026-12-24, from the times of the one
     # job that ran them all).
     timeout-minutes: 40
     strategy:
@@ -764,8 +764,8 @@ jobs:
   windows-tests:
     needs: windows-sdk
     runs-on: windows-latest
-    # 45: at most 14 min to build (a runner half as slow again as usual), 12 of tests and 2 to set up
-    # (2026-12-24, from the times of the one job that ran them all).
+    # 45: at most 15 min to build, 10 of tests and 3 to set up (2026-12-24, from the times of the one
+    # job that ran them all in 54 min).
     timeout-minutes: 45
     strategy:
       fail-fast: false
