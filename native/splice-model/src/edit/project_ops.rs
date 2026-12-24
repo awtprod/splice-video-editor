@@ -294,7 +294,8 @@ pub struct ClipSound {
     pub fx: Option<Option<AudioFx>>,
 }
 
-/// Changes a clip's sound. Values outside the ranges, a locked track and a clip that makes no
+/// Changes a clip's sound. One fade set alone leaves the other sounding as it did, also on a
+/// piece of a clip cut at a camera switch (`fades`). Values outside the ranges, a locked track and a clip that makes no
 /// sound are refused; the settings of `fx` are the caller's to check (`splice-audio` reads them).
 pub fn set_clip_sound(p: &ValidProject, id: &str, sound: &ClipSound, ctx: Ctx) -> Outcome {
     let Some(clip) = p.clip(id) else { return Ok(None) };
@@ -329,13 +330,7 @@ pub fn set_clip_sound(p: &ValidProject, id: &str, sound: &ClipSound, ctx: Ctx) -
             c.volume = Some(v);
         }
         if sound.fade_in.is_some() || sound.fade_out.is_some() {
-            c.fade_clock = None;
-        }
-        if let Some(t) = sound.fade_in {
-            c.fade_in = (t != Time::ZERO).then_some(t);
-        }
-        if let Some(t) = sound.fade_out {
-            c.fade_out = (t != Time::ZERO).then_some(t);
+            super::fades::set_fades(&mut c, sound.fade_in, sound.fade_out)?;
         }
         if let Some(m) = &sound.channel_map {
             c.channel_map = (*m != ChannelMap::Stereo).then(|| m.clone());

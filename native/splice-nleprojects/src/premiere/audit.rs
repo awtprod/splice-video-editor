@@ -1,7 +1,8 @@
 //! What a Premiere save must check before it edits anything: the project's shape (malformed
 //! input is an error, never an empty timeline), and every field the writer does not write
 //! (each must still read as the original does; any other value would be dropped silently, so
-//! the save is refused naming it).
+//! the save is refused naming it). A clip Premiere does not have (placed, pasted, or the new
+//! piece of a cut one) has no original: there such a field must be at its default.
 //!
 //! The reference writer silently ignores such fields (a clip's new media, unknown clip settings,
 //! track counts, media renames); the native writer refuses them.
@@ -180,8 +181,39 @@ fn check_map(what: &str, incoming: Option<&Json>, original: Option<&Json>, writt
     let a = incoming.and_then(Json::as_object).unwrap_or(&empty);
     let b = original.and_then(Json::as_object).unwrap_or(&empty);
     for key in a.keys().chain(b.keys()) {
-        if !written.contains(&key.as_str()) && !same(a.get(key), b.get(key)) {
+        if !written.contains(&key.as_str()) && !same(set(key, a.get(key)), set(key, b.get(key))) {
             return Err(unwritten(&format!("{what} `{key}`")));
+        }
+    }
+    Ok(())
+}
+
+/// A clip setting as the checks compare it: one at the value it has when it is absent (Splice
+/// writes it when a control is set and put back) reads as absent.
+fn set<'a>(key: &str, v: Option<&'a Json>) -> Option<&'a Json> {
+    let default = match key {
+        "audioTransition" => v.and_then(Json::as_str) == Some("auto"),
+        "channelMap" => v.and_then(Json::as_str) == Some("stereo"),
+        "lutIntensity" => v.and_then(Json::as_f64) == Some(100.0),
+        _ => false,
+    };
+    v.filter(|_| !default)
+}
+
+/// Every keyframe is written as a linear one: refuse a held, eased or curved segment, which
+/// would come back as a straight line.
+fn check_keyframes(what: &str, keyframes: Option<&Json>) -> Result<()> {
+    for (key, points) in keyframes.and_then(Json::as_object).into_iter().flatten() {
+        let points = points.as_array().map(Vec::as_slice).unwrap_or_default();
+        for (i, point) in points.iter().enumerate() {
+            let linear = match point.get("interp").filter(|v| !v.is_null()) {
+                Some(kind) => kind.as_str() == Some("linear"),
+                None => neutral(point.get("ease")),
+            };
+            // The last key's own curve leads nowhere.
+            if !linear && i + 1 < points.len() {
+                return Err(unwritten(&format!("{what} `{key}` with a held or eased key")));
+            }
         }
     }
     Ok(())
@@ -223,61 +255,7 @@ pub fn check_unwritten(p: &Map<String, Json>, original: &Json) -> Result<()> {
             return Err(unwritten("Renaming Premiere media"));
         }
     }
-    // Original clips: every field the writer does not write reads as it did.
-    let key_of = |c: &Json| -> Option<(bool, i64, i64)> {
-        Some((
-            c.get("type").and_then(Json::as_str) == Some("audio"),
-            c.get("premiereTrack")?.as_i64()?,
-            c.get("premiereIndex").filter(|v| !v.is_null())?.as_i64()?,
-        ))
-    };
-    let originals: HashMap<(bool, i64, i64), &Json> = o
-        .get("clips")
-        .and_then(Json::as_array)
-        .unwrap_or(&empty)
-        .iter()
-        .filter_map(|c| key_of(c).map(|k| (k, c)))
-        .collect();
-    for c in p.get("clips").and_then(Json::as_array).unwrap_or(&empty) {
-        let Some(key) = key_of(c) else { continue };
-        let Some(&orig) = originals.get(&key) else { continue };
-        let (a, b) = (c.as_object().expect("checked shape"), orig.as_object().expect("an object"));
-        if media_identity(in_media, a.get("mediaId")) != media_identity(orig_media, b.get("mediaId")) {
-            return Err(unwritten("Replacing a Premiere clip's media"));
-        }
-        for k in a.keys().chain(b.keys()) {
-            if k != "mediaId" && !CLIP_WRITTEN.contains(&k.as_str()) && !same(a.get(k), b.get(k)) {
-                return Err(unwritten(&format!("A Premiere clip's `{k}`")));
-            }
-        }
-        // Volume is written to sound clips only (a picture clip's embedded sound has no volume
-        // component the writer sets).
-        if a.get("type").and_then(Json::as_str) != Some("audio") && !same(a.get("volume"), b.get("volume")) {
-            return Err(unwritten("The volume of a Premiere picture clip"));
-        }
-        // Transitions the writer does not author (Premiere's own, kept as `native`, or a style it
-        // does not know) must stay exactly as they are.
-        let style = a.get("transition").and_then(Json::as_str).unwrap_or("none");
-        let audio = a.get("type").and_then(Json::as_str) == Some("audio");
-        let authored = if audio {
-            ["none", "dissolve"].contains(&style)
-        } else {
-            ["none", "dissolve", "fade", "wipe"].contains(&style)
-        };
-        if !authored {
-            for k in ["transition", "transitionDuration", "transitionBefore", "transitionMatchName"] {
-                if !same(a.get(k), b.get(k)) {
-                    return Err(unwritten(&format!(
-                        "Changing a Premiere transition the writer does not author (`{k}`)"
-                    )));
-                }
-            }
-        }
-        check_map("A Premiere clip's colour setting", a.get("color"), b.get("color"), &COLOR_WRITTEN)?;
-        check_map("A Premiere clip's transform setting", a.get("transform"), b.get("transform"), &TRANSFORM_WRITTEN)?;
-        check_map("A Premiere title's style setting", a.get("titleStyle"), b.get("titleStyle"), &TITLE_WRITTEN)?;
-        check_map("A Premiere clip's keyframed", a.get("keyframes"), b.get("keyframes"), &KEYFRAMES_WRITTEN)?;
-    }
+    check_clips(p, Some(o))?;
     // Captions kept from the original: their unwritten settings too.
     let cap_key = |c: &Json| Some((c.get("premiereCaptionTrack")?.as_i64()?, c.get("premiereCaptionIndex")?.as_i64()?));
     let caps: HashMap<(i64, i64), &Json> = o
@@ -300,6 +278,84 @@ pub fn check_unwritten(p: &Map<String, Json>, original: &Json) -> Result<()> {
     for (key, mix) in p.get("trackMix").and_then(Json::as_object).into_iter().flatten() {
         let orig = o.get("trackMix").and_then(|t| t.get(key));
         check_map(&format!("Track {key}'s mixer"), Some(mix), orig, &["gain", "pan", "mute", "solo", "outputStages"])?;
+    }
+    Ok(())
+}
+
+/// Refuse any clip setting the writer would drop: on a clip of the `original` project, one that
+/// no longer reads as it did; on any other clip, one that is not at its default.
+pub fn check_clips(p: &Map<String, Json>, original: Option<&Map<String, Json>>) -> Result<()> {
+    let empty = vec![];
+    let list = |p: Option<&Map<String, Json>>, key: &str| -> Vec<Json> {
+        p.and_then(|p| p.get(key)).and_then(Json::as_array).cloned().unwrap_or_default()
+    };
+    let in_media = p.get("media").and_then(Json::as_array).unwrap_or(&empty);
+    let (orig_media, orig_clips) = (list(original, "media"), list(original, "clips"));
+    let key_of = |c: &Json| -> Option<(bool, i64, i64)> {
+        Some((
+            c.get("type").and_then(Json::as_str) == Some("audio"),
+            c.get("premiereTrack")?.as_i64()?,
+            c.get("premiereIndex").filter(|v| !v.is_null())?.as_i64()?,
+        ))
+    };
+    let originals: HashMap<(bool, i64, i64), &Json> =
+        orig_clips.iter().filter_map(|c| key_of(c).map(|k| (k, c))).collect();
+    let nothing = Map::new();
+    for c in p.get("clips").and_then(Json::as_array).unwrap_or(&empty) {
+        let orig = key_of(c).and_then(|k| originals.get(&k)).and_then(|c| c.as_object());
+        let a = c.as_object().expect("checked shape");
+        let b = orig.unwrap_or(&nothing);
+        let which = if orig.is_some() { "A Premiere clip's" } else { "A new or cut clip's" };
+        let kind = a.get("type").and_then(Json::as_str).unwrap_or("");
+        if orig.is_some() && media_identity(in_media, a.get("mediaId")) != media_identity(&orig_media, b.get("mediaId"))
+        {
+            return Err(unwritten("Replacing a Premiere clip's media"));
+        }
+        for k in a.keys().chain(b.keys()) {
+            // A new clip is placed with or without its camera sound, and a nested sequence is
+            // refused where it is placed.
+            let placed = orig.is_none() && ["embeddedAudio", "nestedSequence"].contains(&k.as_str());
+            if k != "mediaId"
+                && !placed
+                && !CLIP_WRITTEN.contains(&k.as_str())
+                && !same(set(k, a.get(k)), set(k, b.get(k)))
+            {
+                return Err(unwritten(&format!("{which} `{k}`")));
+            }
+        }
+        // A title's `title` is its text; any other clip's is a name Premiere would not get.
+        if kind != "title" && !same(a.get("title"), b.get("title")) {
+            return Err(unwritten(&format!("{which} name")));
+        }
+        // Volume is written to sound clips only (a picture clip's embedded sound has no volume
+        // component the writer sets); a new picture's goes to the camera sound placed with it.
+        if orig.is_some() && kind != "audio" && !same(a.get("volume"), b.get("volume")) {
+            return Err(unwritten("The volume of a Premiere picture clip"));
+        }
+        // Transitions the writer does not author (Premiere's own, kept as `native`, or a style it
+        // does not know) must stay exactly as they are.
+        let style = a.get("transition").and_then(Json::as_str).unwrap_or("none");
+        let authored = if kind == "audio" {
+            ["none", "dissolve"].contains(&style)
+        } else {
+            ["none", "dissolve", "fade", "wipe"].contains(&style)
+        };
+        if !authored {
+            for k in ["transition", "transitionDuration", "transitionBefore", "transitionMatchName"] {
+                if !same(a.get(k), b.get(k)) {
+                    return Err(unwritten(&if orig.is_some() {
+                        format!("Changing a Premiere transition the writer does not author (`{k}`)")
+                    } else {
+                        format!("{which} `{style}` transition")
+                    }));
+                }
+            }
+        }
+        check_map(&format!("{which} colour setting"), a.get("color"), b.get("color"), &COLOR_WRITTEN)?;
+        check_map(&format!("{which} transform setting"), a.get("transform"), b.get("transform"), &TRANSFORM_WRITTEN)?;
+        check_map("A Premiere title's style setting", a.get("titleStyle"), b.get("titleStyle"), &TITLE_WRITTEN)?;
+        check_map(&format!("{which} keyframed"), a.get("keyframes"), b.get("keyframes"), &KEYFRAMES_WRITTEN)?;
+        check_keyframes(&format!("{which} keyframed"), a.get("keyframes"))?;
     }
     Ok(())
 }

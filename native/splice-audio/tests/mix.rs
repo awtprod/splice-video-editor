@@ -380,3 +380,106 @@ fn a_sounds_transition_is_its_own_or_its_linked_pictures() {
     let p = p(json!({}));
     assert_eq!(plan::sound_in(&p, p.clip("a").unwrap()).unwrap(), None);
 }
+
+#[test]
+fn one_fade_of_a_piece_cut_at_a_camera_switch_leaves_the_other_as_it_sounded() {
+    use splice_model::edit::Ids;
+    use splice_model::edit::multicam::switch_angle;
+    use splice_model::edit::ops::Ctx;
+    use splice_model::edit::project_ops::{ClipSound, set_clip_sound};
+    use splice_model::schema::{ClipKind, Clock};
+    use splice_model::{Time, ValidProject};
+    let secs = |s: f64| Time::from_secs_f64(s).unwrap();
+    let ctx = |s: f64| Ctx { time: secs(s), selected: None, linking: true, block: None };
+    let mut steady = MemoryProvider::new();
+    steady.insert("dc", RATE, 2, vec![0.5; 3 * 48000 * 2]);
+    let steady = Arc::new(steady);
+    let level = |p: &ValidProject| {
+        let plan = Arc::new(Plan::new(p, &PlanOptions::default()).expect("plans"));
+        let mut out = vec![vec![0f32; 2 * 48000]; 2];
+        let opts = MixerOptions { rate: RATE, layout: Layout::Stereo, ..Default::default() };
+        Mixer::new(plan, steady.clone(), opts).render(0, &mut out, 2 * 48000).expect("renders");
+        out.remove(0)
+    };
+    // Two cameras with the same steady sound for 2 s, faded in over 0.8 s and out over 0.6 s.
+    let clips = json!([
+        {"id": "v", "type": "video", "mediaId": "mc", "track": 1, "start": 0, "duration": 2, "in": 0, "embeddedAudio": false, "linkGroup": "g"},
+        {"id": "a", "type": "audio", "mediaId": "mc", "track": -1, "start": 0, "duration": 2, "in": 0, "linkGroup": "g",
+         "fadeIn": 0.8, "fadeOut": 0.6}
+    ]);
+    let media = json!({"media": [
+        {"id": "dc", "name": "dc", "type": "video", "duration": 3, "src": "", "audioChannels": 2},
+        {"id": "mc", "name": "mc", "type": "video", "duration": 3, "src": "",
+         "multicam": {"angles": [{"mediaId": "dc"}, {"mediaId": "dc"}], "audioMode": "follow"}}
+    ]});
+    let whole = ValidProject::check(project(clips, media)).expect("valid");
+    let uncut = level(&whole);
+    // The camera cut: after the fade in, inside it, inside the fade out, and between the two.
+    for cut in [0.52, 0.2, 1.0, 1.2, 1.6, 1.8] {
+        let p = switch_angle(&whole, 1, true, ctx(cut), &mut Ids::counter("n")).unwrap().unwrap().project;
+        let before = level(&p);
+        for (n, (a, b)) in uncut.iter().zip(&before).enumerate() {
+            assert!((a - b).abs() < 1e-5, "the cut itself changes sample {n}: {a} to {b}");
+        }
+        let pieces: Vec<_> = p.clips.iter().filter(|c| c.kind == ClipKind::Audio).cloned().collect();
+        assert_eq!(pieces.len(), 2);
+        // Every piece, plain and with its clock run at another speed or backwards (as a nest
+        // played at a speed leaves it): the same fades, written another way.
+        for (piece, rate) in pieces.iter().flat_map(|c| [(c, 1.0), (c, 2.0), (c, -1.0)]) {
+            let mut next = p.to_project();
+            let at = next.clips.position(piece.id.as_str()).unwrap();
+            {
+                let mut c = next.clips.make_mut(at);
+                let k = c.fade_clock.clone().expect("a cut fade has a clock");
+                let by = |t: Time, f: f64| t.mul_f64(f).unwrap();
+                let (i, o) = (c.fade_in.unwrap(), c.fade_out.unwrap());
+                if rate == 2.0 {
+                    (c.fade_in, c.fade_out) = (Some(by(i, 2.0)), Some(by(o, 2.0)));
+                    c.fade_clock =
+                        Some(Clock { origin: by(k.origin, 2.0), rate, duration: by(k.duration, 2.0), extra: k.extra });
+                } else if rate == -1.0 {
+                    (c.fade_in, c.fade_out) = (Some(o), Some(i));
+                    c.fade_clock =
+                        Some(Clock { origin: k.duration - k.origin, rate, duration: k.duration, extra: k.extra });
+                }
+            }
+            let start = ValidProject::check(next).expect("valid");
+            for (n, (a, b)) in level(&start).iter().zip(&before).enumerate() {
+                assert!((a - b).abs() < 2e-5, "cut {cut}, rate {rate}, sample {n}: {a}, not {b}");
+            }
+            for new in [0.0, 0.12] {
+                for out in [true, false] {
+                    let what = format!("cut {cut}, piece at {}, rate {rate}, fade {new} out {out}", piece.start);
+                    let t = Some(secs(new));
+                    let sound = if out {
+                        ClipSound { fade_out: t, ..Default::default() }
+                    } else {
+                        ClipSound { fade_in: t, ..Default::default() }
+                    };
+                    let Some(edited) = set_clip_sound(&start, piece.id.as_str(), &sound, ctx(0.0)).expect("edits")
+                    else {
+                        continue;
+                    };
+                    let after = level(&edited);
+                    let (a, b) = (piece.start.as_secs_f64(), piece.end().as_secs_f64());
+                    for n in (0..after.len()).step_by(37) {
+                        let s = n as f64 / 48000.0;
+                        // What the fades are worth here, by the clip's own 0.8 s and 0.6 s.
+                        let (fade_in, fade_out) = ((s / 0.8).min(1.0), ((2.0 - s) / 0.6).min(1.0));
+                        let want = match (s >= a && s < b, out) {
+                            (false, _) => fade_in.min(fade_out),
+                            (true, true) if new == 0.0 || b - s >= new => fade_in,
+                            (true, false) if new == 0.0 || s - a >= new => fade_out,
+                            _ => continue,
+                        };
+                        assert!((after[n] as f64 - 0.5 * want).abs() < 1e-4, "{what}: {} for {want} at {s}", after[n]);
+                    }
+                    if new > 0.0 {
+                        let edge = if out { b - 1e-4 } else { a + 1e-4 };
+                        assert!(after[(edge * 48000.0) as usize].abs() < 1e-3, "{what}: the new fade is silent there");
+                    }
+                }
+            }
+        }
+    }
+}

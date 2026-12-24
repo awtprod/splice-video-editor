@@ -598,6 +598,7 @@ pub fn save_project(data: &Json, roots: &Roots) -> Result<Vec<u8>> {
             time_display: display,
             video_tracks: highest as usize,
         };
+        super::audit::check_clips(p, None)?;
         super::build::add_sequence(&mut doc, &name, &fmt)?;
         let g = model::parse(&mut doc)?;
         let seq = g.sequences.len() - 1;
