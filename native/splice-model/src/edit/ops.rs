@@ -211,6 +211,10 @@ pub fn split_clip_at(
     right.transition_duration = None;
     right.transition_match_name = None;
     right.transition_clock = None;
+    // The sound's own crossfade or dip is on the clip's cut, not on the one made here.
+    if own_sound_transition(&right) {
+        right.audio_transition = None;
+    }
     for key in [
         "premiereTrack",
         "premiereIndex",
@@ -459,6 +463,11 @@ fn lane_in(lanes: &HashSet<Lane>, c: &Clip) -> bool {
     lanes.contains(&c.lane())
 }
 
+/// Whether a sound clip has a transition by its own setting (not only by following its picture).
+pub(super) fn own_sound_transition(c: &Clip) -> bool {
+    matches!(c.audio_transition, Some(AudioTransition::Crossfade | AudioTransition::Dip))
+}
+
 /// `clearRange`: remove material between two times on the given lanes, cutting clips that
 /// cross the range. Call `settle` on the result once the edit has moved what it moves.
 pub(super) fn clear_range(
@@ -471,6 +480,7 @@ pub(super) fn clear_range(
     ids: &mut Ids,
 ) -> Result<LinkSides> {
     let crossing = |c: &Clip| lane_in(lanes, c) && c.start < to - E6 && c.end() > from + E6;
+    let mut cleared = Vec::new();
     for i in 0..source.clips.len() {
         let c = &source.clips[i];
         let t = c.transition_kind();
@@ -487,6 +497,21 @@ pub(super) fn clear_range(
             c.transition_duration = None;
             c.transition_clock = None;
             c.transition_match_name = None;
+            if own_sound_transition(&c) {
+                c.audio_transition = None;
+            }
+            cleared.push((c.link_group.clone(), c.start));
+        }
+    }
+    // A sound's own crossfade or dip lasts as long as its picture's transition, and goes with it.
+    for i in 0..source.clips.len() {
+        let c = &source.clips[i];
+        if own_sound_transition(c)
+            && lane_in(lanes, c)
+            && c.link_group.is_some()
+            && cleared.contains(&(c.link_group.clone(), c.start))
+        {
+            source.clips.make_mut(i).audio_transition = None;
         }
     }
     let touched: HashSet<LinkGroupId> =
@@ -1168,6 +1193,8 @@ pub fn update_clip(p: &ValidProject, id: &str, patch: &ClipPatch, ctx: Ctx) -> O
             target.speed = Some(v);
         }
         if let Some(v) = change.reverse {
+            // Only the source turns round. Fades and keyframes (volume, pan, motion) are times of the
+            // clip on the timeline: they stay where they are drawn and heard.
             target.reverse = Some(v);
         }
         if let Some(v) = &change.transition {

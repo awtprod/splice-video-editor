@@ -7,7 +7,7 @@ mod common;
 use common::gui::{gpu_app, harness, press, shoot};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable as _;
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use splice_app::app::SpliceApp;
 use splice_app::commands::{Command, SelectMode, SoundTarget};
 use splice_app::transitions::{self, Look, TransitionEdit};
@@ -228,6 +228,9 @@ fn a_length_dragged_in_the_inspector_is_one_edit() {
 fn a_dip_typed_longer_than_its_clip_is_stored_as_long_as_it_is_shown() {
     let _serial = serial();
     let Some(mut h) = cut("tr-long-dip", true) else { return };
+    // (A whole clip's length of unused footage before it: the longest centred dip needs that.)
+    let slipped = second(&h, ClipKind::Video).id;
+    h.state_mut().run(Command::Slip { id: slipped, delta: rate().frames(12) }).unwrap();
     for kind in [ClipKind::Video, ClipKind::Audio] {
         let id = second(&h, kind.clone()).id;
         let edit = |h: &mut Harness<'_, SpliceApp>, e| {
@@ -399,4 +402,92 @@ fn the_menu_of_a_cut_adds_changes_and_removes() {
     h.step();
     h.step();
     assert_eq!(span(&h, ClipKind::Video), None);
+}
+
+/// Right-clicks a picture on the timeline, `x` pixels from its middle.
+fn clip_menu(h: &mut Harness<'_, SpliceApp>, id: &ClipId, x: f32) {
+    press(h, Modifiers::NONE, Key::Escape);
+    let at = h.state().timeline.clip_center(h.state().doc.project(), id).unwrap();
+    click(h, at + vec2(x, 0.0), PointerButton::Secondary);
+    h.step();
+}
+
+/// How many times each of these labels (or its beginning) is on the screen.
+fn seen<const N: usize>(h: &Harness<'_, SpliceApp>, labels: [&str; N]) -> [usize; N] {
+    labels.map(|l| h.query_all_by_label_contains(l).count())
+}
+
+fn open_submenu(h: &mut Harness<'_, SpliceApp>, label: &str) {
+    let at = h.get_by_label_contains(label).rect().center();
+    click(h, at, PointerButton::Primary);
+    for _ in 0..4 {
+        h.step();
+    }
+}
+
+const SUBMENUS: [&str; 3] = ["Transition at this cut", "Transition at its start", "Transition at its end"];
+
+#[test]
+fn the_clip_menu_has_the_transitions_of_the_clips_cuts() {
+    let _serial = serial();
+    let Some(mut h) = cut("tr-clip-menu", true) else { return };
+    let v = second(&h, ClipKind::Video);
+    // The last clip has a cut at its start only; on the cut itself there is that one.
+    clip_menu(&mut h, &v.id, 50.0);
+    assert_eq!(seen(&h, SUBMENUS), [0, 1, 0]);
+    let half = (v.duration.as_secs_f64() * 100.0) as f32;
+    clip_menu(&mut h, &v.id, 2.0 - half);
+    assert_eq!(seen(&h, SUBMENUS), [1, 0, 0]);
+    assert_eq!(seen(&h, ["Match frame", "Duplicate"]), [1, 1], "with the clip's own entries");
+    // One entry, one edit.
+    let depth = undo_depth(&h);
+    open_submenu(&mut h, SUBMENUS[0]);
+    shoot(&mut h, "tr-06-clip-menu");
+    assert_eq!(h.query_all_by_label("Remove transition").count(), 0, "there is none to remove");
+    h.get_by_label("Cross dissolve").click();
+    h.step();
+    h.step();
+    assert_eq!((span(&h, ClipKind::Video), undo_depth(&h)), (Some((24, 12)), depth + 1));
+    // The same entries from the first clip's end, now with one to remove.
+    let first = h.state().doc.project().clips.iter().find(|c| c.id != v.id && c.kind == ClipKind::Video).unwrap();
+    let first = first.id.clone();
+    clip_menu(&mut h, &first, -50.0);
+    assert_eq!(seen(&h, SUBMENUS), [0, 1, 1]);
+    open_submenu(&mut h, SUBMENUS[2]);
+    h.get_by_label("Remove transition").click();
+    h.step();
+    h.step();
+    assert_eq!((span(&h, ClipKind::Video), undo_depth(&h)), (None, depth + 2));
+    // On a transition the menu is the transition's: no clip entries, and nothing twice.
+    press(&mut h, Modifiers::COMMAND, Key::D);
+    let (at, _) = h.state().transition_center(&v.id).unwrap();
+    click(&mut h, at, PointerButton::Secondary);
+    h.step();
+    assert_eq!(seen(&h, ["Match frame", "Duplicate"]), [0, 0]);
+    assert_eq!(seen(&h, SUBMENUS), [0, 0, 0]);
+}
+
+#[test]
+fn the_clip_menu_greys_a_transition_that_cannot_be_made_and_says_why() {
+    let _serial = serial();
+    let Some(mut h) = cut("tr-clip-menu-why", false) else { return };
+    let v = second(&h, ClipKind::Video).id;
+    clip_menu(&mut h, &v, 50.0);
+    open_submenu(&mut h, SUBMENUS[1]);
+    let off = |h: &Harness<'_, SpliceApp>, l| h.get_by_label(l).accesskit_node().is_disabled();
+    assert_eq!((off(&h, "Cross dissolve"), off(&h, "Wipe left to right")), (true, true));
+    h.get_by_label("Cross dissolve").hover();
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    for _ in 0..4 {
+        h.step();
+    }
+    shoot(&mut h, "tr-07-clip-menu-why");
+    assert_eq!(seen(&h, ["have no unused footage for a transition"]), [1]);
+    // A dip needs no spare footage.
+    let dip = transitions::menu_items(h.state().doc.project(), &v, Edge::Start).remove(2);
+    assert!(!off(&h, &dip.label));
+    h.get_by_label(&dip.label).click();
+    h.step();
+    h.step();
+    assert_eq!(second(&h, ClipKind::Video).transition, Some(Transition::Fade));
 }

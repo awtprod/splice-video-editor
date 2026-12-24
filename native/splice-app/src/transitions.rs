@@ -7,7 +7,8 @@
 //! overrides either (`auto`, `cut`, `crossfade`, `dip`). [`splice_audio::plan::sound_in`] says
 //! what the mix plays, and that is what is drawn.
 //!
-//! [`menu_items`] lists what can be done at a clip's cut, for a clip's own menu.
+//! [`menu_items`] lists what can be done at a cut: a transition's own menu, and the part of the
+//! clip menu that is about transitions.
 
 use egui::{Color32, CursorIcon, FontId, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use splice_model::edit::ops::{self, ClipPatch, Ctx, Outcome};
@@ -18,6 +19,7 @@ use splice_model::schema::{AudioTransition, Clip, ClipKind, Project, TrackRef, T
 use splice_model::{ClipId, Time, ValidProject};
 
 use crate::app::SpliceApp;
+use crate::clip_menu::MenuTarget;
 use crate::commands::Command;
 use crate::theme;
 use crate::timeline::{Drag, EDGE_PX, TimelineView};
@@ -34,6 +36,8 @@ pub struct State {
     pub selected: Option<ClipId>,
     /// Why the last change to it was refused (shown in the inspector).
     pub note: Option<String>,
+    /// The open menu's cuts: a title, and what can be done there (worked out when it opens).
+    menu: Vec<(&'static str, Vec<Choice>)>,
 }
 
 /// A change to one transition.
@@ -300,8 +304,11 @@ pub struct MenuItem {
     pub command: Command,
 }
 
+/// A menu entry, and why it is not possible now.
+type Choice = (MenuItem, Option<String>);
+
 /// What can be done about the transition at a cut: the cut at the start or end of `clip`. Empty
-/// where there is no clip to come in (the end of the last clip). For a clip's own menu.
+/// where there is no clip to come in (the end of the last clip).
 pub fn menu_items(p: &ValidProject, clip: &ClipId, edge: Edge) -> Vec<MenuItem> {
     let Some(c) = p.clip(clip) else { return Vec::new() };
     let incoming = match edge {
@@ -602,14 +609,11 @@ impl SpliceApp {
                 resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &label));
                 if resp.secondary_clicked() {
                     self.pending.push(Command::SelectTransition(Some(c.id.clone())));
+                    self.joins.menu = vec![("Transition", self.choices(&c.id, Edge::Start))];
                 }
-                let id = c.id.clone();
                 resp.context_menu(|ui| {
-                    for item in menu_items(project, &id, Edge::Start) {
-                        if ui.selectable_label(item.current, &item.label).clicked() {
-                            self.pending.push(item.command);
-                            ui.close();
-                        }
+                    for (_, choices) in self.joins.menu.clone() {
+                        self.transition_choices(ui, choices);
                     }
                 });
                 if self.timeline.drag.is_none() {
@@ -628,6 +632,62 @@ impl SpliceApp {
             } else {
                 CursorIcon::PointingHand
             });
+        }
+    }
+
+    /// The entries for a cut of `clip`, each with why it is not possible now.
+    fn choices(&self, clip: &ClipId, edge: Edge) -> Vec<Choice> {
+        let entries = menu_items(self.doc.project(), clip, edge).into_iter();
+        let with_reason = entries.map(|item| {
+            let why = match &item.command {
+                _ if item.current => None,
+                Command::EditTransition(id, e) => self.dry_run(|p, c, _| change(p, c, id, e)),
+                Command::AddTransition(id, kind) => {
+                    let place = self.doc.project().clip(id).map(|c| (c.track, c.start));
+                    place.and_then(|at| self.dry_run(|p, c, _| add(p, c, at, kind, &mut 0)))
+                }
+                _ => None,
+            };
+            (item, why)
+        });
+        with_reason.collect()
+    }
+
+    /// The clip menu opens at `target`: what can be done at the cut there, else at the clip's two
+    /// ends.
+    pub(crate) fn open_transition_menu(&mut self, target: &MenuTarget) {
+        let cuts = match (&target.cut, &target.clip) {
+            (Some((_, incoming)), _) => vec![("Transition at this cut", incoming, Edge::Start)],
+            (None, Some(clip)) => {
+                vec![("Transition at its start", clip, Edge::Start), ("Transition at its end", clip, Edge::End)]
+            }
+            (None, None) => Vec::new(),
+        };
+        let menu = cuts.into_iter().map(|(title, clip, edge)| (title, self.choices(clip, edge)));
+        self.joins.menu = menu.filter(|(_, choices)| !choices.is_empty()).collect();
+    }
+
+    /// The clip menu's part about transitions ([`crate::clip_menu::SECTIONS`]).
+    pub(crate) fn transition_section(&mut self, ui: &mut Ui, _: &MenuTarget) {
+        if !self.joins.menu.is_empty() {
+            ui.separator();
+        }
+        for (title, choices) in self.joins.menu.clone() {
+            ui.menu_button(title, |ui| self.transition_choices(ui, choices));
+        }
+    }
+
+    fn transition_choices(&mut self, ui: &mut Ui, choices: Vec<Choice>) {
+        for (item, why) in choices {
+            let r = ui.add_enabled(why.is_none(), egui::Button::selectable(item.current, &item.label));
+            let r = match why {
+                Some(why) => r.on_disabled_hover_text(why),
+                None => r,
+            };
+            if r.clicked() {
+                self.pending.push(item.command);
+                ui.close();
+            }
         }
     }
 
