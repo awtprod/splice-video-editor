@@ -184,11 +184,17 @@ impl SpliceApp {
                         Some(Dialog::Notes(format!("What did not carry over from {}", kind.name()), opened.notes));
                 }
             }
-            Outcome::PremiereSaved(Ok(path)) => self.notify(format!(
-                "Saved back to {} (the project as it was is kept as {})",
-                path.display(),
-                crate::interchange::premiere_backup(&path).display()
-            )),
+            Outcome::PremiereSaved(Ok(path)) => {
+                self.notify(format!(
+                    "Saved back to {} (the project as it was is kept as {})",
+                    path.display(),
+                    crate::interchange::premiere_backup(&path).display()
+                ));
+                let lost = self.inputs_not_carried();
+                if !lost.is_empty() {
+                    self.dialog = Some(Dialog::Notes("What Premiere does not get".into(), lost));
+                }
+            }
             Outcome::Turnover(Ok(report)) => {
                 self.notify(format!("Wrote {}", report.aaf.display()));
                 self.dialog = Some(Dialog::TurnoverDone(report.text));

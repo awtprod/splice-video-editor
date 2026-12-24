@@ -114,6 +114,7 @@ fn fill_media(project: &mut Value, resolve: &dyn Fn(&Media) -> Option<PathBuf>) 
             color_matrix: None,
             adjustment: None,
             input_lut: None,
+            input_color: None,
             native_generator: None,
             bin: None,
             color_label: None,

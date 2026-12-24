@@ -21,6 +21,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use splice_media::{AudioDecoder, HwPreference, VideoDecoder, VideoOptions};
 use splice_model::Time;
 
+use crate::input_colour::Reading;
+
 /// Jobs waiting at most; older requests are dropped.
 pub const QUEUE_LIMIT: usize = 96;
 /// Thumbnail textures kept.
@@ -35,11 +37,13 @@ pub const PEAKS_PER_SECOND: u32 = crate::probe::PEAKS_PER_SECOND;
 /// A waveform: peak level (0-1) per 1/100 s.
 pub type Peaks = Arc<Vec<f32>>;
 
-/// A thumbnail: a file at a source time (milliseconds, on the grid the timeline asked for).
+/// A thumbnail: a file at a source time (milliseconds, on the grid the timeline asked for), read
+/// as its media item is.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ThumbKey {
     pub path: PathBuf,
     pub ms: i64,
+    pub reading: Reading,
 }
 
 enum Job {
@@ -203,7 +207,7 @@ impl Strips {
 
     /// The key of the thumbnail of `path` at source time `at`: on a grid of `step` (so nearby
     /// times share one), or exactly `at` when `step` is `None`.
-    pub fn key(path: &Path, at: Time, step: Option<Time>) -> ThumbKey {
+    pub fn key(path: &Path, reading: &Reading, at: Time, step: Option<Time>) -> ThumbKey {
         let at_ms = (at.as_secs_f64() * 1000.0).round().max(0.0) as i64;
         let ms = match step {
             Some(step) => {
@@ -212,7 +216,7 @@ impl Strips {
             }
             None => at_ms,
         };
-        ThumbKey { path: path.to_path_buf(), ms }
+        ThumbKey { path: path.to_path_buf(), ms, reading: reading.clone() }
     }
 
     /// Every thumbnail asked for (made or waiting), for tests.
@@ -223,8 +227,14 @@ impl Strips {
     /// The thumbnail of `path` at source time `at` (on a grid of `step`, see
     /// [`Strips::key`]); asks for it if it is not made yet (`None` until it is, or when the
     /// file has no picture there).
-    pub fn thumb(&mut self, path: &Path, at: Time, step: Option<Time>) -> Option<egui::TextureHandle> {
-        let key = Strips::key(path, at, step);
+    pub fn thumb(
+        &mut self,
+        path: &Path,
+        reading: &Reading,
+        at: Time,
+        step: Option<Time>,
+    ) -> Option<egui::TextureHandle> {
+        let key = Strips::key(path, reading, at, step);
         self.tick += 1;
         if let Some((tex, used)) = self.thumbs.get_mut(&key) {
             *used = self.tick;
@@ -325,7 +335,7 @@ fn thumbnail(decoders: &mut Vec<(PathBuf, VideoDecoder)>, key: &ThumbKey) -> Opt
     let f = frame?;
     let aspect = f.width.max(1) as f64 / f.height.max(1) as f64;
     let width = ((THUMB_HEIGHT as f64 * aspect).round() as u32).clamp(8, 4 * THUMB_HEIGHT);
-    crate::probe::thumbnail(&f, width)
+    Some(crate::probe::Sampled::of(&f, width)?.show(&key.reading))
 }
 
 /// Peak level per 1/100 s of a file's sound, from the picture's first frame for picture files

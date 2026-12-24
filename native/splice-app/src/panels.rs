@@ -5,12 +5,13 @@ use std::collections::BTreeSet;
 use egui::{Align, Color32, Layout, RichText, Sense, Ui, vec2};
 use splice_model::edit::Edge;
 use splice_model::edit::ops::PlaceMode;
-use splice_model::edit::project_ops::{ClipLook, track_count};
+use splice_model::edit::project_ops::{ClipLook, takes_input, track_count};
 use splice_model::schema::{ClipKind, Media, MediaKind, TrackKind};
 use splice_model::{ClipId, MediaId, Time};
 
 use crate::app::{Focus, SpliceApp};
 use crate::commands::{Command, SoundTarget};
+use crate::input_colour::Reading;
 use crate::keymap::Action;
 use crate::program::Drawn;
 use crate::theme;
@@ -74,6 +75,11 @@ fn fit(avail: egui::Vec2, aspect: f32) -> egui::Vec2 {
     if avail.x / avail.y.max(1.0) > aspect { vec2(avail.y * aspect, avail.y) } else { vec2(avail.x, avail.x / aspect) }
 }
 
+/// Whether a media item is in bin `b` or in one inside it.
+fn in_bin(m: &Media, b: &str) -> bool {
+    m.bin.as_deref().and_then(|m| m.strip_prefix(b)).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 impl SpliceApp {
     fn visible_media(&self) -> Vec<std::sync::Arc<Media>> {
         let p = self.doc.project();
@@ -106,17 +112,20 @@ impl SpliceApp {
         items
     }
 
-    /// Makes textures for probed thumbnails that have none yet.
+    /// Makes textures for probed thumbnails that have none yet, or whose item is read
+    /// differently now (its input colour).
     pub fn load_thumbnails(&mut self, ctx: &egui::Context) {
-        for (id, info) in &self.probed {
-            if self.thumbs.contains_key(id) {
+        let p = self.doc.project();
+        for (m, info) in p.media.iter().filter_map(|m| Some((m, self.probed.get(&m.id)?))) {
+            let (id, reading) = (&m.id, Reading::of(p, m));
+            if self.thumbs.get(id).is_some_and(|(made, _)| *made == reading) {
                 continue;
             }
-            if let Some(t) = &info.thumb {
+            if let Some(t) = info.thumb.as_ref().map(|t| t.show(&reading)) {
                 let img = egui::ColorImage::from_rgba_unmultiplied([t.width as usize, t.height as usize], &t.rgba);
                 self.thumbs.insert(
                     id.clone(),
-                    ctx.load_texture(format!("thumb-{}", id.as_str()), img, egui::TextureOptions::LINEAR),
+                    (reading, ctx.load_texture(format!("thumb-{}", id.as_str()), img, egui::TextureOptions::LINEAR)),
                 );
             }
         }
@@ -203,6 +212,11 @@ impl SpliceApp {
                         self.pending.push(Command::FileMedia(ids, Some(b.clone())));
                         ui.close();
                     }
+                    ui.menu_button("Input colour of its media", |ui| {
+                        let ids: Vec<MediaId> =
+                            self.doc.project().media.iter().filter(|m| in_bin(m, b)).map(|m| m.id.clone()).collect();
+                        self.input_menu(ui, &ids);
+                    });
                     if ui.button("Delete bin (its media go to the top)").clicked() {
                         self.pending.push(Command::RemoveBin(b.clone()));
                         ui.close();
@@ -236,6 +250,15 @@ impl SpliceApp {
         self.media_files.end_frame();
     }
 
+    /// What a media item's menu acts on: the selection when the item is in it, else the item.
+    fn menu_media(&self, m: &Media) -> Vec<MediaId> {
+        if self.bins.selected.contains(&m.id) {
+            self.bins.selected.iter().cloned().collect()
+        } else {
+            vec![m.id.clone()]
+        }
+    }
+
     fn media_menu(&mut self, ui: &mut Ui, m: &Media) {
         if ui.button("Open in source monitor").clicked() {
             self.pending.push(Command::OpenSource(m.id.clone()));
@@ -250,11 +273,7 @@ impl SpliceApp {
             ui.close();
         }
         ui.menu_button("Move to bin", |ui| {
-            let ids: Vec<MediaId> = if self.bins.selected.contains(&m.id) {
-                self.bins.selected.iter().cloned().collect()
-            } else {
-                vec![m.id.clone()]
-            };
+            let ids = self.menu_media(m);
             if ui.button("Top of the pool").clicked() {
                 self.pending.push(Command::FileMedia(ids.clone(), None));
                 ui.close();
@@ -266,12 +285,11 @@ impl SpliceApp {
                 }
             }
         });
+        if takes_input(m) {
+            ui.menu_button("Input colour", |ui| self.input_menu(ui, &self.menu_media(m)));
+        }
         if ui.button("Remove from project").clicked() {
-            let ids: Vec<MediaId> = if self.bins.selected.contains(&m.id) {
-                self.bins.selected.iter().cloned().collect()
-            } else {
-                vec![m.id.clone()]
-            };
+            let ids = self.menu_media(m);
             self.pending.push(Command::RemoveMedia(ids));
             ui.close();
         }
@@ -400,7 +418,19 @@ impl SpliceApp {
                 } else {
                     m.name.clone()
                 };
-                text(ui, x + 20.0, name_w - 24.0, name, if offline || proxy { theme::WARN } else { theme::TEXT });
+                // Its input colour, at the end of the name's column.
+                let (input, tag) = self.input_text(&m);
+                let mut room = name_w - 24.0;
+                if let Some(tag) = tag {
+                    let font = egui::FontId::proportional(11.0);
+                    let g = ui.painter().layout_no_wrap(tag, font, theme::MUTED);
+                    let w = g.size().x.min(room / 2.0);
+                    room -= w + 8.0;
+                    let at = egui::pos2(x + 20.0 + room, rect.center().y - g.size().y / 2.0);
+                    let cell = egui::Rect::from_min_size(at, vec2(w, g.size().y));
+                    ui.painter().with_clip_rect(cell).galley(at, g, theme::MUTED);
+                }
+                text(ui, x + 20.0, room, name, if offline || proxy { theme::WARN } else { theme::TEXT });
                 x += name_w;
                 for (_, key, w) in &cols {
                     let value = match key {
@@ -424,6 +454,7 @@ impl SpliceApp {
                 let label = format!("{} {}", m.kind.as_str(), m.name);
                 r.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, &label));
                 self.click_media(ui, &m, &r);
+                let r = if takes_input(&m) { r.on_hover_text(format!("Input colour: {input}")) } else { r };
                 r.context_menu(|ui| self.media_menu(ui, &m));
             }
         });
@@ -445,7 +476,7 @@ impl SpliceApp {
                         let pic =
                             egui::Rect::from_min_size(rect.min + vec2(5.0, 5.0), vec2(cell.x - 10.0, cell.y - 30.0));
                         ui.painter().rect_filled(pic, 2.0, theme::BG);
-                        if let Some(t) = self.thumbs.get(&m.id) {
+                        if let Some((_, t)) = self.thumbs.get(&m.id) {
                             let s = fit(pic.size(), t.aspect_ratio());
                             let r2 = egui::Rect::from_center_size(pic.center(), s);
                             ui.painter().image(
@@ -485,9 +516,19 @@ impl SpliceApp {
                             egui::FontId::proportional(12.0),
                             if offline { theme::WARN } else { theme::TEXT },
                         );
+                        let (input, tag) = self.input_text(m);
+                        if let Some(tag) = tag {
+                            let font = egui::FontId::proportional(11.0);
+                            let g = ui.painter().layout_no_wrap(tag, font, Color32::WHITE);
+                            let at = pic.left_bottom() + vec2(3.0, -g.size().y - 2.0);
+                            let back = egui::Rect::from_min_size(at, g.size()).expand(2.0).intersect(pic);
+                            ui.painter().rect_filled(back, 2.0, Color32::from_black_alpha(150));
+                            ui.painter().with_clip_rect(back).galley(at, g, Color32::WHITE);
+                        }
                         let label = m.name.clone();
                         r.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, &label));
                         self.click_media(ui, m, &r);
+                        let r = if takes_input(m) { r.on_hover_text(format!("Input colour: {input}")) } else { r };
                         r.context_menu(|ui| self.media_menu(ui, m));
                     }
                 });
@@ -671,6 +712,7 @@ impl SpliceApp {
         self.transport(ui, false);
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new(self.source.marks_text()).small().color(theme::MUTED));
+            self.source_input_ui(ui);
         });
         // Targets and the edit buttons.
         let p = self.doc.project().clone();
@@ -878,6 +920,11 @@ impl SpliceApp {
             ui.label("Source");
             ui.label(media.as_ref().map_or("—".to_string(), |m| m.name.clone()));
             ui.end_row();
+            if let Some(m) = media.as_ref().filter(|m| clip.kind == ClipKind::Video && m.adjustment != Some(true)) {
+                ui.label("Input colour");
+                ui.vertical(|ui| self.input_row(ui, m));
+                ui.end_row();
+            }
             ui.label("Track");
             ui.label(format!("{}{}", if clip.track.is_audio() { "A" } else { "V" }, clip.track.index()));
             ui.end_row();

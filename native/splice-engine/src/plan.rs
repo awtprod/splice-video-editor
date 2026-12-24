@@ -244,7 +244,7 @@ pub fn root_media<'a>(project: &'a Project, media: &'a Media) -> Result<(&'a Med
 
 /// A media item and its subclip parents, nearest first (stops at a missing parent or a cycle;
 /// [`root_media`] reports those).
-pub(crate) fn media_chain<'a>(project: &'a Project, media: &'a Media) -> Vec<&'a Media> {
+pub fn media_chain<'a>(project: &'a Project, media: &'a Media) -> Vec<&'a Media> {
     let mut chain = vec![media];
     let mut m = media;
     while let Some(parent) = m.parent_media_id.as_deref().and_then(|id| project.media_by_id(id)) {

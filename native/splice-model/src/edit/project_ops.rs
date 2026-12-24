@@ -84,8 +84,6 @@ pub struct MediaPatch {
     /// The source monitor's In and Out for this item (`sourceMarks`), source seconds; `Some(None)`
     /// clears them. In must come before Out, and neither may pass the item's length.
     pub source_marks: Option<Option<crate::schema::SourceMarks>>,
-    /// What sits in the input slot: a LUT or an input colour, never both.
-    pub input: Option<MediaInput>,
 }
 
 /// A media item's input slot as an edit sets it.
@@ -136,11 +134,6 @@ pub fn update_media(p: &ValidProject, ids: &[MediaId], patch: &MediaPatch, ctx: 
     if patch.name.as_deref().is_some_and(|n| n.trim().is_empty()) {
         return fail(Code::InvalidMedia, "A media item needs a name.");
     }
-    if matches!(patch.input, Some(MediaInput::Lut(_) | MediaInput::Color(_)))
-        && let Some(m) = p.media.iter().find(|m| ids.contains(&m.id) && !takes_input(m))
-    {
-        return fail(Code::InvalidMedia, format!("{} is not a picture file with a colour of its own.", m.name));
-    }
     ensure_unblocked(&ctx)?;
     let mut next = p.to_project();
     let mut changed = false;
@@ -171,14 +164,37 @@ pub fn update_media(p: &ValidProject, ids: &[MediaId], patch: &MediaPatch, ctx: 
         if let Some(name) = &patch.name {
             m.name = name.trim().to_owned();
         }
-        if let Some(input) = &patch.input {
-            (m.input_lut, m.input_color) = match input {
-                MediaInput::Clear => (None, None),
-                MediaInput::Lut(l) => (Some(l.clone()), None),
-                MediaInput::Color(c) => (None, Some(c.clone())),
-            };
-        }
         if m != **item {
+            *item = Arc::new(m);
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(None);
+    }
+    commit(p, next, ctx)
+}
+
+/// Sets what sits in the input slot of media items, all in one step. An item holds an input
+/// colour or a LUT, never both: setting one takes the other's place.
+pub fn set_media_inputs(p: &ValidProject, inputs: &[(MediaId, MediaInput)], ctx: Ctx) -> Outcome {
+    ensure_unblocked(&ctx)?;
+    let mut next = p.to_project();
+    let mut changed = false;
+    for item in next.media.iter_mut() {
+        let Some((_, input)) = inputs.iter().find(|(id, _)| *id == item.id) else { continue };
+        let set = match input {
+            MediaInput::Clear => (None, None),
+            _ if !takes_input(item) => {
+                let why = format!("{} is not a picture file with a colour of its own.", item.name);
+                return fail(Code::InvalidMedia, why);
+            }
+            MediaInput::Lut(l) => (Some(l.clone()), None),
+            MediaInput::Color(c) => (None, Some(c.clone())),
+        };
+        if (&item.input_lut, &item.input_color) != (&set.0, &set.1) {
+            let mut m = (**item).clone();
+            (m.input_lut, m.input_color) = set;
             *item = Arc::new(m);
             changed = true;
         }

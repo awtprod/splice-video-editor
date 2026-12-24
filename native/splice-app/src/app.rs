@@ -15,6 +15,7 @@ use splice_model::{ClipId, FrameRate, MediaId, Time};
 use crate::commands::Command;
 use crate::dialogs::Dialog;
 use crate::document::{Document, RecoveryEntry};
+use crate::input_colour::Reading;
 use crate::keymap::{Action, Keymap};
 use crate::monitor::{GpuContext, MonitorView, color_override};
 use crate::panels::{BinsView, InspectorState};
@@ -299,7 +300,7 @@ pub struct SpliceApp {
     pub prober: Prober,
     /// What probing found, by media item.
     pub probed: HashMap<MediaId, ProbeInfo>,
-    pub thumbs: HashMap<MediaId, egui::TextureHandle>,
+    pub thumbs: HashMap<MediaId, (Reading, egui::TextureHandle)>,
     pub selection: BTreeSet<ClipId>,
     pub timeline: TimelineView,
     pub last_grab: Option<ClipId>,
@@ -1064,13 +1065,15 @@ impl SpliceApp {
     }
 
     /// Brings per-frame state in line with the project: the source monitor shows its item's
-    /// stored In and Out (they change with marking, undo and redo).
+    /// stored In and Out (they change with marking, undo and redo) and reads it as the program does.
     pub fn frame_sync(&mut self) {
         let Some(id) = self.source.media.clone() else { return };
         let marks = self.doc.project().media_by_id(&id).and_then(|m| m.source_marks.clone()).unwrap_or_default();
         let shift = self.source.shift;
         self.source.mark_in = marks.mark_in.map(|t| t + shift);
         self.source.mark_out = marks.mark_out.map(|t| t + shift);
+        let p = self.doc.project();
+        self.source.set_reading(p.media_by_id(&id).map(|m| Reading::of(p, m)).unwrap_or_default());
     }
 
     /// Where a media item plays from (originals before proxies; relative paths against the
@@ -1830,6 +1833,7 @@ pub fn media_item(id: &MediaId, info: &ProbeInfo, bin: Option<String>) -> Media 
     }
     m.fps = info.fps();
     m.bin = bin;
+    m.input_color = crate::input_colour::detected(info);
     if let Some((format, defaults)) = &info.raw {
         // A camera original: the engine develops it (`splice-raw`), with these as the clip's
         // RAW settings until changed.

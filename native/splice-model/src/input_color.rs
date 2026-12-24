@@ -3,6 +3,7 @@
 //! input LUT (`Media::input_lut`): an item uses one or the other, before any grade.
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::schema::{Extra, Lut, Media};
 
@@ -79,4 +80,23 @@ pub fn input_of<'a>(chain: impl IntoIterator<Item = &'a Media>) -> Option<Input<
     chain
         .into_iter()
         .find_map(|m| m.input_lut.as_ref().map(Input::Lut).or_else(|| m.input_color.as_ref().map(Input::Color)))
+}
+
+/// What of a project-file media item's input a timeline or project of another application does
+/// not get, in words (`None`: nothing): its input colour, or the LUT of a subclip of its own
+/// (that of a whole source is reported with the source). `item_of` finds an item by id.
+pub fn not_carried<'a>(item: &'a Value, item_of: impl Fn(&str) -> Option<&'a Value>) -> Option<String> {
+    let (mut item, mut own) = (item, item.get("parentMediaId").is_some_and(|v| !v.is_null()));
+    for _ in 0..64 {
+        if let Some(lut) = item.get("inputLut").filter(|v| v.is_object()) {
+            let title = lut.get("title").and_then(Value::as_str).filter(|t| !t.is_empty()).unwrap_or("LUT");
+            return own.then(|| format!("input LUT ({title})"));
+        }
+        if let Some(space) = item.get("inputColor").and_then(|c| c.get("space")).and_then(Value::as_str) {
+            return Some(format!("input colour ({})", space_name(space).unwrap_or(space)));
+        }
+        item = item_of(item.get("parentMediaId").and_then(Value::as_str)?)?;
+        own = false;
+    }
+    None
 }

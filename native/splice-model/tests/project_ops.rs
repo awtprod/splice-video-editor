@@ -434,3 +434,103 @@ fn a_kept_fade_never_replaces_volume_keys() {
     let e = po::set_clip_sound(&keyed, id.as_str(), &out, ctx()).unwrap_err();
     assert!(e.code == Code::Refused && e.message.contains("remove the volume keys first"), "{}", e.message);
 }
+
+/// The input slot: one step for many items, a LUT or an input colour and never both, kept by the
+/// project file with what another version wrote beside it.
+#[test]
+fn an_items_input_is_a_colour_or_a_lut() {
+    use splice_model::edit::project_ops::{MediaInput, set_media_inputs};
+    use splice_model::input_color::{Input, InputColor, SPACES, input_of};
+    use splice_model::schema::Lut;
+    use std::sync::Arc;
+    let mut v = base();
+    v["media"].as_array_mut().unwrap().extend([
+        json!({"id": "n", "name": "N", "src": "n.mov", "type": "video", "duration": 60}),
+        json!({"id": "s", "name": "Sound", "src": "s.wav", "type": "audio", "duration": 60}),
+        json!({"id": "r", "name": "Raw", "src": "r.braw", "type": "video", "duration": 60, "raw": true}),
+        json!({"id": "sub", "name": "Sub", "src": "m.mov", "type": "video", "duration": 5, "parentMediaId": "m",
+               "subclipIn": 1}),
+    ]);
+    let p = open(&v);
+    let id = |s: &str| MediaId::from(s);
+    let colour = |s: &str| MediaInput::Color(InputColor::new(s));
+    let lut: Lut =
+        serde_json::from_value(json!({"size": 2, "data": [0,0,0, 1,0,0, 0,1,0, 1,1,0, 0,0,1, 1,0,1, 0,1,1, 1,1,1]}))
+            .unwrap();
+    let lut = Arc::new(lut);
+    let mut ed = Editor::new(p.clone());
+    let both = [(id("m"), colour("sony-slog3")), (id("n"), colour("panasonic-vlog"))];
+    assert!(ed.apply(|p, c, _| set_media_inputs(p, &both, c)).unwrap());
+    let set = ed.project().clone();
+    reopens(&set);
+    assert_eq!(set.media[0].input_color.as_ref().unwrap().space, "sony-slog3");
+    // The same again is no edit; one undo takes both back.
+    assert!(!ed.apply(|p, c, _| set_media_inputs(p, &both, c)).unwrap());
+    assert!(ed.undo());
+    assert_eq!(*ed.project(), p);
+    // A LUT takes the colour's place, a colour the LUT's; clearing leaves neither.
+    let one = |p: &ValidProject, i: MediaInput| set_media_inputs(p, &[(id("m"), i)], ctx()).unwrap().unwrap();
+    let with_lut = one(&set, MediaInput::Lut(lut.clone()));
+    reopens(&with_lut);
+    assert!(with_lut.media[0].input_lut.is_some() && with_lut.media[0].input_color.is_none());
+    let back = one(&with_lut, colour("hlg"));
+    assert!(back.media[0].input_lut.is_none() && back.media[0].input_color.is_some());
+    assert_eq!(one(&back, MediaInput::Clear).media[0], p.media[0]);
+    // Sound and RAW have none; an unknown colour is refused, by the edit and in a file.
+    for bad in [(id("s"), colour("hlg")), (id("r"), colour("hlg")), (id("s"), MediaInput::Lut(lut.clone()))] {
+        assert_eq!(set_media_inputs(&p, &[bad], ctx()).unwrap_err().code, Code::InvalidMedia);
+    }
+    let e = set_media_inputs(&p, &[(id("m"), colour("sony-slog9"))], ctx()).unwrap_err();
+    assert_eq!(e.code, Code::InvalidSourceColour);
+    for bad in [json!({"space": "sony-slog9"}), json!({}), json!("hlg"), json!({"space": "hlg", "fullRange": 1})] {
+        let mut v = v.clone();
+        v["media"][0]["inputColor"] = bad.clone();
+        let read = import_reference(&v, ImportOptions::default()).and_then(|i| i.valid());
+        assert!(read.is_err(), "{bad} is refused");
+    }
+    for (space, _) in SPACES {
+        one(&p, colour(space));
+    }
+    // A subclip without its own takes its parent's; the nearest wins.
+    let chain = |p: &ValidProject| match input_of([&*p.media[4], &*p.media[0]]) {
+        Some(Input::Color(c)) => c.space.clone(),
+        Some(Input::Lut(_)) => "lut".into(),
+        None => "none".into(),
+    };
+    assert_eq!((chain(&p), chain(&set)), ("none".to_string(), "sony-slog3".to_string()));
+    let own = set_media_inputs(&set, &[(id("sub"), colour("pq"))], ctx()).unwrap().unwrap();
+    assert_eq!(chain(&own), "pq");
+    // What another version wrote beside it stays, also through the reference's format.
+    let mut v = v.clone();
+    v["media"][0]["inputColor"] = json!({"space": "hlg", "note": "kept"});
+    let read = open(&v);
+    reopens(&read);
+    let out = splice_model::migrate::export_reference(&read);
+    assert_eq!(out["media"][0]["inputColor"], json!({"space": "hlg", "note": "kept"}));
+    assert!(splice_model::migrate::export_reference(&p)["media"][0].get("inputColor").is_none());
+    // A new file's range is its own.
+    let full = InputColor { full_range: true, ..InputColor::new("panasonic-vlog") };
+    let full = one(&p, MediaInput::Color(full));
+    let patch = MediaPatch { src: Some("other.mov".into()), ..Default::default() };
+    let relinked = po::update_media(&full, &[id("m")], &patch, ctx()).unwrap().unwrap();
+    assert!(!relinked.media[0].input_color.as_ref().unwrap().full_range);
+}
+
+/// What other applications' files do not carry is named: an input colour through its subclips,
+/// a subclip's own LUT (a whole source's LUT is reported with the source).
+#[test]
+fn an_input_that_is_not_carried_is_named() {
+    use splice_model::input_color::not_carried;
+    let root = json!({"id": "m", "inputColor": {"space": "sony-slog3"}});
+    let lut = json!({"id": "l", "inputLut": {"title": "Show"}});
+    let find = |id: &str| [&root, &lut].into_iter().find(|m| m["id"] == id);
+    let of = |v: Value| not_carried(Box::leak(Box::new(v)), find);
+    let slog = Some("input colour (Sony S-Log3 / S-Gamut3)".to_string());
+    assert_eq!(not_carried(&root, find), slog);
+    assert_eq!(of(json!({"id": "s", "parentMediaId": "m"})), slog);
+    assert_eq!(not_carried(&lut, find), None);
+    let own = json!({"id": "s", "parentMediaId": "m", "inputLut": {"title": "Show"}});
+    assert_eq!(of(own), Some("input LUT (Show)".into()));
+    assert_eq!(of(json!({"id": "s", "parentMediaId": "gone"})), None);
+    assert_eq!(of(json!({"id": "s", "parentMediaId": "s"})), None);
+}

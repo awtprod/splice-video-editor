@@ -308,6 +308,7 @@ impl SpliceApp {
         });
         ui.separator();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            self.colour_order_ui(ui, &clip);
             // Basic controls, keyframeable.
             egui::CollapsingHeader::new("Basic").default_open(true).show(ui, |ui| {
                 ui.spacing_mut().slider_width = (ui.available_width() - 250.0).clamp(80.0, 220.0);
