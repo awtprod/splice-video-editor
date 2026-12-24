@@ -428,8 +428,13 @@ pub fn check_clips(
             ["none", "dissolve", "fade", "wipe"].contains(&style)
         };
         if !authored {
+            // (The application holds times in its own unit: not the same to the last bit.)
+            let near = |k: &str| {
+                let [x, y] = [a, b].map(|c| c.get(k).and_then(Json::as_f64));
+                x.zip(y).is_some_and(|(x, y)| (x - y).abs() < super::model::SAME)
+            };
             for k in ["transition", "transitionDuration", "transitionBefore", "transitionMatchName"] {
-                if !same(a.get(k), b.get(k)) {
+                if !near(k) && !same(a.get(k), b.get(k)) {
                     return Err(unwritten(&format!("{clip}: a changed or copied transition of Premiere's own")));
                 }
             }
@@ -443,7 +448,8 @@ pub fn check_clips(
     for a in clips {
         let clip = super::sounds::label(p, a);
         if let Err(e) = check(a, &clip) {
-            refused.push(Refusal::new("", &clip, e.message.strip_prefix(&clip).unwrap_or(&e.message)));
+            let why = e.message.strip_prefix(&clip).unwrap_or(&e.message);
+            refused.push(Refusal::new(&clip, |_| "", |_| why.to_owned()));
         }
     }
 }

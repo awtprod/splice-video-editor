@@ -1260,10 +1260,11 @@ fn round_frames(seconds: f64, fps: f64) -> i64 {
 /// A track, and how long a sound goes on there with how long a fade out.
 type WayOut = std::result::Result<(usize, Option<(f64, f64)>), super::sounds::Refusal>;
 
-/// Which of the free sound tracks `tracks` the camera sound of `item` (clip `n`) goes on, so that it
-/// ends as it does in the mix: beside the sound it crossfades with, or apart from others and, when
-/// the next picture's transition takes it out, longer by the first number (seconds) and with a fade
-/// out of the second. Premiere crossfades whatever meets at a cut with a transition.
+/// Which of the free sound tracks `tracks` (when `paired`, only that of the shot before it) the
+/// camera sound of `item` (clip `n`) goes on, so that it ends as it does in the mix: beside the
+/// sound it crossfades with, or apart from others and, when the next picture's transition takes it
+/// out, longer by the first number (seconds) and with a fade out of the second. Premiere crossfades
+/// whatever meets at a cut with a transition.
 #[allow(clippy::too_many_arguments)]
 fn way_out(
     p: &Map<String, Json>,
@@ -1271,12 +1272,12 @@ fn way_out(
     n: usize,
     clips: &[Map<String, Json>],
     sounds: &super::sounds::Sounds,
-    tracks: &[usize],
+    (tracks, paired): (&[usize], bool),
     fps: f64,
     camera: impl Fn(usize) -> bool,
     free_until: impl Fn(usize, f64) -> bool,
 ) -> Result<WayOut> {
-    use super::sounds::{After, after, label, no_dip, no_track_apart, no_way_out};
+    use super::sounds::{After, InTheWay, after, label, no_dip, no_track_apart, no_way_out, starting};
     let value = |c: &Map<String, Json>, k: &str| num(c.get(k), 0.0);
     let end = value(item, "start")? + value(item, "duration")?;
     let starts_there = |c: &Map<String, Json>| (value(c, "start").unwrap_or(f64::NAN) - end).abs() * fps < 0.5;
@@ -1292,23 +1293,56 @@ fn way_out(
     if let Some(&i) = tracks.iter().find(|&&i| meets(i) == if out.is_some() { After::Partner } else { After::Cut }) {
         return Ok(Ok((i, None)));
     }
-    let Some((j, out)) = out else { return Ok(Err(no_track_apart(&label(p, item)))) };
+    let comes_in = |i: usize| starting(clips, i, end, fps).map(|c| label(p, c)).unwrap_or_default();
+    let Some((j, out)) = out else { return Ok(Err(no_track_apart(&label(p, item), &comes_in(tracks[0]), paired))) };
     // (Up to the cut itself, which this clip may end a fraction of a frame before.)
     let (on, fade) = if out.crossfade { (out.duration - out.before, out.duration) } else { (0.0, out.before) };
     let on = (on + value(&clips[j], "start")? - end).max(0.0);
     let points = item.get("keyframes").and_then(|k| k.get("volume"));
     let apart = tracks.iter().find(|&&i| meets(i) == After::Cut && free_until(i, end + on));
+    // A sound that starts where this one has faded out is only in the way by its own transition.
+    let told = tracks.iter().find(|&&i| meets(i) == After::Other && free_until(i, end + on)).map(|&i| comes_in(i));
+    let track = match (&told, paired) {
+        (Some(next), _) => InTheWay {
+            what: ["", ""].map(|_| "a sound right after it that comes in with a transition of its own".into()),
+            way: ["", ""].map(|_| format!("set the Sound transition of {next} to Cut")),
+        },
+        (None, true) => InTheWay::new(
+            [
+                "another sound on the audio track of the shot before it",
+                "other sounds on the audio tracks of the shots before them",
+            ],
+            ["move or delete that sound", "move or delete those sounds"],
+        ),
+        (None, false) => InTheWay::new(
+            ["another sound on every audio track", "other sounds on every audio track"],
+            ["move or delete a sound clip there", "move or delete sound clips there"],
+        ),
+    };
+    let same = |what: &'static str, way: &'static str| InTheWay::new([what; 2], [way; 2]);
     // (The footage it runs on into is what the picture's transition needs too, and is checked there.)
     let in_the_way: Vec<_> = [
-        (faded, ("its own fade out", "take its own fade out away")),
+        (
+            faded,
+            InTheWay::new(
+                ["its own fade out", "their own fade outs"],
+                ["take its own fade out away", "take their own fade outs away"],
+            ),
+        ),
         (
             value(item, "fadeIn")? + fade > value(item, "duration")? + on + model::SAME,
-            ("its fade in", "shorten its fade in"),
+            InTheWay::new(["its fade in", "their fade ins"], ["shorten its fade in", "shorten their fade ins"]),
         ),
-        (py::truthy(points), ("its volume keyframes", "take its volume keyframes away")),
-        (py::truthy(item.get("reverse")), ("Reverse", "turn Reverse off")),
-        (out.power, ("the curve of that transition", "")),
-        (apart.is_none(), ("another sound on every audio track", "move or delete a sound clip there")),
+        (
+            py::truthy(points),
+            InTheWay::new(
+                ["its volume keyframes", "their volume keyframes"],
+                ["take its volume keyframes away", "take their volume keyframes away"],
+            ),
+        ),
+        (py::truthy(item.get("reverse")), same("Reverse", "turn Reverse off")),
+        (out.power, same("the curve of that transition", "")),
+        (apart.is_none(), track),
     ]
     .into_iter()
     .filter_map(|(so, what)| so.then_some(what))
@@ -1765,7 +1799,7 @@ fn write_clips(
                             n,
                             clips,
                             sounds,
-                            &candidates,
+                            (&candidates, paired.is_some()),
                             fps,
                             |j| {
                                 let c = &clips[j];
@@ -2007,12 +2041,25 @@ fn write_clips(
     }
     // Transitions: kept where one of the same kind, length and alignment is there; else written.
     let half = 0.5 / fps;
-    let missing: Vec<f64> = (left_out.iter())
-        .map(|&n| Ok(num(clips[n].get("start"), 0.0)? + num(clips[n].get("duration"), 0.0)?))
+    let missing: Vec<(usize, f64)> = (left_out.iter())
+        .map(|&n| Ok((n, num(clips[n].get("start"), 0.0)? + num(clips[n].get("duration"), 0.0)?)))
         .collect::<Result<_>>()?;
+    // Whether what leads up to a transition may be a refused clip: the picture before it on its
+    // track, or a camera sound it could be crossfaded with.
+    let led_by_missing = |item: &Map<String, Json>, cut: f64| -> Result<bool> {
+        let track = num(item.get("track"), 0.0)?;
+        Ok(missing.iter().filter(|(_, end)| (end - cut).abs() < half).any(|&(n, end)| {
+            if track < 0.0 {
+                let out = sounds.out.get(&n).map(|(_, h)| h);
+                super::sounds::after(clips, -track as usize - 1, end, fps, out) == super::sounds::After::Partner
+            } else {
+                num(clips[n].get("track"), 0.0).is_ok_and(|t| t == track)
+            }
+        }))
+    };
     for pt in pending {
         let cut = num(pt.item.get("start"), 0.0)?;
-        if missing.iter().any(|end| (end - cut).abs() < half) {
+        if led_by_missing(&pt.item, cut)? {
             continue;
         }
         let length = ticks_of(num(pt.item.get("transitionDuration"), 0.5)?)?;
@@ -2052,9 +2099,15 @@ fn write_clips(
             }
         }
         if let Err(e) = build::add_transition(&mut ed.doc, &mut ed.g, seq, (a, t), &clip, &spec, timebase) {
-            let what = if a { "The crossfade of the sound of " } else { "The transition into " };
-            let why = format!(" cannot be written: {e}.");
-            refused.push(super::sounds::Refusal::new(what, &super::sounds::label(p, &pt.item), why));
+            let who = super::sounds::label(p, &pt.item);
+            refused.push(super::sounds::Refusal::new(
+                &who,
+                |n| match a {
+                    true => n("The crossfade of the sound of ", "The crossfades of the sounds of "),
+                    false => n("The transition into ", "The transitions into "),
+                },
+                |_| format!(" cannot be written: {e}."),
+            ));
         }
     }
     Ok(())

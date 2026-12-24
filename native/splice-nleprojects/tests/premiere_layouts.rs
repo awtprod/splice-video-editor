@@ -68,6 +68,6 @@ fn every_layout_saves_as_it_is_heard_or_is_refused() {
     std::fs::remove_dir_all(dir).unwrap();
     assert!(wrong.is_empty(), "{} saved another sound without a word:\n{}", wrong.len(), wrong.join("\n"));
     let totals =
-        [("refused: a dip", 216), ("refused: no way out", 10), ("refused: nothing to cross with", 147), ("same", 800)];
+        [("refused: a dip", 216), ("refused: no way out", 8), ("refused: nothing to cross with", 149), ("same", 800)];
     assert_eq!(table.totals(), totals);
 }

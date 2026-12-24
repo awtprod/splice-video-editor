@@ -659,11 +659,12 @@ fn all_clips_that_are_refused_are_in_one_message() {
     let lines: Vec<&str> = e.lines().collect();
     assert_eq!(lines.len(), 3, "{e}");
     assert!(lines[0].contains("(V1 at 00:00:00:00): Boost cannot be saved"), "{e}");
-    assert!(lines[1].starts_with("The sound of “camera.mov” (V1 at 00:00:02:00), “"), "{e}");
+    assert!(lines[1].starts_with("The sounds of “camera.mov” (V1 at 00:00:02:00), “"), "{e}");
     assert!(
-        lines[1].contains("and “camera.mov” (V1 at 00:00:06:00) dips out") && lines[1].matches("V1 at").count() == 3,
+        lines[1].contains("and “camera.mov” (V1 at 00:00:06:00) dip out") && lines[1].matches("V1 at").count() == 3,
         "{e}"
     );
+    assert!(lines[1].contains("Set their Sound transition"), "{e}");
     assert!(lines[2].contains("(V1 at 00:00:08:00) fades out under the next shot"), "{e}");
     // A shot dissolved from a refused one is not blamed for the sound that is missing before it.
     let mut after = film(vec![
@@ -677,6 +678,149 @@ fn all_clips_that_are_refused_are_in_one_message() {
     save_project(&after, &roots).unwrap_or_else(|e| panic!("refused: {e}"));
     let e = refusal(&p(30), &roots);
     assert_eq!((e.matches(" at 00:").count(), e.lines().last()), (10, Some("There are 22 more.")), "{e}");
+    assert_eq!(refusal(&p(9), &roots).lines().last(), Some("There is 1 more."));
+    // Every clip with a setting that is not written, the same one or another.
+    let boost = || json!({"audioFx": {"boost": 6}});
+    let extras = [boost(), json!({}), boost(), json!({"stabilize": {"strength": 40}}), boost()];
+    let e = refusal(&film((0..).zip(extras).map(|(n, extra)| shot(1, n * 50, 50, extra)).collect()), &roots);
+    let lines: Vec<&str> = e.lines().collect();
+    let at = |s: i64| format!("“camera.mov” (V1 at 00:00:0{s}:00)");
+    assert!(lines[0].starts_with(&format!("{}, {} and {}: Boost cannot be saved", at(0), at(4), at(8))), "{e}");
+    assert!(lines.len() == 2 && lines[1].starts_with(&format!("{}: ", at(6))), "{e}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_refused_camera_clip_hides_nothing_on_other_tracks() {
+    let dir = camera_file("premiere-other-tracks");
+    let roots = Roots { media: Some(dir.clone()), assets: None };
+    let blend = |style: &str| json!({"transition": style, "transitionDuration": 12, "transitionBefore": 6, "in": 40});
+    // The first shot on V1 is refused for its own fade out; at the cut after it a picture on V2 and
+    // a sound on A2 come in with what cannot be written either, the one for want of footage.
+    let quiet = |start: i64, extra: Value| {
+        let mut c = shot(2, start, 50, json!({"embeddedAudio": false}));
+        c.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        c
+    };
+    let clips = |fade: i64, from: i64| {
+        let mut on_two = quiet(50, blend("dissolve"));
+        on_two["in"] = json!(from);
+        let mut on_one = quiet(50, blend("dissolve"));
+        on_one["track"] = json!(1);
+        let mut alone = sound(2, 50, 50);
+        alone.as_object_mut().unwrap().extend(blend("dissolve").as_object().unwrap().clone());
+        // (Not the picture's: that one the first shot's sound could be crossfaded with.)
+        alone["transitionDuration"] = json!(20);
+        vec![shot(1, 0, 50, json!({"fadeOut": fade})), on_one, quiet(0, json!({})), on_two, alone]
+    };
+    let e = refusal(&film(clips(10, 0)), &roots);
+    assert!(e.contains("(V1 at 00:00:00:00) fades out under the next shot"), "{e}");
+    assert!(e.contains("The transition into “camera.mov” (V2 at 00:00:02:00) cannot be written: trim"), "{e}");
+    assert!(e.contains("The sound of “camera.mov” (A2 at 00:00:02:00) fades in from before the cut"), "{e}");
+    assert_eq!(e.lines().count(), 3, "nothing on V1, which only lacks the refused shot: {e}");
+    // Followed, it saves.
+    let mut p = clips(0, 40);
+    p[4]["audioTransition"] = json!("cut");
+    save_project(&film(p), &roots).unwrap_or_else(|e| panic!("refused: {e}"));
+    // A sound that the refused shot's would be crossfaded with is not blamed for the want of it.
+    let mut next = shot(1, 100, 50, blend("dissolve"));
+    next["embeddedAudio"] = json!(false);
+    let mut with_it = sound(2, 100, 50);
+    with_it.as_object_mut().unwrap().extend(blend("dissolve").as_object().unwrap().clone());
+    let p = |style: &str| {
+        film(vec![shot(1, 0, 50, json!({})), shot(1, 50, 50, blend(style)), next.clone(), with_it.clone()])
+    };
+    let e = refusal(&p("fade"), &roots);
+    assert!(e.contains("(V1 at 00:00:02:00) dips out") && e.lines().count() == 1, "{e}");
+    let mut p = p("fade");
+    p["clips"][1]["audioTransition"] = json!("cut");
+    let bytes = save_project(&p, &roots).unwrap_or_else(|e| panic!("refused: {e}"));
+    assert_eq!(transitions(&bytes, "Audio").len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_sound_right_after_a_faded_one_is_named_and_can_be_told_to_cut() {
+    let dir = camera_file("premiere-told-to-cut");
+    let roots = Roots { media: Some(dir.clone()), assets: None };
+    let mix = |style: &str| json!({"transition": style, "transitionDuration": 12, "transitionBefore": 6, "in": 40});
+    // Two shots dissolved, so on one sound track, and a third that dips in with its linked sound
+    // told to crossfade. The one sound clip of the film is on that track.
+    let linked = |mut c: Value, extra: Value| {
+        c["linkGroup"] = json!("third");
+        c.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        c
+    };
+    let p = |told: &str| {
+        let mut picture = linked(shot(1, 100, 50, json!({"embeddedAudio": false})), mix("fade"));
+        picture["linkGroup"] = json!("third");
+        let sound = linked(sound(1, 100, 50), json!({"audioTransition": told, "in": 40}));
+        film(vec![shot(1, 0, 50, json!({})), shot(1, 50, 50, mix("dissolve")), picture, sound])
+    };
+    let e = refusal(&p("crossfade"), &roots);
+    assert!(e.starts_with("The sound of “camera.mov” (V1 at 00:00:02:00) fades out under the next shot."), "{e}");
+    assert!(e.contains("set the Sound transition of “camera.mov” (A1 at 00:00:04:00) to Cut, or remove"), "{e}");
+    assert!(!e.contains("another sound") && !e.contains("every audio track"), "{e}");
+    let bytes = save_project(&p("cut"), &roots).unwrap_or_else(|e| panic!("refused: {e}"));
+    assert_eq!(transitions(&bytes, "Audio").len(), 1, "that of the first two");
+    // Under a dissolve into a shot without sound the second runs on into what lies on that track.
+    let on = |track: i64, extra: Value| {
+        let mut next = silent(100);
+        next.as_object_mut().unwrap().extend(mix("dissolve").as_object().unwrap().clone());
+        let mut other = sound(track, 102, 50);
+        other.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        film(vec![shot(1, 0, 50, json!({})), shot(1, 50, 50, mix("dissolve")), next, other])
+    };
+    let e = refusal(&on(1, json!({})), &roots);
+    assert!(e.contains("not with another sound on the audio track of the shot before it in the way"), "{e}");
+    assert!(e.contains("To save, move or delete that sound, or remove"), "{e}");
+    save_project(&on(2, json!({})), &roots).unwrap_or_else(|e| panic!("refused: {e}"));
+    // And where the picture cuts, a sound that crossfades by itself.
+    let own = |told: &str| {
+        let mut other = sound(1, 100, 50);
+        other.as_object_mut().unwrap().extend(mix("dissolve").as_object().unwrap().clone());
+        other["audioTransition"] = json!(told);
+        film(vec![shot(1, 0, 50, json!({})), shot(1, 50, 50, mix("dissolve")), other])
+    };
+    let e = refusal(&own("auto"), &roots);
+    assert!(e.contains("(V1 at 00:00:02:00) cuts out where another sound fades in"), "{e}");
+    assert!(e.contains("the shot before it on that track") && !e.contains("no other audio track"), "{e}");
+    assert!(e.contains("Set the Sound transition of “camera.mov” (A1 at 00:00:04:00) to Cut."), "{e}");
+    save_project(&own("cut"), &roots).unwrap_or_else(|e| panic!("refused: {e}"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn several_clips_refused_for_one_reason_agree_in_number() {
+    let dir = camera_file("premiere-number");
+    let roots = Roots { media: Some(dir.clone()), assets: None };
+    let faded = json!({"fadeOut": 10, "fadeIn": 45});
+    let clips = |n: i64| (0..n).flat_map(|n| [shot(1, n * 100, 50, faded.clone()), silent(n * 100 + 50)]).collect();
+    let one = refusal(&film(clips(1)), &roots);
+    assert!(
+        one.contains(
+            ") fades out under the next shot. Premiere can only be given that as a fade out of its own, not with its own \
+             fade out and its fade in in the way. To save, take its own fade out away and shorten its fade in, or remove \
+             the transition after it."
+        ),
+        "{one}"
+    );
+    let two = refusal(&film(clips(2)), &roots);
+    assert!(two.starts_with("The sounds of “camera.mov”") && two.lines().count() == 1, "{two}");
+    assert!(
+        two.contains(
+            ") fade out under the next shots. Premiere can only be given that as a fade out of their own, not with their \
+             own fade outs and their fade ins in the way. To save, take their own fade outs away and shorten their fade \
+             ins, or remove the transitions after them."
+        ),
+        "{two}"
+    );
+    // A name too long for a message says that it is cut.
+    for (length, shown) in [(60, "é".repeat(60)), (61, format!("{}…", "é".repeat(60)))] {
+        let mut p = film(clips(1));
+        p["media"][0]["name"] = json!("é".repeat(length));
+        assert!(refusal(&p, &roots).contains(&format!("“{shown}” (V1")), "{length}");
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 

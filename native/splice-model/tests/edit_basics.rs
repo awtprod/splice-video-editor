@@ -922,7 +922,7 @@ fn removing_a_pictures_transition_leaves_a_sound_that_starts_elsewhere_alone() {
     // The linked sound comes in with the picture, 10 frames before it (J) or after it (L): only
     // with the picture does the choice made for it go with the picture's transition.
     for (by, goes) in [(0.0, true), (-0.4, false), (0.4, false)] {
-        for told in ["crossfade", "dip"] {
+        for told in ["crossfade", "dip", "cut"] {
             let mut p = base();
             let clips = p["clips"].as_array_mut().unwrap();
             for (n, key, by) in [(1, "duration", by), (3, "start", by), (3, "in", by), (3, "duration", -by)] {
@@ -939,4 +939,79 @@ fn removing_a_pictures_transition_leaves_a_sound_that_starts_elsewhere_alone() {
             assert_eq!(left.is_none(), goes, "{by} {told}: {left:?}");
         }
     }
+}
+
+#[test]
+fn a_choice_for_a_sound_is_for_one_transition_only() {
+    // The second shot is dissolved in, and its sound was told how to come in.
+    for told in ["cut", "crossfade", "dip"] {
+        let mut v = base();
+        for (key, value) in [("transition", json!("dissolve")), ("transitionDuration", json!(0.4))] {
+            v["clips"][2][key] = value;
+        }
+        v["clips"][3]["audioTransition"] = json!(told);
+        let p = open(&v);
+        let choice = |p: &ValidProject, track: i32, start: f64| {
+            let c = p.clips.iter().find(|c| c.track.signed() == track && secs(c.start) == start);
+            c.unwrap_or_else(|| panic!("a clip on {track} at {start}")).audio_transition.clone()
+        };
+        let was = choice(&p, -1, 2.0);
+        assert!(was.is_some());
+        // Cut in two, by the razor or by what is pasted into it: the new piece has none.
+        let next = ops::split(&p, Ctx { selected: Some("v2"), ..at(3.0) }, &mut Ids::counter("new-")).unwrap().unwrap();
+        assert_eq!((choice(&next, -1, 2.0), choice(&next, -1, 3.0)), (was.clone(), None), "{told}: split");
+        let (all, first) = (copy_clips(&p, &ids(&["v1", "v2"]), true), copy_clips(&p, &ids(&["v1"]), true));
+        let (next, _) = paste(&p, first.as_ref().unwrap(), PasteMode::Insert, 4.0).unwrap();
+        assert_eq!((choice(&next, -1, 2.0), choice(&next, -1, 6.0)), (was.clone(), None), "{told}: inserted into");
+        // Its start pasted over, the transition goes, and the choice.
+        let (next, _) = paste(&p, first.as_ref().unwrap(), PasteMode::Overwrite, 0.4).unwrap();
+        assert_eq!(next.clip("v2").unwrap().transition_kind(), Transition::None);
+        assert_eq!(choice(&next, -1, 2.4), None, "{told}: pasted over");
+        // So it does where only the shot before is replaced, by one with no frames to spare.
+        let mut other = copy_clips(&p, &ids(&["v1"]), true).unwrap();
+        for c in &mut other.clips {
+            std::sync::Arc::make_mut(c).source_in = Time::from_secs(58);
+        }
+        let (next, _) = paste(&p, &other, PasteMode::Overwrite, 0.0).unwrap();
+        assert_eq!(next.clip("v2").unwrap().transition_kind(), Transition::None);
+        assert_eq!(choice(&next, -1, 2.0), None, "{told}: the shot before it replaced");
+        // Copied with both shots it stays; without the first there is no transition.
+        let (next, _) = paste(&p, &all.unwrap(), PasteMode::Overwrite, 10.0).unwrap();
+        assert_eq!(choice(&next, -1, 12.0), was, "{told}: copied");
+        let (next, _) = paste(&p, &copy_clips(&p, &ids(&["v2"]), true).unwrap(), PasteMode::Overwrite, 10.0).unwrap();
+        assert_eq!(choice(&next, -1, 10.0), None, "{told}: copied alone");
+    }
+}
+
+#[test]
+fn a_sound_told_to_cut_stays_so_while_its_picture_has_the_transition() {
+    let mut v = base();
+    for n in [2, 3] {
+        for (key, value) in [("transition", json!("dissolve")), ("transitionDuration", json!(0.4))] {
+            v["clips"][n][key] = value;
+        }
+    }
+    v["clips"][3]["audioTransition"] = json!("cut");
+    let p = open(&v);
+    let cut = Some(AudioTransition::Cut);
+    // Another sound pasted before it takes its own crossfade: it does not cross with the picture.
+    let mut other = copy_clips(&p, &ids(&["a1"]), false).unwrap();
+    std::sync::Arc::make_mut(&mut other.clips[0]).source_in = Time::from_secs(58);
+    let (next, _) = paste(&p, &other, PasteMode::Overwrite, 0.0).unwrap();
+    let a2 = next.clip("a2").unwrap();
+    assert_eq!((a2.transition_kind(), &a2.audio_transition), (Transition::None, &cut));
+    // The same for a copy without it, and with neither shot before it.
+    for (copied, stays) in [(&["v1", "v2", "a2"][..], true), (&["v2", "a2"], false)] {
+        let set = copy_clips(&p, &ids(copied), false).unwrap();
+        let a2 = set.clips.iter().find(|c| c.id.as_str() == "a2").unwrap();
+        assert_eq!(a2.audio_transition == cut, stays, "{copied:?}");
+    }
+    // Another kind or length of transition is the same one still.
+    let other = ops::ClipPatch {
+        transition: Some(Transition::Wipe),
+        transition_duration: Some(Time::from_secs_f64(0.8).unwrap()),
+        ..Default::default()
+    };
+    let next = ops::update_clip(&p, "v2", &other, at(0.0)).unwrap().unwrap();
+    assert_eq!(next.clip("a2").unwrap().audio_transition, cut);
 }

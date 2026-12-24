@@ -140,6 +140,13 @@ fn follow(p: &mut Value, refusal: &str, fps: f64, other: bool) -> usize {
     let mut count = 0;
     for line in refusal.lines() {
         let clips = p["clips"].as_array_mut().unwrap();
+        // (A way out may be on another clip, which is named with it.)
+        let (line, next) = line.split_once("et the Sound transition of “").unwrap_or((line, ""));
+        for c in clips.iter_mut().filter(|c| !other && named(next, c, fps)) {
+            assert_ne!(c["audioTransition"], "cut", "it is cut: {next}");
+            c["audioTransition"] = json!("cut");
+            count += 1;
+        }
         let who: Vec<usize> = (0..clips.len()).filter(|&n| named(line, &clips[n], fps)).collect();
         for &n in &who {
             let end = frame(&clips[n], fps, "start") + frame(&clips[n], fps, "duration");
@@ -147,14 +154,14 @@ fn follow(p: &mut Value, refusal: &str, fps: f64, other: bool) -> usize {
             if line.contains("Sound transition") && line.contains("to Cut") {
                 assert_ne!(clips[n]["audioTransition"], "cut", "it is cut: {line}");
                 clips[n]["audioTransition"] = json!("cut");
-            } else if line.contains("take its own fade out away") && !other {
+            } else if (line.contains("take its own fade out") || line.contains("take their own fade outs")) && !other {
                 assert!(clips[n]["fadeOut"].as_f64().unwrap() > 0.0, "{line}");
                 clips[n]["fadeOut"] = json!(0);
-            } else if line.contains("remove the transition") {
+            } else if line.contains("remove the transition") || next.contains("remove the transition") && other {
                 let after = &mut clips[after.expect("a shot after it")];
                 assert_ne!(after["transition"], "none", "{line}");
                 after["transition"] = json!("none");
-            } else {
+            } else if next.is_empty() {
                 return 0;
             }
         }

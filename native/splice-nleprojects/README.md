@@ -82,17 +82,20 @@ A new camera clip's own sound is put on a free audio track, where Premiere cross
 comes in with a transition at its end. So its track is chosen by what follows there: beside the sound it
 crosses with in the mix, or else apart from others and, when the next picture's transition takes it out,
 running on to the end of that transition with a fade out. A dip is a dip where such a sound ends, and is
-refused as above; so is a camera sound for which no track is left, or whose own fades are in the way.
+refused as above; so is a camera sound for which no track is left, or whose own fades are in the way. What is
+in the way is named with what takes it out of the way, such as the sound right after it, to be told to Cut.
 `tests/premiere_layouts.rs` saves every way two sounds can meet at a cut (`splice-audio/tests/layouts`,
 1,173 cases, the cut at one of five frames), opens it again and compares it with the mix: the same, or refused.
 `tests/premiere_films.rs` does the same with whole films of 30 shots in six rates, and does what a refusal says until
 the film saves. Times are compared to a microsecond (`model::SAME`) and written on the frame's tick: a start and a
 length in seconds need not add up to exactly the next start.
-All clips that Splice's own checks refuse are named in one message, a line for each reason, at most ten. (What the
+All clips that Splice's own checks refuse are named in one message, a line for each reason, at most ten. After a
+refused camera clip only what it leads up to is left unjudged, not what starts there on other tracks. (What the
 effects writer refuses, such as volume keyframes with fades, comes one at a time.)
 `mark_cuts`, which the application calls on an opened project, marks a linked sound that cuts in Premiere under its
-picture's transition as told to Cut, so that it does not follow the picture. `open_project` does not, being the
-reference's.
+picture's transition as told to Cut, so that it does not follow the picture. A sound with a transition only Premiere
+knows (its Exponential Fade) does not cut there and is not marked: it would be saved without it. `open_project` marks
+none, being the reference's.
 `tests/premiere_sounds.rs` reads the saved file's `AudioTransitionTrackItem`s. `tests/premiere_unwritten.rs` sets every field of
 the schema's clip, one at a time, on both kinds of clip: it reads back or the save is refused.
 
