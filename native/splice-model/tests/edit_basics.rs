@@ -1123,6 +1123,40 @@ fn a_choice_goes_with_the_last_transition_it_can_be_for() {
         });
         let next = over(&p, &["a1"], false);
         assert_eq!((choice(&next, "a2"), choice(&next, "b2")), (None, was.clone()), "{to}: another sound's");
+
+        // Nor is what another linked sound still has; and the picture's counts, whatever else goes
+        // with it in the same edit.
+        let p = told(to, |clips| {
+            let b2 = beside(clips, 3, "b2", -2);
+            dissolve(&mut clips[b2]);
+        });
+        let next = over(&p, &["v1"], false);
+        assert_eq!(
+            (choice(&next, "a2"), choice(&next, "b2")),
+            (None, was.clone()),
+            "{to}: another sound still dissolves"
+        );
+        assert_eq!(next.clip("b2").unwrap().transition_kind(), Transition::Dissolve);
+        let p = told(to, |clips| {
+            dissolve(&mut clips[3]);
+            let b2 = beside(clips, 3, "b2", -2);
+            clips[b2]["transition"] = json!("none");
+        });
+        let next = over(&p, &["v1"], true);
+        assert_eq!((choice(&next, "a2"), choice(&next, "b2")), (None, None), "{to}: the picture's and a sound's");
+
+        // A camera clip without a transition has none to lose: the linked sound's is its own.
+        let p = told(to, |clips| {
+            clips[2]["transition"] = json!("none");
+            clips[2]["embeddedAudio"] = json!(true);
+            clips[2]["audioTransition"] = json!("crossfade");
+        });
+        let set = copy_clips(&p, &ids(&["v2", "a1", "a2"]), false).unwrap();
+        assert_eq!(
+            (copy(&set, "v2").audio_transition.clone(), copy(&set, "a2").audio_transition.clone()),
+            (None, was),
+            "{to}"
+        );
     }
 }
 

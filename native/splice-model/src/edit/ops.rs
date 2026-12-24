@@ -478,8 +478,8 @@ pub(super) fn sound_choice(c: &Clip) -> bool {
 #[derive(Default)]
 pub(super) struct Lost {
     clips: HashSet<ClipId>,
-    /// Their links and starts, and whether a picture is among them: a linked sound that starts with
-    /// a picture came in with it.
+    /// Their links and starts, and whether a picture's transition is among them: a linked sound that
+    /// starts with a picture came in with it. (A camera clip can lose its sound's crossfade alone.)
     links: HashMap<(LinkGroupId, Time), bool>,
 }
 
@@ -488,7 +488,8 @@ impl Lost {
     pub(super) fn add(&mut self, c: &Clip) {
         self.clips.insert(c.id.clone());
         if let Some(g) = &c.link_group {
-            *self.links.entry((g.clone(), c.start)).or_default() |= c.kind == ClipKind::Video;
+            *self.links.entry((g.clone(), c.start)).or_default() |=
+                c.kind == ClipKind::Video && c.transition_kind() != Transition::None;
         }
     }
 
