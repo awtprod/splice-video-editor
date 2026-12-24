@@ -333,13 +333,23 @@ pub fn report_json(f: &Finish, opts: &ExportOptions) -> Value {
 }
 
 /// Writes `source` (from its start) to a WAV. The file is written beside `path` and renamed
-/// over it when complete, so a source being read is never truncated by its own output.
+/// over it when complete, so a source being read is never truncated by its own output. A file it
+/// replaces keeps its permissions, while this is written too (with the `media` feature).
 pub fn write_wav(source: &mut dyn Program, path: &Path, format: SampleFormat) -> Result<u64, Error> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let partial = path.with_file_name(format!(".{name}.{}.partial", std::process::id()));
+    #[cfg(feature = "media")]
+    {
+        let _ = std::fs::remove_file(&partial);
+        splice_media::place::create(&partial, path)?;
+    }
+    #[cfg(feature = "media")]
+    use splice_media::place::replace;
+    #[cfg(not(feature = "media"))]
+    use std::fs::rename as replace;
     let result = write_wav_to(source, &partial, format);
     match result {
-        Ok(frames) => match std::fs::rename(&partial, path) {
+        Ok(frames) => match replace(&partial, path) {
             Ok(()) => Ok(frames),
             Err(e) => {
                 let _ = std::fs::remove_file(&partial);

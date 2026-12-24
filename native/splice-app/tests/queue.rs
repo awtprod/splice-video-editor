@@ -540,13 +540,13 @@ fn a_file_to_be_replaced_stays_once_the_open_project_reads_it() {
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
     steps(&mut h, 2);
     let footage = std::fs::read(clip()).unwrap();
-    for name in ["old", "read"] {
+    for name in ["old", "read", "early"] {
         let mut s = settings(&dir, name);
         std::fs::write(&s.path, &footage).unwrap();
         s.replace = Some(Leave::of(&s.path));
         h.state_mut().queue_export(s).unwrap();
     }
-    step_until(&mut h, "the first export", |a| a.queue.unfinished() == 1);
+    step_until(&mut h, "the first export", |a| a.queue.unfinished() == 2);
     rendering(&mut h);
     h.state_mut().run(Command::Import(vec![dir.join("read.mov")])).unwrap();
     common::wait_probes(h.state_mut());
@@ -558,11 +558,27 @@ fn a_file_to_be_replaced_stays_once_the_open_project_reads_it() {
     // Taken out again: it still stays (the import can be redone, and a job waiting may read it).
     h.state_mut().run(Command::Action(Action::Undo)).unwrap();
     assert!(h.state().export.is_some(), "all while it ran");
+    // Read early in an export, by a project that is closed again for one that reads another.
+    step_until(&mut h, "the second export", |a| a.queue.unfinished() == 1);
+    rendering(&mut h);
+    h.state_mut().run(Command::Import(vec![dir.join("early.mov")])).unwrap();
+    common::wait_probes(h.state_mut());
+    common::media_id(h.state(), &dir.join("early.mov"));
+    h.state_mut().take_export();
+    let rate = FrameRate::new(25, 1).unwrap();
+    h.state_mut().run(Command::NewProject { name: "Another".into(), width: 320, height: 240, rate }).unwrap();
+    h.state_mut().run(Command::Import(vec![dir.join("old.mov")])).unwrap();
+    common::wait_probes(h.state_mut());
+    common::media_id(h.state(), &dir.join("old.mov"));
+    h.state_mut().take_export();
+    assert!(h.state().export.is_some(), "all while it ran");
     exported(&mut h, "the queue", |_| ());
     assert_eq!(frames(&dir.join("old.mov")), "96", "replaced, as agreed");
     assert!(warnings(h.state(), 0).is_empty());
-    assert!(std::fs::read(dir.join("read.mov")).unwrap() == footage, "the project reads it");
-    assert_eq!(frames(&dir.join("read 2.mov")), "96");
+    for (name, beside) in [("read.mov", "read 2.mov"), ("early.mov", "early 2.mov")] {
+        assert!(std::fs::read(dir.join(name)).unwrap() == footage, "a project read {name}");
+        assert_eq!(frames(&dir.join(beside)), "96");
+    }
 }
 
 /// Captions that cannot be written leave a finished movie finished: the dialog, the queue row and
@@ -589,16 +605,24 @@ fn a_finished_movie_whose_captions_fail_is_finished() {
         if !from_the_dialog {
             click(&mut h, "Close");
             s.path = files(&name)[0].clone();
+            // None asked for: SubRip is written all the same, and said to be, when it is.
+            s.caption_files.clear();
             h.state_mut().queue_export(s.clone()).unwrap();
             exported(&mut h, "the queue", |_| ());
         }
         let [movie, srt, vtt] = files(&name);
         assert_eq!(frames(&movie), "12");
         assert!(!srt.exists() && !vtt.exists());
-        let missing =
-            [&srt, &vtt].map(|p| format!("The caption file could not be written: {}: File name", p.display()));
+        let mut missing =
+            [&srt, &vtt].map(|p| format!("The caption file could not be written: {}: File name", p.display())).to_vec();
+        missing.truncate(if from_the_dialog { 2 } else { 1 });
         let said = warnings(h.state(), job);
-        assert!(said.len() == 2 && said.iter().zip(&missing).all(|(a, b)| a.starts_with(b)), "{said:?}");
+        let alone = "The captions can be exported on their own: Export SRT… in the Captions panel.";
+        assert!(
+            said.len() == missing.len() + 1 && said.iter().zip(&missing).all(|(a, b)| a.starts_with(b)),
+            "{said:?}"
+        );
+        assert_eq!(said.last().unwrap(), alone);
         steps(&mut h, 2);
         if from_the_dialog {
             h.get_by_label("Export finished");
@@ -607,15 +631,15 @@ fn a_finished_movie_whose_captions_fail_is_finished() {
             h.state_mut().show_tab(Tab::Queue);
             steps(&mut h, 2);
         }
-        for what in &missing {
+        for what in missing.iter().map(String::as_str).chain([alone]) {
             assert!(h.get_all_by_label_contains(what).count() >= 1);
         }
         shoot(&mut h, if from_the_dialog { "queue-13-no-captions" } else { "queue-14-no-captions-row" });
         stays_in_the_status_bar(
             &mut h,
-            &format!("Exported, but not all its captions: {}. {}", movie.display(), missing[0]),
+            &format!("Exported, without its captions: {}. {}", movie.display(), missing[0]),
         );
-        assert!(h.state().status.as_ref().unwrap().text.contains(&missing[1]));
+        assert!(missing.iter().all(|m| h.state().status.as_ref().unwrap().text.contains(m)));
     }
 }
 

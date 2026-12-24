@@ -1,7 +1,7 @@
 //! The review's reproductions for the crash hook and the file picker, each in a process of its
 //! own (the panic hook, the environment and the injected delays are process-wide). On Linux
-//! the child runs with the review's delay hook preloaded (`opendir("/mnt")` takes 1.2 s; every
-//! `fsync` 0.9 s, except in the slow-folder test), built with the system C compiler; without one
+//! the child runs with the review's delay hook preloaded (every `fsync` takes 0.9 s, or in the tests
+//! of slow folders one folder does not answer until the test lets it), built with the system C compiler; without one
 //! the delays are left out.
 
 mod common;
@@ -23,7 +23,7 @@ const DELAY_C: &str = r#"#define _GNU_SOURCE
 #include <unistd.h>
 #include <string.h>
 #include <stdlib.h>
-DIR *opendir(const char *n){const char *s=getenv("SPLICE_SLOW_DIR");if(!strcmp(n,"/mnt")){usleep(1200000);}if(s&&!strcmp(n,s)){const char *u=getenv("SPLICE_SLOW_UNTIL");for(int i=0;u&&i<6000&&access(u,F_OK);i++)usleep(10000);}return ((DIR*(*)(const char*))dlsym(RTLD_NEXT,"opendir"))(n);}
+DIR *opendir(const char *n){const char *s=getenv("SPLICE_SLOW_DIR");if(s&&!strcmp(n,s)){const char *u=getenv("SPLICE_SLOW_UNTIL");for(int i=0;u&&i<6000&&access(u,F_OK);i++)usleep(10000);}return ((DIR*(*)(const char*))dlsym(RTLD_NEXT,"opendir"))(n);}
 int fsync(int fd){if(!getenv("SPLICE_SLOW_DIR"))usleep(900000);return ((int(*)(int))dlsym(RTLD_NEXT,"fsync"))(fd);}
 "#;
 
@@ -86,51 +86,52 @@ fn is_child(role: &str) -> bool {
     child
 }
 
-/// Opening the picker never waits on the file system: with a mount that takes 1.2 s to read,
-/// the picker is up at once, says "Loading…" for the places, and every frame stays quick.
+/// Opening the picker never waits on the file system: while a mount does not answer (Linux: the
+/// delay hook waits for a file the test makes), the picker is up and drawn and says "Loading…" for
+/// the places. An interface that waited would come back only after the minute the hook waits.
 #[test]
 fn the_picker_never_waits_on_a_slow_mount() {
     const NAME: &str = "the_picker_never_waits_on_a_slow_mount";
     if !is_child("picker") {
-        let out = child(NAME, "picker", &[], Stdio::inherit());
+        let answers = common::scratch("robust-picker-mount").join("answers");
+        let slow = [("SPLICE_SLOW_DIR", Path::new("/mnt")), ("SPLICE_SLOW_UNTIL", &answers)];
+        let out = child(NAME, "picker", &slow, Stdio::inherit());
         let stdout = String::from_utf8_lossy(&out.stdout);
         println!("{}", stdout.lines().filter(|l| l.contains("CHILD OK")).collect::<Vec<_>>().join("\n"));
         assert!(out.status.success() && stdout.contains("CHILD OK"), "{}\n{stdout}", out.status);
         return;
     }
     let dir = common::scratch("robust-picker-app");
-    let mut app = common::app(&dir);
-    let t = Instant::now();
-    app.open_file_dialog(Purpose::Open);
-    let opened = t.elapsed();
-    assert!(opened < Duration::from_millis(200), "the picker took {opened:?} to open");
-    let mut h = harness(app, None, [1400.0, 900.0]);
-    let mut slowest = Duration::ZERO;
-    let mut saw_loading = false;
+    let delayed = std::env::var_os("LD_PRELOAD").is_some();
+    // The window first: the picker gives a slow place up after a while.
+    let mut h = harness(common::app(&dir), None, [1400.0, 900.0]);
+    h.step();
+    let asked = Instant::now();
+    h.state_mut().open_file_dialog(Purpose::Open);
+    for _ in 0..3 {
+        h.step();
+        let Some(Dialog::File(b)) = &h.state().dialog else { panic!("the picker is open") };
+        assert!(!delayed || b.places_loading().is_some(), "the picker is up while the mount does not answer");
+    }
+    let took = asked.elapsed();
+    assert!(took < Duration::from_secs(30), "the picker took {took:?}: the interface waited for the mount");
+    if delayed {
+        assert!(h.query_all_by_label_contains("Loading…").next().is_some(), "and says so");
+    }
+    // The mount answers.
+    std::fs::write(std::env::var_os("SPLICE_SLOW_UNTIL").unwrap(), "").unwrap();
     let until = Instant::now() + Duration::from_secs(15);
     loop {
-        let t = Instant::now();
         h.step();
-        slowest = slowest.max(t.elapsed());
         let Some(Dialog::File(b)) = &h.state().dialog else { panic!("the picker is open") };
-        if b.places_loading().is_some() {
-            saw_loading = true;
-        } else {
+        if b.places_loading().is_none() {
+            assert!(b.places.iter().any(|p| p.label == "Home"), "the places came: {:?}", b.places);
             break;
         }
         assert!(Instant::now() < until, "the places never came");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let delayed = std::env::var_os("LD_PRELOAD").is_some();
-    if delayed {
-        assert!(saw_loading, "with /mnt delayed, the places were loading while the picker was up");
-    }
-    assert!(slowest < Duration::from_millis(300), "a frame took {slowest:?}: the interface waited");
-    let Some(Dialog::File(b)) = &h.state().dialog else { panic!() };
-    assert!(b.places.iter().any(|p| p.label == "Home"), "the places came: {:?}", b.places);
-    // The "Loading…" note is shown while they come (checked by label when delayed).
-    let _ = h.query_by_label("Loading…");
-    println!("CHILD OK (opened in {opened:?}, slowest frame {slowest:?}, delayed {delayed})");
+    println!("CHILD OK (delayed {delayed})");
 }
 
 /// A worker's panic, with standard error broken (`/dev/full`) and a slow disk (every fsync

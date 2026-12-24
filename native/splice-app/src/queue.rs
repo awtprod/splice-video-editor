@@ -279,7 +279,8 @@ impl SpliceApp {
                     } else {
                         // First what is wrong: a long path is cut short here.
                         let why = o.unwritten.join(" ");
-                        self.notify_failure(format!("Exported, but not all its captions: {path}. {why}"));
+                        let which = if o.captions == 0 { "without its captions" } else { "but not all its captions" };
+                        self.notify_failure(format!("Exported, {which}: {path}. {why}"));
                     }
                     let summary = o.summary();
                     (State::Done(summary.clone(), o.warnings.clone()), Dialog::ExportDone(summary, o.warnings, true))

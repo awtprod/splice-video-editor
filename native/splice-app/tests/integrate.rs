@@ -168,6 +168,7 @@ fn play_follows_the_sound_clock_with_meters_and_mute_is_heard_at_once() {
     // sound engine is, and the device's counters (printed if the check fails).
     let mut log = Vec::new();
     while started.elapsed() < Duration::from_millis(1500) {
+        let began = Instant::now();
         h.step();
         let a = h.state();
         let now = started.elapsed().as_secs_f64();
@@ -185,9 +186,10 @@ fn play_follows_the_sound_clock_with_meters_and_mute_is_heard_at_once() {
             ticks += 1;
             if let Some(clock) = clock {
                 // The playhead is what was heard when the frame began (this reading comes one
-                // frame of the interface later: lavapipe frames take tens of milliseconds).
+                // frame of the interface later: lavapipe frames take tens of milliseconds, more on
+                // a busy machine).
                 let behind = clock.as_secs_f64() - a.doc.editor.time.as_secs_f64();
-                if (-0.01..0.15).contains(&behind) {
+                if (-0.01..began.elapsed().as_secs_f64().max(0.12) + 0.03).contains(&behind) {
                     followed += 1;
                 }
             }

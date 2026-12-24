@@ -4,13 +4,15 @@ A short, candid answer for independent filmmakers, based on what has been built 
 
 ## The short answer
 
-**Not yet, and not on a deadline.** The native editor is an alpha. You can cut a scene, grade it with primaries, balance the sound and deliver ProRes, DNxHR, H.264 or HEVC, all from the camera originals. But it lacks some everyday tools (copying and pasting clips, a choice of transitions, sound effects), and it has hardly been used on real desktops by anyone but its tests.
+**Not yet, and not on a deadline.** The native editor is an alpha. You can cut a scene, grade it with primaries, balance and clean up the sound and deliver ProRes, DNxHR, H.264 or HEVC, all from the camera originals. But its colour stops at primaries, it has few titles and transitions, and it has hardly been used on real desktops by anyone but its tests.
 
 A realistic way to use it today: **try it on a copy of a project, cut in it, and finish or check in Resolve or Premiere** through the interchange routes.
 
 ## Where it is ready (with stated limits)
 
 - **Cutting.** Source monitor with marks, insert, overwrite and append; ripple, roll, slip, slide and a trim mode; linked sound, locks, sync locks, snapping, markers, match frame; nested sequences and multicam with up to 9 angles.
+- **Everyday edits** (after 0.2.0-alpha.1). Copy, paste, duplicate and paste attributes, also between projects; right-click menus; freeze, reverse and replace; dissolves, dips and a wipe edited on the timeline; sequence settings that can change later.
+- **Dialogue and mix** (the controls came after 0.2.0-alpha.1). Fades, boost, de-noise, gate, EQ and compressor on clips and tracks, volume and pan automation, a loudness meter. Playback and export share the same processing.
 - **Speed.** Media are decoded in the program and drawn on the graphics card, with no proxies to build. On the test machine three layers of graded 1080p ProRes played with about 9 frames in 10 shown; the limit was decoding on a shared processor. [Measurements](../native/README.md)
 - **Picture.** Keyframes with easing, masks, chroma key, blend modes, speed ramps, stabilisation, titles, captions, adjustment clips.
 - **Primary colour.** Wheels, curves, hue against saturation, `.cube` looks and four scopes. The program monitor and the export are drawn by the same engine.
@@ -21,15 +23,15 @@ A realistic way to use it today: **try it on a copy of a project, cut in it, and
 ## Where it is behind
 
 - **Verification.** Windows is tested by CI on a software graphics card, not on a real desktop with a real card and speakers. No Splice AAF has been opened in Pro Tools, Fairlight or Nuendo, no Premiere project saved back by the native editor has been checked in Premiere, and no vendor camera RAW file has been tried.
-- **Sound.** Faders, pan, mute, solo, meters and clip volume. EQ, compression, noise reduction and automation play if a project has them, but there are no controls for them. No recording. This is the least tested area.
+- **Sound.** No recording and no plug-ins, and a changed effect is heard only when its control is let go. This is the least tested area: it is checked by measurement, not yet by ear.
 - **Colour is primaries only.** No secondaries, tracking, noise reduction or ACES. HDR is previewed on an SDR display.
-- **Transitions.** One kind can be added from the menu.
+- **Transitions.** Cross dissolve, dip to black and one wipe (a hard edge, left to right).
 - **Stabilisation** can go wrong on plain walls with people passing, on long pans and under changing light: check the result.
 - **Packages are unsigned** on Windows, so SmartScreen warns. There is no macOS build.
 
 ## What is missing
 
-- Copy and paste of clips; subclips; motion graphics.
+- Subclips; motion graphics.
 - AV1, image sequences, DCP, IMF, Dolby Vision and embedded CEA-608/708 captions.
 - Motion tracking (masks are placed by hand and keyframed), automatic transcription.
 - Plug-ins (OpenFX, VST), output to a reference monitor, control surfaces.
