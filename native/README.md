@@ -115,6 +115,8 @@ Environment: `SPLICE_INDEX_CACHE=<dir>` (default `$XDG_CACHE_HOME/splice/index`,
 
 ## Tests
 
+CI runs the tests in shards, side by side on each system (`ci/test-shards.txt`). A new crate or test file goes into one of them: `ci/test_shards.py check` fails while it is in none. `ci/test_shards.py run app-1` runs one here.
+
 `cargo test` makes its own media with `ffmpeg` and checks:
 
 - **Exact frames** (`splice-media/tests/exact_frames.rs`). Each source burns its frame number into eight luma blocks (the reference test's idea, sized to survive lossy codecs). Codecs and containers: ProRes 422 HQ (MOV, MXF), ProRes 4444 with alpha, DNxHR HQ (MXF), DNxHR HQX 10-bit (MOV), H.264 8-bit long GOP with B-frames, H.264 High 4:2:2 10-bit (MOV, MXF), HEVC Main10 open GOP, MPEG-TS short GOP and a long open GOP starting at 3600.5 s, VFR on a 600-tick time base, a container starting on the audio (reference cases), and intra-only MOV with edit lists. For each: every frame decoded in order is the frame it claims to be and has ffprobe's timestamp, and 50–100 seeks (random, both ends, and either side of keyframes) return exactly the requested frame, checked by picture and by number. The container index is compared with a packet scan. With `SPLICE_TEST_HW=vaapi` the same checks run on the hardware decoder (they pass here on the UHD 630). Missing hardware falls back to software.

@@ -1,0 +1,21 @@
+# What each test shard of the native workflow runs (ci/test_shards.py): crates, or a crate's test
+# files after "crate:", where "unit" is everything of that crate outside tests/ (the library, the
+# programs, the documentation's examples). A crate or test file in no shard, or in two, fails the
+# workflow's lint jobs: add a new one to the shard that takes the least time.
+#
+# splice-app is split because its interface tests take half of the whole time. The other shards
+# build without it. Measured 2026-12-24 on Linux and Windows runners, tests alone: app-1 8 and
+# 10 min, app-2 8 and 10, engine 7 and 7, model 6 and 7.
+
+[app-1]
+splice-app: effects edit_basics pro queue system_clipboard review fuzz edits_and_sound media_files session captions
+splice-app: strips titles about alpha_robust session_end effects_bench playback_bench quit_failure redaction_lint
+
+[app-2]
+splice-app: unit integrate sound_fx transitions safety ui paths sound easing adjustment saving nests alpha ramp recovery
+
+[engine]
+splice-engine splice-media splice-audio splice-render splice-raw splice-cli splice-player splice-testmedia
+
+[model]
+splice-model splice-aaf splice-nleprojects splice-interchange
