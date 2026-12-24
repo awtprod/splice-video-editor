@@ -1,7 +1,8 @@
 //! The review's reproductions for the crash hook and the file picker, each in a process of its
 //! own (the panic hook, the environment and the injected delays are process-wide). On Linux
-//! the child runs with the review's delay hook preloaded (`opendir("/mnt")` takes 1.2 s, every
-//! `fsync` 0.9 s), built with the system C compiler; without one the delays are left out.
+//! the child runs with the review's delay hook preloaded (`opendir("/mnt")` takes 1.2 s; every
+//! `fsync` 0.9 s, except in the slow-folder test), built with the system C compiler; without one
+//! the delays are left out.
 
 mod common;
 
@@ -22,8 +23,8 @@ const DELAY_C: &str = r#"#define _GNU_SOURCE
 #include <unistd.h>
 #include <string.h>
 #include <stdlib.h>
-DIR *opendir(const char *n){const char *s=getenv("SPLICE_SLOW_DIR");if(!strcmp(n,"/mnt")){usleep(1200000);}if(s&&!strcmp(n,s)){usleep(1500000);}return ((DIR*(*)(const char*))dlsym(RTLD_NEXT,"opendir"))(n);}
-int fsync(int fd){usleep(900000);return ((int(*)(int))dlsym(RTLD_NEXT,"fsync"))(fd);}
+DIR *opendir(const char *n){const char *s=getenv("SPLICE_SLOW_DIR");if(!strcmp(n,"/mnt")){usleep(1200000);}if(s&&!strcmp(n,s)){const char *u=getenv("SPLICE_SLOW_UNTIL");for(int i=0;u&&i<6000&&access(u,F_OK);i++)usleep(10000);}return ((DIR*(*)(const char*))dlsym(RTLD_NEXT,"opendir"))(n);}
+int fsync(int fd){if(!getenv("SPLICE_SLOW_DIR"))usleep(900000);return ((int(*)(int))dlsym(RTLD_NEXT,"fsync"))(fd);}
 "#;
 
 /// The delay hook as a shared library, if this system can build it.
@@ -302,8 +303,10 @@ fn a_caught_panic_on_the_editor_thread_never_waits_on_the_disk() {
 
 /// Windows CI's race: the browser's first folder (the home folder, slow to list) answered while
 /// a path was being typed in the Folder box, and the answer replaced the typed text, so Enter
-/// went back home and Open had nothing to open. Here the home folder takes 1.5 s to list
-/// (Linux: the delay hook), the path is typed meanwhile, and the project opens.
+/// went back home and Open had nothing to open. Here the home folder does not answer until the
+/// path is typed (Linux: the delay hook waits for a file the test makes), and the project opens.
+/// The browser itself gives a folder up after 10 s, so nothing slow happens in between: the
+/// window is drawn before the browser opens, and this child's fsyncs are not delayed.
 #[test]
 fn a_slow_folder_answering_while_a_path_is_typed_does_not_take_the_text() {
     const NAME: &str = "a_slow_folder_answering_while_a_path_is_typed_does_not_take_the_text";
@@ -314,7 +317,12 @@ fn a_slow_folder_answering_while_a_path_is_typed_does_not_take_the_text() {
         let out = child(
             NAME,
             "typing",
-            &[("HOME", &home), ("USERPROFILE", &home), ("SPLICE_SLOW_DIR", &home)],
+            &[
+                ("HOME", &home),
+                ("USERPROFILE", &home),
+                ("SPLICE_SLOW_DIR", &home),
+                ("SPLICE_SLOW_UNTIL", &base.join("typed")),
+            ],
             Stdio::inherit(),
         );
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -326,10 +334,11 @@ fn a_slow_folder_answering_while_a_path_is_typed_does_not_take_the_text() {
     let project = dir.join("start.splice");
     let mut d = splice_app::document::Document::new("Typed", 1280, 720, splice_model::FrameRate::whole(25).unwrap());
     d.save(Some(&project)).unwrap();
-    let mut app = common::app(&dir);
+    let mut h = harness(common::app(&dir), None, [1400.0, 900.0]);
+    h.step();
+    h.step();
     // Nothing to start in but the home folder.
-    app.open_file_dialog(Purpose::Open);
-    let mut h = harness(app, None, [1400.0, 900.0]);
+    h.state_mut().open_file_dialog(Purpose::Open);
     h.step();
     h.step();
     let delayed = std::env::var_os("LD_PRELOAD").is_some();
@@ -343,6 +352,7 @@ fn a_slow_folder_answering_while_a_path_is_typed_does_not_take_the_text() {
         assert!(b.loading().is_some(), "the home folder is still being read while the path is typed");
     }
     // The home folder answers.
+    std::fs::write(std::env::var_os("SPLICE_SLOW_UNTIL").unwrap(), "").unwrap();
     let until = Instant::now() + Duration::from_secs(10);
     loop {
         h.step();
