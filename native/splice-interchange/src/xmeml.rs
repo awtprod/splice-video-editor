@@ -1031,7 +1031,8 @@ impl<'a> Writer<'a> {
             self.picture_filters(&mut item, event, &BigInt::zero())?;
         }
         track.push(item);
-        let carried = ["fontFamily", "fontSize", "color", "align", "fontStyle"];
+        // (The anchor is not written either; the reference's own note says its position may differ.)
+        let carried = ["fontFamily", "fontSize", "color", "x", "y", "align", "fontStyle"];
         let mut lost = left_out(&look, &carried);
         if [400.0, 700.0].contains(&of.number("fontWeight")) {
             lost.retain(|w| *w != "a weight");

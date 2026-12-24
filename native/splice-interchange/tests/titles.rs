@@ -96,7 +96,7 @@ fn a_look_is_carried_or_named_in_the_report() {
     let (text, report, _) = through(&p, "xmeml");
     let at = text.find("<parameterid>fontstyle</parameterid>").expect("the style parameter");
     assert!(text[at..].contains("<value>4</value>"), "bold and italic");
-    let lost = "a horizontal anchor, a vertical position, a letter spacing, a line spacing, an outline, a shadow softness, a box, a box opacity left out";
+    let lost = "a letter spacing, a line spacing, an outline, a shadow softness, a box, a box opacity left out";
     assert!(report.contains(lost), "{report}");
     let mut light = dressed();
     light["fontWeight"] = json!(300);
@@ -176,19 +176,18 @@ fn a_moved_and_faded_title_comes_back_from_final_cut_7() {
     let keys = json!([{"time": 0, "value": 0}, {"time": 2, "value": 100}]);
     let with = json!({"transform": {"x": 10, "y": -5, "scale": 150, "rotation": 90}, "opacity": 40,
         "keyframes": {"rotation": keys}});
-    let (_, report, back) = through(&project(plain(), with.clone()), "xmeml");
+    let (_, _, back) = through(&project(plain(), with.clone()), "xmeml");
     let back = back.expect("a title");
     for (k, v) in with["transform"].as_object().unwrap() {
         assert!(close(&back["transform"][k], v.as_f64().unwrap()), "{k}: {back}");
     }
     assert!(close(&back["opacity"], 40.0), "{back}");
     assert!(close(&back["keyframes"]["rotation"][1]["value"], 100.0), "{back}");
-    // The format has no place for the anchor: named when it is not where every title's is.
-    assert!(!report.contains("anchor") && !report.contains("vertical position"), "{report}");
+    // The format has no place for the anchor. The reference's words for every title say so.
     let mut style = plain();
     (style["x"], style["y"]) = (json!(20), json!(30));
     let (_, report, _) = through(&project(style, json!({})), "xmeml");
-    assert!(report.contains("a horizontal anchor, a vertical position left out"), "{report}");
+    assert!(report.contains("position may differ") && !report.contains("left out"), "{report}");
 }
 
 #[test]
