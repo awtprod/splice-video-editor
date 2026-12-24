@@ -221,6 +221,29 @@ fn what_was_played_is_handed_out_once_for_the_loudness_meter() {
 }
 
 #[test]
+fn what_was_played_is_whole_across_the_end_of_the_taps_ring() {
+    let (engine, _) = start(Layout::Stereo, 2, 256);
+    let mut heard = Vec::new();
+    engine.play();
+    // The ring holds 5 s: the second reading runs over its end and on from its start.
+    for ms in [3500, 2200] {
+        wait(ms);
+        assert_eq!(engine.take_played(&mut heard), 0, "nothing lost");
+    }
+    engine.pause();
+    wait(100);
+    engine.take_played(&mut heard);
+    let frames = heard.len() / 2;
+    assert!(frames as f64 > splice_audio::realtime::TAP_SECONDS * 48000.0 + 12_000.0, "{frames} frames");
+    let played = engine.clock_seconds();
+    assert!((frames as f64 / 48000.0 - played).abs() < 0.1, "{frames} frames in {played} s");
+    for (i, f) in heard.as_chunks::<2>().0.iter().enumerate() {
+        let want = 0.5 * std::f64::consts::FRAC_1_SQRT_2 * (std::f64::consts::TAU * 1000.0 * i as f64 / 48000.0).sin();
+        assert!((f64::from(f[0]) - want).abs() < 1e-3 && f[0] == f[1], "frame {i}: {f:?}, not {want}");
+    }
+}
+
+#[test]
 fn seek_pause_shuttle_and_scrub_move_the_clock() {
     let (engine, _) = start(Layout::Stereo, 2, 256);
     engine.seek(RATE as i64 * 10);

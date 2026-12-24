@@ -848,6 +848,26 @@ mod tests {
     }
 
     #[test]
+    fn a_window_reads_nothing_until_it_has_filled() {
+        let tone: Vec<f32> = (0..4 * 48000)
+            .map(|i| 0.25 * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / 48000.0).sin() as f32)
+            .collect();
+        let mut m = Meter::new(2, 48000).unwrap();
+        for (i, step) in tone.chunks(4800).enumerate() {
+            m.add(&[step, step], step.len()).unwrap();
+            let seconds = (i + 1) as f64 / 10.0;
+            let (momentary, short_term) = m.now();
+            for (name, window, v) in [("momentary", 0.4, momentary), ("short-term", 3.0, short_term)] {
+                if seconds < window - 1e-9 {
+                    assert_eq!(v, f64::NEG_INFINITY, "{name} after {seconds} s");
+                } else {
+                    assert!((v + 12.0).abs() < 0.1, "{name} after {seconds} s: {v}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn nothing_to_do_is_identity() {
         let mut b = sine(48000, 2.0, 440.0, 0.1, 2);
         let f = finish(&mut b, Some(-1.0), None).unwrap();

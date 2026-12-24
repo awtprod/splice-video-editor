@@ -7,7 +7,7 @@ use splice_model::edit::ops::{self, Ctx};
 use splice_model::edit::project_ops::{self as po, ClipLook, ClipSound, MediaPatch, MixPatch};
 use splice_model::edit::session::Editor;
 use splice_model::migrate::{ImportOptions, import_reference, open_native, save_native};
-use splice_model::schema::{AudioFx, AutomationPoint, ChannelMap, Media, MediaKind, TrackKind};
+use splice_model::schema::{AudioFx, AudioTransition, AutomationPoint, ChannelMap, Media, MediaKind, TrackKind};
 use splice_model::{Code, MediaId, Time, ValidProject};
 
 fn base() -> Value {
@@ -326,8 +326,18 @@ fn a_clips_sound_is_set_within_its_ranges_and_defaults_are_absent() {
     assert!(po::set_clip_sound(&p, "a", &ClipSound { fx: Some(Some(loud)), ..Default::default() }, ctx()).is_err());
     let mut v = base();
     v["trackState"] = json!({"audio:-1": {"locked": true}});
-    let locked = ClipSound { volume: Some(50.0), ..Default::default() };
-    assert_eq!(refused(&open(&v), "a", locked), Code::TrackLocked);
+    let locked = open(&v);
+    // Every setting, one that is at its value already too: the lock is what is told.
+    for sound in [
+        ClipSound { volume: Some(50.0), ..Default::default() },
+        ClipSound { fade_in: Some(secs(1)), ..Default::default() },
+        ClipSound { fade_out: Some(Time::ZERO), ..Default::default() },
+        ClipSound { channel_map: Some(ChannelMap::Stereo), ..Default::default() },
+        ClipSound { transition: Some(AudioTransition::Auto), ..Default::default() },
+        ClipSound { fx: Some(None), ..Default::default() },
+    ] {
+        assert_eq!(refused(&locked, "a", sound.clone()), Code::TrackLocked, "{sound:?}");
+    }
 }
 
 #[test]
