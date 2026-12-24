@@ -15,6 +15,7 @@ pub mod sounds;
 
 pub use read::{OpenOptions, open_project};
 pub use save::save_project;
+pub use sounds::mark_cuts;
 
 /// The refusal of something this writer does not write, named as the application shows it.
 pub fn not_saved(what: &str) -> crate::Error {

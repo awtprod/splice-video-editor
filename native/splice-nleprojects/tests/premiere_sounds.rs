@@ -13,7 +13,7 @@ use splice_model::migrate::{ImportOptions, export_reference, import_reference};
 use splice_model::schema::TrackRef;
 use splice_model::{Time, ValidProject};
 use splice_nleprojects::cli::Roots;
-use splice_nleprojects::premiere::{OpenOptions, open_project, save_project};
+use splice_nleprojects::premiere::{OpenOptions, mark_cuts, open_project, save_project};
 
 const TICKS: i64 = 254_016_000_000;
 
@@ -247,9 +247,13 @@ fn a_project_as_premiere_made_it_still_saves_as_it_is() {
         let bytes = std::fs::read(&file).unwrap();
         let sequences = open(&bytes, 0)["premiereSequences"].as_array().map_or(1, Vec::len).min(3);
         for sequence in 0..sequences as i64 {
-            let saved = save(&open(&bytes, sequence));
-            for kind in ["Audio", "Video"] {
-                assert_eq!(transitions(&saved, kind), transitions(&bytes, kind), "{} {sequence}", file.display());
+            // (And as the application opens it.)
+            let mut marked = open(&bytes, sequence);
+            mark_cuts(&mut marked);
+            for saved in [save(&open(&bytes, sequence)), save(&marked)] {
+                for kind in ["Audio", "Video"] {
+                    assert_eq!(transitions(&saved, kind), transitions(&bytes, kind), "{} {sequence}", file.display());
+                }
             }
             seen += 1;
         }
@@ -479,4 +483,259 @@ fn a_camera_sound_before_a_dip_is_never_crossfaded_with_what_dips() {
     let e = refusal(&full, &roots);
     assert!(e.contains("no other audio track is free") && e.contains("(V1 at 00:00:00;00)"), "{e}");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A new film at 25 fps of `clips` (seconds in frames), with the camera file.
+fn film(clips: Vec<Value>) -> Value {
+    let mut clips = clips;
+    for (n, c) in clips.iter_mut().enumerate() {
+        c["id"] = json!(format!("c{n}"));
+        for key in ["start", "duration", "in", "transitionDuration", "transitionBefore", "fadeIn", "fadeOut"] {
+            if let Some(frames) = c.get(key).and_then(Value::as_f64) {
+                c[key] = json!(frames / 25.0);
+            }
+        }
+    }
+    json!({"name": "Film", "fps": 25, "clips": clips, "media": [{"id": "camera", "name": "camera.mov",
+        "type": "video", "src": "/media/camera.mov", "duration": 8, "audioChannels": 1}]})
+}
+
+/// A camera shot of `film`, as changed by `extra`.
+fn shot(track: i64, start: i64, length: i64, extra: Value) -> Value {
+    let mut c = json!({"type": "video", "mediaId": "camera", "track": track, "start": start, "duration": length,
+        "in": 30, "transition": "none"});
+    c.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+    c
+}
+
+/// A shot without sound that a dissolve of 24 frames, half of them before the cut, brings in.
+fn silent(start: i64) -> Value {
+    shot(
+        1,
+        start,
+        50,
+        json!({"in": 35, "embeddedAudio": false, "transition": "dissolve", "transitionDuration": 24,
+        "transitionBefore": 12}),
+    )
+}
+
+/// The sound clips of a saved file: track, first frame, length and In point in frames, fade out.
+fn sounds(bytes: &[u8]) -> Vec<(i64, i64, i64, i64, i64)> {
+    let opened = open(bytes, 0);
+    let frames = |c: &Value, key: &str| (c[key].as_f64().unwrap_or(0.0) * 25.0).round() as i64;
+    let sounds = opened["clips"].as_array().unwrap().iter().filter(|c| c["type"] == "audio");
+    let mut all: Vec<_> = sounds
+        .map(|c| {
+            (
+                c["track"].as_i64().unwrap(),
+                frames(c, "start"),
+                frames(c, "duration"),
+                frames(c, "in"),
+                frames(c, "fadeOut"),
+            )
+        })
+        .collect();
+    all.sort_by_key(|c| (c.1, c.0));
+    all
+}
+
+#[test]
+fn a_camera_sound_that_runs_on_reads_its_own_speed_and_holds_its_track() {
+    let dir = camera_file("premiere-run-on");
+    let roots = Roots { media: Some(dir.clone()), assets: None };
+    let save = |p: &Value| save_project(p, &roots).unwrap_or_else(|e| panic!("refused: {e}"));
+    for speed in [0.5, 1.0, 2.0] {
+        // (The file's own source points are those of the source times the speed.)
+        let bytes = save(&film(vec![shot(1, 7, 50, json!({"speed": speed})), silent(57)]));
+        assert_eq!(sounds(&bytes), [(-1, 7, 62, 30, 24)], "{speed}: 12 frames on, under the dissolve");
+        // Splice takes the length and the speed from elsewhere; Premiere also has the Out point.
+        let mut xml = String::new();
+        flate2::read::GzDecoder::new(&bytes[..]).read_to_string(&mut xml).unwrap();
+        let out = |frames: f64| format!("<OutPoint>{}</OutPoint>", (frames * TICKS as f64 / 25.0).round() as i64);
+        assert_eq!(xml.matches(&out((30.0 + 62.0 * speed) * speed)).count(), 1, "{speed}: the sound");
+        assert_eq!(xml.matches(&out((30.0 + 50.0 * speed) * speed)).count(), 1, "{speed}: the picture");
+    }
+    // Another camera shot, above, that starts while the first one's sound is still running on.
+    let bytes = save(&film(vec![shot(1, 7, 50, json!({})), silent(57), shot(2, 63, 40, json!({}))]));
+    assert_eq!(sounds(&bytes), [(-1, 7, 62, 30, 24), (-2, 63, 40, 30, 0)]);
+    // And one that starts as it ends.
+    let bytes = save(&film(vec![shot(1, 7, 50, json!({})), silent(57), shot(2, 69, 40, json!({}))]));
+    assert_eq!(sounds(&bytes), [(-1, 7, 62, 30, 24), (-1, 69, 40, 30, 0)]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn what_is_in_the_way_of_a_fade_under_the_next_shot_is_named_and_can_be_taken_away() {
+    let dir = camera_file("premiere-in-the-way");
+    let roots = Roots { media: Some(dir.clone()), assets: None };
+    let points = json!({"volume": [{"time": 0, "value": 100}, {"time": 1, "value": 40}]});
+    for (extra, says, back) in [
+        (
+            json!({"fadeOut": 10}),
+            "with its own fade out in the way. To save, take its own fade out away, or",
+            json!({"fadeOut": 0}),
+        ),
+        (json!({"fadeIn": 45}), "with its fade in in the way. To save, shorten its fade in, or", json!({"fadeIn": 30})),
+        (
+            json!({"keyframes": points}),
+            "with its volume keyframes in the way. To save, take its volume keyframes away, or",
+            json!({"keyframes": {}}),
+        ),
+        (json!({"reverse": true}), "with Reverse in the way. To save, turn Reverse off, or", json!({"reverse": false})),
+        (
+            json!({"fadeOut": 10, "reverse": true}),
+            "with its own fade out and Reverse in the way. To save, take its own fade out away and turn Reverse off, or",
+            json!({"fadeOut": 0, "reverse": false}),
+        ),
+    ] {
+        let p = |extra: &Value, next: Value| film(vec![shot(1, 7, 50, extra.clone()), next]);
+        let e = refusal(&p(&extra, silent(57)), &roots);
+        assert!(e.contains(says) && e.contains("(V1 at 00:00:00:07)"), "{e}");
+        assert!(e.ends_with("remove the transition after it.") && !e.contains("Automatic"), "{e}");
+        let mut other = silent(57);
+        other["transition"] = json!("none");
+        for p in [p(&back, silent(57)), p(&extra, other)] {
+            save_project(&p, &roots).unwrap_or_else(|e| panic!("{says}: refused still: {e}"));
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A sound clip of `film`.
+fn sound(track: i64, start: i64, length: i64) -> Value {
+    shot(-track, start, length, json!({"type": "audio", "in": 0}))
+}
+
+#[test]
+fn a_camera_sound_without_a_track_is_refused_by_name_with_a_way_out() {
+    let dir = camera_file("premiere-no-track");
+    let roots = Roots { media: Some(dir.clone()), assets: None };
+    let save = |p: &Value| save_project(p, &roots).unwrap_or_else(|e| panic!("refused: {e}"));
+    let tracks = (1..=9).take_while(|&n| save_project(&film(vec![sound(n, 0, 10)]), &roots).is_ok()).count() as i64;
+    let dissolve = json!({"transition": "dissolve", "transitionDuration": 24, "transitionBefore": 12, "in": 40});
+    let pair = |extra: Value, others: Vec<Value>| {
+        let mut second = shot(1, 57, 50, dissolve.clone());
+        second.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        film([vec![shot(1, 7, 50, json!({})), second], others].concat())
+    };
+    // By one frame on the first shot's track: a true overlap, though the other tracks are free.
+    let e = refusal(&pair(json!({}), vec![sound(1, 106, 20)]), &roots);
+    assert!(e.contains("(V1 at 00:00:02:07) crossfades with the shot before it"), "{e}");
+    assert!(
+        e.contains("Move that sound to another track, or set its Sound transition in the inspector to Cut."),
+        "{e}"
+    );
+    save(&pair(json!({}), vec![sound(1, 107, 20)]));
+    let moved = save(&pair(json!({}), vec![sound(2, 106, 20)]));
+    assert_eq!(transitions(&moved, "Audio").len(), 1);
+    let cut = save(&pair(json!({"audioTransition": "cut"}), vec![sound(1, 106, 20)]));
+    assert_eq!(transitions(&cut, "Audio"), []);
+    // On every track, for the first shot, and for the sound that runs on.
+    let all = |start: i64| (1..=tracks).map(|n| sound(n, start, 20)).collect::<Vec<_>>();
+    let e = refusal(&film([vec![shot(1, 7, 50, json!({}))], all(56)].concat()), &roots);
+    assert!(e.contains("(V1 at 00:00:00:07) needs an audio track") && e.contains("Move or delete a sound clip"), "{e}");
+    save(&film([vec![shot(1, 7, 50, json!({}))], all(57)].concat()));
+    save(&film([vec![shot(1, 7, 50, json!({}))], all(56)[1..].to_vec()].concat()));
+    let e = refusal(&film([vec![shot(1, 7, 50, json!({})), silent(57)], all(68)].concat()), &roots);
+    assert!(e.contains("with another sound on every audio track in the way. To save, move or delete a sound"), "{e}");
+    save(&film([vec![shot(1, 7, 50, json!({})), silent(57)], all(68)[1..].to_vec()].concat()));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn all_clips_that_are_refused_are_in_one_message() {
+    let dir = camera_file("premiere-all-refused");
+    let roots = Roots { media: Some(dir.clone()), assets: None };
+    // `dips` camera shots in a row that dip, then a faded one before a silent shot, and one boosted.
+    let p = |dips: i64| {
+        let dip = json!({"transition": "fade", "transitionDuration": 12, "transitionBefore": 6});
+        let mut clips = vec![shot(1, 0, 50, json!({"audioFx": {"boost": 6}}))];
+        clips.extend((1..=dips).map(|n| shot(1, n * 50, 50, dip.clone())));
+        let at = dips * 50 + 50;
+        clips.extend([shot(1, at, 50, json!({"fadeOut": 10})), silent(at + 50)]);
+        film(clips)
+    };
+    let e = refusal(&p(3), &roots);
+    let lines: Vec<&str> = e.lines().collect();
+    assert_eq!(lines.len(), 3, "{e}");
+    assert!(lines[0].contains("(V1 at 00:00:00:00): Boost cannot be saved"), "{e}");
+    assert!(lines[1].starts_with("The sound of “camera.mov” (V1 at 00:00:02:00), “"), "{e}");
+    assert!(
+        lines[1].contains("and “camera.mov” (V1 at 00:00:06:00) dips out") && lines[1].matches("V1 at").count() == 3,
+        "{e}"
+    );
+    assert!(lines[2].contains("(V1 at 00:00:08:00) fades out under the next shot"), "{e}");
+    // A shot dissolved from a refused one is not blamed for the sound that is missing before it.
+    let mut after = film(vec![
+        shot(1, 0, 50, json!({})),
+        shot(1, 50, 50, json!({"transition": "fade", "transitionDuration": 12, "transitionBefore": 6})),
+        shot(1, 100, 50, json!({"transition": "dissolve", "transitionDuration": 12, "transitionBefore": 6})),
+    ]);
+    let e = refusal(&after, &roots);
+    assert!(e.contains("(V1 at 00:00:02:00) dips out") && e.matches("V1 at").count() == 1, "{e}");
+    after["clips"][1]["audioTransition"] = json!("crossfade");
+    save_project(&after, &roots).unwrap_or_else(|e| panic!("refused: {e}"));
+    let e = refusal(&p(30), &roots);
+    assert_eq!((e.matches(" at 00:").count(), e.lines().last()), (10, Some("There are 22 more.")), "{e}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn shots_meet_on_one_tick_hours_into_a_film() {
+    let dir = camera_file("premiere-hours");
+    let roots = Roots { media: Some(dir.clone()), assets: None };
+    let fps = 24000.0 / 1001.0;
+    let dissolve = json!({"transition": "dissolve", "transitionDuration": 24, "transitionBefore": 12, "in": 40});
+    for hour in 0..24 {
+        // Many cuts in one film: ten shots, each dissolved into the next.
+        let first = hour * 86_400 + 17 * hour + 3;
+        let mut p = film((0..10).map(|n| shot(1, first + n * 41, 41, dissolve.clone())).collect());
+        p["fps"] = json!(fps);
+        for c in p["clips"].as_array_mut().unwrap() {
+            for key in ["start", "duration", "in", "transitionDuration", "transitionBefore"] {
+                c[key] = json!((c[key].as_f64().unwrap() * 25.0).round() / fps);
+            }
+        }
+        p["clips"][0]["transition"] = json!("none");
+        let bytes = save_project(&p, &roots).unwrap_or_else(|e| panic!("hour {hour}: {e}"));
+        for kind in ["Audio", "Video"] {
+            let made = transitions(&bytes, kind);
+            assert_eq!(made.len(), 9, "hour {hour}");
+            assert!(made.iter().all(|t| t.outgoing && t.start % 10_594_584_000 == 0), "hour {hour}: {made:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_sound_that_cuts_under_its_picture_is_still_a_cut_when_opened_again() {
+    let told = |to: Option<&str>| {
+        let mut p = cut_with(with("dissolve", 30, 15));
+        if let Some(to) = to {
+            piece(&mut p, "audio").insert("audioTransition".into(), json!(to));
+        }
+        let mut opened = open(&save(&p), 1);
+        mark_cuts(&mut opened);
+        opened
+    };
+    let marks = |p: &Value| p["clips"].as_array().unwrap().iter().filter(|c| c["audioTransition"] == "cut").count();
+    let cut = told(Some("cut"));
+    let heard = splice_audio::follow::sounds_in(cut["clips"].as_array().unwrap(), 30000.0 / 1001.0);
+    assert!(marks(&cut) == 1 && heard.iter().flatten().count() == 1, "only the picture's: {heard:?}");
+    // The picture's transition changed: the sound cuts still, and its crossfade is written if asked for.
+    let mut longer = cut.clone();
+    let clips = longer["clips"].as_array_mut().unwrap();
+    let picture = clips.iter_mut().find(|c| c["transition"] == "dissolve").unwrap();
+    picture.as_object_mut().unwrap().extend(with("dissolve", 40, 20).as_object().unwrap().clone());
+    assert_eq!(transitions(&save(&longer), "Audio"), []);
+    let clips = longer["clips"].as_array_mut().unwrap();
+    clips.iter_mut().find(|c| c["audioTransition"] == "cut").unwrap()["audioTransition"] = json!("auto");
+    assert_eq!(transitions(&save(&longer), "Audio"), [crossfade(90, 40, 20)]);
+    // One with a crossfade of its own is left alone; one in a nested sequence is marked there.
+    assert_eq!(marks(&told(None)), 0);
+    let mut inner = cut;
+    inner["clips"].as_array_mut().unwrap().iter_mut().for_each(|c| c["audioTransition"] = Value::Null);
+    let mut outer = json!({"fps": 25, "clips": [], "media": [{"id": "n", "nestedProject": inner}]});
+    mark_cuts(&mut outer);
+    assert_eq!(marks(&outer["media"][0]["nestedProject"]), 1);
 }

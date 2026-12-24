@@ -14,7 +14,7 @@ use splice_model::edit::ramp::set_speed_ramp;
 use splice_model::edit::replace::{freeze_from, insert_freeze, replace_clip};
 use splice_model::edit::sequence::{Besides, SequenceSettings, besides, set_sequence};
 use splice_model::migrate::{ImportOptions, import_reference, open_native, save_native};
-use splice_model::schema::{Clip, ClipKind, SourceMarks};
+use splice_model::schema::{AudioTransition, Clip, ClipKind, SourceMarks, Transition};
 use splice_model::{ClipId, Code, FrameRate, MediaId, Time, ValidProject};
 
 /// Two linked shots cut together on V1/A1 with a title over the cut, at 25 fps.
@@ -915,4 +915,28 @@ fn a_cut_is_a_copy_and_a_delete() {
     assert_eq!(next.clips.len(), 3);
     let (next, _) = paste(&next, &set, PasteMode::Overwrite, 2.0).unwrap();
     assert_eq!(next.clips.len(), 5);
+}
+
+#[test]
+fn removing_a_pictures_transition_leaves_a_sound_that_starts_elsewhere_alone() {
+    // The linked sound comes in with the picture, 10 frames before it (J) or after it (L): only
+    // with the picture does the choice made for it go with the picture's transition.
+    for (by, goes) in [(0.0, true), (-0.4, false), (0.4, false)] {
+        for told in ["crossfade", "dip"] {
+            let mut p = base();
+            let clips = p["clips"].as_array_mut().unwrap();
+            for (n, key, by) in [(1, "duration", by), (3, "start", by), (3, "in", by), (3, "duration", -by)] {
+                clips[n][key] = json!(clips[n][key].as_f64().unwrap() + by);
+            }
+            clips[3]["audioTransition"] = json!(told);
+            for (key, value) in [("transition", json!("dissolve")), ("transitionDuration", json!(0.4))] {
+                clips[2][key] = value;
+            }
+            let none = ops::ClipPatch { transition: Some(Transition::None), ..Default::default() };
+            let next = ops::update_clip(&open(&p), "v2", &none, at(0.0)).unwrap().expect("changes");
+            let left = next.clip("a2").unwrap().audio_transition.clone();
+            let left = left.filter(|t| *t != AudioTransition::Auto);
+            assert_eq!(left.is_none(), goes, "{by} {told}: {left:?}");
+        }
+    }
 }

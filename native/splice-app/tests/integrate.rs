@@ -900,3 +900,40 @@ fn a_clip_that_cannot_be_decoded_shows_black_never_an_older_picture() {
     }
     assert_eq!(lit(&h), 0, "the previous project's picture stayed on the monitor after New");
 }
+
+#[test]
+fn a_sound_that_cuts_in_premiere_under_its_pictures_transition_opens_as_a_cut() {
+    let fps = 30000.0 / 1001.0;
+    let seconds = |frames: i64| serde_json::json!(frames as f64 / fps);
+    let open = |bytes: &[u8]| splice_nleprojects::premiere::open_project(bytes, 1, &Default::default()).unwrap();
+    // The linked clip of a fixture cut in two, with a dissolve on the picture alone.
+    let mut p = open(&std::fs::read(fixture("13_track_mute.prproj")).unwrap());
+    let clips = p["clips"].as_array_mut().unwrap();
+    for n in 0..clips.len() {
+        let mut second = clips[n].clone();
+        clips[n]["duration"] = seconds(90);
+        let map = second.as_object_mut().unwrap();
+        map.retain(|k, _| !k.starts_with("premiere"));
+        let from = map["in"].as_f64().unwrap() + 90.0 / fps;
+        for (key, value) in [("start", seconds(90)), ("duration", seconds(60)), ("in", from.into())] {
+            map.insert(key.into(), value);
+        }
+        map.insert("id".into(), format!("second-{n}").into());
+        map.insert("linkGroup".into(), "second".into());
+        if map["type"] == "video" {
+            map.insert("transition".into(), "dissolve".into());
+            map.insert("transitionDuration".into(), seconds(30));
+            map.insert("transitionBefore".into(), seconds(15));
+        } else {
+            map.insert("audioTransition".into(), "cut".into());
+        }
+        clips.push(second);
+    }
+    let bytes = splice_nleprojects::premiere::save_project(&p, &Default::default()).unwrap();
+    let file = common::scratch("int-premiere-cut").join("cut.prproj");
+    std::fs::write(&file, bytes).unwrap();
+    let opened = splice_app::interchange::open(&file, 1, None).unwrap().project;
+    let second = |kind| opened.clips.iter().filter(|c| c.kind == kind).max_by_key(|c| c.start).unwrap();
+    assert!(second(ClipKind::Video).transition.is_some());
+    assert!(splice_audio::plan::sound_in(&opened, second(ClipKind::Audio)).unwrap().is_none(), "it cuts here too");
+}
