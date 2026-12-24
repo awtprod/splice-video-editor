@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use egui::{Color32, RichText, Ui};
-use splice_model::edit::ops::MarkerPatch;
+use splice_model::edit::ops::{MarkerPatch, local_for};
 use splice_model::schema::{MARKER_COLORS, Project};
 use splice_model::{ClipId, Time};
 
@@ -65,14 +65,7 @@ pub fn rows(p: &Project) -> Vec<Row> {
     for c in p.clips.iter() {
         for m in c.markers.iter().flatten() {
             let Some(id) = m.id.clone() else { continue };
-            if m.time < c.source_in {
-                continue;
-            }
-            let local = (m.time - c.source_in).as_secs_f64() / c.speed().max(1e-9);
-            let Some(local) = Time::from_secs_f64(local) else { continue };
-            if local > c.duration {
-                continue;
-            }
+            let Some(local) = local_for(c, p.frame_rate, m.time) else { continue };
             v.push(Row {
                 id: id.to_string(),
                 at: c.start + local,

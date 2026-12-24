@@ -42,6 +42,12 @@ egui_dock = { version = "=0.22.0", features = ["serde"] }
 # egui_dock's state holds NaN rectangles, which JSON cannot read back; RON keeps them.
 ron = "0.12"
 
+# The system clipboard, read on threads of Splice's own (src/system_clipboard.rs) and not with
+# eframe's `clipboard` feature, which freezes the interface while another program hangs. Text
+# only; pictures are recognised, to leave them alone.
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
+raw-window-handle = "0.6"
+
 # eframe runs on the editor's own event loop, so surface reconfigures can be guarded
 # (src/surface_guard.rs); the same winit eframe uses.
 winit = { version = "0.30", default-features = false }
@@ -59,8 +65,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Registry",
     "Win32_Storage_FileSystem",
 ] }
-# The editor's window, to hear the session end (src/session_end.rs); the version eframe uses.
-raw-window-handle = "0.6"
+
+# The clipboard on Wayland, through the editor's own window.
+[target.'cfg(target_os = "linux")'.dependencies]
+smithay-clipboard = "0.7"
 
 [dev-dependencies]
 egui_kittest = { version = "=0.37.0", features = ["wgpu"] }

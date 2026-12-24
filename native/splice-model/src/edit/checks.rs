@@ -22,7 +22,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Arc;
 
 use super::{curves, requested_transition_length, transition_before};
-use crate::error::{Code, Result, fail};
+use crate::error::{Code, ModelError, Result, fail};
 use crate::ids::ClipId;
 use crate::schema::{Clip, ClipKind, Lane, Project, TrackRef, Transition};
 use crate::time::Time;
@@ -601,13 +601,18 @@ fn transition_handles(before: &Project, after: &Project, delta: &Delta) -> Resul
         let Some(limits) = now.get(&clip.id) else { continue };
         let prior = original.get(&clip.id);
         if limits.incoming > prior.map_or(0.0, |p| p.incoming) + 1e-6 {
-            return fail(
+            let seconds = crate::js::to_fixed(limits.before, 2);
+            let mut e = ModelError::new(
                 Code::TransitionHandles,
-                format!(
-                    "This transition needs {} s of unused incoming footage.",
-                    crate::js::to_fixed(limits.before, 2)
-                ),
+                format!("This transition needs {seconds} s of unused incoming footage."),
             );
+            // The reference says the same where the sequence's start is in the way.
+            if (limits.incoming - (limits.before - clip.start.as_secs_f64())).abs() < 1e-9 {
+                e.clearer = Some(format!(
+                    "This transition starts {seconds} s before its clip, which would be before the start of the sequence. Place the clip later or remove the transition."
+                ).into());
+            }
+            return Err(e);
         }
         if limits.outgoing > prior.map_or(0.0, |p| p.outgoing) + 1e-6 {
             return fail(

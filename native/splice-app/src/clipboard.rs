@@ -4,8 +4,10 @@
 //!
 //! The clip clipboard is the application's own: it outlives the project it was filled from, so
 //! clips paste into another project with the media they use. A line of text ("2 clips from
-//! Splice") goes on the system clipboard with it: the system then reports Ctrl+V as a paste
-//! (with nothing on its clipboard it reports nothing at all).
+//! Splice: interview.mov, …") goes on the system clipboard with it. That is what another program
+//! pastes, and how a paste here can tell which is newer (`system_clipboard`): as in Premiere the
+//! last thing copied is what is pasted, so clips are pasted while that line, or nothing, is on
+//! the system clipboard, and refused once something else was copied after them, in any program.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -18,11 +20,12 @@ use splice_model::edit::ops::{self, ClipPatch, Ctx, Outcome};
 use splice_model::edit::sequence::{Besides, Moved, SequenceSettings, besides, set_sequence};
 use splice_model::edit::{Ids, replace};
 use splice_model::schema::{ClipKind, Media};
-use splice_model::{ClipId, MediaId, Time, ValidProject};
+use splice_model::{ClipId, MediaId, ModelError, Time, ValidProject};
 
 use crate::app::SpliceApp;
 use crate::commands::{Command, SelectMode};
 use crate::keymap::Action;
+use crate::system_clipboard::Newer;
 
 /// How long an inserted freeze frame is.
 pub const FREEZE_LENGTH: Time = Time::from_secs(2);
@@ -82,9 +85,9 @@ struct Surroundings {
 
 impl Surroundings {
     fn copied(&self) -> splice_model::Result<&ClipSet> {
-        self.set.as_deref().ok_or_else(|| {
-            splice_model::ModelError::new(splice_model::Code::InvalidArgument, "Copy clips on the timeline first.")
-        })
+        self.set
+            .as_deref()
+            .ok_or_else(|| ModelError::new(splice_model::Code::InvalidArgument, "Copy clips on the timeline first."))
     }
 
     /// Runs `edit` on `p`.
@@ -121,6 +124,22 @@ impl Surroundings {
             }
         }
     }
+}
+
+/// The copied clips' names, which also tell them from clips copied in another Splice window.
+fn names(set: &ClipSet) -> String {
+    let mut all: Vec<&str> = Vec::new();
+    for c in &set.clips {
+        let media = set.media.iter().find(|m| Some(&m.id) == c.media_id.as_ref());
+        if let Some(name) = media.map(|m| m.name.as_str()).or(c.title.as_deref())
+            && !all.contains(&name)
+        {
+            all.push(name);
+        }
+    }
+    let more = if all.len() > 3 { ", …" } else { "" };
+    all.truncate(3);
+    all.join(", ") + more
 }
 
 fn count(n: usize) -> String {
@@ -195,9 +214,9 @@ impl SpliceApp {
             }
             let n = count(set.clips.len());
             self.clips = ClipClipboard {
+                announce: Some(format!("{n} from Splice: {}", names(&set))),
                 set: Some(Arc::new(set)),
                 document: self.generation,
-                announce: Some(format!("{n} from Splice")),
             };
             self.notify(format!("{} {n}.", if changed { "Cut" } else { "Copied" }));
             return Ok(());
@@ -270,7 +289,7 @@ impl SpliceApp {
             linking: self.prefs.linked_selection,
             block: e.edit_block.as_deref(),
         };
-        f(self.doc.project(), ctx, &mut e.ids.clone()).err().map(|e| e.message)
+        f(self.doc.project(), ctx, &mut e.ids.clone()).err().map(ModelError::shown)
     }
 
     /// Which clips new sequence settings would move and what else they change, or why they are
@@ -309,12 +328,18 @@ impl SpliceApp {
     pub(crate) fn clip_action(&mut self, a: Action) -> Result<(), String> {
         let selected: Vec<ClipId> = self.selection.iter().cloned().collect();
         let edit = match a {
+            Action::Paste | Action::PasteInsert | Action::PasteAttributes => {
+                return match &self.system {
+                    Some(s) => {
+                        s.ask(a);
+                        Ok(())
+                    }
+                    None => self.paste(a, Newer::No),
+                };
+            }
             Action::Cut => ClipEdit::Cut(selected),
             Action::Copy => ClipEdit::Copy(selected),
-            Action::Paste => ClipEdit::Paste(PasteMode::Overwrite),
-            Action::PasteInsert => ClipEdit::Paste(PasteMode::Insert),
             Action::Duplicate => ClipEdit::Duplicate(selected),
-            Action::PasteAttributes => return self.ask_attributes(),
             Action::FreezeFrame => {
                 ClipEdit::Freeze(self.picture_at_playhead().ok_or("Move the playhead over a picture clip.")?)
             }
@@ -331,6 +356,33 @@ impl SpliceApp {
             _ => return Ok(()),
         };
         self.clip_edit(edit)
+    }
+
+    /// Runs one of the pastes of copied clips, `newer` being what was copied after them.
+    pub(crate) fn paste(&mut self, a: Action, newer: Newer) -> Result<(), String> {
+        let since = match newer {
+            Newer::Text => "Text was",
+            Newer::Other => "Something else was",
+            Newer::No => "",
+        };
+        if !since.is_empty() && self.clips.set.is_some() {
+            return Err(format!("{since} copied after the clips. Copy the clips again to paste them."));
+        }
+        match a {
+            Action::PasteInsert => self.clip_edit(ClipEdit::Paste(PasteMode::Insert)),
+            Action::PasteAttributes => self.ask_attributes(),
+            _ => self.clip_edit(ClipEdit::Paste(PasteMode::Overwrite)),
+        }
+    }
+
+    /// Takes what the system clipboard answered to pastes chosen from a menu.
+    pub(crate) fn take_clipboard_answers(&mut self) {
+        let Some(s) = &self.system else { return };
+        let (answers, notice) = (s.answers(), s.notice());
+        self.pending.extend(answers.into_iter().map(|(a, newer)| Command::Paste(a, newer)));
+        if let Some(text) = notice {
+            self.notify_error(text);
+        }
     }
 
     /// Probes media that came with pasted clips.
@@ -351,7 +403,13 @@ impl SpliceApp {
     /// Puts the copied clips' line of text on the system clipboard.
     pub(crate) fn announce_copy(&mut self, ctx: &egui::Context) {
         if let Some(text) = self.clips.announce.take() {
+            if let Some(s) = &self.system {
+                s.clips_are(&text);
+            }
             ctx.copy_text(text);
+        }
+        if self.system.as_ref().is_some_and(|s| s.asking()) {
+            ctx.request_repaint();
         }
     }
 }
@@ -363,7 +421,6 @@ pub fn as_key(e: &Event, held: Modifiers) -> Option<(Key, Option<Key>, Modifiers
         Event::Copy => (Key::C, None, Modifiers::COMMAND),
         Event::Cut if held.shift && !held.command => (Key::Delete, None, Modifiers::SHIFT),
         Event::Cut => (Key::X, None, Modifiers::COMMAND),
-        // (An image too: one copied elsewhere since does not take the copied clips away.)
         Event::Paste(_) | Event::PasteImage(_) => (Key::V, None, Modifiers::COMMAND),
         _ => return None,
     })

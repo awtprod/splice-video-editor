@@ -21,6 +21,7 @@ use crate::prefs::Prefs;
 use crate::probe::{ProbeInfo, Prober};
 use crate::program::{AudioMonitor, Drawn, Meters, NullRenderer, ProgramRenderer, RenderRequest};
 use crate::source::SourceMonitor;
+use crate::system_clipboard::Newer;
 use crate::timeline::TimelineView;
 
 /// The docked panels.
@@ -315,6 +316,9 @@ pub struct SpliceApp {
     pub pending: Vec<Command>,
     /// The copied clips.
     pub clips: crate::clipboard::ClipClipboard,
+    /// The system's clipboard (`None` in tests and without a window: egui's events are taken as
+    /// they come).
+    pub system: Option<crate::system_clipboard::SystemClipboard>,
     /// The timeline's right-click menu.
     pub clip_menu: crate::clip_menu::ClipMenu,
     /// The document that was asked whether to match its first clip.
@@ -478,6 +482,7 @@ impl SpliceApp {
             record_opens: None,
             pending: Vec::new(),
             clips: Default::default(),
+            system: None,
             clip_menu: Default::default(),
             match_asked: None,
             frame_stats: FrameStats::default(),
@@ -726,11 +731,8 @@ impl SpliceApp {
         let proxy = resolved.as_ref().is_some_and(|f| f.proxy);
         let file = resolved.map(|f| f.path);
         let info = self.probed.get(&item.id).or_else(|| self.probed.get(id));
-        let rate = info
-            .and_then(|i| i.frame_rate)
-            .and_then(|(n, d)| FrameRate::new(u32::try_from(n).ok()?, u32::try_from(d).ok()?))
-            .or_else(|| item.fps.and_then(FrameRate::from_fps))
-            .or(Some(p.frame_rate));
+        let rate =
+            info.and_then(|i| i.rate()).or_else(|| item.fps.and_then(FrameRate::from_fps)).or(Some(p.frame_rate));
         let video = m.kind == MediaKind::Video && item.still != Some(true) || info.is_some_and(|i| i.video);
         let duration = if item.duration > Time::ZERO { item.duration } else { info.map_or(Time::ZERO, |i| i.duration) };
         let keep = self.source.media.as_ref() == Some(id);
@@ -1286,6 +1288,7 @@ impl SpliceApp {
         phases.mark("background results");
         self.strips.take(&ctx);
         phases.mark("thumbnails and waveforms");
+        self.take_clipboard_answers();
         self.handle_keys(&ctx);
         self.run_pending();
         self.frame_sync();
@@ -1415,6 +1418,9 @@ impl SpliceApp {
 
     /// Clean exit: preferences, layout, keymap; the autosave goes when nothing is unsaved.
     pub fn on_exit(&mut self) {
+        if let Some(s) = self.system.take() {
+            s.close();
+        }
         // An export still running is stopped: its temporary file is removed and the destination
         // is left as it was.
         if let Some(job) = self.export.take() {
@@ -1437,18 +1443,19 @@ impl SpliceApp {
             return;
         }
         let typing = ctx.egui_wants_keyboard_input();
-        let presses: Vec<(egui::Key, Option<egui::Key>, egui::Modifiers)> = ctx.input(|i| {
+        // (With what a paste event says of the clipboard, which is then read already.)
+        let presses: Vec<(_, Option<Newer>)> = ctx.input(|i| {
             i.events
                 .iter()
                 .filter_map(|e| match e {
                     egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
-                        Some((*key, *physical_key, *modifiers))
+                        Some(((*key, *physical_key, *modifiers), None))
                     }
-                    e => crate::clipboard::as_key(e, i.modifiers),
+                    e => crate::clipboard::as_key(e, i.modifiers).map(|k| (k, Some(Newer::of(e)))),
                 })
                 .collect()
         });
-        for (key, physical, mods) in presses {
+        for ((key, physical, mods), read) in presses {
             // Keys of a mode (multicam angles, trim mode) come first.
             if !typing && let Some(c) = self.mode_key(key, mods) {
                 self.pending.push(c);
@@ -1463,7 +1470,12 @@ impl SpliceApp {
             if typing && !anywhere {
                 continue;
             }
-            self.pending.push(Command::Action(action));
+            self.pending.push(match (action, read) {
+                (Action::Paste | Action::PasteInsert | Action::PasteAttributes, Some(newer)) => {
+                    Command::Paste(action, newer)
+                }
+                _ => Command::Action(action),
+            });
         }
     }
 

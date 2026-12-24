@@ -69,6 +69,8 @@ impl SequenceSettings {
     }
 }
 
+const E6: Time = Time::from_ticks(crate::time::TICKS_PER_SECOND / 1_000_000);
+
 /// A clip whose place or length changed with the rate.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Moved {
@@ -95,10 +97,18 @@ pub struct Besides {
 
 /// What [`set_sequence`] changed from `before` to `after` besides where clips are.
 pub fn besides(before: &Project, after: &Project) -> Besides {
-    let shorter =
-        |c: &Clip| after.clip(&c.id).is_some_and(|n| transition_length(after, n) < transition_length(before, c));
-    let at = |p: &Project| p.markers.iter().flatten().map(|m| (m.time, m.duration)).collect::<Vec<_>>();
-    let marks = |p: &Project| p.marks.as_ref().map(|m| (m.mark_in, m.mark_out));
+    // Likewise in whole frames of the old rate.
+    let whole = |t: Time| before.frame_rate.frames(before.frame_rate.frame_floor(t + E6));
+    let shorter = |c: &Clip| {
+        after.clip(&c.id).is_some_and(|n| transition_length(after, n) + E6 < whole(transition_length(before, c)))
+    };
+    // On the frame each is shown at: a converted project may hold times a hair or, for a rate
+    // meant literally, some hundred microseconds beside it, and tidying that moves nothing.
+    let on = |p: &Project, t: Time| p.frame_rate.snap(t);
+    let at = |p: &Project| {
+        p.markers.iter().flatten().map(|m| (on(p, m.time), m.duration.map(|d| on(p, m.time + d)))).collect::<Vec<_>>()
+    };
+    let marks = |p: &Project| p.marks.as_ref().map(|m| (m.mark_in.map(|t| on(p, t)), m.mark_out.map(|t| on(p, t))));
     Besides {
         transitions: before.clips.iter().filter(|c| c.transition_kind() != Transition::None && shorter(c)).count(),
         markers: at(before).iter().zip(at(after)).filter(|(a, b)| *a != b).count(),
@@ -144,7 +154,7 @@ pub(super) fn refit_clip(p: &Project, c: &Clip, from: FrameRate, to: FrameRate) 
     }
     next.duration = to.frames(frames);
     // Whole frames, never longer than they were.
-    let whole = |t: Time| to.frames(to.frame_floor(t));
+    let whole = |t: Time| to.frames(to.frame_floor(t + E6));
     next.transition_before = c.transition_before.map(whole);
     next.transition_duration =
         c.transition_duration.map(|d| whole(d).max(next.transition_before.unwrap_or(Time::ZERO)).max(to.frame()));
@@ -201,16 +211,18 @@ pub fn set_sequence(p: &ValidProject, settings: &SequenceSettings, ctx: Ctx, mov
         }
     }
     checks::shorten_transitions(p, &mut next);
+    // From the frame each is shown at.
+    let on = |t: Time| to.snap(from.snap(t));
     if let Some(m) = &mut next.marks {
-        m.mark_in = m.mark_in.map(|t| to.snap(t));
-        m.mark_out = m.mark_out.map(|t| to.snap(t));
+        m.mark_in = m.mark_in.map(on);
+        m.mark_out = m.mark_out.map(on);
         if m.mark_in.zip(m.mark_out).is_some_and(|(i, o)| o <= i) {
             next.marks = None;
         }
     }
     for m in next.markers.iter_mut().flatten() {
-        let end = m.duration.map(|d| to.snap(m.time + d));
-        m.time = to.snap(m.time);
+        let end = m.duration.map(|d| on(m.time + d));
+        m.time = on(m.time);
         m.duration = end.map(|e| (e - m.time).max(Time::ZERO));
     }
     // The clips of a link group moved to the same frames; their sound's source In moved by less

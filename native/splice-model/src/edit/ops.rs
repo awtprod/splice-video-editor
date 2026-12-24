@@ -2242,19 +2242,67 @@ pub fn source_at(clip: &Clip, local: Time) -> Time {
     clip.source_in + source_delta(clip, Time::ZERO, local)
 }
 
+/// `match-frame.js` localFor: the clip-local time at which `clip`, in a sequence of rate `rate`,
+/// shows source time `source`; `None` when it never does. Backwards that is the frame that
+/// plays `source`: the inverse of [`marker_at`] and of [`source_at`], which the reference's
+/// formula is only when the source has the sequence's rate and the clip its speed.
+pub fn local_for(clip: &Clip, rate: FrameRate, source: Time) -> Option<Time> {
+    let offset = source - clip.source_in;
+    let span = source_delta(clip, Time::ZERO, clip.duration);
+    // (A frame held to the end, or all through, is shown too; the reference has it not.)
+    let last = source_delta(clip, clip.duration - rate.frame(), clip.duration);
+    let end = if clip.is_reverse() || last > E6 { span - E6 } else { span + E6 };
+    if offset < -E6 || offset >= end {
+        return None;
+    }
+    if clip.is_reverse() {
+        // From its end back; a time on a frame's edge belongs to the frame that ends its play there.
+        let back = clip.duration - scale(offset + E6, 1.0 / clip.speed());
+        return Some(rate.frames((rate.frame_ceil(back) - 1).max(0)));
+    }
+    if curves::ramp_points(clip).is_none() {
+        return Some(scale(offset, 1.0 / clip.speed()).max(Time::ZERO));
+    }
+    // A ramp's source position only grows with time: bisect it.
+    let (mut low, mut high) = (Time::ZERO, clip.duration);
+    while high - low > Time::TICK {
+        let middle = low + Time::from_ticks((high - low).ticks() / 2);
+        if source_delta(clip, Time::ZERO, middle) < offset - E6 { low = middle } else { high = middle }
+    }
+    Some(if low == Time::ZERO { low } else { high })
+}
+
 /// The source time of a clip marker at clip-local time `local`: on a reversed clip the
 /// reference's own time as long as that is in the frame shown.
 pub fn marker_at(p: &ValidProject, clip: &Clip, local: Time) -> Time {
+    marker_at_rate(p, clip, local, None)
+}
+
+/// How near a literal frame's edge, in frames, a time is on it: some microseconds.
+const LITERAL_EDGE: f64 = 2e-4;
+
+/// [`marker_at`], `probed` being the rate read from the file of a media item that stores none.
+fn marker_at_rate(p: &ValidProject, clip: &Clip, local: Time, probed: Option<FrameRate>) -> Time {
     let shown = source_at(clip, local);
     if !clip.is_reverse() {
         return shown;
     }
     let r = resolve(p, clip);
-    let other = r.item.and_then(|m| m.fps).filter(|f| (f - p.frame_rate.as_f64()).abs() > 0.005);
-    let rate = other.and_then(FrameRate::from_fps).unwrap_or(p.frame_rate);
-    // At the sequence's own rate, 23.976 or 29.97 may be meant literally or as 24000/1001 and
-    // 30000/1001, a millionth apart: a time that close to a frame's edge is on it.
-    let slack = if other.is_none() { scale(shown + r.in_shift, 2e-6) } else { Time::ZERO };
+    let stored = r.item.and_then(|m| match (m.fps, &m.nested_project) {
+        (Some(fps), _) => FrameRate::from_fps(fps),
+        (None, Some(nest)) => Some(nest.frame_rate),
+        (None, None) => probed,
+    });
+    // (A sequence whose own rate is the literal 23.976 counts a 23.976 file's frames by that.)
+    let same = stored.is_none_or(|f| (f.as_f64() - p.frame_rate.as_f64()).abs() <= 0.005);
+    let rate = if same { p.frame_rate } else { stored.unwrap_or(p.frame_rate) };
+    // A picture stored with a literal 23.976 or 29.97 counts frames a millionth shorter than the
+    // file's 1001/24000 s or 1001/30000 s. Where the frame shown ends on such a literal frame's
+    // edge, a time that close to a frame's edge is on it; elsewhere, and so in a long source,
+    // the file's own frames count.
+    let end = (shown + E6 + E6 + r.in_shift).as_secs_f64() * rate.nominal() as f64 * 0.999;
+    let literal = same && rate.den() != 1 && (end - end.round()).abs() < LITERAL_EDGE;
+    let slack = if literal { scale(shown + r.in_shift, 2e-6) } else { Time::ZERO };
     let theirs = clip.source_in + scale((clip.duration - frame(p) - local).max(Time::ZERO), clip.speed());
     let number = |t: Time| rate.frame_floor(t + r.in_shift + E6);
     if number(theirs + slack) == number(shown - slack) { theirs } else { shown }
@@ -2263,6 +2311,17 @@ pub fn marker_at(p: &ValidProject, clip: &Clip, local: Time) -> Time {
 /// `markers.js` addClip (Alt+M): a blue clip marker on the selected clip (or the clip under the
 /// playhead) at the playhead's source frame. On a source frame that has one: no change.
 pub fn add_clip_marker(p: &ValidProject, ctx: Ctx, ids: &mut Ids) -> Outcome {
+    add_clip_marker_probed(p, ctx, ids, |_| None)
+}
+
+/// [`add_clip_marker`], with the frame rates read from the files of media items: used for items
+/// that store none.
+pub fn add_clip_marker_probed(
+    p: &ValidProject,
+    ctx: Ctx,
+    ids: &mut Ids,
+    probed: impl Fn(&crate::MediaId) -> Option<FrameRate>,
+) -> Outcome {
     let eps = E6;
     let selected =
         ctx.selected.and_then(|id| find(p, id)).filter(|c| c.start <= ctx.time + eps && ctx.time < c.end() - eps);
@@ -2273,7 +2332,7 @@ pub fn add_clip_marker(p: &ValidProject, ctx: Ctx, ids: &mut Ids) -> Outcome {
     };
     let at = snap(p, ctx.time);
     let local = (at - clip.start).max(Time::ZERO).min(clip.duration - frame(p));
-    let source = marker_at(p, clip, local);
+    let source = marker_at_rate(p, clip, local, resolve(p, clip).item.and_then(|m| probed(&m.id)));
     let half = frame(p).ticks() / 2;
     if clip.markers.iter().flatten().any(|m| (m.time - source).abs().ticks() < half) {
         return Ok(None);

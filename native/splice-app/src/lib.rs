@@ -49,6 +49,7 @@ pub mod sound;
 pub mod source;
 pub mod stabilise;
 pub mod strips;
+pub mod system_clipboard;
 pub mod theme;
 pub mod timeline;
 pub mod timeline_io;
