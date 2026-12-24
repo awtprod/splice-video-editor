@@ -655,12 +655,7 @@ impl SpliceApp {
                             }
                         }
                     }
-                    let name = c
-                        .title
-                        .as_deref()
-                        .filter(|t| !t.is_empty())
-                        .or(media.map(|m| m.name.as_str()))
-                        .unwrap_or("Clip");
+                    let name = crate::roll_ui::short_name(c).or(media.map(|m| m.name.as_str())).unwrap_or("Clip");
                     let mut text = String::new();
                     if !c.is_enabled() {
                         text.push_str("OFF ");

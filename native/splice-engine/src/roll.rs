@@ -293,7 +293,10 @@ impl Roll {
                 None => vec![(line, style.align, 0.0)],
             };
             let cells = cells.into_iter().filter(|c| !c.0.trim().is_empty());
-            rows.push(Row { size, cells: cells.map(|(text, at, off)| (shaper.line(text.trim_end()), at, off)).collect() });
+            rows.push(Row {
+                size,
+                cells: cells.map(|(text, at, off)| (shaper.line(text.trim_end()), at, off)).collect(),
+            });
         }
         let px = (f64::from(h) * style.size / 100.0).round().max(1.0);
         let detail = f64::from(plan.title.detail.max(1));
@@ -307,9 +310,8 @@ impl Roll {
             let pieces = |l: Line| {
                 let of = |g: &[crate::text::Glyph]| {
                     let from = g.first().map_or(0.0, |g| g.x);
-                    let at = |g: &crate::text::Glyph| {
-                        Some((glyphs.get(&title::key(g))?.clone()?, (g.x - from) as f32, g.y))
-                    };
+                    let at =
+                        |g: &crate::text::Glyph| Some((glyphs.get(&title::key(g))?.clone()?, (g.x - from) as f32, g.y));
                     (from, Shapes { ascent, glyphs: g.iter().filter_map(at).collect() })
                 };
                 l.glyphs.chunks(PIECE).map(of).filter(|p| !p.1.glyphs.is_empty()).collect::<Vec<_>>()
@@ -560,15 +562,10 @@ impl Roll {
         let (a, b) = (k * self.strip, (k + 1) * self.strip);
         // With as much round it as reaches into it.
         let (low, high) = (self.across.0 - self.pad, self.across.1 + self.pad);
-        let area = if up {
-            [low, a - self.pad, high, b + self.pad]
-        } else {
-            [a - self.pad, low, b + self.pad, high]
-        };
+        let area = if up { [low, a - self.pad, high, b + self.pad] } else { [a - self.pad, low, b + self.pad, high] };
         let apart = |r: &[i64]| r[2] <= area[0] || r[0] >= area[2] || r[3] <= area[1] || r[1] >= area[3];
         let on = self.pieces.iter().filter(|p| !apart(&p.ink));
-        let lines: Vec<_> =
-            on.filter_map(|p| Some((p.ink[0], p.ink[1], p.shapes.ink_from(p.px, p.from)?))).collect();
+        let lines: Vec<_> = on.filter_map(|p| Some((p.ink[0], p.ink[1], p.shapes.ink_from(p.px, p.from)?))).collect();
         if lines.is_empty() && self.boxed.is_none_or(|b| apart(&b[..4])) {
             return None;
         }

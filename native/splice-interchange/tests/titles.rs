@@ -239,7 +239,9 @@ fn animated_movement_that_is_not_carried_is_said() {
 fn a_credit_roll_is_carried_by_otio_and_named_elsewhere() {
     let lines: Vec<String> = (0..700).map(|i| format!("Role {i}\tSomebody {i}")).collect();
     let mut style = plain();
-    for (k, v) in [("motion", json!("roll")), ("motionEnd", json!(true)), ("motionHold", json!(2)), ("motionGap", json!(6))] {
+    for (k, v) in
+        [("motion", json!("roll")), ("motionEnd", json!(true)), ("motionHold", json!(2)), ("motionGap", json!(6))]
+    {
         style[k] = v;
     }
     let text = lines.join("\n");

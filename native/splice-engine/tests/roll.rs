@@ -298,7 +298,10 @@ fn a_crop_and_a_mask_stay_on_the_frame() {
     let Some(mut s) = Stage::new() else { return };
     let text = credits(60);
     let of = |with: Value| project(&text, 600, json!({}), with);
-    let (plain, half) = (of(json!({})), of(json!({"effects": {"crop": {"left": 0, "right": 0, "top": 25, "bottom": 25, "feather": 0}}})));
+    let (plain, half) = (
+        of(json!({})),
+        of(json!({"effects": {"crop": {"left": 0, "right": 0, "top": 25, "bottom": 25, "feather": 0}}})),
+    );
     let mask = json!({"shape": "rectangle", "x": 50, "y": 50, "width": 200, "height": 50, "rotation": 0, "feather": 0,
         "expansion": 0, "opacity": 100, "invert": false});
     let masked = of(json!({"effects": {"masks": [mask]}}));
@@ -418,9 +421,16 @@ fn an_export_has_what_the_monitor_shows() {
 #[ignore = "a measurement"]
 fn cost_of_a_long_roll_at_4k() {
     let Some(mut s) = Stage::new() else { return };
-    let text: Vec<String> = (0..1000)
-        .map(|i| if i % 25 == 0 { format!("# Department {i}") } else { format!("Assistant number {i}\tSomebody Else {i}") })
-        .collect();
+    let text: Vec<String> =
+        (0..1000)
+            .map(|i| {
+                if i % 25 == 0 {
+                    format!("# Department {i}")
+                } else {
+                    format!("Assistant number {i}\tSomebody Else {i}")
+                }
+            })
+            .collect();
     let look = json!({"fontSize": 3.5, "shadow": true, "shadowBlur": 0.4});
     let p = sized(3840, 2160, &text.join("\n"), 7200, look, json!({}));
     let mut timed = |f: i64| {
@@ -431,7 +441,9 @@ fn cost_of_a_long_roll_at_4k() {
     };
     let memory = || {
         let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-        let of = |k: &str| s.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok());
+        let of = |k: &str| {
+            s.lines().find(|l| l.starts_with(k)).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+        };
         (of("VmRSS").unwrap_or(0) / 1024, of("VmHWM").unwrap_or(0) / 1024)
     };
     let before = memory();
@@ -442,6 +454,9 @@ fn cost_of_a_long_roll_at_4k() {
     let mean = all.iter().map(|t| t.0).sum::<f64>() / all.len() as f64;
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
     println!("{:?}", travel(&p));
-    println!("first frame {first:.0?} ms (all, drawing, upload), then {mean:.1} ms a frame; the slowest {:.0?}", &all[..8]);
+    println!(
+        "first frame {first:.0?} ms (all, drawing, upload), then {mean:.1} ms a frame; the slowest {:.0?}",
+        &all[..8]
+    );
     println!("memory before, after one frame and after 400 (now, most; MB): {before:?} {early:?} {after:?}");
 }

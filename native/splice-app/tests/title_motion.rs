@@ -108,6 +108,8 @@ fn a_title_becomes_a_roll_of_credits_from_a_file_that_goes_evenly() {
     h.state_mut().run(Command::TitleText(id.clone(), path)).unwrap();
     h.step();
     assert_eq!((clip(&h, &id).title.as_deref(), depth(&h)), (Some(credits.as_str()), before + 2), "one edit");
+    // Its first line names it, not all three hundred.
+    assert!(h.query_by_label("Crew").is_some());
     // Far too fast in four seconds, and the speed is said.
     h.step();
     let said = |h: &Harness<'_, SpliceApp>| {
@@ -117,19 +119,21 @@ fn a_title_becomes_a_roll_of_credits_from_a_file_that_goes_evenly() {
     assert!(said(&h) > 100.0);
     // In two minutes it is not even yet; one of the lengths it offers is.
     let two = h.state().doc.project().frame_rate.frames(3000);
-    let trim = Command::Trim { id: id.clone(), edge: splice_model::edit::Edge::End, at: two, ripple: false, linked: false };
+    let trim =
+        Command::Trim { id: id.clone(), edge: splice_model::edit::Edge::End, at: two, ripple: false, linked: false };
     h.state_mut().run(trim).unwrap();
     h.step();
     h.step();
     let slow = said(&h);
     assert!(slow.fract() != 0.0 && slow < 20.0, "{slow}");
-    let offers: Vec<String> = h.query_all_by_label_contains("a frame").filter_map(|n| n.accesskit_node().label()).collect();
-    let offer = offers.iter().find(|l| l.starts_with("Length ")).expect("a slower one").clone();
-    assert!(offer.contains(&format!("{} pixels", slow.floor())), "{offer} for {slow}");
+    let offers: Vec<String> =
+        h.query_all_by_label_contains("a frame").filter_map(|n| n.accesskit_node().label()).collect();
+    let offer = offers.iter().find(|l| l.contains("px a frame")).expect("a slower one").clone();
+    assert!(offer.contains(&format!("at {} px", slow.floor())), "{offer} for {slow}");
     let before = depth(&h);
     click(&mut h, &offer);
     assert_eq!((said(&h), depth(&h)), (slow.floor(), before + 1), "one edit");
-    assert!(frames(&h, &id) > 3000 && offer.contains("Length 00:0"), "{offer}");
+    assert!(frames(&h, &id) > 3000, "{offer}");
     // In the middle of it there are two columns on the monitor.
     h.state_mut().run(Command::Seek(Time::from_secs(60))).unwrap();
     settle(&mut h);

@@ -159,7 +159,10 @@ fn check_text(text: &str, moves: bool) -> Result<()> {
     }
     if moves && (text.len() > ROLL_TEXT_LIMIT || text.split('\n').count() > ROLL_LINES) {
         let kib = ROLL_TEXT_LIMIT >> 10;
-        return fail(Code::InvalidArgument, format!("A roll or crawl has at most {ROLL_LINES} lines and {kib} KB of text."));
+        return fail(
+            Code::InvalidArgument,
+            format!("A roll or crawl has at most {ROLL_LINES} lines and {kib} KB of text."),
+        );
     }
     Ok(())
 }

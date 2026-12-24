@@ -133,11 +133,8 @@ impl Shaper {
                     self.faults.line_style.get_or_insert((want, pick.style));
                 }
                 // (A family that could not be read has said so, and is drawn in the first face.)
-                let loaded = if self.faults.unreadable.is_none() {
-                    self.library.load(pick.face, pick.style).ok()
-                } else {
-                    None
-                };
+                let loaded =
+                    if self.faults.unreadable.is_none() { self.library.load(pick.face, pick.style).ok() } else { None };
                 let face = loaded.unwrap_or_else(|| self.faces[0].1.clone());
                 self.faces.push((want, face));
                 self.found.push(HashMap::new());

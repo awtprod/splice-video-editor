@@ -135,3 +135,34 @@ fn what_a_file_leaves_out_is_named_once_and_only_when_it_shows() {
     assert_eq!(left_out(&off, &[]), ["a shadow"]);
     assert!(left_out(&Map::new(), &[]).is_empty());
 }
+
+#[test]
+fn a_title_that_moves_has_room_for_a_whole_roll_and_one_that_stands_has_not() {
+    let p = project(&[json!({"motion": "roll", "x": 40}), json!({"x": 10, "color": "#112233"})]);
+    let put = |p: &ValidProject, id: &str, patch: TitlePatch| set_title(p, id, &patch, CTX).map(|n| n.unwrap());
+    let text = |t: String| TitlePatch { text: Some(t), ..Default::default() };
+    // Two thousand lines, and 64 KB, of which a letter can be more than one byte.
+    let long = put(&p, "t0", text(vec!["a"; 2000].join("\n"))).unwrap();
+    assert!(put(&p, "t0", text(vec!["a"; 2001].join("\n"))).is_err());
+    assert!(put(&p, "t0", text("é".repeat(32 << 10))).is_ok());
+    assert!(put(&p, "t0", text("é".repeat((32 << 10) + 1))).is_err());
+    assert!(put(&p, "t1", text("a".repeat(501))).is_err());
+    // Both at once: what it is afterwards counts.
+    let roll = TitlePatch { text: Some("a".repeat(501)), ..TitlePatch::one("motion", "crawlLeft") };
+    assert!(put(&p, "t1", roll).is_ok());
+    assert!(put(&long, "t0", TitlePatch::one("motion", "none")).is_err(), "too long to stand still");
+    assert!(put(&long, "t0", TitlePatch::one("motion", "crawlRight")).is_ok());
+    // A look put on it, or another title's pasted, leaves it moving.
+    let look =
+        put(&long, "t0", TitlePatch::look(&map(json!({"fontSize": 5, "motion": "none", "motionHold": 3})))).unwrap();
+    assert_eq!(Value::Object(style(&look, "t0")), json!({"motion": "roll", "fontSize": 5}));
+    let ids = |i: &str| [ClipId::from(i)];
+    let what = Attributes { motion: true, title: true, ..Default::default() };
+    let pasted = paste_attributes(&long, &copy_clips(&long, &ids("t1"), false).unwrap(), &ids("t0"), what, CTX);
+    let pasted = pasted.unwrap().unwrap();
+    assert_eq!(Value::Object(style(&pasted, "t0")), json!({"motion": "roll", "x": 10, "color": "#112233"}));
+    // The formats that have no roll name it once, not its hold and its ease.
+    let full = map(json!({"motion": "roll", "motionStart": true, "motionHold": 2, "motionGap": 9}));
+    assert_eq!(left_out(&full, &[]), ["a roll or crawl"]);
+    assert!(left_out(&map(json!({"motionHold": 2})), &[]).is_empty());
+}

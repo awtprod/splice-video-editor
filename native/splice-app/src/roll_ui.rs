@@ -21,6 +21,8 @@ use crate::title_ui::Field;
 
 /// What the motions are called, in the order of [`MOTIONS`].
 const NAMES: [&str; 4] = ["None", "Roll up", "Crawl left", "Crawl right"];
+/// The characters of a title's first line that name it.
+const NAME: usize = 200;
 const HOLD: Field = ("motionHold", "Hold at the end", 0.1, " s");
 const EASE: Field = ("motionEase", "Ease", 0.1, " s");
 const ROLL: [Field; 3] = [
@@ -38,7 +40,8 @@ impl Measured {
     /// `Err`: the computer's fonts are still being read.
     fn of(&mut self, plan: &RollPlan, size: (u32, u32)) -> Result<Option<Extent>, ()> {
         // (The clip's length and what goes with it do not make the text longer.)
-        let text = |p: &RollPlan| RollPlan { frames: 0, hold: 0, ease: 0, starts_on: false, ends_on: false, ..p.clone() };
+        let text =
+            |p: &RollPlan| RollPlan { frames: 0, hold: 0, ease: 0, starts_on: false, ends_on: false, ..p.clone() };
         let plan = text(plan);
         match &self.0 {
             Some((p, s, e)) if *p == plan && *s == size => Ok(*e),
@@ -49,6 +52,16 @@ impl Measured {
             }
         }
     }
+}
+
+/// What a clip with a name of its own, or a title, is called where there is one line for it: the
+/// first with any text of a title's, which can be a whole roll of credits.
+pub(crate) fn short_name(clip: &Clip) -> Option<&str> {
+    let line = clip.title.as_deref()?.lines().find(|l| !l.trim().is_empty())?.trim();
+    let heading =
+        line.strip_prefix(splice_engine::roll::HEADING).filter(|_| StyleOf::clip(clip).choice("motion") == "roll");
+    let line = heading.unwrap_or(line);
+    Some(line.char_indices().nth(NAME).map_or(line, |(end, _)| &line[..end]))
 }
 
 /// How many characters the text field of a title with this style takes.
@@ -106,19 +119,13 @@ impl SpliceApp {
             self.open_file_dialog(crate::dialogs::Purpose::TitleText(clip.id.clone()));
         }
         if style.choice("motion") == "roll" {
-            let how = "A tab makes two columns: role, tab, name.\nA line that begins with # and a space is a heading.";
+            let how = "Role, tab, name: two columns.\n# and a space before a line: a heading.";
             ui.label(RichText::new(how).small().color(theme::MUTED));
         }
     }
 
     /// The rows that say how title `clip`'s text moves.
-    pub(crate) fn motion_rows(
-        &mut self,
-        ui: &mut Ui,
-        clip: &Clip,
-        style: StyleOf<'_>,
-        patches: &mut Vec<TitlePatch>,
-    ) {
+    pub(crate) fn motion_rows(&mut self, ui: &mut Ui, clip: &Clip, style: StyleOf<'_>, patches: &mut Vec<TitlePatch>) {
         let l = ui.label("Motion");
         let now = style.choice("motion");
         let name = |m: &str| MOTIONS.iter().position(|x| *x == m).map_or(NAMES[0], |i| NAMES[i]);
@@ -183,13 +190,14 @@ impl SpliceApp {
         ui.vertical(|ui| {
             ui.label(says);
             if travel.speed > 0.0 && !travel.is_whole() {
-                let why = "Not a whole number of pixels: slow text can look uneven. At one of these lengths it does not:";
+                let why = "Not a whole number of pixels: slow text can look uneven. These lengths are even:";
                 ui.label(RichText::new(why).small().color(theme::MUTED));
             }
             for whole in plan.whole_lengths(extent, w, h) {
+                // (Without the hours a title does not have.)
                 let long = splice_model::timecode::format(whole.frames, rate, project.uses_drop_frame());
-                let pixels = if whole.speed == 1 { "pixel" } else { "pixels" };
-                let set = format!("Length {long}: {} {pixels} a frame", whole.speed);
+                let long = long.strip_prefix("00:").unwrap_or(&long);
+                let set = format!("{long} at {} px a frame", whole.speed);
                 let hint = "Make the clip this long. Every step is then a whole number of pixels.";
                 if ui.button(set).on_hover_text(hint).clicked() {
                     self.pending.push(Command::TitleLength(clip.id.clone(), whole.frames));

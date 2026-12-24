@@ -269,8 +269,9 @@ impl SpliceApp {
         let bypass = shown.as_ref().and_then(|c| c.grade.as_ref()).and_then(|g| g.bypass).unwrap_or(false);
         let local = self.clip_local(&clip);
         ui.horizontal_wrapped(|ui| {
-            let name =
-                clip.title.clone().filter(|t| !t.is_empty()).or_else(|| p.media_of(&clip).map(|m| m.name.clone()));
+            let name = crate::roll_ui::short_name(&clip)
+                .map(str::to_owned)
+                .or_else(|| p.media_of(&clip).map(|m| m.name.clone()));
             ui.label(RichText::new(name.unwrap_or_else(|| "Clip".into())).strong());
             let mut b = bypass;
             if ui

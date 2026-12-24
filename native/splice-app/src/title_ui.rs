@@ -108,7 +108,14 @@ impl SpliceApp {
 
             self.motion_rows(ui, clip, style, &mut patches);
             self.titles.fonts.rows(ui, style, &mut patches);
-            self.style_rows(ui, style, &TYPE, &mut patches);
+            // (A roll has no height of its own, a crawl no place across.)
+            let idle = match style.choice("motion") {
+                "none" => "",
+                "roll" => "y",
+                _ => "x",
+            };
+            let rows: Vec<Field> = TYPE.into_iter().filter(|f| f.0 != idle).collect();
+            self.style_rows(ui, style, &rows, &mut patches);
             let l = ui.label("Text alignment");
             let align = style.choice("align");
             let r = egui::ComboBox::from_id_salt("title-align").selected_text(align).show_ui(ui, |ui| {
@@ -139,7 +146,13 @@ impl SpliceApp {
     }
 
     /// Rows for numbers and colours of the style.
-    pub(crate) fn style_rows(&mut self, ui: &mut Ui, style: StyleOf<'_>, rows: &[Field], patches: &mut Vec<TitlePatch>) {
+    pub(crate) fn style_rows(
+        &mut self,
+        ui: &mut Ui,
+        style: StyleOf<'_>,
+        rows: &[Field],
+        patches: &mut Vec<TitlePatch>,
+    ) {
         let height = f64::from(self.doc.project().height.max(1));
         for &(key, label, step, suffix) in rows {
             let l = ui.label(label);
