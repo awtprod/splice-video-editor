@@ -41,6 +41,13 @@ pub struct Prefs {
     pub ffmpeg: Option<PathBuf>,
     /// The last export's format or preset.
     pub last_export: crate::recipe::Last,
+    /// How much of the program picture is drawn, playing and paused.
+    pub playback_resolution: crate::resolution::Resolution,
+    pub paused_resolution: crate::resolution::Resolution,
+    /// Say how many frames were dropped while playing.
+    pub show_dropped: bool,
+    /// The screen the full-screen picture was last put on, by name.
+    pub full_screen_on: Option<String>,
 }
 
 impl Default for Prefs {
@@ -60,6 +67,10 @@ impl Default for Prefs {
             recent_folders: Vec::new(),
             ffmpeg: None,
             last_export: crate::recipe::Last::default(),
+            playback_resolution: crate::resolution::Resolution::Automatic,
+            paused_resolution: crate::resolution::Resolution::Full,
+            show_dropped: true,
+            full_screen_on: None,
         }
     }
 }

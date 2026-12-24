@@ -526,6 +526,9 @@ impl SpliceApp {
         let size = fit(avail, aspect);
         let ppp = ui.ctx().pixels_per_point();
         let (w, h) = ((size.x * ppp).round() as u32, (size.y * ppp).round() as u32);
+        // Alone on a screen too: one picture, of the larger size.
+        let full = self.full_screen.size().filter(|f| program && f.0 > w);
+        let (w, h) = full.unwrap_or((w, h));
         if let Some(gpu) = self.gpu.clone() {
             let view = if program { &mut self.program.view } else { &mut self.source.view };
             match view.ensure(&gpu, w, h) {
@@ -783,6 +786,8 @@ impl SpliceApp {
             _ => String::new(),
         };
         ui.horizontal(|ui| {
+            self.resolution_ui(ui);
+            self.dropped_ui(ui);
             ui.label(
                 RichText::new(format!(
                     "{} · {} · {:.1} ms",
@@ -802,17 +807,6 @@ impl SpliceApp {
                 let all: Vec<String> = notices.iter().map(ToString::to_string).collect();
                 ui.label(RichText::new(format!("{first}{more}")).small().color(theme::WARN))
                     .on_hover_text(all.join("\n"));
-            }
-            if self.transport.rate != 0.0 && self.transport.dropped > 0 {
-                ui.label(
-                    RichText::new(format!(
-                        "{} of {} frames dropped",
-                        self.transport.dropped,
-                        self.transport.shown + self.transport.dropped
-                    ))
-                    .small()
-                    .color(theme::MUTED),
-                );
             }
         });
     }

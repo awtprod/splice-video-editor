@@ -317,6 +317,8 @@ fn run(args: Args, log_dir: PathBuf) {
         }
     };
     let frame_guard = guard.clone();
+    let screens = Arc::new(splice_app::full_screen::Screens::default());
+    let app_screens = screens.clone();
     let inner = eframe::create_native(
         "Splice",
         options,
@@ -342,6 +344,9 @@ fn run(args: Args, log_dir: PathBuf) {
                 log_dir: Some(log_dir.clone()),
             };
             let mut app = SpliceApp::new(startup, Some(ctx));
+            app.full_screen.screens = app_screens;
+            let surfaces = frame_guard.clone();
+            app.full_screen.surface_changes = Some(Arc::new(move || surfaces.changed()));
             use raw_window_handle::HasDisplayHandle as _;
             let wayland = match cc.display_handle().map(|h| h.as_raw()) {
                 Ok(raw_window_handle::RawDisplayHandle::Wayland(w)) => Some(w.display),
@@ -384,7 +389,7 @@ fn run(args: Args, log_dir: PathBuf) {
     // which may still be waiting for a program that hangs.
     #[cfg(target_os = "linux")]
     std::mem::forget(event_loop.owned_display_handle());
-    let result = event_loop.run_app(&mut surface_guard::Guarded { inner, guard });
+    let result = event_loop.run_app(&mut surface_guard::Guarded { inner, guard, screens });
     if let Err(e) = result {
         eprintln!("splice-app: {e}");
         std::process::exit(1);

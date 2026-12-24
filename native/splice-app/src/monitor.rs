@@ -65,6 +65,8 @@ struct DisplayEncoder {
     /// The same with the picture's alpha kept (colour unpremultiplied): a picture read back
     /// for its colours where the source is transparent matters (the eyedropper).
     alpha_pipeline: wgpu::RenderPipeline,
+    /// For a picture of another size than the display texture.
+    scaled_pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
 }
 
@@ -77,6 +79,14 @@ struct VOut { @builtin(position) pos: vec4<f32> };
     o.pos = vec4<f32>(p[i], 0.0, 1.0);
     return o;
 }
+struct Scaled { @builtin(position) pos: vec4<f32>, @location(0) at: vec2<f32> };
+@vertex fn vs_scaled(@builtin(vertex_index) i: u32) -> Scaled {
+    var p = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+    var o: Scaled;
+    o.pos = vec4<f32>(p[i], 0.0, 1.0);
+    o.at = vec2(p[i].x + 1.0, 1.0 - p[i].y) * 0.5;
+    return o;
+}
 fn encode(c: f32) -> f32 {
     let x = clamp(c, 0.0, 1.0);
     return select(1.055 * pow(x, 1.0 / 2.4) - 0.055, 12.92 * x, x <= 0.0031308);
@@ -84,6 +94,19 @@ fn encode(c: f32) -> f32 {
 @fragment fn fs(v: VOut) -> @location(0) vec4<f32> {
     let c = textureLoad(src, vec2<i32>(v.pos.xy), 0);
     return vec4<f32>(encode(c.r), encode(c.g), encode(c.b), 1.0);
+}
+// A picture drawn at a reduced resolution, scaled to the monitor (between its encoded values).
+fn encoded(p: vec2<i32>) -> vec3<f32> {
+    let c = textureLoad(src, clamp(p, vec2(0), vec2<i32>(textureDimensions(src)) - 1), 0);
+    return vec3<f32>(encode(c.r), encode(c.g), encode(c.b));
+}
+@fragment fn fs_scaled(v: Scaled) -> @location(0) vec4<f32> {
+    let p = v.at * vec2<f32>(textureDimensions(src)) - 0.5;
+    let q = vec2<i32>(floor(p));
+    let f = p - floor(p);
+    let top = mix(encoded(q), encoded(q + vec2(1, 0)), f.x);
+    let bottom = mix(encoded(q + vec2(0, 1)), encoded(q + vec2(1, 1)), f.x);
+    return vec4<f32>(mix(top, bottom, f.y), 1.0);
 }
 @fragment fn fs_alpha(v: VOut) -> @location(0) vec4<f32> {
     let c = textureLoad(src, vec2<i32>(v.pos.xy), 0);
@@ -117,13 +140,13 @@ impl DisplayEncoder {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let make = |entry: &str| {
+        let make = |vertex: &str, entry: &str| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("monitor encode"),
                 layout: Some(&pl),
                 vertex: wgpu::VertexState {
                     module: &module,
-                    entry_point: Some("vs"),
+                    entry_point: Some(vertex),
                     compilation_options: Default::default(),
                     buffers: &[],
                 },
@@ -144,14 +167,16 @@ impl DisplayEncoder {
                 cache: None,
             })
         };
-        let pipeline = make("fs");
-        let alpha_pipeline = make("fs_alpha");
-        DisplayEncoder { pipeline, alpha_pipeline, layout }
+        let pipeline = make("vs", "fs");
+        let alpha_pipeline = make("vs", "fs_alpha");
+        let scaled_pipeline = make("vs_scaled", "fs_scaled");
+        DisplayEncoder { pipeline, alpha_pipeline, scaled_pipeline, layout }
     }
 }
 
 /// Encodes the texture bound in `bind` into `display` (sRGB-encoded 8-bit for egui).
-fn encode_pass(ctx: &GpuContext, display: &wgpu::Texture, bind: &wgpu::BindGroup, alpha: bool) {
+fn encode_pass(ctx: &GpuContext, display: &wgpu::Texture, bind: &wgpu::BindGroup, alpha: bool, scaled: bool) {
+    let e = &ctx.encoder;
     let view = display.create_view(&Default::default());
     let mut enc = ctx.gpu.device.create_command_encoder(&Default::default());
     {
@@ -168,7 +193,11 @@ fn encode_pass(ctx: &GpuContext, display: &wgpu::Texture, bind: &wgpu::BindGroup
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_pipeline(if alpha { &ctx.encoder.alpha_pipeline } else { &ctx.encoder.pipeline });
+        pass.set_pipeline(match (scaled, alpha) {
+            (true, _) => &e.scaled_pipeline,
+            (false, true) => &e.alpha_pipeline,
+            (false, false) => &e.pipeline,
+        });
         pass.set_bind_group(0, bind, &[]);
         pass.draw(0..3, 0..1);
     }
@@ -269,9 +298,7 @@ impl MonitorView {
     /// render engine's thread) for display, counting the picture.
     pub fn present_from(&mut self, ctx: &GpuContext, source: &wgpu::Texture, ms: f64) {
         let Some(display) = &self.display else { return };
-        if Some((source.width(), source.height())) != self.size() {
-            return;
-        }
+        let scaled = Some((source.width(), source.height())) != self.size();
         let bind = ctx.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("monitor encode (engine frame)"),
             layout: &ctx.encoder.layout,
@@ -280,7 +307,7 @@ impl MonitorView {
                 resource: wgpu::BindingResource::TextureView(&source.create_view(&Default::default())),
             }],
         });
-        encode_pass(ctx, display, &bind, self.keep_alpha);
+        encode_pass(ctx, display, &bind, self.keep_alpha, scaled);
         self.presented += 1;
         self.last_ms = ms;
     }
@@ -322,7 +349,7 @@ impl MonitorView {
 
     fn encode(&self, ctx: &GpuContext) {
         let (Some(display), Some(bind)) = (&self.display, &self.bind) else { return };
-        encode_pass(ctx, display, bind, self.keep_alpha);
+        encode_pass(ctx, display, bind, self.keep_alpha, false);
     }
 
     /// Reads the display texture back (tests): RGBA8, row-major.

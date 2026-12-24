@@ -272,6 +272,7 @@ pub struct SeekStats {
     pub software_fallback: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn open_decoder(
     input: &ff::format::context::Input,
     stream: usize,

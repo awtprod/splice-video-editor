@@ -136,10 +136,8 @@ pub struct Transport {
     /// 0 paused; otherwise sequence seconds per second (±1, 2, 4, 8).
     pub rate: f64,
     anchor: Option<(Instant, Time)>,
-    /// The timeline frame shown last while playing.
-    last_frame: Option<i64>,
-    /// Pictures shown and timeline frames skipped at normal speed since playback started (the
-    /// interface could not draw every frame the clock passed).
+    /// Pictures shown and dropped since playback started
+    /// ([`crate::program::ProgramRenderer::counted`]).
     pub shown: u64,
     pub dropped: u64,
 }
@@ -304,6 +302,9 @@ pub struct SpliceApp {
     pub timeline: TimelineView,
     pub last_grab: Option<ClipId>,
     pub transport: Transport,
+    pub full_screen: crate::full_screen::FullScreen,
+    /// Where on the desktop the middle of the editor's window is, if the window system says.
+    pub(crate) window_centre: Option<(i32, i32)>,
     pub program: ProgramMonitor,
     /// Meter levels as drawn (program sound).
     pub levels: Levels,
@@ -495,6 +496,8 @@ impl SpliceApp {
                 aux_before: None,
             },
             levels: Levels::default(),
+            full_screen: Default::default(),
+            window_centre: None,
             strips: crate::strips::Strips::default(),
             mix_preview: None,
             scrubbed: None,
@@ -1098,7 +1101,6 @@ impl SpliceApp {
         if self.transport.rate == 0.0 {
             self.transport.shown = 0;
             self.transport.dropped = 0;
-            self.transport.last_frame = None;
         }
         self.transport.rate = rate;
         self.transport.anchor = Some((Instant::now(), self.doc.editor.time));
@@ -1139,15 +1141,6 @@ impl SpliceApp {
         self.doc.editor.time = t;
         if self.timeline.follow {
             self.timeline.reveal(t);
-        }
-        let frame = p.frame_rate.frame_floor(t);
-        if let Some(last) = self.transport.last_frame.replace(frame)
-            && last != frame
-        {
-            self.transport.shown += 1;
-            if self.transport.rate.abs() == 1.0 {
-                self.transport.dropped += (frame - last).unsigned_abs().saturating_sub(1);
-            }
         }
         let base = self.doc.base_dir().map(Path::to_path_buf);
         let sound = p.clone();
@@ -1253,10 +1246,14 @@ impl SpliceApp {
         let playing = (self.transport.rate != 0.0).then_some(self.transport.rate);
         let base = self.doc.base_dir().map(Path::to_path_buf);
         let req = RenderRequest { project: &p, time: t, playing, base: base.as_deref() };
+        self.program.renderer.set_resolution(self.prefs.playback_resolution, self.paused_resolution());
         let drawn =
             self.program.renderer.render_with(&gpu, &req, &mut self.program.view, Some(&mut self.program.extra_view));
         let waiting = drawn == Drawn::Waiting;
         self.program.last = drawn;
+        if playing.is_some() {
+            (self.transport.shown, self.transport.dropped) = self.program.renderer.counted();
+        }
         // While playing the picture on screen may be an earlier frame than `t` (the newest one
         // finished): only a paused frame counts as drawn, so pausing, stepping or seeking keeps
         // asking until the monitor shows the playhead's own frame.
@@ -1371,6 +1368,7 @@ impl SpliceApp {
         busy |= self.queue.unfinished() > 0 || self.interchange.is_some();
         self.program.renderer.set_waker(&ctx);
         busy |= self.update_program();
+        self.show_full_screen(&ctx);
         phases.mark("program monitor");
         busy |= self.source.update(self.gpu.as_ref());
         phases.mark("source monitor");
@@ -1498,6 +1496,11 @@ impl SpliceApp {
             return;
         }
         let typing = ctx.egui_wants_keyboard_input();
+        let full = self.full_screen.take_keys();
+        if !full.is_empty() {
+            // What they are meant for is the picture they were pressed over.
+            self.focus = Focus::Program;
+        }
         // (With what a paste event says of the clipboard, which is then read already, as it is
         // for the other keys that paste clips.)
         let presses: Vec<(_, Option<Option<u64>>)> = ctx.input(|i| {
@@ -1514,7 +1517,8 @@ impl SpliceApp {
                 })
                 .collect()
         });
-        for ((key, physical, mods), read) in presses {
+        let presses = presses.into_iter().map(|p| (p, typing)).chain(full.into_iter().map(|k| ((k, None), false)));
+        for (((key, physical, mods), read), typing) in presses {
             // Keys of a mode (multicam angles, trim mode) come first.
             if !typing && let Some(c) = self.mode_key(key, mods) {
                 self.pending.push(c);
@@ -1725,6 +1729,8 @@ impl SpliceApp {
                 self.menu_item(ui, "Zoom in", Action::ZoomIn);
                 self.menu_item(ui, "Zoom out", Action::ZoomOut);
                 self.menu_item(ui, "Zoom to fit", Action::ZoomFit);
+                ui.separator();
+                self.full_screen_menu(ui);
             });
             ui.menu_button("Help", |ui| {
                 if ui.button("Report a bug…").clicked() {
