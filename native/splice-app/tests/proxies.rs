@@ -228,12 +228,8 @@ fn monitors_show_proxies_and_nothing_else_reads_them() {
     // The scopes read the original.
     h.state_mut().show_tab(Tab::Scopes);
     shows(&mut h, &whole, "the original for the scopes");
-    h.state_mut().show_tab(Tab::Program);
-    let beside = h.state().dock.find_tab(&Tab::Scopes).map(|t| (t.surface, t.node));
-    if beside == h.state().dock.find_tab(&Tab::Inspector).map(|t| (t.surface, t.node)) {
-        h.state_mut().show_tab(Tab::Inspector);
-        shows(&mut h, &swapped, "the proxy again");
-    }
+    h.state_mut().show_tab(Tab::Source);
+    shows(&mut h, &swapped, "the proxy again");
 
     // A changed original: its proxy is not of it any more.
     clip(&original, "hue=h=90");
@@ -241,7 +237,8 @@ fn monitors_show_proxies_and_nothing_else_reads_them() {
     std::fs::File::options().write(true).open(&original).unwrap().set_modified(changed).unwrap();
     h.state_mut().forget_media(&original);
     let now = monitor(&mut h);
-    assert!(apart(&now, &swapped) > 20.0 && apart(&now, &whole) > 5.0, "the changed original itself");
+    let (from_proxy, from_before) = (apart(&now, &swapped), apart(&now, &whole));
+    assert!(from_proxy > 20.0 && from_before > 5.0, "the changed original itself: {from_proxy}, {from_before}");
     h.state_mut().run(Command::Proxies(Do::Show(false))).unwrap();
     assert!(monitor(&mut h) == now, "with the switch either way");
 }
