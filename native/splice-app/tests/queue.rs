@@ -9,7 +9,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use common::gui::{browse_to, gpu_app, harness, shoot, step_until};
+use common::gui::{browse_to, gpu_app, harness, press, shoot, step_until};
 use egui::{Event, Modifiers, PointerButton, Pos2, Role};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
@@ -22,6 +22,7 @@ use splice_app::keymap::Action;
 use splice_app::queue::State;
 use splice_app::recipe::VideoRate;
 use splice_app::sound_fx::FxTarget;
+use splice_app::system_clipboard::{Backend, Contents, Reply, SystemClipboard};
 use splice_model::FrameRate;
 use splice_model::edit::captions::CaptionFile;
 use splice_model::edit::ops::PlaceMode;
@@ -170,6 +171,33 @@ fn stays_in_the_status_bar(h: &mut Harness<'_, SpliceApp>, what: &str) {
     h.step();
     let status = h.state().status.as_ref().expect("a message");
     assert!(status.error && status.text.contains(what), "{what}: {}", status.text);
+}
+
+/// What another program copied, and whether the application still holds on to the clipboard.
+struct Copied(String, std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Backend for Copied {
+    fn put(&mut self, text: String) {
+        self.0 = text;
+    }
+
+    fn read(&mut self, reply: Reply) {
+        reply.send(Contents::Text(self.0.clone()));
+    }
+}
+
+impl Drop for Copied {
+    fn drop(&mut self) {
+        self.1.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// A system clipboard for `h`; whether it is still held.
+fn system_clipboard(h: &mut Harness<'_, SpliceApp>) -> impl Fn() -> bool + use<> {
+    let held = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let system = SystemClipboard::install(&h.ctx, Copied(String::new(), held.clone()));
+    h.state_mut().system = Some(system);
+    move || held.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Steps until the running export has rendered a frame.
@@ -707,6 +735,7 @@ fn quitting_says_which_exports_it_drops() {
     app.queue_export(settings(&dir, "a")).unwrap();
     app.queue_export(settings(&dir, "b")).unwrap();
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    let holds_the_clipboard = system_clipboard(&mut h);
     steps(&mut h, 2);
     h.state_mut().request_quit();
     steps(&mut h, 3);
@@ -722,10 +751,12 @@ fn quitting_says_which_exports_it_drops() {
     assert!(matches!(h.state().dialog, Some(Dialog::QueueQuit)));
     click(&mut h, "Keep working");
     assert!(!h.state().discard_on_exit, "the unsaved work is protected again");
+    assert!(holds_the_clipboard(), "copy and paste go on");
     h.state_mut().request_quit();
     click(&mut h, "Don't save");
     drop_them(&mut h);
     assert!(h.state().allow_close, "it closes");
+    assert!(!holds_the_clipboard(), "what was copied is handed to the desktop");
     assert!(h.state().export.is_none() && h.state().queue.waiting() == 0);
     assert!(!dir.join("a.mov").exists() && !dir.join("b.mov").exists());
 }
@@ -758,6 +789,40 @@ fn a_double_click_on_dont_save_does_not_drop_the_exports() {
     shoot(&mut h, "queue-09-second-question");
     drop_them(&mut h);
     assert!(h.state().allow_close, "a click of its own does");
+}
+
+/// The Export dialog's fields take what another program copied: the file's name and the numbers.
+#[test]
+fn the_export_dialogs_fields_take_a_paste() {
+    let _serial = serial();
+    let dir = common::scratch("queue-paste");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &clip(), 1);
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    let clips = h.state().doc.project().clips.len();
+    let _held = system_clipboard(&mut h);
+    let mut s = settings(&dir, "cut");
+    s.preset = "h264".into();
+    s.quality = VideoRate::Bits(16_000_000);
+    h.state_mut().dialog = Some(Dialog::Export(Box::new(s.clone()), None));
+    steps(&mut h, 2);
+    let pasted = dir.join("from elsewhere.mp4").display().to_string();
+    for (role, shows, text) in
+        [(Role::TextInput, s.path.display().to_string(), pasted.as_str()), (Role::SpinButton, "16".into(), "24")]
+    {
+        h.ctx.copy_text(text.into());
+        h.get_all_by_role(role).find(|n| n.value().is_some_and(|v| v.starts_with(&shows))).expect("the field").click();
+        steps(&mut h, 2);
+        press(&mut h, Modifiers::COMMAND, egui::Key::A);
+        press(&mut h, Modifiers::COMMAND, egui::Key::V);
+        press(&mut h, Modifiers::NONE, egui::Key::Tab);
+        steps(&mut h, 2);
+    }
+    let s = dialog(&h);
+    assert_eq!(s.path.display().to_string(), pasted);
+    assert_eq!(s.quality, VideoRate::Bits(24_000_000));
+    assert_eq!(h.state().doc.project().clips.len(), clips, "nothing on the timeline");
+    shoot(&mut h, "queue-15-pasted");
 }
 
 #[test]

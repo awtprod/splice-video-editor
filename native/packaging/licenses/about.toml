@@ -29,3 +29,10 @@ private = { ignore = true }
 # egui's bundled interface fonts, as in deny.toml's exceptions.
 [epaint_default_fonts]
 accepted = ["OFL-1.1", "Ubuntu-font-1.0"]
+
+# The Windows clipboard, as in deny.toml's exceptions.
+[clipboard-win]
+accepted = ["BSL-1.0"]
+
+[error-code]
+accepted = ["BSL-1.0"]

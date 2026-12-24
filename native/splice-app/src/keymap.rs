@@ -340,6 +340,13 @@ pub fn key_name(key: Key) -> &'static str {
     }
 }
 
+impl Action {
+    /// Whether it pastes the copied clips, and so waits for the clipboard first.
+    pub(crate) fn pastes_clips(self) -> bool {
+        matches!(self, Action::Paste | Action::PasteInsert | Action::PasteAttributes)
+    }
+}
+
 /// A parsed keymap.
 #[derive(Clone, Debug)]
 pub struct Keymap {

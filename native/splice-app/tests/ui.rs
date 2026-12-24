@@ -305,7 +305,7 @@ fn typing_in_a_field_does_not_trigger_shortcuts_and_the_keymap_remaps() {
     // Remap play/pause to P.
     let text = splice_app::keymap::DEFAULT_KEYMAP.replace("play-pause = Space", "play-pause = P");
     let km = splice_app::keymap::Keymap::parse(&text).unwrap();
-    h.state_mut().keymap = km;
+    h.state_mut().keymap = std::sync::Arc::new(km);
     h.event(Event::PointerMoved(Pos2::new(5.0, 300.0)));
     h.ctx.memory_mut(|m| {
         if let Some(f) = m.focused() {

@@ -74,6 +74,7 @@ impl SpliceApp {
                         .char_limit(titles::TITLE_TEXT_LIMIT),
                 )
                 .labelled_by(l.id);
+            crate::system_clipboard::field_limit(ui.ctx(), r.id, titles::TITLE_TEXT_LIMIT);
             if r.changed() {
                 self.inspector.title.text = Some(text.clone());
             }

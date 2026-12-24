@@ -6,6 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 use egui::{Id, RichText};
@@ -1328,7 +1329,7 @@ impl SpliceApp {
                         if ui.button("Apply").clicked() {
                             match Keymap::parse(&text) {
                                 Ok(k) => {
-                                    self.keymap = k;
+                                    self.keymap = Arc::new(k);
                                     self.keymap_text = text.clone();
                                     let _ = crate::prefs::write_atomic(
                                         &self.config_dir.join("keymap.txt"),

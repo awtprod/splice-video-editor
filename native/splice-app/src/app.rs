@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{Id, Ui, WidgetText};
@@ -291,7 +292,7 @@ pub struct SpliceApp {
     pub doc: Document,
     pub prefs: Prefs,
     pub config_dir: PathBuf,
-    pub keymap: Keymap,
+    pub keymap: Arc<Keymap>,
     pub keymap_text: String,
     pub dock: DockState<Tab>,
     pub gpu: Option<GpuContext>,
@@ -339,6 +340,9 @@ pub struct SpliceApp {
     pub pending: Vec<Command>,
     /// The copied clips.
     pub clips: crate::clipboard::ClipClipboard,
+    /// The system's clipboard (`None` in tests and without a window: egui's events are taken as
+    /// they come).
+    pub system: Option<crate::system_clipboard::SystemClipboard>,
     /// The timeline's right-click menu.
     pub clip_menu: crate::clip_menu::ClipMenu,
     /// The document that was asked whether to match its first clip.
@@ -469,7 +473,7 @@ impl SpliceApp {
             doc: Document::new("Untitled", 1920, 1080, FrameRate::new(24000, 1001).expect("23.976")),
             prefs,
             config_dir,
-            keymap,
+            keymap: Arc::new(keymap),
             keymap_text,
             dock,
             gpu,
@@ -511,6 +515,7 @@ impl SpliceApp {
             record_opens: None,
             pending: Vec::new(),
             clips: Default::default(),
+            system: None,
             clip_menu: Default::default(),
             match_asked: None,
             frame_stats: FrameStats::default(),
@@ -771,11 +776,8 @@ impl SpliceApp {
         let proxy = resolved.as_ref().is_some_and(|f| f.proxy);
         let file = resolved.map(|f| f.path);
         let info = self.probed.get(&item.id).or_else(|| self.probed.get(id));
-        let rate = info
-            .and_then(|i| i.frame_rate)
-            .and_then(|(n, d)| FrameRate::new(u32::try_from(n).ok()?, u32::try_from(d).ok()?))
-            .or_else(|| item.fps.and_then(FrameRate::from_fps))
-            .or(Some(p.frame_rate));
+        let rate =
+            info.and_then(|i| i.rate()).or_else(|| item.fps.and_then(FrameRate::from_fps)).or(Some(p.frame_rate));
         let video = m.kind == MediaKind::Video && item.still != Some(true) || info.is_some_and(|i| i.video);
         let duration = if item.duration > Time::ZERO { item.duration } else { info.map_or(Time::ZERO, |i| i.duration) };
         let keep = self.source.media.as_ref() == Some(id);
@@ -1331,6 +1333,7 @@ impl SpliceApp {
         phases.mark("background results");
         self.strips.take(&ctx);
         phases.mark("thumbnails and waveforms");
+        self.take_clipboard_answers();
         self.handle_keys(&ctx);
         self.run_pending();
         self.frame_sync();
@@ -1470,6 +1473,9 @@ impl SpliceApp {
             log::warn!("{} exports were waiting and are dropped", self.queue.waiting());
             self.queue.drop_waiting();
         }
+        if let Some(s) = self.system.take() {
+            s.close();
+        }
         // An export still running is stopped: its temporary file is removed and the destination
         // is left as it was.
         if let Some(job) = self.export.take() {
@@ -1492,18 +1498,23 @@ impl SpliceApp {
             return;
         }
         let typing = ctx.egui_wants_keyboard_input();
-        let presses: Vec<(egui::Key, Option<egui::Key>, egui::Modifiers)> = ctx.input(|i| {
+        // (With what a paste event says of the clipboard, which is then read already, as it is
+        // for the other keys that paste clips.)
+        let presses: Vec<(_, Option<Option<u64>>)> = ctx.input(|i| {
             i.events
                 .iter()
                 .filter_map(|e| match e {
                     egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
-                        Some((*key, *physical_key, *modifiers))
+                        Some(((*key, *physical_key, *modifiers), None))
                     }
-                    e => crate::clipboard::as_key(e, i.modifiers),
+                    egui::Event::Paste(text) => {
+                        crate::clipboard::as_key(e, i.modifiers).map(|k| (k, Some(crate::clipboard::clips_id(text))))
+                    }
+                    e => crate::clipboard::as_key(e, i.modifiers).map(|k| (k, None)),
                 })
                 .collect()
         });
-        for (key, physical, mods) in presses {
+        for ((key, physical, mods), read) in presses {
             // Keys of a mode (multicam angles, trim mode) come first.
             if !typing && let Some(c) = self.mode_key(key, mods) {
                 self.pending.push(c);
@@ -1518,7 +1529,15 @@ impl SpliceApp {
             if typing && !anywhere {
                 continue;
             }
-            self.pending.push(Command::Action(action));
+            let others = if action.pastes_clips() {
+                read.or_else(|| Some(crate::clipboard::clips_id(&self.system.as_ref()?.read()?)))
+            } else {
+                None
+            };
+            self.pending.push(match others {
+                Some(others) => Command::Paste(action, others),
+                None => Command::Action(action),
+            });
         }
     }
 

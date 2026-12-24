@@ -22,8 +22,12 @@ allow = [
 # egui's bundled interface fonts (splice-app): Ubuntu Light under the Ubuntu Font Licence and
 # Hack/Noto under the SIL Open Font License, both of which allow bundling the fonts with any
 # program. Allowed for this crate only; it goes away if Splice ships its own fonts.
+# The Windows clipboard (arboard's) is under the Boost Software License 1.0, a permissive licence
+# that asks for nothing in binaries; its text is in the packages' notices all the same.
 exceptions = [
     { crate = "epaint_default_fonts", allow = ["OFL-1.1", "Ubuntu-font-1.0"] },
+    { crate = "clipboard-win", allow = ["BSL-1.0"] },
+    { crate = "error-code", allow = ["BSL-1.0"] },
 ]
 
 # Splice's own crates (Apache-2.0, unpublished) are not checked here; every dependency is checked

@@ -2,12 +2,13 @@
 //! settings, freeze frames and replace. Every result reopens through the native format.
 
 use serde_json::{Value, json};
+use splice_model::edit::Edge;
 use splice_model::edit::Ids;
 use splice_model::edit::attributes::{Attributes, paste_attributes};
 use splice_model::edit::clipboard::{ClipSet, PasteMode, Pasted, Target, copy_clips, duplicate_clips, paste_clips};
 use splice_model::edit::curves::{curve_value, ramp_points, source_delta};
 use splice_model::edit::nest::with_nest;
-use splice_model::edit::ops::source_at;
+use splice_model::edit::ops::{self, source_at};
 use splice_model::edit::ops::{Ctx, PlaceMode, Placement, delete_clips, place_source};
 use splice_model::edit::ramp::set_speed_ramp;
 use splice_model::edit::replace::{freeze_from, insert_freeze, replace_clip};
@@ -546,10 +547,122 @@ fn a_new_rate_says_what_changes_besides_the_clips() {
     };
     let all = Besides { transitions: 1, markers: 1, marks_moved: true, marks_dropped: false };
     assert_eq!(to(&v, 24), all);
+    // A marker whose length alone changes: 1 s is a frame of both, 1.52 s is not.
+    let mut long = v.clone();
+    long["markers"] = json!([{"id": "k", "name": "On both", "time": 1, "duration": 0.52}]);
+    assert_eq!(to(&long, 24), all);
     assert_eq!(to(&v, 50), Besides::default(), "every frame of 25 is one of 50");
     // 12.48 and 11.52 frames of 24: In and Out meet.
     v["marks"] = json!({"in": 0.48, "out": 0.52});
     assert_eq!(to(&v, 24), Besides { marks_moved: false, marks_dropped: true, ..all });
+}
+
+#[test]
+fn a_marker_ends_on_the_frame_nearest_its_end_at_a_new_rate() {
+    // 12.48 frames of 24 and 12.48 more: the end is 24.96, so 25, not 12 and 12.
+    let mut v = base();
+    v["markers"] = json!([{"id": "k", "name": "Range", "time": 0.52, "duration": 0.52}]);
+    let p = open(&v);
+    let to = FrameRate::whole(24).unwrap();
+    let next = set_sequence(&p, &settings(&p, to), at(0.0), &mut Vec::new()).unwrap().unwrap();
+    let m = &next.markers.as_ref().unwrap()[0];
+    assert_eq!((m.time, m.duration), (to.frames(12), Some(to.frames(13))));
+}
+
+#[test]
+fn a_new_rate_that_only_rounds_a_converted_project_says_nothing() {
+    // Seconds as another program writes them for 29.97 meant literally, off a frame, and of a
+    // length that is no whole number of frames.
+    let mut v = base();
+    v["fps"] = json!(29.97);
+    v["clips"].as_array_mut().unwrap().truncate(1);
+    v["clips"][0]["transition"] = json!("fade");
+    v["clips"][0]["transitionDuration"] = json!(1);
+    let frame = |n: f64| n / 29.97;
+    v["markers"] = json!([
+        {"id": "k", "name": "Literal", "time": frame(107892.0), "duration": frame(30.0)},
+        {"id": "l", "name": "Off", "time": 2.015, "duration": 0.99}]);
+    v["marks"] = json!({"in": 1.004, "out": frame(53946.0)});
+    // 14 frames to six decimals, a third of a microsecond short of them.
+    v["clips"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "v3", "mediaId": "m", "type": "video", "track": 2, "start": 9,
+        "duration": 2, "in": 1, "transition": "fade", "transitionDuration": 0.467133, "embeddedAudio": false}));
+    let p = open(&v);
+    let (ntsc, double) = (p.frame_rate, FrameRate::new(60000, 1001).unwrap());
+    let next = set_sequence(&p, &settings(&p, double), at(0.0), &mut Vec::new()).unwrap().unwrap();
+    assert_eq!(besides(&p, &next), Besides::default(), "every frame of 29.97 is one of 59.94");
+    for (a, b) in p.markers.iter().flatten().zip(next.markers.iter().flatten()) {
+        assert_eq!(b.time, ntsc.snap(a.time), "{} is on the frame it was shown at", b.name);
+    }
+    // A size alone changes nothing else either.
+    let tall = SequenceSettings { width: 1080, height: 1920, ..SequenceSettings::of(&p) };
+    let next = set_sequence(&p, &tall, at(0.0), &mut Vec::new()).unwrap().unwrap();
+    assert_eq!(besides(&p, &next), Besides::default());
+}
+
+#[test]
+fn a_transition_that_would_start_before_the_sequence_is_refused_for_that() {
+    let mut v = base();
+    v["clips"][2]["transition"] = json!("dissolve");
+    v["clips"][2]["transitionBefore"] = json!(0.16);
+    v["clips"][2]["transitionDuration"] = json!(0.32);
+    v["clips"].as_array_mut().unwrap().drain(..2);
+    let p = open(&v);
+    let to = |t: f64| {
+        let place = ops::Move { id: "v2".into(), start: at(t).time, track: 1 };
+        ops::move_clips(&p, &[place], at(0.0).without_links()).map(|_| ())
+    };
+    let e = to(0.0).unwrap_err();
+    assert_eq!(e.code, Code::TransitionHandles);
+    assert_eq!(e.message, "This transition needs 0.16 s of unused incoming footage.", "the reference's own");
+    assert!(e.shown().starts_with("This transition starts 0.16 s before its clip"));
+    to(0.16).expect("room for it");
+    // Too little footage is another reason.
+    v["clips"][0]["in"] = json!(0.08);
+    v["clips"][0]["transitionBefore"] = json!(0.04);
+    v["clips"][0]["transitionDuration"] = json!(0.08);
+    let p = open(&v);
+    let e = ops::trim_edge(&p, "v2", Edge::Start, at(1.92).time, false, at(0.0).without_links()).unwrap_err();
+    assert_eq!(e.shown(), "This transition needs 0.04 s of unused incoming footage.");
+}
+
+#[test]
+fn a_marker_on_a_reversed_nest_that_stores_no_rate_reads_its_sequences() {
+    let inner = json!({"name": "N", "width": 1920, "height": 1080, "fps": 60, "media": [], "clips": []});
+    let p = open(&json!({"name": "P", "width": 1920, "height": 1080, "fps": 25,
+        "media": [{"id": "n", "name": "N", "src": "", "type": "video", "duration": 9, "nestedSequence": "nest-n",
+            "nestedProject": inner}],
+        "clips": [{"id": "v", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 4, "in": 1,
+            "reverse": true, "nestedSequence": "nest-n", "embeddedAudio": false}]}));
+    assert_eq!(p.media[0].fps, None);
+    let sixty = FrameRate::whole(60).unwrap();
+    for t in [0.0, 1.0, 1.04, 3.96] {
+        let next = ops::add_clip_marker(&p, at(t), &mut Ids::counter("n")).unwrap().unwrap();
+        let marker = next.clip("v").unwrap().markers.as_ref().unwrap()[0].time;
+        let frame = |t: Time| sixty.frame_floor(t + Time::from_ticks(1000));
+        assert_eq!(frame(marker), frame(source_at(p.clip("v").unwrap(), at(t).time)), "{t}");
+    }
+}
+
+#[test]
+fn a_marker_on_a_held_frame_is_listed_where_the_hold_begins() {
+    let mut v = base();
+    v["clips"][2]["keyframes"] = json!({"speed": [
+        {"time": 0, "value": 100}, {"time": 1, "value": 100, "easing": "hold"}, {"time": 1.04, "value": 0}, {"time": 3, "value": 0}]});
+    let p = open(&v);
+    for (t, from) in [(2.4, 2.4), (4.0, 3.04), (4.96, 3.04)] {
+        let next = ops::add_clip_marker(&p, at(t), &mut Ids::counter("n")).unwrap().unwrap();
+        let c = next.clip("v2").unwrap();
+        let local = ops::local_for(c, p.frame_rate, c.markers.as_ref().unwrap()[0].time).expect("it is shown");
+        assert!((secs(c.start + local) - from).abs() < 0.001, "{t}: {}", secs(c.start + local));
+    }
+    // Outside what the clip plays: nowhere.
+    let c = p.clip("v1").unwrap();
+    for (source, there) in [(0.99, false), (1.0, true), (2.99, true), (3.0, false)] {
+        assert_eq!(ops::local_for(c, p.frame_rate, at(source).time).is_some(), there, "{source}");
+    }
 }
 
 #[test]
