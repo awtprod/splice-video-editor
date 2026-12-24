@@ -1,63 +1,86 @@
 //! Titles: text rasterised on the CPU into a straight-alpha RGBA picture, laid out as the
 //! reference export lays it out with FFmpeg's `drawtext` (`render_movie.py` `_titles`):
 //!
-//! * font size `round(H · size / 100)` pixels; up to 20 lines of up to 500 characters in all;
-//!   blank lines keep their row but draw nothing;
+//! * font size `round(H · size / 100)` pixels, the em, as FreeType takes it; up to 20 lines of
+//!   up to 500 characters in all; blank lines keep their row but draw nothing;
 //! * each line anchored at `W · x / 100` (left edge, centre or right edge by `align`), its
 //!   ink box's top at `H · y / 100 + (row − (lines − 1)/2) · 1.2 · size − text_h / 2`;
-//! * a black shadow 3 pixels right and down, always; a border of `trunc(strokeWidth · H / 180)`
-//!   pixels in the stroke colour; then the fill.
+//! * a black shadow 3 pixels right and down; a border of `trunc(strokeWidth · H / 180)` pixels
+//!   in the stroke colour; then the fill.
 //!
-//! The size is the em, as FreeType takes it ([`em_scale`]), and each line is laid out in display
-//! order by the Unicode bidirectional algorithm ([`visual_order`]), as `drawtext` does with
-//! FriBidi.
+//! Native adds what [`TitleLook`] says: other weights and slants, letter and line spacing, a
+//! shadow of any colour, offset, softness and strength, and a box behind the lines. A title
+//! without them is the reference's.
 //!
-//! Glyphs come from the bundled fonts (DM Sans and IBM Plex Mono, SIL Open Font Licence, in
-//! `assets/fonts` with their licences) through `ab_glyph`; the reference uses FreeType, so edge
-//! pixels differ slightly (hinting and anti-aliasing), not positions or colours.
+//! The fonts are the computer's and the two bundled ones ([`crate::fonts`]), shaped by
+//! `harfrust` ([`crate::text`]). `drawtext` uses FreeType, so edge pixels differ slightly
+//! (hinting and anti-aliasing), not positions or colours.
+//!
+//! A picture has at most [`MAX_SIDE`] pixels a side and [`MAX_AREA`] in all, whatever the text,
+//! the size and the frame: past that it is drawn smaller and enlarged where it is shown.
 
-use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
+use std::sync::Arc;
+use std::time::Duration;
 
-use crate::plan::{Align, TitleStyle};
+use crate::fonts::{self, FaceStyle, Library};
+use crate::glyphs::{self, Outline, Picture};
+use crate::plan::{Align, Shadow, TitleLook, TitlePlan, TitleStyle};
+use crate::text::{Faults, Line, Shaper};
 
-static DM_SANS: &[u8] = include_bytes!("../../../assets/fonts/dm-sans.ttf");
-static PLEX_MONO: &[u8] = include_bytes!("../../../assets/fonts/plex-mono.ttf");
+/// The text drawn, in characters and lines.
+pub const MAX_CHARS: usize = 500;
+pub const MAX_LINES: usize = 20;
+/// The largest side of a title's picture (what every GPU takes) and its most pixels.
+pub const MAX_SIDE: u32 = 8192;
+pub const MAX_AREA: u64 = 4096 * 4096;
+/// The reference's shadow, pixels.
+const SHADOW: f64 = 3.0;
 
-/// A rasterised title: `width`×`height` straight-alpha RGBA8 placed at (`x`, `y`) in sequence
-/// pixels.
+/// How the warning of a title drawn before the fonts were read begins.
+pub(crate) const WAITING: &str = "the computer's fonts are still being read";
+
+/// How long the monitor and an export wait for the computer's fonts to have been read.
+pub(crate) const MONITOR_WAIT: Duration = Duration::from_secs(20);
+pub(crate) const EXPORT_WAIT: Duration = Duration::from_secs(180);
+
+/// A rasterised title: `width`×`height` straight-alpha RGBA8 placed at (`x`, `y`), in pixels of
+/// which there are `scale` to the sequence's one.
 pub struct TitleImage {
     pub x: i32,
     pub y: i32,
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
-    /// The font family was not one of the bundled ones and DM Sans was used.
+    pub scale: f64,
+    /// Where the text (and its box) is, for an interface: left, top, right and bottom in
+    /// sequence pixels.
+    pub ink: [f64; 4],
+    /// The font family is not on this computer and DM Sans was used.
     pub font_fallback: bool,
+    pub faults: Faults,
 }
 
-/// Whether a family is bundled.
-pub fn has_font(family: &str) -> bool {
-    matches!(family, "DM Sans" | "IBM Plex Mono")
-}
-
-fn font(family: &str) -> FontRef<'static> {
-    let data = if family == "IBM Plex Mono" { PLEX_MONO } else { DM_SANS };
-    FontRef::try_from_slice(data).expect("bundled font parses")
-}
-
-/// One line's coverage: `w`×`h` alpha (0–1) with the ink box's top-left at (0, 0).
-struct Line {
-    w: usize,
-    h: usize,
-    cov: Vec<f32>,
-}
-
-/// The scale for a `px`-pixel font as FreeType sizes it (`drawtext`'s `fontsize` is the em):
-/// `ab_glyph`'s [`PxScale`] is the ascent-to-descent height instead, which for DM Sans is about
-/// 1.3 em, so `PxScale::from(px)` drew titles about a quarter smaller than the reference.
-pub fn em_scale(font: &FontRef<'_>, px: f32) -> PxScale {
-    let em = font.units_per_em().unwrap_or(1000.0);
-    PxScale::from(px * font.height_unscaled() / em)
+impl Faults {
+    /// What to tell the user, for a title in `font` at `want`.
+    pub fn notes(&self, font: &str, want: FaceStyle) -> Vec<String> {
+        let used = fonts::BUNDLED[0];
+        let mut out = Vec::new();
+        if self.waiting {
+            out.push(format!("{WAITING}; {used} is used"));
+        } else if self.family {
+            out.push(format!("font {font:?} is not available; {used} is used"));
+        }
+        if let Some(s) = self.style {
+            out.push(format!("font {font:?} has no {}; its {} is used", want.name(), s.name()));
+        }
+        if let Some(why) = &self.unreadable {
+            out.push(format!("font {font:?} could not be read ({why}); {used} is used"));
+        }
+        if self.characters {
+            out.push("no font on this computer has some of this title's characters; boxes are drawn".into());
+        }
+        out
+    }
 }
 
 /// A line in display order (`drawtext` with FriBidi: the Unicode bidirectional algorithm, a
@@ -70,157 +93,310 @@ pub fn visual_order(text: &str) -> String {
     info.paragraphs.iter().map(|para| info.reorder_line(para, para.range.clone()).into_owned()).collect()
 }
 
-fn rasterize_line(font: &FontRef<'_>, px: f32, text: &str) -> Option<Line> {
-    let scale = em_scale(font, px);
-    let scaled = font.as_scaled(scale);
-    let mut glyphs = Vec::new();
-    let mut caret = 0.0f32;
-    let mut last = None;
-    for ch in visual_order(text).chars() {
-        let id = scaled.glyph_id(ch);
-        if let Some(prev) = last {
-            caret += scaled.kern(prev, id);
-        }
-        let g = id.with_scale_and_position(scale, ab_glyph::point(caret, scaled.ascent()));
-        caret += scaled.h_advance(id);
-        last = Some(id);
-        glyphs.push(g);
-    }
-    let outlined: Vec<_> = glyphs.into_iter().filter_map(|g| font.outline_glyph(g)).collect();
-    if outlined.is_empty() {
-        return None;
-    }
-    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    for g in &outlined {
-        let b = g.px_bounds();
-        x0 = x0.min(b.min.x);
-        y0 = y0.min(b.min.y);
-        x1 = x1.max(b.max.x);
-        y1 = y1.max(b.max.y);
-    }
-    // The ink box from the pen's origin (x 0) so advances before the first ink are kept.
-    let x0 = x0.min(0.0).floor();
-    let y0 = y0.floor();
-    let (w, h) = ((x1.ceil() - x0) as usize + 1, (y1.ceil() - y0) as usize + 1);
-    let mut cov = vec![0f32; w * h];
-    for g in &outlined {
-        let b = g.px_bounds();
-        let (ox, oy) = ((b.min.x - x0) as i64, (b.min.y - y0) as i64);
-        g.draw(|gx, gy, c| {
-            let (x, y) = (ox + gx as i64, oy + gy as i64);
-            if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
-                let i = y as usize * w + x as usize;
-                cov[i] = (cov[i] + c).min(1.0);
-            }
-        });
-    }
-    // The reference measures the text from its pen origin to the end of its ink.
-    Some(Line { w, h, cov })
-}
-
-/// A disc dilation of `cov` by `r` pixels (the border).
-fn dilate(cov: &[f32], w: usize, h: usize, r: i64) -> Vec<f32> {
-    if r <= 0 {
-        return cov.to_vec();
-    }
-    let mut out = vec![0f32; w * h];
-    let offsets: Vec<(i64, i64, f32)> = (-r - 1..=r + 1)
-        .flat_map(|dy| (-r - 1..=r + 1).map(move |dx| (dx, dy)))
-        .filter_map(|(dx, dy)| {
-            let d = ((dx * dx + dy * dy) as f32).sqrt();
-            let wgt = (r as f32 + 0.5 - d).clamp(0.0, 1.0);
-            (wgt > 0.0).then_some((dx, dy, wgt))
-        })
-        .collect();
-    for y in 0..h as i64 {
-        for x in 0..w as i64 {
-            let mut m = 0f32;
-            for &(dx, dy, wgt) in &offsets {
-                let (sx, sy) = (x + dx, y + dy);
-                if sx >= 0 && sy >= 0 && (sx as usize) < w && (sy as usize) < h {
-                    m = m.max(cov[sy as usize * w + sx as usize] * wgt);
-                }
-            }
-            out[y as usize * w + x as usize] = m;
-        }
-    }
-    out
-}
-
-/// Rasterises a title for a `w`×`h` sequence.
+/// Rasterises a plain title in the bundled fonts alone, as the reference export does: what they
+/// lack is their empty box, not another font's glyph.
 pub fn render(style: &TitleStyle, w: u32, h: u32) -> Option<TitleImage> {
-    let font = font(&style.font);
-    let px = (h as f64 * style.size / 100.0).round().max(1.0) as f32;
-    let lines: Vec<&str> = style.text.split('\n').take(20).collect();
-    let n = lines.len();
-    let border = (style.stroke_width * h as f64 / 180.0).trunc() as i64;
-    const SHADOW: i64 = 3;
-    let pad = border + SHADOW + 2;
-    struct Placed {
-        x: i64,
-        y: i64,
-        line: Line,
-    }
-    let mut placed = Vec::new();
-    for (row, text) in lines.iter().enumerate() {
-        let text = text.strip_suffix('\r').unwrap_or(text);
-        if text.trim().is_empty() {
-            continue;
+    draw(
+        &TitlePlan { style: style.clone(), look: TitleLook::default(), detail: 1, framed: false },
+        fonts::bundled(),
+        w,
+        h,
+    )
+}
+
+/// Rasterises a title for a `w`×`h` sequence (`None`: it draws nothing), waiting at most `wait`
+/// for the computer's fonts when it needs them.
+pub fn render_plan(plan: &TitlePlan, w: u32, h: u32, wait: Duration) -> Option<TitleImage> {
+    let (library, waiting) = library_for(plan, wait);
+    // A font the parser gives up on half way is one title in DM Sans, not a crash.
+    let drawn = splice_render::catch_panic(|| Ok(draw(plan, library, w, h)));
+    let mut image = match drawn {
+        Ok(i) => i?,
+        Err(e) => {
+            log::warn!("a title in {:?} could not be drawn: {e}", plan.style.font);
+            let mut i = draw(plan, fonts::bundled(), w, h)?;
+            i.faults.family = false;
+            i.faults.unreadable = Some("the file is damaged".into());
+            i
         }
-        let Some(line) = rasterize_line(&font, px, text) else { continue };
-        let anchor = w as f64 * style.x / 100.0;
+    };
+    image.faults.waiting = waiting;
+    image.font_fallback = image.faults.family || image.faults.unreadable.is_some();
+    Some(image)
+}
+
+/// The fonts a title needs: the bundled ones when they have all of it, so that such a title
+/// never waits; else the computer's, and whether they are still being read.
+fn library_for(plan: &TitlePlan, wait: Duration) -> (Arc<Library>, bool) {
+    let own = fonts::bundled();
+    let pick = own.pick(&plan.style.font, FaceStyle::REGULAR);
+    let text = plan.style.text.chars();
+    if pick.family && text.into_iter().all(|c| c.is_whitespace() || c.is_control() || own.has(pick.face, c)) {
+        return (own, false);
+    }
+    match fonts::fonts().wait(wait) {
+        Some(l) => (l, false),
+        None => (own, true),
+    }
+}
+
+/// One line's ink: pixels from its left at the pen's origin (or the ink's, further left) and
+/// its ink's top.
+struct Ink {
+    w: i64,
+    h: i64,
+    /// Glyphs with where their origin goes.
+    outlines: Vec<(Outline, [f32; 6])>,
+    pictures: Vec<(Picture, [f32; 4])>,
+}
+
+/// A line's glyphs as shapes, from which its ink at any size follows.
+struct Shapes {
+    ascent: f32,
+    glyphs: Vec<(Outline, f32, f32, f32)>,
+    pictures: Vec<(Picture, f32, f32)>,
+}
+
+impl Shapes {
+    fn of(line: Line, ascent: f32, px: f32) -> Shapes {
+        let mut s = Shapes { ascent, glyphs: Vec::new(), pictures: Vec::new() };
+        for g in line.glyphs {
+            if g.font.colour
+                && let Some(p) = glyphs::picture(&g.font, g.id, px)
+            {
+                s.pictures.push((p, g.x, g.y));
+            } else if let Some(o) = glyphs::outline(&g.font, g.id) {
+                s.glyphs.push((o, 1.0 / g.font.units_per_em(), g.x, g.y));
+            }
+        }
+        s
+    }
+
+    fn ink(&self, px: f32) -> Option<Ink> {
+        let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        let mut grow = |c: [f32; 4]| {
+            b = [b[0].min(c[0]), b[1].min(c[1]), b[2].max(c[2]), b[3].max(c[3])];
+        };
+        let base = self.ascent * px;
+        let mut outlines = Vec::new();
+        for (o, unit, x, y) in &self.glyphs {
+            let k = px * unit;
+            let m = [k, 0.0, x * px, 0.0, -k, base - y * px];
+            grow(o.pixels(&m));
+            outlines.push((o.clone(), m));
+        }
+        let mut pictures = Vec::new();
+        for (p, x, y) in &self.pictures {
+            let (left, top) = ((x + p.place[0]) * px, base - (y + p.place[1]) * px);
+            let r = [left, top, left + p.place[2] * px, top + p.place[3] * px];
+            grow([r[0].floor(), r[1].floor(), r[2].ceil(), r[3].ceil()]);
+            pictures.push((p, r));
+        }
+        if b[0] > b[2] {
+            return None;
+        }
+        // The ink box from the pen's origin (x 0) so advances before the first ink are kept, as
+        // the reference measures it.
+        let (x0, y0) = (b[0].min(0.0).floor(), b[1].floor());
+        let (w, h) = ((b[2].ceil() - x0) as i64 + 1, (b[3].ceil() - y0) as i64 + 1);
+        // Whole pixels, so a glyph's edges fall as they would at the pen's place.
+        for (_, m) in &mut outlines {
+            m[2] -= x0;
+            m[5] -= y0;
+        }
+        let pictures = pictures
+            .into_iter()
+            .map(|(p, r)| {
+                let copy = Picture { w: p.w, h: p.h, px: p.px.clone(), place: p.place };
+                (copy, [r[0] - x0, r[1] - y0, r[2] - x0, r[3] - y0])
+            })
+            .collect();
+        Some(Ink { w, h, outlines, pictures })
+    }
+}
+
+/// Where everything goes at one size: whole pixels of the picture's scale.
+struct Layout {
+    lines: Vec<(i64, i64, Ink)>,
+    /// The box behind the lines: left, top, right, bottom and the corners' radius.
+    boxed: Option<[i64; 5]>,
+    border: i64,
+    shadow: Option<(i64, i64, f32)>,
+    /// The picture's place: left, top, right, bottom.
+    area: [i64; 4],
+}
+
+fn layout(plan: &TitlePlan, shapes: &[Option<Shapes>], w: u32, h: u32, scale: f64) -> Option<Layout> {
+    let (style, look) = (&plan.style, &plan.look);
+    let (fw, fh) = (f64::from(w) * scale, f64::from(h) * scale);
+    let px = (f64::from(h) * style.size / 100.0).round().max(1.0) * scale;
+    let border = (style.stroke_width * fh / 180.0).trunc() as i64;
+    let n = shapes.len() as f64;
+    let mut lines = Vec::new();
+    // The lines' own room, whatever their letters: what a box is drawn round.
+    let mut room: Option<[f64; 4]> = None;
+    for (row, line) in shapes.iter().enumerate() {
+        let Some(ink) = line.as_ref().and_then(|s| s.ink(px as f32)) else { continue };
+        let anchor = fw * style.x / 100.0;
         let x = match style.align {
             Align::Left => anchor,
-            Align::Center => anchor - line.w as f64 / 2.0,
-            Align::Right => anchor - line.w as f64,
+            Align::Center => anchor - ink.w as f64 / 2.0,
+            Align::Right => anchor - ink.w as f64,
         };
-        let off = (row as f64 - (n as f64 - 1.0) / 2.0) * px as f64 * 1.2;
-        let y = h as f64 * style.y / 100.0 + off - line.h as f64 / 2.0;
-        placed.push(Placed { x: x.trunc() as i64, y: y.trunc() as i64, line });
+        let middle = fh * style.y / 100.0 + (row as f64 - (n - 1.0) / 2.0) * px * look.line_spacing / 100.0;
+        let y = middle - ink.h as f64 / 2.0;
+        let half = (px / 2.0).max(ink.h as f64 / 2.0);
+        let own = [x, middle - half, x + ink.w as f64, middle + half];
+        room = Some(match room {
+            Some(r) => [r[0].min(own[0]), r[1].min(own[1]), r[2].max(own[2]), r[3].max(own[3])],
+            None => own,
+        });
+        lines.push((x.trunc() as i64, y.trunc() as i64, ink));
     }
-    if placed.is_empty() {
+    let room = room?;
+    let part = |percent: f64| fh * percent / 100.0;
+    let boxed = look.boxed.as_ref().map(|b| {
+        let pad = part(b.padding) + border as f64;
+        let r = [room[0] - pad, room[1] - pad, room[2] + pad, room[3] + pad].map(|v| v.round() as i64);
+        let most = (r[2] - r[0]).min(r[3] - r[1]) / 2;
+        [r[0], r[1], r[2], r[3], (part(b.radius).round() as i64).min(most)]
+    });
+    let shadow = look.shadow.as_ref().map(|s: &Shadow| {
+        let off = |v: Option<f64>| v.map_or(SHADOW * scale, part).round() as i64;
+        (off(s.x), off(s.y), part(s.blur) as f32)
+    });
+    let reach = shadow.map_or(0, |(x, y, blur)| x.abs().max(y.abs()) + soft_reach(blur));
+    let pad = border + reach + 2;
+    let mut area = [i64::MAX, i64::MAX, i64::MIN, i64::MIN];
+    let boxes = lines.iter().map(|(x, y, i)| [x - pad, y - pad, x + i.w + pad, y + i.h + pad]);
+    for b in boxes.chain(boxed.map(|b| [b[0] - 1, b[1] - 1, b[2] + 1, b[3] + 1])) {
+        area = [area[0].min(b[0]), area[1].min(b[1]), area[2].max(b[2]), area[3].max(b[3])];
+    }
+    if plan.framed {
+        area = [0, 0, fw.round() as i64, fh.round() as i64];
+    }
+    Some(Layout { lines, boxed, border, shadow, area })
+}
+
+fn draw(plan: &TitlePlan, library: Arc<Library>, w: u32, h: u32) -> Option<TitleImage> {
+    let (style, look) = (&plan.style, &plan.look);
+    let text: String = style.text.chars().take(MAX_CHARS).collect();
+    let lines: Vec<&str> = text.split('\n').take(MAX_LINES).map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    if lines.iter().all(|l| l.trim().is_empty()) {
         return None;
     }
-    let x0 = placed.iter().map(|p| p.x).min()? - pad;
-    let y0 = placed.iter().map(|p| p.y).min()? - pad;
-    let x1 = placed.iter().map(|p| p.x + p.line.w as i64).max()? + pad;
-    let y1 = placed.iter().map(|p| p.y + p.line.h as i64).max()? + pad;
+    let want = FaceStyle { weight: look.weight, italic: look.italic };
+    let mut shaper = Shaper::new(library, &style.font, want, (look.letter_spacing / 100.0) as f32, &text);
+    let ascent = shaper.ascent();
+    let mut scale = f64::from(plan.detail.max(1));
+    let px = (f64::from(h) * style.size / 100.0 * scale) as f32;
+    let shapes: Vec<Option<Shapes>> =
+        lines.iter().map(|l| (!l.trim().is_empty()).then(|| Shapes::of(shaper.line(l), ascent, px))).collect();
+    let mut laid = layout(plan, &shapes, w, h, scale)?;
+    // Smaller until it fits (rounding can leave it a little over the first time).
+    for _ in 0..8 {
+        let (aw, ah) = ((laid.area[2] - laid.area[0]).max(1) as f64, (laid.area[3] - laid.area[1]).max(1) as f64);
+        let fit = (f64::from(MAX_SIDE) / aw.max(ah)).min((MAX_AREA as f64 / (aw * ah)).sqrt());
+        if fit >= 1.0 {
+            break;
+        }
+        scale *= fit * 0.995;
+        laid = layout(plan, &shapes, w, h, scale)?;
+    }
+    let (aw, ah) = (laid.area[2] - laid.area[0], laid.area[3] - laid.area[1]);
+    if aw <= 0 || ah <= 0 || aw > i64::from(MAX_SIDE) || ah > i64::from(MAX_SIDE) {
+        return None;
+    }
+    let mut ink = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+    let own = laid.lines.iter().map(|(x, y, i)| [*x, *y, x + i.w, y + i.h]);
+    for b in own.chain(laid.boxed.map(|b| [b[0], b[1], b[2], b[3]])) {
+        let b = b.map(|v| v as f64 / scale);
+        ink = [ink[0].min(b[0]), ink[1].min(b[1]), ink[2].max(b[2]), ink[3].max(b[3])];
+    }
+    Some(TitleImage {
+        x: laid.area[0] as i32,
+        y: laid.area[1] as i32,
+        width: aw as u32,
+        height: ah as u32,
+        rgba: paint(style, look, &laid),
+        scale,
+        ink,
+        font_fallback: false,
+        faults: shaper.faults,
+    })
+}
+
+/// The picture: the box, the shadow, the outline and the letters, over one another.
+fn paint(style: &TitleStyle, look: &TitleLook, laid: &Layout) -> Vec<u8> {
+    let [x0, y0, x1, y1] = laid.area;
     let (bw, bh) = ((x1 - x0) as usize, (y1 - y0) as usize);
-    // Coverage of fill, border and shadow over the whole box.
     let mut fill = vec![0f32; bw * bh];
-    for p in &placed {
-        for y in 0..p.line.h {
-            for x in 0..p.line.w {
-                let (tx, ty) = ((p.x - x0) as usize + x, (p.y - y0) as usize + y);
-                let i = ty * bw + tx;
-                fill[i] = fill[i].max(p.line.cov[y * p.line.w + x]);
+    // Colour glyphs, drawn over the letters' fill (premultiplied).
+    let mut colour: Option<Vec<[f32; 4]>> = None;
+    let inside =
+        |x: i64, y: i64| (x >= 0 && y >= 0 && x < bw as i64 && y < bh as i64).then(|| y as usize * bw + x as usize);
+    for (lx, ly, ink) in &laid.lines {
+        let (ox, oy) = (lx - x0, ly - y0);
+        for (outline, m) in &ink.outlines {
+            outline.draw(m, |x, y, c| {
+                if let Some(i) = inside(ox + x, oy + y) {
+                    fill[i] = (fill[i] + c).min(1.0);
+                }
+            });
+        }
+        for (picture, r) in &ink.pictures {
+            let over = colour.get_or_insert_with(|| vec![[0.0; 4]; bw * bh]);
+            let (w, h) = ((r[2] - r[0]).max(1e-3), (r[3] - r[1]).max(1e-3));
+            let step = (picture.w as f32 / w, picture.h as f32 / h);
+            for y in r[1].floor() as i64..r[3].ceil() as i64 {
+                for x in r[0].floor() as i64..r[2].ceil() as i64 {
+                    let Some(i) = inside(ox + x, oy + y) else { continue };
+                    let (u, v) = ((x as f32 + 0.5 - r[0]) / w, (y as f32 + 0.5 - r[1]) / h);
+                    let c = picture.at(u, v, step);
+                    if c[3] > 0.0 {
+                        over[i] = std::array::from_fn(|k| c[k] + over[i][k] * (1.0 - c[3]));
+                        fill[i] = fill[i].max(over[i][3]);
+                    }
+                }
             }
         }
     }
-    let outline = dilate(&fill, bw, bh, border);
+    let outline = if laid.border > 0 { Some(dilate(&fill, bw, bh, laid.border)) } else { None };
+    let shape = outline.as_ref().unwrap_or(&fill);
+    let shadow = laid.shadow.map(|(_, _, blur)| if blur > 0.0 { soften(shape, bw, bh, blur) } else { shape.clone() });
+    let boxed = look.boxed.as_ref().zip(laid.boxed);
     let mut rgba = vec![0u8; bw * bh * 4];
     for y in 0..bh {
         for x in 0..bw {
             let i = y * bw + x;
-            // Shadow: the outlined text's shape, 3 pixels right and down, in black.
-            let s = if x >= SHADOW as usize && y >= SHADOW as usize {
-                outline[(y - SHADOW as usize) * bw + (x - SHADOW as usize)]
-            } else {
-                0.0
-            };
-            let (b, f) = (if border > 0 { outline[i] } else { 0.0 }, fill[i]);
-            // Over-composite shadow, then border, then fill (straight alpha).
+            // Over-composite, bottom first (straight alpha).
             let mut c = [0f32; 3];
             let mut a = 0f32;
-            for (col, cov) in [([0u8, 0, 0], s), (style.stroke_color, b), (style.color, f)] {
+            let mut over = |col: [f32; 3], cov: f32| {
                 if cov <= 0.0 {
-                    continue;
+                    return;
                 }
                 let na = cov + a * (1.0 - cov);
                 for k in 0..3 {
-                    c[k] = (col[k] as f32 * cov + c[k] * a * (1.0 - cov)) / na.max(1e-6);
+                    c[k] = (col[k] * cov + c[k] * a * (1.0 - cov)) / na.max(1e-6);
                 }
                 a = na;
+            };
+            let rgb = |c: [u8; 3]| c.map(f32::from);
+            if let Some((look, b)) = &boxed {
+                over(rgb(look.color), rounded(b, x0 + x as i64, y0 + y as i64) * look.opacity as f32);
+            }
+            if let (Some(s), Some((sx, sy, _)), Some(look)) = (&shadow, laid.shadow, &look.shadow)
+                && let Some(from) = inside(x as i64 - sx, y as i64 - sy)
+            {
+                over(rgb(look.color), s[from] * look.opacity as f32);
+            }
+            if let Some(o) = &outline {
+                over(rgb(style.stroke_color), o[i]);
+            }
+            match colour.as_ref().map(|c| c[i]).filter(|c| c[3] > 0.0) {
+                Some(p) => over([0, 1, 2].map(|k| (p[k] / p[3]).clamp(0.0, 1.0) * 255.0), p[3]),
+                None => over(rgb(style.color), fill[i]),
             }
             rgba[i * 4..i * 4 + 4].copy_from_slice(&[
                 c[0].round() as u8,
@@ -230,14 +406,178 @@ pub fn render(style: &TitleStyle, w: u32, h: u32) -> Option<TitleImage> {
             ]);
         }
     }
-    Some(TitleImage {
-        x: x0 as i32,
-        y: y0 as i32,
-        width: bw as u32,
-        height: bh as u32,
-        rgba,
-        font_fallback: !has_font(&style.font),
-    })
+    rgba
+}
+
+/// How much of pixel (`x`, `y`) a box with rounded corners covers.
+fn rounded(&[x0, y0, x1, y1, r]: &[i64; 5], x: i64, y: i64) -> f32 {
+    if x < x0 || y < y0 || x >= x1 || y >= y1 {
+        return 0.0;
+    }
+    // How far into a corner's square the pixel's centre is.
+    let into = |p: i64, lo: i64, hi: i64| {
+        let c = p as f32 + 0.5;
+        ((lo + r) as f32 - c).max(c - (hi - r) as f32).max(0.0)
+    };
+    let (dx, dy) = (into(x, x0, x1), into(y, y0, y1));
+    if dx == 0.0 || dy == 0.0 {
+        return 1.0;
+    }
+    (r as f32 + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0)
+}
+
+/// `cov` grown by a disc of `r` pixels (the outline): at each pixel the largest of `cov · w`
+/// around it, where `w` is 1 to `r − 0.5` away and falls to 0 at `r + 0.5`.
+///
+/// Most pixels are settled by how far the nearest ink is; the search over the disc's rim is only
+/// for the outline's own edge.
+fn dilate(cov: &[f32], w: usize, h: usize, r: i64) -> Vec<f32> {
+    let rim = r as f32 + 0.5;
+    // Rounding leaves traces of ink beside a letter and its inside a little short of 1; hairlines
+    // reach much less.
+    let any = nearest(cov, w, h, r + 2, |c| c > 1.0 / 512.0);
+    let most = cov.iter().copied().fold(0.0, f32::max);
+    let full = nearest(cov, w, h, r + 2, |c| c >= most * 0.99);
+    let mut offsets: Vec<(f32, i64, i64, f32)> = (-r - 1..=r + 1)
+        .flat_map(|dy| (-r - 1..=r + 1).map(move |dx| (dx, dy)))
+        .filter_map(|(dx, dy)| {
+            let d = ((dx * dx + dy * dy) as f32).sqrt();
+            let wgt = (rim - d).clamp(0.0, 1.0);
+            (wgt > 0.0).then_some((d, dx, dy, wgt))
+        })
+        .collect();
+    offsets.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out = vec![0f32; w * h];
+    for (i, out) in out.iter_mut().enumerate() {
+        if any[i] >= rim {
+            continue;
+        }
+        if full[i] <= r as f32 - 0.5 {
+            *out = most;
+            continue;
+        }
+        let (x, y) = ((i % w) as i64, (i / w) as i64);
+        // Nothing nearer than the nearest ink.
+        let first = offsets.partition_point(|o| o.0 < any[i] - 0.01);
+        let mut m = 0f32;
+        for &(_, dx, dy, wgt) in &offsets[first..] {
+            if wgt <= m {
+                break;
+            }
+            let (sx, sy) = (x + dx, y + dy);
+            if sx >= 0 && sy >= 0 && (sx as usize) < w && (sy as usize) < h {
+                m = m.max(cov[sy as usize * w + sx as usize] * wgt);
+            }
+        }
+        *out = m;
+    }
+    out
+}
+
+/// How far each pixel is from the nearest one `of` picks, in pixels (at most about `limit`, for
+/// anything further): a pass down the columns, then the nearest of them along each row.
+fn nearest(cov: &[f32], w: usize, h: usize, limit: i64, of: impl Fn(f32) -> bool) -> Vec<f32> {
+    let far = limit as i32;
+    let mut column = vec![far; w * h];
+    for x in 0..w {
+        let mut d = far;
+        for y in 0..h {
+            let i = y * w + x;
+            d = if of(cov[i]) { 0 } else { (d + 1).min(far) };
+            column[i] = d;
+        }
+        let mut d = far;
+        for y in (0..h).rev() {
+            let i = y * w + x;
+            d = column[i].min((d + 1).min(far));
+            column[i] = d;
+        }
+    }
+    let mut out = vec![far as f32; w * h];
+    // The lower envelope of the columns' parabolas (Felzenszwalb and Huttenlocher).
+    let (mut at, mut from) = (vec![0usize; w], vec![0f32; w + 1]);
+    for y in 0..h {
+        let row = &column[y * w..(y + 1) * w];
+        let high = |x: usize| (row[x] as f32).powi(2) + (x as f32).powi(2);
+        let mut k: Option<usize> = None;
+        for (q, d) in row.iter().enumerate() {
+            if *d >= far {
+                continue;
+            }
+            let meet = |p: usize| (high(q) - high(p)) / (2.0 * (q as f32 - p as f32));
+            let mut top = k;
+            while let Some(t) = top
+                && t > 0
+                && meet(at[t]) <= from[t]
+            {
+                top = Some(t - 1);
+            }
+            let n = match top {
+                Some(0) if meet(at[0]) <= from[0] => 0,
+                Some(t) => {
+                    from[t + 1] = meet(at[t]);
+                    t + 1
+                }
+                None => 0,
+            };
+            if n == 0 {
+                from[0] = f32::NEG_INFINITY;
+            }
+            at[n] = q;
+            k = Some(n);
+        }
+        let Some(last) = k else { continue };
+        let mut t = 0;
+        for x in 0..w {
+            while t < last && from[t + 1] < x as f32 {
+                t += 1;
+            }
+            let dx = x as f32 - at[t] as f32;
+            out[y * w + x] = dx.hypot(row[at[t]] as f32);
+        }
+    }
+    out
+}
+
+/// The box blurs that stand in for a Gaussian of a softness: three of this radius.
+fn soft_radius(blur: f32) -> i64 {
+    (blur / 2.0).round() as i64
+}
+
+/// How far a softened shape spreads.
+fn soft_reach(blur: f32) -> i64 {
+    if blur > 0.0 { 3 * soft_radius(blur) + 1 } else { 0 }
+}
+
+/// `cov` softened over about `blur` pixels.
+fn soften(cov: &[f32], w: usize, h: usize, blur: f32) -> Vec<f32> {
+    let r = soft_radius(blur) as usize;
+    let mut a = cov.to_vec();
+    if r == 0 {
+        return a;
+    }
+    let mut line = vec![0f32; w.max(h)];
+    let span = (2 * r + 1) as f64;
+    let mut pass = |a: &mut [f32], start: usize, step: usize, n: usize| {
+        for (k, l) in line[..n].iter_mut().enumerate() {
+            *l = a[start + k * step];
+        }
+        let mut sum: f64 = line[..n.min(r)].iter().map(|v| f64::from(*v)).sum();
+        for k in 0..n {
+            if k + r < n {
+                sum += f64::from(line[k + r]);
+            }
+            a[start + k * step] = (sum / span).clamp(0.0, 1.0) as f32;
+            if k >= r {
+                sum -= f64::from(line[k - r]);
+            }
+        }
+    };
+    for _ in 0..3 {
+        (0..h).for_each(|y| pass(&mut a, y * w, 1, w));
+        (0..w).for_each(|x| pass(&mut a, x, w, h));
+    }
+    a
 }
 
 #[cfg(test)]
@@ -284,5 +624,85 @@ mod tests {
         let two = render(&style("\nA"), 1920, 1080).unwrap();
         // The second row is 1.2 × 108 px below the block's centre: 0.6 × 108 lower than alone.
         assert!(((two.y - one.y) as f64 - 64.8).abs() <= 1.0, "{} {}", one.y, two.y);
+    }
+
+    #[test]
+    fn a_title_of_an_older_project_is_drawn_as_it_was() {
+        // The boxes the rasteriser before other fonts and shaping made for these.
+        let fixed = TitleStyle {
+            font: "IBM Plex Mono".into(),
+            size: 9.0,
+            y: 78.0,
+            stroke_width: 8.0,
+            ..style("The quick brown fox\njumps over fi")
+        };
+        let i = render(&fixed, 1920, 1080).unwrap();
+        assert_eq!((i.x, i.y, i.width, i.height), (356, 684, 1207, 316));
+        // DM Sans stands on the same rows; its letters are kerned as the reference's are, whose
+        // ink is 353 pixels wide here (374 with the padding before).
+        let i = render(&TitleStyle { size: 8.0, y: 78.0, ..style("Your title") }, 1920, 1080).unwrap();
+        assert_eq!((i.y, i.height), (803, 77));
+        let inked = |x: u32| {
+            (0..i.height).any(|y| {
+                let p = &i.rgba[((y * i.width + x) * 4) as usize..][..4];
+                p[0] > 64 && p[3] > 128
+            })
+        };
+        let (first, last) = ((0..i.width).find(|x| inked(*x)), (0..i.width).rfind(|x| inked(*x)));
+        let wide = last.unwrap() - first.unwrap() + 1;
+        assert!((352..=354).contains(&wide), "{wide}");
+    }
+
+    #[test]
+    fn a_title_has_a_bounded_picture_whatever_it_asks() {
+        let long = "W".repeat(64 * 1024);
+        let tall = "W\n".repeat(400);
+        for (text, size, w, h) in [(&long, 100.0, 7680, 4320), (&long, 2.0, 3840, 2160), (&tall, 100.0, 7680, 4320)] {
+            let shadow = Shadow { x: Some(20.0), y: Some(20.0), blur: 20.0, color: [0; 3], opacity: 1.0 };
+            let boxed = crate::plan::Boxed { color: [0; 3], opacity: 1.0, padding: 20.0, radius: 20.0 };
+            let look =
+                TitleLook { shadow: Some(shadow), boxed: Some(boxed), letter_spacing: 100.0, ..Default::default() };
+            let plan = TitlePlan {
+                style: TitleStyle { size, stroke_width: 8.0, ..style(text) },
+                look,
+                detail: 4,
+                framed: false,
+            };
+            let i = draw(&plan, fonts::bundled(), w, h).unwrap();
+            assert!(i.width <= MAX_SIDE && i.height <= MAX_SIDE, "{}x{}", i.width, i.height);
+            assert!(u64::from(i.width) * u64::from(i.height) <= MAX_AREA, "{}x{}", i.width, i.height);
+            assert!(i.scale < 1.0 && i.ink.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn an_outline_is_a_disc_round_the_ink() {
+        // The straightforward definition, against the one that skips what is settled.
+        let (w, h, r) = (40usize, 30usize, 5i64);
+        let mut cov = vec![0f32; w * h];
+        for (i, c) in cov.iter_mut().enumerate() {
+            let k = (i * 7919) % 101;
+            *c = if k < 3 {
+                1.0
+            } else if k < 6 {
+                k as f32 / 8.0
+            } else {
+                0.0
+            };
+        }
+        let fast = dilate(&cov, w, h, r);
+        for y in 0..h as i64 {
+            for x in 0..w as i64 {
+                let mut m = 0f32;
+                for sy in 0..h as i64 {
+                    for sx in 0..w as i64 {
+                        let d = (((sx - x).pow(2) + (sy - y).pow(2)) as f32).sqrt();
+                        m = m.max(cov[sy as usize * w + sx as usize] * (r as f32 + 0.5 - d).clamp(0.0, 1.0));
+                    }
+                }
+                let f = fast[y as usize * w + x as usize];
+                assert!((f - m).abs() < 1e-3, "{x},{y}: {f} {m}");
+            }
+        }
     }
 }

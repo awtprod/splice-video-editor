@@ -18,6 +18,9 @@ use crate::valid::ValidProject;
 /// Which attributes to paste.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Attributes {
+    /// A title's look (all of its style but where its lines are anchored, which is motion), on
+    /// titles.
+    pub title: bool,
     /// Position, scale and rotation.
     pub motion: bool,
     /// Opacity.
@@ -38,7 +41,7 @@ impl Attributes {
         self == Attributes::default()
     }
     fn picture(self) -> bool {
-        self.motion || self.opacity || self.effects || self.colour
+        self.title || self.motion || self.opacity || self.effects || self.colour
     }
     /// Whether the keyframes of property `name` are among these.
     fn has_key(self, name: &str) -> bool {
@@ -104,6 +107,9 @@ pub fn paste_attributes(p: &ValidProject, set: &ClipSet, to: &[ClipId], what: At
             if what.motion {
                 c.transform = f.transform.clone();
             }
+            if f.kind == ClipKind::Title && c.kind == ClipKind::Title {
+                paste_style(&mut c, f, what);
+            }
             if what.opacity {
                 c.opacity = f.opacity;
             }
@@ -145,6 +151,17 @@ pub fn paste_attributes(p: &ValidProject, set: &ClipSet, to: &[ClipId], what: At
         c.keyframes = (!keys.is_empty()).then_some(keys);
     }
     commit(p, next, ctx)
+}
+
+/// Puts `from`'s look and anchor (either as chosen) on title `c`.
+fn paste_style(c: &mut Clip, from: &Clip, what: Attributes) {
+    let anchor = |k: &str| matches!(k, "x" | "y");
+    let taken = |k: &str| if anchor(k) { what.motion } else { what.title };
+    let style = |c: &Clip| c.title_style.as_ref().and_then(|s| s.as_object()).cloned().unwrap_or_default();
+    let mut next = style(c);
+    next.retain(|k, _| !taken(k));
+    next.extend(style(from).into_iter().filter(|(k, _)| taken(k)));
+    c.title_style = (!next.is_empty()).then_some(serde_json::Value::Object(next));
 }
 
 /// `p` with `from`'s speed, direction or ramp on clip `id` (and its linked partners).

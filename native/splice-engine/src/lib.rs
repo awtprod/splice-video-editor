@@ -11,7 +11,9 @@
 pub mod colour;
 pub mod effects;
 pub mod export;
+pub mod fonts;
 pub mod geometry;
+mod glyphs;
 pub mod guard;
 pub mod multicam;
 pub mod nest;
@@ -20,6 +22,7 @@ mod playback;
 pub mod reference;
 mod render;
 pub mod stabilize;
+mod text;
 pub mod title;
 
 use std::path::PathBuf;

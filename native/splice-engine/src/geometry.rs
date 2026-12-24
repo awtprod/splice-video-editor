@@ -74,6 +74,22 @@ pub fn layer_affine(iw: u32, ih: u32, par: f64, w: u32, h: u32, t: &TransformVal
     placed.then(output_map(w, h, ow, oh))
 }
 
+/// Where a title's frame lands in the sequence's: scaled and turned about its centre, then moved.
+/// Not to whole pixels, as a picture is: slow type that steps is seen to.
+pub fn title_affine(w: u32, h: u32, t: &TransformValues) -> Affine {
+    let finite = |v: f64, d: f64| if v.is_finite() { v } else { d };
+    let (scale, turn) = (finite(t.scale, 1.0).clamp(0.01, 100.0), finite(t.rotation, 0.0));
+    let (dx, dy) = (finite(t.x, 0.0) * f64::from(w) / 100.0, finite(t.y, 0.0) * f64::from(h) / 100.0);
+    if scale == 1.0 && turn == 0.0 {
+        return Affine::translate(dx, dy);
+    }
+    let (cx, cy) = (f64::from(w) / 2.0, f64::from(h) / 2.0);
+    Affine::translate(-cx, -cy)
+        .then(Affine::scale(scale, scale))
+        .then(Affine::rotate(-turn))
+        .then(Affine::translate(cx + dx, cy + dy))
+}
+
 /// The map from sequence pixels to the output: identity at sequence size, else the sequence
 /// frame fitted (centred) in the output.
 pub fn output_map(w: u32, h: u32, ow: u32, oh: u32) -> Affine {
