@@ -575,8 +575,10 @@ pub fn build_cut(project: &Value, settings: &CutOptions<'_>) -> Result<Cut> {
     }
     // What each sound comes in with, which can be its linked picture's transition.
     let heard = splice_audio::follow::sounds_in(clips, ratio::to_f64(&rate));
-    for (clip, heard) in clips.iter().zip(&heard).filter(|(c, _)| c.is_object()) {
+    let mut placed: Vec<Option<usize>> = vec![None; clips.len()];
+    for (n, (clip, heard)) in clips.iter().zip(&heard).enumerate().filter(|(_, (c, _))| c.is_object()) {
         if let Some(event) = event_of(&mut cut, clip, heard.as_ref(), &subclips, &source_index)? {
+            placed[n] = Some(cut.events.len());
             let item = lookup(&py::str_of(get(clip, "mediaId"))).unwrap_or(&py::NONE);
             let fields: Vec<&str> = [
                 ("scene", "scene"),
@@ -598,7 +600,17 @@ pub fn build_cut(project: &Value, settings: &CutOptions<'_>) -> Result<Cut> {
             }
         }
     }
+    let dipping = camera_sounds(&mut cut, clips, &heard, &placed);
     hide_tracks(&mut cut, get(project, "trackState"));
+    // (A hidden track's sounds are clips of their own now, their dips listed.)
+    for (id, label) in dipping {
+        if cut.events.iter().any(|e| e.id == id && e.embedded_audio) {
+            cut.report.note(format!(
+                "{label}: its sound dips with its picture; timeline interchange has no such sound transition, so the \
+                 sound is exported with a crossfade."
+            ));
+        }
+    }
     timecode_policy(&mut cut, get(options, "unknownTimecode"))?;
     separate_overlaps(&mut cut);
     cut.events.sort_by_key(|e| (e.kind == "audio", e.track.abs(), e.record_in));
@@ -713,6 +725,37 @@ fn start_frames(options: &Value, project: &Value, rate: &Q, drop: bool) -> Resul
         }
         Some(other) => Ok(timecode::timecode_frames(&py::str_of(other), rate, Some(drop)).map_err(fail)?),
     }
+}
+
+/// A camera clip's sound is written with its picture, and so comes in and goes out with the picture's
+/// transitions. Lists the sounds that go out under a picture that has no sound there to cross with,
+/// and returns those (id, label) that dip with their picture.
+fn camera_sounds(
+    cut: &mut Cut,
+    clips: &[Value],
+    heard: &[Option<std::result::Result<splice_audio::follow::Heard, String>>],
+    placed: &[Option<usize>],
+) -> Vec<(String, String)> {
+    let out = splice_audio::follow::sounds_out(clips, ratio::to_f64(&cut.rate), heard);
+    let mut dipping = Vec::new();
+    for (n, at) in placed.iter().enumerate() {
+        let Some(event) = at.map(|at| &cut.events[at]).filter(|e| e.embedded_audio && e.enabled) else { continue };
+        let label = cut.label(event);
+        let told = |t: &str| ["cut", "crossfade", "dip"].contains(&t);
+        if event.transition.as_ref().is_some_and(|t| t.kind == "fade")
+            && !get(&clips[n], "audioTransition").as_str().is_some_and(told)
+        {
+            dipping.push((event.id.clone(), label.clone()));
+        }
+        let crosses = |j: usize| placed[j].is_some_and(|at| cut.events[at].embedded_audio && cut.events[at].enabled);
+        if out[n].as_ref().is_some_and(|(j, _)| !crosses(*j)) {
+            cut.report.note(format!(
+                "{label}: its sound fades out with the transition of the next picture, which has no sound there to \
+                 cross with; the sound is exported as a cut."
+            ));
+        }
+    }
+    dipping
 }
 
 /// A hidden picture track contributes no picture, but its clips still play their own sound

@@ -4,10 +4,10 @@
 //! crossfade is written on the sound's track, a cut leaves none there, and a dip, which Premiere
 //! has no sound transition for, is refused.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value as Json, json};
-use splice_audio::follow::{Heard, sounds_in};
+use splice_audio::follow::{Heard, sounds_in, sounds_out};
 use splice_model::{FrameRate, timecode};
 
 use crate::{Error, Result, py};
@@ -17,10 +17,53 @@ type Clip = Map<String, Json>;
 /// The sound of clips whose transition is not simply their own.
 #[derive(Default)]
 pub struct Sounds {
-    /// Sound clips given the crossfade the mix plays, by place.
+    /// Sound clips whose crossfade is the one the mix plays, given or their own, by place.
     pub given: HashMap<usize, String>,
     /// What the camera sound of each new picture comes in with, by place.
     pub camera: HashMap<usize, Heard>,
+    /// What the camera sound of each new picture goes out under, by place: the clip after it on its
+    /// track, and that one's transition.
+    pub out: HashMap<usize, (usize, Heard)>,
+    /// Sound clips whose dip is written as a fade in, because no sound clip leads up to it. (A
+    /// camera sound put on their track would.)
+    pub lone_dips: HashSet<usize>,
+}
+
+/// What a camera sound finds after it on a sound track it could go on.
+#[derive(Clone, Copy, PartialEq)]
+pub enum After {
+    /// Nothing that starts there, or a sound that cuts in.
+    Cut,
+    /// The sound it goes out under in the mix: Premiere crossfades the two.
+    Partner,
+    /// A sound that comes in otherwise: Premiere would crossfade the two.
+    Other,
+}
+
+/// What `clips` have at `end` (seconds) on sound track `track` (from 0) for a sound that goes out
+/// with `out`.
+pub fn after(clips: &[Clip], track: usize, end: f64, fps: f64, out: Option<&Heard>) -> After {
+    let number = |c: &Clip, k: &str, or: f64| py::float_of(c.get(k), or).unwrap_or(or);
+    let next = clips.iter().find(|c| {
+        c.get("type").and_then(Json::as_str) == Some("audio")
+            && number(c, "track", -1.0) as i64 == -(track as i64) - 1
+            && (number(c, "start", 0.0) - end).abs() * fps < 0.5
+    });
+    match next.map(|c| (c, own(c))) {
+        None | Some((_, "none")) => After::Cut,
+        Some((c, "dissolve")) => {
+            let comes = Heard {
+                crossfade: true,
+                duration: number(c, "transitionDuration", 0.5),
+                before: number(c, "transitionBefore", 0.0),
+                power: c.get("transitionMatchName").and_then(Json::as_str) == Some("Constant Power"),
+                follows: None,
+                lone_dip: false,
+            };
+            if out.is_some_and(|o| o.same(&comes)) { After::Partner } else { After::Other }
+        }
+        Some(_) => After::Other,
+    }
 }
 
 /// A clip as a person finds it: its name, track and start.
@@ -76,6 +119,22 @@ pub fn nothing_before(clip: &str) -> Error {
     ))
 }
 
+/// A camera sound that goes out with the next picture's transition, where that cannot be written.
+pub fn no_way_out(clip: &str) -> Error {
+    Error::unwritten(format!(
+        "The sound of {clip} fades out with the transition of the next picture, and that cannot be written to \
+         Premiere here: it needs a free audio track, and no fades or volume keyframes of its own in the way. Set the Sound transition of the next clip to Automatic, or remove the transition."
+    ))
+}
+
+/// A camera sound for which every free track has a sound right after it that comes in by itself.
+pub fn no_track_apart(clip: &str) -> Error {
+    Error::unwritten(format!(
+        "The sound of {clip} cuts out where another sound fades in. Premiere would crossfade the two, and no other \
+         audio track is free. Set the Sound transition of the clip after it to Cut."
+    ))
+}
+
 /// Puts on every sound clip the transition the mix plays, as the clip's own. A clip of the
 /// `original` that comes in as it did there is left as Premiere has it.
 pub fn settle(p: &Clip, clips: &mut [Clip], original: Option<&Clip>) -> Result<Sounds> {
@@ -95,8 +154,14 @@ pub fn settle(p: &Clip, clips: &mut [Clip], original: Option<&Clip>) -> Result<S
         }
         None => HashMap::new(),
     };
-    let mut out = Sounds::default();
-    for (n, heard) in sounds_in(&list(p), fps(p)).into_iter().enumerate() {
+    let (now, rate) = (list(p), fps(p));
+    let heard = sounds_in(&now, rate);
+    let goes_out = sounds_out(&now, rate, &heard);
+    let mut out = Sounds {
+        out: goes_out.into_iter().enumerate().filter_map(|(n, o)| Some((n, o?))).collect(),
+        ..Default::default()
+    };
+    for (n, heard) in heard.into_iter().enumerate() {
         let Some(c) = clips.get_mut(n) else { break };
         let audio = c.get("type").and_then(Json::as_str) == Some("audio");
         let was = key_of(c).and_then(|k| before.get(&k));
@@ -128,12 +193,16 @@ pub fn settle(p: &Clip, clips: &mut [Clip], original: Option<&Clip>) -> Result<S
             same && own(o) == own(c) && chosen(o) == chosen(c)
         });
         // Its own dissolve, and one only Premiere knows, are written (or kept) as they are.
-        if unchanged || (chosen(c).is_none() && ["dissolve", "native"].contains(&own(c))) {
+        if unchanged || (chosen(c).is_none() && own(c) == "native") {
+            continue;
+        }
+        if chosen(c).is_none() && own(c) == "dissolve" {
+            out.given.insert(n, clip);
             continue;
         }
         match heard? {
             None => {
-                if chosen(c).is_some() {
+                if chosen(c).is_some() || own(c) != "none" {
                     c.insert("transition".into(), json!("none"));
                 }
             }
@@ -145,6 +214,9 @@ pub fn settle(p: &Clip, clips: &mut [Clip], original: Option<&Clip>) -> Result<S
                     ("transitionMatchName", json!(if h.power { "Constant Power" } else { "Constant Gain" })),
                 ] {
                     c.insert(key.into(), value);
+                }
+                if h.lone_dip {
+                    out.lone_dips.insert(n);
                 }
                 out.given.insert(n, clip);
             }

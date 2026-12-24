@@ -366,4 +366,28 @@ fn a_dip_no_sound_leads_up_to_is_heard_as_the_fade_in_the_formats_write() {
     };
     assert!(!up_to(pair("a", "x", 0.0, 2.0, 1.0, json!({}), json!({})).to_vec()));
     assert!(up_to(pair("a", "x", 0.0, 2.0, 1.0, json!({}), json!({"track": -2})).to_vec()), "on another track");
+    // A fraction of a frame short of the cut is up to it, to the nearest frame, as in the mix.
+    for (short, leads) in [(0.3, true), (0.49, true), (0.7, false), (1.0, false)] {
+        let all = pair("a", "x", 0.0, 2.0 - short / 25.0, 1.0, json!({}), json!({})).to_vec();
+        assert_eq!(!up_to(all), leads, "{short} frames short");
+    }
+}
+
+#[test]
+fn a_sound_goes_out_under_what_comes_in_after_it_on_its_track() {
+    let out = |mut clips: Vec<Value>| {
+        clips.insert(0, pair("a", "x", 0.0, 2.0 - 0.3 / 25.0, 1.0, json!({}), json!({}))[1].clone());
+        clips.insert(0, pair("c", "x", 0.0, 2.0, 1.0, json!({"embeddedAudio": true}), json!({}))[0].clone());
+        let heard = splice_audio::follow::sounds_in(&clips, 25.0);
+        let out = splice_audio::follow::sounds_out(&clips, 25.0, &heard);
+        [0, 1].map(|n| out[n].as_ref().map(|(by, h)| (*by, h.crossfade)))
+    };
+    let next = |picture: Value, sound: Value| pair("b", "y", 2.0, 2.0, 1.0, picture, sound).to_vec();
+    let dissolve = json!({"transition": "dissolve", "transitionDuration": 0.8, "transitionBefore": 0.4});
+    let dip = json!({"transition": "fade", "transitionDuration": 0.8, "transitionBefore": 0.4});
+    assert_eq!(out(next(json!({}), json!({}))), [None, None]);
+    // The camera sound goes with the next picture, silent as it is; the other with the linked sound.
+    assert_eq!(out(next(dissolve, json!({}))), [Some((2, true)), Some((3, true))]);
+    assert_eq!(out(next(dip.clone(), json!({}))), [Some((2, false)), Some((3, false))]);
+    assert_eq!(out(next(json!({}), dip)), [None, Some((3, false))]);
 }

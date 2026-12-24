@@ -1260,17 +1260,13 @@ pub fn update_clip(p: &ValidProject, id: &str, patch: &ClipPatch, ctx: Ctx) -> O
             }
         }
     }
-    // A crossfade or dip chosen for the linked sound lasted as long as the picture's transition,
-    // and goes with it (a locked track is left as it is).
-    if patch.transition == Some(Transition::None)
-        && clip.kind == ClipKind::Video
-        && is_blend(&clip.transition_kind())
-        && let Some(group) = &clip.link_group
-    {
+    // A crossfade or dip chosen for the picture's own sound, or its linked one, lasted as long as
+    // the picture's transition, and goes with it (a locked track is left as it is).
+    if patch.transition == Some(Transition::None) && clip.kind == ClipKind::Video && is_blend(&clip.transition_kind()) {
         for i in 0..next.clips.len() {
             let c = &next.clips[i];
-            if c.link_group.as_ref() == Some(group)
-                && c.start == clip.start
+            let linked = clip.link_group.is_some() && c.link_group == clip.link_group && c.start == clip.start;
+            if (c.id == clip.id || linked)
                 && own_sound_transition(c)
                 && !is_blend(&c.transition_kind())
                 && !p.track_locked(&c.kind, c.track)

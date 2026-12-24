@@ -1241,6 +1241,53 @@ fn round_frames(seconds: f64, fps: f64) -> i64 {
     model::round_half_even(seconds * fps) as i64
 }
 
+/// Which of the free sound tracks `tracks` the camera sound of `item` (clip `n`) goes on, so that it
+/// ends as it does in the mix: beside the sound it crossfades with, or apart from others and, when
+/// the next picture's transition takes it out, longer by the first number (seconds) and with a fade
+/// out of the second. Premiere crossfades whatever meets at a cut with a transition.
+#[allow(clippy::too_many_arguments)]
+fn way_out(
+    p: &Map<String, Json>,
+    item: &Map<String, Json>,
+    n: usize,
+    clips: &[Map<String, Json>],
+    sounds: &super::sounds::Sounds,
+    tracks: &[usize],
+    fps: f64,
+    camera: impl Fn(usize) -> bool,
+    free_until: impl Fn(usize, f64) -> bool,
+) -> Result<(usize, Option<(f64, f64)>)> {
+    use super::sounds::{After, after, label, no_dip, no_track_apart, no_way_out};
+    let value = |c: &Map<String, Json>, k: &str| num(c.get(k), 0.0);
+    let end = value(item, "start")? + value(item, "duration")?;
+    let starts_there = |c: &Map<String, Json>| (value(c, "start").unwrap_or(f64::NAN) - end).abs() * fps < 0.5;
+    if let Some(&j) = sounds.lone_dips.iter().filter(|&&j| starts_there(&clips[j])).min() {
+        return Err(no_dip(&label(p, &clips[j])));
+    }
+    // (The next camera sound is put beside this one with their crossfade.)
+    let out = sounds.out.get(&n).filter(|(j, h)| !(h.crossfade && camera(*j))).map(|(j, h)| (*j, h));
+    let meets = |i: usize| after(clips, i, end, fps, out.map(|(_, h)| h));
+    if let Some(&i) = tracks.iter().find(|&&i| meets(i) == if out.is_some() { After::Partner } else { After::Cut }) {
+        return Ok((i, None));
+    }
+    let Some((j, out)) = out else { return Err(no_track_apart(&label(p, item))) };
+    let refused = || no_way_out(&label(p, item));
+    // (Up to the cut itself, which this clip may end a fraction of a frame before.)
+    let (on, fade) = if out.crossfade { (out.duration - out.before, out.duration) } else { (0.0, out.before) };
+    let on = (on + value(&clips[j], "start")? - end).max(0.0);
+    let plain = value(item, "fadeOut")? == 0.0
+        && value(item, "fadeIn")? + fade <= value(item, "duration")? + on
+        && !item.get("keyframes").and_then(|k| k.get("volume")).is_some_and(|k| py::truthy(Some(k)))
+        && !item.get("reverse").is_some_and(|r| py::truthy(Some(r)))
+        && !out.power;
+    // (The footage it runs on into is what the picture's transition needs too, and is checked there.)
+    if !plain {
+        return Err(refused());
+    }
+    let apart = tracks.iter().find(|&&i| meets(i) == After::Cut && free_until(i, end + on));
+    Ok((*apart.ok_or_else(refused)?, Some((on, fade))))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_clips(
     ed: &mut Ed,
@@ -1500,6 +1547,7 @@ fn write_clips(
         given: Option<String>,
     }
     let mut pending: Vec<Pending> = Vec::new();
+    let mut lone_dips: HashSet<usize> = HashSet::new();
     let mut order: Vec<usize> = (0..clips.len()).collect();
     order.sort_by(|&x, &y| {
         let kx = (!has_index(&clips[x]), num(clips[x].get("start"), 0.0).unwrap_or(0.0));
@@ -1510,6 +1558,8 @@ fn write_clips(
     for n in order {
         let mut item = clips[n].clone();
         let mut companion: Option<TrackItem> = None;
+        // How long a camera sound goes on under the next picture (seconds), and its fade out there.
+        let mut going_out: Option<(f64, f64)> = None;
         let source = available.get(&item.get("mediaId").map(json_str).unwrap_or_default()).cloned();
         let audio = s(&item, "type") == Some("audio");
         let ui_track = num(item.get("track"), if audio { -1.0 } else { 1.0 })? as i64;
@@ -1662,11 +1712,34 @@ fn write_clips(
                     // crossfade the two.)
                     let alone = heard.is_some() && paired.is_none();
                     let against = |i: usize| audio_regions[i].iter().any(|r| (r.1 - begin).abs() < 0.5 / fps);
-                    let candidates: Vec<usize> = match paired {
+                    let mut candidates: Vec<usize> = match paired {
                         Some((_, f)) => vec![f],
                         None => (0..audio_regions.len()).filter(|&i| !(alone && against(i))).collect(),
                     };
-                    let Some(track) = candidates.into_iter().find(|&i| free(&audio_regions[i], begin, end)) else {
+                    candidates.retain(|&i| free(&audio_regions[i], begin, end));
+                    if !candidates.is_empty() && item.get("enabled") != Some(&Json::Bool(false)) {
+                        let (track, out) = way_out(
+                            p,
+                            &item,
+                            n,
+                            clips,
+                            sounds,
+                            &candidates,
+                            fps,
+                            |j| {
+                                let c = &clips[j];
+                                let id = c.get("mediaId").map(json_str).unwrap_or_default();
+                                s(c, "type") == Some("video")
+                                    && !has_index(c)
+                                    && c.get("embeddedAudio").map(|v| py::truthy(Some(v))).unwrap_or(true)
+                                    && available.get(&id).is_some_and(|m| build::movie_has_audio(&ed.doc, m))
+                            },
+                            |i, until| free(&audio_regions[i], begin, until - 1e-6),
+                        )?;
+                        candidates = vec![track];
+                        going_out = out;
+                    }
+                    let Some(track) = candidates.into_iter().next() else {
                         return Err(Error::invalid(if paired.is_some() {
                             "Linked camera sound needs one free audio track across the crossfade"
                         } else {
@@ -1674,9 +1747,10 @@ fn write_clips(
                         }));
                     };
                     let (c, a) = place_linked(ed, &item, None, start, index as usize, track)?;
-                    audio_regions[track].push((begin, end));
+                    audio_regions[track].push((begin, end + going_out.map_or(0.0, |(after, _)| after)));
                     camera_audio.insert(n, (a.elem, track));
                     if let Some(h) = heard {
+                        let who = who();
                         let mut item = item.clone();
                         item.insert("transitionDuration".into(), Json::from(h.duration));
                         item.insert("transitionBefore".into(), Json::from(h.before));
@@ -1685,7 +1759,7 @@ fn write_clips(
                             item,
                             match_name: "Constant Gain".into(),
                             label: "Constant Gain".into(),
-                            given: None,
+                            given: Some(who),
                         });
                     }
                     companion = Some(a);
@@ -1749,13 +1823,17 @@ fn write_clips(
             let (cin, cout, cend) =
                 (v.source_ticks(&clip, "InPoint")?, v.source_ticks(&clip, "OutPoint")?, v.end(&clip)?);
             ed.write_source_ticks(comp.clip, "InPoint", cin, &["ClipID"])?;
-            ed.write_source_ticks(comp.clip, "OutPoint", cout, &["InPoint", "ClipID"])?;
-            ed.set_clip_time(comp.elem, "End", cend)?;
+            let (after, fade) = going_out.unwrap_or_default();
+            ed.write_source_ticks(comp.clip, "OutPoint", cout + ticks_of(after * speed)?, &["InPoint", "ClipID"])?;
+            ed.set_clip_time(comp.elem, "End", cend + ticks_of(after)?)?;
             let mut audio_item = Map::new();
             for k in ["volume", "fadeIn", "fadeOut", "pan"] {
                 if let Some(v) = item.get(k) {
                     audio_item.insert(k.into(), v.clone());
                 }
+            }
+            if fade > 0.0 {
+                audio_item.insert("fadeOut".into(), Json::from(fade));
             }
             let mix_gain = camera_mix.get(&ui_track).copied().unwrap_or(1.0);
             let vol = num(item.get("volume"), 100.0)? * mix_gain;
@@ -1821,6 +1899,9 @@ fn write_clips(
                 _ => "Constant Gain".to_string(),
             };
             let given = sounds.given.get(&n).cloned();
+            if sounds.lone_dips.contains(&n) {
+                lone_dips.insert(clip.elem);
+            }
             pending.push(Pending { clip: clip.elem, item: item.clone(), match_name: m.clone(), label: m, given });
         }
     }
@@ -1898,13 +1979,18 @@ fn write_clips(
             ed.remove_transition((a, t), existing)?;
         }
         let spec = TransitionSpec { match_name: &pt.match_name, name: &pt.label, duration: length, cut_offset: before };
-        if let Some(who) = &pt.given
-            && secs(before) >= half
-        {
+        if let Some(who) = &pt.given {
             let v = ed.view();
             let at = v.start(&clip)?;
-            let ends = |c: &TrackItem| v.end(c).is_ok_and(|e| e == at);
-            if !ed.track((a, t)).clips.iter().any(|c| c.elem != clip.elem && ends(c)) {
+            // (Within half a frame is the same cut to Splice; Premiere crosses only what meets.)
+            let gap = |c: &TrackItem| v.end(c).map_or(f64::MAX, |e| (secs(e) - secs(at)).abs());
+            let others = ed.track((a, t)).clips.iter().filter(|c| c.elem != clip.elem);
+            let near = others.map(gap).fold(f64::MAX, f64::min);
+            // A dip written as a fade in would be a crossfade with a sound that ends there.
+            if near < half && lone_dips.contains(&pt.clip) {
+                return Err(super::sounds::no_dip(who));
+            }
+            if near > 0.0 && (near < half || secs(before) >= half) {
                 return Err(super::sounds::nothing_before(who));
             }
         }

@@ -84,6 +84,12 @@ pub fn flatten(project: &Json, notes: &mut Vec<String>) -> Result<Json, Intercha
     Ok(project)
 }
 
+/// On a clip whose sound goes out under the transition of the clip after it on its track, which may
+/// not be in the AAF (a picture without sound) or not beside it there.
+pub const GOES_OUT: &str = "soundGoesOut";
+/// On a clip of a nested sequence: the clip that played it. Sounds of two such never cross.
+pub const NESTED_IN: &str = "nestedIn";
+
 /// Gives every sound of `project`, and of the sequences nested in it, the transition the mix plays
 /// as its own: a linked sound follows its picture's, and `audioTransition` overrides either
 /// ([`splice_audio::follow`]). Before flattening, which takes the links apart.
@@ -91,7 +97,14 @@ pub fn sounds_as_heard(project: &mut Json, depth: usize) {
     let fps = f_or(project.get("fps"), 25.0);
     if let Some(clips) = project.get_mut("clips").and_then(Json::as_array_mut) {
         let heard = splice_audio::follow::sounds_in(clips, fps);
-        for (clip, heard) in clips.iter_mut().zip(heard) {
+        let out = splice_audio::follow::sounds_out(clips, fps, &heard);
+        for ((clip, heard), out) in clips.iter_mut().zip(heard).zip(out) {
+            if let Some(c) = clip.as_object_mut() {
+                c.remove(GOES_OUT);
+                if out.is_some() {
+                    c.insert(GOES_OUT.into(), json!(true));
+                }
+            }
             let text = |k: &str| clip.get(k).and_then(Json::as_str).unwrap_or("");
             let told = !matches!(text("audioTransition"), "" | "auto");
             let own = matches!(text("transition"), "dissolve" | "wipe");
@@ -195,6 +208,11 @@ fn flatten_nested_once(project: &mut Json, notes: &mut Vec<String>) -> Result<bo
             ("fades", clip.get("fadeIn").is_some_and(truthy) || clip.get("fadeOut").is_some_and(truthy)),
             ("pan", clip.get("pan").is_some_and(truthy)),
             ("audio effects", clip.get("audioFx").is_some_and(truthy)),
+            (
+                "sound transitions",
+                clip.contains_key(GOES_OUT)
+                    || matches!(clip.get("transition").and_then(Json::as_str), Some("dissolve" | "wipe" | "fade")),
+            ),
         ]
         .iter()
         .filter(|(_, p)| *p)
@@ -233,6 +251,7 @@ fn flatten_nested_once(project: &mut Json, notes: &mut Vec<String>) -> Result<bo
             out.insert("id".into(), Json::String(format!("{}/{}", s(clip.get("id")), s(inner.get("id")))));
             out.insert("type".into(), json!("audio"));
             out.remove("linkGroup");
+            out.insert(NESTED_IN.into(), Json::String(s(clip.get("id"))));
             let track_number = inner.get("track").and_then(Json::as_f64).map(|t| t as i64).unwrap_or(-1);
             let key = (
                 clip.get("mediaId").cloned().unwrap_or(Json::Null),
@@ -259,6 +278,7 @@ fn flatten_nested_once(project: &mut Json, notes: &mut Vec<String>) -> Result<bo
             }
             if hi < i_start + i_dur - 1e-9 {
                 out.remove("fadeOut");
+                out.remove(GOES_OUT);
             }
             let has_volume_keys =
                 out.get("keyframes").and_then(Json::as_object).is_some_and(|k| k.get("volume").is_some_and(truthy));
