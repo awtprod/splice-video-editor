@@ -296,7 +296,7 @@ impl State {
                 true
             }
             // (A keyboard repeats the key pressed last.)
-            Event::Key { pressed: true, .. } | Event::Text(_) | Event::WindowFocused(false) => {
+            Event::Key { pressed: true, .. } | Event::Text(_) => {
                 self.down = None;
                 true
             }

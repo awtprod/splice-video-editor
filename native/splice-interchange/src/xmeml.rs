@@ -2130,11 +2130,7 @@ impl<'a, 'b> Reader<'a, 'b> {
             let more = if lost.len() > 20 { format!(" and {} more", lost.len() - 20) } else { String::new() };
             lost.truncate(20);
             let s = if lost.len() > 1 { "s" } else { "" };
-            let warning = format!("{name}: the clip does not show its marker{s} {}{more}.", lost.join(", "));
-            // (Each channel of its sound may have them too.)
-            if !self.warnings.contains(&warning) {
-                self.warnings.push(warning);
-            }
+            self.warnings.push(format!("{name}: the clip does not show its marker{s} {}{more}.", lost.join(", ")));
         }
         Ok(markers)
     }

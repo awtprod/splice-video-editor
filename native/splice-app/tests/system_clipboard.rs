@@ -780,11 +780,6 @@ fn a_held_paste_key_stops_when_it_is_let_go() {
     at_once(&mut h, [paste(), up(Key::V), paste(), up(Key::V)]);
     (0..4).for_each(|_| h.step());
     assert_eq!(h.state().bins.filter.len(), 13);
-    // Let go of where the window did not see it.
-    at_once(&mut h, [paste(), Event::WindowFocused(false)]);
-    at_once(&mut h, [Event::WindowFocused(true), paste(), paste(), up(Key::V)]);
-    (0..4).for_each(|_| h.step());
-    assert_eq!(h.state().bins.filter.len(), 15);
 
     // The keys that paste clips, while the clipboard is waited for.
     h.state_mut().run(Command::Action(Action::FocusProgram)).unwrap();

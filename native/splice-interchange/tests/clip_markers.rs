@@ -446,4 +446,15 @@ fn clip_markers_of_another_application_are_found_or_named() {
         assert!(warnings.contains(&format!("{clip}: the clip does not show its {names}")), "{warnings}");
     }
     assert_eq!(warnings.matches("does not show").count(), 4, "{warnings}");
+
+    // An older Splice's file, of a source at 50 fps from 100.6 frames in: 150 is a time of the
+    // clip's last frame, though a whole clip after the frame its In is in.
+    let late = clip("late", 0, (101, 151), "FALSE", &[("f at 49", 150)])
+        .replace(
+            "<out>151</out>",
+            "<out>151</out><pproTicksIn>1022160384000</pproTicksIn><pproTicksOut>1530192384000</pproTicksOut>",
+        )
+        .replace(".mov</name><rate><timebase>25<", ".mov</name><rate><timebase>50<");
+    let (off, got, warnings) = misplaced(&document(&late, "").replace("<uuid>u</uuid>", ""));
+    assert_eq!((off, got.len()), (Vec::new(), 1), "{warnings}");
 }
