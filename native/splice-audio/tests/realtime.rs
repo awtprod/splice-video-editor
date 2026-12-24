@@ -1,16 +1,18 @@
-//! The realtime engine on a paced null device: the device callback never allocates, the clock
+//! The realtime engine on a paced null device, both on a stepped clock (`splice_audio::clock`), so
+//! that a busy machine makes nothing late and what is late is the engine's doing: the device callback never allocates, the clock
 //! follows what is heard (output latency included), seeks, shuttle and scrub, meters.
 //!
 //! A counting global allocator counts allocations made on the device thread only (the thread
 //! marks itself through `NullDevice::on_thread`).
 
 use std::alloc::{GlobalAlloc, Layout as AllocLayout, System};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use splice_audio::Layout;
+use splice_audio::clock::Clock;
 use splice_audio::plan::{Plan, PlanOptions};
 use splice_audio::realtime::{BLOCK_FRAMES, Engine, EngineOptions, Health, NullDevice, NullFormat};
 use splice_audio::source::MemoryProvider;
@@ -60,7 +62,7 @@ const RATE: u32 = 48000;
 
 /// A project with one 20 s clip of a 1 kHz tone at 0.5 on A1 (and a 5.1 variant's centre).
 fn start(layout: Layout, device_channels: usize, period: usize) -> (Engine, Arc<AtomicU64>) {
-    start_on(layout, NullDevice::new(RATE, device_channels, period))
+    start_on(layout, null_device(device_channels, period))
 }
 
 fn start_on(layout: Layout, device: NullDevice) -> (Engine, Arc<AtomicU64>) {
@@ -110,6 +112,7 @@ fn start_with_ring(
 
 /// Opens sources as `inner` does, `delay` milliseconds late (a decoder that is slow to open).
 struct Slow {
+    clock: Clock,
     inner: MemoryProvider,
     delay: Arc<AtomicU64>,
 }
@@ -121,7 +124,7 @@ impl splice_audio::source::SourceProvider for Slow {
         stream: Option<usize>,
         rate: u32,
     ) -> Result<Option<Box<dyn splice_audio::source::SourceReader>>, splice_audio::Error> {
-        std::thread::sleep(Duration::from_millis(self.delay.load(Ordering::Relaxed)));
+        self.clock.sleep(Duration::from_millis(self.delay.load(Ordering::Relaxed)));
         self.inner.open(media, stream, rate)
     }
 }
@@ -146,19 +149,39 @@ fn system_timing(engine: &Engine) {
     }
 }
 
+thread_local! {
+    /// The clock of the test on this thread and of every engine it starts.
+    static CLOCK: RefCell<Clock> = RefCell::new(Clock::stepped());
+}
+
+fn clock() -> Clock {
+    CLOCK.with_borrow(|c| c.clone())
+}
+
+fn now() -> Duration {
+    clock().now()
+}
+
 fn wait(ms: u64) {
-    std::thread::sleep(Duration::from_millis(ms));
+    clock().sleep(Duration::from_millis(ms));
+}
+
+/// A paced null device on the test's clock.
+fn null_device(channels: usize, period: usize) -> NullDevice {
+    let mut d = NullDevice::new(RATE, channels, period);
+    d.clock = clock();
+    d
 }
 
 #[test]
 fn plays_without_allocating_on_the_device_thread_or_underrunning() {
     let (engine, started) = start(Layout::Stereo, 2, 256);
     engine.play();
-    let t0 = Instant::now();
+    let t0 = now();
     wait(1500);
     let stats = engine.stats();
     let clock = engine.clock_seconds();
-    let elapsed = t0.elapsed().as_secs_f64();
+    let elapsed = (now() - t0).as_secs_f64();
     let allocs = DEVICE_ALLOCS.load(Ordering::Relaxed);
     let meters = engine.meters();
     println!(
@@ -167,8 +190,7 @@ fn plays_without_allocating_on_the_device_thread_or_underrunning() {
     assert_eq!(started.load(Ordering::Relaxed), 1, "the device thread ran");
     assert!(stats.callbacks > 200, "{stats:?}");
     assert_eq!(allocs, 0, "the device callback allocated");
-    // The first callbacks may run before the feeder has its first block; none after.
-    assert!(stats.underruns <= 5, "underruns: {stats:?}");
+    assert_eq!(stats.underruns, 0, "{stats:?}");
     // The clock follows the wall clock (it starts when the first block is heard).
     assert!((clock - elapsed).abs() < 0.1, "clock {clock} vs {elapsed}");
     // A centred mono tone at 0.5 is 0.354 a side; RMS of that sine 0.25.
@@ -332,7 +354,7 @@ fn surround_program_on_a_six_channel_device_and_folded_on_a_stereo_one() {
 
 #[test]
 fn a_sixteen_bit_six_channel_device_with_large_requests_does_not_allocate() {
-    let mut device = NullDevice::new(RATE, 6, 4096);
+    let mut device = null_device(6, 4096);
     device.format = NullFormat::I16;
     let (engine, started) = start_on(Layout::Surround51, device);
     engine.play();
@@ -344,7 +366,7 @@ fn a_sixteen_bit_six_channel_device_with_large_requests_does_not_allocate() {
     let m = engine.meters();
     // The centre-routed tone, through 16-bit conversion.
     assert!((m[2].0 - 0.5).abs() < 0.01, "{m:?}");
-    let mut device = NullDevice::new(RATE, 2, 3000);
+    let mut device = null_device(2, 3000);
     device.format = NullFormat::U16;
     let (engine, _) = start_on(Layout::Stereo, device);
     engine.play();
@@ -355,7 +377,7 @@ fn a_sixteen_bit_six_channel_device_with_large_requests_does_not_allocate() {
 #[test]
 fn pause_holds_the_position_heard_at_that_moment() {
     // 120 ms of output latency: the block being handed over is 120 ms ahead of what is heard.
-    let mut device = NullDevice::new(RATE, 2, 256);
+    let mut device = null_device(2, 256);
     device.latency = Duration::from_millis(120);
     let (engine, _) = start_on(Layout::Stereo, device);
     engine.seek(RATE as i64 * 10);
@@ -378,7 +400,7 @@ fn pause_holds_the_position_heard_at_that_moment() {
 
 #[test]
 fn a_stalled_or_lost_device_stops_the_clock_and_is_reported() {
-    let device = NullDevice::new(RATE, 2, 256);
+    let device = null_device(2, 256);
     let control = device.control();
     let (engine, _) = start_on(Layout::Stereo, device);
     engine.play();
@@ -413,7 +435,7 @@ fn a_feeder_failure_is_reported_not_swallowed() {
 
 #[test]
 fn a_device_wider_than_the_engine_drives_is_refused_at_start() {
-    let mut device = NullDevice::new(RATE, 4097, 1);
+    let mut device = null_device(4097, 1);
     device.format = NullFormat::I16;
     let project = serde_json::json!({"name": "rt", "width": 32, "height": 18, "fps": 25, "media": [], "clips": []});
     let options = splice_model::migrate::ImportOptions { validate: false, rate: None };
@@ -424,7 +446,7 @@ fn a_device_wider_than_the_engine_drives_is_refused_at_start() {
         .expect("refused");
     assert!(err.to_string().contains("4097 channels"), "{err}");
     // The widest it drives plays, converted to 16 bits, without allocating.
-    let mut device = NullDevice::new(RATE, 64, 512);
+    let mut device = null_device(64, 512);
     device.format = NullFormat::I16;
     let (engine, _) = start_on(Layout::Stereo, device);
     engine.play();
@@ -442,8 +464,8 @@ fn a_mix_change_while_playing_is_heard_within_a_few_periods_without_a_gap() {
     // sound; the builder opens them while the old mix plays on.
     let delay = Arc::new(AtomicU64::new(0));
     let d = delay.clone();
-    let (engine, _) = start_with_ring(Layout::Stereo, NullDevice::new(RATE, 2, 512), 32, move |m| {
-        Arc::new(Slow { inner: m, delay: d })
+    let (engine, _) = start_with_ring(Layout::Stereo, null_device(2, 512), 32, move |m| {
+        Arc::new(Slow { clock: clock(), inner: m, delay: d })
     });
     engine.play();
     wait(600);
@@ -452,22 +474,22 @@ fn a_mix_change_while_playing_is_heard_within_a_few_periods_without_a_gap() {
     let clock_before = engine.clock_seconds();
     // A1 at half level: a new plan whose clip opens its source again.
     let half = plan_with_mix(serde_json::json!({"route": "center", "gain": 50}));
-    let asked = Instant::now();
+    let asked = now();
     engine.set_plan(half);
     // Measured where it happens: from the handover (`set_plan`) to the device callback taking
     // the first block of the new mix, with the underruns in between (any elsewhere in the run
     // are the host's, not the switch's; a test thread polling under load would see late).
     let mut clock_min = f64::MAX;
     let mut switch = None;
-    while asked.elapsed() < Duration::from_millis(400) && switch.is_none() {
+    while (now() - asked) < Duration::from_millis(400) && switch.is_none() {
         clock_min = clock_min.min(engine.clock_seconds());
         switch = engine.last_switch();
-        std::thread::sleep(Duration::from_millis(1));
+        wait(1);
     }
-    let t = Instant::now();
-    while t.elapsed() < Duration::from_millis(100) {
+    let t = now();
+    while (now() - t) < Duration::from_millis(100) {
         clock_min = clock_min.min(engine.clock_seconds());
-        std::thread::sleep(Duration::from_millis(1));
+        wait(1);
     }
     let after = engine.stats();
     let switch = switch.expect("the change was heard");
@@ -510,7 +532,7 @@ fn mix_changes_in_quick_succession_with_slow_sources_never_starve_the_device_or_
     let delay = Arc::new(AtomicU64::new(0));
     let d = delay.clone();
     let (engine, _) =
-        start_with(Layout::Stereo, NullDevice::new(RATE, 2, 256), move |m| Arc::new(Slow { inner: m, delay: d }));
+        start_with(Layout::Stereo, null_device(2, 256), move |m| Arc::new(Slow { clock: clock(), inner: m, delay: d }));
     engine.play();
     wait(600);
     delay.store(90, Ordering::Relaxed);
@@ -519,14 +541,14 @@ fn mix_changes_in_quick_succession_with_slow_sources_never_starve_the_device_or_
     engine.set_plan(plan_with_mix(serde_json::json!({"route": "center", "mute": true})));
     wait(20);
     engine.set_plan(plan_with_mix(serde_json::json!({"route": "center", "gain": 50})));
-    let t0 = Instant::now();
+    let t0 = now();
     let mut last = clock_before;
     let mut back = 0.0f64;
-    while t0.elapsed() < Duration::from_millis(700) {
+    while (now() - t0) < Duration::from_millis(700) {
         let c = engine.clock_seconds();
         back = back.max(last - c);
         last = last.max(c);
-        std::thread::sleep(Duration::from_millis(1));
+        wait(1);
     }
     let after = engine.stats().underruns;
     let (asked, heard) = engine.plan_generations();
@@ -546,13 +568,15 @@ fn mix_changes_in_quick_succession_with_slow_sources_never_starve_the_device_or_
 /// new mix from readers that do not wait (and take 60 ms to open).
 struct Held {
     inner: MemoryProvider,
-    hold_new: Arc<std::sync::atomic::AtomicBool>,
-    held: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    hold_new: Arc<AtomicBool>,
+    held: Arc<AtomicBool>,
+    clock: Clock,
 }
 
 struct HeldReader {
     inner: Box<dyn splice_audio::source::SourceReader>,
-    held: Option<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
+    held: Option<Arc<AtomicBool>>,
+    clock: Clock,
 }
 
 impl splice_audio::source::SourceReader for HeldReader {
@@ -567,10 +591,8 @@ impl splice_audio::source::SourceReader for HeldReader {
     }
     fn read(&mut self, out: &mut [f32]) -> Result<(), splice_audio::Error> {
         if let Some(h) = &self.held {
-            let (m, c) = &**h;
-            let mut g = m.lock().unwrap();
-            while *g {
-                g = c.wait(g).unwrap();
+            while h.load(Ordering::Acquire) {
+                self.clock.sleep(Duration::from_millis(1));
             }
         }
         self.inner.read(out)
@@ -591,13 +613,13 @@ impl splice_audio::source::SourceProvider for Held {
         if !hold {
             // The new mix's sources open in 60 ms: the build is still running when the feeder,
             // which renders again once the queue is below 24 blocks (43 ms), is held.
-            std::thread::sleep(Duration::from_millis(60));
+            self.clock.sleep(Duration::from_millis(60));
         }
-        let held = hold.then(|| self.held.clone());
+        let (held, clock) = (hold.then(|| self.held.clone()), self.clock.clone());
         Ok(self
             .inner
             .open(media, stream, rate)?
-            .map(|inner| Box::new(HeldReader { inner, held }) as Box<dyn splice_audio::source::SourceReader>))
+            .map(|inner| Box::new(HeldReader { inner, held, clock }) as Box<dyn splice_audio::source::SourceReader>))
     }
 }
 
@@ -608,11 +630,11 @@ fn a_mix_built_late_catches_up_off_the_feeder_without_a_gap() {
     // past. It goes back to the builder to render on; the feeder only ever plays the old mix
     // meanwhile. (When the feeder rendered the late mix on itself, a loaded host's device ran
     // dry: splice-app's fader drag test.)
-    let hold_new = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let held = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let hold_new = Arc::new(AtomicBool::new(true));
+    let held = Arc::new(AtomicBool::new(false));
     let (h1, h2) = (hold_new.clone(), held.clone());
-    let (engine, _) = start_with_ring(Layout::Stereo, NullDevice::new(RATE, 2, 512), 32, move |m| {
-        Arc::new(Held { inner: m, hold_new: h1, held: h2 })
+    let (engine, _) = start_with_ring(Layout::Stereo, null_device(2, 512), 32, move |m| {
+        Arc::new(Held { inner: m, hold_new: h1, held: h2, clock: clock() })
     });
     engine.play();
     wait(600);
@@ -622,15 +644,14 @@ fn a_mix_built_late_catches_up_off_the_feeder_without_a_gap() {
     engine.set_plan(plan_with_mix(serde_json::json!({"route": "center", "gain": 50})));
     // Once the feeder has handed the new mix to the builder, it is held at its next render.
     wait(5);
-    *held.0.lock().unwrap() = true;
+    held.store(true, Ordering::Release);
     wait(90);
-    *held.0.lock().unwrap() = false;
-    held.1.notify_all();
-    let t = Instant::now();
+    held.store(false, Ordering::Release);
+    let t = now();
     let mut switch = None;
-    while t.elapsed() < Duration::from_secs(2) && switch.is_none() {
+    while (now() - t) < Duration::from_secs(2) && switch.is_none() {
         switch = engine.last_switch();
-        std::thread::sleep(Duration::from_millis(2));
+        wait(2);
     }
     wait(100);
     let after = engine.stats();
@@ -656,10 +677,11 @@ fn a_mix_built_late_catches_up_off_the_feeder_without_a_gap() {
 /// asking for `period` frames at a time and reporting `latency` until they are heard.
 struct Capture {
     out: Arc<std::sync::Mutex<Vec<f32>>>,
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
     period: usize,
     latency: Duration,
+    clock: Clock,
     /// Wake-ups only on this scheduler tick (µs): callbacks late, then back to back.
     grain: Option<u64>,
 }
@@ -669,10 +691,11 @@ impl Capture {
         let out = Arc::new(std::sync::Mutex::new(Vec::with_capacity(RATE as usize * 4)));
         let device = Capture {
             out: out.clone(),
-            stop: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stop: Arc::new(AtomicBool::new(false)),
             thread: None,
             period,
             latency: Duration::from_millis(latency_ms),
+            clock: clock(),
             grain: std::env::var("SPLICE_TEST_DEVICE_GRAIN_US").ok().and_then(|v| v.parse::<u64>().ok()),
         };
         (device, out)
@@ -695,21 +718,23 @@ impl splice_audio::realtime::Device for Capture {
         // `SPLICE_TEST_DEVICE_GRAIN_US`): its callbacks come late, then back to back as it
         // catches up (a loaded Windows host).
         let grain = self.grain;
+        let (clock, working) = (self.clock.clone(), self.clock.thread());
         self.thread = Some(std::thread::spawn(move || {
+            let _working = working.begin();
             let mut buf = vec![0f32; period * 2];
-            let start = Instant::now();
+            let start = clock.now();
             let mut n = 0u64;
             while !stop.load(Ordering::Acquire) {
                 cb.fill(&mut buf, latency);
                 out.lock().unwrap().extend(buf.chunks(2).map(|f| f[0]));
                 n += 1;
                 let due = start + Duration::from_secs_f64(n as f64 * period as f64 / RATE as f64);
-                if let Some(w) = due.checked_duration_since(Instant::now()) {
+                if let Some(w) = due.checked_sub(clock.now()) {
                     let w = match grain {
                         Some(g) if g > 0 => Duration::from_micros((w.as_micros() as u64).div_ceil(g) * g),
                         _ => w,
                     };
-                    std::thread::sleep(w);
+                    clock.sleep(w);
                 }
             }
         }));
@@ -718,8 +743,12 @@ impl splice_audio::realtime::Device for Capture {
     fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
+            let _away = self.clock.away();
             let _ = t.join();
         }
+    }
+    fn clock(&self) -> Clock {
+        self.clock.clone()
     }
 }
 
@@ -941,7 +970,7 @@ fn an_export_delivers_what_playback_sounds_like() {
     let files = || Arc::new(splice_audio::source::MediaProvider::new(|m| Some(std::path::PathBuf::from(&m.src))));
     let frames = splice_testmedia::SOUND_TOOLS_FRAMES;
     let finishing = splice_audio::deliver::Finishing { ceiling: None, ..Default::default() };
-    let never = std::sync::atomic::AtomicBool::new(false);
+    let never = AtomicBool::new(false);
     let mut export = splice_audio::deliver::program(&p, (0, frames), finishing, files(), &never, || ()).unwrap();
     let mut both = vec![0f32; frames as usize * RATE as usize / 25 * 2];
     export.source.read(0, &mut both).unwrap();
@@ -950,12 +979,11 @@ fn an_export_delivers_what_playback_sounds_like() {
     let plan = Arc::new(Plan::new(&p, &PlanOptions::default()).unwrap());
     let engine = Engine::start(plan, files(), Box::new(device), EngineOptions::default()).unwrap();
     engine.play();
-    // Silence where the device ran dry (a loaded computer) is passed over; everything else must
-    // follow, sample by sample.
-    let deadline = Instant::now() + Duration::from_secs(60);
+    // Sample by sample from the first sound on.
+    let deadline = now() + Duration::from_secs(60);
     let (mut seen, mut at) = (0, 0);
     while at < want.len() {
-        assert!(Instant::now() < deadline, "played {at} of {} samples", want.len());
+        assert!(now() < deadline, "played {at} of {} samples", want.len());
         wait(20);
         let new = out.lock().unwrap()[seen..].to_vec();
         seen += new.len();
@@ -963,16 +991,126 @@ fn an_export_delivers_what_playback_sounds_like() {
             if at < want.len() && (x - want[at]).abs() < 1e-6 {
                 at += 1;
             } else {
-                assert!(x == 0.0 || at == want.len(), "sample {at}: played {x}, exported {}", want[at]);
+                let before_the_sound = x == 0.0 && want[..at].iter().all(|&w| w == 0.0);
+                assert!(before_the_sound || at == want.len(), "sample {at}: played {x}, exported {}", want[at]);
             }
         }
     }
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The checks above on a clock that no busy machine moves still hear what the engine does wrong:
+/// a block handed over after the device needed it, one that never comes, and a feeder that stalls.
+#[test]
+fn a_late_a_lost_and_a_stalled_block_are_heard() {
+    let want = offline(plan_with_mix(serde_json::json!({"route": "center"})), 6);
+    // The ring holds 32 blocks, 171 ms: a block that is 150 ms late is still in time.
+    let ms = Duration::from_millis;
+    type Spoil = Option<Option<Duration>>;
+    let cases: [(&str, Spoil, bool); 5] = [
+        ("nothing", None, true),
+        ("a block late but in time", Some(Some(ms(150))), true),
+        ("a block 10 ms too late", Some(Some(ms(181))), false),
+        ("a lost block", Some(None), false),
+        ("a feeder stalled for half a second", Some(Some(ms(500))), false),
+    ];
+    for (what, spoil, whole) in cases {
+        let (device, out) = Capture::new(512, 10);
+        let options = EngineOptions { layout: Layout::Stereo, ring_blocks: 32, fit_period: false };
+        let plan = plan_with_mix(serde_json::json!({"route": "center"}));
+        let engine = Engine::start(plan, Arc::new(noise()), Box::new(device), options).unwrap();
+        engine.play();
+        wait(500);
+        let before = engine.stats();
+        if let Some(late) = spoil {
+            engine.spoil_next_block(late);
+        }
+        wait(1000);
+        let after = engine.stats();
+        drop(engine);
+        let out = out.lock().unwrap();
+        assert_eq!(out.len(), 141 * 512, "{what}: a callback every 512 frames of 1.5 s, none after");
+        let first = out.iter().position(|&x| x != 0.0).expect("sound");
+        let follows = out[first..].iter().zip(&want).take_while(|(a, b)| a == b).count();
+        let counted = after.underruns + after.continuity_gaps - before.underruns - before.continuity_gaps;
+        println!("{what}: {follows} of {} samples follow, {counted} faults counted", out.len() - first);
+        assert_eq!(follows == out.len() - first, whole, "{what}: as heard");
+        assert_eq!(counted == 0, whole, "{what}: as the engine counts it");
+    }
+}
+
+/// On the system's clock, where a busy machine may leave the device without sound: what plays is
+/// the sound in its order, and every silence is one the engine counted.
+#[test]
+fn on_the_systems_clock_no_sound_is_missing_unsaid() {
+    let want = offline(plan_with_mix(serde_json::json!({"route": "center"})), 6);
+    let (mut device, out) = Capture::new(512, 10);
+    device.clock = Clock::system();
+    let time = device.clock.clone();
+    let plan = plan_with_mix(serde_json::json!({"route": "center"}));
+    let engine = Engine::start(plan, Arc::new(noise()), Box::new(device), EngineOptions::default()).unwrap();
+    engine.play();
+    while out.lock().unwrap().iter().filter(|x| **x != 0.0).count() < RATE as usize / 2 {
+        assert!(time.now() < Duration::from_secs(60), "no half second of sound in a minute");
+        time.sleep(Duration::from_millis(5));
+    }
+    let out = out.lock().unwrap().clone();
+    let dry = engine.stats().underruns;
+    drop(engine);
+    let (mut at, mut silences, mut silent) = (0, 0, true);
+    for x in out {
+        if x == want[at] {
+            (at, silent) = (at + 1, false);
+        } else {
+            assert_eq!(x, 0.0, "sample {at}: neither the next of the sound nor silence");
+            silences += u64::from(!std::mem::replace(&mut silent, true));
+        }
+    }
+    println!("{at} samples in order, {silences} silences after the first, {dry} underruns counted");
+    assert!(silences <= dry, "{silences} silences, {dry} counted");
+}
+
+/// Mix changes on the system's clock, where the threads run beside each other as they do for a user.
+/// A busy machine may leave the device without sound (the engine counts it); what is heard is the
+/// next sample of the mix there or of a later one all the same, and a wait takes its time.
+#[test]
+fn on_the_systems_clock_a_mix_change_is_never_the_wrong_sound() {
+    CLOCK.set(Clock::system());
+    let gains = [100, 90, 80, 70, 60, 50];
+    let plan = |g: &i32| plan_with_mix(serde_json::json!({"route": "center", "gain": g}));
+    let mixes: Vec<Vec<f32>> = gains.iter().map(|g| offline(plan(g), 6)).collect();
+    // Short periods: a callback at every moment of a change.
+    for (ring, period) in [(12, 128), (32, 128), (32, 512)] {
+        let noise = Arc::new(noise());
+        let t = std::time::Instant::now();
+        let run = changes_on_capture(ring, period, 10, noise, |_| {}, gains[1..].iter().map(plan).collect(), 60, 400);
+        let took = t.elapsed();
+        assert!(took < Duration::from_millis(4 * (500 + 4 * 60 + 400)), "waits of 1.14 s took {took:?}");
+        let dry = run.after.underruns - run.before.underruns;
+        // From the first 64 samples without silence.
+        let from = run.out.windows(64).position(|w| w.iter().all(|x| *x != 0.0)).expect("sound");
+        let same = |a: f32, b: f32| (a - b).abs() < 2e-7;
+        let start = (0..mixes[0].len() - 64).find(|&p| (0..64).all(|k| same(run.out[from + k], mixes[0][p + k])));
+        let (mut at, mut mix, mut silences, mut silent) = (start.expect("the first mix"), 0, 0, false);
+        for x in &run.out[from..] {
+            if *x == 0.0 && mixes[mix][at] != 0.0 {
+                silences += u64::from(!std::mem::replace(&mut silent, true));
+                continue;
+            }
+            let heard = (mix..mixes.len()).find(|&k| same(*x, mixes[k][at]));
+            mix =
+                heard.unwrap_or_else(|| panic!("ring {ring}, period {period}: {x} at {at} is of no mix from {mix} on"));
+            (at, silent) = (at + 1, false);
+        }
+        println!("ring {ring}, period {period}: took {took:?}, {silences} silences, {dry} underruns counted");
+        assert_eq!(mix, mixes.len() - 1, "the last mix is heard");
+        assert!(silences <= dry, "{silences} silences, {dry} counted");
+    }
+}
+
 /// Noise whose sources take `delay` ms to open once set.
 fn slow_noise(delay: &Arc<AtomicU64>) -> Arc<dyn splice_audio::source::SourceProvider> {
-    Arc::new(Slow { inner: noise(), delay: delay.clone() })
+    Arc::new(Slow { clock: clock(), inner: noise(), delay: delay.clone() })
 }
 
 #[test]
@@ -1096,11 +1234,11 @@ fn seek_while_a_mix_builds(wait_grain_us: Option<u64>, device_grain_us: Option<u
     let old = offline(plan_with_mix(serde_json::json!({"route": "center"})), 6);
     let new = offline(plan_with_mix(serde_json::json!({"route": "center", "gain": 50})), 6);
     for to in [2400usize, 192_000] {
-        let hold_new = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let held = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let hold_new = Arc::new(AtomicBool::new(false));
+        let held = Arc::new(AtomicBool::new(false));
         let (mut device, out) = Capture::new(2048, 20);
         device.grain = device_grain_us.or(device.grain);
-        let provider = Held { inner: noise(), hold_new: hold_new.clone(), held: held.clone() };
+        let provider = Held { inner: noise(), hold_new: hold_new.clone(), held: held.clone(), clock: clock() };
         let engine = Engine::start(
             plan_with_mix(serde_json::json!({"route": "center"})),
             Arc::new(provider),
@@ -1115,20 +1253,19 @@ fn seek_while_a_mix_builds(wait_grain_us: Option<u64>, device_grain_us: Option<u
         engine.play();
         wait(400);
         hold_new.store(true, Ordering::Release);
-        *held.0.lock().unwrap() = true;
+        held.store(true, Ordering::Release);
         engine.set_plan(plan_with_mix(serde_json::json!({"route": "center", "gain": 50})));
         wait(60);
         // Just after a callback, so the seek lands before the device asks again.
         let n = out.lock().unwrap().len();
-        let t = Instant::now();
-        while out.lock().unwrap().len() == n && t.elapsed() < Duration::from_millis(80) {
+        let t = now();
+        while out.lock().unwrap().len() == n && (now() - t) < Duration::from_millis(80) {
             wait(1);
         }
         let mark = out.lock().unwrap().len();
         engine.seek(to as i64);
         wait(5);
-        *held.0.lock().unwrap() = false;
-        held.1.notify_all();
+        held.store(false, Ordering::Release);
         wait(220);
         drop(engine);
         let out = out.lock().unwrap()[mark..].to_vec();
@@ -1162,13 +1299,13 @@ fn a_mix_change_does_not_move_the_clock_ahead() {
         wait(500);
         let mut worst = 0f64;
         let sample = |worst: &mut f64, ms: u64| {
-            let t = Instant::now();
-            let (mut c0, mut t0) = (engine.clock_seconds(), Instant::now());
-            while t.elapsed() < Duration::from_millis(ms) {
-                std::thread::sleep(Duration::from_micros(500));
-                let (c, now) = (engine.clock_seconds(), Instant::now());
-                *worst = worst.max((c - c0) - now.duration_since(t0).as_secs_f64());
-                (c0, t0) = (c, now);
+            let t = now();
+            let (mut c0, mut t0) = (engine.clock_seconds(), now());
+            while (now() - t) < Duration::from_millis(ms) {
+                clock().sleep(Duration::from_micros(500));
+                let (c, at) = (engine.clock_seconds(), now());
+                *worst = worst.max((c - c0) - (at - t0).as_secs_f64());
+                (c0, t0) = (c, at);
             }
         };
         let mut steady = 0f64;
@@ -1191,7 +1328,7 @@ fn a_mix_change_after_shuttling_at_any_rate_keeps_the_device_running() {
     // forever when the seam lay less than half a sample ahead.)
     for rate in [0.7, 0.3, 1.3, 2.5, -0.7] {
         for change_while_shuttling in [false, true] {
-            let (engine, _) = start_with_ring(Layout::Stereo, NullDevice::new(RATE, 2, 512), 32, |m| Arc::new(m));
+            let (engine, _) = start_with_ring(Layout::Stereo, null_device(2, 512), 32, |m| Arc::new(m));
             engine.seek(RATE as i64);
             engine.set_rate(rate);
             wait(210);
@@ -1202,10 +1339,10 @@ fn a_mix_change_after_shuttling_at_any_rate_keeps_the_device_running() {
             engine.play();
             wait(30);
             engine.set_plan(plan_with_mix(serde_json::json!({"route": "center", "gain": 40})));
-            let t = Instant::now();
+            let t = now();
             let mut heard = false;
             let mut progress = true;
-            while t.elapsed() < Duration::from_secs(1) {
+            while (now() - t) < Duration::from_secs(1) {
                 let n0 = engine.stats().callbacks;
                 wait(100);
                 if engine.stats().callbacks == n0 {
@@ -1265,7 +1402,7 @@ fn a_trim_set_while_a_new_mix_builds_carries_over_its_seam_and_moves_nothing_els
     let delay = Arc::new(AtomicU64::new(0));
     let d = delay.clone();
     let (engine, _) =
-        start_with(Layout::Stereo, NullDevice::new(RATE, 2, 256), move |m| Arc::new(Slow { inner: m, delay: d }));
+        start_with(Layout::Stereo, null_device(2, 256), move |m| Arc::new(Slow { clock: clock(), inner: m, delay: d }));
     engine.play();
     wait(500);
     let level = |e: &Engine| {
@@ -1291,8 +1428,8 @@ fn a_trim_set_while_a_new_mix_builds_carries_over_its_seam_and_moves_nothing_els
     engine.set_plan(plan_with_mix(serde_json::json!({"route": "center"})));
     wait(5);
     engine.set_track_trim(-1, 0.25, 0.25);
-    let t = Instant::now();
-    while engine.plan_generations().1 < 1 && t.elapsed() < Duration::from_secs(2) {
+    let t = now();
+    while engine.plan_generations().1 < 1 && (now() - t) < Duration::from_secs(2) {
         wait(5);
     }
     assert_eq!(engine.plan_generations(), (1, 1), "the new mix was heard");
@@ -1324,8 +1461,8 @@ fn a_device_with_long_periods_gets_a_ring_that_keeps_mix_changes_on_the_seam_pat
         // Twenty periods, then a request just after a callback.
         wait(900);
         let n = out.lock().unwrap().len();
-        let t = Instant::now();
-        while out.lock().unwrap().len() == n && t.elapsed() < Duration::from_millis(80) {
+        let t = now();
+        while out.lock().unwrap().len() == n && (now() - t) < Duration::from_millis(80) {
             wait(1);
         }
         let mark = out.lock().unwrap().len();
@@ -1359,7 +1496,7 @@ fn the_period_is_the_device_buffer_in_frames_whatever_its_sample_format() {
     for format in [NullFormat::F32, NullFormat::I16, NullFormat::U16] {
         for channels in [1, 2] {
             for period in [4096usize, 6144] {
-                let mut device = NullDevice::new(RATE, channels, period);
+                let mut device = null_device(channels, period);
                 device.format = format;
                 let (engine, _) = start_on(Layout::Stereo, device);
                 engine.play();
@@ -1387,8 +1524,8 @@ fn a_trim_set_right_after_a_new_plan_applies_to_that_plan() {
         wait(400);
         engine.set_plan(plan_with_mix(serde_json::json!({"route": "center", "gain": 50})));
         engine.set_track_trim(-1, 0.5, 0.5);
-        let t = Instant::now();
-        while engine.plan_generations().1 < 1 && t.elapsed() < Duration::from_secs(2) {
+        let t = now();
+        while engine.plan_generations().1 < 1 && (now() - t) < Duration::from_secs(2) {
             wait(5);
         }
         // Past the queue and the blocks built ahead.
@@ -1403,10 +1540,11 @@ fn a_trim_set_right_after_a_new_plan_applies_to_that_plan() {
 }
 
 /// A device whose period changes every callback (as some drivers do on a route change), asking
-/// as fast as it can: what it publishes as its period changes all the time.
+/// far more often than it plays: what it publishes as its period changes all the time.
 struct Restless {
-    stop: Arc<std::sync::atomic::AtomicBool>,
+    stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
+    clock: Clock,
 }
 
 impl splice_audio::realtime::Device for Restless {
@@ -1421,13 +1559,15 @@ impl splice_audio::realtime::Device for Restless {
     }
     fn start(&mut self, mut cb: splice_audio::realtime::Callback) -> Result<(), splice_audio::Error> {
         let stop = self.stop.clone();
+        let (clock, working) = (self.clock.clone(), self.clock.thread());
         self.thread = Some(std::thread::spawn(move || {
+            let _working = working.begin();
             let mut small = vec![0f32; 512 * 2];
             let mut large = vec![0f32; 8192 * 2];
             while !stop.load(Ordering::Acquire) {
                 cb.fill(&mut small, Duration::ZERO);
                 cb.fill(&mut large, Duration::ZERO);
-                std::thread::yield_now();
+                clock.sleep(Duration::from_micros(501));
             }
         }));
         Ok(())
@@ -1435,8 +1575,12 @@ impl splice_audio::realtime::Device for Restless {
     fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
+            let _away = self.clock.away();
             let _ = t.join();
         }
+    }
+    fn clock(&self) -> Clock {
+        self.clock.clone()
     }
 }
 
@@ -1446,7 +1590,7 @@ fn mix_swaps_survive_the_device_period_changing_at_any_moment() {
     // changed in between, counted fewer free blocks than queued ones: the queued count underflowed
     // (a panic on the feeder with overflow checks, a wrapped count without). Every plan must still
     // be heard, with the feeder alive and the counts sane.
-    let device = Restless { stop: Arc::new(std::sync::atomic::AtomicBool::new(false)), thread: None };
+    let device = Restless { stop: Arc::new(AtomicBool::new(false)), thread: None, clock: clock() };
     let engine = Engine::start(
         plan_with_mix(serde_json::json!({"route": "center"})),
         Arc::new(noise()),
@@ -1466,8 +1610,8 @@ fn mix_swaps_survive_the_device_period_changing_at_any_moment() {
         wait(3);
         worst_queued = worst_queued.max(engine.stats().queued_at_switch);
     }
-    let t = Instant::now();
-    while engine.plan_generations().0 != engine.plan_generations().1 && t.elapsed() < Duration::from_secs(3) {
+    let t = now();
+    while engine.plan_generations().0 != engine.plan_generations().1 && (now() - t) < Duration::from_secs(3) {
         wait(5);
     }
     let (asked, heard) = engine.plan_generations();
@@ -1625,10 +1769,10 @@ fn a_trim_applies_to_its_track_by_key_while_a_mix_with_other_tracks_builds() {
     let cases: [(&[i32], &[i32], i32, f32); 3] =
         [(&[-1], &[-2, -1], -2, 0.0), (&[-2, -1], &[-1], -1, 0.5), (&[-2, -1], &[-3, -2, -1], -2, 0.5)];
     for (playing, new, key, gain) in cases {
-        let hold_new = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let held = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let hold_new = Arc::new(AtomicBool::new(false));
+        let held = Arc::new(AtomicBool::new(false));
         let (device, out) = Capture::new(512, 10);
-        let provider = Held { inner: track_noises(), hold_new: hold_new.clone(), held: held.clone() };
+        let provider = Held { inner: track_noises(), hold_new: hold_new.clone(), held: held.clone(), clock: clock() };
         let engine =
             Engine::start(plan_tracks(playing), Arc::new(provider), Box::new(device), EngineOptions::default())
                 .unwrap();
@@ -1636,13 +1780,12 @@ fn a_trim_applies_to_its_track_by_key_while_a_mix_with_other_tracks_builds() {
         wait(400);
         let mark = out.lock().unwrap().len();
         hold_new.store(true, Ordering::Release);
-        *held.0.lock().unwrap() = true;
+        held.store(true, Ordering::Release);
         engine.set_plan(plan_tracks(new));
         wait(20);
         engine.set_track_trim(key, gain, gain);
         wait(400);
-        *held.0.lock().unwrap() = false;
-        held.1.notify_all();
+        held.store(false, Ordering::Release);
         wait(400);
         let heard = engine.plan_generations();
         drop(engine);
@@ -1722,7 +1865,7 @@ fn a_fader_drag_ramps_each_trim_change_and_never_steps_the_signal() {
 }
 
 /// A device whose callback the test calls itself (stalls, any period).
-struct Manual(Arc<std::sync::Mutex<Option<splice_audio::realtime::Callback>>>);
+struct Manual(Arc<std::sync::Mutex<Option<splice_audio::realtime::Callback>>>, Clock);
 
 impl splice_audio::realtime::Device for Manual {
     fn name(&self) -> String {
@@ -1739,6 +1882,9 @@ impl splice_audio::realtime::Device for Manual {
         Ok(())
     }
     fn stop(&mut self) {}
+    fn clock(&self) -> Clock {
+        self.1.clone()
+    }
 }
 
 type Manually = Arc<std::sync::Mutex<Option<splice_audio::realtime::Callback>>>;
@@ -1750,7 +1896,7 @@ fn manual() -> (Engine, Manually) {
     let e = Engine::start(
         plan_with_mix(serde_json::json!({"route": "center"})),
         Arc::new(noise()),
-        Box::new(Manual(c.clone())),
+        Box::new(Manual(c.clone(), clock())),
         EngineOptions { layout: Layout::Stereo, ring_blocks: 32, ..Default::default() },
     )
     .unwrap();

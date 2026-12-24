@@ -33,6 +33,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::Error;
+use crate::clock::Clock;
 use crate::layout::{DeviceMap, Layout};
 use crate::mixer::{Mixer, MixerOptions};
 use crate::plan::{Plan, TrackKey};
@@ -54,13 +55,18 @@ pub const MAX_DEVICE_CHANNELS: usize = 64;
 pub const STALL: Duration = Duration::from_millis(250);
 /// A timed wait for a command, as the system grants it: `grain_us` (a test hook) emulates a
 /// system that wakes such waits only on its scheduler tick (Windows: about 15.6 ms).
-fn wait_for<T>(rx: &mpsc::Receiver<T>, wait: Duration, grain_us: u64) -> Result<T, mpsc::RecvTimeoutError> {
+fn wait_for<T>(
+    clock: &Clock,
+    rx: &mpsc::Receiver<T>,
+    wait: Duration,
+    grain_us: u64,
+) -> Result<T, mpsc::RecvTimeoutError> {
     let wait = if grain_us == 0 || wait.is_zero() {
         wait
     } else {
         Duration::from_micros((wait.as_micros() as u64).div_ceil(grain_us) * grain_us)
     };
-    rx.recv_timeout(wait)
+    clock.recv(rx, Some(wait))
 }
 
 /// Generations whose start and epoch are kept for the callback ([`Shared::accepted`]).
@@ -267,18 +273,22 @@ pub struct Shared {
     /// being stamped and being published.
     #[cfg(feature = "test-hooks")]
     trim_pause_us: AtomicU64,
+    /// Test hook ([`Engine::spoil_next_block`]): 1 loses the next block, more holds it up that
+    /// long (µs).
+    #[cfg(feature = "test-hooks")]
+    spoil_block: AtomicU64,
     /// Output latency the device reports, nanoseconds.
     latency_ns: AtomicU64,
     /// 0 none, 1 device lost, 2 another stream error.
     device_error: AtomicU32,
     /// The last complete clock snapshot a reader got (readers only; never the callback).
     last_read: Mutex<Option<ClockPoint>>,
-    epoch: Instant,
+    pub(crate) time: Clock,
     rate: f64,
 }
 
 impl Shared {
-    fn new(rate: u32) -> Shared {
+    fn new(rate: u32, time: Clock) -> Shared {
         Shared {
             accept: AtomicU64::new(0),
             playing: AtomicBool::new(false),
@@ -338,10 +348,12 @@ impl Shared {
             trim_gen: AtomicU64::new(0),
             #[cfg(feature = "test-hooks")]
             trim_pause_us: AtomicU64::new(0),
+            #[cfg(feature = "test-hooks")]
+            spoil_block: AtomicU64::new(0),
             latency_ns: AtomicU64::new(0),
             device_error: AtomicU32::new(0),
             last_read: Mutex::new(None),
-            epoch: Instant::now(),
+            time,
             rate: rate as f64,
         }
     }
@@ -386,7 +398,7 @@ impl Shared {
     }
 
     fn now_ns(&self) -> i64 {
-        self.epoch.elapsed().as_nanos() as i64
+        self.time.now().as_nanos() as i64
     }
 
     /// The timeline sample after the last frame handed to the device (playing forward at normal
@@ -819,6 +831,11 @@ pub trait Device {
     /// Starts calling `callback` on the device's thread.
     fn start(&mut self, callback: Callback) -> Result<(), Error>;
     fn stop(&mut self);
+    /// The time the engine runs on with this device: the system's, unless the device brings a
+    /// stepped one (see [`crate::clock`]).
+    fn clock(&self) -> Clock {
+        Clock::system()
+    }
 }
 
 /// The sample format a [`NullDevice`] asks for.
@@ -860,6 +877,8 @@ pub struct NullDevice {
     thread: Option<std::thread::JoinHandle<Callback>>,
     /// Calls this on the device thread before its first callback (tests mark the thread).
     pub on_thread: Option<Box<dyn Fn() + Send>>,
+    /// What it is paced by, and the engine with it.
+    pub clock: Clock,
 }
 
 impl NullDevice {
@@ -874,6 +893,7 @@ impl NullDevice {
             control: NullControl { stalled: Arc::new(AtomicBool::new(false)), lost: Arc::new(AtomicBool::new(false)) },
             thread: None,
             on_thread: None,
+            clock: Clock::system(),
         }
     }
 
@@ -909,8 +929,10 @@ impl Device for NullDevice {
             NullFormat::I16 => NullBuf::I16(vec![0; period * channels]),
             NullFormat::U16 => NullBuf::U16(vec![0; period * channels]),
         };
+        let (clock, working) = (self.clock.clone(), self.clock.thread());
         self.thread = Some(std::thread::spawn(move || {
-            let start = Instant::now();
+            let _working = working.begin();
+            let start = clock.now();
             let mut n: u64 = 0;
             if let Some(h) = &hook {
                 h();
@@ -928,8 +950,8 @@ impl Device for NullDevice {
                 }
                 n += 1;
                 let due = start + Duration::from_secs_f64(n as f64 * period as f64 / rate as f64);
-                if let Some(wait) = due.checked_duration_since(Instant::now()) {
-                    std::thread::sleep(wait);
+                if let Some(wait) = due.checked_sub(clock.now()) {
+                    clock.sleep(wait);
                 }
             }
             callback
@@ -939,8 +961,12 @@ impl Device for NullDevice {
     fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
+            let _away = self.clock.away();
             let _ = t.join();
         }
+    }
+    fn clock(&self) -> Clock {
+        self.clock.clone()
     }
 }
 
@@ -1131,7 +1157,7 @@ impl Engine {
                 device.channels()
             )));
         }
-        let shared = Arc::new(Shared::new(rate));
+        let shared = Arc::new(Shared::new(rate, device.clock()));
         // Sized from the device's period, the ring is allocated at its largest and the feeder
         // fills as much of it as the period needs (known from the first callback).
         let ring =
@@ -1180,9 +1206,13 @@ impl Engine {
             let shared = shared.clone();
             let stats = stats.clone();
             let error = error.clone();
+            let working = shared.time.thread();
             std::thread::Builder::new()
                 .name("splice-audio-feeder".into())
-                .spawn(move || feed(mixer, provider, prod, (rx, ring_ask), shared, stats, error))
+                .spawn(move || {
+                    let _working = working;
+                    feed(mixer, provider, prod, (rx, ring_ask), shared, stats, error)
+                })
                 .map_err(Error::Io)?
         };
         device.start(callback)?;
@@ -1216,26 +1246,31 @@ impl Engine {
         self.device_channels
     }
 
+    fn send(&self, c: Command) {
+        let _ = self.tx.send(c);
+        self.shared.time.sent();
+    }
+
     pub fn play(&self) {
-        let _ = self.tx.send(Command::Play);
+        self.send(Command::Play);
     }
     pub fn pause(&self) {
-        let _ = self.tx.send(Command::Pause);
+        self.send(Command::Pause);
     }
     /// Moves the playhead to output-rate timeline sample `sample`.
     pub fn seek(&self, sample: i64) {
-        let _ = self.tx.send(Command::Seek(sample));
+        self.send(Command::Seek(sample));
     }
     /// Shuttle rate (J/K/L): 1 normal, 2/4/8 faster, negative backwards, 0 stops. Values that
     /// are not finite are ignored; others are held to ±16.
     pub fn set_rate(&self, rate: f64) {
         if rate.is_finite() {
-            let _ = self.tx.send(Command::Rate(rate));
+            self.send(Command::Rate(rate));
         }
     }
     /// Plays a short grain at `sample` (dragging the playhead).
     pub fn scrub(&self, sample: i64) {
-        let _ = self.tx.send(Command::Scrub(sample));
+        self.send(Command::Scrub(sample));
     }
     /// Test hook (feature `test-hooks`, off by default): the next `count` mixes built off the
     /// feeder wait `each` before the feeder takes them (the old mix plays on meanwhile), as if the
@@ -1268,6 +1303,14 @@ impl Engine {
     #[doc(hidden)]
     pub fn stall_pickup_once(&self, d: Duration) {
         self.shared.stall_next_pickup_us.store(d.as_micros() as u64, Ordering::Relaxed);
+    }
+
+    /// Test hook (feature `test-hooks`, off by default): the next block the feeder renders is
+    /// handed over `late`, or never (`None`), to show that a test hears it.
+    #[cfg(feature = "test-hooks")]
+    #[doc(hidden)]
+    pub fn spoil_next_block(&self, late: Option<Duration>) {
+        self.shared.spoil_block.store(late.map_or(1, |d| d.as_micros().max(2) as u64), Ordering::Relaxed);
     }
 
     /// Test hook (feature `test-hooks`, off by default): every time the feeder reads the
@@ -1321,7 +1364,7 @@ impl Engine {
         if let Ok(mut o) = self.track_order.lock() {
             *o = order;
         }
-        let _ = self.tx.send(Command::Plan(plan));
+        self.send(Command::Plan(plan));
     }
 
     /// A realtime trim on track `key`'s sum (linear gain left and right, before its effects),
@@ -1339,7 +1382,7 @@ impl Engine {
         {
             let pause = self.shared.trim_pause_us.swap(0, Ordering::Relaxed);
             if pause > 0 {
-                std::thread::sleep(Duration::from_micros(pause));
+                self.shared.time.sleep(Duration::from_micros(pause));
             }
         }
         // The stamp and both gains change together: the feeder reads them under the same lock.
@@ -1477,8 +1520,10 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        let _ = self.tx.send(Command::Stop);
+        self.send(Command::Stop);
         self.device.stop();
+        let time = self.shared.time.clone();
+        let _away = time.away();
         if let Some(t) = self.feeder.take() {
             let _ = t.join();
         }
@@ -1536,12 +1581,14 @@ fn spawn_builder(
 ) -> (mpsc::Sender<BuildAsk>, mpsc::Receiver<Built>) {
     let (ask_tx, ask_rx) = mpsc::channel::<BuildAsk>();
     let (built_tx, built_rx) = mpsc::channel::<Built>();
+    let working = shared.time.thread();
     let spawned = std::thread::Builder::new().name("splice-audio-builder".into()).spawn(move || {
-        while let Ok(mut ask) = ask_rx.recv() {
+        let _working = working;
+        while let Ok(mut ask) = shared.time.recv(&ask_rx, None) {
             while let Ok(newer) = ask_rx.try_recv() {
                 ask = newer;
             }
-            let t0 = Instant::now();
+            let t0 = shared.time.now();
             let (mut mixer, mut data, mut start, mut ok, catch_ups, before) = match ask.resume.take() {
                 // Built for a transport that has moved since (a seek while it built): the same
                 // mixer renders afresh from the new start (nothing is opened again).
@@ -1587,7 +1634,7 @@ fn spawn_builder(
                 number: ask.number,
                 start,
                 data,
-                took: before + t0.elapsed().as_secs_f64(),
+                took: before + (shared.time.now() - t0).as_secs_f64(),
                 transport: ask.transport,
                 ok,
                 catch_ups,
@@ -1714,7 +1761,7 @@ fn feed(
     let mut join: Option<Built> = None;
     // The test hook's hold on the built mix waiting (see `Engine::hold_pickups`).
     #[cfg(feature = "test-hooks")]
-    let mut held_since: Option<Instant> = None;
+    let mut held_since: Option<Duration> = None;
     let mut prepared: std::collections::VecDeque<Block> = std::collections::VecDeque::with_capacity(BUILT_BLOCKS);
     let mut transport_gen = 0u64;
     let (build_tx, built_rx) = spawn_builder(provider.clone(), ch, shared.clone());
@@ -1780,7 +1827,7 @@ fn feed(
         let next = match deferred.take() {
             Some(cmd) => Ok(cmd),
             // Room and something to play: never wait.
-            None if active && free(&tx, pf) > 0 => wait_for(&rx, Duration::ZERO, 0),
+            None if active && free(&tx, pf) > 0 => wait_for(&shared.time, &rx, Duration::ZERO, 0),
             // A full ring while playing: look for a command, then sleep a fraction of the device's
             // period. Not a timed wait for the command: Windows ends those only on its scheduler
             // tick (about 15.6 ms, longer than a small ring holds), while its sleeps are precise.
@@ -1789,7 +1836,7 @@ fn feed(
                 Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
                 Err(mpsc::TryRecvError::Empty) => {
                     let period = pf as f64 / mixer.rate() as f64;
-                    std::thread::sleep(
+                    shared.time.sleep(
                         Duration::from_secs_f64(period / 4.0)
                             .clamp(Duration::from_micros(250), Duration::from_millis(2)),
                     );
@@ -1801,7 +1848,7 @@ fn feed(
                 let grain = shared.wait_grain_us.load(Ordering::Relaxed);
                 #[cfg(not(feature = "test-hooks"))]
                 let grain = 0;
-                wait_for(&rx, Duration::from_millis(2), grain)
+                wait_for(&shared.time, &rx, Duration::from_millis(2), grain)
             }
         };
         match next {
@@ -1893,7 +1940,7 @@ fn feed(
                         plan_gen += 1;
                         let stall = shared.stall_next_plan_us.swap(0, Ordering::Relaxed);
                         if stall > 0 {
-                            std::thread::sleep(Duration::from_micros(stall));
+                            shared.time.sleep(Duration::from_micros(stall));
                         }
                         let opts = mixer.options().clone();
                         if playing {
@@ -1919,6 +1966,7 @@ fn feed(
                             if build_tx.send(ask).is_err() {
                                 return;
                             }
+                            shared.time.sent();
                             building = true;
                             build_transport = transport_gen;
                             ready = None;
@@ -1944,7 +1992,7 @@ fn feed(
         while let Ok(b) = built_rx.try_recv() {
             let stall = shared.stall_next_pickup_us.swap(0, Ordering::Relaxed);
             if stall > 0 {
-                std::thread::sleep(Duration::from_micros(stall));
+                shared.time.sleep(Duration::from_micros(stall));
             }
             if b.number == plan_gen {
                 ready = Some(b);
@@ -1967,8 +2015,8 @@ fn feed(
         #[cfg(feature = "test-hooks")]
         let held = {
             if ready.is_some() && shared.hold_pickups.load(Ordering::Acquire) > 0 {
-                let since = *held_since.get_or_insert_with(Instant::now);
-                if since.elapsed() >= Duration::from_micros(shared.hold_pickup_us.load(Ordering::Relaxed)) {
+                let since = *held_since.get_or_insert_with(|| shared.time.now());
+                if shared.time.now() - since >= Duration::from_micros(shared.hold_pickup_us.load(Ordering::Relaxed)) {
                     shared.hold_pickups.fetch_sub(1, Ordering::AcqRel);
                     held_since = None;
                 }
@@ -2019,6 +2067,7 @@ fn feed(
                 if build_tx.send(ask).is_err() {
                     return;
                 }
+                shared.time.sent();
                 building = true;
                 build_transport = transport_gen;
             } else if inside && small && !tail_join {
@@ -2036,6 +2085,7 @@ fn feed(
                 if build_tx.send(ask).is_err() {
                     return;
                 }
+                shared.time.sent();
             } else if late && b.catch_ups < 4 {
                 // Back to the builder to render on (with a wider margin each time), while this
                 // thread keeps the device fed with the old mix: it never does a build's work.
@@ -2054,10 +2104,11 @@ fn feed(
                 if build_tx.send(ask).is_err() {
                     return;
                 }
+                shared.time.sent();
             } else if inside && !small && !room {
                 // Waiting for room for its first blocks: the device drains what is queued.
                 ready = Some(b);
-                std::thread::sleep(Duration::from_micros(500));
+                shared.time.sleep(Duration::from_micros(500));
                 continue;
             } else {
                 shared.build_us.store((b.took * 1e6) as u64, Ordering::Relaxed);
@@ -2163,7 +2214,7 @@ fn feed(
                 let _ = tx.push(first);
             }
             if !prepared.is_empty() {
-                std::thread::sleep(Duration::from_micros(500));
+                shared.time.sleep(Duration::from_micros(500));
             }
             continue;
         }
@@ -2192,7 +2243,7 @@ fn feed(
         // (Not for a mix built for a transport that has moved: the room would starve the new
         // position, and that mix is built again for it.)
         if free(&tx, pf) == 0 || (building && build_transport == transport_gen && free(&tx, pf) <= reserve(pf)) {
-            std::thread::sleep(Duration::from_micros(500));
+            shared.time.sleep(Duration::from_micros(500));
             continue;
         }
         // Realtime trims (a fader or pan being dragged), read when they change: ramped across
@@ -2290,6 +2341,12 @@ fn feed(
         let us = t0.elapsed().as_micros() as u64;
         worst = worst.max(us);
         rendered += 1;
+        #[cfg(feature = "test-hooks")]
+        match shared.spoil_block.swap(0, Ordering::Relaxed) {
+            0 => {}
+            1 => continue,
+            late => shared.time.sleep(Duration::from_micros(late)),
+        }
         block.handed_ns = shared.now_ns();
         if tx.push(block).is_err() {
             // The ring filled meanwhile; the block is dropped and re-rendered next time.
@@ -2459,7 +2516,7 @@ mod tests {
     use super::*;
 
     fn callback(ring: usize, device_channels: usize) -> (Callback, rtrb::Producer<Block>, Arc<Shared>) {
-        let shared = Arc::new(Shared::new(48000));
+        let shared = Arc::new(Shared::new(48000, Clock::system()));
         let (prod, cons) = rtrb::RingBuffer::<Block>::new(ring);
         let cb = Callback {
             rx: cons,

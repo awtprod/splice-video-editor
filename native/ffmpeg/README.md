@@ -36,7 +36,7 @@ can still interpose symbols. Give development test commands their own library se
 keep the system FFmpeg CLI on its normal runtime path.
 
 The Linux image digest is in action.yml. Its apt sources use the timestamp in
-debian.sources. Windows starts from setup-msys2's pinned MSYS2 base installer and
+debian.sources (../ci/apt_install.sh is apt-get with a time limit). Windows starts from setup-msys2's pinned MSYS2 base installer and
 installs exact package files from msys2-packages.lock, each checked by SHA-256 (no
 rolling repository); regenerate the lock with msys2-lock.py to change the toolchain.
 FFmpeg's source is unmodified except on Windows, where windows-time.patch changes

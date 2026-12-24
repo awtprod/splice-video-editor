@@ -24,8 +24,7 @@ jobs:
           python3 desktop/linux/build.py artifacts/installer
       - name: Install the package
         run: |
-          sudo apt-get update
-          sudo apt-get install -y desktop-file-utils libgtk-3-bin openbox scrot xdotool xvfb ./artifacts/installer/Splice-Linux-amd64.deb
+          native/ci/apt_install.sh desktop-file-utils libgtk-3-bin openbox scrot xdotool xvfb ./artifacts/installer/Splice-Linux-amd64.deb
           desktop-file-validate /usr/share/applications/splice.desktop
           test "$(stat -c '%u:%g:%a' /opt/splice/chrome-sandbox)" = 0:0:4755
           node desktop/windows/fuses.mjs check /opt/splice/Splice
@@ -55,7 +54,7 @@ jobs:
       - name: Uninstall and keep user data
         run: |
           test -d "$RUNNER_TEMP/splice-config/Splice"
-          sudo apt-get remove -y splice
+          sudo timeout -k 10 120 apt-get remove -y splice
           test ! -e /usr/bin/splice
           test ! -e /usr/share/applications/splice.desktop
           test -d "$RUNNER_TEMP/splice-config/Splice"

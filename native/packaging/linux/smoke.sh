@@ -26,16 +26,16 @@ clean_log() {
 name=splice-video-editor
 id=io.github.awtprod.Splice
 export DEBIAN_FRONTEND=noninteractive SPLICE_GPU=software SPLICE_AUDIO_DEVICE=null
+apt_install() { "$here/../../ci/apt_install.sh" "$@"; }
 step() { echo; echo "== $*"; }
 fail() { echo "smoke: FAILED: $*" >&2; exit 1; }
 
 step "test tools (not Splice's dependencies): Xvfb, lavapipe, MIME and desktop databases, python, xz"
-apt-get update -q
-apt-get install -y -q --no-install-recommends xvfb xauth mesa-vulkan-drivers shared-mime-info \
+apt_install --no-install-recommends xvfb xauth mesa-vulkan-drivers shared-mime-info \
     desktop-file-utils xdg-utils libfile-mimeinfo-perl python3 xz-utils procps > /dev/null
 
 step "install $(basename "$deb")"
-apt-get install -y -q --no-install-recommends "$deb" | tail -3
+apt_install --no-install-recommends "$deb" | tail -3
 version=$(dpkg-query -W -f '${Version}' $name)
 # The programs' version: the package's without the smoke suffix, "~" back to "-" (0.2.0~alpha.1).
 app_version=${version%%+*}
@@ -177,7 +177,7 @@ done
 sleep 5
 kill -0 "$app_pid" 2> /dev/null || { cat "$out/running.log"; fail "the editor exited before the upgrade"; }
 before=$(readlink "/proc/$app_pid/exe")
-apt-get install -y -q --no-install-recommends "$work/next.deb" | tail -2
+apt_install --no-install-recommends "$work/next.deb" | tail -2
 sleep 3
 kill -0 "$app_pid" 2> /dev/null || { cat "$out/running.log"; fail "the running editor died during the upgrade"; }
 after=$(readlink "/proc/$app_pid/exe")
@@ -202,7 +202,7 @@ clean_log "$out/after-upgrade.log"
 splice --version
 
 step "remove: programs, menu entry and file type go; settings and projects stay"
-apt-get remove -y -q $name | tail -2
+timeout -k 10 120 apt-get remove -y -q $name | tail -2
 for gone in /usr/bin/splice-app /usr/lib/$name /usr/share/applications/$id.desktop /usr/share/mime/packages/$id.xml; do
     [ ! -e "$gone" ] || fail "$gone still there after remove"
 done
