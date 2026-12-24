@@ -26,6 +26,7 @@
 #![allow(clippy::needless_range_loop)]
 
 pub mod dsp;
+pub mod follow;
 pub mod layout;
 pub mod loudness;
 pub mod mixer;

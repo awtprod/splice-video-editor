@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use num_bigint::BigInt;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use serde_json::Value;
+use splice_audio::follow::Heard;
 use splice_model::migrate;
 
 use crate::media::{self, MediaRoots, ProbeBudget, Prober, Source};
@@ -573,8 +574,12 @@ pub fn build_cut(project: &Value, settings: &CutOptions<'_>) -> Result<Cut> {
     if timecode::frames_timecode(tc_start.saturating_add(cut.frames), &rate, drop).is_err() {
         return Err("The sequence runs past 24 hours of timecode; choose an earlier start timecode".into());
     }
-    for clip in clips.iter().filter(|c| c.is_object()) {
-        if let Some(event) = event_of(&mut cut, clip, &subclips, &source_index)? {
+    // What each sound comes in with, which can be its linked picture's transition.
+    let heard = splice_audio::follow::sounds_in(clips, ratio::to_f64(&rate));
+    let mut placed: Vec<Option<usize>> = vec![None; clips.len()];
+    for (n, (clip, heard)) in clips.iter().zip(&heard).enumerate().filter(|(_, (c, _))| c.is_object()) {
+        if let Some(event) = event_of(&mut cut, clip, heard.as_ref(), &subclips, &source_index)? {
+            placed[n] = Some(cut.events.len());
             let item = lookup(&py::str_of(get(clip, "mediaId"))).unwrap_or(&py::NONE);
             let fields: Vec<&str> = [
                 ("scene", "scene"),
@@ -596,7 +601,17 @@ pub fn build_cut(project: &Value, settings: &CutOptions<'_>) -> Result<Cut> {
             }
         }
     }
+    let dipping = camera_sounds(&mut cut, clips, &heard, &placed);
     hide_tracks(&mut cut, get(project, "trackState"));
+    // (A hidden track's sounds are clips of their own now, their dips listed.)
+    for (id, label) in dipping {
+        if cut.events.iter().any(|e| e.id == id && e.embedded_audio) {
+            cut.report.note(format!(
+                "{label}: its sound dips with its picture; timeline interchange has no such sound transition, so the \
+                 sound is exported with a crossfade."
+            ));
+        }
+    }
     timecode_policy(&mut cut, get(options, "unknownTimecode"))?;
     separate_overlaps(&mut cut);
     cut.events.sort_by_key(|e| (e.kind == "audio", e.track.abs(), e.record_in));
@@ -713,6 +728,37 @@ fn start_frames(options: &Value, project: &Value, rate: &Q, drop: bool) -> Resul
     }
 }
 
+/// A camera clip's sound is written with its picture, and so comes in and goes out with the picture's
+/// transitions. Lists the sounds that go out under a picture that has no sound there to cross with,
+/// and returns those (id, label) that dip with their picture.
+fn camera_sounds(
+    cut: &mut Cut,
+    clips: &[Value],
+    heard: &[Option<std::result::Result<splice_audio::follow::Heard, String>>],
+    placed: &[Option<usize>],
+) -> Vec<(String, String)> {
+    let out = splice_audio::follow::sounds_out(clips, ratio::to_f64(&cut.rate), heard);
+    let mut dipping = Vec::new();
+    for (n, at) in placed.iter().enumerate() {
+        let Some(event) = at.map(|at| &cut.events[at]).filter(|e| e.embedded_audio && e.enabled) else { continue };
+        let label = cut.label(event);
+        let told = |t: &str| ["cut", "crossfade", "dip"].contains(&t);
+        if event.transition.as_ref().is_some_and(|t| t.kind == "fade")
+            && !get(&clips[n], "audioTransition").as_str().is_some_and(told)
+        {
+            dipping.push((event.id.clone(), label.clone()));
+        }
+        let crosses = |j: usize| placed[j].is_some_and(|at| cut.events[at].embedded_audio && cut.events[at].enabled);
+        if out[n].as_ref().is_some_and(|(j, _)| !crosses(*j)) {
+            cut.report.note(format!(
+                "{label}: its sound fades out with the transition of the next picture, which has no sound there to \
+                 cross with; the sound is exported as a cut."
+            ));
+        }
+    }
+    dipping
+}
+
 /// A hidden picture track contributes no picture, but its clips still play their own sound
 /// (Splice's rule: hiding is picture only). Its clips are exported with the picture disabled
 /// (FCPXML `enabled="0"`, FCP 7 XML and OTIO `enabled` on the clip and the track; an EDL leaves
@@ -770,9 +816,14 @@ fn hide_tracks(cut: &mut Cut, state: &Value) {
             sound.embedded_audio = false;
             sound.markers.clear();
             sound.link_group = Some(group.clone());
-            if let Some(transition) = sound.transition.as_mut()
-                && transition.kind == "fade"
-            {
+            if sound.transition.as_ref().is_some_and(|t| t.kind == "fade") {
+                sound.transition = None;
+                cut.report.note(format!(
+                    "{}: its sound dips out and in again; timeline interchange has no such sound transition, so the \
+                     sound is exported as a cut.",
+                    sound.name
+                ));
+            } else if let Some(transition) = sound.transition.as_mut() {
                 transition.kind = "dissolve".into();
             }
             sounds.push(sound);
@@ -807,6 +858,7 @@ pub fn effects_named(fx: &Value) -> Vec<&'static str> {
     if !fx.is_object() {
         return Vec::new();
     }
+    let boost = get(fx, "boost").as_f64().is_some_and(|b| b != 0.0).then_some("boost");
     [("eq", "EQ"), ("comp", "compressor"), ("gate", "gate"), ("denoise", "de-noise")]
         .into_iter()
         .filter(|(key, _)| {
@@ -816,6 +868,7 @@ pub fn effects_named(fx: &Value) -> Vec<&'static str> {
                 && (*key != "eq" || py::truthy(get(effect, "bands")))
         })
         .map(|(_, name)| name)
+        .chain(boost)
         .collect()
 }
 
@@ -895,6 +948,7 @@ type Busy = Vec<((i64, i64), Vec<(i64, i64)>)>;
 fn event_of(
     cut: &mut Cut,
     clip: &Value,
+    heard: Option<&std::result::Result<Heard, String>>,
     subclips: &HashMap<String, Subclip>,
     source_ids: &HashMap<String, usize>,
 ) -> Result<Option<Event>> {
@@ -1120,24 +1174,41 @@ fn event_of(
     }
     let style = get(clip, "transition");
     let style_text = style.as_str();
-    if style_text.is_some_and(|s| TRANSITIONS.contains(&s)) && kind != "title" {
+    // A sound comes in as the mix plays it: with its picture's transition when it has none of its
+    // own, or as its override says. Its own dip is a dip too (the reference writes a crossfade and
+    // does not say so).
+    let told = get(clip, "audioTransition").as_str().is_some_and(|t| ["cut", "crossfade", "dip"].contains(&t));
+    let own = style_text.is_some_and(|s| TRANSITIONS.contains(&s));
+    let dips = style_text == Some("fade");
+    let as_heard = kind == "audio" && (told || dips || (!own && heard.is_some()));
+    let sized = |kind: &str, given: f64, before: f64, power: bool| {
+        let requested = given.max(1.0 / ratio::to_f64(&rate)).min(7200.0);
+        let before = seconds_frames(before.min(requested), &rate);
+        let length = seconds_frames(requested, &rate).min(frames + before);
+        Transition { kind: kind.to_string(), frames: length.max(1), before, power }
+    };
+    if as_heard {
+        match heard {
+            Some(Ok(h)) if h.crossfade => {
+                event.transition = Some(sized("dissolve", h.duration, h.before, h.power));
+            }
+            Some(Ok(_)) => cut.report.note(format!(
+                "{label}: its sound dips out and in again; timeline interchange has no such sound transition, so the \
+                 sound is exported as a cut."
+            )),
+            Some(Err(e)) => {
+                cut.report.note(format!("{label}: its sound transition is not carried ({e}); the cut is exported."))
+            }
+            None => {}
+        }
+    } else if own && kind != "title" {
         let style_text = style_text.unwrap_or_default();
         let given = py::number(get(clip, "transitionDuration"), 0.5, 0.0, f64::INFINITY);
         let given = if given == 0.0 { 0.5 } else { given };
-        let requested = given.max(1.0 / ratio::to_f64(&rate)).min(7200.0);
-        let before = py::number(get(clip, "transitionBefore"), 0.0, 0.0, f64::INFINITY).min(requested);
-        let length = seconds_frames(requested, &rate).min(frames + seconds_frames(before, &rate));
-        let mut transition = Transition {
-            kind: style_text.to_string(),
-            frames: length.max(1),
-            before: seconds_frames(before, &rate),
-            power: get(clip, "transitionMatchName").as_str() == Some("Constant Power"),
-        };
-        if style_text == "fade" && kind == "audio" {
-            transition.kind = "dissolve".into();
-        }
-        event.transition = Some(transition);
-    } else if style_text.is_some_and(|s| TRANSITIONS.contains(&s)) {
+        let before = py::number(get(clip, "transitionBefore"), 0.0, 0.0, f64::INFINITY);
+        let power = get(clip, "transitionMatchName").as_str() == Some("Constant Power");
+        event.transition = Some(sized(style_text, given, before, power));
+    } else if own {
         cut.report.note(format!("{label}: title transitions are not carried; the title cuts in and out."));
     } else if style_text == Some("native") {
         let match_name = get(clip, "transitionMatchName");
@@ -1267,7 +1338,7 @@ fn event_of(
         cut.report.note(format!("{label}: its channel mapping ({}) is not carried.", py::str_of(channel_map)));
     }
     let audio_transition = get(clip, "audioTransition");
-    if !(audio_transition.is_null() || audio_transition.as_str() == Some("auto")) {
+    if !(as_heard || audio_transition.is_null() || audio_transition.as_str() == Some("auto")) {
         cut.report
             .note(format!("{label}: its sound transition override ({}) is not carried.", py::str_of(audio_transition)));
     }
@@ -1582,5 +1653,18 @@ fn separate_overlaps(cut: &mut Cut) {
             Some((_, spans)) => spans.push((start, end)),
             None => busy.push(((side, track), vec![(start, end)])),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_boost_is_named_among_the_effects_left_out() {
+        let fx = serde_json::json!({"boost": 24, "comp": {"enabled": true}});
+        assert_eq!(effects_named(&fx), ["compressor", "boost"]);
+        let fx = serde_json::json!({"boost": 0});
+        assert!(effects_named(&fx).is_empty());
     }
 }

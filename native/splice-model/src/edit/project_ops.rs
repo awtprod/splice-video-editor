@@ -10,7 +10,10 @@ use super::commit;
 use super::ops::{Ctx, Outcome, ensure_unblocked};
 use crate::error::{Code, Result, fail};
 use crate::ids::{ClipId, MediaId};
-use crate::schema::{Clip, ClipKind, Media, Project, TrackCounts, TrackKind, TrackMix, TrackRef, Transform};
+use crate::schema::{
+    AudioFx, AudioTransition, AutomationPoint, ChannelMap, Clip, ClipKind, Media, Project, TrackAutomation,
+    TrackCounts, TrackKind, TrackMix, TrackRef, Transform,
+};
 use crate::time::Time;
 use crate::valid::ValidProject;
 
@@ -273,6 +276,123 @@ pub fn set_clip_look(p: &ValidProject, id: &str, look: &ClipLook, ctx: Ctx) -> O
     commit(p, next, ctx)
 }
 
+/// A change to a clip's sound (`Editor.updateClip` with the inspector's Audio fields). `Some`
+/// fields are set; a field set to its default is written as absent.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ClipSound {
+    /// Volume in percent, 0 to 200.
+    pub volume: Option<f64>,
+    /// Fade in, from 0 to the clip's length.
+    pub fade_in: Option<Time>,
+    /// Fade out, from 0 to the clip's length.
+    pub fade_out: Option<Time>,
+    /// How the source's channels are used.
+    pub channel_map: Option<ChannelMap>,
+    /// The sound's transition at the clip's start.
+    pub transition: Option<AudioTransition>,
+    /// The clip's effects (`Some(None)`: none).
+    pub fx: Option<Option<AudioFx>>,
+}
+
+/// Changes a clip's sound. One fade set alone leaves the other sounding as it did, also on a
+/// piece of a clip cut at a camera switch (`fades`). Values outside the ranges, a locked track and a clip that makes no
+/// sound are refused; the settings of `fx` are the caller's to check (`splice-audio` reads them).
+pub fn set_clip_sound(p: &ValidProject, id: &str, sound: &ClipSound, ctx: Ctx) -> Outcome {
+    let Some(clip) = p.clip(id) else { return Ok(None) };
+    if clip.kind == ClipKind::Title || (clip.kind == ClipKind::Video && clip.embedded_audio == Some(false)) {
+        return fail(Code::InvalidArgument, "This clip has no sound of its own.");
+    }
+    if p.track_locked(&clip.kind, clip.track) {
+        return fail(
+            Code::TrackLocked,
+            format!("Unlock {} track {} before editing.", clip.kind.as_str(), clip.track.index()),
+        );
+    }
+    if sound.volume.is_some_and(|v| !(0.0..=200.0).contains(&v)) {
+        return fail(Code::InvalidArgument, "Clip volume is 0 to 200 %.");
+    }
+    for (name, fade) in [("in", sound.fade_in), ("out", sound.fade_out)] {
+        if fade.is_some_and(|t| t < Time::ZERO || t > clip.duration) {
+            return fail(Code::InvalidArgument, format!("A fade {name} is at most as long as its clip."));
+        }
+    }
+    if matches!(sound.channel_map, Some(ChannelMap::Other(_)))
+        || matches!(sound.transition, Some(AudioTransition::Other(_)))
+    {
+        return fail(Code::InvalidArgument, "Unknown channel map or sound transition.");
+    }
+    ensure_unblocked(&ctx)?;
+    let mut next = p.to_project();
+    let i = next.clips.position(id).expect("found above");
+    {
+        let mut c = next.clips.make_mut(i);
+        if let Some(v) = sound.volume {
+            c.volume = Some(v);
+        }
+        if sound.fade_in.is_some() || sound.fade_out.is_some() {
+            super::fades::set_fades(&mut c, sound.fade_in, sound.fade_out)?;
+        }
+        if let Some(m) = &sound.channel_map {
+            c.channel_map = (*m != ChannelMap::Stereo).then(|| m.clone());
+        }
+        if let Some(t) = &sound.transition {
+            c.audio_transition = (*t != AudioTransition::Auto).then(|| t.clone());
+        }
+        if let Some(fx) = &sound.fx {
+            c.audio_fx = fx.clone().filter(|f| *f != AudioFx::default());
+        }
+    }
+    commit(p, next, ctx)
+}
+
+/// `Editor.updateTrackMix(track, {fx})`: an audio track's insert effects (`None`: none). The
+/// settings are the caller's to check, as in [`set_clip_sound`].
+pub fn set_track_fx(p: &ValidProject, track: u16, fx: Option<AudioFx>, ctx: Ctx) -> Outcome {
+    change_mix(p, track, ctx, |mix| {
+        mix.fx = fx.filter(|f| *f != AudioFx::default());
+        Ok(())
+    })
+}
+
+/// The most points a track's volume or pan automation has.
+pub const MAX_AUTOMATION_POINTS: usize = 2000;
+
+/// `Editor.setTrackAutomation(track, key, points)`: an audio track's volume (percent, 0 to 200) or
+/// pan (-100 to 100) points, in any order (none: the fader or pan applies again).
+pub fn set_track_automation(
+    p: &ValidProject,
+    track: u16,
+    pan: bool,
+    mut points: Vec<AutomationPoint>,
+    ctx: Ctx,
+) -> Outcome {
+    let (name, low, high) = if pan { ("Pan", -100.0, 100.0) } else { ("Volume", 0.0, 200.0) };
+    if points.len() > MAX_AUTOMATION_POINTS {
+        return fail(Code::InvalidArgument, format!("A track has at most {MAX_AUTOMATION_POINTS} automation points."));
+    }
+    if points.iter().any(|k| !(low..=high).contains(&k.value) || k.time < Time::ZERO) {
+        return fail(Code::InvalidArgument, format!("{name} automation is {low} to {high}."));
+    }
+    points.sort_by_key(|k| k.time);
+    if points.windows(2).any(|w| w[0].time == w[1].time) {
+        return fail(Code::InvalidArgument, "There is an automation point at that time already.");
+    }
+    change_mix(p, track, ctx, |mix| {
+        let mut all = mix.keyframes.take().unwrap_or_default();
+        let slot = if pan { &mut all.pan } else { &mut all.volume };
+        *slot = (!points.is_empty()).then_some(points);
+        mix.keyframes = (all != TrackAutomation::default()).then_some(all);
+        Ok(())
+    })
+}
+
+/// `Editor.setMasterFx(fx)`: the master bus's EQ and compressor (`None`: none).
+pub fn set_master_fx(p: &ValidProject, fx: Option<AudioFx>, ctx: Ctx) -> Outcome {
+    let mut next = p.to_project();
+    next.master_fx = fx.filter(|f| *f != AudioFx::default());
+    header_only(p, next, ctx)
+}
+
 /// A change to an audio track's mixer controls.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct MixPatch {
@@ -290,30 +410,38 @@ pub struct MixPatch {
 /// audio track number (1 for A1). Stored under the reference's key (`"-1"` for A1). A gain
 /// outside 0-200 % or a pan outside -100 to 100 is refused.
 pub fn set_track_mix(p: &ValidProject, track: u16, patch: MixPatch, ctx: Ctx) -> Outcome {
+    change_mix(p, track, ctx, |mix| {
+        if let Some(m) = patch.mute {
+            mix.mute = m.then_some(true);
+        }
+        if let Some(s) = patch.solo {
+            mix.solo = s.then_some(true);
+        }
+        if let Some(g) = patch.gain {
+            if !(g.is_finite() && (0.0..=200.0).contains(&g)) {
+                return fail(Code::InvalidArgument, "Track gain is 0 to 200 %.");
+            }
+            mix.gain = (g != 100.0).then_some(g);
+        }
+        if let Some(x) = patch.pan {
+            if !(x.is_finite() && (-100.0..=100.0).contains(&x)) {
+                return fail(Code::InvalidArgument, "Track pan is -100 to 100.");
+            }
+            mix.pan = (x != 0.0).then_some(x);
+        }
+        Ok(())
+    })
+}
+
+/// Changes an audio track's stored mix with `f` (a mix left at its defaults is not stored).
+fn change_mix(p: &ValidProject, track: u16, ctx: Ctx, f: impl FnOnce(&mut TrackMix) -> Result<()>) -> Outcome {
     if track == 0 || u32::from(track) > MAX_TRACK_COUNT {
         return fail(Code::InvalidArgument, "Choose a valid timeline track.");
     }
     let key = format!("-{track}");
     let current = p.track_mix.as_ref().and_then(|m| m.get(&key)).cloned().unwrap_or_default();
     let mut mix: TrackMix = current.clone();
-    if let Some(m) = patch.mute {
-        mix.mute = m.then_some(true);
-    }
-    if let Some(s) = patch.solo {
-        mix.solo = s.then_some(true);
-    }
-    if let Some(g) = patch.gain {
-        if !(g.is_finite() && (0.0..=200.0).contains(&g)) {
-            return fail(Code::InvalidArgument, "Track gain is 0 to 200 %.");
-        }
-        mix.gain = (g != 100.0).then_some(g);
-    }
-    if let Some(x) = patch.pan {
-        if !(x.is_finite() && (-100.0..=100.0).contains(&x)) {
-            return fail(Code::InvalidArgument, "Track pan is -100 to 100.");
-        }
-        mix.pan = (x != 0.0).then_some(x);
-    }
+    f(&mut mix)?;
     if mix == current {
         return Ok(None);
     }

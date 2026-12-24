@@ -62,11 +62,29 @@ pub struct TruePeak {
     seen: u64,
     /// The largest value so far, per channel.
     peak: Vec<f32>,
+    /// Oversampled points still to come whose taps reach across a gap ([`TruePeak::resume`]).
+    blind: usize,
 }
 
 impl TruePeak {
     pub fn new(channels: usize) -> TruePeak {
-        TruePeak { taps: table(), hist: vec![vec![0.0; TAPS - 1]; channels], seen: 0, peak: vec![0.0; channels] }
+        TruePeak {
+            taps: table(),
+            hist: vec![vec![0.0; TAPS - 1]; channels],
+            seen: 0,
+            peak: vec![0.0; channels],
+            blind: 0,
+        }
+    }
+
+    /// What comes next does not follow what came before: `silence` lies before it, or sound that
+    /// was not given. The jump is not in the signal, so it makes no peak: next to sound that is
+    /// not known only the samples themselves count, until the taps are past it.
+    pub fn resume(&mut self, silence: bool) {
+        for h in &mut self.hist {
+            h.fill(0.0);
+        }
+        self.blind = if silence { 0 } else { TAPS - 1 };
     }
 
     /// The delay, in input samples, between an input and the oversampled values around it.
@@ -85,7 +103,7 @@ impl TruePeak {
             for n in 0..frames {
                 let window = &h[n..n + TAPS];
                 let mut m = window[HALF - 1].abs();
-                for row in &self.taps {
+                for row in self.taps.iter().filter(|_| n >= self.blind) {
                     let mut acc = 0f32;
                     for (a, b) in window.iter().zip(row.iter()) {
                         acc += a * b;
@@ -103,6 +121,7 @@ impl TruePeak {
             each(start + n as i64, m);
         }
         self.seen += frames as u64;
+        self.blind = self.blind.saturating_sub(frames);
     }
 
     /// Pushes silence through so the last inputs' oversampled values are seen.

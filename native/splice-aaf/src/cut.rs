@@ -132,6 +132,9 @@ pub struct Event {
     pub pan: f64,
     /// The exact source In point (seconds), not snapped to frames, for sound.
     pub sound_in: Option<Q>,
+    /// See [`crate::flatten::GOES_OUT`] and [`crate::flatten::NESTED_IN`].
+    pub goes_out: bool,
+    pub nested_in: Option<String>,
 }
 
 impl Event {
@@ -215,6 +218,9 @@ pub fn effects_named(fx: Option<&Json>) -> Vec<&'static str> {
                 out.push(name);
             }
         }
+    }
+    if fx.get("boost").and_then(Json::as_f64).is_some_and(|b| b != 0.0) {
+        out.push("boost");
     }
     out
 }
@@ -644,6 +650,8 @@ fn make_event(
         },
         pan: number(clip.get("pan"), 0.0, -100.0, 100.0),
         sound_in: None,
+        goes_out: clip.contains_key(crate::flatten::GOES_OUT),
+        nested_in: clip.get(crate::flatten::NESTED_IN).and_then(Json::as_str).map(str::to_string),
     };
     let asked = any(clip.get("speed").or(Some(&Json::from(1))), 1.0);
     if (asked - event.speed.to_f64()).abs() > 1e-6 {
@@ -707,16 +715,13 @@ fn make_event(
             let requested = requested.max(1.0 / rate.to_f64()).min(7200.0);
             let before = number(clip.get("transitionBefore"), 0.0, 0.0, f64::INFINITY).min(requested);
             let length = seconds_frames(requested, rate).min(frames + seconds_frames(before, rate));
-            let mut t = Transition {
+            // (A sound's "fade" is a dip: `plan` writes the cut and says so.)
+            event.transition = Some(Transition {
                 kind: s.to_string(),
                 frames: length.max(1),
                 before: seconds_frames(before, rate),
                 power: clip.get("transitionMatchName").and_then(Json::as_str) == Some("Constant Power"),
-            };
-            if s == "fade" && kind == Kind::Audio {
-                t.kind = "dissolve".into();
-            }
-            event.transition = Some(t);
+            });
         }
         Some(s) if TRANSITIONS.contains(&s) => {
             report.note(format!("{label}: title transitions are not carried; the title cuts in and out."));
@@ -1050,4 +1055,17 @@ fn separate_overlaps(cut: &mut Cut) {
 /// `q_frames` re-exported for the plan (exact seconds to frames).
 pub fn frames_of(seconds: Q, rate: Q) -> i64 {
     q_frames(seconds, rate)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_boost_is_named_among_the_effects_left_out() {
+        let fx = serde_json::json!({"boost": 24, "comp": {"enabled": true}});
+        assert_eq!(effects_named(Some(&fx)), ["compressor", "boost"]);
+        let fx = serde_json::json!({"boost": 0});
+        assert!(effects_named(Some(&fx)).is_empty());
+    }
 }

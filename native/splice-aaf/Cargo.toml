@@ -11,8 +11,9 @@ publish.workspace = true
 
 [dependencies]
 splice-model = { path = "../splice-model" }
-# Consolidation reads source channels through splice-audio's offline source readers.
-splice-audio = { path = "../splice-audio", default-features = false, optional = true }
+# What a sound comes in with, as the mix plays it. With `media`, consolidation also reads source
+# channels through splice-audio's offline source readers.
+splice-audio = { path = "../splice-audio", default-features = false }
 # Probing a source file for what its media item does not say (duration, sound layout, timecode).
 ffmpeg-next = { workspace = true, optional = true }
 splice-media = { workspace = true, optional = true }
@@ -21,7 +22,7 @@ serde_json.workspace = true
 [features]
 default = ["media"]
 # Consolidation and probing (FFmpeg). Off, the crate writes and reads AAF and linked turnovers.
-media = ["dep:splice-audio", "splice-audio/media", "dep:ffmpeg-next", "dep:splice-media"]
+media = ["splice-audio/media", "dep:ffmpeg-next", "dep:splice-media"]
 
 [dev-dependencies]
 splice-testmedia.workspace = true

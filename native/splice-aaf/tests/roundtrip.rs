@@ -263,3 +263,126 @@ fn the_report_counts_the_clip_markers_the_editor_lists() {
     assert!(general.contains("clip marker \"First backwards\" lies outside the part"), "{general}");
     std::fs::remove_dir_all(dir).ok();
 }
+
+/// Two pictures end to end on V1 with their linked sounds on A1, from frame 0 and 50; `picture`
+/// and `sound` are the second pair's settings.
+fn pairs(dir: &Path, picture: Json, sound: Json) -> Json {
+    let mut p = timeline(dir);
+    let mut film = p["media"][1].clone();
+    film["id"] = json!("film");
+    film["type"] = json!("video");
+    p["media"].as_array_mut().unwrap().push(film);
+    let pair = |n: i64, picture: &Json, sound: &Json| {
+        let link = json!({"linkGroup": format!("g{n}")});
+        let mut v = clip(&format!("v{n}"), "film", n * 50, 50, 2.0, 1, link.clone());
+        v["type"] = json!("video");
+        v["embeddedAudio"] = json!(false);
+        let mut a = clip(&format!("a{n}"), "m", n * 50, 50, 2.0, -1, link);
+        v.as_object_mut().unwrap().extend(picture.as_object().unwrap().clone());
+        a.as_object_mut().unwrap().extend(sound.as_object().unwrap().clone());
+        [v, a]
+    };
+    p["clips"] = json!([pair(0, &json!({}), &json!({})), pair(1, &picture, &sound)].concat());
+    p
+}
+
+fn with(style: &str, frames: i64, before: i64) -> Json {
+    json!({"transition": style, "transitionDuration": frames as f64 / 25.0, "transitionBefore": before as f64 / 25.0})
+}
+
+/// The sound transitions of the written file (kind, place, length and its part before the cut, in
+/// frames), and the report's lines that name a sound's transition.
+fn written(project: &Json) -> (Vec<(&'static str, i64, i64, i64)>, String) {
+    let (data, plan) = turnover::linked(project, &export()).unwrap();
+    let comp = composition(&Aaf::read(&data).unwrap()).unwrap();
+    let frames = |samples: i64| {
+        assert_eq!(samples % 1920, 0);
+        samples / 1920
+    };
+    let all = comp.tracks.iter().flat_map(|t| &t.transitions);
+    let all = all.map(|t| (t.kind, frames(t.at), frames(t.length), frames(t.cut))).collect();
+    let text = turnover::report_text(&plan, &[]);
+    let named =
+        |l: &&str| ["sound dips", "transition", "crossfade needs", "constant-power"].iter().any(|w| l.contains(w));
+    (all, text.lines().filter(named).filter(|l| l.contains(" at 10:00:")).collect::<Vec<_>>().join("\n"))
+}
+
+#[test]
+fn a_sound_is_turned_over_with_the_transition_the_mix_plays() {
+    let dir = scratch("follow");
+    let none = json!({});
+    let told = |to: &str| json!({"audioTransition": to});
+    for (frames, before) in [(10, 5), (10, 0), (10, 10), (15, 4)] {
+        let crossed = (vec![("crossfade", 50 - before, frames, before)], String::new());
+        for (picture, sound) in [
+            (with("dissolve", frames, before), none.clone()),
+            (with("wipe", frames, before), none.clone()),
+            (with("fade", frames, before), told("crossfade")),
+            (none.clone(), with("dissolve", frames, before)),
+        ] {
+            assert_eq!(written(&pairs(&dir, picture.clone(), sound.clone())), crossed, "{picture} {sound}");
+        }
+        for (picture, sound) in [
+            (with("fade", frames, before), none.clone()),
+            (with("dissolve", frames, before), told("dip")),
+            (none.clone(), with("fade", frames, before)),
+        ] {
+            let (all, lines) = written(&pairs(&dir, picture.clone(), sound.clone()));
+            assert_eq!(all, [], "{picture} {sound}");
+            assert!(lines.contains("(A1 at 10:00:02:00): its sound dips out and in again"), "{lines}");
+        }
+    }
+    for style in ["dissolve", "fade"] {
+        let cut = written(&pairs(&dir, with(style, 10, 5), told("cut")));
+        assert_eq!(cut, (vec![], String::new()), "a cut is what it is");
+    }
+    // The curve comes along.
+    let mut power = with("dissolve", 10, 5);
+    power["transitionMatchName"] = json!("Constant Power");
+    let (all, lines) = written(&pairs(&dir, power, none.clone()));
+    assert_eq!((all.len(), lines.contains("constant-power crossfade")), (1, true), "{lines}");
+    // With no sound before it, a dip is a fade in after the cut.
+    for (picture, sound) in [(with("fade", 10, 4), none.clone()), (none.clone(), with("fade", 10, 4))] {
+        let mut p = pairs(&dir, picture, sound);
+        p["clips"].as_array_mut().unwrap().drain(..2);
+        let (all, lines) = written(&p);
+        assert_eq!(all, [("fade_in", 50, 6, 0)]);
+        assert!(!lines.contains("dips"), "{lines}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn nested_and_camera_sound_is_turned_over_as_the_mix_plays_it() {
+    let dir = scratch("follow-nested");
+    // In a nested sequence the sound is parted from its picture when it is flattened.
+    let nest = |picture: Json, sound: Json| {
+        let mut p = pairs(&dir, picture, sound);
+        let inner = p.clone();
+        p["media"] = json!([{"id": "n", "name": "Scene", "type": "video", "duration": 4, "nestedProject": inner}]);
+        p["clips"] = json!([clip("outer", "n", 0, 100, 0.0, -1, json!({}))]);
+        written(&p)
+    };
+    assert_eq!(nest(with("dissolve", 10, 5), json!({})).0, [("crossfade", 45, 10, 5)]);
+    assert_eq!(nest(with("dissolve", 10, 5), json!({"audioTransition": "cut"})), (vec![], String::new()));
+    let (all, lines) = nest(with("fade", 10, 5), json!({}));
+    assert!(all.is_empty() && lines.contains("its sound dips out and in again"), "{lines}");
+    // A camera clip's own sound.
+    let camera = |picture: Json| {
+        let mut p = pairs(&dir, picture, json!({}));
+        p["clips"].as_array_mut().unwrap().retain(|c| c["type"] == "video");
+        for c in p["clips"].as_array_mut().unwrap() {
+            c["embeddedAudio"] = json!(true);
+        }
+        written(&p)
+    };
+    assert_eq!(camera(with("dissolve", 10, 5)).0, [("crossfade", 45, 10, 5)]);
+    let (all, lines) = camera(with("fade", 10, 5));
+    assert!(all.is_empty() && lines.contains("(V1 at 10:00:02:00): its sound dips out"), "{lines}");
+    for (to, want) in [("cut", vec![]), ("crossfade", vec![("crossfade", 45, 10, 5)])] {
+        let mut told = with("fade", 10, 5);
+        told["audioTransition"] = json!(to);
+        assert_eq!(camera(told), (want, String::new()), "{to}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}

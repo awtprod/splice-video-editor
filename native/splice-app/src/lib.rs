@@ -10,6 +10,7 @@
 
 pub mod about;
 pub mod app;
+pub mod automation;
 pub mod background;
 pub mod captions;
 pub mod clip_menu;
@@ -31,6 +32,7 @@ pub mod interchange;
 pub mod kept;
 pub mod keymap;
 pub mod long_lines;
+pub mod loudness;
 pub mod markers;
 pub mod media_files;
 pub mod mixer;
@@ -47,6 +49,7 @@ pub mod scopes;
 pub mod sequence_ui;
 pub mod session_end;
 pub mod sound;
+pub mod sound_fx;
 pub mod source;
 pub mod stabilise;
 pub mod strips;
@@ -55,6 +58,7 @@ pub mod theme;
 pub mod timeline;
 pub mod timeline_io;
 pub mod title_ui;
+pub mod transitions;
 pub mod trim;
 pub mod writer;
 

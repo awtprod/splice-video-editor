@@ -41,11 +41,13 @@ pub enum Tab {
     Multicam,
     /// The effect controls (crop, masks, key, blend, stabilisation).
     Effects,
+    /// The sound effects of a clip, a track or the master bus.
+    SoundFx,
 }
 
 impl Tab {
     /// Every panel.
-    pub const ALL: [Tab; 12] = [
+    pub const ALL: [Tab; 13] = [
         Tab::Bins,
         Tab::Source,
         Tab::Program,
@@ -58,6 +60,7 @@ impl Tab {
         Tab::Mixer,
         Tab::Multicam,
         Tab::Effects,
+        Tab::SoundFx,
     ];
     /// The panel's title.
     pub fn title(self) -> &'static str {
@@ -74,6 +77,7 @@ impl Tab {
             Tab::Mixer => "Mixer",
             Tab::Multicam => "Multicam",
             Tab::Effects => "Effect controls",
+            Tab::SoundFx => "Sound effects",
         }
     }
 }
@@ -90,9 +94,21 @@ pub fn default_layout() -> DockState<Tab> {
     s.split_right(
         right,
         0.68,
-        vec![Tab::Inspector, Tab::Effects, Tab::Colour, Tab::Markers, Tab::Captions, Tab::Mixer],
+        vec![Tab::Inspector, Tab::Effects, Tab::Colour, Tab::Markers, Tab::Captions, Tab::Mixer, Tab::SoundFx],
     );
     s.split_left(bottom, 0.26, vec![Tab::Bins]);
+    d
+}
+
+/// A layout saved before the sound effects panel existed gets it beside the mixer.
+fn with_sound_fx(mut d: DockState<Tab>) -> DockState<Tab> {
+    if d.find_tab(&Tab::SoundFx).is_none()
+        && let Some(at) = d.find_tab(&Tab::Mixer)
+        && let Ok(leaf) = d.leaf_mut(at.node_path())
+    {
+        // (Behind the tab the user left in front.)
+        leaf.tabs.push(Tab::SoundFx);
+    }
     d
 }
 
@@ -234,6 +250,8 @@ pub fn remember_document_paths(d: &Document) {
 pub struct Status {
     pub text: String,
     pub error: bool,
+    /// An edit was refused: gone after the next edit that is made (a failure stays).
+    pub refusal: bool,
     pub at: Instant,
 }
 
@@ -341,6 +359,12 @@ pub struct SpliceApp {
     pub program_rect: Option<egui::Rect>,
     pub colour: crate::colour::ColourPage,
     pub effects: crate::effects::EffectsPanel,
+    /// The selected transition.
+    pub joins: crate::transitions::State,
+    /// The tracks' volume and pan curves on the timeline.
+    pub automation: crate::automation::State,
+    /// The sound effects panel and the loudness meter.
+    pub sound_fx: crate::sound_fx::State,
     /// Where each media item's file is, found off the interface thread (the bins read it).
     pub media_files: crate::media_files::MediaFiles,
     pub scopes: crate::scopes::ScopesView,
@@ -422,6 +446,7 @@ impl SpliceApp {
         let dock = std::fs::read_to_string(config_dir.join("layout.ron"))
             .ok()
             .and_then(|t| ron::from_str::<DockState<Tab>>(&t).ok())
+            .map(with_sound_fx)
             .filter(|d| Tab::ALL.iter().all(|t| d.find_tab(t).is_some()))
             .unwrap_or_else(default_layout);
         let renderer: Box<dyn ProgramRenderer> = if gpu.is_some() {
@@ -496,6 +521,9 @@ impl SpliceApp {
             program_rect: None,
             colour: Default::default(),
             effects: Default::default(),
+            joins: Default::default(),
+            automation: Default::default(),
+            sound_fx: Default::default(),
             media_files: Default::default(),
             scopes: Default::default(),
             trim: None,
@@ -565,12 +593,17 @@ impl SpliceApp {
 
     /// Shows a message in the status bar.
     pub fn notify(&mut self, text: impl Into<String>) {
-        self.status = Some(Status { text: text.into(), error: false, at: Instant::now() });
+        self.status = Some(Status { text: text.into(), error: false, refusal: false, at: Instant::now() });
     }
 
-    /// Shows a refusal or failure in the status bar.
+    /// Shows a refusal in the status bar, until the next edit.
     pub fn notify_error(&mut self, text: impl Into<String>) {
-        self.status = Some(Status { text: text.into(), error: true, at: Instant::now() });
+        self.status = Some(Status { text: text.into(), error: true, refusal: true, at: Instant::now() });
+    }
+
+    /// Shows a failure in the status bar.
+    pub fn notify_failure(&mut self, text: impl Into<String>) {
+        self.status = Some(Status { text: text.into(), error: true, refusal: false, at: Instant::now() });
     }
 
     /// A failed operation (a project that would not open or save, media that would not import,
@@ -579,7 +612,7 @@ impl SpliceApp {
     pub fn show_error(&mut self, title: &str, reason: impl Into<String>) {
         let reason = reason.into();
         log::warn!("{title}: {reason}");
-        self.notify_error(format!("{title}: {reason}"));
+        self.notify_failure(format!("{title}: {reason}"));
         self.errors.push_back((title.to_string(), reason));
         if matches!(self.dialog, None | Some(Dialog::Busy(_)) | Some(Dialog::Saving(_)))
             && let Some((t, r)) = self.errors.pop_front()
@@ -679,6 +712,10 @@ impl SpliceApp {
             self.doc.autosave_dir = autosave_dir;
         }
         self.selection.clear();
+        self.joins = Default::default();
+        self.automation = Default::default();
+        self.sound_fx = Default::default();
+        self.program.audio.reset_loudness();
         self.source.close();
         self.timeline = TimelineView::default();
         self.inspector = InspectorState::default();
@@ -1296,6 +1333,10 @@ impl SpliceApp {
         self.tick_transport();
         self.scrub_sound();
         let metering = self.levels.update(self.program.audio.meters());
+        self.sound_fx.loudness = self.program.audio.loudness();
+        if self.program.audio.measuring() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
         phases.mark("transport and sound");
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));
@@ -1605,6 +1646,7 @@ impl SpliceApp {
                 self.menu_item(ui, "Lift", Action::Lift);
                 self.menu_item(ui, "Extract", Action::Extract);
                 self.menu_item(ui, "Add default transition", Action::DefaultTransition);
+                self.menu_item(ui, "Add default sound transition", Action::DefaultAudioTransition);
                 ui.separator();
                 self.menu_item(ui, "Nest…", Action::Nest);
                 ui.separator();
@@ -1806,7 +1848,7 @@ impl TabViewer for Tabs<'_> {
 
     fn scroll_bars(&self, tab: &Tab) -> [bool; 2] {
         match tab {
-            Tab::Inspector | Tab::Markers | Tab::Captions => [false, true],
+            Tab::Inspector | Tab::Markers | Tab::Captions | Tab::SoundFx => [false, true],
             // The effect controls scroll themselves.
             Tab::Effects => [false, false],
             Tab::Mixer => [true, false],
@@ -1830,6 +1872,7 @@ impl TabViewer for Tabs<'_> {
             Tab::Mixer => self.app.mixer_ui(ui),
             Tab::Multicam => self.app.multicam_ui(ui),
             Tab::Effects => self.app.effects_ui(ui),
+            Tab::SoundFx => self.app.sound_fx_ui(ui),
         }
     }
 }

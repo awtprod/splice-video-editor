@@ -14,7 +14,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::nest::{media_depth, referenced_media};
-use super::ops::{Ctx, Outcome, clear_range, ensure_unblocked, insert_space};
+use super::ops::{Ctx, Outcome, clear_range, ensure_unblocked, insert_space, own_sound_transition};
 use super::sequence::refit_clip;
 use super::{Ids, commit, linked_clips};
 use crate::error::{Code, Result, fail};
@@ -93,7 +93,8 @@ pub fn copy_clips(p: &ValidProject, ids: &[ClipId], linking: bool) -> Result<Cli
         .map(|c| (c.lane(), p.frame_rate.frame_round(c.end())))
         .collect();
     for c in &mut clips {
-        if c.transition_kind() != Transition::None
+        let own_sound = own_sound_transition(c);
+        if (c.transition_kind() != Transition::None || own_sound)
             && left_behind.contains(&(c.lane(), p.frame_rate.frame_round(c.start)))
         {
             let c = Arc::make_mut(c);
@@ -102,6 +103,9 @@ pub fn copy_clips(p: &ValidProject, ids: &[ClipId], linking: bool) -> Result<Cli
             c.transition_duration = None;
             c.transition_match_name = None;
             c.transition_clock = None;
+            if own_sound {
+                c.audio_transition = None;
+            }
         }
     }
     let media = referenced_media(p, &clips);

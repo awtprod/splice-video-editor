@@ -32,6 +32,19 @@ answers on stdout: the surface the reference tests run against (see Conformance)
 | Markers | through each format above | through each format above | see each row: name and position everywhere, a clip's on the frame the editor lists it at; note and duration in FCPXML, xmeml and OTIO; colour in OTIO and EDL locators | colour in FCPXML and xmeml |
 | AAF | refused here | | | `splice-aaf` |
 
+A sound that follows its linked picture's transition is written with that crossfade as its own, in
+every format and the sound EDL (`splice_audio::follow`, the mix's rule). A sound that dips out and in
+again, by its own transition, its picture's or its override, has no equivalent: it is written as a cut
+and listed in the report (the reference writes its own dip as a crossfade and does not say so; the
+difference is meant). A dip with no sound before it only fades in, and is written as the crossfade from
+nothing it sounds like. A sound that cuts under its picture's transition stays a cut: FCPXML writes such
+a pair as two clips, since a transition on an A/V clip is the sound's too, and every import marks such a
+sound "Cut" so that it does not follow its picture again. A camera clip's sound is written with its
+picture: one that dips with it is a crossfade in the file, and one that fades out under a next picture
+without sound is a cut; the report names both. `tests/layouts.rs` exports every way two sounds can meet
+at a cut (`splice-audio/tests/layouts`), imports each format and compares it with the mix: the same, or
+named in the report.
+
 Untrusted input: the XML parser (`quick-xml`) never reads a DTD and expands only the five
 predefined entities and character references; a document with a DTD subset, an external
 identifier or an entity declaration is refused, as are documents over 20 MB, 200,000 elements or

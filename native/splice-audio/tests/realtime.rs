@@ -190,6 +190,101 @@ fn plays_without_allocating_on_the_device_thread_or_underrunning() {
 }
 
 #[test]
+fn what_was_played_is_handed_out_once_for_the_loudness_meter() {
+    let (engine, _) = start(Layout::Stereo, 2, 256);
+    let mut heard = Vec::new();
+    engine.play();
+    for _ in 0..5 {
+        wait(100);
+        assert_eq!(engine.take_played(&mut heard), 0, "nothing lost");
+    }
+    engine.pause();
+    wait(100);
+    engine.take_played(&mut heard);
+    // The tone of the clip, from its first sample, on both sides at the centre's level.
+    let frames = heard.len() / 2;
+    assert!((14_400..38_400).contains(&frames), "{frames} frames of about 24000");
+    for (i, f) in heard.as_chunks::<2>().0.iter().enumerate().take(12_000) {
+        let want = 0.5 * std::f64::consts::FRAC_1_SQRT_2 * (std::f64::consts::TAU * 1000.0 * i as f64 / 48000.0).sin();
+        assert!((f64::from(f[0]) - want).abs() < 1e-3 && f[0] == f[1], "frame {i}: {f:?}, not {want}");
+    }
+    // Paused: nothing more. A shuttle's sound is not the program's.
+    let before = heard.len();
+    wait(100);
+    engine.take_played(&mut heard);
+    assert_eq!(heard.len(), before);
+    engine.set_rate(4.0);
+    wait(300);
+    engine.take_played(&mut heard);
+    assert_eq!(heard.len(), before, "a shuttle is not measured");
+    assert_eq!(DEVICE_ALLOCS.load(Ordering::Relaxed), 0, "the device callback allocated");
+}
+
+#[test]
+fn what_was_played_says_where_it_does_not_follow_on() {
+    use splice_audio::realtime::Start;
+    let (engine, _) = start(Layout::Stereo, 2, 256);
+    let mut heard = Vec::new();
+    engine.play();
+    wait(200);
+    // From the sequence's start, and then on without a jump.
+    assert_eq!(engine.take_heard(&mut heard), (0, vec![Start { frame: 0, sequence_start: true }]));
+    wait(200);
+    assert_eq!(engine.take_heard(&mut heard), (0, vec![]));
+    // Moved while it plays: the jump is where the samples say it is.
+    let mut around = Vec::new();
+    wait(100);
+    engine.seek(RATE as i64 * 10 + 12);
+    wait(300);
+    let (_, starts) = engine.take_heard(&mut around);
+    let [Start { frame, sequence_start: false }] = starts[..] else { panic!("one jump: {starts:?}") };
+    // (12 samples of a 1 kHz tone at 48 kHz: a quarter of a wave, so it starts at the crest.)
+    let crest = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+    assert!(frame > 0 && (around[frame * 2] - crest).abs() < 1e-2, "{} at frame {frame}", around[frame * 2]);
+    // Stopped and started in the same place it follows on; from elsewhere it does not.
+    engine.pause();
+    wait(100);
+    engine.take_heard(&mut heard);
+    engine.seek(RATE as i64 * 5);
+    engine.play();
+    wait(200);
+    heard.clear();
+    assert_eq!(engine.take_heard(&mut heard), (0, vec![Start { frame: 0, sequence_start: false }]));
+    // Unread for longer than the ring holds: what is lost is a jump too.
+    wait(5600);
+    heard.clear();
+    let (lost, starts) = engine.take_heard(&mut heard);
+    assert!(lost > 0 && starts.is_empty(), "{lost} {starts:?}");
+    wait(100);
+    let (_, starts) = engine.take_heard(&mut heard);
+    assert_eq!(starts, [Start { frame: 0, sequence_start: false }]);
+    assert_eq!(DEVICE_ALLOCS.load(Ordering::Relaxed), 0, "the device callback allocated");
+}
+
+#[test]
+fn what_was_played_is_whole_across_the_end_of_the_taps_ring() {
+    let (engine, _) = start(Layout::Stereo, 2, 256);
+    let mut heard = Vec::new();
+    engine.play();
+    // The ring holds 5 s: the second reading runs over its end and on from its start.
+    for ms in [3500, 2200] {
+        wait(ms);
+        assert_eq!(engine.take_played(&mut heard), 0, "nothing lost");
+    }
+    engine.pause();
+    wait(100);
+    engine.take_played(&mut heard);
+    let frames = heard.len() / 2;
+    assert!(frames as f64 > splice_audio::realtime::TAP_SECONDS * 48000.0 + 12_000.0, "{frames} frames");
+    let played = engine.clock_seconds();
+    assert!((frames as f64 / 48000.0 - played).abs() < 0.1, "{frames} frames in {played} s");
+    for (i, f) in heard.as_chunks::<2>().0.iter().enumerate() {
+        let want = 0.5 * std::f64::consts::FRAC_1_SQRT_2 * (std::f64::consts::TAU * 1000.0 * i as f64 / 48000.0).sin();
+        assert!((f64::from(f[0]) - want).abs() < 1e-3 && f[0] == f[1], "frame {i}: {f:?}, not {want}");
+    }
+}
+
+#[test]
 fn seek_pause_shuttle_and_scrub_move_the_clock() {
     let (engine, _) = start(Layout::Stereo, 2, 256);
     engine.seek(RATE as i64 * 10);

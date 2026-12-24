@@ -2880,6 +2880,31 @@ impl<'w, 's> Writer<'w, 's> {
                 place,
             });
         }
+        // A linked sound comes in with its picture's transition; Resolve gets neither, so both are
+        // named (unless Resolve keeps the picture's as it was).
+        let clips: Vec<Json> = placed.iter().map(|p| Json::Object(p.clip.clone())).collect();
+        let heard = splice_audio::follow::sounds_in(&clips, timeline.rate.f64());
+        for (p, h) in placed.iter().zip(heard) {
+            let Some(Ok(h)) = h.filter(|_| p.kind == "audio") else { continue };
+            // (A dip no sound leads up to is heard as a crossfade from nothing, and is a dip by name.)
+            let told = p.clip.get("audioTransition").is_some_and(|t| !t.is_null() && t != "auto");
+            let Some(picture) = h.follows.filter(|_| !told).and_then(|n| placed.get(n)) else { continue };
+            if !kept.contains(&json::key(picture.clip.get("resolveTransitionId"))) {
+                self.report.at(
+                    NOT_WRITTEN,
+                    if picture.clip.get("transition").is_none_or(|t| t != "fade") {
+                        "Sound crossfades that follow a picture transition (the sound cuts in Resolve)"
+                    } else {
+                        "Sound dips that follow a picture transition (the sound cuts in Resolve)"
+                    },
+                    format!(
+                        "{name} · {} at {:.2} s",
+                        if truthy(p.clip.get("title")) { json::show(&p.clip["title"]) } else { "Clip".into() },
+                        json::number_or_bool(p.clip.get("start")).unwrap_or(0.0)
+                    ),
+                );
+            }
+        }
         let offered: HashSet<String> = candidates.iter().map(|c| json::key(c.clip.get("id"))).collect();
         let unoffered: Vec<String> = pending.iter().map(|(k, _)| k.clone()).filter(|k| !offered.contains(k)).collect();
         let restore = |this: &mut Self,

@@ -465,16 +465,25 @@ fn dsp_check(section: Option<&Value>, bounds: &[(&str, f64, f64)], label: &str) 
     Ok(())
 }
 
-/// `validateFx(fx, kinds)`.
+/// The most a clip or track is boosted, dB ([`crate::schema::AudioFx::boost`]).
+pub const MAX_BOOST_DB: f64 = 36.0;
+
+/// `validateFx(fx, kinds)`, and the native `boost` of clips and tracks (which the reference does
+/// not know: its message names its own kinds).
 pub fn validate_fx(fx: Option<&Value>, kinds: &[&str]) -> Msg {
     if nullish(fx) {
         return Ok(());
     }
-    let ok = plain_object(fx).is_some_and(|o| o.keys().all(|k| kinds.contains(&k.as_str())));
+    let boosts = kinds.contains(&"gate");
+    let ok =
+        plain_object(fx).is_some_and(|o| o.keys().all(|k| kinds.contains(&k.as_str()) || (boosts && k == "boost")));
     if !ok {
         return fail(format!("Invalid audio effects: use {}", kinds.join(", ")));
     }
     let fx = fx.expect("present");
+    if get(fx, "boost").is_some() && !in_range(get(fx, "boost"), 0.0, MAX_BOOST_DB) {
+        return fail(format!("Invalid boost: use a number from 0 to {}", js::number_text(MAX_BOOST_DB)));
+    }
     if let Some(eq) = get(fx, "eq") {
         dsp_check(Some(eq), &[], "EQ")?;
         let Some(bands) = array(get(eq, "bands")).filter(|b| b.len() <= 8) else {
@@ -685,6 +694,14 @@ mod tests {
             fail("Invalid gate attack: use a number from 0.01 to 9000")
         );
         assert_eq!(validate_fx(Some(&json!({"gate": {}})), &MASTER_FX), fail("Invalid audio effects: use eq, comp"));
+        assert_eq!(validate_fx(Some(&json!({"boost": 24, "eq": {"bands": []}})), &ALL_FX), Ok(()));
+        for bad in [json!(-1), json!(36.5), json!("loud")] {
+            assert_eq!(
+                validate_fx(Some(&json!({"boost": bad})), &ALL_FX),
+                fail("Invalid boost: use a number from 0 to 36")
+            );
+        }
+        assert_eq!(validate_fx(Some(&json!({"boost": 3})), &MASTER_FX), fail("Invalid audio effects: use eq, comp"));
         assert_eq!(validate_lut(&json!({"size": 2, "data": vec![0; 24]}), 100.0), Ok(()));
         assert_eq!(validate_lut(&json!({"size": 2, "data": vec![9; 24]}), 100.0), fail("Invalid 3D LUT sample."));
         assert_eq!(

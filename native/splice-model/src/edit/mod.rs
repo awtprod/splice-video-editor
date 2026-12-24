@@ -15,6 +15,7 @@ pub mod captions;
 pub mod checks;
 pub mod clipboard;
 pub mod curves;
+mod fades;
 pub mod multicam;
 pub mod nest;
 pub mod ops;
