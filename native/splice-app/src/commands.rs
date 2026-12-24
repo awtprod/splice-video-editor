@@ -15,7 +15,6 @@ use splice_model::{ClipId, FrameRate, MediaId, ModelError, Time, ValidProject};
 use crate::app::{Focus, SpliceApp, Tool};
 use crate::document::Document;
 use crate::keymap::Action;
-use crate::system_clipboard::Newer;
 
 /// How a click changes the clip selection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -207,8 +206,8 @@ pub enum Command {
         edit: KeyEdit,
     },
     CopyGrade(ClipId),
-    /// One of the pastes of copied clips, and what was copied after them.
-    Paste(Action, Newer),
+    /// One of the pastes of copied clips, and which clips another window copied since.
+    Paste(Action, Option<u64>),
     /// Paste the copied grade on these clips (one undo step).
     PasteGrade(Vec<ClipId>),
     /// Read a `.cube` file as a clip's look.
@@ -671,7 +670,7 @@ impl SpliceApp {
                 self.colour.clipboard = Some(crate::grade::copy_grade(&c));
                 self.notify("Copied the grade.");
             }
-            Command::Paste(a, newer) => self.paste(a, newer)?,
+            Command::Paste(a, others) => self.paste(a, others)?,
             Command::PasteGrade(ids) => {
                 let g = self.colour.clipboard.clone().ok_or("Copy a grade first.")?;
                 let p0 = self.doc.project().clone();

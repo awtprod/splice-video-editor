@@ -9,10 +9,8 @@
 //! Ctrl+V comes after the pasted text; drawing, playing and the mouse go on, and a click ends
 //! the wait. Where there is no system clipboard, the text Splice copied last stands in for it.
 //!
-//! Copied clips are on it as a line of text. A paste that finds that line, or nothing, or gets
-//! no answer reaches the application as [`Event::Paste`] with no text: nothing is known to have
-//! been copied after the clips. Newer text arrives as itself, anything else (a picture, files)
-//! as [`Event::PasteImage`].
+//! Copied clips are on it as a line of text, which other programs paste. A paste that finds that
+//! line, or no text, or gets no answer reaches the application as [`Event::Paste`] with no text.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -35,30 +33,8 @@ const MOST_STUCK: usize = 8;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Contents {
     Text(String),
-    /// Something that is not text.
-    Other,
+    /// No text: a picture, files, nothing at all.
     Nothing,
-}
-
-/// Whether something was copied after the clips.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Newer {
-    /// Not that anyone can tell.
-    #[default]
-    No,
-    Text,
-    Other,
-}
-
-impl Newer {
-    /// What a paste event says.
-    pub fn of(e: &Event) -> Newer {
-        match e {
-            Event::Paste(text) if !text.is_empty() => Newer::Text,
-            Event::PasteImage(_) => Newer::Other,
-            _ => Newer::No,
-        }
-    }
 }
 
 /// Where an answer goes; the interface is woken for it. Dropped unanswered: nothing is known.
@@ -96,7 +72,7 @@ struct State {
     wanted: Option<Action>,
     /// Keys pressed while waiting.
     held: VecDeque<Event>,
-    answers: Vec<(Action, Newer)>,
+    answers: Vec<(Action, String)>,
     notice: Option<&'static str>,
 }
 
@@ -167,7 +143,8 @@ impl SystemClipboard {
         self.state().wanted.is_some()
     }
 
-    pub(crate) fn answers(&self) -> Vec<(Action, Newer)> {
+    /// The text each paste chosen from a menu found, as [`Event::Paste`] has it.
+    pub(crate) fn answers(&self) -> Vec<(Action, String)> {
         std::mem::take(&mut self.state().answers)
     }
 
@@ -264,14 +241,13 @@ impl State {
                     Some("The program that holds the clipboard does not answer. Nothing was pasted; try again.");
             }
         }
-        let event = match contents {
-            Some(Contents::Text(t)) if !ours => Event::Paste(t.replace("\r\n", "\n")),
-            Some(Contents::Other) => Event::PasteImage(Arc::default()),
-            _ => Event::Paste(String::new()),
+        let text = match contents {
+            Some(Contents::Text(t)) if !ours => t.replace("\r\n", "\n"),
+            _ => String::new(),
         };
         match w.action {
-            Some(a) => self.answers.push((a, Newer::of(&event))),
-            None => out.push(event),
+            Some(a) => self.answers.push((a, text)),
+            None => out.push(Event::Paste(text)),
         }
     }
 }
@@ -428,16 +404,11 @@ impl Board for Desktop {
         Some(Box::new(|| {
             // On X11 this shares the one above; on Windows it is only a name for it.
             let mut c = arboard::Clipboard::new().ok()?;
-            let missing = |e: &arboard::Error| matches!(e, arboard::Error::ContentNotAvailable);
             match c.get_text() {
-                Ok(text) => return Some(Contents::Text(text)),
-                Err(e) if !missing(&e) => return None,
-                Err(_) => {}
+                Ok(text) => Some(Contents::Text(text)),
+                Err(arboard::Error::ContentNotAvailable) => Some(Contents::Nothing),
+                Err(_) => None,
             }
-            // A picture that cannot be decoded is one all the same.
-            let picture = !c.get_image().is_err_and(|e| missing(&e));
-            let other = picture || c.get().file_list().is_ok();
-            Some(if other { Contents::Other } else { Contents::Nothing })
         }))
     }
 }
@@ -445,7 +416,6 @@ impl Board for Desktop {
 #[cfg(target_os = "linux")]
 mod wayland {
     use std::ffi::c_void;
-    use std::io::ErrorKind;
     use std::ptr::NonNull;
     use std::sync::{Arc, Mutex, PoisonError};
 
@@ -496,8 +466,6 @@ mod wayland {
             Some(Box::new(move || {
                 let contents = match clipboard.load() {
                     Ok(text) => Some(Contents::Text(text)),
-                    // Something is there, but not as text.
-                    Err(e) if e.kind() == ErrorKind::NotFound => Some(Contents::Other),
                     Err(e) => {
                         log::debug!("clipboard: {e}");
                         Some(Contents::Nothing)

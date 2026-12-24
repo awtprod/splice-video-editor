@@ -44,8 +44,8 @@ ron = "0.12"
 
 # The system clipboard, read on threads of Splice's own (src/system_clipboard.rs) and not with
 # eframe's `clipboard` feature, which freezes the interface while another program hangs. Text
-# only; pictures are recognised, to leave them alone.
-arboard = { version = "3.7", default-features = false, features = ["image-data"] }
+# only.
+arboard = { version = "3.7", default-features = false }
 raw-window-handle = "0.6"
 
 # eframe runs on the editor's own event loop, so surface reconfigures can be guarded
@@ -71,6 +71,8 @@ windows-sys = { version = "0.61", features = [
 smithay-clipboard = "0.7"
 
 [dev-dependencies]
+# (examples/clipboard_peer.rs copies a picture.)
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
 egui_kittest = { version = "=0.37.0", features = ["wgpu"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
 splice-testmedia.workspace = true

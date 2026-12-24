@@ -3,13 +3,14 @@
 //! menus why it is not possible now ([`SpliceApp::why_not`]).
 //!
 //! The clip clipboard is the application's own: it outlives the project it was filled from, so
-//! clips paste into another project with the media they use. A line of text ("2 clips from
-//! Splice: interview.mov, …") goes on the system clipboard with it. That is what another program
-//! pastes, and how a paste here can tell which is newer (`system_clipboard`): as in Premiere the
-//! last thing copied is what is pasted, so clips are pasted while that line, or nothing, is on
-//! the system clipboard, and refused once something else was copied after them, in any program.
+//! clips paste into another project with the media they use. A line of text ([`clips_line`]) goes
+//! on the system clipboard with it, for other programs to paste. The timeline takes nothing but
+//! clips, so a paste there pastes the copied ones whatever was copied since, with one exception:
+//! that line from another Splice window, whose clips are the ones meant and cannot come over
+//! ([`SpliceApp::paste`]).
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher as _, Hasher as _, RandomState};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -25,7 +26,6 @@ use splice_model::{ClipId, MediaId, ModelError, Time, ValidProject};
 use crate::app::SpliceApp;
 use crate::commands::{Command, SelectMode};
 use crate::keymap::Action;
-use crate::system_clipboard::Newer;
 
 /// How long an inserted freeze frame is.
 pub const FREEZE_LENGTH: Time = Time::from_secs(2);
@@ -38,6 +38,8 @@ pub struct ClipClipboard {
     document: u64,
     /// Text on its way to the system clipboard.
     announce: Option<String>,
+    /// Another window's clips ([`clips_id`]) that [`OTHER_WINDOW`] was last said about.
+    refused: Option<u64>,
 }
 
 /// An edit of timeline clips or of the sequence itself.
@@ -126,7 +128,24 @@ impl Surroundings {
     }
 }
 
-/// The copied clips' names, which also tell them from clips copied in another Splice window.
+const OTHER_WINDOW: &str = "Clips cannot be pasted between two Splice windows; these were copied in the other one. Paste again to paste this window's own.";
+
+/// What the system clipboard says of copied clips: "2 clips from Splice: a.mov [clips 0f…]". The
+/// number is this copy's own: it tells the line from another window's, and from ordinary text.
+fn clips_line(set: &ClipSet) -> String {
+    let id = RandomState::new().build_hasher().finish();
+    format!("{} from Splice: {} [clips {id:016x}]", count(set.clips.len()), names(set)).replace(char::is_control, " ")
+}
+
+/// The number of a [`clips_line`]; `None`: `text` is any other.
+pub(crate) fn clips_id(text: &str) -> Option<u64> {
+    let (count, rest) = text.split_once(" from Splice: ")?;
+    count.strip_suffix(" clips").or(count.strip_suffix(" clip"))?.parse::<usize>().ok()?;
+    let id = rest.strip_suffix(']')?.rsplit_once(" [clips ")?.1;
+    let ours = id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) && !text.contains(char::is_control);
+    u64::from_str_radix(id, 16).ok().filter(|_| ours)
+}
+
 fn names(set: &ClipSet) -> String {
     let mut all: Vec<&str> = Vec::new();
     for c in &set.clips {
@@ -214,9 +233,10 @@ impl SpliceApp {
             }
             let n = count(set.clips.len());
             self.clips = ClipClipboard {
-                announce: Some(format!("{n} from Splice: {}", names(&set))),
+                announce: Some(clips_line(&set)),
                 set: Some(Arc::new(set)),
                 document: self.generation,
+                refused: None,
             };
             self.notify(format!("{} {n}.", if changed { "Cut" } else { "Copied" }));
             return Ok(());
@@ -334,7 +354,7 @@ impl SpliceApp {
                         s.ask(a);
                         Ok(())
                     }
-                    None => self.paste(a, Newer::No),
+                    None => self.paste(a, None),
                 };
             }
             Action::Cut => ClipEdit::Cut(selected),
@@ -358,15 +378,15 @@ impl SpliceApp {
         self.clip_edit(edit)
     }
 
-    /// Runs one of the pastes of copied clips, `newer` being what was copied after them.
-    pub(crate) fn paste(&mut self, a: Action, newer: Newer) -> Result<(), String> {
-        let since = match newer {
-            Newer::Text => "Text was",
-            Newer::Other => "Something else was",
-            Newer::No => "",
-        };
-        if !since.is_empty() && self.clips.set.is_some() {
-            return Err(format!("{since} copied after the clips. Copy the clips again to paste them."));
+    /// Runs one of the pastes of copied clips. Clips copied since in another window (their
+    /// [`clips_id`]) stop it, until it is asked for again while the message shows.
+    pub(crate) fn paste(&mut self, a: Action, others: Option<u64>) -> Result<(), String> {
+        if self.clips.set.is_some() && others.is_some() {
+            let told = self.status.as_ref().is_some_and(|s| s.text == OTHER_WINDOW);
+            if !told || self.clips.refused != others {
+                self.clips.refused = others;
+                return Err(OTHER_WINDOW.into());
+            }
         }
         match a {
             Action::PasteInsert => self.clip_edit(ClipEdit::Paste(PasteMode::Insert)),
@@ -379,7 +399,7 @@ impl SpliceApp {
     pub(crate) fn take_clipboard_answers(&mut self) {
         let Some(s) = &self.system else { return };
         let (answers, notice) = (s.answers(), s.notice());
-        self.pending.extend(answers.into_iter().map(|(a, newer)| Command::Paste(a, newer)));
+        self.pending.extend(answers.into_iter().map(|(a, text)| Command::Paste(a, clips_id(&text))));
         if let Some(text) = notice {
             self.notify_error(text);
         }
@@ -421,7 +441,7 @@ pub fn as_key(e: &Event, held: Modifiers) -> Option<(Key, Option<Key>, Modifiers
         Event::Copy => (Key::C, None, Modifiers::COMMAND),
         Event::Cut if held.shift && !held.command => (Key::Delete, None, Modifiers::SHIFT),
         Event::Cut => (Key::X, None, Modifiers::COMMAND),
-        Event::Paste(_) | Event::PasteImage(_) => (Key::V, None, Modifiers::COMMAND),
+        Event::Paste(_) => (Key::V, None, Modifiers::COMMAND),
         _ => return None,
     })
 }

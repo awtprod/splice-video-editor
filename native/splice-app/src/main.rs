@@ -382,6 +382,7 @@ fn run(args: Args, log_dir: PathBuf) {
     );
     // The Wayland display stays open to the end of the process for the clipboard's threads, one of
     // which may still be waiting for a program that hangs.
+    #[cfg(target_os = "linux")]
     std::mem::forget(event_loop.owned_display_handle());
     let result = event_loop.run_app(&mut surface_guard::Guarded { inner, guard });
     if let Err(e) = result {

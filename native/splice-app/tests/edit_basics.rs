@@ -145,12 +145,9 @@ fn copy_cut_and_paste_arrive_as_clipboard_events_and_text_fields_keep_them() {
 
     h.event(Event::Copy);
     h.step();
-    let said = h
-        .output()
-        .platform_output
-        .commands
-        .iter()
-        .any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == "2 clips from Splice: camera-a.mov"));
+    let said = h.output().platform_output.commands.iter().any(
+        |c| matches!(c, egui::OutputCommand::CopyText(t) if t.starts_with("2 clips from Splice: camera-a.mov [clips ")),
+    );
     assert!(said, "a line of text goes on the system clipboard: {:?}", h.output().platform_output.commands);
     h.step();
     assert_eq!(*h.state().doc.project(), p, "copying changes nothing");

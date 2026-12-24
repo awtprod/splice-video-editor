@@ -21,7 +21,6 @@ use crate::prefs::Prefs;
 use crate::probe::{ProbeInfo, Prober};
 use crate::program::{AudioMonitor, Drawn, Meters, NullRenderer, ProgramRenderer, RenderRequest};
 use crate::source::SourceMonitor;
-use crate::system_clipboard::Newer;
 use crate::timeline::TimelineView;
 
 /// The docked panels.
@@ -1444,14 +1443,17 @@ impl SpliceApp {
         }
         let typing = ctx.egui_wants_keyboard_input();
         // (With what a paste event says of the clipboard, which is then read already.)
-        let presses: Vec<(_, Option<Newer>)> = ctx.input(|i| {
+        let presses: Vec<(_, Option<Option<u64>>)> = ctx.input(|i| {
             i.events
                 .iter()
                 .filter_map(|e| match e {
                     egui::Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
                         Some(((*key, *physical_key, *modifiers), None))
                     }
-                    e => crate::clipboard::as_key(e, i.modifiers).map(|k| (k, Some(Newer::of(e)))),
+                    egui::Event::Paste(text) => {
+                        crate::clipboard::as_key(e, i.modifiers).map(|k| (k, Some(crate::clipboard::clips_id(text))))
+                    }
+                    e => crate::clipboard::as_key(e, i.modifiers).map(|k| (k, None)),
                 })
                 .collect()
         });
@@ -1471,8 +1473,8 @@ impl SpliceApp {
                 continue;
             }
             self.pending.push(match (action, read) {
-                (Action::Paste | Action::PasteInsert | Action::PasteAttributes, Some(newer)) => {
-                    Command::Paste(action, newer)
+                (Action::Paste | Action::PasteInsert | Action::PasteAttributes, Some(others)) => {
+                    Command::Paste(action, others)
                 }
                 _ => Command::Action(action),
             });
