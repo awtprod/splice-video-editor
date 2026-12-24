@@ -1,0 +1,138 @@
+//! Titles' looks and transforms in the exported timelines: what a format has a place for is in
+//! the file and comes back, and the rest is named in the report. A title without any of it is
+//! written and reported as before.
+
+mod common;
+
+use serde_json::{Value, json};
+use splice_interchange::api::{self, Content};
+use splice_interchange::media::MediaRoots;
+
+fn project(style: Value, with: Value) -> Value {
+    let mut title = json!({"id": "t", "mediaId": null, "type": "title", "track": 1, "start": 0, "duration": 4,
+        "in": 0, "title": "Night train", "titleStyle": style});
+    for (k, v) in with.as_object().unwrap() {
+        title[k] = v.clone();
+    }
+    json!({"name": "titles", "width": 1920, "height": 1080, "fps": 25, "media": [], "clips": [title]})
+}
+
+/// The file `format` makes, its report, and the title read back.
+fn through(p: &Value, format: &str) -> (String, String, Option<Value>) {
+    let roots = MediaRoots::default();
+    let env = common::env(&roots);
+    let options = json!({"formats": [format], "unknownTimecode": "zero", "startTimecode": 0});
+    let exported = api::export_timeline(p, &options, &env).unwrap_or_else(|e| panic!("{format}: {}", e.message));
+    let report = exported.to_json()["report"].as_str().unwrap_or_default().to_string();
+    let suffix = if format == "xmeml" { ".xml" } else { format };
+    let found = exported.files.iter().find_map(|(name, content)| match content {
+        Content::Text(text) if name.ends_with(suffix) => Some((name.clone(), text.clone())),
+        _ => None,
+    });
+    let Some((name, text)) = found else { return (String::new(), report, None) };
+    let options = json!({"fps": 25, "width": 1920, "height": 1080});
+    let back = api::import_timeline(&name, &text, &options, &env).unwrap_or_else(|e| panic!("{format}: {}", e.message));
+    let title = back["clips"].as_array().and_then(|c| c.iter().find(|c| c["type"] == "title")).cloned();
+    (text, report, title)
+}
+
+fn close(a: &Value, b: f64) -> bool {
+    a.as_f64().is_some_and(|a| (a - b).abs() < 0.01)
+}
+
+const PLAIN: &str = r##"{"fontFamily": "DM Sans", "fontSize": 8, "x": 50, "y": 78, "color": "#ffffff"}"##;
+
+fn plain() -> Value {
+    serde_json::from_str(PLAIN).unwrap()
+}
+
+fn dressed() -> Value {
+    json!({"fontFamily": "Splice Test Sans", "fontSize": 10, "x": 20, "y": 30, "align": "left", "color": "#ffcc00",
+        "fontWeight": 700, "fontStyle": "italic", "letterSpacing": 12, "lineSpacing": 140, "strokeWidth": 2,
+        "shadowBlur": 2, "box": true, "boxOpacity": 40})
+}
+
+#[test]
+fn a_plain_title_is_written_and_reported_as_before() {
+    for format in ["fcpxml", "xmeml"] {
+        let (text, report, _) = through(&project(plain(), json!({})), format);
+        for new in ["fontFace", "bold=", "fontstyle", "adjust-transform scale", "Basic Motion"] {
+            assert!(!text.contains(new), "{format}: {new}");
+        }
+        assert!(!report.contains("look is not all carried"), "{format}: {report}");
+        // Settings of a shadow or box that is off are nothing lost.
+        let mut off = plain();
+        for (k, v) in [("shadow", json!(false)), ("shadowBlur", json!(4)), ("boxRadius", json!(3))] {
+            off[k] = v;
+        }
+        let (_, report, _) = through(&project(off, json!({})), format);
+        assert!(!report.contains("box") && !report.contains("softness"), "{format}: {report}");
+    }
+}
+
+#[test]
+fn a_look_is_carried_or_named_in_the_report() {
+    let p = project(dressed(), json!({}));
+    let (_, report, back) = through(&p, "fcpxml");
+    let style = &back.expect("a title")["titleStyle"];
+    assert_eq!((&style["fontWeight"], &style["fontStyle"]), (&json!(700.0), &json!("italic")));
+    let lost = "a letter spacing, a line spacing, an outline, a box, a box opacity left out";
+    assert!(report.contains(lost), "{report}");
+    assert!(report.contains("drop shadow is not carried"), "{report}");
+
+    let (text, report, _) = through(&p, "xmeml");
+    let at = text.find("<parameterid>fontstyle</parameterid>").expect("the style parameter");
+    assert!(text[at..].contains("<value>4</value>"), "bold and italic");
+    let lost = "a letter spacing, a line spacing, an outline, a shadow softness, a box, a box opacity left out";
+    assert!(report.contains(lost), "{report}");
+    let mut light = dressed();
+    light["fontWeight"] = json!(300);
+    let (_, report, _) = through(&project(light, json!({})), "xmeml");
+    assert!(report.contains("a weight, "), "{report}");
+
+    // OpenTimelineIO keeps the whole style beside the clip.
+    let (_, _, back) = through(&p, "otio");
+    let style = back.expect("a title")["titleStyle"].clone();
+    for (k, v) in dressed().as_object().unwrap() {
+        assert!(style[k] == *v || close(&style[k], v.as_f64().unwrap_or(f64::NAN)), "{k}: {} for {v}", style[k]);
+    }
+}
+
+#[test]
+fn a_moved_scaled_and_turned_title_comes_back_where_it_was() {
+    let with = json!({"transform": {"x": 10, "y": -5, "scale": 150, "rotation": 90}});
+    let p = project(dressed(), with);
+    let (text, _, back) = through(&p, "fcpxml");
+    let back = back.expect("a title");
+    let tf = &back["transform"];
+    assert!(close(&tf["scale"], 150.0) && close(&tf["rotation"], 90.0), "{tf}\n{text}");
+    // Where the anchor lands in the frame, percent of its height from the middle, right and down.
+    let lands = |c: &Value| {
+        let n = |v: &Value, d: f64| v.as_f64().unwrap_or(d);
+        let (tf, st) = (&c["transform"], &c["titleStyle"]);
+        let aspect = 1920.0 / 1080.0;
+        let (x, y) = ((n(&st["x"], 50.0) - 50.0) * aspect, n(&st["y"], 78.0) - 50.0);
+        let (s, c) = n(&tf["rotation"], 0.0).to_radians().sin_cos();
+        let k = n(&tf["scale"], 100.0) / 100.0;
+        (k * (x * c - y * s) + n(&tf["x"], 0.0) * aspect, k * (x * s + y * c) + n(&tf["y"], 0.0))
+    };
+    let (a, b) = (lands(&p["clips"][0]), lands(&back));
+    assert!((a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01, "{a:?} {b:?}");
+
+    let (text, report, _) = through(&p, "xmeml");
+    assert!(text.contains("Basic Motion") && report.contains("Basic Motion filter"), "{report}");
+    let (_, _, back) = through(&p, "otio");
+    assert!(close(&back.expect("a title")["transform"]["scale"], 150.0));
+}
+
+#[test]
+fn animated_movement_that_is_not_carried_is_said() {
+    let keys = json!([{"time": 0, "value": 0}, {"time": 2, "value": 100}]);
+    let p = project(plain(), json!({"keyframes": {"x": keys, "opacity": keys}}));
+    let (text, report, _) = through(&p, "fcpxml");
+    assert!(report.contains("animated position, scale and rotation are not carried"), "{report}");
+    assert_eq!(text.matches("<adjust-transform").count(), 1, "{text}");
+    assert!(text.contains("adjust-blend"));
+    let (_, report, _) = through(&project(plain(), json!({"keyframes": {"opacity": keys}})), "fcpxml");
+    assert!(!report.contains("animated position"), "{report}");
+}

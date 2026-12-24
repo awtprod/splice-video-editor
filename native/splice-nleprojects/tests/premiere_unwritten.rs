@@ -510,4 +510,11 @@ fn a_new_premiere_project_refuses_what_it_would_drop_too() {
     save(&new(json!({}))).expect("a plain title is written");
     refused(&new(json!({"effects": {"blend": "multiply"}})), "“Hello” (V2 at 00:00:00:13): Its picture effects cannot");
     refused(&new(json!({"colorLabel": "blue"})), ": Its colour label cannot");
+    // A look Premiere's title has no place for here is named; what is off or as it always is, is
+    // nothing to lose.
+    let style = json!({"box": true, "boxRadius": 2, "letterSpacing": 10, "fontWeight": 700, "strokeWidth": 2});
+    let lost = ": its title style (a weight, a letter spacing, a box, a corner radius) cannot";
+    refused(&new(json!({"titleStyle": style})), lost);
+    let idle = json!({"box": false, "boxRadius": 2, "letterSpacing": 0, "fontWeight": 400, "shadow": true});
+    save(&new(json!({"titleStyle": idle}))).expect("a plain title is written");
 }

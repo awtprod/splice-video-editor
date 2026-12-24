@@ -27,6 +27,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use num_bigint::BigInt;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use serde_json::{Map, Value};
+use splice_model::edit::titles::{StyleOf, left_out};
 
 use crate::budget::Budget;
 use crate::cut::{Cut, Event, Marker, Report, Result, marker_length};
@@ -963,6 +964,10 @@ impl<'a> Writer<'a> {
         text_el(&mut item, "anamorphic", "FALSE");
         text_el(&mut item, "alphatype", "black");
         let style = &event.title_style;
+        let look = style.as_object().cloned().unwrap_or_default();
+        let of = StyleOf::map(&look);
+        let font_style =
+            1 + i32::from(of.number("fontWeight") >= 600.0) + 2 * i32::from(of.choice("fontStyle") == "italic");
         {
             let effect = item.sub("effect", &[]);
             for (tag, value) in [
@@ -999,6 +1004,13 @@ impl<'a> Writer<'a> {
                 text_el(param, "name", label);
                 text_el(param, "value", value);
             }
+            if font_style != 1 {
+                // Plain, bold, italic, bold and italic.
+                let param = effect.sub("parameter", &[]);
+                text_el(param, "parameterid", "fontstyle");
+                text_el(param, "name", "Style");
+                text_el(param, "value", font_style);
+            }
             let param = effect.sub("parameter", &[]);
             text_el(param, "parameterid", "fontcolor");
             text_el(param, "name", "Font Color");
@@ -1008,10 +1020,25 @@ impl<'a> Writer<'a> {
             }
         }
         let has_opacity_keys = event.keyframes.iter().any(|(k, v)| k == "opacity" && !v.is_empty());
-        if event.opacity != 100.0 || has_opacity_keys {
+        // (A title is moved, scaled and turned as a picture the size of the frame is.)
+        let tf = event.transform;
+        let moved = (tf.x, tf.y, tf.scale, tf.rotation) != (0.0, 0.0, 100.0, 0.0)
+            || event
+                .keyframes
+                .iter()
+                .any(|(k, v)| ["x", "y", "scale", "rotation"].contains(&k.as_str()) && !v.is_empty());
+        if event.opacity != 100.0 || has_opacity_keys || moved {
             self.picture_filters(&mut item, event, &BigInt::zero())?;
         }
         track.push(item);
+        let carried = ["fontFamily", "fontSize", "color", "x", "y", "align", "fontStyle"];
+        let mut lost = left_out(&look, &carried);
+        if [400.0, 700.0].contains(&of.number("fontWeight")) {
+            lost.retain(|w| *w != "a weight");
+        }
+        if !lost.is_empty() {
+            self.note(event, &format!("the title's look is not all carried: {} left out.", lost.join(", ")))?;
+        }
         self.note(
             event,
             &format!(
