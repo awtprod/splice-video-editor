@@ -247,6 +247,9 @@ fn monitors_show_proxies_and_nothing_else_reads_them() {
         assert!(started.elapsed() < Duration::from_secs(60), "not the changed original: {from_proxy}, {from_before}");
         std::thread::sleep(Duration::from_millis(50));
     };
+    step_until(&mut h, "the source monitor", |a| {
+        !a.source.made && a.source.file.as_deref() == Some(original.as_path())
+    });
     h.state_mut().run(Command::Proxies(Do::Show(false))).unwrap();
     assert!(monitor(&mut h) == now, "with the switch either way");
 }
@@ -366,7 +369,10 @@ fn proxies_left_to_make_are_made_after_a_restart_and_half_a_file_is_never_used()
     // Cleared from the window: the proxies, and nothing else.
     h.state_mut().open_proxies();
     step_until(&mut h, "the folder's size", |a| a.proxies.usage().is_some_and(|u| u.0 == 2));
-    h.step();
+    // (A window's first frame only measures it.)
+    for _ in 0..3 {
+        h.step();
+    }
     shoot(&mut h, "proxies-window");
     h.get_by_label("Clear…").click();
     h.step();

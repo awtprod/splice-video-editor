@@ -673,6 +673,14 @@ impl SpliceApp {
         }
     }
 
+    /// The file the source monitor's clip plays from now, as last found.
+    fn source_file_now(&self) -> Option<PathBuf> {
+        let p = self.doc.project();
+        let item = splice_model::edit::resolve_subclip(p, p.media_by_id(self.source.media.as_ref()?).map(|m| &**m)).0?;
+        let file = self.media_files.file(item, self.doc.base_dir())??;
+        Some(file.seen(self.prefs.use_proxies).to_path_buf())
+    }
+
     /// Each frame: what the queue may do, and what it has done.
     pub(crate) fn proxies_frame(&mut self, ctx: &egui::Context) {
         if let Ok(mut r) = self.proxies.shared.repaint.lock()
@@ -681,6 +689,7 @@ impl SpliceApp {
             *r = Some(ctx.clone());
         }
         self.proxies.hold(self.transport.rate != 0.0 || self.source.rate != 0.0 || self.export.is_some());
+        let source = self.source_file_now();
         let (changes, swaps) = (self.proxies.shared.lock().changes, self.media_files.swaps());
         if changes != self.proxies.seen || swaps != self.proxies.swaps {
             if changes != self.proxies.seen {
@@ -689,7 +698,8 @@ impl SpliceApp {
             (self.proxies.seen, self.proxies.swaps) = (changes, swaps);
             self.program.renderer.redraw();
             self.program_rerender();
-            if self.source.rate == 0.0 {
+            // (Opening looks at the disk: only for another file.)
+            if self.source.rate == 0.0 && source.is_some() && source != self.source.file {
                 self.reopen_source();
             }
             if self.proxies.open {
