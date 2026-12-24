@@ -638,7 +638,7 @@ impl SpliceApp {
         });
         let mut text = match queued {
             0 => "No proxies to make.".into(),
-            n => format!("Making {} (Window > Proxies shows them).", plural(n, "proxy", "proxies")),
+            n => format!("Queued {} (Window > Proxies shows them).", plural(n, "proxy", "proxies")),
         };
         if others > 0 {
             let some = plural(others, "item has", "items have");

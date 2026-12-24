@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use egui::{Rect, Stroke, StrokeKind, Ui};
 use splice_model::edit::ops::{self, PlaceMode, Placement};
 use splice_model::edit::project_ops;
-use splice_model::schema::{Media, TrackRef};
+use splice_model::schema::{Clip, Media, TrackRef};
 
 use splice_model::{ClipId, MediaId, Time};
 
@@ -43,6 +43,8 @@ pub enum Do {
 pub struct Landed {
     target: Target,
     files: Vec<ProbeInfo>,
+    /// Files dropped with them that are no media.
+    others: usize,
 }
 
 impl std::fmt::Debug for Landed {
@@ -63,6 +65,7 @@ impl Landed {
 struct Landing {
     generation: u64,
     target: Target,
+    others: usize,
     /// In the order they were dropped, with what was found so far.
     files: Vec<(PathBuf, Option<Result<ProbeInfo, String>>)>,
 }
@@ -126,6 +129,7 @@ impl SpliceApp {
 
     /// Each frame, once the panels are drawn: files dropped anywhere but on a track.
     pub(crate) fn drops_frame(&mut self, ctx: &egui::Context) {
+        if !dropped(ctx).is_empty() {}
         let bins = std::mem::take(&mut self.drops.bins);
         let taken = std::mem::take(&mut self.drops.taken);
         if dragged(ctx) {
@@ -177,21 +181,16 @@ impl SpliceApp {
 
     /// The dropped files and folders were read: their media is looked at.
     pub(crate) fn dropped_listed(&mut self, files: Vec<PathBuf>, others: usize, target: Target) {
-        if others > 0 {
-            let what = if others == 1 { "1 file is".to_owned() } else { format!("{others} files are") };
-            self.notify_error(format!("{what} not video, sound or a picture, and not imported."));
-        } else if files.is_empty() {
-            self.notify_error("There is no media in what was dropped.".to_string());
-        }
         if files.is_empty() {
-            return;
+            let why = left_out(others).unwrap_or_else(|| "There is no media in what was dropped.".into());
+            return self.notify_error(why);
         }
         for f in &files {
             splice_media::redact::remember(f);
             self.prober.probe(f.clone(), None);
         }
         let files = files.into_iter().map(|f| (f, None)).collect();
-        self.drops.landing.push(Landing { generation: self.generation, target, files });
+        self.drops.landing.push(Landing { generation: self.generation, target, others, files });
     }
 
     /// Takes the dropped files' probes out of `results`; a drop goes on when its last is in.
@@ -226,7 +225,11 @@ impl SpliceApp {
                 self.show_error("Some media could not be imported", failed.join("\n"));
             }
             if !files.is_empty() {
-                self.pending.push(Command::Files(Do::Land(Box::new(Landed { target: l.target, files }))));
+                self.pending.push(Command::Files(Do::Land(Box::new(Landed {
+                    target: l.target,
+                    files,
+                    others: l.others,
+                }))));
             }
         }
         rest
@@ -234,7 +237,7 @@ impl SpliceApp {
 
     /// Puts looked-at files into the project, and onto the timeline where they were dropped.
     fn land(&mut self, landed: Landed) -> Result<(), String> {
-        let Landed { target, files } = landed;
+        let Landed { target, files, others } = landed;
         let bins = self.doc.project().bins.clone().unwrap_or_default();
         // (Deleted since the drop: the top of the pool.)
         let bin = target.bin.filter(|b| bins.contains(b));
@@ -244,7 +247,6 @@ impl SpliceApp {
             .collect();
         let ids: Vec<MediaId> = items.iter().map(|(m, _)| m.id.clone()).collect();
         let media: Vec<Media> = items.iter().map(|(m, _)| m.clone()).collect();
-        let before: std::collections::HashSet<ClipId> = self.doc.project().clips.iter().map(|c| c.id.clone()).collect();
         let sound = self.source.sound_target;
         let mut refused = None;
         let mut placed = 0;
@@ -263,8 +265,7 @@ impl SpliceApp {
                 let how = Placement { mode, track, audio_track, marks: None, at: Some(at) };
                 match ops::place_source(&now, &item.id, &how, c, make) {
                     Ok(Some(next)) => {
-                        let new =
-                            |c: &&std::sync::Arc<splice_model::schema::Clip>| c.media_id.as_ref() == Some(&item.id);
+                        let new = |c: &&std::sync::Arc<Clip>| c.media_id.as_ref() == Some(&item.id);
                         at = next.clips.iter().filter(new).map(|c| c.end()).max().unwrap_or(at);
                         now = next;
                         placed += 1;
@@ -279,8 +280,9 @@ impl SpliceApp {
         for ((_, info), id) in items.into_iter().zip(&ids) {
             self.probed.insert(id.clone(), info);
         }
-        let new: Vec<ClipId> =
-            self.doc.project().clips.iter().filter(|c| !before.contains(&c.id)).map(|c| c.id.clone()).collect();
+        // (Not the halves of a clip an insert cut in two.)
+        let dropped = |c: &&std::sync::Arc<Clip>| c.media_id.as_ref().is_some_and(|m| ids.contains(m));
+        let new: Vec<ClipId> = self.doc.project().clips.iter().filter(dropped).map(|c| c.id.clone()).collect();
         if !new.is_empty() {
             let end = new.iter().filter_map(|i| self.doc.project().clip(i)).map(|c| c.end()).max();
             self.doc.editor.time = end.unwrap_or(self.doc.editor.time);
@@ -289,16 +291,36 @@ impl SpliceApp {
             let _ = self.open_source(&ids[0], None);
         }
         let of = if n == 1 { "1 item".to_owned() } else { format!("{n} items") };
-        match refused {
-            Some(why) => self.notify_error(format!("Imported {of}, placed {placed}: {why}")),
-            None if placed > 0 => self.notify(format!("Imported and placed {of}.")),
-            None if self.drops.blind => self
-                .notify(format!("Imported {of} into the open bin: the system does not say where files are dropped.")),
-            None => self.notify(format!("Imported {of} into {}.", bin.as_deref().unwrap_or("the media pool"))),
+        let mut said = match &refused {
+            Some(why) => format!("Imported {of}, placed {placed}: {why}"),
+            None if placed > 0 => format!("Imported and placed {of}."),
+            None if self.drops.blind => {
+                format!("Imported {of} into the open bin: the system does not say where files are dropped.")
+            }
+            None => format!("Imported {of} into {}.", bin.as_deref().unwrap_or("the media pool")),
+        };
+        if let Some(some) = left_out(others) {
+            said.push(' ');
+            said.push_str(&some);
+        }
+        if refused.is_some() || others > 0 {
+            self.notify_error(said)
+        } else {
+            self.notify(said)
         }
         self.proxies_on_import(&ids);
         Ok(())
     }
+}
+
+/// What is said of dropped files that are no media.
+fn left_out(others: usize) -> Option<String> {
+    let what = match others {
+        0 => return None,
+        1 => "1 file is".to_owned(),
+        n => format!("{n} files are"),
+    };
+    Some(format!("{what} not video, sound or a picture, and not imported."))
 }
 
 /// Asks the system where the pointer is over the editor's window, in its pixels, and whether Ctrl

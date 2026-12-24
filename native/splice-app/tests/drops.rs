@@ -113,6 +113,7 @@ fn files_and_folders_dropped_on_a_bin_go_into_it() {
     assert_eq!(in_bin(&h, Some("Rushes")), ["one.mp4", "tone.wav", "two.wav"]);
     assert_eq!(h.state().doc.project().media.len(), 3);
     assert_eq!(h.state().doc.editor.undo_depth(), depth + 1, "one step");
+    assert!(status(&h).contains("Imported 3 items") && status(&h).contains("1 file is not video"), "{}", status(&h));
     h.state_mut().run(Command::Action(Action::Undo)).unwrap();
     assert!(h.state().doc.project().media.is_empty());
 
@@ -190,15 +191,20 @@ fn files_dropped_on_a_track_are_placed_where_they_were_dropped() {
     assert_eq!(h.state().doc.editor.undo_depth(), depth + 1, "imported and placed in one step");
     shoot(&mut h, "drops-placed");
 
-    // With Ctrl what is there makes room.
-    let at = on_track(&h, v2, second);
+    // With Ctrl what is there makes room, cut in two where need be.
+    let inside = Time::from_secs_f64(picture[0].1.as_secs_f64() + 0.5).unwrap();
+    let at = on_track(&h, v2, inside);
     h.event(Event::ModifiersChanged(egui::Modifiers::COMMAND));
     drop_files(&mut h, &[&media.h264], Some(at));
     h.event(Event::ModifiersChanged(egui::Modifiers::NONE));
     landed(&mut h);
     let made_room = clips(&h, ClipKind::Video);
-    assert_eq!(made_room.len(), 3, "{made_room:?}");
-    assert!(made_room[1].1 == made_room[0].2 && made_room[1].2 - made_room[1].1 == picture[0].2 - picture[0].1);
+    assert_eq!(made_room.len(), 4, "{made_room:?} {}", status(&h));
+    let new = made_room[1];
+    assert!(near(new.1, inside) && new.1 == made_room[0].2 && new.2 == made_room[2].1, "{made_room:?}");
+    assert_eq!(new.2 - new.1, picture[1].2 - picture[1].1);
+    assert_eq!(h.state().selection.len(), 1, "not the halves of the clip that was cut");
+    assert_eq!(h.state().doc.editor.time, new.2, "the playhead goes on from the new clip");
     h.state_mut().run(Command::Action(Action::Undo)).unwrap();
     h.state_mut().run(Command::Action(Action::Undo)).unwrap();
     let p = h.state().doc.project();
