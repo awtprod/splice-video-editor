@@ -380,6 +380,7 @@ pub struct SpliceApp {
     pub captions: crate::captions::CaptionsView,
     /// The title and action safe areas show on the program monitor.
     pub safe_areas: bool,
+    pub titles: crate::title_drag::TitlesView,
     /// Where the source picture was drawn last frame.
     pub source_rect: Option<egui::Rect>,
     /// Saves, autosaves and folder listings running off the interface thread.
@@ -538,6 +539,7 @@ impl SpliceApp {
             markers: Default::default(),
             captions: Default::default(),
             safe_areas: false,
+            titles: Default::default(),
             source_rect: None,
             background: Default::default(),
             generation: 0,
@@ -1725,6 +1727,8 @@ impl SpliceApp {
                 self.menu_item(ui, "Zoom in", Action::ZoomIn);
                 self.menu_item(ui, "Zoom out", Action::ZoomOut);
                 self.menu_item(ui, "Zoom to fit", Action::ZoomFit);
+                ui.separator();
+                ui.checkbox(&mut self.safe_areas, crate::title_ui::SAFE_AREAS);
             });
             ui.menu_button("Help", |ui| {
                 if ui.button("Report a bug…").clicked() {

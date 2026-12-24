@@ -342,6 +342,7 @@ fn run(args: Args, log_dir: PathBuf) {
                 log_dir: Some(log_dir.clone()),
             };
             let mut app = SpliceApp::new(startup, Some(ctx));
+            splice_engine::fonts::fonts().start();
             use raw_window_handle::HasDisplayHandle as _;
             let wayland = match cc.display_handle().map(|h| h.as_raw()) {
                 Ok(raw_window_handle::RawDisplayHandle::Wayland(w)) => Some(w.display),

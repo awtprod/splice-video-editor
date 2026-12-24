@@ -209,8 +209,8 @@ fn a_title_is_made_edited_undone_saved_reopened_and_exported_as_the_monitor_show
     h.state_mut().show_tab(Tab::Inspector);
     h.step();
     h.step();
-    // The inspector's Title section: no transform rows or name field (its text is the name).
-    assert!(h.query_by_label("Scale").is_none() && h.query_by_label("Name").is_none(), "no transform or name");
+    // The inspector: the transform of any picture, and no name field (its text is the name).
+    assert!(h.query_by_label("Scale").is_some() && h.query_by_label("Name").is_none(), "a transform, no name");
     let depth = h.state().doc.editor.undo_depth();
     // The text, on two lines: committed when the field is left.
     h.get_by_label("Text").click();
@@ -225,7 +225,7 @@ fn a_title_is_made_edited_undone_saved_reopened_and_exported_as_the_monitor_show
     assert_eq!(c.title.as_deref(), Some("Splice\ntitles"), "two lines");
     assert_eq!(style(h.state(), &id).get("fontSize").and_then(|v| v.as_f64()), Some(14.0));
     assert_eq!(h.state().doc.editor.undo_depth(), depth + 2, "one edit each");
-    set_number(&mut h, "Vertical", "40");
+    set_number(&mut h, "Vertical anchor", "40");
     set_number(&mut h, "Horizontal anchor", "10");
     set_number(&mut h, "Outline", "3");
     pick(&mut h, "Text alignment", "left");
@@ -245,9 +245,12 @@ fn a_title_is_made_edited_undone_saved_reopened_and_exported_as_the_monitor_show
     assert_eq!(s.get("fontFamily").and_then(|v| v.as_str()), Some("IBM Plex Mono"));
     assert_eq!(s.get("color").and_then(|v| v.as_str()), Some("#ffcc00"));
     assert_eq!(h.state().doc.editor.undo_depth(), depth + 8, "one edit each");
-    // DejaVu Sans is offered (as the reference does) and said to be drawn in DM Sans.
-    pick(&mut h, "Typeface", "DejaVu Sans");
-    assert!(h.query_by_label_contains("is not bundled").is_some(), "the fallback is said");
+    // One this computer lacks is kept and said to be drawn in DM Sans.
+    let elsewhere = TitlePatch { font: Some("Font Of Another Computer".into()), ..Default::default() };
+    h.state_mut().run(Command::SetTitle(id.clone(), Box::new(elsewhere))).unwrap();
+    step_until(&mut h, "the computer's fonts", |_| splice_engine::fonts::fonts().ready().is_some());
+    h.step();
+    assert!(h.query_by_label_contains("is not on this computer").is_some(), "the fallback is said");
     h.state_mut().run(Command::Action(Action::Undo)).unwrap();
     assert_eq!(style(h.state(), &id).get("fontFamily").and_then(|v| v.as_str()), Some("IBM Plex Mono"), "undone");
     // Undo and redo one edit.

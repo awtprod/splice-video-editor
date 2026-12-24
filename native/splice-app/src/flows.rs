@@ -400,6 +400,7 @@ impl SpliceApp {
                         });
                         ui.end_row();
                     });
+                    crate::title_fonts::export_warning(ui, self.doc.project());
                     if browse {
                         self.browse_export_file(&s);
                         *keep = false;
