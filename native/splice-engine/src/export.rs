@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use splice_media::encode::{AudioSource, Container, EncodeReport, EncodeSettings, Encoder, Silence, VideoCodec};
+use splice_media::encode::{AudioCodec, AudioSource, Container, EncodeReport, EncodeSettings, Encoder, VideoCodec};
 use splice_media::{Rational, Time};
 use splice_model::{FrameRate, Project};
 use splice_render::{Gpu, PlaneFormat};
@@ -34,8 +34,16 @@ pub struct ExportOptions {
     pub quality: Option<u32>,
     /// A VAAPI render node for VAAPI encoders.
     pub hw_device: Option<String>,
-    /// The sound to write. `None` writes silence (the audio engine supplies the mix later);
-    /// use [`ExportOptions::picture_only`] for a file without sound.
+    /// The user's own FFmpeg, for H.264 and HEVC when no encoder in this build opens.
+    pub external: Option<splice_media::external::ExternalFfmpeg>,
+    /// The one file at its destination the finished one may replace
+    /// ([`splice_media::encode::EncodeSettings::replace`]; `None`: any).
+    pub replace: Option<splice_media::encode::Replace>,
+    /// Bits per second for AAC sound (MP4; other containers carry PCM). `None`: 256,000.
+    pub audio_bitrate: Option<u32>,
+    /// The sound to write (`splice_audio::deliver::program` makes it from the sequence). An
+    /// export without it is refused unless it is [`ExportOptions::picture_only`]: a file is never
+    /// given a silent track in place of a mix nobody supplied.
     pub audio: Option<Box<dyn AudioSource>>,
     pub picture_only: bool,
     /// A transparent background, written to the codec's alpha (ProRes 4444, FFV1 with alpha);
@@ -303,6 +311,9 @@ impl ExportOptions {
             bitrate: None,
             quality: None,
             hw_device: None,
+            external: None,
+            replace: None,
+            audio_bitrate: None,
             audio: None,
             picture_only: false,
             alpha: false,
@@ -312,6 +323,11 @@ impl ExportOptions {
             cancel: None,
             color_space: ColorSpace::Source,
         }
+    }
+
+    /// An export of the picture alone (no sound track).
+    pub fn picture(codec: VideoCodec) -> ExportOptions {
+        ExportOptions { picture_only: true, ..ExportOptions::new(codec) }
     }
 }
 
@@ -376,10 +392,20 @@ pub fn check_sequence(seq: &Project) -> Result<()> {
     Ok(())
 }
 
-/// The reference export's footage checks, before anything is rendered: a picture clip may not
-/// read more than 50 ms past its source's end ("ends before this clip's out point"), and the
-/// clip before a dissolve or wipe must have the footage its tail plays ("needs ... of unused
-/// outgoing footage").
+/// Why an export stops at media with no file, in the reference's words: an offline item asks to
+/// relink; a file that is simply not there is unavailable.
+pub fn unavailable(m: &splice_model::schema::Media) -> EngineError {
+    EngineError::Plan(if m.offline == Some(true) {
+        format!("Relink {} before exporting.", m.name)
+    } else {
+        "Media file is unavailable".into()
+    })
+}
+
+/// The reference export's footage checks, before anything is rendered or mixed: an enabled
+/// picture clip has its file, a picture clip may not read more than 50 ms past its source's end
+/// ("ends before this clip's out point"), and the clip before a dissolve or wipe must have the
+/// footage its tail plays ("needs ... of unused outgoing footage").
 ///
 /// Only clips (and transition tails) that draw in timeline frames `[first, stop)` are checked:
 /// a broken file elsewhere in the sequence does not stop a range that does not use it.
@@ -463,6 +489,15 @@ pub fn check_footage_with(
         // the next clip's dissolve or wipe is checked with that clip (below), as the prior.
         if !overlaps(clip.start - before_time, clip.end()) {
             continue;
+        }
+        if clip.is_enabled()
+            && let Some(m) = clip.media_id.as_deref().and_then(|id| seq.media_by_id(id))
+        {
+            let (root, _) = plan::root_media(seq, m)?;
+            let made = root.nested_project.is_some() || root.native_generator.is_some() || root.multicam.is_some();
+            if !made && resolve(root).is_none() {
+                return Err(unavailable(root));
+            }
         }
         let Some((actual, name, sub_in)) = length(clip)? else { continue };
         let speed = clip.speed();
@@ -589,6 +624,12 @@ pub fn export(
     settings.bitrate = options.bitrate;
     settings.quality = options.quality;
     settings.hw_device = options.hw_device.clone();
+    settings.external = options.external.clone();
+    settings.cancel = options.cancel.clone();
+    settings.replace = options.replace.clone();
+    if let (Some(AudioCodec::Aac(rate)), Some(asked)) = (&mut settings.audio, options.audio_bitrate) {
+        *rate = asked;
+    }
     if let Some(color) = options.color {
         settings.color = color;
     }
@@ -600,7 +641,11 @@ pub fn export(
     let audio: Option<Box<dyn AudioSource>> = match (settings.audio, options.audio.take()) {
         (None, _) => None,
         (Some(_), Some(a)) => Some(a),
-        (Some(_), None) => Some(Box::new(Silence::default())),
+        (Some(_), None) => {
+            return Err(EngineError::Plan(
+                "The export was asked for sound but was given none: supply the mix, or export the picture only.".into(),
+            ));
+        }
     };
     if options.alpha && !options.codec.planar().alpha {
         return Err(EngineError::Plan(format!(
@@ -630,7 +675,11 @@ pub fn export(
     // Back as it was, whatever happened.
     engine.set_transparent_background(previous);
     let _ = engine.set_program(previous_program);
-    let (encode, mut report) = result?;
+    let (encode, mut report) = result.map_err(|e| match &options.cancel {
+        // A cancelled external encoder is killed: that is the cancel, not a failure of its own.
+        Some(c) if c.load(Ordering::Acquire) => EngineError::Cancelled,
+        _ => e,
+    })?;
     report.timecode = timecode;
     report.encode = encode;
     report.frames = report.encode.frames;

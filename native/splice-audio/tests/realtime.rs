@@ -930,6 +930,46 @@ fn mix_changes_are_sample_continuous_at_every_output_latency_and_period() {
     assert!(failures.is_empty(), "mix changes with a skip, a gap or never heard at (period, latency ms): {failures:?}");
 }
 
+/// What is heard while playing is what an export delivers (its ceiling off: playback has no
+/// limiter), with every sound tool in use.
+#[test]
+fn an_export_delivers_what_playback_sounds_like() {
+    let dir = splice_testmedia::scratch("audio-played");
+    let json = serde_json::from_str(&splice_testmedia::sound_tools(&dir)).unwrap();
+    let options = splice_model::migrate::ImportOptions { validate: false, rate: None };
+    let p = splice_model::migrate::import_reference(&json, options).unwrap().project;
+    let files = || Arc::new(splice_audio::source::MediaProvider::new(|m| Some(std::path::PathBuf::from(&m.src))));
+    let frames = splice_testmedia::SOUND_TOOLS_FRAMES;
+    let finishing = splice_audio::deliver::Finishing { ceiling: None, ..Default::default() };
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let mut export = splice_audio::deliver::program(&p, (0, frames), finishing, files(), &never, || ()).unwrap();
+    let mut both = vec![0f32; frames as usize * RATE as usize / 25 * 2];
+    export.source.read(0, &mut both).unwrap();
+    let want: Vec<f32> = both.chunks(2).map(|f| f[0]).collect();
+    let (device, out) = Capture::new(512, 10);
+    let plan = Arc::new(Plan::new(&p, &PlanOptions::default()).unwrap());
+    let engine = Engine::start(plan, files(), Box::new(device), EngineOptions::default()).unwrap();
+    engine.play();
+    // Silence where the device ran dry (a loaded computer) is passed over; everything else must
+    // follow, sample by sample.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let (mut seen, mut at) = (0, 0);
+    while at < want.len() {
+        assert!(Instant::now() < deadline, "played {at} of {} samples", want.len());
+        wait(20);
+        let new = out.lock().unwrap()[seen..].to_vec();
+        seen += new.len();
+        for x in new {
+            if at < want.len() && (x - want[at]).abs() < 1e-6 {
+                at += 1;
+            } else {
+                assert!(x == 0.0 || at == want.len(), "sample {at}: played {x}, exported {}", want[at]);
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Noise whose sources take `delay` ms to open once set.
 fn slow_noise(delay: &Arc<AtomicU64>) -> Arc<dyn splice_audio::source::SourceProvider> {
     Arc::new(Slow { inner: noise(), delay: delay.clone() })

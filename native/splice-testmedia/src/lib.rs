@@ -70,6 +70,92 @@ pub fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// An executable shell script (Unix), standing in for a program. Another process writes it: were
+/// this one to, a child being started meanwhile by another test's thread would hold the file open
+/// for writing, and starting the script would fail ("Text file busy").
+pub fn script(path: &Path, body: &str) {
+    use std::io::Write;
+    let mut writer = Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("run sh");
+    write!(writer.stdin.take().expect("its input"), "#!/bin/sh\n{body}\n").expect("write the script");
+    assert!(writer.wait().expect("wait for sh").success(), "{} was not written", path.display());
+}
+
+/// Frames of [`sound_tools`], at 25 a second.
+pub const SOUND_TOOLS_FRAMES: i64 = 75;
+
+/// A project (the reference's JSON) that uses every sound tool, with its media made in `dir`: on
+/// clips a boost, EQ, compressor, gate, de-noise, volume keys, a fade, a crossfade and a dip that
+/// sounds take from their pictures' transitions; on tracks a boost, a compressor and volume
+/// automation; EQ and a compressor on the master. It goes over full scale. The exports of the
+/// application and of the command are tested on it.
+pub fn sound_tools(dir: &Path) -> String {
+    let path = |name: &str| dir.join(name).to_str().expect("a UTF-8 path").replace('\\', "/");
+    let (camera, music) = (path("camera.mov"), path("music.wav"));
+    let voice = |f: u32| format!("0.5*sin(2*PI*{f}*t)*gt(sin(2*PI*3*t),0)+0.02*(random(0)-0.5)");
+    let voices = format!("aevalsrc='{}|{}':s=48000:d=4", voice(220), voice(277));
+    let picture = ["-f", "lavfi", "-i", "testsrc2=s=64x36:r=25:d=4", "-f", "lavfi", "-i", &voices];
+    let codecs = ["-c:v", "prores_ks", "-profile:v", "0", "-c:a", "pcm_s24le", &camera];
+    ffmpeg(&[&picture[..], &codecs].concat());
+    let tune = "aevalsrc='0.3*sin(2*PI*330*t)+0.1*sin(2*PI*2500*t)|0.25*sin(2*PI*440*t)+0.1*random(0)':s=48000:d=4";
+    ffmpeg(&["-f", "lavfi", "-i", tune, "-c:a", "pcm_s24le", &music]);
+    let pair = |id: &str, at: f64, picture: &str, sound: &str| {
+        let both = format!(
+            r#""mediaId": "camera", "start": {at}, "duration": 1, "in": {}, "embeddedAudio": false, "linkGroup": "{id}""#,
+            0.5 + at
+        );
+        format!(
+            r#"{{"id": "{id}-picture", "type": "video", "track": 1, {both}{picture}}},
+               {{"id": "{id}-sound", "type": "audio", "track": -1, {both}{sound}}}"#
+        )
+    };
+    let first = pair(
+        "a",
+        0.0,
+        "",
+        r#", "audioFx": {"boost": 12, "comp": {"threshold": -20, "ratio": 4},
+            "eq": {"bands": [{"type": "peak", "freq": 220, "q": 1, "gain": 6}]}}"#,
+    );
+    let second = pair(
+        "b",
+        1.0,
+        r#", "transition": "dissolve", "transitionDuration": 0.4, "transitionBefore": 0.2"#,
+        r#", "audioFx": {"gate": {"threshold": -30, "range": -60}, "denoise": {"amount": 20, "floor": -40}},
+            "keyframes": {"volume": [{"time": 0.1, "value": 100}, {"time": 0.7, "value": 40, "ease": true}]}"#,
+    );
+    let third = pair(
+        "c",
+        2.0,
+        r#", "transition": "fade", "transitionDuration": 0.4, "transitionBefore": 0.2"#,
+        r#", "fadeOut": 0.3"#,
+    );
+    format!(
+        r#"{{"name": "Sound tools", "width": 64, "height": 36, "fps": 25,
+        "media": [{{"id": "camera", "name": "camera", "src": "{camera}", "type": "video", "duration": 4,
+                    "audioChannels": 2}},
+                  {{"id": "music", "name": "music", "src": "{music}", "type": "audio", "duration": 4}}],
+        "clips": [{first}, {second}, {third},
+                  {{"id": "music", "mediaId": "music", "type": "audio", "track": -2, "start": 0, "duration": 3, "in": 0}}],
+        "trackMix": {{"-1": {{"gain": 90, "pan": -20}},
+                      "-2": {{"fx": {{"boost": 9, "comp": {{"threshold": -24, "ratio": 2}}}},
+                              "keyframes": {{"volume": [{{"time": 0, "value": 40}}, {{"time": 1.5, "value": 180}},
+                                                        {{"time": 2.5, "value": 60}}]}}}}}},
+        "masterFx": {{"eq": {{"bands": [{{"type": "highshelf", "freq": 2000, "gain": 6}}]}},
+                      "comp": {{"threshold": -10, "ratio": 2}}}}}}"#
+    )
+}
+
+/// The sound in a file, as its 24-bit samples.
+pub fn samples_24(file: &Path) -> Vec<i32> {
+    let file = file.to_str().expect("a UTF-8 path");
+    let raw = ffmpeg_output(&["-i", file, "-map", "0:a:0", "-c:a", "pcm_s32le", "-f", "s32le", "-"]);
+    raw.as_chunks::<4>().0.iter().map(|b| i32::from_le_bytes(*b) >> 8).collect()
+}
+
 /// The lavfi luma expression that draws the frame number N.
 pub fn index_expression() -> String {
     (0..BLOCKS)

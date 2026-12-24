@@ -45,7 +45,7 @@ let report = splice_engine::export(&mut engine, &gpu, &project, Path::new("out.m
 | `Engine::render(gpu, project, sequence, time, target)` | The frame shown at `time` (a `splice_model::Time` on the sequence's timeline: frame `floor(time × rate)`) into the caller's texture, linear light. Does not wait for the GPU. |
 | `Engine::render_frame(gpu, sequence_project, frame, w, h, strictness)` | Timeline frame `frame` into the engine's working texture, returned with what it holds (`Encoding::Signal` by default). The export and stills use it. |
 | `PlaybackSession` | Per-source `ReadAhead` workers started at the frame each clip needs, in the play direction, at the step its speed and the play rate need; clips about to start (`lookahead`, 1 s) are prepared early; workers stop 2 s after their source leaves the playhead. `stats()`: frames ready in time and missed. |
-| `export(engine, gpu, project, path, options)` | Frames `[first, stop)` (whole timeline by default), start timecode = sequence start + `first` (wrapped at midnight), sound from `options.audio` (silence until the audio slice supplies it). The file is written under a temporary name beside `path` and moved over it only when complete: a failure or a cancellation leaves what was at `path` untouched. `options.progress` may return `ExportControl::Stop`; `options.cancel` is a flag any thread can set; it is honoured before each frame and once more just before the finished file is put in place (`Encoder::finish_unless`). Read-back is double-buffered (frame N's planes are converted and copied while N + 1 renders). Only clips and transition tails inside the range are checked and opened. |
+| `export(engine, gpu, project, path, options)` | Frames `[first, stop)` (whole timeline by default), start timecode = sequence start + `first` (wrapped at midnight), sound from `options.audio` (refused without it unless `picture_only`). The file is written under a temporary name beside `path` and moved over it only when complete: a failure or a cancellation leaves what was at `path` untouched. `options.progress` may return `ExportControl::Stop`; `options.cancel` is a flag any thread can set; it is honoured before each frame and once more just before the finished file is put in place (`Encoder::finish_unless`). With `options.replace`, only the file that leave was given for (`guard::Leave`) is replaced: another at `path` stays and the finished one goes beside it (`report.encode.path`). The caller checks `path` first with `guard::Guard`, the write rule of the application and the command. Read-back is double-buffered (frame N's planes are converted and copied while N + 1 renders). Only clips and transition tails inside the range are checked and opened. |
 | `plan::plan_frame(sequence_project, frame, strictness)` | The pure evaluation (no GPU, no decoding): a `FramePlan` of layers and dissolves. `Strictness::Export` adds the reference export's refusals (offline media, missing handles). |
 | `SequenceId` | `Main`, or `Nested(media_id)`: the nested sequence a media item holds, rendered on its own. |
 | `multicam_at(sequence_project, selected, time)` | The multicam clip under the playhead (the selected one if it covers `time`, else the highest; the reference viewer's choice) as a `MulticamPosition`: clip, media, the multicam's own time there, the angle on screen, the angle count. |
@@ -259,12 +259,13 @@ BT.601, BT.2020 or P3 source exported in its own colour space: exported as Rec. 
 metadata (mastering display, MaxCLL/MaxFALL), image sequences. HDR output on the monitor is not
 built (the monitor shows Rec. 709).
 
-Sound is not mixed here (the `splice-audio` slice): exports carry silence from an
-[`AudioSource`](../splice-media/src/encode.rs) until the mix is plugged in.
+Sound is not mixed here: `splice-audio`'s `deliver::program` makes the mix as an
+[`AudioSource`](../splice-media/src/encode.rs) for the application's export and for `splice export`.
+An export asked for sound without one is refused (`ExportOptions::picture` is the picture alone).
 
 ## Plugging in the application and the audio engine
 
-Notes for joining this crate with `splice-app` and `splice-audio`. `splice-app` follows them: `splice-app/src/engine.rs` (the program monitor) and `splice-app/src/export.rs` (the export dialog and the mix as `AudioSource`).
+Notes for joining this crate with `splice-app` and `splice-audio`. `splice-app` follows them: `splice-app/src/engine.rs` (the program monitor) and `splice-app/src/export.rs` (the export dialog).
 
 **`splice-app`'s `ProgramRenderer`** (`render(&mut self, ctx: &GpuContext, req: &RenderRequest, view: &mut MonitorView) -> Drawn`, plus `stop`, `dropped`, `forget`). An adapter type holding an `Engine` and an `Option<PlaybackSession>`:
 
@@ -277,13 +278,7 @@ Notes for joining this crate with `splice-app` and `splice-audio`. `splice-app` 
 - **Notices.** `report.notices` (not rendered yet, warnings) are per frame; show them in the status line.
 - **`forget(path)`.** The engine has no per-file release yet: call `Engine::release()` (closes every source and drops caches) on a relink.
 
-**`splice-audio`'s `PcmSource`** (`rate()`, `layout()`, `frames()`, `position()`, `seek(frame)`, `read(&mut [Vec<f32>]) -> usize`, planar, short reads, 0 at the end) **onto this crate's `AudioSource`** (`rate()`, `channels()`, `read(start, out)`, interleaved, `start` counted from the export's first frame, `out` filled completely):
-
-- **Origin.** Build the `MixSource` for the export's range: its sample 0 must be the first exported frame's time (`first / rate` of the sequence → `Time::to_samples`). `AudioSource::read(start, ..)` positions are then export-relative; `seek(start)` when `start != position()`.
-- **Short reads.** Loop `read` until `out.len() / channels` frames are filled; past the end (0 returned), fill the rest with silence (the encoder always asks for exactly the frames up to the end of each video frame).
-- **Interleave.** `out[i * channels + c] = planar[c][i]`; the channel order is `Layout`'s (`L R`, or SMPTE `L R C LFE Ls Rs`), which is FFmpeg's default order for 2 and 6 channels, the layouts the encoder writes.
-- **Errors.** `read` returns `splice_media::Result`: map `splice_audio::Error` to `splice_media::Error::Unsupported(message)` (the export then fails and leaves the destination untouched).
-- **Rate.** The encoder writes the source's rate as is: 48 kHz for MOV/MXF PCM and AAC in MP4.
+**Sound.** `splice_audio::deliver::program(sequence, (first, stop), finishing, provider, ..)` gives the encoder's `AudioSource`: its sample 0 is the first exported frame, reads are export-relative and filled completely (silence past the end), channels are in FFmpeg's default order for 2 and 6, and a mixing error fails the export with the destination untouched. The encoder writes the source's rate as is (48 kHz).
 
 ## Performance
 

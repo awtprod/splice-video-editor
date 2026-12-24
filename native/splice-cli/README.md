@@ -9,7 +9,7 @@ uses. Tests and CI drive it; the reference application's render tests run agains
 | `splice validate <project>` | Opens a native or reference project (validated as the editor validates), plans every frame as the export would, lists what is not rendered yet; exit 1 when the export would refuse. |
 | `splice probe <media>` | Streams, frame index, rate, start offset, colour and sound of a file, as JSON. |
 | `splice render-frame <project> <out> --at <time> [--size WxH]` | One frame: `.png` (16-bit R'G'B'A signal), `.exr` (linear half float, through FFmpeg's EXR encoder) or `.rgba16f` (raw linear half floats). `--json` prints the frame report (layers, source frames, notices, timings). |
-| `splice export <project> <out> [--codec NAME] [--range START:END] ...` | The sequence (or `--range`, end exclusive) encoded: `splice codecs` lists the presets. `--container` overrides the extension, `--quality` (constant quality, H.264/HEVC), `--bitrate`, `--alpha` (transparent background, ProRes 4444/FFV1), `--no-timecode`, `--no-audio`, `--hw-device`, `--color-space source|rec709|pq|hlg` (the reference's `colorSpace`; default `source`), `--report FILE`. Refuses what the reference export refuses, with its messages. |
+| `splice export <project> <out> [--codec NAME] [--range START:END] ...` | The sequence (or `--range`, end exclusive) encoded: `splice codecs` lists the presets. `--container` overrides the extension, `--quality` (constant quality, H.264/HEVC), `--bitrate`, `--alpha` (transparent background, ProRes 4444/FFV1), `--no-timecode`, `--no-audio`, `--audio-layout stereo|5.1|5.1-downmix|mono`, `--loudness LUFS`, `--ceiling DBTP|off` (true-peak limit, -1 unless set), `--audio-bitrate BPS` (AAC), `--hw-device`, `--ffmpeg PATH|off` (H.264 and HEVC when no other encoder opens: your own FFmpeg's libx264 or libx265, found on `PATH` unless named; presets `h264_ffmpeg` and `hevc_ffmpeg` ask for it), `--color-space source|rec709|pq|hlg` (the reference's `colorSpace`; default `source`), `--report FILE`. The file carries the sequence's mix, as the application's export does; an offline sound file refuses the export, and a track that is silent, or that clips with the ceiling off, is warned about (on stderr, and as `warnings` in the report and `--json`). Refuses what the reference export refuses, with its messages. |
 | `splice convert <reference.splice.json> <out.json>` | A reference project in the native, versioned format (writes only a file that opens again). |
 | `splice plan <project> --at <time>` | The frame plan, for debugging. |
 | `splice bench <project> [--frames N] [--at T] [--size WxH] [--mode playback\|seek]` | Monitor rendering timed per frame with the GPU waited for: mean, p95, frames over the slot. |
@@ -23,6 +23,15 @@ uses. Tests and CI drive it; the reference application's render tests run agains
 Common options: `--sequence <main|media id>`, `--media-root <dir>` (the reference's `/media/...`
 URLs; default `$SPLICE_MEDIA_ROOT`, then `$SPLICE_DATA_DIR/media`), `--blend signal|linear`.
 Times are seconds (`12.5`, `1001/24000`), a frame (`f:120`) or a timecode (`01:00:10:00`).
+
+Nothing is written over a file that is read: `export` (its `--report` too), `render-frame` and
+`convert` refuse an output that is the project file or any media it names (nested sequences,
+relative and `--media-root` paths, the frames of a RAW sequence), and `raw develop` its source's
+frames, by any name (a link, `..`, letter case): exit status 2, before any work. Any other existing
+file is replaced, once the new one is complete, and keeps its permissions (a device or a pipe is written directly). `--report`
+cannot name the exported file. Ctrl-C, SIGTERM or a closed terminal stops an export and leaves its destination
+as it was (on Windows Ctrl-C and Ctrl-Break; closing the console window ends the program at once
+and can leave its temporary file).
 
 Exit status: 0 done, 1 refused (an invalid project, a frame or export that cannot be made), 2
 usage or I/O error.

@@ -15,6 +15,10 @@ Usage:
   check_ffmpeg_licence.py DIR_OR_FILE...            scan library files
   check_ffmpeg_licence.py --binary EXE [DIR...]     on Linux, scan the FFmpeg libraries EXE
                                                     actually resolves (ldd), plus any DIRs
+  check_ffmpeg_licence.py --built DIR DIR...        on Linux, every program and test built in the
+                                                    first DIR (target/debug, target/release)
+                                                    resolves its FFmpeg inside the others
+                                                    ($FFMPEG_DIR/lib), which are searched first
   check_ffmpeg_licence.py --self-test               check the checker on synthetic files
 
 Exit status 0 when clean, 1 with a list of violations otherwise.
@@ -50,8 +54,8 @@ def find_libraries(paths):
     return found
 
 
-def ldd_libraries(binary):
-    out = subprocess.run(["ldd", binary], capture_output=True, text=True, check=True).stdout
+def ldd_libraries(binary, env=None):
+    out = subprocess.run(["ldd", binary], capture_output=True, text=True, check=True, env=env).stdout
     found = {}
     for line in out.splitlines():
         m = re.search(r"=>\s*(\S+)", line)
@@ -61,6 +65,44 @@ def ldd_libraries(binary):
         elif "not found" in line and library_name(line.split()[0]):
             raise SystemExit(f"{binary}: {line.strip()}")
     return found
+
+
+def built_programs(target):
+    """The programs and tests under a Cargo profile folder: of those made from one main source
+    (the first in the dependency file beside each), the newest, for older builds' stay there."""
+    newest = {}
+    for root, dirs, files in os.walk(target):
+        dirs[:] = [d for d in dirs if d not in ("incremental", "tmp", "lib")]
+        for f in files:
+            path = os.path.join(root, f)
+            if os.path.islink(path) or not os.access(path, os.X_OK) or re.search(r"\.(so|rlib|o)\b", f):
+                continue
+            with open(path, "rb") as h:
+                if h.read(4) != b"\x7fELF":
+                    continue
+            name = path
+            if os.path.exists(path + ".d"):
+                with open(path + ".d", encoding="utf-8") as h:
+                    source = h.readline().partition(": ")[2].split(" ")[0].strip()
+                # A program and its own unit tests have one source: only the tests' has a hash.
+                name = (source, bool(re.search(r"-[0-9a-f]{16}$", f)))
+            if name not in newest or os.path.getmtime(path) > os.path.getmtime(newest[name]):
+                newest[name] = path
+    return sorted(newest.values())
+
+
+def linked_outside(programs, inside):
+    """What each program finds outside the folders `inside`, though they are searched first, and
+    how many link FFmpeg."""
+    inside = [os.path.realpath(d) for d in inside]
+    env = dict(os.environ, LD_LIBRARY_PATH=os.pathsep.join(inside))
+    violations, linked = [], 0
+    for p in programs:
+        found = ldd_libraries(p, env)
+        linked += bool(found)
+        violations += [f"{p}: {lib} from {path}" for path, lib in sorted(found.items())
+                       if not any(path.startswith(d + os.sep) for d in inside)]
+    return violations, linked
 
 
 def check(found, required=LIBS):
@@ -116,6 +158,18 @@ def self_test():
         os.remove(os.path.join(d, "libswscale.so.1"))
         lib(d, "avformat", lgpl, cfg)
         assert check(find_libraries([d])) == ["libswscale not found"], "missing library"
+    with tempfile.TemporaryDirectory() as d:
+        for at, (name, source) in enumerate([("a-0123456789abcdef", "a.rs"), ("a-0123456789abcde0", "a.rs"),
+                                             ("a-0123456789abcde1", "b.rs"), ("a", "a.rs")]):
+            path = os.path.join(d, name)
+            with open(path, "wb") as f:
+                f.write(b"\x7fELF")
+            os.chmod(path, 0o755)
+            os.utime(path, (at, at))
+            with open(path + ".d", "w", encoding="utf-8") as f:
+                f.write(f"{path}: {source} other.rs\n")
+        if os.name == "posix":
+            assert [os.path.basename(p) for p in built_programs(d)] == ["a", "a-0123456789abcde0", "a-0123456789abcde1"]
     for name, lib_ in [("avcodec-62.dll", "avcodec"), ("libavutil.so.60.26.103", "avutil"), ("swscale-9.dll", "swscale"),
                        ("libavformat.dylib", "avformat"), ("libavcodec.a", None), ("avcodec.lib", None)]:
         assert library_name(name) == lib_, name
@@ -126,6 +180,12 @@ def main(argv):
     if argv == ["--self-test"]:
         self_test()
         return 0
+    if argv[:1] == ["--built"]:
+        violations, linked = linked_outside(built_programs(argv[1]), argv[2:])
+        for v in violations:
+            print(f"VIOLATION: {v}", file=sys.stderr)
+        print(f"{linked} programs link FFmpeg, {len(violations)} libraries from elsewhere")
+        return 1 if violations or not linked else 0
     found = {}
     if argv[:1] == ["--binary"]:
         found.update(ldd_libraries(argv[1]))

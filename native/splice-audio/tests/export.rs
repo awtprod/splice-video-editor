@@ -1,10 +1,15 @@
 //! Exports and sources as delivered: the limiter on the final sample, missing media inside a
 //! nested sequence, speaker layouts of real files, positions out of range.
 
+#[allow(dead_code)] // The rest is for the writers of other formats.
+mod layouts;
+
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use serde_json::{Value, json};
+use splice_audio::deliver::{self, Finishing};
 use splice_audio::layout::{SourceLayout, speaker};
 use splice_audio::mixer::{Mixer, MixerOptions};
 use splice_audio::plan::{Plan, PlanOptions};
@@ -66,6 +71,164 @@ fn the_delivered_file_holds_the_ceiling_on_its_last_sample() {
         assert!(last.abs() > 0.4, "the click is limited, not removed: {last}");
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The sound a picture export carries (MOV, MP4, MXF) is held under the ceiling too.
+#[test]
+fn the_sound_of_a_picture_export_holds_the_ceiling() {
+    let mut mem = MemoryProvider::new();
+    mem.insert("m", RATE, 2, (0..RATE as usize * 2).map(|i| (i as f32 / 40.0).sin()).collect());
+    let finishing = Finishing { ceiling: Some(-6.0), ..Default::default() };
+    let p = one_clip(audio_media(""), 1.0);
+    let mut done = deliver::program(&p, (0, 25), finishing, Arc::new(mem), &AtomicBool::new(false), || ()).unwrap();
+    let mut out = vec![0f32; RATE as usize * 2];
+    done.source.read(0, &mut out).unwrap();
+    let peak = out.iter().fold(0f32, |m, s| m.max(s.abs()));
+    assert!((0.4..=10f32.powf(-6.0 / 20.0)).contains(&peak), "full scale held under -6 dBTP: peak {peak}");
+}
+
+/// A file that clips on one channel says so, whichever it is, and by how much.
+#[test]
+fn clipping_is_counted_on_every_channel() {
+    let open = Finishing { ceiling: None, ..Default::default() };
+    for loud in [0, 1] {
+        let mut mem = MemoryProvider::new();
+        let sound = (0..RATE as usize * 2).map(|i| if i % 2 == loud { 1.995_262_3 } else { 0.25 });
+        mem.insert("m", RATE, 2, sound.collect());
+        let p = one_clip(audio_media(""), 1.0);
+        let mut done = deliver::program(&p, (0, 25), open, Arc::new(mem), &AtomicBool::new(false), || ()).unwrap();
+        done.source.read(0, &mut vec![0f32; RATE as usize * 2]).unwrap();
+        let said = done.handed.warnings();
+        assert!(said.len() == 1 && said[0].contains("up to 6.0 dB over"), "channel {loud}: {said:?}");
+    }
+}
+
+/// The sound of a range starts on the sample its first frame starts on, and ends with its last.
+#[test]
+fn a_range_has_the_sound_of_its_own_frames() {
+    let mut mem = MemoryProvider::new();
+    // Every sample is another value.
+    mem.insert("m", RATE, 2, (0..RATE as usize * 4).map(|i| i as f32 / (RATE as f32 * 5.0)).collect());
+    let mem: Arc<dyn SourceProvider> = Arc::new(mem);
+    let mut p = one_clip(audio_media(""), 2.0);
+    p.frame_rate = splice_model::FrameRate::new(30000, 1001).unwrap();
+    let whole = render_all(&p, mem.clone(), RATE as usize * 2).unwrap();
+    let open = Finishing { ceiling: None, ..Default::default() };
+    // Frame 7 starts at sample 11211.2, frame 31 at 49649.6.
+    let mut done = deliver::program(&p, (7, 31), open, mem, &AtomicBool::new(false), || ()).unwrap();
+    let mut out = vec![0f32; (49650 - 11211 + 100) * 2];
+    done.source.read(0, &mut out).unwrap();
+    for (i, f) in out.chunks(2).enumerate() {
+        let at = 11211 + i;
+        let want = if at < 49650 { [whole[0][at], whole[1][at]] } else { [0.0; 2] };
+        assert_eq!(f, want, "sample {at}");
+    }
+}
+
+fn files() -> Arc<dyn SourceProvider> {
+    Arc::new(MediaProvider::new(|m| Some(PathBuf::from(&m.src))))
+}
+
+/// What the encoder of a picture export is given for the whole of `p`, and what is said after it.
+fn delivered(p: &splice_model::Project, finishing: Finishing) -> (Vec<f32>, Vec<String>) {
+    let span = (0, splice_testmedia::SOUND_TOOLS_FRAMES);
+    let mut d = deliver::program(p, span, finishing, files(), &AtomicBool::new(false), || ()).unwrap();
+    let mut out = vec![0f32; span.1 as usize * RATE as usize / 25 * 2];
+    // In an encoder's pieces.
+    for (i, piece) in out.chunks_mut(1920 * 2).enumerate() {
+        d.source.read(i as i64 * 1920, piece).unwrap();
+    }
+    (out, d.handed.warnings())
+}
+
+/// The sound every export takes ([`deliver::program`]) is the mix, with each sound tool in it.
+#[test]
+fn every_sound_tool_is_in_the_sound_an_export_delivers() {
+    let dir = splice_testmedia::scratch("audio-tools");
+    let whole: Value = serde_json::from_str(&splice_testmedia::sound_tools(&dir)).unwrap();
+    let open = Finishing { ceiling: None, ..Default::default() };
+    let p = project(whole.clone());
+    let (raw, said) = delivered(&p, open);
+    let mix = render_all(&p, files(), raw.len() / 2).unwrap();
+    assert!(raw.chunks(2).enumerate().all(|(i, f)| f == [mix[0][i], mix[1][i]]), "it is the mix");
+    let peak = |s: &[f32]| s.iter().fold(0f32, |m, x| m.max(x.abs()));
+    let over = 20.0 * f64::from(peak(&raw)).log10();
+    assert!(
+        over > 1.0 && said.len() == 1 && said[0].contains(&format!("clips in the file: it goes up to {over:.1} dB"))
+    );
+    // Held under the ceiling: a file that does not clip, and nothing to say.
+    let (held, said) = delivered(&p, Finishing::default());
+    assert!(peak(&held) <= 10f32.powf(-1.0 / 20.0) && said.is_empty(), "{} {said:?}", peak(&held));
+    // Each tool taken away is heard.
+    let clip = |id: &str| whole["clips"].as_array().unwrap().iter().position(|c| c["id"] == id).unwrap();
+    let (a, b, c) = (clip("a-sound"), clip("b-sound"), clip("c-sound"));
+    let (dissolve, dip) = (clip("b-picture"), clip("c-picture"));
+    for tool in [
+        format!("/clips/{a}/audioFx/boost"),
+        format!("/clips/{a}/audioFx/eq"),
+        format!("/clips/{a}/audioFx/comp"),
+        format!("/clips/{b}/audioFx/gate"),
+        format!("/clips/{b}/audioFx/denoise"),
+        format!("/clips/{b}/keyframes"),
+        format!("/clips/{c}/fadeOut"),
+        format!("/clips/{dissolve}/transition"),
+        format!("/clips/{dip}/transition"),
+        "/trackMix/-1/pan".into(),
+        "/trackMix/-2/fx/boost".into(),
+        "/trackMix/-2/fx/comp".into(),
+        "/trackMix/-2/keyframes".into(),
+        "/masterFx/eq".into(),
+        "/masterFx/comp".into(),
+    ] {
+        let mut less = whole.clone();
+        let (at, key) = tool.rsplit_once('/').unwrap();
+        less.pointer_mut(at).unwrap().as_object_mut().unwrap().remove(key).expect("the project has it");
+        let (without, _) = delivered(&project(less), open);
+        let most = raw.iter().zip(&without).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+        assert!(most > 0.001, "{tool} makes no difference: {most}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Where two sounds meet at a cut, an export holds what the mix plays, whatever lies before the cut
+/// and comes after it (camera sound, linked, silenced, a frame short), cut, dissolved or dipped.
+#[test]
+fn an_export_holds_every_way_two_sounds_meet_at_a_cut() {
+    let sound = |f: f32| {
+        (0..RATE * 40).map(|i| ((i / 2) as f32 * f / RATE as f32 * std::f32::consts::TAU).sin() * 0.4).collect()
+    };
+    let mut mem = MemoryProvider::new();
+    mem.insert("lead", RATE, 2, sound(220.0));
+    mem.insert("next", RATE, 2, sound(554.0));
+    let mem: Arc<dyn SourceProvider> = Arc::new(mem);
+    let media = ["lead", "next"].map(
+        |n| json!({"id": n, "name": n, "type": "video", "duration": 20, "src": format!("{n}.mov"), "audioChannels": 2}),
+    );
+    // Around the cut, transitions and a fade out before it included.
+    let (first, stop) = (layouts::CUT - 12, layouts::CUT + 15);
+    let samples = (stop - first) as usize * RATE as usize / 25;
+    let open = Finishing { ceiling: None, ..Default::default() };
+    let (mut done, mut sounds) = (0, std::collections::HashSet::new());
+    for case in layouts::cases(25.0, &json!(media)) {
+        if case.told != "auto" || !matches!(case.before, 0 | 6) {
+            continue;
+        }
+        let p = project(case.project.clone());
+        let never = AtomicBool::new(false);
+        let mut export = deliver::program(&p, (first, stop), open, mem.clone(), &never, || ()).unwrap();
+        let mut out = vec![0f32; samples * 2];
+        export.source.read(0, &mut out).unwrap();
+        let plan = Arc::new(Plan::new(&p, &PlanOptions::default()).unwrap());
+        let mut mix = vec![vec![0f32; samples]; 2];
+        let from = first * i64::from(RATE) / 25;
+        Mixer::new(plan, mem.clone(), MixerOptions::default()).render(from, &mut mix, samples).unwrap();
+        let differs = out.chunks(2).enumerate().position(|(i, f)| f != [mix[0][i], mix[1][i]]);
+        assert_eq!(differs, None, "{case}");
+        done += 1;
+        sounds.insert(out.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+    }
+    assert!(done > 300 && sounds.len() > 30, "{done} cases, {} different sounds", sounds.len());
+    println!("{done} cases, {} different sounds", sounds.len());
 }
 
 #[test]

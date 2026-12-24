@@ -12,6 +12,7 @@ pub mod colour;
 pub mod effects;
 pub mod export;
 pub mod geometry;
+pub mod guard;
 pub mod multicam;
 pub mod nest;
 pub mod plan;
@@ -199,34 +200,29 @@ impl std::fmt::Debug for EngineOptions {
 /// The default media lookup: `path`, `src` as a path or `file://` URL, `/media/...` under
 /// `media_root`.
 pub fn resolve_media(media: &splice_model::schema::Media, media_root: Option<&std::path::Path>) -> Option<PathBuf> {
-    let exists = |p: &std::path::Path| p.is_file().then(|| p.to_path_buf());
-    if let Some(p) = media.path.as_deref().filter(|p| !p.is_empty())
-        && let Some(found) = exists(std::path::Path::new(p))
-    {
-        return Some(found);
-    }
+    media_paths(media, media_root).into_iter().find(|p| p.is_file())
+}
+
+/// Every file a media item names, in the order [`resolve_media`] looks for them.
+pub fn media_paths(media: &splice_model::schema::Media, media_root: Option<&std::path::Path>) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = media.path.iter().filter(|p| !p.is_empty()).map(PathBuf::from).collect();
     for src in [media.original_src.as_deref(), Some(media.src.as_str())].into_iter().flatten() {
         if src.is_empty() {
             continue;
         }
         let decoded = percent_decode(src.split('?').next().unwrap_or(src));
         if let Some(rest) = decoded.strip_prefix("file://") {
-            if let Some(found) = exists(std::path::Path::new(rest)) {
-                return Some(found);
-            }
+            paths.push(rest.into());
         } else if let (Some(rest), Some(root)) = (decoded.strip_prefix("/media/"), media_root) {
-            let joined = root.join(rest);
             // Stay inside the media root.
-            if !rest.split('/').any(|c| c == "..")
-                && let Some(found) = exists(&joined)
-            {
-                return Some(found);
+            if !rest.split('/').any(|c| c == "..") {
+                paths.push(root.join(rest));
             }
-        } else if let Some(found) = exists(std::path::Path::new(&decoded)) {
-            return Some(found);
+        } else {
+            paths.push(decoded.into());
         }
     }
-    None
+    paths
 }
 
 fn percent_decode(s: &str) -> String {

@@ -268,7 +268,7 @@ fn an_existing_caption_file_beside_an_export_is_replaced_only_when_confirmed() {
     h.state_mut().dialog = None;
     // SubRip and WebVTT ticked, the movie replaced: both are asked about; confirmed, written.
     s.caption_files = vec![CaptionFile::Srt, CaptionFile::Vtt];
-    s.replace = Some(s.path.clone());
+    s.replace = Some(splice_app::guard::Leave::of(&s.path));
     let e = h.state_mut().start_export(s.clone()).unwrap_err();
     assert!(e.contains("plain.srt") && e.contains("plain.vtt"), "both asked about: {e}");
     let (_, asked) = h.state().caption_plan(&s).unwrap();

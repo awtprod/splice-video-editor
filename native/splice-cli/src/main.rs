@@ -23,15 +23,23 @@
 //! Times: seconds (`12.5`, `1001/24000`), a frame (`f:120`) or a timecode (`01:00:10:00`, from
 //! the sequence's start timecode).
 //!
+//! Nothing is written over a file that is read: the project, or any media it names, by any path
+//! (exit status 2, before any work), nor are two outputs one file. Any other existing output file
+//! is replaced, once the new one is complete.
+//!
 //! Exit status: 0 done, 1 refused (invalid project, a frame that cannot be drawn), 2 usage or
 //! I/O error.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 mod raw;
 
 use splice_engine::encode::VideoCodec;
+use splice_engine::guard::{Dest, Guard, publish, same_file};
 use splice_engine::{Engine, EngineOptions, ExportOptions, SequenceId, Strictness};
 use splice_media::Time;
 use splice_model::Project;
@@ -41,7 +49,7 @@ const USAGE: &str = "usage:
   splice validate <project> [--sequence ID]
   splice probe <media>
   splice render-frame <project> <out.png|out.exr|out.rgba16f> --at <time> [--size WxH]
-  splice export <project> <out> [--codec NAME] [--container mov|mp4|mxf|mkv] [--range START:END] [--bitrate BPS] [--quality CRF] [--alpha] [--no-timecode] [--no-audio] [--hw-device PATH] [--color-space source|rec709|pq|hlg]
+  splice export <project> <out> [--codec NAME] [--container mov|mp4|mxf|mkv] [--range START:END] [--bitrate BPS] [--quality CRF] [--alpha] [--no-timecode] [--no-audio] [--audio-layout stereo|5.1|5.1-downmix|mono] [--loudness LUFS] [--ceiling DBTP|off] [--audio-bitrate BPS] [--hw-device PATH] [--ffmpeg PATH|off] [--color-space source|rec709|pq|hlg]
   splice convert <reference.splice.json> <out.json>
   splice plan <project> --at <time>
   splice codecs
@@ -141,6 +149,69 @@ fn media_root(args: &Args) -> Option<PathBuf> {
         return Some(PathBuf::from(r));
     }
     std::env::var_os("SPLICE_DATA_DIR").map(|d| PathBuf::from(d).join("media"))
+}
+
+/// The files `project`, read from `input`, and its media are.
+fn guard(args: &Args, input: &str, project: &Project) -> Guard {
+    let input = PathBuf::from(input);
+    let root = media_root(args);
+    let base = input.parent().map(Path::to_path_buf);
+    Guard::new(project, base.as_deref(), &[(input, "the project it is made from".into())], &|m| {
+        splice_engine::media_paths(m, root.as_deref())
+    })
+}
+
+/// Where a command writes, checked ([`writable`]).
+enum Out {
+    /// A file, as the system resolves it.
+    File(PathBuf),
+    /// A device or a pipe (`/dev/stdout`).
+    Direct(PathBuf),
+}
+
+impl Out {
+    /// Writes `data`: a file takes its place only when complete (what was there stays whole when
+    /// writing fails).
+    fn write(&self, data: &[u8]) -> Result<(), Fail> {
+        match self {
+            Out::File(p) => publish(&Dest::Replaces(p.clone()), data).map(|_| ()),
+            Out::Direct(p) => std::fs::write(p, data).map_err(|e| format!("{}: {e}", p.display())),
+        }
+        .map_err(|e| Fail(2, e))
+    }
+}
+
+/// Refuses to write `out` over a file that is read, by any name (the application's write rule).
+/// Any other file there is replaced, as scripts expect.
+fn writable(guard: &Guard, out: &str) -> Result<Out, Fail> {
+    let out = Path::new(out);
+    // A device or a pipe is nobody's media.
+    if std::fs::metadata(out).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
+        return Ok(Out::Direct(out.into()));
+    }
+    match guard.check(out, None).map_err(|e| usage(&e))? {
+        Dest::New(p) | Dest::Replaces(p) => Ok(Out::File(p)),
+    }
+}
+
+/// Calls `stop` on Ctrl-C, SIGTERM and SIGHUP; a second Ctrl-C (or signal), more than a second
+/// after the first, exits at once (`timeout` and a closing terminal send theirs twice).
+fn on_interrupt(stop: impl Fn() + Send + 'static) {
+    // SAFETY: signal(2) with one of the two standard dispositions: no code of ours runs in it.
+    #[cfg(unix)]
+    let nohup = unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) } == libc::SIG_IGN;
+    let first = std::sync::OnceLock::new();
+    let _ = ctrlc::set_handler(move || {
+        if first.get_or_init(Instant::now).elapsed() > Duration::from_secs(1) {
+            std::process::exit(130);
+        }
+        stop();
+    });
+    #[cfg(unix)]
+    if nohup {
+        // SAFETY: as above. Under `nohup` the export goes on when the terminal closes.
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+    }
 }
 
 fn engine_options(args: &Args) -> Result<EngineOptions, Fail> {
@@ -271,10 +342,7 @@ fn validate(args: &Args) -> Result<ExitCode, Fail> {
                 Some(path) => {
                     length(m, &path)?;
                 }
-                None if m.offline == Some(true) => {
-                    return Err(splice_engine::EngineError::Plan(format!("Relink {} before exporting.", m.name)));
-                }
-                None => return Err(splice_engine::EngineError::Plan("Media file is unavailable".into())),
+                None => return Err(splice_engine::export::unavailable(m)),
             }
         }
         splice_engine::export::check_footage_with(seq, first, stop, &resolve, &mut length)
@@ -334,6 +402,7 @@ fn signal_rgba(
 fn render_frame(args: &Args) -> Result<ExitCode, Fail> {
     let [_, path, out] = args.positional.as_slice() else { return Err(usage("render-frame <project> <out>")) };
     let imported = open(path, args)?;
+    let file = writable(&guard(args, path, &imported.project), out)?;
     let seq = splice_engine::plan::sequence(&imported.project, &sequence_of(args))?;
     let at = parse_time(args.get("at").ok_or_else(|| usage("render-frame needs --at"))?, seq)?;
     let frame = seq.frame_rate.frame_floor(at);
@@ -356,23 +425,25 @@ fn render_frame(args: &Args) -> Result<ExitCode, Fail> {
             for v in px {
                 data.extend_from_slice(&((v.clamp(0.0, 1.0) * 65535.0).round() as u16).to_be_bytes());
             }
-            let file = std::fs::File::create(out).map_err(|e| Fail(2, format!("{}: {e}", out.display())))?;
-            let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+            let mut bytes = Vec::new();
+            let mut enc = png::Encoder::new(&mut bytes, w, h);
             enc.set_color(png::ColorType::Rgba);
             enc.set_depth(png::BitDepth::Sixteen);
             let mut writer = enc.write_header().map_err(|e| Fail(2, e.to_string()))?;
             writer.write_image_data(&data).map_err(|e| Fail(2, e.to_string()))?;
+            writer.finish().map_err(|e| Fail(2, e.to_string()))?;
+            file.write(&bytes)?;
         }
         "exr" | "rgba16f" | "raw" => {
             let lin = splice_render::Compositor::target(&gpu, w, h).map_err(|e| Fail(1, e.to_string()))?;
             engine.to_linear(&gpu, &tex, &lin, enc)?;
             let (_, _, px) = splice_render::read_texture(&gpu, &lin).map_err(|e| Fail(1, e.to_string()))?;
-            if ext == "exr" {
-                splice_media::encode::write_exr(out, w, h, &px).map_err(|e| Fail(2, e.to_string()))?;
+            let bytes = if ext == "exr" {
+                splice_media::encode::exr(w, h, &px).map_err(|e| Fail(2, e.to_string()))?
             } else {
-                let bytes: Vec<u8> = px.iter().flat_map(|v| half::f16::from_f32(*v).to_le_bytes()).collect();
-                std::fs::write(out, bytes).map_err(|e| Fail(2, format!("{}: {e}", out.display())))?;
-            }
+                px.iter().flat_map(|v| half::f16::from_f32(*v).to_le_bytes()).collect()
+            };
+            file.write(&bytes)?;
         }
         _ => return Err(usage("render-frame writes .png (16-bit R'G'B'A), .exr or .rgba16f (linear light)")),
     }
@@ -387,10 +458,51 @@ fn render_frame(args: &Args) -> Result<ExitCode, Fail> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// How `splice export` delivers the sound: stereo under -1 dBTP unless asked otherwise, as the
+/// application's dialog starts.
+fn finishing(args: &Args) -> Result<splice_audio::deliver::Finishing, Fail> {
+    let mut f = splice_audio::deliver::Finishing::default();
+    if let Some(l) = args.get("audio-layout") {
+        f.delivery =
+            splice_audio::render::Delivery::parse(l).map_err(|e| usage(&format!("--audio-layout {l}: {e}")))?;
+    }
+    let number = |name: &str, range: std::ops::RangeInclusive<f64>| -> Result<Option<f64>, Fail> {
+        let Some(text) = args.get(name) else { return Ok(None) };
+        let v = text.parse().ok().filter(|v| range.contains(v));
+        v.map(Some)
+            .ok_or_else(|| usage(&format!("--{name} {text}: a number from {} to {}", range.start(), range.end())))
+    };
+    f.loudness = number("loudness", -36.0..=-8.0)?;
+    f.ceiling = if args.get("ceiling") == Some("off") { None } else { number("ceiling", -24.0..=0.0)?.or(f.ceiling) };
+    Ok(f)
+}
+
+/// The user's own FFmpeg for H.264 and HEVC, should no other encoder open: `--ffmpeg PATH`, else
+/// the one on PATH.
+fn external(args: &Args, codec: VideoCodec) -> Result<Option<splice_media::external::ExternalFfmpeg>, Fail> {
+    use splice_media::external::{ExternalFfmpeg, PROBE_TIMEOUT, find_on_path};
+    if !codec.is_long_gop() {
+        return Ok(None);
+    }
+    match args.get("ffmpeg") {
+        Some("off") => Ok(None),
+        Some(path) => ExternalFfmpeg::probe(Path::new(path), PROBE_TIMEOUT).map(Some).map_err(|e| Fail(2, e)),
+        None => Ok(find_on_path().and_then(|p| ExternalFfmpeg::probe(&p, PROBE_TIMEOUT).ok())),
+    }
+}
+
 fn export(args: &Args) -> Result<ExitCode, Fail> {
     let [_, path, out] = args.positional.as_slice() else { return Err(usage("export <project> <out>")) };
     let imported = open(path, args)?;
     let project = &imported.project;
+    let guard = guard(args, path, project);
+    let file = writable(&guard, out)?;
+    let report_to = args.get("report").map(|r| writable(&guard, r)).transpose()?;
+    if let (Out::File(movie), Some(Out::File(report))) = (&file, &report_to)
+        && same_file(movie, report)
+    {
+        return Err(usage(&format!("--report {} is the exported file: choose another file.", report.display())));
+    }
     let sequence = sequence_of(args);
     // The reference export's limits: frame size and length with its messages, then the
     // model's (clip, media and track counts).
@@ -398,6 +510,7 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
     splice_model::validate::export_limits(&splice_model::migrate::export_reference(project))
         .map_err(|e| Fail(1, e.message.clone()))?;
     let seq = splice_engine::plan::sequence(project, &sequence)?;
+    let finishing = finishing(args)?;
     let codec_name = args.get("codec").unwrap_or("prores_hq");
     let codec = VideoCodec::parse(codec_name).ok_or_else(|| usage(&format!("unknown codec {codec_name}")))?;
     let mut options = ExportOptions::new(codec);
@@ -409,6 +522,12 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
     options.bitrate = args.get("bitrate").map(|b| b.parse()).transpose().map_err(|_| usage("--bitrate BPS"))?;
     options.hw_device = args.get("hw-device").map(str::to_owned);
     options.quality = args.get("quality").map(|q| q.parse()).transpose().map_err(|_| usage("--quality N"))?;
+    options.audio_bitrate = args
+        .get("audio-bitrate")
+        .map(|b| b.parse().ok().filter(|b| (32_000..=512_000).contains(b)))
+        .map(|b| b.ok_or_else(|| usage("--audio-bitrate: 32000 to 512000")))
+        .transpose()?;
+    options.external = external(args, codec)?;
     options.picture_only = args.flag("no-audio");
     options.alpha = args.flag("alpha");
     options.timecode = !args.flag("no-timecode");
@@ -423,29 +542,42 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
         );
     }
     // Ctrl-C cancels: the export stops before its next frame, removes its partial file and
-    // leaves the destination as it was; a second Ctrl-C exits at once.
-    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // leaves the destination as it was.
+    let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
-    let _ = ctrlc::set_handler(move || {
-        if flag.swap(true, std::sync::atomic::Ordering::SeqCst) {
-            std::process::exit(130);
-        }
-    });
-    options.cancel = Some(cancel);
+    on_interrupt(move || flag.store(true, Ordering::SeqCst));
+    options.cancel = Some(cancel.clone());
+    let cancelled = || Fail(130, "export cancelled; nothing was written".into());
     let gpu = gpu()?;
     let mut engine = Engine::new(&gpu, engine_options(args)?);
+    let mut handed = None;
+    if !options.picture_only {
+        let root = media_root(args);
+        let provider =
+            splice_audio::source::MediaProvider::new(move |m| splice_engine::resolve_media(m, root.as_deref()));
+        let span = splice_engine::export::export_range(seq, options.range)?;
+        // Footage that is missing or too short is said as the picture's, before the sound is mixed.
+        splice_engine::export::check_footage(&mut engine, seq, span.0, span.1)?;
+        let sound = splice_audio::deliver::program(seq, span, finishing, Arc::new(provider), &cancel, || {})
+            .map_err(|e| if cancel.load(Ordering::SeqCst) { cancelled() } else { Fail(1, format!("sound: {e}")) })?;
+        options.audio = Some(sound.source);
+        handed = Some(sound.handed);
+    }
     let report = match splice_engine::export(&mut engine, &gpu, project, Path::new(out), options) {
-        Err(splice_engine::EngineError::Cancelled) => {
-            return Err(Fail(130, "export cancelled; nothing was written".into()));
-        }
+        Err(splice_engine::EngineError::Cancelled) => return Err(cancelled()),
         other => other?,
     };
-    if let Some(file) = args.get("report") {
-        std::fs::write(file, serde_json::to_string_pretty(&report).unwrap_or_default())
-            .map_err(|e| Fail(2, format!("{file}: {e}")))?;
+    let warnings: Vec<String> = handed.iter().flat_map(|h| h.warnings()).collect();
+    for w in &warnings {
+        eprintln!("warning: {w}");
+    }
+    let mut full = serde_json::to_value(&report).unwrap_or_default();
+    full["warnings"] = warnings.into();
+    if let Some(file) = report_to {
+        file.write(serde_json::to_string_pretty(&full).unwrap_or_default().as_bytes())?;
     }
     if args.flag("json") {
-        print_json(&report);
+        print_json(&full);
     } else {
         for n in &report.notices {
             eprintln!("notice: {n}");
@@ -468,6 +600,7 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
 fn convert(args: &Args) -> Result<ExitCode, Fail> {
     let [_, input, output] = args.positional.as_slice() else { return Err(usage("convert <in> <out>")) };
     let opened = open_reporting(input, args)?;
+    let file = writable(&guard(args, input, &opened.imported.project), output)?;
     for id in &opened.colour.untagged_bt601 {
         println!(
             "colour: media {id} has no matrix tag and no colorMatrix: colorMatrix bt601, as the reference reads it"
@@ -482,8 +615,7 @@ fn convert(args: &Args) -> Result<ExitCode, Fail> {
     }
     splice_model::migrate::validate_native(&imported.project)
         .map_err(|e| Fail(1, format!("not written: the converted project would not open: {}", e.message)))?;
-    std::fs::write(output, splice_model::migrate::save_native(&imported.project))
-        .map_err(|e| Fail(2, format!("{output}: {e}")))?;
+    file.write(splice_model::migrate::save_native(&imported.project).as_bytes())?;
     println!("wrote {output} (format {})", splice_model::schema::SCHEMA_VERSION);
     Ok(ExitCode::SUCCESS)
 }
