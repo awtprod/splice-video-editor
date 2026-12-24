@@ -6,7 +6,7 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use common::gui::{browse_to, gpu_app, harness, shoot, step_until};
 use egui::Role;
@@ -104,6 +104,24 @@ fn all_done(a: &SpliceApp) -> bool {
     a.queue.unfinished() == 0
 }
 
+/// Steps frames until every export has ended. An export may be slow (Windows' software GPU
+/// renders two or three frames a second), but not stand still: a minute without a new frame,
+/// or a job starting or ending, fails.
+fn exported(h: &mut Harness<'_, SpliceApp>, what: &str, mut seen: impl FnMut(&SpliceApp)) {
+    let at = |a: &SpliceApp| (states(a), a.export.as_ref().map(|j| (j.progress(), j.stage())));
+    let (mut last, mut moved) = (at(h.state()), Instant::now());
+    while !all_done(h.state()) {
+        h.step();
+        seen(h.state());
+        let now = at(h.state());
+        if now != last {
+            (last, moved) = (now, Instant::now());
+        }
+        assert!(moved.elapsed() < Duration::from_secs(60), "{what} stands still: {last:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn queued_exports_run_in_turn_and_keep_the_project_as_it_was() {
     let _serial = serial();
@@ -111,19 +129,19 @@ fn queued_exports_run_in_turn_and_keep_the_project_as_it_was() {
     let m = common::media(&dir);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
     app.record_opens = Some(Vec::new());
-    cut(&mut app, &m, 2);
+    cut(&mut app, &m, 1);
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
     // From the dialog: the first job starts, the second waits behind it.
     open_export(&mut h);
-    let mut s = settings(&dir, "two");
+    let mut s = settings(&dir, "one");
     h.state_mut().dialog = Some(Dialog::Export(Box::new(s.clone()), None));
     click(&mut h, "Add to queue");
     assert!(h.state().dialog.is_none(), "nothing covers the work");
-    s.path = dir.join("two-again.mov");
+    s.path = dir.join("one-again.mov");
     h.state_mut().queue_export(s).unwrap();
-    // Editing goes on: a third clip, exported behind them, then another project altogether.
+    // Editing goes on: a second clip, exported behind them, then another project altogether.
     h.state_mut().run(Command::Place(PlaceMode::Append)).unwrap();
-    h.state_mut().queue_export(settings(&dir, "three")).unwrap();
+    h.state_mut().queue_export(settings(&dir, "two")).unwrap();
     steps(&mut h, 2);
     let now = states(h.state());
     assert_eq!(now.iter().filter(|s| **s == State::Running).count(), 1, "one at a time: {now:?}");
@@ -132,17 +150,16 @@ fn queued_exports_run_in_turn_and_keep_the_project_as_it_was() {
     let rate = FrameRate::new(25, 1).unwrap();
     h.state_mut().run(Command::NewProject { name: "Another".into(), width: 320, height: 240, rate }).unwrap();
     let mut most = 0;
-    step_until(&mut h, "the queue", |a| {
+    exported(&mut h, "the queue", |a| {
         most = most.max(states(a).iter().filter(|s| **s == State::Running).count());
-        all_done(a)
     });
     assert_eq!(most, 1, "never two at once");
     let now = states(h.state());
     assert!(now.iter().all(|s| matches!(s, State::Done(..))), "{now:?}");
     assert!(h.state().dialog.is_none(), "a finished job covers nothing");
-    assert_eq!(frames(&dir.join("two.mov")), "96", "the sequence as it was when queued");
-    assert_eq!(frames(&dir.join("two-again.mov")), "96");
-    assert_eq!(frames(&dir.join("three.mov")), "144");
+    assert_eq!(frames(&dir.join("one.mov")), "48", "the sequence as it was when queued");
+    assert_eq!(frames(&dir.join("one-again.mov")), "48");
+    assert_eq!(frames(&dir.join("two.mov")), "96");
     steps(&mut h, 2);
     shoot(&mut h, "queue-02-done");
     // Reveal opens the folder; Clear finished empties the list.
@@ -150,7 +167,7 @@ fn queued_exports_run_in_turn_and_keep_the_project_as_it_was() {
     steps(&mut h, 2);
     let opened = h.state().record_opens.clone().unwrap();
     assert_eq!(opened.len(), 1);
-    assert!(splice_app::guard::same_file(Path::new(&opened[0]).join("two.mov").as_path(), &dir.join("two.mov")));
+    assert!(splice_app::guard::same_file(Path::new(&opened[0]).join("one.mov").as_path(), &dir.join("one.mov")));
     click(&mut h, "Clear finished");
     assert!(h.state().queue.jobs.is_empty());
 }
@@ -177,7 +194,7 @@ fn a_waiting_job_never_writes_over_what_appeared_or_is_read_since() {
     std::fs::write(&out, b"someone else's file").unwrap();
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
     h.state_mut().show_tab(Tab::Queue);
-    step_until(&mut h, "the queue", all_done);
+    exported(&mut h, "the queue", |_| ());
     steps(&mut h, 2);
     let now = states(h.state());
     assert!(matches!(now[0], State::Done(..)), "{now:?}");
@@ -189,7 +206,7 @@ fn a_waiting_job_never_writes_over_what_appeared_or_is_read_since() {
     shoot(&mut h, "queue-03-file-appeared");
     // Replacing it is the person's decision.
     click(&mut h, "Replace and retry");
-    step_until(&mut h, "the retry", all_done);
+    exported(&mut h, "the retry", |_| ());
     assert!(matches!(states(h.state())[1], State::Done(..)));
     assert_eq!(frames(&out), "48");
 }
@@ -200,7 +217,7 @@ fn a_job_is_cancelled_retried_and_removed_from_the_panel() {
     let dir = common::scratch("queue-cancel");
     let m = common::media(&dir);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
-    cut(&mut app, &m, 4);
+    cut(&mut app, &m, 2);
     app.queue_export(settings(&dir, "a")).unwrap();
     app.queue_export(settings(&dir, "b")).unwrap();
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
@@ -209,7 +226,7 @@ fn a_job_is_cancelled_retried_and_removed_from_the_panel() {
     click(&mut h, "Remove");
     assert_eq!(h.state().queue.jobs.len(), 1);
     click(&mut h, "Cancel export");
-    step_until(&mut h, "the cancelled job", all_done);
+    exported(&mut h, "the cancelled job", |_| ());
     assert_eq!(states(h.state()), [State::Cancelled]);
     let left: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
@@ -219,9 +236,9 @@ fn a_job_is_cancelled_retried_and_removed_from_the_panel() {
         .collect();
     assert!(left.is_empty(), "{left:?}");
     click(&mut h, "Retry");
-    step_until(&mut h, "the retry", all_done);
+    exported(&mut h, "the retry", |_| ());
     assert!(matches!(states(h.state())[0], State::Done(..)));
-    assert_eq!(frames(&dir.join("a.mov")), "192");
+    assert_eq!(frames(&dir.join("a.mov")), "96");
 }
 
 #[test]
@@ -346,7 +363,7 @@ fn the_dialog_offers_presets_quality_and_a_size_and_remembers_them() {
     // Its progress need not cover the work.
     click(&mut h, "Keep editing");
     assert!(h.state().dialog.is_none());
-    step_until(&mut h, "the export", all_done);
+    exported(&mut h, "the export", |_| ());
     let now = states(h.state());
     assert!(matches!(&now[0], State::Done(text, _) if text.contains("1920×1080")), "{now:?}");
     assert!(h.state().dialog.is_none(), "nothing pops up over the work");
