@@ -130,7 +130,8 @@ fn body(d: &Path) {
     let p = project(&crm, "canon_crm", json!({"decodeUsing": "clip", "iso": 800}));
     let mut e = Engine::new(&gpu, EngineOptions::default());
     let cancel = Arc::new(AtomicBool::new(false));
-    let mut options = splice_engine::ExportOptions::new(splice_engine::encode::VideoCodec::parse("prores_hq").unwrap());
+    let mut options =
+        splice_engine::ExportOptions::picture(splice_engine::encode::VideoCodec::parse("prores_hq").unwrap());
     options.cancel = Some(cancel.clone());
     let folder = slow.parent().unwrap().to_path_buf();
     let flag = cancel.clone();

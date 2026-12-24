@@ -1,14 +1,51 @@
 # Can Splice replace Premiere, Resolve or Final Cut Pro?
 
-A short, candid answer for independent filmmakers, based on what has actually been built and tested so far. Details and sources are on the other pages in [docs](../README.md#documentation).
+A short, candid answer for independent filmmakers, based on what has been built and tested so far. It is about the **native editor** on the `dev` branch, whose first public version is [0.2.0-alpha.1](https://github.com/awtprod/splice-video-editor/releases/tag/v0.2.0-alpha.1). The older Electron and Python application has [its own section](#the-reference-application) below.
 
 ## The short answer
 
-**Not yet as your only tool, and not on a deadline.** Splice can already cut a short, a documentary or a feature-length timeline, finish primary colour and dialogue, and deliver ProRes, DNxHR, H.264 and HDR10 masters. Its strongest point is that it hands work to and from Premiere, Resolve and other NLEs without dropping things silently. But it has had no public release with these features yet, several important paths have been verified only by its own tests rather than in the other applications, and some tools that commercial NLEs take for granted are missing.
+**Not yet, and not on a deadline.** The native editor is an alpha. You can cut a scene, grade it with primaries, balance the sound and deliver ProRes, DNxHR, H.264 or HEVC, all from the camera originals. But it lacks some everyday tools (copying and pasting clips, a choice of transitions, sound effects), and it has hardly been used on real desktops by anyone but its tests.
+
+A realistic way to use it today: **try it on a copy of a project, cut in it, and finish or check in Resolve or Premiere** through the interchange routes.
+
+## Where it is ready (with stated limits)
+
+- **Cutting.** Source monitor with marks, insert, overwrite and append; ripple, roll, slip, slide and a trim mode; linked sound, locks, sync locks, snapping, markers, match frame; nested sequences and multicam with up to 9 angles.
+- **Speed.** Media are decoded in the program and drawn on the graphics card, with no proxies to build. On the test machine three layers of graded 1080p ProRes played with about 9 frames in 10 shown; the limit was decoding on a shared processor. [Measurements](../native/README.md)
+- **Picture.** Keyframes with easing, masks, chroma key, blend modes, speed ramps, stabilisation, titles, captions, adjustment clips.
+- **Primary colour.** Wheels, curves, hue against saturation, `.cube` looks and four scopes. The program monitor and the export are drawn by the same engine.
+- **Delivery.** ProRes, DNxHR and FFV1 on any machine. H.264 and HEVC through the graphics hardware, Windows' own H.264 encoder, or an FFmpeg you installed ([how](../README.md#h264-and-hevc)). Quality or bit rate, ready-made presets, a render queue that works while you edit, HDR masters in PQ and HLG, loudness targets with a true-peak ceiling. (The presets, the quality choice, the queue and your own FFmpeg came after 0.2.0-alpha.1.)
+- **Exchange.** Premiere projects open and save back into the original; Resolve projects open read-only and new ones can be added to a disk library; FCPXML, Final Cut Pro 7 XML, EDL and OTIO go both ways; AAF goes to sound post. Each lists what it could not carry.
+- **Your media stays put**, and every write is refused over a file the project reads.
+
+## Where it is behind
+
+- **Verification.** Windows is tested by CI on a software graphics card, not on a real desktop with a real card and speakers. No Splice AAF has been opened in Pro Tools, Fairlight or Nuendo, no Premiere project saved back by the native editor has been checked in Premiere, and no vendor camera RAW file has been tried.
+- **Sound.** Faders, pan, mute, solo, meters and clip volume. EQ, compression, noise reduction and automation play if a project has them, but there are no controls for them. No recording. This is the least tested area.
+- **Colour is primaries only.** No secondaries, tracking, noise reduction or ACES. HDR is previewed on an SDR display.
+- **Transitions.** One kind can be added from the menu.
+- **Stabilisation** can go wrong on plain walls with people passing, on long pans and under changing light: check the result.
+- **Packages are unsigned** on Windows, so SmartScreen warns. There is no macOS build.
+
+## What is missing
+
+- Copy and paste of clips; subclips; motion graphics.
+- AV1, image sequences, DCP, IMF, Dolby Vision and embedded CEA-608/708 captions.
+- Motion tracking (masks are placed by hand and keyframed), automatic transcription.
+- Plug-ins (OpenFX, VST), output to a reference monitor, control surfaces.
+- Shared projects, Resolve network libraries, Blackmagic Cloud, writing `.drp` files.
+
+## The reference application
+
+The Electron and Python application at the root of the repository, which the native editor is built from and tested against. It is frozen, and not in 0.2.0-alpha.1. What follows was written for it. Details are on the other pages in [docs](../README.md#documentation).
+
+### The short answer for the reference application
+
+**Not yet as your only tool, and not on a deadline.** Splice can already cut a short, a documentary or a feature-length timeline, finish primary colour and dialogue, and deliver ProRes, DNxHR, H.264 and HDR10 masters. Its strongest point is that it hands work to and from Premiere, Resolve and other NLEs without dropping things silently. But no release contains its current version, several important paths have been verified only by its own tests rather than in the other applications, and some tools that commercial NLEs take for granted are missing.
 
 A realistic way to use it today: **cut in Splice, and finish or check in Resolve or Premiere**, using the interchange routes, with your camera originals kept where they are.
 
-## Where Splice is ready (with stated limits)
+### Where Splice is ready (with stated limits)
 
 - **Editorial.** Three- and four-point editing, ripple and roll, slip and slide, J/L cuts on linked picture and sound, clip enable/disable, lift and extract, inclusive In/Out marks, drop-frame timecode. Marks, splits, ripple trims, nudge, slip, slide, deletes, markers and navigation have keys; roll edits and transitions still need the mouse, and there is no match frame. [Editing](editing.md)
 - **Feature-length timelines, as measured.** On a 4,040-item cut (2,000 linked shots, 2 h 36 min) at a working zoom, a ripple trim, slip, slide or ripple delete reaches the screen in about 40–140 ms, a nudge or split in 20–70 ms, a clip drag in about 15–45 ms per pointer move, and playback with a clip selected runs at 45–60 fps. At 10,040 items (6 h 20 min) a ripple trim takes about 70–140 ms and a drag 25 ms per move. Saving to Premiere takes about 1.6 s at 4,040 items and 3.5 s at 10,040 (about 4.3 s from Ctrl+S to the file). These were measured in headless Chromium with software rendering on a shared 20-core Linux machine; a desktop with a GPU will differ. The 20,000-item, 12-hour figure is the export limit ([Delivery](delivery.md#limits-and-scratch-space)), not a measured editing size. [Editing](editing.md#feature-length-timelines)
@@ -22,9 +59,9 @@ A realistic way to use it today: **cut in Splice, and finish or check in Resolve
 - **Masters.** ProRes (all profiles, including 4444 XQ with alpha), DNxHR in MXF, H.264, HEVC Main 10 with HDR10 metadata, AV1, image sequences, a render queue that survives restarts, and cancels that clean up after themselves. [Delivery](delivery.md)
 - **Your media stays put.** Link camera originals in place; Splice copies nothing unless you ask it to.
 
-## Where Splice is behind
+### Where Splice is behind
 
-- **No release yet.** The Windows installer exists and passes CI, but no published release contains it or most of the features described here. Builds are unsigned, so Windows SmartScreen warns. macOS gets an unsigned portable build and has no CI. [Windows](windows.md)
+- **No current release.** Its Windows installer exists and passes CI, but the only release of this application, v0.1.0, predates most of the features described here (0.2.0-alpha.1 is the native editor). Builds are unsigned, so Windows SmartScreen warns. macOS gets an unsigned portable build and has no CI. [Windows](windows.md)
 - **Verification in the other applications is incomplete.** Projects written by the current Resolve library writer had not yet been opened in Resolve when it merged. No AAF from Splice has been opened in Pro Tools yet; a sample package is waiting for that check. The latest FCP 7 XML position and scale changes have not been re-checked in Premiere. Resolve has not been tried with mixed-frame-rate FCPXML, and an early OTIO file failed in Resolve. [Interchange](interchange.md#known-limits)
 - **Camera RAW beyond CinemaDNG is unproven.** BRAW, R3D, ARRIRAW, Canon, Nikon and Sony RAW import with sound and metadata, but their pictures need the vendor's decoder, and that path has been tested only with mock decoders and header fixtures, never with a real camera file. The built-in CinemaDNG developer is pure Python and slow (about 0.6–2.4 s per 1080p frame). [Camera RAW](camera-raw.md)
 - **Colour is primaries only.** No secondaries or qualifiers, no tracking, no video noise reduction, no ACES, no HDR display path (HDR is previewed tone-mapped on SDR). Scopes read the 8-bit preview, not the export.
@@ -32,7 +69,7 @@ A realistic way to use it today: **cut in Splice, and finish or check in Resolve
 - **Speed.** It is a browser-based editor with a Python and FFmpeg render engine, with no GPU acceleration. Hardware encoders are detected but no successful hardware encode has been verified. Expect a graded export to run at about real time or slower: on a 20-core machine, a 10-minute 1080p cut (120 linked shots from 20 Mbit/s H.264, a grade on every third shot, a LUT on every sixth, 18 dissolves and 3 titles) took about 12½ minutes with the YouTube 1080p preset (x264 medium, CRF 18) and about 10¾ minutes as ProRes 422 HQ (both projected from partial runs). That is roughly 3× (H.264) and 1.8× (ProRes) the time FFmpeg alone takes to encode the same footage. Plain cuts of fast-decoding sources are quicker: 10 minutes of H.264 in about 2¾ minutes (`tests/delivery_bench.py`).
 - **Runs as a local web app.** The editor UI is a Chromium window talking to a local server. It is designed for one person on one machine; there is no shared-project or multi-user workflow.
 
-## What is missing
+### What is missing
 
 - Titling beyond basic text titles; motion graphics; compositing beyond keys, masks and blend modes.
 - Motion tracking (masks are positioned by hand and keyframed).

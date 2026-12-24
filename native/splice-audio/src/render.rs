@@ -148,7 +148,7 @@ impl Delivery {
         })
     }
 
-    fn mixer(self, rate: u32, master: Master, preroll: usize) -> MixerOptions {
+    pub(crate) fn mixer(self, rate: u32, master: Master, preroll: usize) -> MixerOptions {
         let (layout, fold_51) = match self {
             Delivery::Mono => (Layout::Mono, false),
             Delivery::Stereo => (Layout::Stereo, false),

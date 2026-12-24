@@ -170,7 +170,7 @@ fn the_export_writes_exactly_what_the_monitor_shows() {
     let monitor: Vec<u64> = (0..72).map(|f| index(&render(&mut e, &gpu, &p, f).2, 256)).collect();
     for (codec, ext) in [("ffv1_444", "mkv"), ("prores_hq", "mov"), ("dnxhr_hqx", "mxf")] {
         let out = dir.join(format!("out.{ext}"));
-        let mut o = ExportOptions::new(splice_media::encode::VideoCodec::parse(codec).unwrap());
+        let mut o = ExportOptions::picture(splice_media::encode::VideoCodec::parse(codec).unwrap());
         // Frames 6 to 65.
         o.range = Some((Time::from_ratio(6006, 24000).unwrap(), Time::from_ratio(66066, 24000).unwrap()));
         let report = splice_engine::export(&mut e, &gpu, &p, &out, o).expect("export");

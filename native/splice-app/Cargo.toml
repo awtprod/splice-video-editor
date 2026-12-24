@@ -25,7 +25,6 @@ splice-nleprojects = { path = "../splice-nleprojects" }
 splice-interchange = { path = "../splice-interchange" }
 splice-raw.workspace = true
 # File identity (symbolic and hard links, letter case) for the write rule.
-same-file = "1"
 serde.workspace = true
 serde_json.workspace = true
 log.workspace = true

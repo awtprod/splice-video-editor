@@ -194,7 +194,7 @@ fn vendor_raw_without_a_decoder_is_refused_or_slated_or_proxied() {
     // A whole export: the programme decision reads the proxy that plays, never the RAW file
     // FFmpeg cannot open.
     let out = d.join("proxied.mov");
-    let options = splice_engine::ExportOptions::new(splice_engine::encode::VideoCodec::parse("prores_hq").unwrap());
+    let options = splice_engine::ExportOptions::picture(splice_engine::encode::VideoCodec::parse("prores_hq").unwrap());
     splice_engine::export(&mut engine(&gpu), &gpu, &p, &out, options).expect("exports through its attached proxy");
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -380,7 +380,7 @@ fn same_named_dngs_on_two_cards_are_two_sources() {
     assert!(g2 > g1 + 0.3, "card B's picture, not card A's again: {g1} then {g2}");
     // The same through a real export file.
     let out = d.join("cards.mov");
-    let options = splice_engine::ExportOptions::new(splice_engine::encode::VideoCodec::parse("prores_hq").unwrap());
+    let options = splice_engine::ExportOptions::picture(splice_engine::encode::VideoCodec::parse("prores_hq").unwrap());
     splice_engine::export(&mut engine(&gpu), &gpu, &p, &out, options).unwrap();
     let decoded = std::process::Command::new(splice_testmedia::ffmpeg_program())
         .args(["-v", "error", "-i", &out.to_string_lossy(), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
@@ -462,7 +462,7 @@ fn colour_applies_after_the_raw_develop_everywhere_and_raw_counts_as_sdr_bt709()
     // SDR clips, which is the colour slice's rule, not RAW's).
     use splice_engine::export::ColorSpace;
     let export = |space: ColorSpace, codec: &str| {
-        let mut o = splice_engine::ExportOptions::new(splice_engine::encode::VideoCodec::parse(codec).unwrap());
+        let mut o = splice_engine::ExportOptions::picture(splice_engine::encode::VideoCodec::parse(codec).unwrap());
         o.color_space = space;
         splice_engine::export(&mut engine(&gpu), &gpu, &nested(None, None), &d.join(format!("{space:?}.mov")), o)
     };

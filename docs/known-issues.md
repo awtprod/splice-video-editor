@@ -1,9 +1,38 @@
 # Known issues
 
-Problems found and confirmed but not fixed in this (Electron/Python) version of Splice. Each says
-what happens, how to see it, and what to do meanwhile.
+Problems that are known and not fixed yet, and what to do meanwhile. The native editor
+(0.2.0-alpha.1 and `dev`) comes first, then the older [reference application](#the-reference-application).
+What is not built at all is listed under [What it lacks](../README.md#what-it-lacks).
 
-## Ripple trim of a clip's In point leaves sync-locked clips that start under it
+## The native editor
+
+### In 0.2.0-alpha.1 only (fixed on `dev`)
+
+- **`splice export` writes a silent sound track.** The command never gave the encoder the mix.
+  Exports from the editor (File > Export…) are not affected. Meanwhile, export from the editor.
+- **H.264 and HEVC need an encoder the computer may not have**, and the Export dialog only says so
+  after you choose them. On `dev` Splice can also use an FFmpeg you installed
+  ([H.264 and HEVC](../README.md#h264-and-hevc)). Meanwhile, export ProRes or DNxHR and convert it.
+
+### In both
+
+- **Exports waiting in the render queue are not kept** (the queue is on `dev`). Quitting asks first;
+  a crash, or Windows ending the session, drops them without asking. No half-written file takes
+  the place of a finished one.
+- **HEVC on Windows needs graphics hardware that encodes it**, or your own FFmpeg: Windows has no
+  software HEVC encoder. 10-bit HEVC does not work through Media Foundation at all.
+- **Stabilisation can go wrong** on plain or lamp-lit walls with someone walking past (tripod mode can
+  give black frames), on long pans, and on still shots under changing light. Check stabilised
+  clips before you export them.
+- **Sound may glitch** briefly after the sound device stalls or changes, and may be silent for a
+  moment after some seeks.
+
+## The reference application
+
+Problems found and confirmed but not fixed in the Electron and Python application, which is frozen.
+Each says what happens, how to see it, and what to do meanwhile.
+
+### Ripple trim of a clip's In point leaves sync-locked clips that start under it
 
 **What happens.** A ripple trim of clip B's In point (trim mode's ripple-in, or Q) moves the clips on other sync-locked tracks that start at or after B's
 *old end*, but not those that start under B. A sound or title clip that starts part-way through B
@@ -23,7 +52,7 @@ model.
 **Meanwhile.** After the trim, move that clip by the trimmed amount (Alt+← / Alt+→ nudge it a
 frame at a time).
 
-## A nest's preview inside another nest can show one frame early at 23.976
+### A nest's preview inside another nest can show one frame early at 23.976
 
 **What happens.** With a nest inside a nest at 23.976 fps, stepping into the outer nest (one level
 deep), the program monitor can show the inner nest's frame one frame early (frame 60 where the
