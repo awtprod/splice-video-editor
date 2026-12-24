@@ -536,7 +536,12 @@ impl SpliceApp {
             Command::NewAdjustment { lane, at } => self.new_adjustment(lane, at)?,
             Command::NewTitle { at } => self.new_title(at)?,
             Command::SetTitle(id, patch) => {
-                self.edit(|p, c, _| splice_model::edit::titles::set_title(p, id.as_str(), &patch, c))?;
+                let done = self.edit(|p, c, _| splice_model::edit::titles::set_title(p, id.as_str(), &patch, c));
+                if done.is_err() && patch.text.is_some() && self.inspector.clip.as_ref() == Some(&id) {
+                    // What was typed stays in the field.
+                    self.inspector.title.text = patch.text;
+                }
+                done?;
             }
             Command::Nest(name) => self.nest_selection(&name)?,
             Command::EnterNest(media) => self.enter_nest(&media)?,
@@ -546,10 +551,14 @@ impl SpliceApp {
                 self.edit(|p, c, ids| splice_model::edit::captions::add_caption(p, ids.fresh(), at, c))?;
             }
             Command::EditCaption(id, patch) => {
-                self.edit(|p, c, _| match patch {
-                    Some(patch) => splice_model::edit::captions::update_caption(p, &id, &patch, c),
+                let done = self.edit(|p, c, _| match &patch {
+                    Some(patch) => splice_model::edit::captions::update_caption(p, &id, patch, c),
                     None => splice_model::edit::captions::remove_caption(p, &id, c),
-                })?;
+                });
+                if let (Err(_), Some(text)) = (&done, patch.and_then(|p| p.text)) {
+                    self.captions.text = Some((id, text));
+                }
+                done?;
             }
             Command::ImportCaptions(path) => {
                 self.import_captions(&path)?;
@@ -724,6 +733,9 @@ impl SpliceApp {
                     return Err(format!("Marker colours are {}.", splice_model::schema::MARKER_COLORS.join(", ")));
                 }
                 self.edit(|p, c, _| ops::update_marker(p, &id, patch.as_deref(), c))?;
+                if patch.is_some_and(|p| p.name.is_some()) {
+                    self.markers.editing.take_if(|e| e.0 == id);
+                }
             }
             Command::ExportMarkers(path, replace) => {
                 self.export_markers(&path, replace.as_deref())?;
@@ -1031,7 +1043,7 @@ impl SpliceApp {
             }
             Action::PrevMarker | Action::NextMarker => {
                 let now = self.doc.editor.time;
-                let times = p.markers.iter().flatten().map(|m| m.time);
+                let times = crate::markers::stops(&p, self.doc.editor.selected.as_ref()).into_iter();
                 let t = if a == Action::NextMarker {
                     times.filter(|t| *t > now).min()
                 } else {
@@ -1197,9 +1209,11 @@ impl SpliceApp {
         }
         // An angle need not cover the whole multicam clip.
         let inside = |t: Time| length.map_or(t + from, |l| (t + from).clamp_to(Time::ZERO, l));
+        // What it plays, through its ramp; of a freeze frame, that frame.
+        let plays = splice_model::edit::curves::source_delta(&clip, Time::ZERO, clip.duration);
         let marks = SourceMarks {
             mark_in: Some(inside(clip.source_in)),
-            mark_out: Some(inside(clip.source_in + splice_model::edit::scale(clip.duration, clip.speed()))),
+            mark_out: Some(inside(clip.source_in + plays.max(p.frame_rate.frame()))),
             extra: Default::default(),
         };
         if marks.mark_out <= marks.mark_in {

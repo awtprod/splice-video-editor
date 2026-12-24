@@ -30,6 +30,7 @@ pub mod icons;
 pub mod interchange;
 pub mod kept;
 pub mod keymap;
+pub mod long_lines;
 pub mod markers;
 pub mod media_files;
 pub mod mixer;

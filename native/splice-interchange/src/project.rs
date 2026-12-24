@@ -9,6 +9,7 @@
 
 use num_traits::ToPrimitive;
 use serde_json::{Map, Value, json};
+use splice_model::validate::{MARKER_NAME_LIMIT, MARKER_NOTE_LIMIT, text_within};
 
 use crate::cut::{InterchangeError, Result};
 use crate::media::{self, MediaRoots};
@@ -244,17 +245,19 @@ fn marker(record: &Value, identity: String, limit_time: f64) -> Option<Value> {
         return None;
     }
     let name_value = if py::truthy(get(record, "name")) { get(record, "name").clone() } else { Value::from("Marker") };
-    let mut name = text(&name_value, 500);
+    let mut name = text(&name_value, MARKER_NAME_LIMIT);
     if name.is_empty() {
         name = "Marker".into();
     }
     let mut out = Map::new();
     out.insert("id".into(), Value::from(identity));
-    out.insert("name".into(), Value::from(name));
+    // (A longer one would have the whole timeline refused.)
+    out.insert("name".into(), Value::from(text_within(&name, MARKER_NAME_LIMIT)));
     out.insert("time".into(), jf(py::round_to(at, 9)));
-    let note = if py::truthy(get(record, "note")) { text(get(record, "note"), 4000) } else { String::new() };
+    let note =
+        if py::truthy(get(record, "note")) { text(get(record, "note"), MARKER_NOTE_LIMIT) } else { String::new() };
     if !py::strip(&note).is_empty() {
-        out.insert("note".into(), Value::from(note));
+        out.insert("note".into(), Value::from(text_within(&note, MARKER_NOTE_LIMIT)));
     }
     if let Some(color) = get(record, "color").as_str().filter(|c| MARKER_COLORS.contains(c)) {
         out.insert("color".into(), Value::from(color));

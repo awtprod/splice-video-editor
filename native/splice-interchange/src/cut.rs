@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use num_bigint::BigInt;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use serde_json::Value;
+use splice_model::migrate;
 
 use crate::media::{self, MediaRoots, ProbeBudget, Prober, Source};
 use crate::py::{self, get, has};
@@ -1336,23 +1337,36 @@ fn event_of(
         cut.report.note(format!("{label}: disabled in Splice."));
     }
     trim_to_range(cut, &mut event);
-    if source_index.is_some()
-        && let Some(raw) = get(clip, "markers").as_array()
-    {
-        event.markers = clip_markers(cut, &event, raw, sub_offset, &label);
+    if let Some(raw) = get(clip, "markers").as_array() {
+        event.markers = clip_markers(cut, &event, clip, raw, sub_offset, &label);
+        if source_index.is_none() {
+            for marker in std::mem::take(&mut event.markers) {
+                cut.report.note(format!("{label}: marker \"{}\" on this title was not exported.", marker.name));
+            }
+        }
     }
     Ok(Some(event))
 }
 
-fn clip_markers(cut: &mut Cut, event: &Event, raw: &[Value], sub_offset: f64, label: &str) -> Vec<Marker> {
+/// The clip's markers, each on the record frame the editor shows it on (`migrate::marker_frames`): on
+/// a reversed or ramped clip, and where the source has another rate or the clip another speed,
+/// the reference's own sum gives a neighbouring frame or none.
+fn clip_markers(
+    cut: &mut Cut,
+    event: &Event,
+    clip: &Value,
+    raw: &[Value],
+    sub_offset: f64,
+    label: &str,
+) -> Vec<Marker> {
     let mut out = Vec::new();
     let rate = cut.rate.clone();
-    let span = q(event.frames) / &rate * &event.speed;
     let source = cut.source(event).cloned().unwrap_or_default();
     let grid = match (&source.rate, source.still) {
         (Some(r), false) => r.clone(),
         _ => rate.clone(),
     };
+    let shown = clip.as_object().map(|clip| migrate::marker_frames(clip, ratio::to_f64(&rate)));
     for marker in raw.iter().take(MAX_CLIP_MARKERS) {
         if !marker.is_object() {
             continue;
@@ -1363,45 +1377,69 @@ fn clip_markers(cut: &mut Cut, event: &Event, raw: &[Value], sub_offset: f64, la
         if name.is_empty() {
             name = "Marker".into();
         }
-        let at = ratio::from_repr(py::number_or(get(marker, "time"), -1.0)).unwrap_or_default()
-            + ratio::from_repr(sub_offset).unwrap_or_default();
-        let at = ratio::qi(&ratio::round_half_up(&(at * &grid))) / &grid;
-        let offset = &at - &event.source_in;
-        if offset < Q::zero() || offset >= span {
+        let time = py::number_or(get(marker, "time"), -1.0);
+        let shown = shown
+            .as_ref()
+            .and_then(|frame| frame(time))
+            .map(|frame| frame - cut.range_start)
+            .filter(|frame| (event.record_in..event.record_out()).contains(frame));
+        let Some(at_frame) = shown else {
             let suffix = if cut.range_start != 0 || cut.frames != 0 { " in the export range" } else { "" };
             cut.report.note(format!(
                 "{label}: clip marker \"{name}\" lies outside the part of its source the clip shows{suffix} and was not exported."
             ));
             continue;
-        }
-        let local = frame(&ratio::floor(&(&offset / &event.speed * &rate)));
-        let at_frame = event.record_in + if event.reverse { event.frames - 1 - local } else { local };
+        };
+        let at = ratio::from_repr(time).unwrap_or_default() + ratio::from_repr(sub_offset).unwrap_or_default();
+        let at = ratio::qi(&ratio::round_half_up(&(at * &grid))) / &grid;
         out.push(Marker {
-            frame: at_frame.min(cut.frames - 1).max(0),
+            frame: at_frame,
             name,
             id: py::clean(get(marker, "id"), 64),
             duration: seconds_frames(py::number(get(marker, "duration"), 0.0, 0.0, f64::INFINITY), &rate),
             color: marker_color(get(marker, "color")),
             note: py::clean(get(marker, "note"), 4000),
-            source: Some(at),
+            source: Some(marker_source(event, &rate, at_frame - event.record_in, at)),
         });
     }
     out
 }
 
-/// `(first record frame, length in record frames)` of a clip marker on `event`.
-pub fn clip_marker_span(cut: &Cut, event: &Event, marker: &Marker) -> (i64, i64) {
-    if marker.duration == 0 {
-        return (marker.frame, 0);
+/// The source time that is on frame `local` of `event` as exported, which plays at a constant
+/// speed: the marker's own (`on_grid`, on its source's frames) where that is, else the time
+/// `local` starts at, or on a reversed clip the middle of what it plays.
+fn marker_source(event: &Event, rate: &Q, local: i64, on_grid: Q) -> Q {
+    let step = &event.speed / rate;
+    let position = (&on_grid - &event.source_in) / &step;
+    let there = if event.reverse {
+        // A time on a frame's edge belongs to the frame that ends its play there.
+        let back = q(event.frames - local) - position;
+        back > Q::zero() && back <= q(1)
+    } else {
+        // Near its start, so that it is `local` rounded and rounded down.
+        let past = position - q(local);
+        past >= Q::zero() && past < qr(49, 100)
+    };
+    if there {
+        on_grid
+    } else if event.reverse {
+        &event.source_in + (q(event.frames - local) - qr(1, 2)) * step
+    } else {
+        &event.source_in + q(local) * step
     }
-    let rate = &cut.rate;
-    let offset = marker.source.clone().unwrap_or_default() - &event.source_in;
-    let head = frame(&ratio::floor(&(&offset / &event.speed * rate)));
-    let tail = frame(&ratio::floor(&((&offset + q(marker.duration) / rate) / &event.speed * rate)));
-    let length = (tail - head).max(1);
-    let first = if event.reverse { marker.frame - length + 1 } else { marker.frame };
-    let first = first.max(event.record_in);
-    (first, length.min(event.record_out() - first).max(1))
+}
+
+/// The length of a clip marker in record frames: its own is counted in its source's time.
+pub fn marker_length(event: &Event, marker: &Marker) -> i64 {
+    match marker.duration {
+        0 => 0,
+        n => frame(&ratio::round_half_up(&(q(n) / &event.speed))).max(1),
+    }
+}
+
+/// `(first record frame, length in record frames)` of a clip marker on `event`, within it.
+pub fn clip_marker_span(event: &Event, marker: &Marker) -> (i64, i64) {
+    (marker.frame, marker_length(event, marker).min(event.record_out() - marker.frame))
 }
 
 fn trim_to_range(cut: &mut Cut, event: &mut Event) {

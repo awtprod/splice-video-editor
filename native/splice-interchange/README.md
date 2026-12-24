@@ -27,9 +27,9 @@ answers on stdout: the surface the reference tests run against (see Conformance)
 |---|---|---|---|---|
 | FCPXML 1.10 (reads 1.9-1.11) | yes | yes | exact rational times on the sequence and source grids; V1 as the primary storyline with gaps, other tracks anchored by lane, secondary storylines for tracks with transitions; linked picture and sound as one A/V clip with `audioStart`/`audioDuration` (J/L cuts); speed and reverse (`timeMap`); dissolves; titles (Basic Title, text and approximate style); opacity, position, scale, rotation and their keyframes; volume, fades and volume keyframes (dB); sequence and clip markers (name, note, duration); start timecode, drop frame, asset start timecode, reel; compound clips (`ref-clip`, `clip`, `sync-clip`) flattened on import within an 8-level, 250,000-visit budget | marker colours, wipes and dips (written as dissolves), title shadow, grades and LUTs, pan, track mixer, effects; on import: multicam, captions, drawings, crops, stabilization, variable speed ramps (their average) |
 | Final Cut Pro 7 XML (xmeml 5) | yes | yes | record and source frames in the sequence timebase with exact `pproTicks`; transitions with alignment and cut point; files defined once with rate, timecode, reel and media characteristics; stereo as two mono tracks; picture/sound links; Time Remap speed and reverse; Audio Levels (gain, fades, keyframes); Basic Motion; Opacity; Text generators for titles; sequence markers and clip markers; start timecode | marker colours, grades, effects, pan, track mixer; on import: unsupported filters and generators (warned per clip) |
-| CMX 3600 EDL | yes, one list per picture track, optional sound lists | yes (frame rate given by the user) | reels (8 characters, `* REEL` mapping comments), `* FROM CLIP NAME` and `* SOURCE FILE` comments, drop and non-drop record and source timecode with `FCM` switching, dissolves (the CMX pair), speed and reverse (`M2`), sequence markers as `* LOC:` locators with colour | everything beyond one track per list: titles, transforms, opacity, volume, fades, keyframes, links, clip markers |
+| CMX 3600 EDL | yes, one list per picture track, optional sound lists | yes (frame rate given by the user) | reels (8 characters, `* REEL` mapping comments), `* FROM CLIP NAME` and `* SOURCE FILE` comments, drop and non-drop record and source timecode with `FCM` switching, dissolves (the CMX pair), speed and reverse (`M2`), sequence and clip markers as `* LOC:` locators with colour | everything beyond one track per list: titles, transforms, opacity, volume, fades, keyframes, links |
 | OpenTimelineIO (`.otio`, 0.17/0.18 JSON) | yes | yes | `Timeline`/`Stack`/`Track` with clips, gaps and transitions; exact NTSC rates; `ExternalReference` with available range from the source timecode; `LinearTimeWarp` speed and reverse; markers with colour, note and duration; sound played from a picture clip written again on an Audio track; everything else Splice knows under `metadata.splice` | what other applications ignore in `metadata.splice` (listed per clip) |
-| Markers | through each format above | through each format above | see each row: name and position everywhere; note and duration in FCPXML, xmeml and OTIO; colour in OTIO and EDL locators | colour in FCPXML and xmeml |
+| Markers | through each format above | through each format above | see each row: name and position everywhere, a clip's on the frame the editor lists it at; note and duration in FCPXML, xmeml and OTIO; colour in OTIO and EDL locators | colour in FCPXML and xmeml |
 | AAF | refused here | | | `splice-aaf` |
 
 Untrusted input: the XML parser (`quick-xml`) never reads a DTD and expands only the five
@@ -69,7 +69,8 @@ set; `tests/interchange_conformance.py` records every call that reaches the bina
 tests that ran Rust, passed, failed, were skipped as reference internals or touched only the
 reference. `tests/interchange_native_diff.py` runs exports (writer text and loss reports, per
 format) and imports (each format's exported file and its fuzz mutants) through both
-implementations and lists every difference. CI runs all three on Linux and Windows.
+implementations and lists every difference; exports that differ only by their clip markers, a recorded
+divergence, are counted apart. CI runs all three on Linux and Windows.
 
 Status (2026-12-06, Linux): of the 152 tests in the seven suites, 121 call the binary and pass,
 13 touch only the reference (the HTTP server routes, the desktop package, and the linked-media
@@ -93,6 +94,9 @@ Intended differences from the reference are listed in `docs/native/architecture.
 - `tests/roundtrip.rs`: random projects exported and imported back compare equal as cut lists,
   up to the fields each format states it does not carry (the table in the file;
   `SPLICE_ROUNDTRIP_CASES`, `SPLICE_ROUNDTRIP_FORMATS`).
+- `tests/clip_markers.rs`: clip markers in every format's file, read back and compared with the frames
+  the editor lists them at: five sequence rates by five source rates, twelve kinds of clip (speeds,
+  reversed, ramps, holds), five In points; between frames, on subclips, sound and in a range.
 - `tests/model.rs`: the `splice-model` adapters.
 - `tests/media.rs`: `MediaRoots` (linked originals through the registry, managed and bundled
   media, proxies never turned over, escapes refused) and path mapping.

@@ -410,7 +410,7 @@ impl<'a> Writer<'a> {
             owned.extend(partner.markers.iter().map(|m| (partner, m)));
         }
         for (owner, marker) in owned {
-            let (first, length) = clip_marker_span(cut, owner, marker);
+            let (first, length) = clip_marker_span(owner, marker);
             let at = self.t_any(&(&start + self.frames(first - event.record_in)))?;
             let duration = self.t(&self.frames(length.max(1)))?;
             write_marker(&mut element, at, duration, marker);

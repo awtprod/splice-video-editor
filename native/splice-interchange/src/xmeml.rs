@@ -28,7 +28,7 @@ use num_traits::{One, Signed, ToPrimitive, Zero};
 use serde_json::{Map, Value};
 
 use crate::budget::Budget;
-use crate::cut::{Cut, Event, Marker, Report, Result};
+use crate::cut::{Cut, Event, Marker, Report, Result, marker_length};
 use crate::media::{self, MediaRoots, Source};
 use crate::project::{self, StartFrames, Timeline};
 use crate::py::{self, jf};
@@ -921,12 +921,12 @@ impl<'a> Writer<'a> {
         if !self.marked.contains(&event.id) {
             self.marked.insert(event.id.clone());
             for marker in &event.markers {
-                let at_source =
-                    marker.source.clone().ok_or("unsupported operand type(s) for *: 'NoneType' and 'Fraction'")?;
-                let at = ratio::floor(&(&at_source * &self.rate / &event.speed));
-                let out = ratio::floor(&((&at_source + q(marker.duration) / &self.rate) * &self.rate / &event.speed));
-                let out = if marker.duration != 0 { Some(std::cmp::max(&at + 1, out)) } else { Some(BigInt::from(-1)) };
-                marker_el(&mut item, marker, &at, out);
+                // Counted from the clip's In like its keyframes, so that it is on the frame meant
+                // on a reversed clip and where the In is between two frames.
+                let at = &head + (marker.frame - event.record_in);
+                let length = marker_length(event, marker);
+                let out = if length != 0 { &at + length } else { BigInt::from(-1) };
+                marker_el(&mut item, marker, &at, Some(out));
             }
         }
         track.push(item);
@@ -1492,16 +1492,20 @@ fn b64decode_strict(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// `_read_marker(marker, rate, speed)`.
-fn read_marker(marker: &Element, rate: &Q, speed: &Q) -> Result<Option<Value>> {
+/// `_read_marker(marker, rate, speed)`, the time of its `in` frame being `time`'s.
+fn read_marker(marker: &Element, rate: &Q, speed: &Q, time: impl Fn(i64) -> Q) -> Result<Option<Value>> {
     let Some(at) = int_in(marker, "in")? else {
         return Ok(None);
     };
     if at < 0 {
         return Ok(None);
     }
+    let time = time(at);
+    if time.is_negative() {
+        return Ok(None);
+    }
     let mut found = Map::new();
-    found.insert("time".into(), jf(ratio::to_f64(&(q(at) / rate * speed))));
+    found.insert("time".into(), jf(ratio::to_f64(&time)));
     let name_text = marker.findtext("name");
     let name = py::strip(or(&name_text, "Marker"));
     found.insert("name".into(), Value::from(if name.is_empty() { "Marker" } else { name }));
@@ -1691,7 +1695,7 @@ impl<'a, 'b> Reader<'a, 'b> {
         }
         self.merge_sound();
         for marker in sequence.findall("marker") {
-            if let Some(found) = read_marker(marker, &self.rate, &q(1))? {
+            if let Some(found) = read_marker(marker, &self.rate, &q(1), |at| q(at) / &self.rate)? {
                 self.markers.push(found);
             }
         }
@@ -2030,9 +2034,16 @@ impl<'a, 'b> Reader<'a, 'b> {
         } else {
             self.levels(item, &mut clip, clip_in)?;
         }
+        // A marker is counted from the clip's In (backwards from its Out on a reversed clip, where
+        // a frame's source time is the start of what it plays).
+        let step = &speed / &self.rate;
+        let time = |at: i64| match reverse {
+            true => &clip.inn + (q(end) - q(start) - q(1) - q(at) + q(clip_in)) * &step,
+            false => &clip.inn + (q(at) - q(clip_in)) * &step,
+        };
         let mut markers = Vec::new();
         for marker in item.findall("marker").into_iter().take(1000) {
-            if let Some(found) = read_marker(marker, &self.rate, &speed)? {
+            if let Some(found) = read_marker(marker, &self.rate, &speed, time)? {
                 markers.push(found);
             }
         }

@@ -28,8 +28,11 @@ struct Told {
     keyboard: u32,
     /// The clipboard objects; Weston serves only one.
     devices: Vec<u32>,
-    /// What the editor copied last.
+    /// What the editor copied last, and the input it says it copied at.
     selection: u32,
+    serial: u32,
+    /// What it has been told of the clipboard and of drags, and has let go of.
+    destroyed: Vec<u32>,
     /// Where it waits for text to paste.
     pipes: VecDeque<File>,
 }
@@ -149,7 +152,8 @@ impl Told {
                 self.devices.push(device);
                 self.made.insert(device, "wl_data_device".into());
             }
-            ("wl_data_device", 1) => self.selection = w.number(),
+            ("wl_data_device", 1) => (self.selection, self.serial) = (w.number(), w.number()),
+            ("wl_data_offer", 2) => self.destroyed.push(id),
             ("wl_data_offer", 1) => self.pipes.push_back(files.pop_front().expect("a pipe")),
             _ => {}
         }
@@ -214,20 +218,38 @@ impl Desk {
         send(&self.socket, id, op, &body.iter().flat_map(|n| n.to_ne_bytes()).collect::<Vec<_>>(), None);
     }
 
-    /// Another program copies something of `kind`; only the first clipboard object hears of it.
-    fn copy(&mut self, kind: &str) {
-        let (offer, device) = (0xff00_0000 + self.offers, self.told.lock().unwrap().devices[0]);
-        self.offers += 1;
-        self.told.lock().unwrap().made.insert(offer, "wl_data_offer".into());
-        self.send(device, 0, &[offer]);
-        send(&self.socket, offer, 0, &words(kind), None);
-        self.send(device, 5, &[offer]);
+    /// The clipboard object, the first, which alone hears of anything.
+    fn device(&self) -> u32 {
+        self.told.lock().unwrap().devices[0]
     }
 
-    /// The window gets the keyboard.
+    /// Something of `kind` is told of, as an object the editor has to let go of.
+    fn offer(&mut self, kind: &str) -> u32 {
+        // (An object let go of has its number used again.)
+        let offer = 0xff00_0000 + self.offers;
+        self.offers += 1;
+        self.told.lock().unwrap().made.insert(offer, "wl_data_offer".into());
+        self.send(self.device(), 0, &[offer]);
+        send(&self.socket, offer, 0, &words(kind), None);
+        offer
+    }
+
+    /// Another program copies something of `kind`.
+    fn copy(&mut self, kind: &str) -> u32 {
+        let offer = self.offer(kind);
+        self.send(self.device(), 5, &[offer]);
+        offer
+    }
+
+    /// The window gets the keyboard, at input 1.
     fn focus(&mut self) {
         let told = self.told.lock().unwrap();
         self.send(told.keyboard, 1, &[1, told.surface, 0]);
+    }
+
+    /// The editor lets go of `offer`.
+    fn lets_go(&self, offer: u32) {
+        self.once(|t| t.destroyed.contains(&offer).then_some(()));
     }
 
     /// Where the editor waits for the text it asked for.
@@ -309,7 +331,10 @@ fn a_long_text_is_let_go_of_while_it_is_read() {
     assert_eq!(super::read_text(&mut endless).unwrap(), Contents::TooLong);
     assert!(endless.0 <= MOST_BYTES + 1, "{} bytes", endless.0);
     for (text, contents) in [
-        ("𝄞".repeat(FIELD_LIMIT), Contents::Text("𝄞".repeat(FIELD_LIMIT))),
+        ("ž€".repeat(FIELD_LIMIT / 2), Contents::Text("ž€".repeat(FIELD_LIMIT / 2))),
+        ("€".repeat(FIELD_LIMIT), Contents::Text("€".repeat(FIELD_LIMIT))),
+        ("𝄞".repeat(FIELD_LIMIT / 2), Contents::Text("𝄞".repeat(FIELD_LIMIT / 2))),
+        ("𝄞".repeat(FIELD_LIMIT / 2 + 1), Contents::TooLong),
         ("a".repeat(FIELD_LIMIT + 1), Contents::TooLong),
         (String::new(), Contents::Nothing),
     ] {
@@ -324,4 +349,75 @@ fn a_long_text_is_let_go_of_while_it_is_read() {
     let sent = std::thread::spawn(move || while pipe.write_all(&[b'a'; 4096]).is_ok() {});
     assert_eq!(long.recv_timeout(SOON), Ok(Contents::TooLong));
     sent.join().unwrap();
+}
+
+/// What is dragged over the window is not what is on the clipboard, and everything the desktop
+/// tells of is let go of once it is replaced or gone; it would be kept for good otherwise.
+#[test]
+fn a_drag_over_the_window_leaves_the_clipboard_and_what_is_replaced_is_let_go_of() {
+    let Some((mut desk, mut t)) = Desk::new() else { return };
+    let paste = |desk: &Desk, t: &mut Threads, what: &str| {
+        let answer = reading(t);
+        desk.pipe().write_all(what.as_bytes()).unwrap();
+        assert_eq!(answer.recv_timeout(SOON), Ok(Contents::Text(what.into())));
+    };
+    let clipboard = desk.copy(UTF8);
+    desk.focus();
+    // A picture comes over the window (at input 2, at its corner) and leaves; another is dropped.
+    for gone in [2, 4] {
+        let dragged = desk.offer("image/png");
+        let surface = desk.told.lock().unwrap().surface;
+        desk.send(desk.device(), 1, &[2, surface, 0, 0, dragged]);
+        // (A copy goes round with the desktop's word, so the drag has been heard.)
+        super::Backend::put(&mut t, "meanwhile".into());
+        assert_eq!(desk.paste(), "meanwhile");
+        paste(&desk, &mut t, "under a drag");
+        desk.send(desk.device(), gone, &[]);
+        desk.lets_go(dragged);
+        paste(&desk, &mut t, "after a drag");
+    }
+    assert!(!desk.told.lock().unwrap().destroyed.contains(&clipboard));
+    let next = desk.copy(UTF8);
+    desk.lets_go(clipboard);
+    paste(&desk, &mut t, "the next");
+    // Nothing is on the clipboard any more.
+    desk.send(desk.device(), 5, &[0]);
+    desk.lets_go(next);
+    assert_eq!(read(&mut t, SOON), Ok(Contents::Nothing));
+}
+
+/// The desktop takes a copy only for the window's last input.
+#[test]
+fn a_copy_names_the_last_key_pressed() {
+    let Some((mut desk, mut t)) = Desk::new() else { return };
+    desk.focus();
+    super::Backend::put(&mut t, "at the start".into());
+    assert_eq!((desk.paste(), desk.told.lock().unwrap().serial), ("at the start".into(), 1));
+    let (keyboard, last) = desk.once(|told| Some((told.keyboard, told.selection)));
+    // A key at input 7: serial, time, key, pressed.
+    desk.send(keyboard, 3, &[7, 0, 46, 1]);
+    // (Heard before what is copied then, and that before the copy.)
+    let heard = desk.copy(UTF8);
+    desk.copy(UTF8);
+    desk.lets_go(heard);
+    super::Backend::put(&mut t, "after a key".into());
+    let serial = desk.once(|told| (told.selection != last).then_some(told.serial));
+    assert_eq!((desk.paste(), serial), ("after a key".into(), 7));
+}
+
+/// A program that asks for what Splice copied and does not read it stops nothing.
+#[test]
+fn a_program_that_does_not_read_what_it_asked_for_holds_up_nothing() {
+    let Some((mut desk, mut t)) = Desk::new() else { return };
+    desk.focus();
+    // More than a pipe holds.
+    super::Backend::put(&mut t, "x".repeat(1 << 20));
+    let source = desk.once(|t| (t.selection > 0).then_some(t.selection));
+    let (_unread, to) = std::io::pipe().unwrap();
+    send(&desk.socket, source, 1, &words(UTF8), Some(to.as_raw_fd()));
+    drop(to);
+    desk.copy(UTF8);
+    let answer = reading(&mut t);
+    desk.pipe().write_all(b"still pasted").unwrap();
+    assert_eq!(answer.recv_timeout(SOON), Ok(Contents::Text("still pasted".into())));
 }

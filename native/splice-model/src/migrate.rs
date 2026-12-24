@@ -626,6 +626,39 @@ fn clip(value: Value, ctx: &mut Ctx, index: usize, prefix: &str) -> Result<Clip>
     })
 }
 
+/// The timeline frame a clip marker at a given source time (in seconds) shows on
+/// ([`crate::edit::ops::marker_frame`]), for a clip object in the reference's shape in a sequence
+/// at `fps`: what the exporters put its markers on. Only the clip's place, source In, speed,
+/// direction and ramp are read; a clip whose times cannot be held shows none.
+pub fn marker_frames(value: &Map<String, Value>, fps: f64) -> impl Fn(f64) -> Option<i64> + use<> {
+    let timing = FrameRate::from_fps(fps).and_then(|rate| Some((rate, clip_timing(value, rate)?)));
+    move |seconds| {
+        let (rate, clip) = timing.as_ref().filter(|_| (0.0..LONGEST).contains(&seconds))?;
+        crate::edit::ops::marker_frame(clip, *rate, exact_from_reference(seconds, rate.as_f64(), *rate))
+    }
+}
+
+/// Past this many seconds (three years) no clip of [`marker_frames`] is read.
+const LONGEST: f64 = 1e8;
+
+fn clip_timing(value: &Map<String, Value>, rate: FrameRate) -> Option<Clip> {
+    let seconds = |key: &str| {
+        let n = value.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+        (n < LONGEST).then_some(n.max(0.0))
+    };
+    let sound = value.get("type").and_then(Value::as_str) == Some("audio");
+    let mut slim = serde_json::json!({
+        "id": "clip", "type": if sound { "audio" } else { "video" }, "track": if sound { -1 } else { 1 },
+        "start": seconds("start")?, "duration": seconds("duration")?, "in": seconds("in")?,
+        "speed": value.get("speed"), "reverse": value.get("reverse"),
+    });
+    if let Some(ramp) = value.get("keyframes").and_then(|k| k.get("speed")) {
+        slim["keyframes"] = serde_json::json!({ "speed": ramp });
+    }
+    let mut report = MigrationReport::default();
+    clip(slim, &mut Ctx { fps: rate.as_f64(), rate, report: &mut report, literal: false }, 0, "").ok()
+}
+
 fn media(value: Value, ctx: &mut Ctx, report_depth: usize, prefix: &str) -> Result<Media> {
     let id_hint = value.get("id").and_then(Value::as_str).unwrap_or("?").to_owned();
     let mut f = Fields::new(value, format!("{prefix}media[{id_hint}]"));

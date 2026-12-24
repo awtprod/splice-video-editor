@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value as Json};
+use splice_model::migrate;
 
 use crate::media::{self, ProbeBudget, Resolver, Source, TimecodeState, clean, py_g, resolve_source, truthy};
 use crate::q::Q;
@@ -98,7 +99,6 @@ pub struct Marker {
     pub duration: i64,
     pub color: String,
     pub note: String,
-    pub source: Option<Q>,
 }
 
 #[derive(Clone, Debug)]
@@ -459,7 +459,6 @@ pub fn build_cut(project: &Json, options: &CutOptions, resolver: &Resolver) -> R
                     duration: seconds_frames(number(marker.get("duration"), 0.0, 0.0, f64::INFINITY), rate),
                     color: marker_color(marker.get("color")),
                     note: clean(marker.get("note").unwrap_or(&Json::Null), 4000),
-                    source: None,
                 });
             } else {
                 let shown = match marker.get("name") {
@@ -863,48 +862,41 @@ fn make_event(
         report.note(format!("{label}: disabled in Splice."));
     }
     trim_to_range(cut, &mut event);
-    if source.is_some()
-        && let Some(Json::Array(raw)) = clip.get("markers")
-    {
-        event.markers = clip_markers(cut, &event, raw, sub_offset, &label);
+    if let Some(Json::Array(raw)) = clip.get("markers") {
+        event.markers = clip_markers(cut, &event, clip, raw, &label);
     }
     Some(event)
 }
 
-fn clip_markers(cut: &mut Cut, event: &Event, raw: &[Json], sub_offset: f64, label: &str) -> Vec<Marker> {
+/// The clip's markers on the record frames the editor shows them on (`migrate::marker_frames`): the
+/// report counts the ones an AAF leaves out, and names one the clip does not show.
+fn clip_markers(cut: &mut Cut, event: &Event, clip: &Map<String, Json>, raw: &[Json], label: &str) -> Vec<Marker> {
     let rate = cut.rate;
-    let span = Q::int(event.frames).div(rate).mul(event.speed);
-    let Some(source) = cut.source(event).cloned() else { return Vec::new() };
+    let shown = migrate::marker_frames(clip, rate.to_f64());
     let mut out = Vec::new();
     for marker in raw.iter().take(MAX_CLIP_MARKERS).filter_map(Json::as_object) {
         let mut name = clean(marker.get("name").filter(|v| truthy(v)).unwrap_or(&Json::String("Marker".into())), 500);
         if name.is_empty() {
             name = "Marker".into();
         }
-        let at = Q::from_f64(any(marker.get("time"), -1.0)).add(Q::from_f64(sub_offset));
-        let grid = match source.rate {
-            Some(r) if !source.still => r,
-            _ => rate,
-        };
-        let at = Q::new(at.mul(grid).round_half_up(), 1).div(grid);
-        let offset = at.sub(event.source_in);
-        if offset < Q::ZERO || offset >= span {
+        let time = any(marker.get("time"), -1.0);
+        let shown = shown(time)
+            .map(|frame| frame - cut.range_start)
+            .filter(|frame| (event.record_in..event.record_out()).contains(frame));
+        let Some(frame) = shown else {
             let range = if cut.range_start != 0 || cut.frames != 0 { " in the export range" } else { "" };
             cut.report.note(format!(
                 "{label}: clip marker \"{name}\" lies outside the part of its source the clip shows{range} and was not exported."
             ));
             continue;
-        }
-        let local = offset.div(event.speed).mul(rate).floor() as i64;
-        let frame = event.record_in + if event.reverse { event.frames - 1 - local } else { local };
+        };
         out.push(Marker {
-            frame: frame.min(cut.frames - 1).max(0),
+            frame,
             name,
             id: clean(marker.get("id").unwrap_or(&Json::Null), 64),
             duration: seconds_frames(number(marker.get("duration"), 0.0, 0.0, f64::INFINITY), rate),
             color: marker_color(marker.get("color")),
             note: clean(marker.get("note").unwrap_or(&Json::Null), 4000),
-            source: Some(at),
         });
     }
     out

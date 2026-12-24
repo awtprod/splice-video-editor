@@ -543,3 +543,209 @@ fn a_title_a_caption_and_a_marker_say_their_own_limits_instead_of_cutting_the_te
     let m = &h.state().doc.project().markers.as_ref().unwrap()[0];
     assert_eq!((m.name.len(), m.note.as_ref().map(String::len)), (500, Some(4000)), "{}", said(&h));
 }
+
+/// The project counts a text in UTF-16 units, in which most emoji are two: so do the fields, the
+/// message and the check on saving.
+#[test]
+fn emoji_count_in_the_fields_as_they_do_in_the_project() {
+    let (mut h, desktop) = editor("clipboard-emoji");
+    // (The fonts have none.)
+    h.ctx.set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+    let long = |limit: &str| {
+        format!(
+            "The text is too long: this field holds up to {limit} characters (most emoji count as two). Nothing was pasted."
+        )
+    };
+    h.state_mut().run(Command::Action(Action::AddMarker)).unwrap();
+    h.state_mut().show_tab(Tab::Markers);
+    h.step();
+    h.step();
+    let id = h.state().doc.project().markers.as_ref().unwrap()[0].id.clone().unwrap();
+    h.state_mut().markers.editing = Some((id.to_string(), String::new(), String::new()));
+    h.step();
+    h.step();
+    for (field, limit, told) in [("Name", 500, "500"), ("Note", 4000, "4,000")] {
+        h.get_by_label(field).click();
+        h.step();
+        h.state_mut().notify("");
+        desktop.copy(text(&"😀".repeat(limit / 2 + 1)));
+        ctrl(&mut h, Key::V);
+        assert_eq!(said(&h), long(told), "{field}");
+        desktop.copy(text(&"😀".repeat(limit / 2)));
+        ctrl(&mut h, Key::V);
+        // What is typed stops at the same place, and one letter fits in the place of an emoji.
+        let typed = |h: &Harness<'_, SpliceApp>| {
+            let e = h.state().markers.editing.clone().unwrap();
+            if field == "Name" { e.1 } else { e.2 }
+        };
+        at_once(&mut h, [Event::Text("😀a".into())]);
+        assert_eq!(typed(&h).chars().count(), limit / 2, "{field}");
+        press(&mut h, Modifiers::NONE, Key::Backspace);
+        at_once(&mut h, [Event::Text("ab😀".into())]);
+        at_once(&mut h, [Event::Text("c".into())]);
+        let full = format!("{}ab", "😀".repeat(limit / 2 - 1));
+        assert!(typed(&h) == full, "{field}: {}", typed(&h));
+        desktop.copy(text("😀"));
+        ctrl(&mut h, Key::V);
+        assert_eq!(said(&h), long(told), "{field}");
+        // All of it replaced: to the last unit.
+        ctrl(&mut h, Key::A);
+        desktop.copy(text(&"n".repeat(limit)));
+        ctrl(&mut h, Key::V);
+        assert!(typed(&h) == "n".repeat(limit), "{field}: {}", said(&h));
+        ctrl(&mut h, Key::A);
+        desktop.copy(text(&full));
+        ctrl(&mut h, Key::V);
+    }
+    let full = |limit: usize| format!("{}ab", "😀".repeat(limit / 2 - 1));
+    let typed = h.state().markers.editing.clone().unwrap();
+    assert!(typed.1 == full(500) && typed.2 == full(4000), "{} {}", typed.1, typed.2.len());
+    h.get_by_label("Save").click_accesskit();
+    h.step();
+    h.step();
+    let m = &h.state().doc.project().markers.as_ref().unwrap()[0];
+    assert!(m.name == full(500) && m.note.as_deref() == Some(&full(4000)), "{}", said(&h));
+    assert_eq!(h.state().markers.editing, None);
+
+    // The title and the captions the same, to the last unit.
+    let title =
+        |n: usize| splice_model::edit::titles::TitlePatch { text: Some("😀".repeat(n)), ..Default::default() };
+    let app = h.state_mut();
+    app.run(Command::NewTitle { at: Time::ZERO }).unwrap();
+    let id = app.doc.editor.selected.clone().unwrap();
+    assert!(app.run(Command::SetTitle(id.clone(), Box::new(title(251)))).is_err());
+    app.run(Command::SetTitle(id, Box::new(title(250)))).unwrap();
+    app.run(Command::AddCaption).unwrap();
+    let id = app.doc.project().captions.as_ref().unwrap()[0].id.clone().unwrap();
+    let caption =
+        |n: usize| splice_model::edit::captions::CaptionPatch { text: Some("😀".repeat(n)), ..Default::default() };
+    assert!(app.run(Command::EditCaption(id.clone(), Some(Box::new(caption(2001))))).is_err());
+    app.run(Command::EditCaption(id, Some(Box::new(caption(2000))))).unwrap();
+}
+
+/// What was typed stays in its field when it cannot be saved.
+#[test]
+fn a_refused_save_keeps_what_was_typed() {
+    let (mut h, _) = editor("clipboard-refused");
+    h.state_mut().run(Command::Action(Action::AddMarker)).unwrap();
+    let marker = h.state().doc.project().markers.as_ref().unwrap()[0].id.clone().unwrap().to_string();
+    let long = "n".repeat(501);
+    h.state_mut().markers.editing = Some((marker.clone(), long.clone(), "note".into()));
+    h.state_mut().show_tab(Tab::Markers);
+    h.step();
+    h.step();
+    h.get_by_label("Save").click_accesskit();
+    h.step();
+    h.step();
+    assert!(said(&h).contains("invalid markers"), "{}", said(&h));
+    assert_eq!(h.state().markers.editing, Some((marker, long.clone(), "note".into())));
+
+    // A field let go of: a title and a caption.
+    h.state_mut().show_tab(Tab::Inspector);
+    h.state_mut().run(Command::NewTitle { at: Time::ZERO }).unwrap();
+    h.step();
+    h.step();
+    h.get_by_role_and_label(egui::accesskit::Role::MultilineTextInput, "Text").click();
+    h.step();
+    h.state_mut().inspector.title.text = Some(long.clone());
+    h.get_by_label("Search").click();
+    h.step();
+    h.step();
+    assert_eq!(said(&h), "A title has at most 500 characters.");
+    assert_eq!(h.state().inspector.title.text, Some(long));
+
+    h.state_mut().show_tab(Tab::Captions);
+    h.state_mut().run(Command::AddCaption).unwrap();
+    h.step();
+    h.step();
+    h.get_by_label("Caption text").click();
+    h.step();
+    let id = h.state().doc.project().captions.as_ref().unwrap()[0].id.clone().unwrap();
+    let typed = Some((id, "c".repeat(4001)));
+    h.state_mut().captions.text = typed.clone();
+    h.get_by_label("Search").click();
+    h.step();
+    h.step();
+    assert_eq!(said(&h), "A caption has at most 4000 characters.");
+    assert_eq!(h.state().captions.text, typed);
+}
+
+/// A field's room for a paste is counted with what came before it in the same frame.
+#[test]
+fn a_paste_counts_what_was_typed_pasted_and_selected_in_the_same_frame() {
+    let (mut h, desktop) = editor("clipboard-same-frame");
+    h.state_mut().run(Command::Action(Action::AddMarker)).unwrap();
+    h.state_mut().show_tab(Tab::Markers);
+    h.step();
+    h.step();
+    let id = h.state().doc.project().markers.as_ref().unwrap()[0].id.clone().unwrap().to_string();
+    h.state_mut().markers.editing = Some((id, String::new(), String::new()));
+    h.step();
+    h.step();
+    h.get_by_label("Name").click();
+    h.step();
+    let name = |h: &Harness<'_, SpliceApp>| h.state().markers.editing.clone().unwrap().1;
+    let paste = || down(Modifiers::COMMAND, Key::V);
+    let same = |h: &mut Harness<'_, SpliceApp>, events: Vec<Event>| {
+        h.state_mut().notify("");
+        at_once(h, events);
+        (0..4).for_each(|_| h.step());
+        (name(h), said(h))
+    };
+    let all = || down(Modifiers::COMMAND, Key::A);
+    desktop.copy(text(&"p".repeat(300)));
+    // The second does not fit; what is typed after it does.
+    assert_eq!(same(&mut h, vec![paste(), paste(), Event::Text("x".into())]), ("p".repeat(300) + "x", too_long("500")));
+    // Selected first: all of it is replaced.
+    assert_eq!(same(&mut h, vec![all(), paste()]), ("p".repeat(300), String::new()));
+    desktop.copy(text(&"q".repeat(500)));
+    assert_eq!(same(&mut h, vec![all(), paste()]), ("q".repeat(500), String::new()));
+    let typed = vec![all(), Event::Text("xyz".into()), paste()];
+    assert_eq!(same(&mut h, typed), ("xyz".into(), too_long("500")));
+    // Pasted twice where there is room for two.
+    desktop.copy(text("12"));
+    assert_eq!(same(&mut h, vec![paste(), paste(), Event::Text("3".into())]), ("xyz12123".into(), String::new()));
+}
+
+/// Two fields clicked and typed in within one frame each get their own. (Plain egui loses all of
+/// it: a frame has one place for its keys.)
+#[test]
+fn what_is_typed_between_two_clicks_in_one_frame_goes_to_the_first() {
+    let (mut h, desktop) = editor("clipboard-two-clicks");
+    h.state_mut().run(Command::Action(Action::AddMarker)).unwrap();
+    h.state_mut().show_tab(Tab::Markers);
+    h.step();
+    h.step();
+    let id = h.state().doc.project().markers.as_ref().unwrap()[0].id.clone().unwrap().to_string();
+    h.state_mut().markers.editing = Some((id, String::new(), String::new()));
+    h.step();
+    h.step();
+    let [search, name] = ["Search", "Name"].map(|l| h.get_by_label(l).rect().center());
+    desktop.copy(text("p"));
+    let typed = |s: &str| Event::Text(s.into());
+    let mut events: Vec<Event> = click(search).collect();
+    events.extend([typed("a"), down(Modifiers::COMMAND, Key::V), typed("b")]);
+    events.extend(click(name));
+    events.extend([typed("c"), down(Modifiers::COMMAND, Key::V), typed("d")]);
+    events.extend(click(search));
+    events.push(typed("e"));
+    at_once(&mut h, events);
+    (0..8).for_each(|_| h.step());
+    assert_eq!(h.state().bins.filter, "apbe");
+    assert_eq!(h.state().markers.editing.as_ref().unwrap().1, "cpd");
+}
+
+/// The keys that paste clips are a text field's while it has the keyboard: nobody is asked for
+/// the clipboard, and what is typed next does not wait for an answer.
+#[test]
+fn the_keys_that_paste_clips_do_not_read_the_clipboard_for_a_text_field() {
+    let (mut h, desktop) = editor("clipboard-field-keys");
+    h.get_by_label("Search").click();
+    h.step();
+    desktop.copy(text("p"));
+    desktop.hang();
+    let keys = [Modifiers::COMMAND | Modifiers::SHIFT, Modifiers::COMMAND | Modifiers::ALT];
+    at_once(&mut h, keys.map(|m| down(m, Key::V)).into_iter().chain([Event::Text("x".into())]));
+    assert_eq!(desktop.0.lock().unwrap().asked.len(), 0);
+    assert_eq!(h.state().bins.filter, "x");
+}

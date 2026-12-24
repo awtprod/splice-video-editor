@@ -16,10 +16,11 @@ use crate::ids::ClipId;
 use crate::schema::{Clip, ClipKind, TrackRef};
 use crate::time::Time;
 use crate::valid::ValidProject;
+use crate::validate::text_length;
 
 /// A new title's length, seconds (`addTitle`).
 pub const TITLE_SECONDS: f64 = 4.0;
-/// The longest title text, characters (the reference's `maxlength`).
+/// The longest title text, in UTF-16 units (the reference's `maxlength`).
 pub const TITLE_TEXT_LIMIT: usize = 500;
 /// The typefaces the inspector offers (`inspector.js`), the default first.
 pub const TITLE_FONTS: [&str; 3] = ["DM Sans", "IBM Plex Mono", "DejaVu Sans"];
@@ -125,7 +126,7 @@ pub fn set_title(p: &ValidProject, id: &str, patch: &TitlePatch, ctx: Ctx) -> Ou
     if p.track_locked(&clip.kind, clip.track) {
         return fail(Code::TrackLocked, "Unlock the title track before editing.");
     }
-    if patch.text.as_ref().is_some_and(|t| t.chars().count() > TITLE_TEXT_LIMIT) {
+    if patch.text.as_ref().is_some_and(|t| text_length(t) > TITLE_TEXT_LIMIT) {
         return fail(Code::InvalidArgument, format!("A title has at most {TITLE_TEXT_LIMIT} characters."));
     }
     if patch.font.as_ref().is_some_and(|f| f.trim().is_empty() || f.chars().count() > 100) {

@@ -22,7 +22,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use egui::{Event, Id, Key, Modifiers, OutputCommand};
+use egui::text::{CCursor, CharIndex};
+use egui::{Event, Id, Key, Modifiers, OutputCommand, TextBuffer};
+use splice_model::validate::{text_length, text_within};
 
 use crate::keymap::{Action, Keymap};
 
@@ -38,11 +40,42 @@ const MOST_STUCK: usize = 8;
 /// than the graphics card takes.
 pub const FIELD_LIMIT: usize = 10_000;
 /// The same in bytes, at the most.
-const MOST_BYTES: usize = FIELD_LIMIT * 4;
+const MOST_BYTES: usize = FIELD_LIMIT * 3;
 
-/// Gives text field `id` a limit of its own for pastes, in characters.
+/// Gives text field `id` a limit of its own for pastes.
 pub(crate) fn field_limit(ctx: &egui::Context, id: Id, limit: usize) {
     ctx.data_mut(|d| d.insert_temp(id.with("field limit"), limit));
+}
+
+/// The text of a field with a [`field_limit`]: what is typed stops there. (`TextEdit`'s own
+/// limit counts characters, the project UTF-16 units: [`text_length`].)
+pub(crate) struct Limited<'a>(pub &'a mut String, pub usize);
+
+impl TextBuffer for Limited<'_> {
+    fn is_mutable(&self) -> bool {
+        true
+    }
+
+    fn as_str(&self) -> &str {
+        self.0
+    }
+
+    fn insert_text(&mut self, text: &str, at: CharIndex) -> usize {
+        self.0.insert_text(text, at)
+    }
+
+    fn delete_char_range(&mut self, range: std::ops::Range<CharIndex>) {
+        self.0.delete_char_range(range);
+    }
+
+    fn insert_text_at(&mut self, cursor: &mut CCursor, text: &str, _: usize) {
+        let room = self.1.saturating_sub(text_length(self.0));
+        cursor.index += self.0.insert_text(text_within(text, room), cursor.index);
+    }
+
+    fn type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<Limited<'static>>()
+    }
 }
 
 /// What the system clipboard holds.
@@ -59,7 +92,7 @@ impl From<String> for Contents {
     fn from(text: String) -> Contents {
         if text.is_empty() {
             Contents::Nothing
-        } else if text.len() > MOST_BYTES || text.chars().count() > FIELD_LIMIT {
+        } else if text.len() > MOST_BYTES || text_length(&text) > FIELD_LIMIT {
             Contents::TooLong
         } else {
             Contents::Text(text)
@@ -109,15 +142,15 @@ struct State {
     waiting: Option<Waiting>,
     /// A paste chosen from a menu, to be asked about.
     wanted: Option<Action>,
-    /// Keys pressed while waiting, or after a click in the same frame.
+    /// Keys pressed while waiting, and what has to wait for the next frame.
     held: VecDeque<Event>,
     answers: Vec<(Action, String)>,
     /// The answers to the [`Asked::Clips`] keys among this frame's events.
     read: VecDeque<String>,
     /// The application's keys, while they are its own.
     keymap: Option<Arc<Keymap>>,
-    /// How many characters the text field with the focus holds.
-    length: usize,
+    /// What the text field with the focus held after the last frame.
+    text: String,
     /// What a paste into a text field has to tell; empty: nothing, it pasted.
     notice: Option<String>,
 }
@@ -153,7 +186,7 @@ impl egui::Plugin for Hook {
         });
         for e in &output.platform_output.events {
             if let Some(text) = &e.widget_info().current_text_value {
-                state.length = text.chars().count();
+                state.text.clone_from(text);
             }
         }
     }
@@ -171,7 +204,7 @@ impl SystemClipboard {
             answers: Vec::new(),
             read: VecDeque::new(),
             keymap: None,
-            length: 0,
+            text: String::new(),
             notice: None,
         })));
         ctx.add_plugin(Hook(system.clone()));
@@ -256,15 +289,23 @@ impl State {
         }
         let mut todo = std::mem::take(&mut self.held);
         todo.extend(events);
-        let mut clicked = false;
+        let mut later = false;
         while let Some(e) = todo.pop_front() {
-            // What a click does (a paste from a menu, another field) comes before the next key.
-            if clicked && matches!(e, Event::Key { .. } | Event::Text(_) | Event::Ime(_)) {
+            let key = clipboard_key(&e);
+            // What was typed comes before a paste, which has to know what room it leaves, and
+            // before a click, which takes the keyboard to another field.
+            let after = typing
+                && self.waiting.is_none()
+                && (key == Some(Key::Paste) || matches!(e, Event::PointerButton { pressed: true, .. }))
+                && out.iter().any(writes);
+            // What a click does (a paste from a menu, another field) comes before the next key,
+            // and what waits before all that follows it.
+            later |= after;
+            if after || later && (is_key(&e) || !self.held.is_empty()) {
                 self.held.push_back(e);
                 ctx.request_repaint();
                 continue;
             }
-            let key = clipboard_key(&e);
             if self.waiting.is_none() {
                 match key {
                     Some(Key::Paste) => self.begin(ctx, Asked::Key, typing, &mut out),
@@ -274,7 +315,7 @@ impl State {
                         self.begin(ctx, Asked::Clips(e), typing, &mut out);
                     }
                     None => {
-                        clicked |= matches!(e, Event::PointerButton { .. });
+                        later |= matches!(e, Event::PointerButton { .. });
                         out.push(e);
                     }
                 }
@@ -283,7 +324,7 @@ impl State {
             match e {
                 // Pressed again meanwhile: the same paste.
                 _ if key == Some(Key::Paste) => {}
-                Event::Key { .. } | Event::Text(_) | Event::Ime(_) => self.held.push_back(e),
+                _ if is_key(&e) => self.held.push_back(e),
                 // What is clicked must not be pasted on: the paste is over, then the keys that
                 // waited for it, then the click.
                 Event::PointerButton { pressed: true, .. } => {
@@ -329,10 +370,11 @@ impl State {
                         .into(),
                 ),
                 Some(Contents::Nothing) => Some("No text could be read from the clipboard. Nothing was pasted.".into()),
-                Some(Contents::Text(_)) if text.chars().count() <= room => Some(String::new()),
+                Some(Contents::Text(_)) if text_length(&text) <= room => Some(String::new()),
                 Some(_) => Some(format!(
-                    "The text is too long: this field holds up to {} characters. Nothing was pasted.",
-                    thousands(limit)
+                    "The text is too long: this field holds up to {} characters{}. Nothing was pasted.",
+                    thousands(limit),
+                    if text.chars().any(|c| c.len_utf16() > 1) { " (most emoji count as two)" } else { "" }
                 )),
             };
             if self.notice.as_ref().is_some_and(|n| !n.is_empty()) {
@@ -349,16 +391,26 @@ impl State {
         }
     }
 
-    /// How many characters the text field with the focus holds at the most, and how many more
-    /// it takes now, in place of what is selected in it.
+    /// How long a text the field with the focus holds at the most, and how much more it takes
+    /// now, in place of what is selected in it.
     fn room(&self, ctx: &egui::Context) -> (usize, usize) {
         let Some(id) = ctx.memory(|m| m.focused()) else { return (FIELD_LIMIT, FIELD_LIMIT) };
         let limit = ctx.data(|d| d.get_temp(id.with("field limit"))).unwrap_or(FIELD_LIMIT);
         let selected = egui::text_edit::TextEditState::load(ctx, id)
             .and_then(|s| s.cursor.char_range())
-            .map_or(0, |r| r.primary.index.0.abs_diff(r.secondary.index.0));
-        (limit, limit.saturating_sub(self.length.saturating_sub(selected)))
+            .map_or(0, |r| text_length(self.text.char_range(r.as_sorted_char_range())));
+        (limit, limit.saturating_sub(text_length(&self.text).saturating_sub(selected)))
     }
+}
+
+/// Whether `e` is of the keyboard.
+fn is_key(e: &Event) -> bool {
+    matches!(e, Event::Key { .. } | Event::Text(_) | Event::Ime(_))
+}
+
+/// Whether `e` may change the text of a field, or what is selected in it.
+fn writes(e: &Event) -> bool {
+    matches!(e, Event::Key { pressed: true, .. } | Event::Text(_) | Event::Ime(_) | Event::Paste(_) | Event::Cut)
 }
 
 /// `n` with commas between its thousands.
