@@ -432,7 +432,7 @@ impl SpliceApp {
                         self.notify(format!("Saved a new Resolve project: {path}"));
                     }
                     (Ok(_), false) => self.notify("The Resolve save checks out."),
-                    (Err(e), _) => self.notify_error(format!("Resolve save: {e}")),
+                    (Err(e), _) => self.notify_failure(format!("Resolve save: {e}")),
                 }
             }
             _ => {}

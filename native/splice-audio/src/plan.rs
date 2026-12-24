@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use splice_model::edit::curves::{self, Point};
 use splice_model::schema::{AudioTransition, ChannelMap, Clip, ClipKind, Clock, Media, Project, Transition};
-use splice_model::{FrameRate, Time};
+use splice_model::{ClipId, FrameRate, Time};
 
 use crate::Error;
 use crate::dsp::fx::FxSettings;
@@ -144,7 +144,9 @@ fn fmt_g(v: f64) -> String {
     if v.fract() == 0.0 { format!("{}", v as i64) } else { format!("{v}") }
 }
 
-fn automation(
+/// A track's automation points as the mix plays them, in time order; refused outside `low` to
+/// `high`.
+pub fn automation(
     points: Option<&[splice_model::schema::AutomationPoint]>,
     label: &str,
     low: f64,
@@ -584,6 +586,50 @@ fn sound_transition(
     let clock = source.transition_clock.as_ref().map(|c| fade_clock(c, true)).transpose()?;
     let power = source.transition_match_name.as_deref() == Some("Constant Power");
     Ok(Some(SoundTransition { kind, duration, before, power, clock }))
+}
+
+/// How a clip's sound comes in at its start, as it is mixed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SoundIn {
+    /// A crossfade with the sound before it; otherwise a dip (out before the cut, in after it).
+    pub crossfade: bool,
+    /// Length and the part of it before the clip's start.
+    pub duration: Time,
+    pub before: Time,
+    /// A constant-power crossfade.
+    pub power: bool,
+    /// The linked picture clip it follows, when the clip has no sound transition of its own.
+    pub follows: Option<ClipId>,
+}
+
+/// The sound transition `clip` (of `project`) comes in with, or `None` for a cut: its own
+/// transition, or its linked picture's, with the clip's override (`audioTransition`).
+pub fn sound_in(project: &Project, clip: &Clip) -> Result<Option<SoundIn>, Error> {
+    let fps = project.frame_rate;
+    let mut pictures = BTreeMap::new();
+    if clip.kind == ClipKind::Audio
+        && sound_kind(clip.transition.as_ref()).is_none()
+        && let Some(g) = &clip.link_group
+    {
+        for c in project.clips.in_group(g).filter(|c| c.kind == ClipKind::Video) {
+            pictures.insert((g.to_string(), frame_of(c.start, fps)), c.clone());
+        }
+    }
+    let Some(s) = sound_transition(clip, &pictures, fps)? else { return Ok(None) };
+    let follows = clip
+        .link_group
+        .as_ref()
+        .and_then(|g| pictures.get(&(g.to_string(), frame_of(clip.start, fps))))
+        .filter(|p| sound_kind(p.transition.as_ref()).is_some())
+        .map(|p| p.id.clone());
+    let time = |s: f64| Time::from_secs_f64(s).unwrap_or(Time::ZERO);
+    Ok(Some(SoundIn {
+        crossfade: s.kind == Kind::Crossfade,
+        duration: time(s.duration),
+        before: time(s.before),
+        power: s.power,
+        follows,
+    }))
 }
 
 /// Options for planning.

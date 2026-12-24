@@ -666,6 +666,14 @@ impl<'a> Writer<'a> {
                 }
             }
         }
+        // Two sounds that crossfade are both written on their own lane, one after the other.
+        let fades_out = |sound: &Event| {
+            cut.events.iter().any(|e| {
+                e.kind == "audio"
+                    && e.transition.is_some()
+                    && (e.track, e.record_in) == (sound.track, sound.record_out())
+            })
+        };
         for (_, members) in groups {
             if members.len() != 2 {
                 continue;
@@ -679,6 +687,7 @@ impl<'a> Writer<'a> {
             }
             if (video.speed != audio.speed || video.reverse != audio.reverse)
                 || audio.transition.is_some()
+                || fades_out(audio)
                 || !video.enabled
                 || !audio.enabled
             {

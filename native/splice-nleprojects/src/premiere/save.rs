@@ -28,10 +28,8 @@ use crate::py;
 use crate::xml::Element;
 use crate::{Error, Result};
 
-const NOT_PORTED: &str = "is not ported to the native Premiere writer yet; save from the reference application";
-
 fn refuse<T>(what: &str) -> Result<T> {
-    Err(Error::invalid(format!("{what} {NOT_PORTED}.")))
+    Err(super::not_saved(what))
 }
 
 fn num(v: Option<&Json>, default: f64) -> Result<f64> {
@@ -427,7 +425,7 @@ pub fn save_project(data: &Json, roots: &Roots) -> Result<Vec<u8>> {
     super::audit::validate_shape(p)?;
     let empty = vec![];
     let media: &Vec<Json> = p.get("media").and_then(Json::as_array).unwrap_or(&empty);
-    let clips: Vec<Map<String, Json>> = p
+    let mut clips: Vec<Map<String, Json>> = p
         .get("clips")
         .and_then(Json::as_array)
         .unwrap_or(&empty)
@@ -447,7 +445,7 @@ pub fn save_project(data: &Json, roots: &Roots) -> Result<Vec<u8>> {
         })
         .collect();
     if media_by_id.values().any(|m| py::truthy(m.get("parentMediaId"))) {
-        return refuse("Saving subclips to Premiere");
+        return refuse("Subclips");
     }
     let media_of =
         |c: &Map<String, Json>| c.get("mediaId").and_then(Json::as_str).and_then(|id| media_by_id.get(id)).copied();
@@ -542,6 +540,7 @@ pub fn save_project(data: &Json, roots: &Roots) -> Result<Vec<u8>> {
         }
     };
     let is_original = original.is_some();
+    let sounds;
     let mut ed = if is_original && !g.sequences.is_empty() {
         let index = num(p.get("premiereSequence"), 0.0)? as i64;
         if index < 0 || index as usize >= g.sequences.len() {
@@ -550,7 +549,8 @@ pub fn save_project(data: &Json, roots: &Roots) -> Result<Vec<u8>> {
         // Every field the writer does not write must still read as the original does.
         let original_project =
             super::read::open_parsed(&doc, &g, &raw, index, &[], &super::read::OpenOptions::default())?;
-        super::audit::check_unwritten(p, &original_project)?;
+        sounds = super::sounds::settle(p, &mut clips, original_project.as_object())?;
+        super::audit::check_unwritten(p, &clips, &original_project)?;
         let mut ed = Ed { doc, g, seq: index as usize };
         let timebase = ed.sequence().timebase.ok_or_else(|| Error::invalid("Premiere sequence has no frame rate"))?;
         let current = ed.view().sequence_name(ed.sequence());
@@ -598,6 +598,8 @@ pub fn save_project(data: &Json, roots: &Roots) -> Result<Vec<u8>> {
             time_display: display,
             video_tracks: highest as usize,
         };
+        sounds = super::sounds::settle(p, &mut clips, None)?;
+        super::audit::check_clips(p, &clips, None)?;
         super::build::add_sequence(&mut doc, &name, &fmt)?;
         let g = model::parse(&mut doc)?;
         let seq = g.sequences.len() - 1;
@@ -609,7 +611,7 @@ pub fn save_project(data: &Json, roots: &Roots) -> Result<Vec<u8>> {
     let camera_mix = write_track_mix(&mut ed, &mix)?;
     write_captions(&mut ed, p, timebase)?;
     write_markers(&mut ed, p)?;
-    write_clips(&mut ed, p, &clips, &media_by_id, &camera_mix, roots, requested_fps, is_original)?;
+    write_clips(&mut ed, p, &clips, &sounds, &media_by_id, &camera_mix, roots, requested_fps, is_original)?;
     ed.doc.finish()?;
     let bytes = ed.doc.to_bytes()?;
     // Never hand out a project that does not read back: parse it again, graph included.
@@ -634,7 +636,7 @@ fn write_sequence_timecode(ed: &mut Ed, p: &Map<String, Json>, timebase: i64) ->
         Some(Json::Number(n)) if n.as_f64() == Some(0.0) => 0,
         Some(Json::Bool(false)) => 0,
         Some(Json::String(t)) if t.is_empty() => 0,
-        Some(Json::String(_)) => return refuse("A start timecode written as text by an earlier build"),
+        Some(Json::String(_)) => return refuse("A start timecode kept as text by an earlier version"),
         _ => return Err(Error::invalid("Invalid sequence start timecode")),
     };
     let zero = ed.view().bag_int(ed.sequence(), "MZ.ZeroPoint")?.unwrap_or(0);
@@ -808,7 +810,7 @@ fn write_captions(ed: &mut Ed, p: &Map<String, Json>, timebase: i64) -> Result<(
     for item in &incoming {
         let Some(item) = item.as_object() else { continue };
         if item.get("premiereCaptionIndex").is_none_or(Json::is_null) {
-            return refuse("Adding captions to a Premiere sequence");
+            return refuse("New captions");
         }
         let key = (
             item.get("premiereCaptionTrack").and_then(Json::as_i64).unwrap_or(-1),
@@ -844,22 +846,22 @@ fn write_captions(ed: &mut Ed, p: &Map<String, Json>, timebase: i64) -> Result<(
         if item.get("text").map(json_str).unwrap_or_default() != text
             && item.get("text") != Some(&Json::String(text.clone()))
         {
-            return refuse("Editing Premiere caption text");
+            return refuse("Changed caption text");
         }
         if let Some(f) = item.get("fontFamily").filter(|f| py::truthy(Some(f)))
             && json_str(f) != super::flatbuf::read_font_family(&payload)?
         {
-            return refuse("Changing a Premiere caption's font");
+            return refuse("A changed caption font");
         }
         if let Some(sz) = item.get("fontSize").filter(|v| !v.is_null())
             && (num(Some(sz), 0.0)? - super::flatbuf::read_font_size(&payload)?).abs() > 0.0001
         {
-            return refuse("Changing a Premiere caption's size");
+            return refuse("A changed caption size");
         }
         if let Some(fill) = item.get("fillColor").filter(|f| py::truthy(Some(f))) {
             let current = super::flatbuf::read_style_color(&payload, 2)?.map(py::hex_color);
             if current.as_deref() != Some(json_str(fill).to_lowercase().as_str()) {
-                return refuse("Changing a Premiere caption's colour");
+                return refuse("A changed caption colour");
             }
         }
     }
@@ -1244,6 +1246,7 @@ fn write_clips(
     ed: &mut Ed,
     p: &Map<String, Json>,
     clips: &[Map<String, Json>],
+    sounds: &super::sounds::Sounds,
     media_by_id: &HashMap<String, &Map<String, Json>>,
     camera_mix: &HashMap<i64, f64>,
     roots: &Roots,
@@ -1369,7 +1372,7 @@ fn write_clips(
             if let Some(bin) = m.get("bin")
                 && json_str(bin) != ed.view().bin_path(item, "source.prproj")
             {
-                return refuse("Moving Premiere media to another bin");
+                return refuse("Media moved to another bin");
             }
             if let Some(i) = imported_of(ed, item) {
                 available.insert(id, i);
@@ -1380,13 +1383,13 @@ fn write_clips(
             if src.starts_with("/media/") {
                 let updated = roots.media_path(src)?.to_string_lossy().into_owned();
                 if Some(updated.as_str()) != s(m, "path") {
-                    return refuse("Relinking Premiere media to a new file");
+                    return refuse("Media relinked to another file");
                 }
             }
             if let Some(bin) = m.get("bin")
                 && json_str(bin) != ed.view().bin_path(item, "source.prproj")
             {
-                return refuse("Moving Premiere media to another bin");
+                return refuse("Media moved to another bin");
             }
             if let Some(i) = imported_of(ed, item) {
                 available.insert(id, i);
@@ -1399,7 +1402,7 @@ fn write_clips(
         let path = roots.media_path(src)?;
         let imported = build::import_movie(&mut ed.doc, &path)?;
         if py::truthy(m.get("bin")) {
-            return refuse("Filing new media into a Premiere bin");
+            return refuse("New media filed in a bin");
         }
         available.insert(id, imported);
     }
@@ -1417,7 +1420,7 @@ fn write_clips(
         if stream.is_none() && streams.is_none_or(|n| n <= 1) {
             return Ok(available.get(&identity).cloned());
         }
-        refuse("Saving one sound stream of a multi-stream file to Premiere")
+        refuse("One sound stream of a file that has several")
     };
     let link = |ed: &mut Ed, elems: &[usize]| ed.link(elems);
     // Places a picture and its sound (linked), the way Premiere places a linked clip.
@@ -1493,6 +1496,8 @@ fn write_clips(
         item: Map<String, Json>,
         match_name: String,
         label: String,
+        /// The sound clip that was given this crossfade (it follows its picture, or was told to).
+        given: Option<String>,
     }
     let mut pending: Vec<Pending> = Vec::new();
     let mut order: Vec<usize> = (0..clips.len()).collect();
@@ -1634,18 +1639,32 @@ fn write_clips(
                 if !audio && has_audio && embedded {
                     let begin = num(item.get("start"), 0.0)?;
                     let end = begin + num(item.get("duration"), 0.0)?;
-                    let style = s(&item, "transition").unwrap_or("");
+                    let heard = sounds.camera.get(&n);
+                    let early = heard.is_some_and(|h| h.before * fps >= 0.5);
+                    let who = || super::sounds::label(p, &item);
                     let previous = video_ends
                         .get(&(item.get("track").map(|t| t.to_string()).unwrap_or_default(), round_frames(begin, fps)))
                         .copied();
-                    let paired = if ["dissolve", "wipe"].contains(&style) {
+                    let paired = if heard.is_some_and(|h| h.crossfade) {
                         previous.and_then(|p| camera_audio.get(&p).copied())
                     } else {
                         None
                     };
+                    // A dip with nothing before it is a fade in.
+                    match heard {
+                        Some(h) if !h.crossfade && (previous.is_some() || early) => {
+                            return Err(super::sounds::no_dip(&who()));
+                        }
+                        Some(_) if paired.is_none() && early => return Err(super::sounds::nothing_before(&who())),
+                        _ => {}
+                    }
+                    // (Coming in by itself, it must not land against another sound: Premiere would
+                    // crossfade the two.)
+                    let alone = heard.is_some() && paired.is_none();
+                    let against = |i: usize| audio_regions[i].iter().any(|r| (r.1 - begin).abs() < 0.5 / fps);
                     let candidates: Vec<usize> = match paired {
                         Some((_, f)) => vec![f],
-                        None => (0..audio_regions.len()).collect(),
+                        None => (0..audio_regions.len()).filter(|&i| !(alone && against(i))).collect(),
                     };
                     let Some(track) = candidates.into_iter().find(|&i| free(&audio_regions[i], begin, end)) else {
                         return Err(Error::invalid(if paired.is_some() {
@@ -1657,12 +1676,16 @@ fn write_clips(
                     let (c, a) = place_linked(ed, &item, None, start, index as usize, track)?;
                     audio_regions[track].push((begin, end));
                     camera_audio.insert(n, (a.elem, track));
-                    if paired.is_some() || (previous.is_none() && ["dissolve", "wipe", "fade"].contains(&style)) {
+                    if let Some(h) = heard {
+                        let mut item = item.clone();
+                        item.insert("transitionDuration".into(), Json::from(h.duration));
+                        item.insert("transitionBefore".into(), Json::from(h.before));
                         pending.push(Pending {
                             clip: a.elem,
-                            item: item.clone(),
+                            item,
                             match_name: "Constant Gain".into(),
                             label: "Constant Gain".into(),
+                            given: None,
                         });
                     }
                     companion = Some(a);
@@ -1714,7 +1737,7 @@ fn write_clips(
             ed.set_clip_time(clip.elem, "End", ticks_of(num(item.get("start"), 0.0)? + duration)?)?;
         }
         if py::truthy(item.get("pictureDip")) || py::truthy(item.get("fadeClock")) {
-            return refuse("A retimed fade or dip");
+            return refuse("A fade or dip that runs across a cut");
         }
         if let Some(comp) = companion.clone() {
             let cv = ed.view();
@@ -1790,13 +1813,15 @@ fn write_clips(
                 item: item.clone(),
                 match_name: m.to_string(),
                 label: label.to_string(),
+                given: None,
             });
         } else if audio && style == "dissolve" {
             let m = match s(&item, "transitionMatchName") {
                 Some(m @ ("Constant Gain" | "Constant Power")) => m.to_string(),
                 _ => "Constant Gain".to_string(),
             };
-            pending.push(Pending { clip: clip.elem, item: item.clone(), match_name: m.clone(), label: m });
+            let given = sounds.given.get(&n).cloned();
+            pending.push(Pending { clip: clip.elem, item: item.clone(), match_name: m.clone(), label: m, given });
         }
     }
     // Every Splice link group that is not an untouched native link is linked again.
@@ -1873,7 +1898,22 @@ fn write_clips(
             ed.remove_transition((a, t), existing)?;
         }
         let spec = TransitionSpec { match_name: &pt.match_name, name: &pt.label, duration: length, cut_offset: before };
-        build::add_transition(&mut ed.doc, &mut ed.g, seq, (a, t), &clip, &spec, timebase)?;
+        if let Some(who) = &pt.given
+            && secs(before) >= half
+        {
+            let v = ed.view();
+            let at = v.start(&clip)?;
+            let ends = |c: &TrackItem| v.end(c).is_ok_and(|e| e == at);
+            if !ed.track((a, t)).clips.iter().any(|c| c.elem != clip.elem && ends(c)) {
+                return Err(super::sounds::nothing_before(who));
+            }
+        }
+        build::add_transition(&mut ed.doc, &mut ed.g, seq, (a, t), &clip, &spec, timebase).map_err(|e| {
+            match &pt.given {
+                Some(who) => Error::invalid(format!("The crossfade of the sound of {who} cannot be written: {e}")),
+                None => e,
+            }
+        })?;
     }
     Ok(())
 }

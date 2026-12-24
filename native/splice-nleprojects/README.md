@@ -64,8 +64,21 @@ still read as the original does; otherwise the save is refused naming it (a clip
 unknown clip setting, a colour, transform, title or keyframe setting Premiere is not given, media
 renames, bin moves, track counts, mixer and caption settings Premiere does not store, volume on
 a picture clip, a caption moved to another track, and any change to a transition the writer does
-not author: Premiere's own, read as `native`, or a style it does not know), where the reference
-silently drops them.
+not author: Premiere's own, read as `native`, or a style it does not know; a clip's own name; a
+keyframe that holds or eases, as every key is written linear), where the reference silently drops
+them. A clip Premiere does not have (placed, pasted, or the new piece of a cut clip; in a new
+project, every clip) is held to the same list: there each such setting must be at its default, so
+its boost and effects and its channels are refused by name, while its fades and crossfades are
+written. A refusal names the clip (name, track, timecode) and the setting as the application shows
+them, and carries `Error::unwritten` (the command line adds "(not ported)").
+
+A linked sound comes in with its picture's transition in Splice and only with its own in Premiere, so
+`premiere::sounds` asks the mix's own rule (`splice_audio::follow`) what each sound comes in with: a
+crossfade (its picture's dissolve or wipe, or its override) is written on the sound's track, a cut
+leaves none there, and a dip, which Premiere has no sound transition for, is refused with the way
+out. A clip that comes in as it did when the project was opened keeps what Premiere has.
+`tests/premiere_sounds.rs` reads the saved file's `AudioTransitionTrackItem`s. `tests/premiere_unwritten.rs` sets every field of
+the schema's clip, one at a time, on both kinds of clip: it reads back or the save is refused.
 
 Refused with a message (the reference writes these; the native writer does not yet): new
 captions and caption text or style edits, title colour and outline-colour edits, media relinks and
@@ -111,6 +124,8 @@ exception class (`PlaceError`, `WriteError`, `ResolveError`, `MediaPoolError`, `
   the project read back with Splice's reader, each timeline compared with what was meant
   (tracks, starts, durations, in points, links, disabled clips, transitions per cut). Any
   difference refuses the save and nothing is placed.
+- A picture transition is reported as not written, and so is the crossfade or dip of a linked sound
+  that follows it.
 - New media are measured on this computer: its local time zone comes from the system's zone
   data (`TZ`, `/etc/localtime`; on Windows `GetDynamicTimeZoneInformation` and
   `SystemTimeToTzSpecificLocalTimeEx`, the rules in force at the file's time). A confirmed save

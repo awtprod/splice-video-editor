@@ -550,7 +550,7 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
     let cancelled = || Fail(130, "export cancelled; nothing was written".into());
     let gpu = gpu()?;
     let mut engine = Engine::new(&gpu, engine_options(args)?);
-    let mut heard = None;
+    let mut handed = None;
     if !options.picture_only {
         let root = media_root(args);
         let provider =
@@ -561,20 +561,23 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
         let sound = splice_audio::deliver::program(seq, span, finishing, Arc::new(provider), &cancel, || {})
             .map_err(|e| if cancel.load(Ordering::SeqCst) { cancelled() } else { Fail(1, format!("sound: {e}")) })?;
         options.audio = Some(sound.source);
-        heard = Some(sound.heard);
+        handed = Some(sound.handed);
     }
     let report = match splice_engine::export(&mut engine, &gpu, project, Path::new(out), options) {
         Err(splice_engine::EngineError::Cancelled) => return Err(cancelled()),
         other => other?,
     };
-    if heard.is_some_and(|h| !h.load(Ordering::Relaxed)) {
-        eprintln!("warning: {}", splice_audio::deliver::SILENT);
+    let warnings: Vec<String> = handed.iter().flat_map(|h| h.warnings()).collect();
+    for w in &warnings {
+        eprintln!("warning: {w}");
     }
+    let mut full = serde_json::to_value(&report).unwrap_or_default();
+    full["warnings"] = warnings.into();
     if let Some(file) = report_to {
-        file.write(serde_json::to_string_pretty(&report).unwrap_or_default().as_bytes())?;
+        file.write(serde_json::to_string_pretty(&full).unwrap_or_default().as_bytes())?;
     }
     if args.flag("json") {
-        print_json(&report);
+        print_json(&full);
     } else {
         for n in &report.notices {
             eprintln!("notice: {n}");

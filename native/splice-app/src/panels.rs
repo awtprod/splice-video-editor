@@ -819,6 +819,9 @@ impl SpliceApp {
 
     /// The inspector: the selected clip's properties, edited through the model.
     pub fn inspector_ui(&mut self, ui: &mut Ui) {
+        if self.transition_ui(ui) || self.automation_ui(ui) {
+            return;
+        }
         let p = self.doc.project().clone();
         let Some(id) = self.doc.editor.selected.clone().filter(|i| self.selection.contains(i)) else {
             ui.label(RichText::new("Select a clip to see its properties.").color(theme::MUTED));
@@ -944,10 +947,17 @@ impl SpliceApp {
                         _ => crate::grade::static_value(&clip, prop),
                     }
                 };
-                let r = ui
-                    .add(egui::DragValue::new(&mut v).range(prop.min..=prop.max).suffix(prop.suffix).speed(0.5))
-                    .labelled_by(l.id);
-                let done = r.drag_stopped() || (r.lost_focus() && !r.dragged()) || (r.changed() && !r.dragged());
+                let done = if prop.name == "volume" {
+                    let f = crate::sound_fx::field(ui, ui.scope_id().with(&id), v, crate::mixer::percent_db);
+                    f.response.labelled_by(l.id);
+                    v = f.live;
+                    f.set.is_some()
+                } else {
+                    let r = ui
+                        .add(egui::DragValue::new(&mut v).range(prop.min..=prop.max).suffix(prop.suffix).speed(0.5))
+                        .labelled_by(l.id);
+                    r.drag_stopped() || (r.lost_focus() && !r.dragged()) || (r.changed() && !r.dragged())
+                };
                 if !animated {
                     match prop.name {
                         "opacity" => self.inspector.opacity = v,
@@ -986,6 +996,7 @@ impl SpliceApp {
             self.pending.push(Command::Key { clip: id.clone(), prop: name, edit: crate::commands::KeyEdit::Value(v) });
             self.inspector.clip = None;
         }
+        self.sound_ui(ui, &clip);
         if title {
             self.title_ui(ui, &clip);
         } else if ui.button("Reset position").clicked() {

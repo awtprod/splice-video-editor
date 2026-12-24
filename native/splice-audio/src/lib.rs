@@ -29,6 +29,7 @@
 #[cfg(feature = "media")]
 pub mod deliver;
 pub mod dsp;
+pub mod follow;
 pub mod layout;
 pub mod loudness;
 pub mod mixer;

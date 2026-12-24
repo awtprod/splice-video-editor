@@ -174,7 +174,8 @@ fn main() -> ExitCode {
         Ok(Some(v)) => emit_json(&v),
         Ok(None) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{e}");
+            // (The parity scripts tell a refused setting from a fault by these words.)
+            eprintln!("{e}{}", if e.unwritten { " (not ported)" } else { "" });
             ExitCode::from(1)
         }
     }

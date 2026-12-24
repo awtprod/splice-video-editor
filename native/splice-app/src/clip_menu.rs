@@ -40,7 +40,7 @@ pub struct MenuTarget {
 pub type Section = fn(&mut SpliceApp, &mut Ui, &MenuTarget);
 
 /// Items other modules add, in order.
-pub const SECTIONS: &[Section] = &[];
+pub const SECTIONS: &[Section] = &[SpliceApp::transition_section];
 
 /// The open menu: where, and why each edit is not possible.
 #[derive(Default)]
@@ -141,6 +141,7 @@ impl SpliceApp {
                 clip.is_some_and(|c| c.media_id.is_none()).then(|| "Titles have no source.".into()),
             );
         }
+        self.open_transition_menu(&target);
         self.clip_menu = ClipMenu { target, refused };
     }
 

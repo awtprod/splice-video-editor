@@ -8,7 +8,7 @@
 //! error (an offline file, a source that cannot be decoded) fails the export.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use splice_media::encode::AudioSource;
 use splice_model::Project;
@@ -44,12 +44,40 @@ pub struct Delivered {
     pub source: Box<dyn AudioSource>,
     /// The loudness finish's report, when the program was measured.
     pub report: Option<serde_json::Value>,
-    /// Set once a sample that is not silence has been handed to the encoder.
-    pub heard: Arc<AtomicBool>,
+    /// What the encoder was given, for [`Handed::warnings`] once the export is done.
+    pub handed: Handed,
+}
+
+/// What an export handed to its encoder.
+#[derive(Clone)]
+pub struct Handed {
+    /// The highest sample (its bits as `f32`; 1.0 is full scale).
+    peak: Arc<AtomicU32>,
+    /// A true-peak ceiling held it.
+    limited: bool,
+}
+
+impl Handed {
+    /// What to tell the user about the sound of a finished export: that it is silent, or that it
+    /// clips and by how much.
+    pub fn warnings(&self) -> Vec<String> {
+        let peak = f32::from_bits(self.peak.load(Ordering::Relaxed));
+        if peak == 0.0 {
+            return vec![SILENT.into()];
+        }
+        if self.limited || peak <= 1.0 {
+            return Vec::new();
+        }
+        let over = (20.0 * f64::from(peak).log10()).max(0.1);
+        vec![format!(
+            "The sound clips in the file: it goes up to {over:.1} dB over full scale. Lower it, or export with the \
+             true-peak ceiling."
+        )]
+    }
 }
 
 /// What to tell the user about an export whose sound track came out silent.
-pub const SILENT: &str = "The file's sound track is silent: nothing in the exported range makes a sound (no sound clips, or every track or clip is muted, off or turned down).";
+const SILENT: &str = "The file's sound track is silent: nothing in the exported range makes a sound (no sound clips, or every track or clip is muted, off or turned down).";
 
 /// The mix of `seq` for exported frames `[first, stop)`, measured and finished as asked. Setting
 /// `cancel` stops the measuring with an error; `measuring` is called when it starts.
@@ -79,8 +107,8 @@ pub fn program(
         mix = MixSource::new(Mixer::new(plan, provider, opts), a, b);
     }
     let source = MixAudio::new(mix, gain_db, runs);
-    let heard = source.heard.clone();
-    Ok(Delivered { source: Box::new(source), report, heard })
+    let handed = Handed { peak: source.peak.clone(), limited: finishing.ceiling.is_some() };
+    Ok(Delivered { source: Box::new(source), report, handed })
 }
 
 /// The program mix delivered to the encoder (see the module documentation).
@@ -90,7 +118,7 @@ pub struct MixAudio {
     runs: Vec<Run>,
     gain: f64,
     planar: Vec<Vec<f32>>,
-    heard: Arc<AtomicBool>,
+    peak: Arc<AtomicU32>,
 }
 
 impl MixAudio {
@@ -98,7 +126,7 @@ impl MixAudio {
     pub fn new(mix: MixSource, gain_db: f64, runs: Vec<Run>) -> MixAudio {
         let channels = mix.layout().channels();
         let gain = if gain_db != 0.0 { 10f64.powf(gain_db / 20.0) } else { 1.0 };
-        MixAudio { mix, channels, runs, gain, planar: vec![Vec::new(); channels], heard: Default::default() }
+        MixAudio { mix, channels, runs, gain, planar: vec![Vec::new(); channels], peak: Default::default() }
     }
 }
 
@@ -121,6 +149,7 @@ impl AudioSource for MixAudio {
         }
         let unity = self.runs.is_empty() && self.gain == 1.0;
         let mut filled = 0;
+        let mut peak = f32::from_bits(self.peak.load(Ordering::Relaxed));
         while filled < frames {
             for c in self.planar.iter_mut() {
                 c.resize(frames - filled, 0.0);
@@ -136,16 +165,16 @@ impl AudioSource for MixAudio {
                     crate::loudness::finished_gain(&self.runs, self.gain, start + (filled + i) as u64)
                 };
                 for c in 0..ch {
-                    out[(filled + i) * ch + c] = self.planar[c][i] * g;
+                    let x = self.planar[c][i] * g;
+                    peak = peak.max(x.abs());
+                    out[(filled + i) * ch + c] = x;
                 }
             }
             filled += n;
         }
+        self.peak.store(peak.to_bits(), Ordering::Relaxed);
         // Past the end of the mix: silence.
         out[filled * ch..].fill(0.0);
-        if !self.heard.load(Ordering::Relaxed) && out.iter().any(|s| *s != 0.0) {
-            self.heard.store(true, Ordering::Relaxed);
-        }
         Ok(())
     }
 }

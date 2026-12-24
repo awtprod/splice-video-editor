@@ -27,6 +27,7 @@ export options: `codec` (`wav`, `stems`, `loudness`), `limiter`, `limiterCeiling
 | Module | Does |
 |---|---|
 | `plan` | The sequence as events, one per audible clip (`render_movie._audio_events`), after multicam clips become the clips of the angles they hear and subclips clips of their root media (`splice_model::editorial`, shared with the picture; the reference's `_expand_editorial_clips`): placement, static level, envelope (clip volume keyframes, track volume automation, fades, retimed fades, crossfade and dip legs, picture dips), pan (static or automated), channel map, mono tracks, speed, clip effects, nested output stages. Track plans (fader, pan, automation, mute, solo, effects, 5.1 route, stem). Split pieces of a speed-changed clip join into one event, so a stretch never restarts at a cut. |
+| `follow` | What each sound of a project in the interchange shape comes in with, by `plan`'s rule (its own transition, its linked picture's, its override), for the format writers. |
 | `mixer` | Pulls output samples for any range, block by block: events → track buses (track effects on each track's sum) → master (EQ, compressor) → output layout. Sequential reads continue every state; any other position resets and pre-rolls. |
 | `dsp` | `biquad` (RBJ cookbook, direct form I in `f64`), `dynamics` (feed-forward compressor and gate after Giannoulis, Massberg and Reiss 2012, linked peak detection), `denoise` (three complementary bands), `fx` (validation with the reference's bounds and messages; chain order de-noise, gate, EQ, compressor), `stretch` (the reference's WSOLA with transient heads, and its windowed-sinc varispeed, as streams), `truepeak` (4× oversampled peak). |
 | `loudness` | BS.1770-4 / EBU R128 measurement (integrated, range, momentary and short-term maxima, true peak), normalization to a target (linear, or linear then limiting), and the reference's true-peak limiter (0.25 ms windows, held, lookahead, 1.5 ms attack, 60 ms release; bit-exact where it does not act; verified and retried). |
@@ -79,7 +80,7 @@ Stated in `layout.rs`, nowhere else:
 `read(&mut [Vec<f32>]) -> frames` (planar `f32`, any block size). `MixSource` implements it for a
 sample range of a mixer at any rate and layout. To deliver the finished program, measure first
 and wrap: `let f = loudness::finish(&mut mix, ceiling, normalization)?;` then read
-`loudness::Finished::new(&mut mix, f.runs, f.gain_db)` (it is a `loudness::Program`). `deliver::program` does all of this for an encoder (`splice-media`'s `AudioSource`): both `splice-app`'s export and `splice export` get their sound from it. `export_span` gives the sample range of a timeline range
+`loudness::Finished::new(&mut mix, f.runs, f.gain_db)` (it is a `loudness::Program`). `deliver::program` does all of this for an encoder (`splice-media`'s `AudioSource`): both `splice-app`'s export and `splice export` get their sound from it, and what they say about a sound that is silent or clips (`Handed::warnings`). `export_span` gives the sample range of a timeline range
 snapped to frames as the reference does.
 
 ### Realtime

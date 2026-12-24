@@ -84,6 +84,71 @@ fn the_sound_of_a_picture_export_holds_the_ceiling() {
     assert!((0.4..=10f32.powf(-6.0 / 20.0)).contains(&peak), "full scale held under -6 dBTP: peak {peak}");
 }
 
+fn files() -> Arc<dyn SourceProvider> {
+    Arc::new(MediaProvider::new(|m| Some(PathBuf::from(&m.src))))
+}
+
+/// What the encoder of a picture export is given for the whole of `p`, and what is said after it.
+fn delivered(p: &splice_model::Project, finishing: Finishing) -> (Vec<f32>, Vec<String>) {
+    let span = (0, splice_testmedia::SOUND_TOOLS_FRAMES);
+    let mut d = deliver::program(p, span, finishing, files(), &AtomicBool::new(false), || ()).unwrap();
+    let mut out = vec![0f32; span.1 as usize * RATE as usize / 25 * 2];
+    // In an encoder's pieces.
+    for (i, piece) in out.chunks_mut(1920 * 2).enumerate() {
+        d.source.read(i as i64 * 1920, piece).unwrap();
+    }
+    (out, d.handed.warnings())
+}
+
+/// The sound every export takes ([`deliver::program`]) is the mix, with each sound tool in it.
+#[test]
+fn every_sound_tool_is_in_the_sound_an_export_delivers() {
+    let dir = splice_testmedia::scratch("audio-tools");
+    let whole: Value = serde_json::from_str(&splice_testmedia::sound_tools(&dir)).unwrap();
+    let open = Finishing { ceiling: None, ..Default::default() };
+    let p = project(whole.clone());
+    let (raw, said) = delivered(&p, open);
+    let mix = render_all(&p, files(), raw.len() / 2).unwrap();
+    assert!(raw.chunks(2).enumerate().all(|(i, f)| f == [mix[0][i], mix[1][i]]), "it is the mix");
+    let peak = |s: &[f32]| s.iter().fold(0f32, |m, x| m.max(x.abs()));
+    let over = 20.0 * f64::from(peak(&raw)).log10();
+    assert!(
+        over > 1.0 && said.len() == 1 && said[0].contains(&format!("clips in the file: it goes up to {over:.1} dB"))
+    );
+    // Held under the ceiling: a file that does not clip, and nothing to say.
+    let (held, said) = delivered(&p, Finishing::default());
+    assert!(peak(&held) <= 10f32.powf(-1.0 / 20.0) && said.is_empty(), "{} {said:?}", peak(&held));
+    // Each tool taken away is heard.
+    let clip = |id: &str| whole["clips"].as_array().unwrap().iter().position(|c| c["id"] == id).unwrap();
+    let (a, b, c) = (clip("a-sound"), clip("b-sound"), clip("c-sound"));
+    let (dissolve, dip) = (clip("b-picture"), clip("c-picture"));
+    for tool in [
+        format!("/clips/{a}/audioFx/boost"),
+        format!("/clips/{a}/audioFx/eq"),
+        format!("/clips/{a}/audioFx/comp"),
+        format!("/clips/{b}/audioFx/gate"),
+        format!("/clips/{b}/audioFx/denoise"),
+        format!("/clips/{b}/keyframes"),
+        format!("/clips/{c}/fadeOut"),
+        format!("/clips/{dissolve}/transition"),
+        format!("/clips/{dip}/transition"),
+        "/trackMix/-1/pan".into(),
+        "/trackMix/-2/fx/boost".into(),
+        "/trackMix/-2/fx/comp".into(),
+        "/trackMix/-2/keyframes".into(),
+        "/masterFx/eq".into(),
+        "/masterFx/comp".into(),
+    ] {
+        let mut less = whole.clone();
+        let (at, key) = tool.rsplit_once('/').unwrap();
+        less.pointer_mut(at).unwrap().as_object_mut().unwrap().remove(key).expect("the project has it");
+        let (without, _) = delivered(&project(less), open);
+        let most = raw.iter().zip(&without).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+        assert!(most > 0.001, "{tool} makes no difference: {most}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn the_report_describes_the_file_written_even_when_the_target_cannot_be_reached() {
     let dir = splice_testmedia::scratch("audio-unreachable");

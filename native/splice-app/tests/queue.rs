@@ -21,6 +21,7 @@ use splice_app::guard::Leave;
 use splice_app::keymap::Action;
 use splice_app::queue::State;
 use splice_app::recipe::VideoRate;
+use splice_app::sound_fx::FxTarget;
 use splice_model::FrameRate;
 use splice_model::edit::captions::CaptionFile;
 use splice_model::edit::ops::PlaceMode;
@@ -355,6 +356,84 @@ fn a_job_keeps_the_folder_its_project_was_in() {
     }
     assert!(matches!(states(&app)[0], State::Done(..)), "{:?}", states(&app));
     assert_eq!(frames(&dir.join("relative.mov")), "10");
+}
+
+/// The sound of `project` (all of it) as every export delivers it, in 24-bit samples, and what
+/// is said about it. (`splice export` is compared with the same in its own tests, the mix that
+/// is played in those of `splice-audio`.)
+fn sound_of(project: &splice_model::ValidProject, ceiling: Option<f64>) -> (Vec<i32>, Vec<String>) {
+    use splice_audio::deliver::{Finishing, program};
+    let finishing = Finishing { ceiling, ..Default::default() };
+    let files = splice_audio::source::MediaProvider::new(|m| Some(PathBuf::from(&m.src)));
+    let never = std::sync::atomic::AtomicBool::new(false);
+    let span = (0, splice_testmedia::SOUND_TOOLS_FRAMES);
+    let mut d = program(project, span, finishing, std::sync::Arc::new(files), &never, || ()).unwrap();
+    let mut out = vec![0f32; span.1 as usize * 1920 * 2];
+    d.source.read(0, &mut out).unwrap();
+    let whole = out.iter().map(|x| (f64::from(x.clamp(-1.0, 1.0)) * 8_388_607.0).round() as i32);
+    (whole.collect(), d.handed.warnings())
+}
+
+/// The dialog's export and queued ones write the same sound for the same project and settings,
+/// with every sound tool in use; a job keeps the sound settings it was queued with, whatever is
+/// changed after; and its row says when its file clips.
+#[test]
+fn a_job_sounds_as_its_project_did_when_it_was_queued() {
+    let _serial = serial();
+    let dir = common::scratch("queue-sound");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let file = dir.join("tools.splice.json");
+    std::fs::write(&file, splice_testmedia::sound_tools(&dir)).unwrap();
+    app.run(Command::Open(file)).unwrap();
+    common::settle(&mut app);
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    let queued = h.state().doc.project().clone();
+    // From the dialog, its true-peak ceiling on as always; two more wait behind it.
+    open_export(&mut h);
+    let mut s = settings(&dir, "dialog");
+    h.state_mut().dialog = Some(Dialog::Export(Box::new(s.clone()), None));
+    click(&mut h, "Export");
+    click(&mut h, "Keep editing");
+    s.path = dir.join("limited.mov");
+    h.state_mut().dialog = Some(Dialog::Export(Box::new(s.clone()), None));
+    click(&mut h, "Add to queue");
+    s.path = dir.join("open.mov");
+    h.state_mut().dialog = Some(Dialog::Export(Box::new(s), None));
+    steps(&mut h, 2);
+    h.get_by_role_and_label(Role::CheckBox, "True-peak ceiling").click();
+    click(&mut h, "Add to queue");
+    assert_eq!(states(h.state()), [State::Running, State::Waiting, State::Waiting]);
+    // Then the clip, a track, its mix and the master are all changed.
+    let quiet = |json: serde_json::Value| Some(Box::new(serde_json::from_value(json).unwrap()));
+    for edit in [
+        Command::SoundFx(FxTarget::Clip("a-sound".into()), None),
+        Command::SoundFx(FxTarget::Track(2), quiet(serde_json::json!({"boost": 3}))),
+        Command::SoundFx(FxTarget::Master, None),
+        Command::TrackMute(1, true),
+    ] {
+        h.state_mut().run(edit).unwrap();
+    }
+    let changed = h.state().doc.project().clone();
+    assert_eq!(states(h.state())[1..], [State::Waiting, State::Waiting], "changed before they started");
+    h.state_mut().queue_export(settings(&dir, "changed")).unwrap();
+    exported(&mut h, "the queue", |_| ());
+    let mut sounds = Vec::new();
+    for (job, name, project, ceiling) in [
+        (0, "dialog", &queued, Some(-1.0)),
+        (1, "limited", &queued, Some(-1.0)),
+        (2, "open", &queued, None),
+        (3, "changed", &changed, Some(-1.0)),
+    ] {
+        let (want, said) = sound_of(project, ceiling);
+        assert_eq!(warnings(h.state(), job), said, "{name}");
+        assert_eq!(said.iter().any(|w| w.contains("The sound clips in the file")), ceiling.is_none(), "{said:?}");
+        assert!(splice_testmedia::samples_24(&dir.join(name).with_extension("mov")) == want, "{name}: other samples");
+        sounds.push(want);
+    }
+    assert!(sounds[0] != sounds[2] && sounds[0] != sounds[3], "the ceiling and the changes are heard");
+    steps(&mut h, 2);
+    h.get_by_label_contains("The sound clips in the file: it goes up to");
+    shoot(&mut h, "queue-12-clips");
 }
 
 /// A file that appears at a new name while the job runs stays: the finished export and its

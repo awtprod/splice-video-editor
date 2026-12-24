@@ -651,3 +651,50 @@ fn a_drp_seed_needs_the_callers_converter_as_the_reference_does() {
     let report = splice_nleprojects::cli::resolve_save(&request(Some(json!(true)))).unwrap();
     assert_eq!(report["written"], json!(true));
 }
+
+#[test]
+fn a_sound_that_follows_an_unwritten_picture_transition_is_named_with_it() {
+    let Some(fx) = fixture("follows", false) else { return };
+    let mut project = fx.project();
+    let fps = project["fps"].as_f64().unwrap();
+    // A picture and its linked sound, starting together.
+    let start = {
+        let sounds: Vec<Json> = clips(&mut project, "audio").iter().map(|c| (**c).clone()).collect();
+        let mut pictures = clips(&mut project, "video");
+        let picture = pictures
+            .iter_mut()
+            .find(|c| sounds.iter().any(|s| s["linkGroup"].is_string() && s["linkGroup"] == c["linkGroup"]))
+            .expect("a linked pair");
+        for (k, v) in [("transitionDuration", 12.0 / fps), ("transitionBefore", 0.0)] {
+            picture[k] = json!(v);
+        }
+        picture["start"].as_f64().unwrap()
+    };
+    let sounds = "Sound crossfades that follow a picture transition";
+    let dips = "Sound dips that follow a picture transition";
+    let mut run = |name: &str, style: &str, own: &str| {
+        for c in clips(&mut project, "video") {
+            if c["start"] == json!(start) && c["transitionDuration"] == json!(12.0 / fps) {
+                c["transition"] = json!(style);
+            }
+        }
+        for c in clips(&mut project, "audio") {
+            if c["start"] == json!(start) {
+                c["audioTransition"] = json!(own);
+            }
+        }
+        fx.save(&fx.payload(&project, name, true), Hooks::default()).unwrap()
+    };
+    for (name, style, there, not) in [("Cross", "dissolve", sounds, dips), ("Dip", "fade", dips, sounds)] {
+        let report = run(name, style, "auto");
+        assert!(line(&report, "Picture transitions and fades").is_some(), "{report}");
+        let l = line(&report, there).unwrap_or_else(|| panic!("{report}"));
+        assert!(l["all"].to_string().contains(&format!("at {start:.2} s")), "{l}");
+        assert!(line(&report, not).is_none(), "{report}");
+    }
+    // Told to cut, it is not among them; nor with no transition at all.
+    for (name, style, own) in [("Told", "dissolve", "cut"), ("None", "none", "auto")] {
+        let report = run(name, style, own);
+        assert!(line(&report, sounds).is_none() && line(&report, dips).is_none(), "{report}");
+    }
+}

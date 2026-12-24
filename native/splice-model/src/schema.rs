@@ -694,6 +694,9 @@ pub struct Dynamics {
 #[skip_serializing_none]
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct AudioFx {
+    /// Boost in dB, 0 to 36, before the other effects (not on the master bus). The volume stops
+    /// at 200 % (+6 dB) in every format Splice exchanges; a quiet recording is lifted here.
+    pub boost: Option<f64>,
     /// EQ.
     pub eq: Option<Equalizer>,
     /// Compressor.

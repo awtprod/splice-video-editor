@@ -449,6 +449,52 @@ fn an_export_carries_the_mix_at_the_sources_level() {
     assert!((level(&out, 0.0, 0.2) - want).abs() < 0.1 && level(&out, 0.21, 0.9) < -100.0);
 }
 
+/// `splice export` writes the samples every export writes (`splice_audio::deliver`; the
+/// application's are compared with it in its own tests), with every sound tool in use, and says
+/// when they clip.
+#[test]
+fn an_export_writes_the_sound_every_export_does_and_says_when_it_clips() {
+    let dir = tm::scratch("cli-sound-tools");
+    let json: Value = serde_json::from_str(&tm::sound_tools(&dir)).unwrap();
+    let p = write(&dir, "p.json", &json);
+    let project = splice_model::migrate::import_reference(&json, Default::default()).unwrap().project;
+    let (out, report) = (dir.join("out.mov"), dir.join("report.json"));
+    let base =
+        ["export", &s(&p), &s(&out), "--codec", "prores_proxy", "--json", "--report", &s(&report)].map(str::to_owned);
+    for (more, ceiling, loudness) in [
+        (&["--ceiling", "off"][..], None, None),
+        (&[], Some(-1.0), None),
+        (&["--ceiling", "-3", "--loudness", "-20"], Some(-3.0), Some(-20.0)),
+    ] {
+        let args: Vec<&str> = base.iter().map(String::as_str).chain(more.iter().copied()).collect();
+        let o = splice(&args);
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(o.status.success(), "{more:?}: {err}");
+        let finishing = splice_audio::deliver::Finishing { ceiling, loudness, ..Default::default() };
+        let files = splice_audio::source::MediaProvider::new(|m| Some(PathBuf::from(&m.src)));
+        let never = std::sync::atomic::AtomicBool::new(false);
+        let span = (0, tm::SOUND_TOOLS_FRAMES);
+        let mut d =
+            splice_audio::deliver::program(&project, span, finishing, std::sync::Arc::new(files), &never, || ())
+                .unwrap();
+        let mut want = vec![0f32; span.1 as usize * 1920 * 2];
+        d.source.read(0, &mut want).unwrap();
+        let want: Vec<i32> =
+            want.iter().map(|x| (f64::from(x.clamp(-1.0, 1.0)) * 8_388_607.0).round() as i32).collect();
+        assert!(tm::samples_24(&out) == want, "{more:?}: not the same samples");
+        // Said where a person and where a program reads it, or nowhere.
+        let clips = ceiling.is_none();
+        let said = d.handed.warnings();
+        assert_eq!(said.iter().any(|w| w.contains("clips")), clips, "{said:?}");
+        assert_eq!(err.contains("warning: The sound clips in the file: it goes up to"), clips, "{more:?}: {err}");
+        for text in [o.stdout, std::fs::read(&report).unwrap()] {
+            let v: Value = serde_json::from_slice(&text).unwrap();
+            assert_eq!(v["warnings"], json!(said), "{more:?}");
+            assert_eq!(v["frames"], json!(tm::SOUND_TOOLS_FRAMES), "the report is whole");
+        }
+    }
+}
+
 #[test]
 fn a_silent_or_missing_sound_is_never_silent_about_it() {
     let dir = tm::scratch("cli-no-sound");

@@ -11,7 +11,7 @@
 //! * Sound: the program mix in stereo, 5.1, 5.1 folded to stereo, or mono; optionally normalized
 //!   to a loudness target and/or held under a true-peak ceiling. The mix is measured first
 //!   (`splice_audio::loudness::finish`), then delivered by [`splice_audio::deliver`], the same
-//!   code `splice export` uses; a mixing error fails the export and a silent track is reported.
+//!   code `splice export` uses; a mixing error fails the export, and a sound that is silent or clips is reported.
 //! * The file is written under a temporary name and moved into place only when complete
 //!   (`splice_engine::export`): a cancelled or failed export leaves the destination as it was.
 //!   Nothing is replaced that the user did not agree to replace: a finished export whose name was
@@ -275,6 +275,11 @@ impl ExportOutcome {
             let f = |k: &str| a.pointer(k).and_then(serde_json::Value::as_f64);
             if let (Some(i), Some(tp)) = (f("/output/integrated"), f("/output/truePeak")) {
                 out.push_str(&format!(" Sound: {i:.1} LUFS, true peak {tp:.1} dBTP."));
+            }
+            if a.pointer("/limiterActed").and_then(serde_json::Value::as_bool) == Some(true) {
+                let by = f("/maxReductionDb").unwrap_or(0.0).abs();
+                let by = if by < 0.05 { "less than 0.1".into() } else { format!("up to {by:.1}") };
+                out.push_str(&format!(" The true-peak limiter took off {by} dB."));
             }
         }
         out
@@ -605,7 +610,7 @@ pub fn start(
                 options.color_space = settings.colour.space();
                 options.cancel = Some(cancel.clone());
                 options.replace = Some(replace);
-                let (mut audio_report, mut heard) = (None, None);
+                let (mut audio_report, mut handed) = (None, None);
                 match settings.mixdown.delivery() {
                     None => options.picture_only = true,
                     Some(delivery) => {
@@ -625,7 +630,7 @@ pub fn start(
                             })?;
                         options.audio = Some(sound.source);
                         audio_report = sound.report;
-                        heard = Some(sound.heard);
+                        handed = Some(sound.handed);
                     }
                 }
                 if cancel.load(Ordering::Acquire) {
@@ -663,9 +668,7 @@ pub fn start(
                 let beside = (path != settings.path).then_some(path.as_path());
                 let mut warnings: Vec<String> = beside.map(|p| left_alone(&settings.path, p)).into_iter().collect();
                 warnings.extend(report.notices.iter().map(ToString::to_string));
-                if heard.is_some_and(|h| !h.load(Ordering::Relaxed)) {
-                    warnings.push(splice_audio::deliver::SILENT.into());
-                }
+                warnings.extend(handed.iter().flat_map(|h| h.warnings()));
                 warnings.extend(write_caption_files(
                     &cues,
                     &settings.caption_targets,

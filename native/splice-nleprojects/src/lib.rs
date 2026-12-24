@@ -29,12 +29,19 @@ use std::fmt;
 pub struct Error {
     /// What went wrong.
     pub message: String,
+    /// The project holds something this writer does not write (nothing is wrong with it).
+    pub unwritten: bool,
 }
 
 impl Error {
     /// A refusal with a message.
     pub fn invalid(message: impl Into<String>) -> Error {
-        Error { message: message.into() }
+        Error { message: message.into(), unwritten: false }
+    }
+
+    /// A save refused because it would drop something.
+    pub fn unwritten(message: impl Into<String>) -> Error {
+        Error { message: message.into(), unwritten: true }
     }
 }
 

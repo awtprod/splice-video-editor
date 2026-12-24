@@ -204,7 +204,7 @@ impl SpliceApp {
             }
             Outcome::TimelineExported(_) | Outcome::TimelineImported(_) | Outcome::ResolveSaved(..) => {}
             Outcome::Turnover(Err(e)) => {
-                self.notify_error(format!("AAF turnover: {e}"));
+                self.notify_failure(format!("AAF turnover: {e}"));
                 self.dialog = Some(Dialog::TurnoverDone(format!("The turnover was not written.\n\n{e}")));
             }
         }

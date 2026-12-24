@@ -281,7 +281,7 @@ impl SpliceApp {
                     (State::Done(summary.clone(), o.warnings.clone()), Dialog::ExportDone(summary, o.warnings, true))
                 }
                 Err(e) => {
-                    self.notify_error(format!("Export: {e}"));
+                    self.notify_failure(format!("Export: {e}"));
                     let state = if cancelled { State::Cancelled } else { State::Failed(e.clone(), Vec::new()) };
                     (state, Dialog::ExportDone(e, Vec::new(), false))
                 }
@@ -302,7 +302,7 @@ impl SpliceApp {
             && let Some(i) = self.queue.jobs.iter().position(|j| j.state == State::Waiting)
             && let Err(r) = self.launch(i)
         {
-            self.notify_error(format!("Export: {}", r.reason));
+            self.notify_failure(format!("Export: {}", r.reason));
             self.queue.jobs[i].state = State::Failed(r.reason, r.exists);
         }
     }
