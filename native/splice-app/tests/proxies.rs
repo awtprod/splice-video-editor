@@ -236,10 +236,17 @@ fn monitors_show_proxies_and_nothing_else_reads_them() {
     clip(&original, "hue=h=90");
     let changed = SystemTime::now() + Duration::from_secs(5);
     std::fs::File::options().write(true).open(&original).unwrap().set_modified(changed).unwrap();
-    h.state_mut().forget_media(&original);
-    let now = monitor(&mut h);
-    let (from_proxy, from_before) = (apart(&now, &swapped), apart(&now, &whole));
-    assert!(from_proxy > 20.0 && from_before > 5.0, "the changed original itself: {from_proxy}, {from_before}");
+    // (Nobody tells the editor: it finds out.)
+    let started = std::time::Instant::now();
+    let now = loop {
+        let now = monitor(&mut h);
+        let (from_proxy, from_before) = (apart(&now, &swapped), apart(&now, &whole));
+        if from_proxy > 20.0 && from_before > 5.0 {
+            break now;
+        }
+        assert!(started.elapsed() < Duration::from_secs(60), "not the changed original: {from_proxy}, {from_before}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
     h.state_mut().run(Command::Proxies(Do::Show(false))).unwrap();
     assert!(monitor(&mut h) == now, "with the switch either way");
 }

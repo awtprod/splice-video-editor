@@ -417,6 +417,8 @@ pub struct Queue {
     confirm: bool,
     /// The changes taken note of.
     seen: u64,
+    /// The changed files taken note of ([`crate::media_files::MediaFiles::swaps`]).
+    swaps: u64,
 }
 
 impl Drop for Queue {
@@ -435,7 +437,7 @@ impl Queue {
         if let Err(e) = std::thread::Builder::new().name("splice-proxies".into()).spawn(move || sh.work()) {
             log::error!("proxies cannot be made: {e}");
         }
-        Queue { shared, open: false, confirm: false, seen: 0 }
+        Queue { shared, open: false, confirm: false, seen: 0, swaps: 0 }
     }
 
     pub fn view(&self) -> &Arc<View> {
@@ -679,10 +681,12 @@ impl SpliceApp {
             *r = Some(ctx.clone());
         }
         self.proxies.hold(self.transport.rate != 0.0 || self.source.rate != 0.0 || self.export.is_some());
-        let changes = self.proxies.shared.lock().changes;
-        if changes != self.proxies.seen {
-            self.proxies.seen = changes;
-            self.media_files.refresh();
+        let (changes, swaps) = (self.proxies.shared.lock().changes, self.media_files.swaps());
+        if changes != self.proxies.seen || swaps != self.proxies.swaps {
+            if changes != self.proxies.seen {
+                self.media_files.refresh();
+            }
+            (self.proxies.seen, self.proxies.swaps) = (changes, swaps);
             self.program.renderer.redraw();
             self.program_rerender();
             if self.source.rate == 0.0 {

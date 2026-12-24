@@ -54,6 +54,8 @@ struct Shared {
     stop: AtomicBool,
     /// Repaints asked for because a row changed (tests).
     repaints: AtomicU64,
+    /// Rows whose file is another than it was (found, gone, or its proxy no longer of it).
+    swaps: AtomicU64,
     /// Tests: each look at the disk takes this long first (a slow share), microseconds.
     delay_us: AtomicU64,
     /// Bumped by [`MediaFiles::refresh`]: every row shown is looked at again.
@@ -142,6 +144,11 @@ impl MediaFiles {
         self.shared.repaints.load(Ordering::Relaxed)
     }
 
+    /// How often a row's file, once known, turned into another or none: the monitors draw again.
+    pub fn swaps(&self) -> u64 {
+        self.shared.swaps.load(Ordering::Relaxed)
+    }
+
     /// Tests: each look at the disk first waits `delay` (a slow share).
     #[doc(hidden)]
     pub fn delay_checks(&self, delay: Duration) {
@@ -192,8 +199,9 @@ fn work(sh: &Shared, rx: &Receiver<()>) {
             }
             let file = key.resolve(&sh.proxies);
             checked.insert(key.clone(), Instant::now());
-            let changed = sh.found.lock().map(|mut f| f.insert(key, file.clone()) != Some(file)).unwrap_or(false);
-            if changed {
+            let before = sh.found.lock().map(|mut f| f.insert(key, file.clone())).unwrap_or(None);
+            if before.as_ref() != Some(&file) {
+                sh.swaps.fetch_add(u64::from(before.is_some()), Ordering::Relaxed);
                 sh.repaints.fetch_add(1, Ordering::Relaxed);
                 if let Ok(r) = sh.repaint.lock()
                     && let Some(ctx) = r.as_ref()
