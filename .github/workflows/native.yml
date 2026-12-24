@@ -184,10 +184,9 @@ jobs:
 
   linux:
     runs-on: ubuntu-latest
-    # Build, lint, tests, leak check, smoke tests and the package; the reference conformance
-    # suites run in linux-conformance from this job's binaries. 55: about 1.5 x the slowest
-    # measured run of these steps (36 min on a loaded runner, 2026-12-07: clippy 3.5, tests 22,
-    # leak check 3.1, release build 6.3); a cold SDK build adds about 4 minutes.
+    # Lint, tests and leak check; linux-release builds the release binaries. 55: these steps took
+    # 45 to 49 min on the slowest measured runner (2026-12-24: tests 38, leak check and clippy 3.5
+    # each); a cold SDK build adds about 4 minutes.
     timeout-minutes: 55
     env:
       GPL_SHA256: 41e9c565594c390622cf968d82fa4135d9e9a11d06c1515644288cbc844e3380
@@ -284,6 +283,69 @@ jobs:
           cargo test --locked -p splice-media --target x86_64-unknown-linux-gnu -- --test-threads 2 2>&1 \
             | tee "$RUNNER_TEMP/asan.log"
           ! grep -q 'LeakSanitizer\|AddressSanitizer' "$RUNNER_TEMP/asan.log"
+      - name: Upload editor screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: splice-app-screens-linux
+          path: ${{ runner.temp }}/screens
+          if-no-files-found: error
+          retention-days: 14
+
+  # The release build, its smoke tests, the binaries linux-conformance runs and the package. Apart
+  # from the linux job because neither needs the other's output (`cargo test` builds the dev
+  # profile): one after the other they reached the 55 minute limit with every test passing.
+  linux-release:
+    runs-on: ubuntu-latest
+    # 35: the build takes about 6.5 min, setup and the rest about 6, a cold SDK build 4 more.
+    timeout-minutes: 35
+    env:
+      GPL_SHA256: 41e9c565594c390622cf968d82fa4135d9e9a11d06c1515644288cbc844e3380
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: System packages
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          # lavapipe (software Vulkan), the Vulkan loader, libclang for bindgen, ALSA, X11/Wayland
+          # headers for winit, and Xvfb for the windowed smoke test.
+          sudo apt-get install -y -q --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools libva-drm2 \
+            clang libclang-dev pkg-config libasound2-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev \
+            libxcursor-dev libxi-dev libxrandr-dev xvfb xauth
+      - name: Rust toolchain (pinned in native/rust-toolchain.toml)
+        working-directory: native
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal
+          rustc --version
+          test "$(rustc --version | cut -d' ' -f2)" = "$channel"
+      - uses: ./native/ffmpeg
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/downloads
+          key: ffmpeg-linux-${{ env.GPL_SHA256 }}
+      - name: GPL test commands, checksums verified
+        run: |
+          set -euo pipefail
+          dl="$RUNNER_TEMP/downloads"; mkdir -p "$dl"
+          fetch() { [ -f "$dl/$1" ] || curl -sSfL --retry 3 -o "$dl/$1" "$FFMPEG_RELEASE/$1"; echo "$2  $dl/$1" | sha256sum -c -; }
+          fetch "$FFMPEG_BUILD-linux64-gpl-8.1.tar.xz" "$GPL_SHA256"
+          mkdir -p "$RUNNER_TEMP/lgpl" "$RUNNER_TEMP/gpl"
+          tar xJf "$dl/$FFMPEG_BUILD-linux64-gpl-8.1.tar.xz" -C "$RUNNER_TEMP/gpl" --strip-components=1
+          {
+            echo "FFMPEG_DIR=$RUNNER_TEMP/lgpl"
+            echo "SPLICE_TEST_FFMPEG=$RUNNER_TEMP/gpl/bin/ffmpeg"
+            echo "SPLICE_TEST_FFPROBE=$RUNNER_TEMP/gpl/bin/ffprobe"
+            echo "SPLICE_TEST_TMP=$RUNNER_TEMP/splice-tests"
+          } >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/splice-tests"
+      - name: Software GPU
+        run: |
+          set -euo pipefail
+          vulkaninfo --summary 2>&1 | grep -E 'deviceName|driverName|apiVersion' | head -6
       - name: Release build
         working-directory: native
         env:
@@ -309,11 +371,11 @@ jobs:
           # The scripted drag must have landed as an edit, and every step must have run.
           python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['edits'] >= 1, d['status']; assert all(v['frames'] > 0 for v in d['steps'].values()), d['steps']" \
             "$RUNNER_TEMP/screens/timeline-10000.json"
-      - name: Upload editor screenshots
+      - name: Upload the editor smoke test
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: splice-app-screens-linux
+          name: splice-app-smoke-linux
           path: ${{ runner.temp }}/screens
           if-no-files-found: error
           retention-days: 14
@@ -370,12 +432,12 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # The reference conformance suites against the linux job's release binaries, in shards that run
+  # The reference conformance suites against linux-release's binaries, in shards that run
   # side by side, each with its own time limit; every shard must pass. The shards together run
   # exactly what the linux job ran before (ci/conformance-picture.txt split by its plain, parity
   # and sound groups; the RAW, sound, interchange and AAF suites).
   linux-conformance:
-    needs: linux
+    needs: linux-release
     runs-on: ubuntu-latest
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
