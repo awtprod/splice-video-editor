@@ -1290,13 +1290,7 @@ impl Engine {
             let m = seq.media_by_id(media).ok_or_else(|| EngineError::Plan(format!("missing media {media:?}")))?;
             let Some(path) = self.resolve(m) else {
                 if strict == Strictness::Export {
-                    // The reference's wording: an offline item asks to relink; a file that is
-                    // simply not there is unavailable.
-                    return Err(EngineError::Plan(if m.offline == Some(true) {
-                        format!("Relink {} before exporting.", m.name)
-                    } else {
-                        "Media file is unavailable".into()
-                    }));
+                    return Err(crate::export::unavailable(m));
                 }
                 let n = Notice {
                     clip: Some(layer.clip.clone()),

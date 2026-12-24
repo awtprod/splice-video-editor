@@ -113,7 +113,7 @@ impl FileIdentity {
 /// index; an error when either query fails (no identity: nothing is shared or cached for the
 /// file, rather than a weaker identity).
 #[cfg(windows)]
-fn windows_change(file: &std::fs::File) -> std::io::Result<(i128, u64)> {
+pub(crate) fn windows_change(file: &std::fs::File) -> std::io::Result<(i128, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
