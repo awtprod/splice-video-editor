@@ -101,7 +101,12 @@ def leftovers(target, inside):
     the one in `inside`. By Cargo's own records (a unit's fingerprint, and those of what it was
     made with); a program without one is not among them, and so is judged."""
     units = {}
-    for path in glob.glob(os.path.join(glob.escape(target), "build", "*", "*", "fingerprint", "*.json")):
+    records = os.path.join("build", "*", "*", "fingerprint", "*.json")
+    # Built with --target (<target>/<triple>/debug), the build scripts and macros a program was made
+    # with have theirs in <target>/debug.
+    profile = os.path.abspath(target)
+    host = os.path.join(os.path.dirname(os.path.dirname(profile)), os.path.basename(profile))
+    for path in [p for d in (host, profile) for p in glob.glob(os.path.join(glob.escape(d), records))]:
         try:
             with open(path, encoding="utf-8") as h, open(path[:-len(".json")], encoding="utf-8") as own:
                 key = int.from_bytes(bytes.fromhex(own.read().strip()), "little")
@@ -213,8 +218,8 @@ def self_test():
         if os.name == "posix":
             assert [os.path.basename(p) for p in built_programs(d)] == ["a", "a-0123456789abcde0", "a-0123456789abcde1"]
     with tempfile.TemporaryDirectory() as d:
-        def unit(package, key, deps, lib_dir=None):
-            folder = os.path.join(d, "build", package, str(key))
+        def unit(package, key, deps, lib_dir=None, profile="debug"):
+            folder = os.path.join(d, profile, "build", package, str(key))
             for sub in ("fingerprint", "out", "run"):
                 os.makedirs(os.path.join(folder, sub))
             with open(os.path.join(folder, "fingerprint", "u"), "w", encoding="utf-8") as f:
@@ -234,7 +239,15 @@ def self_test():
         media = unit("media", 4, [2])
         unit("app", 5, [3])
         app, gone = unit("app", 6, [4]), unit("app", 7, [99])
-        assert leftovers(d, [os.path.realpath("/given/lib")]) == {others, media, app, gone}
+        given = [os.path.realpath("/given/lib")]
+        assert leftovers(os.path.join(d, "debug"), given) == {others, media, app, gone}
+        # Built for a named target, with a macro of the host's.
+        unit("macro", 8, [])
+        unit("ffmpeg-sys-next", 9, [8], "/given/lib", "triple/debug")
+        unit("app", 10, [8, 9], None, "triple/debug")
+        old = unit("app", 11, [8, 98], None, "triple/debug")
+        assert leftovers(os.path.join(d, "triple", "debug"), given) & {old, unit("app", 12, [9], None, "triple/debug")} == {old}
+        assert len(leftovers(os.path.join(d, "triple", "debug"), given) - {others, media, app, gone}) == 1
     for name, lib_ in [("avcodec-62.dll", "avcodec"), ("libavutil.so.60.26.103", "avutil"), ("swscale-9.dll", "swscale"),
                        ("libavformat.dylib", "avformat"), ("libavcodec.a", None), ("avcodec.lib", None)]:
         assert library_name(name) == lib_, name
