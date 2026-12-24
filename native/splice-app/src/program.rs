@@ -153,9 +153,14 @@ pub trait AudioMonitor {
     fn meters(&self) -> Option<Meters> {
         None
     }
-    /// The loudness of what was played at normal speed since the last reset.
+    /// The loudness of what was played at normal speed since the last reset, as last worked out
+    /// (never waits for the measuring).
     fn loudness(&mut self) -> Option<Loudness> {
         None
+    }
+    /// Sound was played that [`Self::loudness`] does not show yet.
+    fn measuring(&self) -> bool {
+        false
     }
     /// Starts the loudness measurement again.
     fn reset_loudness(&mut self) {}

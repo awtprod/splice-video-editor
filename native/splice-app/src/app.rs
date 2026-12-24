@@ -249,6 +249,8 @@ pub fn remember_document_paths(d: &Document) {
 pub struct Status {
     pub text: String,
     pub error: bool,
+    /// An edit was refused: gone after the next edit that is made (a failure stays).
+    pub refusal: bool,
     pub at: Instant,
 }
 
@@ -576,12 +578,17 @@ impl SpliceApp {
 
     /// Shows a message in the status bar.
     pub fn notify(&mut self, text: impl Into<String>) {
-        self.status = Some(Status { text: text.into(), error: false, at: Instant::now() });
+        self.status = Some(Status { text: text.into(), error: false, refusal: false, at: Instant::now() });
     }
 
-    /// Shows a refusal or failure in the status bar.
+    /// Shows a refusal in the status bar, until the next edit.
     pub fn notify_error(&mut self, text: impl Into<String>) {
-        self.status = Some(Status { text: text.into(), error: true, at: Instant::now() });
+        self.status = Some(Status { text: text.into(), error: true, refusal: true, at: Instant::now() });
+    }
+
+    /// Shows a failure in the status bar.
+    pub fn notify_failure(&mut self, text: impl Into<String>) {
+        self.status = Some(Status { text: text.into(), error: true, refusal: false, at: Instant::now() });
     }
 
     /// A failed operation (a project that would not open or save, media that would not import,
@@ -590,7 +597,7 @@ impl SpliceApp {
     pub fn show_error(&mut self, title: &str, reason: impl Into<String>) {
         let reason = reason.into();
         log::warn!("{title}: {reason}");
-        self.notify_error(format!("{title}: {reason}"));
+        self.notify_failure(format!("{title}: {reason}"));
         self.errors.push_back((title.to_string(), reason));
         if matches!(self.dialog, None | Some(Dialog::Busy(_)) | Some(Dialog::Saving(_)))
             && let Some((t, r)) = self.errors.pop_front()
@@ -1314,6 +1321,9 @@ impl SpliceApp {
         self.scrub_sound();
         let metering = self.levels.update(self.program.audio.meters());
         self.sound_fx.loudness = self.program.audio.loudness();
+        if self.program.audio.measuring() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
         phases.mark("transport and sound");
 
         egui::Panel::top("menu").show(ui, |ui| self.menu_bar(ui));

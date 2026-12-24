@@ -10,7 +10,7 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 use splice_app::app::SpliceApp;
 use splice_app::commands::{Command, SelectMode, SoundTarget};
-use splice_app::transitions::{self, Look};
+use splice_app::transitions::{self, Look, TransitionEdit};
 use splice_model::edit::Edge;
 use splice_model::edit::ops::PlaceMode;
 use splice_model::schema::{AudioTransition, Clip, ClipKind, Transition};
@@ -187,6 +187,81 @@ fn a_typed_length_is_one_edit() {
 }
 
 #[test]
+fn a_length_dragged_in_the_inspector_is_one_edit() {
+    let Some(mut h) = cut("tr-length-drag", true) else { return };
+    press(&mut h, Modifiers::COMMAND, Key::D);
+    let v = second(&h, ClipKind::Video).id;
+    h.state_mut().run(Command::SelectTransition(Some(v))).unwrap();
+    h.step();
+    h.step();
+    let (depth, before) = (undo_depth(&h), span(&h, ClipKind::Video).unwrap().0);
+    let at = h.get_by_label("Length").rect().center();
+    h.event(Event::PointerMoved(at));
+    h.step();
+    button(&mut h, at, PointerButton::Primary, true, Modifiers::NONE);
+    for i in 1..=10 {
+        h.event(Event::PointerMoved(at - vec2(4.0 * i as f32, 0.0)));
+        h.step();
+        assert_eq!(undo_depth(&h), depth, "nothing is stored while it is held");
+    }
+    button(&mut h, at - vec2(40.0, 0.0), PointerButton::Primary, false, Modifiers::NONE);
+    h.step();
+    h.step();
+    let after = span(&h, ClipKind::Video).unwrap().0;
+    assert!(after < before - 4, "{before} frames, then {after}");
+    assert_eq!(undo_depth(&h), depth + 1);
+    press(&mut h, Modifiers::COMMAND, Key::Z);
+    assert_eq!(span(&h, ClipKind::Video).unwrap().0, before, "one undo puts it back");
+}
+
+#[test]
+fn a_dip_typed_longer_than_its_clip_is_stored_as_long_as_it_is_shown() {
+    let Some(mut h) = cut("tr-long-dip", true) else { return };
+    for kind in [ClipKind::Video, ClipKind::Audio] {
+        let id = second(&h, kind.clone()).id;
+        let edit = |h: &mut Harness<'_, SpliceApp>, e| {
+            h.state_mut().run(Command::EditTransition(id.clone(), e)).unwrap();
+            h.step();
+        };
+        h.state_mut().run(Command::AddTransition(id.clone(), Transition::Fade)).unwrap();
+        edit(&mut h, TransitionEdit::Align("start"));
+        edit(&mut h, TransitionEdit::Length(500));
+        let stored = |h: &Harness<'_, SpliceApp>| {
+            let c = second(h, kind.clone());
+            [c.transition_duration, c.transition_before].map(|t| rate().frame_round(t.unwrap_or(Time::ZERO)))
+        };
+        // (The clip is 24 frames long.)
+        assert_eq!(span(&h, kind.clone()), Some((24, 0)));
+        assert_eq!(stored(&h), [24, 0]);
+        // So its alignment asks for footage for 24 frames, not for 500.
+        edit(&mut h, TransitionEdit::Align("center"));
+        assert_eq!((span(&h, kind.clone()), stored(&h)), (Some((24, 12)), [24, 12]));
+        edit(&mut h, TransitionEdit::Span(6, 400));
+        assert_eq!((span(&h, kind.clone()), stored(&h)), (Some((30, 6)), [30, 6]));
+    }
+}
+
+#[test]
+fn removing_a_sounds_transition_that_follows_its_picture_leaves_a_cut() {
+    let Some(mut h) = cut("tr-follows", true) else { return };
+    press(&mut h, Modifiers::COMMAND, Key::D);
+    assert_eq!(span(&h, ClipKind::Audio), Some((24, 12)), "the sound follows");
+    let depth = undo_depth(&h);
+    let a = second(&h, ClipKind::Audio).id;
+    let (at, _) = h.state().transition_center(&a).unwrap();
+    click(&mut h, at, PointerButton::Primary);
+    assert_eq!(h.state().joins.selected, Some(a.clone()));
+    press(&mut h, Modifiers::NONE, Key::Delete);
+    // Nothing is drawn on it, and nothing is mixed.
+    assert_eq!(span(&h, ClipKind::Audio), None);
+    let p = h.state().doc.project();
+    let heard = splice_audio::plan::sound_in(p, p.clip(&a).unwrap()).unwrap();
+    assert!(heard.is_none(), "still plays {heard:?}");
+    assert_eq!(span(&h, ClipKind::Video), Some((24, 12)), "the picture keeps its own");
+    assert_eq!(undo_depth(&h), depth + 1);
+}
+
+#[test]
 fn ctrl_shift_d_crossfades_the_sound_alone() {
     let Some(mut h) = cut("tr-sound", true) else { return };
     press(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::D);
@@ -223,6 +298,13 @@ fn a_cut_without_unused_footage_says_why_and_a_dip_needs_none() {
     let v = second(&h, ClipKind::Video).id;
     h.state_mut().run(Command::AddTransition(v.clone(), Transition::Fade)).unwrap();
     assert_eq!(second(&h, ClipKind::Video).transition, Some(Transition::Fade));
+    // What was refused is no longer said once an edit is made; a failure of something else is.
+    assert!(h.state().status.as_ref().is_none_or(|s| !s.error), "{:?}", h.state().status);
+    h.state_mut().notify_failure("Export: the disk is full");
+    press(&mut h, Modifiers::COMMAND, Key::Z);
+    press(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::Z);
+    assert_eq!(second(&h, ClipKind::Video).transition, Some(Transition::Fade));
+    assert!(h.state().status.as_ref().is_some_and(|s| s.text.contains("disk is full")));
     // Made a dissolve it is refused, and the inspector keeps the reason on screen.
     h.state_mut().run(Command::SelectTransition(Some(v.clone()))).unwrap();
     h.step();

@@ -14,7 +14,8 @@
 //!   virtual devices ask for samples as fast as they can), a stalled or lost one, or a feeder
 //!   that failed hands the playhead back to the wall clock, and the status line says why.
 //! * The loudness meter measures the samples the device was given at normal speed (the engine's
-//!   tap), so it reads what the export's measurement does over the same stretch.
+//!   tap), so it reads what the export's measurement does over the same stretch. It measures on
+//!   a thread of its own ([`crate::loudness`]).
 //! * When no output device can be opened the engine runs on a paced null device: playback,
 //!   meters and the clock work, silently, and the status line says so.
 
@@ -23,7 +24,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use splice_audio::Layout;
-use splice_audio::loudness::Meter;
 use splice_audio::plan::{Plan, PlanOptions, TrackKey};
 use splice_audio::realtime::{CpalDevice, Device, Engine, EngineOptions, Health, NullDevice};
 use splice_audio::source::{MediaProvider, SourceProvider};
@@ -100,20 +100,6 @@ struct Run {
     rate: f64,
 }
 
-/// The loudness of what was played.
-#[derive(Default)]
-struct Measured {
-    /// Made for the engine's rate.
-    meter: Option<(u32, Meter)>,
-    samples: Vec<f32>,
-    missed: u64,
-    shown: Option<Loudness>,
-    read: Option<Instant>,
-}
-
-/// How often the loudness is worked out for the panel (its windows move in 100 ms steps).
-const LOUDNESS_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
-
 /// The realtime mixer as the program's sound (see the module documentation).
 pub struct MixAudio {
     engine: Option<Engine>,
@@ -139,7 +125,8 @@ pub struct MixAudio {
     /// sound takes a moment to start).
     sounding: Cell<Option<(Instant, f64)>>,
     error: Option<String>,
-    measured: Measured,
+    /// The loudness of what was played.
+    loudness: crate::loudness::Worker,
 }
 
 impl MixAudio {
@@ -167,7 +154,7 @@ impl MixAudio {
             resynced: None,
             sounding: Cell::new(None),
             error: None,
-            measured: Measured::default(),
+            loudness: Default::default(),
         }
     }
 
@@ -257,31 +244,15 @@ impl MixAudio {
         }
     }
 
-    /// Takes what was played since the last call into the loudness meter: only what playback at
+    /// Hands what was played since the last call to the loudness meter: only what playback at
     /// normal speed sounded (not a scrub's grains).
     fn take_played(&mut self) {
         let Some(e) = &self.engine else { return };
-        let m = &mut self.measured;
-        m.samples.clear();
-        let missed = e.take_played(&mut m.samples);
-        if self.playing != Some(1.0) || (m.samples.is_empty() && missed == 0) {
-            return;
+        let mut samples = Vec::new();
+        let missed = e.take_played(&mut samples);
+        if self.playing == Some(1.0) && !(samples.is_empty() && missed == 0) {
+            self.loudness.played(e.rate(), e.layout().channels(), samples, missed);
         }
-        let (rate, channels) = (e.rate(), e.layout().channels());
-        if m.meter.as_ref().is_none_or(|(r, _)| *r != rate) {
-            // (One rate per measurement: another device starts it again.)
-            m.meter = Meter::new(channels, rate).ok().map(|x| (rate, x));
-            m.missed = 0;
-        }
-        let Some((_, meter)) = &mut m.meter else { return };
-        m.missed += missed;
-        let planes: Vec<Vec<f32>> =
-            (0..channels).map(|c| m.samples.iter().skip(c).step_by(channels).copied().collect()).collect();
-        let slices: Vec<&[f32]> = planes.iter().map(Vec::as_slice).collect();
-        if let Err(e) = meter.add(&slices, m.samples.len() / channels) {
-            log::warn!("{e}");
-        }
-        m.read = m.read.filter(|t| t.elapsed() < LOUDNESS_EVERY);
     }
 
     /// Chooses the output device (`None`: the default); takes effect from the next play.
@@ -435,7 +406,6 @@ impl AudioMonitor for MixAudio {
             e.pause();
         }
         self.take_played();
-        self.measured.read = None;
         self.playing = None;
         self.run = None;
     }
@@ -453,26 +423,17 @@ impl AudioMonitor for MixAudio {
 
     fn loudness(&mut self) -> Option<Loudness> {
         self.take_played();
-        let m = &mut self.measured;
-        let (rate, meter) = m.meter.as_ref()?;
-        if m.read.is_none() {
-            let (momentary, short_term) = meter.now();
-            m.shown = Some(Loudness {
-                momentary,
-                short_term,
-                whole: meter.measurement(),
-                seconds: meter.seconds(),
-                missed: m.missed as f64 / f64::from(*rate),
-            });
-            m.read = Some(Instant::now());
-        }
-        m.shown
+        self.loudness.shown()
+    }
+
+    fn measuring(&self) -> bool {
+        self.loudness.busy()
     }
 
     fn reset_loudness(&mut self) {
         // What was played before now does not count.
         self.take_played();
-        self.measured = Measured::default();
+        self.loudness.reset();
     }
 
     fn set_device(&mut self, name: Option<String>) {

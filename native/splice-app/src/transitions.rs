@@ -202,6 +202,18 @@ fn refuse(message: impl Into<String>) -> splice_model::ModelError {
     splice_model::ModelError::new(Code::Refused, message)
 }
 
+/// The most frames of a transition aligned as `align` that play: it ends with its clip, so what
+/// lies after the cut is at most the clip (`before` frames lie before it).
+fn longest(p: &ValidProject, clip: &Clip, align: &str, before: i64) -> i64 {
+    let own = p.frame_rate.frame_round(clip.duration).max(1);
+    match align {
+        "start" => own,
+        "center" => 2 * own,
+        "end" => i64::MAX,
+        _ => own + before,
+    }
+}
+
 /// Applies `edit` to the transition into clip `id`.
 fn change(p: &ValidProject, ctx: Ctx, id: &ClipId, edit: &TransitionEdit) -> Outcome {
     let clip = p.clip(id).ok_or_else(|| refuse("That clip is gone."))?;
@@ -227,11 +239,17 @@ fn change(p: &ValidProject, ctx: Ctx, id: &ClipId, edit: &TransitionEdit) -> Out
                 .map_err(handles)
         }
         TransitionEdit::Length(n) => {
-            ops::set_transition_timing(p, id, Some(rate.frames((*n).max(1))), None, ctx).map_err(handles)
+            // (Longer than plays, it is stored as long as it is shown.)
+            let before = rate.frame_round(edit::transition_before(p, clip));
+            let n = (*n).max(1).min(longest(p, clip, ops::transition_align(p, clip), before));
+            ops::set_transition_timing(p, id, Some(rate.frames(n)), None, ctx).map_err(handles)
         }
-        TransitionEdit::Align(a) => ops::set_transition_timing(p, id, None, Some(a), ctx).map_err(handles),
+        TransitionEdit::Align(a) => {
+            let n = rate.frame_round(edit::transition_length(p, clip)).min(longest(p, clip, a, 0));
+            ops::set_transition_timing(p, id, Some(rate.frames(n)), Some(a), ctx).map_err(handles)
+        }
         TransitionEdit::Span(before, after) => {
-            let (before, after) = ((*before).max(0), (*after).max(0));
+            let (before, after) = ((*before).max(0), (*after).max(0).min(longest(p, clip, "start", 0)));
             let patch = ClipPatch {
                 transition_duration: Some(rate.frames((before + after).max(1))),
                 transition_before: Some(rate.frames(before)),

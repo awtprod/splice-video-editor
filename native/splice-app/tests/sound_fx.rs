@@ -342,6 +342,134 @@ fn channels_and_gain_in_db() {
 }
 
 #[test]
+fn fade_handles_stop_at_each_other_and_a_locked_track_holds_them() {
+    let Some((mut h, _dir)) = sounding("fx-fades-meet", SINE, SINE, 4) else { return };
+    h.state_mut().timeline.pps = 200.0;
+    h.step();
+    let id = clip(&h).id;
+    let pull = |h: &mut Harness<'_, SpliceApp>, edge, dx: f32| {
+        let from = h.state().fade_handle(&id, edge).unwrap();
+        drag(h, from, from + vec2(dx, 0.0));
+    };
+    // A fade out of 1 s; the fade in pulled to 3.6 s goes to 3 s, where the other begins.
+    pull(&mut h, Edge::End, -200.0);
+    pull(&mut h, Edge::Start, 720.0);
+    let secs = |s| Some(Time::from_secs(s));
+    assert_eq!((clip(&h).fade_in, clip(&h).fade_out), (secs(3), secs(1)));
+    // And the other way: shortened to 2 s, the fade out pulled over it stops at 2 s.
+    pull(&mut h, Edge::Start, -200.0);
+    pull(&mut h, Edge::End, -500.0);
+    assert_eq!((clip(&h).fade_in, clip(&h).fade_out), (secs(2), secs(2)));
+    // On a locked track the handle moves nothing, and the status bar says why.
+    h.state_mut().run(Command::TrackLock(splice_model::schema::TrackRef::audio(1).unwrap(), true)).unwrap();
+    h.step();
+    pull(&mut h, Edge::Start, -200.0);
+    assert_eq!((clip(&h).fade_in, clip(&h).fade_out), (secs(2), secs(2)));
+    let told = h.state().status.clone().expect("told");
+    assert!(told.error && told.text.contains("Unlock audio track 1"), "{}", told.text);
+}
+
+#[test]
+fn an_automation_point_stops_a_frame_short_of_its_neighbours() {
+    let Some((mut h, _dir)) = sounding("fx-neighbours", SINE, SINE, 4) else { return };
+    h.state_mut().timeline.pps = 200.0;
+    h.step();
+    h.get_by_label("Show A1 volume and pan automation").click();
+    h.step();
+    h.step();
+    let points = |h: &Harness<'_, SpliceApp>| -> Vec<(i64, f64)> {
+        splice_app::automation::Curve::Volume
+            .points(h.state().doc.project(), 1)
+            .iter()
+            .map(|k| (rate().frame_round(k.time), k.value.round()))
+            .collect()
+    };
+    let at = |h: &Harness<'_, SpliceApp>, frame: i64, v: f64| {
+        h.state().automation_pos(1, rate().frames(frame), v).expect("shown")
+    };
+    // Points at 1, 2 and 3 s, at 100, 50 and 100 %.
+    for (frame, value) in [(25, 100.0), (75, 100.0), (50, 50.0)] {
+        let (from, to) = (at(&h, frame, 100.0), at(&h, frame, value));
+        drag(&mut h, from, to);
+    }
+    assert_eq!(points(&h), [(25, 100.0), (50, 50.0), (75, 100.0)]);
+    // The middle one pulled past the last, then past the first: it keeps its place between them.
+    for (from, to, stops) in [(50, 90, 74), (74, 5, 26)] {
+        let y = at(&h, from, 50.0);
+        let x = at(&h, to, 50.0).x;
+        drag(&mut h, y, egui::pos2(x, y.y));
+        assert_eq!(points(&h), [(25, 100.0), (stops, 50.0), (75, 100.0)]);
+    }
+}
+
+#[test]
+fn the_meter_is_whole_in_a_small_window() {
+    let dir = common::scratch("fx-small");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    app.run(Command::NewProject { name: "Small".into(), width: 640, height: 360, rate: rate() }).unwrap();
+    let mut h = harness(app, Some(rs), [1280.0, 720.0]);
+    h.state_mut().show_tab(Tab::Mixer);
+    for _ in 0..3 {
+        h.step();
+    }
+    let window = egui::Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+    let mut seen: Vec<egui::Rect> = Vec::new();
+    for label in [
+        "Loudness",
+        "Reset the loudness meter",
+        "Momentary loudness – LUFS",
+        "Short-term loudness – LUFS",
+        "Integrated loudness – LUFS",
+        "Range loudness – LU",
+        "True peak loudness – dBTP",
+    ] {
+        let r = h.get_all_by_label(label).next().unwrap().rect();
+        assert!(window.shrink(4.0).contains_rect(r), "{label} at {r:?}");
+        assert!(seen.iter().all(|s| !s.shrink(1.0).intersects(r)), "{label} at {r:?} is over another figure");
+        seen.push(r);
+    }
+    shoot(&mut h, "fx-09-small-window");
+}
+
+#[test]
+fn an_export_says_what_the_limiter_did_and_that_a_file_clips() {
+    // Peaks 4.1 dB over full scale.
+    const LOUD: &str = "1.6*sin(2*PI*1000*t)";
+    let Some((mut h, dir)) = sounding("fx-ceiling", LOUD, LOUD, 1) else { return };
+    let mut run = |name: &str, ceiling: Option<f64>, volume: f64| {
+        let id = clip(&h).id;
+        let sound = ClipSound { volume: Some(volume), ..Default::default() };
+        h.state_mut().run(Command::SetSound(id, Box::new(sound))).unwrap();
+        let mut s = ExportSettings::new(name, &dir);
+        s.preset = "prores_proxy".into();
+        s.mixdown = Mixdown::Stereo;
+        assert_eq!(s.ceiling, Some(-1.0), "the ceiling is on unless it is switched off");
+        s.ceiling = ceiling;
+        h.state_mut().run(Command::Export(Box::new(s))).unwrap();
+        step_until(&mut h, "the export", |a| a.export.is_none());
+        let Some(splice_app::dialogs::Dialog::ExportDone(text, warnings, true)) = h.state_mut().dialog.take() else {
+            panic!("no report")
+        };
+        println!("{name}: {text} | {warnings:?}");
+        (text, warnings)
+    };
+    // Limited: by the 4.1 dB and the 1 dB under full scale.
+    let (text, warnings) = run("limited", Some(-1.0), 100.0);
+    let by = text.split("limiter took off up to ").nth(1).and_then(|t| t.split(' ').next()).expect("said");
+    assert!((by.parse::<f64>().unwrap() - 5.1).abs() < 0.3, "{by} dB");
+    assert!(warnings.is_empty(), "{warnings:?}");
+    // The ceiling off: the file clips, by how much.
+    let (text, warnings) = run("clipped", None, 100.0);
+    assert!(!text.contains("limiter"), "{text}");
+    assert!(warnings.iter().any(|w| w.contains("clips") && w.contains("4.1 dB over full scale")), "{warnings:?}");
+    // Quiet enough: neither is mentioned.
+    for (name, ceiling) in [("under", Some(-1.0)), ("quiet", None)] {
+        let (text, warnings) = run(name, ceiling, 50.0);
+        assert!(!text.contains("limiter") && warnings.is_empty(), "{text} {warnings:?}");
+    }
+}
+
+#[test]
 fn volume_automation_drawn_on_the_lane_is_what_is_exported() {
     let Some((mut h, dir)) = sounding("fx-automation", SINE, SINE, 4) else { return };
     h.state_mut().timeline.pps = 200.0;
@@ -452,6 +580,8 @@ fn the_loudness_meter_reads_what_the_export_measures() {
     assert!(h.state().sound_fx.loudness.is_none(), "nothing measured yet");
     h.state_mut().play_program(1.0);
     step_until(&mut h, "the end", |a| a.transport.rate == 0.0);
+    // Stopping shows the figures of everything played.
+    step_until(&mut h, "the last figures", |a| !a.program.audio.measuring());
     h.step();
     let l = h.state().sound_fx.loudness.expect("measured");
     assert_eq!(l.missed, 0.0);
@@ -489,6 +619,43 @@ fn the_loudness_meter_reads_what_the_export_measures() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(h.state().sound_fx.loudness.is_none(), "a scrub's grain is not the program");
+}
+
+#[test]
+fn seconds_of_unread_sound_do_not_hold_a_frame() {
+    let Some((mut h, _dir)) = sounding("fx-backlog", SINE, SINE, 20) else { return };
+    h.state_mut().play_program(1.0);
+    step_until(&mut h, "figures", |a| a.sound_fx.loudness.is_some());
+    let measured = |h: &Harness<'_, SpliceApp>| h.state().sound_fx.loudness.unwrap();
+    // Ordinary frames, 33 ms apart.
+    let mut costs: Vec<Duration> = (0..30)
+        .map(|_| {
+            std::thread::sleep(Duration::from_millis(33));
+            let t = Instant::now();
+            h.state_mut().program.audio.loudness();
+            t.elapsed()
+        })
+        .collect();
+    costs.sort();
+    println!("the meter in an ordinary frame: {:?}, {:?} at worst", costs[15], costs[29]);
+    h.step();
+    let before = measured(&h);
+    // The interface is held (a file dialog, a slow machine) while the sound plays on.
+    std::thread::sleep(Duration::from_millis(4500));
+    let t = Instant::now();
+    h.state_mut().program.audio.loudness();
+    let call = t.elapsed();
+    h.step();
+    let frame = t.elapsed();
+    println!("4.5 s of unread sound: {call:?} for the meter, {frame:?} for the frame");
+    // (Measuring it takes half a second in a debug build.)
+    assert!(call < Duration::from_millis(100), "the meter held the interface for {call:?}");
+    h.state_mut().stop_program();
+    step_until(&mut h, "the last figures", |a| !a.program.audio.measuring());
+    h.step();
+    let after = measured(&h);
+    assert_eq!(after.missed, 0.0);
+    assert!(after.seconds - before.seconds > 4.3, "{} s, then {} s", before.seconds, after.seconds);
 }
 
 #[test]

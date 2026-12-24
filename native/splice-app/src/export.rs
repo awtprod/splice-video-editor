@@ -16,7 +16,7 @@
 //!   (`splice_engine::export`): a cancelled or failed export leaves the destination as it was.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -238,6 +238,11 @@ impl ExportOutcome {
             let f = |k: &str| a.pointer(k).and_then(serde_json::Value::as_f64);
             if let (Some(i), Some(tp)) = (f("/output/integrated"), f("/output/truePeak")) {
                 out.push_str(&format!(" Sound: {i:.1} LUFS, true peak {tp:.1} dBTP."));
+            }
+            if a.pointer("/limiterActed").and_then(serde_json::Value::as_bool) == Some(true) {
+                let by = f("/maxReductionDb").unwrap_or(0.0).abs();
+                let by = if by < 0.05 { "less than 0.1".into() } else { format!("up to {by:.1}") };
+                out.push_str(&format!(" The true-peak limiter took off {by} dB."));
             }
         }
         out
@@ -466,6 +471,8 @@ pub struct MixAudio {
     runs: Vec<Run>,
     gain: f64,
     planar: Vec<Vec<f32>>,
+    /// The highest sample delivered (its bits as `f32`; 1.0 is full scale).
+    peak: Arc<AtomicU32>,
 }
 
 impl MixAudio {
@@ -473,7 +480,7 @@ impl MixAudio {
     pub fn new(mix: MixSource, gain_db: f64, runs: Vec<Run>) -> MixAudio {
         let channels = mix.layout().channels();
         let gain = if gain_db != 0.0 { 10f64.powf(gain_db / 20.0) } else { 1.0 };
-        MixAudio { mix, channels, runs, gain, planar: vec![Vec::new(); channels] }
+        MixAudio { mix, channels, runs, gain, planar: vec![Vec::new(); channels], peak: Default::default() }
     }
 }
 
@@ -496,6 +503,7 @@ impl AudioSource for MixAudio {
         }
         let unity = self.runs.is_empty() && self.gain == 1.0;
         let mut filled = 0;
+        let mut peak = f32::from_bits(self.peak.load(Ordering::Relaxed));
         while filled < frames {
             for c in self.planar.iter_mut() {
                 c.resize(frames - filled, 0.0);
@@ -511,11 +519,14 @@ impl AudioSource for MixAudio {
                     splice_audio::loudness::finished_gain(&self.runs, self.gain, start + (filled + i) as u64)
                 };
                 for c in 0..ch {
-                    out[(filled + i) * ch + c] = self.planar[c][i] * g;
+                    let x = self.planar[c][i] * g;
+                    peak = peak.max(x.abs());
+                    out[(filled + i) * ch + c] = x;
                 }
             }
             filled += n;
         }
+        self.peak.store(peak.to_bits(), Ordering::Relaxed);
         // Past the end of the mix: silence.
         out[filled * ch..].fill(0.0);
         Ok(())
@@ -552,6 +563,9 @@ impl splice_audio::loudness::Program for Stoppable<'_> {
     }
 }
 
+/// The export's sound: its source, the finish's report, and the highest sample delivered.
+type Sound = (Box<dyn AudioSource>, Option<serde_json::Value>, Arc<AtomicU32>);
+
 /// The mix of `seq` for exported frames `[first, stop)`, measured and finished as asked.
 fn sound(
     seq: &ValidProject,
@@ -561,7 +575,7 @@ fn sound(
     provider: Arc<dyn splice_audio::source::SourceProvider>,
     stage: &Mutex<String>,
     cancel: &AtomicBool,
-) -> Result<(Box<dyn AudioSource>, Option<serde_json::Value>), String> {
+) -> Result<Sound, String> {
     use splice_audio::mixer::{Mixer, MixerOptions};
     let rate = 48_000u32;
     let plan = Arc::new(splice_audio::Plan::new(seq, &Default::default()).map_err(|e| e.to_string())?);
@@ -582,7 +596,9 @@ fn sound(
     let (a, b) = (sample(first), sample(stop));
     let mut mix = MixSource::new(Mixer::new(plan.clone(), provider.clone(), opts.clone()), a, b);
     if s.loudness.is_none() && s.ceiling.is_none() {
-        return Ok((Box::new(MixAudio::new(mix, 0.0, Vec::new())), None));
+        let audio = MixAudio::new(mix, 0.0, Vec::new());
+        let peak = audio.peak.clone();
+        return Ok((Box::new(audio), None, peak));
     }
     if let Ok(mut st) = stage.lock() {
         *st = "Measuring the sound…".into();
@@ -594,7 +610,9 @@ fn sound(
     })?;
     let report = serde_json::to_value(&finish.report).ok();
     let mix = MixSource::new(Mixer::new(plan, provider, opts), a, b);
-    Ok((Box::new(MixAudio::new(mix, finish.gain_db, finish.runs)), report))
+    let audio = MixAudio::new(mix, finish.gain_db, finish.runs);
+    let peak = audio.peak.clone();
+    Ok((Box::new(audio), report, peak))
 }
 
 /// Starts exporting `project` on a worker thread, on the application's device; stabilised clips
@@ -649,12 +667,14 @@ pub fn start(
                 options.color_space = settings.colour.space();
                 options.cancel = Some(cancel.clone());
                 let mut audio_report = None;
+                let mut peak = None;
                 if settings.mixdown == Mixdown::None {
                     options.picture_only = true;
                 } else {
-                    let (a, r) = sound(&seq, first, stop, &settings, provider, &stage, &cancel)?;
+                    let (a, r, p) = sound(&seq, first, stop, &settings, provider, &stage, &cancel)?;
                     options.audio = Some(a);
                     audio_report = r;
+                    peak = Some(p);
                 }
                 if cancel.load(Ordering::Acquire) {
                     return Err(splice_engine::EngineError::Cancelled.to_string());
@@ -681,6 +701,14 @@ pub fn start(
                 let report = splice_engine::export(&mut engine, &gpu, &seq, &settings.path, options)
                     .map_err(|e| e.to_string())?;
                 let mut warnings: Vec<String> = report.notices.iter().map(ToString::to_string).collect();
+                let peak = peak.map_or(0.0, |p| f32::from_bits(p.load(Ordering::Relaxed)));
+                if settings.ceiling.is_none() && peak > 1.0 {
+                    let over = (20.0 * f64::from(peak).log10()).max(0.1);
+                    warnings.push(format!(
+                        "The sound clips in the file: it goes up to {over:.1} dB over full scale. Lower it, or export \
+                         with the true-peak ceiling."
+                    ));
+                }
                 warnings.extend(write_caption_files(
                     &cues,
                     &settings.caption_targets,

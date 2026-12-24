@@ -381,8 +381,9 @@ impl SpliceApp {
         Ok(changed)
     }
 
-    /// Drops selected clips that no longer exist.
+    /// Drops selected clips that no longer exist, and what an earlier refusal said.
     pub fn after_change(&mut self) {
+        self.status = self.status.take().filter(|s| !s.refusal);
         let p = self.doc.project().clone();
         self.selection.retain(|id| p.clip(id).is_some());
         if self.doc.editor.selected.as_deref().is_some_and(|id| !self.selection.contains(id)) {

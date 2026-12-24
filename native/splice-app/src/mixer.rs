@@ -71,6 +71,9 @@ fn meter(p: &egui::Painter, r: Rect, level: f32) {
     }
 }
 
+/// The room one figure of the loudness meter takes ("-14.2 LUFS").
+const FIGURE_WIDTH: f32 = 78.0;
+
 impl SpliceApp {
     /// The mixer panel.
     pub fn mixer_ui(&mut self, ui: &mut Ui) {
@@ -236,48 +239,65 @@ impl SpliceApp {
     fn loudness_ui(&mut self, ui: &mut Ui) {
         let l = self.sound_fx.loudness;
         ui.horizontal(|ui| {
-            let r = ui.label(RichText::new("Loudness").strong());
-            egui::ComboBox::from_id_salt("loudness-target")
-                .selected_text(target_name(self.sound_fx.loudness_target))
-                .show_ui(ui, |ui| {
-                    for i in 0..TARGETS.len() {
-                        ui.selectable_value(&mut self.sound_fx.loudness_target, i, target_name(i));
-                    }
-                })
-                .response
-                .labelled_by(r.id)
-                .on_hover_text("The target the integrated loudness is compared with");
-            let r = ui.button("Reset").on_hover_text("Measure from here on");
-            r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Reset the loudness meter"));
-            if r.clicked() {
-                self.program.audio.reset_loudness();
-                self.sound_fx.loudness = None;
-            }
+            let label = ui.label(RichText::new("Loudness").strong());
+            // (Reset keeps its place in a narrow panel; the target's name is what gives way.)
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let r = ui.button("Reset").on_hover_text("Measure from here on");
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Reset the loudness meter"));
+                if r.clicked() {
+                    self.program.audio.reset_loudness();
+                    self.sound_fx.loudness = None;
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    let name = target_name(self.sound_fx.loudness_target);
+                    egui::ComboBox::from_id_salt("loudness-target")
+                        .selected_text(&name)
+                        .width(ui.available_width().min(180.0))
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            for i in 0..TARGETS.len() {
+                                ui.selectable_value(&mut self.sound_fx.loudness_target, i, target_name(i));
+                            }
+                        })
+                        .response
+                        .labelled_by(label.id)
+                        .on_hover_text(format!("{name}: the target the integrated loudness is compared with"));
+                });
+            });
         });
         let (_, target) = TARGETS[self.sound_fx.loudness_target.min(TARGETS.len() - 1)];
         let whole = l.map(|l| l.whole);
         let over = whole.is_some_and(|w| w.integrated > target + 1.0);
         let hot = whole.is_some_and(|w| w.true_peak > -1.0);
-        ui.horizontal(|ui| {
-            for (name, v, unit, warn, hint) in [
+        // Side by side where they fit, else three to a line.
+        let across = ((ui.available_width() / FIGURE_WIDTH) as usize).clamp(3, 5);
+        egui::Grid::new("loudness-figures").min_col_width(FIGURE_WIDTH - 8.0).spacing([8.0, 2.0]).show(ui, |ui| {
+            for (i, (name, v, unit, warn, hint)) in [
                 ("Momentary", l.map(|l| l.momentary), "LUFS", false, "The last 400 ms"),
                 ("Short-term", l.map(|l| l.short_term), "LUFS", false, "The last 3 s"),
                 ("Integrated", whole.map(|w| w.integrated), "LUFS", over, "Everything played since Reset"),
                 ("Range", whole.map(|w| w.range), "LU", false, "The spread between quiet and loud passages"),
                 ("True peak", whole.map(|w| w.true_peak), "dBTP", hot, "Above -1 dBTP a compressed copy may clip"),
-            ] {
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if i > 0 && i % across == 0 {
+                    ui.end_row();
+                }
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    ui.set_min_width(54.0);
+                    ui.spacing_mut().item_spacing = vec2(3.0, 0.0);
                     ui.label(RichText::new(name).small().color(theme::MUTED));
                     let text = v.filter(|v| v.is_finite()).map_or("–".to_string(), |v| format!("{v:.1}"));
                     let colour = if warn { theme::WARN } else { theme::TEXT };
-                    let r = ui.label(RichText::new(&text).monospace().strong().color(colour));
-                    r.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{name} loudness {text} {unit}"))
+                    ui.horizontal(|ui| {
+                        let r = ui.label(RichText::new(&text).monospace().strong().color(colour));
+                        r.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{name} loudness {text} {unit}"))
+                        });
+                        r.on_hover_text(hint);
+                        ui.label(RichText::new(unit).small().color(theme::MUTED));
                     });
-                    r.on_hover_text(hint);
-                    ui.label(RichText::new(unit).small().color(theme::MUTED));
                 });
             }
         });
@@ -292,7 +312,7 @@ impl SpliceApp {
             None => "Play the sequence at normal speed to measure it.".into(),
         };
         let text = RichText::new(against.unwrap_or_default() + &text).small();
-        ui.label(text.color(if over { theme::WARN } else { theme::MUTED }));
+        ui.add(egui::Label::new(text.color(if over { theme::WARN } else { theme::MUTED })).truncate());
     }
 }
 
@@ -307,7 +327,8 @@ fn target_name(i: usize) -> String {
         "cinema-dialogue" => "Cinema dialogue",
         other => other,
     };
-    format!("{name} ({lufs:.0} LUFS)")
+    // (The level first: a narrow mixer cuts the end off.)
+    format!("{lufs:.0} LUFS {name}")
 }
 
 #[cfg(test)]

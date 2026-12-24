@@ -64,8 +64,13 @@ still read as the original does; otherwise the save is refused naming it (a clip
 unknown clip setting, a colour, transform, title or keyframe setting Premiere is not given, media
 renames, bin moves, track counts, mixer and caption settings Premiere does not store, volume on
 a picture clip, a caption moved to another track, and any change to a transition the writer does
-not author: Premiere's own, read as `native`, or a style it does not know), where the reference
-silently drops them.
+not author: Premiere's own, read as `native`, or a style it does not know; a clip's own name; a
+keyframe that holds or eases, as every key is written linear), where the reference silently drops
+them. A clip Premiere does not have (placed, pasted, or the new piece of a cut clip; in a new
+project, every clip) is held to the same list: there each such setting must be at its default, so
+its boost and effects, channels, sound transition override and a dip on its sound are refused by
+name, while its fades and crossfades are written. `tests/premiere_unwritten.rs` sets every field of
+the schema's clip, one at a time, on both kinds of clip: it reads back or the save is refused.
 
 Refused with a message (the reference writes these; the native writer does not yet): new
 captions and caption text or style edits, title colour and outline-colour edits, media relinks and
