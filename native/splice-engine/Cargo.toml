@@ -18,8 +18,16 @@ wgpu.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 log.workspace = true
-# Title glyphs from the bundled fonts (Apache-2.0).
-ab_glyph = "0.2"
+# Titles: OpenType shaping (HarfBuzz in Rust), outlines and colour glyphs, all three what egui
+# uses for its own text; anti-aliased edges; which script a character is in and what a reader
+# sees as one. (MIT or Apache-2.0.)
+harfrust = "0.12"
+skrifa = "0.44"
+unicode-segmentation = "1.13"
+unicode-properties = { version = "0.1.5", default-features = false, features = ["emoji"] }
+unicode-script = "0.5"
+ab_glyph_rasterizer = "0.1"
+png.workspace = true
 same-file = "1"
 # The Unicode bidirectional algorithm for titles (MIT OR Apache-2.0).
 unicode-bidi = "0.3"

@@ -16,9 +16,10 @@
 use num_bigint::BigInt;
 use num_traits::{Signed, ToPrimitive, Zero};
 use serde_json::{Map, Value};
+use splice_model::edit::titles::{StyleOf, left_out};
 
 use crate::budget::Budget;
-use crate::cut::{Cut, Event, InterchangeError, Marker, Result, clip_marker_span};
+use crate::cut::{Cut, Event, InterchangeError, Marker, Result, Transform, clip_marker_span};
 use crate::media::{self, MediaRoots};
 use crate::project::{self, StartFrames, Timeline};
 use crate::py::{self, get, jf};
@@ -577,15 +578,31 @@ impl<'a> Writer<'a> {
         let style = &event.title_style;
         let (x, y) = (number_of(get(style, "x"), 50.0), number_of(get(style, "y"), 78.0));
         let aspect = self.cut.width as f64 / self.cut.height as f64;
-        element.sub(
+        // The anchor, then the clip's own transform of the frame it is in.
+        let tf = event.transform;
+        let (ax, ay) = ((x - 50.0) * aspect, 50.0 - y);
+        let (sin, cos) = (-tf.rotation).to_radians().sin_cos();
+        let k = tf.scale / 100.0;
+        let px = k * (ax * cos - ay * sin) + tf.x * aspect;
+        let py_ = k * (ax * sin + ay * cos) - tf.y;
+        let adjust = element.sub(
             "adjust-transform",
-            &[(
-                "position",
-                format!("{} {}", number(py::round_to((x - 50.0) * aspect, 6)), number(py::round_to(50.0 - y, 6))),
-            )],
+            &[("position", format!("{} {}", number(py::round_to(px, 6)), number(py::round_to(py_, 6))))],
         );
+        if tf.scale != 100.0 {
+            adjust.set("scale", format!("{} {}", number(k), number(k)));
+        }
+        if tf.rotation != 0.0 {
+            adjust.set("rotation", number(-tf.rotation));
+        }
+        if ["x", "y", "scale", "rotation"].iter().any(|k| event.keys(k).is_some()) {
+            self.note(event, "a title's animated position, scale and rotation are not carried; it is written still.");
+        }
         if event.opacity != 100.0 || event.keys("opacity").is_some() {
-            self.picture(&mut element, event, &start)?;
+            let mut faded = event.clone();
+            faded.transform = Transform { x: 0.0, y: 0.0, scale: 100.0, rotation: 0.0 };
+            faded.keyframes.retain(|(k, _)| k == "opacity");
+            self.picture(&mut element, &faded, &start)?;
         }
         element.sub("text", &[]).sub("text-style", &[("ref", style_id.clone())]).text = event.text.clone();
         let color = if py::truthy(get(style, "color")) { py::str_of(get(style, "color")) } else { "#ffffff".into() };
@@ -609,7 +626,7 @@ impl<'a> Writer<'a> {
         };
         let align =
             get(style, "align").as_str().filter(|a| ["left", "center", "right"].contains(a)).unwrap_or("center");
-        element.sub("text-style-def", &[("id", style_id)]).sub(
+        let written = element.sub("text-style-def", &[("id", style_id)]).sub(
             "text-style",
             &[
                 ("font", py::take(&font, 80)),
@@ -626,10 +643,27 @@ impl<'a> Writer<'a> {
                 ("alignment", align.to_string()),
             ],
         );
+        let look = style.as_object().cloned().unwrap_or_default();
+        let of = StyleOf::map(&look);
+        let (weight, italic) = (of.number("fontWeight"), of.choice("fontStyle") == "italic");
+        if weight != 400.0 || italic {
+            written.set("fontFace", face_name(weight, italic));
+        }
+        if weight >= 600.0 {
+            written.set("bold", "1");
+        }
+        if italic {
+            written.set("italic", "1");
+        }
         self.note(
             event,
             "written as a Basic Title; font, size and position are approximate and the drop shadow is not carried.",
         );
+        let carried = ["fontFamily", "fontSize", "color", "x", "y", "align", "fontWeight", "fontStyle"];
+        let lost: Vec<&str> = left_out(&look, &carried).into_iter().filter(|w| !w.contains("shadow")).collect();
+        if !lost.is_empty() {
+            self.note(event, &format!("the title's look is not all carried: {} left out.", lost.join(", ")));
+        }
         parent.push(element);
         Ok(start)
     }
@@ -1915,15 +1949,58 @@ impl<'a> Reader<'a> {
             if let Some(align) = style.get("alignment").filter(|a| ["left", "center", "right"].contains(a)) {
                 title_style.insert("align".into(), Value::from(align));
             }
+            let (weight, italic) = face_style(style);
+            if weight != 400.0 {
+                title_style.insert("fontWeight".into(), jf(weight));
+            }
+            if italic {
+                title_style.insert("fontStyle".into(), Value::from("italic"));
+            }
         }
         if let Some(transform) = element.find("adjust-transform") {
             let parts: Vec<&str> = transform.get_or("position", "0 0").split_whitespace().take(2).collect();
             if parts.len() == 2
                 && let (Ok(x), Ok(y)) = (py::float_text(parts[0]), py::float_text(parts[1]))
             {
-                title_style
-                    .insert("x".into(), jf(py::round_to(50.0 + x / (self.width as f64 / self.height as f64), 4)));
-                title_style.insert("y".into(), jf(py::round_to(50.0 - y, 4)));
+                // Its scale and turn are the clip's, about the middle of the frame: the anchor is
+                // where the text would be without them.
+                let one = |name: &str, d: &str| -> f64 {
+                    let first = transform.get_or(name, d).split_whitespace().next().map(py::float_text);
+                    first.and_then(|v| v.ok()).filter(|v| v.is_finite()).unwrap_or(0.0)
+                };
+                let (asked, turn) = (one("scale", "1"), one("rotation", "0"));
+                let scale = asked.clamp(0.1, 4.0);
+                let sides: Vec<&str> = transform.get_or("scale", "1").split_whitespace().take(2).collect();
+                if scale != asked || (sides.len() == 2 && sides[0] != sides[1]) {
+                    self.warnings.push(format!(
+                        "Title \"{name}\": its scale {} was imported as {} %.",
+                        sides.join(" by "),
+                        number(py::round_to(scale * 100.0, 4))
+                    ));
+                }
+                let aspect = self.width as f64 / self.height as f64;
+                let (sin, cos) = (-turn).to_radians().sin_cos();
+                let (ax, ay) = ((x * cos - y * sin) / scale, (x * sin + y * cos) / scale);
+                let anchor = (py::round_to(50.0 + ax / aspect, 4), py::round_to(50.0 - ay, 4));
+                // An anchor is in the frame: what is left of the way there is the clip's position.
+                let held = (anchor.0.clamp(0.0, 100.0), anchor.1.clamp(0.0, 100.0));
+                let moved = if held == anchor {
+                    (0.0, 0.0)
+                } else {
+                    let (ax, ay) = ((held.0 - 50.0) * aspect, 50.0 - held.1);
+                    let (px, py_) = (scale * (ax * cos + ay * sin), scale * (ay * cos - ax * sin));
+                    (py::round_to((x - px) / aspect, 4), py::round_to(py_ - y, 4))
+                };
+                if scale != 1.0 || turn != 0.0 || moved != (0.0, 0.0) {
+                    let mut tf = Map::new();
+                    tf.insert("x".into(), jf(moved.0));
+                    tf.insert("y".into(), jf(moved.1));
+                    tf.insert("scale".into(), jf(py::round_to(scale * 100.0, 6)));
+                    tf.insert("rotation".into(), jf(py::round_to((-turn + 180.0).rem_euclid(360.0) - 180.0, 6)));
+                    clip.insert("transform".into(), Value::Object(tf));
+                }
+                title_style.insert("x".into(), jf(held.0));
+                title_style.insert("y".into(), jf(held.1));
             }
         }
         if !title_style.is_empty() {
@@ -2041,6 +2118,30 @@ pub fn read(data: &[u8], budget: &mut Budget, roots: &MediaRoots) -> Result<Valu
         },
         roots,
     )
+}
+
+/// The names of the weights, by hundreds, as fonts call them.
+const WEIGHTS: [&str; 9] =
+    ["Thin", "ExtraLight", "Light", "Regular", "Medium", "SemiBold", "Bold", "ExtraBold", "Black"];
+
+/// A `fontFace`: the weight's name (the nearest) and slant.
+fn face_name(weight: f64, italic: bool) -> String {
+    let name = WEIGHTS[((weight / 100.0).round() as usize).clamp(1, 9) - 1];
+    match (name, italic) {
+        ("Regular", true) => "Italic".into(),
+        (n, true) => format!("{n} Italic"),
+        (n, false) => n.into(),
+    }
+}
+
+/// The weight and slant of a `text-style`: its `fontFace` in words, or its `bold` and `italic`.
+fn face_style(style: &Element) -> (f64, bool) {
+    let face: String = style.get_or("fontFace", "").to_lowercase().chars().filter(|c| c.is_alphabetic()).collect();
+    let on = |k: &str| style.get_or(k, "0") == "1";
+    let upright = face.replace("italic", "").replace("oblique", "");
+    let named = WEIGHTS.iter().position(|w| w.to_lowercase() == upright).map(|i| (i as f64 + 1.0) * 100.0);
+    let weight = named.unwrap_or(if on("bold") { 700.0 } else { 400.0 });
+    (weight, on("italic") || upright.len() < face.len())
 }
 
 #[cfg(test)]

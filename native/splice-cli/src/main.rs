@@ -415,7 +415,15 @@ fn render_frame(args: &Args) -> Result<ExitCode, Fail> {
     };
     let gpu = gpu()?;
     let mut engine = Engine::new(&gpu, engine_options(args)?);
-    let (tex, enc, report) = engine.render_frame(&gpu, seq, frame, w, h, Strictness::Monitor)?;
+    let mut drawn = engine.render_frame(&gpu, seq, frame, w, h, Strictness::Monitor)?;
+    if splice_engine::title::waiting(&drawn.2.notices) {
+        // A picture in a file is not drawn again when the fonts have been read, as a monitor's is.
+        splice_engine::fonts::fonts()
+            .wait(splice_engine::title::EXPORT_WAIT)
+            .ok_or_else(|| Fail(1, "This computer's fonts could not be read in time to draw the titles.".into()))?;
+        drawn = engine.render_frame(&gpu, seq, frame, w, h, Strictness::Monitor)?;
+    }
+    let (tex, enc, report) = drawn;
     let out = Path::new(out);
     let ext = out.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     match ext.as_str() {

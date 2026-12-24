@@ -41,6 +41,9 @@ pub struct Prefs {
     pub ffmpeg: Option<PathBuf>,
     /// The last export's format or preset.
     pub last_export: crate::recipe::Last,
+    /// Looks saved for titles.
+    #[serde(deserialize_with = "crate::title_looks::read")]
+    pub title_looks: Vec<crate::title_looks::Look>,
 }
 
 impl Default for Prefs {
@@ -60,6 +63,7 @@ impl Default for Prefs {
             recent_folders: Vec::new(),
             ffmpeg: None,
             last_export: crate::recipe::Last::default(),
+            title_looks: Vec::new(),
         }
     }
 }

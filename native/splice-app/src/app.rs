@@ -380,6 +380,7 @@ pub struct SpliceApp {
     pub captions: crate::captions::CaptionsView,
     /// The title and action safe areas show on the program monitor.
     pub safe_areas: bool,
+    pub titles: crate::title_drag::TitlesView,
     /// Where the source picture was drawn last frame.
     pub source_rect: Option<egui::Rect>,
     /// Saves, autosaves and folder listings running off the interface thread.
@@ -538,6 +539,7 @@ impl SpliceApp {
             markers: Default::default(),
             captions: Default::default(),
             safe_areas: false,
+            titles: Default::default(),
             source_rect: None,
             background: Default::default(),
             generation: 0,
@@ -1246,7 +1248,9 @@ impl SpliceApp {
             .rendered
             .as_ref()
             .is_some_and(|(rt, rp, rs)| *rt == t && splice_model::ValidProject::ptr_eq(rp, &p) && *rs == size);
-        if same && !self.program_force && self.transport.rate == 0.0 && self.program.last != Drawn::Waiting {
+        // (Drawn again, too, once the fonts its titles were not drawn in have been read.)
+        let fonts = splice_engine::title::waiting(self.program.renderer.notices());
+        if same && !self.program_force && self.transport.rate == 0.0 && self.program.last != Drawn::Waiting && !fonts {
             return false;
         }
         self.program_force = false;
@@ -1371,6 +1375,9 @@ impl SpliceApp {
         busy |= self.queue.unfinished() > 0 || self.interchange.is_some();
         self.program.renderer.set_waker(&ctx);
         busy |= self.update_program();
+        if splice_engine::title::waiting(self.program.renderer.notices()) {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
         phases.mark("program monitor");
         busy |= self.source.update(self.gpu.as_ref());
         phases.mark("source monitor");
@@ -1725,6 +1732,8 @@ impl SpliceApp {
                 self.menu_item(ui, "Zoom in", Action::ZoomIn);
                 self.menu_item(ui, "Zoom out", Action::ZoomOut);
                 self.menu_item(ui, "Zoom to fit", Action::ZoomFit);
+                ui.separator();
+                ui.checkbox(&mut self.safe_areas, crate::title_ui::SAFE_AREAS);
             });
             ui.menu_button("Help", |ui| {
                 if ui.button("Report a bug…").clicked() {

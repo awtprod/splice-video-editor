@@ -100,9 +100,38 @@ architecture document's evidence (`docs/native/architecture.md`, "Phase 2").
   rest; `pictureDip` retimes it. A disabled side dissolves or wipes against what is below.
   `transitionClock` retimes dissolves and wipes. Premiere transitions the editor cannot
   reproduce (`native`) play as dissolves, with a notice.
-- **Titles**: DM Sans or IBM Plex Mono (bundled), size in percent of the frame height, colour,
-  anchor and alignment, 1.2 line pitch, stroke, the reference's 3-pixel black shadow,
-  keyframable opacity.
+- **Titles** (`title.rs`, `text.rs`, `fonts.rs`, `glyphs.rs`): any typeface the computer has, by
+  family, weight and italic; DM Sans and IBM Plex Mono are bundled. Size in percent of the frame
+  height, colour, anchor and alignment, letter and line spacing, outline, shadow (colour,
+  strength, offset, softness; the reference's 3-pixel black one when none is set) and a
+  background box. The picture is a clip's: position, scale, rotation, crop, masks, blend mode,
+  grade, opacity and their keyframes apply as to a video clip. A title is drawn once for each
+  look and size and then moved on the GPU: at 4K, three animated titles cost one drawing each
+  for the whole clip (`cost_of_three_animated_titles_at_4k` measures it).
+  - *Fonts* are listed on a thread of their own (names only), read when a title needs one and kept
+    up to 192 MiB. A file that cannot be read is left out. `SPLICE_FONT_DIRS` (a path list)
+    replaces the system's font folders. A typeface that is not here is drawn in DM Sans and
+    reported ("font "X" is not available; DM Sans is used") by the frame, the inspector and the export;
+    the project keeps the name. While the fonts are still being read the monitor draws such a title
+    in DM Sans, says so and draws it again when they are there (it waits 5 s at most, once); an
+    export waits up to 3 minutes and is refused after that, never written in the stand-in.
+  - *Text* is shaped with harfrust (HarfBuzz's rules): ligatures, kerning, marks, Arabic joining,
+    and bidirectional lines. A character the typeface lacks is taken from an installed font that
+    has it (Noto and the systems' own first), a box is drawn when none has. Colour emoji are
+    drawn from COLR shapes (versions 0 and 1, a layer in the text's colour too) and from PNG
+    strikes (CBDT, sbix), not from SVG tables. Letter spacing goes between characters as a reader
+    sees them, not inside an Indian syllable. Not here: vertical text, variable-font axes other than weight and
+    italic, OpenType features by choice.
+  - *Bounds*: 500 characters and 20 lines are drawn, a title's picture is at most 8192 pixels a side
+    and 4096² in area (drawn smaller and enlarged beyond it), 128 pictures or 384 MiB are kept.
+    A glyph is read and drawn once however often it is there; colour ones have at most 640 pixels a
+    side and 4096² together. What a font asks for is counted before it is drawn (`glyph_cost.rs`: points,
+    CFF programs, layers of layers) and limited for each glyph and for the title, in work, not
+    in time, so every computer draws the same. A colour glyph over its share is drawn at a
+    quarter of the size, then plain; a typeface over it is replaced by DM Sans; the last two are
+    reported. No ordinary font comes near (Noto CJK's heaviest character has a thirtieth of its
+    share in a title of 500 different ones). Listing reads each table once, at most 64 MiB of a file
+    and 4 GiB of all.
 - **Generators**: Premiere's black video.
 - **Nested sequences** (`nest.rs`): the reference renders a nest into an intermediate file at
   the nest's own size and rate and cuts that file into the parent. The engine plans the nest's
