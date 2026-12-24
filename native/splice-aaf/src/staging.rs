@@ -68,7 +68,12 @@ impl Staging {
         // Its final name, made new (fails if it exists), then locked before anything else is
         // written in it. A scan in between finds no lock file: "possibly in use", never "safe".
         let root = folder.join(format!("{STAGING}{}", &seed[..13]));
-        std::fs::create_dir(&root).map_err(|e| io(&root, e))?;
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut private = std::fs::DirBuilder::new();
+        // What is staged may replace a file others cannot read.
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
+        private.create(&root).map_err(|e| io(&root, e))?;
         // Held until this is dropped or the process ends: the folder is live while it is held.
         let lock_path = root.join(LOCK);
         let locked = std::fs::OpenOptions::new()
@@ -195,7 +200,8 @@ impl Staging {
                 if self.fail_publish_at == Some(n + 1) {
                     return Err(format!("simulated failure publishing {}", destination.display()));
                 }
-                place(staged, destination, self.copy_publish)?;
+                let previous = done.last().and_then(|d| d.1.as_deref());
+                place(staged, destination, previous, self.copy_publish)?;
                 if let Some(last) = done.last_mut() {
                     last.2 = true;
                 }
@@ -363,11 +369,29 @@ pub fn leftovers(folder: &Path) -> Vec<String> {
     notes
 }
 
-/// Moves `staged` to `destination` (`destination` is free: any earlier file was moved aside).
+#[cfg(feature = "media")]
+pub(crate) use splice_media::place::{create, like};
+
+/// Without `media` a file is made and replaced with the usual permissions.
+#[cfg(not(feature = "media"))]
+pub(crate) fn create(temp: &Path, _: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().write(true).create_new(true).open(temp)
+}
+
+#[cfg(not(feature = "media"))]
+pub(crate) fn like(_: &Path, _: &Path) -> bool {
+    false
+}
+
+/// Moves `staged` to `destination` (`destination` is free: any earlier file was moved aside, to
+/// `previous`, whose permissions the new one gets).
 /// Across file systems (or with `copy`, the test hook), copies it into a new file beside the
 /// destination, under a unique name created new (never a name already there), and renames that
 /// into place; on a failure only that file is removed.
-fn place(staged: &Path, destination: &Path, copy: bool) -> Result<(), String> {
+fn place(staged: &Path, destination: &Path, previous: Option<&Path>, copy: bool) -> Result<(), String> {
+    if let Some(p) = previous {
+        like(staged, p);
+    }
     if !copy && std::fs::rename(staged, destination).is_ok() {
         return Ok(());
     }
@@ -375,7 +399,7 @@ fn place(staged: &Path, destination: &Path, copy: bool) -> Result<(), String> {
     for _ in 0..16 {
         let seed = crate::ids::text(&crate::ids::random_seed());
         let beside = destination.with_file_name(format!(".{name}.{}.splice-aaf-partial", &seed[..13]));
-        let mut out = match std::fs::OpenOptions::new().write(true).create_new(true).open(&beside) {
+        let mut out = match create(&beside, previous.unwrap_or(destination)) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(io(&beside, e)),
@@ -385,6 +409,9 @@ fn place(staged: &Path, destination: &Path, copy: bool) -> Result<(), String> {
             .and_then(|_| out.sync_all())
             .and_then(|_| {
                 drop(out);
+                if let Some(p) = previous {
+                    like(&beside, p);
+                }
                 std::fs::rename(&beside, destination)
             });
         return match copied {
@@ -597,6 +624,31 @@ mod tests {
         assert_eq!(names, [".notes.splice-aaf-partial", "notes"], "nothing but the deliverable lands beside it");
         let _ = fs::remove_dir_all(folder);
         let _ = fs::remove_dir_all(out);
+    }
+
+    /// A file not everybody can read stays so when it is replaced, and nobody else can read the new
+    /// one while it is staged.
+    #[cfg(all(unix, feature = "media"))]
+    #[test]
+    fn a_replaced_file_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        splice_testmedia::usual_umask();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        for copy in [false, true] {
+            let d = scratch("private");
+            let dst = d.join("mix.aaf");
+            fs::write(&dst, "old").unwrap();
+            fs::set_permissions(&dst, fs::Permissions::from_mode(0o640)).unwrap();
+            let mut s = Staging::new(&d, "media").unwrap();
+            s.copy_publish = copy;
+            assert_eq!(mode(&s.root), 0o700);
+            let files =
+                [("a", dst.clone()), ("b", d.join("new.wav"))].map(|(n, to)| (s.stage_bytes(n, b"new").unwrap(), to));
+            s.publish(&files).unwrap();
+            assert_eq!((mode(&dst), mode(&d.join("new.wav"))), (0o640, 0o644), "copied: {copy}");
+            assert_eq!(fs::read(&dst).unwrap(), b"new");
+            let _ = fs::remove_dir_all(d);
+        }
     }
 
     /// The review's reproduction: a live export's lock file made unreadable (read-only, so a

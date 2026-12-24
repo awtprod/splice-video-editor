@@ -252,6 +252,8 @@ pub struct ExportOutcome {
     pub warnings: Vec<String>,
     /// The caption files that could not be written, one line each (in the warnings too).
     pub unwritten: Vec<String>,
+    /// How many caption files there are beside it.
+    pub captions: usize,
     pub seconds: f64,
 }
 
@@ -707,13 +709,17 @@ pub fn start(
                     &settings.caption_keep,
                     beside,
                 );
-                warnings.splice(0..0, unwritten.iter().cloned());
+                if !unwritten.is_empty() {
+                    let again = "The captions can be exported on their own: Export SRT… in the Captions panel.";
+                    warnings.splice(0..0, unwritten.iter().cloned().chain([again.into()]));
+                }
                 warnings.extend(notes);
                 Ok(ExportOutcome {
                     path: path.clone(),
                     report,
                     audio: audio_report,
                     warnings,
+                    captions: if cues.is_empty() { 0 } else { settings.caption_targets.len() - unwritten.len() },
                     unwritten,
                     seconds: started.elapsed().as_secs_f64(),
                 })

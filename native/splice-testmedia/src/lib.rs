@@ -70,6 +70,64 @@ pub fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// The umask most systems have, under which a new file is readable by all, whatever the tests were
+/// started with. For this thread and those it starts, so no test that runs meanwhile is touched;
+/// where that cannot be, it stays as it is.
+#[cfg(unix)]
+pub fn usual_umask() {
+    // SAFETY: unshare(2) with CLONE_FS gives this thread a umask (and current folder) of its own,
+    // umask(2) sets it.
+    #[cfg(target_os = "linux")]
+    unsafe {
+        if libc::unshare(libc::CLONE_FS) == 0 {
+            libc::umask(0o022);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn c_path(path: &Path) -> std::ffi::CString {
+    std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str())).expect("a path without NUL")
+}
+
+/// Lets another user (65534, `nobody`) read and write the file `path` by its access list (POSIX
+/// ACL), and nobody else but the owner; of a folder, every file made in it from now on. False where
+/// the file system has no such lists.
+#[cfg(target_os = "linux")]
+pub fn share(path: &Path) -> bool {
+    let (name, rights) =
+        if path.is_dir() { (c"system.posix_acl_default", 7u16) } else { (c"system.posix_acl_access", 6) };
+    // Version 2, then tag, rights and id: the owner, the user named, the group, the mask, others.
+    const NO_ID: u32 = u32::MAX;
+    let mut list = 2u32.to_le_bytes().to_vec();
+    for (tag, rights, id) in
+        [(1u16, rights, NO_ID), (2, rights, 65534), (4, 0, NO_ID), (16, rights, NO_ID), (32, 0, NO_ID)]
+    {
+        list.extend([tag.to_le_bytes(), rights.to_le_bytes()].concat());
+        list.extend(id.to_le_bytes());
+    }
+    // SAFETY: two C strings and `list.len()` bytes of `list`.
+    unsafe { libc::setxattr(c_path(path).as_ptr(), name.as_ptr(), list.as_ptr().cast(), list.len(), 0) == 0 }
+}
+
+/// Takes the access list of the file `path` away.
+#[cfg(target_os = "linux")]
+pub fn clear_access_list(path: &Path) {
+    // SAFETY: two C strings.
+    unsafe { libc::removexattr(c_path(path).as_ptr(), c"system.posix_acl_access".as_ptr()) };
+}
+
+/// The access list of the file `path`, as the system stores it.
+#[cfg(target_os = "linux")]
+pub fn access_list(path: &Path) -> Option<Vec<u8>> {
+    let mut list = vec![0u8; 65536];
+    let name = c"system.posix_acl_access".as_ptr();
+    // SAFETY: two C strings; at most `list.len()` bytes are written into `list`.
+    let len = unsafe { libc::getxattr(c_path(path).as_ptr(), name, list.as_mut_ptr().cast(), list.len()) };
+    list.truncate(usize::try_from(len).ok()?);
+    Some(list)
+}
+
 /// An executable shell script (Unix), standing in for a program. Another process writes it: were
 /// this one to, a child being started meanwhile by another test's thread would hold the file open
 /// for writing, and starting the script would fail ("Text file busy").

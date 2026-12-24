@@ -3885,6 +3885,9 @@ dependencies = [
 [[package]]
 name = "splice-testmedia"
 version = "0.2.0-alpha.1"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "sqlite-wasm-rs"

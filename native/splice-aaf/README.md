@@ -72,7 +72,8 @@ an earlier turnover's file in the way is first moved aside, and if any move fail
 published so far is taken back out and every earlier file restored (`src/staging.rs`). A failure at
 any point leaves the destination as it was (`tests/safety.rs` checks the hashes of an earlier
 turnover after failures decoding, publishing a WAV, publishing the AAF, and an AAF path that is in
-the way). A region larger than a RIFF WAV can hold (4 GB: about 8.2 hours of mono 24-bit at
+the way). A file replaced keeps its permissions (with `media`), and the staging folder is its owner's
+alone. A region larger than a RIFF WAV can hold (4 GB: about 8.2 hours of mono 24-bit at
 48 kHz) is refused before any file is written; RF64 is not written.
 
 ## Consolidation through splice-audio
