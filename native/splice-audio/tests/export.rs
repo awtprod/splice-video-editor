@@ -1,6 +1,9 @@
 //! Exports and sources as delivered: the limiter on the final sample, missing media inside a
 //! nested sequence, speaker layouts of real files, positions out of range.
 
+#[allow(dead_code)] // The rest is for the writers of other formats.
+mod layouts;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -185,6 +188,47 @@ fn every_sound_tool_is_in_the_sound_an_export_delivers() {
         assert!(most > 0.001, "{tool} makes no difference: {most}");
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Where two sounds meet at a cut, an export holds what the mix plays, whatever lies before the cut
+/// and comes after it (camera sound, linked, silenced, a frame short), cut, dissolved or dipped.
+#[test]
+fn an_export_holds_every_way_two_sounds_meet_at_a_cut() {
+    let sound = |f: f32| {
+        (0..RATE * 40).map(|i| ((i / 2) as f32 * f / RATE as f32 * std::f32::consts::TAU).sin() * 0.4).collect()
+    };
+    let mut mem = MemoryProvider::new();
+    mem.insert("lead", RATE, 2, sound(220.0));
+    mem.insert("next", RATE, 2, sound(554.0));
+    let mem: Arc<dyn SourceProvider> = Arc::new(mem);
+    let media = ["lead", "next"].map(
+        |n| json!({"id": n, "name": n, "type": "video", "duration": 20, "src": format!("{n}.mov"), "audioChannels": 2}),
+    );
+    // Around the cut, transitions and a fade out before it included.
+    let (first, stop) = (layouts::CUT - 12, layouts::CUT + 15);
+    let samples = (stop - first) as usize * RATE as usize / 25;
+    let open = Finishing { ceiling: None, ..Default::default() };
+    let (mut done, mut sounds) = (0, std::collections::HashSet::new());
+    for case in layouts::cases(25.0, &json!(media)) {
+        if case.told != "auto" || !matches!(case.before, 0 | 6) {
+            continue;
+        }
+        let p = project(case.project.clone());
+        let never = AtomicBool::new(false);
+        let mut export = deliver::program(&p, (first, stop), open, mem.clone(), &never, || ()).unwrap();
+        let mut out = vec![0f32; samples * 2];
+        export.source.read(0, &mut out).unwrap();
+        let plan = Arc::new(Plan::new(&p, &PlanOptions::default()).unwrap());
+        let mut mix = vec![vec![0f32; samples]; 2];
+        let from = first * i64::from(RATE) / 25;
+        Mixer::new(plan, mem.clone(), MixerOptions::default()).render(from, &mut mix, samples).unwrap();
+        let differs = out.chunks(2).enumerate().position(|(i, f)| f != [mix[0][i], mix[1][i]]);
+        assert_eq!(differs, None, "{case}");
+        done += 1;
+        sounds.insert(out.iter().map(|x| x.to_bits()).collect::<Vec<_>>());
+    }
+    assert!(done > 300 && sounds.len() > 30, "{done} cases, {} different sounds", sounds.len());
+    println!("{done} cases, {} different sounds", sounds.len());
 }
 
 #[test]
