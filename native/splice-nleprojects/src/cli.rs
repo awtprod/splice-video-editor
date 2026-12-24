@@ -359,6 +359,22 @@ pub fn premiere_save(json: &[u8], o: &Options) -> Result<Vec<u8>> {
     crate::premiere::save_project(&value, &o.roots)
 }
 
+/// What a project saved by [`premiere_save`] leaves behind, a line for each media item with an
+/// input colour or LUT.
+pub fn premiere_not_carried(json: &[u8]) -> Vec<String> {
+    let value: Json = serde_json::from_slice(json).unwrap_or_default();
+    let media = value.get("media").and_then(Json::as_array).map(Vec::as_slice).unwrap_or_default();
+    let find = |id: &str| media.iter().find(|m| m.get("id").and_then(Json::as_str) == Some(id));
+    let mut out = Vec::new();
+    for m in media {
+        if let Some(input) = splice_model::input_color::not_carried(m, find) {
+            let name = m.get("name").and_then(Json::as_str).unwrap_or("A media item");
+            out.push(format!("{name}: its {input} is not carried; set it where you open this."));
+        }
+    }
+    out
+}
+
 /// What a command writes, to check the destination against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Output {

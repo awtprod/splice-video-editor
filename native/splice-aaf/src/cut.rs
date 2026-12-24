@@ -427,8 +427,20 @@ pub fn build_cut(project: &Json, options: &CutOptions, resolver: &Resolver) -> R
     if frames_timecode(tc_start + cut.frames, rate, drop).is_err() {
         return refuse("The sequence runs past 24 hours of timecode; choose an earlier start timecode");
     }
+    let items: HashMap<String, &Json> =
+        media_list.iter().filter_map(|m| Some((str_id(m.get("id").filter(|v| !v.is_null())?), m))).collect();
     for clip in clips.iter().filter_map(Json::as_object) {
         if let Some(event) = make_event(&mut cut, clip, &subclips) {
+            let input = clip.get("mediaId").and_then(|id| items.get(&str_id(id)));
+            if event.kind != Kind::Audio
+                && let Some(input) =
+                    input.and_then(|m| splice_model::input_color::not_carried(m, |id| items.get(id).copied()))
+            {
+                cut.report.note(format!(
+                    "{}: the {input} of its source is not carried; set it where you open this.",
+                    event.name
+                ));
+            }
             let item = clip.get("mediaId").map(str_id).and_then(|id| media_by_id.get(&id).copied());
             let fields: Vec<&str> = [
                 ("scene", "scene"),

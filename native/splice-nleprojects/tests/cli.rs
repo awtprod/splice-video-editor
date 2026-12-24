@@ -144,6 +144,13 @@ fn a_refused_or_failed_premiere_save_leaves_the_destination_as_it_was() {
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr));
     assert_eq!(opened(&std::fs::read(&dest).unwrap())["name"], "Edited cut");
     assert_eq!(files(&dir), vec!["Edit.prproj"]);
+    assert!(r.stderr.is_empty(), "{}", String::from_utf8_lossy(&r.stderr));
+    // An input colour Premiere does not get is named.
+    let mut log = edit.clone();
+    log["media"][0]["inputColor"] = serde_json::json!({"space": "sony-slog3"});
+    let r = run(&["premiere-save", "--output", s(&dest)], &serde_json::to_vec(&log).unwrap());
+    let said = String::from_utf8_lossy(&r.stderr);
+    assert!(r.status.success() && said.contains("its input colour (Sony S-Log3 / S-Gamut3) is not carried"), "{said}");
     // A destination that cannot be written: the save fails and changes nothing.
     #[cfg(unix)]
     {
