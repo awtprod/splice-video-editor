@@ -175,12 +175,18 @@ pub struct ModelError {
     pub message: String,
     /// Where the problem is, when known.
     pub context: Context,
+    /// What to tell the user instead where the reference's message names the wrong reason.
+    pub clearer: Option<Box<str>>,
 }
 
 impl ModelError {
     /// A refusal with a code and message.
     pub fn new(code: Code, message: impl Into<String>) -> ModelError {
-        ModelError { code, message: message.into(), context: Context::default() }
+        ModelError { code, message: message.into(), context: Context::default(), clearer: None }
+    }
+    /// The message to show the user.
+    pub fn shown(self) -> String {
+        self.clearer.map_or(self.message, String::from)
     }
     pub(crate) fn invalid_clip_volume(id: &str) -> ModelError {
         ModelError::new(Code::InvalidVolume, "This project file has an invalid clip volume.").at_clip(id)
