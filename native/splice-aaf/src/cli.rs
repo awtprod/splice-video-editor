@@ -402,10 +402,10 @@ mod tests {
         splice_testmedia::usual_umask();
         let dir = splice_testmedia::scratch("aaf-private");
         let out = dir.join("mix.aaf");
-        for asked in [0o644, 0o600] {
+        for asked in [0o644, 0o640] {
             super::write_replacing(&out, b"new").map_err(|e| e.message).unwrap();
             assert_eq!(out.metadata().unwrap().permissions().mode() & 0o777, asked);
-            std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o640)).unwrap();
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

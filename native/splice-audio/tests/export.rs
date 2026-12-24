@@ -267,7 +267,8 @@ fn the_report_describes_the_file_written_even_when_the_target_cannot_be_reached(
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A WAV written over one that only its owner can read is as private, while it is written too.
+/// A WAV written over one that not everybody can read is as private, and its owner's alone while it is
+/// written.
 #[cfg(all(unix, feature = "media"))]
 #[test]
 fn a_private_file_stays_private() {
@@ -300,11 +301,12 @@ fn a_private_file_stays_private() {
     splice_testmedia::usual_umask();
     let dir = splice_testmedia::scratch("audio-private");
     let out = dir.join("mix.wav");
-    for (asked, seen) in [(0o644, vec![0o644]), (0o600, vec![0o600, 0o600])] {
+    for (asked, seen) in [(0o644, vec![0o644]), (0o640, vec![0o600, 0o640])] {
         let mut look = Look(&dir, 0, Vec::new());
         assert_eq!(render::write_wav(&mut look, &out, SampleFormat::Pcm24).unwrap(), 4800);
+        look.2.sort();
         assert_eq!((mode(&out), look.2), (asked, seen));
-        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o640)).unwrap();
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

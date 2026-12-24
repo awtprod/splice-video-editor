@@ -625,7 +625,7 @@ mod tests {
         let _ = fs::remove_dir_all(out);
     }
 
-    /// A file only its owner can read stays so when it is replaced, and nobody else can read the new
+    /// A file not everybody can read stays so when it is replaced, and nobody else can read the new
     /// one while it is staged.
     #[cfg(all(unix, feature = "media"))]
     #[test]
@@ -637,14 +637,14 @@ mod tests {
             let d = scratch("private");
             let dst = d.join("mix.aaf");
             fs::write(&dst, "old").unwrap();
-            fs::set_permissions(&dst, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::set_permissions(&dst, fs::Permissions::from_mode(0o640)).unwrap();
             let mut s = Staging::new(&d, "media").unwrap();
             s.copy_publish = copy;
             assert_eq!(mode(&s.root), 0o700);
             let files =
                 [("a", dst.clone()), ("b", d.join("new.wav"))].map(|(n, to)| (s.stage_bytes(n, b"new").unwrap(), to));
             s.publish(&files).unwrap();
-            assert_eq!((mode(&dst), mode(&d.join("new.wav"))), (0o600, 0o644), "copied: {copy}");
+            assert_eq!((mode(&dst), mode(&d.join("new.wav"))), (0o640, 0o644), "copied: {copy}");
             assert_eq!(fs::read(&dst).unwrap(), b"new");
             let _ = fs::remove_dir_all(d);
         }
