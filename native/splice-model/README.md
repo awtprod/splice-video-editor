@@ -9,7 +9,7 @@ From `native/` (it is a member of the native workspace and needs neither FFmpeg 
 ```sh
 cargo test -p splice-model                                       # unit, migration, conformance, property, boundary tests
 cargo test -p splice-model --test conformance -- --nocapture    # with the per-operation and per-reason tables
-cargo test -p splice-model --release --test perf -- --nocapture # edit timings at 1k, 10k and 20k clips
+cargo test -p splice-model --release --test perf -- --nocapture # edit timings at 1k, 10k and 20k clips, bulk edits at 10k
 cargo run -p splice-model --bin splice-model -- validate project.splice.json
 cargo run -p splice-model --bin splice-model -- migrate project.splice.json project.native.json
 # `splice` (splice-cli) has the same validate and convert, plus render-frame and export

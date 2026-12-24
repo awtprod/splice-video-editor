@@ -1002,8 +1002,8 @@ fn relative_path(file: &str, dir: &str) -> String {
     let same = |(a, b): &(&String, &String)| if windows { a.to_lowercase() == b.to_lowercase() } else { a == b };
     let (f, d) = (split(file), split(dir));
     let common = f.iter().zip(&d).take_while(same).count();
-    if windows && common == 0 {
-        // Another drive: no way there from here.
+    if windows && common < if file.starts_with(r"\\") { 2 } else { 1 } {
+        // Another drive, or another share of a server: no way there from here.
         return file.to_string();
     }
     let mut parts = vec!["..".to_string(); d.len() - common];
@@ -2032,6 +2032,7 @@ mod tests {
             (r"E:\Card\a.mov", r"C:\Show", r"E:\Card\a.mov"),
             (r"\\nas\film\a.mov", r"C:\Show", r"\\nas\film\a.mov"),
             (r"\\nas\film\a.mov", r"\\nas\film\edit", r"..\a.mov"),
+            (r"\\nas\film\a.mov", r"\\nas\edit\one", r"\\nas\film\a.mov"),
             ("/show/media/a.mov", "/show/edit", "../media/a.mov"),
             ("/show/a\\b.mov", "/show", "a\\b.mov"),
             ("/a.mov", "/", "a.mov"),
