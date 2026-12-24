@@ -16,7 +16,8 @@
 //! * speed and reverse are Premiere's `Time Remap` filter; clip gain, fades and volume keyframes
 //!   are `Audio Levels`; scale, position and rotation are `Basic Motion`; opacity is `Opacity`;
 //! * titles are `generatoritem` Text generators, markers are `marker` elements, and the sequence
-//!   carries its start `timecode`.
+//!   carries its start `timecode`; a clip's markers count from its `in`, which a comment at the
+//!   head says ([`COUNTED`]): earlier files counted from the start of the media.
 //!
 //! Untrusted input never panics: every number read is bounded (`_int` refuses beyond 10^18),
 //! arithmetic on them is exact (rationals) or widened, and the tree is at most 64 levels deep.
@@ -28,7 +29,7 @@ use num_traits::{One, Signed, ToPrimitive, Zero};
 use serde_json::{Map, Value};
 
 use crate::budget::Budget;
-use crate::cut::{Cut, Event, Marker, Report, Result};
+use crate::cut::{Cut, Event, Marker, Report, Result, marker_length};
 use crate::media::{self, MediaRoots, Source};
 use crate::project::{self, StartFrames, Timeline};
 use crate::py::{self, jf};
@@ -40,6 +41,9 @@ const FORMAT: &str = "XML";
 const VERSION: &str = "5";
 const TICKS: i64 = 254_016_000_000;
 const HEADER: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE xmeml>\n";
+/// Says how the clip markers of a file are counted: Splice before this, and the reference still,
+/// counted them from the start of the media, and nothing else in their files tells the two apart.
+const COUNTED: &str = "<!-- Splice: clip markers count from the in point of their clip -->\n";
 /// +12 dB, the Audio Levels maximum.
 const MAX_LEVEL: f64 = 3.98109;
 /// The highest frame rate a timebase can name.
@@ -921,12 +925,12 @@ impl<'a> Writer<'a> {
         if !self.marked.contains(&event.id) {
             self.marked.insert(event.id.clone());
             for marker in &event.markers {
-                let at_source =
-                    marker.source.clone().ok_or("unsupported operand type(s) for *: 'NoneType' and 'Fraction'")?;
-                let at = ratio::floor(&(&at_source * &self.rate / &event.speed));
-                let out = ratio::floor(&((&at_source + q(marker.duration) / &self.rate) * &self.rate / &event.speed));
-                let out = if marker.duration != 0 { Some(std::cmp::max(&at + 1, out)) } else { Some(BigInt::from(-1)) };
-                marker_el(&mut item, marker, &at, out);
+                // Counted from the clip's In like its keyframes, so that it is on the frame meant
+                // on a reversed clip and where the In is between two frames.
+                let at = &head + (marker.frame - event.record_in);
+                let length = marker_length(event, marker);
+                let out = if length != 0 { &at + length } else { BigInt::from(-1) };
+                marker_el(&mut item, marker, &at, Some(out));
             }
         }
         track.push(item);
@@ -1374,7 +1378,8 @@ pub fn write(cut: &mut Cut) -> Result<String> {
     };
     let result = writer.document().map(|mut root| {
         indent(&mut root, 0);
-        format!("{HEADER}{}\n", root.tostring())
+        let counted = if shared.events.iter().any(|e| !e.markers.is_empty()) { COUNTED } else { "" };
+        format!("{HEADER}{counted}{}\n", root.tostring())
     });
     let Writer { report, .. } = writer;
     cut.report = report;
@@ -1492,19 +1497,11 @@ fn b64decode_strict(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// `_read_marker(marker, rate, speed)`.
-fn read_marker(marker: &Element, rate: &Q, speed: &Q) -> Result<Option<Value>> {
-    let Some(at) = int_in(marker, "in")? else {
-        return Ok(None);
-    };
-    if at < 0 {
-        return Ok(None);
-    }
+/// `_read_marker(marker, rate, speed)`, `time` being that of its `in` frame `at`.
+fn read_marker(marker: &Element, rate: &Q, speed: &Q, at: i64, time: &Q) -> Result<Value> {
     let mut found = Map::new();
-    found.insert("time".into(), jf(ratio::to_f64(&(q(at) / rate * speed))));
-    let name_text = marker.findtext("name");
-    let name = py::strip(or(&name_text, "Marker"));
-    found.insert("name".into(), Value::from(if name.is_empty() { "Marker" } else { name }));
+    found.insert("time".into(), jf(ratio::to_f64(time)));
+    found.insert("name".into(), Value::from(marker_name(marker)));
     let comment = marker.findtext("comment");
     let note = py::strip(or(&comment, ""));
     if !note.is_empty() {
@@ -1514,7 +1511,46 @@ fn read_marker(marker: &Element, rate: &Q, speed: &Q) -> Result<Option<Value>> {
     if out > at {
         found.insert("duration".into(), jf(ratio::to_f64(&((q(out) - q(at)) / rate * speed))));
     }
-    Ok(Some(Value::Object(found)))
+    Ok(Value::Object(found))
+}
+
+fn marker_name(marker: &Element) -> String {
+    let text = marker.findtext("name");
+    let name = py::strip(or(&text, "Marker"));
+    if name.is_empty() { "Marker".into() } else { name.to_string() }
+}
+
+/// How a file counts the frames of its clip markers.
+#[derive(Clone, Copy, PartialEq)]
+enum Counted {
+    /// From the clip's `<in>`, as its keyframes: Splice's own word ([`COUNTED`]).
+    FromIn,
+    /// From the start of the media, forwards on a reversed clip too: a file of an older Splice or
+    /// of the reference.
+    FromMedia,
+    /// Another application's: from the clip's `<in>`, and from the start of the media where that
+    /// is outside the clip.
+    Unknown,
+}
+
+impl Counted {
+    fn of(data: &[u8], sequence: &Element) -> Counted {
+        let (head, word) = (&data[..data.len().min(500)], COUNTED.trim_end().as_bytes());
+        // Splice names its sequence and tracks thus, and says no more of the sequence there;
+        // Premiere Pro adds attributes of its own and a `<uuid>`.
+        let tracks = sequence.findall("media/video/track");
+        if head.windows(word.len()).any(|w| w == word) {
+            Counted::FromIn
+        } else if sequence.attrs.len() == 1
+            && sequence.get("id") == Some("sequence-1")
+            && sequence.find("uuid").is_none()
+            && tracks.iter().enumerate().all(|(i, t)| t.get("MZ.TrackName") == Some(&format!("V{}", i + 1)))
+        {
+            Counted::FromMedia
+        } else {
+            Counted::Unknown
+        }
+    }
 }
 
 /// One imported clip: the reference's dict (`d`, public keys in insertion order, exact times as
@@ -1594,6 +1630,7 @@ struct Reader<'a, 'b> {
     clips: Vec<Clip>,
     markers: Vec<Value>,
     named: HashSet<String>,
+    counted: Counted,
     name: String,
     rate: Q,
     start_frames: Option<i64>,
@@ -1603,7 +1640,7 @@ struct Reader<'a, 'b> {
 }
 
 impl<'a, 'b> Reader<'a, 'b> {
-    fn new(root: &'a Element, budget: &'b mut Budget) -> Result<Reader<'a, 'b>> {
+    fn new(root: &'a Element, data: &[u8], budget: &'b mut Budget) -> Result<Reader<'a, 'b>> {
         if root.tag == "fcpxml" {
             return Err("This is FCPXML, not Final Cut Pro 7 XML".into());
         }
@@ -1641,6 +1678,7 @@ impl<'a, 'b> Reader<'a, 'b> {
             clips: Vec::new(),
             markers: Vec::new(),
             named: HashSet::new(),
+            counted: Counted::of(data, sequence),
             name: String::new(),
             rate: q(25),
             start_frames: None,
@@ -1691,8 +1729,8 @@ impl<'a, 'b> Reader<'a, 'b> {
         }
         self.merge_sound();
         for marker in sequence.findall("marker") {
-            if let Some(found) = read_marker(marker, &self.rate, &q(1))? {
-                self.markers.push(found);
+            if let Some(at) = int_in(marker, "in")?.filter(|at| *at >= 0) {
+                self.markers.push(read_marker(marker, &self.rate, &q(1), at, &(q(at) / &self.rate))?);
             }
         }
         Ok(())
@@ -1959,7 +1997,8 @@ impl<'a, 'b> Reader<'a, 'b> {
                 self.warnings.push(format!("{name} has a variable speed ramp; Splice imported its constant speed."));
             }
         }
-        let speed = ratio::limit_denominator(&speed, 100_000);
+        // (One that rounds to nothing is taken for 100 %, as 0 is.)
+        let speed = Some(ratio::limit_denominator(&speed, 100_000)).filter(|s| !s.is_zero()).unwrap_or_else(|| q(1));
         let clip_in = int_or(item, "in", 0)?;
         let clip_out = int_or(item, "out", 0)?;
         let ticks_in = int_in(item, "pproTicksIn")?;
@@ -2030,17 +2069,71 @@ impl<'a, 'b> Reader<'a, 'b> {
         } else {
             self.levels(item, &mut clip, clip_in)?;
         }
-        let mut markers = Vec::new();
-        for marker in item.findall("marker").into_iter().take(1000) {
-            if let Some(found) = read_marker(marker, &self.rate, &speed)? {
-                markers.push(found);
-            }
-        }
+        let grid = rate_of(definition.into(), &self.rate)?;
+        let markers = self.clip_markers(item, &clip, clip_in, end - start, &grid)?;
         if !markers.is_empty() {
             clip.d.insert("markers".into(), Value::Array(markers));
         }
         self.clips.push(clip);
         Ok(Some(self.clips.len() - 1))
+    }
+
+    /// The markers of `item`, which starts at `<in>` `clip_in` and plays `frames` frames of a file
+    /// of rate `grid`. Those the clip does not show stay on it, and are named.
+    fn clip_markers(&mut self, item: &Element, clip: &Clip, clip_in: i64, frames: i64, grid: &Q) -> Result<Vec<Value>> {
+        let step = &clip.speed / &self.rate;
+        let end = &clip.inn + q(frames) * &step;
+        let inside = |time: &Q| *time >= clip.inn && *time < end;
+        // Backwards from its Out on a reversed clip, where a frame's source time is the start of
+        // what it plays.
+        let from_in = |at: i64| match clip.reverse {
+            true => &clip.inn + (q(frames) - q(1) - q(at) + q(clip_in)) * &step,
+            false => &clip.inn + (q(at) - q(clip_in)) * &step,
+        };
+        // The writer put the marker on a frame of its media and rounded that down to a frame of the
+        // sequence, so several times give `at`: the clip's frame is the one that starts nearest
+        // the media's frame among them.
+        let from_media = |at: i64| {
+            let (first, next) = (q(at) * &step, q(at + 1) * &step);
+            let near = &clip.inn + (q(at) - qi(&ratio::floor(&(&clip.inn / &step)))) * &step;
+            let on_grid = [ratio::round_half_up(&(&near * grid)), ratio::ceil(&(&first * grid))]
+                .into_iter()
+                .map(|frame| qi(&frame) / grid)
+                .find(|time| *time >= first && *time < next)
+                .unwrap_or(near);
+            let frame = ratio::round_half_up(&((on_grid - &clip.inn) / &step));
+            let frame = match next > clip.inn && first < end {
+                true => frame.clamp(BigInt::zero(), BigInt::from(frames - 1)),
+                false => frame,
+            };
+            &clip.inn + qi(&frame) * &step
+        };
+        let mut markers = Vec::new();
+        let mut lost = Vec::new();
+        for marker in item.findall("marker").into_iter().take(1000) {
+            let Some(at) = int_in(marker, "in")? else {
+                continue;
+            };
+            let time = match self.counted {
+                Counted::FromIn => from_in(at),
+                Counted::FromMedia => from_media(at),
+                Counted::Unknown => Some(from_in(at)).filter(|t| inside(t)).unwrap_or_else(|| from_media(at)),
+            };
+            if at < 0 || !inside(&time) {
+                lost.push(format!("\"{}\"", py::take(&marker_name(marker), 60)));
+            }
+            if at >= 0 && !time.is_negative() {
+                markers.push(read_marker(marker, &self.rate, &clip.speed, at, &time)?);
+            }
+        }
+        if !lost.is_empty() {
+            let name = clip.d.get("name").and_then(Value::as_str).unwrap_or("");
+            let more = if lost.len() > 20 { format!(" and {} more", lost.len() - 20) } else { String::new() };
+            lost.truncate(20);
+            let s = if lost.len() > 1 { "s" } else { "" };
+            self.warnings.push(format!("{name}: the clip does not show its marker{s} {}{more}.", lost.join(", ")));
+        }
+        Ok(markers)
     }
 
     /// (display width, height) of a file's picture in square pixels, or `None` when unknown.
@@ -2379,7 +2472,7 @@ fn set_key<'k>(keys: &mut Vec<(&'k str, Vec<Value>)>, key: &'k str, points: Vec<
 /// `xmeml.read(data, budget)`.
 pub fn read(data: &[u8], budget: &mut Budget, roots: &MediaRoots) -> Result<Value> {
     let root = xml::parse(data)?;
-    let mut reader = Reader::new(&root, budget)?;
+    let mut reader = Reader::new(&root, data, budget)?;
     reader.run()?;
     let clips: Vec<Value> = reader
         .clips

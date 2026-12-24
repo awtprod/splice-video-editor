@@ -49,7 +49,7 @@ fn every_layout_is_exported_as_it_is_heard_or_named_in_the_report() {
         // (No format has a mixer; the report says so. The transitions are compared without the mute.)
         let mut played = case.project.clone();
         played.as_object_mut().unwrap().remove("trackMix");
-        let played = heard(&played, FPS);
+        let played = heard(&played, FPS, case.cut);
         let exported = api::export_timeline(&case.project, &options, &common::env(&roots)).expect("exports");
         let files = |end: &str| -> Vec<Value> {
             let named = exported.files.iter().filter(|(n, _)| n.ends_with(end));
@@ -78,7 +78,7 @@ fn every_layout_is_exported_as_it_is_heard_or_named_in_the_report() {
         for ((format, end), table) in formats.iter().zip([".fcpxml", ".xml", ".otio", ".edl"]).zip(&mut tables) {
             let opened = joined(files(end));
             // (An EDL has no start timecode of a file, so the place in it is lost.)
-            let differ = differ(&played, &heard(&opened, FPS), *format != "sound EDL");
+            let differ = differ(&played, &heard(&opened, FPS, case.cut), *format != "sound EDL");
             let unsaid: Vec<_> = differ
                 .iter()
                 .filter(|m| !(after || **m == "lead" && (before || *format == "sound EDL" && levels)))

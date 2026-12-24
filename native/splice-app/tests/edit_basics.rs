@@ -1025,3 +1025,194 @@ fn clips_paste_into_a_nested_sequence_but_a_nest_not_into_itself() {
     assert!(e.contains("itself"), "{e}");
     assert_eq!(*app.doc.project(), before);
 }
+
+/// In and Out are around what the clip plays: a ramp's own amount, and a freeze frame's frame.
+#[test]
+fn match_frame_marks_what_a_ramped_clip_plays() {
+    let dir = common::scratch("basics-match-ramp");
+    let m = common::media(&dir);
+    let mut app = common::app(&dir);
+    let secs = |s: f64| Time::from_secs_f64(s).unwrap();
+    for (from, to, out) in [(100, 100, 1.25), (100, 50, 1.0), (0, 100, 0.75), (0, 0, 0.25 + 1.0 / 24.0)] {
+        let clip = serde_json::json!({"id": "v", "mediaId": "m", "type": "video", "track": 1, "start": 1, "duration": 1,
+            "in": 0.25, "embeddedAudio": false,
+            "keyframes": {"speed": [{"time": 0, "value": from}, {"time": 1, "value": to}]}});
+        show(
+            &mut app,
+            &serde_json::json!({"name": "P", "width": 640, "height": 360, "fps": 24, "clips": [clip],
+                "media": [{"id": "m", "name": "cam", "src": m.h264.to_str().unwrap(), "type": "video", "duration": 2,
+                    "fps": 24}]}),
+        );
+        app.run(Command::Seek(secs(1.5))).unwrap();
+        app.run(Command::MatchFrameOf("v".into())).unwrap();
+        let near = |t: Option<Time>, s: f64| (t.unwrap() - secs(s)).abs() < secs(1e-4);
+        let s = &app.source;
+        assert!(near(s.mark_in, 0.25) && near(s.mark_out, out), "{from} to {to}: {:?} {:?}", s.mark_in, s.mark_out);
+    }
+}
+
+/// Previous and Next marker stop at the sequence's markers, the ends of those with a length, and
+/// the selected clip's own, wherever its speed and direction put them; never twice on one frame.
+#[test]
+fn previous_and_next_marker_stop_at_the_selected_clips_markers_too() {
+    let dir = common::scratch("basics-marker-stops");
+    let mut app = common::app(&dir);
+    let marker = |id: &str, time: f64| serde_json::json!({"id": id, "name": id, "time": time});
+    let clip = |id: &str, start: i64, reverse: bool, speed: f64, markers: Vec<serde_json::Value>| {
+        serde_json::json!({"id": id, "mediaId": "m", "type": "video", "track": 1, "start": start, "duration": 2, "in": 1,
+            "reverse": reverse, "speed": speed, "embeddedAudio": false, "markers": markers})
+    };
+    let mut long = marker("long", 4.5);
+    long["duration"] = serde_json::json!(0.5);
+    show(
+        &mut app,
+        &serde_json::json!({"name": "P", "width": 640, "height": 360, "fps": 24,
+            "media": [{"id": "m", "name": "I", "src": "/c/i.mov", "type": "video", "duration": 60, "fps": 24}],
+            "clips": [
+                // Between two frames (12.4 and 30.4), and one the clip does not show.
+                clip("forward", 0, false, 2.0, vec![marker("a", 1.0 + 24.8 / 24.0), marker("b", 1.0 + 60.8 / 24.0), marker("c", 9.0)]),
+                // The first frame shown and the tenth.
+                clip("back", 2, true, 1.0, vec![marker("d", 1.0 + 47.0 / 24.0), marker("e", 1.0 + 38.0 / 24.0)])],
+            "markers": [marker("one", 0.75), long]}),
+    );
+    for (selected, stops) in [
+        (None, vec![18, 108, 120]),
+        (Some("forward"), vec![12, 18, 30, 108, 120]),
+        (Some("back"), vec![18, 48, 57, 108, 120]),
+    ] {
+        app.select(selected.into_iter().map(ClipId::from).collect(), SelectMode::Replace);
+        let mut go = |a: Action, from: i64| {
+            let rate = FrameRate::whole(24).unwrap();
+            app.run(Command::Seek(rate.frames(from))).unwrap();
+            let mut at = Vec::new();
+            loop {
+                let before = app.doc.editor.time;
+                app.run(Command::Action(a)).unwrap();
+                if app.doc.editor.time == before || at.len() > 9 {
+                    break at;
+                }
+                at.push(rate.frame_round(app.doc.editor.time));
+            }
+        };
+        assert_eq!(go(Action::NextMarker, 0), stops, "{selected:?}");
+        let back: Vec<i64> = stops.iter().rev().copied().collect();
+        assert_eq!(go(Action::PrevMarker, 130), back, "{selected:?}");
+    }
+}
+
+/// A marker in the last half frame of a clip is on the clip's last frame, not on the one after it:
+/// in the panel, for Previous and Next marker, and in the exported list and timelines.
+#[test]
+fn a_marker_in_the_last_half_frame_is_on_the_clips_last_frame_everywhere() {
+    let dir = common::scratch("basics-last-half-frame");
+    let mut app = common::app(&dir);
+    let clip = |id: &str, start: i64, speed: f64, at: f64| {
+        serde_json::json!({"id": id, "mediaId": "m", "type": "video", "track": 1, "start": start, "duration": 2, "in": 1,
+            "speed": speed, "embeddedAudio": false, "markers": [{"id": id, "name": id, "time": 1.0 + at / 24.0}]})
+    };
+    show(
+        &mut app,
+        &serde_json::json!({"name": "P", "width": 640, "height": 360, "fps": 24,
+            "media": [{"id": "m", "name": "I", "src": "/c/i.mov", "type": "video", "duration": 60, "fps": 24}],
+            "clips": [clip("one", 0, 1.0, 47.7), clip("two", 2, 2.0, 95.8), clip("three", 4, 1.0, 47.4)]}),
+    );
+    let p = app.doc.project().clone();
+    let rate = p.frame_rate;
+    let last = [47, 95, 143];
+    let rows = splice_app::markers::rows(&p);
+    assert_eq!(rows.iter().map(|r| r.at).collect::<Vec<_>>(), last.map(|f| rate.frames(f)));
+    let list = splice_app::markers::export_text(&p, &rows, true);
+    assert!(["01:23", "03:23", "05:23"].iter().all(|t| list.contains(t)), "{list}");
+    let exported = splice_model::migrate::export_reference(&p);
+    for ((id, frame), c) in ["one", "two", "three"].into_iter().zip(last).zip(exported["clips"].as_array().unwrap()) {
+        app.select(vec![id.into()], SelectMode::Replace);
+        app.run(Command::Seek(rate.frames(frame - 20))).unwrap();
+        app.run(Command::Action(Action::NextMarker)).unwrap();
+        assert_eq!(rate.frame_round(app.doc.editor.time), frame, "{id}");
+        let shown = splice_model::migrate::marker_frames(c.as_object().unwrap(), 24.0);
+        assert_eq!(shown(c["markers"][0]["time"].as_f64().unwrap()), Some(frame), "{id}");
+    }
+}
+
+/// The letters each line of text in the picture has.
+fn letters(h: &Harness<'_, SpliceApp>) -> Vec<String> {
+    fn lines(s: &egui::Shape, clip: egui::Rect, out: &mut Vec<String>) {
+        match s {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| lines(s, clip, out)),
+            egui::Shape::Text(t) => {
+                // (egui leaves out the lines that are not in view.)
+                let place = |r: &egui::epaint::text::PlacedRow| r.rect().translate(t.pos.to_vec2());
+                let rows = t.galley.rows.iter().filter(|r| place(r).y_range().intersects(clip.y_range()));
+                out.extend(rows.map(|r| r.glyphs.iter().map(|g| g.chr).collect::<String>()));
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    h.output().shapes.iter().for_each(|s| lines(&s.shape, s.clip_rect, &mut out));
+    out
+}
+
+/// A project whose names are far longer than any window opens, and draws what of each is in view:
+/// all their letters at once are more than the graphics card's buffer holds. The names stay whole.
+#[test]
+fn of_huge_names_what_is_in_view_is_drawn_and_they_are_kept_whole() {
+    let dir = common::scratch("basics-huge-names");
+    let mut app = common::app(&dir);
+    let huge = "Name ".repeat(20_000);
+    let lines = format!("first\n{huge}\nlast");
+    show(
+        &mut app,
+        &serde_json::json!({"name": huge, "width": 640, "height": 360, "fps": 24,
+            "media": [{"id": "m", "name": huge, "src": "/c/i.mov", "type": "video", "duration": 60, "fps": 24}],
+            "clips": [
+                {"id": "v", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 1, "title": huge,
+                    "embeddedAudio": false},
+                {"id": "t", "mediaId": null, "type": "title", "track": 2, "start": 0, "duration": 2, "in": 0,
+                    "title": lines}]}),
+    );
+    let mut h = harness(app, None, [1600.0, 960.0]);
+    for (tab, clip) in [(Tab::Inspector, "v"), (Tab::Inspector, "t"), (Tab::Effects, "v"), (Tab::Markers, "v")] {
+        h.state_mut().show_tab(tab);
+        h.state_mut().select(vec![clip.into()], SelectMode::Replace);
+        h.step();
+        h.step();
+        let drawn = letters(&h);
+        let longest = drawn.iter().map(|l| l.chars().count()).max().unwrap();
+        assert!(longest <= 1_000, "a line of {longest} letters in {tab:?}");
+        assert!(drawn.iter().any(|l| l.starts_with("Name Name ")), "{tab:?}: the start of one is there");
+    }
+    let p = h.state().doc.project();
+    assert_eq!((&p.name, &p.media[0].name), (&huge, &huge));
+    let title = |id: &str| p.clip(id).unwrap().title.clone().unwrap();
+    assert_eq!((title("v"), title("t")), (huge.clone(), lines));
+}
+
+/// Three hundred clips in view, each with a name of 5 MB: the picture has far fewer letters than the
+/// graphics card's buffer holds, and each clip shows the start of its name.
+#[test]
+fn three_hundred_clips_with_huge_names_are_one_small_picture() {
+    let dir = common::scratch("basics-many-huge-names");
+    let mut app = common::app(&dir);
+    let huge = "W".repeat(5_000_000);
+    let clip = |i: usize| {
+        serde_json::json!({"id": format!("c{i}"), "mediaId": "m", "type": "video", "track": i % 10 + 1, "start": i / 10 * 2,
+            "duration": 2, "in": 1, "embeddedAudio": false})
+    };
+    show(
+        &mut app,
+        &serde_json::json!({"name": "P", "width": 640, "height": 360, "fps": 24,
+            "media": [{"id": "m", "name": huge, "src": "/c/i.mov", "type": "video", "duration": 600, "fps": 24}],
+            "clips": (0..300).map(clip).collect::<Vec<_>>()}),
+    );
+    let mut h = harness(app, None, [1900.0, 1400.0]);
+    let started = std::time::Instant::now();
+    h.step();
+    h.step();
+    let drawn = letters(&h);
+    let names = drawn.iter().filter(|l| l.contains("WWW")).count();
+    let all: usize = drawn.iter().map(|l| l.chars().count()).sum();
+    println!("{names} names, {all} letters, two pictures in {:?}", started.elapsed());
+    assert!(names >= 100, "{names} names in view");
+    assert!(all < 50_000, "{all} letters");
+}

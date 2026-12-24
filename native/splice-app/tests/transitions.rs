@@ -4,12 +4,14 @@
 
 mod common;
 
-use common::gui::{gpu_app, harness, press, shoot};
+use common::gui::{gpu_app, harness, press, shoot, step_until};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use splice_app::app::SpliceApp;
 use splice_app::commands::{Command, SelectMode, SoundTarget};
+use splice_app::export::{ExportSettings, Mixdown};
+use splice_app::keymap::Action;
 use splice_app::transitions::{self, Look, TransitionEdit};
 use splice_model::edit::Edge;
 use splice_model::edit::ops::PlaceMode;
@@ -292,10 +294,16 @@ fn removing_a_pictures_transition_takes_the_sounds_with_it() {
         h.state_mut().run(Command::EditTransition(id.clone(), e)).unwrap();
         h.step();
     };
-    for (style, to) in [(Transition::Fade, AudioTransition::Crossfade), (Transition::Dissolve, AudioTransition::Dip)] {
+    for (style, to) in [
+        (Transition::Fade, AudioTransition::Crossfade),
+        (Transition::Dissolve, AudioTransition::Dip),
+        (Transition::Dissolve, AudioTransition::Cut),
+    ] {
         h.state_mut().run(Command::AddTransition(v.clone(), style)).unwrap();
+        assert!(sound(&h).is_some(), "it follows the picture, whatever the one before was told");
         run(&mut h, &a, TransitionEdit::Sound(to.clone()));
-        assert!(sound(&h).is_some_and(|s| s.crossfade == (to == AudioTransition::Crossfade)));
+        let crossfades = (to != AudioTransition::Cut).then_some(to == AudioTransition::Crossfade);
+        assert_eq!(sound(&h).map(|s| s.crossfade), crossfades);
         let (depth, before) = (undo_depth(&h), h.state().doc.project().clone());
         // By the menu's entry, and with Delete.
         if to == AudioTransition::Dip {
@@ -319,10 +327,120 @@ fn removing_a_pictures_transition_takes_the_sounds_with_it() {
     run(&mut h, &a, TransitionEdit::Remove);
     // Nor is a sound on a locked track changed.
     h.state_mut().run(Command::AddTransition(v.clone(), Transition::Dissolve)).unwrap();
-    run(&mut h, &a, TransitionEdit::Sound(AudioTransition::Crossfade));
-    h.state_mut().run(Command::TrackLock(splice_model::schema::TrackRef::audio(1).unwrap(), true)).unwrap();
-    run(&mut h, &v, TransitionEdit::Remove);
-    assert_eq!(second(&h, ClipKind::Audio).audio_transition, Some(AudioTransition::Crossfade));
+    let lock = |h: &mut Harness<'_, SpliceApp>, on| {
+        h.state_mut().run(Command::TrackLock(splice_model::schema::TrackRef::audio(1).unwrap(), on)).unwrap()
+    };
+    for to in [AudioTransition::Crossfade, AudioTransition::Cut] {
+        run(&mut h, &a, TransitionEdit::Sound(to.clone()));
+        lock(&mut h, true);
+        run(&mut h, &v, TransitionEdit::Remove);
+        assert_eq!(second(&h, ClipKind::Audio).audio_transition, Some(to));
+        lock(&mut h, false);
+        press(&mut h, Modifiers::COMMAND, Key::Z);
+        press(&mut h, Modifiers::COMMAND, Key::Z);
+        press(&mut h, Modifiers::COMMAND, Key::Z);
+        assert!(second(&h, ClipKind::Video).transition_kind() == Transition::Dissolve);
+    }
+}
+
+/// `project` as a Premiere project, its media in `folder`.
+fn as_premiere(project: &splice_model::ValidProject, folder: &std::path::Path) -> Vec<u8> {
+    let mut p = splice_model::migrate::export_reference(project);
+    for m in p["media"].as_array_mut().unwrap() {
+        let name = m["name"].as_str().unwrap().to_owned();
+        m["src"] = format!("/media/{name}").into();
+        m.as_object_mut().unwrap().remove("path");
+    }
+    let roots = splice_nleprojects::cli::Roots { media: Some(folder.to_path_buf()), assets: None };
+    splice_nleprojects::premiere::save_project(&p, &roots).unwrap()
+}
+
+/// The sound of the sequence as the export dialog delivers it, as 16-bit samples.
+fn mix(h: &mut Harness<'_, SpliceApp>, dir: &std::path::Path, name: &str) -> Vec<u8> {
+    let mut s = ExportSettings::new(name, dir);
+    s.preset = "prores_proxy".into();
+    s.mixdown = Mixdown::Stereo;
+    let (film, sound) = (s.path.clone(), dir.join(format!("{name}.pcm")));
+    h.state_mut().run(Command::Export(Box::new(s))).unwrap();
+    step_until(h, "the export", |a| a.export.is_none());
+    h.state_mut().dialog = None;
+    splice_testmedia::ffmpeg(&["-i", film.to_str().unwrap(), "-vn", "-f", "s16le", sound.to_str().unwrap()]);
+    std::fs::read(sound).unwrap()
+}
+
+#[test]
+fn a_sound_opened_as_a_cut_is_undone_pasted_and_exported_as_one() {
+    let _serial = serial();
+    let Some(mut h) = cut("tr-opened-cut", true) else { return };
+    let dir = std::path::PathBuf::from(&*h.state().doc.project().media[0].src).parent().unwrap().to_path_buf();
+    // The picture dissolves and the sound cuts, in a Premiere project of the two shots.
+    press(&mut h, Modifiers::COMMAND, Key::D);
+    let a = second(&h, ClipKind::Audio).id;
+    h.state_mut().run(Command::EditTransition(a, TransitionEdit::Sound(AudioTransition::Cut))).unwrap();
+    let file = dir.join("opened.prproj");
+    std::fs::write(&file, as_premiere(h.state().doc.project(), &dir)).unwrap();
+    let wait = |h: &mut Harness<'_, SpliceApp>| {
+        h.state_mut().wait_background(std::time::Duration::from_secs(60));
+        h.state_mut().dialog = None;
+        h.step();
+    };
+    h.state_mut().run(Command::OpenForeign(file, 0)).unwrap();
+    wait(&mut h);
+    let opened = h.state().doc.project().clone();
+    assert!(h.state().doc.foreign.is_some());
+    let kept = opened.media.iter().filter_map(|m| m.path.as_deref()).collect::<Vec<_>>();
+    assert!(!kept.is_empty() && kept.iter().all(|p| !p.contains(r"\\?\")), "{kept:?}");
+    let sound = |p: &splice_model::ValidProject, c: &Clip| splice_audio::plan::sound_in(p, c).unwrap();
+    let now = |h: &Harness<'_, SpliceApp>| sound(h.state().doc.project(), &second(h, ClipKind::Audio));
+    assert_eq!(second(&h, ClipKind::Audio).audio_transition, Some(AudioTransition::Cut), "marked");
+    assert!(now(&h).is_none() && span(&h, ClipKind::Video) == Some((24, 12)));
+
+    // Another dissolve in its place crossfades; undone, it cuts as it did.
+    let v = second(&h, ClipKind::Video).id;
+    h.state_mut().run(Command::EditTransition(v.clone(), TransitionEdit::Remove)).unwrap();
+    let removed = h.state().doc.project().clone();
+    h.state_mut().run(Command::AddTransition(v, Transition::Dissolve)).unwrap();
+    assert!(now(&h).is_some_and(|s| s.crossfade));
+    h.state_mut().run(Command::Action(Action::Undo)).unwrap();
+    assert_eq!(*h.state().doc.project(), removed);
+    h.state_mut().run(Command::Action(Action::Undo)).unwrap();
+    assert_eq!(*h.state().doc.project(), opened, "one step each");
+
+    // Both shots pasted after themselves come in as they do; and as an FCPXML brings them back.
+    let all: Vec<ClipId> = opened.clips.iter().map(|c| c.id.clone()).collect();
+    h.state_mut().run(Command::Select(all, SelectMode::Replace)).unwrap();
+    h.state_mut().run(Command::Action(Action::Copy)).unwrap();
+    h.state_mut().run(Command::Seek(rate().frames(48))).unwrap();
+    h.state_mut().run(Command::Action(Action::Paste)).unwrap();
+    let pasted = h.state().doc.project().clone();
+    assert_eq!(pasted.clips.len(), 8);
+    let s = splice_app::timeline_io::TimelineExport::new("Marked", &dir);
+    h.state_mut().run(Command::ExportTimeline(Box::new(s))).unwrap();
+    wait(&mut h);
+    let aaf = splice_app::interchange::AafSettings::new("Marked", &dir, rate());
+    splice_app::interchange::turnover(&pasted, None, &aaf).unwrap();
+    // The mix as exported is that of the shots without a dissolve, until the sound follows one.
+    let marked = mix(&mut h, &dir, "marked");
+    let pictures = pasted.clips.iter().filter(|c| c.transition_kind() == Transition::Dissolve);
+    let pictures: Vec<ClipId> = pictures.map(|c| c.id.clone()).collect();
+    for id in &pictures {
+        h.state_mut().run(Command::EditTransition(id.clone(), TransitionEdit::Remove)).unwrap();
+    }
+    assert!(!marked.is_empty() && mix(&mut h, &dir, "plain") == marked, "the marked sound is not a cut");
+    h.state_mut().run(Command::AddTransition(pictures[0].clone(), Transition::Dissolve)).unwrap();
+    assert!(mix(&mut h, &dir, "crossed") != marked, "a crossfade is not heard");
+    h.state_mut().run(Command::ImportTimeline(dir.join("Marked.fcpxml"))).unwrap();
+    wait(&mut h);
+    let imported = h.state().doc.project().clone();
+    for (what, p) in [("pasted", &pasted), ("from FCPXML", &imported)] {
+        let of = |kind| p.clips.iter().filter(move |c| c.kind == kind);
+        let pictures = of(ClipKind::Video).filter(|c| c.transition_kind() == Transition::Dissolve).count();
+        assert_eq!((pictures, of(ClipKind::Audio).count()), (2, 4), "{what}");
+        assert!(of(ClipKind::Audio).all(|c| sound(p, c).is_none()), "{what}: a sound crossfades");
+    }
+    let read = splice_aaf::reader::Aaf::read(&std::fs::read(&aaf.path).unwrap()).unwrap();
+    let comp = splice_aaf::inspect::composition(&read).unwrap();
+    assert!(!comp.tracks.is_empty() && comp.tracks.iter().all(|t| t.transitions.is_empty()), "in the AAF");
 }
 
 #[test]
@@ -342,10 +460,15 @@ fn removing_a_pictures_transition_takes_that_of_its_own_sound_too() {
         let p = h.state().doc.project();
         splice_audio::plan::sound_in(p, p.clip(&v).unwrap()).unwrap()
     };
-    for (style, to) in [(Transition::Fade, AudioTransition::Crossfade), (Transition::Dissolve, AudioTransition::Dip)] {
+    for (style, to) in [
+        (Transition::Fade, AudioTransition::Crossfade),
+        (Transition::Dissolve, AudioTransition::Dip),
+        (Transition::Dissolve, AudioTransition::Cut),
+    ] {
         h.state_mut().run(Command::AddTransition(v.clone(), style)).unwrap();
         h.state_mut().run(Command::EditTransition(v.clone(), TransitionEdit::Sound(to.clone()))).unwrap();
-        assert!(sound(&h).is_some_and(|s| s.crossfade == (to == AudioTransition::Crossfade)), "{to:?}");
+        let crossfades = (to != AudioTransition::Cut).then_some(to == AudioTransition::Crossfade);
+        assert_eq!(sound(&h).map(|s| s.crossfade), crossfades, "{to:?}");
         let (depth, before) = (undo_depth(&h), h.state().doc.project().clone());
         h.state_mut().run(Command::EditTransition(v.clone(), TransitionEdit::Remove)).unwrap();
         h.step();

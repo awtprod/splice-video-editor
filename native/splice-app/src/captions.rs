@@ -14,6 +14,7 @@ use splice_model::edit::captions::{self, CaptionFile, CaptionPatch};
 
 use crate::app::SpliceApp;
 use crate::commands::Command;
+use crate::system_clipboard::{Limited, field_limit};
 use crate::theme;
 
 /// The panel's state: a caption's text or time being typed (committed when let go).
@@ -117,13 +118,12 @@ impl SpliceApp {
                 let l = ui.label(RichText::new("Caption text").small().color(theme::MUTED));
                 let r = ui
                     .add(
-                        egui::TextEdit::multiline(&mut text)
+                        egui::TextEdit::multiline(&mut Limited(&mut text, captions::CAPTION_TEXT_LIMIT))
                             .desired_rows(2)
-                            .desired_width(f32::INFINITY)
-                            .char_limit(captions::CAPTION_TEXT_LIMIT),
+                            .desired_width(f32::INFINITY),
                     )
                     .labelled_by(l.id);
-                crate::system_clipboard::field_limit(ui.ctx(), r.id, captions::CAPTION_TEXT_LIMIT);
+                field_limit(ui.ctx(), r.id, captions::CAPTION_TEXT_LIMIT);
                 if r.changed() {
                     self.captions.text = Some((id.clone(), text.clone()));
                 }

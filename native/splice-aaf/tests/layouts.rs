@@ -4,7 +4,7 @@
 #[path = "../../splice-audio/tests/layouts/mod.rs"]
 mod layouts;
 
-use layouts::{CUT, Case, Table, cases, differ, heard};
+use layouts::{Case, LENGTH, Table, cases, cases_at, differ, heard};
 use serde_json::{Value, json};
 use splice_aaf::turnover::{self, Export};
 
@@ -28,7 +28,7 @@ fn turned_over(project: &Value) -> (Value, Vec<String>) {
 
 fn nested(id: &str, start: i64) -> Value {
     json!({"id": id, "mediaId": "nest", "type": "video", "track": 1, "start": start as f64 / FPS,
-        "duration": 4.8, "in": 0, "title": "", "volume": 100, "transition": "none"})
+        "duration": 70, "in": 0, "title": "", "volume": 100, "transition": "none"})
 }
 
 /// `import` reads the points of a clip's gain as if they ran over the clip up to the cut, where they
@@ -39,7 +39,7 @@ fn stretched(mut back: Value, case: &Case) -> Value {
     let first = clips.first_mut().filter(|_| crossed);
     if let Some(points) = first.and_then(|c| c.get_mut("keyframes")?.get_mut("volume")?.as_array_mut()) {
         for p in points {
-            p["time"] = json!(p["time"].as_f64().unwrap() * (CUT + 12 - case.before) as f64 / CUT as f64);
+            p["time"] = json!(p["time"].as_f64().unwrap() * (LENGTH + 12 - case.before) as f64 / LENGTH as f64);
         }
     }
     back
@@ -50,10 +50,10 @@ fn check(case: &Case, table: &std::sync::Mutex<Table>, inside: bool) -> Option<S
     // (The report names a track's mute, which an AAF does not carry.)
     let mut played = case.project.clone();
     played.as_object_mut().unwrap().remove("trackMix");
-    let played = heard(&played, FPS);
+    let played = heard(&played, FPS, case.cut);
     let mut outer = case.project.clone();
     outer["media"] =
-        json!([{"id": "nest", "name": "Scene", "type": "video", "duration": 4.8, "nestedProject": case.project}]);
+        json!([{"id": "nest", "name": "Scene", "type": "video", "duration": 70, "nestedProject": case.project}]);
     outer["clips"] = json!([nested("n", 0)]);
     let (back, report) = turned_over(if inside { &outer } else { &case.project });
     let said = |media: &str, about: &str| {
@@ -64,7 +64,7 @@ fn check(case: &Case, table: &std::sync::Mutex<Table>, inside: bool) -> Option<S
     assert!(case.style != "none" || !(dips || out), "{case}: {report:#?}");
     // (With nothing beside it to cross with, a clip fades in from the cut.)
     let silence = said("next", "its sound transition follows silence");
-    let differ = differ(&played, &heard(&stretched(back, case), FPS), true);
+    let differ = differ(&played, &heard(&stretched(back, case), FPS, case.cut), true);
     let unsaid: Vec<_> = differ.iter().filter(|m| !(dips || if **m == "lead" { out } else { silence })).collect();
     table.lock().unwrap().add(
         case,
@@ -108,7 +108,7 @@ fn nested_sequences_end_to_end_do_not_cross_with_each_other() {
     // One that opens with a fade in, placed twice in a row: the second starts by itself, though the
     // sound of the first ends there.
     let case = |lead: &str, style: &str| {
-        let all = cases(FPS, &media());
+        let all = cases_at(&[LENGTH], FPS, &media());
         let found = all.into_iter().find(|c| (c.lead, c.next, c.style, c.told) == (lead, "sound clip", style, "auto"));
         found.unwrap().project
     };
@@ -121,9 +121,9 @@ fn nested_sequences_end_to_end_do_not_cross_with_each_other() {
         let mut outer = inner.clone();
         outer["media"] =
             json!([{"id": "nest", "name": "Scene", "type": "video", "duration": 2.4, "nestedProject": inner}]);
-        outer["clips"] = json!([nested("one", 0), nested("two", CUT)]);
+        outer["clips"] = json!([nested("one", 0), nested("two", LENGTH)]);
         for c in outer["clips"].as_array_mut().unwrap() {
-            c["duration"] = json!(CUT as f64 / FPS);
+            c["duration"] = json!(LENGTH as f64 / FPS);
         }
         let (back, _) = turned_over(&outer);
         let clips = back["clips"].as_array().unwrap();
@@ -137,7 +137,7 @@ fn nested_sequences_end_to_end_do_not_cross_with_each_other() {
         assert_eq!(said, 1, "{report:#?}");
         // Nor one it goes out under.
         outer["clips"][1] = inner["clips"].as_array().unwrap().last().unwrap().clone();
-        let picture = json!({"type": "video", "track": 1, "start": CUT as f64 / FPS, "transition": style,
+        let picture = json!({"type": "video", "track": 1, "start": LENGTH as f64 / FPS, "transition": style,
             "transitionDuration": 0.48, "transitionBefore": 0.24, "linkGroup": null, "embeddedAudio": false});
         outer["clips"][1].as_object_mut().unwrap().extend(picture.as_object().unwrap().clone());
         outer["media"].as_array_mut().unwrap().extend(inner["media"].as_array().unwrap().clone());
@@ -147,14 +147,14 @@ fn nested_sequences_end_to_end_do_not_cross_with_each_other() {
     }
     // A clip of the nested sequence that is cut short there does not reach the transition after it.
     let inner = {
-        let mut all = cases(FPS, &media()).into_iter();
+        let mut all = cases_at(&[LENGTH], FPS, &media()).into_iter();
         let found = all.find(|c| c.lead == "camera sound" && c.next == "silent picture" && c.style == "dissolve");
         found.unwrap().project
     };
-    for (frames, goes_out) in [(2 * CUT, true), (CUT - 10, false)] {
+    for (frames, goes_out) in [(2 * LENGTH, true), (LENGTH - 10, false)] {
         let mut outer = inner.clone();
         outer["media"] =
-            json!([{"id": "nest", "name": "Scene", "type": "video", "duration": 4.8, "nestedProject": inner}]);
+            json!([{"id": "nest", "name": "Scene", "type": "video", "duration": 70, "nestedProject": inner}]);
         outer["clips"] = json!([nested("one", 0)]);
         outer["clips"][0]["duration"] = json!(frames as f64 / FPS);
         let (_, report) = turned_over(&outer);

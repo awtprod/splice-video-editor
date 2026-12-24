@@ -11,6 +11,7 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value as Json};
 
+use super::sounds::Refusal;
 use crate::{Error, Result};
 
 fn shape(what: &str) -> Error {
@@ -304,7 +305,12 @@ fn media_identity(media: &[Json], id: Option<&Json>) -> Option<(Option<String>, 
 /// Refuse any edit the writer would drop: `clips` are the project's as they will be written
 /// ([`super::sounds::settle`]), `original` is the project as opening the original
 /// `.prproj` gives it.
-pub fn check_unwritten(p: &Map<String, Json>, clips: &[Map<String, Json>], original: &Json) -> Result<()> {
+pub fn check_unwritten(
+    p: &Map<String, Json>,
+    clips: &[Map<String, Json>],
+    original: &Json,
+    refused: &mut Vec<Refusal>,
+) -> Result<()> {
     let o = original.as_object().ok_or_else(|| Error::invalid("the original project could not be read"))?;
     for key in p.keys().chain(o.keys()) {
         if !PROJECT_WRITTEN.contains(&key.as_str()) && !same(p.get(key), o.get(key)) {
@@ -328,7 +334,7 @@ pub fn check_unwritten(p: &Map<String, Json>, clips: &[Map<String, Json>], origi
             return Err(unwritten("Renamed media"));
         }
     }
-    check_clips(p, clips, Some(o))?;
+    check_clips(p, clips, Some(o), refused);
     // Captions kept from the original: their unwritten settings too.
     let cap_key = |c: &Json| Some((c.get("premiereCaptionTrack")?.as_i64()?, c.get("premiereCaptionIndex")?.as_i64()?));
     let caps: HashMap<(i64, i64), &Json> = o
@@ -366,7 +372,8 @@ pub fn check_clips(
     p: &Map<String, Json>,
     clips: &[Map<String, Json>],
     original: Option<&Map<String, Json>>,
-) -> Result<()> {
+    refused: &mut Vec<Refusal>,
+) {
     let empty = vec![];
     let list = |p: Option<&Map<String, Json>>, key: &str| -> Vec<Json> {
         p.and_then(|p| p.get(key)).and_then(Json::as_array).cloned().unwrap_or_default()
@@ -383,10 +390,9 @@ pub fn check_clips(
     let originals: HashMap<(bool, i64, i64), &Map<String, Json>> =
         orig_clips.iter().filter_map(Json::as_object).filter_map(|c| key_of(c).map(|k| (k, c))).collect();
     let nothing = Map::new();
-    for a in clips {
+    let check = |a: &Map<String, Json>, clip: &str| -> Result<()> {
         let orig = key_of(a).and_then(|k| originals.get(&k)).copied();
         let b = orig.unwrap_or(&nothing);
-        let clip = &super::sounds::label(p, a);
         let kind = a.get("type").and_then(Json::as_str).unwrap_or("");
         if orig.is_some() && media_identity(in_media, a.get("mediaId")) != media_identity(&orig_media, b.get("mediaId"))
         {
@@ -422,8 +428,13 @@ pub fn check_clips(
             ["none", "dissolve", "fade", "wipe"].contains(&style)
         };
         if !authored {
+            // (The application holds times in its own unit: not the same to the last bit.)
+            let near = |k: &str| {
+                let [x, y] = [a, b].map(|c| c.get(k).and_then(Json::as_f64));
+                x.zip(y).is_some_and(|(x, y)| (x - y).abs() < super::model::SAME)
+            };
             for k in ["transition", "transitionDuration", "transitionBefore", "transitionMatchName"] {
-                if !same(a.get(k), b.get(k)) {
+                if !near(k) && !same(a.get(k), b.get(k)) {
                     return Err(unwritten(&format!("{clip}: a changed or copied transition of Premiere's own")));
                 }
             }
@@ -432,7 +443,13 @@ pub fn check_clips(
         check_map(clip, "A position setting", a.get("transform"), b.get("transform"), &TRANSFORM_WRITTEN)?;
         check_map(clip, "A title style setting", a.get("titleStyle"), b.get("titleStyle"), &TITLE_WRITTEN)?;
         check_map(clip, "Keyframes", a.get("keyframes"), b.get("keyframes"), &KEYFRAMES_WRITTEN)?;
-        check_keyframes(clip, a.get("keyframes"))?;
+        check_keyframes(clip, a.get("keyframes"))
+    };
+    for a in clips {
+        let clip = super::sounds::label(p, a);
+        if let Err(e) = check(a, &clip) {
+            let why = e.message.strip_prefix(&clip).unwrap_or(&e.message);
+            refused.push(Refusal::new(&clip, |_| "", |_| why.to_owned()));
+        }
     }
-    Ok(())
 }

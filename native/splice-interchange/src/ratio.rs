@@ -140,6 +140,11 @@ pub fn floor(value: &Q) -> BigInt {
     value.floor().to_integer()
 }
 
+/// `math.ceil(value)`.
+pub fn ceil(value: &Q) -> BigInt {
+    value.ceil().to_integer()
+}
+
 /// `math.floor(value + 1/2)`: nearest, halves up.
 pub fn round_half_up(value: &Q) -> BigInt {
     floor(&(value + qr(1, 2)))

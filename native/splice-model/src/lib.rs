@@ -22,6 +22,7 @@ pub mod error;
 pub mod ids;
 pub mod js;
 pub mod migrate;
+pub mod paths;
 pub mod schema;
 pub mod time;
 pub mod timecode;

@@ -205,17 +205,18 @@ fn an_export_holds_every_way_two_sounds_meet_at_a_cut() {
         |n| json!({"id": n, "name": n, "type": "video", "duration": 20, "src": format!("{n}.mov"), "audioChannels": 2}),
     );
     // Around the cut, transitions and a fade out before it included.
-    let (first, stop) = (layouts::CUT - 12, layouts::CUT + 15);
-    let samples = (stop - first) as usize * RATE as usize / 25;
+    let (lead_in, frames) = (12, 27);
+    let samples = frames as usize * RATE as usize / 25;
     let open = Finishing { ceiling: None, ..Default::default() };
     let (mut done, mut sounds) = (0, std::collections::HashSet::new());
     for case in layouts::cases(25.0, &json!(media)) {
         if case.told != "auto" || !matches!(case.before, 0 | 6) {
             continue;
         }
+        let first = case.cut - lead_in;
         let p = project(case.project.clone());
         let never = AtomicBool::new(false);
-        let mut export = deliver::program(&p, (first, stop), open, mem.clone(), &never, || ()).unwrap();
+        let mut export = deliver::program(&p, (first, first + frames), open, mem.clone(), &never, || ()).unwrap();
         let mut out = vec![0f32; samples * 2];
         export.source.read(0, &mut out).unwrap();
         let plan = Arc::new(Plan::new(&p, &PlanOptions::default()).unwrap());
