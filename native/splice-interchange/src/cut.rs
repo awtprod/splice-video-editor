@@ -1131,17 +1131,19 @@ fn event_of(
     let style = get(clip, "transition");
     let style_text = style.as_str();
     // A sound comes in as the mix plays it: with its picture's transition when it has none of its
-    // own, or as its override says.
+    // own, or as its override says. Its own dip is a dip too (the reference writes a crossfade and
+    // does not say so).
     let told = get(clip, "audioTransition").as_str().is_some_and(|t| ["cut", "crossfade", "dip"].contains(&t));
     let own = style_text.is_some_and(|s| TRANSITIONS.contains(&s));
-    let follows = kind == "audio" && (told || (!own && heard.is_some()));
+    let dips = style_text == Some("fade");
+    let as_heard = kind == "audio" && (told || dips || (!own && heard.is_some()));
     let sized = |kind: &str, given: f64, before: f64, power: bool| {
         let requested = given.max(1.0 / ratio::to_f64(&rate)).min(7200.0);
         let before = seconds_frames(before.min(requested), &rate);
         let length = seconds_frames(requested, &rate).min(frames + before);
         Transition { kind: kind.to_string(), frames: length.max(1), before, power }
     };
-    if follows {
+    if as_heard {
         match heard {
             Some(Ok(h)) if h.crossfade => {
                 event.transition = Some(sized("dissolve", h.duration, h.before, h.power));
@@ -1161,11 +1163,7 @@ fn event_of(
         let given = if given == 0.0 { 0.5 } else { given };
         let before = py::number(get(clip, "transitionBefore"), 0.0, 0.0, f64::INFINITY);
         let power = get(clip, "transitionMatchName").as_str() == Some("Constant Power");
-        let mut transition = sized(style_text, given, before, power);
-        if style_text == "fade" && kind == "audio" {
-            transition.kind = "dissolve".into();
-        }
-        event.transition = Some(transition);
+        event.transition = Some(sized(style_text, given, before, power));
     } else if own {
         cut.report.note(format!("{label}: title transitions are not carried; the title cuts in and out."));
     } else if style_text == Some("native") {
@@ -1296,7 +1294,7 @@ fn event_of(
         cut.report.note(format!("{label}: its channel mapping ({}) is not carried.", py::str_of(channel_map)));
     }
     let audio_transition = get(clip, "audioTransition");
-    if !(follows || audio_transition.is_null() || audio_transition.as_str() == Some("auto")) {
+    if !(as_heard || audio_transition.is_null() || audio_transition.as_str() == Some("auto")) {
         cut.report
             .note(format!("{label}: its sound transition override ({}) is not carried.", py::str_of(audio_transition)));
     }

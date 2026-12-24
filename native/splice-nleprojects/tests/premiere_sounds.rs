@@ -369,7 +369,47 @@ fn a_placed_camera_clip_writes_the_transition_of_its_own_sound() {
             assert_eq!(transitions(&saved(&alone(with(style, 30, 0))), "Audio"), [one_sided], "{style}");
         }
         assert!(refusal(&alone(with("dissolve", 30, 15)), &roots).contains("no sound ends there"));
-        assert!(refusal(&alone(with("fade", 30, 15)), &roots).contains("to Cut or Crossfade"));
+        let bytes = saved(&alone(with("fade", 30, 10)));
+        assert_eq!(transitions(&bytes, "Audio"), [Written { outgoing: false, ..crossfade(360, 20, 0) }]);
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_dip_no_sound_leads_up_to_saves_as_a_fade_in() {
+    // The film's first clip up from black, and the same clip after a gap: at its cut, and centred
+    // on it (half of that is before the sound, where there is none to dip).
+    for start in [0, 45] {
+        let film = |picture: Value, sound: Value| {
+            let mut p = linked();
+            for c in p["clips"].as_array_mut().unwrap() {
+                let extra = if c["type"] == "video" { &picture } else { &sound };
+                c.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+                c["start"] = json!(seconds(start));
+            }
+            p
+        };
+        for (frames, before) in [(30, 0), (30, 10)] {
+            let dip = with("fade", frames, before);
+            let own = film(json!({}), dip.clone());
+            let told = film(with("fade", frames, before), json!({"audioTransition": "dip"}));
+            for p in [film(dip.clone(), json!({})), own, told] {
+                let faded = Written { outgoing: false, ..crossfade(start, frames - before, 0) };
+                assert_eq!(transitions(&save(&p), "Audio"), [faded], "at {start}: {frames} {before}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_followed_crossfade_keeps_its_curve() {
+    // Constant power is 3 dB louder in the middle than constant gain.
+    for (name, given) in
+        [("Constant Power", "Constant Power"), ("Constant Gain", "Constant Gain"), ("", "Constant Gain")]
+    {
+        let mut picture = with("dissolve", 30, 15);
+        picture["transitionMatchName"] = json!(name);
+        let want = Written { name: given.into(), ..crossfade(90, 30, 15) };
+        assert_eq!(transitions(&save(&cut_with(picture)), "Audio"), [want], "{name}");
+    }
 }

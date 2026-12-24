@@ -666,13 +666,15 @@ impl<'a> Writer<'a> {
                 }
             }
         }
-        // Two sounds that crossfade are both written on their own lane, one after the other.
-        let fades_out = |sound: &Event| {
-            cut.events.iter().any(|e| {
-                e.kind == "audio"
-                    && e.transition.is_some()
-                    && (e.track, e.record_in) == (sound.track, sound.record_out())
-            })
+        // Two sounds that crossfade are both written on their own lane, one after the other; so are
+        // two that cut while their pictures do not, or the picture's transition would be theirs.
+        let crossed = |e: &Event| {
+            e.transition.is_some()
+                || cut.events.iter().any(|next| {
+                    next.transition.is_some()
+                        && ((next.kind == "audio") == (e.kind == "audio"))
+                        && (next.track, next.record_in) == (e.track, e.record_out())
+                })
         };
         for (_, members) in groups {
             if members.len() != 2 {
@@ -686,8 +688,8 @@ impl<'a> Writer<'a> {
                 continue;
             }
             if (video.speed != audio.speed || video.reverse != audio.reverse)
-                || audio.transition.is_some()
-                || fades_out(audio)
+                || crossed(audio)
+                || crossed(video)
                 || !video.enabled
                 || !audio.enabled
             {

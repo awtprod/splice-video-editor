@@ -472,7 +472,13 @@ fn crossfades(plan: &mut Plan, track: &mut Track) {
                     && length <= c.length + cut_point
                     && length <= p.length + (length - cut_point)
             };
-            if fits {
+            if butted && t.kind == "fade" {
+                let label = plan.cut.label(&event);
+                plan.note(format!(
+                    "{label}: its sound dips out and in again; the AAF has no such sound transition, so the sound is \
+                     exported as a cut."
+                ));
+            } else if fits {
                 let p = previous.expect("fits implies previous");
                 track.clips[p].length += length - cut_point;
                 let c = &mut track.clips[i];
