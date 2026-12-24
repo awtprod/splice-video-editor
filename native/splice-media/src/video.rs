@@ -236,6 +236,9 @@ pub struct VideoDecoder {
     info: VideoInfo,
     stream_props: RawStreamProps,
     color_override: ColorOverride,
+    /// The size of the original this file is a proxy of ([`crate::proxy`]), and its own.
+    stands_for: Option<(u32, u32)>,
+    own_size: (u32, u32),
     /// [`VideoOptions::reduce`].
     reduce: u8,
     threads: usize,
@@ -589,12 +592,15 @@ impl VideoDecoder {
         };
         let sar =
             Rational::new(props.sample_aspect_ratio.0 as i64, props.sample_aspect_ratio.1 as i64).filter(|r| r.num > 0);
+        let own_size = (decoder.width(), decoder.height());
+        let stands_for = input.metadata().get("comment").and_then(|c| crate::proxy::stands_for(c, own_size));
+        let (width, height) = stands_for.unwrap_or(own_size);
         let info = VideoInfo {
             stream_index: stream,
             codec: codec_name,
             profile: format!("{:?}", decoder.profile()),
-            width: decoder.width(),
-            height: decoder.height(),
+            width,
+            height,
             pix_fmt: format!("{:?}", decoder.format()),
             format_changes: 0,
             frame_rate,
@@ -627,6 +633,8 @@ impl VideoDecoder {
             info,
             stream_props: props,
             color_override: options.color,
+            stands_for,
+            own_size,
             reduce,
             threads,
             hw,
@@ -1127,7 +1135,8 @@ impl VideoDecoder {
         } else {
             (picture, size)
         };
-        let whole = (halvings, size);
+        // A proxy's pictures are as large as what they stand for.
+        let whole = (halvings, self.stands_for.filter(|_| size == self.own_size).unwrap_or(size));
         Ok(self.finish(Pixels::Cpu(picture), layout, decoded_format, small, whole, &props, frame_number, pts, decoder))
     }
 

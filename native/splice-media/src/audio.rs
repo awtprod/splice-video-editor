@@ -103,10 +103,24 @@ impl AudioDecoder {
         origin: Option<Timestamp>,
         options: &InputOptions,
     ) -> Result<AudioDecoder> {
+        Self::open_stream(path, origin, options, None)
+    }
+
+    /// Opens the audio stream with this index in the file (`None`: the best one).
+    pub(crate) fn open_stream(
+        path: impl AsRef<Path>,
+        origin: Option<Timestamp>,
+        options: &InputOptions,
+        wanted: Option<usize>,
+    ) -> Result<AudioDecoder> {
+        let choose = |input: &MediaInput| match wanted {
+            Some(i) => Ok(i),
+            None => input.streams().best(ff::media::Type::Audio).map(|s| s.index()).ok_or(Error::NoAudio),
+        };
         crate::init();
         crate::redact::remember(path.as_ref());
         let mut input = crate::input::open(path.as_ref(), options)?;
-        let mut stream = input.streams().best(ff::media::Type::Audio).ok_or(Error::NoAudio)?.index();
+        let mut stream = choose(&input)?;
         // MOV/MP4 edit lists are applied here, to the sample: FFmpeg applies them to whole
         // packets (up to a packet early or late for audio). Reopen without FFmpeg's handling.
         let is_mov = input.format().name().split(',').any(|n| n == "mov" || n == "mp4");
@@ -118,7 +132,7 @@ impl AudioDecoder {
                 &crate::input::Interrupter::default(),
                 &[("ignore_editlist", "1")],
             )?;
-            stream = input.streams().best(ff::media::Type::Audio).ok_or(Error::NoAudio)?.index();
+            stream = choose(&input)?;
         }
         let st = input.stream(stream).ok_or(Error::NoAudio)?;
         let ff_tb = st.time_base();
@@ -164,6 +178,11 @@ impl AudioDecoder {
             next_media: Rational::ZERO,
             pending: Default::default(),
         })
+    }
+
+    /// What each of its channels is.
+    pub(crate) fn channel_layout(&self) -> ff::ChannelLayout {
+        self.decoder.channel_layout()
     }
 
     pub fn info(&self) -> &AudioInfo {
