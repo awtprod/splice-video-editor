@@ -1,0 +1,249 @@
+//! Playing on a monitor: pictures at a fraction of their size land where the whole ones do and
+//! never reach an export, a late picture is shown again rather than waited for or kept as the
+//! one that was due, and what comes after a cut is decoded before the cut is reached.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+use splice_engine::plan::Strictness;
+use splice_engine::{Engine, EngineOptions, FrameReport, PlaybackSession, SequenceId};
+use splice_model::Project;
+use splice_render::{Compositor, Gpu};
+use splice_testmedia::{self as tm, Numbered};
+
+fn project(value: Value) -> Project {
+    splice_model::migrate::open_any(&value.to_string()).expect("project opens").project
+}
+
+fn s(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+fn numbered(dir: &Path, name: &str, codec: &[&str], seconds: f64) -> PathBuf {
+    tm::numbered(&dir.join(name), &Numbered { rate: "24", seconds, codec, ..Default::default() })
+}
+
+const FFV1: &[&str] = &["-c:v", "ffv1", "-pix_fmt", "yuv444p"];
+
+fn texture(gpu: &Gpu, t: &wgpu::Texture) -> Vec<f32> {
+    splice_render::read_texture(gpu, t).expect("read back").2
+}
+
+/// The frame number a monitor target (linear light) of 256×128 shows.
+fn index(px: &[f32]) -> u64 {
+    tm::read_index(|x, y| {
+        let v = f64::from(px[((y * 256 + x) * 4) as usize]);
+        (if v < 0.018 { v * 4.5 } else { 1.099 * v.powf(0.45) - 0.099 }) * 219.0 + 16.0
+    })
+}
+
+/// A 1920×1080 sequence with everything that is placed or sized by a picture's pixels: a
+/// cropped, feathered, turned and moved clip with a mask, a nest, and a title.
+fn placed_project(file: &Path) -> Project {
+    let m = |id: &str| json!({"id": id, "name": id, "src": s(file), "path": s(file), "type": "video", "duration": 1});
+    let child = json!({"name": "child", "width": 1280, "height": 720, "fps": 24, "media": [m("m")],
+        "clips": [{"id": "k", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]});
+    project(json!({"name": "placed", "width": 1920, "height": 1080, "fps": 24,
+    "media": [m("a"), {"id": "n", "name": "n", "src": "", "type": "video", "duration": 1,
+        "nestedSequence": "s-n", "nestedProject": child}],
+    "clips": [
+        {"id": "low", "mediaId": "a", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0,
+         "scale": 80, "rotation": 12, "x": 6, "y": -4,
+         "effects": {"crop": {"left": 10, "top": 20, "feather": 6},
+                     "masks": [{"shape": "ellipse", "x": 50, "y": 50, "width": 70, "height": 80, "feather": 10}]}},
+        {"id": "nest", "mediaId": "n", "type": "video", "track": 2, "start": 0, "duration": 1, "in": 0,
+         "scale": 40, "x": 25, "y": 20},
+        {"id": "t", "mediaId": null, "type": "title", "track": 3, "start": 0, "duration": 1, "in": 0,
+         "title": "PLAYBACK", "titleStyle": {"color": "#ffff00", "fontSize": 90, "x": 50, "y": 50}}
+    ]}))
+}
+
+fn bars(dir: &Path) -> PathBuf {
+    let path = dir.join("bars.mov");
+    // Smooth shapes: what differs between the sizes is where things are, not fine detail.
+    tm::ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "smptehdbars=s=1920x1080:r=24:d=1",
+        "-c:v",
+        "prores_ks",
+        "-profile:v",
+        "0",
+        "-pix_fmt",
+        "yuv422p10le",
+        &s(&path),
+    ]);
+    path
+}
+
+#[test]
+fn a_reduced_monitor_shows_everything_where_the_full_one_does() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("play-reduced");
+    let p = placed_project(&bars(&dir));
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let target = Compositor::target(&gpu, 480, 270).unwrap();
+    let mut draw = |reduce: u8| -> (FrameReport, Vec<f32>) {
+        e.set_reduce(reduce);
+        let r = e.render(&gpu, &p, &SequenceId::Main, p.frame_rate.frames(3), &target).unwrap();
+        (r, texture(&gpu, &target))
+    };
+    let (full, whole) = draw(0);
+    assert!(whole.iter().any(|v| *v > 0.5), "something is drawn");
+    for reduce in [1, 2] {
+        let (r, px) = draw(reduce);
+        assert_eq!(r.placed.len(), full.placed.len());
+        for (a, b) in r.placed.iter().zip(&full.placed) {
+            assert_eq!((&a.clip, a.picture, a.output), (&b.clip, b.picture, b.output));
+            // To within a thousandth of a pixel at the far corner.
+            let corner =
+                |p: &splice_engine::Placement| p.to_output.apply(f64::from(p.picture.0), f64::from(p.picture.1));
+            let ((ax, ay), (bx, by)) = (corner(a), corner(b));
+            assert!((ax - bx).abs() < 1e-3 && (ay - by).abs() < 1e-3, "{}: {ax},{ay} for {bx},{by}", a.clip);
+        }
+        let far = whole.iter().zip(&px).filter(|(a, b)| (*a - *b).abs() > 0.1).count();
+        let mean = whole.iter().zip(&px).map(|(a, b)| f64::from((a - b).abs())).sum::<f64>() / px.len() as f64;
+        // Only edges may differ, by how sharp they are.
+        assert!(far * 100 < px.len(), "at 1/{}: {far} of {} values differ", 1 << reduce, px.len());
+        assert!(mean < 0.004, "at 1/{}: {mean} on average", 1 << reduce);
+        assert!(whole != px, "at 1/{} the pictures are reduced", 1 << reduce);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Exports and stills come from the same engine right after the monitor drew the same frame
+/// small: they are what an engine that never drew a small one makes.
+#[test]
+fn a_reduced_monitor_never_reaches_an_export_or_the_full_monitor() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("play-export");
+    let p = placed_project(&bars(&dir));
+    let target = Compositor::target(&gpu, 480, 270).unwrap();
+    let export = |e: &mut Engine| {
+        let (t, _, r) = e.render_frame(&gpu, &p, 3, 1920, 1080, Strictness::Export).unwrap();
+        assert!(!r.repeated);
+        texture(&gpu, &t)
+    };
+    let paused = |e: &mut Engine| {
+        e.render(&gpu, &p, &SequenceId::Main, p.frame_rate.frames(3), &target).unwrap();
+        texture(&gpu, &target)
+    };
+    let mut clean = Engine::new(&gpu, EngineOptions::default());
+    let (wanted, wanted_paused) = (export(&mut clean), paused(&mut clean));
+    drop(clean);
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    e.set_reduce(2);
+    let mut session = PlaybackSession::new(SequenceId::Main, 1.0);
+    for f in 0..5 {
+        session.render(&mut e, &gpu, &p, p.frame_rate.frames(f), &target).unwrap();
+    }
+    assert!(paused(&mut e) != wanted_paused, "the monitor is reduced");
+    assert!(export(&mut e) == wanted, "the export is not");
+    e.set_reduce(0);
+    assert!(paused(&mut e) == wanted_paused, "nor is the monitor once it is set back");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A picture that does not come (here: one that cannot be decoded, so it never does) keeps the
+/// one before it on screen, says so once, and playing goes on; nothing remembers the stand-in
+/// as the frame that was due, flat or in a nest.
+#[test]
+fn a_late_picture_keeps_the_one_before_and_is_not_remembered_as_the_one_due() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("play-late");
+    let good = numbered(&dir, "good.mov", &["-c:v", "prores_ks", "-pix_fmt", "yuv422p10le"], 1.0);
+    // Frame 6's picture is no ProRes any more.
+    let mut bytes = std::fs::read(&good).unwrap();
+    let at: Vec<usize> = (0..bytes.len() - 4).filter(|&i| bytes[i..].starts_with(b"icpf")).collect();
+    assert_eq!(at.len(), 24);
+    let end = at[7];
+    bytes[at[6]..end].fill(0);
+    let file = dir.join("late.mov");
+    std::fs::write(&file, &bytes).unwrap();
+    let media = json!({"id": "m", "name": "m", "src": s(&file), "type": "video", "duration": 1});
+    let clip = json!({"id": "k", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0});
+    let flat =
+        project(json!({"name": "flat", "width": 256, "height": 128, "fps": 24, "media": [media], "clips": [clip]}));
+    let child = json!({"name": "child", "width": 256, "height": 128, "fps": 24, "media": [media], "clips": [clip]});
+    let nested = project(json!({"name": "top", "width": 256, "height": 128, "fps": 24,
+        "media": [{"id": "n", "name": "n", "src": "", "type": "video", "duration": 1,
+                   "nestedSequence": "s-n", "nestedProject": child}],
+        "clips": [{"id": "c", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]}));
+    let target = Compositor::target(&gpu, 256, 128).unwrap();
+    for (p, name) in [(&flat, "flat"), (&nested, "nested")] {
+        let mut e = Engine::new(&gpu, EngineOptions::default());
+        let mut session = PlaybackSession::new(SequenceId::Main, 1.0);
+        session.hold_late = true;
+        session.wait = std::time::Duration::from_secs(20);
+        // The rate a slot is measured at: slow enough that a good picture is always in time.
+        session.set_rate(0.01);
+        for f in 0..12 {
+            let r = session.render(&mut e, &gpu, p, p.frame_rate.frames(f), &target).expect("plays on");
+            let shown = if f == 6 { 5 } else { f as u64 };
+            assert_eq!(index(&texture(&gpu, &target)), shown, "{name} frame {f}");
+            assert_eq!(r.sources[0].2, shown, "{name} frame {f}: the report says what is shown");
+            assert_eq!(r.repeated, f == 6, "{name} frame {f}");
+        }
+        assert_eq!(session.stats().held, 1, "{:?}", session.stats());
+        // Asked for again at rest, the frame is what it is: one that cannot be read.
+        let again = e.render(&gpu, p, &SequenceId::Main, p.frame_rate.frames(6), &target);
+        assert!(again.is_err(), "{name}: the stand-in was kept as frame 6");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A cut within one file, forwards and back: both sides have a decoder of their own before the
+/// cut is reached, and every frame is the right one.
+#[test]
+fn a_cut_inside_one_file_is_ready_before_it_is_reached() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("play-cut");
+    let file = numbered(&dir, "n.mov", FFV1, 4.0);
+    let clip = |id: &str, start: f64, at: f64| json!({"id": id, "mediaId": "m", "type": "video", "track": 1, "start": start, "duration": 0.5, "in": at});
+    let p = project(json!({"name": "cuts", "width": 256, "height": 128, "fps": 24,
+        "media": [{"id": "m", "name": "m", "src": s(&file), "type": "video", "duration": 4}],
+        "clips": [clip("a", 0.0, 2.0), clip("b", 0.5, 0.0), clip("c", 1.0, 1.5)]}));
+    let target = Compositor::target(&gpu, 256, 128).unwrap();
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let mut session = PlaybackSession::new(SequenceId::Main, 1.0);
+    session.wait = std::time::Duration::from_secs(20);
+    let expected = |f: i64| match f {
+        0..12 => 48 + f as u64,
+        12..24 => (f - 12) as u64,
+        _ => 36 + (f - 24) as u64,
+    };
+    let started = |session: &PlaybackSession| session.stats().restarts;
+    session.render(&mut e, &gpu, &p, p.frame_rate.frames(0), &target).unwrap();
+    assert_eq!(started(&session), 3, "the second played and what is cut to within it are being decoded");
+    for f in 1..36 {
+        session.render(&mut e, &gpu, &p, p.frame_rate.frames(f), &target).unwrap();
+        assert_eq!(index(&texture(&gpu, &target)), expected(f), "frame {f}");
+    }
+    assert_eq!(started(&session), 3, "no decoder started again: {:?}", session.stats());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The resolution can change while playing: the next pictures are of the new size, and frames
+/// stay in step.
+#[test]
+fn the_resolution_changes_while_playing() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("play-switch");
+    let p = placed_project(&bars(&dir));
+    let target = Compositor::target(&gpu, 480, 270).unwrap();
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let mut session = PlaybackSession::new(SequenceId::Main, 1.0);
+    for f in 0..12 {
+        e.set_reduce(match f {
+            0..4 => 0,
+            4..8 => 2,
+            _ => 1,
+        });
+        let r = session.render(&mut e, &gpu, &p, p.frame_rate.frames(f), &target).unwrap();
+        assert!(r.sources.iter().all(|x| x.2 == f as u64), "frame {f}: {:?}", r.sources);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

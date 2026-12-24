@@ -43,6 +43,7 @@ pub mod place;
 pub mod pool;
 pub mod readahead;
 pub mod redact;
+pub mod reduce;
 pub mod time;
 pub mod video;
 

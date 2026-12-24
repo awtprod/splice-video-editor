@@ -89,7 +89,7 @@ pub fn decode(path: &Path, start: u64, count: u64) -> Result<Vec<BayerFrame>> {
         (st.index(), (tb.numerator() as i64, tb.denominator().max(1) as i64), rate, st.start_time().max(0))
     };
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(8));
-    let mut decoder = crate::video::open_decoder(&input, stream, None, threads, ThreadKind::Frame, 0, false)?;
+    let mut decoder = crate::video::open_decoder(&input, stream, None, threads, ThreadKind::Frame, 0, false, false)?;
     // Frame n starts at first_pts + n / rate (in the stream's time base).
     let pts_of =
         |n: i64| first_pts + (n as i128 * rate.1 as i128 * tb.1 as i128 / (rate.0 as i128 * tb.0 as i128)) as i64;

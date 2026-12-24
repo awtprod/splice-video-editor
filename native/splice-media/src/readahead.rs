@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use crate::cache::{FrameCache, SourceId};
 use crate::frame::VideoFrame;
-use crate::index::{FrameIndex, Numbering};
+use crate::index::FrameIndex;
 use crate::video::VideoDecoder;
 
 /// Frames decoded per reverse step at least (intra-only media; long GOPs decode their GOP).
@@ -263,6 +263,32 @@ impl ReadAhead {
         }
     }
 
+    /// Waits up to `timeout` for frame `due` of `generation`; when it does not come, the newest
+    /// frame before it (in play direction) that was not handed out yet, if any. For a player
+    /// that shows a picture late rather than none.
+    pub fn wait_due(&self, generation: u64, due: u64, direction: Direction, timeout: Duration) -> Option<VideoFrame> {
+        let deadline = Instant::now() + timeout;
+        let mut s = self.lock();
+        loop {
+            // Whether `due` is there, or never will be: nothing more is coming for it.
+            let there = s.queue.iter().any(|(g, f)| *g == generation && !behind(f.frame_number, due, direction));
+            let over = s.generation != generation || s.request == Request::Idle || s.finished;
+            let now = Instant::now();
+            if there || over || now >= deadline {
+                let r = take_locked(&mut s, generation, None, Some((due, direction))).0;
+                self.shared.wake.notify_all();
+                return r;
+            }
+            // Frames before it fill the queue: only the newest of them can still be shown.
+            if s.queue.len() >= s.depth {
+                s.queue.pop_front();
+                s.stats.discarded += 1;
+                self.shared.wake.notify_all();
+            }
+            s = self.shared.ready.wait_timeout(s, deadline - now).map(|r| r.0).unwrap_or_else(|e| e.into_inner().0);
+        }
+    }
+
     /// The newest frame of `generation` that is due at frame position `due` (forward: at or
     /// before it; reverse: at or after it), and how many due frames it skipped. Never a frame
     /// behind one already handed out, never one that is not due yet.
@@ -340,26 +366,6 @@ fn take_locked(
         s.last_taken = Some(f.frame_number);
     }
     (picked, skipped)
-}
-
-/// The frame number of the keyframe a decode must start from to reach frame `n`.
-fn gop_start(index: &FrameIndex, n: u64) -> u64 {
-    match index.numbering {
-        // Keyframe timestamps are their pictures' (Packets indexes number by packet, but keep
-        // pictures and keyframes in timestamp order).
-        Numbering::Timestamps | Numbering::Packets => {
-            let Some(&pts) = index.pts.get(n as usize) else { return 0 };
-            match index.keyframe_before(pts) {
-                Some(k) => index
-                    .number_of(index.keyframes[k].pts)
-                    .unwrap_or_else(|| index.shown_at(index.keyframes[k].pts)) as u64,
-                None => 0,
-            }
-        }
-        Numbering::OutputOrder => {
-            index.keyframe_before_number(n as usize).map_or(0, |k| index.keyframes[k].decode_index as u64)
-        }
-    }
 }
 
 struct Worker<D: Decoder> {
@@ -447,7 +453,7 @@ impl<D: Decoder> Worker<D> {
             self.stat(|s| s.from_cache += 1);
             return Some(f);
         }
-        let start = gop_start(&self.index, n);
+        let start = self.index.gop_start(n);
         // Decoding on from where the decoder is beats seeking when the target's GOP starts at
         // or before the decoder's position (a seek would decode at least as much).
         let sequential = self.next.is_some_and(|next| next <= n && start <= next);
@@ -464,7 +470,7 @@ impl<D: Decoder> Worker<D> {
         // reaches them. For long GOPs that is the GOP; for intra-only media it turns one seek
         // per frame into one per chunk.
         let start = if direction == Direction::Reverse {
-            gop_start(&self.index, n.saturating_sub(REVERSE_CHUNK - 1)).min(start)
+            self.index.gop_start(n.saturating_sub(REVERSE_CHUNK - 1)).min(start)
         } else {
             start
         };

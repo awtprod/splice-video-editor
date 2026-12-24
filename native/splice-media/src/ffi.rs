@@ -306,6 +306,14 @@ pub(crate) fn set_copy_opaque(ctx: &mut ff::codec::Context) {
     unsafe { (*ctx.as_mut_ptr()).flags |= sys::AV_CODEC_FLAG_COPY_OPAQUE as c_int };
 }
 
+/// Leaves the deblocking filter of H.264 and HEVC out of an unopened decoder, for pictures shown
+/// at a fraction of their size: it is up to a quarter of the decoding, and once the picture is
+/// averaged down its work is not seen (48 dB against the filtered picture at half size).
+pub(crate) fn skip_loop_filter(ctx: &mut ff::codec::Context) {
+    // SAFETY: `ctx` owns an AVCodecContext that is not open yet, so its options may be set.
+    unsafe { (*ctx.as_mut_ptr()).skip_loop_filter = sys::AVDiscard::AVDISCARD_ALL };
+}
+
 /// Tags a packet with a plain integer (its ordinal), carried to its frames.
 pub(crate) fn set_packet_tag(packet: &mut ff::Packet, tag: u64) {
     // SAFETY: `packet` owns a valid AVPacket; `opaque` is a plain user field FFmpeg never

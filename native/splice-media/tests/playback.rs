@@ -442,3 +442,77 @@ fn the_pool_notices_a_replaced_file() {
     drop(pool);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A player that shows a late picture rather than none: the frame due when it comes in time,
+/// the newest one before it when it does not, never one that is not due.
+#[test]
+fn a_late_frame_is_stood_in_for_by_the_newest_one_before_it() {
+    let dir = tm::scratch("ra-due");
+    let Some(file) = long_gop(&dir, "d.mp4", 50) else { return };
+    let ra = readahead(&file, &FrameCache::new(1 << 20), 4);
+    let g = ra.play(3, Direction::Forward, 1);
+    let due = |n: u64, wait: Duration| ra.wait_due(g, n, Direction::Forward, wait).map(|f| f.frame_number);
+    assert_eq!(due(3, WAIT), Some(3));
+    // Further than the queue holds: it moves on and the frame itself comes.
+    assert_eq!(due(20, WAIT), Some(20));
+    while ra.queued() < 4 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // 21..=24 are waiting: 40 is not there, 24 is the newest before it.
+    assert_eq!(due(40, Duration::ZERO), Some(24));
+    // Asked for a frame behind what was handed out: nothing, at once.
+    while ra.queued() < 4 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let t = std::time::Instant::now();
+    assert_eq!(due(22, WAIT), None);
+    assert!(t.elapsed() < WAIT / 2, "waited for a frame that never comes");
+    // Past the end the last one stands, and nothing waits for more.
+    assert_eq!(due(49, WAIT), Some(49));
+    assert_eq!(due(60, WAIT), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A decoder asked for smaller pictures gives the mean of the samples each covers, says what it
+/// shows, and never shares a cache entry or a pooled decoder with whole pictures.
+#[test]
+fn reduced_pictures_are_means_kept_apart_from_whole_ones() {
+    let dir = tm::scratch("reduced");
+    let file = dir.join("r.mov");
+    let args = ["-f", "lavfi", "-i", "testsrc2=s=1922x1082:r=24:d=0.25", "-c:v", "prores_ks", "-profile:v", "0"];
+    tm::ffmpeg(&[&args[..], &["-pix_fmt", "yuv422p10le", file.to_str().unwrap()]].concat());
+    let open = |reduce| VideoDecoder::open(&file, &VideoOptions { reduce, ..Default::default() }).unwrap();
+    let whole = open(0).seek_frame(2).unwrap();
+    assert_eq!((whole.halvings, whole.full), (0, (1922, 1082)));
+    let mut ids = vec![open(0).source_id().unwrap()];
+    for halvings in [1u8, 2] {
+        let mut d = open(halvings);
+        let f = d.seek_frame(2).unwrap();
+        let by = 1u32 << halvings;
+        assert_eq!((f.width, f.height), (1922u32.div_ceil(by), 1082u32.div_ceil(by)));
+        assert_eq!((f.halvings, f.full, f.color), (halvings, (1922, 1082), whole.color));
+        assert_eq!((d.info().width, d.info().height), (1922, 1082), "the file is what it is");
+        for plane in 0..3 {
+            let (a, b) = (whole.cpu().unwrap().plane(plane).unwrap(), f.cpu().unwrap().plane(plane).unwrap());
+            let v = |r: &[u8], x: u32| u32::from(u16::from_le_bytes([r[x as usize * 2], r[x as usize * 2 + 1]]));
+            for (x, y) in [(0, 0), (17, 33), (b.width() - 2, b.height() - 2)] {
+                let mut sum = 0;
+                for (i, j) in (0..by).flat_map(|i| (0..by).map(move |j| (i, j))) {
+                    sum += v(a.row((y * by + j).min(a.height() - 1)), (x * by + i).min(a.width() - 1));
+                }
+                assert_eq!(v(b.row(y), x), (sum + by * by / 2) / (by * by), "plane {plane} at {x},{y}");
+            }
+        }
+        ids.push(d.source_id().unwrap());
+    }
+    ids.sort_by_key(|i| i.0);
+    ids.dedup();
+    assert_eq!(ids.len(), 3, "each size has its own cache entries");
+    let pool = DecoderPool::new(PoolConfig { thread_budget: 8, streams: 4, ..Default::default() });
+    drop(pool.checkout(&file).unwrap());
+    assert_eq!(pool.checkout_at(&file, 1).unwrap().seek_frame(0).unwrap().halvings, 1);
+    assert_eq!(pool.checkout(&file).unwrap().seek_frame(0).unwrap().halvings, 0);
+    // One that plays gets its share of the threads, not a decoder opened with few.
+    assert_eq!(pool.checkout_playing(&file, 0, 1).unwrap().threads(), 8);
+    let _ = std::fs::remove_dir_all(&dir);
+}

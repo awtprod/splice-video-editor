@@ -98,6 +98,9 @@ pub struct VideoOptions {
     /// Where frame indexes are cached between runs (`None`: always build them). A file seen
     /// before opens without scanning it ([`crate::IndexCache`]).
     pub index_cache: Option<Arc<crate::IndexCache>>,
+    /// Halve each picture up to this many times (0: whole pictures, the default; see
+    /// [`crate::reduce`]). For a monitor playing at a reduced resolution, never for an export.
+    pub reduce: u8,
 }
 
 impl VideoOptions {
@@ -233,6 +236,8 @@ pub struct VideoDecoder {
     info: VideoInfo,
     stream_props: RawStreamProps,
     color_override: ColorOverride,
+    /// [`VideoOptions::reduce`].
+    reduce: u8,
     threads: usize,
     hw: Option<HwDevice>,
     hw_status: HwStatus,
@@ -275,12 +280,16 @@ pub(crate) fn open_decoder(
     kind: ThreadKind,
     extra_surfaces: u32,
     tag_packets: bool,
+    reduced: bool,
 ) -> Result<ff::decoder::Video> {
     let st = input.stream(stream).ok_or(Error::NoVideo)?;
     let mut ctx = ff::codec::Context::from_parameters(st.parameters())?;
     if tag_packets {
         // Numbering by packet: pictures carry the tag of the packet they come from.
         ffi::set_copy_opaque(&mut ctx);
+    }
+    if reduced {
+        ffi::skip_loop_filter(&mut ctx);
     }
     if let Some(device) = hw {
         let codec = ff::decoder::find(ctx.id()).ok_or(Error::Unsupported("no decoder".into()))?;
@@ -331,7 +340,7 @@ struct Probe {
 fn probe_first_picture(path: &Path, stream: usize, options: &InputOptions) -> Result<Option<Probe>> {
     const MAX_PACKETS: usize = 2048;
     let mut input = crate::input::open(path, options)?;
-    let mut decoder = open_decoder(&input, stream, None, 1, ThreadKind::Frame, 0, false)?;
+    let mut decoder = open_decoder(&input, stream, None, 1, ThreadKind::Frame, 0, false, false)?;
     let mut sent = 0;
     let mut eof = false;
     loop {
@@ -426,14 +435,24 @@ impl VideoDecoder {
 
     /// The frame-cache key of the file version this decoder decodes.
     pub fn source_id(&self) -> Option<crate::cache::SourceId> {
-        self.identity.as_ref().map(|identity| {
-            crate::cache::SourceId::with_color(crate::cache::SourceId::of(identity), &self.color_override)
-        })
+        self.whole_source_id().map(|id| crate::cache::SourceId::reduced(id, self.reduce))
     }
 
-    /// Qualifies an explicit cache key with the decoder's colour interpretation.
+    /// [`VideoDecoder::source_id`] of the same file version's whole pictures.
+    pub fn whole_source_id(&self) -> Option<crate::cache::SourceId> {
+        use crate::cache::SourceId;
+        self.identity.as_ref().map(|identity| SourceId::with_color(SourceId::of(identity), &self.color_override))
+    }
+
+    /// Qualifies an explicit cache key with the decoder's colour interpretation and reduction.
     pub(crate) fn cache_source_id(&self, base: crate::cache::SourceId) -> crate::cache::SourceId {
-        crate::cache::SourceId::with_color(base, &self.color_override)
+        use crate::cache::SourceId;
+        SourceId::reduced(SourceId::with_color(base, &self.color_override), self.reduce)
+    }
+
+    /// How many times this decoder was asked to halve its pictures ([`VideoOptions::reduce`]).
+    pub fn reduce(&self) -> u8 {
+        self.reduce
     }
 
     fn open_once(
@@ -528,14 +547,15 @@ impl VideoDecoder {
         options: &VideoOptions,
     ) -> Result<VideoDecoder> {
         let threads = options.thread_count();
-        let tags = index.numbering == Numbering::Packets;
+        let reduce = options.reduce.min(crate::reduce::MAX_HALVINGS);
+        let (tags, kind) = (index.numbering == Numbering::Packets, options.thread_kind);
         let extra_surfaces = if options.hardware_frames { options.surfaces_in_flight.unwrap_or(8) } else { 0 };
         let mut attempts = Vec::new();
         let mut chosen = None;
         for (api, device) in options.hw.candidates() {
             match HwDevice::open(api, device.as_deref()) {
                 Ok(dev) => {
-                    match open_decoder(&input, stream, Some(&dev), threads, options.thread_kind, extra_surfaces, tags) {
+                    match open_decoder(&input, stream, Some(&dev), threads, kind, extra_surfaces, tags, reduce > 0) {
                         Ok(d) => {
                             attempts.push(format!("{api:?}: opened"));
                             chosen = Some((d, dev));
@@ -549,7 +569,7 @@ impl VideoDecoder {
         }
         let (decoder, hw) = match chosen {
             Some((d, dev)) => (d, Some(dev)),
-            None => (open_decoder(&input, stream, None, threads, options.thread_kind, 0, tags)?, None),
+            None => (open_decoder(&input, stream, None, threads, kind, 0, tags, reduce > 0)?, None),
         };
         let st = input.stream(stream).ok_or(Error::NoVideo)?;
         let tb = index.time_base;
@@ -606,6 +626,7 @@ impl VideoDecoder {
             info,
             stream_props: props,
             color_override: options.color,
+            reduce,
             threads,
             hw,
             hw_status,
@@ -918,7 +939,8 @@ impl VideoDecoder {
             return Ok(());
         }
         let tags = self.index.numbering == Numbering::Packets;
-        let sw = open_decoder(&self.input, self.stream, None, self.threads, self.thread_kind, 0, tags)?;
+        let sw =
+            open_decoder(&self.input, self.stream, None, self.threads, self.thread_kind, 0, tags, self.reduce > 0)?;
         self.parked_hw = Some(std::mem::replace(&mut self.decoder, sw));
         Ok(())
     }
@@ -1071,8 +1093,8 @@ impl VideoDecoder {
                 Pixels::Hardware(surface),
                 layout,
                 decoded_format,
-                width,
-                height,
+                (width, height),
+                (0, (width, height)),
                 &props,
                 frame_number,
                 pts,
@@ -1091,9 +1113,21 @@ impl VideoDecoder {
             Some(l) => (frame, l),
             None => self.make_supported(frame, format)?,
         };
-        let (width, height) = (frame.width(), frame.height());
+        let size = (frame.width(), frame.height());
+        let format = ffi::pixel_from_raw(ffi::frame_format_raw(&frame)).unwrap_or(format);
         let picture = CpuPicture::wrap(frame, &layout)?;
-        Ok(self.finish(Pixels::Cpu(picture), layout, decoded_format, width, height, &props, frame_number, pts, decoder))
+        // A picture with alpha stays whole: averaging straight colour would bleed what is
+        // transparent into what is not.
+        let halvings = if layout.has_alpha { 0 } else { crate::reduce::halvings(size.0, size.1, self.reduce) };
+        let (picture, small) = if halvings > 0 {
+            let f = crate::reduce::reduce(&picture, &layout, format, size, halvings)?;
+            let small = (f.width(), f.height());
+            (CpuPicture::wrap(f, &layout)?, small)
+        } else {
+            (picture, size)
+        };
+        let whole = (halvings, size);
+        Ok(self.finish(Pixels::Cpu(picture), layout, decoded_format, small, whole, &props, frame_number, pts, decoder))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1102,13 +1136,14 @@ impl VideoDecoder {
         pixels: Pixels,
         layout: PixelLayout,
         decoded_format: String,
-        width: u32,
-        height: u32,
+        size: (u32, u32),
+        (halvings, full): (u8, (u32, u32)),
         props: &ffi::RawFrameProps,
         frame_number: u64,
         pts: i64,
         decoder: DecoderKind,
     ) -> VideoFrame {
+        let (width, height) = full;
         let jpeg = decoded_format.starts_with("yuvj");
         let color = ColorInfo::from_raw(
             self.raw_color(
@@ -1156,8 +1191,10 @@ impl VideoDecoder {
             (true, _) => AlphaMode::Straight,
         };
         VideoFrame {
-            width,
-            height,
+            width: size.0,
+            height: size.1,
+            halvings,
+            full,
             layout,
             pixels,
             color,

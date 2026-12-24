@@ -558,6 +558,40 @@ impl FrameIndex {
         }
     }
 
+    /// The frame a decode must start from to reach frame `n`.
+    pub fn gop_start(&self, n: u64) -> u64 {
+        match self.numbering {
+            // Keyframe timestamps are their pictures' (Packets indexes number by packet, but
+            // keep pictures and keyframes in timestamp order).
+            Numbering::Timestamps | Numbering::Packets => {
+                let Some(&pts) = self.pts.get(n as usize) else { return 0 };
+                self.keyframe_before(pts).map_or(0, |k| self.keyframe_number(k))
+            }
+            Numbering::OutputOrder => self.keyframe_before_number(n as usize).map_or(0, |k| self.keyframe_number(k)),
+        }
+    }
+
+    /// The first frame at or after `n` that a decode can start from.
+    pub fn next_gop_start(&self, n: u64) -> Option<u64> {
+        let k = match self.numbering {
+            Numbering::Timestamps | Numbering::Packets => {
+                let pts = *self.pts.get(n as usize)?;
+                self.keyframes.partition_point(|k| k.pts < pts)
+            }
+            Numbering::OutputOrder => self.keyframes.partition_point(|k| (k.decode_index as u64) < n),
+        };
+        (k < self.keyframes.len()).then(|| self.keyframe_number(k)).filter(|&g| g >= n)
+    }
+
+    /// The frame number of keyframe `k` of `keyframes`.
+    fn keyframe_number(&self, k: usize) -> u64 {
+        let key = &self.keyframes[k];
+        match self.numbering {
+            Numbering::OutputOrder => key.decode_index as u64,
+            _ => self.number_of(key.pts).unwrap_or_else(|| self.shown_at(key.pts)) as u64,
+        }
+    }
+
     /// The timestamp of frame `n`.
     pub fn timestamp(&self, n: usize) -> Option<Timestamp> {
         self.pts.get(n).map(|&p| Timestamp::new(p, self.time_base))

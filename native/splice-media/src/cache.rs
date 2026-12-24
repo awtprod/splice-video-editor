@@ -35,6 +35,16 @@ impl SourceId {
         SourceId(hash.finish())
     }
 
+    /// The key of the same frames decoded at a fraction of their size ([`crate::reduce`]).
+    pub fn reduced(base: SourceId, halvings: u8) -> SourceId {
+        if halvings == 0 {
+            return base;
+        }
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        ("reduced", base, halvings).hash(&mut hash);
+        SourceId(hash.finish())
+    }
+
     pub fn for_path(path: &std::path::Path) -> std::io::Result<SourceId> {
         Ok(Self::of(&FileIdentity::of(path)?))
     }
