@@ -37,11 +37,11 @@ This describes the `dev` branch. What 0.2.0-alpha.1 does not have yet is marked 
 
 | Area | What you get |
 |---|---|
-| Editing | Insert, overwrite and append from a source monitor; ripple, roll, slip and slide, by mouse, key or trim mode; razor; lift and extract; linked picture and sound; locks and sync locks; snapping; match frame; markers; speed changes and ramps; undo for everything; shortcuts you can change |
+| Editing | Insert, overwrite and append from a source monitor; ripple, roll, slip and slide, by mouse, key or trim mode; razor; lift and extract; linked picture and sound; locks and sync locks; snapping; match frame; markers; speed changes and ramps; undo for everything; shortcuts you can change. **(After alpha.1)** cut, copy, paste, paste insert and duplicate, also between projects; paste attributes; right-click menus; freeze frames, reverse and replace; dissolves, a wipe and dips you can drag, retime and change; sequence settings (size, rate, start timecode) you can change later |
 | Organising | Bins with a list or thumbnails, search, relinking of offline media from a folder, nested sequences, multicam with 2 to 9 angles synced by In points, timecode, markers or sound |
 | Picture | Position, scale, rotation, opacity and crop with keyframes and easing; up to 8 masks; chroma key; blend modes; adjustment clips; stabilisation; titles; captions (SubRip in, SubRip and WebVTT out) |
 | Colour | Exposure, temperature, contrast, saturation; lift, gamma, gain and offset wheels; curves; hue against saturation; `.cube` looks; grade keyframes; waveform, parade, vectorscope and histogram |
-| Sound | A mixer with fader, pan, mute, solo and meters per track; clip volume with keyframes; playback with the sound card as the clock |
+| Sound | A mixer with fader, pan, mute, solo and meters per track; clip volume with keyframes; playback with the sound card as the clock. **(After alpha.1)** fades by handle; boost, de-noise, gate, EQ and compressor on clips and tracks, EQ and compressor on the master; volume and pan automation on tracks; loudness and true peak while you listen |
 | Delivery | ProRes, DNxHR and FFV1 on every machine; H.264 and HEVC ([see below](#h264-and-hevc)); SDR, or HDR masters in PQ and HLG; stereo, 5.1 or mono, normalised to a loudness target and held under a true-peak ceiling; timecode; caption files. **(After alpha.1)** a render queue that works while you edit; presets for YouTube and Vimeo, review copies and a ProRes master; picture quality or bit rate with the size to expect |
 | Premiere and Resolve | Opens `.prproj`, and saves back into the project it came from (keeping a copy of the original); opens Resolve `.drp` files and library projects read-only; adds new projects to a Resolve disk library; lists what did not carry over |
 | Other exchange | FCPXML, Final Cut Pro 7 XML, EDL and OpenTimelineIO in and out, with a loss report; AAF for sound post, linked or with consolidated Broadcast WAVs |
@@ -52,8 +52,8 @@ The `splice` command does the same work without a window (`splice export`, `rend
 
 ## What it lacks
 
-- **Editing:** no copy and paste of clips, one transition (a one-second dissolve) in the menu, no subclip creation.
-- **Sound:** no controls for EQ, compression, noise reduction or track automation (a project that has them plays them), no recording. Sound is the least tested area.
+- **Editing:** no subclip creation; few transitions (cross dissolve, dip to black and one wipe). In 0.2.0-alpha.1 also no copy and paste of clips, and only a one-second dissolve in the menu.
+- **Sound:** no recording. An effect's new setting is heard when you let go of the control, not while you drag it. In 0.2.0-alpha.1 there are no controls for EQ, compression, noise reduction or track automation (a project that has them plays them). Sound is the least tested area: it is checked by measurement, not yet by ear.
 - **Colour:** primaries only. No secondaries or qualifiers, no motion tracking, no noise reduction. HDR is previewed tone-mapped on an SDR display.
 - **Delivery:** no AV1, image sequences, DCP, IMF, Dolby Vision or embedded broadcast captions. Exports waiting in the render queue are dropped, after a warning, when you quit.
 - **Also missing:** plug-ins, control surfaces, output to a reference monitor, shared projects, macOS.
