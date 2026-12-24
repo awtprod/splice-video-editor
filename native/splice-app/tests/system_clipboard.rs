@@ -369,7 +369,7 @@ fn every_way_to_paste_clips_takes_effect_before_the_next_key() {
     let home = || down(Modifiers::NONE, Key::Home);
     let mut n = 2;
     for (way, by) in [("Ctrl+V", Some(Modifiers::COMMAND)), ("Ctrl+Shift+V", Some(shift)), ("Edit > Paste", None)] {
-        for (answers, delay) in [("at once", None), ("after a while", Some(150)), ("never", Some(1100))] {
+        for (answers, delay) in [("at once", None), ("after a while", Some(150)), ("never", None)] {
             end(&mut h);
             let at = h.state().doc.editor.time;
             h.state_mut().notify("");
@@ -385,13 +385,22 @@ fn every_way_to_paste_clips_takes_effect_before_the_next_key() {
                 }
             };
             desktop.copy(text("a name from a mail"));
-            if delay.is_some() {
+            if answers != "at once" {
                 desktop.hang();
             }
+            let from = Instant::now();
             at_once(&mut h, paste.into_iter().chain([home()]));
             if let Some(ms) = delay {
                 run_for(&mut h, Duration::from_millis(ms));
-                assert_eq!(clips(&h) == n, ms < 1000, "{way}, {answers}");
+                assert_eq!(clips(&h), n, "{way}, answered {answers}: it waits");
+                desktop.answer();
+            } else if answers == "never" {
+                // (A paste from the menu is asked for some frames later, and a frame may be slow.)
+                while clips(&h) == n {
+                    assert!(from.elapsed() < LIMIT * 4, "{way}: the clips are pasted when no answer comes");
+                    h.step();
+                }
+                assert!(from.elapsed() >= LIMIT, "{way}: it waits for an answer");
                 desktop.answer();
             }
             for _ in 0..5 {
