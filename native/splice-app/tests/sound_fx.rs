@@ -22,6 +22,12 @@ use splice_model::edit::project_ops::ClipSound;
 use splice_model::schema::{AudioFx, ChannelMap, Clip};
 use splice_model::{FrameRate, Time};
 
+/// One software GPU: one test at a time (Windows' is slow enough for a wait to time out).
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn rate() -> FrameRate {
     FrameRate::new(25, 1).unwrap()
 }
@@ -183,6 +189,7 @@ const SINE: &str = "0.1*sin(2*PI*1000*t)";
 
 #[test]
 fn a_fade_handle_dragged_is_the_fade_exported() {
+    let _serial = serial();
     let Some((mut h, dir)) = sounding("fx-fade", SINE, SINE, 4) else { return };
     h.state_mut().timeline.pps = 200.0;
     h.step();
@@ -218,6 +225,7 @@ fn a_fade_handle_dragged_is_the_fade_exported() {
 
 #[test]
 fn the_panel_shapes_a_clip_a_track_and_the_master_in_the_export() {
+    let _serial = serial();
     // Tones at 100 Hz and 1 kHz, 6 dB apart from full by 20 dB.
     let mix = "0.1*sin(2*PI*100*t)+0.1*sin(2*PI*1000*t)";
     let Some((mut h, dir)) = sounding("fx-panel", mix, mix, 4) else { return };
@@ -279,6 +287,7 @@ fn the_panel_shapes_a_clip_a_track_and_the_master_in_the_export() {
 
 #[test]
 fn a_gate_and_a_de_noise_work_in_the_export() {
+    let _serial = serial();
     // Half a second of tone, half a second of faint hiss, over and over.
     let on_off = "if(lt(mod(t,1),0.5),0.2*sin(2*PI*1000*t),0)+0.002*(random(0)-0.5)";
     let Some((mut h, dir)) = sounding("fx-gate", on_off, on_off, 6) else { return };
@@ -310,6 +319,7 @@ fn a_gate_and_a_de_noise_work_in_the_export() {
 
 #[test]
 fn channels_and_gain_in_db() {
+    let _serial = serial();
     let Some((mut h, dir)) = sounding("fx-gain", SINE, "0", 2) else { return };
     let id = clip(&h).id;
     choose(&mut h, "Channels", "Left to both channels");
@@ -343,6 +353,7 @@ fn channels_and_gain_in_db() {
 
 #[test]
 fn fade_handles_stop_at_each_other_and_a_locked_track_holds_them() {
+    let _serial = serial();
     let Some((mut h, _dir)) = sounding("fx-fades-meet", SINE, SINE, 4) else { return };
     h.state_mut().timeline.pps = 200.0;
     h.step();
@@ -371,6 +382,7 @@ fn fade_handles_stop_at_each_other_and_a_locked_track_holds_them() {
 
 #[test]
 fn an_automation_point_stops_a_frame_short_of_its_neighbours() {
+    let _serial = serial();
     let Some((mut h, _dir)) = sounding("fx-neighbours", SINE, SINE, 4) else { return };
     h.state_mut().timeline.pps = 200.0;
     h.step();
@@ -404,6 +416,7 @@ fn an_automation_point_stops_a_frame_short_of_its_neighbours() {
 
 #[test]
 fn the_meter_is_whole_in_a_small_window() {
+    let _serial = serial();
     let dir = common::scratch("fx-small");
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
     app.run(Command::NewProject { name: "Small".into(), width: 640, height: 360, rate: rate() }).unwrap();
@@ -433,6 +446,7 @@ fn the_meter_is_whole_in_a_small_window() {
 
 #[test]
 fn an_export_says_what_the_limiter_did_and_that_a_file_clips() {
+    let _serial = serial();
     // Peaks 4.1 dB over full scale.
     const LOUD: &str = "1.6*sin(2*PI*1000*t)";
     let Some((mut h, dir)) = sounding("fx-ceiling", LOUD, LOUD, 1) else { return };
@@ -471,6 +485,7 @@ fn an_export_says_what_the_limiter_did_and_that_a_file_clips() {
 
 #[test]
 fn volume_automation_drawn_on_the_lane_is_what_is_exported() {
+    let _serial = serial();
     let Some((mut h, dir)) = sounding("fx-automation", SINE, SINE, 4) else { return };
     h.state_mut().timeline.pps = 200.0;
     h.step();
@@ -528,6 +543,7 @@ fn volume_automation_drawn_on_the_lane_is_what_is_exported() {
 
 #[test]
 fn an_effect_changed_while_playing_is_heard_without_a_gap() {
+    let _serial = serial();
     let Some((mut h, _dir)) = sounding("fx-live", SINE, SINE, 20) else { return };
     h.state_mut().show_tab(Tab::Mixer);
     h.state_mut().play_program(1.0);
@@ -570,6 +586,7 @@ fn an_effect_changed_while_playing_is_heard_without_a_gap() {
 
 #[test]
 fn the_loudness_meter_reads_what_the_export_measures() {
+    let _serial = serial();
     // Loud and quiet passages, with an off-grid peak.
     let voice = "0.35*sin(2*PI*997*t)*(0.25+0.75*lt(t,4))";
     let Some((mut h, dir)) = sounding("fx-loudness", voice, voice, 9) else { return };
@@ -623,6 +640,7 @@ fn the_loudness_meter_reads_what_the_export_measures() {
 
 #[test]
 fn seconds_of_unread_sound_do_not_hold_a_frame() {
+    let _serial = serial();
     let Some((mut h, _dir)) = sounding("fx-backlog", SINE, SINE, 20) else { return };
     h.state_mut().play_program(1.0);
     step_until(&mut h, "figures", |a| a.sound_fx.loudness.is_some());
@@ -660,6 +678,7 @@ fn seconds_of_unread_sound_do_not_hold_a_frame() {
 
 #[test]
 fn a_layout_from_before_the_panel_keeps_its_places() {
+    let _serial = serial();
     let dir = common::scratch("fx-layout");
     let config = dir.join("config");
     std::fs::create_dir_all(&config).unwrap();

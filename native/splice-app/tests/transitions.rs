@@ -16,6 +16,12 @@ use splice_model::edit::ops::PlaceMode;
 use splice_model::schema::{AudioTransition, Clip, ClipKind, Transition};
 use splice_model::{ClipId, FrameRate, Time};
 
+/// One software GPU: one test at a time (Windows' is slow enough for a wait to time out).
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn rate() -> FrameRate {
     FrameRate::new(24000, 1001).unwrap()
 }
@@ -91,6 +97,7 @@ fn undo_depth(h: &Harness<'_, SpliceApp>) -> usize {
 
 #[test]
 fn a_transition_is_selected_dragged_and_deleted_on_the_timeline() {
+    let _serial = serial();
     let Some(mut h) = cut("tr-timeline", true) else { return };
     press(&mut h, Modifiers::COMMAND, Key::D);
     assert_eq!(span(&h, ClipKind::Video), Some((24, 12)));
@@ -150,6 +157,7 @@ fn choose(h: &mut Harness<'_, SpliceApp>, list: &str, item: &str) {
 
 #[test]
 fn the_inspector_sets_type_length_and_alignment() {
+    let _serial = serial();
     let Some(mut h) = cut("tr-inspector", true) else { return };
     press(&mut h, Modifiers::COMMAND, Key::D);
     let v = second(&h, ClipKind::Video).id;
@@ -170,6 +178,7 @@ fn the_inspector_sets_type_length_and_alignment() {
 
 #[test]
 fn a_typed_length_is_one_edit() {
+    let _serial = serial();
     let Some(mut h) = cut("tr-length", true) else { return };
     press(&mut h, Modifiers::COMMAND, Key::D);
     let v = second(&h, ClipKind::Video).id;
@@ -188,6 +197,7 @@ fn a_typed_length_is_one_edit() {
 
 #[test]
 fn a_length_dragged_in_the_inspector_is_one_edit() {
+    let _serial = serial();
     let Some(mut h) = cut("tr-length-drag", true) else { return };
     press(&mut h, Modifiers::COMMAND, Key::D);
     let v = second(&h, ClipKind::Video).id;
@@ -216,6 +226,7 @@ fn a_length_dragged_in_the_inspector_is_one_edit() {
 
 #[test]
 fn a_dip_typed_longer_than_its_clip_is_stored_as_long_as_it_is_shown() {
+    let _serial = serial();
     let Some(mut h) = cut("tr-long-dip", true) else { return };
     for kind in [ClipKind::Video, ClipKind::Audio] {
         let id = second(&h, kind.clone()).id;
@@ -243,6 +254,7 @@ fn a_dip_typed_longer_than_its_clip_is_stored_as_long_as_it_is_shown() {
 
 #[test]
 fn removing_a_sounds_transition_that_follows_its_picture_leaves_a_cut() {
+    let _serial = serial();
     let Some(mut h) = cut("tr-follows", true) else { return };
     press(&mut h, Modifiers::COMMAND, Key::D);
     assert_eq!(span(&h, ClipKind::Audio), Some((24, 12)), "the sound follows");
@@ -263,6 +275,7 @@ fn removing_a_sounds_transition_that_follows_its_picture_leaves_a_cut() {
 
 #[test]
 fn ctrl_shift_d_crossfades_the_sound_alone() {
+    let _serial = serial();
     let Some(mut h) = cut("tr-sound", true) else { return };
     press(&mut h, Modifiers::COMMAND | Modifiers::SHIFT, Key::D);
     assert_eq!(span(&h, ClipKind::Audio), Some((24, 12)));
@@ -288,6 +301,7 @@ fn ctrl_shift_d_crossfades_the_sound_alone() {
 
 #[test]
 fn a_cut_without_unused_footage_says_why_and_a_dip_needs_none() {
+    let _serial = serial();
     let Some(mut h) = cut("tr-room", false) else { return };
     press(&mut h, Modifiers::COMMAND, Key::D);
     let status = h.state().status.clone().expect("told");
@@ -316,6 +330,7 @@ fn a_cut_without_unused_footage_says_why_and_a_dip_needs_none() {
 
 #[test]
 fn an_imported_transition_is_shown_and_only_removed() {
+    let _serial = serial();
     let Some(mut h) = cut("tr-imported", true) else { return };
     let v = second(&h, ClipKind::Video).id;
     h.state_mut()
@@ -344,6 +359,7 @@ fn an_imported_transition_is_shown_and_only_removed() {
 
 #[test]
 fn the_menu_of_a_cut_adds_changes_and_removes() {
+    let _serial = serial();
     let Some(mut h) = cut("tr-menu", true) else { return };
     let v = second(&h, ClipKind::Video);
     let first: ClipId = {
