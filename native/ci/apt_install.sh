@@ -6,7 +6,8 @@
 #
 # Fetching gets three tries, each command of $APT_LIMIT seconds (90); each goes on from what the
 # last one got, after the first without the runner's own mirror if its list names others. Setting
-# the packages up needs no network, has 5 minutes and is not tried again.
+# the packages up needs no network, has 5 minutes and is not tried again. What went wrong is said on
+# standard error: callers throw apt's own output away.
 set -euo pipefail
 limit=${APT_LIMIT:-90}
 mirrors=${APT_MIRRORS:-/etc/apt/apt-mirrors.txt}
@@ -21,10 +22,10 @@ for try in 1 2 3; do
     get 300 install -y "$@"
     exit
   fi
-  echo "::warning::fetching packages failed or took more than $limit s (try $try of 3)"
+  echo "::warning::fetching packages failed or took more than $limit s (try $try of 3)" >&2
   if [ -f "$mirrors" ] && grep -qv 'azure\.' "$mirrors"; then
     ${sudo[@]+"${sudo[@]}"} sed -i '/azure\./d' "$mirrors"
   fi
 done
-echo "::error::the packages could not be fetched: $*"
+echo "::error::the packages could not be fetched: $*" >&2
 exit 1

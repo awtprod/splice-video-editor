@@ -208,7 +208,9 @@ SPLICE_AUDIO_RENDERER=native/target/release/splice-audio python3 -m unittest tes
   only, on `NullDevice`). Engine, device and test run on one stepped clock (`clock`, feature
   `test-hooks`): it stands still while any of their threads works and goes on once all wait, so a busy
   machine makes nothing late, and a block the feeder hands over too late, loses or stalls on is
-  heard as on any machine (one test does each of these, and one plays on the system's clock).
+  heard as on any machine (one test does each of these). Two play on the system's clock, where the threads run beside each
+  other as for a user: silence is allowed there if the engine counts it, a wrong sample is not, steadily
+  or while the mix changes, nor a wait that takes much longer than asked.
   0 allocations in the callback, for `f32`, for a 6-channel 16-bit device
   asking 4,096 frames at a time and for unsigned 16-bit; no underrun in 1.5 s of steady play,
   282 callbacks; clock within 15 ms of the time played; meters 0.354 peak / 0.249 RMS for a centred

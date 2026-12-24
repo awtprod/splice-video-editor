@@ -6,7 +6,7 @@
 //! marks itself through `NullDevice::on_thread`).
 
 use std::alloc::{GlobalAlloc, Layout as AllocLayout, System};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -151,11 +151,11 @@ fn system_timing(engine: &Engine) {
 
 thread_local! {
     /// The clock of the test on this thread and of every engine it starts.
-    static CLOCK: Clock = Clock::stepped();
+    static CLOCK: RefCell<Clock> = RefCell::new(Clock::stepped());
 }
 
 fn clock() -> Clock {
-    CLOCK.with(|c| c.clone())
+    CLOCK.with_borrow(|c| c.clone())
 }
 
 fn now() -> Duration {
@@ -1068,6 +1068,44 @@ fn on_the_systems_clock_no_sound_is_missing_unsaid() {
     }
     println!("{at} samples in order, {silences} silences after the first, {dry} underruns counted");
     assert!(silences <= dry, "{silences} silences, {dry} counted");
+}
+
+/// Mix changes on the system's clock, where the threads run beside each other as they do for a user.
+/// A busy machine may leave the device without sound (the engine counts it); what is heard is the
+/// next sample of the mix there or of a later one all the same, and a wait takes its time.
+#[test]
+fn on_the_systems_clock_a_mix_change_is_never_the_wrong_sound() {
+    CLOCK.set(Clock::system());
+    let gains = [100, 90, 80, 70, 60, 50];
+    let plan = |g: &i32| plan_with_mix(serde_json::json!({"route": "center", "gain": g}));
+    let mixes: Vec<Vec<f32>> = gains.iter().map(|g| offline(plan(g), 6)).collect();
+    // Short periods: a callback at every moment of a change.
+    for (ring, period) in [(12, 128), (32, 128), (32, 512)] {
+        let noise = Arc::new(noise());
+        let t = std::time::Instant::now();
+        let run = changes_on_capture(ring, period, 10, noise, |_| {}, gains[1..].iter().map(plan).collect(), 60, 400);
+        let took = t.elapsed();
+        assert!(took < Duration::from_millis(4 * (500 + 4 * 60 + 400)), "waits of 1.14 s took {took:?}");
+        let dry = run.after.underruns - run.before.underruns;
+        // From the first 64 samples without silence.
+        let from = run.out.windows(64).position(|w| w.iter().all(|x| *x != 0.0)).expect("sound");
+        let same = |a: f32, b: f32| (a - b).abs() < 2e-7;
+        let start = (0..mixes[0].len() - 64).find(|&p| (0..64).all(|k| same(run.out[from + k], mixes[0][p + k])));
+        let (mut at, mut mix, mut silences, mut silent) = (start.expect("the first mix"), 0, 0, false);
+        for x in &run.out[from..] {
+            if *x == 0.0 && mixes[mix][at] != 0.0 {
+                silences += u64::from(!std::mem::replace(&mut silent, true));
+                continue;
+            }
+            let heard = (mix..mixes.len()).find(|&k| same(*x, mixes[k][at]));
+            mix =
+                heard.unwrap_or_else(|| panic!("ring {ring}, period {period}: {x} at {at} is of no mix from {mix} on"));
+            (at, silent) = (at + 1, false);
+        }
+        println!("ring {ring}, period {period}: took {took:?}, {silences} silences, {dry} underruns counted");
+        assert_eq!(mix, mixes.len() - 1, "the last mix is heard");
+        assert!(silences <= dry, "{silences} silences, {dry} counted");
+    }
 }
 
 /// Noise whose sources take `delay` ms to open once set.

@@ -4,10 +4,12 @@
   test_shards.py run SHARD      cargo test for what ci/test-shards.txt gives that shard
   test_shards.py list SHARD     the names of its tests (cargo test -- --list)
   test_shards.py check          every crate and test file is in exactly one shard, and the
-                                workflow's test jobs run every shard
+                                workflow's test jobs run every shard, always, and fail with it
   test_shards.py --self-test    check the checker on made-up workspaces
 """
 
+import contextlib
+import io
 import json
 import re
 import subprocess
@@ -19,6 +21,10 @@ SHARDS = NATIVE / "ci" / "test-shards.txt"
 WORKFLOW = NATIVE.parent / ".github" / "workflows" / "native.yml"
 JOBS = ("linux-tests", "windows-tests")
 UNIT = "unit"
+# The whole command of a test step. A pipe fails with the shard only in a shell with pipefail, which
+# GitHub's is when it is named.
+STEP = re.compile(r"""python3? ci/test_shards\.py run \$\{\{ matrix\.shard \}\} 2>&1 \| tee "\$RUNNER_TEMP/test\.log\"""")
+SHELL = "\ndefaults:\n  run:\n    shell: bash\n"
 
 
 def read(text):
@@ -92,7 +98,24 @@ def problems(shards, crates, strangers, workflow):
         runs = {s.strip() for s in row[1].split(",")} if row else set()
         if runs != set(shards):
             found.append(f"the workflow's {job} runs the shards {sorted(runs)}, not {sorted(shards)}")
+        elif why := may_pass_untested(block[1]):
+            found.append(f"the workflow's {job} could pass without its tests: {why}")
+    if SHELL not in workflow:
+        found.append("the workflow names no shell for its steps: `| tee` would hide a failed test")
     return found
+
+
+def may_pass_untested(job):
+    """What in a test job (its text in the workflow) leaves out a shard or hides that one failed."""
+    if m := re.search(r"(?m)^ +(?:ex|in)clude:|^    (?:if|continue-on-error):.*", job):
+        return m[0].strip()
+    steps = [step for step in re.split(r"(?m)^      - ", job) if "test_shards.py" in step]
+    if len(steps) != 1:
+        return f"{len(steps)} steps run ci/{Path(__file__).name}"
+    if m := re.search(r"(?m)^(?:        )?(?:if|continue-on-error|shell):.*", steps[0]):
+        return m[0].strip()
+    command = re.search(r"(?m)^(?:        )?run: (.*(?:\n {9,}.*)*)", steps[0])
+    return None if command and STEP.fullmatch(command[1].strip()) else "its command is not the usual one"
 
 
 def commands(entries):
@@ -113,15 +136,20 @@ def commands(entries):
     return out
 
 
-def run(shard, *args):
-    shards = read(SHARDS.read_text(encoding="utf-8"))
+def cargo(command):
+    return subprocess.run(command, cwd=NATIVE).returncode
+
+
+def run(shard, *args, text=None, call=cargo):
+    """Every command of the shard, whether or not one before it failed: 1 if any did."""
+    shards = read(text or SHARDS.read_text(encoding="utf-8"))
     if shard not in shards:
         sys.exit(f"no shard {shard!r} (there are {', '.join(shards)})")
     failed = 0
     for what in commands(shards[shard]):
         command = ["cargo", "test", "--locked", *what, "--", *args]
         print("$", " ".join(command), flush=True)
-        failed |= subprocess.run(command, cwd=NATIVE).returncode != 0
+        failed |= call(command) != 0
     return int(failed)
 
 
@@ -140,7 +168,11 @@ def check():
 def self_test():
     crates = {"a": ({"x", "y"}, {"x", "y"}, False), "b": ({"z"}, {"z"}, True)}
     text = "[one]\na: unit x  # note\n[two]\na: y\nb\n"
-    flow = "jobs:\n" + "".join(f"  {j}:\n    matrix:\n        shard: [one, two]\n    steps:\n" for j in JOBS)
+    test = """      - name: Test
+        run: python3 ci/test_shards.py run ${{ matrix.shard }} 2>&1 | tee "$RUNNER_TEMP/test.log"
+"""
+    flow = SHELL + "jobs:\n" + "".join(
+        f"  {j}:\n    matrix:\n        shard: [one, two]\n    steps:\n      - uses: checkout\n{test}" for j in JOBS)
 
     def said(shards=text, crates=crates, strangers=(), flow=flow):
         return problems(read(shards), crates, set(strangers), flow)
@@ -159,12 +191,38 @@ def self_test():
         "an example in a split crate": (dict(shards=text.replace("b\n", "b: unit z\n")), "b has an example"),
         "a shard no job runs": (dict(flow=flow.replace("one, two", "one", 1)), f"{JOBS[0]} runs"),
         "a job that is gone": (dict(flow=flow.replace(f"  {JOBS[1]}:", "  other:")), f"{JOBS[1]} runs"),
+        "a shard excluded": (dict(flow=flow.replace("two]\n", "two]\n        exclude: [{shard: two}]\n", 1)), "exclude"),
+        "a job on a condition": (dict(flow=flow.replace("    matrix", "    if: false\n    matrix", 1)), "if: false"),
+        "tests on a condition": (dict(flow=flow.replace("Test\n", "Test\n        if: false\n", 1)), "if: false"),
+        "tests that may fail": (dict(flow=flow.replace("- name: Test", "- continue-on-error: true", 1)), "continue-on"),
+        "a failure passed over": (dict(flow=flow.replace("log\"\n", "log\" || true\n", 1)), "its command"),
+        "one passed over below": (dict(flow=flow.replace("log\"\n", "log\"\n          || true\n", 1)), "its command"),
+        "no step with the tests": (dict(flow=flow.replace(test, "", 1)), "0 steps"),
+        "a pipe that hides failure": (dict(flow=flow.replace(SHELL, "\n")), "names no shell"),
     }
     for name, (change, want) in cases.items():
         got = said(**change)
         assert len(got) == 1 and want in got[0], (name, got)
     assert commands(read(text)["one"]) == [["-p", "a", "--lib", "--bins", "--test", "x"], ["-p", "a", "--doc"]]
     assert commands(read(text)["two"]) == [["-p", "b"], ["-p", "a", "--test", "y"]]
+    # Each crate and test file given to a shard is passed on, and one failed command fails it.
+    many = "[all]\n" + " ".join(f"w{n}" for n in range(6)) + "\n" + "".join(f"s{n}: unit x y{n}\n" for n in range(3))
+    for failing in range(8):
+        ran = []
+
+        def call(command):
+            ran.append(command)
+            return 101 if len(ran) == failing else 0
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = run("all", "--nocapture", text=many, call=call)
+        assert code == int(failing > 0), f"command {failing} of 7 failed"
+        given = [c[c.index("-p"):c.index("--")] for c in ran]
+        assert given == [
+            [a for n in range(6) for a in ("-p", f"w{n}")],
+            *(c for n in range(3) for c in (["-p", f"s{n}", "--lib", "--bins", "--test", "x", "--test", f"y{n}"],
+                                            ["-p", f"s{n}", "--doc"])),
+        ], given
     print(f"self-test passed: {len(cases)} faults found")
     return 0
 

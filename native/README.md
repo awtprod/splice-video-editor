@@ -115,7 +115,7 @@ Environment: `SPLICE_INDEX_CACHE=<dir>` (default `$XDG_CACHE_HOME/splice/index`,
 
 ## Tests
 
-CI runs the tests in shards, side by side on each system (`ci/test-shards.txt`). A new crate or test file goes into one of them: `ci/test_shards.py check` fails while it is in none. `ci/test_shards.py run app-1` runs one here.
+CI runs the tests in shards, side by side on each system (`ci/test-shards.txt`). A new crate or test file goes into one of them: `ci/test_shards.py check` fails while it is in none, and when a test job leaves out a shard, runs on a condition or passes over a failure. `ci/test_shards.py run app-1` runs one here.
 
 `cargo test` makes its own media with `ffmpeg` and checks:
 
