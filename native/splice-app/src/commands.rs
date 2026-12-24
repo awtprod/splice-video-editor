@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use splice_model::edit::ops::{self, Ctx, Move, Outcome, PlaceMode, Placement, TrackPatch};
 use splice_model::edit::project_ops::{self as po, ClipLook, MediaPatch, MixPatch};
 use splice_model::edit::{Edge, Ids};
+use splice_model::editorial;
 use splice_model::schema::{ClipKind, MediaKind, SourceMarks, TrackKind, TrackRef};
-use splice_model::{ClipId, FrameRate, MediaId, Time, ValidProject};
+use splice_model::{ClipId, FrameRate, MediaId, ModelError, Time, ValidProject};
 
 use crate::app::{Focus, SpliceApp, Tool};
 use crate::document::Document;
@@ -205,6 +206,8 @@ pub enum Command {
         edit: KeyEdit,
     },
     CopyGrade(ClipId),
+    /// One of the pastes of copied clips, and which clips another window copied since.
+    Paste(Action, Option<u64>),
     /// Paste the copied grade on these clips (one undo step).
     PasteGrade(Vec<ClipId>),
     /// Read a `.cube` file as a clip's look.
@@ -358,7 +361,7 @@ impl SpliceApp {
 
     pub fn edit(&mut self, f: impl FnOnce(&ValidProject, Ctx, &mut Ids) -> Outcome) -> Result<bool, String> {
         self.doc.editor.linked_selection = self.prefs.linked_selection;
-        let changed = self.doc.editor.apply(f).map_err(|e| e.message)?;
+        let changed = self.doc.editor.apply(f).map_err(ModelError::shown)?;
         if changed {
             self.after_change();
             // Work inside nests that no longer write back into the project is kept at once, every
@@ -667,6 +670,7 @@ impl SpliceApp {
                 self.colour.clipboard = Some(crate::grade::copy_grade(&c));
                 self.notify("Copied the grade.");
             }
+            Command::Paste(a, others) => self.paste(a, others)?,
             Command::PasteGrade(ids) => {
                 let g = self.colour.clipboard.clone().ok_or("Copy a grade first.")?;
                 let p0 = self.doc.project().clone();
@@ -1021,7 +1025,9 @@ impl SpliceApp {
                 self.edit(ops::add_marker)?;
             }
             Action::AddClipMarker => {
-                self.edit(ops::add_clip_marker)?;
+                let rates: std::collections::HashMap<MediaId, FrameRate> =
+                    self.probed.iter().filter_map(|(id, i)| Some((id.clone(), i.rate()?))).collect();
+                self.edit(|p, ctx, ids| ops::add_clip_marker_probed(p, ctx, ids, |m| rates.get(m).copied()))?;
             }
             Action::PrevMarker | Action::NextMarker => {
                 let now = self.doc.editor.time;
@@ -1158,7 +1164,8 @@ impl SpliceApp {
     }
 
     /// Opens a clip's source in the source monitor on the frame under the playhead, with In and
-    /// Out around the clip's source range (`F`).
+    /// Out around the clip's source range (`F`): of a multicam clip its active angle's. A nest is
+    /// stepped into, on that frame.
     pub fn match_frame(&mut self, id: Option<ClipId>) -> Result<(), String> {
         let p = self.doc.project().clone();
         let t = self.doc.editor.time;
@@ -1167,17 +1174,67 @@ impl SpliceApp {
             None => splice_model::edit::clip_at(&p, &ClipKind::Video, t).cloned(),
         }
         .ok_or("Select a clip or park the playhead on one.")?;
-        let media = clip.media_id.clone().ok_or("Titles have no source.")?;
+        let id = clip.media_id.as_ref().ok_or("Titles have no source.")?;
+        let mut media = p.media_by_id(id).ok_or("Media is unavailable.")?;
         let local = (t - clip.start).clamp_to(Time::ZERO, clip.duration);
         let at = ops::source_at(&clip, local);
-        self.open_source_from(&media, Some(at), Some(&clip))?;
+        let (mut from, mut length, mut angle) = (Time::ZERO, None, None);
+        if editorial::is_multicam(media) {
+            let plays = editorial::angles_of(&clip, media)?;
+            let heard = plays.sound.first().filter(|_| clip.kind == ClipKind::Audio);
+            let n = heard.copied().unwrap_or(plays.picture);
+            let (item, span) = editorial::angle(&p, media, n)?;
+            (media, from) = (item, span.source_in - span.offset);
+            length = (media.duration > Time::ZERO).then_some(media.duration);
+            angle = Some(n + 1);
+        }
+        let name = media.name.clone();
+        if splice_model::edit::nest::is_nest(media) {
+            return self.match_into_nest(&media.id.clone(), at + from);
+        }
+        if media.nested_project.is_some() {
+            return Err("Open this nested Premiere sequence from its own project to match into it.".into());
+        }
+        // An angle need not cover the whole multicam clip.
+        let inside = |t: Time| length.map_or(t + from, |l| (t + from).clamp_to(Time::ZERO, l));
         let marks = SourceMarks {
-            mark_in: Some(clip.source_in),
-            mark_out: Some(clip.source_in + splice_model::edit::scale(clip.duration, clip.speed())),
+            mark_in: Some(inside(clip.source_in)),
+            mark_out: Some(inside(clip.source_in + splice_model::edit::scale(clip.duration, clip.speed()))),
             extra: Default::default(),
         };
+        if marks.mark_out <= marks.mark_in {
+            return Err(format!("This clip's frames lie outside {name}."));
+        }
+        self.open_source_from(&media.id, Some(inside(at)), Some(&clip))?;
         self.store_source_marks(Some(marks))?;
         self.focus = Focus::Source;
+        match angle {
+            Some(n) if self.source.file.is_none() => self.notify_error(format!("{name} (angle {n}) is offline.")),
+            Some(n) => self.notify(format!("Matched {name} (angle {n}).")),
+            None => {}
+        }
+        Ok(())
+    }
+
+    /// Steps into nest `media` with the playhead on the frame that shows its time `at`, and the
+    /// clip there selected.
+    fn match_into_nest(&mut self, media: &MediaId, at: Time) -> Result<(), String> {
+        self.enter_nest(media)?;
+        let p = self.doc.project().clone();
+        let rate = p.frame_rate;
+        let last = (p.timeline_end() - rate.frame()).max(Time::ZERO);
+        // (Backwards `at` is just before the end of the frame shown.)
+        let at = rate.frames(rate.frame_floor(at + splice_engine::plan::SAMPLE_TOLERANCE));
+        let at = at.clamp_to(Time::ZERO, last);
+        self.seek(at);
+        let there = splice_model::edit::clip_at(&p, &ClipKind::Video, at)
+            .or_else(|| splice_model::edit::clip_at(&p, &ClipKind::Audio, at));
+        if let Some(c) = there {
+            self.select(vec![c.id.clone()], SelectMode::Replace);
+        }
+        self.focus = Focus::Program;
+        let name = self.doc.nests.last().map(|f| f.name.clone()).unwrap_or_default();
+        self.notify(format!("Stepped into {name} at {}.", p.timecode().label(at)));
         Ok(())
     }
 

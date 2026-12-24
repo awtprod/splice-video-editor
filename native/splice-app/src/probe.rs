@@ -55,6 +55,11 @@ pub struct ProbeInfo {
 }
 
 impl ProbeInfo {
+    pub fn rate(&self) -> Option<splice_model::FrameRate> {
+        let (n, d) = self.frame_rate?;
+        splice_model::FrameRate::new(u32::try_from(n).ok()?, u32::try_from(d).ok()?)
+    }
+
     /// Frames per second as a float (for display and the model's `fps` field).
     pub fn fps(&self) -> Option<f64> {
         self.frame_rate.map(|(n, d)| n as f64 / d as f64)

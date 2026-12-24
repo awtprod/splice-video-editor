@@ -123,6 +123,7 @@ impl SpliceApp {
                             .char_limit(captions::CAPTION_TEXT_LIMIT),
                     )
                     .labelled_by(l.id);
+                crate::system_clipboard::field_limit(ui.ctx(), r.id, captions::CAPTION_TEXT_LIMIT);
                 if r.changed() {
                     self.captions.text = Some((id.clone(), text.clone()));
                 }

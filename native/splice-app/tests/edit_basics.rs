@@ -77,8 +77,9 @@ fn clipboard(h: &mut Harness<'_, SpliceApp>, e: Event) {
     steps(h, 2);
 }
 
+/// Ctrl+V with nothing on the system clipboard but Splice's own line about the copied clips.
 fn paste(h: &mut Harness<'_, SpliceApp>) {
-    clipboard(h, Event::Paste("1 clip from Splice".into()));
+    clipboard(h, Event::Paste(String::new()));
 }
 
 fn click(h: &mut Harness<'_, SpliceApp>, pos: Pos2, button: PointerButton) {
@@ -144,13 +145,9 @@ fn copy_cut_and_paste_arrive_as_clipboard_events_and_text_fields_keep_them() {
 
     h.event(Event::Copy);
     h.step();
-    // Without text there the system reports no Ctrl+V.
-    let said = h
-        .output()
-        .platform_output
-        .commands
-        .iter()
-        .any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == "2 clips from Splice"));
+    let said = h.output().platform_output.commands.iter().any(
+        |c| matches!(c, egui::OutputCommand::CopyText(t) if t.starts_with("2 clips from Splice: camera-a.mov [clips ")),
+    );
     assert!(said, "a line of text goes on the system clipboard: {:?}", h.output().platform_output.commands);
     h.step();
     assert_eq!(*h.state().doc.project(), p, "copying changes nothing");
@@ -188,9 +185,8 @@ fn copy_cut_and_paste_arrive_as_clipboard_events_and_text_fields_keep_them() {
     assert_eq!(h.state().doc.editor.time, new.end());
     let t = &h.state().timeline;
     assert!(t.x_of(new.end()) < t.rect.width(), "the playhead stays in view");
-    // So the next one follows it, also when an image was copied somewhere else since.
-    let image = egui::ColorImage::filled([1, 1], egui::Color32::RED);
-    clipboard(&mut h, Event::PasteImage(std::sync::Arc::new(image)));
+    // So the next one follows it.
+    paste(&mut h);
     assert_eq!(pictures(h.state().doc.project()).len(), 3);
     undo(&mut h);
     undo(&mut h);
@@ -665,6 +661,210 @@ fn a_freeze_match_frame_and_clip_marker_take_the_frame_the_monitor_shows() {
             }
         }
     }
+}
+
+/// Clip markers wherever a clip reads its source: near its start and an hour in, on and between
+/// its frames, through a subclip, and from an item that stores no rate, whose file has one.
+#[test]
+fn a_clip_marker_is_on_the_frame_shown_and_listed_where_it_was_made() {
+    let len = 40;
+    let mut wrong = Vec::new();
+    let mut made = 0;
+    for (fps, src) in [24.0, 23.976, 29.97, 59.94].into_iter().flat_map(|r| [r, 24.0, 50.0].map(|s| (r, s))) {
+        let source = FrameRate::from_fps(src).unwrap();
+        for (speed, start, sub) in [0.5, 1.0, 1.37, 2.0]
+            .into_iter()
+            .flat_map(|s| [2.013, 900.013, 3600.013].map(|i| (s, i)))
+            .flat_map(|(s, i)| [None, Some(7.31)].map(|sub| (s, i, sub)))
+        {
+            for (way, stored) in
+                ["forwards", "reversed", "ramped"].into_iter().flat_map(|w| [true, false].map(|r| (w, r)))
+            {
+                let mut item = serde_json::json!({"id": "m", "name": "I", "src": "/c/i.mov", "type": "video",
+                    "duration": 7200, "fps": source.as_f64()});
+                if !stored {
+                    item.as_object_mut().unwrap().remove("fps");
+                }
+                let part = serde_json::json!({"id": "s", "name": "S", "src": "/c/i.mov", "type": "video",
+                    "duration": 7000, "parentMediaId": "m", "subclipIn": sub});
+                let mut clip = serde_json::json!({"id": "v", "mediaId": if sub.is_some() { "s" } else { "m" },
+                    "type": "video", "track": 1, "start": 10.0 / fps, "duration": f64::from(len) / fps, "in": start,
+                    "speed": speed, "reverse": way == "reversed", "embeddedAudio": false});
+                if way == "ramped" {
+                    let end = f64::from(len) / fps;
+                    clip["keyframes"] = serde_json::json!({"speed": [{"time": 0, "value": speed * 100.0},
+                        {"time": end / 2.0, "value": speed * 200.0}, {"time": end, "value": 25}]});
+                }
+                let media = if sub.is_some() { vec![item, part] } else { vec![item] };
+                let p = import_reference(
+                    &serde_json::json!({"name": "P", "width": 640, "height": 360, "fps": fps, "media": media,
+                        "clips": [clip]}),
+                    ImportOptions::default(),
+                )
+                .and_then(|i| i.valid())
+                .unwrap();
+                // (The plan reads the rate as the app does.)
+                let shift = Time::from_secs_f64(sub.unwrap_or(0.0)).unwrap();
+                for f in [10, 11, 27, 48, 49] {
+                    let t = p.frame_rate.frames(f);
+                    let ctx = Ctx { time: t, selected: None, linking: true, block: None };
+                    let next = ops::add_clip_marker_probed(&p, ctx, &mut Ids::counter("n"), |_| Some(source)).unwrap();
+                    let next = next.unwrap();
+                    let marker = next.clip("v").unwrap().markers.as_ref().unwrap()[0].time;
+                    let what =
+                        format!("{src} in {fps} at {speed} from {start}+{sub:?}, {way}, stored {stored}, frame {f}");
+                    made += 1;
+                    if source.frame_floor(marker + shift + SAMPLE_TOLERANCE) != source_frame(&p, f, source) {
+                        wrong.push(format!("frame: {what}"));
+                    }
+                    let rows = splice_app::markers::rows(&next);
+                    if rows.iter().map(|r| p.frame_rate.frame_round(r.at)).collect::<Vec<_>>() != [f] {
+                        wrong.push(format!(
+                            "listed at {:?}: {what}",
+                            rows.first().map(|r| p.frame_rate.frame_round(r.at))
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong of {made}: {:#?}", wrong.len(), &wrong[..wrong.len().min(12)]);
+}
+
+/// Makes `project` the open one.
+fn show(app: &mut SpliceApp, project: &serde_json::Value) {
+    let p = import_reference(project, ImportOptions::default()).and_then(|i| i.valid()).unwrap();
+    app.edit(|_, _, _| Ok(Some(p.clone()))).unwrap();
+}
+
+#[test]
+fn a_transition_with_no_room_at_the_start_of_the_sequence_says_so() {
+    let mut app = common::app(&common::scratch("basics-early-transition"));
+    show(
+        &mut app,
+        &serde_json::json!({"name": "P", "width": 640, "height": 360, "fps": 25,
+            "media": [{"id": "m", "name": "I", "src": "/c/i.mov", "type": "video", "duration": 60}],
+            "clips": [{"id": "v", "mediaId": "m", "type": "video", "track": 1, "start": 2, "duration": 3, "in": 20,
+                "transition": "dissolve", "transitionBefore": 0.16, "transitionDuration": 0.32}]}),
+    );
+    let to = ops::Move { id: "v".into(), start: Time::ZERO, track: 1 };
+    let why = app.edit(|p, ctx, _| ops::move_clips(p, std::slice::from_ref(&to), ctx)).unwrap_err();
+    assert!(why.contains("before the start of the sequence"), "{why}");
+}
+
+#[test]
+fn match_frame_steps_into_a_nest_on_the_frame_shown() {
+    let dir = common::scratch("basics-match-nest");
+    let title = |id: &str, start: f64, len: f64| {
+        serde_json::json!({"id": id, "type": "title", "track": 1, "start": start,
+        "duration": len, "in": 0, "title": id})
+    };
+    let shot = |id: &str, start: f64, len: f64| {
+        serde_json::json!({"id": id, "mediaId": "i", "type": "video", "track": 1,
+        "start": start, "duration": len, "in": 0, "embeddedAudio": false})
+    };
+    let inside = serde_json::json!({"name": "N", "width": 640, "height": 360, "fps": 25,
+        "media": [{"id": "i", "name": "I", "src": "/c/i.mov", "type": "video", "duration": 60}],
+        "clips": [shot("one", 0.0, 1.2), shot("two", 1.2, 1.2), title("three", 2.4, 1.6)]});
+    // (reversed, the outer frame) → the inner frame shown and the clip there.
+    for (reverse, frame, there, clip) in [
+        (false, 24, 12, Some("one")), // 0.5 s in
+        (false, 41, 30, Some("two")), // 0.5 + 17/24 = 1.208 s
+        (false, 71, 61, None),        // 2.458 s, under a title
+        (true, 24, 62, None),         // just before 2.5 s
+        (true, 71, 13, Some("one")),  // just before 0.542 s
+    ] {
+        let mut app = common::app(&dir);
+        show(
+            &mut app,
+            &serde_json::json!({"name": "P", "width": 640, "height": 360, "fps": 24,
+            "media": [{"id": "n", "name": "Opening", "src": "", "type": "video", "duration": 4, "fps": 25,
+                "nestedSequence": "nest-n", "nestedProject": inside}],
+            "clips": [{"id": "v", "mediaId": "n", "type": "video", "track": 1, "start": 1, "duration": 2, "in": 0.5,
+                "reverse": reverse, "nestedSequence": "nest-n", "embeddedAudio": false}]}),
+        );
+        app.run(Command::Seek(FrameRate::whole(24).unwrap().frames(frame))).unwrap();
+        app.run(Command::Action(Action::MatchFrame)).unwrap();
+        let what = format!("reversed {reverse}, frame {frame}");
+        assert_eq!(app.doc.nests.len(), 1, "{what}: stepped into the nest");
+        assert_eq!(app.doc.editor.time, FrameRate::whole(25).unwrap().frames(there), "{what}");
+        if let Some(clip) = clip {
+            assert_eq!(app.selection, [ClipId::from(clip)].into(), "{what}");
+        }
+        assert!(app.source.media.is_none(), "nothing opened in the source monitor");
+        assert!(app.status.as_ref().unwrap().text.starts_with("Stepped into Opening at "), "{what}");
+    }
+}
+
+#[test]
+fn match_frame_on_a_nested_premiere_sequence_says_where_to_look() {
+    let dir = common::scratch("basics-match-premiere");
+    let mut app = common::app(&dir);
+    let inside = serde_json::json!({"name": "N", "width": 640, "height": 360, "fps": 24, "media": [], "clips": []});
+    show(
+        &mut app,
+        &serde_json::json!({"name": "P", "width": 640, "height": 360, "fps": 24,
+        "media": [{"id": "n", "name": "N", "src": "", "type": "video", "duration": 4, "nestedSequence": 7,
+            "nestedProject": inside}],
+        "clips": [{"id": "v", "mediaId": "n", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0,
+            "nestedSequence": 7, "embeddedAudio": false}]}),
+    );
+    let e = app.run(Command::MatchFrameOf("v".into())).unwrap_err();
+    assert!(e.starts_with("Open this nested Premiere sequence"), "{e}");
+    assert!(app.source.media.is_none() && app.doc.nests.is_empty());
+}
+
+#[test]
+fn match_frame_opens_the_angle_a_multicam_clip_plays() {
+    let dir = common::scratch("basics-match-angle");
+    let m = common::media(&dir);
+    let cam = |id: &str, path: &Path| {
+        serde_json::json!({"id": id, "name": id, "src": path.to_str().unwrap(),
+        "type": "video", "duration": 2, "fps": 24, "audioChannels": 2})
+    };
+    let mut app = common::app(&dir);
+    let v = serde_json::json!({"name": "P", "width": 640, "height": 360, "fps": 24,
+        "media": [cam("cam a", &m.h264), cam("cam b", &m.prores), {"id": "mc", "name": "Both", "src": "", "type": "video",
+            "duration": 3, "fps": 24, "multicam": {"audioMode": "camera1", "angles": [{"mediaId": "cam a"},
+                {"mediaId": "cam b", "offset": 0.5, "in": 0.25}]}}],
+        "clips": [
+            {"id": "v", "mediaId": "mc", "type": "video", "track": 1, "start": 1, "duration": 1, "in": 0.75,
+                "multicamAngle": 1, "embeddedAudio": false},
+            {"id": "a", "mediaId": "mc", "type": "audio", "track": -1, "start": 1, "duration": 1, "in": 0.75,
+                "multicamAngle": 1},
+            {"id": "early", "mediaId": "mc", "type": "video", "track": 1, "start": 3, "duration": 0.5, "in": 0,
+                "multicamAngle": 1, "embeddedAudio": false},
+            {"id": "before", "mediaId": "mc", "type": "video", "track": 1, "start": 4, "duration": 0.25, "in": 0,
+                "multicamAngle": 1, "embeddedAudio": false}]});
+    show(&mut app, &v);
+    let secs = |s: f64| Time::from_secs_f64(s).unwrap();
+    // Multicam second 1.25 is camera B's 1.25 - 0.5 + 0.25; its sound is camera A's.
+    for (clip, at, media, pos, marks) in [
+        ("v", 1.5, "cam b", 1.0, (0.5, 1.5)),
+        ("a", 1.5, "cam a", 1.25, (0.75, 1.75)),
+        // The angle begins a quarter of a second into this clip.
+        ("early", 3.375, "cam b", 0.125, (0.0, 0.25)),
+    ] {
+        app.run(Command::Seek(secs(at))).unwrap();
+        app.run(Command::MatchFrameOf(clip.into())).unwrap();
+        let s = &app.source;
+        assert_eq!(s.media.as_ref().map(|m| m.as_str()), Some(media), "{clip}");
+        assert!(s.file.is_some(), "{clip}: the angle's file: {}", s.status);
+        assert_eq!((s.pos, s.mark_in, s.mark_out), (secs(pos), Some(secs(marks.0)), Some(secs(marks.1))), "{clip}");
+    }
+    let open = app.doc.project().clone();
+    let e = app.run(Command::MatchFrameOf("before".into())).unwrap_err();
+    assert_eq!(e, "This clip's frames lie outside cam b.");
+    assert_eq!(*app.doc.project(), open, "and nothing changed");
+    // An angle whose file is gone is found all the same, and said to be offline.
+    let mut gone = v;
+    gone["media"][1]["src"] = serde_json::json!(dir.join("gone.mov").to_str().unwrap());
+    show(&mut app, &gone);
+    app.run(Command::Seek(secs(1.5))).unwrap();
+    app.run(Command::MatchFrameOf("v".into())).unwrap();
+    let s = app.status.as_ref().unwrap();
+    assert_eq!((s.text.as_str(), s.error), ("cam b (angle 2) is offline.", true));
+    assert_eq!((app.source.media.as_ref().unwrap().as_str(), app.source.pos), ("cam b", secs(1.0)));
 }
 
 #[test]

@@ -296,6 +296,8 @@ fn run(args: Args, log_dir: PathBuf) {
             .with_app_id(splice_app::about::APP_ID)
             .with_icon(Arc::new(splice_app::about::window_icon()))
             .with_inner_size([args.size.0, args.size.1]),
+        // Splice reads the system clipboard itself (src/system_clipboard.rs).
+        clipboard_shortcuts: false,
         ..Default::default()
     };
     options.wgpu_options.wgpu_setup = GpuContext::wgpu_setup(&gpu);
@@ -340,6 +342,14 @@ fn run(args: Args, log_dir: PathBuf) {
                 log_dir: Some(log_dir.clone()),
             };
             let mut app = SpliceApp::new(startup, Some(ctx));
+            use raw_window_handle::HasDisplayHandle as _;
+            let wayland = match cc.display_handle().map(|h| h.as_raw()) {
+                Ok(raw_window_handle::RawDisplayHandle::Wayland(w)) => Some(w.display),
+                _ => None,
+            };
+            // SAFETY: the display is the event loop's, which `run` keeps open.
+            let threads = unsafe { splice_app::system_clipboard::Threads::start(wayland) };
+            app.system = Some(splice_app::system_clipboard::SystemClipboard::install(&cc.egui_ctx, threads));
             let sound = format!(
                 "{} (output: {}; opened on first play)",
                 if app.prefs.audio { "on" } else { "off" },
@@ -370,6 +380,10 @@ fn run(args: Args, log_dir: PathBuf) {
         }),
         &event_loop,
     );
+    // The Wayland display stays open to the end of the process for the clipboard's threads, one of
+    // which may still be waiting for a program that hangs.
+    #[cfg(target_os = "linux")]
+    std::mem::forget(event_loop.owned_display_handle());
     let result = event_loop.run_app(&mut surface_guard::Guarded { inner, guard });
     if let Err(e) = result {
         eprintln!("splice-app: {e}");
