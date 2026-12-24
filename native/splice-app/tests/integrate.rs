@@ -900,3 +900,148 @@ fn a_clip_that_cannot_be_decoded_shows_black_never_an_older_picture() {
     }
     assert_eq!(lit(&h), 0, "the previous project's picture stayed on the monitor after New");
 }
+
+/// A Premiere project of a linked clip cut in two at frame 90 (29.97), the second piece 60 frames
+/// long, with a transition of 20 frames centred on the cut of the picture and of the sound where
+/// asked for.
+fn cut_in_premiere(picture: bool, sound: bool) -> String {
+    let seconds = |frames: i64| serde_json::json!(frames as f64 * 1001.0 / 30000.0);
+    let made = std::fs::read(fixture("13_track_mute.prproj")).unwrap();
+    let mut p = splice_nleprojects::premiere::open_project(&made, 1, &Default::default()).unwrap();
+    let clips = p["clips"].as_array_mut().unwrap();
+    for n in 0..clips.len() {
+        let mut second = clips[n].clone();
+        clips[n]["duration"] = seconds(90);
+        let map = second.as_object_mut().unwrap();
+        map.retain(|k, _| !k.starts_with("premiere"));
+        let from = map["in"].as_f64().unwrap() + seconds(90).as_f64().unwrap();
+        for (key, value) in [("start", seconds(90)), ("duration", seconds(60)), ("in", from.into())] {
+            map.insert(key.into(), value);
+        }
+        map.insert("id".into(), format!("second-{n}").into());
+        map.insert("linkGroup".into(), "second".into());
+        let its = if map["type"] == "video" { picture } else { sound };
+        if its {
+            map.insert("transition".into(), "dissolve".into());
+            map.insert("transitionDuration".into(), seconds(20));
+            map.insert("transitionBefore".into(), seconds(10));
+        } else if map["type"] == "audio" {
+            map.insert("audioTransition".into(), "cut".into());
+        }
+        clips.push(second);
+    }
+    xml_of(&splice_nleprojects::premiere::save_project(&p, &Default::default()).unwrap())
+}
+
+fn xml_of(project: &[u8]) -> String {
+    String::from_utf8(splice_nleprojects::premiere::document::decompress(project).unwrap().0).unwrap()
+}
+
+/// What a Premiere project holds of the transitions of `kind` ("Audio", "Video"), but their ids.
+fn premiere_transitions(xml: &str, kind: &str) -> Vec<String> {
+    let (open, close) = (format!("<{kind}TransitionTrackItem ObjectID="), format!("</{kind}TransitionTrackItem>"));
+    xml.split(&open)
+        .skip(1)
+        .map(|t| t.split(&close).next().unwrap().split_once("ClassID").unwrap().1.to_owned())
+        .collect()
+}
+
+#[test]
+fn a_sound_that_cuts_in_premiere_under_its_pictures_transition_opens_as_a_cut() {
+    let file = common::scratch("int-premiere-cut").join("cut.prproj");
+    for (name, crossfades) in
+        [("AE.ADBE Cross Dissolve New", true), ("ADBE Wipe", true), ("AE.ADBE Dip To Black", false)]
+    {
+        std::fs::write(&file, cut_in_premiere(true, false).replace("AE.ADBE Cross Dissolve New", name)).unwrap();
+        let opened = splice_app::interchange::open(&file, 1, None).unwrap().project;
+        let second = |kind| opened.clips.iter().filter(|c| c.kind == kind).max_by_key(|c| c.start).unwrap();
+        assert!(second(ClipKind::Video).transition.is_some());
+        let sound = second(ClipKind::Audio);
+        assert!(splice_audio::plan::sound_in(&opened, sound).unwrap().is_none(), "{name}: it cuts here too");
+        let mut told = splice_model::schema::Clip::clone(sound);
+        told.audio_transition = None;
+        let heard = splice_audio::plan::sound_in(&opened, &told).unwrap().expect("it would follow the picture");
+        assert_eq!(heard.crossfade, crossfades, "{name}");
+    }
+}
+
+#[test]
+fn a_premiere_project_saved_back_untouched_keeps_every_transition() {
+    const TICK: i64 = 254_016_000_000 * 1001 / 30000;
+    let pictures = ["", "AE.ADBE Cross Dissolve New", "ADBE Wipe", "AE.ADBE Dip To Black", "AE.ADBE Film Dissolve"];
+    let sounds = ["", "Constant Gain", "Constant Power", "Exponential Fade", "A Fade Splice Does Not Know"];
+    // Start, end and the part before the cut, in frames: into the first clip, at the cut, and out
+    // of the last clip. (60 of these frames in seconds are not the same number to the last bit
+    // once they have been a `Time`.)
+    let places = [(0, 60, 0), (80, 100, 10), (90, 150, 60)];
+    let made: Vec<String> = (0..4).map(|n| cut_in_premiere(n & 1 != 0, n & 2 != 0)).collect();
+    let set = |xml: &str, kind: &str, name: &str, (start, end, before): (i64, i64, i64)| {
+        let (open, close) = (format!("<{kind}TransitionTrackItem ObjectID="), format!("</{kind}TransitionTrackItem>"));
+        let (head, rest) = xml.split_once(&open).expect("one transition");
+        let (its, tail) = rest.split_once(&close).unwrap();
+        let mut its = its.to_owned();
+        for (tag, value) in [
+            ("Start", (start * TICK).to_string()),
+            ("End", (end * TICK).to_string()),
+            ("Alignment", (before * TICK).to_string()),
+            ("DisplayName", name.to_owned()),
+            ("MatchName", name.to_owned()),
+            ("HasOutgoingClip", (start > 0).to_string()),
+            ("HasIncomingClip", (end < 150).to_string()),
+        ] {
+            let (a, b) = its.split_once(&format!("<{tag}>")).unwrap();
+            its = format!("{a}<{tag}>{value}</{tag}>{}", b.split_once(&format!("</{tag}>")).unwrap().1);
+        }
+        format!("{head}{open}{its}{close}{tail}")
+    };
+    let file = common::scratch("int-premiere-untouched").join("project.prproj");
+    let mut marked = 0;
+    for (picture, sound) in pictures.iter().flat_map(|p| sounds.map(|s| (*p, s))) {
+        for (n, (at, under)) in places.iter().flat_map(|p| places.map(|s| (*p, s))).enumerate() {
+            // (Without one of the two there is one place to try.)
+            if (picture.is_empty() && n > 2) || (sound.is_empty() && n % 3 != 0) {
+                continue;
+            }
+            let mut xml = made[usize::from(!picture.is_empty()) + 2 * usize::from(!sound.is_empty())].clone();
+            if !picture.is_empty() {
+                xml = set(&xml, "Video", picture, at);
+            }
+            if !sound.is_empty() {
+                xml = set(&xml, "Audio", sound, under);
+            }
+            std::fs::write(&file, &xml).unwrap();
+            let opened = splice_app::interchange::open(&file, 1, None).unwrap().project;
+            marked += opened.clips.iter().filter(|c| c.audio_transition.is_some()).count();
+            let what = format!("“{picture}” at {at:?} over “{sound}” at {under:?}");
+            splice_app::interchange::save_premiere(&opened, &file, 1).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let saved = xml_of(&std::fs::read(&file).unwrap());
+            for (kind, one) in [("Audio", sound), ("Video", picture)] {
+                let had = premiere_transitions(&xml, kind);
+                assert_eq!(had.len(), usize::from(!one.is_empty()), "{what}");
+                assert_eq!(premiere_transitions(&saved, kind), had, "{what}: {kind}");
+            }
+        }
+    }
+    assert!(marked > 20, "{marked} sounds that cut under their picture");
+
+    // And every project Premiere made that the tests have.
+    let mut seen = 0;
+    for made in std::fs::read_dir(fixture("")).unwrap().map(|f| f.unwrap().path()) {
+        if made.extension().is_none_or(|e| e != "prproj") {
+            continue;
+        }
+        let sequences = splice_app::interchange::inspect(&made).unwrap().sequences.len();
+        for index in 0..sequences.min(3) as i64 {
+            let what = format!("{} {index}", made.file_name().unwrap().display());
+            std::fs::copy(&made, &file).unwrap();
+            let opened = splice_app::interchange::open(&file, index, None).unwrap().project;
+            splice_app::interchange::save_premiere(&opened, &file, index).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let [had, has] = [&made, &file].map(|f| xml_of(&std::fs::read(f).unwrap()));
+            for kind in ["Audio", "Video"] {
+                assert_eq!(premiere_transitions(&has, kind), premiere_transitions(&had, kind), "{what}: {kind}");
+            }
+            seen += 1;
+        }
+    }
+    assert!(seen > 40, "{seen}");
+}

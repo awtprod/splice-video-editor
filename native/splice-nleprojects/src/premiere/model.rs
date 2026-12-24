@@ -28,6 +28,18 @@ pub fn ticks_of(seconds: f64) -> Result<i64> {
     Ok(round_half_even(t) as i64)
 }
 
+/// Two times this close, in seconds, are one: a start and a length do not always add up to exactly
+/// the next clip's start. (A twentieth of a sample at 48 kHz.)
+pub const SAME: f64 = 1e-6;
+/// [`SAME`] in ticks.
+pub const SAME_TICKS: i64 = TICKS_PER_SECOND / 1_000_000;
+
+/// `ticks`, or the frame it means: clips that meet must meet on one tick, also hours into a film.
+pub fn on_frame(ticks: i64, timebase: i64) -> i64 {
+    let frame = (ticks as f64 / timebase as f64).round() as i64 * timebase;
+    if (ticks - frame).abs() <= SAME_TICKS { frame } else { ticks }
+}
+
 /// Python 3 `round(x)`: half to even.
 pub fn round_half_even(x: f64) -> f64 {
     let r = x.round();

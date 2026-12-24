@@ -6,14 +6,14 @@
 use std::path::{Path, PathBuf};
 
 use egui::{Color32, RichText, Ui};
-use splice_model::edit::ops::{MarkerPatch, local_for};
+use splice_model::edit::ops::{MarkerPatch, marker_frame};
 use splice_model::schema::{MARKER_COLORS, Project};
 use splice_model::validate::{MARKER_NAME_LIMIT, MARKER_NOTE_LIMIT};
 use splice_model::{ClipId, Time};
 
 use crate::app::SpliceApp;
 use crate::commands::Command;
-use crate::system_clipboard::field_limit;
+use crate::system_clipboard::{Limited, field_limit};
 use crate::theme;
 
 /// The colour a marker colour name is drawn in.
@@ -45,7 +45,7 @@ pub struct Row {
 }
 
 /// Every marker with an id, in timeline order: sequence markers, and clip markers at the
-/// timeline time their source time shows (none when outside the clip).
+/// frame their source time shows on (none when outside the clip).
 pub fn rows(p: &Project) -> Vec<Row> {
     let mut v: Vec<Row> = p
         .markers
@@ -66,10 +66,10 @@ pub fn rows(p: &Project) -> Vec<Row> {
     for c in p.clips.iter() {
         for m in c.markers.iter().flatten() {
             let Some(id) = m.id.clone() else { continue };
-            let Some(local) = local_for(c, p.frame_rate, m.time) else { continue };
+            let Some(frame) = marker_frame(c, p.frame_rate, m.time) else { continue };
             v.push(Row {
                 id: id.to_string(),
-                at: c.start + local,
+                at: p.frame_rate.frames(frame),
                 name: m.name.clone(),
                 color: m.color.clone(),
                 note: m.note.clone(),
@@ -80,6 +80,20 @@ pub fn rows(p: &Project) -> Vec<Row> {
     }
     v.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.name.cmp(&b.name)));
     v
+}
+
+/// Where Previous and Next marker stop: on the frames of the sequence's markers, the ends of those
+/// that have a length, and the markers the `selected` clip shows.
+pub fn stops(p: &Project, selected: Option<&ClipId>) -> Vec<Time> {
+    let sequence = p.markers.iter().flatten().flat_map(|m| {
+        let end = m.duration.filter(|d| *d > Time::ZERO).map(|d| m.time + d);
+        std::iter::once(m.time).chain(end)
+    });
+    let clip = selected.and_then(|id| p.clip(id)).into_iter().flat_map(|c| {
+        c.markers.iter().flatten().filter_map(|m| marker_frame(c, p.frame_rate, m.time)).map(|f| p.frame_rate.frames(f))
+    });
+    // (The playhead goes to the frame: compared with it, a time between two would be ahead again.)
+    sequence.chain(clip).map(|t| p.frame_rate.snap(t)).collect()
 }
 
 /// Which markers the panel lists.
@@ -259,13 +273,15 @@ impl SpliceApp {
                     ui.vertical(|ui| {
                         let (_, name, note) = self.markers.editing.as_mut().expect("editing");
                         let l = ui.label(RichText::new("Name").small());
-                        let field = egui::TextEdit::singleline(name).desired_width(140.0);
-                        let r = ui.add(field.char_limit(MARKER_NAME_LIMIT)).labelled_by(l.id);
+                        let mut name = Limited(name, MARKER_NAME_LIMIT);
+                        let field = egui::TextEdit::singleline(&mut name).desired_width(140.0);
+                        let r = ui.add(field).labelled_by(l.id);
                         field_limit(ui.ctx(), r.id, MARKER_NAME_LIMIT);
                         save |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         let l = ui.label(RichText::new("Note").small());
-                        let field = egui::TextEdit::multiline(note).desired_rows(2).desired_width(140.0);
-                        let r = ui.add(field.char_limit(MARKER_NOTE_LIMIT)).labelled_by(l.id);
+                        let mut note = Limited(note, MARKER_NOTE_LIMIT);
+                        let field = egui::TextEdit::multiline(&mut note).desired_rows(2).desired_width(140.0);
+                        let r = ui.add(field).labelled_by(l.id);
                         field_limit(ui.ctx(), r.id, MARKER_NOTE_LIMIT);
                         ui.horizontal(|ui| {
                             save |= ui.small_button("Save").clicked();
@@ -273,7 +289,8 @@ impl SpliceApp {
                         });
                     });
                     if save {
-                        let (id, name, note) = self.markers.editing.take().expect("editing");
+                        // (The fields stay until it is saved.)
+                        let (id, name, note) = self.markers.editing.clone().expect("editing");
                         let patch =
                             MarkerPatch { name: Some(name.trim().to_string()), note: Some(note), ..Default::default() };
                         self.pending.push(Command::EditMarker(id, Some(Box::new(patch))));

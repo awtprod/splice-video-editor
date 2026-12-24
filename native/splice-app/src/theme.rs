@@ -68,6 +68,7 @@ pub fn caption_font(ctx: &egui::Context, size: f32) -> FontId {
 
 /// Applies the theme to a context.
 pub fn apply(ctx: &egui::Context) {
+    crate::long_lines::install(ctx);
     let mut v = Visuals::dark();
     v.override_text_color = Some(TEXT);
     v.panel_fill = PANEL;

@@ -12,12 +12,13 @@ use crate::error::{Code, Result, fail};
 use crate::schema::{Caption, Extra};
 use crate::time::Time;
 use crate::valid::ValidProject;
+use crate::validate::text_length;
 
 /// A new caption's length, seconds.
 pub const CAPTION_SECONDS: f64 = 2.0;
 /// A new caption's text.
 pub const CAPTION_TEXT: &str = "Caption";
-/// The longest caption text, characters (the panel's `maxLength`).
+/// The longest caption text, in UTF-16 units (the panel's `maxLength`).
 pub const CAPTION_TEXT_LIMIT: usize = 4000;
 /// The latest a caption may end, seconds (a day).
 pub const CAPTION_END_LIMIT: f64 = 86_400.0;
@@ -85,7 +86,7 @@ pub fn update_caption(p: &ValidProject, id: &str, patch: &CaptionPatch, ctx: Ctx
         if t.trim().is_empty() {
             return fail(Code::InvalidCaptions, "A caption needs some text.");
         }
-        if t.chars().count() > CAPTION_TEXT_LIMIT {
+        if text_length(t) > CAPTION_TEXT_LIMIT {
             return fail(Code::InvalidCaptions, format!("A caption has at most {CAPTION_TEXT_LIMIT} characters."));
         }
     }
@@ -206,7 +207,10 @@ pub fn parse_srt(text: &str, mut fresh: impl FnMut() -> String) -> Result<Vec<Ca
             return fail(Code::InvalidCaptions, format!("Invalid SRT timecode in caption {}", i + 1));
         };
         let value = lines.join("\n").trim().to_string();
-        if value.is_empty() || value.chars().count() > CAPTION_TEXT_LIMIT || end <= start || end > CAPTION_END_LIMIT {
+        // (Characters, so more than the field takes where many are emoji: the file is not refused for
+        // that, and a project holds them.)
+        let long = value.chars().count() > CAPTION_TEXT_LIMIT;
+        if value.is_empty() || long || end <= start || end > CAPTION_END_LIMIT {
             return fail(Code::InvalidCaptions, format!("Invalid text or duration in caption {}", i + 1));
         }
         out.push(caption(fresh(), value, secs(start)?, secs(end - start)?));

@@ -103,7 +103,7 @@ impl Roots {
         if !resolved.is_file() || !resolved.starts_with(&base) {
             return Err(Error::invalid("Media file is unavailable"));
         }
-        Ok(resolved)
+        Ok(splice_model::paths::plain(&resolved))
     }
 }
 

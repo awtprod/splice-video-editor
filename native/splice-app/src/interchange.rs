@@ -249,8 +249,11 @@ pub fn keep_original(db: &Path, sha256: &str, folder: &Path) -> Result<(), Strin
 /// was opened in `keep` (see [`kept_original`]).
 pub fn open(path: &Path, index: i64, keep: Option<&Path>) -> Result<Opened, String> {
     let kind = kind_of(path)?;
-    let value =
+    let mut value =
         splice_nleprojects::cli::open_any(path, &options(index)).map_err(|e| format!("{}: {e}", path.display()))?;
+    if kind == Kind::Premiere {
+        splice_nleprojects::premiere::mark_cuts(&mut value);
+    }
     if let (Kind::Resolve, Some(folder)) = (kind, keep)
         && path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("project.db"))
         && let Some(sha) = value.pointer("/resolveSource/sha256").and_then(Json::as_str)
@@ -278,7 +281,9 @@ pub fn reference_json(project: &ValidProject, base: Option<&Path>) -> Json {
             let id = m.get("id").and_then(Json::as_str).unwrap_or_default().to_string();
             let Some(item) = project.media.iter().find(|x| x.id.as_str() == id) else { continue };
             if let Some(f) = crate::document::resolve_media(item, base) {
-                m["path"] = Json::from(f.path.to_string_lossy().into_owned());
+                // Ordinary, also when a project has it as Windows resolves it (`\\?\C:\x`): the
+                // writers would take that for a file on a server.
+                m["path"] = Json::from(crate::guard::plain(&f.path).to_string_lossy().into_owned());
             }
         }
     }
