@@ -84,6 +84,30 @@ pub struct MediaPatch {
     /// The source monitor's In and Out for this item (`sourceMarks`), source seconds; `Some(None)`
     /// clears them. In must come before Out, and neither may pass the item's length.
     pub source_marks: Option<Option<crate::schema::SourceMarks>>,
+    /// What sits in the input slot: a LUT or an input colour, never both.
+    pub input: Option<MediaInput>,
+}
+
+/// A media item's input slot as an edit sets it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MediaInput {
+    /// Read as the file is tagged.
+    Clear,
+    /// A technical LUT.
+    Lut(Arc<crate::schema::Lut>),
+    /// An input colour.
+    Color(crate::input_color::InputColor),
+}
+
+/// Whether an item can have an input colour or LUT of its own: a picture file. Sound has no
+/// picture, camera RAW has its own settings, a sequence or multicam clip takes its sources'.
+pub fn takes_input(m: &Media) -> bool {
+    m.kind == crate::schema::MediaKind::Video
+        && m.nested_project.is_none()
+        && m.multicam.is_none()
+        && m.adjustment != Some(true)
+        && m.native_generator.is_none()
+        && m.raw != Some(true)
 }
 
 /// Change media items' pool fields (relink, file into a bin, colour override, rename).
@@ -112,12 +136,21 @@ pub fn update_media(p: &ValidProject, ids: &[MediaId], patch: &MediaPatch, ctx: 
     if patch.name.as_deref().is_some_and(|n| n.trim().is_empty()) {
         return fail(Code::InvalidMedia, "A media item needs a name.");
     }
+    if matches!(patch.input, Some(MediaInput::Lut(_) | MediaInput::Color(_)))
+        && let Some(m) = p.media.iter().find(|m| ids.contains(&m.id) && !takes_input(m))
+    {
+        return fail(Code::InvalidMedia, format!("{} is not a picture file with a colour of its own.", m.name));
+    }
     ensure_unblocked(&ctx)?;
     let mut next = p.to_project();
     let mut changed = false;
     for item in next.media.iter_mut().filter(|m| ids.contains(&m.id)) {
         let mut m = (**item).clone();
         if let Some(src) = &patch.src {
+            // The new file's own range counts from here.
+            if let Some(c) = &mut m.input_color {
+                c.full_range = false;
+            }
             m.src = src.clone();
             m.path = None;
             m.offline = None;
@@ -137,6 +170,13 @@ pub fn update_media(p: &ValidProject, ids: &[MediaId], patch: &MediaPatch, ctx: 
         }
         if let Some(name) = &patch.name {
             m.name = name.trim().to_owned();
+        }
+        if let Some(input) = &patch.input {
+            (m.input_lut, m.input_color) = match input {
+                MediaInput::Clear => (None, None),
+                MediaInput::Lut(l) => (Some(l.clone()), None),
+                MediaInput::Color(c) => (None, Some(c.clone())),
+            };
         }
         if m != **item {
             *item = Arc::new(m);

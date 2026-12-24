@@ -14,7 +14,7 @@ use std::sync::Arc;
 use splice_model::edit::curves::{self, Point};
 use splice_model::schema::{Clip, ClipColor, Grade, Lut as ModelLut, Media};
 use splice_render::colour::{self as rc, GradeTables, HUE_SAT_SIZE, TABLE};
-use splice_render::{BlendMode, ColourChain, HdrPrimaries, SignalCurve};
+use splice_render::{BlendMode, ColourChain, HdrPrimaries, HdrWheels, SignalCurve};
 
 /// An HDR program: what an HDR master is written in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,13 +23,36 @@ pub struct Program {
     pub signal: SignalCurve,
 }
 
-/// The reference's refusals for an HDR master (`render_movie._picture_grade`,
-/// `_adjustment_layer`): wheels, curves, input LUTs and grade keyframes of HDR sources, any grade
-/// of an SDR clip (and its `colorMatrix` on a tagged source), adjustment clips.
+/// How a source's picture reaches the grade.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SourceLight {
+    /// The signal itself.
+    Sdr,
+    /// PQ or HLG: static primaries in light, tone mapped, the rest on the signal (the
+    /// reference's order).
+    Hdr,
+    /// A camera's log: every primary in light, rolled off, the rest on the signal.
+    Camera,
+}
+
+impl SourceLight {
+    pub fn of(t: splice_media::Transfer) -> SourceLight {
+        match t {
+            t if t.is_hdr() => SourceLight::Hdr,
+            t if t.is_camera() => SourceLight::Camera,
+            _ => SourceLight::Sdr,
+        }
+    }
+}
+
+/// The refusals of an HDR master: curves, hue vs saturation and input LUTs of HDR and log
+/// sources, any grade of an SDR clip (and its `colorMatrix` on a tagged source), adjustment
+/// clips. The reference (`render_movie._picture_grade`, `_adjustment_layer`) also refuses the
+/// wheels and grade keyframes of HDR sources, which Splice grades in light.
 pub fn hdr_master_check(
     seq: &splice_model::Project,
     l: &crate::plan::LayerPlan,
-    hdr_source: bool,
+    source: SourceLight,
     matrix_tagged: bool,
 ) -> Result<(), String> {
     const SDR: &str = "Export this timeline as Rec. 709.";
@@ -47,10 +70,10 @@ pub fn hdr_master_check(
     let media = clip.media_id.as_deref().and_then(|id| seq.media_by_id(id));
     let bypass = clip.color.as_ref().is_some_and(bypassed);
     let input = l.colour.as_ref().is_some_and(|c| c.input.is_some());
-    if hdr_source {
+    if source != SourceLight::Sdr {
         let grade = clip.color.as_ref().and_then(|c| c.grade.as_ref());
-        if input || (!bypass && (grade_active(grade) || !key_times(clip).is_empty())) {
-            return Err(format!("Wheels, curves, input LUTs and grade keyframes are graded in Rec. 709 SDR. {SDR}"));
+        if input || (!bypass && shaped(grade)) {
+            return Err(format!("Curves, hue vs saturation and input LUTs are graded in Rec. 709 SDR. {SDR}"));
         }
         return Ok(());
     }
@@ -181,9 +204,12 @@ pub fn grade_active(g: Option<&Grade>) -> bool {
     if WHEELS.iter().any(|(name, d)| wheel(Some(g), name).iter().any(|v| v != d)) {
         return true;
     }
-    if g.pivot.unwrap_or(0.5) != 0.5 {
-        return true;
-    }
+    g.pivot.unwrap_or(0.5) != 0.5 || shaped(Some(g))
+}
+
+/// Whether curves or hue vs saturation do anything (they are drawn from 0 to 1 only).
+fn shaped(g: Option<&Grade>) -> bool {
+    let Some(g) = g else { return false };
     let curves = g.curves.as_ref();
     if ["master", "red", "green", "blue"].iter().any(|k| !identity_curve(curves.and_then(|c| c.get(*k)))) {
         return true;
@@ -518,7 +544,10 @@ fn segment_weight(clip: &Clip, start: f64, u: f64) -> f64 {
 /// every item the clip reads through (the first input LUT found, from the item it names up to
 /// its root, is used).
 pub fn plan(clip: &Arc<Clip>, media: &[&Media], local: f64) -> Option<ColourPlan> {
-    let input = media.iter().find_map(|m| m.input_lut.clone());
+    let input = match splice_model::input_color::input_of(media.iter().copied()) {
+        Some(splice_model::input_color::Input::Lut(l)) => Some(l.clone()),
+        _ => None,
+    };
     if !has_colour_work(clip, input.is_some()) {
         return None;
     }
@@ -544,6 +573,11 @@ pub fn plan(clip: &Arc<Clip>, media: &[&Media], local: f64) -> Option<ColourPlan
         }
     };
     Some(ColourPlan { clip: clip.clone(), a, b, input })
+}
+
+/// The input LUT alone of what a clip plays (`None`: it has none): a source shown ungraded.
+pub fn plan_input(clip: &Clip, media: &[&Media]) -> Option<ColourPlan> {
+    plan(&Arc::new(Clip { color: None, keyframes: None, ..clip.clone() }), media, 0.0)
 }
 
 /// A clip's blend mode (`effects.blend`; effects bypassed: normal).
@@ -587,6 +621,45 @@ pub fn hdr_primaries(clip: &Clip, c: &ClipColor) -> Option<HdrPrimaries> {
     })
 }
 
+/// Every primary at one set of control values, in light: a source whose light the engine holds
+/// (a camera's log, or any HDR source in an HDR program).
+fn light_primaries(c: &ClipColor) -> HdrPrimaries {
+    if bypassed(c) {
+        return HdrPrimaries::NEUTRAL;
+    }
+    let (b, k, sat) = legacy(c);
+    let pivot = c.grade.as_ref().and_then(|g| g.pivot).unwrap_or(0.5);
+    HdrPrimaries {
+        slope_offset: ((b, k) != (1.0, 1.0)).then_some([(b * k) as f32, ((1.0 - k) * pivot) as f32]),
+        saturation: (sat != 1.0).then(|| saturation_matrix(sat)),
+        gains: gains(c).map(|v| v as f32),
+    }
+}
+
+/// The primaries of both keyframes for [`ColourChain::hdr`] and [`ColourChain::hdr_next`].
+fn light_pair(p: &ColourPlan) -> (Option<HdrPrimaries>, Option<HdrPrimaries>) {
+    let a = light_primaries(&p.a);
+    match p.b.as_ref().map(|(b, _)| light_primaries(b)) {
+        Some(b) if b != a => (Some(a), Some(b)),
+        _ => ((a != HdrPrimaries::NEUTRAL).then_some(a), None),
+    }
+}
+
+/// The wheels for an HDR program (`None`: neutral).
+fn hdr_wheels(g: Option<&Grade>) -> Option<HdrWheels> {
+    if WHEELS.iter().all(|(name, d)| wheel(g, name).iter().all(|v| v == d)) {
+        return None;
+    }
+    let (lift, gamma, gain, offset) = (wheel(g, "lift"), wheel(g, "gamma"), wheel(g, "gain"), wheel(g, "offset"));
+    let rgb = |f: &dyn Fn(usize) -> f64| [0, 1, 2].map(|c| f(c) as f32);
+    Some(HdrWheels {
+        lift: rgb(&|c| lift[c] + lift[3]),
+        power: rgb(&|c| 2f64.powf(-(gamma[c] + gamma[3]))),
+        gain: rgb(&|c| gain[c] * gain[3]),
+        offset: rgb(&|c| offset[c] + offset[3]),
+    })
+}
+
 /// Removes the static primaries from an HDR source's grade (they run before the tone map; the
 /// keyframed ones run after it, with the rest of the grade).
 fn without_static_primaries(clip: &Clip, c: &ClipColor) -> ClipColor {
@@ -603,16 +676,30 @@ fn without_static_primaries(clip: &Clip, c: &ClipColor) -> ClipColor {
     }
 }
 
-/// The compositor's chain for a plan. `hdr_source`: the layer is a PQ or HLG source tone mapped
-/// to SDR (its static primaries run before the tone map). LUTs are converted once per model LUT
-/// by `luts`.
-pub fn build_chain(clip: &Clip, p: &ColourPlan, hdr_source: bool, luts: &mut LutCache) -> Result<ColourChain, String> {
+/// The compositor's chain for a plan on an SDR timeline: an HDR source's static primaries run
+/// before its tone map, all of a log source's before its roll-off. LUTs are converted once per
+/// model LUT by `luts`.
+pub fn build_chain(
+    clip: &Clip,
+    p: &ColourPlan,
+    source: SourceLight,
+    luts: &mut LutCache,
+) -> Result<ColourChain, String> {
     let input = p.input.as_ref().map(|l| luts.get(l)).transpose()?;
     if p.bypassed() {
         // The grade and the look are off; the input LUT still applies, then the clamp.
         return Ok(ColourChain { clamp: input.is_some(), input, ..Default::default() });
     }
-    let side = |c: &ClipColor| if hdr_source { without_static_primaries(clip, c) } else { c.clone() };
+    let side = |c: &ClipColor| match source {
+        SourceLight::Sdr => c.clone(),
+        SourceLight::Hdr => without_static_primaries(clip, c),
+        SourceLight::Camera => ClipColor {
+            grade: c.grade.clone(),
+            lut: c.lut.clone(),
+            lut_intensity: c.lut_intensity,
+            ..Default::default()
+        },
+    };
     let a = side(&p.a);
     let look = match (&a.lut, a.lut_intensity) {
         (Some(l), i) => {
@@ -624,12 +711,19 @@ pub fn build_chain(clip: &Clip, p: &ColourPlan, hdr_source: bool, luts: &mut Lut
         }
         _ => None,
     };
-    let hdr = if hdr_source { hdr_primaries(clip, &p.a) } else { None };
+    let (hdr, hdr_next) = match source {
+        SourceLight::Sdr => (None, None),
+        SourceLight::Hdr => (hdr_primaries(clip, &p.a), None),
+        SourceLight::Camera => light_pair(p),
+    };
     let chain = ColourChain {
         hdr,
+        hdr_next,
+        wheels: None,
         input,
         grade: grade_tables(&a),
-        next: p.b.as_ref().map(|(b, _)| grade_tables(&side(b))),
+        // A log source's keyframes are all in its primaries.
+        next: p.b.as_ref().filter(|_| source != SourceLight::Camera).map(|(b, _)| grade_tables(&side(b))),
         look,
         clamp: true,
     };
@@ -674,12 +768,12 @@ pub struct ChainCache {
 
 impl ChainCache {
     /// The chain of a layer (built on first use).
-    pub fn chain(&mut self, clip: &Clip, p: &ColourPlan, hdr_source: bool) -> Result<Arc<ColourChain>, String> {
-        let key = signature(clip, p, hdr_source);
+    pub fn chain(&mut self, clip: &Clip, p: &ColourPlan, source: SourceLight) -> Result<Arc<ColourChain>, String> {
+        let key = signature(clip, p, source);
         if let Some(c) = self.chains.get(&key) {
             return Ok(c.clone());
         }
-        let c = Arc::new(build_chain(clip, p, hdr_source, &mut self.luts)?);
+        let c = Arc::new(build_chain(clip, p, source, &mut self.luts)?);
         if self.chains.len() >= 256 {
             self.chains.clear();
         }
@@ -692,14 +786,14 @@ impl ChainCache {
         self.luts = LutCache::default();
     }
 
-    /// An HDR source's chain in an HDR master (`render_movie._hdr_grade` keeping HDR): its
-    /// static primaries in linear light and its LUT with the headroom kept; nothing else (the
-    /// rest is refused by [`hdr_master_check`]).
+    /// An HDR or log source's chain in an HDR master (`render_movie._hdr_grade` keeping HDR):
+    /// its primaries (keyframed or not) and wheels on light and its LUT with the headroom kept;
+    /// the rest is refused by [`hdr_master_check`].
     pub fn hdr_master_chain(&mut self, clip: &Clip, p: &ColourPlan) -> Result<Option<Arc<ColourChain>>, String> {
         if p.bypassed() {
             return Ok(None);
         }
-        let key = format!("hdr-master#{}", signature(clip, p, true));
+        let key = format!("hdr-master#{}", signature(clip, p, SourceLight::Hdr));
         if let Some(c) = self.chains.get(&key) {
             return Ok(Some(c.clone()));
         }
@@ -710,7 +804,9 @@ impl ChainCache {
             }
             _ => None,
         };
-        let chain = ColourChain { hdr: hdr_primaries(clip, &p.a), look, clamp: false, ..Default::default() };
+        let (hdr, hdr_next) = light_pair(p);
+        let wheels = hdr_wheels(p.a.grade.as_ref());
+        let chain = ColourChain { hdr, hdr_next, wheels, look, clamp: false, ..Default::default() };
         if chain.is_identity() {
             return Ok(None);
         }
@@ -724,13 +820,13 @@ impl ChainCache {
 }
 
 /// What shapes a chain: the control values (LUTs by identity, not content) and the HDR rule.
-fn signature(clip: &Clip, p: &ColourPlan, hdr: bool) -> String {
+fn signature(clip: &Clip, p: &ColourPlan, source: SourceLight) -> String {
     let strip = |c: &ClipColor| {
         let lut = c.lut.as_ref().map_or(0, |l| Arc::as_ptr(l) as usize);
         let c = ClipColor { lut: None, extra: Default::default(), ..c.clone() };
         format!("{}|{lut}", serde_json::to_string(&c).unwrap_or_default())
     };
-    let keyed: Vec<&str> = if hdr {
+    let keyed: Vec<&str> = if source == SourceLight::Hdr {
         ANIMATED
             .iter()
             .map(|a| a.0)
@@ -740,7 +836,7 @@ fn signature(clip: &Clip, p: &ColourPlan, hdr: bool) -> String {
         Vec::new()
     };
     format!(
-        "{}#{}#{}#{hdr}#{keyed:?}",
+        "{}#{}#{}#{source:?}#{keyed:?}",
         strip(&p.a),
         p.b.as_ref().map(|(b, _)| strip(b)).unwrap_or_default(),
         p.input.as_ref().map_or(0, |l| Arc::as_ptr(l) as usize)

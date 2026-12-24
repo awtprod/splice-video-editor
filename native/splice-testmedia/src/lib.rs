@@ -233,6 +233,58 @@ pub fn read_index(luma8: impl Fn(u32, u32) -> f64) -> u64 {
     value
 }
 
+/// The side of a [`chart`]'s patches, pixels.
+pub const PATCH: u32 = 32;
+
+/// A chart of flat patches side by side holding the given R'G'B' signal values (0 black, 1
+/// white; the head and foot room of video range too), as `frames` identical pictures at 24 fps:
+/// lossless 10-bit 4:4:4 with a BT.709 matrix, in video or full range, no transfer tagged unless
+/// `tags` (`setparams` options such as `color_trc=arib-std-b67`) say so. Returns the values as they were stored, in whole codes.
+pub fn chart(path: &Path, patches: &[[f64; 3]], full: bool, frames: usize, tags: &str) -> Vec<[f32; 3]> {
+    let (kr, kb) = (0.2126, 0.0722);
+    let kg = 1.0 - kr - kb;
+    let (width, height) = (PATCH as usize * patches.len(), PATCH as usize);
+    let code = |v: f64| v.round().clamp(0.0, 1023.0);
+    let mut planes = [Vec::new(), Vec::new(), Vec::new()];
+    let mut stored = Vec::new();
+    for [r, g, b] in patches {
+        let y = kr * r + kg * g + kb * b;
+        let c = [(b - y) / (2.0 * (1.0 - kb)), (r - y) / (2.0 * (1.0 - kr))];
+        let (y, cb, cr) = if full {
+            (code(y * 1023.0), code(c[0] * 1023.0 + 512.0), code(c[1] * 1023.0 + 512.0))
+        } else {
+            (code(y * 876.0 + 64.0), code(c[0] * 896.0 + 512.0), code(c[1] * 896.0 + 512.0))
+        };
+        for (plane, v) in planes.iter_mut().zip([y, cb, cr]) {
+            plane.extend(std::iter::repeat_n(v as u16, PATCH as usize));
+        }
+        let (y, cb, cr) = if full {
+            (y / 1023.0, (cb - 512.0) / 1023.0, (cr - 512.0) / 1023.0)
+        } else {
+            ((y - 64.0) / 876.0, (cb - 512.0) / 896.0, (cr - 512.0) / 896.0)
+        };
+        let (r, b) = (y + 2.0 * (1.0 - kr) * cr, y + 2.0 * (1.0 - kb) * cb);
+        stored.push([r, (y - kr * r - kb * b) / kg, b].map(|v| v as f32));
+    }
+    let picture: Vec<u8> = planes
+        .iter()
+        .flat_map(|row| std::iter::repeat_n(row, height).flatten())
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let raw = path.with_extension("raw");
+    std::fs::write(&raw, picture.repeat(frames)).expect("write the raw chart");
+    let (raw_name, name, size) = (raw.to_string_lossy(), path.to_string_lossy(), format!("{width}x{height}"));
+    let range = if full { "pc" } else { "tv" };
+    let input = ["-f", "rawvideo", "-pix_fmt", "yuv444p10le", "-s", &size, "-r", "24", "-color_range", range, "-i"];
+    let mut filter = format!("setparams=range={range}:colorspace=bt709");
+    if !tags.is_empty() {
+        filter = format!("{filter}:{tags}");
+    }
+    ffmpeg(&[&input[..], &[&raw_name, "-vf", &filter, "-c:v", "ffv1", "-color_range", range, &name]].concat());
+    let _ = std::fs::remove_file(raw);
+    stored
+}
+
 /// Presentation times (seconds from the first frame) that ffprobe reports, in order.
 pub fn ffprobe_frame_times(path: &Path) -> Vec<f64> {
     let json = ffprobe_json(&[

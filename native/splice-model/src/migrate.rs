@@ -726,6 +726,7 @@ fn media(value: Value, ctx: &mut Ctx, report_depth: usize, prefix: &str) -> Resu
         color_matrix: f.string("colorMatrix"),
         adjustment: f.bool("adjustment"),
         input_lut: f.typed::<Lut>("inputLut").map(Arc::new),
+        input_color: f.typed("inputColor"),
         native_generator: f.int("nativeGenerator"),
         bin: f.string("bin"),
         color_label: f.string("colorLabel"),
@@ -1202,6 +1203,7 @@ fn media_value(m: &Media, project: &Project) -> Value {
     o.opt("colorMatrix", &m.color_matrix);
     o.opt("adjustment", &m.adjustment);
     o.opt("inputLut", &m.input_lut);
+    o.opt("inputColor", &m.input_color);
     o.opt("nativeGenerator", &m.native_generator);
     o.opt("bin", &m.bin);
     o.opt("colorLabel", &m.color_label);

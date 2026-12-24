@@ -20,6 +20,7 @@ pub mod edit;
 pub mod editorial;
 pub mod error;
 pub mod ids;
+pub mod input_color;
 pub mod js;
 pub mod migrate;
 pub mod paths;

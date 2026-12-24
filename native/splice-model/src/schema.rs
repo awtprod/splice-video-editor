@@ -913,6 +913,8 @@ pub struct Media {
     pub adjustment: Option<bool>,
     /// A technical input LUT applied before the grade.
     pub input_lut: Option<Arc<Lut>>,
+    /// What the picture is recorded in, when it is not what the file says (`inputColor`).
+    pub input_color: Option<crate::input_color::InputColor>,
     /// A Premiere generator id (black video, bars, ...).
     pub native_generator: Option<i64>,
     /// The bin path this item is in.

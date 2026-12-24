@@ -96,15 +96,14 @@ fn parse_elst(d: &[u8]) -> Option<Vec<Edit>> {
     Some(edits)
 }
 
-/// The edit lists of every track of a MOV/MP4 file, in track order (`None` if there is no
-/// readable `moov`). Tracks without an edit list have an empty `edits`.
-pub(crate) fn read_tracks(path: &Path) -> Option<Vec<TrackEdits>> {
+/// The body of the first top-level box of `kind` (`None`: none, larger than `max`, or a box that
+/// claims more than the file holds comes first).
+fn top_box(path: &Path, kind: &[u8; 4], max: u64) -> Option<Vec<u8>> {
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     let mut at = 0u64;
     let mut head = [0u8; 16];
-    // Find `moov` among the top-level boxes.
-    let moov = loop {
+    loop {
         if at + 8 > len {
             return None;
         }
@@ -119,20 +118,37 @@ pub(crate) fn read_tracks(path: &Path) -> Option<Vec<TrackEdits>> {
             0 => (8, len - at),
             s => (8, s),
         };
-        if size < header || at + size > len {
+        if size < header || size > len - at {
             return None;
         }
-        if &head[4..8] == b"moov" {
-            if size - header > MAX_MOOV {
+        if &head[4..8] == kind {
+            if size - header > max {
                 return None;
             }
             let mut body = vec![0u8; (size - header) as usize];
             f.seek(SeekFrom::Start(at + header)).ok()?;
             f.read_exact(&mut body).ok()?;
-            break body;
+            return Some(body);
         }
         at += size;
-    };
+    }
+}
+
+const MAX_XML: u64 = 1 << 20;
+
+/// The XML document a camera leaves in the file's own `meta` box (Sony's XAVC clip metadata).
+pub(crate) fn camera_xml(path: &Path) -> Option<String> {
+    let meta = top_box(path, b"meta", MAX_XML)?;
+    // A full box (version and flags first), or a plain one as QuickTime writes it.
+    let xml = [4, 0].into_iter().find_map(|skip| child(meta.get(skip..)?, b"xml "))?;
+    let text = xml.get(4..)?;
+    Some(String::from_utf8_lossy(text).trim_end_matches('\0').to_owned())
+}
+
+/// The edit lists of every track of a MOV/MP4 file, in track order (`None` if there is no
+/// readable `moov`). Tracks without an edit list have an empty `edits`.
+pub(crate) fn read_tracks(path: &Path) -> Option<Vec<TrackEdits>> {
+    let moov = top_box(path, b"moov", MAX_MOOV)?;
     let movie_timescale = timescale(child(&moov, b"mvhd")?)?;
     let mut tracks = Vec::new();
     for (kind, trak) in boxes(&moov)? {

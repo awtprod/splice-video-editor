@@ -1206,16 +1206,21 @@ impl Engine {
     }
 
     /// A layer's colour chain at this frame (built on first use).
-    fn colour(&mut self, seq: &Project, l: &LayerPlan, frame: &GpuFrame) -> Result<Option<splice_render::LayerColour>> {
-        let hdr_source = matches!(frame.color.transfer, splice_media::Transfer::Pq | splice_media::Transfer::Hlg);
+    pub(crate) fn colour(
+        &mut self,
+        seq: &Project,
+        l: &LayerPlan,
+        frame: &GpuFrame,
+    ) -> Result<Option<splice_render::LayerColour>> {
+        use crate::colour::SourceLight;
+        let source = SourceLight::of(frame.color.transfer);
         if self.program.is_some() {
-            crate::colour::hdr_master_check(seq, l, hdr_source, !frame.color.guessed.matrix)
-                .map_err(EngineError::Plan)?;
+            crate::colour::hdr_master_check(seq, l, source, !frame.color.guessed.matrix).map_err(EngineError::Plan)?;
         }
         let Some(p) = &l.colour else { return Ok(None) };
         let clip: &splice_model::schema::Clip = &p.clip;
         let chain = if self.program.is_some() {
-            if !hdr_source {
+            if source == SourceLight::Sdr {
                 return Ok(None);
             }
             match self.chains.hdr_master_chain(clip, p).map_err(EngineError::Plan)? {
@@ -1223,8 +1228,8 @@ impl Engine {
                 None => return Ok(None),
             }
         } else {
-            let hdr = self.compositor.settings.tone_map.is_some() && hdr_source;
-            self.chains.chain(clip, p, hdr).map_err(EngineError::Plan)?
+            let mapped = source != SourceLight::Hdr || self.compositor.settings.tone_map.is_some();
+            self.chains.chain(clip, p, if mapped { source } else { SourceLight::Sdr }).map_err(EngineError::Plan)?
         };
         Ok(Some(splice_render::LayerColour { chain, mix: p.b.as_ref().map_or(0.0, |b| b.1 as f32) }))
     }
@@ -1324,15 +1329,20 @@ impl Engine {
                 |c: &crate::colour::ColourPlan| self.program.is_some() && c.bypassed() && c.input.is_none();
             let graded = layer.colour.as_ref().is_some_and(|c| !hdr_bypass(c)) || m.color_matrix.is_some();
             let forced = if graded { forced_interpretation(m) } else { ColorOverride::default() };
-            let id = SourceId::with_color(SourceId::with_color(id, &interpretation), &forced);
+            // The item's input colour, over everything the file says.
+            let mut color = frame.color;
+            if !forced.is_empty() {
+                color = color.with_override(&forced);
+            }
+            let color = apply_interpretation(color, &interpretation);
+            let input = layer.input.as_ref().map(|i| input_reading(i, &color)).unwrap_or_default();
+            let id =
+                SourceId::with_color(SourceId::with_color(SourceId::with_color(id, &interpretation), &forced), &input);
             if let Some(g) = self.gpu_frames.get((id, n)) {
                 return Ok(Some(Picture::source(g, n, &path)));
             }
             let mut frame = frame;
-            if !forced.is_empty() {
-                frame.color = frame.color.with_override(&forced);
-            }
-            let frame = apply_interpretation(frame, &interpretation);
+            frame.color = color.with_override(&input);
             let t2 = Instant::now();
             let g = Arc::new(self.uploader.upload(gpu, &frame)?);
             report.timings.upload_ms += t2.elapsed().as_secs_f64() * 1e3;
@@ -1856,18 +1866,21 @@ pub fn forced_interpretation(media: &splice_model::schema::Media) -> ColorOverri
 
 /// Applies an interpretation to the values the stream did not tag (a tag wins, as in the
 /// reference's `source_matrix`).
-pub fn apply_interpretation(mut frame: VideoFrame, o: &ColorOverride) -> VideoFrame {
-    let g = frame.color.guessed;
+pub fn apply_interpretation(color: ColorInfo, o: &ColorOverride) -> ColorInfo {
+    let g = color.guessed;
     let only_guessed = ColorOverride {
         matrix: o.matrix.filter(|_| g.matrix),
         range: o.range.filter(|_| g.range),
         primaries: o.primaries.filter(|_| g.primaries),
         transfer: o.transfer.filter(|_| g.transfer),
     };
-    if !only_guessed.is_empty() {
-        frame.color = frame.color.with_override(&only_guessed);
-    }
-    frame
+    if only_guessed.is_empty() { color } else { color.with_override(&only_guessed) }
+}
+
+/// What a media item's input colour replaces of a frame's colour (`splice_media::camera`). A
+/// valid project names only input colours this version knows.
+pub fn input_reading(input: &splice_model::input_color::InputColor, color: &ColorInfo) -> ColorOverride {
+    splice_media::camera::input_override(&input.space, input.full_range, color).unwrap_or_default()
 }
 
 /// A picture of one colour.

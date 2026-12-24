@@ -271,7 +271,7 @@ pub fn range_profiles(
         // its attached proxy, which counts as its own tags.
         match engine.raw_source_for_programme(root, &path)? {
             Some(None) => {
-                if seen.insert(path) {
+                if seen.insert((path, None)) {
                     out.push((
                         splice_media::Transfer::Bt709,
                         splice_media::Primaries::Bt709,
@@ -284,10 +284,14 @@ pub fn range_profiles(
             Some(Some(proxy)) => path = proxy,
             None => {}
         }
-        if !seen.insert(path.clone()) {
+        let input = plan::input_color(&plan::media_chain(seq, m));
+        if !seen.insert((path.clone(), input.as_ref().map(|i| i.space.clone()))) {
             continue;
         }
-        let c = engine.source_colour(&path)?;
+        let mut c = engine.source_colour(&path)?;
+        if let Some(i) = &input {
+            c = c.with_override(&crate::render::input_reading(i, &c));
+        }
         let tagged = !(c.guessed.matrix || c.guessed.primaries || c.guessed.transfer);
         out.push((c.transfer, c.primaries, c.matrix, tagged));
     }

@@ -8,6 +8,7 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
+use splice_engine::colour::SourceLight;
 use splice_engine::plan::{Content, Strictness, plan_frame};
 use splice_engine::{Engine, EngineOptions, NoticeKind};
 use splice_model::Project;
@@ -161,7 +162,7 @@ fn the_grade_and_luts_on_the_gpu_match_the_cpu_chain() {
             // easeIn at u = 0.5 is well below the linear 0.5.
             assert!(mix > 0.05 && mix < 0.45, "eased mix {mix}");
         }
-        let chain = chains.chain(&p.clips[0], cp, false).unwrap();
+        let chain = chains.chain(&p.clips[0], cp, SourceLight::Sdr).unwrap();
         let px = render(&mut e, &gpu, &p, frame);
         let mut worst = 0f32;
         for y in (0..64).step_by(3) {
@@ -229,7 +230,7 @@ fn an_adjustment_layer_grades_what_is_below_by_its_opacity() {
     assert!(plan.notices.is_empty(), "{:?}", plan.notices);
     let adj = plan.layers().find(|l| l.content == Content::Adjustment).expect("adjustment layer");
     let mut chains = splice_engine::colour::ChainCache::default();
-    let chain = chains.chain(&p.clips[1], adj.colour.as_ref().unwrap(), false).unwrap();
+    let chain = chains.chain(&p.clips[1], adj.colour.as_ref().unwrap(), SourceLight::Sdr).unwrap();
     let mut e = Engine::new(&gpu, EngineOptions::default());
     let px = render(&mut e, &gpu, &p, 0);
     for (x, y) in [(5, 9), (30, 40), (60, 2)] {
@@ -627,7 +628,7 @@ fn a_bypassed_adjustment_layer_does_not_stop_an_hdr_master() {
     let check = |p: &Project| {
         let plan = plan_frame(p, 0, Strictness::Export).unwrap();
         let adj = plan.layers().find(|l| l.content == Content::Adjustment).unwrap().clone();
-        splice_engine::colour::hdr_master_check(p, &adj, false, false)
+        splice_engine::colour::hdr_master_check(p, &adj, SourceLight::Sdr, false)
     };
     assert!(check(&p(json!({"exposure": 2, "grade": {"bypass": true}}))).is_ok());
     assert!(check(&p(json!({"exposure": 2}))).unwrap_err().contains("Adjustment clips"));
@@ -900,7 +901,7 @@ fn a_keyframed_grade_on_a_still_inside_a_nest_follows_its_keys() {
         if frame == 12 {
             assert!(mix > 0.05 && mix < 0.45, "eased mix {mix}");
         }
-        let chain = chains.chain(&cp.clip, &cp, false).unwrap();
+        let chain = chains.chain(&cp.clip, &cp, SourceLight::Sdr).unwrap();
         let grey = block(16) as f32 / 255.0;
         let want = chain.evaluate([grey; 3], mix as f32)[0];
         let got_nest = at(&b, 256, 8 * 16 + 4, 4)[0];
