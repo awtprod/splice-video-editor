@@ -3,11 +3,11 @@
 //! through the native format, and each is one undo step through the session.
 
 use serde_json::{Value, json};
-use splice_model::edit::ops::Ctx;
-use splice_model::edit::project_ops::{self as po, ClipLook, MediaPatch, MixPatch};
+use splice_model::edit::ops::{self, Ctx};
+use splice_model::edit::project_ops::{self as po, ClipLook, ClipSound, MediaPatch, MixPatch};
 use splice_model::edit::session::Editor;
 use splice_model::migrate::{ImportOptions, import_reference, open_native, save_native};
-use splice_model::schema::{Media, MediaKind, TrackKind};
+use splice_model::schema::{AudioFx, AudioTransition, AutomationPoint, ChannelMap, Media, MediaKind, TrackKind};
 use splice_model::{Code, MediaId, Time, ValidProject};
 
 fn base() -> Value {
@@ -21,6 +21,10 @@ fn base() -> Value {
 
 fn open(v: &Value) -> ValidProject {
     import_reference(v, ImportOptions::default()).and_then(|i| i.valid()).expect("valid")
+}
+
+fn secs(s: i64) -> Time {
+    Time::from_ratio(s, 1).expect("in range")
 }
 
 fn ctx() -> Ctx<'static> {
@@ -285,4 +289,148 @@ fn making_an_adjustment_clip_is_one_undo_step() {
     assert!(ed.undo());
     assert_eq!(ed.project().clips.len(), 2);
     assert_eq!(ed.project().media.len(), 1);
+}
+
+#[test]
+fn a_clips_sound_is_set_within_its_ranges_and_defaults_are_absent() {
+    let p = open(&base());
+    let boost = AudioFx { boost: Some(24.0), ..Default::default() };
+    let sound = ClipSound {
+        volume: Some(150.0),
+        fade_in: Some(secs(1)),
+        channel_map: Some(ChannelMap::Left),
+        fx: Some(Some(boost.clone())),
+        ..Default::default()
+    };
+    let set = po::set_clip_sound(&p, "a", &sound, ctx()).unwrap().unwrap();
+    let c = set.clip("a").unwrap();
+    assert_eq!((c.volume, c.fade_in, c.fade_out), (Some(150.0), Some(secs(1)), None));
+    assert_eq!((&c.channel_map, &c.audio_fx), (&Some(ChannelMap::Left), &Some(boost)));
+    reopens(&set);
+    let back = ClipSound {
+        fade_in: Some(Time::ZERO),
+        channel_map: Some(ChannelMap::Stereo),
+        fx: Some(Some(AudioFx::default())),
+        ..Default::default()
+    };
+    let plain = po::set_clip_sound(&set, "a", &back, ctx()).unwrap().unwrap();
+    let c = plain.clip("a").unwrap();
+    assert_eq!((c.fade_in, &c.channel_map, &c.audio_fx), (None, &None, &None));
+    let refused = |p: &ValidProject, id: &str, s: ClipSound| po::set_clip_sound(p, id, &s, ctx()).unwrap_err().code;
+    for v in [201.0, -1.0, f64::NAN] {
+        assert_eq!(refused(&p, "a", ClipSound { volume: Some(v), ..Default::default() }), Code::InvalidArgument);
+    }
+    let long = ClipSound { fade_out: Some(secs(3)), ..Default::default() };
+    assert_eq!(refused(&p, "a", long), Code::InvalidArgument, "a fade longer than its clip");
+    let loud = AudioFx { boost: Some(37.0), ..Default::default() };
+    assert!(po::set_clip_sound(&p, "a", &ClipSound { fx: Some(Some(loud)), ..Default::default() }, ctx()).is_err());
+    let mut v = base();
+    v["trackState"] = json!({"audio:-1": {"locked": true}});
+    let locked = open(&v);
+    // Every setting, one that is at its value already too: the lock is what is told.
+    for sound in [
+        ClipSound { volume: Some(50.0), ..Default::default() },
+        ClipSound { fade_in: Some(secs(1)), ..Default::default() },
+        ClipSound { fade_out: Some(Time::ZERO), ..Default::default() },
+        ClipSound { channel_map: Some(ChannelMap::Stereo), ..Default::default() },
+        ClipSound { transition: Some(AudioTransition::Auto), ..Default::default() },
+        ClipSound { fx: Some(None), ..Default::default() },
+    ] {
+        assert_eq!(refused(&locked, "a", sound.clone()), Code::TrackLocked, "{sound:?}");
+    }
+}
+
+#[test]
+fn track_and_master_effects_are_stored_and_removed_and_only_tracks_boost() {
+    let p = open(&base());
+    let boost = AudioFx { boost: Some(6.0), ..Default::default() };
+    let set = po::set_track_fx(&p, 1, Some(boost.clone()), ctx()).unwrap().unwrap();
+    assert_eq!(set.track_mix.as_ref().unwrap()["-1"].fx, Some(boost.clone()));
+    reopens(&set);
+    let cleared = po::set_track_fx(&set, 1, None, ctx()).unwrap().unwrap();
+    assert!(cleared.track_mix.is_none());
+    let eq: AudioFx =
+        serde_json::from_value(json!({"eq": {"bands": [{"type": "peak", "freq": 1000, "gain": 3}]}})).unwrap();
+    let master = po::set_master_fx(&p, Some(eq.clone()), ctx()).unwrap().unwrap();
+    assert_eq!(master.master_fx, Some(eq));
+    reopens(&master);
+    assert!(po::set_master_fx(&master, None, ctx()).unwrap().unwrap().master_fx.is_none());
+    assert!(po::set_master_fx(&p, Some(boost), ctx()).is_err(), "the master bus has no boost");
+}
+
+#[test]
+fn track_automation_is_kept_in_order_and_in_range() {
+    let p = open(&base());
+    let at = |t: i64, value: f64| AutomationPoint { time: secs(t), value, ease: None, extra: Default::default() };
+    let set = po::set_track_automation(&p, 1, false, vec![at(2, 50.0), at(0, 100.0)], ctx()).unwrap().unwrap();
+    let set = po::set_track_automation(&set, 1, true, vec![at(1, -100.0)], ctx()).unwrap().unwrap();
+    let keys = set.track_mix.as_ref().unwrap()["-1"].keyframes.clone().unwrap();
+    assert_eq!(keys.volume, Some(vec![at(0, 100.0), at(2, 50.0)]));
+    assert_eq!(keys.pan, Some(vec![at(1, -100.0)]));
+    reopens(&set);
+    let none = po::set_track_automation(&set, 1, true, Vec::new(), ctx()).unwrap().unwrap();
+    let none = po::set_track_automation(&none, 1, false, Vec::new(), ctx()).unwrap().unwrap();
+    assert!(none.track_mix.is_none(), "no points: the fader and the pan apply again");
+    let many = (0..=po::MAX_AUTOMATION_POINTS as i64).map(|i| at(i, 1.0)).collect();
+    for (pan, bad) in [
+        (false, vec![at(0, 201.0)]),
+        (true, vec![at(0, -101.0)]),
+        (false, vec![at(0, f64::NAN)]),
+        (false, vec![at(-1, 1.0)]),
+        (false, vec![at(1, 1.0), at(1, 2.0)]),
+        (false, many),
+    ] {
+        assert_eq!(po::set_track_automation(&p, 1, pan, bad, ctx()).unwrap_err().code, Code::InvalidArgument);
+    }
+}
+
+#[test]
+fn a_cuts_unused_footage_is_counted_in_whole_frames() {
+    let mut v = base();
+    // The first clip ends 10 frames before its 60 s source does; the second starts 5 frames in.
+    v["clips"] = json!([
+        {"id": "x", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 57.6},
+        {"id": "y", "mediaId": "m", "type": "video", "track": 1, "start": 2, "duration": 2, "in": 0.2}
+    ]);
+    let p = open(&v);
+    let (x, y) = (p.clip("x").unwrap(), p.clip("y").unwrap());
+    let before = ops::clip_before(&p, y).expect("x ends where y starts");
+    assert_eq!(before.id, x.id);
+    assert_eq!(ops::transition_room(&p, y, Some(before), 100), (5, 10));
+    assert_eq!(ops::transition_room(&p, y, Some(before), 4), (4, 4), "never more than asked for");
+    assert!(ops::clip_before(&p, x).is_none());
+}
+
+#[test]
+fn a_kept_fade_never_replaces_volume_keys() {
+    use splice_model::edit::Ids;
+    use splice_model::edit::multicam::switch_angle;
+    use splice_model::schema::ClipKind;
+    // A sound that fades in over 0.8 s, cut by a camera switch at 0.2 s: the first piece lies inside the fade.
+    let whole = open(&json!({"name": "P", "width": 1920, "height": 1080, "fps": 25, "media": [
+        {"id": "dc", "name": "dc", "type": "video", "duration": 3, "src": "", "audioChannels": 2},
+        {"id": "mc", "name": "mc", "type": "video", "duration": 3, "src": "",
+         "multicam": {"angles": [{"mediaId": "dc"}, {"mediaId": "dc"}], "audioMode": "follow"}}],
+        "clips": [
+        {"id": "v", "type": "video", "mediaId": "mc", "track": 1, "start": 0, "duration": 2, "in": 0,
+         "embeddedAudio": false, "linkGroup": "g"},
+        {"id": "a", "type": "audio", "mediaId": "mc", "track": -1, "start": 0, "duration": 2, "in": 0, "linkGroup": "g",
+         "fadeIn": 0.8}]}));
+    let at = Ctx { time: Time::from_secs_f64(0.2).unwrap(), ..ctx() };
+    let cut = switch_angle(&whole, 1, true, at, &mut Ids::counter("n")).unwrap().unwrap().project;
+    let id = cut.clips.iter().find(|c| c.kind == ClipKind::Audio && c.start == Time::ZERO).unwrap().id.clone();
+    let out = ClipSound { fade_out: Some(Time::from_ratio(3, 25).unwrap()), ..Default::default() };
+    // Without keys the kept fade becomes keys.
+    let kept = po::set_clip_sound(&cut, id.as_str(), &out, ctx()).unwrap().unwrap();
+    let keys = kept.clip(id.as_str()).unwrap().keyframes.as_ref().unwrap()["volume"].len();
+    assert!(keys >= 2, "{keys}");
+    // With keys of the user's own it is refused, in words.
+    let mut keyed = cut.to_project();
+    let place = keyed.clips.position(id.as_str()).unwrap();
+    keyed.clips.make_mut(place).keyframes = Some(
+        serde_json::from_value(json!({"volume": [{"time": "0", "value": 30}, {"time": "1/10", "value": 70}]})).unwrap(),
+    );
+    let keyed = ValidProject::check(keyed).unwrap();
+    let e = po::set_clip_sound(&keyed, id.as_str(), &out, ctx()).unwrap_err();
+    assert!(e.code == Code::Refused && e.message.contains("remove the volume keys first"), "{}", e.message);
 }

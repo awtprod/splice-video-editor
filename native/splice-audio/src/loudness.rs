@@ -250,19 +250,54 @@ impl Meter {
         Ok(())
     }
 
-    /// The measurements so far. The true peak includes the oversampled points after the last
-    /// sample (as if silence followed): a peak on the final sample counts.
+    /// The loudness of the last 400 ms and of the last 3 s, LUFS (`-inf` until the window has
+    /// filled, and for silence).
+    pub fn now(&self) -> (f64, f64) {
+        let after = |seconds: f64, v: Result<f64, ebur128::Error>| {
+            if self.elapsed as f64 >= self.rate as f64 * seconds {
+                v.map_or(f64::NEG_INFINITY, finite_or_ninf)
+            } else {
+                f64::NEG_INFINITY
+            }
+        };
+        (after(0.4, self.m.loudness_momentary()), after(3.0, self.m.loudness_shortterm()))
+    }
+
+    /// What is added next does not follow what was added last: `silence` lies before it (a
+    /// programme's start), or sound that was not heard ([`crate::dsp::truepeak::TruePeak::resume`]).
+    pub fn resume(&mut self, silence: bool) {
+        self.tp.resume(silence);
+    }
+
+    /// Seconds measured.
+    pub fn seconds(&self) -> f64 {
+        self.elapsed as f64 / self.rate as f64
+    }
+
+    /// The measurements of a whole programme. The true peak includes the oversampled points after
+    /// the last sample (as if silence followed): a peak on the final sample counts.
     pub fn measurement(&self) -> Measurement {
         let mut tp = self.tp.clone();
         tp.flush(|_, _| {});
+        self.measured(&tp)
+    }
+
+    /// The measurements of a programme that goes on past what was added (it is playing, or was
+    /// stopped): the oversampled points beside its last samples are not known yet and wait.
+    pub fn so_far(&self) -> Measurement {
+        self.measured(&self.tp)
+    }
+
+    fn measured(&self, tp: &crate::dsp::truepeak::TruePeak) -> Measurement {
         let channels = self.m.channels();
         let peak = |f: &dyn Fn(u32) -> f64| (0..channels).map(f).fold(0.0f64, f64::max);
+        let sample_peak = peak(&|c| self.m.sample_peak(c).unwrap_or(0.0));
         let integrated = self.m.loudness_global().map(finite_or_ninf).unwrap_or(f64::NEG_INFINITY);
         Measurement {
             integrated: if integrated > -70.0 { integrated } else { f64::NEG_INFINITY },
             range: self.m.loudness_range().ok().filter(|v| v.is_finite()).unwrap_or(0.0).max(0.0),
-            true_peak: db(tp.max_peak() as f64),
-            sample_peak: db(peak(&|c| self.m.sample_peak(c).unwrap_or(0.0))),
+            true_peak: db((tp.max_peak() as f64).max(sample_peak)),
+            sample_peak: db(sample_peak),
             max_momentary: self.max_momentary,
             max_short_term: self.max_short,
         }
@@ -826,6 +861,26 @@ mod tests {
             m.add(&[&quiet, &vec![0.0; tone.len()], &tone], tone.len()).unwrap();
             let got = m.measurement().integrated;
             assert!((got - want).abs() < 0.1, "mask {mask:x}: {got}");
+        }
+    }
+
+    #[test]
+    fn a_window_reads_nothing_until_it_has_filled() {
+        let tone: Vec<f32> = (0..4 * 48000)
+            .map(|i| 0.25 * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / 48000.0).sin() as f32)
+            .collect();
+        let mut m = Meter::new(2, 48000).unwrap();
+        for (i, step) in tone.chunks(4800).enumerate() {
+            m.add(&[step, step], step.len()).unwrap();
+            let seconds = (i + 1) as f64 / 10.0;
+            let (momentary, short_term) = m.now();
+            for (name, window, v) in [("momentary", 0.4, momentary), ("short-term", 3.0, short_term)] {
+                if seconds < window - 1e-9 {
+                    assert_eq!(v, f64::NEG_INFINITY, "{name} after {seconds} s");
+                } else {
+                    assert!((v + 12.0).abs() < 0.1, "{name} after {seconds} s: {v}");
+                }
+            }
         }
     }
 

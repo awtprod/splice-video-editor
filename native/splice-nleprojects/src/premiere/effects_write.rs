@@ -421,10 +421,8 @@ pub fn apply_extended(mut p: Parts, clip: &TrackItem, item: &Map<String, Json>) 
                     continue;
                 }
                 if stored.map(py::hex_color).as_deref() != Some(text.to_lowercase().as_str()) {
-                    return Err(Error::invalid(format!(
-                        "Changing a Premiere title's {key} {}.",
-                        super::save_not_ported()
-                    )));
+                    let what = if key == "color" { "text colour" } else { "outline colour" };
+                    return Err(super::not_saved(&format!("A changed title {what}")));
                 }
             }
             if style.contains_key("strokeWidth") {

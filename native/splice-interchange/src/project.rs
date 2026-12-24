@@ -538,6 +538,13 @@ pub fn build_project(timeline: Timeline, roots: &MediaRoots) -> Result<Value> {
         }
         out.push(Value::Object(data));
     }
+    // A linked sound the file cuts under a transition of its picture: Splice would have it follow.
+    let heard = splice_audio::follow::sounds_in(&out, ratio::to_f64(&rate));
+    for (clip, heard) in out.iter_mut().zip(heard) {
+        if get(clip, "type").as_str() == Some("audio") && matches!(heard, Some(Ok(h)) if h.follows.is_some()) {
+            clip["audioTransition"] = Value::from("cut");
+        }
+    }
     let out_count = out.len();
     let used: Vec<String> = out.iter().filter_map(|c| get(c, "mediaId").as_str().map(str::to_string)).collect();
     let unused =

@@ -398,6 +398,21 @@ pub fn build(mut cut: Cut, options: &PlanOptions, notes: Vec<String>) -> Result<
         for position in 0..track.clips.len() {
             let tail = track.clips.get(position + 1).and_then(|c| c.crossfade.map(|(length, _)| (length, c.power)));
             let mut clip = track.clips[position].clone();
+            let event = &plan.cut.events[clip.event];
+            let beside = track.clips.get(position + 1).filter(|c| c.record == clip.record + clip.length);
+            if event.goes_out
+                && tail.is_none()
+                && !beside.is_some_and(|c| {
+                    let next = &plan.cut.events[c.event];
+                    next.transition.is_some() && next.nested_in == event.nested_in
+                })
+            {
+                let label = plan.cut.label(event);
+                plan.note(format!(
+                    "{label}: its sound fades out with the transition of the clip after it, which has no sound there \
+                     to cross with; the sound is exported as a cut."
+                ));
+            }
             levels(&mut plan, &mut clip, origin, tail);
             track.clips[position] = clip;
         }
@@ -463,6 +478,9 @@ fn crossfades(plan: &mut Plan, track: &mut Track) {
             let available = previous.and_then(|p| plan.media[track.clips[p].media].samples(&plan.cut, plan.rate));
             let butted =
                 previous.is_some_and(|p| track.clips[p].record + track.clips[p].length == track.clips[i].record);
+            // (A nested sequence placed twice in a row: its first sound comes in by itself.)
+            let butted =
+                butted && previous.is_some_and(|p| plan.cut.events[track.clips[p].event].nested_in == event.nested_in);
             let fits = butted && {
                 let p = &track.clips[previous.expect("butted has a previous clip")];
                 let c = &track.clips[i];
@@ -472,7 +490,13 @@ fn crossfades(plan: &mut Plan, track: &mut Track) {
                     && length <= c.length + cut_point
                     && length <= p.length + (length - cut_point)
             };
-            if fits {
+            if butted && t.kind == "fade" {
+                let label = plan.cut.label(&event);
+                plan.note(format!(
+                    "{label}: its sound dips out and in again; the AAF has no such sound transition, so the sound is \
+                     exported as a cut."
+                ));
+            } else if fits {
                 let p = previous.expect("fits implies previous");
                 track.clips[p].length += length - cut_point;
                 let c = &mut track.clips[i];

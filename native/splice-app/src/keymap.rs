@@ -81,6 +81,7 @@ actions! {
     PrevMarker = "previous-marker", "Go to the previous marker";
     NextMarker = "next-marker", "Go to the next marker";
     DefaultTransition = "default-transition", "Add the default transition at the nearest cut";
+    DefaultAudioTransition = "default-audio-transition", "Add the default sound transition at the nearest cut";
     NewTitle = "new-title", "New title at the playhead";
     Nest = "nest", "Nest the selected clips as a sequence";
     NewAdjustmentClip = "new-adjustment-clip", "New adjustment clip at the playhead (grades every track beneath it)";
@@ -168,6 +169,7 @@ add-clip-marker = Alt+M
 previous-marker = OpenBracket
 next-marker = CloseBracket
 default-transition = Ctrl+D
+default-audio-transition = Ctrl+Shift+D
 new-title = Ctrl+T
 new-adjustment-clip = Ctrl+Alt+A
 toggle-snap = N

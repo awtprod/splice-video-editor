@@ -118,6 +118,9 @@ pub enum Drag {
     Slip { id: ClipId, from_x: f32, delta: Time },
     Slide { id: ClipId, from_x: f32, delta: Time },
     Height { lane: TrackRef, from_y: f32, from_h: f32 },
+    Transition(crate::transitions::TransitionDrag),
+    Fade(crate::sound_fx::FadeDrag),
+    Automation(crate::automation::PointDrag),
 }
 
 /// The timeline's view state.
@@ -385,7 +388,13 @@ impl SpliceApp {
             Some((r, view.index.at(rows[r], t).copied()))
         };
         if let Some(l) = local {
-            if pressed && resp.contains_pointer() && self.timeline.drag.is_none() {
+            if pressed
+                && resp.contains_pointer()
+                && self.timeline.drag.is_none()
+                && !self.automation_press(l, &project, &rows, &tops)
+                && !self.fade_press(l, &project, &rows, &tops)
+                && !self.transition_press(l, &project, &rows, &tops)
+            {
                 self.timeline_press(l, mods, &project, &rows, &tops, &hit);
             }
             if self.timeline.drag.is_some() {
@@ -395,6 +404,8 @@ impl SpliceApp {
                 self.timeline_release(l, &project, &rows, &tops);
             }
             if double
+                && self.joins.selected.is_none()
+                && self.automation_point().is_none()
                 && resp.contains_pointer()
                 && let Some((_, Some(e))) = hit(&self.timeline, l)
                 && let Some(c) = project.clips.get(e.index)
@@ -680,18 +691,14 @@ impl SpliceApp {
                         font.clone(),
                         if offline { theme::WARN } else { theme::TEXT },
                     );
-                    if let Some(t) = c.transition.as_ref().filter(|t| splice_model::edit::is_blend(t)) {
-                        let w = (splice_model::edit::transition_length(&project, c).as_secs_f64() * self.timeline.pps)
-                            as f32;
-                        let tr = Rect::from_min_size(pos2(body.min.x, body.max.y - 8.0), vec2(w.max(4.0), 6.0));
-                        lp.rect_filled(tr, 1.0, Color32::from_white_alpha(60));
-                        let _ = t;
-                    }
                 }
                 merged_until = x1;
             }
         }
         self.timeline.drawn = drawn;
+        self.draw_fades(ui, &lp, &project, &rows, &tops, local);
+        self.draw_transitions(ui, &lp, &project, &rows, &tops, local);
+        self.draw_automation(ui, &lp, &project, &rows, &tops, local);
         // Drag previews.
         match &self.timeline.drag {
             Some(Drag::Move { .. }) => {
@@ -874,6 +881,13 @@ impl SpliceApp {
                 mix.solo == Some(true),
                 Command::TrackSolo(lane.index(), mix.solo != Some(true)),
             ));
+            let shown = self.automation.shown.contains_key(&lane.index());
+            buttons.push((
+                Ok(Icon::Animate),
+                format!("{} {name} volume and pan automation", if shown { "Hide" } else { "Show" }),
+                shown,
+                Command::ShowAutomation(lane.index(), (!shown).then_some(crate::automation::Curve::Volume)),
+            ));
         } else {
             let hidden = state.hidden == Some(true);
             let icon = if hidden { Icon::EyeOff } else { Icon::Eye };
@@ -903,23 +917,45 @@ impl SpliceApp {
             let gr = Rect::from_min_size(pos2(head.min.x + 36.0, head.min.y + 22.0), vec2(56.0, 16.0));
             let pr = Rect::from_min_size(pos2(head.min.x + 96.0, head.min.y + 22.0), vec2(44.0, 16.0));
             if gr.max.y <= visible.max.y && gr.min.y >= visible.min.y {
+                // The same gain in dB, in the space left of the field.
+                painter.text(
+                    pos2(gr.min.x - 3.0, gr.center().y),
+                    Align2::RIGHT_CENTER,
+                    crate::mixer::gain_db(gain).trim_end_matches(" dB"),
+                    FontId::proportional(10.0),
+                    theme::MUTED,
+                );
+                // Automation stands in for the fader and the pan.
+                use crate::automation::Curve;
+                let free = |curve: Curve| curve.points(project, n).is_empty();
                 let g = ui
-                    .put(gr, egui::DragValue::new(&mut gain).range(0.0..=200.0).speed(0.5).max_decimals(0).suffix("%"))
-                    .on_hover_text(format!("{name} volume (100% is unity)"));
+                    .put(gr, |ui: &mut Ui| {
+                        let v = egui::DragValue::new(&mut gain).range(0.0..=200.0).speed(0.5).max_decimals(0);
+                        let v = v.suffix("%").custom_parser(|t| crate::mixer::parse_gain(t, false));
+                        ui.add_enabled(free(Curve::Volume), v)
+                    })
+                    .on_hover_text(format!(
+                        "{name} volume: {gain:.0}%, {} (type a percentage or dB)",
+                        crate::mixer::gain_db(gain)
+                    ))
+                    .on_disabled_hover_text(crate::mixer::automated_text(n, Curve::Volume));
                 let p = ui
-                    .put(
-                        pr,
-                        egui::DragValue::new(&mut pan)
-                            .range(-100.0..=100.0)
-                            .speed(0.5)
-                            .max_decimals(0)
-                            .custom_formatter(|v, _| match v {
-                                v if v < -0.5 => format!("L{:.0}", -v),
-                                v if v > 0.5 => format!("R{v:.0}"),
-                                _ => "C".into(),
-                            }),
-                    )
-                    .on_hover_text(format!("{name} pan"));
+                    .put(pr, |ui: &mut Ui| {
+                        ui.add_enabled(
+                            free(Curve::Pan),
+                            egui::DragValue::new(&mut pan)
+                                .range(-100.0..=100.0)
+                                .speed(0.5)
+                                .max_decimals(0)
+                                .custom_formatter(|v, _| match v {
+                                    v if v < -0.5 => format!("L{:.0}", -v),
+                                    v if v > 0.5 => format!("R{v:.0}"),
+                                    _ => "C".into(),
+                                }),
+                        )
+                    })
+                    .on_hover_text(format!("{name} pan"))
+                    .on_disabled_hover_text(crate::mixer::automated_text(n, Curve::Pan));
                 use splice_model::edit::project_ops::MixPatch;
                 if g.changed() {
                     self.preview_mix(n, MixPatch { gain: Some(gain), ..Default::default() });
@@ -937,8 +973,10 @@ impl SpliceApp {
         }
         let mut x = head.min.x + 36.0;
         let y = head.min.y + 4.0;
+        // (Five buttons of a sound track fit where four do.)
+        let (wide, pitch) = if buttons.len() > 4 { (19.0, 21.0) } else { (22.0, 25.0) };
         for (text, label, on, cmd) in buttons {
-            let r = Rect::from_min_size(pos2(x, y), vec2(22.0, 18.0));
+            let r = Rect::from_min_size(pos2(x, y), vec2(wide, 18.0));
             if r.max.y <= visible.max.y && r.min.y >= visible.min.y {
                 let key = match text {
                     Ok(i) => format!("{i:?}"),
@@ -966,7 +1004,7 @@ impl SpliceApp {
                     self.pending.push(cmd);
                 }
             }
-            x += 25.0;
+            x += pitch;
         }
     }
 
@@ -1049,7 +1087,7 @@ impl SpliceApp {
         }
     }
 
-    fn snap_time(&mut self, t: Time, project: &Project, exclude: &[ClipId]) -> Time {
+    pub(crate) fn snap_time(&mut self, t: Time, project: &Project, exclude: &[ClipId]) -> Time {
         self.timeline.snap_x = None;
         if !self.prefs.snapping {
             return project.frame_rate.snap(t);
@@ -1177,7 +1215,7 @@ impl SpliceApp {
         self.timeline.drag = Some(Drag::Move { grab: id, from_x: l.x, from_row: row, delta: Time::ZERO, rows: 0 });
     }
 
-    fn timeline_drag(&mut self, l: egui::Vec2, _mods: egui::Modifiers, project: &Project, rows: &[TrackRef]) {
+    fn timeline_drag(&mut self, l: egui::Vec2, mods: egui::Modifiers, project: &Project, rows: &[TrackRef]) {
         let Some(drag) = self.timeline.drag.clone() else { return };
         match drag {
             Drag::Scrub => {
@@ -1235,6 +1273,9 @@ impl SpliceApp {
                 let d = Time::from_secs_f64((l.x - from_x) as f64 / self.timeline.pps).unwrap_or(Time::ZERO);
                 self.timeline.drag = Some(Drag::Slide { id, from_x, delta: project.frame_rate.snap(d) });
             }
+            Drag::Transition(_) => self.transition_drag(l, mods.shift, project),
+            Drag::Fade(_) => self.fade_drag(l, project),
+            Drag::Automation(_) => self.automation_drag(l, project, rows),
             Drag::Marquee { .. } => {}
         }
     }
@@ -1278,6 +1319,9 @@ impl SpliceApp {
                 self.pending.push(Command::Trim { id, edge, at, ripple: self.prefs.ripple, linked });
             }
             Some(Drag::Roll { left, right, at }) => self.pending.push(Command::Roll { left, right, at }),
+            Some(Drag::Transition(d)) => self.transition_release(d),
+            Some(Drag::Fade(d)) => self.fade_release(d),
+            Some(Drag::Automation(d)) => self.automation_release(d, project),
             Some(Drag::Slip { id, delta, .. }) if delta != Time::ZERO => {
                 let speed = project.clip(&id).map_or(1.0, |c| c.speed());
                 let source = Time::from_secs_f64(-delta.as_secs_f64() * speed).unwrap_or(Time::ZERO);

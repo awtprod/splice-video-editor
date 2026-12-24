@@ -17,8 +17,10 @@ use splice_app::commands::{Command, SelectMode};
 use splice_app::dialogs::Dialog;
 use splice_app::keymap::Action;
 use splice_app::system_clipboard::{Backend, Contents, FIELD_LIMIT, LIMIT, Reply, SystemClipboard};
+use splice_app::transitions;
+use splice_model::edit::Edge;
 use splice_model::edit::ops::PlaceMode;
-use splice_model::schema::ClipKind;
+use splice_model::schema::{ClipKind, Transition};
 use splice_model::{FrameRate, Time};
 
 struct Desktop {
@@ -542,4 +544,79 @@ fn a_title_a_caption_and_a_marker_say_their_own_limits_instead_of_cutting_the_te
     h.step();
     let m = &h.state().doc.project().markers.as_ref().unwrap()[0];
     assert_eq!((m.name.len(), m.note.as_ref().map(String::len)), (500, Some(4000)), "{}", said(&h));
+}
+
+#[test]
+fn number_fields_take_a_paste_and_delete_removes_a_selected_transition() {
+    let (mut h, desktop) = editor("clipboard-numbers");
+    let rate = FrameRate::new(24000, 1001).unwrap();
+    // Two shots with unused footage around the cut, and a transition on it.
+    h.state_mut().run(Command::SourceMark(Edge::Start, Some(rate.frames(12)))).unwrap();
+    h.state_mut().run(Command::SourceMark(Edge::End, Some(rate.frames(36)))).unwrap();
+    for _ in 0..2 {
+        h.state_mut().run(Command::Place(PlaceMode::Append)).unwrap();
+    }
+    let p = h.state().doc.project();
+    let last = |kind: ClipKind| p.clips.iter().filter(|c| c.kind == kind).max_by_key(|c| c.start).unwrap().id.clone();
+    let (picture, sound) = (last(ClipKind::Video), last(ClipKind::Audio));
+    h.state_mut().run(Command::AddTransition(picture.clone(), Transition::Dissolve)).unwrap();
+    h.state_mut().run(Command::SelectTransition(Some(picture.clone()))).unwrap();
+    h.step();
+    let length = |h: &Harness<'_, SpliceApp>| {
+        let p = h.state().doc.project();
+        transitions::shown(p, p.clip(&picture).unwrap()).map(|s| rate.frame_round(s.length))
+    };
+    let paste = |h: &mut Harness<'_, SpliceApp>, label: &str, contents: &str| {
+        desktop.copy(text(contents));
+        h.get_by_role_and_label(egui::accesskit::Role::SpinButton, label).click();
+        h.step();
+        h.step();
+        ctrl(h, Key::A);
+        ctrl(h, Key::V);
+        press(h, Modifiers::NONE, Key::Enter);
+        h.step();
+    };
+    paste(&mut h, "Length", "10");
+    assert_eq!(length(&h), Some(10));
+    paste(&mut h, "Length", "a name from a mail");
+    assert_eq!(length(&h), Some(10), "no number");
+
+    // In the field, Delete is the field's.
+    h.get_by_role_and_label(egui::accesskit::Role::SpinButton, "Length").click();
+    h.step();
+    h.step();
+    press(&mut h, Modifiers::NONE, Key::Delete);
+    assert_eq!((length(&h), &h.state().joins.selected), (Some(10), &Some(picture.clone())));
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    h.step();
+    assert_eq!(length(&h), Some(10));
+
+    // The sound effects of the last clip.
+    h.state_mut().run(Command::Select(vec![sound.clone()], SelectMode::Replace)).unwrap();
+    h.state_mut().show_tab(Tab::SoundFx);
+    h.step();
+    h.step();
+    paste(&mut h, "Boost", "7.5\r\n");
+    let fx = h.state().doc.project().clip(&sound).unwrap().audio_fx.clone();
+    assert_eq!(fx.and_then(|fx| fx.boost), Some(7.5));
+
+    // Clips copied, and a program that hangs with the clipboard: Delete does not wait for either.
+    h.state_mut().run(Command::Action(Action::Copy)).unwrap();
+    h.step();
+    let before = clips(&h);
+    h.state_mut().timeline.pps = 100.0;
+    h.step();
+    let (at, _) = h.state().transition_center(&picture).expect("drawn");
+    h.event(Event::PointerMoved(at));
+    h.step();
+    for e in click(at) {
+        at_once(&mut h, [e]);
+    }
+    h.step();
+    assert_eq!(h.state().joins.selected, Some(picture.clone()));
+    desktop.hang();
+    press(&mut h, Modifiers::NONE, Key::Delete);
+    assert_eq!((length(&h), clips(&h)), (None, before));
+    ctrl(&mut h, Key::Z);
+    assert_eq!(length(&h), Some(10));
 }

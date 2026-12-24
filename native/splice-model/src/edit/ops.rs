@@ -211,6 +211,10 @@ pub fn split_clip_at(
     right.transition_duration = None;
     right.transition_match_name = None;
     right.transition_clock = None;
+    // The sound's own crossfade or dip is on the clip's cut, not on the one made here.
+    if own_sound_transition(&right) {
+        right.audio_transition = None;
+    }
     for key in [
         "premiereTrack",
         "premiereIndex",
@@ -459,6 +463,11 @@ fn lane_in(lanes: &HashSet<Lane>, c: &Clip) -> bool {
     lanes.contains(&c.lane())
 }
 
+/// Whether a sound clip has a transition by its own setting (not only by following its picture).
+pub(super) fn own_sound_transition(c: &Clip) -> bool {
+    matches!(c.audio_transition, Some(AudioTransition::Crossfade | AudioTransition::Dip))
+}
+
 /// `clearRange`: remove material between two times on the given lanes, cutting clips that
 /// cross the range. Call `settle` on the result once the edit has moved what it moves.
 pub(super) fn clear_range(
@@ -471,6 +480,7 @@ pub(super) fn clear_range(
     ids: &mut Ids,
 ) -> Result<LinkSides> {
     let crossing = |c: &Clip| lane_in(lanes, c) && c.start < to - E6 && c.end() > from + E6;
+    let mut cleared = Vec::new();
     for i in 0..source.clips.len() {
         let c = &source.clips[i];
         let t = c.transition_kind();
@@ -487,6 +497,21 @@ pub(super) fn clear_range(
             c.transition_duration = None;
             c.transition_clock = None;
             c.transition_match_name = None;
+            if own_sound_transition(&c) {
+                c.audio_transition = None;
+            }
+            cleared.push((c.link_group.clone(), c.start));
+        }
+    }
+    // A sound's own crossfade or dip lasts as long as its picture's transition, and goes with it.
+    for i in 0..source.clips.len() {
+        let c = &source.clips[i];
+        if own_sound_transition(c)
+            && lane_in(lanes, c)
+            && c.link_group.is_some()
+            && cleared.contains(&(c.link_group.clone(), c.start))
+        {
+            source.clips.make_mut(i).audio_transition = None;
         }
     }
     let touched: HashSet<LinkGroupId> =
@@ -1168,6 +1193,8 @@ pub fn update_clip(p: &ValidProject, id: &str, patch: &ClipPatch, ctx: Ctx) -> O
             target.speed = Some(v);
         }
         if let Some(v) = change.reverse {
+            // Only the source turns round. Fades and keyframes (volume, pan, motion) are times of the
+            // clip on the timeline: they stay where they are drawn and heard.
             target.reverse = Some(v);
         }
         if let Some(v) = &change.transition {
@@ -1230,6 +1257,21 @@ pub fn update_clip(p: &ValidProject, id: &str, patch: &ClipPatch, ctx: Ctx) -> O
             };
             if end > limit {
                 return Err(beyond_source());
+            }
+        }
+    }
+    // A crossfade or dip chosen for the picture's own sound, or its linked one, lasted as long as
+    // the picture's transition, and goes with it (a locked track is left as it is).
+    if patch.transition == Some(Transition::None) && clip.kind == ClipKind::Video && is_blend(&clip.transition_kind()) {
+        for i in 0..next.clips.len() {
+            let c = &next.clips[i];
+            let linked = clip.link_group.is_some() && c.link_group == clip.link_group && c.start == clip.start;
+            if (c.id == clip.id || linked)
+                && own_sound_transition(c)
+                && !is_blend(&c.transition_kind())
+                && !p.track_locked(&c.kind, c.track)
+            {
+                next.clips.make_mut(i).audio_transition = None;
             }
         }
     }
@@ -2429,6 +2471,31 @@ pub struct DefaultTransition {
     pub align: &'static str,
 }
 
+/// The unused footage at the cut `clip` starts on, in whole timeline frames up to `limit`:
+/// before `clip`'s In point, and after the Out point of `outgoing` (stills, offline media and no
+/// clip at all have as much as is asked for).
+pub fn transition_room(p: &ValidProject, clip: &Clip, outgoing: Option<&Clip>, limit: i64) -> (i64, i64) {
+    let rate = p.frame_rate;
+    let spare_frames = |c: &Clip, edge: Edge| {
+        let Some(item) = p.media_of(c) else { return limit };
+        if item.still == Some(true) || item.offline == Some(true) {
+            return limit;
+        }
+        let room = source_room(c, edge, rate.frames(limit), Some(item.duration));
+        let room = if edge == Edge::Start { room.min(c.start) } else { room };
+        ((room.as_secs_f64() * rate.as_f64() + 1e-6).floor().max(0.0) as i64).min(limit)
+    };
+    (spare_frames(clip, Edge::Start), outgoing.map_or(limit, |o| spare_frames(o, Edge::End)))
+}
+
+/// The clip that ends where `clip` starts, on the same track and of the same kind.
+pub fn clip_before<'a>(p: &'a Project, clip: &Clip) -> Option<&'a Arc<Clip>> {
+    let near = frame(p).ticks() / 2;
+    p.clips
+        .in_lane(clip.lane())
+        .find(|c| c.kind == clip.kind && c.id != clip.id && (c.end() - clip.start).abs().ticks() < near)
+}
+
 /// `Editor.addDefaultTransition(kind, length, {track, at})` (Ctrl+D, Ctrl+Shift+D): a cross
 /// dissolve (or crossfade) at the cut nearest `at` on `track`, `length` long and centred on the
 /// cut; without the handles for that it starts or ends at the cut, and only then gets shorter.
@@ -2441,7 +2508,6 @@ pub fn add_default_transition(
     ctx: Ctx,
 ) -> Result<Option<(ValidProject, DefaultTransition)>> {
     let rate = p.frame_rate;
-    let near = frame(p).ticks() / 2;
     let kind = if audio { ClipKind::Audio } else { ClipKind::Video };
     let name = format!("{}{}", if audio { "A" } else { "V" }, track.index());
     let lane: Vec<&Arc<Clip>> = p.clips.iter().filter(|c| c.kind == kind && c.track == track).collect();
@@ -2458,20 +2524,9 @@ pub fn add_default_transition(
         );
     };
     ensure_editable(p, incoming, incoming.track)?;
-    let outgoing = lane.iter().find(|c| !Arc::ptr_eq(c, incoming) && (c.end() - incoming.start).abs().ticks() < near);
-    let fps = rate.as_f64();
-    let wanted = rate.frame_round(length).clamp(1, (7200.0 * fps) as i64);
-    let spare_frames = |c: &Clip, edge: Edge| {
-        let Some(item) = p.media_of(c) else { return i64::MAX };
-        if item.still == Some(true) || item.offline == Some(true) {
-            return i64::MAX;
-        }
-        let room = source_room(c, edge, rate.frames(wanted), Some(item.duration));
-        let room = if edge == Edge::Start { room.min(c.start) } else { room };
-        (room.as_secs_f64() * fps + 1e-6).floor().max(0.0) as i64
-    };
-    let head_room = spare_frames(incoming, Edge::Start);
-    let tail_room = outgoing.map_or(i64::MAX, |o| spare_frames(o, Edge::End));
+    let outgoing = clip_before(p, incoming);
+    let wanted = rate.frame_round(length).clamp(1, (7200.0 * rate.as_f64()) as i64);
+    let (head_room, tail_room) = transition_room(p, incoming, outgoing.map(|o| &**o), wanted);
     let incoming_frames = rate.frame_round(incoming.duration).max(1);
     let modes: &[&'static str] = if outgoing.is_some() { &["center", "start", "end"] } else { &["start"] };
     for frames in (1..=wanted).rev() {

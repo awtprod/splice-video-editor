@@ -3783,6 +3783,7 @@ dependencies = [
  "proptest",
  "quick-xml",
  "serde_json",
+ "splice-audio",
  "splice-model",
 ]
 
@@ -3827,7 +3828,9 @@ dependencies = [
  "same-file",
  "serde_json",
  "sha2",
+ "splice-audio",
  "splice-model",
+ "splice-testmedia",
  "unicode-normalization",
  "windows-sys 0.61.2",
 ]
