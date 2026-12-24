@@ -267,6 +267,48 @@ fn the_report_describes_the_file_written_even_when_the_target_cannot_be_reached(
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A WAV written over one that only its owner can read is as private, while it is written too.
+#[cfg(all(unix, feature = "media"))]
+#[test]
+fn a_private_file_stays_private() {
+    use std::os::unix::fs::PermissionsExt;
+    /// A tenth of a second of silence, which looks at the folder it is written to.
+    struct Look<'a>(&'a std::path::Path, usize, Vec<u32>);
+    impl splice_audio::loudness::Program for Look<'_> {
+        fn channels(&self) -> usize {
+            1
+        }
+        fn rate(&self) -> u32 {
+            RATE
+        }
+        fn frames(&self) -> u64 {
+            4800
+        }
+        fn rewind(&mut self) -> Result<(), splice_audio::Error> {
+            Ok(())
+        }
+        fn read(&mut self, out: &mut [Vec<f32>]) -> Result<usize, splice_audio::Error> {
+            self.2 = std::fs::read_dir(self.0).unwrap().map(|e| mode(&e.unwrap().path())).collect();
+            let n = out[0].len().min(4800 - self.1);
+            self.1 += n;
+            Ok(n)
+        }
+    }
+    fn mode(p: &std::path::Path) -> u32 {
+        p.metadata().unwrap().permissions().mode() & 0o777
+    }
+    splice_testmedia::usual_umask();
+    let dir = splice_testmedia::scratch("audio-private");
+    let out = dir.join("mix.wav");
+    for (asked, seen) in [(0o644, vec![0o644]), (0o600, vec![0o600, 0o600])] {
+        let mut look = Look(&dir, 0, Vec::new());
+        assert_eq!(render::write_wav(&mut look, &out, SampleFormat::Pcm24).unwrap(), 4800);
+        assert_eq!((mode(&out), look.2), (asked, seen));
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 fn nested(missing_src: &str) -> splice_model::Project {
     project(json!({
         "name": "t", "width": 32, "height": 18, "fps": 25,

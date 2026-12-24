@@ -47,6 +47,53 @@ fn overlapping_saves_leave_the_newest_complete_project() {
     assert!(!app.doc.dirty());
 }
 
+/// A project that only some may read is not opened to others by a save, nor by the temporary file
+/// it is written to; a new one is a file like any other.
+#[cfg(unix)]
+#[test]
+fn a_private_project_stays_private_when_it_is_saved() {
+    use std::os::unix::fs::PermissionsExt;
+    // (The writer's thread has a umask of its own.)
+    let dir = common::scratch("sv-private");
+    let (path, plain) = (dir.join("p.splice"), dir.join("plain"));
+    let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+    let mut app = common::app(&dir);
+    app.run(Command::SaveAs(path.clone())).unwrap();
+    common::settle(&mut app);
+    std::fs::write(&plain, "").unwrap();
+    assert_eq!(mode(&path), mode(&plain));
+    for shared in [false, true] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        #[cfg(target_os = "linux")]
+        if shared && !splice_testmedia::share(&path) {
+            println!("no access lists on this file system: not tested");
+            break;
+        }
+        let before = (mode(&path), access_list(&path), video_tracks(&reopen(&path)));
+        let target = path.clone();
+        let (gate, hook) = common::Gate::new(WriteStage::Write, move |p| p == target);
+        app.set_write_hook(hook);
+        app.run(Command::AddTrack(TrackKind::Video)).unwrap();
+        app.run(Command::Save).unwrap();
+        gate.wait_held();
+        let written = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path());
+        let written: Vec<_> = written.filter(|p| p.extension().is_some_and(|e| e == "tmp")).collect();
+        assert_eq!(written.iter().map(|p| mode(p)).collect::<Vec<_>>(), [0o600]);
+        gate.release();
+        common::settle(&mut app);
+        assert_eq!((mode(&path), access_list(&path), video_tracks(&reopen(&path)) - 1), before);
+    }
+}
+
+/// Who else may use a file, by its access list (Linux).
+#[cfg(unix)]
+fn access_list(_path: &Path) -> Option<Vec<u8>> {
+    #[cfg(target_os = "linux")]
+    return splice_testmedia::access_list(_path);
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 #[test]
 fn a_stale_autosave_is_not_offered_after_a_newer_save() {
     let dir = common::scratch("sv-stale-autosave");

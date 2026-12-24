@@ -20,7 +20,8 @@ Usage:
                                                     resolves its FFmpeg inside the others
                                                     ($FFMPEG_DIR/lib), which are searched first;
                                                     programs an earlier build with another FFmpeg
-                                                    left there are named and not judged
+                                                    left there are named and not judged, unless CI
+                                                    is set: nothing is left there in a clean build
   check_ffmpeg_licence.py --self-test               check the checker on synthetic files
 
 Exit status 0 when clean, 1 with a list of violations otherwise.
@@ -138,6 +139,12 @@ def leftovers(target, inside):
     return found
 
 
+def not_judged(programs, left, ci):
+    """Those of `programs` among the leftovers `left`; in CI (`ci`), which builds in an empty folder,
+    none: there the link itself went wrong."""
+    return [p for p in programs if not ci and (os.stat(p).st_dev, os.stat(p).st_ino) in left]
+
+
 def linked_outside(programs, inside):
     """What each program finds outside the folders `inside`, though they are searched first, and
     how many link FFmpeg."""
@@ -241,6 +248,9 @@ def self_test():
         app, gone = unit("app", 6, [4]), unit("app", 7, [99])
         given = [os.path.realpath("/given/lib")]
         assert leftovers(os.path.join(d, "debug"), given) == {others, media, app, gone}
+        both = [os.path.join(d, "debug", "build", "app", key, "out", "program") for key in ("5", "6")]
+        assert not_judged(both, {others, media, app, gone}, None) == both[1:]
+        assert not_judged(both, {others, media, app, gone}, "true") == []
         # Built for a named target, with a macro of the host's.
         unit("macro", 8, [])
         unit("ffmpeg-sys-next", 9, [8], "/given/lib", "triple/debug")
@@ -261,8 +271,7 @@ def main(argv):
     if argv[:1] == ["--built"]:
         programs = built_programs(argv[1])
         # (`debug/splice` is a hard link to the one in the build folder.)
-        left = leftovers(argv[1], [os.path.realpath(d) for d in argv[2:]])
-        old = [p for p in programs if (os.stat(p).st_dev, os.stat(p).st_ino) in left]
+        old = not_judged(programs, leftovers(argv[1], [os.path.realpath(d) for d in argv[2:]]), os.environ.get("CI"))
         for p in linked_outside(old, argv[2:])[0]:
             print(f"left by an earlier build, not judged: {p}")
         violations, linked = linked_outside([p for p in programs if p not in old], argv[2:])

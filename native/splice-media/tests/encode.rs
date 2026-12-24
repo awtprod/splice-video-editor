@@ -277,8 +277,7 @@ fn two_exports_to_one_destination_never_share_a_file() {
 #[test]
 fn an_export_over_a_private_file_is_private_while_it_runs() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    // SAFETY: umask(2) only sets the mask. The usual one, under which a new file is readable by all.
-    unsafe { libc::umask(0o022) };
+    tm::usual_umask();
     let dir = tm::scratch("encode-private");
     let out = dir.join("cut.mov");
     std::fs::write(&out, b"old").unwrap();

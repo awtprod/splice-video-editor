@@ -329,6 +329,36 @@ fn small_outputs_never_leave_half_a_file() {
     }
 }
 
+/// Nor does a movie or a report let anyone read or write who could not before, by an access list: the
+/// earlier file's is kept, and one the folder gives every new file is not given to them.
+#[cfg(target_os = "linux")]
+#[test]
+fn nobody_gains_access_to_what_an_export_replaces() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tm::scratch("cli-access");
+    let p = s(&write(&dir, "p.json", &project(&source(&dir, 1), 1.0)));
+    let access = |p: &Path| (p.metadata().unwrap().permissions().mode() & 0o777, tm::access_list(p));
+    for (name, mode, shared) in [("shared", 0o600, true), ("in-a-shared-folder", 0o640, false)] {
+        let folder = dir.join(name);
+        std::fs::create_dir(&folder).unwrap();
+        let files = [folder.join("o.mov"), folder.join("o.json")];
+        for f in &files {
+            std::fs::write(f, b"an earlier one").unwrap();
+            std::fs::set_permissions(f, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        if !(if shared { files.iter().all(|f| tm::share(f)) } else { tm::share(&folder) }) {
+            println!("no access lists on this file system: not tested");
+            return;
+        }
+        let before = files.each_ref().map(|f| access(f));
+        assert_eq!(before[0].1.is_some(), shared);
+        let o = splice(&["export", &p, &s(&files[0]), "--codec", "prores_proxy", "--report", &s(&files[1])]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(files.each_ref().map(|f| access(f)), before, "{name}");
+        assert!(files.iter().all(|f| f.metadata().unwrap().len() > 100), "written");
+    }
+}
+
 /// A developed RAW frame goes neither over its source nor among the frames beside it.
 #[test]
 fn a_developed_frame_never_joins_its_sequence() {

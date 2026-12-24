@@ -151,7 +151,8 @@ Its refusals are tested with the fault injected at the production step it guards
 tests that skip under the native switch to its native counterpart). The `--output` writes go to a
 sibling created `0600` whatever the umask; the owner is set on the open file before the final
 mode (so set-group-id bits survive), and a temporary copy a killed write left is removed by the
-next write to the same file.
+next write to the same file. Unlike `splice_media::place` it does not carry an access list (POSIX
+ACL) over, and keeps the mode when the group cannot be kept.
 
 ## Untrusted input
 

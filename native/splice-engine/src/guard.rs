@@ -421,8 +421,7 @@ mod tests {
     #[test]
     fn a_small_output_over_a_private_file_is_private_while_it_is_written() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        // SAFETY: umask(2) only sets the mask. The usual one, under which a new file is readable by all.
-        unsafe { libc::umask(0o022) };
+        splice_testmedia::usual_umask();
         let dir = std::env::temp_dir().join(format!("splice-staged-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let out = dir.join("report.json");

@@ -292,7 +292,8 @@ fn remove_recovery_if_not_newer(file: &Path, saved: u64) {
 }
 
 /// Writes `bytes` to `path` through a temporary file unique to this write, synced, then renamed
-/// into place (and the folder synced on Unix).
+/// into place (and the folder synced on Unix). A file already there keeps its permissions
+/// ([`splice_media::place`]).
 pub fn write_file(path: &Path, bytes: &[u8], generation: u64, hook: Option<&WriteHook>) -> Result<(), String> {
     use std::io::Write;
     let err = |e: std::io::Error| e.to_string();
@@ -307,7 +308,7 @@ pub fn write_file(path: &Path, bytes: &[u8], generation: u64, hook: Option<&Writ
         ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let tmp = dir.join(format!(".{name}.{}.{generation}.{stamp:x}.tmp", std::process::id()));
     let written = (|| {
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(err)?;
+        let mut f = splice_media::place::create(&tmp, path).map_err(err)?;
         if let Some(h) = hook {
             h(WriteStage::Write, path);
         }
@@ -317,7 +318,7 @@ pub fn write_file(path: &Path, bytes: &[u8], generation: u64, hook: Option<&Writ
         if let Some(h) = hook {
             h(WriteStage::Rename, path);
         }
-        std::fs::rename(&tmp, path).map_err(err)?;
+        splice_media::place::replace(&tmp, path).map_err(err)?;
         #[cfg(unix)]
         if let Ok(d) = std::fs::File::open(&dir) {
             let _ = d.sync_all();

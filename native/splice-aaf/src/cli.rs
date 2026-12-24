@@ -80,11 +80,18 @@ fn read_json(path: &str) -> Result<Json, Failure> {
     serde_json::from_str(&text).map_err(|e| refused(format!("{path} is not JSON: {e}")))
 }
 
-/// Writes `path` whole or not at all: a new file beside it, then renamed over it.
+/// Writes `path` whole or not at all: a new file beside it, then renamed over it, with the
+/// permissions of the file that was there.
 fn write_replacing(path: &Path, data: &[u8]) -> Result<(), Failure> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let beside = path.with_file_name(format!(".{name}.splice-aaf-partial"));
-    let result = std::fs::write(&beside, data).and_then(|_| std::fs::rename(&beside, path));
+    let _ = std::fs::remove_file(&beside);
+    let result = crate::staging::create(&beside, path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, data))
+        .and_then(|_| {
+            crate::staging::like(&beside, path);
+            std::fs::rename(&beside, path)
+        });
     if let Err(e) = result {
         let _ = std::fs::remove_file(&beside);
         return Err(io(format!("{}: {e}", path.display())));
@@ -384,5 +391,22 @@ fn internal(args: &[String]) -> Result<(), Failure> {
             Ok(())
         }
         _ => usage("internal url|bwf-header|bwf-summary|bwf-read|cfb-write|check-names|options"),
+    }
+}
+
+#[cfg(all(test, unix, feature = "media"))]
+mod tests {
+    #[test]
+    fn a_private_file_stays_private() {
+        use std::os::unix::fs::PermissionsExt;
+        splice_testmedia::usual_umask();
+        let dir = splice_testmedia::scratch("aaf-private");
+        let out = dir.join("mix.aaf");
+        for asked in [0o644, 0o600] {
+            super::write_replacing(&out, b"new").map_err(|e| e.message).unwrap();
+            assert_eq!(out.metadata().unwrap().permissions().mode() & 0o777, asked);
+            std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

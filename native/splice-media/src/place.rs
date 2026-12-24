@@ -5,8 +5,10 @@ use std::io::{Error, ErrorKind, Result};
 use std::path::{Path, PathBuf};
 
 /// Gives the file `temp` the name `dest` only if nothing has it, else fails with `AlreadyExists`
-/// (`temp` stays).
+/// (`temp` stays). One that [`create`] made private, for a file that is gone now, gets the usual
+/// permissions.
 pub fn place_new(temp: &Path, dest: &Path) -> Result<()> {
+    like_a_new_one_if_private(temp);
     // A hard link fails when the name is taken: no moment between looking and placing.
     match std::fs::hard_link(temp, dest) {
         Ok(()) => {
@@ -89,8 +91,8 @@ impl Leave {
 }
 
 /// Creates `temp`, where a file is written before it gets the name `dest`. With a file there
-/// already, which may be private, it is its owner's alone until [`replace`] or [`place_if`] gives
-/// it the permissions of the one it replaces, or the usual ones.
+/// already, which may be private, it is its owner's alone until [`replace`], [`place_if`] or
+/// [`place_new`] gives it the permissions of the one it replaces, or the usual ones.
 pub fn create(temp: &Path, dest: &Path) -> Result<std::fs::File> {
     let mut new = std::fs::OpenOptions::new();
     new.write(true).create_new(true);
@@ -106,19 +108,63 @@ pub fn create(temp: &Path, dest: &Path) -> Result<std::fs::File> {
 #[cfg(unix)]
 const PRIVATE: u32 = 0o600;
 
-/// Gives `temp` the group and the permissions of the file at `dest`, as far as the file system and
-/// the user's groups allow: neither is a reason to fail. Whether there is one.
-fn like_the_old(temp: &Path, dest: &Path) -> bool {
+/// Gives `temp` the group, the permissions and the access list of the file `other`. What the file
+/// system or the user's groups do not allow is no reason to fail: `temp` then lets others do less.
+/// Whether there is such a file.
+pub fn like(temp: &Path, other: &Path) -> bool {
     #[cfg(unix)]
-    if let Ok(old) = std::fs::metadata(dest) {
+    if let Ok(old) = std::fs::metadata(other) {
         use std::os::unix::fs::MetadataExt;
-        let group = std::os::unix::fs::chown(temp, None, Some(old.gid()));
-        set_mode(temp, mode_kept(old.mode(), group.is_ok()));
+        // Nobody else's until the group and the list are the right ones.
+        set_mode(temp, PRIVATE);
+        let group = set_group(temp, old.gid());
+        let list = same_list(temp, other, group);
+        set_mode(temp, if list { mode_kept(old.mode(), group) } else { old.mode() & 0o700 });
         return true;
     }
     #[cfg(not(unix))]
     let _ = temp;
-    dest.exists()
+    other.exists()
+}
+
+#[cfg(unix)]
+fn set_group(path: &Path, group: u32) -> bool {
+    #[cfg(test)]
+    if tests::refused(path, "group") {
+        return false;
+    }
+    std::os::unix::fs::chown(path, None, Some(group)).is_ok()
+}
+
+/// Gives `temp` the access list (POSIX ACL) of `other`, and takes away the one its folder gave it
+/// when `other` has none. Not without `other`'s group (`group`), which has a right of its own in
+/// the list. Whether it is done; where not, `temp` may have either list.
+#[cfg(target_os = "linux")]
+fn same_list(temp: &Path, other: &Path, group: bool) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(test)]
+    if tests::refused(temp, "list") {
+        return false;
+    }
+    let name = c"system.posix_acl_access".as_ptr();
+    let path = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes());
+    let (Ok(temp), Ok(other)) = (path(temp), path(other)) else { return false };
+    let none = || matches!(Error::last_os_error().raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP));
+    // The longest an attribute can be.
+    let mut list = vec![0u8; 65536];
+    // SAFETY: the path and the name are C strings; at most `list.len()` bytes are written into `list`.
+    let len = unsafe { libc::getxattr(other.as_ptr(), name, list.as_mut_ptr().cast(), list.len()) };
+    if len < 0 {
+        // SAFETY: two C strings.
+        return none() && (unsafe { libc::removexattr(temp.as_ptr(), name) } == 0 || none());
+    }
+    // SAFETY: as above; the first `len` bytes of `list` were written.
+    group && unsafe { libc::setxattr(temp.as_ptr(), name, list.as_ptr().cast(), len as usize, 0) } == 0
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn same_list(_: &Path, _: &Path, _: bool) -> bool {
+    true
 }
 
 /// The permissions of a file that replaces one of `mode`. When it could not get that one's group,
@@ -139,21 +185,17 @@ fn set_mode(path: &Path, mode: u32) {
     let _ = std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode));
 }
 
-/// Gives `temp` the group and permissions of any new file in its folder. The umask and the folder
-/// decide them, so one is made to see.
+/// [`like`] any new file in its folder. The umask and the folder decide what that is, so one is
+/// made to see.
 fn like_a_new_one(temp: &Path) {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let sample = temp.with_file_name(format!(".splice-{}-{n}.new", std::process::id()));
-        let Ok(file) = std::fs::OpenOptions::new().write(true).create_new(true).open(&sample) else { return };
-        let made = file.metadata();
-        let _ = std::fs::remove_file(&sample);
-        if let Ok(made) = made {
-            let _ = std::os::unix::fs::chown(temp, None, Some(made.gid()));
-            set_mode(temp, made.mode() & 0o777);
+        if std::fs::OpenOptions::new().write(true).create_new(true).open(&sample).is_ok() {
+            like(temp, &sample);
+            let _ = std::fs::remove_file(&sample);
         }
     }
     #[cfg(not(unix))]
@@ -169,10 +211,10 @@ fn like_a_new_one_if_private(temp: &Path) {
     like_a_new_one(temp);
 }
 
-/// Gives `temp` (from [`create`]) the name `dest`, and the permissions and group of the file it
-/// replaces there.
+/// Gives `temp` (from [`create`]) the name `dest`, and the group, permissions and access list of the
+/// file it replaces there.
 pub fn replace(temp: &Path, dest: &Path) -> Result<()> {
-    if !like_the_old(temp, dest) {
+    if !like(temp, dest) {
         like_a_new_one_if_private(temp);
     }
     std::fs::rename(temp, dest)
@@ -187,14 +229,12 @@ pub fn place_with(temp: &Path, dest: &Path, leave: Option<&Leave>) -> Result<Pat
 /// [`place_with`], with the leave asked for last: after it only the look whether the file there is
 /// that one, and the rename.
 pub fn place_if(temp: &Path, dest: &Path, leave: impl FnOnce() -> Option<Leave>) -> Result<PathBuf> {
-    let old = like_the_old(temp, dest);
+    let old = like(temp, dest);
     if leave().is_some_and(|l| l.covers(dest)) {
         return std::fs::rename(temp, dest).map(|()| dest.to_path_buf());
     }
     if old {
         like_a_new_one(temp);
-    } else {
-        like_a_new_one_if_private(temp);
     }
     place_beside(temp, dest)
 }
@@ -202,6 +242,22 @@ pub fn place_if(temp: &Path, dest: &Path, leave: impl FnOnce() -> Option<Leave>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use splice_testmedia as tm;
+
+    #[cfg(unix)]
+    thread_local! {
+        /// What [`like`] fails to give the file, in this thread: "group", "list".
+        static REFUSED: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+    }
+
+    /// Whether `what` is refused. Either is given while the file is still its owner's alone.
+    #[cfg(unix)]
+    pub(super) fn refused(path: &Path, what: &str) -> bool {
+        let mode = std::os::unix::fs::MetadataExt::mode(&path.metadata().unwrap());
+        assert_eq!(mode & 0o077, 0, "others may use the file before it has its {what}");
+        REFUSED.get() == what
+    }
 
     #[test]
     fn a_taken_name_is_left_alone() {
@@ -254,8 +310,7 @@ mod tests {
     #[test]
     fn nobody_gains_access_to_a_replaced_file() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
-        // SAFETY: umask(2) only sets the mask. The usual one, under which a new file is readable by all.
-        unsafe { libc::umask(0o022) };
+        tm::usual_umask();
         let dir = std::env::temp_dir().join(format!("splice-access-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (temp, dest, plain) = (dir.join(".temp"), dir.join("cut.mov"), dir.join("plain"));
@@ -293,12 +348,103 @@ mod tests {
             assert_eq!(mode(&dest), mode(&plain));
             std::fs::remove_file(&dest).unwrap();
         }
+        // Gone meanwhile, whichever way the new one is put there.
+        let ways: [fn(&Path, &Path) -> Result<()>; 2] = [replace, place_new];
+        for place in ways {
+            std::fs::write(&dest, "old").unwrap();
+            drop(create(&temp, &dest).unwrap());
+            std::fs::remove_file(&dest).unwrap();
+            place(&temp, &dest).unwrap();
+            assert_eq!(mode(&dest), mode(&plain));
+            std::fs::remove_file(&dest).unwrap();
+        }
+        // Its group cannot be given to the new one, or its access list cannot be read.
+        for (refused, old, left) in
+            [("group", 0o660, 0o600), ("group", 0o664, 0o644), ("group", 0o604, 0o600), ("list", 0o664, 0o600)]
+        {
+            if refused == "list" && !cfg!(target_os = "linux") {
+                continue;
+            }
+            std::fs::write(&dest, "old").unwrap();
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(old)).unwrap();
+            drop(create(&temp, &dest).unwrap());
+            REFUSED.set(refused);
+            replace(&temp, &dest).unwrap();
+            REFUSED.set("");
+            assert_eq!(mode(&dest), left, "over {old:o} without its {refused}");
+            std::fs::remove_file(&dest).unwrap();
+        }
+        // A name that cannot be looked at (a link to itself) may be a private file's.
+        std::os::unix::fs::symlink(&dest, &dest).unwrap();
+        drop(create(&temp, &dest).unwrap());
+        assert_eq!(mode(&temp), 0o600);
+        std::fs::remove_file(&temp).unwrap();
+        std::fs::remove_file(&dest).unwrap();
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing is left behind");
         for (old, kept, lost) in
             [(0o660, 0o660, 0o600), (0o664, 0o664, 0o644), (0o604, 0o604, 0o600), (0o4755, 0o755, 0o755)]
         {
             assert_eq!((mode_kept(old, true), mode_kept(old, false)), (kept, lost), "{old:o}");
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Nor through access lists: the old file's is the new one's, and one the folder gives every new
+    /// file is not given to a file that replaces one without.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nobody_gains_access_through_an_access_list() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        tm::usual_umask();
+        let dir = tm::scratch("access-list");
+        let (temp, dest, plain) = (dir.join(".temp"), dir.join("cut.mov"), dir.join("plain"));
+        // What a file lets others do: its mode's digits, and its list.
+        let access = |p: &Path| (p.metadata().unwrap().mode() & 0o777, tm::access_list(p));
+        let old = |mode: u32| {
+            std::fs::write(&dest, "old").unwrap();
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        old(0o600);
+        if !tm::share(&dest) {
+            println!("no access lists on this file system: not tested");
+            return;
+        }
+        let shared = access(&dest);
+        assert!(shared.0 == 0o660 && shared.1.is_some(), "the group's digit is the list's mask: {shared:?}");
+        drop(create(&temp, &dest).unwrap());
+        assert_eq!(access(&temp), (0o600, None), "while it is written");
+        replace(&temp, &dest).unwrap();
+        assert_eq!(access(&dest), shared);
+        // The list gives the old group nothing; the new file's group is another.
+        drop(create(&temp, &dest).unwrap());
+        REFUSED.set("group");
+        replace(&temp, &dest).unwrap();
+        REFUSED.set("");
+        assert_eq!(access(&dest), (0o600, None));
+
+        assert!(tm::share(&dir));
+        std::fs::write(&plain, "").unwrap();
+        assert!(access(&plain).1.is_some(), "every new file here is shared");
+        std::fs::remove_file(&dest).unwrap();
+        for mode in [0o640, 0o600] {
+            drop(std::fs::File::create(&dest).unwrap());
+            tm::clear_access_list(&dest);
+            old(mode);
+            drop(create(&temp, &dest).unwrap());
+            replace(&temp, &dest).unwrap();
+            assert_eq!(access(&dest), (mode, None));
+            // Beside it: a file like any other.
+            drop(create(&temp, &dest).unwrap());
+            let beside = place_with(&temp, &dest, None).unwrap();
+            assert_eq!(access(&beside), access(&plain));
+            std::fs::remove_file(&beside).unwrap();
+        }
+        // A list that cannot be taken away gives nobody anything.
+        drop(create(&temp, &dest).unwrap());
+        REFUSED.set("list");
+        replace(&temp, &dest).unwrap();
+        REFUSED.set("");
+        assert_eq!(dest.metadata().unwrap().mode() & 0o777, 0o600);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
