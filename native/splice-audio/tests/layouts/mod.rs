@@ -9,8 +9,11 @@ use serde_json::{Value, json};
 use splice_audio::plan::{Plan, PlanOptions};
 use splice_model::migrate::{ImportOptions, import_reference};
 
-/// The cut, in frames: `lead` plays up to it, `next` from it, 60 frames each, 20 s sources.
-pub const CUT: i64 = 60;
+/// The length of a clip, in frames: `lead` plays up to the cut, `next` from it (20 s sources).
+pub const LENGTH: i64 = 60;
+/// Where the cut is, in frames: the cases take turns. The seconds of a start and a length need not
+/// add up to those of the next start (they do where the first clip starts at 0).
+pub const CUTS: [i64; 5] = [60, 83, 112, 164, 1439];
 
 pub struct Case {
     pub lead: &'static str,
@@ -19,12 +22,13 @@ pub struct Case {
     pub style: &'static str,
     pub before: i64,
     pub told: &'static str,
+    pub cut: i64,
     pub project: Value,
 }
 
 impl std::fmt::Display for Case {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} | {} | {} {} | {}", self.lead, self.next, self.style, self.before, self.told)
+        write!(f, "{} | {} | {} {} | {} at {}", self.lead, self.next, self.style, self.before, self.told, self.cut)
     }
 }
 
@@ -50,14 +54,14 @@ pub const LEADS: [&str; 17] = [
 pub const NEXTS: [&str; 4] = ["linked pair", "camera sound", "silent picture", "sound clip"];
 
 /// The clips of `lead` (media "lead"), ending at the cut.
-pub fn lead(kind: &str, fps: f64) -> Vec<Value> {
+pub fn lead(kind: &str, cut: i64, fps: f64) -> Vec<Value> {
     let (what, how) = kind.split_once(", ").unwrap_or((kind, ""));
     let short = match how {
         "a frame short" => 1.0,
         "0.3 frame short" => 0.3,
         _ => 0.0,
     };
-    let mut out = clips("lead", what, 0.0, CUT as f64 - short, fps);
+    let mut out = clips("lead", what, (cut - LENGTH) as f64, LENGTH as f64 - short, fps);
     for c in &mut out {
         match how {
             "disabled" => c["enabled"] = json!(false),
@@ -98,6 +102,11 @@ fn clips(media: &str, what: &str, start: f64, frames: f64, fps: f64) -> Vec<Valu
 
 /// Every case, in a project of `fps` with `media` (ids "lead" and "next").
 pub fn cases(fps: f64, media: &Value) -> Vec<Case> {
+    cases_at(&CUTS, fps, media)
+}
+
+/// The same, with the cut at each of `cuts` in turn.
+pub fn cases_at(cuts: &[i64], fps: f64, media: &Value) -> Vec<Case> {
     let mut out = Vec::new();
     for lead_kind in LEADS {
         for next in NEXTS {
@@ -109,20 +118,21 @@ pub fn cases(fps: f64, media: &Value) -> Vec<Case> {
                     if told != "auto" && (style == "none" || next == "silent picture") {
                         continue;
                     }
-                    let mut after = clips("next", next, CUT as f64, 60.0, fps);
+                    let cut = cuts[out.len() % cuts.len()];
+                    let mut after = clips("next", next, cut as f64, LENGTH as f64, fps);
                     after[0]["transition"] = json!(style);
                     after[0]["transitionDuration"] = json!(12.0 / fps);
                     after[0]["transitionBefore"] = json!(before as f64 / fps);
                     after.last_mut().unwrap()["audioTransition"] = json!(told);
                     let mut project = json!({"name": "Layouts", "fps": fps, "width": 1920, "height": 1080,
-                        "media": media, "clips": ([lead(lead_kind, fps), after].concat())});
+                        "media": media, "clips": ([lead(lead_kind, cut, fps), after].concat())});
                     if lead_kind.ends_with("muted track") {
                         project["trackMix"] = json!({"1": {"gain": 100, "mute": true}});
                     }
                     if lead_kind.ends_with("hidden track") {
                         project["trackState"] = json!({"video:1": {"hidden": true}});
                     }
-                    out.push(Case { lead: lead_kind, next, style, before, told, project });
+                    out.push(Case { lead: lead_kind, next, style, before, told, cut, project });
                 }
             }
         }
@@ -133,19 +143,25 @@ pub fn cases(fps: f64, media: &Value) -> Vec<Case> {
 /// Four times a frame: the level of each source ("lead", "next") and the place in it that sounds.
 type Heard = BTreeMap<String, Vec<(f64, f64)>>;
 
-/// What the mix of `project` plays around the cut, by the beginning of the media's name.
-pub fn heard(project: &Value, fps: f64) -> Heard {
+/// What the mix of `project` plays of "lead" and "next" around `cut`.
+pub fn heard(project: &Value, fps: f64, cut: i64) -> Heard {
+    heard_of(&["lead", "next"], project, fps, cut - LENGTH, cut + LENGTH + 2)
+}
+
+/// What it plays from one frame to another, by the beginning of the media's name (the last of
+/// `names` for any other).
+pub fn heard_of(names: &[&str], project: &Value, fps: f64, from: i64, to: i64) -> Heard {
     const RATE: f64 = 48000.0;
     let options = ImportOptions { validate: false, ..Default::default() };
     let project = import_reference(project, options).unwrap_or_else(|e| panic!("{e}")).project;
     let plan = Plan::new(&project, &PlanOptions::default()).unwrap_or_else(|e| panic!("{e}"));
-    let samples = (CUT + 62) * 4;
-    let mut out: Heard = ["lead", "next"].map(|n| (n.into(), vec![(0.0, 0.0); samples as usize])).into();
+    let mut out: Heard = names.iter().map(|n| (n.to_string(), vec![(0.0, 0.0); (to - from) as usize * 4])).collect();
     for e in &plan.events {
-        let name = if e.media.name.to_lowercase().starts_with("lead") { "lead" } else { "next" };
-        for (n, slot) in out.get_mut(name).unwrap().iter_mut().enumerate() {
+        let media = e.media.name.to_lowercase();
+        let name = names.iter().find(|n| media.starts_with(**n)).or(names.last()).unwrap();
+        for (n, slot) in out.get_mut(*name).unwrap().iter_mut().enumerate() {
             // (Between the frames, so that no edge falls on one.)
-            let at = (n as f64 + 0.5) / 4.0 / fps - e.start.as_secs_f64();
+            let at = (from as f64 + (n as f64 + 0.5) / 4.0) / fps - e.start.as_secs_f64();
             if (0.0..e.length.as_secs_f64()).contains(&at) {
                 let level = e.gain_at((at * RATE).round() as i64, RATE);
                 if level > 0.02 {
@@ -157,16 +173,22 @@ pub fn heard(project: &Value, fps: f64) -> Heard {
     out
 }
 
+/// Whether one moment sounds the same.
+pub fn alike(a: (f64, f64), b: (f64, f64), places: bool) -> bool {
+    (a.0 - b.0).abs() < 0.06 && (!places || a.0.min(b.0) < 0.1 || (a.1 - b.1).abs() < 0.002)
+}
+
 /// The sources that do not sound the same in both. (A gap of less than half a frame before the cut
 /// is closed by a format that counts in frames.) `places`: the place in the source counts too.
 pub fn differ(a: &Heard, b: &Heard, places: bool) -> Vec<&'static str> {
-    let cut = CUT as usize * 4;
-    let same =
-        |a: &[(f64, f64)], b: &[(f64, f64)]| {
-            a.iter().zip(b).enumerate().filter(|(n, _)| !(cut - 2..cut).contains(n)).all(|(_, (a, b))| {
-                (a.0 - b.0).abs() < 0.06 && (!places || a.0.min(b.0) < 0.1 || (a.1 - b.1).abs() < 0.002)
-            })
-        };
+    let cut = LENGTH as usize * 4;
+    let same = |a: &[(f64, f64)], b: &[(f64, f64)]| {
+        a.iter()
+            .zip(b)
+            .enumerate()
+            .filter(|(n, _)| !(cut - 2..cut).contains(n))
+            .all(|(_, (a, b))| alike(*a, *b, places))
+    };
     ["lead", "next"].into_iter().filter(|n| !same(&a[*n], &b[*n])).collect()
 }
 

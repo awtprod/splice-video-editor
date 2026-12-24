@@ -540,7 +540,7 @@ pub fn save_project(data: &Json, roots: &Roots) -> Result<Vec<u8>> {
         }
     };
     let is_original = original.is_some();
-    let sounds;
+    let mut sounds;
     let mut ed = if is_original && !g.sequences.is_empty() {
         let index = num(p.get("premiereSequence"), 0.0)? as i64;
         if index < 0 || index as usize >= g.sequences.len() {
@@ -549,8 +549,8 @@ pub fn save_project(data: &Json, roots: &Roots) -> Result<Vec<u8>> {
         // Every field the writer does not write must still read as the original does.
         let original_project =
             super::read::open_parsed(&doc, &g, &raw, index, &[], &super::read::OpenOptions::default())?;
-        sounds = super::sounds::settle(p, &mut clips, original_project.as_object())?;
-        super::audit::check_unwritten(p, &clips, &original_project)?;
+        sounds = super::sounds::settle(p, &mut clips, original_project.as_object());
+        super::audit::check_unwritten(p, &clips, &original_project, &mut sounds.refused)?;
         let mut ed = Ed { doc, g, seq: index as usize };
         let timebase = ed.sequence().timebase.ok_or_else(|| Error::invalid("Premiere sequence has no frame rate"))?;
         let current = ed.view().sequence_name(ed.sequence());
@@ -598,8 +598,8 @@ pub fn save_project(data: &Json, roots: &Roots) -> Result<Vec<u8>> {
             time_display: display,
             video_tracks: highest as usize,
         };
-        sounds = super::sounds::settle(p, &mut clips, None)?;
-        super::audit::check_clips(p, &clips, None)?;
+        sounds = super::sounds::settle(p, &mut clips, None);
+        super::audit::check_clips(p, &clips, None, &mut sounds.refused);
         super::build::add_sequence(&mut doc, &name, &fmt)?;
         let g = model::parse(&mut doc)?;
         let seq = g.sequences.len() - 1;
@@ -611,7 +611,23 @@ pub fn save_project(data: &Json, roots: &Roots) -> Result<Vec<u8>> {
     let camera_mix = write_track_mix(&mut ed, &mix)?;
     write_captions(&mut ed, p, timebase)?;
     write_markers(&mut ed, p)?;
-    write_clips(&mut ed, p, &clips, &sounds, &media_by_id, &camera_mix, roots, requested_fps, is_original)?;
+    let mut refused = std::mem::take(&mut sounds.refused);
+    let written = write_clips(
+        &mut ed,
+        p,
+        &clips,
+        &sounds,
+        &media_by_id,
+        &camera_mix,
+        roots,
+        requested_fps,
+        is_original,
+        &mut refused,
+    );
+    if !refused.is_empty() {
+        return Err(super::sounds::refuse(&refused));
+    }
+    written?;
     ed.doc.finish()?;
     let bytes = ed.doc.to_bytes()?;
     // Never hand out a project that does not read back: parse it again, graph included.
@@ -1241,10 +1257,14 @@ fn round_frames(seconds: f64, fps: f64) -> i64 {
     model::round_half_even(seconds * fps) as i64
 }
 
-/// Which of the free sound tracks `tracks` the camera sound of `item` (clip `n`) goes on, so that it
-/// ends as it does in the mix: beside the sound it crossfades with, or apart from others and, when
-/// the next picture's transition takes it out, longer by the first number (seconds) and with a fade
-/// out of the second. Premiere crossfades whatever meets at a cut with a transition.
+/// A track, and how long a sound goes on there with how long a fade out.
+type WayOut = std::result::Result<(usize, Option<(f64, f64)>), super::sounds::Refusal>;
+
+/// Which of the free sound tracks `tracks` (when `paired`, only that of the shot before it) the
+/// camera sound of `item` (clip `n`) goes on, so that it ends as it does in the mix: beside the
+/// sound it crossfades with, or apart from others and, when the next picture's transition takes it
+/// out, longer by the first number (seconds) and with a fade out of the second. Premiere crossfades
+/// whatever meets at a cut with a transition.
 #[allow(clippy::too_many_arguments)]
 fn way_out(
     p: &Map<String, Json>,
@@ -1252,40 +1272,85 @@ fn way_out(
     n: usize,
     clips: &[Map<String, Json>],
     sounds: &super::sounds::Sounds,
-    tracks: &[usize],
+    (tracks, paired): (&[usize], bool),
     fps: f64,
     camera: impl Fn(usize) -> bool,
     free_until: impl Fn(usize, f64) -> bool,
-) -> Result<(usize, Option<(f64, f64)>)> {
-    use super::sounds::{After, after, label, no_dip, no_track_apart, no_way_out};
+) -> Result<WayOut> {
+    use super::sounds::{After, InTheWay, after, label, no_dip, no_track_apart, no_way_out, starting};
     let value = |c: &Map<String, Json>, k: &str| num(c.get(k), 0.0);
     let end = value(item, "start")? + value(item, "duration")?;
     let starts_there = |c: &Map<String, Json>| (value(c, "start").unwrap_or(f64::NAN) - end).abs() * fps < 0.5;
     if let Some(&j) = sounds.lone_dips.iter().filter(|&&j| starts_there(&clips[j])).min() {
-        return Err(no_dip(&label(p, &clips[j])));
+        return Ok(Err(no_dip(&label(p, &clips[j]))));
     }
-    // (The next camera sound is put beside this one with their crossfade.)
-    let out = sounds.out.get(&n).filter(|(j, h)| !(h.crossfade && camera(*j))).map(|(j, h)| (*j, h));
+    let faded = value(item, "fadeOut")? > 0.0;
+    // (The next camera sound is put beside this one with their crossfade. Under a transition from the
+    // cut on, a sound that has faded out by then has nothing left to do.)
+    let out = sounds.out.get(&n).filter(|(j, h)| !(h.crossfade && (camera(*j) || faded && h.before * fps < 0.5)));
+    let out = out.map(|(j, h)| (*j, h));
     let meets = |i: usize| after(clips, i, end, fps, out.map(|(_, h)| h));
     if let Some(&i) = tracks.iter().find(|&&i| meets(i) == if out.is_some() { After::Partner } else { After::Cut }) {
-        return Ok((i, None));
+        return Ok(Ok((i, None)));
     }
-    let Some((j, out)) = out else { return Err(no_track_apart(&label(p, item))) };
-    let refused = || no_way_out(&label(p, item));
+    let comes_in = |i: usize| starting(clips, i, end, fps).map(|c| label(p, c)).unwrap_or_default();
+    let Some((j, out)) = out else { return Ok(Err(no_track_apart(&label(p, item), &comes_in(tracks[0]), paired))) };
     // (Up to the cut itself, which this clip may end a fraction of a frame before.)
     let (on, fade) = if out.crossfade { (out.duration - out.before, out.duration) } else { (0.0, out.before) };
     let on = (on + value(&clips[j], "start")? - end).max(0.0);
-    let plain = value(item, "fadeOut")? == 0.0
-        && value(item, "fadeIn")? + fade <= value(item, "duration")? + on
-        && !item.get("keyframes").and_then(|k| k.get("volume")).is_some_and(|k| py::truthy(Some(k)))
-        && !item.get("reverse").is_some_and(|r| py::truthy(Some(r)))
-        && !out.power;
-    // (The footage it runs on into is what the picture's transition needs too, and is checked there.)
-    if !plain {
-        return Err(refused());
-    }
+    let points = item.get("keyframes").and_then(|k| k.get("volume"));
     let apart = tracks.iter().find(|&&i| meets(i) == After::Cut && free_until(i, end + on));
-    Ok((*apart.ok_or_else(refused)?, Some((on, fade))))
+    // A sound that starts where this one has faded out is only in the way by its own transition.
+    let told = tracks.iter().find(|&&i| meets(i) == After::Other && free_until(i, end + on)).map(|&i| comes_in(i));
+    let track = match (&told, paired) {
+        (Some(next), _) => InTheWay {
+            what: ["", ""].map(|_| "a sound right after it that comes in with a transition of its own".into()),
+            way: ["", ""].map(|_| format!("set the Sound transition of {next} to Cut")),
+        },
+        (None, true) => InTheWay::new(
+            [
+                "another sound on the audio track of the shot before it",
+                "other sounds on the audio tracks of the shots before them",
+            ],
+            ["move or delete that sound", "move or delete those sounds"],
+        ),
+        (None, false) => InTheWay::new(
+            ["another sound on every audio track", "other sounds on every audio track"],
+            ["move or delete a sound clip there", "move or delete sound clips there"],
+        ),
+    };
+    let same = |what: &'static str, way: &'static str| InTheWay::new([what; 2], [way; 2]);
+    // (The footage it runs on into is what the picture's transition needs too, and is checked there.)
+    let in_the_way: Vec<_> = [
+        (
+            faded,
+            InTheWay::new(
+                ["its own fade out", "their own fade outs"],
+                ["take its own fade out away", "take their own fade outs away"],
+            ),
+        ),
+        (
+            value(item, "fadeIn")? + fade > value(item, "duration")? + on + model::SAME,
+            InTheWay::new(["its fade in", "their fade ins"], ["shorten its fade in", "shorten their fade ins"]),
+        ),
+        (
+            py::truthy(points),
+            InTheWay::new(
+                ["its volume keyframes", "their volume keyframes"],
+                ["take its volume keyframes away", "take their volume keyframes away"],
+            ),
+        ),
+        (py::truthy(item.get("reverse")), same("Reverse", "turn Reverse off")),
+        (out.power, same("the curve of that transition", "")),
+        (apart.is_none(), track),
+    ]
+    .into_iter()
+    .filter_map(|(so, what)| so.then_some(what))
+    .collect();
+    Ok(match apart {
+        Some(&track) if in_the_way.is_empty() => Ok((track, Some((on, fade)))),
+        _ => Err(no_way_out(&label(p, item), &in_the_way)),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1299,6 +1364,7 @@ fn write_clips(
     roots: &Roots,
     fps: f64,
     is_original: bool,
+    refused: &mut Vec<super::sounds::Refusal>,
 ) -> Result<()> {
     use super::build::{self, Imported, TransitionSpec};
     let seq = ed.seq;
@@ -1517,6 +1583,7 @@ fn write_clips(
         }
     }
     let mut linked_placements: HashMap<usize, TrackItem> = HashMap::new();
+    let place = |seconds: f64| Ok::<_, Error>(model::on_frame(ticks_of(seconds)?, timebase));
     // Camera sound goes on a free audio track beside the explicit sound clips.
     let mut audio_regions: Vec<Vec<(f64, f64)>> = vec![Vec::new(); ed.sequence().audio.len()];
     for c in clips {
@@ -1529,7 +1596,11 @@ fn write_clips(
             audio_regions[t as usize].push((start, start + num(c.get("duration"), 0.0)?));
         }
     }
-    let free = |regions: &[(f64, f64)], begin: f64, end: f64| regions.iter().all(|&(a, b)| !(a < end && b > begin));
+    let free = |regions: &[(f64, f64)], begin: f64, end: f64| {
+        regions.iter().all(|&(a, b)| a + model::SAME >= end || b - model::SAME <= begin)
+    };
+    // Camera clips refused: what follows them is not judged by the sound that is missing before it.
+    let mut left_out: HashSet<usize> = HashSet::new();
     let mut video_ends: HashMap<(String, i64), usize> = HashMap::new();
     for (n, c) in clips.iter().enumerate() {
         if s(c, "type") == Some("video") {
@@ -1576,7 +1647,7 @@ fn write_clips(
             let vt = num(clips[v].get("track"), 1.0)? as usize - 1;
             let at = (-(num(clips[a].get("track"), -1.0)? as i64) - 1) as usize;
             let (pv, pa) =
-                place_linked(ed, &clips[v], Some(&clips[a]), ticks_of(num(clips[v].get("start"), 0.0)?)?, vt, at)?;
+                place_linked(ed, &clips[v], Some(&clips[a]), place(num(clips[v].get("start"), 0.0)?)?, vt, at)?;
             linked_placements.insert(v, pv);
             linked_placements.insert(a, pa);
         }
@@ -1619,7 +1690,7 @@ fn write_clips(
                 }
             }
             if start_now != want_start {
-                ed.set_clip_time(clip.elem, "Start", ticks_of(want_start)?)?;
+                ed.set_clip_time(clip.elem, "Start", place(want_start)?)?;
             }
             if s(&item, "type") == Some("title") {
                 let v = ed.view();
@@ -1650,7 +1721,7 @@ fn write_clips(
             if item.get("nestedSequence").is_some_and(|v| !v.is_null()) {
                 return Err(Error::invalid("Adding a nested Premiere sequence clip is unsupported"));
             }
-            let start = ticks_of(num(item.get("start"), 0.0)?)?;
+            let start = place(num(item.get("start"), 0.0)?)?;
             if s(&item, "type") == Some("title") {
                 let text = match item.get("title") {
                     Some(t) if py::truthy(Some(t)) => json_str(t),
@@ -1700,13 +1771,17 @@ fn write_clips(
                     } else {
                         None
                     };
+                    let unknown = previous.is_some_and(|p| left_out.contains(&p));
                     // A dip with nothing before it is a fade in.
-                    match heard {
-                        Some(h) if !h.crossfade && (previous.is_some() || early) => {
-                            return Err(super::sounds::no_dip(&who()));
-                        }
-                        Some(_) if paired.is_none() && early => return Err(super::sounds::nothing_before(&who())),
-                        _ => {}
+                    let refusal = match heard {
+                        Some(h) if !h.crossfade && (previous.is_some() || early) => Some(super::sounds::no_dip(&who())),
+                        Some(_) if paired.is_none() && early && !unknown => Some(super::sounds::nothing_before(&who())),
+                        _ => None,
+                    };
+                    if let Some(refusal) = refusal {
+                        refused.push(refusal);
+                        left_out.insert(n);
+                        continue;
                     }
                     // (Coming in by itself, it must not land against another sound: Premiere would
                     // crossfade the two.)
@@ -1718,13 +1793,13 @@ fn write_clips(
                     };
                     candidates.retain(|&i| free(&audio_regions[i], begin, end));
                     if !candidates.is_empty() && item.get("enabled") != Some(&Json::Bool(false)) {
-                        let (track, out) = way_out(
+                        let found = way_out(
                             p,
                             &item,
                             n,
                             clips,
                             sounds,
-                            &candidates,
+                            (&candidates, paired.is_some()),
                             fps,
                             |j| {
                                 let c = &clips[j];
@@ -1734,17 +1809,24 @@ fn write_clips(
                                     && c.get("embeddedAudio").map(|v| py::truthy(Some(v))).unwrap_or(true)
                                     && available.get(&id).is_some_and(|m| build::movie_has_audio(&ed.doc, m))
                             },
-                            |i, until| free(&audio_regions[i], begin, until - 1e-6),
+                            |i, until| free(&audio_regions[i], begin, until),
                         )?;
-                        candidates = vec![track];
-                        going_out = out;
+                        match found {
+                            Ok((track, out)) => {
+                                candidates = vec![track];
+                                going_out = out;
+                            }
+                            Err(refusal) => {
+                                refused.push(refusal);
+                                left_out.insert(n);
+                                continue;
+                            }
+                        }
                     }
                     let Some(track) = candidates.into_iter().next() else {
-                        return Err(Error::invalid(if paired.is_some() {
-                            "Linked camera sound needs one free audio track across the crossfade"
-                        } else {
-                            "No free audio track for linked camera sound"
-                        }));
+                        refused.push(super::sounds::no_track(&who(), paired.is_some()));
+                        left_out.insert(n);
+                        continue;
                     };
                     let (c, a) = place_linked(ed, &item, None, start, index as usize, track)?;
                     audio_regions[track].push((begin, end + going_out.map_or(0.0, |(after, _)| after)));
@@ -1808,7 +1890,7 @@ fn write_clips(
                 ticks_of(in_secs + duration * speed)?,
                 &["InPoint", "ClipID"],
             )?;
-            ed.set_clip_time(clip.elem, "End", ticks_of(num(item.get("start"), 0.0)? + duration)?)?;
+            ed.set_clip_time(clip.elem, "End", place(num(item.get("start"), 0.0)? + duration)?)?;
         }
         if py::truthy(item.get("pictureDip")) || py::truthy(item.get("fadeClock")) {
             return refuse("A fade or dip that runs across a cut");
@@ -1825,7 +1907,7 @@ fn write_clips(
             ed.write_source_ticks(comp.clip, "InPoint", cin, &["ClipID"])?;
             let (after, fade) = going_out.unwrap_or_default();
             ed.write_source_ticks(comp.clip, "OutPoint", cout + ticks_of(after * speed)?, &["InPoint", "ClipID"])?;
-            ed.set_clip_time(comp.elem, "End", cend + ticks_of(after)?)?;
+            ed.set_clip_time(comp.elem, "End", model::on_frame(cend + ticks_of(after)?, timebase))?;
             let mut audio_item = Map::new();
             for k in ["volume", "fadeIn", "fadeOut", "pan"] {
                 if let Some(v) = item.get(k) {
@@ -1959,7 +2041,27 @@ fn write_clips(
     }
     // Transitions: kept where one of the same kind, length and alignment is there; else written.
     let half = 0.5 / fps;
+    let missing: Vec<(usize, f64)> = (left_out.iter())
+        .map(|&n| Ok((n, num(clips[n].get("start"), 0.0)? + num(clips[n].get("duration"), 0.0)?)))
+        .collect::<Result<_>>()?;
+    // Whether what leads up to a transition may be a refused clip: the picture before it on its
+    // track, or a camera sound it could be crossfaded with.
+    let led_by_missing = |item: &Map<String, Json>, cut: f64| -> Result<bool> {
+        let track = num(item.get("track"), 0.0)?;
+        Ok(missing.iter().filter(|(_, end)| (end - cut).abs() < half).any(|&(n, end)| {
+            if track < 0.0 {
+                let out = sounds.out.get(&n).map(|(_, h)| h);
+                super::sounds::after(clips, -track as usize - 1, end, fps, out) == super::sounds::After::Partner
+            } else {
+                num(clips[n].get("track"), 0.0).is_ok_and(|t| t == track)
+            }
+        }))
+    };
     for pt in pending {
+        let cut = num(pt.item.get("start"), 0.0)?;
+        if led_by_missing(&pt.item, cut)? {
+            continue;
+        }
         let length = ticks_of(num(pt.item.get("transitionDuration"), 0.5)?)?;
         let before = ticks_of(num(pt.item.get("transitionBefore"), 0.0)?)?;
         let Some((a, t, i)) = locate(ed, pt.clip) else { continue };
@@ -1988,18 +2090,25 @@ fn write_clips(
             let near = others.map(gap).fold(f64::MAX, f64::min);
             // A dip written as a fade in would be a crossfade with a sound that ends there.
             if near < half && lone_dips.contains(&pt.clip) {
-                return Err(super::sounds::no_dip(who));
+                refused.push(super::sounds::no_dip(who));
+                continue;
             }
-            if near > 0.0 && (near < half || secs(before) >= half) {
-                return Err(super::sounds::nothing_before(who));
+            if near > model::SAME && (near < half || secs(before) >= half) {
+                refused.push(super::sounds::nothing_before(who));
+                continue;
             }
         }
-        build::add_transition(&mut ed.doc, &mut ed.g, seq, (a, t), &clip, &spec, timebase).map_err(|e| {
-            match &pt.given {
-                Some(who) => Error::invalid(format!("The crossfade of the sound of {who} cannot be written: {e}")),
-                None => e,
-            }
-        })?;
+        if let Err(e) = build::add_transition(&mut ed.doc, &mut ed.g, seq, (a, t), &clip, &spec, timebase) {
+            let who = super::sounds::label(p, &pt.item);
+            refused.push(super::sounds::Refusal::new(
+                &who,
+                |n| match a {
+                    true => n("The crossfade of the sound of ", "The crossfades of the sounds of "),
+                    false => n("The transition into ", "The transitions into "),
+                },
+                |_| format!(" cannot be written: {e}."),
+            ));
+        }
     }
     Ok(())
 }

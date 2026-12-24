@@ -14,7 +14,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use super::nest::{media_depth, referenced_media};
-use super::ops::{Ctx, Outcome, clear_range, ensure_unblocked, insert_space, own_sound_transition};
+use super::ops::{Ctx, Outcome, choice_lost, clear_range, ensure_unblocked, insert_space, own_sound_transition};
 use super::sequence::refit_clip;
 use super::{Ids, commit, linked_clips};
 use crate::error::{Code, Result, fail};
@@ -92,12 +92,16 @@ pub fn copy_clips(p: &ValidProject, ids: &[ClipId], linking: bool) -> Result<Cli
         .filter(|c| !chosen.contains(c.id.as_str()))
         .map(|c| (c.lane(), p.frame_rate.frame_round(c.end())))
         .collect();
+    let mut lost = Vec::new();
     for c in &mut clips {
         let own_sound = own_sound_transition(c);
         if (c.transition_kind() != Transition::None || own_sound)
             && left_behind.contains(&(c.lane(), p.frame_rate.frame_round(c.start)))
         {
             let c = Arc::make_mut(c);
+            if c.transition_kind() != Transition::None {
+                lost.push((c.id.clone(), c.link_group.clone(), c.start));
+            }
             c.transition = Some(Transition::None);
             c.transition_before = None;
             c.transition_duration = None;
@@ -106,6 +110,12 @@ pub fn copy_clips(p: &ValidProject, ids: &[ClipId], linking: bool) -> Result<Cli
             if own_sound {
                 c.audio_transition = None;
             }
+        }
+    }
+    // What was chosen for the sound of such a transition stays behind with it.
+    for i in 0..clips.len() {
+        if choice_lost(&clips[i], &lost, clips.iter().cloned()) {
+            Arc::make_mut(&mut clips[i]).audio_transition = None;
         }
     }
     let media = referenced_media(p, &clips);

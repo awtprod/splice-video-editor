@@ -10,7 +10,7 @@ use serde_json::{Map, Value as Json, json};
 use splice_audio::follow::{Heard, sounds_in, sounds_out};
 use splice_model::{FrameRate, timecode};
 
-use crate::{Error, Result, py};
+use crate::{Error, py};
 
 type Clip = Map<String, Json>;
 
@@ -27,6 +27,8 @@ pub struct Sounds {
     /// Sound clips whose dip is written as a fade in, because no sound clip leads up to it. (A
     /// camera sound put on their track would.)
     pub lone_dips: HashSet<usize>,
+    /// What cannot be saved.
+    pub refused: Vec<Refusal>,
 }
 
 /// What a camera sound finds after it on a sound track it could go on.
@@ -40,16 +42,23 @@ pub enum After {
     Other,
 }
 
+fn number(c: &Clip, k: &str, or: f64) -> f64 {
+    py::float_of(c.get(k), or).unwrap_or(or)
+}
+
+/// The sound clip that starts at `at` (seconds) on sound track `track` (from 0).
+pub fn starting(clips: &[Clip], track: usize, at: f64, fps: f64) -> Option<&Clip> {
+    clips.iter().find(|c| {
+        c.get("type").and_then(Json::as_str) == Some("audio")
+            && number(c, "track", -1.0) as i64 == -(track as i64) - 1
+            && (number(c, "start", 0.0) - at).abs() * fps < 0.5
+    })
+}
+
 /// What `clips` have at `end` (seconds) on sound track `track` (from 0) for a sound that goes out
 /// with `out`.
 pub fn after(clips: &[Clip], track: usize, end: f64, fps: f64, out: Option<&Heard>) -> After {
-    let number = |c: &Clip, k: &str, or: f64| py::float_of(c.get(k), or).unwrap_or(or);
-    let next = clips.iter().find(|c| {
-        c.get("type").and_then(Json::as_str) == Some("audio")
-            && number(c, "track", -1.0) as i64 == -(track as i64) - 1
-            && (number(c, "start", 0.0) - end).abs() * fps < 0.5
-    });
-    match next.map(|c| (c, own(c))) {
+    match starting(clips, track, end, fps).map(|c| (c, own(c))) {
         None | Some((_, "none")) => After::Cut,
         Some((c, "dissolve")) => {
             let comes = Heard {
@@ -73,7 +82,10 @@ pub fn label(p: &Clip, c: &Clip) -> String {
     let name = text(c, "title")
         .or_else(|| media.clone().find(|m| m.get("id") == c.get("mediaId")).and_then(|m| text(m, "name")))
         .unwrap_or_else(|| "A clip".into());
-    let name: String = name.chars().take(60).collect();
+    let name = match name.char_indices().nth(60) {
+        Some((at, _)) => format!("{}…", name[..at].trim_end()),
+        None => name,
+    };
     let track = py::float_of(c.get("track"), 1.0).unwrap_or(1.0) as i64;
     let side = if track < 0 { 'A' } else { 'V' };
     let at = py::float_of(p.get("fps"), 25.0).and_then(FrameRate::from_fps).map(|rate| {
@@ -103,41 +115,186 @@ fn chosen(c: &Clip) -> Option<&str> {
     c.get("audioTransition").and_then(Json::as_str).filter(|t| !t.is_empty() && *t != "auto")
 }
 
-pub fn no_dip(clip: &str) -> Error {
-    Error::unwritten(format!(
-        "The sound of {clip} dips out and in again, which Premiere has no transition for. Set its Sound transition in \
-         the inspector to Cut or Crossfade."
-    ))
+/// Why a clip cannot be saved, as a sentence with its [`label`] in it: what is before and after it,
+/// for one clip and for several.
+#[derive(Clone, PartialEq)]
+pub struct Refusal {
+    clip: String,
+    one: (&'static str, String),
+    many: (&'static str, String),
+}
+
+/// The word for one clip or the one for several.
+type Number = fn(&'static str, &'static str) -> &'static str;
+
+impl Refusal {
+    /// `before` and `after` give the words around the clips.
+    pub fn new(clip: &str, before: impl Fn(Number) -> &'static str, after: impl Fn(Number) -> String) -> Refusal {
+        let (one, many): (Number, Number) = (|one, _| one, |_, many| many);
+        Refusal { clip: clip.into(), one: (before(one), after(one)), many: (before(many), after(many)) }
+    }
+
+    /// One about the sound of a clip.
+    fn sound(clip: &str, after: impl Fn(Number) -> String) -> Refusal {
+        Refusal::new(clip, |n| n("The sound of ", "The sounds of "), after)
+    }
+}
+
+/// All of them in one message: a line for each reason with its clips, at most ten in all.
+pub fn refuse(refused: &[Refusal]) -> Error {
+    const MOST: usize = 10;
+    let mut all: Vec<&Refusal> = Vec::new();
+    refused.iter().for_each(|r| {
+        if !all.contains(&r) {
+            all.push(r)
+        }
+    });
+    let mut lines: Vec<(&Refusal, Vec<&str>)> = Vec::new();
+    for r in all.iter().take(MOST) {
+        match lines.iter_mut().find(|(l, _)| (&l.one, &l.many) == (&r.one, &r.many)) {
+            Some((_, clips)) => clips.push(&r.clip),
+            None => lines.push((r, vec![&r.clip])),
+        }
+    }
+    let mut lines: Vec<String> = (lines.into_iter())
+        .map(|(r, clips)| {
+            let (last, others) = clips.split_last().expect("one at least");
+            let (and, (before, after)) = if others.is_empty() { ("", &r.one) } else { (" and ", &r.many) };
+            format!("{before}{}{and}{last}{after}", others.join(", "))
+        })
+        .collect();
+    match all.len().saturating_sub(MOST) {
+        0 => {}
+        1 => lines.push("There is 1 more.".into()),
+        more => lines.push(format!("There are {more} more.")),
+    }
+    Error::unwritten(lines.join("\n"))
+}
+
+pub fn no_dip(clip: &str) -> Refusal {
+    Refusal::sound(clip, |n| {
+        format!(
+            " {} out and in again, which Premiere has no transition for. Set {} Sound transition in the inspector to Cut \
+             or Crossfade.",
+            n("dips", "dip"),
+            n("its", "their"),
+        )
+    })
 }
 
 /// A crossfade that starts before a clip no sound leads up to.
-pub fn nothing_before(clip: &str) -> Error {
-    Error::unwritten(format!(
-        "The sound of {clip} fades in from before the cut, but no sound ends there on its track for Premiere to \
-         crossfade with. Set its Sound transition in the inspector to Cut, or start the transition \
-         at the cut."
-    ))
+pub fn nothing_before(clip: &str) -> Refusal {
+    Refusal::sound(clip, |n| {
+        format!(
+            " {} in from before the cut, but no sound ends there on {} for Premiere to crossfade with. Set {} Sound \
+             transition in the inspector to Cut, or start the {} at the cut.",
+            n("fades", "fade"),
+            n("its track", "their tracks"),
+            n("its", "their"),
+            n("transition", "transitions"),
+        )
+    })
+}
+
+/// Something that keeps a camera sound from fading out under the next shot, for one clip and for
+/// several, and what takes it out of the way ("" for nothing).
+pub struct InTheWay {
+    pub what: [String; 2],
+    pub way: [String; 2],
+}
+
+impl InTheWay {
+    pub fn new(what: [&str; 2], way: [&str; 2]) -> InTheWay {
+        InTheWay { what: what.map(Into::into), way: way.map(Into::into) }
+    }
 }
 
 /// A camera sound that goes out with the next picture's transition, where that cannot be written.
-pub fn no_way_out(clip: &str) -> Error {
-    Error::unwritten(format!(
-        "The sound of {clip} fades out with the transition of the next picture, and that cannot be written to \
-         Premiere here: it needs a free audio track, and no fades or volume keyframes of its own in the way. Set the Sound transition of the next clip to Automatic, or remove the transition."
-    ))
+pub fn no_way_out(clip: &str, in_the_way: &[InTheWay]) -> Refusal {
+    Refusal::sound(clip, |n| {
+        let i = usize::from(n("", "many") == "many");
+        let what: Vec<&str> = in_the_way.iter().map(|w| w.what[i].as_str()).collect();
+        let ways: Vec<&str> = in_the_way.iter().map(|w| w.way[i].as_str()).filter(|w| !w.is_empty()).collect();
+        let ways = if ways.is_empty() { String::new() } else { format!("{}, or ", ways.join(" and ")) };
+        format!(
+            " {} out under the next {}. Premiere can only be given that as a fade out of {} own, not with {} in the \
+             way. To save, {ways}remove the {}.",
+            n("fades", "fade"),
+            n("shot", "shots"),
+            n("its", "their"),
+            what.join(" and "),
+            n("transition after it", "transitions after them"),
+        )
+    })
 }
 
-/// A camera sound for which every free track has a sound right after it that comes in by itself.
-pub fn no_track_apart(clip: &str) -> Error {
-    Error::unwritten(format!(
-        "The sound of {clip} cuts out where another sound fades in. Premiere would crossfade the two, and no other \
-         audio track is free. Set the Sound transition of the clip after it to Cut."
-    ))
+/// A camera sound for which every track it can go on has a sound right after it that comes in by
+/// itself: `next` is that on the first. `paired`: it can only go on that of the shot before it.
+pub fn no_track_apart(clip: &str, next: &str, paired: bool) -> Refusal {
+    Refusal::sound(clip, |n| {
+        let other = if paired {
+            n(
+                "it crossfades with the shot before it on that track",
+                "they crossfade with the shot before on that track",
+            )
+        } else {
+            "no other audio track is free"
+        };
+        let cuts = n("cuts", "cut");
+        format!(
+            " {cuts} out where another sound fades in. Premiere would crossfade the two, and {other}. Set the Sound \
+             transition of {next} to Cut."
+        )
+    })
+}
+
+/// A camera sound that finds another on the track it needs: that of the shot it `crossfades` with,
+/// or any at all.
+pub fn no_track(clip: &str, crossfades: bool) -> Refusal {
+    Refusal::sound(clip, |n| {
+        if crossfades {
+            n(
+                " crossfades with the shot before it, and another sound is in the way on that shot's audio track. Move \
+                 that sound to another track, or set its Sound transition in the inspector to Cut.",
+                " crossfade with the shots before them, and other sounds are in the way on those shots' audio tracks. \
+                 Move those sounds to another track, or set the Sound transition of the clips named here to Cut.",
+            )
+        } else {
+            n(
+                " needs an audio track with no other sound on it as long as the clip lasts. Move or delete a sound clip \
+                 there.",
+                " need an audio track with no other sound on it as long as each clip lasts. Move or delete sound clips \
+                 there.",
+            )
+        }
+        .into()
+    })
+}
+
+/// Marks every linked sound that cuts in Premiere under a transition of its picture as told to
+/// "Cut" in an opened project, nested sequences included: Splice would have it follow the picture.
+/// One with a transition of its own that only Premiere knows does not cut there: told so, the save
+/// would take that away.
+/// (Not part of [`super::open_project`], which gives what the reference application gives.)
+pub fn mark_cuts(project: &mut Json) {
+    let fps = py::float_of(project.get("fps"), 25.0).unwrap_or(25.0);
+    if let Some(clips) = project.get_mut("clips").and_then(Json::as_array_mut) {
+        let heard = sounds_in(clips, fps);
+        for (c, heard) in clips.iter_mut().zip(heard) {
+            let cuts = c.as_object().is_some_and(|c| c.get("type") == Some(&json!("audio")) && own(c) != "native");
+            if cuts && matches!(heard, Some(Ok(h)) if h.follows.is_some()) {
+                c["audioTransition"] = json!("cut");
+            }
+        }
+    }
+    for m in project.get_mut("media").and_then(Json::as_array_mut).into_iter().flatten() {
+        m.get_mut("nestedProject").into_iter().for_each(mark_cuts);
+    }
 }
 
 /// Puts on every sound clip the transition the mix plays, as the clip's own. A clip of the
 /// `original` that comes in as it did there is left as Premiere has it.
-pub fn settle(p: &Clip, clips: &mut [Clip], original: Option<&Clip>) -> Result<Sounds> {
+pub fn settle(p: &Clip, clips: &mut [Clip], original: Option<&Clip>) -> Sounds {
     let fps = |p: &Clip| py::float_of(p.get("fps"), 25.0).unwrap_or(25.0);
     let list = |p: &Clip| p.get("clips").and_then(Json::as_array).cloned().unwrap_or_default();
     let before: HashMap<_, _> = match original {
@@ -174,12 +331,15 @@ pub fn settle(p: &Clip, clips: &mut [Clip], original: Option<&Clip>) -> Result<S
             continue;
         }
         let clip = label(p, c);
-        let heard = heard
-            .transpose()
-            .map_err(|e| Error::unwritten(format!("The Sound transition of {clip} cannot be saved to Premiere: {e}.")));
+        let heard = heard.transpose().map_err(|e| {
+            let before = |n: Number| n("The Sound transition of ", "The Sound transitions of ");
+            Refusal::new(&clip, before, |_| format!(" cannot be saved to Premiere: {e}."))
+        });
         if camera {
-            if let Some(h) = heard? {
-                out.camera.insert(n, h);
+            match heard {
+                Ok(Some(h)) => drop(out.camera.insert(n, h)),
+                Ok(None) => {}
+                Err(r) => out.refused.push(r),
             }
             c.remove("audioTransition");
             continue;
@@ -200,13 +360,13 @@ pub fn settle(p: &Clip, clips: &mut [Clip], original: Option<&Clip>) -> Result<S
             out.given.insert(n, clip);
             continue;
         }
-        match heard? {
-            None => {
+        match heard {
+            Ok(None) => {
                 if chosen(c).is_some() || own(c) != "none" {
                     c.insert("transition".into(), json!("none"));
                 }
             }
-            Some(h) if h.crossfade => {
+            Ok(Some(h)) if h.crossfade => {
                 for (key, value) in [
                     ("transition", json!("dissolve")),
                     ("transitionDuration", json!(h.duration)),
@@ -220,9 +380,12 @@ pub fn settle(p: &Clip, clips: &mut [Clip], original: Option<&Clip>) -> Result<S
                 }
                 out.given.insert(n, clip);
             }
-            Some(_) => return Err(no_dip(&clip)),
+            other => {
+                c.insert("transition".into(), json!("none"));
+                out.refused.push(other.err().unwrap_or_else(|| no_dip(&clip)));
+            }
         }
         c.remove("audioTransition");
     }
-    Ok(out)
+    out
 }

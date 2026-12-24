@@ -1599,7 +1599,7 @@ pub fn add_transition(
     let start = v.start(clip)?;
     let mut neighbour = None;
     for c in &track.clips {
-        if c.elem != clip.elem && v.end(c)? == start {
+        if c.elem != clip.elem && (v.end(c)? - start).abs() <= model::SAME_TICKS {
             neighbour = Some(c.clone());
             break;
         }
@@ -1640,8 +1640,8 @@ pub fn add_transition(
             }
             let before = frames(spec.cut_offset, timebase);
             let after = frames(spec.duration, timebase) - before;
-            if before > handle_before(clip)?.min(v.end(out)? - v.start(out)?)
-                || after > handle_after(out)?.min(v.end(clip)? - v.start(clip)?)
+            if before - model::SAME_TICKS > handle_before(clip)?.min(v.end(out)? - v.start(out)?)
+                || after - model::SAME_TICKS > handle_after(out)?.min(v.end(clip)? - v.start(clip)?)
             {
                 return Err(Error::invalid("trim the shots to leave more source footage for this transition"));
             }

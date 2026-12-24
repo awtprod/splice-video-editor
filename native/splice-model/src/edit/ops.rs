@@ -211,8 +211,8 @@ pub fn split_clip_at(
     right.transition_duration = None;
     right.transition_match_name = None;
     right.transition_clock = None;
-    // The sound's own crossfade or dip is on the clip's cut, not on the one made here.
-    if own_sound_transition(&right) {
+    // How the sound comes in was chosen for the clip's cut, not for the one made here.
+    if sound_choice(&right) {
         right.audio_transition = None;
     }
     for key in [
@@ -468,6 +468,27 @@ pub(super) fn own_sound_transition(c: &Clip) -> bool {
     matches!(c.audio_transition, Some(AudioTransition::Crossfade | AudioTransition::Dip))
 }
 
+/// Whether how a clip's sound comes in was chosen: a crossfade, a dip or a cut. The choice is made
+/// for one transition, and goes when that does.
+pub(super) fn sound_choice(c: &Clip) -> bool {
+    own_sound_transition(c) || c.audio_transition == Some(AudioTransition::Cut)
+}
+
+/// A clip that lost its transition: its id, links and start.
+pub(super) type Lost = (ClipId, Option<LinkGroupId>, Time);
+
+/// Whether the sound of `c` was chosen for a transition that is `lost`: its own or its linked
+/// picture's. (Told to cut under a picture that still has one, it is for that one.)
+pub(super) fn choice_lost(c: &Clip, lost: &[Lost], mut others: impl Iterator<Item = Arc<Clip>>) -> bool {
+    let with = |g: &Option<LinkGroupId>, start: Time| g.is_some() && *g == c.link_group && start == c.start;
+    sound_choice(c)
+        && lost.iter().any(|(id, g, start)| *id == c.id || with(g, *start))
+        && (own_sound_transition(c)
+            || c.kind != ClipKind::Audio
+            || !others
+                .any(|o| o.kind == ClipKind::Video && with(&o.link_group, o.start) && is_blend(&o.transition_kind())))
+}
+
 /// `clearRange`: remove material between two times on the given lanes, cutting clips that
 /// cross the range. Call `settle` on the result once the edit has moved what it moves.
 pub(super) fn clear_range(
@@ -497,20 +518,13 @@ pub(super) fn clear_range(
             c.transition_duration = None;
             c.transition_clock = None;
             c.transition_match_name = None;
-            if own_sound_transition(&c) {
-                c.audio_transition = None;
-            }
-            cleared.push((c.link_group.clone(), c.start));
+            cleared.push((c.id.clone(), c.link_group.clone(), c.start));
         }
     }
-    // A sound's own crossfade or dip lasts as long as its picture's transition, and goes with it.
+    // What was chosen for the sound of a transition goes with it.
     for i in 0..source.clips.len() {
         let c = &source.clips[i];
-        if own_sound_transition(c)
-            && lane_in(lanes, c)
-            && c.link_group.is_some()
-            && cleared.contains(&(c.link_group.clone(), c.start))
-        {
+        if lane_in(lanes, c) && choice_lost(c, &cleared, source.clips.iter().cloned()) {
             source.clips.make_mut(i).audio_transition = None;
         }
     }
@@ -1260,14 +1274,14 @@ pub fn update_clip(p: &ValidProject, id: &str, patch: &ClipPatch, ctx: Ctx) -> O
             }
         }
     }
-    // A crossfade or dip chosen for the picture's own sound, or its linked one, lasted as long as
-    // the picture's transition, and goes with it (a locked track is left as it is).
+    // What was chosen for the picture's own sound, or its linked one, was for the picture's
+    // transition, and goes with it (a locked track is left as it is).
     if patch.transition == Some(Transition::None) && clip.kind == ClipKind::Video && is_blend(&clip.transition_kind()) {
         for i in 0..next.clips.len() {
             let c = &next.clips[i];
             let linked = clip.link_group.is_some() && c.link_group == clip.link_group && c.start == clip.start;
             if (c.id == clip.id || linked)
-                && own_sound_transition(c)
+                && sound_choice(c)
                 && !is_blend(&c.transition_kind())
                 && !p.track_locked(&c.kind, c.track)
             {

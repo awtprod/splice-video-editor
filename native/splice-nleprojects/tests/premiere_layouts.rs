@@ -16,7 +16,7 @@ const FPS: f64 = 30000.0 / 1001.0;
 const WHY: [(&str, &str); 4] = [
     ("dips out and in again", "a dip"),
     ("no sound ends there on its track", "nothing to cross with"),
-    ("fades out with the transition of the next picture", "no way out"),
+    ("fades out under the next shot", "no way out"),
     ("no other audio track is free", "no track apart"),
 ];
 
@@ -51,7 +51,7 @@ fn every_layout_saves_as_it_is_heard_or_is_refused() {
         match save_project(&case.project, &roots) {
             Ok(bytes) => {
                 let opened = as_premiere(open_project(&bytes, 0, &OpenOptions::default()).expect("opens"));
-                let differ = differ(&heard(&case.project, FPS), &heard(&opened, FPS), true);
+                let differ = differ(&heard(&case.project, FPS, case.cut), &heard(&opened, FPS, case.cut), true);
                 table.add(&case, if differ.is_empty() { "same" } else { "WRONG" });
                 if !differ.is_empty() {
                     wrong.push(format!("{case}: {differ:?}"));
@@ -68,6 +68,6 @@ fn every_layout_saves_as_it_is_heard_or_is_refused() {
     std::fs::remove_dir_all(dir).unwrap();
     assert!(wrong.is_empty(), "{} saved another sound without a word:\n{}", wrong.len(), wrong.join("\n"));
     let totals =
-        [("refused: a dip", 211), ("refused: no way out", 17), ("refused: nothing to cross with", 147), ("same", 798)];
+        [("refused: a dip", 216), ("refused: no way out", 8), ("refused: nothing to cross with", 149), ("same", 800)];
     assert_eq!(table.totals(), totals);
 }
