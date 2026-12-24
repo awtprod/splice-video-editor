@@ -36,6 +36,11 @@ pub struct Prefs {
     pub last_folders: std::collections::BTreeMap<String, PathBuf>,
     /// Folders files were last chosen in, newest first (the browser's Recent folders).
     pub recent_folders: Vec<PathBuf>,
+    /// The FFmpeg program for H.264 and HEVC when no other encoder opens (`None`: the one on
+    /// `PATH`).
+    pub ffmpeg: Option<PathBuf>,
+    /// The last export's format or preset.
+    pub last_export: crate::recipe::Last,
 }
 
 impl Default for Prefs {
@@ -53,6 +58,8 @@ impl Default for Prefs {
             last_folder: None,
             last_folders: std::collections::BTreeMap::new(),
             recent_folders: Vec::new(),
+            ffmpeg: None,
+            last_export: crate::recipe::Last::default(),
         }
     }
 }

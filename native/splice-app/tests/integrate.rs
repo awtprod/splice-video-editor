@@ -400,7 +400,7 @@ fn export_dialog_cancel_leaves_the_file_then_an_export_ffprobe_reads() {
     s.loudness = Some(-23.0);
     s.ceiling = Some(-1.0);
     s.mixdown = Mixdown::Stereo;
-    s.replace = Some(out.clone());
+    s.replace = Some(splice_app::guard::Leave::of(&out));
     h.state_mut().run(Command::Export(Box::new(s))).unwrap();
     step_until(&mut h, "the export", |a| a.export.is_none());
     h.step();
@@ -450,11 +450,11 @@ fn export_dialog_cancel_leaves_the_file_then_an_export_ffprobe_reads() {
     let peak = samples.iter().fold(0f32, |m, x| m.max(x.abs()));
     assert!(peak > 0.05 && peak < 0.9, "normalized sound under the ceiling: peak {peak}");
     // H.264 and HEVC: an encoder, or a clear message.
-    match splice_app::export::hardware_note("h264") {
-        None => println!("an H.264 hardware encoder is available here"),
-        Some(note) => {
+    match splice_app::encoders::find("h264", None) {
+        Ok(found) => println!("H.264 here is encoded by {}", found.what),
+        Err(note) => {
             println!("{note}");
-            assert!(note.contains("hardware encoder") && note.contains("ProRes"), "{note}");
+            assert!(note.contains("hardware encoder") && note.contains("libx264") && note.contains("ProRes"), "{note}");
         }
     }
 }

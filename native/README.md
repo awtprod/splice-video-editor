@@ -10,7 +10,7 @@ The start of the Rust rewrite planned in [`docs/native/architecture.md`](../docs
 | `splice-model` | The project model: typed versioned format, exact time, validation, edit operations, undo (see its README). |
 | `splice-engine` | The render engine (Phase 2): a sequence evaluated at a time (cuts, speed, ramps, transforms, crops, opacity, keyframes, transitions, titles) and drawn through `splice-render` for the monitor and, at full size, for the export. See its README. |
 | `splice-raw` | Camera RAW (Phase 3d): bounded TIFF/DNG parsing, Bayer unpacking (8-16-bit strips and tiles, lossless JPEG, linearisation tables), the reference's colour science and develop parameters, CinemaDNG sequences (missing frame numbers hold), and vendor RAW through the vendors' own programs in a separate process. The GPU debayer is `splice-render`'s `Debayer`; the engine plays RAW through both. See "Phase 3d" in the architecture document. |
-| `splice-cli` | The `splice` command: `validate`, `probe`, `render-frame` (PNG, EXR, raw), `export` (ProRes, DNxHR, FFV1, hardware H.264/HEVC in MOV, MP4, MXF, MKV), `convert`, `bench`, `raw` (probe, develop, decoders, bench). |
+| `splice-cli` | The `splice` command: `validate`, `probe`, `render-frame` (PNG, EXR, raw), `export` (ProRes, DNxHR, FFV1, H.264/HEVC in MOV, MP4, MXF, MKV, with the mix), `convert`, `bench`, `raw` (probe, develop, decoders, bench). |
 | `splice-app` | The editor: docked bins, source and program monitors, GPU-drawn timeline, inspector, on egui; the program monitor and export through `splice-engine`, sound and meters through `splice-audio`, Premiere/Resolve projects and AAF turnovers through `splice-nleprojects` and `splice-aaf`. See [`splice-app/README.md`](splice-app/README.md). |
 | `splice-testmedia` | Test helpers that make synthetic media with the `ffmpeg` program at test time (nothing is committed). |
 | `splice-audio` | Sound (phase 4): the mix of a `splice-model` sequence to the sample, EQ and dynamics, the reference's time-stretch, BS.1770 loudness, normalization and the true-peak limiter, stems, offline render for export and real-time device playback (`cpal`) with an allocation-free callback. The reference's sound tests run against it. See [`splice-audio/README.md`](splice-audio/README.md). |
@@ -22,7 +22,7 @@ The start of the Rust rewrite planned in [`docs/native/architecture.md`](../docs
 
 Rust 1.100.1, pinned in `rust-toolchain.toml` (rustup installs it on first use; `cargo +stable` works too while stable is the same release), and FFmpeg 6.1–9.1 development libraries.
 
-- **Linux**: either the distribution's packages (`libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev`, plus `clang libclang-dev pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev`), or set `FFMPEG_DIR` to an LGPL shared build (as CI does) and give test commands a process-local `LD_LIBRARY_PATH="$FFMPEG_DIR/lib"`. The window needs `libxkbcommon-x11` at run time. The packaged player loads its private libraries from `$ORIGIN/lib`. Even software decoding needs libva2 (libva ≥ 2.9), libva-drm2 and libdrm2. Hardware decoding additionally requires a working driver.
+- **Linux**: either the distribution's packages (`libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev`, plus `clang libclang-dev pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev`), or set `FFMPEG_DIR` to an LGPL shared build (as CI does) and give test commands a process-local `LD_LIBRARY_PATH="$FFMPEG_DIR/lib"`. That build is linked even beside an installed `libavcodec-dev` (`link_ffmpeg.rs`; the `licence` test of `splice-media`, or `ci/check_ffmpeg_licence.py --built target/debug "$FFMPEG_DIR/lib"`, checks every program and test built). The window needs `libxkbcommon-x11` at run time. The packaged player loads its private libraries from `$ORIGIN/lib`. Even software decoding needs libva2 (libva ≥ 2.9), libva-drm2 and libdrm2. Hardware decoding additionally requires a working driver.
 - **Windows**: set `FFMPEG_DIR` to an LGPL shared build (with `include/`, `lib/*.lib`, `bin/*.dll`) and `LIBCLANG_PATH` to LLVM's `bin`, and put the DLLs on `PATH` or next to the exe.
 
 ```sh
@@ -48,7 +48,7 @@ RUSTC_BOOTSTRAP=1 RUSTFLAGS=-Zsanitizer=address SPLICE_SANITIZER=1 \
 splice validate project.splice.json                         # model checks, then every frame planned as the export would
 splice render-frame project.json frame.png --at 01:00:10:00 # 16-bit R'G'B'A PNG; .exr / .rgba16f are linear light
 splice export project.json out.mov --codec prores_hq --range 10:20
-splice export project.json out.mp4 --codec h264 --quality 18  # hardware encoder (VAAPI, NVENC, AMF, Media Foundation)
+splice export project.json out.mp4 --codec h264 --quality 18  # VAAPI, NVENC, AMF, Media Foundation, or your own ffmpeg
 splice codecs                                               # every export preset
 splice bench project.json --frames 200 --size 1920x1080     # monitor playback, time per frame
 ```

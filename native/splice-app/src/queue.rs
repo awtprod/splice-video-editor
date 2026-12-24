@@ -1,0 +1,542 @@
+//! The render queue: every export, one at a time, while editing goes on.
+//!
+//! * A job keeps the project as it was when it was added (with the marks, the selection and the
+//!   folder its relative paths are against): later edits, or another project opened, change
+//!   nothing in it. The Export button's export is a job too, started at once.
+//! * One job runs at a time ([`SpliceApp::take_export`], each frame); the others wait in order.
+//! * The write rule ([`crate::guard`]) is applied when a job is added and again when it starts,
+//!   with the files its own project reads, the open project's and the waiting jobs'. Leave to
+//!   replace a file is for that file ([`Leave`]): another at the destination, or one that
+//!   appeared there meanwhile, stops the job, which then offers to replace it; one
+//!   that appears while the job runs is left alone, as is one the open project has come to read,
+//!   and the finished export goes beside it. Two jobs never write one file.
+//! * A job that has rendered nothing new for [`STALL`] says so (it may still be working).
+//! * The queue is not kept: Quit (and closing the window) with exports unfinished says so and
+//!   asks, and quitting then drops them. A crash, or the system ending the session, drops them
+//!   without asking.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use egui::{RichText, Ui};
+use splice_model::{ClipId, ValidProject};
+
+use crate::app::{SpliceApp, Tab};
+use crate::dialogs::Dialog;
+use crate::export::{CaptionTarget, ExportSettings};
+use crate::guard::{Guard, Leave, Reads, same_file};
+use crate::theme;
+
+/// The most jobs listed (each keeps its project).
+pub const MAX_JOBS: usize = 100;
+
+/// How long without a new frame before a job says so.
+pub const STALL: Duration = Duration::from_secs(60);
+
+/// How long the question before quitting is shown before it can be answered with "Quit".
+const QUIT_PAUSE: f64 = 0.6;
+
+/// Where a job is.
+#[derive(Clone, Debug, PartialEq)]
+pub enum State {
+    Waiting,
+    Running,
+    /// The report and the warnings.
+    Done(String, Vec<String>),
+    /// Why, and the existing files it would replace when that is what stopped it.
+    Failed(String, Vec<Leave>),
+    Cancelled,
+}
+
+/// One export.
+pub struct Job {
+    pub id: u64,
+    pub settings: ExportSettings,
+    pub state: State,
+    project: ValidProject,
+    base: Option<PathBuf>,
+    selection: Vec<ClipId>,
+    /// The files its project reads.
+    guard: Guard,
+}
+
+impl Job {
+    /// The files it writes.
+    fn writes(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.settings.path.as_path())
+            .chain(self.settings.caption_targets.iter().map(|t| t.path.as_path()))
+    }
+
+    fn unfinished(&self) -> bool {
+        matches!(self.state, State::Waiting | State::Running)
+    }
+}
+
+/// The exports of this session.
+pub struct Queue {
+    pub jobs: Vec<Job>,
+    last_id: u64,
+    /// [`STALL`] (tests wait less).
+    pub stall: Duration,
+    /// What the open project read when the running job was last told.
+    seen: Option<Reads>,
+    /// The question before quitting: when it appeared or was last pressed too soon, and whether
+    /// it can be answered yet.
+    quit_shown: Option<f64>,
+    quit_ready: bool,
+}
+
+impl Default for Queue {
+    fn default() -> Queue {
+        Queue { jobs: Vec::new(), last_id: 0, stall: STALL, seen: None, quit_shown: None, quit_ready: false }
+    }
+}
+
+impl Queue {
+    /// Exports running or waiting.
+    pub fn unfinished(&self) -> usize {
+        self.jobs.iter().filter(|j| j.unfinished()).count()
+    }
+
+    pub fn waiting(&self) -> usize {
+        self.jobs.iter().filter(|j| j.state == State::Waiting).count()
+    }
+
+    /// Drops the waiting jobs (quitting).
+    pub fn drop_waiting(&mut self) {
+        self.jobs.retain(|j| j.state != State::Waiting);
+    }
+}
+
+/// Why an export may not start, and the existing files it would replace when that is all.
+struct Refusal {
+    reason: String,
+    exists: Vec<Leave>,
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Refusal {
+        Refusal { reason, exists: Vec::new() }
+    }
+}
+
+/// The files `settings` writes, checked by the write rule: each existing one is replaced only
+/// if that was confirmed.
+fn destinations(
+    guard: &Guard,
+    project: &ValidProject,
+    selection: &[ClipId],
+    s: &ExportSettings,
+) -> Result<(PathBuf, Vec<CaptionTarget>), Refusal> {
+    let path = guard.confirmed(&s.path, |p| s.replace.as_ref().is_some_and(|l| l.covers(p))).map_err(|reason| {
+        let exists = match guard.check(&s.path, None) {
+            Ok(crate::guard::Dest::Replaces(p)) => vec![Leave::of(&p)],
+            _ => Vec::new(),
+        };
+        Refusal { reason, exists }
+    })?;
+    // The caption files beside it get the same rule: an existing one is replaced only once
+    // confirmed, and one the user keeps is not written.
+    let resolved = ExportSettings { path: path.clone(), ..s.clone() };
+    let (targets, asked) = crate::export::caption_plan(guard, project, selection, &resolved)?;
+    if !asked.is_empty() {
+        let names: Vec<String> = asked.iter().map(|l| l.path.display().to_string()).collect();
+        let reason = format!("{} already exists. Replace the caption files?", names.join(" and "));
+        return Err(Refusal { reason, exists: asked });
+    }
+    Ok((path, targets))
+}
+
+impl SpliceApp {
+    /// A job for the open sequence as it is now, checked; not yet in the queue.
+    fn new_job(&mut self, mut settings: ExportSettings) -> Result<Job, String> {
+        if self.queue.jobs.len() >= MAX_JOBS {
+            return Err("The render queue is full: remove finished exports from it first.".into());
+        }
+        if crate::encoders::known_missing(&settings.preset, self.prefs.ffmpeg.as_deref()) {
+            return Err("No encoder here can write this format: the Encoder line says how to get one.".into());
+        }
+        let project = self.doc.project().clone();
+        let selection: Vec<_> = self.selection.iter().cloned().collect();
+        let guard = self.guard();
+        let (path, targets) = destinations(&guard, &project, &selection, &settings).map_err(|r| r.reason)?;
+        settings.path = path;
+        settings.caption_targets = targets;
+        crate::export::check(&project, &selection, &settings)?;
+        splice_media::redact::remember(&settings.path);
+        self.queue.last_id += 1;
+        let job = Job {
+            id: self.queue.last_id,
+            settings,
+            state: State::Waiting,
+            project,
+            base: self.doc.base_dir().map(Path::to_path_buf),
+            selection,
+            guard,
+        };
+        for other in self.queue.jobs.iter().filter(|j| j.unfinished()) {
+            if let Some(p) = job.writes().find(|p| other.writes().any(|o| same_file(p, o))) {
+                return Err(format!(
+                    "An export in the queue already writes {}: choose another file name.",
+                    p.display()
+                ));
+            }
+        }
+        // Kept for the next export: the folder, and the format or preset.
+        if let Some(dir) = job.settings.path.parent() {
+            self.prefs.last_folders.insert(crate::dialogs::Purpose::ExportFile.key().into(), dir.to_path_buf());
+        }
+        self.prefs.last_export = crate::recipe::Last::of(&job.settings, &job.project);
+        self.save_prefs();
+        Ok(job)
+    }
+
+    /// Starts an export at once and shows its progress (the dialog's Export button, and tests).
+    pub fn start_export(&mut self, settings: ExportSettings) -> Result<(), String> {
+        if self.export.is_some() {
+            return Err("An export is already running: add this one to the queue.".into());
+        }
+        let job = self.new_job(settings)?;
+        self.queue.jobs.push(job);
+        let i = self.queue.jobs.len() - 1;
+        if let Err(r) = self.launch(i) {
+            self.queue.jobs.remove(i);
+            return Err(r.reason);
+        }
+        self.dialog = Some(Dialog::ExportRunning);
+        Ok(())
+    }
+
+    /// Adds an export to the queue; it starts when those before it are done.
+    pub fn queue_export(&mut self, settings: ExportSettings) -> Result<(), String> {
+        let job = self.new_job(settings)?;
+        self.notify(format!("Added to the render queue: {}", job.settings.path.display()));
+        self.queue.jobs.push(job);
+        self.show_tab(Tab::Queue);
+        Ok(())
+    }
+
+    /// Starts job `i`, checking its files once more (it may have waited for hours).
+    fn launch(&mut self, i: usize) -> Result<(), Refusal> {
+        let gpu = self
+            .gpu
+            .as_ref()
+            .map(|g| g.gpu.clone())
+            .ok_or_else(|| "Exporting needs a GPU (none was found).".to_string())?;
+        // Nothing the open project, this job or a waiting one reads is written over.
+        let reads = self.reads();
+        let mut guard = reads.guard(None);
+        for j in self.queue.jobs.iter().filter(|j| j.state == State::Waiting) {
+            guard.add(&j.guard);
+        }
+        let stabilizer = Some(self.shared_stabilizer());
+        let ffmpeg = self.prefs.ffmpeg.clone();
+        let job = &mut self.queue.jobs[i];
+        let (path, targets) = destinations(&guard, &job.project, &job.selection, &job.settings)?;
+        job.settings.path = path;
+        job.settings.caption_targets = targets;
+        let running = crate::export::start(
+            gpu,
+            &job.project,
+            (job.base.clone(), stabilizer, ffmpeg),
+            &job.selection,
+            job.settings.clone(),
+        )?;
+        job.state = State::Running;
+        let shown = job.settings.path.display().to_string();
+        self.notify(format!("Exporting {shown}…"));
+        running.reads_now(reads.clone());
+        self.queue.seen = Some(reads);
+        self.export = Some(running);
+        Ok(())
+    }
+
+    /// While a job that replaces a file runs: what the open project reads may have changed (that
+    /// very file imported, another project opened), and then the file stays. The job looks the
+    /// files up itself: this runs on the interface thread, after every edit.
+    fn protect_replaced(&mut self) {
+        let Some(running) = self.export.as_ref().filter(|j| j.settings.replace.is_some()) else { return };
+        let reads = self.reads();
+        if !self.queue.seen.as_ref().is_some_and(|s| reads.same(s)) {
+            running.reads_now(reads.clone());
+            self.queue.seen = Some(reads);
+        }
+    }
+
+    /// Takes in a finished export and starts the next one waiting.
+    pub fn take_export(&mut self) {
+        self.protect_replaced();
+        if let Some((cancelled, result)) = self.export.as_ref().and_then(|j| Some((j.cancelled(), j.result()?))) {
+            self.export = None;
+            let mut written = None;
+            let (state, done) = match result {
+                Ok(o) => {
+                    splice_media::redact::remember(&o.path);
+                    written = Some(o.path.clone());
+                    let path = o.path.display();
+                    if o.unwritten.is_empty() {
+                        self.notify(format!("Exported {path}"));
+                    } else {
+                        // First what is wrong: a long path is cut short here.
+                        let why = o.unwritten.join(" ");
+                        self.notify_failure(format!("Exported, but not all its captions: {path}. {why}"));
+                    }
+                    let summary = o.summary();
+                    (State::Done(summary.clone(), o.warnings.clone()), Dialog::ExportDone(summary, o.warnings, true))
+                }
+                Err(e) => {
+                    self.notify_failure(format!("Export: {e}"));
+                    let state = if cancelled { State::Cancelled } else { State::Failed(e.clone(), Vec::new()) };
+                    (state, Dialog::ExportDone(e, Vec::new(), false))
+                }
+            };
+            if let Some(job) = self.queue.jobs.iter_mut().find(|j| j.state == State::Running) {
+                job.state = state;
+                if let Some(path) = written {
+                    job.settings.path = path;
+                }
+            }
+            // Its own progress was being watched: the end is shown there. Otherwise the queue
+            // panel and the status bar say so, and nothing covers the work.
+            if matches!(self.dialog, Some(Dialog::ExportRunning)) {
+                self.dialog = Some(done);
+            }
+        }
+        if self.export.is_none()
+            && let Some(i) = self.queue.jobs.iter().position(|j| j.state == State::Waiting)
+            && let Err(r) = self.launch(i)
+        {
+            self.notify_failure(format!("Export: {}", r.reason));
+            self.queue.jobs[i].state = State::Failed(r.reason, r.exists);
+        }
+    }
+
+    /// Puts a failed or cancelled job back in line, replacing the files that stopped it when
+    /// `replace` says so.
+    fn retry(&mut self, i: usize, replace: bool) -> Result<(), String> {
+        // An encoder installed since is found, and one gone or changed since is noticed.
+        crate::encoders::forget_stale();
+        let writes: Vec<PathBuf> = self.queue.jobs[i].writes().map(Path::to_path_buf).collect();
+        let taken = self.queue.jobs.iter().enumerate().any(|(k, other)| {
+            k != i && other.unfinished() && other.writes().any(|o| writes.iter().any(|p| same_file(p, o)))
+        });
+        if taken {
+            return Err("Another export in the queue writes this file.".into());
+        }
+        let job = &mut self.queue.jobs[i];
+        if let State::Failed(_, exists) = std::mem::replace(&mut job.state, State::Waiting)
+            && replace
+        {
+            for l in exists {
+                if same_file(&l.path, &job.settings.path) {
+                    job.settings.replace = Some(l);
+                } else {
+                    job.settings.caption_replace.push(l);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether quitting now would drop exports: then the question is asked ([`Dialog::QueueQuit`])
+    /// and nothing closes yet.
+    pub fn queue_holds_quit(&mut self) -> bool {
+        if self.queue.unfinished() == 0 {
+            return false;
+        }
+        self.dialog = Some(Dialog::QueueQuit);
+        (self.queue.quit_shown, self.queue.quit_ready) = (None, false);
+        true
+    }
+
+    /// The question asked before quitting drops exports. It appears where the pointer has just
+    /// clicked ("Don't save"), so the second press of a double click must not answer it: its Quit
+    /// button works only from a frame that starts after the question was up for [`QUIT_PAUSE`]
+    /// without a press.
+    pub fn queue_quit_dialog(&mut self, ctx: &egui::Context, keep: &mut bool) {
+        let ready = self.queue.quit_ready;
+        let (now, pressed) = ctx.input(|i| (i.time, i.pointer.any_pressed()));
+        let shown = *self.queue.quit_shown.get_or_insert(now);
+        if !ready {
+            if pressed {
+                self.queue.quit_shown = Some(now);
+            } else {
+                self.queue.quit_ready = now - shown >= QUIT_PAUSE;
+            }
+        }
+        egui::Modal::new(egui::Id::unique("queue-quit")).show(ctx, |ui| {
+            ui.set_width(480.0);
+            let waiting = self.queue.waiting();
+            let running = self.queue.unfinished() - waiting;
+            let mut parts = Vec::new();
+            if running > 0 {
+                parts.push("one is running".to_string());
+            }
+            if waiting > 0 {
+                parts.push(if waiting == 1 { "one is waiting".into() } else { format!("{waiting} are waiting") });
+            }
+            ui.heading(if parts.is_empty() { "Exports finished" } else { "Exports are not finished" });
+            ui.label(if parts.is_empty() {
+                "Every export finished or stopped meanwhile: the render queue says how each ended.".to_string()
+            } else {
+                format!(
+                    "In the render queue, {}. Quitting now drops what is not finished: it is not offered again next \
+                     time, and no half-written file is left behind.",
+                    parts.join(" and ")
+                )
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Keep working").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.discard_on_exit = false;
+                    *keep = false;
+                }
+                let quit = egui::Button::new(if parts.is_empty() { "Quit" } else { "Quit and drop them" });
+                if ui.add_enabled(ready, quit).clicked() {
+                    self.queue.drop_waiting();
+                    self.close_now = true;
+                    *keep = false;
+                }
+            });
+        });
+        ctx.request_repaint_after(std::time::Duration::from_millis(200));
+    }
+
+    /// The render queue's panel.
+    pub fn queue_ui(&mut self, ui: &mut Ui) {
+        enum Act {
+            Cancel,
+            Remove,
+            Retry(bool),
+            Reveal,
+        }
+        let mut act = None;
+        ui.horizontal(|ui| {
+            if ui.button("Add an export…").clicked() {
+                self.open_export_dialog();
+            }
+            let finished = self.queue.jobs.iter().any(|j| !j.unfinished());
+            if ui.add_enabled(finished, egui::Button::new("Clear finished")).clicked() {
+                self.queue.jobs.retain(Job::unfinished);
+            }
+        });
+        if self.queue.jobs.is_empty() {
+            ui.label(RichText::new("No exports yet. They run here one at a time while you keep editing.").weak());
+        }
+        for (i, job) in self.queue.jobs.iter().enumerate() {
+            ui.separator();
+            ui.push_id(job.id, |ui| {
+                let name = job.settings.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let label = crate::export::label(&job.settings.preset);
+                ui.horizontal(|ui| {
+                    ui.add(egui::Label::new(RichText::new(name).strong()).truncate())
+                        .on_hover_text(job.settings.path.display().to_string());
+                });
+                ui.label(RichText::new(format!("{} · {label}", job.project.name)).small().color(theme::MUTED));
+                match &job.state {
+                    State::Waiting => {
+                        ui.label("Waiting");
+                    }
+                    State::Running => {
+                        if let Some(j) = &self.export {
+                            let (done, total) = j.progress();
+                            let stage = if j.cancelled() { "Stopping…".into() } else { j.stage() };
+                            ui.label(stage);
+                            let f = if total > 0 { done as f32 / total as f32 } else { 0.0 };
+                            ui.add(egui::ProgressBar::new(f).text(format!("{done} of {total} frames")));
+                            stall_note(ui, j, self.queue.stall);
+                        }
+                    }
+                    State::Done(summary, warnings) => {
+                        ui.label(if warnings.is_empty() {
+                            RichText::new("Finished")
+                        } else {
+                            RichText::new(format!("Finished, {} to read", warnings.len())).color(theme::WARN)
+                        })
+                        .on_hover_text(summary);
+                        for w in warnings {
+                            ui.label(RichText::new(w).small());
+                        }
+                    }
+                    State::Failed(why, _) => {
+                        ui.colored_label(theme::WARN, format!("Not exported: {why}"));
+                    }
+                    State::Cancelled => {
+                        ui.label("Cancelled");
+                    }
+                }
+                ui.horizontal(|ui| {
+                    let mut button = |ui: &mut Ui, text: &str, a: Act| {
+                        if ui.button(text).clicked() {
+                            act = Some((i, a));
+                        }
+                    };
+                    match &job.state {
+                        State::Waiting => button(ui, "Remove", Act::Remove),
+                        State::Running => button(ui, "Cancel export", Act::Cancel),
+                        State::Done(..) => {
+                            button(ui, "Show in folder", Act::Reveal);
+                            button(ui, "Remove", Act::Remove);
+                        }
+                        State::Failed(_, exists) if !exists.is_empty() => {
+                            button(ui, "Replace and retry", Act::Retry(true));
+                            button(ui, "Remove", Act::Remove);
+                        }
+                        State::Failed(..) | State::Cancelled => {
+                            button(ui, "Retry", Act::Retry(false));
+                            button(ui, "Remove", Act::Remove);
+                        }
+                    }
+                });
+            });
+        }
+        let Some((i, act)) = act else { return };
+        match act {
+            Act::Cancel => {
+                if let Some(j) = &self.export {
+                    j.cancel();
+                }
+            }
+            Act::Remove => {
+                self.queue.jobs.remove(i);
+            }
+            Act::Retry(replace) => {
+                if let Err(e) = self.retry(i, replace) {
+                    self.notify_error(format!("Export: {e}"));
+                }
+            }
+            Act::Reveal => {
+                if let Some(dir) = self.queue.jobs[i].settings.path.parent() {
+                    let dir = dir.display().to_string();
+                    self.open_external(&dir);
+                }
+            }
+        }
+    }
+}
+
+/// Says that a running export has rendered nothing new for a while.
+pub fn stall_note(ui: &mut Ui, job: &crate::export::ExportJob, after: Duration) {
+    if let Some(d) = job.stalled(after) {
+        let s = d.as_secs();
+        let time = if s < 60 { format!("{s} s") } else { format!("{} min", s / 60) };
+        ui.label(
+            RichText::new(format!(
+                "No new frame for {time}: the encoder may have stopped answering. Cancelling lets the next export start."
+            ))
+            .small()
+            .color(theme::WARN),
+        );
+    }
+}
+
+/// A saved layout from before the queue had a panel: the panel is added beside the bins, and the
+/// rest of the layout stays as it was.
+pub fn with_panel(mut dock: egui_dock::DockState<Tab>) -> egui_dock::DockState<Tab> {
+    if dock.find_tab(&Tab::Queue).is_none()
+        && let Some(bins) = dock.find_tab(&Tab::Bins)
+    {
+        dock[bins.surface][bins.node].append_tab(Tab::Queue);
+        let _ = dock.set_active_tab(bins);
+    }
+    dock
+}

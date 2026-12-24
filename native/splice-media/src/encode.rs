@@ -9,12 +9,15 @@
 //! | DNxHR HQX | `dnxhd` (`dnxhr_hqx`) | 4:2:2 10-bit | MOV, MXF |
 //! | DNxHR 444 | `dnxhd` (`dnxhr_444`) | 4:4:4 10-bit | MOV, MXF |
 //! | FFV1 | `ffv1` (level 3, slice CRCs) | 4:2:2 or 4:4:4 10-bit (+ alpha) | MOV, MKV |
-//! | H.264 | `h264_vaapi` (Linux), `h264_nvenc`, `h264_amf`, `h264_mf` (Windows) | 4:2:0 8-bit | MP4, MOV |
-//! | HEVC | `hevc_vaapi`, `hevc_nvenc`, `hevc_amf`, `hevc_mf` | 4:2:0 8- or 10-bit | MP4, MOV |
+//! | H.264 | `h264_vaapi` (Linux), `h264_nvenc`, `h264_amf`, `h264_mf` (Windows); the user's `libx264` | 4:2:0 8-bit | MP4, MOV |
+//! | HEVC | `hevc_vaapi`, `hevc_nvenc`, `hevc_amf`, `hevc_mf`; the user's `libx265` | 4:2:0 8- or 10-bit | MP4, MOV |
 //!
-//! There is no software H.264 or HEVC encoder in the shipped build: x264 and x265 are GPL. A
+//! The shipped build has no software H.264 or HEVC encoder of its own: x264 and x265 are GPL. A
 //! hardware encoder that is compiled in but has no device or driver fails to open, and the next
-//! one is tried ([`HwEncoder::Auto`]); the report says which one ran.
+//! one is tried ([`HwEncoder::Auto`]). On Windows the last one is Media Foundation: for H.264
+//! that is Microsoft's software encoder, which comes with Windows; for HEVC, the graphics
+//! hardware's. After those, when [`EncodeSettings::external`] names one, the user's own `ffmpeg`
+//! encodes in a separate process ([`crate::external`]). The report says which one ran.
 //!
 //! The encoder takes **planar** Y'CbCr (or R'G'B') samples in the format [`VideoCodec::planar`]
 //! names; the caller (the render engine) writes them into an [`EncoderFrame`]. Formats a
@@ -22,14 +25,18 @@
 //! (interleaving and upload only).
 //!
 //! Sound comes from an [`AudioSource`]: interleaved `f32` at a rate and channel count, read by
-//! sample position. [`Silence`] is the stand-in until the audio engine supplies the mix. Sound is
-//! written as 24-bit PCM in MOV and MXF and as AAC in MP4.
+//! sample position (`splice-audio`'s `deliver` makes it from a sequence's mix). Sound is written
+//! as 24-bit PCM in MOV and MXF and as AAC in MP4.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use ffmpeg_next as ff;
 
+use crate::external::{self, ExternalFfmpeg};
 use crate::ffi;
+use crate::place::Leave;
 use crate::time::{FrameRate, Rational};
 use crate::{Error, Result};
 
@@ -58,12 +65,14 @@ pub enum DnxHr {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub enum HwEncoder {
     /// The first that opens: VAAPI then NVENC on Linux; NVENC, AMF, then Media Foundation on
-    /// Windows.
+    /// Windows; then the user's own FFmpeg, when there is one.
     Auto,
     Vaapi,
     Nvenc,
     Amf,
     MediaFoundation,
+    /// The user's own `ffmpeg` program (libx264, libx265), in a separate process.
+    External,
 }
 
 impl HwEncoder {
@@ -73,7 +82,7 @@ impl HwEncoder {
             HwEncoder::Nvenc => "nvenc",
             HwEncoder::Amf => "amf",
             HwEncoder::MediaFoundation => "mf",
-            HwEncoder::Auto => "",
+            HwEncoder::Auto | HwEncoder::External => "",
         }
     }
 
@@ -81,6 +90,7 @@ impl HwEncoder {
         match self {
             HwEncoder::Auto if cfg!(windows) => vec![HwEncoder::Nvenc, HwEncoder::Amf, HwEncoder::MediaFoundation],
             HwEncoder::Auto => vec![HwEncoder::Vaapi, HwEncoder::Nvenc],
+            HwEncoder::External => Vec::new(),
             one => vec![one],
         }
     }
@@ -92,6 +102,7 @@ impl HwEncoder {
             "nvenc" => HwEncoder::Nvenc,
             "amf" => HwEncoder::Amf,
             "mf" | "mediafoundation" => HwEncoder::MediaFoundation,
+            "ffmpeg" => HwEncoder::External,
             _ => return None,
         })
     }
@@ -203,12 +214,14 @@ impl VideoCodec {
         "h264_nvenc",
         "h264_amf",
         "h264_mf",
+        "h264_ffmpeg",
         "hevc",
         "hevc_10bit",
         "hevc_vaapi",
         "hevc_nvenc",
         "hevc_amf",
         "hevc_mf",
+        "hevc_ffmpeg",
     ];
 
     /// The planar layout the caller hands in.
@@ -308,8 +321,7 @@ pub enum AudioCodec {
 }
 
 /// A sound source for an export: interleaved `f32` samples at [`AudioSource::rate`], read by
-/// position. The render engine's audio slice implements it with the mix; [`Silence`] stands in
-/// until then.
+/// position. `splice-audio`'s `deliver` implements it with the mix.
 pub trait AudioSource: Send {
     fn rate(&self) -> u32;
     fn channels(&self) -> u16;
@@ -318,7 +330,7 @@ pub trait AudioSource: Send {
     fn read(&mut self, start: i64, out: &mut [f32]) -> Result<()>;
 }
 
-/// Digital silence.
+/// Digital silence (tests).
 #[derive(Clone, Copy, Debug)]
 pub struct Silence {
     pub rate: u32,
@@ -341,6 +353,20 @@ impl AudioSource for Silence {
     fn read(&mut self, _start: i64, out: &mut [f32]) -> Result<()> {
         out.fill(0.0);
         Ok(())
+    }
+}
+
+/// An encoder ([`EncodeReport::encoder`]) in words for a person.
+pub fn describe_encoder(name: &str) -> String {
+    let hardware = |what: &str| format!("this computer's graphics hardware ({what})");
+    match name.rsplit('_').next() {
+        Some("vaapi") => hardware("VAAPI"),
+        Some("nvenc") => hardware("NVIDIA NVENC"),
+        Some("amf") => hardware("AMD AMF"),
+        Some("mf") if name == "h264_mf" => "Microsoft's software encoder, which comes with Windows".into(),
+        Some("mf") => hardware("Media Foundation"),
+        _ if name.starts_with("libx26") => format!("your own FFmpeg, {name}"),
+        _ => name.into(),
     }
 }
 
@@ -370,6 +396,35 @@ pub struct EncodeSettings {
     pub hw_device: Option<String>,
     /// Encoder threads (`None`: one per core).
     pub threads: Option<usize>,
+    /// The user's own FFmpeg, for H.264 and HEVC when nothing else opens (or when asked for:
+    /// [`HwEncoder::External`]).
+    pub external: Option<ExternalFfmpeg>,
+    /// Set to cancel: an external program is killed at once, even while it is not reading (the
+    /// caller stops writing for the encoders in this process).
+    pub cancel: Option<Arc<AtomicBool>>,
+    /// Asked, at the moment the finished file is put there, for the one file it may replace
+    /// (`None`: any file at its destination). When another is there, the file gets a free name beside it
+    /// ([`EncodeReport::path`]).
+    pub replace: Option<Replace>,
+}
+
+/// Gives the leave to replace a file, or `None` when the caller has taken it back since.
+#[derive(Clone)]
+pub struct Replace(pub Arc<dyn Fn() -> Option<Leave> + Send + Sync>);
+
+impl std::fmt::Debug for Replace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Replace")
+    }
+}
+
+/// How an H.264 or HEVC encoder spends its bits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RateControl {
+    /// Constant quality (a quantizer, 0 to 51), else the bit rate.
+    pub quality: Option<u32>,
+    pub bitrate: u64,
+    pub max_bitrate: u64,
 }
 
 impl EncodeSettings {
@@ -388,7 +443,25 @@ impl EncodeSettings {
             audio: Some(if container == Container::Mp4 { AudioCodec::Aac(256_000) } else { AudioCodec::Pcm24 }),
             hw_device: None,
             threads: None,
+            external: None,
+            cancel: None,
+            replace: None,
         }
+    }
+
+    /// The rate control for every H.264 and HEVC encoder. Without a bit rate, constant quality
+    /// at the reference's defaults (CRF 20 for H.264, 22 for HEVC): a bit-rate default quantised
+    /// small pictures coarsely enough on VAAPI to change burned-in frame codes
+    /// (`native/README.md`, "Render engine").
+    pub(crate) fn rate_control(&self) -> RateControl {
+        let default_quality = if matches!(self.codec, VideoCodec::H264(_)) { 20 } else { 22 };
+        let quality = self.quality.or(self.bitrate.is_none().then_some(default_quality)).map(|q| q.min(51));
+        let pixels = self.width as u64 * self.height as u64;
+        let bitrate = self
+            .bitrate
+            .unwrap_or(((pixels as f64 * self.rate.as_f64() * 0.12) as u64).clamp(2_000_000, 200_000_000))
+            .clamp(100_000, i32::MAX as u64);
+        RateControl { quality, bitrate, max_bitrate: (bitrate * 3 / 2).min(i32::MAX as u64) }
     }
 }
 
@@ -402,6 +475,9 @@ pub struct EncodeReport {
     pub frames: u64,
     pub audio_samples: i64,
     pub bytes: u64,
+    /// The file written: the destination, or a free name beside it ([`EncodeSettings::replace`]).
+    #[serde(skip)]
+    pub path: PathBuf,
 }
 
 /// A picture to fill and hand to [`Encoder::write`]: planar samples in [`VideoCodec::planar`]'s
@@ -458,10 +534,19 @@ struct AudioOut {
     codec: AudioCodec,
 }
 
+/// Where the pictures are encoded.
+enum VideoOut {
+    Linked(ff::encoder::Video),
+    External(external::Process),
+}
+
 /// Writes one export file.
 pub struct Encoder {
     output: ff::format::context::Output,
-    video: ff::encoder::Video,
+    video: VideoOut,
+    /// The streams are declared and the header is written (at once, except for an external
+    /// program: only its first packets say what the stream is).
+    started: bool,
     video_stream: usize,
     video_time_base: ff::Rational,
     settings: EncodeSettings,
@@ -472,6 +557,8 @@ pub struct Encoder {
     _hw_device: Option<ffi::HwDevice>,
     audio: Option<AudioOut>,
     frames: u64,
+    /// Pictures an external program has returned encoded.
+    returned: u64,
     report: EncodeReport,
     /// The file being written; after `output` so it is removed only once the file is closed.
     partial: Partial,
@@ -509,10 +596,16 @@ impl Partial {
         Err(Error::Unsupported(format!("no free temporary name beside {}", dest.display())))
     }
 
-    fn publish(&mut self) -> Result<()> {
-        std::fs::rename(&self.temp, &self.dest).map_err(|e| Error::Io(self.dest.clone(), e.kind()))?;
+    /// Puts the file in place (`replace`: of that file, or `None` of whatever is there), or
+    /// beside it: where it is.
+    fn publish(&mut self, replace: Option<&Replace>) -> Result<PathBuf> {
+        let placed = match replace {
+            None => crate::place::replace(&self.temp, &self.dest).map(|()| self.dest.clone()),
+            Some(r) => crate::place::place_with(&self.temp, &self.dest, r.0().as_ref()),
+        };
+        let path = placed.map_err(|e| Error::Io(self.dest.clone(), e.kind()))?;
         self.published = true;
-        Ok(())
+        Ok(path)
     }
 }
 
@@ -625,20 +718,10 @@ fn opened_video(
             opts.set("g", "1");
         }
         VideoCodec::H264(_) | VideoCodec::Hevc { .. } => {
-            let pixels = settings.width as u64 * settings.height as u64;
-            let fps = settings.rate.as_f64();
-            // Without a bit rate, constant quality at the reference's defaults (CRF 20 for
-            // H.264, 22 for HEVC). A bit-rate default quantised small pictures coarsely enough
-            // on VAAPI to change burned-in frame codes (`native/README.md`, "Render engine").
-            let default_quality = if matches!(settings.codec, VideoCodec::H264(_)) { 20 } else { 22 };
-            let quality = settings.quality.or(settings.bitrate.is_none().then_some(default_quality));
-            let bitrate = settings
-                .bitrate
-                .unwrap_or(((pixels as f64 * fps * 0.12) as u64).clamp(2_000_000, 200_000_000))
-                .clamp(100_000, i32::MAX as u64);
+            let rate = settings.rate_control();
             let mut enc = ctx;
-            enc.set_bit_rate(bitrate as usize);
-            enc.set_max_bit_rate(bitrate.saturating_mul(3) as usize / 2);
+            enc.set_bit_rate(rate.bitrate as usize);
+            enc.set_max_bit_rate(rate.max_bitrate as usize);
             // One second GOP, no more than two B-frames.
             enc.set_gop(settings.rate.nominal().max(1));
             enc.set_max_b_frames(if name.ends_with("_mf") { 0 } else { 2 });
@@ -648,9 +731,17 @@ fn opened_video(
             if let VideoCodec::Hevc { ten_bit: true, .. } = settings.codec {
                 opts.set("profile", "main10");
             }
-            match quality {
+            if name == "h264_mf" {
+                // Microsoft's encoder writes Baseline unless told: High (AV_PROFILE_H264_HIGH).
+                opts.set("profile", "100");
+            }
+            if name == "hevc_mf" {
+                // Windows has no software HEVC encoder: only the graphics hardware's.
+                opts.set("hw_encoding", "1");
+            }
+            match rate.quality {
                 Some(q) => {
-                    let qp = q.clamp(0, 51).to_string();
+                    let qp = q.to_string();
                     if name.ends_with("_vaapi") {
                         opts.set("rc_mode", "CQP");
                         opts.set("qp", &qp);
@@ -664,7 +755,7 @@ fn opened_video(
                         opts.set("qp_b", &qp);
                     } else if name.ends_with("_mf") {
                         opts.set("rate_control", "quality");
-                        let mf = 100u32.saturating_sub(q.clamp(0, 51) * 2).to_string();
+                        let mf = 100u32.saturating_sub(q * 2).to_string();
                         opts.set("quality", &mf);
                     }
                 }
@@ -704,12 +795,12 @@ impl Encoder {
             planar.pixel().ok_or_else(|| Error::Unsupported(format!("no pixel format for {planar:?}")))?;
         // Declared before `output`, so on an early return the file is closed before it is removed.
         let partial = Partial::new(&path)?;
-        let mut output = ff::format::output_as(&partial.temp, settings.container.muxer()).map_err(Error::Ffmpeg)?;
+        let output = ff::format::output_as(&partial.temp, settings.container.muxer()).map_err(Error::Ffmpeg)?;
         let global_header = output.format().flags().contains(ff::format::Flags::GLOBAL_HEADER);
 
         let mut report = EncodeReport::default();
         let (mut convert_to, mut hw_frames, mut hw_device) = (None, None, None);
-        let video = match settings.codec {
+        let linked = match settings.codec {
             VideoCodec::ProRes(_) => opened_video("prores_ks", &settings, planar_pixel, global_header, None),
             VideoCodec::DnxHr(_) => opened_video("dnxhd", &settings, planar_pixel, global_header, None),
             VideoCodec::Ffv1 { .. } => opened_video("ffv1", &settings, planar_pixel, global_header, None),
@@ -753,28 +844,29 @@ impl Encoder {
                 }
                 opened.map_err(|_| {
                     format!(
-                        "no {family} encoder could be opened (this build has hardware encoders only; tried: {})",
-                        report.tried.join("; ")
+                        "no {family} encoder could be opened (tried: {})",
+                        if report.tried.is_empty() { "none".into() } else { report.tried.join("; ") }
                     )
                 })
             }
-        }
-        .map_err(Error::Unsupported)?;
-        report.encoder = video.codec().map(|c| c.name().to_owned()).unwrap_or_default();
-
-        let video_stream = {
-            let mut stream = output.add_stream(video.codec()).map_err(Error::Ffmpeg)?;
-            stream.set_parameters(&video);
-            stream.set_time_base(video.time_base());
-            stream.set_avg_frame_rate(ff::Rational::new(settings.rate.num() as i32, settings.rate.den() as i32));
-            stream.index()
         };
-        let video_time_base = video.time_base();
-        if matches!(settings.codec, VideoCodec::Hevc { .. })
-            && matches!(settings.container, Container::Mp4 | Container::Mov)
-        {
-            ffi::set_codec_tag(&mut output, video_stream, *b"hvc1");
-        }
+        let video = match (linked, settings.codec, &settings.external) {
+            (Ok(v), ..) => VideoOut::Linked(v),
+            (
+                Err(why),
+                VideoCodec::H264(HwEncoder::Auto | HwEncoder::External)
+                | VideoCodec::Hevc { hw: HwEncoder::Auto | HwEncoder::External, .. },
+                Some(program),
+            ) => match external::Process::start(program, &settings) {
+                Ok(p) => VideoOut::External(p),
+                Err(e) => return Err(Error::Unsupported(format!("{why}; {e}"))),
+            },
+            (Err(why), ..) => return Err(Error::Unsupported(why)),
+        };
+        report.encoder = match &video {
+            VideoOut::Linked(v) => v.codec().map(|c| c.name().to_owned()).unwrap_or_default(),
+            VideoOut::External(p) => p.describe(),
+        };
 
         let audio = match (settings.audio, audio) {
             (Some(codec), Some(source)) => {
@@ -799,14 +891,10 @@ impl Encoder {
                     ctx.set_flags(ff::codec::Flags::GLOBAL_HEADER);
                 }
                 let encoder = ctx.open_as(c).map_err(Error::Ffmpeg)?;
-                let mut stream = output.add_stream(encoder.codec()).map_err(Error::Ffmpeg)?;
-                stream.set_parameters(&encoder);
-                stream.set_time_base(ff::Rational::new(1, rate as i32));
-                let index = stream.index();
                 let frame_size = encoder.frame_size() as usize;
                 Some(AudioOut {
                     encoder,
-                    stream: index,
+                    stream: 0,
                     source,
                     frame_size,
                     channels,
@@ -819,6 +907,69 @@ impl Encoder {
             _ => None,
         };
 
+        let convert_to = match convert_to {
+            Some(f) if f != planar_pixel => {
+                Some((f, ffi::Scaler::new(planar_pixel, f, settings.width, settings.height).map_err(Error::Ffmpeg)?))
+            }
+            _ => None,
+        };
+        let first = match &video {
+            VideoOut::Linked(v) => Some((v.codec(), v.into(), v.time_base())),
+            VideoOut::External(_) => None,
+        };
+        let mut encoder = Encoder {
+            output,
+            video,
+            started: false,
+            video_stream: 0,
+            video_time_base: ff::Rational::new(settings.rate.den() as i32, settings.rate.num() as i32),
+            planar,
+            convert_to,
+            hw_frames,
+            _hw_device: hw_device,
+            audio,
+            frames: 0,
+            returned: 0,
+            report,
+            settings,
+            partial,
+        };
+        if let Some((codec, parameters, time_base)) = first {
+            encoder.begin(codec, parameters, time_base)?;
+        }
+        Ok(encoder)
+    }
+
+    /// Declares the streams and writes the header.
+    fn begin(
+        &mut self,
+        codec: Option<ff::Codec>,
+        parameters: ff::codec::Parameters,
+        time_base: ff::Rational,
+    ) -> Result<()> {
+        let (output, settings) = (&mut self.output, &self.settings);
+        self.video_time_base = time_base;
+        self.video_stream = {
+            let mut stream = output.add_stream(codec).map_err(Error::Ffmpeg)?;
+            stream.set_parameters(parameters);
+            stream.set_time_base(time_base);
+            stream.set_avg_frame_rate(ff::Rational::new(settings.rate.num() as i32, settings.rate.den() as i32));
+            stream.index()
+        };
+        if matches!(self.video, VideoOut::External(_)) {
+            ffi::label_stream(output, self.video_stream, color_tags(settings.color), settings.sample_aspect_ratio);
+        }
+        if matches!(settings.codec, VideoCodec::Hevc { .. })
+            && matches!(settings.container, Container::Mp4 | Container::Mov)
+        {
+            ffi::set_codec_tag(output, self.video_stream, *b"hvc1");
+        }
+        if let Some(audio) = &mut self.audio {
+            let mut stream = output.add_stream(audio.encoder.codec()).map_err(Error::Ffmpeg)?;
+            stream.set_parameters(&audio.encoder);
+            stream.set_time_base(ff::Rational::new(1, audio.rate as i32));
+            audio.stream = stream.index();
+        }
         let mut meta = ff::Dictionary::new();
         if let Some(tc) = &settings.timecode {
             meta.set("timecode", tc);
@@ -831,28 +982,8 @@ impl Encoder {
             opts.set("movflags", "+faststart+write_colr");
         }
         output.write_header_with(opts).map_err(Error::Ffmpeg)?;
-
-        let convert_to = match convert_to {
-            Some(f) if f != planar_pixel => {
-                Some((f, ffi::Scaler::new(planar_pixel, f, settings.width, settings.height).map_err(Error::Ffmpeg)?))
-            }
-            _ => None,
-        };
-        Ok(Encoder {
-            output,
-            video,
-            video_stream,
-            video_time_base,
-            planar,
-            convert_to,
-            hw_frames,
-            _hw_device: hw_device,
-            audio,
-            frames: 0,
-            report,
-            settings,
-            partial,
-        })
+        self.started = true;
+        Ok(())
     }
 
     /// The planar layout [`Encoder::frame`] hands out.
@@ -881,7 +1012,12 @@ impl Encoder {
 
     /// Encodes the next frame (frame numbers count from 0 at the export's first frame), and the
     /// sound up to its end.
-    pub fn write(&mut self, picture: EncoderFrame) -> Result<()> {
+    pub fn write(&mut self, mut picture: EncoderFrame) -> Result<()> {
+        if let VideoOut::External(process) = &mut self.video {
+            process.send(&mut picture)?;
+            self.frames += 1;
+            return self.take_external(false);
+        }
         let mut frame = picture.frame;
         let (space, range, primaries, transfer) = color_tags(self.settings.color);
         frame.set_color_space(space);
@@ -904,17 +1040,51 @@ impl Encoder {
             frame = frames.upload(&frame).map_err(Error::Ffmpeg)?;
         }
         frame.set_pts(Some(self.frames as i64));
-        self.video.send_frame(&frame).map_err(Error::Ffmpeg)?;
+        if let VideoOut::Linked(video) = &mut self.video {
+            video.send_frame(&frame).map_err(Error::Ffmpeg)?;
+        }
         self.frames += 1;
         self.drain_video()?;
         self.write_audio_until(self.frames)?;
         Ok(())
     }
 
+    /// Muxes what the external program has encoded so far, with the sound up to the end of the
+    /// last picture that came back; `all`: until its stream ends, every frame accounted for.
+    fn take_external(&mut self, all: bool) -> Result<()> {
+        loop {
+            let VideoOut::External(process) = &mut self.video else { return Ok(()) };
+            match process.next(all)? {
+                None => return Ok(()),
+                Some(external::Encoded::Open(parameters)) => {
+                    let base = self.video_time_base;
+                    self.begin(None, parameters, base)?;
+                }
+                Some(external::Encoded::Packet(mut packet)) => {
+                    packet.set_stream(self.video_stream);
+                    let tb =
+                        self.output.stream(self.video_stream).map(|s| s.time_base()).unwrap_or(self.video_time_base);
+                    packet.rescale_ts(self.video_time_base, tb);
+                    packet.write_interleaved(&mut self.output).map_err(Error::Ffmpeg)?;
+                    self.returned += 1;
+                    self.write_audio_until(self.returned.min(self.frames))?;
+                }
+                Some(external::Encoded::End) => {
+                    if self.returned != self.frames || !self.started {
+                        let what = format!("{} of {} pictures came back", self.returned, self.frames);
+                        return Err(process.failure(&what));
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     fn drain_video(&mut self) -> Result<()> {
+        let VideoOut::Linked(video) = &mut self.video else { return Ok(()) };
         let mut packet = ff::Packet::empty();
         loop {
-            match self.video.receive_packet(&mut packet) {
+            match video.receive_packet(&mut packet) {
                 Ok(()) => {
                     packet.set_stream(self.video_stream);
                     let tb =
@@ -1026,8 +1196,16 @@ impl Encoder {
     /// in place (the last moment a cancellation can be honoured): then the temporary file is
     /// removed, the destination is left as it was, and `Ok(None)` is returned.
     pub fn finish_unless(mut self, stop: impl Fn() -> bool) -> Result<Option<EncodeReport>> {
-        self.video.send_eof().map_err(Error::Ffmpeg)?;
-        self.drain_video()?;
+        match &mut self.video {
+            VideoOut::Linked(video) => {
+                video.send_eof().map_err(Error::Ffmpeg)?;
+                self.drain_video()?;
+            }
+            VideoOut::External(process) => {
+                process.close();
+                self.take_external(true)?;
+            }
+        }
         self.flush_audio(true)?;
         if let Some(audio) = self.audio.as_mut() {
             audio.encoder.send_eof().map_err(Error::Ffmpeg)?;
@@ -1035,23 +1213,23 @@ impl Encoder {
             self.report.audio_samples = audio.written;
         }
         self.output.write_trailer().map_err(Error::Ffmpeg)?;
-        let Encoder { output, mut partial, mut report, frames, .. } = self;
+        let Encoder { output, mut partial, mut report, frames, settings, .. } = self;
         // Close the file, then put it in place of the destination.
         drop(output);
         if stop() {
             // `partial` removes its file when dropped.
             return Ok(None);
         }
-        partial.publish()?;
+        report.path = partial.publish(settings.replace.as_ref())?;
         report.frames = frames;
-        report.bytes = std::fs::metadata(&partial.dest).map(|m| m.len()).unwrap_or(0);
+        report.bytes = std::fs::metadata(&report.path).map(|m| m.len()).unwrap_or(0);
         Ok(Some(report))
     }
 }
 
 /// Writes one picture as an OpenEXR file (half floats, ZIP compression) through FFmpeg's `exr`
 /// encoder: `rgba` is `width × height` RGBA samples, row-major.
-pub fn write_exr(path: impl AsRef<Path>, width: u32, height: u32, rgba: &[f32]) -> Result<()> {
+pub fn exr(width: u32, height: u32, rgba: &[f32]) -> Result<Vec<u8>> {
     crate::init();
     if rgba.len() != (width as usize) * (height as usize) * 4 {
         return Err(Error::Unsupported("EXR samples do not match the size".into()));
@@ -1089,8 +1267,7 @@ pub fn write_exr(path: impl AsRef<Path>, width: u32, height: u32, rgba: &[f32]) 
     while enc.receive_packet(&mut packet).is_ok() {
         out.extend_from_slice(packet.data().unwrap_or(&[]));
     }
-    std::fs::write(path.as_ref(), out).map_err(|e| Error::Io(path.as_ref().to_path_buf(), e.kind()))?;
-    Ok(())
+    Ok(out)
 }
 
 #[cfg(test)]
