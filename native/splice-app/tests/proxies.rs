@@ -279,7 +279,7 @@ fn a_missing_original_plays_from_its_proxy_and_stops_an_export() {
     step_until(&mut h, "the clip's label", |a| a.plays_proxy(&m, true, &mut Default::default()));
     shoot(&mut h, "proxies-original-missing");
 
-    let why = exported(&mut h, "refused.mov").err().expect("refused: its original is missing");
+    let why = exported(&mut h, "refused.mov").map(drop).expect_err("refused: its original is missing");
     assert!(why.contains("holiday.mp4") && why.contains("Relink"), "{why}");
     let json = splice_app::interchange::reference_json(h.state().doc.project(), None);
     assert_eq!(json["media"][0]["path"].as_str(), original.to_str(), "the original's own place");
