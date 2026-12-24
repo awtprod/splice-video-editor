@@ -347,6 +347,7 @@ fn run(args: Args, log_dir: PathBuf) {
             app.full_screen.screens = app_screens;
             let surfaces = frame_guard.clone();
             app.full_screen.surface_changes = Some(Arc::new(move || surfaces.changed()));
+            splice_engine::fonts::fonts().start();
             use raw_window_handle::HasDisplayHandle as _;
             let wayland = match cc.display_handle().map(|h| h.as_raw()) {
                 Ok(raw_window_handle::RawDisplayHandle::Wayland(w)) => Some(w.display),

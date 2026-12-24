@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 
 use serde_json::{Map, Value as Json};
+use splice_model::edit::titles;
 
 use super::sounds::Refusal;
 use crate::{Error, Result};
@@ -441,7 +442,13 @@ pub fn check_clips(
         }
         check_map(clip, "A colour setting", a.get("color"), b.get("color"), &COLOR_WRITTEN)?;
         check_map(clip, "A position setting", a.get("transform"), b.get("transform"), &TRANSFORM_WRITTEN)?;
-        check_map(clip, "A title style setting", a.get("titleStyle"), b.get("titleStyle"), &TITLE_WRITTEN)?;
+        let style = a.get("titleStyle").and_then(Json::as_object);
+        let lost = style.map_or(Vec::new(), |s| titles::left_out(s, &TITLE_WRITTEN));
+        if !lost.is_empty() {
+            return Err(unwritten(&format!("{clip}: its title style ({})", lost.join(", "))));
+        }
+        let known: Vec<&str> = titles::STYLE.iter().map(|s| s.0).collect();
+        check_map(clip, "A title style setting", a.get("titleStyle"), b.get("titleStyle"), &known)?;
         check_map(clip, "Keyframes", a.get("keyframes"), b.get("keyframes"), &KEYFRAMES_WRITTEN)?;
         check_keyframes(clip, a.get("keyframes"))
     };

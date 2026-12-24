@@ -27,6 +27,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use num_bigint::BigInt;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use serde_json::{Map, Value};
+use splice_model::edit::titles::{StyleOf, left_out};
 
 use crate::budget::Budget;
 use crate::cut::{Cut, Event, Marker, Report, Result, marker_length};
@@ -963,6 +964,10 @@ impl<'a> Writer<'a> {
         text_el(&mut item, "anamorphic", "FALSE");
         text_el(&mut item, "alphatype", "black");
         let style = &event.title_style;
+        let look = style.as_object().cloned().unwrap_or_default();
+        let of = StyleOf::map(&look);
+        let font_style =
+            1 + i32::from(of.number("fontWeight") >= 600.0) + 2 * i32::from(of.choice("fontStyle") == "italic");
         {
             let effect = item.sub("effect", &[]);
             for (tag, value) in [
@@ -999,6 +1004,13 @@ impl<'a> Writer<'a> {
                 text_el(param, "name", label);
                 text_el(param, "value", value);
             }
+            if font_style != 1 {
+                // Plain, bold, italic, bold and italic.
+                let param = effect.sub("parameter", &[]);
+                text_el(param, "parameterid", "fontstyle");
+                text_el(param, "name", "Style");
+                text_el(param, "value", font_style);
+            }
             let param = effect.sub("parameter", &[]);
             text_el(param, "parameterid", "fontcolor");
             text_el(param, "name", "Font Color");
@@ -1008,10 +1020,26 @@ impl<'a> Writer<'a> {
             }
         }
         let has_opacity_keys = event.keyframes.iter().any(|(k, v)| k == "opacity" && !v.is_empty());
-        if event.opacity != 100.0 || has_opacity_keys {
+        // (A title is moved, scaled and turned as a picture the size of the frame is.)
+        let tf = event.transform;
+        let moved = (tf.x, tf.y, tf.scale, tf.rotation) != (0.0, 0.0, 100.0, 0.0)
+            || event
+                .keyframes
+                .iter()
+                .any(|(k, v)| ["x", "y", "scale", "rotation"].contains(&k.as_str()) && !v.is_empty());
+        if event.opacity != 100.0 || has_opacity_keys || moved {
             self.picture_filters(&mut item, event, &BigInt::zero())?;
         }
         track.push(item);
+        // (The anchor is not written either; the reference's own note says its position may differ.)
+        let carried = ["fontFamily", "fontSize", "color", "x", "y", "align", "fontStyle"];
+        let mut lost = left_out(&look, &carried);
+        if [400.0, 700.0].contains(&of.number("fontWeight")) {
+            lost.retain(|w| *w != "a weight");
+        }
+        if !lost.is_empty() {
+            self.note(event, &format!("the title's look is not all carried: {} left out.", lost.join(", ")))?;
+        }
         self.note(
             event,
             &format!(
@@ -1773,7 +1801,7 @@ impl<'a, 'b> Reader<'a, 'b> {
             }
             let (start, end) = (start as i64, end as i64);
             if item.tag == "generatoritem" {
-                self.generator(item, start, end, number);
+                self.generator(item, start, end, number)?;
                 continue;
             }
             let Some(at) = self.clipitem(item, kind, number, start, end)? else {
@@ -2297,7 +2325,7 @@ impl<'a, 'b> Reader<'a, 'b> {
         Ok(())
     }
 
-    fn generator(&mut self, item: &Element, start: i64, end: i64, number: i64) {
+    fn generator(&mut self, item: &Element, start: i64, end: i64, number: i64) -> Result<()> {
         let mut text = String::new();
         for p in item.findall("effect/parameter") {
             if py::strip(or(&p.findtext("parameterid"), "")) == "str" {
@@ -2307,8 +2335,12 @@ impl<'a, 'b> Reader<'a, 'b> {
         let name = py::clean_text(or(&item.findtext("name"), "Title"), 240);
         let enabled = py::strip(or(&item.findtext("enabled"), "TRUE")).to_uppercase() != "FALSE";
         let shown = if text.is_empty() { name.clone() } else { text };
-        let clip = Clip::title(name, shown, q(start) / &self.rate, (q(end) - q(start)) / &self.rate, number, enabled);
+        let mut clip =
+            Clip::title(name, shown, q(start) / &self.rate, (q(end) - q(start)) / &self.rate, number, enabled);
+        // Moved, scaled, turned and faded as any picture (of the frame's size).
+        self.picture(item, &mut clip, int_or(item, "in", 0)?, None)?;
         self.clips.push(clip);
+        Ok(())
     }
 
     /// A Premiere graphic (Essential Graphics text) as a Splice title.

@@ -13,7 +13,7 @@ splice-app: effects edit_basics pro queue system_clipboard review fuzz edits_and
 splice-app: strips titles about alpha_robust session_end effects_bench playback_bench quit_failure redaction_lint
 
 [app-2]
-splice-app: unit integrate sound_fx transitions safety ui paths sound easing adjustment saving nests alpha ramp recovery
+splice-app: unit title_design integrate sound_fx transitions safety ui paths sound easing adjustment saving nests alpha ramp recovery
 splice-app: playback
 
 [engine]

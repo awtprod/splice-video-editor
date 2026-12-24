@@ -14,7 +14,7 @@ use splice_render::{
     BlendSpace, Canvas, Compositor, EdgeMask, Encoding, Gpu, GpuFrame, Layer, Uploader, composite::TARGET_FORMAT,
 };
 
-use crate::geometry::{crop_rect, layer_affine, output_map};
+use crate::geometry::{crop_rect, layer_affine, output_map, title_affine};
 use crate::plan::{self, Content, FramePlan, LayerPlan, Op, Pick, SequenceId, Strictness};
 use crate::{EngineError, EngineOptions, Notice, NoticeKind, Result, resolve_media};
 
@@ -67,6 +67,9 @@ pub struct Placement {
     /// The picture's display aspect (width × pixel aspect ÷ height): what its masks and crop
     /// feather are drawn with.
     pub aspect: f64,
+    /// The part of the picture that shows something, in its pixels (left, top, right, bottom):
+    /// a title's letters and their box; the whole picture otherwise.
+    pub ink: [f64; 4],
 }
 
 /// An open source: its index, its decoder (from the pool; none while a playback session's
@@ -242,6 +245,8 @@ fn nest_key(
 struct Picture {
     frame: Arc<GpuFrame>,
     origin: (f64, f64),
+    /// A title: its pixels to the sequence's one, and where its ink is.
+    title: Option<(f64, [f64; 4])>,
     /// The file and source frame number it shows (files only; stabilisation looks its
     /// transform up, for that file).
     number: Option<u64>,
@@ -252,15 +257,48 @@ struct Picture {
 
 impl Picture {
     fn at(frame: Arc<GpuFrame>) -> Picture {
-        Picture { frame, origin: (0.0, 0.0), number: None, path: None, raw: false }
+        Picture { frame, origin: (0.0, 0.0), title: None, number: None, path: None, raw: false }
     }
 
     fn source(frame: Arc<GpuFrame>, number: u64, path: &Path) -> Picture {
-        Picture { frame, origin: (0.0, 0.0), number: Some(number), path: Some(path.to_path_buf()), raw: false }
+        Picture { number: Some(number), path: Some(path.to_path_buf()), ..Picture::at(frame) }
     }
 
     fn developed(frame: Arc<GpuFrame>) -> Picture {
         Picture { raw: true, ..Picture::at(frame) }
+    }
+}
+
+/// Titles kept for reuse, and their pixels' bytes together: past either the ones shown longest ago
+/// go, but never one the frame being drawn has used (three animated titles at 4K are drawn once
+/// however large they are).
+const TITLES: usize = 128;
+const TITLE_BYTES: usize = 384 << 20;
+
+/// A rasterised title (`None`: it draws nothing) and what to say about it.
+struct KeptTitle {
+    picture: Option<Picture>,
+    notes: Vec<String>,
+    bytes: usize,
+    /// The engine frame that last showed it.
+    used: u64,
+}
+
+/// Rasterised titles by everything their pictures depend on.
+#[derive(Default)]
+struct TitleCache {
+    kept: HashMap<String, KeptTitle>,
+    /// Titles rasterised (diagnostics and tests).
+    drawn: u64,
+}
+
+impl TitleCache {
+    fn trim(&mut self, frame: u64) {
+        while self.kept.len() > TITLES || self.kept.values().map(|t| t.bytes).sum::<usize>() > TITLE_BYTES {
+            let old = self.kept.iter().filter(|(_, t)| t.used < frame).min_by_key(|(_, t)| t.used);
+            let Some(key) = old.map(|(k, _)| k.clone()) else { return };
+            self.kept.remove(&key);
+        }
     }
 }
 
@@ -298,7 +336,7 @@ pub struct Engine {
     canvas: Canvas,
     sources: HashMap<PathBuf, Source>,
     gpu_frames: GpuCache,
-    titles: HashMap<String, Option<Picture>>,
+    titles: TitleCache,
     black: Option<Arc<GpuFrame>>,
     /// Solid colours (the multicam viewer's tiles and borders).
     solids: HashMap<[u8; 4], Arc<GpuFrame>>,
@@ -378,7 +416,7 @@ impl Engine {
             compositor,
             canvas: Canvas::new(gpu),
             sources: HashMap::new(),
-            titles: HashMap::new(),
+            titles: TitleCache::default(),
             black: None,
             solids: HashMap::new(),
             scratch: Vec::new(),
@@ -533,7 +571,7 @@ impl Engine {
         self.black = None;
         self.solids.clear();
         self.gpu_frames.entries.clear();
-        self.titles.clear();
+        self.titles.kept.clear();
         self.prefetched.clear();
         self.chains.clear();
         self.compositor.release_colour();
@@ -582,6 +620,11 @@ impl Engine {
     /// Nested-sequence frames found in the cache and drawn (diagnostics and tests).
     pub fn nest_cache_stats(&self) -> (u64, u64) {
         (self.nests.hits, self.nests.misses)
+    }
+
+    /// Titles rasterised so far (diagnostics and tests): moving or fading one draws it no more.
+    pub fn titles_drawn(&self) -> u64 {
+        self.titles.drawn
     }
 
     /// Renders `time` of a sequence into `target`, an `Rgba16Float` texture made by the caller
@@ -853,7 +896,8 @@ impl Engine {
         report.timings.composite_ms += sub.timings.composite_ms;
         report.dissolves += sub.dissolves;
         report.sources.extend(prefix(&sub.sources));
-        if cacheable {
+        // (A title drawn before the fonts were read is drawn again.)
+        if cacheable && !crate::title::waiting(&sub.notices) {
             self.nests.put(key, NestEntry { frame: frame.clone(), sources: sub.sources, notices: sub.notices });
         }
         Ok(Some(Picture::at(frame)))
@@ -950,6 +994,7 @@ impl Engine {
                 to_output: output_map(plan.width, plan.height, ow, oh),
                 output: (ow, oh),
                 aspect: f64::from(plan.width) / f64::from(plan.height.max(1)),
+                ink: [0.0, 0.0, f64::from(plan.width), f64::from(plan.height)],
             });
             if let Some(colour) = self.colour(seq, &adj, &frame.frame)?
                 && adj.opacity > 0.0
@@ -984,20 +1029,39 @@ impl Engine {
             .iter()
             .zip(colours)
             .zip(fxs)
-            .map(|(((l, p), colour), fx)| Layer { colour, fx, ..self.layer(plan, l, &p.frame, p.origin, ow, oh) })
+            .map(|(((l, p), colour), fx)| Layer { colour, fx, ..self.layer(plan, l, p, ow, oh) })
             .collect();
-        for ((l, _), layer) in pending.iter().zip(&layers) {
-            let (w, h) = layer.frame.full;
-            report.placed.push(Placement {
-                clip: l.clip.clone(),
-                picture: (w, h),
-                to_output: from_full(layer.frame).then(layer.transform),
-                output: (ow, oh),
-                aspect: {
-                    let par = layer.frame.sample_aspect_ratio.map_or(1.0, |r| r.to_f64()).clamp(0.01, 100.0);
-                    f64::from(w) * par / f64::from(h.max(1))
+        for ((l, p), layer) in pending.iter().zip(&layers) {
+            let (fw, fh) = (f64::from(plan.width), f64::from(plan.height));
+            // (The picture as it is in the file, whatever size it was decoded at.)
+            let picture = layer.frame.full;
+            let (w, h) = (f64::from(picture.0), f64::from(picture.1));
+            let par = layer.frame.sample_aspect_ratio.map_or(1.0, |r| r.to_f64()).clamp(0.01, 100.0);
+            let place = match p.title {
+                // A title's picture is the frame its text is laid out in, whatever was rasterised.
+                Some((_, ink)) => Placement {
+                    clip: l.clip.clone(),
+                    picture: (plan.width, plan.height),
+                    to_output: title_affine(plan.width, plan.height, &l.transform).then(output_map(
+                        plan.width,
+                        plan.height,
+                        ow,
+                        oh,
+                    )),
+                    output: (ow, oh),
+                    aspect: fw / fh.max(1.0),
+                    ink,
                 },
-            });
+                None => Placement {
+                    clip: l.clip.clone(),
+                    picture,
+                    to_output: from_full(layer.frame).then(layer.transform),
+                    output: (ow, oh),
+                    aspect: w * par / h.max(1.0),
+                    ink: [0.0, 0.0, w, h],
+                },
+            };
+            report.placed.push(place);
         }
         if *cleared {
             self.compositor.compose_over(gpu, target, &layers)?;
@@ -1010,21 +1074,18 @@ impl Engine {
         Ok(())
     }
 
-    fn layer<'a>(
-        &self,
-        plan: &FramePlan,
-        l: &LayerPlan,
-        frame: &'a GpuFrame,
-        origin: (f64, f64),
-        ow: u32,
-        oh: u32,
-    ) -> Layer<'a> {
+    fn layer<'a>(&self, plan: &FramePlan, l: &LayerPlan, picture: &'a Picture, ow: u32, oh: u32) -> Layer<'a> {
+        let frame: &'a GpuFrame = &picture.frame;
         let (w, h) = (plan.width, plan.height);
         let out = output_map(w, h, ow, oh);
         let transform = match &l.content {
             Content::Title(_) => {
-                // Titles are placed by their own layout (no transform).
-                splice_render::Affine::translate(origin.0, origin.1).then(out)
+                // Placed in the frame by their own layout; the frame is what moves.
+                let scale = picture.title.map_or(1.0, |t| t.0);
+                splice_render::Affine::translate(picture.origin.0, picture.origin.1)
+                    .then(splice_render::Affine::scale(1.0 / scale, 1.0 / scale))
+                    .then(title_affine(w, h, &l.transform))
+                    .then(out)
             }
             Content::Black => {
                 // A frame-sized picture, as Premiere's generator is.
@@ -1265,6 +1326,76 @@ impl Engine {
         Ok(Some(splice_render::LayerColour { chain, mix: p.b.as_ref().map_or(0.0, |b| b.1 as f32) }))
     }
 
+    /// A title's picture, rasterised when it or the frame's size changed.
+    fn title_picture(
+        &mut self,
+        gpu: &Gpu,
+        plan: &FramePlan,
+        layer: &LayerPlan,
+        title: &Arc<crate::plan::TitlePlan>,
+        strict: Strictness,
+        report: &mut FrameReport,
+    ) -> Result<Option<Picture>> {
+        use crate::title;
+        let mut title = title.clone();
+        if self.matte_view.as_ref() == Some(&layer.clip) && !title.framed {
+            // The matte is of the frame, black where there is no text.
+            Arc::make_mut(&mut title).framed = true;
+        }
+        let key = format!("{title:?}|{}x{}", plan.width, plan.height);
+        let frame = self.frame.get();
+        if !self.titles.kept.contains_key(&key) {
+            let export = strict == Strictness::Export;
+            let wait = if export { title::EXPORT_WAIT } else { title::MONITOR_WAIT };
+            let t = Instant::now();
+            let made = title::render_plan(&title, plan.width, plan.height, wait);
+            self.titles.drawn += 1;
+            report.timings.decode_ms += t.elapsed().as_secs_f64() * 1e3;
+            let mut kept = KeptTitle { picture: None, notes: Vec::new(), bytes: 0, used: frame };
+            if let Some(img) = made {
+                if img.faults.waiting && export {
+                    return Err(EngineError::Plan(
+                        "This computer's fonts could not be read in time to draw the titles.".into(),
+                    ));
+                }
+                let want = crate::fonts::FaceStyle { weight: title.look.weight, italic: title.look.italic };
+                kept.notes = img.faults.notes(&title.style.font, want);
+                kept.bytes = img.rgba.len();
+                let f = rgba_frame(img.width, img.height, img.rgba);
+                let t = Instant::now();
+                let uploaded = Arc::new(self.uploader.upload(gpu, &f)?);
+                report.timings.upload_ms += t.elapsed().as_secs_f64() * 1e3;
+                kept.picture = Some(Picture {
+                    origin: (f64::from(img.x), f64::from(img.y)),
+                    title: Some((img.scale, img.ink)),
+                    ..Picture::at(uploaded)
+                });
+                if img.faults.waiting {
+                    // Drawn again, in its own font, once the fonts have been read.
+                    let picture = kept.picture.clone();
+                    self.say(layer, &kept.notes, report);
+                    return Ok(picture);
+                }
+            }
+            self.titles.kept.insert(key.clone(), kept);
+            self.titles.trim(frame);
+        }
+        let Some(kept) = self.titles.kept.get_mut(&key) else { return Ok(None) };
+        kept.used = frame;
+        let (picture, notes) = (kept.picture.clone(), kept.notes.clone());
+        self.say(layer, &notes, report);
+        Ok(picture)
+    }
+
+    /// Reports warnings about a layer.
+    fn say(&mut self, layer: &LayerPlan, notes: &[String], report: &mut FrameReport) {
+        for n in notes {
+            let n = Notice { clip: Some(layer.clip.clone()), kind: NoticeKind::Warning(n.clone()) };
+            self.note(std::slice::from_ref(&n));
+            report.notices.push(n);
+        }
+    }
+
     /// The uploaded picture for a layer.
     fn picture(
         &mut self,
@@ -1283,38 +1414,7 @@ impl Engine {
                 }
                 return Ok(self.black.clone().map(Picture::at));
             }
-            Content::Title(style) => {
-                let key = format!("{:?}|{}x{}", style, plan.width, plan.height);
-                if let Some(t) = self.titles.get(&key) {
-                    return Ok(t.clone());
-                }
-                let made = match crate::title::render(style, plan.width, plan.height) {
-                    Some(img) => {
-                        if img.font_fallback {
-                            let n = Notice {
-                                clip: Some(layer.clip.clone()),
-                                kind: NoticeKind::Warning(format!(
-                                    "font {:?} is not available; DM Sans is used",
-                                    style.font
-                                )),
-                            };
-                            self.note(std::slice::from_ref(&n));
-                            report.notices.push(n);
-                        }
-                        let f = rgba_frame(img.width, img.height, img.rgba);
-                        Some(Picture {
-                            frame: Arc::new(self.uploader.upload(gpu, &f)?),
-                            origin: (img.x as f64, img.y as f64),
-                            number: None,
-                            path: None,
-                            raw: false,
-                        })
-                    }
-                    None => None,
-                };
-                self.titles.insert(key, made.clone());
-                return Ok(made);
-            }
+            Content::Title(title) => return self.title_picture(gpu, plan, layer, title, strict, report),
             Content::Video { media, time, pick, .. } => (media, *time, *pick),
             Content::Still { media, .. } => (media, Time::ZERO, Pick::First),
             Content::Nested { media, plan } => {
@@ -1991,4 +2091,29 @@ fn rgba_frame(w: u32, h: u32, data: Vec<u8>) -> VideoFrame {
         overridden: Default::default(),
     };
     VideoFrame::from_planes(w, h, layout, vec![Plane { data, width: w, height: h, row_bytes: w as usize * 4 }], color)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn titles_kept_are_bounded_but_never_dropped_while_they_show() {
+        let title = |used, bytes| KeptTitle { picture: None, notes: Vec::new(), bytes, used };
+        let mut c = TitleCache::default();
+        for i in 0..TITLES as u64 + 10 {
+            c.kept.insert(format!("{i}"), title(i, 1));
+            c.trim(i);
+        }
+        assert_eq!(c.kept.len(), TITLES);
+        assert!(!c.kept.contains_key("9") && c.kept.contains_key("10"), "the ones shown longest ago go");
+        // Three huge ones in one frame all stay, and everything older goes.
+        for k in ["a", "b", "c"] {
+            c.kept.insert(k.into(), title(1000, TITLE_BYTES / 2));
+        }
+        c.trim(1000);
+        assert_eq!(c.kept.len(), 3);
+        c.trim(1001);
+        assert!(c.kept.values().map(|t| t.bytes).sum::<usize>() <= TITLE_BYTES);
+    }
 }

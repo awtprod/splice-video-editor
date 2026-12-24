@@ -115,6 +115,9 @@ pub enum Command {
     },
     /// A title's text and style changed.
     SetTitle(ClipId, Box<splice_model::edit::titles::TitlePatch>),
+    /// A picture's position, percent from the frame's middle (a keyframe at the playhead for what
+    /// is animated).
+    MovePicture(ClipId, (f64, f64)),
     /// Nest the selected clips as a sequence of this name (blank: the next free name).
     Nest(String),
     /// Step into the nested sequence held by this media item.
@@ -580,6 +583,14 @@ impl SpliceApp {
                     self.inspector.title.text = patch.text;
                 }
                 done?;
+            }
+            Command::MovePicture(id, at) => {
+                let clip = self.doc.project().clip(&id).cloned().ok_or("That clip is gone.")?;
+                let (local, frame) = (self.clip_local(&clip), self.doc.project().frame_rate.frame());
+                self.edit(|p, c, _| {
+                    crate::grade::edit_clip(p, &id, c, |c| crate::title_drag::put_at(c, at, local, frame))
+                })?;
+                self.inspector.clip = None;
             }
             Command::Nest(name) => self.nest_selection(&name)?,
             Command::EnterNest(media) => self.enter_nest(&media)?,

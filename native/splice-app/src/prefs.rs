@@ -48,6 +48,9 @@ pub struct Prefs {
     pub show_dropped: bool,
     /// The screen the full-screen picture was last put on, by name.
     pub full_screen_on: Option<String>,
+    /// Looks saved for titles.
+    #[serde(deserialize_with = "crate::title_looks::read")]
+    pub title_looks: Vec<crate::title_looks::Look>,
 }
 
 impl Default for Prefs {
@@ -71,6 +74,7 @@ impl Default for Prefs {
             paused_resolution: crate::resolution::Resolution::Full,
             show_dropped: true,
             full_screen_on: None,
+            title_looks: Vec::new(),
         }
     }
 }

@@ -389,6 +389,12 @@ impl EngineRenderer {
         (self.grid.as_ref(), self.extra_error.as_deref())
     }
 
+    /// Whether the frame on screen has a title from before the computer's fonts were read, and
+    /// they are now.
+    fn late(&self) -> bool {
+        splice_engine::title::waiting(&self.notices) && splice_engine::fonts::fonts().ready().is_some()
+    }
+
     /// Like [`ProgramRenderer::render`], presenting the second picture (if asked) in `extra`.
     fn render_both(
         &mut self,
@@ -405,6 +411,10 @@ impl EngineRenderer {
         }
         self.start(ctx);
         self.take(ctx, view, extra);
+        // (Once: the frame on screen is from before the last time.)
+        if self.late() && self.shown.as_ref().is_some_and(|d| d.key.redraws == self.redraws) {
+            self.redraws += 1;
+        }
         let playing = req.playing.filter(|r| *r != 0.0 && r.is_finite());
         let halvings = match (playing.is_some(), self.resolution) {
             (true, (Resolution::Automatic, _)) => self.count.automatic,

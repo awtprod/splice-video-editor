@@ -230,8 +230,15 @@ fn a_sounds_own_crossfade_goes_with_the_cut_it_was_on() {
     }
 }
 
-const SOUND: Attributes =
-    Attributes { motion: false, opacity: false, effects: false, colour: false, speed: false, sound: true };
+const SOUND: Attributes = Attributes {
+    title: false,
+    motion: false,
+    opacity: false,
+    effects: false,
+    colour: false,
+    speed: false,
+    sound: true,
+};
 
 #[test]
 fn pasted_sound_attributes_land_and_their_automation_fits_the_clip() {
