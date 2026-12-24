@@ -27,6 +27,12 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     ONE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The FFmpeg a test's preferences name: the one the tests make their media with, which CI does
+/// not have on PATH (`None`: look there).
+fn users_ffmpeg() -> Option<PathBuf> {
+    std::env::var_os("SPLICE_TEST_FFMPEG").map(PathBuf::from)
+}
+
 /// `repeats` two-second clips in a small sequence.
 fn cut(app: &mut SpliceApp, m: &common::Media, repeats: usize) {
     let rate = FrameRate::new(24000, 1001).unwrap();
@@ -258,6 +264,7 @@ fn the_dialog_offers_presets_quality_and_a_size_and_remembers_them() {
     let dir = common::scratch("queue-dialog");
     let m = common::media(&dir);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    app.prefs.ffmpeg = users_ffmpeg();
     cut(&mut app, &m, 2);
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
     open_export(&mut h);
@@ -298,7 +305,7 @@ fn the_dialog_offers_presets_quality_and_a_size_and_remembers_them() {
         splice_app::encoders::state("h264", a.prefs.ffmpeg.as_deref(), &ctx).is_some()
     });
     steps(&mut h, 2);
-    let found = splice_app::encoders::find("h264", None);
+    let found = splice_app::encoders::find("h264", users_ffmpeg().as_deref());
     match &found {
         Ok(f) => {
             let tail = f.what[1..].to_string();
@@ -393,7 +400,8 @@ fn the_rates_chosen_reach_the_file() {
     let dir = common::scratch("queue-rates");
     let m = common::media(&dir);
     let Some((mut app, _rs)) = gpu_app(&dir) else { return };
-    if let Err(why) = splice_app::encoders::find("h264", None) {
+    app.prefs.ffmpeg = users_ffmpeg();
+    if let Err(why) = splice_app::encoders::find("h264", app.prefs.ffmpeg.as_deref()) {
         println!("skipped: {why}");
         return;
     }

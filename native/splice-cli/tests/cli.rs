@@ -311,7 +311,10 @@ fn h264_through_the_users_ffmpeg_carries_picture_sound_and_timecode() {
     let (wav, project) = with_sound(&dir);
     let p = write(&dir, "p.json", &project);
     let out = dir.join("out.mp4");
-    let o = splice(&["export", &s(&p), &s(&out), "--codec", "h264_ffmpeg", "--audio-bitrate", "320000", "--json"]);
+    // (Named: CI does not have it on PATH.)
+    let own = tm::ffmpeg_program();
+    let to = ["export", &s(&p), &s(&out), "--codec", "h264_ffmpeg", "--ffmpeg", &own];
+    let o = splice(&[&to[..], &["--audio-bitrate", "320000", "--json"]].concat());
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let report: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert!(report["encode"]["encoder"].as_str().unwrap().starts_with("libx264"), "{report}");
