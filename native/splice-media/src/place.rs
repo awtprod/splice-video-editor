@@ -88,11 +88,23 @@ impl Leave {
     }
 }
 
+/// Gives `temp` the name `dest`, and the permissions and group of the file it replaces there.
+pub fn replace(temp: &Path, dest: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if let Ok(old) = std::fs::metadata(dest) {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+        // As far as the file system and the user's groups allow: neither is a reason to fail.
+        let _ = chown(temp, None, Some(old.gid()));
+        let _ = std::fs::set_permissions(temp, std::fs::Permissions::from_mode(old.mode() & 0o777));
+    }
+    std::fs::rename(temp, dest)
+}
+
 /// Gives `temp` the name `dest`, replacing the file there only if `leave` covers it; otherwise
 /// [`place_beside`]: the name it got.
 pub fn place_with(temp: &Path, dest: &Path, leave: Option<&Leave>) -> Result<PathBuf> {
     if leave.is_some_and(|l| l.covers(dest)) {
-        std::fs::rename(temp, dest).map(|()| dest.to_path_buf())
+        replace(temp, dest).map(|()| dest.to_path_buf())
     } else {
         place_beside(temp, dest)
     }
@@ -119,6 +131,33 @@ mod tests {
         assert_eq!(read(&temp), "d", "still there to be put elsewhere");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// A replaced file's permissions are the new one's; a new name gets the usual ones.
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_file_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("splice-permissions-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (temp, dest) = (dir.join(".temp"), dir.join("cut.mov"));
+        let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777;
+        for asked in [0o666, 0o600, 0o444] {
+            std::fs::write(&dest, "old").unwrap();
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(asked)).unwrap();
+            std::fs::write(&temp, "new").unwrap();
+            let usual = mode(&temp);
+            assert_eq!(place_with(&temp, &dest, Some(&Leave::of(&dest))).unwrap(), dest);
+            assert_eq!((mode(&dest), std::fs::read_to_string(&dest).unwrap().as_str()), (asked, "new"));
+            // Beside it, none are taken over.
+            std::fs::write(&temp, "new").unwrap();
+            let beside = place_with(&temp, &dest, None).unwrap();
+            assert_eq!(mode(&beside), usual);
+            std::fs::remove_file(&beside).unwrap();
+            std::fs::remove_file(&dest).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn leave_is_for_the_file_not_its_name() {
         let dir = std::env::temp_dir().join(format!("splice-leave-{}", std::process::id()));
@@ -145,6 +184,12 @@ mod tests {
         write(&temp, "made");
         assert_eq!(place_with(&temp, &dest, Some(&leave)).unwrap(), dest);
         assert_eq!(read(&dest), "made", "replaced, as agreed");
+        // The same file and size, written again since.
+        let leave = Leave::of(&dest);
+        write(&dest, "late");
+        let later = leave.file.as_ref().unwrap().modified.unwrap() + std::time::Duration::from_secs(1);
+        std::fs::File::options().write(true).open(&dest).unwrap().set_modified(later).unwrap();
+        assert!(!leave.covers(&dest));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

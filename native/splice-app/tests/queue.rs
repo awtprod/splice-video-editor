@@ -14,9 +14,9 @@ use egui::{Event, Modifiers, PointerButton, Pos2, Role};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 use splice_app::app::{SpliceApp, Tab};
-use splice_app::commands::Command;
+use splice_app::commands::{Command, SelectMode};
 use splice_app::dialogs::Dialog;
-use splice_app::export::{Colour, ExportSettings, Mixdown};
+use splice_app::export::{Colour, ExportSettings, Mixdown, Span};
 use splice_app::guard::Leave;
 use splice_app::keymap::Action;
 use splice_app::queue::State;
@@ -160,6 +160,18 @@ fn warnings(a: &SpliceApp, job: usize) -> Vec<String> {
     }
 }
 
+/// The status bar says `what`, in the colour of a failure, and still does after an edit (nobody may
+/// have looked at it yet).
+fn stays_in_the_status_bar(h: &mut Harness<'_, SpliceApp>, what: &str) {
+    let depth = h.state().doc.editor.undo_depth();
+    h.state_mut().run(Command::Action(Action::AddMarker)).unwrap();
+    assert_eq!(h.state().doc.editor.undo_depth(), depth + 1);
+    h.state_mut().run(Command::Action(Action::Undo)).unwrap();
+    h.step();
+    let status = h.state().status.as_ref().expect("a message");
+    assert!(status.error && status.text.contains(what), "{what}: {}", status.text);
+}
+
 /// Steps until the running export has rendered a frame.
 fn rendering(h: &mut Harness<'_, SpliceApp>) {
     step_until(h, "the first frame", |a| a.export.as_ref().is_some_and(|j| j.progress().0 > 0));
@@ -224,6 +236,15 @@ fn queued_exports_run_in_turn_and_keep_the_project_as_it_was() {
     // Editing goes on: a second clip, exported behind them, then another project altogether.
     h.state_mut().run(Command::Place(PlaceMode::Append)).unwrap();
     h.state_mut().queue_export(settings(&dir, "two")).unwrap();
+    // One clip selected when its export is queued, all of them after.
+    let ids = |a: &SpliceApp, end: usize| a.doc.project().clips.iter().take(end).map(|c| c.id.clone()).collect();
+    let first = ids(h.state(), 1);
+    h.state_mut().select(first, SelectMode::Replace);
+    let mut s = settings(&dir, "selected");
+    s.span = Span::Selection;
+    h.state_mut().queue_export(s).unwrap();
+    let all = ids(h.state(), usize::MAX);
+    h.state_mut().select(all, SelectMode::Replace);
     steps(&mut h, 2);
     let now = states(h.state());
     assert_eq!(now.iter().filter(|s| **s == State::Running).count(), 1, "one at a time: {now:?}");
@@ -242,6 +263,7 @@ fn queued_exports_run_in_turn_and_keep_the_project_as_it_was() {
     assert_eq!(frames(&dir.join("one.mov")), "48", "the sequence as it was when queued");
     assert_eq!(frames(&dir.join("one-again.mov")), "48");
     assert_eq!(frames(&dir.join("two.mov")), "60");
+    assert_eq!(frames(&dir.join("selected.mov")), "12", "the selection it was queued with");
     steps(&mut h, 2);
     shoot(&mut h, "queue-02-done");
     // Reveal opens the folder; Clear finished empties the list.
@@ -279,6 +301,7 @@ fn a_waiting_job_never_writes_over_what_appeared_or_is_read_since() {
     steps(&mut h, 2);
     let now = states(h.state());
     assert!(matches!(now[0], State::Done(..)), "{now:?}");
+    stays_in_the_status_bar(&mut h, "already exists");
     assert!(
         matches!(&now[1], State::Failed(why, files) if why.contains("already exists") && files.len() == 1),
         "{now:?}"
@@ -498,11 +521,74 @@ fn a_file_to_be_replaced_stays_once_the_open_project_reads_it() {
     step_until(&mut h, "the first export", |a| a.queue.unfinished() == 1);
     rendering(&mut h);
     h.state_mut().run(Command::Import(vec![dir.join("read.mov")])).unwrap();
+    common::wait_probes(h.state_mut());
+    common::media_id(h.state(), &dir.join("read.mov"));
+    // The job looks the files up, not the interface thread (a share may take long to answer).
+    let looked = splice_app::document::resolved_on_this_thread();
+    h.state_mut().take_export();
+    assert_eq!(splice_app::document::resolved_on_this_thread(), looked);
+    // Taken out again: it still stays (the import can be redone, and a job waiting may read it).
+    h.state_mut().run(Command::Action(Action::Undo)).unwrap();
+    assert!(h.state().export.is_some(), "all while it ran");
     exported(&mut h, "the queue", |_| ());
     assert_eq!(frames(&dir.join("old.mov")), "96", "replaced, as agreed");
     assert!(warnings(h.state(), 0).is_empty());
     assert!(std::fs::read(dir.join("read.mov")).unwrap() == footage, "the project reads it");
     assert_eq!(frames(&dir.join("read 2.mov")), "96");
+}
+
+/// Captions that cannot be written leave a finished movie finished: the dialog, the queue row and
+/// the status bar say where the movie is, which caption files are missing and why.
+#[cfg(unix)]
+#[test]
+fn a_finished_movie_whose_captions_fail_is_finished() {
+    let _serial = serial();
+    let dir = common::scratch("queue-no-captions");
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &clip(), 1);
+    app.run(Command::AddCaption).unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    // A name with just room for the movie's temporary one, not for the captions' (longer by 4).
+    let name = "n".repeat(222 - std::process::id().to_string().len());
+    let mut s = settings(&dir, &name);
+    s.caption_files = vec![CaptionFile::Srt, CaptionFile::Vtt];
+    let files = |n: &str| ["mov", "srt", "vtt"].map(|e| dir.join(format!("{n}.{e}")));
+    h.state_mut().dialog = Some(Dialog::Export(Box::new(s.clone()), None));
+    click(&mut h, "Export");
+    exported(&mut h, "the export", |_| ());
+    for from_the_dialog in [true, false] {
+        let (job, name) = if from_the_dialog { (0, name.clone()) } else { (1, format!("m{}", &name[1..])) };
+        if !from_the_dialog {
+            click(&mut h, "Close");
+            s.path = files(&name)[0].clone();
+            h.state_mut().queue_export(s.clone()).unwrap();
+            exported(&mut h, "the queue", |_| ());
+        }
+        let [movie, srt, vtt] = files(&name);
+        assert_eq!(frames(&movie), "12");
+        assert!(!srt.exists() && !vtt.exists());
+        let missing =
+            [&srt, &vtt].map(|p| format!("The caption file could not be written: {}: File name", p.display()));
+        let said = warnings(h.state(), job);
+        assert!(said.len() == 2 && said.iter().zip(&missing).all(|(a, b)| a.starts_with(b)), "{said:?}");
+        steps(&mut h, 2);
+        if from_the_dialog {
+            h.get_by_label("Export finished");
+            h.get_by_label_contains(&format!("Wrote {} (12 frames", movie.display()));
+        } else {
+            h.state_mut().show_tab(Tab::Queue);
+            steps(&mut h, 2);
+        }
+        for what in &missing {
+            assert!(h.get_all_by_label_contains(what).count() >= 1);
+        }
+        shoot(&mut h, if from_the_dialog { "queue-13-no-captions" } else { "queue-14-no-captions-row" });
+        stays_in_the_status_bar(
+            &mut h,
+            &format!("Exported, but not all its captions: {}. {}", movie.display(), missing[0]),
+        );
+        assert!(h.state().status.as_ref().unwrap().text.contains(&missing[1]));
+    }
 }
 
 /// Leave to replace a file is for that file: another put in its place while the job waits, while
@@ -597,6 +683,7 @@ fn a_job_is_cancelled_retried_and_removed_from_the_panel() {
     click(&mut h, "Cancel export");
     exported(&mut h, "the cancelled job", |_| ());
     assert_eq!(states(h.state()), [State::Cancelled]);
+    stays_in_the_status_bar(&mut h, "Export: ");
     let left: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
         .flatten()

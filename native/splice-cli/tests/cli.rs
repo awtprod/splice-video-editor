@@ -260,10 +260,26 @@ fn small_outputs_never_leave_half_a_file() {
         names.filter(|n| n.starts_with('.')).collect::<Vec<_>>()
     };
     let movie = s(&dir.join("movie.mov"));
+    // Whoever could read and write the file replaced still can (the movie's too).
+    #[cfg(unix)]
+    let (set, mode) = {
+        use std::os::unix::fs::PermissionsExt as _;
+        (
+            |p: &Path| std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o606)).unwrap(),
+            |p: &Path| p.metadata().unwrap().permissions().mode() & 0o777,
+        )
+    };
+    #[cfg(unix)]
+    {
+        std::fs::write(&movie, b"an earlier one").unwrap();
+        set(Path::new(&movie));
+    }
     for name in ["f.png", "f.exr", "f.rgba16f", "n.json", "r.json"] {
         let (out, kept) = (dir.join(name), dir.join(format!("kept-{name}")));
         std::fs::write(&out, b"an earlier one").unwrap();
         std::fs::hard_link(&out, &kept).unwrap();
+        #[cfg(unix)]
+        set(&out);
         let to = s(&out);
         let args = match name {
             "n.json" => vec!["convert", &p, &to],
@@ -287,7 +303,11 @@ fn small_outputs_never_leave_half_a_file() {
         // The new file took the name: nothing was written into the earlier one.
         assert_eq!(std::fs::read(&kept).unwrap(), b"an earlier one", "{name}");
         assert!(left().is_empty(), "{name}: {:?}", left());
+        #[cfg(unix)]
+        assert_eq!(mode(&out), 0o606, "{name}");
     }
+    #[cfg(unix)]
+    assert_eq!(mode(Path::new(&movie)), 0o606);
     // A pipe and a device are written directly.
     #[cfg(unix)]
     {

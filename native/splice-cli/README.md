@@ -28,7 +28,7 @@ Nothing is written over a file that is read: `export` (its `--report` too), `ren
 `convert` refuse an output that is the project file or any media it names (nested sequences,
 relative and `--media-root` paths, the frames of a RAW sequence), and `raw develop` its source's
 frames, by any name (a link, `..`, letter case): exit status 2, before any work. Any other existing
-file is replaced, once the new one is complete (a device or a pipe is written directly). `--report`
+file is replaced, once the new one is complete, and keeps its permissions (a device or a pipe is written directly). `--report`
 cannot name the exported file. Ctrl-C, SIGTERM or a closed terminal stops an export and leaves its destination
 as it was (on Windows Ctrl-C and Ctrl-Break; closing the console window ends the program at once
 and can leave its temporary file).

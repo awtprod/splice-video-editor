@@ -78,7 +78,7 @@ pub struct Queue {
     last_id: u64,
     /// [`STALL`] (tests wait less).
     pub stall: Duration,
-    /// What the open project read when the running job's file was last checked against it.
+    /// What the open project read when the running job was last told.
     seen: Option<Reads>,
     /// The question before quitting: when it appeared or was last pressed too soon, and whether
     /// it can be answered yet.
@@ -245,25 +245,22 @@ impl SpliceApp {
         job.state = State::Running;
         let shown = job.settings.path.display().to_string();
         self.notify(format!("Exporting {shown}…"));
-        self.export = Some(running);
+        running.reads_now(reads.clone());
         self.queue.seen = Some(reads);
+        self.export = Some(running);
         Ok(())
     }
 
     /// While a job that replaces a file runs: what the open project reads may have changed (that
-    /// very file imported, another project opened), and then the file stays. Only what changed is
-    /// looked up: this runs on the interface thread, after every edit.
+    /// very file imported, another project opened), and then the file stays. The job looks the
+    /// files up itself: this runs on the interface thread, after every edit.
     fn protect_replaced(&mut self) {
-        let Some(running) = self.export.as_ref().filter(|j| j.may_replace()) else { return };
+        let Some(running) = self.export.as_ref().filter(|j| j.settings.replace.is_some()) else { return };
         let reads = self.reads();
-        let seen = self.queue.seen.as_ref();
-        if seen.is_some_and(|s| reads.same(s)) {
-            return;
+        if !self.queue.seen.as_ref().is_some_and(|s| reads.same(s)) {
+            running.reads_now(reads.clone());
+            self.queue.seen = Some(reads);
         }
-        if reads.guard(seen).check(&running.settings.path, None).is_err() {
-            running.keep_existing();
-        }
-        self.queue.seen = Some(reads);
     }
 
     /// Takes in a finished export and starts the next one waiting.
@@ -276,7 +273,14 @@ impl SpliceApp {
                 Ok(o) => {
                     splice_media::redact::remember(&o.path);
                     written = Some(o.path.clone());
-                    self.notify(format!("Exported {}", o.path.display()));
+                    let path = o.path.display();
+                    if o.unwritten.is_empty() {
+                        self.notify(format!("Exported {path}"));
+                    } else {
+                        // First what is wrong: a long path is cut short here.
+                        let why = o.unwritten.join(" ");
+                        self.notify_failure(format!("Exported, but not all its captions: {path}. {why}"));
+                    }
                     let summary = o.summary();
                     (State::Done(summary.clone(), o.warnings.clone()), Dialog::ExportDone(summary, o.warnings, true))
                 }

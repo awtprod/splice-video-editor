@@ -20,6 +20,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub use splice_media::place::Leave;
 use splice_model::schema::{Media, Project};
@@ -31,6 +32,27 @@ pub enum Dest {
     New(PathBuf),
     /// Another file is there: replace it only after the user confirms.
     Replaces(PathBuf),
+}
+
+/// Whether two versions of a media item name the same files.
+fn same_files(a: &Arc<Media>, b: &Arc<Media>) -> bool {
+    Arc::ptr_eq(a, b) || (&a.src, &a.path, &a.original_src, a.raw) == (&b.src, &b.path, &b.original_src, b.raw)
+}
+
+/// Whether `project` reads a file that `before` did not: what [`Guard::since`] would look up. No
+/// file is looked at.
+pub fn reads_more(before: &Project, project: &Project) -> bool {
+    let known: HashMap<_, _> = before.media.iter().map(|m| (&m.id, m)).collect();
+    project.media.iter().any(|m| {
+        !known.get(&m.id).is_some_and(|o| {
+            same_files(o, m)
+                && match (o.nested_project.as_deref(), m.nested_project.as_deref()) {
+                    (_, None) => true,
+                    (None, Some(_)) => false,
+                    (Some(a), Some(b)) => std::ptr::eq(a, b) || !reads_more(a, b),
+                }
+        })
+    })
 }
 
 /// The files the open project reads or came from, with what each is (for the refusal).
@@ -50,7 +72,7 @@ pub struct Guard {
 pub fn publish(dest: &Dest, data: &[u8]) -> Result<PathBuf, String> {
     let (Dest::New(path) | Dest::Replaces(path)) = dest;
     let placed = staged(path, data, |tmp| match dest {
-        Dest::Replaces(_) => std::fs::rename(tmp, path),
+        Dest::Replaces(_) => splice_media::place::replace(tmp, path),
         Dest::New(_) => splice_media::place::place_new(tmp, path),
     })?;
     match placed {
@@ -85,10 +107,10 @@ fn staged<T>(path: &Path, data: &[u8], place: impl FnOnce(&Path) -> T) -> Result
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
             Ok(f) => break (tmp, f),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 16 => tries += 1,
-            Err(e) => return Err(format!("{}: {e}", tmp.display())),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
         }
     };
-    let written = file.write_all(data).and_then(|_| file.sync_all()).map_err(|e| format!("{}: {e}", tmp.display()));
+    let written = file.write_all(data).and_then(|_| file.sync_all()).map_err(|e| format!("{}: {e}", path.display()));
     drop(file);
     let done = written.map(|()| place(&tmp));
     let _ = std::fs::remove_file(&tmp);
@@ -238,13 +260,12 @@ impl Guard {
         files: &dyn Fn(&Media) -> Vec<PathBuf>,
     ) {
         let known: HashMap<_, _> = before.iter().flat_map(|p| p.media.iter()).map(|m| (&m.id, m)).collect();
-        let names = |m: &Media| (m.src.clone(), m.path.clone(), m.original_src.clone(), m.raw);
         for m in project.media.iter() {
             let old = known.get(&m.id).copied();
             if let Some(nested) = m.nested_project.as_deref() {
                 self.add_media(old.and_then(|o| o.nested_project.as_deref()), nested, base, files);
             }
-            if old.is_some_and(|o| names(o) == names(m)) {
+            if old.is_some_and(|o| same_files(o, m)) {
                 continue;
             }
             let what = format!("the media file of \"{}\"", m.name);
@@ -419,6 +440,9 @@ mod tests {
             vec![item("kept", &at("kept.mov")), item("moved", &at("relinked.mov")), item("new", &at("new.mov"))],
             vec![item("in", &at("in.mov")), item("in2", &at("in2.mov"))],
         );
+        assert!(reads_more(&before, &now) && !reads_more(&now, &now.clone()));
+        assert!(!reads_more(&now, &of(vec![item("kept", &at("kept.mov"))], vec![])), "less is not more");
+        assert!(reads_more(&before, &of(vec![], vec![item("in3", &at("in3.mov"))])), "in a nest only");
         let since = Guard::since(Some(&before), &now, None, &[], &|_| Vec::new());
         let all = Guard::new(&now, None, &[], &|_| Vec::new());
         for (name, changed) in

@@ -84,6 +84,44 @@ fn the_sound_of_a_picture_export_holds_the_ceiling() {
     assert!((0.4..=10f32.powf(-6.0 / 20.0)).contains(&peak), "full scale held under -6 dBTP: peak {peak}");
 }
 
+/// A file that clips on one channel says so, whichever it is, and by how much.
+#[test]
+fn clipping_is_counted_on_every_channel() {
+    let open = Finishing { ceiling: None, ..Default::default() };
+    for loud in [0, 1] {
+        let mut mem = MemoryProvider::new();
+        let sound = (0..RATE as usize * 2).map(|i| if i % 2 == loud { 1.995_262_3 } else { 0.25 });
+        mem.insert("m", RATE, 2, sound.collect());
+        let p = one_clip(audio_media(""), 1.0);
+        let mut done = deliver::program(&p, (0, 25), open, Arc::new(mem), &AtomicBool::new(false), || ()).unwrap();
+        done.source.read(0, &mut vec![0f32; RATE as usize * 2]).unwrap();
+        let said = done.handed.warnings();
+        assert!(said.len() == 1 && said[0].contains("up to 6.0 dB over"), "channel {loud}: {said:?}");
+    }
+}
+
+/// The sound of a range starts on the sample its first frame starts on, and ends with its last.
+#[test]
+fn a_range_has_the_sound_of_its_own_frames() {
+    let mut mem = MemoryProvider::new();
+    // Every sample is another value.
+    mem.insert("m", RATE, 2, (0..RATE as usize * 4).map(|i| i as f32 / (RATE as f32 * 5.0)).collect());
+    let mem: Arc<dyn SourceProvider> = Arc::new(mem);
+    let mut p = one_clip(audio_media(""), 2.0);
+    p.frame_rate = splice_model::FrameRate::new(30000, 1001).unwrap();
+    let whole = render_all(&p, mem.clone(), RATE as usize * 2).unwrap();
+    let open = Finishing { ceiling: None, ..Default::default() };
+    // Frame 7 starts at sample 11211.2, frame 31 at 49649.6.
+    let mut done = deliver::program(&p, (7, 31), open, mem, &AtomicBool::new(false), || ()).unwrap();
+    let mut out = vec![0f32; (49650 - 11211 + 100) * 2];
+    done.source.read(0, &mut out).unwrap();
+    for (i, f) in out.chunks(2).enumerate() {
+        let at = 11211 + i;
+        let want = if at < 49650 { [whole[0][at], whole[1][at]] } else { [0.0; 2] };
+        assert_eq!(f, want, "sample {at}");
+    }
+}
+
 fn files() -> Arc<dyn SourceProvider> {
     Arc::new(MediaProvider::new(|m| Some(PathBuf::from(&m.src))))
 }

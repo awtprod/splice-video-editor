@@ -31,7 +31,7 @@ use splice_media::encode::Replace;
 use splice_model::edit::captions::CaptionFile;
 use splice_model::{FrameRate, Time, ValidProject};
 
-use crate::guard::Leave;
+use crate::guard::{Guard, Leave, Reads};
 use crate::recipe::VideoRate;
 
 /// The formats offered, with a plain name: (codec name, label).
@@ -250,6 +250,8 @@ pub struct ExportOutcome {
     pub audio: Option<serde_json::Value>,
     /// Notices and fallbacks, one line each.
     pub warnings: Vec<String>,
+    /// The caption files that could not be written, one line each (in the warnings too).
+    pub unwritten: Vec<String>,
     pub seconds: f64,
 }
 
@@ -286,6 +288,28 @@ impl ExportOutcome {
     }
 }
 
+type Readings = Arc<Mutex<Vec<Arc<Reads>>>>;
+
+/// `leave` to replace the file at `path`, unless the open project came to read that file while the
+/// export ran (then it goes beside it). Files are looked up here, on the export's own thread, as a
+/// folder may be slow to answer.
+fn leave_now(leave: Option<Leave>, path: &Path, readings: &Readings) -> Option<Leave> {
+    let leave = leave?;
+    let mut looked = 1;
+    loop {
+        let all = readings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if all.len() <= looked {
+            return Some(leave);
+        }
+        let mut guard = Guard::default();
+        for pair in all[looked - 1..].windows(2) {
+            guard.add(&pair[1].guard(Some(&pair[0])));
+        }
+        guard.check(path, None).ok()?;
+        looked = all.len();
+    }
+}
+
 /// An export running on a worker.
 pub struct ExportJob {
     pub settings: ExportSettings,
@@ -295,8 +319,8 @@ pub struct ExportJob {
     stage: Arc<Mutex<String>>,
     /// When the last frame was rendered (`None` before rendering starts).
     moved: Arc<Mutex<Option<Instant>>>,
-    /// The file at its destination the finished one may replace.
-    replace: Replace,
+    /// What the open project read when it started, and each time it read more since.
+    readings: Readings,
     rx: Receiver<Result<ExportOutcome, String>>,
     pub started: Instant,
 }
@@ -319,14 +343,13 @@ impl ExportJob {
         (since >= after && !self.cancelled()).then_some(since)
     }
 
-    /// Whether it means to replace a file.
-    pub fn may_replace(&self) -> bool {
-        self.replace.lock().is_ok_and(|l| l.is_some())
-    }
-
-    /// Takes back the leave to replace the file at its destination: the export goes beside it.
-    pub fn keep_existing(&self) {
-        *self.replace.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    /// Tells an export that replaces a file what the open project reads now: once it reads that
+    /// very file, the file stays ([`leave_now`]). No file is looked at here.
+    pub fn reads_now(&self, reads: Reads) {
+        let mut all = self.readings.lock().unwrap_or_else(|e| e.into_inner());
+        if self.settings.replace.is_some() && all.last().is_none_or(|before| reads.more_than(before)) {
+            all.push(Arc::new(reads));
+        }
     }
 
     /// Asks it to stop before its next frame (the destination is left as it was).
@@ -450,37 +473,43 @@ pub fn caption_plan(
 /// Writes the export's caption files (`targets`, checked before the export started), the cues
 /// cut to the range and timed from its first frame. Only the file the user agreed to replace is
 /// replaced: with another at the target now, the captions go beside it, as they do beside an export that was given another
-/// name (`beside`). Returns the notices: SubRip written unasked, existing files kept, other names.
+/// name (`beside`). Returns the notices (SubRip written unasked, existing files kept, other names)
+/// and what could not be written, and why.
 pub fn write_caption_files(
     cues: &[(f64, f64, String)],
     targets: &[CaptionTarget],
     asked: &[CaptionFile],
     kept: &[PathBuf],
     beside: Option<&Path>,
-) -> Result<Vec<String>, String> {
-    let mut notes = Vec::new();
+) -> (Vec<String>, Vec<String>) {
+    let (mut notes, mut unwritten) = (Vec::new(), Vec::new());
     if cues.is_empty() {
-        return Ok(notes);
-    }
-    if asked.is_empty() && targets.iter().any(|t| t.kind == CaptionFile::Srt) {
-        notes.push(
-            "This file carries no subtitle track: the captions were written to a sidecar SRT file beside it.".into(),
-        );
+        return (notes, unwritten);
     }
     for t in targets {
         let text = splice_model::edit::captions::sidecar_text(cues, t.kind);
         let to = beside.map_or_else(|| t.path.clone(), |movie| sidecar_path(movie, t.kind));
         let leave = t.replaces.as_ref().filter(|_| beside.is_none());
-        let path = crate::guard::publish_with(&to, text.as_bytes(), leave)?;
-        if path != to {
-            notes.push(left_alone(&to, &path));
+        match crate::guard::publish_with(&to, text.as_bytes(), leave) {
+            Ok(path) => {
+                if asked.is_empty() && t.kind == CaptionFile::Srt {
+                    notes.push(
+                        "This file carries no subtitle track: the captions were written to a sidecar SRT file beside it."
+                            .into(),
+                    );
+                }
+                if path != to {
+                    notes.push(left_alone(&to, &path));
+                }
+            }
+            Err(e) => unwritten.push(format!("The caption file could not be written: {e}.")),
         }
     }
     if !kept.is_empty() {
         let names: Vec<String> = kept.iter().map(|k| k.display().to_string()).collect();
         notes.push(format!("{} already existed and was kept: no caption files were written.", names.join(" and ")));
     }
-    Ok(notes)
+    (notes, unwritten)
 }
 
 /// What is said when a finished file could not take its name.
@@ -574,7 +603,7 @@ pub fn start(
     let total = Arc::new(AtomicU64::new((stop - first) as u64));
     let stage = Arc::new(Mutex::new("Starting…".to_string()));
     let moved = Arc::new(Mutex::new(None));
-    let replace: Replace = Arc::new(Mutex::new(settings.replace.clone().filter(|l| l.covers(&settings.path))));
+    let readings = Readings::default();
     let (tx, rx) = channel();
     let job = ExportJob {
         settings: settings.clone(),
@@ -583,7 +612,7 @@ pub fn start(
         total: total.clone(),
         stage: stage.clone(),
         moved: moved.clone(),
-        replace: replace.clone(),
+        readings: readings.clone(),
         rx,
         started: Instant::now(),
     };
@@ -609,7 +638,8 @@ pub fn start(
                 options.color = settings.colour.output();
                 options.color_space = settings.colour.space();
                 options.cancel = Some(cancel.clone());
-                options.replace = Some(replace);
+                let (leave, at) = (settings.replace.clone(), settings.path.clone());
+                options.replace = Some(Replace(Arc::new(move || leave_now(leave.clone(), &at, &readings))));
                 let (mut audio_report, mut handed) = (None, None);
                 match settings.mixdown.delivery() {
                     None => options.picture_only = true,
@@ -669,18 +699,22 @@ pub fn start(
                 let mut warnings: Vec<String> = beside.map(|p| left_alone(&settings.path, p)).into_iter().collect();
                 warnings.extend(report.notices.iter().map(ToString::to_string));
                 warnings.extend(handed.iter().flat_map(|h| h.warnings()));
-                warnings.extend(write_caption_files(
+                // The movie is finished: nothing about its captions makes it a failed export.
+                let (notes, unwritten) = write_caption_files(
                     &cues,
                     &settings.caption_targets,
                     &settings.caption_files,
                     &settings.caption_keep,
                     beside,
-                )?);
+                );
+                warnings.splice(0..0, unwritten.iter().cloned());
+                warnings.extend(notes);
                 Ok(ExportOutcome {
                     path: path.clone(),
                     report,
                     audio: audio_report,
                     warnings,
+                    unwritten,
                     seconds: started.elapsed().as_secs_f64(),
                 })
             })();

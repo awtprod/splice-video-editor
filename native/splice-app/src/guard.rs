@@ -6,6 +6,7 @@ pub use splice_engine::guard::*;
 use splice_model::ValidProject;
 
 /// What the open document reads and came from.
+#[derive(Clone)]
 pub struct Reads {
     /// The files it is or came from, with what each is.
     open: Vec<(PathBuf, String)>,
@@ -22,6 +23,14 @@ impl Reads {
             && self.base == before.base
             && self.levels.len() == before.levels.len()
             && self.levels.iter().zip(&before.levels).all(|(a, b)| ValidProject::ptr_eq(a, b))
+    }
+
+    /// Whether it reads a file that `before` did not (it compares media, and looks at no file).
+    pub fn more_than(&self, before: &Reads) -> bool {
+        self.open != before.open
+            || self.base != before.base
+            || self.levels.len() != before.levels.len()
+            || self.levels.iter().zip(&before.levels).any(|(now, was)| reads_more(was, now))
     }
 
     /// Its guard; with `before`, only over the media not read then.

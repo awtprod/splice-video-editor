@@ -29,8 +29,8 @@
 //! as 24-bit PCM in MOV and MXF and as AAC in MP4.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
 
 use ffmpeg_next as ff;
 
@@ -402,14 +402,21 @@ pub struct EncodeSettings {
     /// Set to cancel: an external program is killed at once, even while it is not reading (the
     /// caller stops writing for the encoders in this process).
     pub cancel: Option<Arc<AtomicBool>>,
-    /// The one file the finished one may replace, read at the moment it is put there (`None`: any
-    /// file at its destination). When another is there, the file gets a free name beside it
+    /// Asked, at the moment the finished file is put there, for the one file it may replace
+    /// (`None`: any file at its destination). When another is there, the file gets a free name beside it
     /// ([`EncodeReport::path`]).
     pub replace: Option<Replace>,
 }
 
-/// The leave to replace a file, which the caller may take back while the export runs (`None`).
-pub type Replace = Arc<Mutex<Option<Leave>>>;
+/// Gives the leave to replace a file, or `None` when the caller has taken it back since.
+#[derive(Clone)]
+pub struct Replace(pub Arc<dyn Fn() -> Option<Leave> + Send + Sync>);
+
+impl std::fmt::Debug for Replace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Replace")
+    }
+}
 
 /// How an H.264 or HEVC encoder spends its bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -593,12 +600,8 @@ impl Partial {
     /// beside it: where it is.
     fn publish(&mut self, replace: Option<&Replace>) -> Result<PathBuf> {
         let placed = match replace {
-            None => std::fs::rename(&self.temp, &self.dest).map(|()| self.dest.clone()),
-            Some(r) => {
-                // Held meanwhile: a leave taken back counts to the last moment.
-                let leave = r.lock().unwrap_or_else(|e| e.into_inner());
-                crate::place::place_with(&self.temp, &self.dest, leave.as_ref())
-            }
+            None => crate::place::replace(&self.temp, &self.dest).map(|()| self.dest.clone()),
+            Some(r) => crate::place::place_with(&self.temp, &self.dest, r.0().as_ref()),
         };
         let path = placed.map_err(|e| Error::Io(self.dest.clone(), e.kind()))?;
         self.published = true;
