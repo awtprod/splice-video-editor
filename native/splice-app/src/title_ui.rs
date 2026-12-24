@@ -84,7 +84,7 @@ impl SpliceApp {
                 .add(
                     egui::TextEdit::multiline(&mut Limited(&mut text, titles::TITLE_TEXT_LIMIT))
                         .desired_rows(2)
-                        .desired_width(220.0),
+                        .desired_width(ui.available_width().clamp(80.0, 220.0)),
                 )
                 .labelled_by(l.id);
             field_limit(ui.ctx(), r.id, titles::TITLE_TEXT_LIMIT);

@@ -859,8 +859,13 @@ impl SpliceApp {
         let local = self.clip_local(&clip);
         let mut keyed: Vec<(&'static str, f64)> = Vec::new();
         let mut key_rows: Vec<(&'static crate::grade::Prop, egui::Rect)> = Vec::new();
-        // A title's text is its name: edited under Title (several lines); and it has no speed.
+        // A title's text is its name: edited under Title (several lines), which comes first; and
+        // it has no speed.
         let title = clip.kind == ClipKind::Title;
+        if title {
+            self.title_ui(ui, &clip);
+            ui.add_space(6.0);
+        }
         egui::Grid::new("inspector").num_columns(3).spacing([10.0, 6.0]).show(ui, |ui| {
             if !title {
                 let l = ui.label("Name");
@@ -997,9 +1002,6 @@ impl SpliceApp {
             self.inspector.clip = None;
         }
         self.sound_ui(ui, &clip);
-        if title {
-            self.title_ui(ui, &clip);
-        }
         if ui.button("Reset position").clicked() {
             look = ClipLook {
                 scale: Some(100.0),

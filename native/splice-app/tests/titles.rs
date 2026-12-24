@@ -58,11 +58,20 @@ fn settle(h: &mut Harness<'_, SpliceApp>) {
     }
 }
 
-/// Types `text` into the number field labelled `label` and presses Enter.
-fn set_number(h: &mut Harness<'_, SpliceApp>, label: &str, text: &str) {
+/// Brings the control labelled `label` into view and clicks it.
+fn reveal(h: &mut Harness<'_, SpliceApp>, label: &str) {
+    h.get_by_label(label).scroll_to_me();
+    for _ in 0..4 {
+        h.step();
+    }
     h.get_by_label(label).click();
     h.step();
     h.step();
+}
+
+/// Types `text` into the number field labelled `label` and presses Enter.
+fn set_number(h: &mut Harness<'_, SpliceApp>, label: &str, text: &str) {
+    reveal(h, label);
     press(h, Modifiers::COMMAND, Key::A);
     type_text(h, text);
     press(h, Modifiers::NONE, Key::Enter);
@@ -70,9 +79,7 @@ fn set_number(h: &mut Harness<'_, SpliceApp>, label: &str, text: &str) {
 }
 
 fn pick(h: &mut Harness<'_, SpliceApp>, combo: &str, option: &str) {
-    h.get_by_label(combo).click();
-    h.step();
-    h.step();
+    reveal(h, combo);
     h.get_all_by_label(option).last().expect("the option").click();
     h.step();
     h.step();
@@ -270,8 +277,7 @@ fn a_title_is_made_edited_undone_saved_reopened_and_exported_as_the_monitor_show
     again.run(Command::Open(path)).unwrap();
     assert_eq!(*again.doc.project(), saved, "reopened as saved");
     // The safe areas, and the monitor at one second.
-    h.get_by_label("Show title and action safe areas").click();
-    h.step();
+    reveal(&mut h, "Show title and action safe areas");
     assert!(h.state().safe_areas, "the safe areas on");
     h.state_mut().run(Command::Seek(Time::from_secs(1))).unwrap();
     settle(&mut h);
