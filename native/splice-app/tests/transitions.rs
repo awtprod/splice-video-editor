@@ -388,6 +388,8 @@ fn a_sound_opened_as_a_cut_is_undone_pasted_and_exported_as_one() {
     wait(&mut h);
     let opened = h.state().doc.project().clone();
     assert!(h.state().doc.foreign.is_some());
+    let kept = opened.media.iter().filter_map(|m| m.path.as_deref()).collect::<Vec<_>>();
+    assert!(!kept.is_empty() && kept.iter().all(|p| !p.contains(r"\\?\")), "{kept:?}");
     let sound = |p: &splice_model::ValidProject, c: &Clip| splice_audio::plan::sound_in(p, c).unwrap();
     let now = |h: &Harness<'_, SpliceApp>| sound(h.state().doc.project(), &second(h, ClipKind::Audio));
     assert_eq!(second(&h, ClipKind::Audio).audio_transition, Some(AudioTransition::Cut), "marked");

@@ -1495,7 +1495,7 @@ fn write_clips(
         if let Some(&item) = s(m, "path").and_then(|p| existing_path.get(p)) {
             if src.starts_with("/media/") {
                 let updated = roots.media_path(src)?.to_string_lossy().into_owned();
-                if Some(updated.as_str()) != s(m, "path") {
+                if Some(updated) != s(m, "path").map(splice_model::paths::plain_text) {
                     return refuse("Media relinked to another file");
                 }
             }

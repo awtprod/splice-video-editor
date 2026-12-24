@@ -83,3 +83,24 @@ fn stored_and_written_paths_are_ordinary() {
     let outcome = job.wait(Duration::from_secs(120)).unwrap().unwrap();
     assert!(!verbatim(&outcome.path.to_string_lossy()) && !verbatim(&outcome.summary()), "{}", outcome.summary());
 }
+
+/// A project from a Splice that wrote a media path as Windows resolves it still turns over.
+#[test]
+fn a_media_path_kept_as_the_system_resolves_it_is_read_and_written_as_an_ordinary_one() {
+    let dir = common::scratch("paths-kept");
+    let m = common::media(&dir);
+    let Some((mut app, _rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &m.prores);
+    let mut project = app.doc.project().to_project();
+    let resolved = std::fs::canonicalize(&m.prores).unwrap().to_string_lossy().into_owned();
+    assert_eq!(cfg!(windows), verbatim(&resolved));
+    for item in &mut project.media {
+        let item = std::sync::Arc::make_mut(item);
+        (item.src, item.path) = (resolved.clone(), Some(resolved.clone()));
+    }
+    let project = splice_model::ValidProject::check(project).unwrap();
+    let mut s = splice_app::interchange::AafSettings::new("t", &dir, FrameRate::new(24000, 1001).unwrap());
+    s.path = dir.join("kept.aaf");
+    splice_app::interchange::turnover(&project, None, &s).unwrap();
+    assert!(!verbatim(&texts(&std::fs::read(&s.path).unwrap())));
+}

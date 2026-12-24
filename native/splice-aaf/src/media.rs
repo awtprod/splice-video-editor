@@ -332,7 +332,7 @@ fn reference(item: &serde_json::Map<String, Json>, resolver: &Resolver) -> (Opti
         if let Some(Json::String(value)) = item.get(key)
             && let Some(local) = resolver.managed(value)
         {
-            let resolved = local.canonicalize().unwrap_or(local);
+            let resolved = local.canonicalize().map(|r| splice_model::paths::plain(&r)).unwrap_or(local);
             return (Some(resolved.to_string_lossy().into_owned()), Some(resolved), Location::Managed);
         }
     }
