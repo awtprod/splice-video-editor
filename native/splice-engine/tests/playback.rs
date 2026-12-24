@@ -50,11 +50,11 @@ fn placed_project(file: &Path) -> Project {
         "nestedSequence": "s-n", "nestedProject": child}],
     "clips": [
         {"id": "low", "mediaId": "a", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0,
-         "scale": 80, "rotation": 12, "x": 6, "y": -4,
+         "transform": {"scale": 80, "rotation": 12, "x": 6, "y": -4},
          "effects": {"crop": {"left": 10, "top": 20, "feather": 6},
                      "masks": [{"shape": "ellipse", "x": 50, "y": 50, "width": 70, "height": 80, "feather": 10}]}},
         {"id": "nest", "mediaId": "n", "type": "video", "track": 2, "start": 0, "duration": 1, "in": 0,
-         "scale": 40, "x": 25, "y": 20},
+         "transform": {"scale": 40, "x": 25, "y": 20}},
         {"id": "t", "mediaId": null, "type": "title", "track": 3, "start": 0, "duration": 1, "in": 0,
          "title": "PLAYBACK", "titleStyle": {"color": "#ffff00", "fontSize": 90, "x": 50, "y": 50}}
     ]}))
@@ -93,6 +93,12 @@ fn a_reduced_monitor_shows_everything_where_the_full_one_does() {
     };
     let (full, whole) = draw(0);
     assert!(whole.iter().any(|v| *v > 0.5), "something is drawn");
+    // (The placement the project asks for: the corners are out of the turned, scaled clip.)
+    assert!(whole[..3].iter().all(|v| *v == 0.0), "{:?}", &whole[..3]);
+    let nest = full.placed.iter().find(|p| p.clip.as_str() == "nest").expect("the nest");
+    let ((l, t), (r, b)) = (nest.to_output.apply(0.0, 0.0), nest.to_output.apply(1280.0, 720.0));
+    let within = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    assert!(within(r - l, 480.0 * 0.4) && within(b - t, 270.0 * 0.4), "{l},{t} to {r},{b}");
     for reduce in [1, 2] {
         let (r, px) = draw(reduce);
         assert_eq!(r.placed.len(), full.placed.len());
