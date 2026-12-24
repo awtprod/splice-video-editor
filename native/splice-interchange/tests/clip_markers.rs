@@ -1,5 +1,5 @@
 //! Clip markers in the exported timelines: each comes out on the frame the editor lists it at
-//! (`ops::local_for`), whatever the clip's speed, direction, ramp or source rate. Every file is
+//! (`ops::marker_frame`), whatever the clip's speed, direction, ramp or source rate. Every file is
 //! read back and the markers in it compared, in all four formats.
 //!
 //! The table is every sequence rate with every source rate, twelve kinds of clip and five In
@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use splice_interchange::api::{self, Content};
 use splice_interchange::media::MediaRoots;
 use splice_model::edit::Ids;
-use splice_model::edit::ops::{Ctx, add_clip_marker_probed, local_for};
+use splice_model::edit::ops::{Ctx, add_clip_marker_probed, marker_frame};
 use splice_model::migrate::{ImportOptions, export_reference, import_reference};
 use splice_model::{FrameRate, Project, Time};
 
@@ -33,8 +33,8 @@ fn listed(p: &Project) -> Frames {
     let mut out = Frames::new();
     for c in p.clips.iter() {
         for m in c.markers.iter().flatten() {
-            if let Some(local) = local_for(c, p.frame_rate, m.time) {
-                out.insert(m.name.clone(), p.frame_rate.frame_round(c.start + local));
+            if let Some(frame) = marker_frame(c, p.frame_rate, m.time) {
+                out.insert(m.name.clone(), frame);
             }
         }
     }
@@ -255,9 +255,7 @@ fn markers_between_frames_on_subclips_and_sound_come_out_or_are_named() {
             for c in p.clips.iter() {
                 let end = rate.frame_round(c.end());
                 for m in c.markers.iter().flatten() {
-                    // Rounding up from its last frame gives the frame after the clip: its last is meant.
-                    let at = listed.get(&m.name).map(|f| *f.min(&(end - 1)));
-                    match at.filter(|f| (first..last).contains(f)) {
+                    match listed.get(&m.name).copied().filter(|f| (first..last).contains(f)) {
                         Some(f) => _ = want.insert(m.name.clone(), f - first),
                         // (A clip wholly outside the range is not exported at all.)
                         None if rate.frame_round(c.start) < last && end > first => lost.push(m.name.clone()),
@@ -349,4 +347,103 @@ fn a_timeline_with_a_marker_of_too_many_emoji_opens() {
         let m = &back.project.markers.as_ref().unwrap()[0];
         assert_eq!((m.name.chars().count(), m.note.as_ref().map(|n| n.chars().count())), (250, Some(2000)), "{name}");
     }
+}
+
+/// The markers in the FCP 7 XML file `text` that are named "`kind` at `frame`" and not listed on
+/// that frame, all those listed, and the import's warnings.
+fn misplaced(text: &str) -> (Vec<String>, Frames, String) {
+    let roots = MediaRoots::default();
+    let back = api::import_timeline("old.xml", text, &json!({}), &common::env(&roots)).unwrap();
+    let warnings = back["compatibilityWarnings"].to_string();
+    let got = listed(&import_reference(&back, ImportOptions::default()).expect("the file opens").project);
+    let there = |name: &str| name.rsplit(' ').next().and_then(|frame| frame.parse().ok());
+    let off = got.iter().filter(|(name, frame)| there(name) != Some(**frame));
+    (off.map(|(name, frame)| format!("{name}: {frame}")).collect(), got, warnings)
+}
+
+/// The files of the reference and of Splice before it counted clip markers from the clip's In.
+/// Each marker is named after the frame that application listed it on: made at the playhead on
+/// forward and reversed clips at 100, 150, 40, 137 and 50 %, in a source of the sequence's rate
+/// with the In on a frame, and in another rate's with the In between two.
+///
+/// The writer rounded to a frame of the source and down to one of the sequence, so not every
+/// file tells one frame from the next. A reversed clip's marker is taken to be the reference's,
+/// at the start of what the frame plays; that Splice put one at its end where another source frame begins
+/// within the frame, which gives the same number as the reference's next frame.
+#[test]
+fn clip_markers_of_older_files_are_on_the_frame_they_had() {
+    // How many cannot be told, and by how many frames at the most.
+    let files = [
+        ("reference, 25 fps", include_str!("older_xmeml/reference-25.xml"), (3, 1)),
+        ("reference, 23.976 fps of 29.97", include_str!("older_xmeml/reference-23976.xml"), (9, 1)),
+        ("Splice, 25 fps", include_str!("older_xmeml/splice-25.xml"), (8, 1)),
+        ("Splice, 23.976 fps of 29.97", include_str!("older_xmeml/splice-23976.xml"), (16, 2)),
+    ];
+    for (name, text, known) in files {
+        let (off, got, warnings) = misplaced(text);
+        assert_eq!(got.len(), text.matches("<marker>").count(), "{name}: every marker is listed");
+        assert!(!warnings.contains("does not show"), "{name}: {warnings}");
+        let far = off.iter().map(|o| {
+            let (made, frame) = o.rsplit_once(": ").unwrap();
+            (made.rsplit(' ').next().unwrap().parse::<i64>().unwrap() - frame.parse::<i64>().unwrap()).abs()
+        });
+        assert_eq!((off.len(), far.max().unwrap_or(0)), known, "{name}: {off:?}");
+        // At 100 % and the source's own rate nothing is lost.
+        let plain = |o: &String| o.starts_with("plain") || o.starts_with("rev at");
+        assert!(!name.contains("25 fps") || !off.iter().any(plain), "{name}: {off:?}");
+    }
+}
+
+/// Another application's file does not say how it counts: a clip marker is counted from the
+/// clip's In where that is within the clip, and else from the start of the media. One that is
+/// outside both ways, or before the start, is named.
+#[test]
+fn clip_markers_of_another_application_are_found_or_named() {
+    let clip = |id: &str, start: i64, (from, to): (i64, i64), reverse: &str, markers: &[(&str, i64)]| {
+        let markers: String = markers
+            .iter()
+            .map(|(n, at)| format!("<marker><name>{n}</name><in>{at}</in><out>-1</out></marker>"))
+            .collect();
+        let rate = "<rate><timebase>25</timebase><ntsc>FALSE</ntsc></rate>";
+        format!(
+            "<clipitem id=\"{id}\"><name>{id}</name><duration>1000</duration>{rate}<start>{start}</start>\
+             <end>{}</end><in>{from}</in><out>{to}</out><file id=\"f{id}\"><name>{id}.mov</name>{rate}\
+             <duration>1000</duration><media><video/></media></file><filter><effect><effectid>timeremap</effectid>\
+             <parameter><parameterid>speed</parameterid><value>100</value></parameter><parameter>\
+             <parameterid>reverse</parameterid><value>{reverse}</value></parameter></effect></filter>{markers}</clipitem>",
+            start + to - from
+        )
+    };
+    let document = |clips: &str, sound: &str| {
+        format!(
+            "<?xml version=\"1.0\"?><!DOCTYPE xmeml><xmeml version=\"4\"><sequence id=\"sequence-1\"><uuid>u</uuid>\
+             <name>S</name><rate><timebase>25</timebase><ntsc>FALSE</ntsc></rate><media><video>\
+             <track MZ.TrackName=\"V1\">{clips}</track></video><audio><track>{sound}</track><track>{sound}</track></audio>\
+             </media></sequence></xmeml>"
+        )
+    };
+    // The reversed clip plays media frames 749 down to 700, the second 549 down to 500: there both
+    // ways of counting are within the clip.
+    let text = document(
+        &[
+            clip("ahead", 0, (100, 150), "FALSE", &[("a at 20", 120), ("lost 1", 150), ("lost 2", 99), ("lost 3", -5)]),
+            clip("back", 100, (250, 300), "TRUE", &[("b at 120", 270), ("c at 129", 720), ("lost 4", 400)]),
+            clip("both", 200, (450, 500), "TRUE", &[("d at 210", 460), ("lost 5", 1300)]),
+            clip("mid", 300, (475, 525), "TRUE", &[("e at 305", 480)]),
+        ]
+        .concat(),
+        // Two channels, the marker on both.
+        &clip("sound", 0, (100, 150), "FALSE", &[("lost 6", 50)]),
+    );
+    let (off, got, warnings) = misplaced(&text);
+    assert_eq!((off, got.len()), (Vec::new(), 5));
+    for (clip, names) in [
+        ("ahead", "markers \\\"lost 1\\\", \\\"lost 2\\\", \\\"lost 3\\\"."),
+        ("back", "marker \\\"lost 4\\\"."),
+        ("both", "marker \\\"lost 5\\\"."),
+        ("sound", "marker \\\"lost 6\\\"."),
+    ] {
+        assert!(warnings.contains(&format!("{clip}: the clip does not show its {names}")), "{warnings}");
+    }
+    assert_eq!(warnings.matches("does not show").count(), 4, "{warnings}");
 }

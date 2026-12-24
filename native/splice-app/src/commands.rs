@@ -555,7 +555,9 @@ impl SpliceApp {
                     Some(patch) => splice_model::edit::captions::update_caption(p, &id, patch, c),
                     None => splice_model::edit::captions::remove_caption(p, &id, c),
                 });
-                if let (Err(_), Some(text)) = (&done, patch.and_then(|p| p.text)) {
+                // (Not over what is being typed in another caption by now.)
+                let free = self.captions.text.as_ref().is_none_or(|t| t.0 == id);
+                if let (Err(_), Some(text), true) = (&done, patch.and_then(|p| p.text), free) {
                     self.captions.text = Some((id, text));
                 }
                 done?;

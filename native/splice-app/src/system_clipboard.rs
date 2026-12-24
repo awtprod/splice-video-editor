@@ -144,6 +144,8 @@ struct State {
     wanted: Option<Action>,
     /// Keys pressed while waiting, and what has to wait for the next frame.
     held: VecDeque<Event>,
+    /// The key of a paste while it is down.
+    down: Option<Key>,
     answers: Vec<(Action, String)>,
     /// The answers to the [`Asked::Clips`] keys among this frame's events.
     read: VecDeque<String>,
@@ -201,6 +203,7 @@ impl SystemClipboard {
             waiting: None,
             wanted: None,
             held: VecDeque::new(),
+            down: None,
             answers: Vec::new(),
             read: VecDeque::new(),
             keymap: None,
@@ -277,8 +280,33 @@ impl State {
         k.lookup(*key, *physical_key, *modifiers).is_some_and(Action::pastes_clips)
     }
 
+    /// Leaves out of `events` what a paste key held down repeats while a paste of it waits: a frame
+    /// takes one, and those of a slow one would go on after the key is let go.
+    fn without_repeats(&mut self, events: &mut Vec<Event>, typing: bool) {
+        let pastes = |s: &State, e: &Event| clipboard_key(e) == Some(Key::Paste) || !typing && s.pastes_clips(e);
+        let mut waits = self.waiting.is_some() || self.held.iter().any(|e| pastes(self, e));
+        events.retain(|e| match e {
+            Event::Key { key, pressed: true, .. } if pastes(self, e) => {
+                // (egui says only after this which presses are repeats.)
+                let repeated = self.down.replace(*key) == Some(*key);
+                !(std::mem::replace(&mut waits, true) && repeated)
+            }
+            Event::Key { key, pressed: false, .. } => {
+                self.down.take_if(|down| down == key);
+                true
+            }
+            // (A keyboard repeats the key pressed last.)
+            Event::Key { pressed: true, .. } | Event::Text(_) | Event::WindowFocused(false) => {
+                self.down = None;
+                true
+            }
+            _ => true,
+        });
+    }
+
     /// This frame's events with the clipboard's answers among them.
-    fn step(&mut self, ctx: &egui::Context, events: Vec<Event>, typing: bool) -> Vec<Event> {
+    fn step(&mut self, ctx: &egui::Context, mut events: Vec<Event>, typing: bool) -> Vec<Event> {
+        self.without_repeats(&mut events, typing);
         let mut out = Vec::with_capacity(events.len());
         self.read.clear();
         self.take_answer(ctx, Duration::ZERO, typing, &mut out);

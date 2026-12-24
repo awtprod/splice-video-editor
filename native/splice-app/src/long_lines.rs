@@ -6,8 +6,12 @@ use egui::epaint::TextShape;
 use egui::text::LayoutJob;
 use egui::{Context, Shape};
 
-/// Letters of a line that are drawn: several times what the widest window shows.
-const DRAWN: usize = 5_000;
+use crate::system_clipboard::FIELD_LIMIT;
+
+/// Letters of a line that are drawn: all that a one-line field takes at once and some typed after
+/// that, as it can be scrolled to its end. Some 280 such lines in one picture are what the graphics
+/// card's buffer holds.
+const DRAWN: usize = FIELD_LIMIT + 2_000;
 
 /// Cuts the lines in egui's output, whichever panel drew them.
 struct Hook;

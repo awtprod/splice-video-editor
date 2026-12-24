@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 
 use egui::{Color32, RichText, Ui};
-use splice_model::edit::ops::{MarkerPatch, local_for};
+use splice_model::edit::ops::{MarkerPatch, marker_frame};
 use splice_model::schema::{MARKER_COLORS, Project};
 use splice_model::validate::{MARKER_NAME_LIMIT, MARKER_NOTE_LIMIT};
 use splice_model::{ClipId, Time};
@@ -45,7 +45,7 @@ pub struct Row {
 }
 
 /// Every marker with an id, in timeline order: sequence markers, and clip markers at the
-/// timeline time their source time shows (none when outside the clip).
+/// frame their source time shows on (none when outside the clip).
 pub fn rows(p: &Project) -> Vec<Row> {
     let mut v: Vec<Row> = p
         .markers
@@ -66,10 +66,10 @@ pub fn rows(p: &Project) -> Vec<Row> {
     for c in p.clips.iter() {
         for m in c.markers.iter().flatten() {
             let Some(id) = m.id.clone() else { continue };
-            let Some(local) = local_for(c, p.frame_rate, m.time) else { continue };
+            let Some(frame) = marker_frame(c, p.frame_rate, m.time) else { continue };
             v.push(Row {
                 id: id.to_string(),
-                at: c.start + local,
+                at: p.frame_rate.frames(frame),
                 name: m.name.clone(),
                 color: m.color.clone(),
                 note: m.note.clone(),
@@ -90,8 +90,7 @@ pub fn stops(p: &Project, selected: Option<&ClipId>) -> Vec<Time> {
         std::iter::once(m.time).chain(end)
     });
     let clip = selected.and_then(|id| p.clip(id)).into_iter().flat_map(|c| {
-        let shown = |t| local_for(c, p.frame_rate, t).map(|local| c.start + local);
-        c.markers.iter().flatten().filter_map(move |m| shown(m.time))
+        c.markers.iter().flatten().filter_map(|m| marker_frame(c, p.frame_rate, m.time)).map(|f| p.frame_rate.frames(f))
     });
     // (The playhead goes to the frame: compared with it, a time between two would be ahead again.)
     sequence.chain(clip).map(|t| p.frame_rate.snap(t)).collect()

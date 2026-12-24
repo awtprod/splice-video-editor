@@ -69,8 +69,8 @@ set; `tests/interchange_conformance.py` records every call that reaches the bina
 tests that ran Rust, passed, failed, were skipped as reference internals or touched only the
 reference. `tests/interchange_native_diff.py` runs exports (writer text and loss reports, per
 format) and imports (each format's exported file and its fuzz mutants) through both
-implementations and lists every difference; exports that differ only by their clip markers, a recorded
-divergence, are counted apart. CI runs all three on Linux and Windows.
+implementations and lists every difference; exports that differ only by clip markers where the two
+may disagree, a recorded divergence, are counted apart. CI runs all three on Linux and Windows.
 
 Status (2026-12-06, Linux): of the 152 tests in the seven suites, 121 call the binary and pass,
 13 touch only the reference (the HTTP server routes, the desktop package, and the linked-media
@@ -96,7 +96,8 @@ Intended differences from the reference are listed in `docs/native/architecture.
   `SPLICE_ROUNDTRIP_CASES`, `SPLICE_ROUNDTRIP_FORMATS`).
 - `tests/clip_markers.rs`: clip markers in every format's file, read back and compared with the frames
   the editor lists them at: five sequence rates by five source rates, twelve kinds of clip (speeds,
-  reversed, ramps, holds), five In points; between frames, on subclips, sound and in a range.
+  reversed, ramps, holds), five In points; between frames, on subclips, sound and in a range. FCP 7 XML files of the reference and of an
+  earlier version (`tests/older_xmeml`) are read back against the frames those listed.
 - `tests/model.rs`: the `splice-model` adapters.
 - `tests/media.rs`: `MediaRoots` (linked originals through the registry, managed and bundled
   media, proxies never turned over, escapes refused) and path mapping.

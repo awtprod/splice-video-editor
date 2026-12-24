@@ -1100,6 +1100,40 @@ fn previous_and_next_marker_stop_at_the_selected_clips_markers_too() {
     }
 }
 
+/// A marker in the last half frame of a clip is on the clip's last frame, not on the one after it:
+/// in the panel, for Previous and Next marker, and in the exported list and timelines.
+#[test]
+fn a_marker_in_the_last_half_frame_is_on_the_clips_last_frame_everywhere() {
+    let dir = common::scratch("basics-last-half-frame");
+    let mut app = common::app(&dir);
+    let clip = |id: &str, start: i64, speed: f64, at: f64| {
+        serde_json::json!({"id": id, "mediaId": "m", "type": "video", "track": 1, "start": start, "duration": 2, "in": 1,
+            "speed": speed, "embeddedAudio": false, "markers": [{"id": id, "name": id, "time": 1.0 + at / 24.0}]})
+    };
+    show(
+        &mut app,
+        &serde_json::json!({"name": "P", "width": 640, "height": 360, "fps": 24,
+            "media": [{"id": "m", "name": "I", "src": "/c/i.mov", "type": "video", "duration": 60, "fps": 24}],
+            "clips": [clip("one", 0, 1.0, 47.7), clip("two", 2, 2.0, 95.8), clip("three", 4, 1.0, 47.4)]}),
+    );
+    let p = app.doc.project().clone();
+    let rate = p.frame_rate;
+    let last = [47, 95, 143];
+    let rows = splice_app::markers::rows(&p);
+    assert_eq!(rows.iter().map(|r| r.at).collect::<Vec<_>>(), last.map(|f| rate.frames(f)));
+    let list = splice_app::markers::export_text(&p, &rows, true);
+    assert!(["01:23", "03:23", "05:23"].iter().all(|t| list.contains(t)), "{list}");
+    let exported = splice_model::migrate::export_reference(&p);
+    for ((id, frame), c) in ["one", "two", "three"].into_iter().zip(last).zip(exported["clips"].as_array().unwrap()) {
+        app.select(vec![id.into()], SelectMode::Replace);
+        app.run(Command::Seek(rate.frames(frame - 20))).unwrap();
+        app.run(Command::Action(Action::NextMarker)).unwrap();
+        assert_eq!(rate.frame_round(app.doc.editor.time), frame, "{id}");
+        let shown = splice_model::migrate::marker_frames(c.as_object().unwrap(), 24.0);
+        assert_eq!(shown(c["markers"][0]["time"].as_f64().unwrap()), Some(frame), "{id}");
+    }
+}
+
 /// A project whose names are far longer than any window opens, and draws the start of each: all
 /// their letters at once are more than the graphics card's buffer holds. The names stay whole.
 #[test]
@@ -1133,10 +1167,10 @@ fn the_lines_of_huge_names_are_cut_where_they_are_drawn_and_kept_whole() {
         h.step();
         h.step();
         let drawn = h.output().shapes.iter().map(|s| longest(&s.shape)).max().unwrap();
-        assert!(drawn <= 5_000, "a line of {drawn} letters in {tab:?}");
+        assert!(drawn <= 12_000, "a line of {drawn} letters in {tab:?}");
         seen = seen.max(drawn);
     }
-    assert_eq!(seen, 5_000, "the start of one is there");
+    assert_eq!(seen, 12_000, "the start of one is there");
     let p = h.state().doc.project();
     assert_eq!((&p.name, &p.media[0].name), (&huge, &huge));
     let title = |id: &str| p.clip(id).unwrap().title.clone().unwrap();

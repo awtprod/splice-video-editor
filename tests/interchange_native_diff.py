@@ -11,11 +11,14 @@ Exit status 1 when anything differs. ``--formats fcpxml,edl`` limits the formats
 
 Clip markers are a recorded divergence (docs/native/architecture.md): the reference puts one on a
 neighbouring frame, or leaves it out, where its clip is reversed, ramped or not at the sequence's
-rate and speed. An export that differs is exported again by both without its clip markers; only when
-those files and reports are equal is it counted as recorded, not as a difference. Where the native
-markers belong is tested in native/splice-interchange/tests/clip_markers.rs.
+rate and speed, or the clip starts between two frames. An export that differs is exported again by
+both without the markers of such clips, those of the others staying; only when those files and
+reports are equal is it counted as recorded, not as a difference. Where the native markers belong is
+tested in native/splice-interchange/tests/clip_markers.rs. The comment by which the native FCP 7 XML
+says how it counts them is left out of every comparison.
 """
 import json
+import math
 import os
 import random
 import re
@@ -23,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import warnings
+from fractions import Fraction
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -245,11 +249,47 @@ def export_cases(media_dir):
                                    'note': 'a note'})
         cases.append((f'mutated-{n}', project, dict(zero, range={'start': rng.uniform(0, 3), 'end': rng.uniform(5, 11)})
                       if n % 3 == 0 else zero))
+    # Clip markers on frames of a plain clip, which both put on the same one, beside a reversed clip's.
+    marked = json.loads(json.dumps(offline))
+    plain, reverse = [c for c in marked['clips'] if c['type'] == 'video'][:2]
+    for clip in (plain, reverse):
+        clip['markers'] = [{'id': f'{clip["id"]}{n}', 'name': f'on frame {n}', 'time': round(clip.get('in', 0) * marked['fps'] + n) / marked['fps']}
+                           for n in (0, 1, 9)]
+    reverse['reverse'] = True
+    cases.append(('marked', marked, zero))
     return cases
 
 
-def without_clip_markers(project):
-    return dict(project, clips=[{k: v for k, v in clip.items() if k != 'markers'} for clip in project['clips']])
+COUNTED = '<!-- Splice: clip markers count from the in point of their clip -->\n'
+
+
+def with_plain_clip_markers(project):
+    """``project`` with the markers of those clips alone where the two must put them on the same
+    frame: forward at 100 %, the In on a frame, the source at the sequence's rate."""
+    from interchange.timecode import sequence_rate
+    try:
+        rate = sequence_rate(project['fps'])
+    except (KeyError, TypeError, ValueError):
+        return project
+    media = {m.get('id'): m for m in project['media']}
+
+    def whole(seconds):
+        frames = Fraction(repr(seconds)) * rate if isinstance(seconds, (int, float)) and math.isfinite(seconds) else Fraction(1, 2)
+        return abs(frames - round(frames)) < Fraction(1, 1000)
+
+    def plain(clip):
+        source = media.get(clip.get('mediaId')) or {}
+        fps = source.get('fps')
+        try:
+            same = fps is None or sequence_rate(fps) == rate
+        except (TypeError, ValueError):
+            same = False
+        return (same and not clip.get('reverse') and clip.get('speed', 1) == 1 and not source.get('subclipIn')
+                and not (clip.get('keyframes') or {}).get('speed') and whole(clip.get('in', 0)) and whole(clip.get('start', 0)))
+
+    def kept(clip):
+        return clip if plain(clip) else {k: v for k, v in clip.items() if k != 'markers'}
+    return dict(project, clips=[kept(clip) for clip in project['clips']])
 
 
 def export_differences(exe, cases, formats, modules):
@@ -276,7 +316,7 @@ def export_differences(exe, cases, formats, modules):
         refs.append(reference(whole))
         requests.append({'op': 'export', 'project': project, 'options': dict(options, formats=formats)})
         names.append(f'export {name} all')
-    results = native_batch(exe, requests)
+    results = json.loads(json.dumps(native_batch(exe, requests)).replace(json.dumps(COUNTED)[1:-1], ''))
     for name, ref, nat, request in zip(names, refs, results, requests):
         if 'ok' in nat and request['op'] == 'write':
             nat = {'ok': {'text': nat['ok']['text'], 'report': {'general': nat['ok']['cut']['report']['general'],
@@ -306,7 +346,7 @@ def main():
         cases = export_cases(Path(scratch) / 'media')
         # ---- exports: each writer's text and the cut report after it, then the whole export
         for name, difference in export_differences(exe, cases, formats, modules):
-            unmarked = [(n, without_clip_markers(p), o) for n, p, o in cases if name.startswith(f'export {n} ')]
+            unmarked = [(n, with_plain_clip_markers(p), o) for n, p, o in cases if name.startswith(f'export {n} ')]
             if not export_differences(exe, unmarked, formats, modules):
                 recorded.append(name)
             else:

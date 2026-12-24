@@ -151,6 +151,10 @@ fn down(modifiers: Modifiers, key: Key) -> Event {
     Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
 }
 
+fn up(key: Key) -> Event {
+    Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::COMMAND }
+}
+
 fn click(pos: Pos2) -> impl Iterator<Item = Event> {
     [true, false].into_iter().map(move |pressed| Event::PointerButton {
         pos,
@@ -695,7 +699,10 @@ fn a_paste_counts_what_was_typed_pasted_and_selected_in_the_same_frame() {
     let all = || down(Modifiers::COMMAND, Key::A);
     desktop.copy(text(&"p".repeat(300)));
     // The second does not fit; what is typed after it does.
-    assert_eq!(same(&mut h, vec![paste(), paste(), Event::Text("x".into())]), ("p".repeat(300) + "x", too_long("500")));
+    assert_eq!(
+        same(&mut h, vec![paste(), up(Key::V), paste(), Event::Text("x".into())]),
+        ("p".repeat(300) + "x", too_long("500"))
+    );
     // Selected first: all of it is replaced.
     assert_eq!(same(&mut h, vec![all(), paste()]), ("p".repeat(300), String::new()));
     desktop.copy(text(&"q".repeat(500)));
@@ -704,7 +711,10 @@ fn a_paste_counts_what_was_typed_pasted_and_selected_in_the_same_frame() {
     assert_eq!(same(&mut h, typed), ("xyz".into(), too_long("500")));
     // Pasted twice where there is room for two.
     desktop.copy(text("12"));
-    assert_eq!(same(&mut h, vec![paste(), paste(), Event::Text("3".into())]), ("xyz12123".into(), String::new()));
+    assert_eq!(
+        same(&mut h, vec![up(Key::V), paste(), up(Key::V), paste(), Event::Text("3".into())]),
+        ("xyz12123".into(), String::new())
+    );
 }
 
 /// Two fields clicked and typed in within one frame each get their own. (Plain egui loses all of
@@ -748,4 +758,131 @@ fn the_keys_that_paste_clips_do_not_read_the_clipboard_for_a_text_field() {
     at_once(&mut h, keys.map(|m| down(m, Key::V)).into_iter().chain([Event::Text("x".into())]));
     assert_eq!(desktop.0.lock().unwrap().asked.len(), 0);
     assert_eq!(h.state().bins.filter, "x");
+}
+
+/// Ctrl+V held down pastes once a frame however many repeats a slow frame brings, and no more once
+/// it is let go; nor are the clips it would paste on the timeline.
+#[test]
+fn a_held_paste_key_stops_when_it_is_let_go() {
+    let (mut h, desktop) = editor("clipboard-held-key");
+    let paste = || down(Modifiers::COMMAND, Key::V);
+    h.get_by_label("Search").click();
+    h.step();
+    desktop.copy(text("p"));
+    for frame in 1..=10 {
+        at_once(&mut h, [paste(), paste(), paste()]);
+        assert_eq!(h.state().bins.filter.len(), frame);
+    }
+    at_once(&mut h, [paste(), up(Key::V)]);
+    (0..4).for_each(|_| h.step());
+    assert_eq!(h.state().bins.filter.len(), 11);
+    // Pressed again, twice in one frame.
+    at_once(&mut h, [paste(), up(Key::V), paste(), up(Key::V)]);
+    (0..4).for_each(|_| h.step());
+    assert_eq!(h.state().bins.filter.len(), 13);
+    // Let go of where the window did not see it.
+    at_once(&mut h, [paste(), Event::WindowFocused(false)]);
+    at_once(&mut h, [Event::WindowFocused(true), paste(), paste(), up(Key::V)]);
+    (0..4).for_each(|_| h.step());
+    assert_eq!(h.state().bins.filter.len(), 15);
+
+    // The keys that paste clips, while the clipboard is waited for.
+    h.state_mut().run(Command::Action(Action::FocusProgram)).unwrap();
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    select(&mut h);
+    ctrl(&mut h, Key::C);
+    end(&mut h);
+    desktop.hang();
+    let insert = || down(Modifiers::COMMAND | Modifiers::SHIFT, Key::V);
+    let before = clips(&h);
+    at_once(&mut h, [insert(), insert(), insert()]);
+    at_once(&mut h, [insert(), insert(), up(Key::V)]);
+    desktop.answer();
+    (0..6).for_each(|_| h.step());
+    assert_eq!(clips(&h), before + 2, "{}", said(&h));
+}
+
+/// A one-line field that is full shows its end: all the letters it takes are drawn, and those
+/// typed after a paste.
+#[test]
+fn the_end_of_a_full_field_is_drawn() {
+    let (mut h, desktop) = editor("clipboard-full-field");
+    h.get_by_label("Search").click();
+    h.step();
+    desktop.copy(text(&"m".repeat(FIELD_LIMIT)));
+    ctrl(&mut h, Key::V);
+    at_once(&mut h, [Event::Text("n".repeat(500))]);
+    press(&mut h, Modifiers::NONE, Key::End);
+    h.step();
+    assert_eq!(h.state().bins.filter.len(), FIELD_LIMIT + 500);
+    let shown = h.output().shapes.iter().any(|s| {
+        let egui::Shape::Text(t) = &s.shape else { return false };
+        let in_view = |g: &egui::epaint::text::Glyph| s.clip_rect.x_range().contains(t.pos.x + g.pos.x);
+        t.galley.text().len() == FIELD_LIMIT + 500 && t.galley.rows[0].glyphs.last().is_some_and(in_view)
+    });
+    assert!(shown, "the last letter is in view");
+}
+
+/// The cursor stays behind what was put in when a text is shortened to the room there is.
+#[test]
+fn the_cursor_is_after_the_part_of_a_text_that_went_in() {
+    let (mut h, _) = editor("clipboard-cursor");
+    h.state_mut().run(Command::Action(Action::AddMarker)).unwrap();
+    h.state_mut().show_tab(Tab::Markers);
+    h.step();
+    h.step();
+    let id = h.state().doc.project().markers.as_ref().unwrap()[0].id.clone().unwrap().to_string();
+    h.state_mut().markers.editing = Some((id, format!("ab{}", "c".repeat(496)), String::new()));
+    h.step();
+    h.step();
+    h.get_by_label("Name").click();
+    h.step();
+    press(&mut h, Modifiers::NONE, Key::Home);
+    press(&mut h, Modifiers::NONE, Key::ArrowRight);
+    h.step();
+    // Two of the four fit after the a; Backspace takes the second of them.
+    at_once(&mut h, [Event::Text("1234".into())]);
+    press(&mut h, Modifiers::NONE, Key::Backspace);
+    h.step();
+    let name = h.state().markers.editing.clone().unwrap().1;
+    assert_eq!(&name[..5], "a1bcc", "{}", &name[..9]);
+    assert_eq!(name.len(), 499);
+}
+
+/// The text of a title or caption that was refused is kept for it alone, not shown on, or put in
+/// place of what is typed in, another.
+#[test]
+fn a_refused_text_does_not_show_on_another_title_or_caption() {
+    let (mut h, _) = editor("clipboard-refused-other");
+    h.state_mut().show_tab(Tab::Inspector);
+    h.state_mut().run(Command::NewTitle { at: Time::ZERO }).unwrap();
+    let first = h.state().doc.editor.selected.clone().unwrap();
+    let at = h.state().doc.project().timeline_end();
+    h.state_mut().run(Command::NewTitle { at }).unwrap();
+    let second = h.state().doc.editor.selected.clone().unwrap();
+    assert_ne!(first, second);
+    h.step();
+    h.step();
+    let long = Some("n".repeat(501));
+    let patch = splice_model::edit::titles::TitlePatch { text: long.clone(), ..Default::default() };
+    assert!(h.state_mut().run(Command::SetTitle(first, Box::new(patch.clone()))).is_err());
+    assert_eq!(h.state().inspector.title.text, None);
+    assert!(h.state_mut().run(Command::SetTitle(second, Box::new(patch))).is_err());
+    assert_eq!(h.state().inspector.title.text, long);
+
+    let app = h.state_mut();
+    app.run(Command::AddCaption).unwrap();
+    app.run(Command::AddCaption).unwrap();
+    let ids: Vec<String> = app.doc.project().captions.iter().flatten().map(|c| c.id.clone().unwrap()).collect();
+    let patch = |n: usize| {
+        let text = Some("c".repeat(n));
+        Some(Box::new(splice_model::edit::captions::CaptionPatch { text, ..Default::default() }))
+    };
+    let typed = Some((ids[1].clone(), "being typed".to_string()));
+    app.captions.text = typed.clone();
+    assert!(app.run(Command::EditCaption(ids[0].clone(), patch(4001))).is_err());
+    assert_eq!(app.captions.text, typed);
+    app.captions.text = None;
+    assert!(app.run(Command::EditCaption(ids[0].clone(), patch(4001))).is_err());
+    assert_eq!(app.captions.text, Some((ids[0].clone(), "c".repeat(4001))));
 }

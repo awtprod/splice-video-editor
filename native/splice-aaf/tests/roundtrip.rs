@@ -251,5 +251,15 @@ fn the_report_counts_the_clip_markers_the_editor_lists() {
     let general = plan.cut.report.general.join("\n");
     assert_eq!(general.matches("lies outside").count(), 1, "{general}");
     assert!(general.contains("clip marker \"Out\" lies outside"), "{general}");
+
+    // An export range counts from its start, frame 49 of the sequence: the first clip's marker is
+    // before it, and the other in it.
+    let mut ex = export();
+    ex.options.insert("range".into(), json!({"start": 1.96, "end": 4}));
+    let (_, plan) = turnover::linked(&project, &ex).unwrap();
+    let all = plan.cut.report.format("AAF").join("\n");
+    assert!(all.contains("Markers: 1 clip marker (\"On the ramp\") is not in the AAF."), "{all}");
+    let general = plan.cut.report.general.join("\n");
+    assert!(general.contains("clip marker \"First backwards\" lies outside the part"), "{general}");
     std::fs::remove_dir_all(dir).ok();
 }

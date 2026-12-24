@@ -207,7 +207,10 @@ pub fn parse_srt(text: &str, mut fresh: impl FnMut() -> String) -> Result<Vec<Ca
             return fail(Code::InvalidCaptions, format!("Invalid SRT timecode in caption {}", i + 1));
         };
         let value = lines.join("\n").trim().to_string();
-        if value.is_empty() || text_length(&value) > CAPTION_TEXT_LIMIT || end <= start || end > CAPTION_END_LIMIT {
+        // (Characters, so more than the field takes where many are emoji: the file is not refused for
+        // that, and a project holds them.)
+        let long = value.chars().count() > CAPTION_TEXT_LIMIT;
+        if value.is_empty() || long || end <= start || end > CAPTION_END_LIMIT {
             return fail(Code::InvalidCaptions, format!("Invalid text or duration in caption {}", i + 1));
         }
         out.push(caption(fresh(), value, secs(start)?, secs(end - start)?));
