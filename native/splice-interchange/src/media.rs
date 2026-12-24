@@ -692,14 +692,7 @@ impl MediaRoots {
 /// `canonicalize` returns.
 fn resolve(path: &Path) -> Option<PathBuf> {
     let resolved = path.canonicalize().ok()?;
-    let text = resolved.to_string_lossy();
-    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
-        return Some(PathBuf::from(format!(r"\\{rest}")));
-    }
-    if let Some(rest) = text.strip_prefix(r"\\?\") {
-        return Some(PathBuf::from(rest));
-    }
-    Some(resolved)
+    Some(splice_model::paths::plain(&resolved))
 }
 
 #[cfg(unix)]

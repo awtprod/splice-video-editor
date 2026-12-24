@@ -71,6 +71,22 @@ fn track_state_key_ok(key: &str) -> bool {
     }
 }
 
+/// The length of a text as every limit on one counts it: in UTF-16 units, the reference's
+/// `length`. Most emoji are two.
+pub fn text_length(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+/// The longest start of `text` within `limit` ([`text_length`]).
+pub fn text_within(text: &str, limit: usize) -> &str {
+    let mut length = 0;
+    let end = text.char_indices().find(|(_, c)| {
+        length += c.len_utf16();
+        length > limit
+    });
+    &text[..end.map_or(text.len(), |(at, _)| at)]
+}
+
 /// The longest name of a marker, in UTF-16 units.
 pub const MARKER_NAME_LIMIT: usize = 500;
 /// The longest note of a marker, in UTF-16 units.
@@ -80,11 +96,11 @@ pub const MARKER_NOTE_LIMIT: usize = 4000;
 pub fn valid_marker(marker: &Value) -> bool {
     let text = |key: &str, max: usize| match get(marker, key) {
         None => true,
-        Some(v) => v.as_str().is_some_and(|s| s.encode_utf16().count() <= max),
+        Some(v) => v.as_str().is_some_and(|s| text_length(s) <= max),
     };
     let day = MAX_TIMELINE_SECONDS;
     plain_object(Some(marker)).is_some()
-        && string(get(marker, "name")).is_some_and(|n| n.encode_utf16().count() <= MARKER_NAME_LIMIT)
+        && string(get(marker, "name")).is_some_and(|n| text_length(n) <= MARKER_NAME_LIMIT)
         && finite(get(marker, "time")).is_some_and(|t| (0.0..=day).contains(&t))
         && text("id", 128)
         && text("color", 32)
@@ -155,7 +171,7 @@ pub fn validate_track_mix(key: &str, mix: &Value) -> Result<()> {
         return fail(Code::InvalidMixer, "Invalid track channels.");
     }
     let stem = get(mix, "stem");
-    if stem.is_some() && !string(stem).is_some_and(|s| s.encode_utf16().count() <= 32) {
+    if stem.is_some() && !string(stem).is_some_and(|s| text_length(s) <= 32) {
         return fail(Code::InvalidMixer, "Stem names are up to 32 characters.");
     }
     Ok(())
@@ -436,7 +452,7 @@ pub fn check_clip(clip: &Value, taken: bool, has_media: &dyn Fn(&str) -> bool, m
     if finite(get(clip, "track")).is_none() {
         return invalid(Code::InvalidClipTrack, "track");
     }
-    if link.is_some() && !string(link).is_some_and(|l| l.encode_utf16().count() <= 128) {
+    if link.is_some() && !string(link).is_some_and(|l| text_length(l) <= 128) {
         return invalid(Code::InvalidLinkGroup, "linkGroup");
     }
     if small_int("multicamAngle") || small_int("multicamAudioAngle") {

@@ -994,12 +994,21 @@ fn channel_layout(channels: i64) -> String {
 }
 
 fn relative_path(file: &str, dir: &str) -> String {
-    let f: Vec<&str> = file.split('/').filter(|s| !s.is_empty()).collect();
-    let d: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
-    let common = f.iter().zip(&d).take_while(|(a, b)| a == b).count();
-    let mut parts: Vec<String> = std::iter::repeat_n("..".to_string(), d.len() - common).collect();
-    parts.extend(f[common..].iter().map(|s| s.to_string()));
-    if parts.is_empty() { ".".into() } else { parts.join("/") }
+    let b = file.as_bytes();
+    let windows = file.starts_with(r"\\") || b.len() > 1 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    let split = |p: &str| -> Vec<String> {
+        p.split(|c| c == '/' || windows && c == '\\').filter(|s| !s.is_empty()).map(str::to_string).collect()
+    };
+    let same = |(a, b): &(&String, &String)| if windows { a.to_lowercase() == b.to_lowercase() } else { a == b };
+    let (f, d) = (split(file), split(dir));
+    let common = f.iter().zip(&d).take_while(same).count();
+    if windows && common == 0 {
+        // Another drive: no way there from here.
+        return file.to_string();
+    }
+    let mut parts = vec!["..".to_string(); d.len() - common];
+    parts.extend(f[common..].iter().cloned());
+    if parts.is_empty() { ".".into() } else { parts.join(if windows { "\\" } else { "/" }) }
 }
 
 /// An imported item: its panel item (root position), master and clip objects.
@@ -1023,7 +1032,8 @@ pub fn import_movie(doc: &mut Document, path: &Path) -> Result<Imported> {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let resolved =
         std::fs::canonicalize(path).map_err(|e| Error::invalid(format!("Media file is unavailable ({e})")))?;
-    let file_path = resolved.to_string_lossy().into_owned();
+    // As Premiere writes it (`C:\x`), not as Windows resolves it (`\\?\C:\x`).
+    let file_path = splice_model::paths::plain(&resolved).to_string_lossy().into_owned();
     let project_dir = std::env::current_dir().map(|d| d.to_string_lossy().into_owned()).unwrap_or_else(|_| "/".into());
     let content_state = uuid4();
     // VideoStream (MOVIE_STREAM_PROFILES).
@@ -2008,4 +2018,25 @@ pub fn add_graphic(
 /// `Sequence._link` is in `save`; `add_linked_clip` places both halves and links them there.
 pub fn movie_has_audio(doc: &Document, imported: &Imported) -> bool {
     imported.clips.iter().any(|&c| doc.root.children[c].tag == "AudioClip")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::relative_path;
+
+    #[test]
+    fn a_media_file_is_named_from_the_folder_as_the_system_writes_it() {
+        for (file, dir, want) in [
+            (r"C:\Show\Media\a.mov", r"C:\Show\Edit", r"..\Media\a.mov"),
+            (r"c:\show\media\a.mov", r"C:\Show\Edit\Old", r"..\..\media\a.mov"),
+            (r"E:\Card\a.mov", r"C:\Show", r"E:\Card\a.mov"),
+            (r"\\nas\film\a.mov", r"C:\Show", r"\\nas\film\a.mov"),
+            (r"\\nas\film\a.mov", r"\\nas\film\edit", r"..\a.mov"),
+            ("/show/media/a.mov", "/show/edit", "../media/a.mov"),
+            ("/show/a\\b.mov", "/show", "a\\b.mov"),
+            ("/a.mov", "/", "a.mov"),
+        ] {
+            assert_eq!(relative_path(file, dir), want, "{file} from {dir}");
+        }
+    }
 }

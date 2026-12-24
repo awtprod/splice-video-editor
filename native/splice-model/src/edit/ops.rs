@@ -2331,11 +2331,12 @@ pub fn local_for(clip: &Clip, rate: FrameRate, source: Time) -> Option<Time> {
     }
     if clip.is_reverse() {
         // From its end back; a time on a frame's edge belongs to the frame that ends its play there.
-        let back = clip.duration - scale(offset + E6, 1.0 / clip.speed());
+        let back = clip.duration - unscale(offset + E6, clip.speed());
         return Some(rate.frames((rate.frame_ceil(back) - 1).max(0)));
     }
     if curves::ramp_points(clip).is_none() {
-        return Some(scale(offset, 1.0 / clip.speed()).max(Time::ZERO));
+        // (Not by its reciprocal, which has no number at a speed next to nothing.)
+        return Some(unscale(offset, clip.speed()).max(Time::ZERO));
     }
     // A ramp's source position only grows with time: bisect it.
     let (mut low, mut high) = (Time::ZERO, clip.duration);
@@ -2344,6 +2345,14 @@ pub fn local_for(clip: &Clip, rate: FrameRate, source: Time) -> Option<Time> {
         if source_delta(clip, Time::ZERO, middle) < offset - E6 { low = middle } else { high = middle }
     }
     Some(if low == Time::ZERO { low } else { high })
+}
+
+/// The timeline frame a marker at source time `source` shows on: where the editor lists it and
+/// jumps to ([`local_for`]), but never past the clip's last frame. `None` when the clip does not
+/// show it.
+pub fn marker_frame(clip: &Clip, rate: FrameRate, source: Time) -> Option<i64> {
+    let local = local_for(clip, rate, source)?;
+    Some(rate.frame_round(clip.start + local).min(rate.frame_round(clip.end()) - 1))
 }
 
 /// The source time of a clip marker at clip-local time `local`: on a reversed clip the

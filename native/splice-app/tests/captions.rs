@@ -15,6 +15,7 @@ use splice_app::commands::Command;
 use splice_app::export::{ExportSettings, Mixdown, Span};
 use splice_app::keymap::Action;
 use splice_model::edit::captions::CaptionFile;
+use splice_model::migrate;
 use splice_model::{FrameRate, Time};
 
 fn serial() -> std::sync::MutexGuard<'static, ()> {
@@ -130,6 +131,22 @@ fn captions_are_added_edited_shown_imported_exported_undone_removed_saved_and_re
     assert_eq!(cues(h.state()).len(), 1, "the import undone");
     h.state_mut().run(Command::Action(Action::Redo)).unwrap();
     assert_eq!(cues(h.state()), all, "and redone");
+    // Four thousand emoji are twice what the field takes, and no reason to refuse the file; nor
+    // is a project file refused for them.
+    let emoji = dir.join("emoji.srt");
+    let cue = |n| format!("1\n00:00:20,000 --> 00:00:21,000\n{}\n", "😀".repeat(n));
+    std::fs::write(&emoji, cue(4001)).unwrap();
+    assert!(h.state_mut().run(Command::ImportCaptions(emoji.clone())).unwrap_err().contains("caption 1"));
+    std::fs::write(&emoji, cue(4000)).unwrap();
+    h.state_mut().run(Command::ImportCaptions(emoji)).unwrap();
+    assert_eq!(cues(h.state()).last().unwrap().2, "😀".repeat(4000));
+    let p = h.state().doc.project().to_project();
+    for file in [migrate::save_native(&p), migrate::export_reference(&p).to_string()] {
+        let opened = migrate::open_any(&file).and_then(|f| f.valid()).unwrap();
+        let texts = |p: &splice_model::Project| p.captions.iter().flatten().map(|c| c.text.clone()).collect::<Vec<_>>();
+        assert_eq!(texts(&opened), texts(&p));
+    }
+    h.state_mut().run(Command::Action(Action::Undo)).unwrap();
     // The import dialog opens on SubRip files.
     h.get_by_label("Import SRT…").click();
     h.step();

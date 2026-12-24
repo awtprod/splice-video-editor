@@ -8,8 +8,17 @@ a project that differs, a file that differs, or an error with another message.
     python3 tests/interchange_native_diff.py native/target/release/splice-interchange [mutants] [seed]
 
 Exit status 1 when anything differs. ``--formats fcpxml,edl`` limits the formats checked.
+
+Clip markers are a recorded divergence (docs/native/architecture.md): the reference puts one on a
+neighbouring frame, or leaves it out, where its clip is reversed, ramped or not at the sequence's
+rate and speed, or the clip starts between two frames. An export that differs is exported again by
+both without the markers of such clips, those of the others staying; only when those files and
+reports are equal is it counted as recorded, not as a difference. Where the native markers belong is
+tested in native/splice-interchange/tests/clip_markers.rs. The comment by which the native FCP 7 XML
+says how it counts them is expected at its place in files with clip markers, and nowhere else.
 """
 import json
+import math
 import os
 import random
 import re
@@ -17,7 +26,9 @@ import subprocess
 import sys
 import tempfile
 import warnings
+from fractions import Fraction
 from pathlib import Path
+from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -239,7 +250,101 @@ def export_cases(media_dir):
                                    'note': 'a note'})
         cases.append((f'mutated-{n}', project, dict(zero, range={'start': rng.uniform(0, 3), 'end': rng.uniform(5, 11)})
                       if n % 3 == 0 else zero))
+    # Clip markers on frames of a plain clip, which both put on the same one, beside a reversed clip's.
+    marked = json.loads(json.dumps(offline))
+    plain, reverse = [c for c in marked['clips'] if c['type'] == 'video'][:2]
+    for clip in (plain, reverse):
+        clip['markers'] = [{'id': f'{clip["id"]}{n}', 'name': f'on frame {n}', 'time': round(clip.get('in', 0) * marked['fps'] + n) / marked['fps']}
+                           for n in (0, 1, 9)]
+    reverse['reverse'] = True
+    cases.append(('marked', marked, zero))
     return cases
+
+
+COUNTED = '<!-- Splice: clip markers count from the in point of their clip -->\n'
+
+
+def with_plain_clip_markers(project):
+    """``project`` with the markers of those clips alone where the two must put them on the same
+    frame: forward at 100 %, the In on a frame, the source at the sequence's rate."""
+    from interchange.timecode import sequence_rate
+    try:
+        rate = sequence_rate(project['fps'])
+    except (KeyError, TypeError, ValueError):
+        return project
+    media = {m.get('id'): m for m in project['media']}
+
+    def whole(seconds):
+        frames = Fraction(repr(seconds)) * rate if isinstance(seconds, (int, float)) and math.isfinite(seconds) else Fraction(1, 2)
+        return abs(frames - round(frames)) < Fraction(1, 1000)
+
+    def plain(clip):
+        source = media.get(clip.get('mediaId')) or {}
+        fps = source.get('fps')
+        try:
+            same = fps is None or sequence_rate(fps) == rate
+        except (TypeError, ValueError):
+            same = False
+        return (same and not clip.get('reverse') and clip.get('speed', 1) == 1 and not source.get('subclipIn')
+                and not (clip.get('keyframes') or {}).get('speed') and whole(clip.get('in', 0)) and whole(clip.get('start', 0)))
+
+    def kept(clip):
+        return clip if plain(clip) else {k: v for k, v in clip.items() if k != 'markers'}
+    return dict(project, clips=[kept(clip) for clip in project['clips']])
+
+
+def with_comment(text):
+    """The reference's FCP 7 XML ``text`` with the comment the native one has: once, right after the
+    head, in a file with clip markers. A comment missing there, or anywhere else, is a difference."""
+    head = '<!DOCTYPE xmeml>\n'
+    before, found, after = text.partition(head)
+    if not found or not any(item.find('marker') is not None for item in ElementTree.fromstring(text).iter('clipitem')):
+        return text
+    return before + head + COUNTED + after
+
+
+def export_differences(exe, cases, formats, modules):
+    """(name, first difference) of each export the two write differently."""
+    from interchange.cut import build_cut
+    differences = []
+    requests, refs, names = [], [], []
+    for name, project, options in cases:
+        for fmt in formats:
+            def run(project=project, options=options, fmt=fmt):
+                cut = build_cut(project, options)
+                text = modules[fmt].write(cut, **({'audio': True} if fmt == 'edl' else {}))
+                return {'text': [list(p) for p in text] if fmt == 'edl' else text, 'report': report_of(cut)}
+            refs.append(reference(run))
+            extra = {'audio': True} if fmt == 'edl' else {}
+            requests.append({'op': 'write', 'format': fmt, 'project': project, 'options': options, **extra})
+            names.append(f'export {name} {fmt}')
+        from interchange import api
+
+        def whole(project=project, options=options):
+            result = api.export_timeline(project, dict(options, formats=formats))
+            result['report'] = '\n'.join(line for line in result['report'].splitlines() if not line.startswith('Written '))
+            return result
+        refs.append(reference(whole))
+        requests.append({'op': 'export', 'project': project, 'options': dict(options, formats=formats)})
+        names.append(f'export {name} all')
+    results = native_batch(exe, requests)
+    for name, ref, nat, request in zip(names, refs, results, requests):
+        if 'ok' in nat and request['op'] == 'write':
+            nat = {'ok': {'text': nat['ok']['text'], 'report': {'general': nat['ok']['cut']['report']['general'],
+                                                                 'by_format': dict(nat['ok']['cut']['report']['by_format'])}}}
+        if 'ok' in nat and request['op'] == 'export':
+            nat['ok'].pop('cut', None)
+            nat['ok']['report'] = '\n'.join(l for l in nat['ok']['report'].splitlines() if not l.startswith('Written '))
+            nat['ok'].pop('package', None)
+            ref.get('ok', {}).pop('package', None)
+        if 'ok' in ref and request.get('format') == 'xmeml':
+            ref['ok']['text'] = with_comment(ref['ok']['text'])
+        for file in ref.get('ok', {}).get('files', []):
+            if file['name'].endswith('.xml'):
+                file['content'] = with_comment(file['content'])
+        if not same(ref, nat):
+            differences.append((name, first_difference(ref, nat) or f'{ref.get("error")} != {nat.get("error")}'))
+    return differences
 
 
 def main():
@@ -250,46 +355,19 @@ def main():
     formats = next((a.split('=', 1)[1].split(',') for a in sys.argv if a.startswith('--formats=')),
                    ['fcpxml', 'edl', 'otio', 'xmeml'])
     from interchange import edl, fcpxml, otio, xmeml
-    from interchange.cut import build_cut
     modules = {'fcpxml': fcpxml, 'edl': edl, 'otio': otio, 'xmeml': xmeml}
-    differences = []
+    differences, recorded = [], []
     checked = 0
     with tempfile.TemporaryDirectory() as scratch:
         cases = export_cases(Path(scratch) / 'media')
         # ---- exports: each writer's text and the cut report after it, then the whole export
-        requests, refs, names = [], [], []
-        for name, project, options in cases:
-            for fmt in formats:
-                def run(project=project, options=options, fmt=fmt):
-                    cut = build_cut(project, options)
-                    text = modules[fmt].write(cut, **({'audio': True} if fmt == 'edl' else {}))
-                    return {'text': [list(p) for p in text] if fmt == 'edl' else text, 'report': report_of(cut)}
-                refs.append(reference(run))
-                extra = {'audio': True} if fmt == 'edl' else {}
-                requests.append({'op': 'write', 'format': fmt, 'project': project, 'options': options, **extra})
-                names.append(f'export {name} {fmt}')
-            from interchange import api
-
-            def whole(project=project, options=options):
-                result = api.export_timeline(project, dict(options, formats=formats))
-                result['report'] = '\n'.join(line for line in result['report'].splitlines() if not line.startswith('Written '))
-                return result
-            refs.append(reference(whole))
-            requests.append({'op': 'export', 'project': project, 'options': dict(options, formats=formats)})
-            names.append(f'export {name} all')
-        results = native_batch(exe, requests)
-        for name, ref, nat, request in zip(names, refs, results, requests):
-            if 'ok' in nat and request['op'] == 'write':
-                nat = {'ok': {'text': nat['ok']['text'], 'report': {'general': nat['ok']['cut']['report']['general'],
-                                                                     'by_format': dict(nat['ok']['cut']['report']['by_format'])}}}
-            if 'ok' in nat and request['op'] == 'export':
-                nat['ok'].pop('cut', None)
-                nat['ok']['report'] = '\n'.join(l for l in nat['ok']['report'].splitlines() if not l.startswith('Written '))
-                nat['ok'].pop('package', None)
-                ref.get('ok', {}).pop('package', None)
-            checked += 1
-            if not same(ref, nat):
-                differences.append((name, first_difference(ref, nat) or f'{ref.get("error")} != {nat.get("error")}'))
+        for name, difference in export_differences(exe, cases, formats, modules):
+            unmarked = [(n, with_plain_clip_markers(p), o) for n, p, o in cases if name.startswith(f'export {n} ')]
+            if not export_differences(exe, unmarked, formats, modules):
+                recorded.append(name)
+            else:
+                differences.append((name, difference))
+        checked += len(cases) * (len(formats) + 1)
         # ---- imports: the exported files and fuzz mutants of them
         seeds = interchange_fuzz.seeds_from_export()
         rng = random.Random(seed)
@@ -316,6 +394,8 @@ def main():
                                     + f'\n    input {request["text"][:160]!r}'))
     for name, difference in differences:
         print(f'DIFF {name}: {difference}')
+    if recorded:
+        print(f'recorded divergence (clip markers) in {len(recorded)} exports: {", ".join(recorded)}')
     print(f'{len(differences)} differences in {checked} comparisons')
     return 1 if differences else 0
 

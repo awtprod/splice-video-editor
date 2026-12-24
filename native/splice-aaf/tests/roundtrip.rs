@@ -228,6 +228,42 @@ fn refusals_carry_the_reference_messages() {
     assert!(turnover::linked(&json!({"fps": 12.5, "media": [], "clips": []}), &export()).is_err());
 }
 
+/// An AAF holds no markers: the report counts and names every clip marker the editor lists, also
+/// on a reversed clip's first frame and between two frames of a ramp, and only the one the clip
+/// does not show is said to be outside it.
+#[test]
+fn the_report_counts_the_clip_markers_the_editor_lists() {
+    let dir = scratch("markers");
+    let mut project = timeline(&dir);
+    let marker = |name: &str, time: f64| json!([{"id": name, "name": name, "time": time}]);
+    for (i, (name, time)) in [("First backwards", 2.96), ("On the ramp", 6.513), ("Out", 3.6)].into_iter().enumerate() {
+        project["clips"][i]["markers"] = marker(name, time);
+    }
+    project["clips"][0]["reverse"] = json!(true);
+    project["clips"][0]["in"] = json!(1.013);
+    project["clips"][1]["keyframes"] = json!({"speed": [{"time": 0, "value": 50}, {"time": 2, "value": 250}]});
+    let (_, plan) = turnover::linked(&project, &export()).unwrap();
+    let all = plan.cut.report.format("AAF").join("\n");
+    assert!(
+        all.contains("Markers: 2 clip markers (\"First backwards\", \"On the ramp\") are not in the AAF."),
+        "{all}"
+    );
+    let general = plan.cut.report.general.join("\n");
+    assert_eq!(general.matches("lies outside").count(), 1, "{general}");
+    assert!(general.contains("clip marker \"Out\" lies outside"), "{general}");
+
+    // An export range counts from its start, frame 49 of the sequence: the first clip's marker is
+    // before it, and the other in it.
+    let mut ex = export();
+    ex.options.insert("range".into(), json!({"start": 1.96, "end": 4}));
+    let (_, plan) = turnover::linked(&project, &ex).unwrap();
+    let all = plan.cut.report.format("AAF").join("\n");
+    assert!(all.contains("Markers: 1 clip marker (\"On the ramp\") is not in the AAF."), "{all}");
+    let general = plan.cut.report.general.join("\n");
+    assert!(general.contains("clip marker \"First backwards\" lies outside the part"), "{general}");
+    std::fs::remove_dir_all(dir).ok();
+}
+
 /// Two pictures end to end on V1 with their linked sounds on A1, from frame 0 and 50; `picture`
 /// and `sound` are the second pair's settings.
 fn pairs(dir: &Path, picture: Json, sound: Json) -> Json {

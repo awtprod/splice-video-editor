@@ -281,7 +281,9 @@ pub fn reference_json(project: &ValidProject, base: Option<&Path>) -> Json {
             let id = m.get("id").and_then(Json::as_str).unwrap_or_default().to_string();
             let Some(item) = project.media.iter().find(|x| x.id.as_str() == id) else { continue };
             if let Some(f) = crate::document::resolve_media(item, base) {
-                m["path"] = Json::from(f.path.to_string_lossy().into_owned());
+                // Ordinary, also when a project has it as Windows resolves it (`\\?\C:\x`): the
+                // writers would take that for a file on a server.
+                m["path"] = Json::from(crate::guard::plain(&f.path).to_string_lossy().into_owned());
             }
         }
     }

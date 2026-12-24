@@ -10,6 +10,7 @@ use splice_model::schema::Clip;
 
 use crate::app::SpliceApp;
 use crate::commands::Command;
+use crate::system_clipboard::{Limited, field_limit};
 use crate::theme;
 
 /// The Title section's edit buffer (one title's; reset with the inspector's).
@@ -68,13 +69,12 @@ impl SpliceApp {
             let mut text = self.inspector.title.text.clone().unwrap_or_else(|| saved.clone());
             let r = ui
                 .add(
-                    egui::TextEdit::multiline(&mut text)
+                    egui::TextEdit::multiline(&mut Limited(&mut text, titles::TITLE_TEXT_LIMIT))
                         .desired_rows(2)
-                        .desired_width(220.0)
-                        .char_limit(titles::TITLE_TEXT_LIMIT),
+                        .desired_width(220.0),
                 )
                 .labelled_by(l.id);
-            crate::system_clipboard::field_limit(ui.ctx(), r.id, titles::TITLE_TEXT_LIMIT);
+            field_limit(ui.ctx(), r.id, titles::TITLE_TEXT_LIMIT);
             if r.changed() {
                 self.inspector.title.text = Some(text.clone());
             }
