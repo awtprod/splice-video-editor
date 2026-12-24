@@ -324,8 +324,16 @@ fn a_paused_monitor_draws_a_title_again_once_the_fonts_are_read() {
         (0..200).map(|_| (h.step(), asks(h)).1).find(|d| *d > std::time::Duration::from_millis(20)).unwrap_or_default()
     };
     let soon = std::time::Duration::from_millis(100);
+    // (The inspector, which waits for them too, has nothing to show.)
+    h.state_mut().run(Command::Select(Vec::new(), SelectMode::Replace)).unwrap();
     assert!((1..=soon.as_millis()).contains(&idle(&mut h).as_millis()), "{:?}", asks(&h));
-    // The export dialog does not know yet either, and says that.
+    // The export dialog does not know yet either, and says that, wherever the playhead is.
+    let now = h.state().doc.editor.time;
+    h.state_mut().run(Command::NewTitle { at: Time::from_secs(20) }).unwrap();
+    h.state_mut().run(Command::Seek(Time::from_secs(10))).unwrap();
+    h.state_mut().run(Command::Select(Vec::new(), SelectMode::Replace)).unwrap();
+    settle(&mut h);
+    assert!(idle(&mut h) > soon, "nothing on the monitor waits: {:?}", asks(&h));
     open_export(&mut h);
     h.step();
     h.step();
@@ -333,7 +341,8 @@ fn a_paused_monitor_draws_a_title_again_once_the_fonts_are_read() {
     assert!(h.query_all_by_label_contains("not on this computer").next().is_none());
     assert!((1..=soon.as_millis()).contains(&idle(&mut h).as_millis()), "{:?}", asks(&h));
     h.state_mut().dialog = None;
-    h.step();
+    h.state_mut().run(Command::Seek(now)).unwrap();
+    settle(&mut h);
     let before = h.state().title_corners(&id).unwrap();
     let (time, edits) = (h.state().doc.editor.time, depth(&h));
     slow.read_now();

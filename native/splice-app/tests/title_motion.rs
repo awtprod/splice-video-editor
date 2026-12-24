@@ -196,4 +196,8 @@ fn a_length_that_runs_into_the_next_clip_is_refused() {
     assert_eq!(frames(&h, &id), was);
     h.state_mut().run(Command::TitleLength(id.clone(), was - 50)).unwrap();
     assert_eq!(frames(&h, &id), was - 50);
+    // Its length, wherever it starts.
+    let next = ClipId::from("next");
+    h.state_mut().run(Command::TitleLength(next.clone(), was + 50)).unwrap();
+    assert_eq!(frames(&h, &next), was + 50);
 }

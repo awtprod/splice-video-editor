@@ -284,6 +284,7 @@ fn a_roll_has_two_columns_and_headings() {
     let head = ink(&mut s, "# NEMO", json!({"motionHeadSize": 200})).unwrap();
     let (tall, wide) = (head[3] - head[1], head[2] - head[0]);
     assert!(tall.abs_diff(2 * (one[3] - one[1])) <= 2 && wide > 2 * (one[2] - one[0]), "{head:?} {one:?}");
+    assert!(wide * 10 < 26 * (one[2] - one[0]), "only the word: {head:?} {one:?}");
     let weight = |s: &mut Stage, w: i64| {
         s.shot(&project("# NEMO", 10, still(json!({"motionHeadWeight": w})), json!({})), 0).total()
     };
