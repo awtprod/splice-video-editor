@@ -3,9 +3,13 @@
 //! cancelled leaves an error, no process and no file.
 
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 use splice_media::encode::{AudioSource, Container, EncodeSettings, Encoder, EncoderFrame, OutputColor, VideoCodec};
 use splice_media::external::ExternalFfmpeg;
@@ -81,6 +85,7 @@ fn encode(path: &Path, s: EncodeSettings, frames: u64) -> splice_media::Result<s
     e.finish()
 }
 
+#[cfg(unix)]
 fn left_over(dir: &Path) -> usize {
     std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains("partial")).count()
 }
