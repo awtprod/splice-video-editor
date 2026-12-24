@@ -229,10 +229,15 @@ impl Ctx<'_> {
                                 .unwrap_or_default();
                             managed.push(json!([track_type, track_number, clip_index]));
                             origin.push((track_type, track_number, clip_index));
+                            // (A title nothing has graded has no colour adjustments at all.)
+                            let color = match v.lumetri_layers(item) {
+                                (None, None) => Map::new(),
+                                _ => v.read_effects(item)?.0,
+                            };
                             let mut c = obj(
                                 json!({"id": format!("c{}", clips.len() + 1), "mediaId": null, "start": start, "duration": duration,
                                 "in": 0, "track": track_number + 1, "type": "title", "premiereTrack": track_number, "premiereIndex": clip_index,
-                                "title": source_text, "color": {}, "volume": 100, "transition": "none"}),
+                                "title": source_text, "color": color, "volume": 100, "transition": "none"}),
                             );
                             c.extend(v.read_extended(item)?);
                             clips.push(c);

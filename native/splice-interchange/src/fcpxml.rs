@@ -1968,22 +1968,39 @@ impl<'a> Reader<'a> {
                     let first = transform.get_or(name, d).split_whitespace().next().map(py::float_text);
                     first.and_then(|v| v.ok()).filter(|v| v.is_finite()).unwrap_or(0.0)
                 };
-                let (scale, turn) = (one("scale", "1").clamp(0.1, 4.0), one("rotation", "0"));
-                let (x, y) = if scale != 1.0 || turn != 0.0 {
-                    let (sin, cos) = (-turn).to_radians().sin_cos();
+                let (asked, turn) = (one("scale", "1"), one("rotation", "0"));
+                let scale = asked.clamp(0.1, 4.0);
+                let sides: Vec<&str> = transform.get_or("scale", "1").split_whitespace().take(2).collect();
+                if scale != asked || (sides.len() == 2 && sides[0] != sides[1]) {
+                    self.warnings.push(format!(
+                        "Title \"{name}\": its scale {} was imported as {} %.",
+                        sides.join(" by "),
+                        number(py::round_to(scale * 100.0, 4))
+                    ));
+                }
+                let aspect = self.width as f64 / self.height as f64;
+                let (sin, cos) = (-turn).to_radians().sin_cos();
+                let (ax, ay) = ((x * cos - y * sin) / scale, (x * sin + y * cos) / scale);
+                let anchor = (py::round_to(50.0 + ax / aspect, 4), py::round_to(50.0 - ay, 4));
+                // An anchor is in the frame: what is left of the way there is the clip's position.
+                let held = (anchor.0.clamp(0.0, 100.0), anchor.1.clamp(0.0, 100.0));
+                let moved = if held == anchor {
+                    (0.0, 0.0)
+                } else {
+                    let (ax, ay) = ((held.0 - 50.0) * aspect, 50.0 - held.1);
+                    let (px, py_) = (scale * (ax * cos + ay * sin), scale * (ay * cos - ax * sin));
+                    (py::round_to((x - px) / aspect, 4), py::round_to(py_ - y, 4))
+                };
+                if scale != 1.0 || turn != 0.0 || moved != (0.0, 0.0) {
                     let mut tf = Map::new();
-                    tf.insert("x".into(), jf(0.0));
-                    tf.insert("y".into(), jf(0.0));
+                    tf.insert("x".into(), jf(moved.0));
+                    tf.insert("y".into(), jf(moved.1));
                     tf.insert("scale".into(), jf(py::round_to(scale * 100.0, 6)));
                     tf.insert("rotation".into(), jf(py::round_to((-turn + 180.0).rem_euclid(360.0) - 180.0, 6)));
                     clip.insert("transform".into(), Value::Object(tf));
-                    ((x * cos - y * sin) / scale, (x * sin + y * cos) / scale)
-                } else {
-                    (x, y)
-                };
-                title_style
-                    .insert("x".into(), jf(py::round_to(50.0 + x / (self.width as f64 / self.height as f64), 4)));
-                title_style.insert("y".into(), jf(py::round_to(50.0 - y, 4)));
+                }
+                title_style.insert("x".into(), jf(held.0));
+                title_style.insert("y".into(), jf(held.1));
             }
         }
         if !title_style.is_empty() {

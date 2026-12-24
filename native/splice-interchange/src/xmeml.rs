@@ -1031,7 +1031,7 @@ impl<'a> Writer<'a> {
             self.picture_filters(&mut item, event, &BigInt::zero())?;
         }
         track.push(item);
-        let carried = ["fontFamily", "fontSize", "color", "x", "y", "align", "fontStyle"];
+        let carried = ["fontFamily", "fontSize", "color", "align", "fontStyle"];
         let mut lost = left_out(&look, &carried);
         if [400.0, 700.0].contains(&of.number("fontWeight")) {
             lost.retain(|w| *w != "a weight");
@@ -1800,7 +1800,7 @@ impl<'a, 'b> Reader<'a, 'b> {
             }
             let (start, end) = (start as i64, end as i64);
             if item.tag == "generatoritem" {
-                self.generator(item, start, end, number);
+                self.generator(item, start, end, number)?;
                 continue;
             }
             let Some(at) = self.clipitem(item, kind, number, start, end)? else {
@@ -2324,7 +2324,7 @@ impl<'a, 'b> Reader<'a, 'b> {
         Ok(())
     }
 
-    fn generator(&mut self, item: &Element, start: i64, end: i64, number: i64) {
+    fn generator(&mut self, item: &Element, start: i64, end: i64, number: i64) -> Result<()> {
         let mut text = String::new();
         for p in item.findall("effect/parameter") {
             if py::strip(or(&p.findtext("parameterid"), "")) == "str" {
@@ -2334,8 +2334,12 @@ impl<'a, 'b> Reader<'a, 'b> {
         let name = py::clean_text(or(&item.findtext("name"), "Title"), 240);
         let enabled = py::strip(or(&item.findtext("enabled"), "TRUE")).to_uppercase() != "FALSE";
         let shown = if text.is_empty() { name.clone() } else { text };
-        let clip = Clip::title(name, shown, q(start) / &self.rate, (q(end) - q(start)) / &self.rate, number, enabled);
+        let mut clip =
+            Clip::title(name, shown, q(start) / &self.rate, (q(end) - q(start)) / &self.rate, number, enabled);
+        // Moved, scaled, turned and faded as any picture (of the frame's size).
+        self.picture(item, &mut clip, int_or(item, "in", 0)?, None)?;
         self.clips.push(clip);
+        Ok(())
     }
 
     /// A Premiere graphic (Essential Graphics text) as a Splice title.

@@ -4,6 +4,7 @@
 
 mod common;
 
+use proptest::prelude::*;
 use serde_json::{Value, json};
 use splice_interchange::api::{self, Content};
 use splice_interchange::media::MediaRoots;
@@ -34,6 +35,18 @@ fn through(p: &Value, format: &str) -> (String, String, Option<Value>) {
     let back = api::import_timeline(&name, &text, &options, &env).unwrap_or_else(|e| panic!("{format}: {}", e.message));
     let title = back["clips"].as_array().and_then(|c| c.iter().find(|c| c["type"] == "title")).cloned();
     (text, report, title)
+}
+
+/// Where a title's anchor lands in the frame, percent of its height from the middle, right and
+/// down.
+fn lands(c: &Value) -> (f64, f64) {
+    let n = |v: &Value, d: f64| v.as_f64().unwrap_or(d);
+    let (tf, st) = (&c["transform"], &c["titleStyle"]);
+    let aspect = 1920.0 / 1080.0;
+    let (x, y) = ((n(&st["x"], 50.0) - 50.0) * aspect, n(&st["y"], 78.0) - 50.0);
+    let (s, c) = n(&tf["rotation"], 0.0).to_radians().sin_cos();
+    let k = n(&tf["scale"], 100.0) / 100.0;
+    (k * (x * c - y * s) + n(&tf["x"], 0.0) * aspect, k * (x * s + y * c) + n(&tf["y"], 0.0))
 }
 
 fn close(a: &Value, b: f64) -> bool {
@@ -83,7 +96,7 @@ fn a_look_is_carried_or_named_in_the_report() {
     let (text, report, _) = through(&p, "xmeml");
     let at = text.find("<parameterid>fontstyle</parameterid>").expect("the style parameter");
     assert!(text[at..].contains("<value>4</value>"), "bold and italic");
-    let lost = "a letter spacing, a line spacing, an outline, a shadow softness, a box, a box opacity left out";
+    let lost = "a horizontal anchor, a vertical position, a letter spacing, a line spacing, an outline, a shadow softness, a box, a box opacity left out";
     assert!(report.contains(lost), "{report}");
     let mut light = dressed();
     light["fontWeight"] = json!(300);
@@ -106,16 +119,6 @@ fn a_moved_scaled_and_turned_title_comes_back_where_it_was() {
     let back = back.expect("a title");
     let tf = &back["transform"];
     assert!(close(&tf["scale"], 150.0) && close(&tf["rotation"], 90.0), "{tf}\n{text}");
-    // Where the anchor lands in the frame, percent of its height from the middle, right and down.
-    let lands = |c: &Value| {
-        let n = |v: &Value, d: f64| v.as_f64().unwrap_or(d);
-        let (tf, st) = (&c["transform"], &c["titleStyle"]);
-        let aspect = 1920.0 / 1080.0;
-        let (x, y) = ((n(&st["x"], 50.0) - 50.0) * aspect, n(&st["y"], 78.0) - 50.0);
-        let (s, c) = n(&tf["rotation"], 0.0).to_radians().sin_cos();
-        let k = n(&tf["scale"], 100.0) / 100.0;
-        (k * (x * c - y * s) + n(&tf["x"], 0.0) * aspect, k * (x * s + y * c) + n(&tf["y"], 0.0))
-    };
     let (a, b) = (lands(&p["clips"][0]), lands(&back));
     assert!((a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01, "{a:?} {b:?}");
 
@@ -123,6 +126,69 @@ fn a_moved_scaled_and_turned_title_comes_back_where_it_was() {
     assert!(text.contains("Basic Motion") && report.contains("Basic Motion filter"), "{report}");
     let (_, _, back) = through(&p, "otio");
     assert!(close(&back.expect("a title")["transform"]["scale"], 150.0));
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 256, failure_persistence: None, ..ProptestConfig::default() })]
+
+    #[test]
+    fn a_title_anywhere_comes_back_where_it_was(
+        anchor in (0.0..100.0f64, 0.0..100.0f64),
+        at in (-60.0..60.0f64, -60.0..60.0f64),
+        scale in 10.0..400.0f64,
+        rotation in -180.0..180.0f64,
+        plain in any::<bool>(),
+    ) {
+        let mut style = self::plain();
+        (style["x"], style["y"]) = (json!(anchor.0), json!(anchor.1));
+        let (scale, rotation) = if plain { (100.0, 0.0) } else { (scale, rotation) };
+        let with = json!({"transform": {"x": at.0, "y": at.1, "scale": scale, "rotation": rotation}});
+        let p = project(style, with);
+        let (_, _, back) = through(&p, "fcpxml");
+        let back = back.expect("a title");
+        let (a, b) = (lands(&p["clips"][0]), lands(&back));
+        prop_assert!((a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01, "{a:?} {b:?}: {back}");
+        let tf = |k: &str, d: f64| back["transform"][k].as_f64().unwrap_or(d);
+        prop_assert!((tf("scale", 100.0) - scale).abs() < 0.01, "{back}");
+        prop_assert!((tf("rotation", 0.0) - rotation).abs() < 0.01, "{back}");
+        let st = |k: &str| back["titleStyle"][k].as_f64().unwrap();
+        prop_assert!((0.0..=100.0).contains(&st("x")) && (0.0..=100.0).contains(&st("y")), "{back}");
+    }
+}
+
+#[test]
+fn a_scale_a_title_cannot_have_is_said() {
+    let p = project(plain(), json!({"transform": {"x": 0, "y": 0, "scale": 200, "rotation": 0}}));
+    let (text, _, _) = through(&p, "fcpxml");
+    assert!(text.contains(r#"scale="2 2""#), "{text}");
+    for (scale, said) in [("2 2", false), ("9 9", true), ("2 3", true)] {
+        let text = text.replace(r#"scale="2 2""#, &format!(r#"scale="{scale}""#));
+        let options = json!({"fps": 25, "width": 1920, "height": 1080});
+        let back = api::import_timeline("t.fcpxml", &text, &options, &common::env(&MediaRoots::default()))
+            .unwrap_or_else(|e| panic!("{}", e.message));
+        let warned = back["compatibilityWarnings"].to_string().contains("its scale");
+        assert_eq!(warned, said, "{scale}: {}", back["compatibilityWarnings"]);
+    }
+}
+
+#[test]
+fn a_moved_and_faded_title_comes_back_from_final_cut_7() {
+    let keys = json!([{"time": 0, "value": 0}, {"time": 2, "value": 100}]);
+    let with = json!({"transform": {"x": 10, "y": -5, "scale": 150, "rotation": 90}, "opacity": 40,
+        "keyframes": {"rotation": keys}});
+    let (_, report, back) = through(&project(plain(), with.clone()), "xmeml");
+    let back = back.expect("a title");
+    for (k, v) in with["transform"].as_object().unwrap() {
+        assert!(close(&back["transform"][k], v.as_f64().unwrap()), "{k}: {back}");
+    }
+    assert!(close(&back["opacity"], 40.0), "{back}");
+    assert!(close(&back["keyframes"]["rotation"][1]["value"], 100.0), "{back}");
+    // The format has no place for the anchor: named when it is not where every title's is.
+    assert!(!report.contains("anchor") && !report.contains("vertical position"), "{report}");
+    let mut style = plain();
+    (style["x"], style["y"]) = (json!(20), json!(30));
+    let (_, report, _) = through(&project(style, json!({})), "xmeml");
+    assert!(report.contains("a horizontal anchor, a vertical position left out"), "{report}");
 }
 
 #[test]

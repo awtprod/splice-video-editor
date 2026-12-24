@@ -122,7 +122,8 @@ pub fn paste_attributes(p: &ValidProject, set: &ClipSet, to: &[ClipId], what: At
                 let fx = Effects {
                     crop: theirs.crop,
                     masks: theirs.masks,
-                    key: theirs.key,
+                    // (Titles have no chroma key.)
+                    key: theirs.key.filter(|_| c.kind != ClipKind::Title),
                     blend: theirs.blend,
                     bypass: theirs.bypass,
                     ..mine

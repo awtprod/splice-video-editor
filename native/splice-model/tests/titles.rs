@@ -99,6 +99,33 @@ fn a_look_is_pasted_without_the_place_and_the_place_with_motion() {
 }
 
 #[test]
+fn what_only_footage_has_is_not_pasted_on_a_title() {
+    let p = json!({"name": "t", "width": 1920, "height": 1080, "fps": 25,
+        "media": [{"id": "m", "name": "m.mp4", "src": "m.mp4", "type": "video", "duration": 20}],
+        "clips": [
+            {"id": "v", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 4, "in": 0, "speed": 2,
+                "effects": {"key": {"color": "#0000ff", "similarity": 30}, "blend": "screen",
+                    "stabilize": {"enabled": true, "smoothing": 50}}},
+            {"id": "w", "mediaId": "m", "type": "video", "track": 1, "start": 8, "duration": 4, "in": 0},
+            {"id": "t0", "mediaId": null, "type": "title", "track": 2, "start": 0, "duration": 4, "in": 0, "title": "A",
+                "effects": {"key": {"color": "#00ff00", "similarity": 10}}}]});
+    let p = ValidProject::check(open_any(&p.to_string()).unwrap().project).unwrap();
+    let set = copy_clips(&p, &[ClipId::from("v")], false).unwrap();
+    let what =
+        Attributes { effects: true, speed: true, motion: true, opacity: true, colour: true, ..Default::default() };
+    let next = paste_attributes(&p, &set, &[ClipId::from("t0"), ClipId::from("w")], what, CTX).unwrap().unwrap();
+    let (title, picture) = (next.clip("t0").unwrap(), next.clip("w").unwrap());
+    let fx = title.effects.clone().unwrap();
+    assert!(fx.key.is_none() && fx.stabilize.is_none() && fx.blend.is_some(), "{fx:?}");
+    assert_eq!(
+        (title.speed, title.duration, title.ramp().is_some()),
+        (p.clip("t0").unwrap().speed, p.clip("t0").unwrap().duration, false)
+    );
+    // A picture gets them.
+    assert!(picture.effects.as_ref().is_some_and(|f| f.key.is_some()) && picture.speed != p.clip("w").unwrap().speed);
+}
+
+#[test]
 fn what_a_file_leaves_out_is_named_once_and_only_when_it_shows() {
     let all: Vec<&str> = STYLE.iter().map(|s| s.0).collect();
     let full = map(json!({"fontWeight": 700, "shadowX": 1, "shadowY": 1, "boxPadding": 3, "strokeColor": "#ff0000"}));
