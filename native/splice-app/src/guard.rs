@@ -1,10 +1,46 @@
 //! The write rule ([`splice_engine::guard`]) for the open document.
 
+use std::path::PathBuf;
+
 pub use splice_engine::guard::*;
+use splice_model::ValidProject;
+
+/// What the open document reads and came from.
+pub struct Reads {
+    /// The files it is or came from, with what each is.
+    open: Vec<(PathBuf, String)>,
+    /// The whole project, or every level of open nests that do not write back.
+    levels: Vec<ValidProject>,
+    /// The folder its relative media paths are against.
+    base: Option<PathBuf>,
+}
+
+impl Reads {
+    /// Whether nothing changed since `before` (cheap: it compares no media).
+    pub fn same(&self, before: &Reads) -> bool {
+        self.open == before.open
+            && self.base == before.base
+            && self.levels.len() == before.levels.len()
+            && self.levels.iter().zip(&before.levels).all(|(a, b)| ValidProject::ptr_eq(a, b))
+    }
+
+    /// Its guard; with `before`, only over the media not read then.
+    pub fn guard(&self, before: Option<&Reads>) -> Guard {
+        let before = before.filter(|b| b.base == self.base && b.levels.len() == self.levels.len());
+        let base = self.base.as_deref();
+        let mut guard = Guard::default();
+        for (i, p) in self.levels.iter().enumerate() {
+            guard.add(&Guard::since(before.map(|b| &*b.levels[i]), p, base, &self.open, &|m| {
+                crate::document::resolve_media(m, base).map(|f| f.path).into_iter().collect()
+            }));
+        }
+        guard
+    }
+}
 
 impl crate::app::SpliceApp {
-    /// What the open document reads and came from.
-    pub fn guard(&self) -> Guard {
+    /// What the open document reads and came from, now.
+    pub fn reads(&self) -> Reads {
         let mut open = Vec::new();
         if let Some(p) = &self.doc.path {
             open.push((p.clone(), "the open project".to_string()));
@@ -17,19 +53,17 @@ impl crate::app::SpliceApp {
         }
         // The whole project, every open nest written back (the sequence open alone would leave
         // out media only the sequences around it use); every level when they do not write back.
-        let levels: Vec<splice_model::ValidProject> = match self.doc.root_project() {
+        let levels = match self.doc.root_project() {
             Ok(root) => vec![root],
             Err(_) => {
                 self.doc.nests.iter().map(|f| f.parent.project().clone()).chain([self.doc.project().clone()]).collect()
             }
         };
-        let mut guard = Guard::default();
-        for p in &levels {
-            let g = Guard::new(p, self.doc.base_dir(), &open, &|m| {
-                crate::document::resolve_media(m, self.doc.base_dir()).map(|f| f.path).into_iter().collect()
-            });
-            guard.add(&g);
-        }
-        guard
+        Reads { open, levels, base: self.doc.base_dir().map(PathBuf::from) }
+    }
+
+    /// The write rule over what the open document reads and came from.
+    pub fn guard(&self) -> Guard {
+        self.reads().guard(None)
     }
 }

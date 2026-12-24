@@ -18,8 +18,10 @@
 //! replaced in the application only after the user confirms it ([`Guard::check`] says whether it
 //! exists), and by the command as scripts expect.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+pub use splice_media::place::Leave;
 use splice_model::schema::{Media, Project};
 
 /// What a write may replace.
@@ -60,9 +62,10 @@ pub fn publish(dest: &Dest, data: &[u8]) -> Result<PathBuf, String> {
     }
 }
 
-/// [`publish`] for a new file, under a free name beside it when one appeared there: where it is.
-pub fn publish_beside(path: &Path, data: &[u8]) -> Result<PathBuf, String> {
-    staged(path, data, |tmp| splice_media::place::place_beside(tmp, path))?
+/// [`publish`] of a file that replaces only the one `leave` was given for, and otherwise gets a
+/// free name beside what is there: where it is.
+pub fn publish_with(path: &Path, data: &[u8], leave: Option<&Leave>) -> Result<PathBuf, String> {
+    staged(path, data, |tmp| splice_media::place::place_with(tmp, path, leave))?
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -209,13 +212,41 @@ impl Guard {
         open: &[(PathBuf, String)],
         files: &dyn Fn(&Media) -> Vec<PathBuf>,
     ) -> Guard {
+        Guard::since(None, project, base, open, files)
+    }
+
+    /// [`Guard::new`] without the media `before` already read (the same item with the same
+    /// files): what an edit made the project read. Looking up every file of a long RAW sequence
+    /// takes tens of milliseconds, too long for each edit.
+    pub fn since(
+        before: Option<&Project>,
+        project: &Project,
+        base: Option<&Path>,
+        open: &[(PathBuf, String)],
+        files: &dyn Fn(&Media) -> Vec<PathBuf>,
+    ) -> Guard {
         let mut g = Guard { protected: open.to_vec(), sequences: Vec::new() };
-        g.add_media(project, base, files);
+        g.add_media(before, project, base, files);
         g
     }
 
-    fn add_media(&mut self, project: &Project, base: Option<&Path>, files: &dyn Fn(&Media) -> Vec<PathBuf>) {
+    fn add_media(
+        &mut self,
+        before: Option<&Project>,
+        project: &Project,
+        base: Option<&Path>,
+        files: &dyn Fn(&Media) -> Vec<PathBuf>,
+    ) {
+        let known: HashMap<_, _> = before.iter().flat_map(|p| p.media.iter()).map(|m| (&m.id, m)).collect();
+        let names = |m: &Media| (m.src.clone(), m.path.clone(), m.original_src.clone(), m.raw);
         for m in project.media.iter() {
+            let old = known.get(&m.id).copied();
+            if let Some(nested) = m.nested_project.as_deref() {
+                self.add_media(old.and_then(|o| o.nested_project.as_deref()), nested, base, files);
+            }
+            if old.is_some_and(|o| names(o) == names(m)) {
+                continue;
+            }
             let what = format!("the media file of \"{}\"", m.name);
             let named = [Some(m.src.as_str()), m.path.as_deref(), m.original_src.as_deref()];
             for s in
@@ -231,9 +262,6 @@ impl Guard {
             }
             for f in files(m) {
                 self.protect(f, &what, m.raw == Some(true));
-            }
-            if let Some(nested) = m.nested_project.as_deref() {
-                self.add_media(nested, base, files);
             }
         }
     }
@@ -300,17 +328,14 @@ impl Guard {
         if real.exists() && !mine { Ok(Dest::Replaces(real)) } else { Ok(Dest::New(real)) }
     }
 
-    /// [`Guard::check`], and an existing file only once `replace` confirms it: the file to write.
-    pub fn confirmed(&self, path: &Path, replace: Option<&Path>) -> Result<PathBuf, String> {
+    /// [`Guard::check`], and an existing file only once `agreed` says the user agreed to replace
+    /// it: the file to write.
+    pub fn confirmed(&self, path: &Path, agreed: impl Fn(&Path) -> bool) -> Result<PathBuf, String> {
         match self.check(path, None)? {
             Dest::New(p) => Ok(p),
             Dest::Replaces(p) => {
                 // Consent counts only for the very file it was given for.
-                if replace.is_some_and(|r| same_file(r, &p)) {
-                    Ok(p)
-                } else {
-                    Err(format!("{} already exists. Replace it?", p.display()))
-                }
+                if agreed(&p) { Ok(p) } else { Err(format!("{} already exists. Replace it?", p.display())) }
             }
         }
     }
@@ -363,5 +388,44 @@ impl Guard {
             }
         }
         Ok(f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_guard_since_covers_what_an_edit_made_the_project_read() {
+        let project = |v: serde_json::Value| {
+            let options = splice_model::migrate::ImportOptions { validate: false, rate: None };
+            splice_model::migrate::import_reference(&v, options).unwrap().project
+        };
+        let item =
+            |id: &str, src: &str| serde_json::json!({"id": id, "name": id, "src": src, "type": "video", "duration": 1});
+        let of = |media: Vec<serde_json::Value>, inner: Vec<serde_json::Value>| {
+            let nested =
+                serde_json::json!({"name": "n", "width": 64, "height": 36, "fps": 25, "media": inner, "clips": []});
+            let mut nest = item("nest", "");
+            nest["nestedProject"] = nested;
+            let media: Vec<_> = media.into_iter().chain([nest]).collect();
+            project(serde_json::json!({"name": "p", "width": 64, "height": 36, "fps": 25, "media": media, "clips": []}))
+        };
+        let dir = std::env::temp_dir().join("splice-guard-since");
+        let at = |n: &str| dir.join(n).to_string_lossy().into_owned();
+        let before =
+            of(vec![item("kept", &at("kept.mov")), item("moved", &at("old.mov"))], vec![item("in", &at("in.mov"))]);
+        let now = of(
+            vec![item("kept", &at("kept.mov")), item("moved", &at("relinked.mov")), item("new", &at("new.mov"))],
+            vec![item("in", &at("in.mov")), item("in2", &at("in2.mov"))],
+        );
+        let since = Guard::since(Some(&before), &now, None, &[], &|_| Vec::new());
+        let all = Guard::new(&now, None, &[], &|_| Vec::new());
+        for (name, changed) in
+            [("relinked.mov", true), ("new.mov", true), ("in2.mov", true), ("kept.mov", false), ("in.mov", false)]
+        {
+            assert!(all.check(&dir.join(name), None).is_err(), "{name}");
+            assert_eq!(since.check(&dir.join(name), None).is_err(), changed, "{name}");
+        }
     }
 }

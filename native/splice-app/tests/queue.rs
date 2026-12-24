@@ -1,6 +1,6 @@
 //! Delivery through the interface, on the software GPU: the render queue (jobs keep the project
 //! as it was, one at a time, the write rule again when a job starts, cancel, retry, reveal, the
-//! question before quitting drops them, files that appear or come to be read meanwhile, an
+//! question before quitting drops them, files that appear, take another's place or come to be read meanwhile, an
 //! FFmpeg that goes, changes or stops answering) and the Export dialog (presets, quality, bit rate and
 //! size, the encoder named, Browse…, what is remembered).
 
@@ -17,6 +17,7 @@ use splice_app::app::{SpliceApp, Tab};
 use splice_app::commands::Command;
 use splice_app::dialogs::Dialog;
 use splice_app::export::{ExportSettings, Mixdown};
+use splice_app::guard::Leave;
 use splice_app::queue::State;
 use splice_app::recipe::VideoRate;
 use splice_model::FrameRate;
@@ -99,7 +100,7 @@ fn drop_them(h: &mut Harness<'_, SpliceApp>) {
     click(h, "Quit and drop them");
 }
 
-fn failed(a: &SpliceApp, job: usize) -> (String, Vec<PathBuf>) {
+fn failed(a: &SpliceApp, job: usize) -> (String, Vec<Leave>) {
     match &a.queue.jobs[job].state {
         State::Failed(why, files) => (why.clone(), files.clone()),
         other => panic!("refused, not {other:?}"),
@@ -223,7 +224,7 @@ fn a_waiting_job_never_writes_over_what_appeared_or_is_read_since() {
     // The project's own media is refused when it is added.
     let mut own = settings(&dir, "x");
     own.path = m.prores.clone();
-    own.replace = Some(m.prores.clone());
+    own.replace = Some(Leave::of(&m.prores));
     assert!(app.queue_export(own).unwrap_err().contains("media file"));
     assert_eq!(app.queue.jobs.len(), 2);
     let out = dir.join("second.mov");
@@ -368,7 +369,7 @@ fn a_file_to_be_replaced_stays_once_the_open_project_reads_it() {
     for name in ["old", "read"] {
         let mut s = settings(&dir, name);
         std::fs::write(&s.path, &footage).unwrap();
-        s.replace = Some(s.path.clone());
+        s.replace = Some(Leave::of(&s.path));
         app.queue_export(s).unwrap();
     }
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
@@ -380,6 +381,79 @@ fn a_file_to_be_replaced_stays_once_the_open_project_reads_it() {
     assert!(warnings(h.state(), 0).is_empty());
     assert!(std::fs::read(dir.join("read.mov")).unwrap() == footage, "the project reads it");
     assert_eq!(frames(&dir.join("read 2.mov")), "96");
+}
+
+/// Leave to replace a file is for that file: another put in its place while the job waits, while
+/// it runs, or between a cancel and Retry stays, and so does its caption file.
+#[test]
+fn leave_to_replace_a_file_is_not_leave_for_the_next_one_there() {
+    let _serial = serial();
+    let dir = common::scratch("queue-leave");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &m, 2);
+    app.run(Command::AddCaption).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
+    let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+    // Another file, moved to the name.
+    let swap = |name: &str| {
+        write("incoming", "another file");
+        std::fs::rename(dir.join("incoming"), dir.join(name)).unwrap();
+    };
+    for name in ["cancelled", "running", "titles", "waiting", "subtitles"] {
+        write(&format!("{name}.mov"), "old");
+        write(&format!("{name}.srt"), "old");
+        let mut s = settings(&dir, name);
+        s.caption_files = vec![CaptionFile::Srt];
+        s.replace = Some(Leave::of(&s.path));
+        s.caption_replace = vec![Leave::of(&dir.join(name).with_extension("srt"))];
+        app.queue_export(s).unwrap();
+    }
+    swap("waiting.mov");
+    swap("subtitles.srt");
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    let job = |a: &SpliceApp, i: usize| a.queue.jobs[i].state.clone();
+    rendering(&mut h);
+    h.state().export.as_ref().unwrap().cancel();
+    for (i, taken) in [(1, "running.mov"), (2, "titles.srt")] {
+        step_until(&mut h, "the next export", |a| job(a, i) == State::Running);
+        rendering(&mut h);
+        swap(taken);
+    }
+    exported(&mut h, "the queue", |_| ());
+    // While running: the finished one goes beside it.
+    assert!(read("running.mov") == b"another file" && read("running.srt") == b"old");
+    assert_eq!(frames(&dir.join("running 2.mov")), "96");
+    assert!(read("running 2.srt").starts_with(b"1\n00:00:"));
+    assert_eq!(frames(&dir.join("titles.mov")), "96", "the movie was the one agreed on");
+    assert!(read("titles.srt") == b"another file" && read("titles 2.srt").starts_with(b"1\n00:00:"));
+    // While waiting: it stops and asks.
+    for (i, taken) in [(3, "waiting.mov"), (4, "subtitles.srt")] {
+        let (why, offered) = failed(h.state(), i);
+        assert!(why.contains("already exists") && offered.len() == 1, "{taken}: {why}");
+        assert_eq!(read(taken), b"another file");
+    }
+    // Between a cancel and Retry: asked again.
+    assert_eq!(job(h.state(), 0), State::Cancelled);
+    swap("cancelled.mov");
+    while h.state().queue.jobs.len() > 1 {
+        h.state_mut().queue.jobs.pop();
+    }
+    click(&mut h, "Retry");
+    exported(&mut h, "the retry", |_| ());
+    assert!(failed(h.state(), 0).0.contains("already exists"));
+    assert_eq!(read("cancelled.mov"), b"another file", "Retry is not leave to replace it");
+    // Changed once more since that question: asked once more, then replaced.
+    swap("cancelled.mov");
+    write("cancelled.mov", "written since");
+    click(&mut h, "Replace and retry");
+    exported(&mut h, "the retry", |_| ());
+    assert_eq!(read("cancelled.mov"), b"written since");
+    click(&mut h, "Replace and retry");
+    exported(&mut h, "the retry", |_| ());
+    assert!(matches!(job(h.state(), 0), State::Done(..)), "{:?}", states(h.state()));
+    assert_eq!(frames(&dir.join("cancelled.mov")), "96");
+    assert!(read("cancelled.srt").starts_with(b"1\n00:00:"), "its captions were agreed on from the start");
 }
 
 #[test]
@@ -696,6 +770,36 @@ fn a_job_whose_encoder_stops_answering_says_so() {
     click(&mut h, "Cancel export");
     exported(&mut h, "the cancelled job", |_| ());
     assert_eq!(states(h.state()), [State::Cancelled]);
+}
+
+/// An export that goes on is never said to have stopped.
+#[test]
+fn a_job_that_moves_is_not_called_stalled() {
+    let _serial = serial();
+    let dir = common::scratch("queue-healthy");
+    let m = common::media(&dir);
+    let Some((mut app, _rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &m, 6);
+    app.queue_export(settings(&dir, "a")).unwrap();
+    app.take_export();
+    let (mut first, mut last, mut looked) = (None, 0, 0);
+    while app.export.is_some() {
+        let job = app.export.as_ref().unwrap();
+        let done = job.progress().0;
+        if done > last {
+            last = done;
+            // Just after a new frame, whatever the machine's speed: it cannot have stood still
+            // since the first one.
+            let since_first = first.get_or_insert_with(Instant::now).elapsed();
+            if since_first > Duration::from_millis(200) {
+                looked += 1;
+                assert!(job.stalled(since_first).is_none(), "frame {done} is new");
+            }
+        }
+        app.take_export();
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(matches!(states(&app)[0], State::Done(..)) && looked > 0, "{looked} looks: {:?}", states(&app));
 }
 
 /// The bit rate and quality chosen reach the file, through whichever encoder is here.

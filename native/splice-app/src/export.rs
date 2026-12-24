@@ -27,9 +27,11 @@ use splice_audio::deliver::Finishing;
 use splice_audio::render::Delivery;
 use splice_engine::encode::{OutputColor, VideoCodec};
 use splice_engine::{Engine, EngineOptions, ExportOptions, ExportReport};
+use splice_media::encode::Replace;
 use splice_model::edit::captions::CaptionFile;
 use splice_model::{FrameRate, Time, ValidProject};
 
+use crate::guard::Leave;
 use crate::recipe::VideoRate;
 
 /// The formats offered, with a plain name: (codec name, label).
@@ -178,21 +180,21 @@ pub struct ExportSettings {
     pub loudness: Option<f64>,
     /// Hold true peaks under this (dBTP).
     pub ceiling: Option<f64>,
-    /// The existing file the user confirmed replacing (it must be `path`'s file).
-    pub replace: Option<PathBuf>,
+    /// The existing file the user confirmed replacing (it must be the one at `path`).
+    pub replace: Option<Leave>,
     /// The existing file the dialog last asked about: its Replace button confirms that one.
-    pub asked: Option<PathBuf>,
+    pub asked: Option<Leave>,
     /// The dialog last asked for the queue, not for an export at once (Replace asks again).
     pub queue: bool,
     /// Caption files written beside the export (`captionFiles`): SubRip and/or WebVTT.
     pub caption_files: Vec<CaptionFile>,
     /// Existing caption files the user agreed to replace (as the system resolves them).
-    pub caption_replace: Vec<PathBuf>,
+    pub caption_replace: Vec<Leave>,
     /// Existing caption files the user chose to keep ("Keep them (no caption files)"): then no
     /// caption file is written at all, new ones included.
     pub caption_keep: Vec<PathBuf>,
     /// The caption files the dialog last asked about.
-    pub caption_asked: Vec<PathBuf>,
+    pub caption_asked: Vec<Leave>,
     /// The caption files to write, checked when the export starts ([`crate::flows`]).
     pub caption_targets: Vec<CaptionTarget>,
 }
@@ -288,8 +290,8 @@ pub struct ExportJob {
     stage: Arc<Mutex<String>>,
     /// When the last frame was rendered (`None` before rendering starts).
     moved: Arc<Mutex<Option<Instant>>>,
-    /// Whether the finished file may replace one at its destination.
-    replace: Arc<AtomicBool>,
+    /// The file at its destination the finished one may replace.
+    replace: Replace,
     rx: Receiver<Result<ExportOutcome, String>>,
     pub started: Instant,
 }
@@ -314,12 +316,12 @@ impl ExportJob {
 
     /// Whether it means to replace a file.
     pub fn may_replace(&self) -> bool {
-        self.replace.load(Ordering::Acquire)
+        self.replace.lock().is_ok_and(|l| l.is_some())
     }
 
     /// Takes back the leave to replace the file at its destination: the export goes beside it.
     pub fn keep_existing(&self) {
-        self.replace.store(false, Ordering::Release);
+        *self.replace.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Asks it to stop before its next frame (the destination is left as it was).
@@ -374,13 +376,13 @@ fn export_project(project: &ValidProject, s: &ExportSettings) -> Result<ValidPro
     ValidProject::check(p).map_err(|e| format!("The sequence cannot be exported at that size or rate: {}", e.message))
 }
 
-/// A caption file beside an export: its kind, where, and whether it replaces a file there the
-/// user agreed to replace.
+/// A caption file beside an export: its kind, where, and the file there the user agreed to
+/// replace.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CaptionTarget {
     pub kind: CaptionFile,
     pub path: PathBuf,
-    pub replaces: bool,
+    pub replaces: Option<Leave>,
 }
 
 /// `<path without its extension>.<srt|vtt>` (a dotted name keeps its dots: `cut.rev.srt`).
@@ -417,7 +419,7 @@ pub fn caption_plan(
     project: &ValidProject,
     selection: &[splice_model::ClipId],
     s: &ExportSettings,
-) -> Result<(Vec<CaptionTarget>, Vec<PathBuf>), String> {
+) -> Result<(Vec<CaptionTarget>, Vec<Leave>), String> {
     let range = span_range(project, s.span, selection)?;
     let (from, to) = range.unwrap_or((Time::ZERO, project.timeline_end()));
     let has_cues = !splice_model::edit::captions::cues_in(project, from, to).is_empty();
@@ -430,22 +432,19 @@ pub fn caption_plan(
     for kind in caption_kinds(&s.caption_files, has_cues) {
         let path = sidecar_path(&s.path, kind);
         match guard.check(&path, None)? {
-            crate::guard::Dest::New(p) => targets.push(CaptionTarget { kind, path: p, replaces: false }),
-            crate::guard::Dest::Replaces(p) => {
-                if s.caption_replace.iter().any(|r| crate::guard::same_file(r, &p)) {
-                    targets.push(CaptionTarget { kind, path: p, replaces: true });
-                } else {
-                    asked.push(p);
-                }
-            }
+            crate::guard::Dest::New(p) => targets.push(CaptionTarget { kind, path: p, replaces: None }),
+            crate::guard::Dest::Replaces(p) => match s.caption_replace.iter().find(|l| l.covers(&p)) {
+                Some(l) => targets.push(CaptionTarget { kind, path: p, replaces: Some(l.clone()) }),
+                None => asked.push(Leave::of(&p)),
+            },
         }
     }
     Ok((targets, asked))
 }
 
 /// Writes the export's caption files (`targets`, checked before the export started), the cues
-/// cut to the range and timed from its first frame. A file that appeared at a new target since is
-/// never replaced: the captions go beside it, as they do beside an export that was given another
+/// cut to the range and timed from its first frame. Only the file the user agreed to replace is
+/// replaced: with another at the target now, the captions go beside it, as they do beside an export that was given another
 /// name (`beside`). Returns the notices: SubRip written unasked, existing files kept, other names.
 pub fn write_caption_files(
     cues: &[(f64, f64, String)],
@@ -466,11 +465,8 @@ pub fn write_caption_files(
     for t in targets {
         let text = splice_model::edit::captions::sidecar_text(cues, t.kind);
         let to = beside.map_or_else(|| t.path.clone(), |movie| sidecar_path(movie, t.kind));
-        if t.replaces && beside.is_none() {
-            crate::guard::publish(&crate::guard::Dest::Replaces(to), text.as_bytes())?;
-            continue;
-        }
-        let path = crate::guard::publish_beside(&to, text.as_bytes())?;
+        let leave = t.replaces.as_ref().filter(|_| beside.is_none());
+        let path = crate::guard::publish_with(&to, text.as_bytes(), leave)?;
         if path != to {
             notes.push(left_alone(&to, &path));
         }
@@ -573,8 +569,7 @@ pub fn start(
     let total = Arc::new(AtomicU64::new((stop - first) as u64));
     let stage = Arc::new(Mutex::new("Starting…".to_string()));
     let moved = Arc::new(Mutex::new(None));
-    // Checked just before the export started: something is there only if the user agreed.
-    let replace = Arc::new(AtomicBool::new(settings.replace.is_some() && settings.path.exists()));
+    let replace: Replace = Arc::new(Mutex::new(settings.replace.clone().filter(|l| l.covers(&settings.path))));
     let (tx, rx) = channel();
     let job = ExportJob {
         settings: settings.clone(),

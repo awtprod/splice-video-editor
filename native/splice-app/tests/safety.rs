@@ -35,7 +35,7 @@ fn export_to(app: &mut SpliceApp, dir: &Path, path: &Path, replace: bool) -> Res
     s.path = path.to_path_buf();
     s.preset = "prores_proxy".into();
     s.mixdown = Mixdown::None;
-    s.replace = replace.then(|| path.to_path_buf());
+    s.replace = replace.then(|| splice_app::guard::Leave::of(path));
     app.run(Command::Export(Box::new(s)))?;
     let deadline = std::time::Instant::now() + Duration::from_secs(120);
     while app.export.is_some() && std::time::Instant::now() < deadline {
@@ -380,7 +380,7 @@ fn a_replace_confirmed_for_one_file_does_not_replace_another() {
     let mut s = ExportSettings::new("x", &dir);
     s.path = b.clone();
     s.mixdown = Mixdown::None;
-    s.replace = Some(a.clone());
+    s.replace = Some(splice_app::guard::Leave::of(&a));
     let r = app.run(Command::Export(Box::new(s)));
     assert!(r.as_ref().is_err_and(|e| e.contains("already exists")), "{r:?}");
     assert_eq!(std::fs::read(&b).unwrap(), b"b", "bbbb.mov was replaced on consent given for aaaa.mov");

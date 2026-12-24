@@ -92,7 +92,7 @@ fn develop(args: &Args) -> Result<ExitCode, Fail> {
     };
     let mut guard = Guard::default();
     guard.protect(file.into(), "the RAW file it is made from", true);
-    crate::writable(&guard, out)?;
+    let to = crate::writable(&guard, out)?;
     let s = settings(args)?;
     let (bytes, meta) = dng::read(Path::new(file)).map_err(raw_err)?;
     let name = Path::new(file).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -108,7 +108,7 @@ fn develop(args: &Args) -> Result<ExitCode, Fail> {
         splice_render::debayer::read_developed(&gpu, &frame).map_err(|e| Fail(1, e.to_string()))?
     };
     let bytes: Vec<u8> = rgb.iter().flat_map(|v| v.to_le_bytes()).collect();
-    std::fs::write(out, bytes).map_err(|e| Fail(2, format!("{out}: {e}")))?;
+    to.write(&bytes)?;
     if args.flag("json") {
         println!("{}", serde_json::json!({ "width": d.out_width, "height": d.out_height }));
     }

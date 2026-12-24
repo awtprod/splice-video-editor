@@ -11,6 +11,7 @@ use crate::app::SpliceApp;
 use crate::commands::Command;
 use crate::dialogs::Dialog;
 use crate::export::{Colour, ExportSettings, Mixdown, PRESETS, Span};
+use crate::guard::Leave;
 use crate::interchange::{AafSettings, Fades, Outcome};
 use crate::theme;
 
@@ -52,7 +53,7 @@ impl SpliceApp {
     /// project reads or was opened from; another existing file only once `replace` confirms it.
     /// Returns the file to write: the destination as the system resolves it.
     pub fn confirmed_destination(&self, path: &Path, replace: Option<&Path>) -> Result<PathBuf, String> {
-        self.guard().confirmed(path, replace)
+        self.guard().confirmed(path, |p| replace.is_some_and(|r| crate::guard::same_file(r, p)))
     }
 
     /// What an interchange export writes: the whole project with every open nest written back,
@@ -66,10 +67,7 @@ impl SpliceApp {
     }
 
     /// [`crate::export::caption_plan`] for the open sequence and selection.
-    pub fn caption_plan(
-        &self,
-        s: &ExportSettings,
-    ) -> Result<(Vec<crate::export::CaptionTarget>, Vec<PathBuf>), String> {
+    pub fn caption_plan(&self, s: &ExportSettings) -> Result<(Vec<crate::export::CaptionTarget>, Vec<Leave>), String> {
         let selection: Vec<_> = self.selection.iter().cloned().collect();
         crate::export::caption_plan(&self.guard(), self.doc.project(), &selection, s)
     }
@@ -417,7 +415,7 @@ impl SpliceApp {
                                 retry = true;
                             }
                             if ui.button("Keep them (no caption files)").clicked() {
-                                s.caption_keep.append(&mut s.caption_asked);
+                                s.caption_keep.extend(s.caption_asked.drain(..).map(|a| a.path));
                                 retry = true;
                             }
                         });
@@ -439,7 +437,7 @@ impl SpliceApp {
                             s.caption_keep.clear();
                             retry = true;
                         }
-                        if s.asked.as_ref() == Some(&s.path) && ui.button("Replace").clicked() {
+                        if s.asked.as_ref().is_some_and(|a| a.path == s.path) && ui.button("Replace").clicked() {
                             s.replace = s.asked.clone();
                             retry = true;
                         }
@@ -451,7 +449,7 @@ impl SpliceApp {
                                 Err(e) => {
                                     // Remember which files were asked about: Replace confirms them.
                                     s.asked = if e.ends_with("already exists. Replace it?") {
-                                        Some(s.path.clone())
+                                        Some(Leave::of(&s.path))
                                     } else {
                                         s.asked.take().filter(|a| s.replace.as_ref() == Some(a))
                                     };

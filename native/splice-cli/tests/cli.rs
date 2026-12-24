@@ -148,10 +148,12 @@ fn nothing_that_is_read_is_written_over() {
     std::fs::create_dir_all(dir.join("media/deep")).unwrap();
     std::fs::create_dir_all(dir.join("project")).unwrap();
     let src = source(&dir, 1);
-    // By an absolute path, under the media root, relative to the project, and in a nested
-    // sequence; the last three are in no clip of the sequence exported.
+    // By an absolute path, under the media root, relative to the project, in a nested sequence,
+    // and as a file:// address beside another path; only the first is in the sequence exported.
     let read: Vec<PathBuf> =
-        ["camera.mov", "media/deep/b roll.mov", "project/beside.mov", "nested.mov"].map(|n| dir.join(n)).into();
+        ["camera.mov", "media/deep/b roll.mov", "project/beside.mov", "nested.mov", "the original.mov"]
+            .map(|n| dir.join(n))
+            .into();
     for f in &read {
         std::fs::copy(&src, f).unwrap();
     }
@@ -159,6 +161,8 @@ fn nothing_that_is_read_is_written_over() {
     let media = v["media"].as_array_mut().unwrap();
     media.push(json!({"id": "b", "name": "b", "src": "/media/deep/b%20roll.mov", "type": "video", "duration": 1}));
     media.push(json!({"id": "r", "name": "r", "src": "beside.mov", "type": "video", "duration": 1}));
+    media.push(json!({"id": "f", "name": "f", "src": format!("file://{}", s(&read[4])).replace(' ', "%20"),
+        "path": s(&read[0]), "type": "video", "duration": 1}));
     media.push(json!({"id": "n", "name": "n", "src": "", "type": "video", "duration": 1,
         "nestedProject": project(&read[3], 1.0)}));
     let p = write(&dir.join("project"), "p.json", &v);
@@ -208,6 +212,91 @@ fn nothing_that_is_read_is_written_over() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     assert_eq!(frames(Path::new(&fine)), 25);
     assert!(serde_json::from_slice::<Value>(&bytes(Path::new(&report))).is_ok());
+}
+
+/// A report never takes the exported file's place, by any name; refused before rendering.
+#[test]
+fn a_report_is_never_the_exported_file() {
+    let dir = tm::scratch("cli-two-outputs");
+    let src = source(&dir, 1);
+    let p = write(&dir, "p.json", &project(&src, 1.0));
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let out = dir.join("out.mov");
+    let mut names = vec![out.clone(), dir.join("sub/../out.mov")];
+    if cfg!(windows) {
+        names.push(dir.join("OUT.MOV"));
+    }
+    let refused = |report: &Path| {
+        let o = splice(&["export", &s(&p), &s(&out), "--report", &s(report), "--codec", "prores_proxy"]);
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(o.status.code() == Some(2) && err.contains("is the exported file"), "{}: {err}", report.display());
+    };
+    for report in &names {
+        refused(report);
+        assert!(!out.exists(), "refused before any work");
+    }
+    std::fs::write(&out, b"an earlier delivery").unwrap();
+    std::fs::hard_link(&out, dir.join("hard.mov")).unwrap();
+    names.push(dir.join("hard.mov"));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&out, dir.join("link.mov")).unwrap();
+        names.push(dir.join("link.mov"));
+    }
+    for report in &names {
+        refused(report);
+    }
+    assert_eq!(std::fs::read(&out).unwrap(), b"an earlier delivery");
+}
+
+/// A frame, a converted project and a report take their place only when complete.
+#[test]
+fn small_outputs_never_leave_half_a_file() {
+    let dir = tm::scratch("cli-small-outputs");
+    let src = source(&dir, 1);
+    let p = s(&write(&dir, "p.json", &project(&src, 1.0)));
+    let left = || {
+        let names = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned());
+        names.filter(|n| n.starts_with('.')).collect::<Vec<_>>()
+    };
+    let movie = s(&dir.join("movie.mov"));
+    for name in ["f.png", "f.exr", "f.rgba16f", "n.json", "r.json"] {
+        let (out, kept) = (dir.join(name), dir.join(format!("kept-{name}")));
+        std::fs::write(&out, b"an earlier one").unwrap();
+        std::fs::hard_link(&out, &kept).unwrap();
+        let to = s(&out);
+        let args = match name {
+            "n.json" => vec!["convert", &p, &to],
+            "r.json" => vec!["export", &p, &movie, "--codec", "prores_proxy", "--report", &to],
+            _ => vec!["render-frame", &p, &to, "--at", "0"],
+        };
+        // No room for a single byte (nor for a software GPU, so only where none is used).
+        #[cfg(unix)]
+        if name == "n.json" {
+            let o = Command::new("sh")
+                .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$@\"", "sh", env!("CARGO_BIN_EXE_splice")])
+                .args(&args)
+                .output()
+                .unwrap();
+            assert_eq!(o.status.code(), Some(2), "{name}: {}", String::from_utf8_lossy(&o.stderr));
+            assert_eq!(std::fs::read(&out).unwrap(), b"an earlier one", "{name}: whole after a failed write");
+        }
+        let o = splice(&args);
+        assert!(o.status.success(), "{name}: {}", String::from_utf8_lossy(&o.stderr));
+        assert!(std::fs::read(&out).unwrap().len() > 100, "{name}");
+        // The new file took the name: nothing was written into the earlier one.
+        assert_eq!(std::fs::read(&kept).unwrap(), b"an earlier one", "{name}");
+        assert!(left().is_empty(), "{name}: {:?}", left());
+    }
+    // A pipe and a device are written directly.
+    #[cfg(unix)]
+    {
+        let o = splice(&["convert", &p, "/dev/stdout"]);
+        assert!(o.status.success() && String::from_utf8_lossy(&o.stdout).contains("\"clips\""));
+        assert!(splice(&["render-frame", &p, "/dev/null", "--at", "0"]).status.code() == Some(2), "no format");
+        let o = splice(&["export", &p, &movie, "--codec", "prores_proxy", "--report", "/dev/null"]);
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
 }
 
 /// A developed RAW frame goes neither over its source nor among the frames beside it.

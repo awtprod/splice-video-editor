@@ -24,7 +24,8 @@
 //! the sequence's start timecode).
 //!
 //! Nothing is written over a file that is read: the project, or any media it names, by any path
-//! (exit status 2, before any work). Any other existing output file is replaced.
+//! (exit status 2, before any work), nor are two outputs one file. Any other existing output file
+//! is replaced, once the new one is complete.
 //!
 //! Exit status: 0 done, 1 refused (invalid project, a frame that cannot be drawn), 2 usage or
 //! I/O error.
@@ -38,7 +39,7 @@ use std::time::{Duration, Instant};
 mod raw;
 
 use splice_engine::encode::VideoCodec;
-use splice_engine::guard::Guard;
+use splice_engine::guard::{Dest, Guard, publish, same_file};
 use splice_engine::{Engine, EngineOptions, ExportOptions, SequenceId, Strictness};
 use splice_media::Time;
 use splice_model::Project;
@@ -160,15 +161,37 @@ fn guard(args: &Args, input: &str, project: &Project) -> Guard {
     })
 }
 
+/// Where a command writes, checked ([`writable`]).
+enum Out {
+    /// A file, as the system resolves it.
+    File(PathBuf),
+    /// A device or a pipe (`/dev/stdout`).
+    Direct(PathBuf),
+}
+
+impl Out {
+    /// Writes `data`: a file takes its place only when complete (what was there stays whole when
+    /// writing fails).
+    fn write(&self, data: &[u8]) -> Result<(), Fail> {
+        match self {
+            Out::File(p) => publish(&Dest::Replaces(p.clone()), data).map(|_| ()),
+            Out::Direct(p) => std::fs::write(p, data).map_err(|e| format!("{}: {e}", p.display())),
+        }
+        .map_err(|e| Fail(2, e))
+    }
+}
+
 /// Refuses to write `out` over a file that is read, by any name (the application's write rule).
 /// Any other file there is replaced, as scripts expect.
-fn writable(guard: &Guard, out: &str) -> Result<(), Fail> {
+fn writable(guard: &Guard, out: &str) -> Result<Out, Fail> {
     let out = Path::new(out);
-    // A device or a pipe (`/dev/stdout`) is nobody's media.
+    // A device or a pipe is nobody's media.
     if std::fs::metadata(out).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
-        return Ok(());
+        return Ok(Out::Direct(out.into()));
     }
-    guard.check(out, None).map(|_| ()).map_err(|e| usage(&e))
+    match guard.check(out, None).map_err(|e| usage(&e))? {
+        Dest::New(p) | Dest::Replaces(p) => Ok(Out::File(p)),
+    }
 }
 
 /// Calls `stop` on Ctrl-C, SIGTERM and SIGHUP; a second Ctrl-C (or signal), more than a second
@@ -379,7 +402,7 @@ fn signal_rgba(
 fn render_frame(args: &Args) -> Result<ExitCode, Fail> {
     let [_, path, out] = args.positional.as_slice() else { return Err(usage("render-frame <project> <out>")) };
     let imported = open(path, args)?;
-    writable(&guard(args, path, &imported.project), out)?;
+    let file = writable(&guard(args, path, &imported.project), out)?;
     let seq = splice_engine::plan::sequence(&imported.project, &sequence_of(args))?;
     let at = parse_time(args.get("at").ok_or_else(|| usage("render-frame needs --at"))?, seq)?;
     let frame = seq.frame_rate.frame_floor(at);
@@ -402,23 +425,25 @@ fn render_frame(args: &Args) -> Result<ExitCode, Fail> {
             for v in px {
                 data.extend_from_slice(&((v.clamp(0.0, 1.0) * 65535.0).round() as u16).to_be_bytes());
             }
-            let file = std::fs::File::create(out).map_err(|e| Fail(2, format!("{}: {e}", out.display())))?;
-            let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
+            let mut bytes = Vec::new();
+            let mut enc = png::Encoder::new(&mut bytes, w, h);
             enc.set_color(png::ColorType::Rgba);
             enc.set_depth(png::BitDepth::Sixteen);
             let mut writer = enc.write_header().map_err(|e| Fail(2, e.to_string()))?;
             writer.write_image_data(&data).map_err(|e| Fail(2, e.to_string()))?;
+            writer.finish().map_err(|e| Fail(2, e.to_string()))?;
+            file.write(&bytes)?;
         }
         "exr" | "rgba16f" | "raw" => {
             let lin = splice_render::Compositor::target(&gpu, w, h).map_err(|e| Fail(1, e.to_string()))?;
             engine.to_linear(&gpu, &tex, &lin, enc)?;
             let (_, _, px) = splice_render::read_texture(&gpu, &lin).map_err(|e| Fail(1, e.to_string()))?;
-            if ext == "exr" {
-                splice_media::encode::write_exr(out, w, h, &px).map_err(|e| Fail(2, e.to_string()))?;
+            let bytes = if ext == "exr" {
+                splice_media::encode::exr(w, h, &px).map_err(|e| Fail(2, e.to_string()))?
             } else {
-                let bytes: Vec<u8> = px.iter().flat_map(|v| half::f16::from_f32(*v).to_le_bytes()).collect();
-                std::fs::write(out, bytes).map_err(|e| Fail(2, format!("{}: {e}", out.display())))?;
-            }
+                px.iter().flat_map(|v| half::f16::from_f32(*v).to_le_bytes()).collect()
+            };
+            file.write(&bytes)?;
         }
         _ => return Err(usage("render-frame writes .png (16-bit R'G'B'A), .exr or .rgba16f (linear light)")),
     }
@@ -471,9 +496,12 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
     let imported = open(path, args)?;
     let project = &imported.project;
     let guard = guard(args, path, project);
-    writable(&guard, out)?;
-    if let Some(report) = args.get("report") {
-        writable(&guard, report)?;
+    let file = writable(&guard, out)?;
+    let report_to = args.get("report").map(|r| writable(&guard, r)).transpose()?;
+    if let (Out::File(movie), Some(Out::File(report))) = (&file, &report_to)
+        && same_file(movie, report)
+    {
+        return Err(usage(&format!("--report {} is the exported file: choose another file.", report.display())));
     }
     let sequence = sequence_of(args);
     // The reference export's limits: frame size and length with its messages, then the
@@ -542,9 +570,8 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
     if heard.is_some_and(|h| !h.load(Ordering::Relaxed)) {
         eprintln!("warning: {}", splice_audio::deliver::SILENT);
     }
-    if let Some(file) = args.get("report") {
-        std::fs::write(file, serde_json::to_string_pretty(&report).unwrap_or_default())
-            .map_err(|e| Fail(2, format!("{file}: {e}")))?;
+    if let Some(file) = report_to {
+        file.write(serde_json::to_string_pretty(&report).unwrap_or_default().as_bytes())?;
     }
     if args.flag("json") {
         print_json(&report);
@@ -570,7 +597,7 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
 fn convert(args: &Args) -> Result<ExitCode, Fail> {
     let [_, input, output] = args.positional.as_slice() else { return Err(usage("convert <in> <out>")) };
     let opened = open_reporting(input, args)?;
-    writable(&guard(args, input, &opened.imported.project), output)?;
+    let file = writable(&guard(args, input, &opened.imported.project), output)?;
     for id in &opened.colour.untagged_bt601 {
         println!(
             "colour: media {id} has no matrix tag and no colorMatrix: colorMatrix bt601, as the reference reads it"
@@ -585,8 +612,7 @@ fn convert(args: &Args) -> Result<ExitCode, Fail> {
     }
     splice_model::migrate::validate_native(&imported.project)
         .map_err(|e| Fail(1, format!("not written: the converted project would not open: {}", e.message)))?;
-    std::fs::write(output, splice_model::migrate::save_native(&imported.project))
-        .map_err(|e| Fail(2, format!("{output}: {e}")))?;
+    file.write(splice_model::migrate::save_native(&imported.project).as_bytes())?;
     println!("wrote {output} (format {})", splice_model::schema::SCHEMA_VERSION);
     Ok(ExitCode::SUCCESS)
 }

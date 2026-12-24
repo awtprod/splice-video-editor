@@ -5,8 +5,9 @@
 //!   nothing in it. The Export button's export is a job too, started at once.
 //! * One job runs at a time ([`SpliceApp::take_export`], each frame); the others wait in order.
 //! * The write rule ([`crate::guard`]) is applied when a job is added and again when it starts,
-//!   with the files its own project reads, the open project's and the waiting jobs'. A file that
-//!   appeared at the destination meanwhile stops the job, which then offers to replace it; one
+//!   with the files its own project reads, the open project's and the waiting jobs'. Leave to
+//!   replace a file is for that file ([`Leave`]): another at the destination, or one that
+//!   appeared there meanwhile, stops the job, which then offers to replace it; one
 //!   that appears while the job runs is left alone, as is one the open project has come to read,
 //!   and the finished export goes beside it. Two jobs never write one file.
 //! * A job that has rendered nothing new for [`STALL`] says so (it may still be working).
@@ -23,7 +24,7 @@ use splice_model::{ClipId, ValidProject};
 use crate::app::{SpliceApp, Tab};
 use crate::dialogs::Dialog;
 use crate::export::{CaptionTarget, ExportSettings};
-use crate::guard::{Guard, same_file};
+use crate::guard::{Guard, Leave, Reads, same_file};
 use crate::theme;
 
 /// The most jobs listed (each keeps its project).
@@ -43,7 +44,7 @@ pub enum State {
     /// The report and the warnings.
     Done(String, Vec<String>),
     /// Why, and the existing files it would replace when that is what stopped it.
-    Failed(String, Vec<PathBuf>),
+    Failed(String, Vec<Leave>),
     Cancelled,
 }
 
@@ -77,8 +78,8 @@ pub struct Queue {
     last_id: u64,
     /// [`STALL`] (tests wait less).
     pub stall: Duration,
-    /// The open project when the running job's file was last checked against it.
-    seen: Option<ValidProject>,
+    /// What the open project read when the running job's file was last checked against it.
+    seen: Option<Reads>,
     /// The question before quitting: when it appeared or was last pressed too soon, and whether
     /// it can be answered yet.
     quit_shown: Option<f64>,
@@ -110,7 +111,7 @@ impl Queue {
 /// Why an export may not start, and the existing files it would replace when that is all.
 struct Refusal {
     reason: String,
-    exists: Vec<PathBuf>,
+    exists: Vec<Leave>,
 }
 
 impl From<String> for Refusal {
@@ -127,9 +128,9 @@ fn destinations(
     selection: &[ClipId],
     s: &ExportSettings,
 ) -> Result<(PathBuf, Vec<CaptionTarget>), Refusal> {
-    let path = guard.confirmed(&s.path, s.replace.as_deref()).map_err(|reason| {
+    let path = guard.confirmed(&s.path, |p| s.replace.as_ref().is_some_and(|l| l.covers(p))).map_err(|reason| {
         let exists = match guard.check(&s.path, None) {
-            Ok(crate::guard::Dest::Replaces(p)) => vec![p],
+            Ok(crate::guard::Dest::Replaces(p)) => vec![Leave::of(&p)],
             _ => Vec::new(),
         };
         Refusal { reason, exists }
@@ -139,7 +140,7 @@ fn destinations(
     let resolved = ExportSettings { path: path.clone(), ..s.clone() };
     let (targets, asked) = crate::export::caption_plan(guard, project, selection, &resolved)?;
     if !asked.is_empty() {
-        let names: Vec<String> = asked.iter().map(|p| p.display().to_string()).collect();
+        let names: Vec<String> = asked.iter().map(|l| l.path.display().to_string()).collect();
         let reason = format!("{} already exists. Replace the caption files?", names.join(" and "));
         return Err(Refusal { reason, exists: asked });
     }
@@ -223,7 +224,8 @@ impl SpliceApp {
             .map(|g| g.gpu.clone())
             .ok_or_else(|| "Exporting needs a GPU (none was found).".to_string())?;
         // Nothing the open project, this job or a waiting one reads is written over.
-        let mut guard = self.guard();
+        let reads = self.reads();
+        let mut guard = reads.guard(None);
         for j in self.queue.jobs.iter().filter(|j| j.state == State::Waiting) {
             guard.add(&j.guard);
         }
@@ -244,22 +246,24 @@ impl SpliceApp {
         let shown = job.settings.path.display().to_string();
         self.notify(format!("Exporting {shown}…"));
         self.export = Some(running);
-        self.queue.seen = None;
+        self.queue.seen = Some(reads);
         Ok(())
     }
 
     /// While a job that replaces a file runs: what the open project reads may have changed (that
-    /// very file imported, another project opened), and then the file stays.
+    /// very file imported, another project opened), and then the file stays. Only what changed is
+    /// looked up: this runs on the interface thread, after every edit.
     fn protect_replaced(&mut self) {
         let Some(running) = self.export.as_ref().filter(|j| j.may_replace()) else { return };
-        let project = self.doc.project();
-        if self.queue.seen.as_ref().is_some_and(|p| ValidProject::ptr_eq(p, project)) {
+        let reads = self.reads();
+        let seen = self.queue.seen.as_ref();
+        if seen.is_some_and(|s| reads.same(s)) {
             return;
         }
-        if self.guard().check(&running.settings.path, None).is_err() {
+        if reads.guard(seen).check(&running.settings.path, None).is_err() {
             running.keep_existing();
         }
-        self.queue.seen = Some(project.clone());
+        self.queue.seen = Some(reads);
     }
 
     /// Takes in a finished export and starts the next one waiting.
@@ -319,11 +323,11 @@ impl SpliceApp {
         if let State::Failed(_, exists) = std::mem::replace(&mut job.state, State::Waiting)
             && replace
         {
-            for p in exists {
-                if same_file(&p, &job.settings.path) {
-                    job.settings.replace = Some(p);
+            for l in exists {
+                if same_file(&l.path, &job.settings.path) {
+                    job.settings.replace = Some(l);
                 } else {
-                    job.settings.caption_replace.push(p);
+                    job.settings.caption_replace.push(l);
                 }
             }
         }

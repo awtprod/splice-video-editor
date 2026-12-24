@@ -29,13 +29,14 @@
 //! as 24-bit PCM in MOV and MXF and as AAC in MP4.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use ffmpeg_next as ff;
 
 use crate::external::{self, ExternalFfmpeg};
 use crate::ffi;
+use crate::place::Leave;
 use crate::time::{FrameRate, Rational};
 use crate::{Error, Result};
 
@@ -401,11 +402,14 @@ pub struct EncodeSettings {
     /// Set to cancel: an external program is killed at once, even while it is not reading (the
     /// caller stops writing for the encoders in this process).
     pub cancel: Option<Arc<AtomicBool>>,
-    /// Whether the finished file may replace one at its destination, read at the moment it is put
-    /// there (`None`: it may). When it may not and something is there, the file gets a free name
-    /// beside it ([`EncodeReport::path`]).
-    pub replace: Option<Arc<AtomicBool>>,
+    /// The one file the finished one may replace, read at the moment it is put there (`None`: any
+    /// file at its destination). When another is there, the file gets a free name beside it
+    /// ([`EncodeReport::path`]).
+    pub replace: Option<Replace>,
 }
+
+/// The leave to replace a file, which the caller may take back while the export runs (`None`).
+pub type Replace = Arc<Mutex<Option<Leave>>>;
 
 /// How an H.264 or HEVC encoder spends its bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -585,12 +589,16 @@ impl Partial {
         Err(Error::Unsupported(format!("no free temporary name beside {}", dest.display())))
     }
 
-    /// Puts the file in place (`replace`: of whatever is there), or beside it: where it is.
-    fn publish(&mut self, replace: bool) -> Result<PathBuf> {
-        let placed = if replace {
-            std::fs::rename(&self.temp, &self.dest).map(|()| self.dest.clone())
-        } else {
-            crate::place::place_beside(&self.temp, &self.dest)
+    /// Puts the file in place (`replace`: of that file, or `None` of whatever is there), or
+    /// beside it: where it is.
+    fn publish(&mut self, replace: Option<&Replace>) -> Result<PathBuf> {
+        let placed = match replace {
+            None => std::fs::rename(&self.temp, &self.dest).map(|()| self.dest.clone()),
+            Some(r) => {
+                // Held meanwhile: a leave taken back counts to the last moment.
+                let leave = r.lock().unwrap_or_else(|e| e.into_inner());
+                crate::place::place_with(&self.temp, &self.dest, leave.as_ref())
+            }
         };
         let path = placed.map_err(|e| Error::Io(self.dest.clone(), e.kind()))?;
         self.published = true;
@@ -1209,7 +1217,7 @@ impl Encoder {
             // `partial` removes its file when dropped.
             return Ok(None);
         }
-        report.path = partial.publish(settings.replace.is_none_or(|r| r.load(Ordering::Acquire)))?;
+        report.path = partial.publish(settings.replace.as_ref())?;
         report.frames = frames;
         report.bytes = std::fs::metadata(&report.path).map(|m| m.len()).unwrap_or(0);
         Ok(Some(report))
@@ -1218,7 +1226,7 @@ impl Encoder {
 
 /// Writes one picture as an OpenEXR file (half floats, ZIP compression) through FFmpeg's `exr`
 /// encoder: `rgba` is `width × height` RGBA samples, row-major.
-pub fn write_exr(path: impl AsRef<Path>, width: u32, height: u32, rgba: &[f32]) -> Result<()> {
+pub fn exr(width: u32, height: u32, rgba: &[f32]) -> Result<Vec<u8>> {
     crate::init();
     if rgba.len() != (width as usize) * (height as usize) * 4 {
         return Err(Error::Unsupported("EXR samples do not match the size".into()));
@@ -1256,8 +1264,7 @@ pub fn write_exr(path: impl AsRef<Path>, width: u32, height: u32, rgba: &[f32]) 
     while enc.receive_packet(&mut packet).is_ok() {
         out.extend_from_slice(packet.data().unwrap_or(&[]));
     }
-    std::fs::write(path.as_ref(), out).map_err(|e| Error::Io(path.as_ref().to_path_buf(), e.kind()))?;
-    Ok(())
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -1247,7 +1247,8 @@ fn every_frame_of_a_raw_sequence_is_protected_and_nothing_joins_it() {
     app.run(Command::Import(vec![files[0].clone()])).unwrap();
     common::wait_probes(&mut app);
     let g = app.guard();
-    for f in [&files[0], &files[1], &files[11]] {
+    // Its sound file too.
+    for f in [&files[0], &files[1], &files[11], &seq.join("A002.wav")] {
         let e = g.check(f, None).unwrap_err();
         assert!(e.contains("Splice will not write over it"), "{}: {e}", f.display());
     }
