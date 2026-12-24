@@ -27,6 +27,7 @@
 #![allow(clippy::needless_range_loop)]
 
 #[cfg(feature = "media")]
+pub mod clock;
 pub mod deliver;
 pub mod dsp;
 pub mod follow;

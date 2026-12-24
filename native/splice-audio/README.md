@@ -205,9 +205,13 @@ SPLICE_AUDIO_RENDERER=native/target/release/splice-audio python3 -m unittest tes
   a nested sequence failing an export, positions out of range and malformed WAVs as errors,
   bounded source memory over 60 s of 2× pitch-kept sound, WAV round trips.
 - **Realtime** (`tests/realtime.rs`, a counting global allocator that counts the device thread
-  only, on `NullDevice`): 0 allocations in the callback, for `f32`, for a 6-channel 16-bit device
-  asking 4,096 frames at a time and for unsigned 16-bit; 0–1 underruns in 1.5 s of steady play,
-  282 callbacks; clock within 15 ms of the wall clock; meters 0.354 peak / 0.249 RMS for a centred
+  only, on `NullDevice`). Engine, device and test run on one stepped clock (`clock`, feature
+  `test-hooks`): it stands still while any of their threads works and goes on once all wait, so a busy
+  machine makes nothing late, and a block the feeder hands over too late, loses or stalls on is
+  heard as on any machine (one test does each of these, and one plays on the system's clock).
+  0 allocations in the callback, for `f32`, for a 6-channel 16-bit device
+  asking 4,096 frames at a time and for unsigned 16-bit; no underrun in 1.5 s of steady play,
+  282 callbacks; clock within 15 ms of the time played; meters 0.354 peak / 0.249 RMS for a centred
   0.5 sine; with 120 ms of output latency, pause holds the position heard at that moment (no
   jump) and play resumes from it; a stalled device stops the clock within one period and is
   reported, as is a lost one; a feeder failure is reported; seek, 2× reverse, 4× forward and
