@@ -1,8 +1,10 @@
 //! Titles as the reference makes and edits them (`engine.js` `addTitle` and `titleTrack`;
 //! `inspector.js`'s Title section): a new title is four seconds of "Your title" at the playhead,
 //! above every video track (V4 at least), and its fields are the clip's `title` (the text) and
-//! its `titleStyle` (typeface, size, colour, anchor, alignment and outline). Its opacity is the
-//! clip's own, as on any picture clip.
+//! its `titleStyle`. The reference has a typeface, size, colour, anchor, alignment and outline;
+//! native adds the weight and slant, spacing, the shadow's settings and a box behind the text
+//! ([`STYLE`]: every key, its range and what a title without it looks like). Its position, scale,
+//! rotation, opacity, colour and effects are the clip's own, as on any picture clip.
 
 use std::sync::Arc;
 
@@ -22,8 +24,8 @@ use crate::validate::text_length;
 pub const TITLE_SECONDS: f64 = 4.0;
 /// The longest title text, in UTF-16 units (the reference's `maxlength`).
 pub const TITLE_TEXT_LIMIT: usize = 500;
-/// The typefaces the inspector offers (`inspector.js`), the default first.
-pub const TITLE_FONTS: [&str; 3] = ["DM Sans", "IBM Plex Mono", "DejaVu Sans"];
+/// The typefaces every copy of Splice has (they come with it), the default first.
+pub const TITLE_FONTS: [&str; 2] = ["DM Sans", "IBM Plex Mono"];
 /// The alignments, as stored.
 pub const TITLE_ALIGNS: [&str; 3] = ["left", "center", "right"];
 /// The size's range, percent of the frame height (`inspector.js`).
@@ -78,6 +80,172 @@ pub fn add_title(p: &ValidProject, id: ClipId, at: Time, ctx: Ctx) -> Outcome {
     commit(p, next, ctx)
 }
 
+/// What a key of `titleStyle` holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Rule {
+    /// A number in a range, and the one a title without the key has (`None`: the reference's
+    /// fixed look, which no number of this key's unit is exactly).
+    Number(f64, f64, Option<f64>),
+    /// `#rrggbb`.
+    Colour(&'static str),
+    /// On or off.
+    Flag(bool),
+    /// One of these, the first unless said otherwise.
+    Choice(&'static [&'static str]),
+    /// A font family's name.
+    Family,
+}
+
+/// Every key of `titleStyle` Splice draws, what it holds, and what to call it.
+///
+/// Sizes and distances are percent of the frame height, so a title keeps its look in a sequence
+/// of another size; the outline is the reference's (180ths of it).
+pub const STYLE: [(&str, Rule, &str); 23] = [
+    ("fontFamily", Rule::Family, "a typeface"),
+    ("fontWeight", Rule::Number(1.0, 1000.0, Some(400.0)), "a weight"),
+    ("fontStyle", Rule::Choice(&["normal", "italic"]), "a slant"),
+    ("fontSize", Rule::Number(TITLE_SIZE.0, TITLE_SIZE.1, Some(8.0)), "a size"),
+    ("color", Rule::Colour("#ffffff"), "a colour"),
+    ("x", Rule::Number(TITLE_ANCHOR.0, TITLE_ANCHOR.1, Some(50.0)), "a horizontal anchor"),
+    ("y", Rule::Number(TITLE_ANCHOR.0, TITLE_ANCHOR.1, Some(78.0)), "a vertical position"),
+    ("align", Rule::Choice(&["center", "left", "right"]), "an alignment"),
+    // Percent of the type size.
+    ("letterSpacing", Rule::Number(-20.0, 200.0, Some(0.0)), "a letter spacing"),
+    ("lineSpacing", Rule::Number(50.0, 400.0, Some(120.0)), "a line spacing"),
+    ("strokeWidth", Rule::Number(TITLE_OUTLINE.0, TITLE_OUTLINE.1, Some(0.0)), "an outline"),
+    ("strokeColor", Rule::Colour("#000000"), "an outline colour"),
+    ("shadow", Rule::Flag(true), "a shadow"),
+    ("shadowColor", Rule::Colour("#000000"), "a shadow colour"),
+    // Without them, 3 pixels right and down at any size, as the reference draws it.
+    ("shadowX", Rule::Number(-20.0, 20.0, None), "a shadow offset"),
+    ("shadowY", Rule::Number(-20.0, 20.0, None), "a shadow offset"),
+    ("shadowBlur", Rule::Number(0.0, 20.0, Some(0.0)), "a shadow softness"),
+    ("shadowOpacity", Rule::Number(0.0, 100.0, Some(100.0)), "a shadow opacity"),
+    ("box", Rule::Flag(false), "a box"),
+    ("boxColor", Rule::Colour("#000000"), "a box colour"),
+    ("boxOpacity", Rule::Number(0.0, 100.0, Some(60.0)), "a box opacity"),
+    ("boxPadding", Rule::Number(0.0, 20.0, Some(2.0)), "a box padding"),
+    ("boxRadius", Rule::Number(0.0, 20.0, Some(0.0)), "a corner radius"),
+];
+
+/// What a key holds (`None`: not one Splice draws).
+pub fn rule(key: &str) -> Option<Rule> {
+    STYLE.iter().find(|s| s.0 == key).map(|s| s.1)
+}
+
+/// A title's `titleStyle` as Splice reads it: a value that is missing, of the wrong kind or not
+/// one of the choices is what a title without it has, a number out of range the nearest in it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StyleOf<'a>(Option<&'a Map<String, Value>>);
+
+impl<'a> StyleOf<'a> {
+    /// A title clip's style.
+    pub fn clip(clip: &'a Clip) -> StyleOf<'a> {
+        StyleOf(clip.title_style.as_ref().and_then(Value::as_object))
+    }
+
+    /// A stored style, such as a preset's.
+    pub fn map(style: &'a Map<String, Value>) -> StyleOf<'a> {
+        StyleOf(Some(style))
+    }
+
+    fn get(self, key: &str) -> Option<&'a Value> {
+        self.0.and_then(|s| s.get(key))
+    }
+
+    /// A number (`None`: absent, and the look without it is not a number of this unit).
+    pub fn number_or_none(self, key: &str) -> Option<f64> {
+        let Some(Rule::Number(lo, hi, default)) = rule(key) else { return None };
+        self.get(key).and_then(Value::as_f64).filter(|v| v.is_finite()).map(|v| v.clamp(lo, hi)).or(default)
+    }
+
+    /// A number, or 0 where [`StyleOf::number_or_none`] has none.
+    pub fn number(self, key: &str) -> f64 {
+        self.number_or_none(key).unwrap_or(0.0)
+    }
+
+    /// A switch.
+    pub fn flag(self, key: &str) -> bool {
+        let default = matches!(rule(key), Some(Rule::Flag(true)));
+        self.get(key).and_then(Value::as_bool).unwrap_or(default)
+    }
+
+    /// `#rrggbb`.
+    pub fn colour(self, key: &str) -> &'a str {
+        let default = match rule(key) {
+            Some(Rule::Colour(c)) => c,
+            _ => "#000000",
+        };
+        self.get(key).and_then(Value::as_str).filter(|c| is_hex_colour(c)).unwrap_or(default)
+    }
+
+    /// One of a key's words.
+    pub fn choice(self, key: &str) -> &'a str {
+        let Some(Rule::Choice(of)) = rule(key) else { return "" };
+        self.get(key).and_then(Value::as_str).filter(|c| of.contains(c)).unwrap_or(of[0])
+    }
+
+    /// The font family's name.
+    pub fn family(self) -> &'a str {
+        self.get("fontFamily").and_then(Value::as_str).filter(|f| !f.trim().is_empty()).unwrap_or(TITLE_FONTS[0])
+    }
+}
+
+/// Refuses a value a `titleStyle` key does not take, and a key Splice does not draw.
+fn check_value(key: &str, v: &Value) -> Result<()> {
+    let Some((_, rule, what)) = STYLE.iter().find(|s| s.0 == key) else {
+        return fail(Code::InvalidArgument, format!("A title has no {key:?}."));
+    };
+    let good = match rule {
+        Rule::Number(lo, hi, _) => {
+            if !v.as_f64().is_some_and(|x| x.is_finite() && x >= *lo && x <= *hi) {
+                return fail(Code::InvalidArgument, format!("Choose {what} from {lo} to {hi}."));
+            }
+            true
+        }
+        Rule::Colour(_) => {
+            if !v.as_str().is_some_and(is_hex_colour) {
+                return fail(Code::InvalidArgument, "Choose a colour as #rrggbb.");
+            }
+            true
+        }
+        Rule::Flag(_) => v.is_boolean(),
+        Rule::Choice(of) => v.as_str().is_some_and(|c| of.contains(&c)),
+        Rule::Family => v.as_str().is_some_and(|f| !f.trim().is_empty() && f.chars().count() <= 100),
+    };
+    if good { Ok(()) } else { fail(Code::InvalidArgument, format!("Choose {what}.")) }
+}
+
+/// The part of `style` that is a title's look and holds good values (a look read from a file).
+pub fn clean_style(style: &Map<String, Value>) -> Map<String, Value> {
+    style.iter().filter(|(k, v)| check_value(k, v).is_ok()).map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+/// What a style shows that a program or file which knows only the keys `carried` leaves out, to
+/// name in a note: nothing for keys that say what a title without them has, or that belong to a
+/// shadow or box that is off.
+pub fn left_out(style: &Map<String, Value>, carried: &[&str]) -> Vec<&'static str> {
+    let of = StyleOf::map(style);
+    let mut out: Vec<&'static str> = Vec::new();
+    for (key, rule, what) in STYLE {
+        let shown = match rule {
+            Rule::Number(_, _, default) => of.number_or_none(key) != default,
+            Rule::Colour(default) => !of.colour(key).eq_ignore_ascii_case(default),
+            Rule::Flag(default) => of.flag(key) != default,
+            Rule::Choice(words) => of.choice(key) != words[0],
+            Rule::Family => of.family() != TITLE_FONTS[0],
+        };
+        let part = |of_: &str| key.starts_with(of_) && key != of_;
+        let idle = (part("shadow") && !of.flag("shadow"))
+            || (part("box") && !of.flag("box"))
+            || (key == "strokeColor" && of.number("strokeWidth") == 0.0);
+        if shown && !idle && !carried.contains(&key) && !out.contains(&what) {
+            out.push(what);
+        }
+    }
+    out
+}
+
 /// A change to a title's fields (`None`: unchanged).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TitlePatch {
@@ -99,20 +267,47 @@ pub struct TitlePatch {
     pub stroke_width: Option<f64>,
     /// `strokeColor`, `#rrggbb`.
     pub stroke_color: Option<String>,
+    /// Any other keys of [`STYLE`], and their values.
+    pub more: Vec<(&'static str, Value)>,
+    /// Every key the style has that this change does not set goes first (a saved look is put on
+    /// whole, not over the last one).
+    pub replace: bool,
+}
+
+impl TitlePatch {
+    /// One key of [`STYLE`].
+    pub fn one(key: &'static str, value: impl Into<Value>) -> TitlePatch {
+        TitlePatch { more: vec![(key, value.into())], ..Default::default() }
+    }
+
+    /// A whole look: `style`'s good values, and nothing of the look before it.
+    pub fn look(style: &Map<String, Value>) -> TitlePatch {
+        let more = STYLE.iter().filter_map(|(k, ..)| style.get(*k).map(|v| (*k, v.clone())));
+        let more = more.filter(|(k, v)| check_value(k, v).is_ok()).collect();
+        TitlePatch { more, replace: true, ..Default::default() }
+    }
+
+    /// The style keys it sets.
+    fn values(&self) -> Vec<(&'static str, Value)> {
+        let text = |v: &Option<String>| v.clone().map(Value::from);
+        let number = |v: Option<f64>| v.map(Value::from);
+        let named = [
+            ("fontFamily", text(&self.font)),
+            ("fontSize", number(self.size)),
+            ("color", text(&self.color)),
+            ("x", number(self.x)),
+            ("y", number(self.y)),
+            ("align", text(&self.align)),
+            ("strokeWidth", number(self.stroke_width)),
+            ("strokeColor", text(&self.stroke_color)),
+        ];
+        named.into_iter().filter_map(|(k, v)| Some((k, v?))).chain(self.more.iter().cloned()).collect()
+    }
 }
 
 /// `#rrggbb`.
 pub fn is_hex_colour(s: &str) -> bool {
     s.len() == 7 && s.starts_with('#') && s[1..].chars().all(|c| c.is_ascii_hexdigit())
-}
-
-fn check(v: Option<f64>, (lo, hi): (f64, f64), what: &str) -> Result<()> {
-    match v {
-        Some(x) if !x.is_finite() || x < lo || x > hi => {
-            fail(Code::InvalidArgument, format!("Choose {what} from {lo} to {hi}."))
-        }
-        _ => Ok(()),
-    }
 }
 
 /// Sets title `id`'s fields: the text is the clip's `title`, the rest are its `titleStyle`'s
@@ -129,18 +324,9 @@ pub fn set_title(p: &ValidProject, id: &str, patch: &TitlePatch, ctx: Ctx) -> Ou
     if patch.text.as_ref().is_some_and(|t| text_length(t) > TITLE_TEXT_LIMIT) {
         return fail(Code::InvalidArgument, format!("A title has at most {TITLE_TEXT_LIMIT} characters."));
     }
-    if patch.font.as_ref().is_some_and(|f| f.trim().is_empty() || f.chars().count() > 100) {
-        return fail(Code::InvalidArgument, "Choose a typeface.");
-    }
-    check(patch.size, TITLE_SIZE, "a size")?;
-    check(patch.x, TITLE_ANCHOR, "a horizontal anchor")?;
-    check(patch.y, TITLE_ANCHOR, "a vertical position")?;
-    check(patch.stroke_width, TITLE_OUTLINE, "an outline")?;
-    if patch.align.as_ref().is_some_and(|a| !TITLE_ALIGNS.contains(&a.as_str())) {
-        return fail(Code::InvalidArgument, "Align a title left, center or right.");
-    }
-    if [&patch.color, &patch.stroke_color].into_iter().flatten().any(|c| !is_hex_colour(c)) {
-        return fail(Code::InvalidArgument, "Choose a colour as #rrggbb.");
+    let values = patch.values();
+    for (k, v) in &values {
+        check_value(k, v)?;
     }
     ensure_unblocked(&ctx)?;
     let mut next = p.to_project();
@@ -152,21 +338,13 @@ pub fn set_title(p: &ValidProject, id: &str, patch: &TitlePatch, ctx: Ctx) -> Ou
         }
         let mut style: Map<String, Value> =
             c.title_style.as_ref().and_then(|v| v.as_object()).cloned().unwrap_or_default();
-        let mut put = |k: &str, v: Option<Value>| {
-            if let Some(v) = v {
-                style.insert(k.to_string(), v);
-            }
-        };
-        put("fontFamily", patch.font.clone().map(Value::from));
-        put("fontSize", patch.size.map(Value::from));
-        put("color", patch.color.clone().map(Value::from));
-        put("x", patch.x.map(Value::from));
-        put("y", patch.y.map(Value::from));
-        put("align", patch.align.clone().map(Value::from));
-        put("strokeWidth", patch.stroke_width.map(Value::from));
-        put("strokeColor", patch.stroke_color.clone().map(Value::from));
-        if !style.is_empty() {
-            c.title_style = Some(Value::Object(style));
+        if patch.replace {
+            // (Keys Splice does not draw, another program's, stay.)
+            style.retain(|k, _| rule(k).is_none());
+        }
+        style.extend(values.into_iter().map(|(k, v)| (k.to_string(), v)));
+        if !style.is_empty() || patch.replace {
+            c.title_style = (!style.is_empty()).then_some(Value::Object(style));
         }
     }
     commit(p, next, ctx)

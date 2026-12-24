@@ -347,11 +347,9 @@ fn every_clip_setting_reaches_premiere_or_the_save_is_refused_by_name() {
                         .iter()
                         .find(|c| c["type"] == kind.as_str() && (c["start"].as_f64().unwrap() - start).abs() < 1e-3)
                         .unwrap_or_else(|| panic!("{name} `{setting}`: the clip is gone"));
-                    // A title's colour and transition are written as Premiere's own; opening a
-                    // project does not read them back for a title.
-                    let attached = kind == "title"
-                        && (setting.starts_with("color.") || setting == "transition")
-                        && effects(&p) > effects(project);
+                    // A title's transition is written as Premiere's own; opening a project does not
+                    // read it back for a title.
+                    let attached = kind == "title" && setting == "transition" && effects(&p) > effects(project);
                     // Premiere's sound has nothing before it: its dip is the crossfade from nothing it
                     // sounds like. (The cut one follows a sound, and is refused.)
                     let fades_in = (*name, setting.as_str()) == ("Premiere sound", "audioTransition")
@@ -385,7 +383,18 @@ fn every_clip_setting_reaches_premiere_or_the_save_is_refused_by_name() {
         assert_eq!(written[name], expected, "{name}");
     }
     for name in ["Premiere title", "cut title"] {
-        for setting in ["title", "titleStyle.x", "titleStyle.fontSize", "titleStyle.align", "opacity", "start"] {
+        // (Its grade comes back too, not only out.)
+        for setting in [
+            "title",
+            "titleStyle.x",
+            "titleStyle.fontSize",
+            "titleStyle.align",
+            "opacity",
+            "start",
+            "color.contrast",
+            "color.exposure",
+            "color.saturation",
+        ] {
             assert!(written[name].contains(setting), "{name} `{setting}` is not written: {:?}", written[name]);
         }
     }
@@ -510,4 +519,11 @@ fn a_new_premiere_project_refuses_what_it_would_drop_too() {
     save(&new(json!({}))).expect("a plain title is written");
     refused(&new(json!({"effects": {"blend": "multiply"}})), "“Hello” (V2 at 00:00:00:13): Its picture effects cannot");
     refused(&new(json!({"colorLabel": "blue"})), ": Its colour label cannot");
+    // A look Premiere's title has no place for here is named; what is off or as it always is, is
+    // nothing to lose.
+    let style = json!({"box": true, "boxRadius": 2, "letterSpacing": 10, "fontWeight": 700, "strokeWidth": 2});
+    let lost = ": its title style (a weight, a letter spacing, a box, a corner radius) cannot";
+    refused(&new(json!({"titleStyle": style})), lost);
+    let idle = json!({"box": false, "boxRadius": 2, "letterSpacing": 0, "fontWeight": 400, "shadow": true});
+    save(&new(json!({"titleStyle": idle}))).expect("a plain title is written");
 }

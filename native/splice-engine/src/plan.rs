@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use splice_model::edit::curves::{self, Point};
+use splice_model::edit::titles::StyleOf;
 use splice_model::schema::{Clip, ClipKind, Media, Transition};
 use splice_model::{ClipId, FrameRate, MediaId, Project, Time};
 
@@ -101,6 +102,71 @@ pub enum Align {
     Right,
 }
 
+/// The rest of a title's look, which the reference does not have. Its default is the
+/// reference's: the family's regular face, single spacing 1.2, a hard black shadow 3 pixels
+/// right and down, no box. Lengths are percent of the frame height unless said otherwise.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TitleLook {
+    /// 1 to 1000.
+    pub weight: u16,
+    pub italic: bool,
+    /// Percent of the type size.
+    pub letter_spacing: f64,
+    pub line_spacing: f64,
+    pub shadow: Option<Shadow>,
+    pub boxed: Option<Boxed>,
+}
+
+/// A title's shadow.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shadow {
+    pub color: [u8; 3],
+    /// 0 to 1.
+    pub opacity: f64,
+    /// Right and down (`None`: 3 pixels, whatever the frame's size).
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub blur: f64,
+}
+
+/// The box behind a title.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Boxed {
+    pub color: [u8; 3],
+    /// 0 to 1.
+    pub opacity: f64,
+    pub padding: f64,
+    pub radius: f64,
+}
+
+impl Default for TitleLook {
+    fn default() -> Self {
+        let shadow = Shadow { color: [0; 3], opacity: 1.0, x: None, y: None, blur: 0.0 };
+        TitleLook {
+            weight: 400,
+            italic: false,
+            letter_spacing: 0.0,
+            line_spacing: 120.0,
+            shadow: Some(shadow),
+            boxed: None,
+        }
+    }
+}
+
+/// A title as it is drawn: everything that shapes its picture. What only moves or fades it (its
+/// transform, opacity, grade) is the layer's, so an animated title is drawn once.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TitlePlan {
+    pub style: TitleStyle,
+    pub look: TitleLook,
+    /// Pixels drawn for each of the sequence's: 2 or 4 for a title that is ever scaled past its
+    /// size, so that it is sharp there too.
+    pub detail: u8,
+    /// The picture is the whole frame, not just the text: a crop and masks are placed on the
+    /// frame.
+    pub framed: bool,
+}
+
 /// What a layer draws.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Content {
@@ -109,8 +175,9 @@ pub enum Content {
     Video { media: MediaId, path: Option<String>, time: Time, pick: Pick },
     /// A still image (always its first frame).
     Still { media: MediaId, path: Option<String> },
-    /// Text drawn at sequence size.
-    Title(Arc<TitleStyle>),
+    /// Text, placed in the frame by its own style and then moved as a picture the size of the
+    /// frame would be.
+    Title(Arc<TitlePlan>),
     /// Opaque black the size of the frame (Premiere's black video generator).
     Black,
     /// An adjustment layer: grades what is below it (its `colour`), mixed in by its opacity.
@@ -342,25 +409,77 @@ fn hex_color(text: Option<&str>, default: [u8; 3]) -> [u8; 3] {
 
 /// A title clip's style with the reference's defaults.
 pub fn title_style(clip: &Clip) -> TitleStyle {
-    let style = clip.title_style.as_ref().and_then(|v| v.as_object());
-    let num =
-        |k: &str, d: f64| style.and_then(|s| s.get(k)).and_then(|v| v.as_f64()).filter(|v| v.is_finite()).unwrap_or(d);
-    let text = |k: &str| style.and_then(|s| s.get(k)).and_then(|v| v.as_str());
+    let style = StyleOf::clip(clip);
     TitleStyle {
         text: clip.title.clone().unwrap_or_default(),
-        font: text("fontFamily").unwrap_or("DM Sans").to_owned(),
-        size: num("fontSize", 8.0).clamp(2.0, 100.0),
-        color: hex_color(text("color"), [255, 255, 255]),
-        x: num("x", 50.0).clamp(0.0, 100.0),
-        y: num("y", 78.0).clamp(0.0, 100.0),
-        align: match text("align") {
-            Some("left") => Align::Left,
-            Some("right") => Align::Right,
+        font: style.family().to_owned(),
+        size: style.number("fontSize"),
+        color: hex_color(Some(style.colour("color")), [255, 255, 255]),
+        x: style.number("x"),
+        y: style.number("y"),
+        align: match style.choice("align") {
+            "left" => Align::Left,
+            "right" => Align::Right,
             _ => Align::Center,
         },
-        stroke_width: num("strokeWidth", 0.0).clamp(0.0, 8.0),
-        stroke_color: hex_color(text("strokeColor"), [0, 0, 0]),
+        stroke_width: style.number("strokeWidth"),
+        stroke_color: hex_color(Some(style.colour("strokeColor")), [0, 0, 0]),
     }
+}
+
+/// The rest of a title clip's look.
+pub fn title_look(clip: &Clip) -> TitleLook {
+    let style = StyleOf::clip(clip);
+    TitleLook {
+        weight: style.number("fontWeight").round() as u16,
+        italic: style.choice("fontStyle") == "italic",
+        letter_spacing: style.number("letterSpacing"),
+        line_spacing: style.number("lineSpacing"),
+        shadow: style.flag("shadow").then(|| Shadow {
+            color: hex_color(Some(style.colour("shadowColor")), [0; 3]),
+            opacity: style.number("shadowOpacity") / 100.0,
+            x: style.number_or_none("shadowX"),
+            y: style.number_or_none("shadowY"),
+            blur: style.number("shadowBlur"),
+        }),
+        boxed: style.flag("box").then(|| Boxed {
+            color: hex_color(Some(style.colour("boxColor")), [0; 3]),
+            opacity: style.number("boxOpacity") / 100.0,
+            padding: style.number("boxPadding"),
+            radius: style.number("boxRadius"),
+        }),
+    }
+}
+
+/// How finely to draw a title: for the largest it is ever scaled to, so its picture is the same
+/// one through an animation.
+fn title_detail(clip: &Clip) -> u8 {
+    let still = clip.transform.as_ref().and_then(|t| t.scale).filter(|v| v.is_finite()).unwrap_or(100.0);
+    let largest = match points(clip, "scale") {
+        Some(p) => p.iter().map(|p| p.value).fold(0.0, f64::max),
+        None => still,
+    };
+    match largest {
+        s if s > 200.0 => 4,
+        s if s > 100.0 => 2,
+        _ => 1,
+    }
+}
+
+/// A title's transform. A title that does not move stands on whole pixels, as its text was
+/// drawn; one that moves is placed between them (a picture clip steps from pixel to pixel, as
+/// the reference's does; slow type would be seen to jump).
+fn title_transform(project: &Project, clip: &Clip, local: f64) -> TransformValues {
+    let mut t = transform_at(clip, local);
+    let whole = |percent: f64, size: u32| {
+        let size = f64::from(size.max(1));
+        (percent * size / 100.0).round() * 100.0 / size
+    };
+    if points(clip, "x").is_none() && points(clip, "y").is_none() && t.scale == 1.0 && t.rotation == 0.0 {
+        t.x = whole(t.x, project.width);
+        t.y = whole(t.y, project.height);
+    }
+    t
 }
 
 /// The features a clip carries that this phase does not draw: each is reported once per frame
@@ -373,7 +492,7 @@ fn unrendered(project: &Project, clip: &Clip, media: &[&Media], out: &mut Vec<No
     };
     // Colour controls, the grade, LUTs (look and input), grade keyframes and blend modes are
     // drawn (`crate::colour`); crops, masks (and their keyframes), the chroma key and
-    // stabilisation too (`crate::effects`). Titles are not graded, as in the reference.
+    // stabilisation too (`crate::effects`).
     if let Some(k) = &clip.keyframes {
         const PICTURE: [&str; 5] = ["opacity", "x", "y", "scale", "rotation"];
         for key in k.keys() {
@@ -551,20 +670,27 @@ pub fn plan_frame_in(
             let local = (time - clip.start).as_secs_f64();
             unrendered(project, clip, &[], &mut notices);
             let mut style = title_style(clip);
-            style.text = style.text.chars().take(500).collect();
+            style.text = style.text.chars().take(crate::title::MAX_CHARS).collect();
+            let crop = crop_at(clip, local);
+            // (A title has no footage to stabilise, and no backdrop to key out.)
+            let fx = crate::effects::effects_at(clip, local, rate.frame().as_secs_f64())
+                .map(|fx| crate::effects::EffectsPlan { stabilize: None, key: None, ..fx })
+                .filter(|fx| !fx.is_empty());
+            let framed = crop.is_some() || fx.as_ref().is_some_and(|f| !f.masks.is_empty());
+            let title = TitlePlan { style, look: title_look(clip), detail: title_detail(clip), framed };
             ops.push(Op::Layer(LayerPlan {
                 clip: clip.id.clone(),
                 track,
-                content: Content::Title(Arc::new(style)),
-                transform: TransformValues::IDENTITY,
+                content: Content::Title(Arc::new(title)),
+                transform: title_transform(project, clip, local),
                 opacity: opacity_at(clip, local),
                 gain: 1.0,
-                crop: None,
+                crop,
                 wipe: None,
                 input: None,
-                colour: None,
-                mode: splice_render::BlendMode::Normal,
-                fx: None,
+                colour: crate::colour::plan(clip, &[], local).map(Box::new),
+                mode: crate::colour::blend_mode(clip),
+                fx: fx.map(Box::new),
             }));
         }
     }

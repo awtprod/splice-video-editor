@@ -39,6 +39,9 @@ const TRANSFORM: [(&str, f64, f64); 4] =
 type Busy = Vec<((i64, i64), Vec<(f64, f64)>)>;
 const MARKER_COLORS: [&str; 8] = ["green", "red", "purple", "orange", "yellow", "white", "blue", "cyan"];
 
+/// The style keys the reference reads, by its own rules.
+const REFERENCE_STYLE: [&str; 6] = ["fontFamily", "color", "align", "fontSize", "x", "y"];
+
 fn transform_label(key: &str) -> &str {
     match key {
         "x" => "horizontal position %",
@@ -212,6 +215,11 @@ pub fn clean_effects(clip: &Value, warnings: &mut Vec<String>) -> Map<String, Va
             if let Some(n) = py::finite(get(&style, key)) {
                 clean_style.insert(key.into(), jf(n.max(low).min(high)));
             }
+        }
+        // The keys native adds to the reference's.
+        if let Some(own) = style.as_object() {
+            let new = splice_model::edit::titles::clean_style(own);
+            clean_style.extend(new.into_iter().filter(|(k, _)| !REFERENCE_STYLE.contains(&k.as_str())));
         }
         if !clean_style.is_empty() {
             out.insert("titleStyle".into(), Value::Object(clean_style));

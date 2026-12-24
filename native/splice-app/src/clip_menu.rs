@@ -71,7 +71,7 @@ enum Item {
 
 /// The clip dialogs.
 pub enum ClipDialog {
-    Attributes { what: Attributes, picture: bool, sound: bool, error: Option<String> },
+    Attributes { what: Attributes, picture: bool, title: bool, sound: bool, error: Option<String> },
     Rename { clip: ClipId, name: String },
     Speed { clip: ClipId, percent: f64, reverse: bool, error: Option<String> },
 }
@@ -333,7 +333,10 @@ impl SpliceApp {
         if !picture && !sound {
             return Err("The copied clip has nothing the selected clips can take.".into());
         }
+        let title =
+            from_picture.is_some_and(|c| c.kind == ClipKind::Title) && kinds.iter().any(|c| c.kind == ClipKind::Title);
         let what = Attributes {
+            title,
             motion: picture,
             opacity: picture,
             effects: picture,
@@ -342,7 +345,7 @@ impl SpliceApp {
             // It changes lengths: only when asked for.
             speed: false,
         };
-        self.dialog = Some(Dialog::Clip(ClipDialog::Attributes { what, picture, sound, error: None }));
+        self.dialog = Some(Dialog::Clip(ClipDialog::Attributes { what, picture, title, sound, error: None }));
         Ok(())
     }
 
@@ -363,7 +366,7 @@ impl SpliceApp {
         };
         let mut done = false;
         let d = match d {
-            ClipDialog::Attributes { mut what, picture, sound, mut error } => {
+            ClipDialog::Attributes { mut what, picture, title, sound, mut error } => {
                 egui::Modal::new(Id::unique("paste-attributes")).show(ctx, |ui| {
                     ui.heading("Paste attributes");
                     ui.label(
@@ -375,6 +378,7 @@ impl SpliceApp {
                         .color(theme::MUTED),
                     );
                     for (on, label, able) in [
+                        (&mut what.title, "Title style (typeface, colours, outline, shadow, box)", title),
                         (&mut what.motion, "Motion (position, scale, rotation)", picture),
                         (&mut what.opacity, "Opacity", picture),
                         (&mut what.effects, "Crop, masks, chroma key and blend mode", picture),
@@ -396,7 +400,7 @@ impl SpliceApp {
                         }
                     }
                 });
-                ClipDialog::Attributes { what, picture, sound, error }
+                ClipDialog::Attributes { what, picture, title, sound, error }
             }
             ClipDialog::Rename { clip, mut name } => {
                 egui::Modal::new(Id::unique("rename-clip")).show(ctx, |ui| {
