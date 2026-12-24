@@ -2,6 +2,7 @@
 //! order, and OpenType shaping (ligatures, kerning, joining letters, marks) through `harfrust`,
 //! HarfBuzz's Rust port, as FFmpeg's `drawtext` shapes the reference's.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use harfrust::{BufferFlags, Direction, Feature, ShapeOptions, UnicodeBuffer};
@@ -14,8 +15,10 @@ use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::fonts::{self, FaceStyle, Han, Library, LoadedFont, Pick};
 
-/// The most glyphs a line has (a font can turn one character into many).
+/// The most glyphs a line has (a font can turn one character into many), and a crawl's one long
+/// line.
 const MAX_GLYPHS: usize = 4096;
+pub(crate) const CRAWL_GLYPHS: usize = 1 << 17;
 /// The font files a title holds in memory for what its own lacks.
 const MAX_HELD: usize = 512 << 20;
 
@@ -23,7 +26,7 @@ const MAX_HELD: usize = 512 << 20;
 pub(crate) struct Glyph {
     pub font: Arc<LoadedFont>,
     pub id: GlyphId,
-    pub x: f32,
+    pub x: f64,
     pub y: f32,
 }
 
@@ -32,9 +35,9 @@ pub(crate) struct Glyph {
 pub(crate) struct Line {
     pub glyphs: Vec<Glyph>,
     /// Its length in ems.
-    pub advance: f32,
+    pub advance: f64,
     /// The letter spacing after its last glyph, which is no part of its length.
-    trailing: f32,
+    trailing: f64,
 }
 
 /// What could not be drawn as asked.
@@ -44,6 +47,8 @@ pub struct Faults {
     pub family: bool,
     /// The family has no such style: the one drawn.
     pub style: Option<FaceStyle>,
+    /// The same for some lines' own style: the one asked for, and the one drawn.
+    pub line_style: Option<(FaceStyle, FaceStyle)>,
     /// Why the family's file could not be read (DM Sans is drawn).
     pub unreadable: Option<String>,
     /// No font here has some of the characters (boxes are drawn).
@@ -54,18 +59,25 @@ pub struct Faults {
     pub waiting: bool,
 }
 
-/// Shapes a title's lines in one font and its fallbacks.
+/// Shapes a title's lines in one family and its fallbacks.
 pub(crate) struct Shaper {
     library: Arc<Library>,
+    family: String,
     want: FaceStyle,
     main: Arc<LoadedFont>,
+    /// The family's faces used so far, `main` among them.
+    faces: Vec<(FaceStyle, Arc<LoadedFont>)>,
     han: Han,
     /// Letter spacing in ems.
     spacing: f32,
-    /// Fallback faces by the cluster they were found for (a title repeats its characters).
-    found: Vec<(String, Option<Arc<LoadedFont>>)>,
+    /// Fallback faces by the cluster they were found for (a title repeats its characters), for
+    /// each of `faces`; `at` is the one in use.
+    found: Vec<HashMap<String, Option<Arc<LoadedFont>>>>,
+    at: usize,
     /// Those faces, each read once however many characters need it.
     held: Vec<(Pick, Option<Arc<LoadedFont>>)>,
+    /// The most glyphs a line has.
+    pub most: usize,
     pub faults: Faults,
 }
 
@@ -92,12 +104,52 @@ impl Shaper {
         });
         // (After an unreadable file the bundled font leads; its place in every library is the
         // same, the first.)
-        Shaper { library, want, main, han: Han::of(text), spacing, found: Vec::new(), held: Vec::new(), faults }
+        Shaper {
+            library,
+            family: family.to_owned(),
+            want,
+            faces: vec![(want, main.clone())],
+            main,
+            han: Han::of(text),
+            spacing,
+            found: vec![HashMap::new()],
+            at: 0,
+            held: Vec::new(),
+            most: MAX_GLYPHS,
+            faults,
+        }
+    }
+
+    /// The lines that follow are in the family's face at `want`.
+    pub fn face(&mut self, want: FaceStyle) {
+        if want == self.want {
+            return;
+        }
+        self.at = match self.faces.iter().position(|f| f.0 == want) {
+            Some(i) => i,
+            None => {
+                let pick = self.library.pick(&self.family, want);
+                if pick.family && pick.style != want {
+                    self.faults.line_style.get_or_insert((want, pick.style));
+                }
+                // (A family that could not be read has said so, and is drawn in the first face.)
+                let loaded = if self.faults.unreadable.is_none() {
+                    self.library.load(pick.face, pick.style).ok()
+                } else {
+                    None
+                };
+                let face = loaded.unwrap_or_else(|| self.faces[0].1.clone());
+                self.faces.push((want, face));
+                self.found.push(HashMap::new());
+                self.faces.len() - 1
+            }
+        };
+        (self.want, self.main) = (want, self.faces[self.at].1.clone());
     }
 
     /// Whether a glyph's font is the title's own.
     pub fn is_main(&self, font: &Arc<LoadedFont>) -> bool {
-        Arc::ptr_eq(font, &self.main)
+        self.faces.iter().any(|f| Arc::ptr_eq(font, &f.1))
     }
 
     /// A fallback face, read (`None`: it cannot be, or the title has too many large ones).
@@ -118,6 +170,14 @@ impl Shaper {
         m.ascent / f32::from(m.units_per_em.max(1))
     }
 
+    /// How high the main font's capitals are, in ems.
+    pub fn capitals(&self) -> f32 {
+        use skrifa::MetadataProvider as _;
+        let m = self.main.font().metrics(skrifa::instance::Size::unscaled(), skrifa::instance::LocationRef::default());
+        let high = m.cap_height.unwrap_or(0.0) / f32::from(m.units_per_em.max(1));
+        if (0.2..=1.5).contains(&high) { high } else { 0.7 }
+    }
+
     /// The font for one character as a reader sees it.
     fn font_for(&mut self, cluster: &str, before: Option<&Arc<LoadedFont>>) -> Arc<LoadedFont> {
         if cluster.chars().all(blank) {
@@ -130,8 +190,8 @@ impl Shaper {
         {
             return self.main.clone();
         }
-        let font = match self.found.iter().find(|f| f.0 == cluster) {
-            Some(f) => f.1.clone(),
+        let font = match self.found[self.at].get(cluster) {
+            Some(f) => f.clone(),
             None => {
                 let mut p = self.library.fallback(cluster, self.want, emoji, self.han);
                 if p.is_none() {
@@ -140,7 +200,7 @@ impl Shaper {
                     p = self.library.fallback(&first, self.want, emoji, self.han);
                 }
                 let font = p.and_then(|p| self.read(p));
-                self.found.push((cluster.to_string(), font.clone()));
+                self.found[self.at].insert(cluster.to_string(), font.clone());
                 font
             }
         };
@@ -223,7 +283,7 @@ impl Shaper {
         // Which of them a glyph belongs to.
         let unit = |cluster: u32| units.partition_point(|u| p.range.start + u <= cluster as usize);
         for (i, (info, place)) in infos.iter().zip(places).enumerate() {
-            if line.glyphs.len() >= MAX_GLYPHS {
+            if line.glyphs.len() >= self.most {
                 break;
             }
             // The font's box for what it lacks: a mark on a letter it has, say. (Nothing is
@@ -236,14 +296,14 @@ impl Shaper {
                 line.glyphs.push(Glyph {
                     font: p.font.clone(),
                     id: GlyphId::new(info.glyph_id),
-                    x: line.advance + place.x_offset as f32 / em,
+                    x: line.advance + f64::from(place.x_offset) / f64::from(em),
                     y: place.y_offset as f32 / em,
                 });
             }
-            line.advance += place.x_advance as f32 / em;
+            line.advance += f64::from(place.x_advance) / f64::from(em);
             if infos.get(i + 1).is_none_or(|n| unit(n.cluster) != unit(info.cluster)) {
-                line.advance += spacing;
-                line.trailing = spacing;
+                line.advance += f64::from(spacing);
+                line.trailing = f64::from(spacing);
             }
         }
         shaped.clear()
@@ -406,7 +466,7 @@ mod tests {
         };
         for (text, n) in [("क्ष", 0), ("कि", 0), ("न्\u{200c}दी", 0), ("कद", 1), ("नदीक", 2)]
         {
-            assert!((gaps(text) - n as f32).abs() < 1e-3, "{text}: {}", gaps(text));
+            assert!((gaps(text) - n as f64).abs() < 1e-3, "{text}: {}", gaps(text));
         }
         assert_eq!(units("e\u{301}a").len(), 2);
         // (Tamil's sign takes the vowel away and joins nothing.)
