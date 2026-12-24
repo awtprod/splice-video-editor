@@ -865,11 +865,7 @@ impl Engine {
         report.dissolves += sub.dissolves;
         report.sources.extend(prefix(&sub.sources));
         // (A title drawn before the fonts were read is drawn again.)
-        let waiting = sub
-            .notices
-            .iter()
-            .any(|n| matches!(&n.kind, NoticeKind::Warning(w) if w.starts_with(crate::title::WAITING)));
-        if cacheable && !waiting {
+        if cacheable && !crate::title::waiting(&sub.notices) {
             self.nests.put(key, NestEntry { frame: frame.clone(), sources: sub.sources, notices: sub.notices });
         }
         Ok(Some(Picture::at(frame)))

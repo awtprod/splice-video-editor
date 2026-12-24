@@ -349,6 +349,24 @@ fn a_title_is_graded_cropped_masked_and_blended_as_any_clip_is() {
     assert!(masked.light() < still.light() && masked.ink()[2] <= W / 2 + 1, "{:?}", masked.ink());
 }
 
+#[test]
+fn a_chroma_key_on_a_title_is_not_drawn() {
+    let Some(mut s) = Stage::new() else { return };
+    let blue = json!({"color": "#0000ff"});
+    let plain = s.title("HOH", blue.clone(), json!({}));
+    let keyed = s.title("HOH", blue, json!({"effects": {"key": {"color": "#0000ff", "similarity": 30}}}));
+    assert!(plain.light() > 100.0 && keyed.px == plain.px, "{} {}", plain.light(), keyed.light());
+}
+
+#[test]
+fn a_title_enlarged_four_times_is_as_sharp_as_a_large_one() {
+    let Some(mut s) = Stage::new() else { return };
+    let blurred = |s: &Shot| s.all().filter(|p| (0.1..0.9).contains(&p.2[0])).count() as f64;
+    let large = blurred(&s.title("HOH", json!({"fontSize": 40}), json!({})));
+    let scaled = blurred(&s.title("HOH", json!({"fontSize": 10}), json!({"transform": {"scale": 400}})));
+    assert!(large > 50.0 && scaled < large * 1.6, "{scaled} edge pixels, {large} at that size");
+}
+
 fn animated(w: u32, h: u32) -> Project {
     let keys = |a: f64, b: f64| json!([{"time": 0, "value": a}, {"time": 4, "value": b}]);
     let with =

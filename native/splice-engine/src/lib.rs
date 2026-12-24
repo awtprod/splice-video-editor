@@ -13,6 +13,7 @@ pub mod effects;
 pub mod export;
 pub mod fonts;
 pub mod geometry;
+mod glyph_cost;
 mod glyphs;
 pub mod guard;
 pub mod multicam;

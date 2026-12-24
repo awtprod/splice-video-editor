@@ -16,6 +16,8 @@ use crate::fonts::{self, FaceStyle, Han, Library, LoadedFont, Pick};
 
 /// The most glyphs a line has (a font can turn one character into many).
 const MAX_GLYPHS: usize = 4096;
+/// The font files a title holds in memory for what its own lacks.
+const MAX_HELD: usize = 512 << 20;
 
 /// A glyph and where it goes, in ems from the line's start on its baseline (y up).
 pub(crate) struct Glyph {
@@ -46,6 +48,8 @@ pub struct Faults {
     pub unreadable: Option<String>,
     /// No font here has some of the characters (boxes are drawn).
     pub characters: bool,
+    /// Some characters ask for more work to draw than they may (they are plain, or left out).
+    pub heavy: bool,
     /// The computer's fonts were still being read.
     pub waiting: bool,
 }
@@ -59,7 +63,9 @@ pub(crate) struct Shaper {
     /// Letter spacing in ems.
     spacing: f32,
     /// Fallback faces by the cluster they were found for (a title repeats its characters).
-    found: Vec<(String, Option<Pick>)>,
+    found: Vec<(String, Option<Arc<LoadedFont>>)>,
+    /// Those faces, each read once however many characters need it.
+    held: Vec<(Pick, Option<Arc<LoadedFont>>)>,
     pub faults: Faults,
 }
 
@@ -86,7 +92,23 @@ impl Shaper {
         });
         // (After an unreadable file the bundled font leads; its place in every library is the
         // same, the first.)
-        Shaper { library, want, main, han: Han::of(text), spacing, found: Vec::new(), faults }
+        Shaper { library, want, main, han: Han::of(text), spacing, found: Vec::new(), held: Vec::new(), faults }
+    }
+
+    /// Whether a glyph's font is the title's own.
+    pub fn is_main(&self, font: &Arc<LoadedFont>) -> bool {
+        Arc::ptr_eq(font, &self.main)
+    }
+
+    /// A fallback face, read (`None`: it cannot be, or the title has too many large ones).
+    fn read(&mut self, pick: Pick) -> Option<Arc<LoadedFont>> {
+        if let Some(h) = self.held.iter().find(|h| h.0 == pick) {
+            return h.1.clone();
+        }
+        let held: usize = self.held.iter().filter_map(|h| h.1.as_ref()).map(|f| f.bytes()).sum();
+        let font = if held < MAX_HELD { self.library.load(pick.face, pick.style).ok() } else { None };
+        self.held.push((pick, font.clone()));
+        font
     }
 
     /// Where the main font's line starts above its baseline, in ems.
@@ -98,8 +120,9 @@ impl Shaper {
 
     /// The font for one character as a reader sees it.
     fn font_for(&mut self, cluster: &str, before: Option<&Arc<LoadedFont>>) -> Arc<LoadedFont> {
-        if cluster.chars().all(|c| c.is_whitespace() || fonts::ignorable(c)) {
-            return before.cloned().unwrap_or_else(|| self.main.clone());
+        if cluster.chars().all(blank) {
+            // A gap is as wide as the letters' own, not as an emoji font's.
+            return before.filter(|f| !f.colour).unwrap_or(&self.main).clone();
         }
         let emoji = wants_colour(cluster);
         if !(emoji && !self.main.colour)
@@ -107,8 +130,8 @@ impl Shaper {
         {
             return self.main.clone();
         }
-        let pick = match self.found.iter().find(|f| f.0 == cluster) {
-            Some(f) => f.1,
+        let font = match self.found.iter().find(|f| f.0 == cluster) {
+            Some(f) => f.1.clone(),
             None => {
                 let mut p = self.library.fallback(cluster, self.want, emoji, self.han);
                 if p.is_none() {
@@ -116,11 +139,11 @@ impl Shaper {
                     let first = cluster.chars().next().map(String::from).unwrap_or_default();
                     p = self.library.fallback(&first, self.want, emoji, self.han);
                 }
-                self.found.push((cluster.to_string(), p));
-                p
+                let font = p.and_then(|p| self.read(p));
+                self.found.push((cluster.to_string(), font.clone()));
+                font
             }
         };
-        let font = pick.and_then(|p| self.library.load(p.face, p.style).ok());
         font.unwrap_or_else(|| {
             self.faults.characters = true;
             self.main.clone()
@@ -174,7 +197,7 @@ impl Shaper {
         out
     }
 
-    fn shape(&self, line: &mut Line, text: &str, p: &Piece, rtl: bool, mut buffer: UnicodeBuffer) -> UnicodeBuffer {
+    fn shape(&mut self, line: &mut Line, text: &str, p: &Piece, rtl: bool, mut buffer: UnicodeBuffer) -> UnicodeBuffer {
         let font = p.font.font();
         let shaper = p.font.shaper.shaper(&font).instance(Some(&p.font.instance)).build();
         for (i, c) in text[p.range.clone()].char_indices() {
@@ -196,18 +219,29 @@ impl Shaper {
         let shaped = shaper.shape(buffer, ShapeOptions::new().features(features));
         let em = shaper.units_per_em().max(1) as f32;
         let (infos, places) = (shaped.glyph_infos(), shaped.glyph_positions());
+        let units = units(&text[p.range.clone()]);
+        // Which of them a glyph belongs to.
+        let unit = |cluster: u32| units.partition_point(|u| p.range.start + u <= cluster as usize);
         for (i, (info, place)) in infos.iter().zip(places).enumerate() {
             if line.glyphs.len() >= MAX_GLYPHS {
                 break;
             }
-            line.glyphs.push(Glyph {
-                font: p.font.clone(),
-                id: GlyphId::new(info.glyph_id),
-                x: line.advance + place.x_offset as f32 / em,
-                y: place.y_offset as f32 / em,
-            });
+            // The font's box for what it lacks: a mark on a letter it has, say. (Nothing is
+            // missing where there was nothing to see.)
+            let from = &text[info.cluster as usize..p.range.end];
+            let lacking = info.glyph_id == 0;
+            let seen = !from.graphemes(true).next().is_some_and(|g| g.chars().all(blank));
+            self.faults.characters |= lacking && seen;
+            if !lacking || seen {
+                line.glyphs.push(Glyph {
+                    font: p.font.clone(),
+                    id: GlyphId::new(info.glyph_id),
+                    x: line.advance + place.x_offset as f32 / em,
+                    y: place.y_offset as f32 / em,
+                });
+            }
             line.advance += place.x_advance as f32 / em;
-            if infos.get(i + 1).is_none_or(|n| n.cluster != info.cluster) {
+            if infos.get(i + 1).is_none_or(|n| unit(n.cluster) != unit(info.cluster)) {
                 line.advance += spacing;
                 line.trailing = spacing;
             }
@@ -215,6 +249,22 @@ impl Shaper {
         shaped.clear()
     }
 }
+
+/// A character with nothing to see: a space, a control character, a joiner.
+fn blank(c: char) -> bool {
+    c.is_whitespace() || c.is_control() || fonts::ignorable(c)
+}
+
+/// Where the parts begin that letter spacing goes between: characters as a reader sees them, and
+/// a syllable of an Indian script whole, also where a joiner keeps its letters from combining.
+fn units(text: &str) -> Vec<usize> {
+    let starts = text.grapheme_indices(true).map(|(i, _)| i);
+    starts.filter(|i| !text[..*i].strip_suffix('\u{200c}').is_some_and(|t| t.ends_with(VIRAMAS))).collect()
+}
+
+/// The sign that joins a consonant to the next, in the scripts whose syllables are one character
+/// to a reader (Devanagari, Bengali, Gujarati, Odia, Telugu, Malayalam).
+const VIRAMAS: [char; 6] = ['\u{94d}', '\u{9cd}', '\u{acd}', '\u{b4d}', '\u{c4d}', '\u{d4d}'];
 
 /// Whether a reader expects a colour picture here (Unicode's emoji presentation).
 fn wants_colour(cluster: &str) -> bool {
@@ -312,5 +362,73 @@ mod tests {
     fn a_line_has_a_bounded_number_of_glyphs() {
         let text = "日".repeat(MAX_GLYPHS * 2);
         assert_eq!(shaper("DM Sans", 0.0, &text).line(&text).glyphs.len(), MAX_GLYPHS);
+    }
+
+    #[test]
+    fn a_mark_no_font_has_is_a_box_and_said() {
+        let said = |text: &str| {
+            let mut s = shaper("DM Sans", 0.0, text);
+            s.line(text);
+            s.faults.characters
+        };
+        assert!(said("Z\u{351}\u{36b}\u{343}"));
+        // What has nothing to see is nothing missing.
+        for text in ["Z\u{301}", "a\u{7}b", "a\tb", "a\u{200b}b", "a\u{a0}b", "\u{1b}", "a\u{2028}b"] {
+            assert!(!said(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_control_character_is_a_space() {
+        let line = |text: &str| shaper("DM Sans", 0.0, text).line(text);
+        for text in ["a\tb", "a\u{7}b"] {
+            assert!((line(text).advance - line("a b").advance).abs() < 1e-6, "{text:?}");
+            assert!(line(text).glyphs.iter().all(|g| g.id.to_u32() != 0), "{text:?}: no box");
+        }
+    }
+
+    #[test]
+    fn the_space_after_an_emoji_is_the_title_s() {
+        let line = |text: &str| shaper("DM Sans", 0.0, text).line(text);
+        let alone = line("😀").advance + line(" H").advance;
+        assert!((line("😀 H").advance - alone).abs() < 1e-5, "{} {alone}", line("😀 H").advance);
+        // Between letters of another script it is theirs, as before.
+        let japanese = line("本 本");
+        assert!(japanese.glyphs.iter().all(|g| g.font.face == japanese.glyphs[0].font.face));
+    }
+
+    #[test]
+    fn letter_spacing_goes_between_letters_as_a_reader_sees_them() {
+        let family = "Splice Test Devanagari";
+        let gaps = |text: &str| {
+            let width = |s: f32| shaper(family, s, text).line(text).advance;
+            width(1.0) - width(0.0)
+        };
+        for (text, n) in [("क्ष", 0), ("कि", 0), ("न्\u{200c}दी", 0), ("कद", 1), ("नदीक", 2)]
+        {
+            assert!((gaps(text) - n as f32).abs() < 1e-3, "{text}: {}", gaps(text));
+        }
+        assert_eq!(units("e\u{301}a").len(), 2);
+        // (Tamil's sign takes the vowel away and joins nothing.)
+        assert_eq!(units("அம்மா").len(), 3);
+    }
+
+    #[test]
+    fn a_right_to_left_run_in_two_fonts_is_in_order() {
+        let text = "س😀ل";
+        let mut s = shaper("DM Sans", 0.0, text);
+        let line = s.line(text);
+        let last = ids("Splice Test Arabic", "ل");
+        assert_eq!(line.glyphs.first().map(|g| g.id.to_u32()), last.first().copied(), "the last letter is leftmost");
+        assert!(line.glyphs[1].font.colour && line.glyphs.windows(2).all(|w| w[0].x < w[1].x));
+    }
+
+    #[test]
+    fn an_emoji_is_a_picture_where_the_text_says_so() {
+        for (text, colour) in
+            [("❤", false), ("❤\u{fe0f}", true), ("😀", true), ("😀\u{fe0e}", false), ("🇫🇷", true), ("1", false)]
+        {
+            assert_eq!(wants_colour(text), colour, "{text:?}");
+        }
     }
 }

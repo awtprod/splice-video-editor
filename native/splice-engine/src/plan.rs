@@ -661,9 +661,9 @@ pub fn plan_frame_in(
             let mut style = title_style(clip);
             style.text = style.text.chars().take(crate::title::MAX_CHARS).collect();
             let crop = crop_at(clip, local);
-            // (A title has no footage to stabilise.)
+            // (A title has no footage to stabilise, and no backdrop to key out.)
             let fx = crate::effects::effects_at(clip, local, rate.frame().as_secs_f64())
-                .map(|fx| crate::effects::EffectsPlan { stabilize: None, ..fx })
+                .map(|fx| crate::effects::EffectsPlan { stabilize: None, key: None, ..fx })
                 .filter(|fx| !fx.is_empty());
             let framed = crop.is_some() || fx.as_ref().is_some_and(|f| !f.masks.is_empty());
             let title = TitlePlan { style, look: title_look(clip), detail: title_detail(clip), framed };

@@ -9,8 +9,10 @@
 //! gives up on, is left out of the list; one damaged since is drawn in the fallback, DM Sans.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -30,6 +32,9 @@ pub const FONT_BYTES: usize = 192 << 20;
 const MAX_FILE: u64 = 256 << 20;
 /// The largest names, style or characters table read while listing.
 const MAX_TABLE: u32 = 8 << 20;
+/// What is read of one file while listing, and of all of them.
+const MAX_LISTED: u64 = 64 << 20;
+const MAX_LISTED_ALL: u64 = 4 << 30;
 /// Files looked at, faces in one collection, faces listed, folders deep.
 const MAX_FILES: usize = 20_000;
 const MAX_IN_COLLECTION: u32 = 64;
@@ -37,6 +42,10 @@ const MAX_FACES: usize = 20_000;
 const MAX_DEPTH: usize = 8;
 /// Runs of characters remembered per face.
 const MAX_RANGES: usize = 40_000;
+/// And in all.
+const MAX_ALL_RANGES: usize = 16_000_000;
+/// A variable font's axes (the most any is known to have is about 20).
+const MAX_AXES: usize = 64;
 
 /// A weight and slant of a family.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -164,7 +173,7 @@ impl LoadedFont {
         f32::from(m.units_per_em.max(1))
     }
 
-    fn bytes(&self) -> usize {
+    pub(crate) fn bytes(&self) -> usize {
         match &self.data {
             Data::Bundled(_) => 0,
             Data::File(b) => b.len(),
@@ -259,7 +268,8 @@ impl Library {
     fn of(found: Vec<Face>) -> Library {
         let mut faces = Vec::new();
         for (i, data) in [DM_SANS, PLEX_MONO].into_iter().enumerate() {
-            let mut face = read_faces(&mut std::io::Cursor::new(data), Source::Bundled(i)).remove(0);
+            let mut face =
+                read_faces(&mut std::io::Cursor::new(data), Source::Bundled(i), &mut { MAX_LISTED }).remove(0);
             face.family = BUNDLED[i].into();
             faces.push(face);
         }
@@ -355,36 +365,54 @@ impl Library {
 
     /// The face read and ready (kept for the next title). An error says why it cannot be read.
     pub(crate) fn load(&self, face: usize, style: FaceStyle) -> Result<Arc<LoadedFont>, String> {
-        let mut loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(i) = loaded.iter().position(|l| l.0 == face && l.1 == style) {
+        let kept = |loaded: &mut Vec<(usize, FaceStyle, Arc<LoadedFont>)>| {
+            let i = loaded.iter().position(|l| l.0 == face && l.1 == style)?;
             let l = loaded.remove(i);
             let font = l.2.clone();
             loaded.push(l);
-            return Ok(font);
-        }
+            Some(font)
+        };
         let f = &self.faces[face];
-        let data = match &f.source {
-            Source::Bundled(i) => Data::Bundled([DM_SANS, PLEX_MONO][*i]),
-            Source::File(path) => {
-                // Another style of the same file shares its bytes.
-                let same = loaded.iter().find(|l| self.faces[l.0].source == f.source).map(|l| l.2.data.clone());
-                match same {
-                    Some(d) => d,
-                    None => Data::File(Arc::new(read_file(path).map_err(|e| format!("{}: {e}", path.display()))?)),
-                }
+        let same = {
+            let mut loaded = self.loaded();
+            if let Some(font) = kept(&mut loaded) {
+                return Ok(font);
+            }
+            // Another style of the same file shares its bytes.
+            loaded.iter().find(|l| self.faces[l.0].source == f.source).map(|l| l.2.data.clone())
+        };
+        // Read without the lock: a large or slow font somebody else asked for (the list of
+        // typefaces, for its sample) must not hold up the monitor's.
+        let data = match (&f.source, same) {
+            (_, Some(d)) => d,
+            (Source::Bundled(i), _) => Data::Bundled([DM_SANS, PLEX_MONO][*i]),
+            (Source::File(path), _) => {
+                Data::File(Arc::new(read_file(path).map_err(|e| format!("{}: {e}", path.display()))?))
             }
         };
         let font = FontRef::from_index(data.bytes(), f.index).map_err(|e| format!("{}: {e}", f.family))?;
+        if font.axes().len() > MAX_AXES {
+            return Err(format!("{}: too many axes", f.family));
+        }
         let mut axes = vec![(Tag::new(b"wght"), f32::from(style.weight))];
         axes.extend(f.slant.filter(|_| style.italic));
         let instance = ShaperInstance::from_variations(&font, axes);
         let shaper = ShaperData::new(&font);
         let made = Arc::new(LoadedFont { shaper, instance, index: f.index, face, colour: f.colour, data });
+        let mut loaded = self.loaded();
+        if let Some(font) = kept(&mut loaded) {
+            // Somebody else has read it meanwhile.
+            return Ok(font);
+        }
         loaded.push((face, style, made.clone()));
         while loaded.len() > 1 && self.held(&loaded) > FONT_BYTES {
             loaded.remove(0);
         }
         Ok(made)
+    }
+
+    fn loaded(&self) -> std::sync::MutexGuard<'_, Vec<(usize, FaceStyle, Arc<LoadedFont>)>> {
+        self.loaded.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The font files' bytes in memory, each file once.
@@ -422,7 +450,8 @@ pub struct Fonts {
 
 enum State {
     Unread,
-    Reading,
+    /// Since when (`None`: for ever).
+    Reading(Option<Instant>),
     Read(Arc<Library>),
 }
 
@@ -433,13 +462,25 @@ impl Fonts {
         Arc::new(Fonts { dirs, state: Mutex::new(State::Unread), done: Condvar::new() })
     }
 
+    /// The same, never done being read until [`Fonts::read_now`], and so long already that
+    /// nobody waits: a font folder on a drive that does not answer (tests).
+    #[doc(hidden)]
+    pub fn stuck(dirs: Vec<PathBuf>) -> Arc<Fonts> {
+        Arc::new(Fonts { dirs, state: Mutex::new(State::Reading(None)), done: Condvar::new() })
+    }
+
+    #[doc(hidden)]
+    pub fn read_now(&self) {
+        self.finish(Library::of(scan(&self.dirs)));
+    }
+
     /// Reads them on a thread of its own, once.
     pub fn start(self: &Arc<Self>) {
         let mut state = self.lock();
         if !matches!(*state, State::Unread) {
             return;
         }
-        *state = State::Reading;
+        *state = State::Reading(Some(Instant::now()));
         drop(state);
         let fonts = self.clone();
         let spawned = std::thread::Builder::new().name("splice-fonts".into()).spawn(move || {
@@ -478,17 +519,18 @@ impl Fonts {
         }
     }
 
-    /// The fonts, read now if need be, waiting at most `limit` (a font folder on a drive that
-    /// does not answer). `None`: still being read.
+    /// The fonts, read now if need be, waiting until at most `limit` after the reading began (a
+    /// font folder on a drive that does not answer is waited for once, not again by every title
+    /// and every frame). `None`: still being read.
     pub fn wait(self: &Arc<Self>, limit: Duration) -> Option<Arc<Library>> {
         self.start();
-        let until = Instant::now() + limit;
         let mut state = self.lock();
         loop {
-            if let State::Read(l) = &*state {
-                return Some(l.clone());
-            }
-            let left = until.checked_duration_since(Instant::now())?;
+            let left = match &*state {
+                State::Read(l) => return Some(l.clone()),
+                State::Reading(since) => limit.checked_sub((*since)?.elapsed()).filter(|l| !l.is_zero())?,
+                State::Unread => return None,
+            };
             state = self.done.wait_timeout(state, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
@@ -549,18 +591,26 @@ fn scan(dirs: &[PathBuf]) -> Vec<Face> {
     }
     files.sort();
     let mut faces = Vec::new();
+    let mut left = MAX_LISTED_ALL;
+    let mut ranges = 0;
+    let mut counted = std::collections::HashSet::new();
     for path in files {
         // A file the parser gives up on is one font less, not all of them.
         let read = splice_render::catch_panic(|| {
             let mut f = std::fs::File::open(&path).map_err(|e| splice_render::Error::Unsupported(e.to_string()))?;
-            Ok(read_faces(&mut f, Source::File(path.clone())))
+            Ok(read_faces(&mut f, Source::File(path.clone()), &mut left))
         });
+        let before = faces.len();
         match read {
             Ok(found) => faces.extend(found),
             Err(e) => log::warn!("{}: not a font Splice can use: {e}", splice_media::redact::Redacted(&path)),
         }
-        if faces.len() > MAX_FACES {
-            log::warn!("more than {MAX_FACES} faces: the rest are not listed");
+        // (Faces that share a table of characters share it in memory too.)
+        let new = faces.get(before..).unwrap_or_default().iter();
+        let new = new.filter(|f: &&Face| counted.insert(Arc::as_ptr(&f.chars) as usize));
+        ranges += new.map(|f| f.chars.len()).sum::<usize>();
+        if faces.len() > MAX_FACES || ranges > MAX_ALL_RANGES || left == 0 {
+            log::warn!("more fonts than Splice lists: the rest are left out");
             faces.truncate(MAX_FACES);
             break;
         }
@@ -609,13 +659,18 @@ fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
 }
 
 /// The faces of a font file, from the few tables that describe them (nothing for a file that is
-/// not a font).
-fn read_faces<R: Read + Seek>(file: &mut R, source: Source) -> Vec<Face> {
+/// not a font). Takes what it reads from `left`.
+fn read_faces<R: Read + Seek>(file: &mut R, source: Source, left: &mut u64) -> Vec<Face> {
+    // The file's own share: a table is read once however many records name it, and a file that
+    // names more than this has no more faces.
+    let mut own = MAX_LISTED;
     let mut at = |pos: u64, n: usize| -> Option<Vec<u8>> {
+        own = own.checked_sub(n as u64)?;
+        *left = left.saturating_sub(n as u64);
         file.seek(SeekFrom::Start(pos)).ok()?;
-        let mut b = vec![0; n];
-        file.read_exact(&mut b).ok()?;
-        Some(b)
+        let mut b = Vec::new();
+        file.take(n as u64).read_to_end(&mut b).ok()?;
+        (b.len() == n).then_some(b)
     };
     let be32 = |b: &[u8], i: usize| u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
     let Some(head) = at(0, 12) else { return Vec::new() };
@@ -629,17 +684,21 @@ fn read_faces<R: Read + Seek>(file: &mut R, source: Source) -> Vec<Face> {
     let mut faces = Vec::new();
     // Characters by where their table is: a collection's faces mostly share one.
     let mut characters: HashMap<u32, Arc<Vec<(u32, u32)>>> = HashMap::new();
+    // Tables by where they are, for the same reason.
+    let mut tables: HashMap<(u32, u32), Rc<Vec<u8>>> = HashMap::new();
     for (index, start) in starts.into_iter().enumerate() {
         let Some(head) = at(u64::from(start), 12) else { continue };
         let n = usize::from(u16::from_be_bytes([head[4], head[5]]));
         let Some(records) = at(u64::from(start) + 12, n * 16) else { continue };
         // A small font of the wanted tables only, for the parser to read.
-        let mut kept: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+        let mut kept: Vec<([u8; 4], Rc<Vec<u8>>)> = Vec::new();
         let (mut colour, mut cmap) = (false, 0);
         for r in records.as_chunks::<16>().0 {
             let tag = [r[0], r[1], r[2], r[3]];
             colour |= [b"COLR", b"CBDT", b"sbix"].contains(&&tag);
-            if ![b"name", b"OS/2", b"head", b"post", b"fvar", b"cmap"].contains(&&tag) {
+            let wanted = [b"name", b"OS/2", b"head", b"post", b"fvar", b"cmap"].contains(&&tag);
+            // (The first of a name, as the parser takes it: no font has two.)
+            if !wanted || kept.iter().any(|k| k.0 == tag) {
                 continue;
             }
             let (offset, mut len) = (be32(r, 8), be32(r, 12));
@@ -650,12 +709,17 @@ fn read_faces<R: Read + Seek>(file: &mut R, source: Source) -> Vec<Face> {
             if len > MAX_TABLE {
                 continue;
             }
-            if let Some(bytes) = at(u64::from(offset), len as usize) {
-                if &tag == b"cmap" {
-                    cmap = offset;
-                }
-                kept.push((tag, bytes));
+            let bytes = match tables.entry((offset, len)) {
+                Entry::Occupied(e) => e.get().clone(),
+                Entry::Vacant(e) => match at(u64::from(offset), len as usize) {
+                    Some(b) => e.insert(Rc::new(b)).clone(),
+                    None => continue,
+                },
+            };
+            if &tag == b"cmap" {
+                cmap = offset;
             }
+            kept.push((tag, bytes));
         }
         let small = small_font(&mut kept);
         let Ok(font) = FontRef::new(&small) else { continue };
@@ -668,7 +732,7 @@ fn read_faces<R: Read + Seek>(file: &mut R, source: Source) -> Vec<Face> {
 }
 
 /// A font file of just these tables.
-fn small_font(tables: &mut [([u8; 4], Vec<u8>)]) -> Vec<u8> {
+fn small_font(tables: &mut [([u8; 4], Rc<Vec<u8>>)]) -> Vec<u8> {
     tables.sort_by_key(|t| t.0);
     let mut out = vec![0, 1, 0, 0];
     out.extend((tables.len() as u16).to_be_bytes());
@@ -682,7 +746,7 @@ fn small_font(tables: &mut [([u8; 4], Vec<u8>)]) -> Vec<u8> {
         offset += (bytes.len() as u32).next_multiple_of(4);
     }
     for (_, bytes) in tables.iter() {
-        out.extend(bytes);
+        out.extend(bytes.iter());
         out.resize(out.len().next_multiple_of(4), 0);
     }
     out
@@ -767,6 +831,37 @@ pub(crate) fn testing() -> Arc<Library> {
     Arc::new(Library::of(scan(&[Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fonts")])))
 }
 
+/// A test font with some of its tables replaced.
+#[cfg(test)]
+pub(crate) fn font_with(file: &str, tables: &[(&[u8; 4], Vec<u8>)]) -> Vec<u8> {
+    use skrifa::raw::TableProvider as _;
+    let own = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fonts").join(file);
+    let bytes = std::fs::read(own).unwrap();
+    let font = FontRef::new(&bytes).unwrap();
+    let new = tables.iter().map(|(tag, b)| (**tag, Rc::new(b.clone())));
+    let kept = font.table_directory().table_records().iter().map(|r| r.tag().to_be_bytes());
+    let kept = kept.filter(|t| !tables.iter().any(|n| n.0 == t));
+    let kept = kept.map(|t| (t, Rc::new(font.data_for_tag(Tag::new(&t)).unwrap().as_bytes().to_vec())));
+    small_font(&mut kept.chain(new).collect::<Vec<_>>())
+}
+
+/// Such a font, listed and loaded.
+#[cfg(test)]
+pub(crate) fn loaded_with(file: &str, tables: &[(&[u8; 4], Vec<u8>)]) -> Arc<LoadedFont> {
+    let made = font_with(file, tables);
+    let faces = read_faces(&mut std::io::Cursor::new(&made[..]), Source::Bundled(0), &mut { MAX_LISTED });
+    // (A folder each: tests run at the same time.)
+    static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = splice_testmedia::scratch(&format!("font-with-{n}"));
+    let path = dir.join("made.ttf");
+    std::fs::write(&path, &made).unwrap();
+    let l = Library::of(faces.into_iter().map(|f| Face { source: Source::File(path.clone()), ..f }).collect());
+    let font = l.load(2, FaceStyle::REGULAR).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    font
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -802,7 +897,7 @@ mod tests {
         for (i, v) in [-10i32, 0, 0].into_iter().enumerate() {
             data[axis + 4 + i * 4..axis + 8 + i * 4].copy_from_slice(&(v << 16).to_be_bytes());
         }
-        let mut faces = read_faces(&mut std::io::Cursor::new(&data[..]), Source::Bundled(0));
+        let mut faces = read_faces(&mut std::io::Cursor::new(&data[..]), Source::Bundled(0), &mut { MAX_LISTED });
         faces[0].family = "Slanting".into();
         let l = Library::of(faces);
         assert!(l.family("slanting").unwrap().styles.contains(&style(700, true)));
@@ -815,7 +910,7 @@ mod tests {
     fn a_title_does_not_wait_for_ever_for_fonts() {
         // Fonts that are never done being read: a folder on a drive that does not answer.
         let fonts = Fonts::under(Vec::new());
-        *fonts.lock() = State::Reading;
+        *fonts.lock() = State::Reading(Some(Instant::now()));
         assert!(fonts.ready().is_none());
         assert!(fonts.wait(Duration::from_millis(1)).is_none());
         fonts.finish(Library::bundled());
@@ -837,7 +932,7 @@ mod tests {
         for face in 2..6 {
             l.load(face, FaceStyle::REGULAR).unwrap();
         }
-        let loaded = l.loaded.lock().unwrap();
+        let loaded = l.loaded();
         assert_eq!(loaded.iter().map(|f| f.0).collect::<Vec<_>>(), [4, 5], "the ones used last");
         assert!(l.held(&loaded) <= FONT_BYTES);
         drop(loaded);
@@ -856,5 +951,118 @@ mod tests {
         std::os::unix::fs::symlink(&dir, dir.join("again")).unwrap();
         assert_eq!(scan(std::slice::from_ref(&dir)).len(), 1);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A file that is `head` and then zeros without end, counting what is read of it.
+    struct Endless {
+        head: Vec<u8>,
+        at: u64,
+        read: u64,
+    }
+
+    impl Read for Endless {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            for (i, b) in out.iter_mut().enumerate() {
+                *b = self.head.get(self.at as usize + i).copied().unwrap_or(0);
+            }
+            self.at += out.len() as u64;
+            self.read += out.len() as u64;
+            Ok(out.len())
+        }
+    }
+
+    impl Seek for Endless {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            let SeekFrom::Start(at) = to else { unreachable!("only from the start") };
+            self.at = at;
+            Ok(at)
+        }
+    }
+
+    fn records(of: impl Iterator<Item = (u32, u32)>) -> Vec<u8> {
+        let of: Vec<_> = of.collect();
+        let mut out = vec![0, 1, 0, 0];
+        out.extend((of.len() as u16).to_be_bytes());
+        out.extend([0; 6]);
+        for (offset, len) in of {
+            out.extend(b"name\0\0\0\0");
+            out.extend(offset.to_be_bytes());
+            out.extend(len.to_be_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn a_table_is_read_once_however_many_records_name_it() {
+        const MB: u32 = 1 << 20;
+        // 2000 records of one table of 7 MB; and of as many different ones.
+        for step in [0, 7 * MB / 4] {
+            let mut file = Endless { head: records((0..2000).map(|i| (MB + i * step, 7 * MB))), at: 0, read: 0 };
+            read_faces(&mut file, Source::Bundled(0), &mut u64::MAX.clone());
+            assert!(file.read < 8 * u64::from(MB), "{} read, each of up to 7 MB", file.read);
+        }
+        // A collection's faces share a table, and all their own are bounded together.
+        for (shared, most) in [(true, 9 * u64::from(MB)), (false, MAX_LISTED + u64::from(MB))] {
+            let mut head = b"ttcf\0\x01\0\0".to_vec();
+            head.extend(64u32.to_be_bytes());
+            head.extend((0..64u32).flat_map(|i| (1000 + i * 100).to_be_bytes()));
+            for i in 0..64u32 {
+                head.resize(1000 + i as usize * 100, 0);
+                head.extend(records(std::iter::once((if shared { MB } else { MB * (1 + i * 7) }, 7 * MB))));
+            }
+            let mut file = Endless { head, at: 0, read: 0 };
+            let mut left = u64::MAX;
+            read_faces(&mut file, Source::Bundled(0), &mut left);
+            assert!(file.read < most, "{} read", file.read);
+            assert_eq!(u64::MAX - left, file.read, "all files' together are counted");
+        }
+    }
+
+    /// Reading a font that takes its time (here one that does not answer until it is told to)
+    /// holds up nobody who wants another.
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_font_does_not_hold_up_the_others() {
+        let dir = splice_testmedia::scratch("fonts-slow");
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fonts");
+        for name in ["arabic.ttf", "japanese.ttf"] {
+            std::fs::copy(from.join(name), dir.join(name)).unwrap();
+        }
+        let l = Arc::new(Library::of(scan(std::slice::from_ref(&dir))));
+        let (slow, other) =
+            (l.pick("Splice Test Arabic", FaceStyle::REGULAR), l.pick("Splice Test Japanese", FaceStyle::REGULAR));
+        let pipe = dir.join("arabic.ttf");
+        std::fs::remove_file(&pipe).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        let sample = {
+            let l = l.clone();
+            std::thread::spawn(move || l.load(slow.face, FaceStyle::REGULAR).map(|f| f.face))
+        };
+        // (Opened for writing only once somebody reads it.)
+        let mut gate = std::fs::OpenOptions::new().write(true).open(&pipe).unwrap();
+        let (done, monitor) = std::sync::mpsc::channel();
+        let m = l.clone();
+        std::thread::spawn(move || done.send(m.load(other.face, FaceStyle::REGULAR).map(|f| f.face)));
+        let got = monitor.recv_timeout(Duration::from_secs(60)).expect("the other font waited for the slow one");
+        assert_eq!(got, Ok(other.face));
+        std::io::Write::write_all(&mut gate, &std::fs::read(from.join("arabic.ttf")).unwrap()).unwrap();
+        drop(gate);
+        assert_eq!(sample.join().unwrap(), Ok(slow.face));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn chinese_characters_take_the_shapes_of_the_text_s_language() {
+        assert_eq!(
+            [Han::of("漢字"), Han::of("漢字の"), Han::of("漢字 한국")],
+            [Han::Chinese, Han::Japanese, Han::Korean]
+        );
+        let one = testing().faces.iter().find(|f| f.family == "Splice Test Japanese").unwrap().clone();
+        let families = ["Noto Sans CJK SC", "Noto Sans CJK JP", "Noto Sans CJK KR"];
+        let l = Library::of(families.map(|n| Face { family: n.into(), ..one.clone() }).into());
+        for (text, family) in [("日", families[0]), ("日の", families[1]), ("日 한국", families[2])] {
+            let p = l.fallback("日", FaceStyle::REGULAR, false, Han::of(text)).unwrap();
+            assert_eq!(l.faces[p.face].family, family, "{text}");
+        }
     }
 }

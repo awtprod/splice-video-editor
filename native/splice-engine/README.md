@@ -112,15 +112,26 @@ architecture document's evidence (`docs/native/architecture.md`, "Phase 2").
     up to 192 MiB. A file that cannot be read is left out. `SPLICE_FONT_DIRS` (a path list)
     replaces the system's font folders. A typeface that is not here is drawn in DM Sans and
     reported ("font "X" is not available; DM Sans is used") by the frame, the inspector and the export;
-    the project keeps the name.
+    the project keeps the name. While the fonts are still being read the monitor draws such a title
+    in DM Sans, says so and draws it again when they are there (it waits 5 s at most, once); an
+    export waits up to 3 minutes and is refused after that, never written in the stand-in.
   - *Text* is shaped with harfrust (HarfBuzz's rules): ligatures, kerning, marks, Arabic joining,
     and bidirectional lines. A character the typeface lacks is taken from an installed font that
     has it (Noto and the systems' own first), a box is drawn when none has. Colour emoji are
-    drawn from COLR shapes (versions 0 and 1) and from PNG strikes (CBDT, sbix), not from SVG
-    tables. Not here: vertical text, variable-font axes other than weight and
+    drawn from COLR shapes (versions 0 and 1, a layer in the text's colour too) and from PNG
+    strikes (CBDT, sbix), not from SVG tables. Letter spacing goes between characters as a reader
+    sees them, not inside an Indian syllable. Not here: vertical text, variable-font axes other than weight and
     italic, OpenType features by choice.
   - *Bounds*: 500 characters and 20 lines are drawn, a title's picture is at most 8192 pixels a side
     and 4096² in area (drawn smaller and enlarged beyond it), 128 pictures or 384 MiB are kept.
+    A glyph is read and drawn once however often it is there; colour ones have at most 640 pixels a
+    side and 4096² together. What a font asks for is counted before it is drawn (`glyph_cost.rs`: points,
+    CFF programs, layers of layers) and limited for each glyph and for the title, in work, not
+    in time, so every computer draws the same. A colour glyph over its share is drawn at a
+    quarter of the size, then plain; a typeface over it is replaced by DM Sans; the last two are
+    reported. No ordinary font comes near (Noto CJK's heaviest character has a thirtieth of its
+    share in a title of 500 different ones). Listing reads each table once, at most 64 MiB of a file
+    and 4 GiB of all.
 - **Generators**: Premiere's black video.
 - **Nested sequences** (`nest.rs`): the reference renders a nest into an intermediate file at
   the nest's own size and rate and cuts that file into the parent. The engine plans the nest's
