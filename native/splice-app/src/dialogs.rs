@@ -1047,6 +1047,10 @@ impl SpliceApp {
         }
         let Some(dialog) = self.dialog.take() else { return };
         let mut keep = true;
+        // Escape closes an open list first, and only that.
+        if egui::Popup::is_any_open(ctx) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            egui::Popup::close_all(ctx);
+        }
         let dialog = match dialog {
             d @ (Dialog::ForeignPick(..)
             | Dialog::Notes(..)
@@ -1498,6 +1502,14 @@ impl SpliceApp {
                 Dialog::Licences(viewer)
             }
         };
+        // A list opened in the dialog goes on top of it. (A press raises the dialog in the same
+        // frame, and egui then leaves the two in the order they last had.)
+        let (modal, layers) = ctx.memory(|m| (m.top_modal_layer(), m.areas().visible_layer_ids()));
+        for list in layers.into_iter().filter(|l| egui::Popup::is_id_open(ctx, l.id)) {
+            if let Some(modal) = modal.filter(|m| m.order == list.order) {
+                ctx.set_sublayer(modal, list);
+            }
+        }
         if keep && self.dialog.is_none() {
             self.dialog = Some(dialog);
         }

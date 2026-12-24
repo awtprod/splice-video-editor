@@ -6,9 +6,12 @@ use splice_model::edit::Ids;
 use splice_model::edit::attributes::{Attributes, paste_attributes};
 use splice_model::edit::clipboard::{ClipSet, PasteMode, Pasted, Target, copy_clips, duplicate_clips, paste_clips};
 use splice_model::edit::curves::{curve_value, ramp_points, source_delta};
+use splice_model::edit::nest::with_nest;
+use splice_model::edit::ops::source_at;
 use splice_model::edit::ops::{Ctx, PlaceMode, Placement, delete_clips, place_source};
+use splice_model::edit::ramp::set_speed_ramp;
 use splice_model::edit::replace::{freeze_from, insert_freeze, replace_clip};
-use splice_model::edit::sequence::{SequenceSettings, set_sequence};
+use splice_model::edit::sequence::{Besides, SequenceSettings, besides, set_sequence};
 use splice_model::migrate::{ImportOptions, import_reference, open_native, save_native};
 use splice_model::schema::{Clip, ClipKind, SourceMarks};
 use splice_model::{ClipId, Code, FrameRate, MediaId, Time, ValidProject};
@@ -299,6 +302,34 @@ fn clips_from_another_project_bring_their_media_and_never_take_a_strangers() {
 }
 
 #[test]
+fn two_subclips_of_one_file_stay_two_in_another_project() {
+    let mut v = base();
+    for (id, from) in [("s1", 1), ("s2", 10)] {
+        v["media"].as_array_mut().unwrap().push(json!({"id": id, "name": id, "src": "/clips/interview.mov",
+            "type": "video", "duration": 4, "audioChannels": 2, "parentMediaId": "m", "subclipIn": from, "subclipOut": from + 4}));
+        v["clips"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id": format!("c{id}"), "mediaId": id, "type": "video", "track": 1,
+            "start": from + 9, "duration": 2, "in": 0, "embeddedAudio": false}));
+    }
+    let from = open(&v);
+    let mut to = open(&json!({"name": "Q", "width": 1920, "height": 1080, "fps": 25, "media": [], "clips": []}));
+    let mut new = Ids::counter("new-");
+    let there = Target { same_document: false, open: &[] };
+    for (n, (clip, starts)) in [("cs1", 1.0), ("cs2", 10.0), ("cs1", 1.0)].into_iter().enumerate() {
+        let set = copy_clips(&from, &ids(&[clip]), true).unwrap();
+        let mut made = Pasted::default();
+        let t = at(n as f64 * 5.0);
+        to = paste_clips(&to, &set, PasteMode::Overwrite, there, t, &mut new, &mut made).unwrap().unwrap();
+        reopens(&to);
+        let item = to.media_of(to.clip(&made.clips[0]).unwrap()).unwrap();
+        assert_eq!(item.subclip_in.map(secs), Some(starts), "{clip} plays its own range");
+    }
+    assert_eq!(to.media.len(), 3, "the file and its two subclips, once each");
+}
+
+#[test]
 fn a_nest_from_another_project_is_a_nest_of_its_own_and_none_goes_into_itself() {
     let nest = |inner: &str| {
         json!({"name": "P", "width": 1920, "height": 1080, "fps": 25,
@@ -339,10 +370,11 @@ fn graded() -> ValidProject {
     c["transform"] = json!({"scale": 150, "x": 10});
     c["opacity"] = json!(60);
     c["color"] = json!({"brightness": 100, "contrast": 130, "saturation": 80});
-    c["effects"] = json!({"crop": {"left": 10}, "blend": "screen"});
+    c["effects"] = json!({"crop": {"left": 10}, "blend": "screen", "masks": [{"shape": "ellipse", "width": 40}]});
     c["keyframes"] = json!({"opacity": [{"time": 0, "value": 0}, {"time": 1, "value": 60}, {"time": 2, "value": 100}]});
     v["clips"][1]["volume"] = json!(50);
-    v["clips"][1]["keyframes"] = json!({"volume": [{"time": 0, "value": 0}, {"time": 2, "value": 50}]});
+    v["clips"][1]["keyframes"] = json!({"volume": [{"time": 0, "value": 0}, {"time": 2, "value": 50}],
+        "pan": [{"time": 0, "value": -100}, {"time": 1, "value": 100}]});
     open(&v)
 }
 
@@ -358,13 +390,14 @@ fn pasted_attributes_are_the_chosen_ones_with_keyframes_fitted_to_the_clip() {
         (&v2.transform, v2.opacity, &v2.color, &v2.effects),
         (&from.transform, from.opacity, &from.color, &from.effects)
     );
+    assert_eq!(v2.effects.as_ref().unwrap().masks.as_ref().map(Vec::len), Some(1));
     assert_eq!(a2.volume, Some(50.0));
     // Two seconds of keys on a clip of three.
     let times = |c: &Clip, k: &str| -> Vec<f64> {
         c.keyframes.as_ref().unwrap()[k].iter().map(|k| (secs(k.time) * 100.0).round() / 100.0).collect()
     };
     assert_eq!(times(v2, "opacity"), [0.0, 1.5, 3.0]);
-    assert_eq!(times(a2, "volume"), [0.0, 3.0]);
+    assert_eq!((times(a2, "volume"), times(a2, "pan")), (vec![0.0, 3.0], vec![0.0, 1.5]));
     assert!(!v2.keyframes.as_ref().unwrap().contains_key("volume"), "the sound's keys go on the sound");
     assert_eq!(place(v2), place(p.clip("v2").unwrap()), "place and source untouched");
     // Only what is ticked; the rest stays the clip's own.
@@ -409,6 +442,26 @@ fn pasted_speed_keeps_the_source_range_and_takes_the_sound_along() {
     assert!(e.message.contains("leave Speed out"), "{}", e.message);
 }
 
+#[test]
+fn a_pasted_ramp_is_stretched_to_play_the_clips_own_source_range() {
+    let mut v = base();
+    let ramp = json!({"speed": [{"time": 0, "value": 100}, {"time": 2, "value": 300}]});
+    v["clips"][0]["keyframes"] = ramp.clone();
+    v["clips"][1]["keyframes"] = ramp;
+    let p = open(&v);
+    let speed = Attributes { speed: true, ..Default::default() };
+    let set = copy_clips(&p, &ids(&["v1"]), true).unwrap();
+    let next = paste_attributes(&p, &set, &ids(&["v2"]), speed, at(0.0)).unwrap().unwrap();
+    reopens(&next);
+    // The ramp plays four seconds in two; this clip has three to play.
+    for id in ["v2", "a2"] {
+        let c = next.clip(id).unwrap();
+        let knots: Vec<_> = ramp_points(c).unwrap().iter().map(|k| (k.time, k.value)).collect();
+        assert_eq!(knots, [(0.0, 100.0), (1.5, 300.0)], "{id}");
+        assert_eq!((secs(c.source_in), secs(c.duration)), (20.0, 1.52), "{id}");
+    }
+}
+
 fn settings(p: &ValidProject, rate: FrameRate) -> SequenceSettings {
     SequenceSettings::of(p).at_rate(rate)
 }
@@ -447,11 +500,87 @@ fn a_new_rate_moves_cuts_to_the_new_frames_and_leaves_sound_where_it_was() {
     }
     assert_eq!(next.clip("v1").unwrap().end(), next.clip("v2").unwrap().start, "still cut together");
     assert_eq!(next.markers.as_ref().unwrap()[0].time, next.clip("v2").unwrap().start);
-    assert!(film.is_on_grid(next.marks.as_ref().unwrap().mark_in.unwrap()));
+    let marks = next.marks.as_ref().unwrap();
+    let near = |s: f64| Some(film.snap(Time::from_secs_f64(s).unwrap()));
+    assert_eq!((marks.mark_in, marks.mark_out), (near(1.04), near(2.12)), "on the new frames");
     assert!(moved.iter().any(|m| m.id.as_str() == "v2" && m.start != Time::ZERO));
     // And back: the cut is where it was.
     let back = set_sequence(&next, &settings(&next, p.frame_rate), at(0.0), &mut moved).unwrap().unwrap();
     assert_eq!(back.clip("v2").unwrap().start, p.clip("v2").unwrap().start);
+}
+
+#[test]
+fn a_new_rate_leaves_reversed_sound_where_it_was() {
+    let mut v = base();
+    // Its end is off the new frames: 2.12 s is 50.88 frames of 24.
+    for i in [0, 1] {
+        v["clips"][i]["duration"] = json!(2.12);
+        v["clips"][i]["speed"] = json!(2);
+        v["clips"][i]["reverse"] = json!(true);
+    }
+    for i in [2, 3] {
+        v["clips"][i]["start"] = json!(2.12);
+    }
+    let p = open(&v);
+    let next = set_sequence(&p, &settings(&p, FrameRate::whole(24).unwrap()), at(0.0), &mut Vec::new());
+    let next = next.unwrap().unwrap();
+    reopens(&next);
+    let (old, new) = (p.clip("a1").unwrap(), next.clip("a1").unwrap());
+    assert_eq!(secs(new.end()), 2.125);
+    // What plays at a second.
+    let at_one = |c: &Clip| secs(c.source_in) + (secs(c.end()) - 1.0) * c.speed();
+    assert!((at_one(new) - at_one(old)).abs() < 1e-6, "{} {}", at_one(new), at_one(old));
+}
+
+#[test]
+fn a_new_rate_says_what_changes_besides_the_clips() {
+    let mut v = base();
+    v["clips"][2]["transition"] = json!("dissolve");
+    v["clips"][2]["transitionDuration"] = json!(0.48);
+    v["markers"] = json!([{"id": "k", "name": "On both", "time": 2}, {"id": "l", "name": "Off", "time": 2.12}]);
+    v["marks"] = json!({"in": 1, "out": 2.12});
+    let to = |v: &Value, rate: u32| {
+        let p = open(v);
+        let next = set_sequence(&p, &settings(&p, FrameRate::whole(rate).unwrap()), at(0.0), &mut Vec::new());
+        besides(&p, &next.unwrap().unwrap())
+    };
+    let all = Besides { transitions: 1, markers: 1, marks_moved: true, marks_dropped: false };
+    assert_eq!(to(&v, 24), all);
+    assert_eq!(to(&v, 50), Besides::default(), "every frame of 25 is one of 50");
+    // 12.48 and 11.52 frames of 24: In and Out meet.
+    v["marks"] = json!({"in": 0.48, "out": 0.52});
+    assert_eq!(to(&v, 24), Besides { marks_moved: false, marks_dropped: true, ..all });
+}
+
+#[test]
+fn drop_frame_stays_as_it_was_between_the_two_drop_frame_rates() {
+    let (ntsc, double) = (FrameRate::new(30000, 1001).unwrap(), FrameRate::new(60000, 1001).unwrap());
+    for drop in [true, false] {
+        let mut v = base();
+        v["fps"] = json!(29.97);
+        v["dropFrame"] = json!(drop);
+        v["clips"] = json!([]);
+        let p = open(&v);
+        assert_eq!((p.frame_rate, SequenceSettings::of(&p).drop_frame), (ntsc, drop));
+        let next = set_sequence(&p, &settings(&p, double), at(0.0), &mut Vec::new()).unwrap().unwrap();
+        let there = SequenceSettings::of(&next);
+        assert_eq!(there.drop_frame, drop);
+        assert_eq!(settings(&next, ntsc).drop_frame, drop, "and back");
+    }
+}
+
+#[test]
+fn a_nests_media_item_takes_its_new_size_and_rate() {
+    let inner = json!({"name": "N", "width": 1920, "height": 1080, "fps": 25, "media": [], "clips": []});
+    let p = open(&json!({"name": "P", "width": 1920, "height": 1080, "fps": 25, "clips": [],
+        "media": [{"id": "n", "name": "N", "src": "", "type": "video", "duration": 2, "fps": 25, "width": 1920,
+            "height": 1080, "nestedSequence": "nest-n", "nestedProject": inner}]}));
+    let child = ValidProject::try_from(p.media[0].nested_project.as_deref().unwrap().clone()).unwrap();
+    let tall = SequenceSettings { width: 1080, height: 1920, ..settings(&child, FrameRate::whole(50).unwrap()) };
+    let child = set_sequence(&child, &tall, at(0.0), &mut Vec::new()).unwrap().unwrap();
+    let item = with_nest(&p, &MediaId::from("n"), &child).media[0].clone();
+    assert_eq!((item.extra["width"].as_u64(), item.extra["height"].as_u64()), (Some(1080), Some(1920)));
+    assert_eq!(item.fps, Some(50.0));
 }
 
 #[test]
@@ -564,6 +693,36 @@ fn a_freeze_holds_the_frame_under_the_playhead_and_leaves_the_sound_playing() {
 }
 
 #[test]
+fn a_frozen_reversed_clip_plays_on_from_its_frame_when_the_freeze_is_removed() {
+    let mut v = base();
+    v["clips"][2]["reverse"] = json!(true);
+    let p = open(&v);
+    let mut held = None;
+    let next = freeze_from(&p, "v2", at(3.0).time, at(3.0), &mut Ids::counter("new-"), &mut held).unwrap().unwrap();
+    let held = held.unwrap();
+    let plays = set_speed_ramp(&next, &held, None, false, at(0.0)).unwrap().unwrap();
+    reopens(&plays);
+    let (frozen, c) = (next.clip(&held).unwrap(), plays.clip(&held).unwrap());
+    assert_eq!(source_at(c, Time::ZERO), source_at(frozen, Time::ZERO));
+}
+
+#[test]
+fn an_inserted_freeze_of_a_clip_with_its_own_sound_is_silent() {
+    let p = open(&json!({"name": "P", "width": 1920, "height": 1080, "fps": 25,
+        "media": [{"id": "m", "name": "I", "src": "/clips/i.mov", "type": "video", "duration": 60, "audioChannels": 2}],
+        "clips": [{"id": "v", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 4, "in": 1}]}));
+    assert_ne!(p.clip("v").unwrap().embedded_audio, Some(false), "it plays its own sound");
+    let mut held = None;
+    let mut new = Ids::counter("new-");
+    let next = insert_freeze(&p, "v", at(1.0).time, at(2.0).time, at(0.0), &mut new, &mut held).unwrap().unwrap();
+    let held = held.unwrap();
+    for c in &next.clips {
+        assert_eq!(c.embedded_audio == Some(false), c.id == held, "{} at {}", c.id, secs(c.start));
+    }
+    assert_eq!(next.clips.len(), 3);
+}
+
+#[test]
 fn an_inserted_freeze_makes_room_on_every_track_and_keeps_the_look_of_its_frame() {
     let p = graded();
     let two = Time::from_secs(2);
@@ -592,6 +751,7 @@ fn a_replaced_clip_keeps_its_place_and_look_and_plays_the_new_source_from_its_in
     v["clips"][2]["color"] = json!({"brightness": 100, "contrast": 130, "saturation": 80});
     v["clips"][2]["effects"] = json!({"crop": {"left": 10}, "stabilize": {"smoothing": 10}});
     v["clips"][2]["title"] = json!("Old name");
+    v["clips"][2]["markers"] = json!([{"id": "k", "name": "In the old shot", "time": 21}]);
     let p = open(&v);
     let mut silent = false;
     let next = replace_clip(&p, "v2", &MediaId::from("b"), at(0.0), &mut silent).unwrap().unwrap();
@@ -605,12 +765,23 @@ fn a_replaced_clip_keeps_its_place_and_look_and_plays_the_new_source_from_its_in
     let v2 = next.clip("v2").unwrap();
     assert!(v2.effects.as_ref().unwrap().crop.is_some());
     assert!(v2.effects.as_ref().unwrap().stabilize.is_none() && v2.title.as_deref() == Some(""));
+    assert!(v2.markers.is_none(), "they name frames of the old source");
     assert!(!silent);
     // Too little source from the In: refused, saying how much there is.
     v["media"][1]["sourceMarks"] = json!({"in": 8});
     let p = open(&v);
     let e = replace_clip(&p, "v2", &MediaId::from("b"), at(0.0), &mut silent).unwrap_err();
     assert!(e.message.contains("needs 3.00 s and there are 2.00 s"), "{}", e.message);
+    // At 200 % it plays twice its length: six of the ten seconds.
+    for i in [2, 3] {
+        v["clips"][i]["speed"] = json!(2);
+    }
+    v["media"][1]["sourceMarks"] = json!({"in": 4});
+    let next = replace_clip(&open(&v), "v2", &MediaId::from("b"), at(0.0), &mut silent).unwrap().unwrap();
+    assert_eq!(place(next.clip("v2").unwrap()), (1, 2.0, 3.0, 4.0));
+    v["media"][1]["sourceMarks"] = json!({"in": 5});
+    let e = replace_clip(&open(&v), "v2", &MediaId::from("b"), at(0.0), &mut silent).unwrap_err();
+    assert!(e.message.contains("needs 6.00 s and there are 5.00 s"), "{}", e.message);
     // A silent source: the old sound stays, unlinked. Sound for a picture: refused.
     let p = open(&base());
     let next = replace_clip(&p, "v2", &MediaId::from("b"), at(0.0), &mut silent).unwrap().unwrap();

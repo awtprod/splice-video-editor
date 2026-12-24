@@ -7,14 +7,15 @@
 //! Splice") goes on the system clipboard with it: the system then reports Ctrl+V as a paste
 //! (with nothing on its clipboard it reports nothing at all).
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use egui::{Event, Key, Modifiers};
 use splice_model::edit::attributes::{Attributes, paste_attributes, retime};
 use splice_model::edit::clipboard::{ClipSet, PasteMode, Pasted, Target, copy_clips, duplicate_clips, paste_clips};
 use splice_model::edit::ops::{self, ClipPatch, Ctx, Outcome};
-use splice_model::edit::sequence::{Moved, SequenceSettings, set_sequence};
+use splice_model::edit::sequence::{Besides, Moved, SequenceSettings, besides, set_sequence};
 use splice_model::edit::{Ids, replace};
 use splice_model::schema::{ClipKind, Media};
 use splice_model::{ClipId, MediaId, Time, ValidProject};
@@ -68,6 +69,7 @@ struct Made {
     held: Option<ClipId>,
     silent: bool,
     moved: Vec<Moved>,
+    besides: Besides,
 }
 
 /// What the edits read besides the project.
@@ -112,7 +114,11 @@ impl Surroundings {
                     "Open the new clip in the source monitor first.",
                 ),
             },
-            ClipEdit::Sequence(s) => set_sequence(p, s, ctx, &mut made.moved),
+            ClipEdit::Sequence(s) => {
+                let next = set_sequence(p, s, ctx, &mut made.moved)?;
+                made.besides = next.as_ref().map(|n| besides(p, n)).unwrap_or_default();
+                Ok(next)
+            }
         }
     }
 }
@@ -121,11 +127,50 @@ fn count(n: usize) -> String {
     format!("{n} clip{}", if n == 1 { "" } else { "s" })
 }
 
+/// What a new rate changes besides clips, in a line.
+pub(crate) fn also_changed(b: &Besides) -> Option<String> {
+    let some =
+        |n: usize, one: &str, what: &str| (n > 0).then(|| format!("{n} {one}{} {what}", if n == 1 { "" } else { "s" }));
+    let marks = match (b.marks_dropped, b.marks_moved) {
+        (true, _) => Some("In and Out dropped".to_string()),
+        (_, true) => Some("In and Out moved".to_string()),
+        _ => None,
+    };
+    let list: Vec<String> = [some(b.transitions, "transition", "shorter"), some(b.markers, "marker", "moved"), marks]
+        .into_iter()
+        .flatten()
+        .collect();
+    (!list.is_empty()).then(|| format!("Also: {}.", list.join(", ")))
+}
+
 impl SpliceApp {
+    /// `set` with the files this project has already named as it names them (relative to its
+    /// folder, say), so that they are found to be the same.
+    fn named_as_here(&self, set: &Arc<ClipSet>) -> Arc<ClipSet> {
+        let Some(base) = self.doc.base_dir() else { return set.clone() };
+        let mut here: HashMap<PathBuf, &Arc<Media>> = HashMap::new();
+        for m in &self.doc.project().media {
+            if let Some(file) = crate::document::relative_file(&m.src, base) {
+                here.entry(file).or_insert(m);
+            }
+        }
+        let mut set = set.clone();
+        if !here.is_empty() {
+            for m in &mut Arc::make_mut(&mut set).media {
+                if let Some(o) = here.get(Path::new(&m.src)) {
+                    let m = Arc::make_mut(m);
+                    (m.src, m.path, m.original_src) = (o.src.clone(), o.path.clone(), o.original_src.clone());
+                }
+            }
+        }
+        set
+    }
+
     fn surroundings(&self) -> Surroundings {
+        let same_document = self.clips.document == self.generation;
         Surroundings {
-            set: self.clips.set.clone(),
-            same_document: self.clips.document == self.generation,
+            set: self.clips.set.as_ref().map(|s| if same_document { s.clone() } else { self.named_as_here(s) }),
+            same_document,
             open: self.doc.nests.iter().filter_map(|f| f.sequence.clone()).collect(),
             source: self.source.media.clone(),
         }
@@ -202,7 +247,8 @@ impl SpliceApp {
                     0 => String::new(),
                     n => format!(" {} moved to the nearest new frame.", count(n)),
                 };
-                self.notify(format!("Changed the sequence settings.{moved}"));
+                let also = also_changed(&made.besides).map(|s| format!(" {s}")).unwrap_or_default();
+                self.notify(format!("Changed the sequence settings.{moved}{also}"));
             }
             _ => {}
         }
@@ -227,12 +273,14 @@ impl SpliceApp {
         f(self.doc.project(), ctx, &mut e.ids.clone()).err().map(|e| e.message)
     }
 
-    /// Which clips new sequence settings would move, or why they are refused.
-    pub(crate) fn sequence_check(&self, s: &SequenceSettings) -> Result<Vec<Moved>, String> {
-        let mut moved = Vec::new();
-        match self.dry_run(|p, ctx, _| set_sequence(p, s, ctx, &mut moved)) {
+    /// Which clips new sequence settings would move and what else they change, or why they are
+    /// refused.
+    pub(crate) fn sequence_check(&self, s: &SequenceSettings) -> Result<(Vec<Moved>, Besides), String> {
+        let mut made = Made::default();
+        let edit = ClipEdit::Sequence(Box::new(s.clone()));
+        match self.dry_run(|p, ctx, ids| self.surroundings().apply(&edit, p, ctx, ids, &mut made)) {
             Some(why) => Err(why),
-            None => Ok(moved),
+            None => Ok((made.moved, made.besides)),
         }
     }
 
@@ -315,7 +363,8 @@ pub fn as_key(e: &Event, held: Modifiers) -> Option<(Key, Option<Key>, Modifiers
         Event::Copy => (Key::C, None, Modifiers::COMMAND),
         Event::Cut if held.shift && !held.command => (Key::Delete, None, Modifiers::SHIFT),
         Event::Cut => (Key::X, None, Modifiers::COMMAND),
-        Event::Paste(_) => (Key::V, None, Modifiers::COMMAND),
+        // (An image too: one copied elsewhere since does not take the copied clips away.)
+        Event::Paste(_) | Event::PasteImage(_) => (Key::V, None, Modifiers::COMMAND),
         _ => return None,
     })
 }

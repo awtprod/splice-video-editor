@@ -9,7 +9,7 @@ use splice_model::edit::sequence::{HEIGHT, Moved, SequenceSettings, WIDTH};
 use splice_model::{FrameRate, Time, timecode};
 
 use crate::app::SpliceApp;
-use crate::clipboard::ClipEdit;
+use crate::clipboard::{ClipEdit, also_changed};
 use crate::commands::Command;
 use crate::dialogs::{Dialog, RATES};
 use crate::keymap::Action;
@@ -18,13 +18,16 @@ use crate::theme;
 /// Clips listed in the dialog; the rest are counted.
 const LISTED: usize = 200;
 
+/// What settings would do: a line for each clip that moves, and one for the rest.
+type Changes = (Vec<String>, Option<String>);
+
 /// The sequence settings being edited.
 pub struct SequenceForm {
     settings: SequenceSettings,
     /// The start timecode as typed.
     start: String,
     /// What the settings would do, for the settings they were asked for.
-    checked: Option<(SequenceSettings, Result<Vec<String>, String>)>,
+    checked: Option<(SequenceSettings, Result<Changes, String>)>,
 }
 
 /// The first clip's format, offered to an empty sequence.
@@ -151,14 +154,16 @@ impl SpliceApp {
                 Ok(start) => {
                     f.settings.start_timecode = start;
                     if f.checked.as_ref().is_none_or(|(s, _)| *s != f.settings) {
-                        let r = self.sequence_check(&f.settings).map(|m| self.moved_lines(&m));
+                        let r = self.sequence_check(&f.settings).map(|(moved, besides)| {
+                            (self.moved_lines(&moved), also_changed(&besides))
+                        });
                         f.checked = Some((f.settings.clone(), r));
                     }
                     match f.checked.as_ref().map(|c| &c.1) {
                         Some(Err(why)) => {
                             ui.colored_label(theme::WARN, why);
                         }
-                        Some(Ok(lines)) => {
+                        Some(Ok((lines, also))) => {
                             ready = true;
                             if !lines.is_empty() {
                                 ui.add(
@@ -174,6 +179,9 @@ impl SpliceApp {
                                         }
                                     });
                                 });
+                            }
+                            if let Some(also) = also {
+                                ui.label(also);
                             }
                         }
                         None => {}

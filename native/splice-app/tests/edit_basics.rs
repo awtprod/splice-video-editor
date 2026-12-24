@@ -15,10 +15,14 @@ use splice_app::clipboard::ClipEdit;
 use splice_app::commands::{Command, SelectMode};
 use splice_app::dialogs::Dialog;
 use splice_app::keymap::Action;
+use splice_engine::plan::{Content, Pick, SAMPLE_TOLERANCE, Strictness, plan_frame};
+use splice_model::edit::Ids;
 use splice_model::edit::clipboard::PasteMode;
-use splice_model::edit::ops::PlaceMode;
+use splice_model::edit::ops::{self, Ctx, PlaceMode};
 use splice_model::edit::project_ops::ClipLook;
+use splice_model::edit::replace::{freeze_from, insert_freeze};
 use splice_model::edit::sequence::SequenceSettings;
+use splice_model::migrate::{ImportOptions, import_reference};
 use splice_model::schema::{Clip, ClipKind};
 use splice_model::{ClipId, FrameRate, Project, Time};
 
@@ -184,8 +188,9 @@ fn copy_cut_and_paste_arrive_as_clipboard_events_and_text_fields_keep_them() {
     assert_eq!(h.state().doc.editor.time, new.end());
     let t = &h.state().timeline;
     assert!(t.x_of(new.end()) < t.rect.width(), "the playhead stays in view");
-    // So the next one follows it.
-    paste(&mut h);
+    // So the next one follows it, also when an image was copied somewhere else since.
+    let image = egui::ColorImage::filled([1, 1], egui::Color32::RED);
+    clipboard(&mut h, Event::PasteImage(std::sync::Arc::new(image)));
     assert_eq!(pictures(h.state().doc.project()).len(), 3);
     undo(&mut h);
     undo(&mut h);
@@ -285,6 +290,35 @@ fn clips_paste_into_another_project_with_their_media() {
     app.run(Command::Action(Action::Undo)).unwrap();
     app.run(Command::Action(Action::Undo)).unwrap();
     assert!(app.doc.project().media.is_empty() && app.doc.project().clips.is_empty());
+}
+
+#[test]
+fn a_paste_after_reopening_a_project_with_relative_media_adds_no_second_item() {
+    let dir = common::scratch("basics-reopened");
+    let m = common::media(&dir);
+    let mut app = common::app(&dir);
+    let clip = one_clip(&mut app, &[&m.prores]);
+    let file = dir.join("p.splice");
+    app.run(Command::SaveAs(file.clone())).unwrap();
+    common::settle(&mut app);
+    for src in [None, Some("camera-a.mov")] {
+        if let Some(src) = src {
+            let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            *saved.pointer_mut("/media/0/src").expect("the saved file names its media") = src.into();
+            std::fs::write(&file, serde_json::to_vec(&saved).unwrap()).unwrap();
+        }
+        app.run(Command::Open(file.clone())).unwrap();
+        let before = app.doc.project().clone();
+        app.run(Command::Select(vec![clip.clone()], SelectMode::Replace)).unwrap();
+        app.run(Command::Action(Action::Copy)).unwrap();
+        app.run(Command::Open(file.clone())).unwrap();
+        app.run(Command::Seek(before.timeline_end())).unwrap();
+        app.run(Command::Action(Action::Paste)).unwrap();
+        let p = app.doc.project();
+        assert_eq!((p.clips.len(), &p.media), (4, &before.media), "{src:?}");
+        assert!(p.clips.iter().all(|c| c.media_id.as_ref() == Some(&before.media[0].id)));
+        app.run(Command::Action(Action::Undo)).unwrap();
+    }
 }
 
 #[test]
@@ -388,6 +422,14 @@ fn the_right_click_menu_acts_on_the_clip_under_it_and_says_why_not() {
     choose(&mut h, "Paste Ctrl+V");
     assert_eq!(pictures(h.state().doc.project()).len(), 3);
 
+    // Right-clicking one of several selected clips keeps them all.
+    h.state_mut().run(Command::Select(vec![first.clone(), second.clone()], SelectMode::Replace)).unwrap();
+    let both = h.state().selection.clone();
+    menu_on(&mut h, &second);
+    assert_eq!(h.state().selection, both);
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    steps(&mut h, 2);
+
     // Paste is offered over a clip too: it overwrites.
     h.state_mut().run(Command::Seek(film().frames(12))).unwrap();
     menu_on(&mut h, &first);
@@ -460,6 +502,7 @@ fn sequence_settings_say_what_moves_and_undo_whole() {
     let clip = one_clip(&mut app, &[&m.prores]);
     app.run(Command::Razor { id: clip, at: film().frames(11), linked: true }).unwrap();
     app.run(Command::Seek(film().frames(11))).unwrap();
+    app.run(Command::Action(Action::AddMarker)).unwrap();
     let before = app.doc.project().clone();
     let mut h = harness(app, None, [1600.0, 960.0]);
     h.get_by_label("File").click();
@@ -472,12 +515,15 @@ fn sequence_settings_say_what_moves_and_undo_whole() {
     choose(&mut h, "25");
     // It says what a new rate does before it does it.
     assert!(h.query_by_label_contains("Clips that move").is_some());
+    assert!(h.query_by_label("Also: 1 marker moved.").is_some(), "and what else changes");
     choose(&mut h, "Clips that move (4)");
     steps(&mut h, 20);
     shoot(&mut h, "basics-sequence-settings");
     assert_eq!(*h.state().doc.project(), before, "nothing yet");
     choose(&mut h, "Apply");
     assert!(h.state().dialog.is_none());
+    let said = h.state().status.as_ref().unwrap().text.clone();
+    assert!(said.ends_with("moved to the nearest new frame. Also: 1 marker moved."), "{said}");
     let s = settings(h.state());
     let pal = FrameRate::new(25, 1).unwrap();
     assert_eq!((s.width, s.height, s.rate), (1080, 1920, pal));
@@ -505,6 +551,120 @@ fn sequence_settings_say_what_moves_and_undo_whole() {
     choose(&mut h, "Apply");
     let start = settings(h.state()).start_timecode;
     assert_eq!(h.state().doc.project().timecode().label(Time::ZERO), "01:00:00:00", "starts at {start:?}");
+}
+
+/// Where the open dialog's rate list is (the panels under it have lists of their own).
+fn rate_list(h: &Harness<'_, SpliceApp>) -> Pos2 {
+    h.get_all_by_role(egui::accesskit::Role::ComboBox).last().unwrap().rect().center()
+}
+
+/// Opens the dialog's rate list and picks `label` with the mouse: the click goes to where the
+/// entry is, and so to whatever is drawn on top there.
+fn pick_rate(h: &mut Harness<'_, SpliceApp>, label: &str, within_a_frame: bool) {
+    let combo = rate_list(h);
+    let tap = |h: &mut Harness<'_, SpliceApp>, pos: Pos2| {
+        if !within_a_frame {
+            return click(h, pos, PointerButton::Primary);
+        }
+        h.event(Event::PointerMoved(pos));
+        h.step();
+        // (The harness gives each queued event a frame of its own.)
+        for pressed in [true, false] {
+            let button = PointerButton::Primary;
+            h.input_mut().events.push(Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE });
+        }
+        steps(h, 4);
+    };
+    tap(h, combo);
+    let at = h.get_all_by_label(label).last().unwrap().rect().center();
+    tap(h, at);
+    assert!(!egui::Popup::is_any_open(&h.ctx), "the click on {label} closed the list");
+}
+
+#[test]
+fn a_list_in_a_dialog_is_on_top_of_it_every_time_and_escape_closes_the_list_first() {
+    let dir = common::scratch("basics-lists");
+    let rate_of = |h: &Harness<'_, SpliceApp>| settings(h.state()).rate;
+    let whole = |n| FrameRate::whole(n).unwrap();
+    for within_a_frame in [false, true] {
+        for action in [Action::SequenceSettings, Action::NewProject] {
+            let mut h = harness(common::app(&dir), None, [1600.0, 900.0]);
+            let done = if action == Action::NewProject { "Create" } else { "Apply" };
+            for (label, rate) in [("25", whole(25)), ("24", whole(24)), ("23.976", film()), ("60", whole(60))] {
+                h.state_mut().run(Command::Action(action)).unwrap();
+                steps(&mut h, 3);
+                pick_rate(&mut h, label, within_a_frame);
+                choose(&mut h, done);
+                assert!(h.state().dialog.is_none());
+                assert_eq!(rate_of(&h), rate, "{action:?}, one frame a click: {within_a_frame}");
+            }
+        }
+    }
+    // Escape: the list, then the dialog.
+    for action in [Action::SequenceSettings, Action::NewProject] {
+        let mut h = harness(common::app(&dir), None, [1600.0, 900.0]);
+        h.state_mut().run(Command::Action(action)).unwrap();
+        steps(&mut h, 3);
+        let combo = rate_list(&h);
+        click(&mut h, combo, PointerButton::Primary);
+        assert!(egui::Popup::is_any_open(&h.ctx));
+        press(&mut h, Modifiers::NONE, Key::Escape);
+        assert!(!egui::Popup::is_any_open(&h.ctx) && h.state().dialog.is_some(), "{action:?}: the list alone");
+        press(&mut h, Modifiers::NONE, Key::Escape);
+        assert!(h.state().dialog.is_none(), "{action:?}");
+    }
+}
+
+/// The source frame the monitor shows at timeline frame `frame`, of a source at `rate`.
+fn source_frame(p: &Project, frame: i64, rate: FrameRate) -> i64 {
+    let plan = plan_frame(p, frame, Strictness::Monitor).unwrap();
+    let layer = plan.layers().next().expect("a picture");
+    let Content::Video { time, pick, .. } = &layer.content else { panic!("not a video") };
+    match pick {
+        Pick::Before => rate.frame_floor(*time - SAMPLE_TOLERANCE),
+        _ => rate.frame_floor(*time + SAMPLE_TOLERANCE),
+    }
+}
+
+#[test]
+fn a_freeze_match_frame_and_clip_marker_take_the_frame_the_monitor_shows() {
+    let (first, len) = (10, 40);
+    for (fps, src) in [24.0, 25.0, 29.97].into_iter().flat_map(|r| [24, 50, 60].map(|s| (r, s))) {
+        for (speed, reverse, start) in
+            [0.5, 1.0, 2.0].into_iter().flat_map(|s| [(s, false, 2.0), (s, true, 2.0), (s, true, 2.013)])
+        {
+            let p = import_reference(
+                &serde_json::json!({"name": "P", "width": 640, "height": 360, "fps": fps,
+                    "media": [{"id": "m", "name": "I", "src": "/c/i.mov", "type": "video", "duration": 60, "fps": src}],
+                    "clips": [{"id": "v", "mediaId": "m", "type": "video", "track": 1, "start": f64::from(first) / fps,
+                        "duration": f64::from(len) / fps, "in": start, "speed": speed, "reverse": reverse,
+                        "embeddedAudio": false}]}),
+                ImportOptions::default(),
+            )
+            .and_then(|i| i.valid())
+            .unwrap();
+            let source = FrameRate::whole(src).unwrap();
+            let (first, last) = (i64::from(first), i64::from(first + len) - 1);
+            for f in [first, first + 1, first + 20, last - 1, last] {
+                let what = format!("{src} in {fps} at {speed}, reversed {reverse}, frame {f}");
+                let t = p.frame_rate.frames(f);
+                let ctx = Ctx { time: t, selected: None, linking: true, block: None };
+                let shown = source_frame(&p, f, source);
+                let mut ids = Ids::counter("n");
+                let forwards = |t: Time| source.frame_floor(t + SAMPLE_TOLERANCE);
+
+                let next = freeze_from(&p, "v", t, ctx, &mut ids, &mut None).unwrap().unwrap();
+                assert_eq!([f, last].map(|g| source_frame(&next, g, source)), [shown; 2], "freeze, {what}");
+                let next = insert_freeze(&p, "v", t, Time::from_secs(2), ctx, &mut ids, &mut None).unwrap().unwrap();
+                assert_eq!([f, f + 20].map(|g| source_frame(&next, g, source)), [shown; 2], "inserted, {what}");
+                let clip = p.clip("v").unwrap();
+                assert_eq!(forwards(ops::source_at(clip, t - clip.start)), shown, "match frame, {what}");
+                let next = ops::add_clip_marker(&p, ctx, &mut ids).unwrap().unwrap();
+                let marker = next.clip("v").unwrap().markers.as_ref().unwrap()[0].time;
+                assert_eq!(forwards(marker), shown, "marker, {what}");
+            }
+        }
+    }
 }
 
 #[test]

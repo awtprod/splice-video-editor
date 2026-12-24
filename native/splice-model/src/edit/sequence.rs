@@ -11,10 +11,10 @@
 use std::sync::Arc;
 
 use super::ops::{Ctx, Outcome, ensure_unblocked, source_end_used, source_limit};
-use super::{checks, commit, scale};
+use super::{checks, commit, scale, transition_length};
 use crate::error::{Code, Result, fail};
 use crate::ids::ClipId;
-use crate::schema::{Clip, ClipKind, Project};
+use crate::schema::{Clip, ClipKind, Project, Transition};
 use crate::time::{FrameRate, Time};
 use crate::timecode;
 use crate::valid::ValidProject;
@@ -78,6 +78,33 @@ pub struct Moved {
     pub start: Time,
     /// How much later it ends.
     pub end: Time,
+}
+
+/// What a new rate does besides moving clips.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Besides {
+    /// Transitions that got shorter.
+    pub transitions: usize,
+    /// Sequence markers that moved, or whose length changed.
+    pub markers: usize,
+    /// In or Out moved.
+    pub marks_moved: bool,
+    /// In and Out met and were dropped.
+    pub marks_dropped: bool,
+}
+
+/// What [`set_sequence`] changed from `before` to `after` besides where clips are.
+pub fn besides(before: &Project, after: &Project) -> Besides {
+    let shorter =
+        |c: &Clip| after.clip(&c.id).is_some_and(|n| transition_length(after, n) < transition_length(before, c));
+    let at = |p: &Project| p.markers.iter().flatten().map(|m| (m.time, m.duration)).collect::<Vec<_>>();
+    let marks = |p: &Project| p.marks.as_ref().map(|m| (m.mark_in, m.mark_out));
+    Besides {
+        transitions: before.clips.iter().filter(|c| c.transition_kind() != Transition::None && shorter(c)).count(),
+        markers: at(before).iter().zip(at(after)).filter(|(a, b)| *a != b).count(),
+        marks_moved: after.marks.is_some() && marks(before) != marks(after),
+        marks_dropped: before.marks.is_some() && after.marks.is_none(),
+    }
 }
 
 /// `c` on the grid of `to` instead of `from` (see the module documentation). `p` holds its

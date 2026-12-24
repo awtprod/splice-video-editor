@@ -1169,7 +1169,7 @@ impl SpliceApp {
         .ok_or("Select a clip or park the playhead on one.")?;
         let media = clip.media_id.clone().ok_or("Titles have no source.")?;
         let local = (t - clip.start).clamp_to(Time::ZERO, clip.duration);
-        let at = ops::source_at(&p, &clip, local);
+        let at = ops::source_at(&clip, local);
         self.open_source_from(&media, Some(at), Some(&clip))?;
         let marks = SourceMarks {
             mark_in: Some(clip.source_in),

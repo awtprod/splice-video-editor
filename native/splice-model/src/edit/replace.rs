@@ -142,7 +142,7 @@ pub fn freeze_from(
     let clip = freezable(p, id, at)?;
     ensure_linked_editable(p, clip, false)?;
     ensure_unblocked(&ctx)?;
-    let source = source_at(p, clip, at - clip.start);
+    let source = source_at(clip, at - clip.start);
     let mut next = p.to_project();
     let held = if at == clip.start {
         clip.id.clone()
@@ -203,7 +203,7 @@ pub fn insert_freeze(
         k.retain(|_, list| !list.is_empty());
         k
     });
-    hold(&mut held, source_at(p, clip, local));
+    hold(&mut held, source_at(clip, local));
     let mut next = p.to_project();
     let lanes: HashSet<Lane> = HashSet::from([clip.lane()]);
     insert_space(p, &mut next, &lanes, at, held.duration, ids)?;

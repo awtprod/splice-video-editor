@@ -19,7 +19,7 @@ use super::{
 use crate::error::{Code, ModelError, Result, fail};
 use crate::ids::{ClipId, LinkGroupId};
 use crate::schema::*;
-use crate::time::Time;
+use crate::time::{FrameRate, Time};
 use crate::valid::ValidProject;
 
 use crate::time::TICKS_PER_SECOND;
@@ -2229,12 +2229,35 @@ pub fn add_marker(p: &ValidProject, ctx: Ctx, ids: &mut Ids) -> Outcome {
     commit(p, next, ctx)
 }
 
-/// `match-frame.js` sourceAt: the source time a clip shows at clip-local time `local`.
-pub fn source_at(p: &ValidProject, clip: &Clip, local: Time) -> Time {
+/// `match-frame.js` sourceAt: a source time in the frame a clip shows at clip-local time `local`,
+/// that is, one from which forward play shows the same frame. (Backwards the reference goes back
+/// a *sequence* frame, which is another frame when the source has another rate or speed.)
+pub fn source_at(clip: &Clip, local: Time) -> Time {
     if clip.is_reverse() {
-        return clip.source_in + scale((clip.duration - frame(p) - local).max(Time::ZERO), clip.speed());
+        // Backwards a clip shows the last frame that starts 1 µs or more before `end`, forwards
+        // the last that starts up to 1 µs after its time (`splice-engine`'s sampling).
+        let end = clip.source_in + scale(clip.duration - local, clip.speed());
+        return (end - E6 - E6).max(clip.source_in);
     }
     clip.source_in + source_delta(clip, Time::ZERO, local)
+}
+
+/// The source time of a clip marker at clip-local time `local`: on a reversed clip the
+/// reference's own time as long as that is in the frame shown.
+pub fn marker_at(p: &ValidProject, clip: &Clip, local: Time) -> Time {
+    let shown = source_at(clip, local);
+    if !clip.is_reverse() {
+        return shown;
+    }
+    let r = resolve(p, clip);
+    let other = r.item.and_then(|m| m.fps).filter(|f| (f - p.frame_rate.as_f64()).abs() > 0.005);
+    let rate = other.and_then(FrameRate::from_fps).unwrap_or(p.frame_rate);
+    // At the sequence's own rate, 23.976 or 29.97 may be meant literally or as 24000/1001 and
+    // 30000/1001, a millionth apart: a time that close to a frame's edge is on it.
+    let slack = if other.is_none() { scale(shown + r.in_shift, 2e-6) } else { Time::ZERO };
+    let theirs = clip.source_in + scale((clip.duration - frame(p) - local).max(Time::ZERO), clip.speed());
+    let number = |t: Time| rate.frame_floor(t + r.in_shift + E6);
+    if number(theirs + slack) == number(shown - slack) { theirs } else { shown }
 }
 
 /// `markers.js` addClip (Alt+M): a blue clip marker on the selected clip (or the clip under the
@@ -2250,7 +2273,7 @@ pub fn add_clip_marker(p: &ValidProject, ctx: Ctx, ids: &mut Ids) -> Outcome {
     };
     let at = snap(p, ctx.time);
     let local = (at - clip.start).max(Time::ZERO).min(clip.duration - frame(p));
-    let source = source_at(p, clip, local);
+    let source = marker_at(p, clip, local);
     let half = frame(p).ticks() / 2;
     if clip.markers.iter().flatten().any(|m| (m.time - source).abs().ticks() < half) {
         return Ok(None);
