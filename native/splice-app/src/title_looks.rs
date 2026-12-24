@@ -118,7 +118,7 @@ impl SpliceApp {
                 });
             })
             .response
-            .on_hover_text("Put a whole look on this title (its text and its place on the timeline stay)");
+            .on_hover_text("Put a whole look on this title, its anchor in the frame included; the text stays");
             if let Some(style) = put {
                 self.pending.push(Command::SetTitle(clip.id.clone(), Box::new(TitlePatch::look(&style))));
             }
@@ -128,17 +128,26 @@ impl SpliceApp {
             }
             match self.titles.naming.take() {
                 None => {
-                    if ui.button("Save look…").on_hover_text("Keep this look for other titles and projects").clicked()
+                    if ui
+                        .button("Save look…")
+                        .on_hover_text(
+                            "Keep this look, its anchor in the frame included, for other titles and projects",
+                        )
+                        .clicked()
                     {
-                        self.titles.naming = Some(String::new());
+                        self.titles.naming = Some((String::new(), false));
                     }
                 }
-                Some(mut name) => {
+                Some((mut name, given)) => {
                     let mut typed = Limited(&mut name, MAX_NAME);
                     let field = egui::TextEdit::singleline(&mut typed).hint_text("Name of the look");
                     let r = ui.add(field.desired_width(110.0));
                     field_limit(ui.ctx(), r.id, MAX_NAME);
                     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "Name of the look"));
+                    if !given {
+                        // (Typed anywhere else, a name would be a row of shortcuts.)
+                        r.request_focus();
+                    }
                     let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     let save = ui.button("Save").clicked() || enter;
                     if save {
@@ -146,13 +155,13 @@ impl SpliceApp {
                             Ok(()) => self.notify(format!("Saved the look {}.", tidy(&name))),
                             Err(e) => {
                                 self.notify_error(e);
-                                self.titles.naming = Some(name);
+                                self.titles.naming = Some((name, false));
                             }
                         }
                     } else if !ui.button(RichText::new("Cancel")).clicked()
                         && !ui.input(|i| i.key_pressed(egui::Key::Escape))
                     {
-                        self.titles.naming = Some(name);
+                        self.titles.naming = Some((name, true));
                     }
                 }
             }

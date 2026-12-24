@@ -636,7 +636,7 @@ fn read_faces<R: Read + Seek>(file: &mut R, source: Source) -> Vec<Face> {
         // A small font of the wanted tables only, for the parser to read.
         let mut kept: Vec<([u8; 4], Vec<u8>)> = Vec::new();
         let (mut colour, mut cmap) = (false, 0);
-        for r in records.chunks_exact(16) {
+        for r in records.as_chunks::<16>().0 {
             let tag = [r[0], r[1], r[2], r[3]];
             colour |= [b"COLR", b"CBDT", b"sbix"].contains(&&tag);
             if ![b"name", b"OS/2", b"head", b"post", b"fvar", b"cmap"].contains(&&tag) {

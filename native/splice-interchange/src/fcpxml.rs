@@ -2103,6 +2103,30 @@ pub fn read(data: &[u8], budget: &mut Budget, roots: &MediaRoots) -> Result<Valu
     )
 }
 
+/// The names of the weights, by hundreds, as fonts call them.
+const WEIGHTS: [&str; 9] =
+    ["Thin", "ExtraLight", "Light", "Regular", "Medium", "SemiBold", "Bold", "ExtraBold", "Black"];
+
+/// A `fontFace`: the weight's name (the nearest) and slant.
+fn face_name(weight: f64, italic: bool) -> String {
+    let name = WEIGHTS[((weight / 100.0).round() as usize).clamp(1, 9) - 1];
+    match (name, italic) {
+        ("Regular", true) => "Italic".into(),
+        (n, true) => format!("{n} Italic"),
+        (n, false) => n.into(),
+    }
+}
+
+/// The weight and slant of a `text-style`: its `fontFace` in words, or its `bold` and `italic`.
+fn face_style(style: &Element) -> (f64, bool) {
+    let face: String = style.get_or("fontFace", "").to_lowercase().chars().filter(|c| c.is_alphabetic()).collect();
+    let on = |k: &str| style.get_or(k, "0") == "1";
+    let upright = face.replace("italic", "").replace("oblique", "");
+    let named = WEIGHTS.iter().position(|w| w.to_lowercase() == upright).map(|i| (i as f64 + 1.0) * 100.0);
+    let weight = named.unwrap_or(if on("bold") { 700.0 } else { 400.0 });
+    (weight, on("italic") || upright.len() < face.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2127,28 +2151,4 @@ mod tests {
         assert_eq!(splitlines("a\n"), vec!["a"]);
         assert!(splitlines("").is_empty());
     }
-}
-
-/// The names of the weights, by hundreds, as fonts call them.
-const WEIGHTS: [&str; 9] =
-    ["Thin", "ExtraLight", "Light", "Regular", "Medium", "SemiBold", "Bold", "ExtraBold", "Black"];
-
-/// A `fontFace`: the weight's name (the nearest) and slant.
-fn face_name(weight: f64, italic: bool) -> String {
-    let name = WEIGHTS[((weight / 100.0).round() as usize).clamp(1, 9) - 1];
-    match (name, italic) {
-        ("Regular", true) => "Italic".into(),
-        (n, true) => format!("{n} Italic"),
-        (n, false) => n.into(),
-    }
-}
-
-/// The weight and slant of a `text-style`: its `fontFace` in words, or its `bold` and `italic`.
-fn face_style(style: &Element) -> (f64, bool) {
-    let face: String = style.get_or("fontFace", "").to_lowercase().chars().filter(|c| c.is_alphabetic()).collect();
-    let on = |k: &str| style.get_or(k, "0") == "1";
-    let upright = face.replace("italic", "").replace("oblique", "");
-    let named = WEIGHTS.iter().position(|w| w.to_lowercase() == upright).map(|i| (i as f64 + 1.0) * 100.0);
-    let weight = named.unwrap_or(if on("bold") { 700.0 } else { 400.0 });
-    (weight, on("italic") || upright.len() < face.len())
 }

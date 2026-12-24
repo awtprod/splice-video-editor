@@ -210,8 +210,7 @@ fn a_look_is_saved_and_put_on_another_title_and_kept_for_the_next_session() {
     h.state_mut().run(Command::SetTitle(id.clone(), Box::new(TitlePatch::one("boxColor", "#aa0000")))).unwrap();
     h.step();
     click(&mut h, "Save look…");
-    h.get_by_label("Name of the look").focus();
-    h.step();
+    // (The field has the keyboard: the name is not a row of shortcuts.)
     type_text(&mut h, "Interview");
     click(&mut h, "Save");
     assert_eq!(h.state().prefs.title_looks.len(), 1);

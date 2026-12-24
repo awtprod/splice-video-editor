@@ -30,16 +30,19 @@ struct Drag {
     at: (f64, f64),
 }
 
+/// A title moved to a position, percent of the frame.
+type Moved = (ClipId, (f64, f64));
+
 /// The state of titles in the interface (not of one title: that is the inspector's).
 #[derive(Default)]
 pub struct TitlesView {
     pub fonts: crate::title_fonts::FontPicker,
-    /// The name being typed for a look to save.
-    pub naming: Option<String>,
+    /// The name being typed for a look to save, and whether its field has been given the keyboard.
+    pub naming: Option<(String, bool)>,
     drag: Option<Drag>,
     /// A dragged title's position so far (on the monitor, not an edit yet).
-    preview: Option<(ClipId, (f64, f64))>,
-    cache: Option<(ValidProject, (ClipId, (f64, f64)), ValidProject)>,
+    preview: Option<Moved>,
+    cache: Option<(ValidProject, Moved, ValidProject)>,
 }
 
 /// Puts a picture at a position, percent of the frame from its middle: a keyframe at `local`

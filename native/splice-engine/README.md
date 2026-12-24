@@ -111,7 +111,7 @@ architecture document's evidence (`docs/native/architecture.md`, "Phase 2").
   - *Fonts* are listed on a thread of their own (names only), read when a title needs one and kept
     up to 192 MiB. A file that cannot be read is left out. `SPLICE_FONT_DIRS` (a path list)
     replaces the system's font folders. A typeface that is not here is drawn in DM Sans and
-    reported ("typeface "X" is not on this computer…") by the frame, the inspector and the export;
+    reported ("font "X" is not available; DM Sans is used") by the frame, the inspector and the export;
     the project keeps the name.
   - *Text* is shaped with harfrust (HarfBuzz's rules): ligatures, kerning, marks, Arabic joining,
     and bidirectional lines. A character the typeface lacks is taken from an installed font that

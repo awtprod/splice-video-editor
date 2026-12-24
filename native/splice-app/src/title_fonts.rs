@@ -24,6 +24,8 @@ const SAMPLES: usize = 400;
 /// The letters of a family's name shown (a font can call itself anything).
 const NAME: usize = 40;
 
+/// A family and the interface's scale to draw it for.
+type Asked = (String, f32);
 type Drawn = (String, Option<egui::ColorImage>);
 
 /// Family names drawn in their own faces.
@@ -31,13 +33,13 @@ type Drawn = (String, Option<egui::ColorImage>);
 struct Samples {
     /// `None`: asked for, or there is nothing to show.
     made: HashMap<String, Option<TextureHandle>>,
-    worker: Option<(Sender<(String, f32)>, Receiver<Drawn>)>,
+    worker: Option<(Sender<Asked>, Receiver<Drawn>)>,
 }
 
 impl Samples {
     fn get(&mut self, ctx: &egui::Context, family: &str) -> Option<&TextureHandle> {
         let (ask, _) = self.worker.get_or_insert_with(|| {
-            let (ask, asked) = channel::<(String, f32)>();
+            let (ask, asked) = channel::<Asked>();
             let (give, given) = channel();
             let ctx = ctx.clone();
             // It ends with the picker, whose sender it reads.
