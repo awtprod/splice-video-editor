@@ -66,9 +66,9 @@ windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
 ] }
 
-# The clipboard on Wayland, through the editor's own window.
+# The clipboard on Wayland, on the connection of the editor's own window (winit's crate for it).
 [target.'cfg(target_os = "linux")'.dependencies]
-smithay-clipboard = "0.7"
+wayland-client = { version = "0.31", features = ["system"] }
 
 [dev-dependencies]
 # (examples/clipboard_peer.rs copies a picture.)

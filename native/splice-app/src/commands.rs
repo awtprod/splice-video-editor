@@ -1208,8 +1208,10 @@ impl SpliceApp {
         self.open_source_from(&media.id, Some(inside(at)), Some(&clip))?;
         self.store_source_marks(Some(marks))?;
         self.focus = Focus::Source;
-        if let Some(n) = angle {
-            self.notify(format!("Matched {name} (angle {n})."));
+        match angle {
+            Some(n) if self.source.file.is_none() => self.notify_error(format!("{name} (angle {n}) is offline.")),
+            Some(n) => self.notify(format!("Matched {name} (angle {n}).")),
+            None => {}
         }
         Ok(())
     }

@@ -8,15 +8,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use common::gui::{harness, press, type_text};
-use egui::{Event, Key, Modifiers, PointerButton, pos2};
+use egui::{Event, Key, Modifiers, PointerButton, Pos2, pos2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
-use splice_app::app::SpliceApp;
+use splice_app::app::{SpliceApp, Tab};
 use splice_app::clip_menu::ClipDialog;
 use splice_app::commands::{Command, SelectMode};
 use splice_app::dialogs::Dialog;
 use splice_app::keymap::Action;
-use splice_app::system_clipboard::{Backend, Contents, LIMIT, Reply, SystemClipboard};
+use splice_app::system_clipboard::{Backend, Contents, FIELD_LIMIT, LIMIT, Reply, SystemClipboard};
 use splice_model::edit::ops::PlaceMode;
 use splice_model::schema::ClipKind;
 use splice_model::{FrameRate, Time};
@@ -131,7 +131,34 @@ fn run_for(h: &mut Harness<'_, SpliceApp>, time: Duration) -> Duration {
 }
 
 const PASTED: &str = "Pasted 2 clips.";
-const OTHER_WINDOW: &str = "Clips cannot be pasted between two Splice windows; these were copied in the other one. Paste again to paste this window's own.";
+const PASTE_AGAIN: &str = "Clips cannot be pasted between two Splice windows; these were copied in the other one. Paste again to paste this window's own.";
+
+const OTHER_WINDOW: &str = "Clips cannot be pasted between two Splice windows; these were copied in the other one.";
+const NO_ANSWER: &str =
+    "The program that holds the clipboard has not handed over its text. Nothing was pasted; try again.";
+
+fn too_long(limit: &str) -> String {
+    format!("The text is too long: this field holds up to {limit} characters. Nothing was pasted.")
+}
+
+/// Keys and clicks that come to the editor in one frame.
+fn at_once(h: &mut Harness<'_, SpliceApp>, events: impl IntoIterator<Item = Event>) {
+    h.input_mut().events.extend(events);
+    h.step();
+}
+
+fn down(modifiers: Modifiers, key: Key) -> Event {
+    Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+}
+
+fn click(pos: Pos2) -> impl Iterator<Item = Event> {
+    [true, false].into_iter().map(move |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    })
+}
 
 /// The line about the copied clips, with the number of this copy.
 fn line(desktop: &Fake) -> String {
@@ -211,16 +238,16 @@ fn clips_of_another_window_are_refused_once_and_then_these_are_pasted() {
     for (i, (way, paste)) in WAYS.into_iter().enumerate() {
         desktop.copy(text(&format!("1 clip from Splice: camera-b.mov [clips {i:016x}]")));
         paste(&mut h);
-        assert_eq!((clips(&h), said(&h).as_str()), (n, OTHER_WINDOW), "{way}");
+        assert_eq!((clips(&h), said(&h).as_str()), (n, PASTE_AGAIN), "{way}");
         desktop.copy(text(&format!("1 clip from Splice: camera-b.mov [clips {:016x}]", i + 90)));
         paste(&mut h);
-        assert_eq!((clips(&h), said(&h).as_str()), (n, OTHER_WINDOW), "{way}, copied there again");
+        assert_eq!((clips(&h), said(&h).as_str()), (n, PASTE_AGAIN), "{way}, copied there again");
         paste(&mut h);
         n += 2;
         assert_eq!((clips(&h), said(&h).as_str()), (n, PASTED), "{way}, a second time");
         // The offer goes with the message.
         paste(&mut h);
-        assert_eq!((clips(&h), said(&h).as_str()), (n, OTHER_WINDOW), "{way}, later");
+        assert_eq!((clips(&h), said(&h).as_str()), (n, PASTE_AGAIN), "{way}, later");
     }
 }
 
@@ -294,21 +321,14 @@ fn a_program_that_hangs_with_the_clipboard_holds_up_nothing() {
     type_text(&mut h, "!");
     run_for(&mut h, LIMIT + Duration::from_millis(200));
     assert_eq!(h.state().bins.filter, "late, typed!");
-    assert!(said(&h).starts_with("The program that holds the clipboard does not answer."), "{}", said(&h));
+    assert_eq!(said(&h), NO_ANSWER);
 
     // A click ends the wait: nothing is pasted where it goes.
     ctrl(&mut h, Key::V);
     type_text(&mut h, "?");
     let away = pos2(900.0, 300.0);
     h.event(Event::PointerMoved(away));
-    for pressed in [true, false] {
-        h.event(Event::PointerButton {
-            pos: away,
-            button: PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        });
-    }
+    click(away).for_each(|e| h.event(e));
     h.step();
     h.step();
     h.step();
@@ -316,4 +336,210 @@ fn a_program_that_hangs_with_the_clipboard_holds_up_nothing() {
     desktop.answer();
     run_for(&mut h, Duration::from_millis(50));
     assert_eq!((h.state().bins.filter.as_str(), clips(&h)), ("late, typed!?", 4), "the late answer is dropped");
+}
+
+#[test]
+fn a_window_without_clips_says_that_another_windows_cannot_be_pasted() {
+    let (mut h, desktop) = editor("clipboard-none");
+    desktop.copy(text("1 clip from Splice: camera-b.mov [clips 0123456789abcdef]"));
+    for (way, paste) in WAYS {
+        for time in ["once", "again"] {
+            h.state_mut().notify("");
+            paste(&mut h);
+            assert_eq!((clips(&h), said(&h).as_str()), (2, OTHER_WINDOW), "{way}, {time}");
+        }
+    }
+    // Any other text has nothing to do with clips.
+    desktop.copy(text("a name from a mail"));
+    ctrl(&mut h, Key::V);
+    assert_eq!((clips(&h), said(&h).contains("window")), (2, false), "{}", said(&h));
+}
+
+#[test]
+fn every_way_to_paste_clips_takes_effect_before_the_next_key() {
+    let (mut h, desktop) = editor("clipboard-order");
+    ctrl(&mut h, Key::C);
+    let shift = Modifiers::COMMAND | Modifiers::SHIFT;
+    let home = || down(Modifiers::NONE, Key::Home);
+    let mut n = 2;
+    for (way, by) in [("Ctrl+V", Some(Modifiers::COMMAND)), ("Ctrl+Shift+V", Some(shift)), ("Edit > Paste", None)] {
+        for (answers, delay) in [("at once", None), ("after a while", Some(150)), ("never", Some(1100))] {
+            end(&mut h);
+            let at = h.state().doc.editor.time;
+            h.state_mut().notify("");
+            let paste: Vec<Event> = match by {
+                Some(m) => vec![down(m, Key::V)],
+                None => {
+                    h.get_by_label("Edit").click();
+                    h.step();
+                    h.step();
+                    let pos = h.get_by_label_contains("Paste Ctrl+V").rect().center();
+                    at_once(&mut h, [Event::PointerMoved(pos)]);
+                    click(pos).collect()
+                }
+            };
+            desktop.copy(text("a name from a mail"));
+            if delay.is_some() {
+                desktop.hang();
+            }
+            at_once(&mut h, paste.into_iter().chain([home()]));
+            if let Some(ms) = delay {
+                run_for(&mut h, Duration::from_millis(ms));
+                assert_eq!(clips(&h) == n, ms < 1000, "{way}, {answers}");
+                desktop.answer();
+            }
+            for _ in 0..5 {
+                h.step();
+            }
+            n += 2;
+            assert_eq!((clips(&h), said(&h).as_str()), (n, PASTED), "{way}, answered {answers}");
+            let last = h.state().doc.project().clips.iter().map(|c| c.start).max().unwrap();
+            assert_eq!(last, at, "{way}, answered {answers}: where the playhead was");
+            assert_eq!(h.state().doc.editor.time, Time::ZERO, "{way}, answered {answers}: Home came after it");
+        }
+    }
+
+    // The look goes on the clip that is selected until Escape.
+    select(&mut h);
+    let alt = Modifiers::COMMAND | Modifiers::ALT;
+    at_once(&mut h, [down(alt, Key::V), down(Modifiers::NONE, Key::Escape)]);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert!(!said(&h).contains("Select"), "{}", said(&h));
+    // Two in one frame are two pastes, and the keys around them keep their places.
+    let end = down(Modifiers::NONE, Key::End);
+    h.state_mut().dialog = None;
+    at_once(&mut h, [end.clone(), down(shift, Key::V), end, down(shift, Key::V), home()]);
+    for _ in 0..3 {
+        h.step();
+    }
+    assert_eq!((clips(&h), h.state().doc.editor.time), (n + 4, Time::ZERO));
+}
+
+#[test]
+fn keys_that_waited_come_before_those_pressed_since() {
+    let (mut h, desktop) = editor("clipboard-held");
+    h.get_by_label("Search").click();
+    h.step();
+    desktop.copy(text("0"));
+    desktop.hang();
+    at_once(&mut h, [down(Modifiers::COMMAND, Key::V), Event::Text("1".into())]);
+    at_once(&mut h, [Event::Text("2".into())]);
+    // The answer is there when the next key comes.
+    desktop.answer();
+    at_once(&mut h, [Event::Text("3".into()), down(Modifiers::COMMAND, Key::V), Event::Text("4".into())]);
+    h.step();
+    h.step();
+    assert_eq!(h.state().bins.filter, "012304");
+}
+
+#[test]
+fn a_text_too_long_for_a_field_is_not_pasted_and_the_limit_is_told() {
+    let (mut h, desktop) = editor("clipboard-long");
+    let filter = |h: &Harness<'_, SpliceApp>| h.state().bins.filter.chars().count();
+    let long = |n: usize| text(&"ž".repeat(n));
+    let field = "10,000";
+    assert_eq!(FIELD_LIMIT, 10_000);
+    h.get_by_label("Search").click();
+    h.step();
+    for contents in [long(FIELD_LIMIT + 1), Contents::TooLong] {
+        desktop.copy(contents);
+        ctrl(&mut h, Key::V);
+        assert_eq!((filter(&h), said(&h)), (0, too_long(field)));
+    }
+    // What is there counts, unless it is replaced.
+    desktop.copy(long(FIELD_LIMIT - 5));
+    ctrl(&mut h, Key::V);
+    assert_eq!(filter(&h), FIELD_LIMIT - 5);
+    desktop.copy(long(5));
+    ctrl(&mut h, Key::V);
+    assert_eq!(filter(&h), FIELD_LIMIT);
+    h.state_mut().notify("");
+    desktop.copy(long(1));
+    ctrl(&mut h, Key::V);
+    assert_eq!((filter(&h), said(&h)), (FIELD_LIMIT, too_long(field)));
+    ctrl(&mut h, Key::A);
+    ctrl(&mut h, Key::V);
+    assert_eq!((filter(&h), said(&h).as_str()), (1, ""), "what could not be pasted is no longer told");
+    h.state_mut().notify("Saved.");
+    ctrl(&mut h, Key::A);
+    ctrl(&mut h, Key::V);
+    assert_eq!((filter(&h), said(&h).as_str()), (1, "Saved."));
+    // A picture is on the clipboard.
+    desktop.copy(Contents::Nothing);
+    ctrl(&mut h, Key::V);
+    assert_eq!((filter(&h), said(&h).as_str()), (1, "No text could be read from the clipboard. Nothing was pasted."));
+
+    // The timeline takes its clips however long the text copied since is.
+    press(&mut h, Modifiers::NONE, Key::Escape);
+    h.step();
+    select(&mut h);
+    ctrl(&mut h, Key::C);
+    end(&mut h);
+    desktop.copy(Contents::TooLong);
+    ctrl(&mut h, Key::V);
+    assert_eq!((clips(&h), said(&h).as_str()), (4, PASTED));
+}
+
+#[test]
+fn a_title_a_caption_and_a_marker_say_their_own_limits_instead_of_cutting_the_text() {
+    let (mut h, desktop) = editor("clipboard-limits");
+    h.state_mut().run(Command::NewTitle { at: Time::ZERO }).unwrap();
+    h.step();
+    h.step();
+    h.get_by_role_and_label(egui::accesskit::Role::MultilineTextInput, "Text").click();
+    h.step();
+    ctrl(&mut h, Key::A);
+    let title = |h: &Harness<'_, SpliceApp>| h.state().inspector.title.text.as_ref().map(|t| t.chars().count());
+    desktop.copy(text(&"t".repeat(501)));
+    ctrl(&mut h, Key::V);
+    assert_eq!((title(&h), said(&h)), (None, too_long("500")));
+    desktop.copy(text(&"t".repeat(500)));
+    ctrl(&mut h, Key::V);
+    assert_eq!(title(&h), Some(500));
+
+    h.state_mut().show_tab(Tab::Captions);
+    h.step();
+    h.step();
+    h.get_by_label("Add caption").click();
+    h.step();
+    h.step();
+    h.get_by_label("Caption text").click();
+    h.step();
+    ctrl(&mut h, Key::A);
+    let caption = |h: &Harness<'_, SpliceApp>| h.state().captions.text.as_ref().map(|(_, t)| t.chars().count());
+    desktop.copy(text(&"c".repeat(4001)));
+    ctrl(&mut h, Key::V);
+    assert_eq!((caption(&h), said(&h)), (None, too_long("4,000")));
+    desktop.copy(text(&"c".repeat(4000)));
+    ctrl(&mut h, Key::V);
+    assert_eq!(caption(&h), Some(4000));
+
+    // A longer name or note would be refused on Save, and lost.
+    h.state_mut().run(Command::Action(Action::AddMarker)).unwrap();
+    h.state_mut().show_tab(Tab::Markers);
+    h.step();
+    h.step();
+    let id = h.state().doc.project().markers.as_ref().unwrap()[0].id.clone().unwrap();
+    h.state_mut().markers.editing = Some((id.to_string(), "Marker 1".into(), String::new()));
+    h.step();
+    h.step();
+    for (field, limit, told) in [("Name", 500, "500"), ("Note", 4000, "4,000")] {
+        h.get_by_label(field).click();
+        h.step();
+        ctrl(&mut h, Key::A);
+        h.state_mut().notify("");
+        desktop.copy(text(&"m".repeat(limit + 1)));
+        ctrl(&mut h, Key::V);
+        assert_eq!(said(&h), too_long(told), "{field}");
+        desktop.copy(text(&"m".repeat(limit)));
+        ctrl(&mut h, Key::V);
+    }
+    // (It is below the note, out of view.)
+    h.get_by_label("Save").click_accesskit();
+    h.step();
+    h.step();
+    let m = &h.state().doc.project().markers.as_ref().unwrap()[0];
+    assert_eq!((m.name.len(), m.note.as_ref().map(String::len)), (500, Some(4000)), "{}", said(&h));
 }

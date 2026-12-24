@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{Id, Ui, WidgetText};
@@ -269,7 +270,7 @@ pub struct SpliceApp {
     pub doc: Document,
     pub prefs: Prefs,
     pub config_dir: PathBuf,
-    pub keymap: Keymap,
+    pub keymap: Arc<Keymap>,
     pub keymap_text: String,
     pub dock: DockState<Tab>,
     pub gpu: Option<GpuContext>,
@@ -440,7 +441,7 @@ impl SpliceApp {
             doc: Document::new("Untitled", 1920, 1080, FrameRate::new(24000, 1001).expect("23.976")),
             prefs,
             config_dir,
-            keymap,
+            keymap: Arc::new(keymap),
             keymap_text,
             dock,
             gpu,
@@ -1442,7 +1443,8 @@ impl SpliceApp {
             return;
         }
         let typing = ctx.egui_wants_keyboard_input();
-        // (With what a paste event says of the clipboard, which is then read already.)
+        // (With what a paste event says of the clipboard, which is then read already, as it is
+        // for the other keys that paste clips.)
         let presses: Vec<(_, Option<Option<u64>>)> = ctx.input(|i| {
             i.events
                 .iter()
@@ -1472,11 +1474,14 @@ impl SpliceApp {
             if typing && !anywhere {
                 continue;
             }
-            self.pending.push(match (action, read) {
-                (Action::Paste | Action::PasteInsert | Action::PasteAttributes, Some(others)) => {
-                    Command::Paste(action, others)
-                }
-                _ => Command::Action(action),
+            let others = if action.pastes_clips() {
+                read.or_else(|| Some(crate::clipboard::clips_id(&self.system.as_ref()?.read()?)))
+            } else {
+                None
+            };
+            self.pending.push(match others {
+                Some(others) => Command::Paste(action, others),
+                None => Command::Action(action),
             });
         }
     }

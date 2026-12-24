@@ -856,6 +856,15 @@ fn match_frame_opens_the_angle_a_multicam_clip_plays() {
     let e = app.run(Command::MatchFrameOf("before".into())).unwrap_err();
     assert_eq!(e, "This clip's frames lie outside cam b.");
     assert_eq!(*app.doc.project(), open, "and nothing changed");
+    // An angle whose file is gone is found all the same, and said to be offline.
+    let mut gone = v;
+    gone["media"][1]["src"] = serde_json::json!(dir.join("gone.mov").to_str().unwrap());
+    show(&mut app, &gone);
+    app.run(Command::Seek(secs(1.5))).unwrap();
+    app.run(Command::MatchFrameOf("v".into())).unwrap();
+    let s = app.status.as_ref().unwrap();
+    assert_eq!((s.text.as_str(), s.error), ("cam b (angle 2) is offline.", true));
+    assert_eq!((app.source.media.as_ref().unwrap().as_str(), app.source.pos), ("cam b", secs(1.0)));
 }
 
 #[test]

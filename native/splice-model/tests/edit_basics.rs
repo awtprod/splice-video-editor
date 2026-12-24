@@ -558,6 +558,18 @@ fn a_new_rate_says_what_changes_besides_the_clips() {
 }
 
 #[test]
+fn a_marker_ends_on_the_frame_nearest_its_end_at_a_new_rate() {
+    // 12.48 frames of 24 and 12.48 more: the end is 24.96, so 25, not 12 and 12.
+    let mut v = base();
+    v["markers"] = json!([{"id": "k", "name": "Range", "time": 0.52, "duration": 0.52}]);
+    let p = open(&v);
+    let to = FrameRate::whole(24).unwrap();
+    let next = set_sequence(&p, &settings(&p, to), at(0.0), &mut Vec::new()).unwrap().unwrap();
+    let m = &next.markers.as_ref().unwrap()[0];
+    assert_eq!((m.time, m.duration), (to.frames(12), Some(to.frames(13))));
+}
+
+#[test]
 fn a_new_rate_that_only_rounds_a_converted_project_says_nothing() {
     // Seconds as another program writes them for 29.97 meant literally, off a frame, and of a
     // length that is no whole number of frames.

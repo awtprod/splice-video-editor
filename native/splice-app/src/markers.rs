@@ -1,18 +1,19 @@
 //! The markers panel: the sequence's markers and its clips' markers in timeline order, with a
 //! colour and kind filter and an "N of M" count; each row's colour, name, timecode (a click
 //! goes there), kind, length in frames and note can be changed, and the row removed. Markers
-//! are exported as a CSV or text list (through the write guard), and leave in every timeline
-//! format (File > Export timeline).
+//! are exported as a CSV or text list (through the write guard).
 
 use std::path::{Path, PathBuf};
 
 use egui::{Color32, RichText, Ui};
 use splice_model::edit::ops::{MarkerPatch, local_for};
 use splice_model::schema::{MARKER_COLORS, Project};
+use splice_model::validate::{MARKER_NAME_LIMIT, MARKER_NOTE_LIMIT};
 use splice_model::{ClipId, Time};
 
 use crate::app::SpliceApp;
 use crate::commands::Command;
+use crate::system_clipboard::field_limit;
 use crate::theme;
 
 /// The colour a marker colour name is drawn in.
@@ -258,10 +259,14 @@ impl SpliceApp {
                     ui.vertical(|ui| {
                         let (_, name, note) = self.markers.editing.as_mut().expect("editing");
                         let l = ui.label(RichText::new("Name").small());
-                        let r = ui.add(egui::TextEdit::singleline(name).desired_width(140.0)).labelled_by(l.id);
+                        let field = egui::TextEdit::singleline(name).desired_width(140.0);
+                        let r = ui.add(field.char_limit(MARKER_NAME_LIMIT)).labelled_by(l.id);
+                        field_limit(ui.ctx(), r.id, MARKER_NAME_LIMIT);
                         save |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         let l = ui.label(RichText::new("Note").small());
-                        ui.add(egui::TextEdit::multiline(note).desired_rows(2).desired_width(140.0)).labelled_by(l.id);
+                        let field = egui::TextEdit::multiline(note).desired_rows(2).desired_width(140.0);
+                        let r = ui.add(field.char_limit(MARKER_NOTE_LIMIT)).labelled_by(l.id);
+                        field_limit(ui.ctx(), r.id, MARKER_NOTE_LIMIT);
                         ui.horizontal(|ui| {
                             save |= ui.small_button("Save").clicked();
                             cancel |= ui.small_button("Cancel").clicked();

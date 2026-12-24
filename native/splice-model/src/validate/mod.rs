@@ -71,6 +71,11 @@ fn track_state_key_ok(key: &str) -> bool {
     }
 }
 
+/// The longest name of a marker, in UTF-16 units.
+pub const MARKER_NAME_LIMIT: usize = 500;
+/// The longest note of a marker, in UTF-16 units.
+pub const MARKER_NOTE_LIMIT: usize = 4000;
+
 /// `validMarker`: a sequence or clip marker.
 pub fn valid_marker(marker: &Value) -> bool {
     let text = |key: &str, max: usize| match get(marker, key) {
@@ -79,11 +84,11 @@ pub fn valid_marker(marker: &Value) -> bool {
     };
     let day = MAX_TIMELINE_SECONDS;
     plain_object(Some(marker)).is_some()
-        && string(get(marker, "name")).is_some_and(|n| n.encode_utf16().count() <= 500)
+        && string(get(marker, "name")).is_some_and(|n| n.encode_utf16().count() <= MARKER_NAME_LIMIT)
         && finite(get(marker, "time")).is_some_and(|t| (0.0..=day).contains(&t))
         && text("id", 128)
         && text("color", 32)
-        && text("note", 4000)
+        && text("note", MARKER_NOTE_LIMIT)
         && get(marker, "duration").is_none_or(|d| d.as_f64().is_some_and(|d| (0.0..=day).contains(&d)))
 }
 
