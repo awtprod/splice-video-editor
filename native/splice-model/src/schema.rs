@@ -466,7 +466,7 @@ pub struct LutCurve {
 
 /// A 3D LUT (`lut.js`): a `size³` lattice of RGB samples.
 #[skip_serializing_none]
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Lut {
     /// Points per axis, 2-65.
@@ -482,6 +482,17 @@ pub struct Lut {
     /// Unknown fields (title, file name).
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+impl PartialEq for Lut {
+    /// A LUT held by many clips or media items (one allocation) is not compared with itself.
+    fn eq(&self, o: &Lut) -> bool {
+        std::ptr::eq(self, o)
+            || (self.size, &self.domain_min, &self.domain_max, &self.extra)
+                == (o.size, &o.domain_min, &o.domain_max, &o.extra)
+                && self.data == o.data
+                && self.curve == o.curve
+    }
 }
 
 /// Crop, percent of each edge.

@@ -975,7 +975,8 @@ pub fn import_reference(value: &Value, options: ImportOptions) -> Result<Importe
         crate::validate::project(&value)?;
     }
     let mut report = MigrationReport::default();
-    let project = project_value(value, &mut report, "", 0, options.rate)?;
+    let mut project = project_value(value, &mut report, "", 0, options.rate)?;
+    crate::luts::share(&mut project);
     Ok(Imported { project, report })
 }
 
@@ -1342,6 +1343,7 @@ fn upgrade_step(value: &mut Value, from: u32) -> Result<()> {
 pub fn validate_native(project: &Project) -> Result<()> {
     let rate = project.frame_rate;
     check_project_rate(rate.as_f64())?;
+    let project = &*crate::luts::checked(project);
     crate::validate::project(&export_reference(project))?;
     for clip in &project.clips {
         check_native_clip(rate, clip)?;
@@ -1410,8 +1412,9 @@ pub fn open_native(text: &str) -> Result<Project> {
         return fail(Code::Unreadable, "Not a native Splice project (no schemaVersion).");
     }
     upgrade_project(&mut value, "", None)?;
-    let project: Project =
+    let mut project: Project =
         serde_json::from_value(value).map_err(|e| ModelError::new(Code::Unreadable, e.to_string()))?;
+    crate::luts::share(&mut project);
     validate_native(&project)?;
     Ok(project)
 }
