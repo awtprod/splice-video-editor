@@ -216,6 +216,8 @@ pub struct MonitorView {
     pub presented: u64,
     /// Time spent composing and encoding the last picture, ms.
     pub last_ms: f64,
+    /// The size the last picture presented was composed at (reduced: less than [`Self::size`]).
+    pub composed: (u32, u32),
     /// Keep the picture's alpha in the display texture (unpremultiplied colour; a picture read
     /// back, not shown).
     pub keep_alpha: bool,
@@ -230,6 +232,7 @@ impl Default for MonitorView {
             texture_id: None,
             presented: 0,
             last_ms: 0.0,
+            composed: (0, 0),
             keep_alpha: false,
         }
     }
@@ -298,7 +301,8 @@ impl MonitorView {
     /// render engine's thread) for display, counting the picture.
     pub fn present_from(&mut self, ctx: &GpuContext, source: &wgpu::Texture, ms: f64) {
         let Some(display) = &self.display else { return };
-        let scaled = Some((source.width(), source.height())) != self.size();
+        self.composed = (source.width(), source.height());
+        let scaled = Some(self.composed) != self.size();
         let bind = ctx.gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("monitor encode (engine frame)"),
             layout: &ctx.encoder.layout,

@@ -237,13 +237,17 @@ fn the_resolution_changes_while_playing() {
     let mut e = Engine::new(&gpu, EngineOptions::default());
     let mut session = PlaybackSession::new(SequenceId::Main, 1.0);
     for f in 0..12 {
-        e.set_reduce(match f {
-            0..4 => 0,
-            4..8 => 2,
-            _ => 1,
-        });
+        let reduce = [0, 2, 1][f as usize / 4];
+        e.set_reduce(reduce);
         let r = session.render(&mut e, &gpu, &p, p.frame_rate.frames(f), &target).unwrap();
         assert!(r.sources.iter().all(|x| x.2 == f as u64), "frame {f}: {:?}", r.sources);
+        if f % 4 == 3 {
+            let played = texture(&gpu, &target);
+            let mut alone = Engine::new(&gpu, EngineOptions::default());
+            alone.set_reduce(reduce);
+            alone.render(&gpu, &p, &SequenceId::Main, p.frame_rate.frames(f), &target).unwrap();
+            assert!(played == texture(&gpu, &target), "frame {f} is drawn at the resolution chosen for it");
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

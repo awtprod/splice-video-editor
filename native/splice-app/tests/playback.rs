@@ -112,6 +112,8 @@ fn the_playback_resolution_is_for_the_monitor_only() {
     settle(&mut h);
     step_until(&mut h, "a quarter picture at rest", |a| a.program.renderer.halvings() == 2);
     let small = monitor(&h);
+    let (p, composed) = (h.state().doc.project(), h.state().program.view.composed);
+    assert_eq!(composed, (p.width.div_ceil(4), p.height.div_ceil(4)), "less is composed, not just decoded");
     assert_eq!(small.len(), whole.len(), "the monitor keeps its size");
     assert!(small != whole);
     let mean =
