@@ -189,7 +189,11 @@ pub fn media_in_folder(dir: &Path) -> Vec<PathBuf> {
         // (prefix, extension) of the sequences already listed from this folder.
         let mut sequences = std::collections::HashSet::new();
         for p in entries {
-            if p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
+            // (A proxy is not footage, wherever its folder is.)
+            if p.file_name().is_some_and(|n| {
+                let n = n.to_string_lossy();
+                n.starts_with('.') || splice_media::proxy::is_ours(&n)
+            }) {
                 continue;
             }
             // A linked folder is not followed (a link back up would list its media again), as the

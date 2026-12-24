@@ -65,9 +65,18 @@ pub fn prefix(original: &Path) -> String {
     format!("{stem}-{:016x}-", crate::index_cache::fnv64(original.as_os_str().as_encoded_bytes()))
 }
 
+/// The process writing it, when a file name is one [`make`] gives a proxy being written.
+pub fn writer(name: &str) -> Option<u32> {
+    let (name, pid) = name.strip_suffix(PART)?.strip_suffix('.')?.rsplit_once('.')?;
+    pid.parse().ok().filter(|_| is_finished(name))
+}
+
 /// Whether a file name is one [`make`] gives: a proxy, or one that was being written.
 pub fn is_ours(name: &str) -> bool {
-    let name = name.strip_suffix(PART).and_then(|n| n.strip_suffix('.')).unwrap_or(name);
+    is_finished(name) || writer(name).is_some()
+}
+
+fn is_finished(name: &str) -> bool {
     let Some(rest) = name.strip_suffix("-2.mov").or(name.strip_suffix("-4.mov")) else { return false };
     let hex = |s: &str| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit());
     let mut parts = rest.rsplitn(3, '-');
@@ -83,6 +92,16 @@ impl Drop for Part {
     }
 }
 
+/// The calling thread, and those it starts from now on, give way to the rest of the program
+/// (Linux; other systems have no such thing for threads a library starts).
+pub fn give_way() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: a plain call on the calling thread (0); it touches no memory.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+    }
+}
+
 /// Makes a proxy of `original` as `dest`. `step` is called before each picture with how many are
 /// done and how many there are; it may wait, and `false` gives up (the answer is then `false`).
 pub fn make(
@@ -94,8 +113,8 @@ pub fn make(
 ) -> Result<bool> {
     crate::init();
     let mut name = dest.file_name().unwrap_or_default().to_os_string();
-    name.push(".");
-    name.push(PART);
+    // (Another copy of the program may be making the same one.)
+    name.push(format!(".{}.{PART}", std::process::id()));
     // (Made before the output, so it is taken away after the output has closed the file.)
     let part = Part(dest.with_file_name(name));
     let Some(total) = write(original, &part.0, halvings, threads, step)? else { return Ok(false) };
@@ -435,7 +454,8 @@ mod tests {
     fn names_are_told_from_other_files() {
         let hex = "0123456789abcdef";
         assert!(is_ours(&format!("A clip-1-{hex}-{hex}-2.mov")));
-        assert!(is_ours(&format!("-{hex}-{hex}-4.mov.{PART}")));
+        let part = format!("-{hex}-{hex}-4.mov.123.{PART}");
+        assert!(is_ours(&part) && writer(&part) == Some(123) && writer(&format!("-{hex}-{hex}-4.mov")).is_none());
         for other in
             ["holiday-2.mov", "a-b-c-2.mov", &format!("x-{hex}-2.mov"), &format!("x-{hex}-{hex}-2.mp4"), "part"]
         {

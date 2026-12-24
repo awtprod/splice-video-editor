@@ -225,7 +225,7 @@ impl SourceReader for MediaReader {
 impl SourceProvider for MediaProvider {
     fn open(&self, media: &Media, stream: Option<usize>, rate: u32) -> Result<Option<Box<dyn SourceReader>>, Error> {
         let Some(path) = (self.resolve)(media) else {
-            return Err(Error::Source(format!("Media {} is offline", media.name)));
+            return Err(Error::Source(format!("Media {} is offline. Relink it to its original file.", media.name)));
         };
         if stream.is_some_and(|s| s > 0) {
             // splice-media opens the default stream only (see the crate README's limits).

@@ -72,6 +72,8 @@ pub enum Command {
     /// How much of the program picture is drawn while playing, and while paused.
     PlaybackResolution(crate::resolution::Resolution),
     PausedResolution(crate::resolution::Resolution),
+    /// Proxies: which one the monitors show, making them, their folder.
+    Proxies(crate::proxies::Do),
     ShowDropped(bool),
     /// Show the program picture alone on this screen of the desktop.
     FullScreenOn(usize),
@@ -280,6 +282,7 @@ pub enum Command {
 fn remember_command_paths(c: &Command) {
     use splice_media::redact::remember;
     match c {
+        Command::Proxies(crate::proxies::Do::Folder(Some(p))) => splice_media::redact::remember_folder(p),
         // Folders: their whole path, and their own name, are folder names.
         Command::ImportFolder(p) | Command::RelinkFolder(p) | Command::BrowseLuts(p) => {
             splice_media::redact::remember_folder(p)
@@ -485,6 +488,7 @@ impl SpliceApp {
                 self.program_rerender();
                 self.save_prefs();
             }
+            Command::Proxies(what) => self.proxies_do(what),
             Command::ShowDropped(on) => {
                 self.prefs.show_dropped = on;
                 self.save_prefs();
@@ -1379,7 +1383,7 @@ impl SpliceApp {
         let mut relinked = 0;
         let mut ask = Vec::new();
         for m in p.media.iter() {
-            if self.resolve_media(m).is_some() || m.nested_project.is_some() || m.multicam.is_some() {
+            if self.resolve_media(m).is_some_and(|f| !f.proxy) || m.nested_project.is_some() || m.multicam.is_some() {
                 continue;
             }
             let old = old_path_of(m);

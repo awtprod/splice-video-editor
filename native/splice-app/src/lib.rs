@@ -47,6 +47,7 @@ pub mod places;
 pub mod prefs;
 pub mod probe;
 pub mod program;
+pub mod proxies;
 pub mod queue;
 pub mod ramp_ui;
 pub mod recipe;

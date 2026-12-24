@@ -533,6 +533,7 @@ impl SpliceApp {
         }
         // Clips.
         let mut drawn = 0usize;
+        let mut proxies = std::collections::HashMap::new();
         let move_preview = match &self.timeline.drag {
             Some(Drag::Move { delta, rows: dr, .. }) => Some((*delta, *dr)),
             _ => None,
@@ -667,6 +668,11 @@ impl SpliceApp {
                     }
                     if offline {
                         text.push_str("OFFLINE ");
+                    }
+                    if (c.kind == ClipKind::Video || offline)
+                        && media.is_some_and(|m| self.plays_proxy(m, offline, &mut proxies))
+                    {
+                        text.push_str("PROXY ");
                     }
                     let mut text_x = 4.0;
                     if c.link_group.is_some() {

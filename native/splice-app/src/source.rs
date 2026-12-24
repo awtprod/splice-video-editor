@@ -62,6 +62,8 @@ pub struct SourceMonitor {
     pub shift: Time,
     /// The original is missing and its proxy is playing.
     pub proxy: bool,
+    /// The proxy Splice made is playing, by the monitor's switch.
+    pub made: bool,
     audio_failed: bool,
     /// Drawn by the engine instead of a decoder (camera RAW originals).
     pub engine: Option<EngineSource>,
@@ -97,6 +99,7 @@ impl SourceMonitor {
             redraw: false,
             shift: Time::ZERO,
             proxy: false,
+            made: false,
             audio_failed: false,
             engine: None,
         }

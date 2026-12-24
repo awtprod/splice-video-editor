@@ -203,6 +203,15 @@ impl SpliceApp {
                         self.pending.push(Command::FileMedia(ids, Some(b.clone())));
                         ui.close();
                     }
+                    if ui
+                        .button("Create proxies")
+                        .on_hover_text("Of the video in this bin and those inside it")
+                        .clicked()
+                    {
+                        let ids = self.media_in_bin(b);
+                        self.pending.push(Command::Proxies(crate::proxies::Do::Make(ids)));
+                        ui.close();
+                    }
                     if ui.button("Delete bin (its media go to the top)").clicked() {
                         self.pending.push(Command::RemoveBin(b.clone()));
                         ui.close();
@@ -224,7 +233,6 @@ impl SpliceApp {
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new("No media here. Import files or a folder.").color(theme::MUTED));
             });
-            self.media_files.end_frame();
             return;
         }
         if self.prefs.bin_thumbnails {
@@ -232,8 +240,6 @@ impl SpliceApp {
         } else {
             self.bin_list(ui, &items);
         }
-        // The rows shown this frame: the worker looks at them again on its own.
-        self.media_files.end_frame();
     }
 
     fn media_menu(&mut self, ui: &mut Ui, m: &Media) {
@@ -247,6 +253,15 @@ impl SpliceApp {
         }
         if ui.button("Relink…").clicked() {
             self.open_file_dialog(crate::dialogs::Purpose::Relink(m.id.clone()));
+            ui.close();
+        }
+        if ui.button("Create proxies").on_hover_text("Small copies that play easily (Window > Proxies)").clicked() {
+            let ids = if self.bins.selected.contains(&m.id) {
+                self.bins.selected.iter().cloned().collect()
+            } else {
+                vec![m.id.clone()]
+            };
+            self.pending.push(Command::Proxies(crate::proxies::Do::Make(ids)));
             ui.close();
         }
         ui.menu_button("Move to bin", |ui| {
@@ -366,6 +381,7 @@ impl SpliceApp {
                 let generated = m.native_generator.is_some() || m.adjustment == Some(true);
                 let offline =
                     matches!(resolved, Some(None)) && m.nested_project.is_none() && m.multicam.is_none() && !generated;
+                let made = resolved.as_ref().and_then(|f| f.as_ref()).is_some_and(|f| f.made.is_some());
                 let proxy = resolved.flatten().is_some_and(|f| f.proxy);
                 let selected = self.bins.selected.contains(&m.id);
                 let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
@@ -397,6 +413,9 @@ impl SpliceApp {
                     format!("{} (offline)", m.name)
                 } else if proxy {
                     format!("{} (proxy: original missing)", m.name)
+                } else if made {
+                    // (Said as the monitors' switch is.)
+                    format!("{} ({})", m.name, if self.prefs.use_proxies { "proxy" } else { "has a proxy" })
                 } else {
                     m.name.clone()
                 };
@@ -613,6 +632,8 @@ impl SpliceApp {
     pub fn source_ui(&mut self, ui: &mut Ui) {
         let title = if self.source.media.is_some() && self.source.proxy {
             format!("{} (proxy: original missing)", self.source.name)
+        } else if self.source.media.is_some() && self.source.made {
+            format!("{} (proxy)", self.source.name)
         } else if self.source.media.is_some() {
             self.source.name.clone()
         } else {
@@ -787,6 +808,7 @@ impl SpliceApp {
         };
         ui.horizontal(|ui| {
             self.resolution_ui(ui);
+            self.proxies_switch(ui);
             self.dropped_ui(ui);
             ui.label(
                 RichText::new(format!(
