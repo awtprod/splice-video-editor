@@ -3,8 +3,10 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use serde_json::{Value, json};
+use splice_audio::deliver::{self, Finishing};
 use splice_audio::layout::{SourceLayout, speaker};
 use splice_audio::mixer::{Mixer, MixerOptions};
 use splice_audio::plan::{Plan, PlanOptions};
@@ -66,6 +68,20 @@ fn the_delivered_file_holds_the_ceiling_on_its_last_sample() {
         assert!(last.abs() > 0.4, "the click is limited, not removed: {last}");
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The sound a picture export carries (MOV, MP4, MXF) is held under the ceiling too.
+#[test]
+fn the_sound_of_a_picture_export_holds_the_ceiling() {
+    let mut mem = MemoryProvider::new();
+    mem.insert("m", RATE, 2, (0..RATE as usize * 2).map(|i| (i as f32 / 40.0).sin()).collect());
+    let finishing = Finishing { ceiling: Some(-6.0), ..Default::default() };
+    let p = one_clip(audio_media(""), 1.0);
+    let mut done = deliver::program(&p, (0, 25), finishing, Arc::new(mem), &AtomicBool::new(false), || ()).unwrap();
+    let mut out = vec![0f32; RATE as usize * 2];
+    done.source.read(0, &mut out).unwrap();
+    let peak = out.iter().fold(0f32, |m, s| m.max(s.abs()));
+    assert!((0.4..=10f32.powf(-6.0 / 20.0)).contains(&peak), "full scale held under -6 dBTP: peak {peak}");
 }
 
 #[test]

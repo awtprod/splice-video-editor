@@ -24,6 +24,14 @@ Common options: `--sequence <main|media id>`, `--media-root <dir>` (the referenc
 URLs; default `$SPLICE_MEDIA_ROOT`, then `$SPLICE_DATA_DIR/media`), `--blend signal|linear`.
 Times are seconds (`12.5`, `1001/24000`), a frame (`f:120`) or a timecode (`01:00:10:00`).
 
+Nothing is written over a file that is read: `export` (its `--report` too), `render-frame` and
+`convert` refuse an output that is the project file or any media it names (nested sequences,
+relative and `--media-root` paths, the frames of a RAW sequence), and `raw develop` its source's
+frames, by any name (a link, `..`, letter case): exit status 2, before any work. Any other existing
+file is replaced. Ctrl-C, SIGTERM or a closed terminal stops an export and leaves its destination
+as it was (on Windows Ctrl-C and Ctrl-Break; closing the console window ends the program at once
+and can leave its temporary file).
+
 Exit status: 0 done, 1 refused (an invalid project, a frame or export that cannot be made), 2
 usage or I/O error.
 

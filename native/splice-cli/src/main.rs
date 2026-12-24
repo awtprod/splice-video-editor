@@ -23,6 +23,9 @@
 //! Times: seconds (`12.5`, `1001/24000`), a frame (`f:120`) or a timecode (`01:00:10:00`, from
 //! the sequence's start timecode).
 //!
+//! Nothing is written over a file that is read: the project, or any media it names, by any path
+//! (exit status 2, before any work). Any other existing output file is replaced.
+//!
 //! Exit status: 0 done, 1 refused (invalid project, a frame that cannot be drawn), 2 usage or
 //! I/O error.
 
@@ -30,10 +33,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 mod raw;
 
 use splice_engine::encode::VideoCodec;
+use splice_engine::guard::Guard;
 use splice_engine::{Engine, EngineOptions, ExportOptions, SequenceId, Strictness};
 use splice_media::Time;
 use splice_model::Project;
@@ -143,6 +148,47 @@ fn media_root(args: &Args) -> Option<PathBuf> {
         return Some(PathBuf::from(r));
     }
     std::env::var_os("SPLICE_DATA_DIR").map(|d| PathBuf::from(d).join("media"))
+}
+
+/// The files `project`, read from `input`, and its media are.
+fn guard(args: &Args, input: &str, project: &Project) -> Guard {
+    let input = PathBuf::from(input);
+    let root = media_root(args);
+    let base = input.parent().map(Path::to_path_buf);
+    Guard::new(project, base.as_deref(), &[(input, "the project it is made from".into())], &|m| {
+        splice_engine::media_paths(m, root.as_deref())
+    })
+}
+
+/// Refuses to write `out` over a file that is read, by any name (the application's write rule).
+/// Any other file there is replaced, as scripts expect.
+fn writable(guard: &Guard, out: &str) -> Result<(), Fail> {
+    let out = Path::new(out);
+    // A device or a pipe (`/dev/stdout`) is nobody's media.
+    if std::fs::metadata(out).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
+        return Ok(());
+    }
+    guard.check(out, None).map(|_| ()).map_err(|e| usage(&e))
+}
+
+/// Calls `stop` on Ctrl-C, SIGTERM and SIGHUP; a second Ctrl-C (or signal), more than a second
+/// after the first, exits at once (`timeout` and a closing terminal send theirs twice).
+fn on_interrupt(stop: impl Fn() + Send + 'static) {
+    // SAFETY: signal(2) with one of the two standard dispositions: no code of ours runs in it.
+    #[cfg(unix)]
+    let nohup = unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) } == libc::SIG_IGN;
+    let first = std::sync::OnceLock::new();
+    let _ = ctrlc::set_handler(move || {
+        if first.get_or_init(Instant::now).elapsed() > Duration::from_secs(1) {
+            std::process::exit(130);
+        }
+        stop();
+    });
+    #[cfg(unix)]
+    if nohup {
+        // SAFETY: as above. Under `nohup` the export goes on when the terminal closes.
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+    }
 }
 
 fn engine_options(args: &Args) -> Result<EngineOptions, Fail> {
@@ -333,6 +379,7 @@ fn signal_rgba(
 fn render_frame(args: &Args) -> Result<ExitCode, Fail> {
     let [_, path, out] = args.positional.as_slice() else { return Err(usage("render-frame <project> <out>")) };
     let imported = open(path, args)?;
+    writable(&guard(args, path, &imported.project), out)?;
     let seq = splice_engine::plan::sequence(&imported.project, &sequence_of(args))?;
     let at = parse_time(args.get("at").ok_or_else(|| usage("render-frame needs --at"))?, seq)?;
     let frame = seq.frame_rate.frame_floor(at);
@@ -423,6 +470,11 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
     let [_, path, out] = args.positional.as_slice() else { return Err(usage("export <project> <out>")) };
     let imported = open(path, args)?;
     let project = &imported.project;
+    let guard = guard(args, path, project);
+    writable(&guard, out)?;
+    if let Some(report) = args.get("report") {
+        writable(&guard, report)?;
+    }
     let sequence = sequence_of(args);
     // The reference export's limits: frame size and length with its messages, then the
     // model's (clip, media and track counts).
@@ -462,14 +514,10 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
         );
     }
     // Ctrl-C cancels: the export stops before its next frame, removes its partial file and
-    // leaves the destination as it was; a second Ctrl-C exits at once.
+    // leaves the destination as it was.
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
-    let _ = ctrlc::set_handler(move || {
-        if flag.swap(true, Ordering::SeqCst) {
-            std::process::exit(130);
-        }
-    });
+    on_interrupt(move || flag.store(true, Ordering::SeqCst));
     options.cancel = Some(cancel.clone());
     let cancelled = || Fail(130, "export cancelled; nothing was written".into());
     let gpu = gpu()?;
@@ -522,6 +570,7 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
 fn convert(args: &Args) -> Result<ExitCode, Fail> {
     let [_, input, output] = args.positional.as_slice() else { return Err(usage("convert <in> <out>")) };
     let opened = open_reporting(input, args)?;
+    writable(&guard(args, input, &opened.imported.project), output)?;
     for id in &opened.colour.untagged_bt601 {
         println!(
             "colour: media {id} has no matrix tag and no colorMatrix: colorMatrix bt601, as the reference reads it"

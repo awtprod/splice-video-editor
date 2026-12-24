@@ -30,7 +30,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use ffmpeg_next as ff;
 
@@ -401,6 +401,10 @@ pub struct EncodeSettings {
     /// Set to cancel: an external program is killed at once, even while it is not reading (the
     /// caller stops writing for the encoders in this process).
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Whether the finished file may replace one at its destination, read at the moment it is put
+    /// there (`None`: it may). When it may not and something is there, the file gets a free name
+    /// beside it ([`EncodeReport::path`]).
+    pub replace: Option<Arc<AtomicBool>>,
 }
 
 /// How an H.264 or HEVC encoder spends its bits.
@@ -430,6 +434,7 @@ impl EncodeSettings {
             threads: None,
             external: None,
             cancel: None,
+            replace: None,
         }
     }
 
@@ -459,6 +464,9 @@ pub struct EncodeReport {
     pub frames: u64,
     pub audio_samples: i64,
     pub bytes: u64,
+    /// The file written: the destination, or a free name beside it ([`EncodeSettings::replace`]).
+    #[serde(skip)]
+    pub path: PathBuf,
 }
 
 /// A picture to fill and hand to [`Encoder::write`]: planar samples in [`VideoCodec::planar`]'s
@@ -577,10 +585,16 @@ impl Partial {
         Err(Error::Unsupported(format!("no free temporary name beside {}", dest.display())))
     }
 
-    fn publish(&mut self) -> Result<()> {
-        std::fs::rename(&self.temp, &self.dest).map_err(|e| Error::Io(self.dest.clone(), e.kind()))?;
+    /// Puts the file in place (`replace`: of whatever is there), or beside it: where it is.
+    fn publish(&mut self, replace: bool) -> Result<PathBuf> {
+        let placed = if replace {
+            std::fs::rename(&self.temp, &self.dest).map(|()| self.dest.clone())
+        } else {
+            crate::place::place_beside(&self.temp, &self.dest)
+        };
+        let path = placed.map_err(|e| Error::Io(self.dest.clone(), e.kind()))?;
         self.published = true;
-        Ok(())
+        Ok(path)
     }
 }
 
@@ -1188,16 +1202,16 @@ impl Encoder {
             self.report.audio_samples = audio.written;
         }
         self.output.write_trailer().map_err(Error::Ffmpeg)?;
-        let Encoder { output, mut partial, mut report, frames, .. } = self;
+        let Encoder { output, mut partial, mut report, frames, settings, .. } = self;
         // Close the file, then put it in place of the destination.
         drop(output);
         if stop() {
             // `partial` removes its file when dropped.
             return Ok(None);
         }
-        partial.publish()?;
+        report.path = partial.publish(settings.replace.is_none_or(|r| r.load(Ordering::Acquire)))?;
         report.frames = frames;
-        report.bytes = std::fs::metadata(&partial.dest).map(|m| m.len()).unwrap_or(0);
+        report.bytes = std::fs::metadata(&report.path).map(|m| m.len()).unwrap_or(0);
         Ok(Some(report))
     }
 }

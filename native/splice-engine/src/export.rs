@@ -36,6 +36,9 @@ pub struct ExportOptions {
     pub hw_device: Option<String>,
     /// The user's own FFmpeg, for H.264 and HEVC when no encoder in this build opens.
     pub external: Option<splice_media::external::ExternalFfmpeg>,
+    /// Whether the finished file may replace one at its destination
+    /// ([`splice_media::encode::EncodeSettings::replace`]; `None`: it may).
+    pub replace: Option<Arc<AtomicBool>>,
     /// Bits per second for AAC sound (MP4; other containers carry PCM). `None`: 256,000.
     pub audio_bitrate: Option<u32>,
     /// The sound to write (`splice_audio::deliver::program` makes it from the sequence). An
@@ -309,6 +312,7 @@ impl ExportOptions {
             quality: None,
             hw_device: None,
             external: None,
+            replace: None,
             audio_bitrate: None,
             audio: None,
             picture_only: false,
@@ -622,6 +626,7 @@ pub fn export(
     settings.hw_device = options.hw_device.clone();
     settings.external = options.external.clone();
     settings.cancel = options.cancel.clone();
+    settings.replace = options.replace.clone();
     if let (Some(AudioCodec::Aac(rate)), Some(asked)) = (&mut settings.audio, options.audio_bitrate) {
         *rate = asked;
     }

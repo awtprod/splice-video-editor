@@ -1,5 +1,6 @@
 //! The `splice` command: ranges as timecodes and frames, `validate` refusing what `export`
-//! refuses, and Ctrl-C cancelling an export without touching its destination.
+//! refuses, files that are read never written over, and Ctrl-C or SIGTERM cancelling an export
+//! without touching its destination.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -104,31 +105,125 @@ fn validate_refuses_what_export_refuses() {
 
 #[cfg(unix)]
 #[test]
-fn ctrl_c_cancels_an_export_and_leaves_the_destination_alone() {
+fn ctrl_c_and_sigterm_cancel_an_export_and_leave_the_destination_alone() {
     let dir = tm::scratch("cli-ctrl-c");
     let src = source(&dir, 20);
     let p = write(&dir, "p.json", &project(&src, 20.0));
     let out = dir.join("out.mov");
-    std::fs::write(&out, b"an earlier delivery").unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_splice"))
-        .args(["export", &s(&p), &s(&out), "--codec", "prores_hq"])
-        .env("SPLICE_GPU", "software")
-        .spawn()
-        .unwrap();
-    // Wait until the partial file exists, then interrupt.
-    let started = std::time::Instant::now();
-    let partial = || {
-        std::fs::read_dir(&dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains("splice-partial"))
-    };
-    while !partial() && started.elapsed().as_secs() < 60 && child.try_wait().unwrap().is_none() {
-        std::thread::sleep(std::time::Duration::from_millis(10));
+    // `timeout` sends its signal twice at once: that is not a second, impatient Ctrl-C.
+    for signals in [&["-INT"][..], &["-TERM", "-TERM"]] {
+        std::fs::write(&out, b"an earlier delivery").unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_splice"))
+            .args(["export", &s(&p), &s(&out), "--codec", "prores_hq"])
+            .env("SPLICE_GPU", "software")
+            .spawn()
+            .unwrap();
+        // Wait until the partial file exists, then interrupt.
+        let started = std::time::Instant::now();
+        let partial = || {
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy().contains("splice-partial"))
+        };
+        while !partial() && started.elapsed().as_secs() < 60 && child.try_wait().unwrap().is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(partial(), "the export never started writing");
+        for signal in signals {
+            Command::new("kill").args([*signal, child.id().to_string().as_str()]).status().unwrap();
+        }
+        let status = child.wait().unwrap();
+        assert_eq!(status.code(), Some(130), "{signals:?}: {status:?}");
+        assert_eq!(std::fs::read(&out).unwrap(), b"an earlier delivery");
+        assert!(!partial(), "{signals:?}: the partial file was left behind");
     }
-    assert!(partial(), "the export never started writing");
-    Command::new("kill").args(["-INT", &child.id().to_string()]).status().unwrap();
-    let status = child.wait().unwrap();
-    assert_eq!(status.code(), Some(130), "{status:?}");
-    assert_eq!(std::fs::read(&out).unwrap(), b"an earlier delivery");
-    assert!(!partial(), "the partial file was left behind");
+}
+
+/// Every file `splice` writes, over every file the project reads, by any name: refused before
+/// any work. Any other file is replaced.
+#[test]
+fn nothing_that_is_read_is_written_over() {
+    let dir = tm::scratch("cli-guard");
+    std::fs::create_dir_all(dir.join("media/deep")).unwrap();
+    std::fs::create_dir_all(dir.join("project")).unwrap();
+    let src = source(&dir, 1);
+    // By an absolute path, under the media root, relative to the project, and in a nested
+    // sequence; the last three are in no clip of the sequence exported.
+    let read: Vec<PathBuf> =
+        ["camera.mov", "media/deep/b roll.mov", "project/beside.mov", "nested.mov"].map(|n| dir.join(n)).into();
+    for f in &read {
+        std::fs::copy(&src, f).unwrap();
+    }
+    let mut v = project(&read[0], 1.0);
+    let media = v["media"].as_array_mut().unwrap();
+    media.push(json!({"id": "b", "name": "b", "src": "/media/deep/b%20roll.mov", "type": "video", "duration": 1}));
+    media.push(json!({"id": "r", "name": "r", "src": "beside.mov", "type": "video", "duration": 1}));
+    media.push(json!({"id": "n", "name": "n", "src": "", "type": "video", "duration": 1,
+        "nestedProject": project(&read[3], 1.0)}));
+    let p = write(&dir.join("project"), "p.json", &v);
+    let mut names: Vec<PathBuf> = read.iter().cloned().chain([p.clone()]).collect();
+    names.push(dir.join("project/../camera.mov"));
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&read[0], dir.join("link.mov")).unwrap();
+        names.push(dir.join("link.mov"));
+    }
+    std::fs::hard_link(&read[0], dir.join("hard.mov")).unwrap();
+    names.push(dir.join("hard.mov"));
+    if cfg!(windows) {
+        names.push(dir.join("CAMERA.MOV"));
+    }
+    let bytes = |f: &Path| std::fs::read(f).unwrap();
+    let before: Vec<Vec<u8>> = read.iter().chain([&p]).map(|f| bytes(f)).collect();
+    let listed = || std::fs::read_dir(&dir).unwrap().count() + std::fs::read_dir(dir.join("project")).unwrap().count();
+    let count = listed();
+    let root = s(&dir.join("media"));
+    let (fine, project_file) = (s(&dir.join("fine.mov")), s(&p));
+    for name in names.iter().map(|n| s(n)) {
+        let name = name.as_str();
+        let quick = ["--codec", "prores_proxy", "--container", "mov", "--media-root", root.as_str()];
+        for args in [
+            [&["export", project_file.as_str(), name][..], &quick].concat(),
+            [&["export", project_file.as_str(), &fine, "--report", name][..], &quick].concat(),
+            vec!["render-frame", &project_file, name, "--at", "0", "--media-root", &root],
+            vec!["convert", &project_file, name, "--media-root", &root],
+        ] {
+            let o = splice(&args);
+            let err = String::from_utf8_lossy(&o.stderr).into_owned();
+            assert_eq!(o.status.code(), Some(2), "{args:?}: {err}");
+            assert!(err.contains("will not write over it"), "{args:?}: {err}");
+        }
+    }
+    let after: Vec<Vec<u8>> = read.iter().chain([&p]).map(|f| bytes(f)).collect();
+    assert!(before == after, "a file that is read has changed");
+    assert_eq!(listed(), count, "nothing was made: refused before any work");
+    // An ordinary file is replaced without a question, a report beside it too.
+    let report = s(&dir.join("report.json"));
+    for f in [&fine, &report] {
+        std::fs::write(f, b"an earlier delivery").unwrap();
+    }
+    let args = ["export", &project_file, &fine, "--report", &report, "--codec", "prores_proxy", "--media-root", &root];
+    let o = splice(&args);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(frames(Path::new(&fine)), 25);
+    assert!(serde_json::from_slice::<Value>(&bytes(Path::new(&report))).is_ok());
+}
+
+/// A developed RAW frame goes neither over its source nor among the frames beside it.
+#[test]
+fn a_developed_frame_never_joins_its_sequence() {
+    let dir = tm::scratch("cli-raw-guard");
+    let frames = [1, 2].map(|n| dir.join(format!("A001_{n:04}.dng")));
+    for f in &frames {
+        std::fs::write(f, b"camera").unwrap();
+    }
+    for out in [&frames[0], &frames[1], &dir.join("A001_0003.dng")] {
+        let o = splice(&["raw", "develop", &s(&frames[0]), &s(out)]);
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(o.status.code() == Some(2) && err.contains("Splice will not write"), "{err}");
+    }
+    assert!(frames.iter().all(|f| std::fs::read(f).unwrap() == b"camera"));
 }
 
 /// The centre pixel of an export's first frame, decoded to 8-bit RGB by FFmpeg.
@@ -321,6 +416,17 @@ fn h264_through_the_users_ffmpeg_carries_picture_sound_and_timecode() {
     assert_eq!((report["frames"].as_u64(), report["timecode"].as_str()), (Some(50), Some("01:00:00:00")));
     assert_eq!(frames(&out), 50);
     assert!((level(&out, 0.1, 0.9) - level(&wav, 0.1, 0.9)).abs() < 0.2);
+    // The sound's bit rate is the one asked for (noise, so that it needs it).
+    tm::ffmpeg(&["-f", "lavfi", "-i", "anoisesrc=r=48000:d=2:a=0.3", "-ac", "2", "-c:a", "pcm_s24le", &s(&wav)]);
+    let rate = |asked: &str| -> f64 {
+        let o = splice(&[&to[..], &["--audio-bitrate", asked]].concat());
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        let probe = tm::ffprobe_json(&["-show_streams", "-select_streams", "a", &s(&out)]);
+        let v: Value = serde_json::from_str(&probe).unwrap();
+        v["streams"][0]["bit_rate"].as_str().unwrap().parse().unwrap()
+    };
+    let (low, high) = (rate("64000"), rate("192000"));
+    assert!((50e3..80e3).contains(&low) && (160e3..220e3).contains(&high), "asked 64 and 192 kb/s: {low}, {high}");
     // Turned off, the preset says why it cannot.
     let o = splice(&["export", &s(&p), &s(&out), "--codec", "h264_ffmpeg", "--ffmpeg", "off"]);
     assert_eq!(o.status.code(), Some(1), "{}", String::from_utf8_lossy(&o.stderr));

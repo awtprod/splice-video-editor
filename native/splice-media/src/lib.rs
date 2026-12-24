@@ -39,6 +39,7 @@ pub mod index_cache;
 mod input;
 mod mov;
 mod mxf;
+pub mod place;
 pub mod pool;
 pub mod readahead;
 pub mod redact;

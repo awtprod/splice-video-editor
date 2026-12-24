@@ -70,6 +70,21 @@ pub fn scratch(name: &str) -> PathBuf {
     dir
 }
 
+/// An executable shell script (Unix), standing in for a program. Another process writes it: were
+/// this one to, a child being started meanwhile by another test's thread would hold the file open
+/// for writing, and starting the script would fail ("Text file busy").
+pub fn script(path: &Path, body: &str) {
+    use std::io::Write;
+    let mut writer = Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("run sh");
+    write!(writer.stdin.take().expect("its input"), "#!/bin/sh\n{body}\n").expect("write the script");
+    assert!(writer.wait().expect("wait for sh").success(), "{} was not written", path.display());
+}
+
 /// The lavfi luma expression that draws the frame number N.
 pub fn index_expression() -> String {
     (0..BLOCKS)

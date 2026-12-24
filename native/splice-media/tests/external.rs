@@ -223,10 +223,8 @@ fn quality_and_bit_rate_change_what_is_written() {
 /// A shell script that stands in for ffmpeg.
 #[cfg(unix)]
 fn stand_in(dir: &Path, body: &str) -> ExternalFfmpeg {
-    use std::os::unix::fs::PermissionsExt;
     let path = dir.join("ffmpeg");
-    std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tm::script(&path, body);
     ExternalFfmpeg { program: path, h264: true, hevc: true, hevc_10bit: true }
 }
 
@@ -254,6 +252,30 @@ fn a_program_that_fails_is_quoted_and_leaves_no_file() {
     let e = encode(&out, settings("hevc_ffmpeg", Container::Mp4, &gone), 1).expect_err("no libx265").to_string();
     assert!(e.contains("has no libx265"), "{e}");
     assert_eq!(left_over(&dir), 0);
+}
+
+/// A real stream back is not enough: the program must also end well, and return every picture.
+#[cfg(unix)]
+#[test]
+fn a_complete_stream_from_a_failed_program_and_a_short_one_are_refused() {
+    let Some(real) = program() else { return };
+    let real = real.program.display().to_string();
+    let dir = tm::scratch("external-bad-end");
+    let out = dir.join("out.mp4");
+    let ten = W * H * 3 / 2 * 10;
+    for (body, said) in [
+        (format!("'{real}' \"$@\"; exit 3"), "it ended with an error"),
+        // Reads everything, encodes ten pictures.
+        (format!("head -c {ten} | '{real}' \"$@\"; cat > /dev/null"), "10 of 40 pictures came back"),
+    ] {
+        let program = stand_in(&dir, &body);
+        let e = encode(&out, settings("h264_ffmpeg", Container::Mp4, &program), 40).expect_err(&body).to_string();
+        assert!(e.contains(said), "{body}: {e}");
+        assert!(!out.exists() && left_over(&dir) == 0, "{body}");
+    }
+    // The same way round, and nothing wrong.
+    let program = stand_in(&dir, &format!("'{real}' \"$@\""));
+    encode(&out, settings("h264_ffmpeg", Container::Mp4, &program), 40).unwrap();
 }
 
 #[cfg(unix)]

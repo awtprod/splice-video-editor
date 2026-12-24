@@ -46,7 +46,7 @@ This describes the `dev` branch. What 0.2.0-alpha.1 does not have yet is marked 
 | Premiere and Resolve | Opens `.prproj`, and saves back into the project it came from (keeping a copy of the original); opens Resolve `.drp` files and library projects read-only; adds new projects to a Resolve disk library; lists what did not carry over |
 | Other exchange | FCPXML, Final Cut Pro 7 XML, EDL and OpenTimelineIO in and out, with a loss report; AAF for sound post, linked or with consolidated Broadcast WAVs |
 | Camera RAW | CinemaDNG built in. Other makes need the maker's own tool, and no real camera file has been tried yet |
-| Safety | Autosave and crash recovery; every written file goes through a temporary one, and Splice never writes over media it reads |
+| Safety | Autosave and crash recovery; a saved project or an export takes its place only when complete, and neither the application nor the `splice` command writes over a file the project reads |
 
 The `splice` command does the same work without a window (`splice export`, `render-frame`, `validate`, `probe`, `convert`). **(After alpha.1)** its exports carry the sequence's sound: in 0.2.0-alpha.1 `splice export` writes a silent track.
 
