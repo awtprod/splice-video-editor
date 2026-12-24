@@ -1980,11 +1980,13 @@ impl<'a> Reader<'a> {
                 }
                 let aspect = self.width as f64 / self.height as f64;
                 let (sin, cos) = (-turn).to_radians().sin_cos();
-                let (ax, ay) = ((x * cos - y * sin) / scale, (x * sin + y * cos) / scale);
+                // (A place that is no number cannot be turned or moved: it is left out later on.)
+                let near = x.is_finite() && y.is_finite();
+                let (ax, ay) = if near { ((x * cos - y * sin) / scale, (x * sin + y * cos) / scale) } else { (x, y) };
                 let anchor = (py::round_to(50.0 + ax / aspect, 4), py::round_to(50.0 - ay, 4));
                 // An anchor is in the frame: what is left of the way there is the clip's position.
-                let held = (anchor.0.clamp(0.0, 100.0), anchor.1.clamp(0.0, 100.0));
-                let moved = if held == anchor {
+                let held = if near { (anchor.0.clamp(0.0, 100.0), anchor.1.clamp(0.0, 100.0)) } else { anchor };
+                let moved = if held == anchor || !near {
                     (0.0, 0.0)
                 } else {
                     let (ax, ay) = ((held.0 - 50.0) * aspect, 50.0 - held.1);

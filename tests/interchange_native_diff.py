@@ -72,6 +72,9 @@ def loose_version(text):
     return bool(found) and not re.fullmatch(r'1\.[0-9]+', found.group(2))
 
 
+#: The native FCP 7 import reads a title's movement, which the reference drops without a word, and so
+#: says when it cannot be read (a recorded divergence).
+TITLE_MOVES = re.compile(r'Title ".*": its movement and opacity could not be read ', re.S)
 REEL_SUFFIX = re.compile(r'^(\* REEL \S+ = .*?) \(reel [^\n]*\)$', re.M)
 
 
@@ -83,9 +86,19 @@ def intended(nat):
             value = REEL_SUFFIX.sub(r'\1', value)
             return '\n'.join(line for line in value.split('\n') if not re.search(r'^(  - )?Source .*: its reel .* is written as ', line))
         if isinstance(value, list):
-            return [strip(v) for v in value if not (isinstance(v, str) and re.match(r'Source .*: its reel .* is written as ', v))]
+            return [strip(v) for v in value if not (isinstance(v, str) and (re.match(r'Source .*: its reel .* is written as ', v)
+                                                                            or TITLE_MOVES.match(v)))]
         if isinstance(value, dict):
             out = {k: strip(v) for k, v in value.items()}
+            if isinstance(value.get('compatibilityWarnings'), list):
+                # A title farther off the frame than a clip can be: the reference holds it at the
+                # frame's edge without a word (a recorded divergence).
+                for clip in out['clips']:
+                    far = [f'{clip.get("name") or clip.get("title")}: {side} position % ' for side in ('horizontal', 'vertical')]
+                    kept = [w for w in out['compatibilityWarnings'] if not w.startswith(tuple(far))]
+                    if clip.get('type') == 'title' and 'transform' in clip and kept != out['compatibilityWarnings']:
+                        out['compatibilityWarnings'] = kept
+                        del clip['transform']
             if isinstance(value.get('report'), str) and isinstance(value.get('issues'), int):
                 out['issues'] -= len(re.findall(r'^  - Source .*: its reel .* is written as ', value['report'], re.M))
             return out

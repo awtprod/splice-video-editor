@@ -163,11 +163,44 @@ fn a_scale_a_title_cannot_have_is_said() {
     assert!(text.contains(r#"scale="2 2""#), "{text}");
     for (scale, said) in [("2 2", false), ("9 9", true), ("2 3", true)] {
         let text = text.replace(r#"scale="2 2""#, &format!(r#"scale="{scale}""#));
-        let options = json!({"fps": 25, "width": 1920, "height": 1080});
-        let back = api::import_timeline("t.fcpxml", &text, &options, &common::env(&MediaRoots::default()))
-            .unwrap_or_else(|e| panic!("{}", e.message));
+        let back = opened("t.fcpxml", &text);
         let warned = back["compatibilityWarnings"].to_string().contains("its scale");
         assert_eq!(warned, said, "{scale}: {}", back["compatibilityWarnings"]);
+    }
+}
+
+/// The project `text` makes.
+fn opened(name: &str, text: &str) -> Value {
+    let options = json!({"fps": 25, "width": 1920, "height": 1080});
+    let roots = MediaRoots::default();
+    let env = common::env(&roots);
+    api::import_timeline(name, text, &options, &env).unwrap_or_else(|e| panic!("{}", e.message))
+}
+
+#[test]
+fn a_title_too_far_off_the_frame_is_said_to_come_back_nearer() {
+    let (text, _, _) = through(&project(plain(), json!({})), "fcpxml");
+    assert!(text.contains(r#"position="0 -28""#), "{text}");
+    let back = opened("t.fcpxml", &text.replace(r#"position="0 -28""#, r#"position="700 -28""#));
+    assert!(close(&back["clips"][0]["transform"]["x"], 100.0), "{back}");
+    assert!(back["compatibilityWarnings"].to_string().contains("was set to 100"), "{back}");
+    // A place that is no number is the frame's edge, as in the reference, and no movement.
+    let back = opened("t.fcpxml", &text.replace(r#"position="0 -28""#, r#"position="0 inf""#));
+    assert!(close(&back["clips"][0]["titleStyle"]["x"], 50.0) && back["clips"][0]["transform"].is_null(), "{back}");
+}
+
+#[test]
+fn a_title_whose_movement_cannot_be_read_opens_without_it() {
+    let keys = json!([{"time": 0, "value": 0}, {"time": 2, "value": 100}]);
+    let with = json!({"transform": {"x": 10, "y": 0, "scale": 100, "rotation": 0}, "keyframes": {"rotation": keys}});
+    let (text, _, _) = through(&project(plain(), with), "xmeml");
+    for (from, to) in [("<in>0</in>", "<in>1e</in>"), ("<when>0</when>", "<when>abc</when>")] {
+        assert!(text.contains(from), "{text}");
+        let back = opened("t.xml", &text.replace(from, to));
+        let title = &back["clips"][0];
+        assert_eq!(title["title"], "Night train", "{back}");
+        assert!(title["transform"].is_null() && title["keyframes"].is_null(), "{back}");
+        assert!(back["compatibilityWarnings"].to_string().contains("could not be read (<"), "{back}");
     }
 }
 

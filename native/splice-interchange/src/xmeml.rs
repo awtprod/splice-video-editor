@@ -1801,7 +1801,7 @@ impl<'a, 'b> Reader<'a, 'b> {
             }
             let (start, end) = (start as i64, end as i64);
             if item.tag == "generatoritem" {
-                self.generator(item, start, end, number)?;
+                self.generator(item, start, end, number);
                 continue;
             }
             let Some(at) = self.clipitem(item, kind, number, start, end)? else {
@@ -2325,7 +2325,7 @@ impl<'a, 'b> Reader<'a, 'b> {
         Ok(())
     }
 
-    fn generator(&mut self, item: &Element, start: i64, end: i64, number: i64) -> Result<()> {
+    fn generator(&mut self, item: &Element, start: i64, end: i64, number: i64) {
         let mut text = String::new();
         for p in item.findall("effect/parameter") {
             if py::strip(or(&p.findtext("parameterid"), "")) == "str" {
@@ -2337,10 +2337,15 @@ impl<'a, 'b> Reader<'a, 'b> {
         let shown = if text.is_empty() { name.clone() } else { text };
         let mut clip =
             Clip::title(name, shown, q(start) / &self.rate, (q(end) - q(start)) / &self.rate, number, enabled);
-        // Moved, scaled, turned and faded as any picture (of the frame's size).
-        self.picture(item, &mut clip, int_or(item, "in", 0)?, None)?;
+        // Moved, scaled, turned and faded as any picture (of the frame's size). A number there that
+        // cannot be read costs the movement, not the file.
+        let plain = clip.d.clone();
+        if let Err(e) = int_or(item, "in", 0).and_then(|origin| self.picture(item, &mut clip, origin, None)) {
+            clip.d = plain;
+            let name = clip.d.get("name").and_then(Value::as_str).unwrap_or("Title");
+            self.warnings.push(format!("Title \"{name}\": its movement and opacity could not be read ({e})."));
+        }
         self.clips.push(clip);
-        Ok(())
     }
 
     /// A Premiere graphic (Essential Graphics text) as a Splice title.
