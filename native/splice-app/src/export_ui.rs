@@ -24,8 +24,8 @@ impl SpliceApp {
     /// File > Export…: the last export's folder and format, else the project's folder and
     /// ProRes 422 HQ.
     pub fn open_export_dialog(&mut self) {
-        // An encoder installed since the last look is found.
-        crate::encoders::forget_missing();
+        // An encoder installed since the last look is found, and one gone or changed is noticed.
+        crate::encoders::forget_stale();
         let folder = self
             .prefs
             .last_folders

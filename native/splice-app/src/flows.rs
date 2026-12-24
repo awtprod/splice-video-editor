@@ -486,6 +486,7 @@ impl SpliceApp {
                             ui.label(job.stage());
                             let f = if total > 0 { done as f32 / total as f32 } else { 0.0 };
                             ui.add(egui::ProgressBar::new(f).text(format!("{done} of {total} frames")));
+                            crate::queue::stall_note(ui, job, self.queue.stall);
                             let cancel = ui.add_enabled(!job.cancelled(), egui::Button::new("Cancel"));
                             if cancel.clicked() {
                                 job.cancel();

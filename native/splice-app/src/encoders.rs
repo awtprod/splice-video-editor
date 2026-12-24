@@ -5,8 +5,9 @@
 //! user's own FFmpeg ([`splice_media::external`]), named in Preferences or found on `PATH`.
 //! Finding out opens encoders and starts a program, which takes from a few milliseconds to
 //! seconds, so the interface asks [`state`] (never waits) and an export asks [`find`] on its
-//! own thread. Answers are kept; [`forget_missing`] drops the refusals, so an encoder installed
-//! meanwhile is found when the export dialog next opens.
+//! own thread. Answers are kept; [`forget_stale`] drops the refusals and the programs that have
+//! gone or changed, so what was installed, moved or updated meanwhile is found out when the
+//! export dialog next opens, an export starts or one is retried.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -34,6 +35,24 @@ struct Asked {
     ffmpeg: Option<PathBuf>,
     /// `None` while it is being found out.
     answer: Option<Answer>,
+    /// The program's size and time of change when it answered.
+    stamp: Stamp,
+}
+
+type Stamp = Option<(u64, Option<std::time::SystemTime>)>;
+
+fn stamp(program: &Path) -> Stamp {
+    program.metadata().ok().map(|m| (m.len(), m.modified().ok()))
+}
+
+impl Asked {
+    /// Whether the user's FFmpeg it names is gone, has changed or is no longer the one found.
+    fn stale(&self) -> bool {
+        let Some(Ok(Found { external: Some(x), .. })) = &self.answer else { return false };
+        self.stamp.is_none()
+            || stamp(&x.program) != self.stamp
+            || self.ffmpeg.is_none() && find_on_path().as_ref() != Some(&x.program)
+    }
 }
 
 static ASKED: Mutex<Vec<Asked>> = Mutex::new(Vec::new());
@@ -55,7 +74,7 @@ pub fn state(format: &str, ffmpeg: Option<&Path>, ctx: &egui::Context) -> Option
         if let Some(a) = all.iter().find(|a| a.format == format && a.ffmpeg.as_deref() == ffmpeg) {
             return a.answer.clone();
         }
-        all.push(Asked { format: format.into(), ffmpeg: ffmpeg.map(Path::to_path_buf), answer: None });
+        all.push(Asked { format: format.into(), ffmpeg: ffmpeg.map(Path::to_path_buf), answer: None, stamp: None });
     }
     let (f, p, wake) = (format.to_string(), ffmpeg.map(Path::to_path_buf), ctx.clone());
     let spawned = std::thread::Builder::new().name("splice-encoder-check".into()).spawn(move || {
@@ -81,6 +100,7 @@ pub fn find(format: &str, ffmpeg: Option<&Path>) -> Answer {
     // One check at a time: a second asker takes the first one's answer.
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
+    asked().retain(|a| !a.stale());
     let known =
         asked().iter().find(|a| a.format == format && a.ffmpeg.as_deref() == ffmpeg).and_then(|a| a.answer.clone());
     if let Some(a) = known {
@@ -91,19 +111,21 @@ pub fn find(format: &str, ffmpeg: Option<&Path>) -> Answer {
     answer
 }
 
-/// Drops the refusals kept, so they are asked again.
-pub fn forget_missing() {
-    asked().retain(|a| !matches!(a.answer, Some(Err(_))));
+/// Drops the refusals kept, and the programs that have gone or changed, so they are asked again.
+pub fn forget_stale() {
+    asked().retain(|a| !matches!(a.answer, Some(Err(_))) && !a.stale());
 }
 
 fn keep(format: &str, ffmpeg: Option<&Path>, answer: &Answer) {
+    let stamp = answer.as_ref().ok().and_then(|f| stamp(&f.external.as_ref()?.program));
     let mut all = asked();
     match all.iter_mut().find(|a| a.format == format && a.ffmpeg.as_deref() == ffmpeg) {
-        Some(a) => a.answer = Some(answer.clone()),
+        Some(a) => (a.answer, a.stamp) = (Some(answer.clone()), stamp),
         None => all.push(Asked {
             format: format.into(),
             ffmpeg: ffmpeg.map(Path::to_path_buf),
             answer: Some(answer.clone()),
+            stamp,
         }),
     }
 }

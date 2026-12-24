@@ -6,13 +6,16 @@
 //! * One job runs at a time ([`SpliceApp::take_export`], each frame); the others wait in order.
 //! * The write rule ([`crate::guard`]) is applied when a job is added and again when it starts,
 //!   with the files its own project reads, the open project's and the waiting jobs'. A file that
-//!   appeared at the destination meanwhile stops the job, which then offers to replace it. Two
-//!   jobs never write one file.
+//!   appeared at the destination meanwhile stops the job, which then offers to replace it; one
+//!   that appears while the job runs is left alone, as is one the open project has come to read,
+//!   and the finished export goes beside it. Two jobs never write one file.
+//! * A job that has rendered nothing new for [`STALL`] says so (it may still be working).
 //! * The queue is not kept: Quit (and closing the window) with exports unfinished says so and
 //!   asks, and quitting then drops them. A crash, or the system ending the session, drops them
 //!   without asking.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use egui::{RichText, Ui};
 use splice_model::{ClipId, ValidProject};
@@ -25,6 +28,12 @@ use crate::theme;
 
 /// The most jobs listed (each keeps its project).
 pub const MAX_JOBS: usize = 100;
+
+/// How long without a new frame before a job says so.
+pub const STALL: Duration = Duration::from_secs(60);
+
+/// How long the question before quitting is shown before it can be answered with "Quit".
+const QUIT_PAUSE: f64 = 0.6;
 
 /// Where a job is.
 #[derive(Clone, Debug, PartialEq)]
@@ -63,10 +72,23 @@ impl Job {
 }
 
 /// The exports of this session.
-#[derive(Default)]
 pub struct Queue {
     pub jobs: Vec<Job>,
     last_id: u64,
+    /// [`STALL`] (tests wait less).
+    pub stall: Duration,
+    /// The open project when the running job's file was last checked against it.
+    seen: Option<ValidProject>,
+    /// The question before quitting: when it appeared or was last pressed too soon, and whether
+    /// it can be answered yet.
+    quit_shown: Option<f64>,
+    quit_ready: bool,
+}
+
+impl Default for Queue {
+    fn default() -> Queue {
+        Queue { jobs: Vec::new(), last_id: 0, stall: STALL, seen: None, quit_shown: None, quit_ready: false }
+    }
 }
 
 impl Queue {
@@ -222,15 +244,34 @@ impl SpliceApp {
         let shown = job.settings.path.display().to_string();
         self.notify(format!("Exporting {shown}…"));
         self.export = Some(running);
+        self.queue.seen = None;
         Ok(())
+    }
+
+    /// While a job that replaces a file runs: what the open project reads may have changed (that
+    /// very file imported, another project opened), and then the file stays.
+    fn protect_replaced(&mut self) {
+        let Some(running) = self.export.as_ref().filter(|j| j.may_replace()) else { return };
+        let project = self.doc.project();
+        if self.queue.seen.as_ref().is_some_and(|p| ValidProject::ptr_eq(p, project)) {
+            return;
+        }
+        if self.guard().check(&running.settings.path, None).is_err() {
+            running.keep_existing();
+        }
+        self.queue.seen = Some(project.clone());
     }
 
     /// Takes in a finished export and starts the next one waiting.
     pub fn take_export(&mut self) {
+        self.protect_replaced();
         if let Some((cancelled, result)) = self.export.as_ref().and_then(|j| Some((j.cancelled(), j.result()?))) {
             self.export = None;
+            let mut written = None;
             let (state, done) = match result {
                 Ok(o) => {
+                    splice_media::redact::remember(&o.path);
+                    written = Some(o.path.clone());
                     self.notify(format!("Exported {}", o.path.display()));
                     let summary = o.summary();
                     (State::Done(summary.clone(), o.warnings.clone()), Dialog::ExportDone(summary, o.warnings, true))
@@ -243,6 +284,9 @@ impl SpliceApp {
             };
             if let Some(job) = self.queue.jobs.iter_mut().find(|j| j.state == State::Running) {
                 job.state = state;
+                if let Some(path) = written {
+                    job.settings.path = path;
+                }
             }
             // Its own progress was being watched: the end is shown there. Otherwise the queue
             // panel and the status bar say so, and nothing covers the work.
@@ -262,8 +306,8 @@ impl SpliceApp {
     /// Puts a failed or cancelled job back in line, replacing the files that stopped it when
     /// `replace` says so.
     fn retry(&mut self, i: usize, replace: bool) -> Result<(), String> {
-        // An encoder installed since is found.
-        crate::encoders::forget_missing();
+        // An encoder installed since is found, and one gone or changed since is noticed.
+        crate::encoders::forget_stale();
         let writes: Vec<PathBuf> = self.queue.jobs[i].writes().map(Path::to_path_buf).collect();
         let taken = self.queue.jobs.iter().enumerate().any(|(k, other)| {
             k != i && other.unfinished() && other.writes().any(|o| writes.iter().any(|p| same_file(p, o)))
@@ -293,11 +337,25 @@ impl SpliceApp {
             return false;
         }
         self.dialog = Some(Dialog::QueueQuit);
+        (self.queue.quit_shown, self.queue.quit_ready) = (None, false);
         true
     }
 
-    /// The question asked before quitting drops exports.
+    /// The question asked before quitting drops exports. It appears where the pointer has just
+    /// clicked ("Don't save"), so the second press of a double click must not answer it: its Quit
+    /// button works only from a frame that starts after the question was up for [`QUIT_PAUSE`]
+    /// without a press.
     pub fn queue_quit_dialog(&mut self, ctx: &egui::Context, keep: &mut bool) {
+        let ready = self.queue.quit_ready;
+        let (now, pressed) = ctx.input(|i| (i.time, i.pointer.any_pressed()));
+        let shown = *self.queue.quit_shown.get_or_insert(now);
+        if !ready {
+            if pressed {
+                self.queue.quit_shown = Some(now);
+            } else {
+                self.queue.quit_ready = now - shown >= QUIT_PAUSE;
+            }
+        }
         egui::Modal::new(egui::Id::unique("queue-quit")).show(ctx, |ui| {
             ui.set_width(480.0);
             let waiting = self.queue.waiting();
@@ -324,7 +382,8 @@ impl SpliceApp {
                     self.discard_on_exit = false;
                     *keep = false;
                 }
-                if ui.button(if parts.is_empty() { "Quit" } else { "Quit and drop them" }).clicked() {
+                let quit = egui::Button::new(if parts.is_empty() { "Quit" } else { "Quit and drop them" });
+                if ui.add_enabled(ready, quit).clicked() {
                     self.queue.drop_waiting();
                     self.close_now = true;
                     *keep = false;
@@ -376,6 +435,7 @@ impl SpliceApp {
                             ui.label(stage);
                             let f = if total > 0 { done as f32 / total as f32 } else { 0.0 };
                             ui.add(egui::ProgressBar::new(f).text(format!("{done} of {total} frames")));
+                            stall_note(ui, j, self.queue.stall);
                         }
                     }
                     State::Done(summary, warnings) => {
@@ -443,6 +503,21 @@ impl SpliceApp {
                 }
             }
         }
+    }
+}
+
+/// Says that a running export has rendered nothing new for a while.
+pub fn stall_note(ui: &mut Ui, job: &crate::export::ExportJob, after: Duration) {
+    if let Some(d) = job.stalled(after) {
+        let s = d.as_secs();
+        let time = if s < 60 { format!("{s} s") } else { format!("{} min", s / 60) };
+        ui.label(
+            RichText::new(format!(
+                "No new frame for {time}: the encoder may have stopped answering. Cancelling lets the next export start."
+            ))
+            .small()
+            .color(theme::WARN),
+        );
     }
 }
 

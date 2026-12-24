@@ -14,12 +14,14 @@
 //!   code `splice export` uses; a mixing error fails the export and a silent track is reported.
 //! * The file is written under a temporary name and moved into place only when complete
 //!   (`splice_engine::export`): a cancelled or failed export leaves the destination as it was.
+//!   Nothing is replaced that the user did not agree to replace: a finished export whose name was
+//!   taken meanwhile gets a free name beside it, and says so.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use splice_audio::deliver::Finishing;
 use splice_audio::render::Delivery;
@@ -284,6 +286,10 @@ pub struct ExportJob {
     done: Arc<AtomicU64>,
     total: Arc<AtomicU64>,
     stage: Arc<Mutex<String>>,
+    /// When the last frame was rendered (`None` before rendering starts).
+    moved: Arc<Mutex<Option<Instant>>>,
+    /// Whether the finished file may replace one at its destination.
+    replace: Arc<AtomicBool>,
     rx: Receiver<Result<ExportOutcome, String>>,
     pub started: Instant,
 }
@@ -297,6 +303,23 @@ impl ExportJob {
     /// What it is doing (measuring the sound, rendering).
     pub fn stage(&self) -> String {
         self.stage.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    /// How long it has rendered without a new frame, once that is at least `after`: the encoder
+    /// may have stopped answering.
+    pub fn stalled(&self, after: Duration) -> Option<Duration> {
+        let since = self.moved.lock().ok().and_then(|m| *m)?.elapsed();
+        (since >= after && !self.cancelled()).then_some(since)
+    }
+
+    /// Whether it means to replace a file.
+    pub fn may_replace(&self) -> bool {
+        self.replace.load(Ordering::Acquire)
+    }
+
+    /// Takes back the leave to replace the file at its destination: the export goes beside it.
+    pub fn keep_existing(&self) {
+        self.replace.store(false, Ordering::Release);
     }
 
     /// Asks it to stop before its next frame (the destination is left as it was).
@@ -421,13 +444,15 @@ pub fn caption_plan(
 }
 
 /// Writes the export's caption files (`targets`, checked before the export started), the cues
-/// cut to the range and timed from its first frame; a file that appeared at a new target since
-/// is never replaced. Returns the notices: SubRip written unasked, existing files kept.
+/// cut to the range and timed from its first frame. A file that appeared at a new target since is
+/// never replaced: the captions go beside it, as they do beside an export that was given another
+/// name (`beside`). Returns the notices: SubRip written unasked, existing files kept, other names.
 pub fn write_caption_files(
     cues: &[(f64, f64, String)],
     targets: &[CaptionTarget],
     asked: &[CaptionFile],
     kept: &[PathBuf],
+    beside: Option<&Path>,
 ) -> Result<Vec<String>, String> {
     let mut notes = Vec::new();
     if cues.is_empty() {
@@ -439,19 +464,32 @@ pub fn write_caption_files(
         );
     }
     for t in targets {
-        let dest = if t.replaces {
-            crate::guard::Dest::Replaces(t.path.clone())
-        } else {
-            crate::guard::Dest::New(t.path.clone())
-        };
         let text = splice_model::edit::captions::sidecar_text(cues, t.kind);
-        crate::guard::publish(&dest, text.as_bytes())?;
+        let to = beside.map_or_else(|| t.path.clone(), |movie| sidecar_path(movie, t.kind));
+        if t.replaces && beside.is_none() {
+            crate::guard::publish(&crate::guard::Dest::Replaces(to), text.as_bytes())?;
+            continue;
+        }
+        let path = crate::guard::publish_beside(&to, text.as_bytes())?;
+        if path != to {
+            notes.push(left_alone(&to, &path));
+        }
     }
     if !kept.is_empty() {
         let names: Vec<String> = kept.iter().map(|k| k.display().to_string()).collect();
         notes.push(format!("{} already existed and was kept: no caption files were written.", names.join(" and ")));
     }
     Ok(notes)
+}
+
+/// What is said when a finished file could not take its name.
+fn left_alone(asked: &Path, got: &Path) -> String {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    format!(
+        "{} was already there when this export finished, and was not replaced: this one is {}.",
+        name(asked),
+        name(got)
+    )
 }
 
 /// The range to export.
@@ -534,6 +572,9 @@ pub fn start(
     let done = Arc::new(AtomicU64::new(0));
     let total = Arc::new(AtomicU64::new((stop - first) as u64));
     let stage = Arc::new(Mutex::new("Starting…".to_string()));
+    let moved = Arc::new(Mutex::new(None));
+    // Checked just before the export started: something is there only if the user agreed.
+    let replace = Arc::new(AtomicBool::new(settings.replace.is_some() && settings.path.exists()));
     let (tx, rx) = channel();
     let job = ExportJob {
         settings: settings.clone(),
@@ -541,6 +582,8 @@ pub fn start(
         done: done.clone(),
         total: total.clone(),
         stage: stage.clone(),
+        moved: moved.clone(),
+        replace: replace.clone(),
         rx,
         started: Instant::now(),
     };
@@ -566,6 +609,7 @@ pub fn start(
                 options.color = settings.colour.output();
                 options.color_space = settings.colour.space();
                 options.cancel = Some(cancel.clone());
+                options.replace = Some(replace);
                 let (mut audio_report, mut heard) = (None, None);
                 match settings.mixdown.delivery() {
                     None => options.picture_only = true,
@@ -597,7 +641,14 @@ pub fn start(
                 }
                 let d = done.clone();
                 let t = total.clone();
+                let tick = move || {
+                    if let Ok(mut m) = moved.lock() {
+                        *m = Some(Instant::now());
+                    }
+                };
+                tick();
                 options.progress = Some(Box::new(move |n, all| {
+                    tick();
                     d.store(n, Ordering::Relaxed);
                     t.store(all, Ordering::Relaxed);
                     splice_engine::ExportControl::Continue
@@ -613,7 +664,10 @@ pub fn start(
                 );
                 let report = splice_engine::export(&mut engine, &gpu, &seq, &settings.path, options)
                     .map_err(|e| e.to_string())?;
-                let mut warnings: Vec<String> = report.notices.iter().map(ToString::to_string).collect();
+                let path = report.encode.path.clone();
+                let beside = (path != settings.path).then_some(path.as_path());
+                let mut warnings: Vec<String> = beside.map(|p| left_alone(&settings.path, p)).into_iter().collect();
+                warnings.extend(report.notices.iter().map(ToString::to_string));
                 if heard.is_some_and(|h| !h.load(Ordering::Relaxed)) {
                     warnings.push(splice_audio::deliver::SILENT.into());
                 }
@@ -622,9 +676,10 @@ pub fn start(
                     &settings.caption_targets,
                     &settings.caption_files,
                     &settings.caption_keep,
+                    beside,
                 )?);
                 Ok(ExportOutcome {
-                    path: settings.path.clone(),
+                    path: path.clone(),
                     report,
                     audio: audio_report,
                     warnings,

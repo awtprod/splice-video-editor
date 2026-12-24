@@ -1,6 +1,7 @@
 //! Delivery through the interface, on the software GPU: the render queue (jobs keep the project
 //! as it was, one at a time, the write rule again when a job starts, cancel, retry, reveal, the
-//! question before quitting drops them) and the Export dialog (presets, quality, bit rate and
+//! question before quitting drops them, files that appear or come to be read meanwhile, an
+//! FFmpeg that goes, changes or stops answering) and the Export dialog (presets, quality, bit rate and
 //! size, the encoder named, Browse…, what is remembered).
 
 mod common;
@@ -9,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::gui::{browse_to, gpu_app, harness, shoot, step_until};
-use egui::Role;
+use egui::{Event, Modifiers, PointerButton, Pos2, Role};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
 use splice_app::app::{SpliceApp, Tab};
@@ -19,6 +20,7 @@ use splice_app::export::{ExportSettings, Mixdown};
 use splice_app::queue::State;
 use splice_app::recipe::VideoRate;
 use splice_model::FrameRate;
+use splice_model::edit::captions::CaptionFile;
 use splice_model::edit::ops::PlaceMode;
 
 /// One software GPU: one test at a time.
@@ -80,6 +82,40 @@ fn click(h: &mut Harness<'_, SpliceApp>, label: &str) {
     steps(h, 2);
     h.get_by_role_and_label(Role::Button, label).click();
     steps(h, 2);
+}
+
+/// Presses and releases at `at`, a frame each.
+fn press_at(h: &mut Harness<'_, SpliceApp>, at: Pos2) {
+    h.event(Event::PointerMoved(at));
+    for pressed in [true, false] {
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+}
+
+/// The question before quitting takes a moment before it can be answered with Quit.
+fn drop_them(h: &mut Harness<'_, SpliceApp>) {
+    steps(h, 6);
+    click(h, "Quit and drop them");
+}
+
+fn failed(a: &SpliceApp, job: usize) -> (String, Vec<PathBuf>) {
+    match &a.queue.jobs[job].state {
+        State::Failed(why, files) => (why.clone(), files.clone()),
+        other => panic!("refused, not {other:?}"),
+    }
+}
+
+fn warnings(a: &SpliceApp, job: usize) -> Vec<String> {
+    match &a.queue.jobs[job].state {
+        State::Done(_, warnings) => warnings.clone(),
+        other => panic!("done, not {other:?}"),
+    }
+}
+
+/// Steps until the running export has rendered a frame.
+fn rendering(h: &mut Harness<'_, SpliceApp>) {
+    step_until(h, "the first frame", |a| a.export.as_ref().is_some_and(|j| j.progress().0 > 0));
 }
 
 fn open_export(h: &mut Harness<'_, SpliceApp>) {
@@ -211,6 +247,141 @@ fn a_waiting_job_never_writes_over_what_appeared_or_is_read_since() {
     assert_eq!(frames(&out), "48");
 }
 
+/// Whatever is read since a job was added: the open project's media, a waiting job's. Neither
+/// is written over, nor offered for replacing.
+#[test]
+fn a_file_that_came_to_be_read_since_a_job_was_added_is_refused_when_it_starts() {
+    let _serial = serial();
+    let dir = common::scratch("queue-read-since");
+    let m = common::media(&dir);
+    let Some((mut app, _rs)) = gpu_app(&dir) else { return };
+    let footage = std::fs::read(&m.prores).unwrap();
+    for by_the_open_project in [true, false] {
+        cut(&mut app, &m, 1);
+        let name = if by_the_open_project { "wanted" } else { "wanted-too" };
+        let out = dir.join(name).with_extension("mov");
+        app.queue_export(settings(&dir, name)).unwrap();
+        // Now the file is there, and the project has it in its media.
+        std::fs::write(&out, &footage).unwrap();
+        app.run(Command::Import(vec![out.clone()])).unwrap();
+        common::wait_probes(&mut app);
+        if !by_the_open_project {
+            // Only another job, waiting, still reads it.
+            app.queue_export(settings(&dir, "behind")).unwrap();
+            let rate = FrameRate::new(25, 1).unwrap();
+            app.run(Command::NewProject { name: "Another".into(), width: 320, height: 240, rate }).unwrap();
+        }
+        app.take_export();
+        let (why, offered) = failed(&app, 0);
+        assert!(why.contains("media file"), "by the open project: {by_the_open_project}: {why}");
+        assert!(offered.is_empty(), "replacing it is not offered: {offered:?}");
+        while !all_done(&app) {
+            app.take_export();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(std::fs::read(&out).unwrap() == footage, "untouched");
+        app.queue.jobs.clear();
+    }
+}
+
+/// A job finds its relative media beside its own project, whatever is open when it starts.
+#[test]
+fn a_job_keeps_the_folder_its_project_was_in() {
+    let _serial = serial();
+    let dir = common::scratch("queue-folder");
+    let m = common::media(&dir);
+    let Some((mut app, _rs)) = gpu_app(&dir) else { return };
+    let folder = dir.join("show");
+    std::fs::create_dir_all(folder.join("media")).unwrap();
+    std::fs::copy(&m.prores, folder.join("media/shot.mov")).unwrap();
+    let project = serde_json::json!({"name": "R", "width": 640, "height": 360, "fps": 25,
+        "media": [{"id": "m", "name": "shot", "src": "media/shot.mov", "type": "video", "duration": 2}],
+        "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]});
+    let file = folder.join("r.splice.json");
+    std::fs::write(&file, project.to_string()).unwrap();
+    app.run(Command::Open(file)).unwrap();
+    let mut s = settings(&dir, "relative");
+    s.mixdown = Mixdown::None;
+    app.queue_export(s).unwrap();
+    // Another project, in another folder, is open when it starts.
+    cut(&mut app, &m, 1);
+    app.run(Command::SaveAs(dir.join("other.splice"))).unwrap();
+    common::settle(&mut app);
+    while !all_done(&app) {
+        app.take_export();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(matches!(states(&app)[0], State::Done(..)), "{:?}", states(&app));
+    assert_eq!(frames(&dir.join("relative.mov")), "25");
+}
+
+/// A file that appears at a new name while the job runs stays: the finished export and its
+/// captions go beside it, and the queue says so.
+#[test]
+fn a_file_that_appears_while_a_job_runs_is_not_replaced() {
+    let _serial = serial();
+    let dir = common::scratch("queue-appears");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &m, 2);
+    app.run(Command::AddCaption).unwrap();
+    let mut s = settings(&dir, "cut");
+    s.caption_files = vec![CaptionFile::Srt];
+    app.queue_export(s.clone()).unwrap();
+    s.path = dir.join("later.mov");
+    app.queue_export(s).unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    let others: &[u8] = b"someone else's file";
+    // First the movie's name is taken, then only the captions'.
+    rendering(&mut h);
+    std::fs::write(dir.join("cut.mov"), others).unwrap();
+    step_until(&mut h, "the first export", |a| a.queue.unfinished() == 1);
+    rendering(&mut h);
+    std::fs::write(dir.join("later.srt"), others).unwrap();
+    exported(&mut h, "the queue", |_| ());
+    for (job, taken, beside) in [(0, "cut.mov", "cut 2.mov"), (1, "later.srt", "later 2.srt")] {
+        assert!(std::fs::read(dir.join(taken)).unwrap() == others, "{taken} is untouched");
+        let said = warnings(h.state(), job);
+        assert!(said.iter().any(|w| w.contains(taken) && w.contains(beside)), "{said:?}");
+    }
+    assert_eq!(frames(&dir.join("cut 2.mov")), "96", "the finished export is kept");
+    assert_eq!(frames(&dir.join("later.mov")), "96");
+    for captions in ["cut 2.srt", "later 2.srt"] {
+        assert!(std::fs::read_to_string(dir.join(captions)).unwrap().starts_with("1\n00:00:"), "{captions}");
+    }
+    assert!(!dir.join("cut.srt").exists(), "the captions carry the movie's name");
+    assert_eq!(h.state().queue.jobs[0].settings.path, dir.join("cut 2.mov"), "the queue shows that file");
+    steps(&mut h, 2);
+    h.get_by_label_contains("cut.mov was already there when this export finished");
+    shoot(&mut h, "queue-08-beside");
+}
+
+/// Replacing was agreed to, but the project comes to read that very file meanwhile: it stays.
+#[test]
+fn a_file_to_be_replaced_stays_once_the_open_project_reads_it() {
+    let _serial = serial();
+    let dir = common::scratch("queue-replace-read");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &m, 2);
+    let footage = std::fs::read(&m.prores).unwrap();
+    for name in ["old", "read"] {
+        let mut s = settings(&dir, name);
+        std::fs::write(&s.path, &footage).unwrap();
+        s.replace = Some(s.path.clone());
+        app.queue_export(s).unwrap();
+    }
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    step_until(&mut h, "the first export", |a| a.queue.unfinished() == 1);
+    rendering(&mut h);
+    h.state_mut().run(Command::Import(vec![dir.join("read.mov")])).unwrap();
+    exported(&mut h, "the queue", |_| ());
+    assert_eq!(frames(&dir.join("old.mov")), "96", "replaced, as agreed");
+    assert!(warnings(h.state(), 0).is_empty());
+    assert!(std::fs::read(dir.join("read.mov")).unwrap() == footage, "the project reads it");
+    assert_eq!(frames(&dir.join("read 2.mov")), "96");
+}
+
 #[test]
 fn a_job_is_cancelled_retried_and_removed_from_the_panel() {
     let _serial = serial();
@@ -269,10 +440,41 @@ fn quitting_says_which_exports_it_drops() {
     assert!(!h.state().discard_on_exit, "the unsaved work is protected again");
     h.state_mut().request_quit();
     click(&mut h, "Don't save");
-    click(&mut h, "Quit and drop them");
+    drop_them(&mut h);
     assert!(h.state().allow_close, "it closes");
     assert!(h.state().export.is_none() && h.state().queue.waiting() == 0);
     assert!(!dir.join("a.mov").exists() && !dir.join("b.mov").exists());
+}
+
+/// "Quit and drop them" appears under the pointer that pressed "Don't save": it needs a click of
+/// its own.
+#[test]
+fn a_double_click_on_dont_save_does_not_drop_the_exports() {
+    let _serial = serial();
+    let dir = common::scratch("queue-double-click");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    cut(&mut app, &m, 6);
+    app.queue_export(settings(&dir, "a")).unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    steps(&mut h, 2);
+    h.state_mut().request_quit();
+    steps(&mut h, 3);
+    let dont_save = h.get_by_role_and_label(Role::Button, "Don't save").rect().center();
+    press_at(&mut h, dont_save);
+    assert!(matches!(h.state().dialog, Some(Dialog::QueueQuit)), "the second question");
+    // A new modal is laid out unseen on its first frame, then the second press can reach it.
+    steps(&mut h, 2);
+    let quit = h.get_by_role_and_label(Role::Button, "Quit and drop them").rect();
+    // However many times it is pressed at once.
+    for _ in 0..3 {
+        press_at(&mut h, quit.center());
+    }
+    assert!(!h.state().allow_close && h.state().queue.unfinished() == 1, "nothing dropped");
+    h.get_by_label("Quit and drop them");
+    shoot(&mut h, "queue-09-second-question");
+    drop_them(&mut h);
+    assert!(h.state().allow_close, "a click of its own does");
 }
 
 #[test]
@@ -408,6 +610,92 @@ fn an_export_with_no_encoder_is_refused_in_the_dialog() {
         h.get_by_label_contains("No encoder here can write this format");
     }
     shoot(&mut h, "queue-07-no-encoder");
+}
+
+/// The user's FFmpeg goes, comes back and changes while Splice is open: the next export, retry
+/// and dialog know.
+#[cfg(unix)]
+#[test]
+fn an_ffmpeg_that_went_or_changed_is_noticed() {
+    use splice_app::encoders::{find, known_missing, state};
+    let _serial = serial();
+    let dir = common::scratch("queue-ffmpeg-gone");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let real = splice_testmedia::ffmpeg_program();
+    let program = dir.join("ffmpeg");
+    let works = format!("exec '{real}' \"$@\"");
+    splice_testmedia::script(&program, &works);
+    app.prefs.ffmpeg = Some(program.clone());
+    if !find("h264", Some(&program)).is_ok_and(|f| f.external.is_some()) {
+        println!("skipped: this computer has its own H.264 encoder, or its FFmpeg has none");
+        return;
+    }
+    cut(&mut app, &m, 1);
+    let mut s = settings(&dir, "a");
+    s.preset = "h264".into();
+    s.with_extension();
+    app.queue_export(s).unwrap();
+    // Gone when the export starts: said as such, before any picture is rendered.
+    std::fs::remove_file(&program).unwrap();
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    h.state_mut().show_tab(Tab::Queue);
+    exported(&mut h, "the export", |_| ());
+    let (why, _) = failed(h.state(), 0);
+    assert!(why.contains("No H.264 encoder was found"), "{why}");
+    // Back: a retry finds it.
+    splice_testmedia::script(&program, &works);
+    click(&mut h, "Retry");
+    exported(&mut h, "the retry", |_| ());
+    assert!(matches!(states(h.state())[0], State::Done(..)), "{:?}", states(h.state()));
+    // Another program under that name: the dialog, opened again, says it has no encoder.
+    splice_testmedia::script(&program, "echo another program, with no encoder in it at all");
+    open_export(&mut h);
+    let ctx = h.ctx.clone();
+    let mut now = None;
+    step_until(&mut h, "the encoder check", |a| {
+        now = state("h264", a.prefs.ffmpeg.as_deref(), &ctx);
+        now.is_some()
+    });
+    assert!(matches!(now, Some(Err(_))) && known_missing("h264", Some(&program)), "{now:?}");
+}
+
+/// A program that stops reading: the queue says that nothing has moved, and cancelling works.
+#[cfg(unix)]
+#[test]
+fn a_job_whose_encoder_stops_answering_says_so() {
+    let _serial = serial();
+    let dir = common::scratch("queue-stall");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let real = splice_testmedia::ffmpeg_program();
+    let program = dir.join("ffmpeg");
+    let body = format!("case \"$*\" in *encoder=*) exec '{real}' \"$@\";; esac; exec sleep 600");
+    splice_testmedia::script(&program, &body);
+    app.prefs.ffmpeg = Some(program.clone());
+    if !splice_app::encoders::find("h264", Some(&program)).is_ok_and(|f| f.external.is_some()) {
+        println!("skipped: this computer has its own H.264 encoder, or its FFmpeg has none");
+        return;
+    }
+    cut(&mut app, &m, 2);
+    let mut s = settings(&dir, "a");
+    s.preset = "h264".into();
+    s.with_extension();
+    app.queue_export(s).unwrap();
+    app.queue.stall = Duration::from_secs(3);
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    h.state_mut().show_tab(Tab::Queue);
+    step_until(&mut h, "the export's start", |a| a.export.is_some());
+    assert!(h.query_by_label_contains("No new frame for").is_none(), "it has only started");
+    step_until(&mut h, "the queue to say so", |a| {
+        a.export.as_ref().is_some_and(|j| j.stalled(Duration::from_secs(3)).is_some())
+    });
+    steps(&mut h, 2);
+    h.get_by_label_contains("No new frame for");
+    shoot(&mut h, "queue-10-stalled");
+    click(&mut h, "Cancel export");
+    exported(&mut h, "the cancelled job", |_| ());
+    assert_eq!(states(h.state()), [State::Cancelled]);
 }
 
 /// The bit rate and quality chosen reach the file, through whichever encoder is here.

@@ -212,6 +212,18 @@ mod tests {
     }
 
     #[test]
+    fn a_preset_gives_a_high_frame_rate_half_as_much_again() {
+        for (fps, want) in [(24, 16_000_000), (30, 16_000_000), (50, 24_000_000), (60, 24_000_000)] {
+            let rate = splice_model::FrameRate::whole(fps).unwrap();
+            let p = crate::document::Document::new("x", 1920, 1080, rate).project().clone();
+            let mut s = ExportSettings::new("x", std::path::Path::new("/tmp"));
+            PRESETS[0].apply(&mut s, &p);
+            assert_eq!(s.quality, VideoRate::Bits(want), "{fps} fps");
+            assert!(PRESETS[0].matches(&s, &p), "{fps} fps: it is still that preset");
+        }
+    }
+
+    #[test]
     fn the_size_is_estimated_only_when_a_bit_rate_is_set() {
         let mut s = ExportSettings::new("x", std::path::Path::new("/tmp"));
         s.preset = "h264".into();
