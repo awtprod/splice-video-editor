@@ -1,6 +1,6 @@
 //! The edit fuzzer, driven through the application's command layer: random mouse-style edits
 //! (moves across tracks, trims, rolls, slips, slides, razor cuts, deletes), keyboard actions,
-//! track controls, inspector writes, undo and redo, on a generated sequence. After every
+//! track controls, inspector writes, copy and paste, freezes, new frame rates, undo and redo, on a generated sequence. After every
 //! command:
 //!
 //! * the project validates in full (`ValidProject::check` on a copy agrees it is valid);
@@ -9,15 +9,18 @@
 //! * the selection names only clips that exist;
 //! * every 25 commands, the project round-trips through the native file format unchanged.
 //!
-//! `SPLICE_APP_FUZZ_SEED` and `SPLICE_APP_FUZZ_STEPS` change the run (default seed 7, 1500 steps).
+//! `SPLICE_APP_FUZZ_SEED` and `SPLICE_APP_FUZZ_STEPS` change the run (default seed 1, 1500 steps).
 
 mod common;
 
+use splice_app::clipboard::ClipEdit;
 use splice_app::commands::{Command, SelectMode};
 use splice_app::keymap::Action;
 use splice_model::edit::Edge;
+use splice_model::edit::attributes::Attributes;
 use splice_model::edit::ops::Move;
 use splice_model::edit::project_ops::ClipLook;
+use splice_model::edit::sequence::SequenceSettings;
 use splice_model::schema::{TrackKind, TrackRef};
 use splice_model::{Time, ValidProject};
 
@@ -46,7 +49,15 @@ fn env(name: &str, default: u64) -> u64 {
 /// pressing the key. These steps are ordinary commands too.
 fn prepare(app: &mut splice_app::SpliceApp, rng: &mut Rng, a: Action) {
     let p = app.doc.project().clone();
-    let Some(c) = p.clips.get(rng.below(p.clips.len().max(1) as u64) as usize).cloned() else { return };
+    let Some(mut c) = p.clips.get(rng.below(p.clips.len().max(1) as u64) as usize).cloned() else { return };
+    // Rippling is mostly refused in the middle of a random sequence (linked clips that would
+    // part, a clip in the way): half the time, the clip with nothing after it.
+    if matches!(a, Action::RippleTrimStart | Action::RippleTrimEnd)
+        && rng.below(2) == 0
+        && let Some(last) = p.clips.iter().max_by_key(|c| c.end())
+    {
+        c = last.clone();
+    }
     let rate = p.frame_rate;
     let inside = c.start + rate.frames(rate.frame_round(c.duration) / 2);
     match a {
@@ -93,6 +104,13 @@ fn random_command(app: &mut splice_app::SpliceApp, rng: &mut Rng) -> Command {
             Action::ClearMarks,
             Action::SelectForward,
             Action::Delete,
+            Action::Cut,
+            Action::Copy,
+            Action::Paste,
+            Action::PasteInsert,
+            Action::Duplicate,
+            Action::FreezeFrame,
+            Action::InsertFreezeFrame,
         ];
         let a = actions[rng.below(actions.len() as u64) as usize];
         prepare(app, rng, a);
@@ -103,7 +121,7 @@ fn random_command(app: &mut splice_app::SpliceApp, rng: &mut Rng) -> Command {
     let n = p.clips.len();
     let pick = |rng: &mut Rng| p.clips.get(rng.below(n as u64) as usize).cloned();
     let frames = |rng: &mut Rng, k: i64| rate.frames(rng.signed(k));
-    match rng.below(26) {
+    match rng.below(29) {
         0..=3 => {
             let Some(c) = pick(rng) else { return Command::Action(Action::Undo) };
             let dt = frames(rng, 48);
@@ -211,13 +229,29 @@ fn random_command(app: &mut splice_app::SpliceApp, rng: &mut Rng) -> Command {
             Some(c) => Command::SetEnabled(c.id.clone(), rng.below(2) == 0),
             None => Command::Action(Action::Undo),
         },
+        25 => match pick(rng) {
+            Some(c) => ClipEdit::Reverse(c.id.clone(), rng.below(2) == 0).into(),
+            None => Command::Action(Action::Undo),
+        },
+        26 => {
+            let ids: Vec<_> = (0..1 + rng.below(3)).filter_map(|_| pick(rng)).map(|c| c.id.clone()).collect();
+            let mut on = || rng.below(2) == 0;
+            let what =
+                Attributes { motion: on(), opacity: on(), effects: on(), colour: on(), speed: on(), sound: on() };
+            ClipEdit::Attributes(ids, what).into()
+        }
+        27 => {
+            let (n, d) = [(24, 1), (25, 1), (30000, 1001), (50, 1), (24000, 1001)][rng.below(5) as usize];
+            let to = splice_model::FrameRate::new(n, d).expect("a rate");
+            ClipEdit::Sequence(Box::new(SequenceSettings::of(p).at_rate(to))).into()
+        }
         _ => Command::Action(Action::ToggleLinkedSelection),
     }
 }
 
 #[test]
 fn random_edits_through_the_command_layer_keep_the_project_valid_and_undoable() {
-    let seed = env("SPLICE_APP_FUZZ_SEED", 7);
+    let seed = env("SPLICE_APP_FUZZ_SEED", 1);
     let steps = env("SPLICE_APP_FUZZ_STEPS", 1500);
     let dir = common::scratch("fuzz");
     let mut app = common::app(&dir);
@@ -231,6 +265,9 @@ fn random_edits_through_the_command_layer_keep_the_project_valid_and_undoable() 
         let kind = format!("{cmd:?}").split(['(', ' ', '{']).next().unwrap_or("").to_string()
             + &match &cmd {
                 Command::Action(a) => format!(":{}", a.name()),
+                Command::Clip(ClipEdit::Reverse(..)) => ":reverse".into(),
+                Command::Clip(ClipEdit::Attributes(..)) => ":attributes".into(),
+                Command::Clip(ClipEdit::Sequence(_)) => ":sequence".into(),
                 _ => String::new(),
             };
         let before: ValidProject = app.doc.project().clone();
@@ -319,6 +356,15 @@ fn random_edits_through_the_command_layer_keep_the_project_valid_and_undoable() 
         "Action:mark-clip",
         "Action:clear-marks",
         "Action:delete",
+        "Action:cut",
+        "Action:paste",
+        "Action:paste-insert",
+        "Action:duplicate",
+        "Action:freeze-frame",
+        "Action:insert-freeze-frame",
+        "Clip:reverse",
+        "Clip:attributes",
+        "Clip:sequence",
     ];
     let never: Vec<&str> = must_change.iter().copied().filter(|k| by_kind.get(*k).is_none_or(|e| e.0 == 0)).collect();
     assert!(never.is_empty(), "these never changed the project: {never:?}");

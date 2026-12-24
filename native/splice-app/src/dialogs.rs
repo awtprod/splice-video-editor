@@ -749,6 +749,12 @@ pub enum Dialog {
     Crashed(PathBuf, String),
     /// A failed operation: title and reason.
     Error(String, String),
+    /// Paste attributes, rename or speed, for clips on the timeline.
+    Clip(crate::clip_menu::ClipDialog),
+    /// The sequence's size, rate and timecode.
+    Sequence(Box<crate::sequence_ui::SequenceForm>),
+    /// Match an empty sequence to the first clip placed in it?
+    MatchSequence(Box<crate::sequence_ui::MatchOffer>),
     /// Nest the selected clips: the name (and why the last try was refused).
     Nest {
         name: String,
@@ -1085,6 +1091,10 @@ impl SpliceApp {
         }
         let Some(dialog) = self.dialog.take() else { return };
         let mut keep = true;
+        // Escape closes an open list first, and only that.
+        if egui::Popup::is_any_open(ctx) && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            egui::Popup::close_all(ctx);
+        }
         let dialog = match dialog {
             d @ (Dialog::ForeignPick(..)
             | Dialog::Notes(..)
@@ -1098,6 +1108,9 @@ impl SpliceApp {
             | Dialog::Busy(..)) => self.delivery_dialog(ctx, d, &mut keep),
             d @ Dialog::Multicam(..) => self.pro_dialog(ctx, d, &mut keep),
             d @ (Dialog::TimelineExport(..) | Dialog::ResolveSave(..)) => self.timeline_dialog(ctx, d, &mut keep),
+            Dialog::Clip(d) => self.clip_dialog(ctx, d, &mut keep),
+            Dialog::Sequence(f) => self.sequence_dialog(ctx, f, &mut keep),
+            Dialog::MatchSequence(o) => self.match_dialog(ctx, o, &mut keep),
             Dialog::Saving(path) => {
                 egui::Modal::new(Id::unique("saving")).show(ctx, |ui| {
                     ui.horizontal(|ui| {
@@ -1540,6 +1553,14 @@ impl SpliceApp {
                 Dialog::Licences(viewer)
             }
         };
+        // A list opened in the dialog goes on top of it. (A press raises the dialog in the same
+        // frame, and egui then leaves the two in the order they last had.)
+        let (modal, layers) = ctx.memory(|m| (m.top_modal_layer(), m.areas().visible_layer_ids()));
+        for list in layers.into_iter().filter(|l| egui::Popup::is_id_open(ctx, l.id)) {
+            if let Some(modal) = modal.filter(|m| m.order == list.order) {
+                ctx.set_sublayer(modal, list);
+            }
+        }
         if keep && self.dialog.is_none() {
             self.dialog = Some(dialog);
         }

@@ -309,6 +309,10 @@ impl SourceMonitor {
                 stream.pause();
             }
             self.playing_rate = 0.0;
+            // Opened again: the picture its decoder handed out before is no longer here.
+            if self.shown.is_none() {
+                stream.show_again();
+            }
             stream.seek(n);
         }
         let frame = stream.take();

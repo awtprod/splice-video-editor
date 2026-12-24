@@ -98,6 +98,16 @@ actions! {
     Import = "import", "Import media";
     FocusSource = "focus-source", "Source monitor takes the transport keys";
     FocusProgram = "focus-program", "Program monitor takes the transport keys";
+    Cut = "cut", "Cut the selected clips";
+    Copy = "copy", "Copy the selected clips";
+    Paste = "paste", "Paste the copied clips at the playhead";
+    PasteInsert = "paste-insert", "Paste at the playhead, moving later clips along";
+    PasteAttributes = "paste-attributes", "Paste the copied clip's look and sound on the selected clips";
+    Duplicate = "duplicate", "Duplicate the selected clips right after them";
+    FreezeFrame = "freeze-frame", "Freeze the clip from the playhead on";
+    InsertFreezeFrame = "insert-freeze-frame", "Insert two seconds of the frame at the playhead";
+    ReplaceClip = "replace-clip", "Replace the selected clip with the source monitor's, from its In mark";
+    SequenceSettings = "sequence-settings", "Sequence settings (size, frame rate, timecode)";
 }
 
 /// The default keymap: the reference application's bindings, plus the tool keys (V, C).
@@ -174,7 +184,47 @@ save-project-as = Ctrl+Shift+S
 import = Ctrl+I
 focus-source = Shift+1
 focus-program = Shift+2
+cut = Ctrl+X
+copy = Ctrl+C
+paste = Ctrl+V
+paste-insert = Ctrl+Shift+V
+paste-attributes = Ctrl+Alt+V
+duplicate = Ctrl+Alt+D
+freeze-frame = Shift+K
+replace-clip = F11
 ";
+
+/// Actions added since keymaps were first saved: a file from before them does not name them.
+const ADDED: [Action; 8] = [
+    Action::Cut,
+    Action::Copy,
+    Action::Paste,
+    Action::PasteInsert,
+    Action::PasteAttributes,
+    Action::Duplicate,
+    Action::FreezeFrame,
+    Action::ReplaceClip,
+];
+
+/// A saved keymap file with the default keys of the actions it is too old to know, where those
+/// keys are free. (An action it names, with or without keys, stays as it says.)
+pub fn with_added_actions(mut text: String) -> String {
+    let (Ok(saved), default) = (Keymap::parse(&text), Keymap::default()) else { return text };
+    let named = |a: Action| {
+        text.lines()
+            .any(|l| l.split('#').next().and_then(|l| l.split_once('=')).is_some_and(|(n, _)| n.trim() == a.name()))
+    };
+    let mut lines = String::new();
+    for a in ADDED.into_iter().filter(|a| !named(*a)) {
+        let free: Vec<String> =
+            default.by_action[&a].iter().filter(|c| !saved.bindings.contains_key(c)).map(Chord::text).collect();
+        lines.push_str(&format!("{} = {}\n", a.name(), free.join(", ")));
+    }
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text + &lines
+}
 
 /// Modifier state of a binding. `ctrl` is Ctrl, or Cmd on macOS.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -392,6 +442,18 @@ mod tests {
         assert!(Keymap::parse("nonsense = A").unwrap_err().contains("unknown action"));
         assert!(Keymap::parse("undo = Hyper+A").unwrap_err().contains("unknown modifier"));
         assert!(Keymap::parse("undo = A\nredo = A").unwrap_err().contains("already bound"));
+    }
+
+    #[test]
+    fn a_keymap_saved_before_an_action_existed_gets_its_keys_where_they_are_free() {
+        let old = "undo = Ctrl+Z\nadd-marker = Ctrl+X, M\npaste =".to_string();
+        let k = Keymap::parse(&with_added_actions(old)).unwrap();
+        assert_eq!(k.keys_of(Action::Copy), "Ctrl+C");
+        assert_eq!(k.keys_of(Action::Cut), "", "Ctrl+X is the user's");
+        assert_eq!(k.lookup(Key::X, None, Modifiers::COMMAND), Some(Action::AddMarker));
+        assert_eq!(k.keys_of(Action::Paste), "", "unbound on purpose");
+        assert_eq!(k.keys_of(Action::Redo), "", "left out of the file as before");
+        assert_eq!(with_added_actions(DEFAULT_KEYMAP.to_string()), DEFAULT_KEYMAP);
     }
 
     #[test]

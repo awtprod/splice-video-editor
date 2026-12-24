@@ -256,3 +256,36 @@ fn a_key_at_the_playhead_the_ramp_sound_and_removing_the_ramp() {
     assert!(c.ramp().is_none());
     assert_eq!(c.duration, before.duration);
 }
+
+#[test]
+fn a_freeze_shows_the_frame_under_the_playhead_on_the_monitor_and_in_the_export() {
+    let dir = common::scratch("ramp-freeze");
+    let counter = counter(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let clip = one_clip(&mut app, &counter);
+    let length = app.doc.project().clip(&clip).unwrap().duration;
+    app.run(Command::Seek(rate().frames(20))).unwrap();
+    app.run(Command::Action(splice_app::keymap::Action::FreezeFrame)).unwrap();
+    let p = app.doc.project().clone();
+    assert_eq!(p.timeline_end(), length, "nothing moved");
+    assert_eq!(p.clips.iter().filter(|c| c.kind == ClipKind::Audio).count(), 1, "the sound plays on in one piece");
+    app.show_tab(Tab::Inspector);
+    let mut h = harness(app, Some(rs), [1600.0, 1200.0]);
+    assert!(h.query_by_label_contains("A freeze frame").is_some(), "the inspector says what it is");
+    let source_out = format!("{:.3} s", rate().frames(20).as_secs_f64());
+    assert_eq!(h.get_all_by_label(&source_out).count(), 2, "it uses one instant of its source: In and Out");
+    // The frame before, the first frozen one and the last: 19, 20 and 20.
+    let last = rate().frame_round(length) - 1;
+    for (at, source) in [(19, 19), (20, 20), (last, 20)] {
+        h.state_mut().run(Command::Seek(rate().frames(at))).unwrap();
+        settle(&mut h);
+        let gpu = h.state().gpu.clone().unwrap();
+        let (mw, mh, md) = h.state().program.view.read_display(&gpu).unwrap();
+        let mon = f64::from(md[((mh / 2 * mw + mw / 2) * 4) as usize]);
+        let exp = display_code(export_frame(&mut h, &dir, &format!("freeze-{at}"))[(360 * 1280 + 640) * 3]);
+        let want = display_code(source_frame(&counter, source)[0]);
+        println!("frame {at}: monitor {mon}, export {exp:.1}, source frame {source} {want:.1}");
+        assert!((mon - want).abs() <= 1.6 && (exp - want).abs() <= 1.6, "frame {at}");
+    }
+    shoot(&mut h, "ramp-freeze");
+}

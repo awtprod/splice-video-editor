@@ -430,6 +430,11 @@ impl Stream {
         self.wanted = Some(n);
     }
 
+    /// The next [`Stream::seek`] hands out its frame even if it was the last one shown.
+    pub fn show_again(&mut self) {
+        self.shown = None;
+    }
+
     /// Plays from `from` at `rate` (frames of source per frame of its own rate; negative is
     /// reverse). Whole-number rates above 1 skip frames (shuttle).
     pub fn play(&mut self, from: u64, rate: f64) {

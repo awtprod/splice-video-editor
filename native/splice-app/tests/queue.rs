@@ -16,7 +16,7 @@ use egui_kittest::kittest::Queryable as _;
 use splice_app::app::{SpliceApp, Tab};
 use splice_app::commands::Command;
 use splice_app::dialogs::Dialog;
-use splice_app::export::{ExportSettings, Mixdown};
+use splice_app::export::{Colour, ExportSettings, Mixdown};
 use splice_app::guard::Leave;
 use splice_app::queue::State;
 use splice_app::recipe::VideoRate;
@@ -651,6 +651,85 @@ fn the_dialog_offers_presets_quality_and_a_size_and_remembers_them() {
     assert!(splice_app::guard::same_file(s.path.parent().unwrap(), &folder), "{}", s.path.display());
     let again = common::app(&dir);
     assert_eq!(again.prefs.last_export, h.state().prefs.last_export);
+}
+
+/// The Export dialog's lists, top to bottom (the panels under it have lists of their own).
+fn export_lists(h: &Harness<'_, SpliceApp>, count: usize) -> Vec<Pos2> {
+    let all: Vec<Pos2> = h.get_all_by_role(Role::ComboBox).map(|c| c.rect().center()).collect();
+    all[all.len() - count..].to_vec()
+}
+
+/// Every list of the Export dialog opens on top of it, each time the dialog is opened: a click
+/// where an entry is drawn picks it (it goes to whatever is on top there).
+#[test]
+fn the_export_dialogs_lists_are_on_top_of_it_every_time() {
+    let _serial = serial();
+    let dir = common::scratch("queue-lists");
+    let m = common::media(&dir);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    app.prefs.ffmpeg = users_ffmpeg();
+    cut(&mut app, &m, 1);
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    let ctx = h.ctx.clone();
+    // Its line in the dialog, once known, moves what is under it.
+    step_until(&mut h, "the encoder check", |a| {
+        splice_app::encoders::state("h264", a.prefs.ffmpeg.as_deref(), &ctx).is_some()
+    });
+    // A press and its release in one frame, and a frame each: egui orders the two differently.
+    let tap = |h: &mut Harness<'_, SpliceApp>, at: Pos2, within_a_frame: bool| {
+        if within_a_frame {
+            h.event(Event::PointerMoved(at));
+            h.step();
+            for pressed in [true, false] {
+                let button = PointerButton::Primary;
+                h.input_mut().events.push(Event::PointerButton {
+                    pos: at,
+                    button,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+        } else {
+            press_at(h, at);
+        }
+        steps(h, 3);
+    };
+    for (opened, within_a_frame) in [(1, false), (2, false), (3, true), (4, true)] {
+        open_export(&mut h);
+        let before = dialog(&h);
+        assert_eq!((before.preset.as_str(), before.rate), ("prores_hq", None), "the dialog starts afresh");
+        // The preset brings the sound's bit rate, a list more.
+        for (list, of, entry) in [
+            (0, 5, "YouTube and Vimeo, 1080p"),
+            (2, 6, "192 kb/s"),
+            (3, 6, "25"),
+            (4, 6, "Rec. 709 (full range)"),
+            (5, 6, "Mono"),
+            (1, 6, "ProRes 422 LT (.mov)"),
+        ] {
+            let at = export_lists(&h, of)[list];
+            tap(&mut h, at, within_a_frame);
+            let entry_at = h.get_all_by_label(entry).last().unwrap().rect().center();
+            if list == 0 || list == 4 {
+                shoot(&mut h, &format!("queue-11-list-{list}-opened-{opened}"));
+            }
+            tap(&mut h, entry_at, within_a_frame);
+            assert!(!egui::Popup::is_any_open(&h.ctx), "time {opened}: the click on {entry} closed its list");
+        }
+        let s = dialog(&h);
+        assert_eq!(
+            (s.preset.as_str(), s.size, s.sound_rate),
+            ("prores_lt", Some((1920, 1080)), 192_000),
+            "time {opened}"
+        );
+        assert_eq!(
+            (s.rate, s.colour, s.mixdown),
+            (FrameRate::new(25, 1), Colour::Rec709Full, Mixdown::Mono),
+            "time {opened}"
+        );
+        click(&mut h, "Cancel");
+        assert!(h.state().dialog.is_none());
+    }
 }
 
 /// With no encoder, the dialog refuses and stays open; nothing starts only to fail.
