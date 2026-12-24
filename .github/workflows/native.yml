@@ -90,7 +90,7 @@ defaults:
 jobs:
   # splice-model is pure data and logic (no FFmpeg, no GPU): its own job builds and tests it with
   # neither installed, on both platforms, including the replay of the reference editor's traces
-  # (native/conformance/traces). The linux and windows jobs also test it as part of the workspace.
+  # (native/conformance/traces). The test shards (linux-tests, windows-tests) also run its tests.
   model:
     strategy:
       fail-fast: false
@@ -161,7 +161,7 @@ jobs:
       # (tests/resolve_save.rs); here a missing tool fails them instead of skipping them.
       - name: FFmpeg for the save tests (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update -q && sudo apt-get install -y -q ffmpeg
+        run: native/ci/apt_install.sh ffmpeg
       - name: FFmpeg for the save tests (Windows)
         if: runner.os == 'Windows'
         run: choco install ffmpeg -y --no-progress
@@ -182,12 +182,32 @@ jobs:
           python3 tests/nle_premiere_parity.py native/target/release/splice-nleprojects 2>&1 | tee "$RUNNER_TEMP/nle-premiere-parity.log"
           python3 tests/nle_resolve_write_parity.py native/target/release/splice-nleprojects 2>&1 | tee "$RUNNER_TEMP/nle-resolve-write-parity.log"
 
+  # Builds the FFmpeg SDK once when its recipe changed (4 min on Linux, 12 on Windows) and puts it in
+  # the cache, for the jobs that need this one to restore; about half a minute when it is there.
+  linux-sdk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./native/ffmpeg
+
+  windows-sdk:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: ./native/ffmpeg
+
   linux:
     runs-on: ubuntu-latest
-    # Lint, tests and leak check; linux-release builds the release binaries. 55: these steps took
-    # 45 to 49 min on the slowest measured runner (2026-12-24: tests 38, leak check and clippy 3.5
-    # each); a cold SDK build adds about 4 minutes.
-    timeout-minutes: 55
+    needs: linux-sdk
+    # Lint and leak check; linux-tests runs the tests and linux-release builds the release binaries.
+    # 30: about 12 (2026-12-24: leak check and clippy 3.5 each, setup 2).
+    timeout-minutes: 30
     env:
       GPL_SHA256: 41e9c565594c390622cf968d82fa4135d9e9a11d06c1515644288cbc844e3380
     steps:
@@ -197,10 +217,9 @@ jobs:
       - name: System packages
         run: |
           set -euo pipefail
-          sudo apt-get update -q
           # lavapipe (software Vulkan), the Vulkan loader, libclang for bindgen, ALSA, X11/Wayland
           # headers for winit, and Xvfb for the windowed smoke test.
-          sudo apt-get install -y -q --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools libva-drm2 \
+          native/ci/apt_install.sh --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools libva-drm2 \
             clang libclang-dev pkg-config libasound2-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev \
             libxcursor-dev libxi-dev libxrandr-dev xvfb xauth
       - name: Rust toolchain (pinned in native/rust-toolchain.toml)
@@ -235,6 +254,11 @@ jobs:
         run: |
           set -euo pipefail
           vulkaninfo --summary 2>&1 | grep -E 'deviceName|driverName|apiVersion' | head -6
+      - name: Every crate and test file is in a test shard
+        working-directory: native
+        run: |
+          python3 ci/test_shards.py --self-test
+          python3 ci/test_shards.py check
       - name: Format
         working-directory: native
         run: cargo fmt --all --check
@@ -259,13 +283,6 @@ jobs:
       - name: Clippy
         working-directory: native
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      - name: Test
-        env:
-          LD_LIBRARY_PATH: ${{ runner.temp }}/lgpl/lib
-          # splice-app's off-screen interface tests render on lavapipe and keep their screenshots.
-          SPLICE_SCREENS: ${{ runner.temp }}/screens
-        working-directory: native
-        run: cargo test --locked -- --nocapture 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: Leak check (AddressSanitizer + LeakSanitizer on the decode tests)
         working-directory: native
         env:
@@ -283,11 +300,83 @@ jobs:
           cargo test --locked -p splice-media --target x86_64-unknown-linux-gnu -- --test-threads 2 2>&1 \
             | tee "$RUNNER_TEMP/asan.log"
           ! grep -q 'LeakSanitizer\|AddressSanitizer' "$RUNNER_TEMP/asan.log"
+
+  # The tests, in shards that run side by side (ci/test-shards.txt says which crates and test files
+  # each runs; the lint jobs check that every one is in a shard). Each builds what it tests: the
+  # build cache holds the FFmpeg SDK and the test commands only, both restored here, so the shards
+  # leave it as it is.
+  linux-tests:
+    needs: linux-sdk
+    runs-on: ubuntu-latest
+    # 40: the longest, app-1, took 17 (2026-12-24).
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [app-1, app-2, engine, model]
+    name: linux-tests (${{ matrix.shard }})
+    env:
+      GPL_SHA256: 41e9c565594c390622cf968d82fa4135d9e9a11d06c1515644288cbc844e3380
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: System packages
+        run: |
+          set -euo pipefail
+          # lavapipe (software Vulkan), the Vulkan loader, libclang for bindgen, ALSA, X11/Wayland
+          # headers for winit, and Xvfb for the windowed smoke test.
+          native/ci/apt_install.sh --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools libva-drm2 \
+            clang libclang-dev pkg-config libasound2-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev \
+            libxcursor-dev libxi-dev libxrandr-dev xvfb xauth
+      - name: Rust toolchain (pinned in native/rust-toolchain.toml)
+        working-directory: native
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal
+          rustc --version
+          test "$(rustc --version | cut -d' ' -f2)" = "$channel"
+      - uses: ./native/ffmpeg
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/downloads
+          key: ffmpeg-linux-${{ env.GPL_SHA256 }}
+      - name: GPL test commands, checksums verified
+        run: |
+          set -euo pipefail
+          dl="$RUNNER_TEMP/downloads"; mkdir -p "$dl"
+          fetch() { [ -f "$dl/$1" ] || curl -sSfL --retry 3 -o "$dl/$1" "$FFMPEG_RELEASE/$1"; echo "$2  $dl/$1" | sha256sum -c -; }
+          fetch "$FFMPEG_BUILD-linux64-gpl-8.1.tar.xz" "$GPL_SHA256"
+          mkdir -p "$RUNNER_TEMP/lgpl" "$RUNNER_TEMP/gpl"
+          tar xJf "$dl/$FFMPEG_BUILD-linux64-gpl-8.1.tar.xz" -C "$RUNNER_TEMP/gpl" --strip-components=1
+          {
+            echo "FFMPEG_DIR=$RUNNER_TEMP/lgpl"
+            echo "SPLICE_TEST_FFMPEG=$RUNNER_TEMP/gpl/bin/ffmpeg"
+            echo "SPLICE_TEST_FFPROBE=$RUNNER_TEMP/gpl/bin/ffprobe"
+            echo "SPLICE_TEST_TMP=$RUNNER_TEMP/splice-tests"
+          } >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/splice-tests"
+      - name: Software GPU
+        run: |
+          set -euo pipefail
+          vulkaninfo --summary 2>&1 | grep -E 'deviceName|driverName|apiVersion' | head -6
+      - name: Test
+        env:
+          LD_LIBRARY_PATH: ${{ runner.temp }}/lgpl/lib
+          # splice-app's off-screen interface tests render on lavapipe and keep their screenshots.
+          SPLICE_SCREENS: ${{ runner.temp }}/screens
+        working-directory: native
+        run: python3 ci/test_shards.py run ${{ matrix.shard }} 2>&1 | tee "$RUNNER_TEMP/test.log"
+      - name: Every program built here links the SDK's FFmpeg
+        # splice-media's licence test looks at the programs of its own shard.
+        working-directory: native
+        run: python3 ci/check_ffmpeg_licence.py --built target/debug "$FFMPEG_DIR/lib"
       - name: Upload editor screenshots
-        if: always()
+        if: always() && startsWith(matrix.shard, 'app-')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: splice-app-screens-linux
+          name: splice-app-screens-linux-${{ matrix.shard }}
           path: ${{ runner.temp }}/screens
           if-no-files-found: error
           retention-days: 14
@@ -308,10 +397,9 @@ jobs:
       - name: System packages
         run: |
           set -euo pipefail
-          sudo apt-get update -q
           # lavapipe (software Vulkan), the Vulkan loader, libclang for bindgen, ALSA, X11/Wayland
           # headers for winit, and Xvfb for the windowed smoke test.
-          sudo apt-get install -y -q --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools libva-drm2 \
+          native/ci/apt_install.sh --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools libva-drm2 \
             clang libclang-dev pkg-config libasound2-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev \
             libxcursor-dev libxi-dev libxrandr-dev xvfb xauth
       - name: Rust toolchain (pinned in native/rust-toolchain.toml)
@@ -460,9 +548,8 @@ jobs:
       - name: System packages (run time only)
         run: |
           set -euo pipefail
-          sudo apt-get update -q
           # lavapipe (software Vulkan), the Vulkan loader and ALSA for the release binaries.
-          sudo apt-get install -y -q --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools libva-drm2 \
+          native/ci/apt_install.sh --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools libva-drm2 \
             libasound2-dev
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -593,10 +680,10 @@ jobs:
 
   windows:
     runs-on: windows-latest
-    # Lint and tests; the release build, its smoke test and the package are in windows-release,
-    # beside this job. 65: the slowest measured run of these steps is 53 min (2026-12-24, a runner
-    # half as slow again as usual: clippy 5.3, test build 14, tests 33); usually about 30.
-    timeout-minutes: 65
+    needs: windows-sdk
+    # Lint; windows-tests runs the tests, and the release build, its smoke test and the package are
+    # in windows-release, beside this job. 30: about 8 (2026-12-24: clippy 5.3 at most).
+    timeout-minutes: 30
     env:
       GPL_SHA256: 401dffcf14c301082e1fc03b0bc876b92ea676bfc521fc56e80a1537d137034f
       # bindgen's libclang (LLVM is on the runner image).
@@ -640,6 +727,11 @@ jobs:
           # The LGPL DLLs on PATH for the test binaries.
           echo "$lgpl\\bin" >> "$GITHUB_PATH"
           mkdir -p "$RUNNER_TEMP/splice-tests"
+      - name: Every crate and test file is in a test shard
+        working-directory: native
+        run: |
+          python ci/test_shards.py --self-test
+          python ci/test_shards.py check
       - name: Format
         working-directory: native
         run: cargo fmt --all --check
@@ -665,17 +757,72 @@ jobs:
       - name: Clippy
         working-directory: native
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+  # The tests in the same shards as linux-tests.
+  windows-tests:
+    needs: windows-sdk
+    runs-on: windows-latest
+    # 45: the longest, app-1, took 24 (2026-12-24; the one job that ran them all took 54).
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [app-1, app-2, engine, model]
+    name: windows-tests (${{ matrix.shard }})
+    env:
+      GPL_SHA256: 401dffcf14c301082e1fc03b0bc876b92ea676bfc521fc56e80a1537d137034f
+      # bindgen's libclang (LLVM is on the runner image).
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      # The software adapter is WARP through Direct3D 12.
+      WGPU_BACKEND: dx12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Rust toolchain (pinned in native/rust-toolchain.toml)
+        working-directory: native
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal
+          rustc --version
+          test "$(rustc --version | cut -d' ' -f2)" = "$channel"
+      - uses: ./native/ffmpeg
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/downloads
+          key: ffmpeg-windows-${{ env.GPL_SHA256 }}
+      - name: GPL test commands, checksums verified
+        run: |
+          set -euo pipefail
+          dl="$RUNNER_TEMP/downloads"; mkdir -p "$dl"
+          fetch() { [ -f "$dl/$1" ] || curl -sSfL --retry 3 -o "$dl/$1" "$FFMPEG_RELEASE/$1"; echo "$2  $dl/$1" | sha256sum -c -; }
+          fetch "$FFMPEG_BUILD-win64-gpl-8.1.zip" "$GPL_SHA256"
+          # The runner image has no unzip; Windows' own tar (bsdtar) reads zip files.
+          mkdir -p "$RUNNER_TEMP/gpl-zip"
+          "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$dl/$FFMPEG_BUILD-win64-gpl-8.1.zip")" -C "$(cygpath -w "$RUNNER_TEMP/gpl-zip")"
+          lgpl=$(cygpath -w "$RUNNER_TEMP/lgpl")
+          gpl=$(cygpath -w "$RUNNER_TEMP/gpl-zip/$FFMPEG_BUILD-win64-gpl-8.1")
+          {
+            echo "FFMPEG_DIR=$lgpl"
+            echo "SPLICE_TEST_FFMPEG=$gpl\\bin\\ffmpeg.exe"
+            echo "SPLICE_TEST_FFPROBE=$gpl\\bin\\ffprobe.exe"
+            echo "SPLICE_TEST_TMP=$(cygpath -w "$RUNNER_TEMP/splice-tests")"
+          } >> "$GITHUB_ENV"
+          # The LGPL DLLs on PATH for the test binaries.
+          echo "$lgpl\\bin" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/splice-tests"
       - name: Test
         working-directory: native
         env:
           # splice-app's off-screen interface tests render on WARP and keep their screenshots.
           SPLICE_SCREENS: ${{ runner.temp }}/screens
-        run: cargo test --locked -- --nocapture 2>&1 | tee "$RUNNER_TEMP/test.log"
+        run: python ci/test_shards.py run ${{ matrix.shard }} 2>&1 | tee "$RUNNER_TEMP/test.log"
       - name: Upload editor screenshots
-        if: always()
+        if: always() && startsWith(matrix.shard, 'app-')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: splice-app-screens-windows
+          name: splice-app-screens-windows-${{ matrix.shard }}
           path: ${{ runner.temp }}/screens
           if-no-files-found: error
           retention-days: 14

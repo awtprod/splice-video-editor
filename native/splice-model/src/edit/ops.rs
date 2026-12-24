@@ -474,19 +474,54 @@ pub(super) fn sound_choice(c: &Clip) -> bool {
     own_sound_transition(c) || c.audio_transition == Some(AudioTransition::Cut)
 }
 
-/// A clip that lost its transition: its id, links and start.
-pub(super) type Lost = (ClipId, Option<LinkGroupId>, Time);
+/// The clips that lost their transition in an edit, for what was chosen for their sounds.
+#[derive(Default)]
+pub(super) struct Lost {
+    clips: HashSet<ClipId>,
+    /// Their links and starts, and whether a picture's transition is among them: a linked sound that
+    /// starts with a picture came in with it. (A camera clip can lose its sound's crossfade alone.)
+    links: HashMap<(LinkGroupId, Time), bool>,
+}
 
-/// Whether the sound of `c` was chosen for a transition that is `lost`: its own or its linked
-/// picture's. (Told to cut under a picture that still has one, it is for that one.)
-pub(super) fn choice_lost(c: &Clip, lost: &[Lost], mut others: impl Iterator<Item = Arc<Clip>>) -> bool {
-    let with = |g: &Option<LinkGroupId>, start: Time| g.is_some() && *g == c.link_group && start == c.start;
-    sound_choice(c)
-        && lost.iter().any(|(id, g, start)| *id == c.id || with(g, *start))
-        && (own_sound_transition(c)
-            || c.kind != ClipKind::Audio
-            || !others
-                .any(|o| o.kind == ClipKind::Video && with(&o.link_group, o.start) && is_blend(&o.transition_kind())))
+impl Lost {
+    /// `c`, as it was, lost its transition.
+    pub(super) fn add(&mut self, c: &Clip) {
+        self.clips.insert(c.id.clone());
+        if let Some(g) = &c.link_group {
+            *self.links.entry((g.clone(), c.start)).or_default() |=
+                c.kind == ClipKind::Video && c.transition_kind() != Transition::None;
+        }
+    }
+
+    /// The one rule for what was chosen for a sound (a crossfade, a dip or a cut): it was for the
+    /// clip's own transition or a linked picture's, and goes when one of them went and none is left.
+    /// The places in `clips`, as they are now, of those whose choice goes.
+    pub(super) fn choices<'a>(&self, clips: impl Iterator<Item = &'a Arc<Clip>> + Clone) -> Vec<usize> {
+        if self.clips.is_empty() {
+            return Vec::new();
+        }
+        let blends = |c: &Clip| is_blend(&c.transition_kind());
+        let link = |c: &Clip| c.link_group.clone().map(|g| (g, c.start)).filter(|l| self.links.contains_key(l));
+        let pictures = clips.clone().filter(|c| c.kind == ClipKind::Video && blends(c));
+        let left: HashSet<_> = pictures.filter_map(|c| link(c)).collect();
+        let goes = |c: &Clip| {
+            let with = if c.kind == ClipKind::Audio { link(c) } else { None };
+            (self.clips.contains(&c.id) || with.as_ref().is_some_and(|l| self.links[l]))
+                && with.is_none_or(|l| !left.contains(&l))
+        };
+        let gone = clips.enumerate().filter(|(_, c)| sound_choice(c) && !blends(c) && goes(c));
+        gone.map(|(i, _)| i).collect()
+    }
+}
+
+/// Takes away in `next` what was chosen for a sound whose transition is `lost`, also on a track the
+/// edit is not on (one locked in `p` is left as it is).
+fn drop_choices(p: &Project, next: &mut Project, lost: &Lost) {
+    for i in lost.choices(next.clips.iter()) {
+        if !p.track_locked(&next.clips[i].kind, next.clips[i].track) {
+            next.clips.make_mut(i).audio_transition = None;
+        }
+    }
 }
 
 /// `clearRange`: remove material between two times on the given lanes, cutting clips that
@@ -501,7 +536,7 @@ pub(super) fn clear_range(
     ids: &mut Ids,
 ) -> Result<LinkSides> {
     let crossing = |c: &Clip| lane_in(lanes, c) && c.start < to - E6 && c.end() > from + E6;
-    let mut cleared = Vec::new();
+    let mut lost = Lost::default();
     for i in 0..source.clips.len() {
         let c = &source.clips[i];
         let t = c.transition_kind();
@@ -512,22 +547,16 @@ pub(super) fn clear_range(
         let tail = head + requested_transition_length(source, c);
         let cut_in_range = c.start >= from - E6 && if lift { c.start <= to + E6 } else { c.start < to - E6 };
         if cut_in_range || (head < to - E6 && tail > from + E6) {
+            lost.add(c);
             let mut c = source.clips.make_mut(i);
             c.transition = Some(Transition::None);
             c.transition_before = None;
             c.transition_duration = None;
             c.transition_clock = None;
             c.transition_match_name = None;
-            cleared.push((c.id.clone(), c.link_group.clone(), c.start));
         }
     }
-    // What was chosen for the sound of a transition goes with it.
-    for i in 0..source.clips.len() {
-        let c = &source.clips[i];
-        if lane_in(lanes, c) && choice_lost(c, &cleared, source.clips.iter().cloned()) {
-            source.clips.make_mut(i).audio_transition = None;
-        }
-    }
+    drop_choices(base, source, &lost);
     let touched: HashSet<LinkGroupId> =
         source.clips.iter().filter(|c| crossing(c)).filter_map(|c| c.link_group.clone()).collect();
     let spanning: HashSet<LinkGroupId> = source
@@ -1274,20 +1303,10 @@ pub fn update_clip(p: &ValidProject, id: &str, patch: &ClipPatch, ctx: Ctx) -> O
             }
         }
     }
-    // What was chosen for the picture's own sound, or its linked one, was for the picture's
-    // transition, and goes with it (a locked track is left as it is).
     if patch.transition == Some(Transition::None) && clip.kind == ClipKind::Video && is_blend(&clip.transition_kind()) {
-        for i in 0..next.clips.len() {
-            let c = &next.clips[i];
-            let linked = clip.link_group.is_some() && c.link_group == clip.link_group && c.start == clip.start;
-            if (c.id == clip.id || linked)
-                && sound_choice(c)
-                && !is_blend(&c.transition_kind())
-                && !p.track_locked(&c.kind, c.track)
-            {
-                next.clips.make_mut(i).audio_transition = None;
-            }
-        }
+        let mut lost = Lost::default();
+        lost.add(clip);
+        drop_choices(p, &mut next, &lost);
     }
     commit(p, next, ctx)
 }

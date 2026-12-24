@@ -50,8 +50,7 @@ jobs:
       - name: Linux build packages and a software Vulkan driver
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
+          native/ci/apt_install.sh --no-install-recommends pkg-config libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libx11-dev libxcb1-dev libfontconfig-dev libvulkan1 mesa-vulkan-drivers xvfb
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

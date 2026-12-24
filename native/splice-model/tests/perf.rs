@@ -8,6 +8,9 @@
 //! Debug builds also run the full validator after every edit (to prove the incremental one
 //! equivalent), so the timing assertion runs in release builds only:
 //!
+//! Bulk edits (thousands of shots at once) are held to what the same edit costs without a choice made
+//! for any sound: that must not make it many times slower.
+//!
 //! ```text
 //! cargo test -p splice-model --release --test perf -- --nocapture
 //! ```
@@ -17,9 +20,16 @@ use std::time::Instant;
 use serde_json::{Value, json};
 use splice_model::edit::Edge;
 use splice_model::edit::Ids;
+use splice_model::edit::clipboard::{PasteMode, Pasted, Target, copy_clips, paste_clips};
 use splice_model::edit::ops::{self, Ctx, Move};
 use splice_model::migrate::{ImportOptions, import_reference};
-use splice_model::{Time, ValidProject};
+use splice_model::{ClipId, Time, ValidProject};
+
+/// One timing at a time.
+fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// The benchmark timeline (for profiling from other tests).
 pub fn build_pub(n: usize, tracks: i64) -> Value {
@@ -138,6 +148,7 @@ fn timings(p: &ValidProject) -> Vec<(&'static str, f64)> {
 
 #[test]
 fn local_edits_stay_fast_at_scale() {
+    let _serial = serial();
     println!("\n| Clips | move | trim | split | slip | roll | add marker |");
     println!("|---:|---:|---:|---:|---:|---:|---:|");
     // Debug builds re-validate everything after each edit, so they time the small size only.
@@ -157,5 +168,80 @@ fn local_edits_stay_fast_at_scale() {
         for (label, ms) in results {
             assert!(ms <= bound, "{label} on {n} clips took {ms:.3} ms, over the {bound} ms bound");
         }
+    }
+}
+
+/// `shots` linked shots of 2 s in a row, each dissolved into the next, their sounds told to cut or not.
+fn row(shots: usize, told: bool) -> ValidProject {
+    let mut clips = Vec::new();
+    for i in 0..shots {
+        let base = json!({"mediaId": "m", "start": i * 2, "duration": 2, "in": 5, "linkGroup": format!("g{i}")});
+        let (mut v, mut a) = (base.clone(), base);
+        for (c, id, kind, track) in [(&mut v, "v", "video", 1), (&mut a, "a", "audio", -1)] {
+            c["id"] = json!(format!("{id}{i}"));
+            c["type"] = json!(kind);
+            c["track"] = json!(track);
+        }
+        v["embeddedAudio"] = json!(false);
+        if i > 0 {
+            v["transition"] = json!("dissolve");
+            v["transitionDuration"] = json!(0.4);
+            if told {
+                a["audioTransition"] = json!("cut");
+            }
+        }
+        clips.extend([v, a]);
+    }
+    let project = json!({"name": "row", "width": 640, "height": 360, "fps": 25, "clips": clips, "media": [
+        {"id": "m", "name": "m", "src": "m.mp4", "type": "video", "duration": 60, "audioChannels": 2}]});
+    import_reference(&project, ImportOptions::default()).and_then(|i| i.valid()).expect("valid")
+}
+
+/// Extract of nearly every shot, copy of every other one, and a paste of 3 in 5 over the others.
+fn bulk(p: &ValidProject, shots: usize) -> [(&'static str, f64); 3] {
+    let ctx = |s: usize| Ctx { time: Time::from_secs(s as i64), selected: None, linking: true, block: None };
+    let mark = |p: &ValidProject, edge, s| ops::set_mark(p, edge, Some(Time::from_secs(s as i64)), ctx(0)).unwrap();
+    let marked = mark(&mark(p, Edge::Start, shots / 50).expect("a mark"), Edge::End, shots * 2 - shots / 50);
+    let marked = marked.expect("a mark");
+    let ids = |of: &mut dyn Iterator<Item = usize>| of.map(|i| ClipId::from(format!("v{i}"))).collect::<Vec<_>>();
+    let alternate = ids(&mut (1..shots).step_by(2));
+    let set = copy_clips(p, &ids(&mut (shots / 5..shots * 4 / 5)), true).unwrap();
+    let here = Target { same_document: true, open: &[] };
+    let paste = || {
+        let (mut ids, mut made) = (Ids::counter("n"), Pasted::default());
+        paste_clips(p, &set, PasteMode::Overwrite, here, ctx(shots / 5 + 1), &mut ids, &mut made)
+    };
+    let (extract, r) = median(1, || ops::lift_range(&marked, true, ctx(0), &mut Ids::counter("n")));
+    assert!(matches!(r, Ok(Some(_))), "extract");
+    let (copy, r) = median(1, || copy_clips(p, &alternate, true).map(|s| s.clips.len()));
+    assert_eq!(r.unwrap(), alternate.len() * 2);
+    let (over, r) = median(1, paste);
+    assert!(matches!(r, Ok(Some(_))), "paste");
+    [("extract", extract), ("copy every other shot", copy), ("paste over", over)]
+}
+
+#[test]
+fn a_choice_for_every_sound_does_not_slow_down_bulk_edits() {
+    let _serial = serial();
+    // (A debug build validates everything again after each edit: it only runs them.)
+    let (shots, reps) = if cfg!(debug_assertions) { (100, 1) } else { (5_000, 9) };
+    let rows = [false, true].map(|told| row(shots, told));
+    // The fastest of runs taken in turn: what else the machine does meanwhile slows down both.
+    let mut best = rows.each_ref().map(|p| bulk(p, shots));
+    for _ in 1..reps {
+        for (best, p) in best.iter_mut().zip(&rows) {
+            for (b, (_, ms)) in best.iter_mut().zip(bulk(p, shots)) {
+                b.1 = b.1.min(ms);
+            }
+        }
+    }
+    let [plain, told] = best;
+    println!("\n| {} clips | No sound told | Every sound told to cut |\n|---|---:|---:|", shots * 2);
+    for ((label, a), (_, b)) in plain.iter().zip(&told) {
+        println!("| {label} | {a:.1} ms | {b:.1} ms |");
+    }
+    for ((label, a), (_, b)) in plain.iter().zip(&told) {
+        // (Looking for each sound's picture among all the clips took 200 to 800 ms.)
+        assert!(cfg!(debug_assertions) || *b <= a * 4.0 + 50.0, "{label}: {b:.1} ms, {a:.1} ms without a choice");
     }
 }

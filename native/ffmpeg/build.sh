@@ -32,7 +32,12 @@ prefix=$deps
 platform_flags=()
 case "$platform" in
 linux)
-    apt-get install -y --no-install-recommends "$src/libva-dev.deb" "$src/libdrm-dev.deb"
+    # What they depend on is fetched: with a time limit, against a mirror that crawls.
+    for try in 1 2 3; do
+        timeout -k 10 120 apt-get -o Acquire::Retries=3 -o Acquire::https::Timeout=20 \
+            install -y --no-install-recommends "$src/libva-dev.deb" "$src/libdrm-dev.deb" && break
+        [ "$try" -lt 3 ]
+    done
     cp /usr/share/doc/libva-dev/copyright "$out/notices/libva.txt"
     cp /usr/share/doc/libdrm-dev/copyright "$out/notices/libdrm.txt"
     platform_flags+=(--build-suffix=-splice --enable-vaapi --enable-libdrm --enable-encoder=h264_vaapi,hevc_vaapi,av1_vaapi)

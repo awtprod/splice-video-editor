@@ -20,8 +20,7 @@ jobs:
           python-version: '3.14'
       - name: Install FFmpeg and the pinned test-only AAF readers
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q ffmpeg
+          native/ci/apt_install.sh ffmpeg
           # pyaaf2 and olefile read back every AAF the tests write; they are test-only and never shipped.
           python -m venv "$RUNNER_TEMP/aaf-venv"
           "$RUNNER_TEMP/aaf-venv/bin/pip" install --require-hashes -r tests/aaf-test-requirements.txt

@@ -17,6 +17,7 @@ on:
     paths:
       - 'native/packaging/**'
       - 'native/ffmpeg/**'
+      - 'native/ci/apt_install.sh'
       - 'native/deny.toml'
       - 'native/splice-app/src/about.rs'
       - '.github/workflows/native-release.yml'

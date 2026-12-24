@@ -13,6 +13,7 @@ use splice_model::migrate::{ImportOptions, export_reference, import_reference};
 use splice_model::schema::TrackRef;
 use splice_model::{Time, ValidProject};
 use splice_nleprojects::cli::Roots;
+use splice_nleprojects::premiere::document::{Framing, compress};
 use splice_nleprojects::premiere::{OpenOptions, mark_cuts, open_project, save_project};
 
 const TICKS: i64 = 254_016_000_000;
@@ -775,6 +776,11 @@ fn a_sound_right_after_a_faded_one_is_named_and_can_be_told_to_cut() {
     assert!(e.contains("not with another sound on the audio track of the shot before it in the way"), "{e}");
     assert!(e.contains("To save, move or delete that sound, or remove"), "{e}");
     save_project(&on(2, json!({})), &roots).unwrap_or_else(|e| panic!("refused: {e}"));
+    // Also when that sound comes in with a transition of its own: told to cut it would still be there.
+    let own = json!({"transition": "dissolve", "transitionDuration": 8, "transitionBefore": 0, "in": 40, "start": 100});
+    let e = refusal(&on(1, own.clone()), &roots);
+    assert!(e.contains("another sound on the audio track of the shot before it") && !e.contains("to Cut"), "{e}");
+    save_project(&on(2, own), &roots).unwrap_or_else(|e| panic!("refused: {e}"));
     // And where the picture cuts, a sound that crossfades by itself.
     let own = |told: &str| {
         let mut other = sound(1, 100, 50);
@@ -882,4 +888,30 @@ fn a_sound_that_cuts_under_its_picture_is_still_a_cut_when_opened_again() {
     let mut outer = json!({"fps": 25, "clips": [], "media": [{"id": "n", "nestedProject": inner}]});
     mark_cuts(&mut outer);
     assert_eq!(marks(&outer["media"][0]["nestedProject"]), 1);
+}
+
+#[test]
+fn a_transition_only_premiere_knows_is_refused_when_it_is_changed_a_little() {
+    let made = save(&cut_with(with("dissolve", 30, 15)));
+    let mut xml = String::new();
+    flate2::read::GzDecoder::new(&made[..]).read_to_string(&mut xml).unwrap();
+    let p = open(
+        &compress(xml.replace("Constant Gain", "Exponential Fade").as_bytes(), Some(&Framing::default_header())),
+        1,
+    );
+    let at = p["clips"].as_array().unwrap().iter().position(|c| c["type"] == "audio" && c["transition"] == "native");
+    let at = at.expect("the sound with it");
+    for key in ["transitionDuration", "transitionBefore"] {
+        let by = |seconds: f64| {
+            let mut p = p.clone();
+            p["clips"][at][key] = json!(p["clips"][at][key].as_f64().unwrap() + seconds);
+            p
+        };
+        // (To the last bit is no change: the application holds times in a unit of its own.)
+        assert_eq!(transitions(&save(&by(1e-9)), "Audio").len(), 1);
+        for seconds in [5e-6, 0.001, seconds(1), 0.09, -0.09] {
+            let e = refusal(&by(seconds), &Roots::default());
+            assert!(e.contains("transition of Premiere's own"), "{key} by {seconds}: {e}");
+        }
+    }
 }
