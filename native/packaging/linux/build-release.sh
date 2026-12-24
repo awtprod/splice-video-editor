@@ -23,13 +23,12 @@ cp "$native/ffmpeg/debian.sources" /etc/apt/sources.list.d/debian.sources
 rm -f /etc/apt/sources.list
 if [ -f /bootstrap-ca.pem ]; then
     export APT_CONFIG=/tmp/splice-apt.conf
-    printf 'Acquire::https::CaInfo "/bootstrap-ca.pem"; Acquire::Retries "3";\n' > "$APT_CONFIG"
+    printf 'Acquire::https::CaInfo "/bootstrap-ca.pem";\n' > "$APT_CONFIG"
 fi
-apt-get update -q
 # The compiler, bindgen's libclang, the ALSA headers cpal links against, the X11 and Wayland
 # headers winit's build probes, the VA/DRM runtime the FFmpeg libraries were linked with, and
 # the packaging tools (dpkg-deb, objdump, xz).
-apt-get install -y -q --no-install-recommends ca-certificates curl build-essential clang libclang-dev \
+"$native/ci/apt_install.sh" --no-install-recommends ca-certificates curl build-essential clang libclang-dev \
     pkg-config libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxcursor-dev libxi-dev \
     libxrandr-dev libva2 libva-drm2 libdrm2 python3 xz-utils > /dev/null
 mkdir -p "$out"

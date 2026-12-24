@@ -12,12 +12,11 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        docker run --rm -v "$GITHUB_ACTION_PATH:/recipe:ro" -v "$RUNNER_TEMP:/result" -v /etc/ssl/certs/ca-certificates.crt:/bootstrap-ca.pem:ro debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e bash -euo pipefail -c '
+        docker run --rm -v "$GITHUB_ACTION_PATH:/recipe:ro" -v "$GITHUB_ACTION_PATH/../ci/apt_install.sh:/apt_install.sh:ro" -v "$RUNNER_TEMP:/result" -v /etc/ssl/certs/ca-certificates.crt:/bootstrap-ca.pem:ro debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e bash -euo pipefail -c '
           cp /recipe/debian.sources /etc/apt/sources.list.d/debian.sources
           export APT_CONFIG=/tmp/bootstrap-apt.conf
-          echo "Acquire::https::CaInfo \"/bootstrap-ca.pem\"; Acquire::Retries \"3\";" > "$APT_CONFIG"
-          apt-get update -q
-          apt-get install -y --no-install-recommends build-essential ca-certificates cmake curl gpg gpgv meson nasm ninja-build pkg-config xz-utils
+          echo "Acquire::https::CaInfo \"/bootstrap-ca.pem\";" > "$APT_CONFIG"
+          /apt_install.sh --no-install-recommends build-essential ca-certificates cmake curl gpg gpgv meson nasm ninja-build pkg-config xz-utils
           mkdir /build && cd /build
           /recipe/build.sh linux
           tar czf /result/splice-ffmpeg.tar.gz -C sdk .'

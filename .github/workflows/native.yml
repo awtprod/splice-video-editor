@@ -398,10 +398,9 @@ jobs:
       - name: System packages
         run: |
           set -euo pipefail
-          sudo apt-get update -q
           # lavapipe (software Vulkan), the Vulkan loader, libclang for bindgen, ALSA, X11/Wayland
           # headers for winit, and Xvfb for the windowed smoke test.
-          sudo apt-get install -y -q --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools libva-drm2 \
+          native/ci/apt_install.sh --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools libva-drm2 \
             clang libclang-dev pkg-config libasound2-dev libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev \
             libxcursor-dev libxi-dev libxrandr-dev xvfb xauth
       - name: Rust toolchain (pinned in native/rust-toolchain.toml)
