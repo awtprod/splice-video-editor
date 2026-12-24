@@ -711,16 +711,13 @@ fn make_event(
             let requested = requested.max(1.0 / rate.to_f64()).min(7200.0);
             let before = number(clip.get("transitionBefore"), 0.0, 0.0, f64::INFINITY).min(requested);
             let length = seconds_frames(requested, rate).min(frames + seconds_frames(before, rate));
-            let mut t = Transition {
+            // (A sound's "fade" is a dip: `plan` writes the cut and says so.)
+            event.transition = Some(Transition {
                 kind: s.to_string(),
                 frames: length.max(1),
                 before: seconds_frames(before, rate),
                 power: clip.get("transitionMatchName").and_then(Json::as_str) == Some("Constant Power"),
-            };
-            if s == "fade" && kind == Kind::Audio {
-                t.kind = "dissolve".into();
-            }
-            event.transition = Some(t);
+            });
         }
         Some(s) if TRANSITIONS.contains(&s) => {
             report.note(format!("{label}: title transitions are not carried; the title cuts in and out."));

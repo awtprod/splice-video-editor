@@ -2886,12 +2886,13 @@ impl<'w, 's> Writer<'w, 's> {
         let heard = splice_audio::follow::sounds_in(&clips, timeline.rate.f64());
         for (p, h) in placed.iter().zip(heard) {
             let Some(Ok(h)) = h.filter(|_| p.kind == "audio") else { continue };
+            // (A dip no sound leads up to is heard as a crossfade from nothing, and is a dip by name.)
             let told = p.clip.get("audioTransition").is_some_and(|t| !t.is_null() && t != "auto");
             let Some(picture) = h.follows.filter(|_| !told).and_then(|n| placed.get(n)) else { continue };
             if !kept.contains(&json::key(picture.clip.get("resolveTransitionId"))) {
                 self.report.at(
                     NOT_WRITTEN,
-                    if h.crossfade {
+                    if picture.clip.get("transition").is_none_or(|t| t != "fade") {
                         "Sound crossfades that follow a picture transition (the sound cuts in Resolve)"
                     } else {
                         "Sound dips that follow a picture transition (the sound cuts in Resolve)"

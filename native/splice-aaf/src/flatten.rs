@@ -84,6 +84,42 @@ pub fn flatten(project: &Json, notes: &mut Vec<String>) -> Result<Json, Intercha
     Ok(project)
 }
 
+/// Gives every sound of `project`, and of the sequences nested in it, the transition the mix plays
+/// as its own: a linked sound follows its picture's, and `audioTransition` overrides either
+/// ([`splice_audio::follow`]). Before flattening, which takes the links apart.
+pub fn sounds_as_heard(project: &mut Json, depth: usize) {
+    let fps = f_or(project.get("fps"), 25.0);
+    if let Some(clips) = project.get_mut("clips").and_then(Json::as_array_mut) {
+        let heard = splice_audio::follow::sounds_in(clips, fps);
+        for (clip, heard) in clips.iter_mut().zip(heard) {
+            let text = |k: &str| clip.get(k).and_then(Json::as_str).unwrap_or("");
+            let told = !matches!(text("audioTransition"), "" | "auto");
+            let own = matches!(text("transition"), "dissolve" | "wipe");
+            let sound = text("type") == "audio"
+                || (text("type") == "video" && told && clip.get("embeddedAudio") != Some(&json!(false)));
+            let Some(c) = clip.as_object_mut().filter(|_| sound && (told || !own)) else { continue };
+            let set = match heard {
+                Some(Ok(h)) => json!({
+                    "transition": if h.crossfade { "dissolve" } else { "fade" },
+                    "transitionDuration": h.duration,
+                    "transitionBefore": h.before,
+                    "transitionMatchName": if h.power { "Constant Power" } else { "Constant Gain" },
+                }),
+                None if told => json!({"transition": "none"}),
+                // (Nothing to add, or a transition the mix refuses: as it is.)
+                None | Some(Err(_)) => continue,
+            };
+            c.extend(set.as_object().cloned().unwrap_or_default());
+            c.remove("audioTransition");
+        }
+    }
+    for item in project.get_mut("media").and_then(Json::as_array_mut).into_iter().flatten() {
+        if let Some(nested) = item.get_mut("nestedProject").filter(|n| n.is_object() && depth < MAX_NESTING) {
+            sounds_as_heard(nested, depth + 1);
+        }
+    }
+}
+
 pub fn needs_flattening(project: &Json) -> bool {
     project.get("media").and_then(Json::as_array).is_some_and(|media| {
         media

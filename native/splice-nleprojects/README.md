@@ -76,7 +76,8 @@ A linked sound comes in with its picture's transition in Splice and only with it
 `premiere::sounds` asks the mix's own rule (`splice_audio::follow`) what each sound comes in with: a
 crossfade (its picture's dissolve or wipe, or its override) is written on the sound's track, a cut
 leaves none there, and a dip, which Premiere has no sound transition for, is refused with the way
-out. A clip that comes in as it did when the project was opened keeps what Premiere has.
+out. A dip with no sound before it (a film that comes up from black) only fades in, and is saved as the
+one-sided crossfade it sounds like. A clip that comes in as it did when the project was opened keeps what Premiere has.
 `tests/premiere_sounds.rs` reads the saved file's `AudioTransitionTrackItem`s. `tests/premiere_unwritten.rs` sets every field of
 the schema's clip, one at a time, on both kinds of clip: it reads back or the save is refused.
 

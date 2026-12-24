@@ -352,6 +352,14 @@ fn every_clip_setting_reaches_premiere_or_the_save_is_refused_by_name() {
                     let attached = kind == "title"
                         && (setting.starts_with("color.") || setting == "transition")
                         && effects(&p) > effects(project);
+                    // Premiere's sound has nothing before it: its dip is the crossfade from nothing it
+                    // sounds like. (The cut one follows a sound, and is refused.)
+                    let fades_in = (*name, setting.as_str()) == ("Premiere sound", "audioTransition")
+                        && after["transition"] == "dissolve"
+                        && after["transitionBefore"].as_f64().unwrap_or(0.0) == 0.0;
+                    if fades_in {
+                        continue;
+                    }
                     if attached || close(got(after, &setting), &value) {
                         written.entry(name).or_default().insert(setting);
                     } else {

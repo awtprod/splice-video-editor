@@ -328,3 +328,42 @@ fn a_reversed_clip_keeps_its_fades_and_automation_where_they_are_heard() {
     assert!(near(keys[1].time, 0.5) && near(keys[2].time, 0.7), "{keys:?}");
     assert_eq!(heard(&retime(&turned, "a-video", 1.0, false, at(0.0)).unwrap().unwrap(), 2), before);
 }
+
+#[test]
+fn a_dip_no_sound_leads_up_to_is_heard_as_the_fade_in_the_formats_write() {
+    let fade = |frames: i32, before: i32, name: &str| {
+        json!({"transition": "fade", "transitionDuration": f64::from(frames) / 25.0,
+            "transitionBefore": f64::from(before) / 25.0, "transitionMatchName": name})
+    };
+    // After a clip that ends 4 frames earlier, and as the first there is.
+    for first in [false, true] {
+        for (frames, before) in [(20, 0), (20, 8), (60, 5)] {
+            for name in ["Constant Gain", "Constant Power"] {
+                let clips = |sound: Value| {
+                    let mut all = pair("b", "y", 2.0, 2.0, 1.0, json!({}), sound).to_vec();
+                    if !first {
+                        all.extend(pair("a", "x", 0.0, 1.84, 1.0, json!({}), json!({})));
+                    }
+                    all
+                };
+                let dip = clips(fade(frames, before, name));
+                let told = splice_audio::follow::sounds_in(&dip, 25.0)[1].clone().unwrap().unwrap();
+                assert!(told.crossfade && told.before == 0.0, "{told:?}");
+                let written = clips(json!({"transition": "dissolve", "transitionDuration": told.duration,
+                    "transitionMatchName": if told.power { "Constant Power" } else { "Constant Gain" }}));
+                let [a, b] = [dip, written].map(|c| heard(&open(c.into(), media()), 4));
+                same(&a, &b, 0.0, 4.0, "a dip and what is written for it");
+                assert!(a[(2.2 * f64::from(RATE)) as usize] < 0.19, "it fades in");
+            }
+        }
+    }
+    // Up to a sound it is a dip still.
+    let dip = pair("b", "y", 2.0, 2.0, 1.0, json!({}), fade(20, 8, "")).to_vec();
+    let up_to = |mut all: Vec<Value>| {
+        all.extend(dip.clone());
+        let n = all.len() - 1;
+        splice_audio::follow::sounds_in(&all, 25.0)[n].clone().unwrap().unwrap().crossfade
+    };
+    assert!(!up_to(pair("a", "x", 0.0, 2.0, 1.0, json!({}), json!({})).to_vec()));
+    assert!(up_to(pair("a", "x", 0.0, 2.0, 1.0, json!({}), json!({"track": -2})).to_vec()), "on another track");
+}

@@ -280,6 +280,52 @@ fn removing_a_sounds_transition_that_follows_its_picture_leaves_a_cut() {
 }
 
 #[test]
+fn removing_a_pictures_transition_takes_the_sounds_with_it() {
+    let _serial = serial();
+    let Some(mut h) = cut("tr-together", true) else { return };
+    let (v, a) = (second(&h, ClipKind::Video).id, second(&h, ClipKind::Audio).id);
+    let sound = |h: &Harness<'_, SpliceApp>| {
+        let p = h.state().doc.project();
+        splice_audio::plan::sound_in(p, p.clip(&a).unwrap()).unwrap()
+    };
+    let run = |h: &mut Harness<'_, SpliceApp>, id: &ClipId, e| {
+        h.state_mut().run(Command::EditTransition(id.clone(), e)).unwrap();
+        h.step();
+    };
+    for (style, to) in [(Transition::Fade, AudioTransition::Crossfade), (Transition::Dissolve, AudioTransition::Dip)] {
+        h.state_mut().run(Command::AddTransition(v.clone(), style)).unwrap();
+        run(&mut h, &a, TransitionEdit::Sound(to.clone()));
+        assert!(sound(&h).is_some_and(|s| s.crossfade == (to == AudioTransition::Crossfade)));
+        let (depth, before) = (undo_depth(&h), h.state().doc.project().clone());
+        // By the menu's entry, and with Delete.
+        if to == AudioTransition::Dip {
+            run(&mut h, &v, TransitionEdit::Remove);
+        } else {
+            let (at, _) = h.state().transition_center(&v).unwrap();
+            click(&mut h, at, PointerButton::Primary);
+            press(&mut h, Modifiers::NONE, Key::Delete);
+        }
+        assert_eq!((span(&h, ClipKind::Video), span(&h, ClipKind::Audio), sound(&h)), (None, None, None), "{to:?}");
+        assert_eq!(undo_depth(&h), depth + 1);
+        press(&mut h, Modifiers::COMMAND, Key::Z);
+        assert_eq!(*h.state().doc.project(), before, "one undo brings both back");
+        run(&mut h, &v, TransitionEdit::Remove);
+    }
+    // A transition the sound has of its own is not the picture's to take.
+    h.state_mut().run(Command::AddTransition(v.clone(), Transition::Dissolve)).unwrap();
+    h.state_mut().run(Command::AddTransition(a.clone(), Transition::Dissolve)).unwrap();
+    run(&mut h, &v, TransitionEdit::Remove);
+    assert!(sound(&h).is_some_and(|s| s.crossfade));
+    run(&mut h, &a, TransitionEdit::Remove);
+    // Nor is a sound on a locked track changed.
+    h.state_mut().run(Command::AddTransition(v.clone(), Transition::Dissolve)).unwrap();
+    run(&mut h, &a, TransitionEdit::Sound(AudioTransition::Crossfade));
+    h.state_mut().run(Command::TrackLock(splice_model::schema::TrackRef::audio(1).unwrap(), true)).unwrap();
+    run(&mut h, &v, TransitionEdit::Remove);
+    assert_eq!(second(&h, ClipKind::Audio).audio_transition, Some(AudioTransition::Crossfade));
+}
+
+#[test]
 fn ctrl_shift_d_crossfades_the_sound_alone() {
     let _serial = serial();
     let Some(mut h) = cut("tr-sound", true) else { return };

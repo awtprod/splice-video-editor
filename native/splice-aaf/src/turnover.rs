@@ -104,8 +104,11 @@ pub fn build_plan(project: &Json, export: &Export) -> Result<(Plan, AafOptions),
         return refuse("Invalid project");
     }
     let mut notes = Vec::new();
-    let flat =
-        if flatten::needs_flattening(project) { flatten::flatten(project, &mut notes)? } else { project.clone() };
+    let mut flat = project.clone();
+    flatten::sounds_as_heard(&mut flat, 0);
+    if flatten::needs_flattening(&flat) {
+        flat = flatten::flatten(&flat, &mut notes)?;
+    }
     let cut = build_cut(&flat, &CutOptions::from_json(&export.options), &export.resolver)?;
     let plan = plan::build(cut, &PlanOptions { sample_rate: aaf.sample_rate, fade_mode: aaf.fades }, notes)?;
     Ok((plan, aaf))

@@ -33,8 +33,13 @@ answers on stdout: the surface the reference tests run against (see Conformance)
 | AAF | refused here | | | `splice-aaf` |
 
 A sound that follows its linked picture's transition is written with that crossfade as its own, in
-every format and the sound EDL (`splice_audio::follow`, the mix's rule); a dip has no equivalent and is
-written as a cut and listed in the report.
+every format and the sound EDL (`splice_audio::follow`, the mix's rule). A sound that dips out and in
+again, by its own transition, its picture's or its override, has no equivalent: it is written as a cut
+and listed in the report (the reference writes its own dip as a crossfade and does not say so; the
+difference is meant). A dip with no sound before it only fades in, and is written as the crossfade from
+nothing it sounds like. A sound that cuts under its picture's transition stays a cut: FCPXML writes such
+a pair as two clips, since a transition on an A/V clip is the sound's too, and every import marks such a
+sound "Cut" so that it does not follow its picture again.
 
 Untrusted input: the XML parser (`quick-xml`) never reads a DTD and expands only the five
 predefined entities and character references; a document with a DTD subset, an external

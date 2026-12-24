@@ -4,6 +4,7 @@
 mod common;
 
 use serde_json::{Value, json};
+use splice_audio::follow::sounds_in;
 use splice_interchange::api::{self, Content};
 use splice_interchange::media::MediaRoots;
 
@@ -109,17 +110,43 @@ fn a_sound_that_follows_its_picture_carries_the_crossfade_in_every_format() {
     assert_eq!(files[0].matches("<asset-clip ").count(), 2);
 }
 
+/// Whether Splice cuts to the second sound, following its picture or not, when it opens each of
+/// the three files again.
+fn cuts_again(files: &[String; 4]) -> [bool; 3] {
+    let roots = MediaRoots::default();
+    [("t.fcpxml", 0), ("t.xml", 1), ("t.otio", 2)].map(|(name, n)| {
+        let options = json!({"fps": "24000/1001"});
+        let p = api::import_timeline(name, &files[n], &options, &common::env(&roots)).unwrap();
+        let clips = p["clips"].as_array().unwrap();
+        let sounds: Vec<bool> = clips.iter().map(|c| c["type"] == "audio").collect();
+        assert_eq!(sounds.iter().filter(|s| **s).count(), 2, "{name}");
+        let heard = sounds_in(clips, 24000.0 / 1001.0);
+        heard.iter().zip(sounds).all(|(h, sound)| !sound || h.is_none())
+    })
+}
+
 #[test]
 fn a_dip_of_the_sound_is_a_cut_and_listed_in_the_report() {
     let told = |to: &str| json!({"audioTransition": to});
-    for p in [pairs(with("fade", 12, 6), json!({})), pairs(with("dissolve", 12, 6), told("dip"))] {
-        let (files, report) = export(&p);
-        assert_eq!(crossfades(&files), [0; 4]);
+    for (picture, sound) in [
+        (with("fade", 12, 6), json!({})),
+        (with("dissolve", 12, 6), told("dip")),
+        // Its own, as the menu's "Sound dip" sets it.
+        (json!({}), with("fade", 12, 6)),
+        (json!({}), with("fade", 12, 0)),
+        (with("dissolve", 12, 6), with("fade", 12, 6)),
+    ] {
+        let (files, report) = export(&pairs(picture.clone(), sound.clone()));
+        assert_eq!(crossfades(&files), [0; 4], "{picture} {sound}");
         assert!(report.contains(&format!("{TITLE}: its sound dips out and in again")), "{report}");
+        assert_eq!(cuts_again(&files), [true; 3], "{picture} {sound}");
     }
-    for style in ["fade", "dissolve"] {
+    for style in ["fade", "dissolve", "wipe"] {
         let (files, report) = export(&pairs(with(style, 12, 6), told("cut")));
         assert_eq!(crossfades(&files), [0; 4], "{style}");
+        assert_eq!(cuts_again(&files), [true; 3], "{style}");
+        // (In FCPXML the sounds are not in the pictures' A/V clips, which cross.)
+        assert_eq!(files[0].matches("<asset-clip ").count(), 4, "{style}");
         assert!(!report.contains("sound transition"), "a cut is what it is: {report}");
         let (files, report) = export(&pairs(with(style, 12, 6), told("crossfade")));
         assert_eq!((crossfades(&files), reopened(&files)), (ONE, vec![Some((12, 6)); 3]), "{style}");
@@ -144,4 +171,30 @@ fn a_hidden_pictures_camera_sound_keeps_its_crossfade_and_lists_its_dip() {
     let (files, report) = hidden("fade");
     assert_eq!(crossfades(&files), [0; 4]);
     assert!(report.contains("its sound dips out and in again"), "{report}");
+}
+
+#[test]
+fn a_dip_no_sound_leads_up_to_is_a_fade_in_in_every_format() {
+    // The second pair alone, after two seconds of nothing or at the start.
+    let alone = |start: i64, picture: Value, sound: Value| {
+        let mut p = pairs(picture, sound);
+        let clips = p["clips"].as_array_mut().unwrap();
+        clips.drain(..2);
+        clips.iter_mut().for_each(|c| c["start"] = json!(at(start)));
+        export(&p)
+    };
+    for start in [48, 0] {
+        // As a crossfade of the sound with the same part after the cut, picture and all.
+        let (want, _) = alone(start, with("fade", 12, 6), with("dissolve", 6, 0));
+        assert_eq!(crossfades(&want), ONE);
+        for (picture, sound) in [
+            (with("fade", 12, 6), json!({})),
+            (with("fade", 12, 6), with("fade", 12, 6)),
+            (with("fade", 12, 6), json!({"audioTransition": "dip"})),
+        ] {
+            let (files, report) = alone(start, picture, sound.clone());
+            assert_eq!(files, want, "at {start}: {sound}");
+            assert!(!report.contains("its sound dips"), "{report}");
+        }
+    }
 }
