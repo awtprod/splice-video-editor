@@ -113,7 +113,7 @@ pub fn render_plan(plan: &TitlePlan, w: u32, h: u32, wait: Duration) -> Option<T
     let mut image = match drawn {
         Ok(i) => i?,
         Err(e) => {
-            log::warn!("a title in {:?} could not be drawn: {e}", plan.style.font);
+            log::warn!("a title could not be drawn in its own font: {e}");
             let mut i = draw(plan, fonts::bundled(), w, h)?;
             i.faults.family = false;
             i.faults.unreadable = Some("the file is damaged".into());

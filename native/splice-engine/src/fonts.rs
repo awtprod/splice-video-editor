@@ -557,7 +557,7 @@ fn scan(dirs: &[PathBuf]) -> Vec<Face> {
         });
         match read {
             Ok(found) => faces.extend(found),
-            Err(e) => log::warn!("{}: not a font Splice can use: {e}", path.display()),
+            Err(e) => log::warn!("{}: not a font Splice can use: {e}", splice_media::redact::Redacted(&path)),
         }
         if faces.len() > MAX_FACES {
             log::warn!("more than {MAX_FACES} faces: the rest are not listed");
@@ -789,6 +789,26 @@ mod tests {
             [style(700, true).name(), style(400, true).name(), style(450, false).name()],
             ["Bold Italic", "Italic", "Weight 450"]
         );
+    }
+
+    #[test]
+    fn a_variable_font_that_slants_has_italics() {
+        // DM Sans, its optical size axis made a slant from -10 to 0 degrees.
+        let mut data = DM_SANS.to_vec();
+        let table = data.windows(4).position(|w| w == b"fvar").expect("the axes' table") + 8;
+        let fvar = u32::from_be_bytes(data[table..table + 4].try_into().unwrap()) as usize;
+        let axis = fvar + data[fvar..].windows(4).position(|w| w == b"opsz").expect("the axis");
+        data[axis..axis + 4].copy_from_slice(b"slnt");
+        for (i, v) in [-10i32, 0, 0].into_iter().enumerate() {
+            data[axis + 4 + i * 4..axis + 8 + i * 4].copy_from_slice(&(v << 16).to_be_bytes());
+        }
+        let mut faces = read_faces(&mut std::io::Cursor::new(&data[..]), Source::Bundled(0));
+        faces[0].family = "Slanting".into();
+        let l = Library::of(faces);
+        assert!(l.family("slanting").unwrap().styles.contains(&style(700, true)));
+        assert_eq!(l.drawn("Slanting", style(700, true)), Some(style(700, true)));
+        assert_eq!(l.drawn("Slanting", style(700, false)), Some(style(700, false)));
+        assert_eq!(l.drawn("DM Sans", style(700, true)), Some(style(700, false)), "this one has none");
     }
 
     #[test]

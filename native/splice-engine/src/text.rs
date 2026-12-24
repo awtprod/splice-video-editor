@@ -297,6 +297,9 @@ mod tests {
         let fonts: std::collections::BTreeSet<usize> = line.glyphs.iter().map(|g| g.font.face).collect();
         assert_eq!(fonts.len(), 2);
         assert!(line.glyphs.iter().all(|g| g.id.to_u32() != 0), "no boxes");
+        // A letter with a mark no font has is still that letter, from the font that has it.
+        let mut s = shaper("DM Sans", 0.0, "本\u{334}");
+        assert_ne!(s.line("本\u{334}").glyphs[0].id.to_u32(), 0);
         // An emoji is a colour glyph; one no font has is a box, said so.
         let mut s = shaper("DM Sans", 0.0, "😀");
         assert!(s.line("😀").glyphs[0].font.colour);

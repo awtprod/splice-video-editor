@@ -310,6 +310,10 @@ fn a_title_moves_turns_scales_and_fades_as_any_clip_does_and_is_drawn_once() {
     assert!((ratio - 2.0).abs() < 0.05, "{ratio}");
     let turned = s.title("HOH", json!({}), json!({"transform": {"rotation": 90}})).ink();
     assert!((i64::from(turned[3] - turned[1]) - i64::from(b[2] - b[0])).abs() <= 1, "{turned:?} {b:?}");
+    // Clockwise, as a picture turns: what comes first is on top.
+    let turned = s.title("HHH   I", json!({}), json!({"transform": {"rotation": 90}}));
+    let half = |top: bool| turned.all().filter(|p| (p.1 < H / 2) == top && p.2[0] > 0.5).count();
+    assert!(half(true) > half(false) * 2, "{} {}", half(true), half(false));
 
     let keys = |a: f64, b: f64| json!([{"time": 0, "value": a}, {"time": 4, "value": b}]);
     let p = project(
