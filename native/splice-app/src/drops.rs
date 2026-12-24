@@ -129,7 +129,6 @@ impl SpliceApp {
 
     /// Each frame, once the panels are drawn: files dropped anywhere but on a track.
     pub(crate) fn drops_frame(&mut self, ctx: &egui::Context) {
-        if !dropped(ctx).is_empty() {}
         let bins = std::mem::take(&mut self.drops.bins);
         let taken = std::mem::take(&mut self.drops.taken);
         if dragged(ctx) {
