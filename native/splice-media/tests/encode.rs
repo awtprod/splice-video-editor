@@ -271,3 +271,27 @@ fn two_exports_to_one_destination_never_share_a_file() {
     assert_eq!(partials(), 0);
     assert_eq!(VideoDecoder::open(&dest, &VideoOptions::default()).unwrap().info().frame_count, 11);
 }
+
+/// While an export over a private file runs, nobody else can read what it writes.
+#[cfg(unix)]
+#[test]
+fn an_export_over_a_private_file_is_private_while_it_runs() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    // SAFETY: umask(2) only sets the mask. The usual one, under which a new file is readable by all.
+    unsafe { libc::umask(0o022) };
+    let dir = tm::scratch("encode-private");
+    let out = dir.join("cut.mov");
+    std::fs::write(&out, b"old").unwrap();
+    std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let s = EncodeSettings::new(VideoCodec::parse("prores_proxy").unwrap(), Container::Mov, W, H, FrameRate::FPS_29_97);
+    let mut enc = Encoder::create(&out, s, None).unwrap();
+    let mut f = enc.frame().unwrap();
+    fill(&mut f, 0);
+    enc.write(f).unwrap();
+    let modes: Vec<u32> =
+        std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().metadata().unwrap().mode() & 0o777).collect();
+    assert_eq!(modes, [0o600, 0o600], "the file there and the one being written");
+    enc.finish().unwrap();
+    assert_eq!(out.metadata().unwrap().mode() & 0o777, 0o600);
+    assert!(out.metadata().unwrap().len() > 1000);
+}

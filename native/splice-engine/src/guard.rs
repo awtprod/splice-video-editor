@@ -104,7 +104,7 @@ fn staged<T>(path: &Path, data: &[u8], place: impl FnOnce(&Path) -> T) -> Result
         let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
         let n = COUNT.fetch_add(1, Ordering::Relaxed);
         let tmp = dir.join(format!(".{name}.splice-{}-{stamp:x}-{n}.tmp", std::process::id()));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        match splice_media::place::create(&tmp, path) {
             Ok(f) => break (tmp, f),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 16 => tries += 1,
             Err(e) => return Err(format!("{}: {e}", path.display())),
@@ -415,6 +415,25 @@ impl Guard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A small output over a private file is private while it is written, too.
+    #[cfg(unix)]
+    #[test]
+    fn a_small_output_over_a_private_file_is_private_while_it_is_written() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: umask(2) only sets the mask. The usual one, under which a new file is readable by all.
+        unsafe { libc::umask(0o022) };
+        let dir = std::env::temp_dir().join(format!("splice-staged-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("report.json");
+        std::fs::write(&out, "old").unwrap();
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mode = staged(&out, b"new", |tmp| tmp.metadata().unwrap().mode() & 0o777).unwrap();
+        assert_eq!(mode, 0o600);
+        publish(&Dest::Replaces(out.clone()), b"new").unwrap();
+        assert_eq!((std::fs::read(&out).unwrap(), out.metadata().unwrap().mode() & 0o777), (b"new".to_vec(), 0o600));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_guard_since_covers_what_an_edit_made_the_project_read() {

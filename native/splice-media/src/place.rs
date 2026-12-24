@@ -88,26 +88,115 @@ impl Leave {
     }
 }
 
-/// Gives `temp` the name `dest`, and the permissions and group of the file it replaces there.
-pub fn replace(temp: &Path, dest: &Path) -> Result<()> {
+/// Creates `temp`, where a file is written before it gets the name `dest`. With a file there
+/// already, which may be private, it is its owner's alone until [`replace`] or [`place_if`] gives
+/// it the permissions of the one it replaces, or the usual ones.
+pub fn create(temp: &Path, dest: &Path) -> Result<std::fs::File> {
+    let mut new = std::fs::OpenOptions::new();
+    new.write(true).create_new(true);
+    #[cfg(unix)]
+    if dest.try_exists().unwrap_or(true) {
+        std::os::unix::fs::OpenOptionsExt::mode(&mut new, PRIVATE);
+    }
+    #[cfg(not(unix))]
+    let _ = dest;
+    new.open(temp)
+}
+
+#[cfg(unix)]
+const PRIVATE: u32 = 0o600;
+
+/// Gives `temp` the group and the permissions of the file at `dest`, as far as the file system and
+/// the user's groups allow: neither is a reason to fail. Whether there is one.
+fn like_the_old(temp: &Path, dest: &Path) -> bool {
     #[cfg(unix)]
     if let Ok(old) = std::fs::metadata(dest) {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
-        // As far as the file system and the user's groups allow: neither is a reason to fail.
-        let _ = chown(temp, None, Some(old.gid()));
-        let _ = std::fs::set_permissions(temp, std::fs::Permissions::from_mode(old.mode() & 0o777));
+        use std::os::unix::fs::MetadataExt;
+        let group = std::os::unix::fs::chown(temp, None, Some(old.gid()));
+        set_mode(temp, mode_kept(old.mode(), group.is_ok()));
+        return true;
+    }
+    #[cfg(not(unix))]
+    let _ = temp;
+    dest.exists()
+}
+
+/// The permissions of a file that replaces one of `mode`. When it could not get that one's group,
+/// neither its own group nor the others, whom the old group's members have joined, are given what
+/// they did not both have.
+#[cfg(unix)]
+fn mode_kept(mode: u32, group: bool) -> u32 {
+    let mode = mode & 0o777;
+    if group {
+        return mode;
+    }
+    let both = (mode >> 3) & mode & 0o7;
+    mode & 0o700 | both << 3 | both
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    let _ = std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode));
+}
+
+/// Gives `temp` the group and permissions of any new file in its folder. The umask and the folder
+/// decide them, so one is made to see.
+fn like_a_new_one(temp: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let sample = temp.with_file_name(format!(".splice-{}-{n}.new", std::process::id()));
+        let Ok(file) = std::fs::OpenOptions::new().write(true).create_new(true).open(&sample) else { return };
+        let made = file.metadata();
+        let _ = std::fs::remove_file(&sample);
+        if let Ok(made) = made {
+            let _ = std::os::unix::fs::chown(temp, None, Some(made.gid()));
+            set_mode(temp, made.mode() & 0o777);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = temp;
+}
+
+/// The file [`create`] found there is gone.
+fn like_a_new_one_if_private(temp: &Path) {
+    #[cfg(unix)]
+    if std::fs::metadata(temp).is_ok_and(|m| std::os::unix::fs::MetadataExt::mode(&m) & 0o777 != PRIVATE) {
+        return;
+    }
+    like_a_new_one(temp);
+}
+
+/// Gives `temp` (from [`create`]) the name `dest`, and the permissions and group of the file it
+/// replaces there.
+pub fn replace(temp: &Path, dest: &Path) -> Result<()> {
+    if !like_the_old(temp, dest) {
+        like_a_new_one_if_private(temp);
     }
     std::fs::rename(temp, dest)
 }
 
-/// Gives `temp` the name `dest`, replacing the file there only if `leave` covers it; otherwise
-/// [`place_beside`]: the name it got.
+/// Gives `temp` (from [`create`]) the name `dest`, replacing the file there only if `leave` covers
+/// it; otherwise [`place_beside`]: the name it got.
 pub fn place_with(temp: &Path, dest: &Path, leave: Option<&Leave>) -> Result<PathBuf> {
-    if leave.is_some_and(|l| l.covers(dest)) {
-        replace(temp, dest).map(|()| dest.to_path_buf())
-    } else {
-        place_beside(temp, dest)
+    place_if(temp, dest, || leave.cloned())
+}
+
+/// [`place_with`], with the leave asked for last: after it only the look whether the file there is
+/// that one, and the rename.
+pub fn place_if(temp: &Path, dest: &Path, leave: impl FnOnce() -> Option<Leave>) -> Result<PathBuf> {
+    let old = like_the_old(temp, dest);
+    if leave().is_some_and(|l| l.covers(dest)) {
+        return std::fs::rename(temp, dest).map(|()| dest.to_path_buf());
     }
+    if old {
+        like_a_new_one(temp);
+    } else {
+        like_a_new_one_if_private(temp);
+    }
+    place_beside(temp, dest)
 }
 
 #[cfg(test)]
@@ -155,6 +244,85 @@ mod tests {
             std::fs::remove_file(&beside).unwrap();
             std::fs::remove_file(&dest).unwrap();
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// While a file is written that may replace another, only its owner can read it; what it gets
+    /// then is the group and the permissions of the one it replaces, and nobody gains access when
+    /// the group cannot be kept.
+    #[cfg(unix)]
+    #[test]
+    fn nobody_gains_access_to_a_replaced_file() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+        // SAFETY: umask(2) only sets the mask. The usual one, under which a new file is readable by all.
+        unsafe { libc::umask(0o022) };
+        let dir = std::env::temp_dir().join(format!("splice-access-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (temp, dest, plain) = (dir.join(".temp"), dir.join("cut.mov"), dir.join("plain"));
+        let mode = |p: &Path| p.metadata().unwrap().mode() & 0o777;
+        std::fs::write(&plain, "").unwrap();
+        drop(create(&temp, &dest).unwrap());
+        assert_eq!(mode(&temp), mode(&plain), "nothing to replace: a file like any other");
+        std::fs::remove_file(&temp).unwrap();
+        // Another of the user's groups, where there is one.
+        // SAFETY: getgroups(2) writes at most 64 ids into an array of 64.
+        let groups = unsafe {
+            let mut ids = [0; 64];
+            let n = libc::getgroups(64, ids.as_mut_ptr());
+            ids[..n.max(0) as usize].to_vec()
+        };
+        let own = plain.metadata().unwrap().gid();
+        let other = groups.into_iter().find(|g| *g != own);
+        println!("own group {own}, another: {other:?}");
+        for old in [0o600, 0o660, 0o644] {
+            std::fs::write(&dest, "old").unwrap();
+            chown(&dest, None, other).unwrap();
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(old)).unwrap();
+            drop(create(&temp, &dest).unwrap());
+            assert_eq!(mode(&temp), 0o600, "while it is written over {old:o}");
+            replace(&temp, &dest).unwrap();
+            assert_eq!((mode(&dest), dest.metadata().unwrap().gid()), (old, other.unwrap_or(own)));
+            // The one there went away meanwhile, or is not to be replaced after all.
+            drop(create(&temp, &dest).unwrap());
+            let beside = place_with(&temp, &dest, None).unwrap();
+            assert_eq!((mode(&beside), beside.metadata().unwrap().gid()), (mode(&plain), own));
+            std::fs::remove_file(&beside).unwrap();
+            drop(create(&temp, &dest).unwrap());
+            std::fs::remove_file(&dest).unwrap();
+            assert_eq!(place_with(&temp, &dest, None).unwrap(), dest);
+            assert_eq!(mode(&dest), mode(&plain));
+            std::fs::remove_file(&dest).unwrap();
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "nothing is left behind");
+        for (old, kept, lost) in
+            [(0o660, 0o660, 0o600), (0o664, 0o664, 0o644), (0o604, 0o604, 0o600), (0o4755, 0o755, 0o755)]
+        {
+            assert_eq!((mode_kept(old, true), mode_kept(old, false)), (kept, lost), "{old:o}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The last thing before the rename is the look whether the file there is the one agreed on:
+    /// one that comes after the permissions were set is seen.
+    #[test]
+    fn a_file_that_comes_at_the_last_moment_stays() {
+        let dir = std::env::temp_dir().join(format!("splice-last-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (temp, dest, late) = (dir.join(".temp"), dir.join("cut.mov"), dir.join("late.mov"));
+        std::fs::write(&dest, "old").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&dest, std::os::unix::fs::PermissionsExt::from_mode(0o640)).unwrap();
+        std::fs::write(&late, "somebody's").unwrap();
+        let leave = Leave::of(&dest);
+        drop(create(&temp, &dest).unwrap());
+        let got = place_if(&temp, &dest, || {
+            #[cfg(unix)]
+            assert_eq!(std::os::unix::fs::MetadataExt::mode(&temp.metadata().unwrap()) & 0o777, 0o640, "set by now");
+            std::fs::rename(&late, &dest).unwrap();
+            Some(leave)
+        });
+        assert_eq!(got.unwrap(), dir.join("cut 2.mov"));
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "somebody's");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

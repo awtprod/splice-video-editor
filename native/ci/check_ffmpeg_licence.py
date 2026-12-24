@@ -18,11 +18,15 @@ Usage:
   check_ffmpeg_licence.py --built DIR DIR...        on Linux, every program and test built in the
                                                     first DIR (target/debug, target/release)
                                                     resolves its FFmpeg inside the others
-                                                    ($FFMPEG_DIR/lib), which are searched first
+                                                    ($FFMPEG_DIR/lib), which are searched first;
+                                                    programs an earlier build with another FFmpeg
+                                                    left there are named and not judged
   check_ffmpeg_licence.py --self-test               check the checker on synthetic files
 
 Exit status 0 when clean, 1 with a list of violations otherwise.
 """
+import glob
+import json
 import os
 import re
 import subprocess
@@ -89,6 +93,44 @@ def built_programs(target):
             if name not in newest or os.path.getmtime(path) > os.path.getmtime(newest[name]):
                 newest[name] = path
     return sorted(newest.values())
+
+
+def leftovers(target, inside):
+    """Which programs under a Cargo profile folder an earlier build left there: made with a build of
+    a dependency that is there no more, or with an ffmpeg-sys-next set up for another FFmpeg than
+    the one in `inside`. By Cargo's own records (a unit's fingerprint, and those of what it was
+    made with); a program without one is not among them, and so is judged."""
+    units = {}
+    for path in glob.glob(os.path.join(glob.escape(target), "build", "*", "*", "fingerprint", "*.json")):
+        try:
+            with open(path, encoding="utf-8") as h, open(path[:-len(".json")], encoding="utf-8") as own:
+                key = int.from_bytes(bytes.fromhex(own.read().strip()), "little")
+                units[key] = (os.path.dirname(os.path.dirname(path)), [d[-1] for d in json.load(h)["deps"]])
+        except (OSError, ValueError, KeyError):
+            continue
+    old = {}
+
+    def is_old(key):
+        if key not in old:
+            old[key] = False
+            folder, deps = units.get(key, (None, []))
+            old[key] = folder is None or other_ffmpeg(folder) or any([is_old(d) for d in deps])
+        return old[key]
+
+    def other_ffmpeg(folder):
+        stdout = os.path.join(folder, "run", "stdout")
+        if os.path.basename(os.path.dirname(folder)) != "ffmpeg-sys-next" or not os.path.exists(stdout):
+            return False
+        with open(stdout, encoding="utf-8", errors="replace") as h:
+            named = re.findall(r"rustc-link-search=(?:native=)?(.+)", h.read())
+        return not any(os.path.realpath(d.strip()) in inside for d in named)
+
+    found = set()
+    for key, (folder, _) in units.items():
+        if is_old(key):
+            for f in glob.glob(os.path.join(glob.escape(folder), "out", "*")):
+                found.add((os.stat(f).st_dev, os.stat(f).st_ino))
+    return found
 
 
 def linked_outside(programs, inside):
@@ -170,6 +212,29 @@ def self_test():
                 f.write(f"{path}: {source} other.rs\n")
         if os.name == "posix":
             assert [os.path.basename(p) for p in built_programs(d)] == ["a", "a-0123456789abcde0", "a-0123456789abcde1"]
+    with tempfile.TemporaryDirectory() as d:
+        def unit(package, key, deps, lib_dir=None):
+            folder = os.path.join(d, "build", package, str(key))
+            for sub in ("fingerprint", "out", "run"):
+                os.makedirs(os.path.join(folder, sub))
+            with open(os.path.join(folder, "fingerprint", "u"), "w", encoding="utf-8") as f:
+                f.write(key.to_bytes(8, "little").hex())
+            with open(os.path.join(folder, "fingerprint", "u.json"), "w", encoding="utf-8") as f:
+                json.dump({"deps": [[0, "dep", False, k] for k in deps]}, f)
+            if lib_dir:
+                with open(os.path.join(folder, "run", "stdout"), "w", encoding="utf-8") as f:
+                    f.write(f"cargo:rustc-link-search=native={lib_dir}\n")
+            program = os.path.join(folder, "out", "program")
+            open(program, "w", encoding="utf-8").close()
+            return os.stat(program).st_dev, os.stat(program).st_ino
+
+        unit("ffmpeg-sys-next", 1, [], "/given/lib")
+        others = unit("ffmpeg-sys-next", 2, [], "/usr/lib")
+        unit("media", 3, [1])
+        media = unit("media", 4, [2])
+        unit("app", 5, [3])
+        app, gone = unit("app", 6, [4]), unit("app", 7, [99])
+        assert leftovers(d, [os.path.realpath("/given/lib")]) == {others, media, app, gone}
     for name, lib_ in [("avcodec-62.dll", "avcodec"), ("libavutil.so.60.26.103", "avutil"), ("swscale-9.dll", "swscale"),
                        ("libavformat.dylib", "avformat"), ("libavcodec.a", None), ("avcodec.lib", None)]:
         assert library_name(name) == lib_, name
@@ -181,7 +246,13 @@ def main(argv):
         self_test()
         return 0
     if argv[:1] == ["--built"]:
-        violations, linked = linked_outside(built_programs(argv[1]), argv[2:])
+        programs = built_programs(argv[1])
+        # (`debug/splice` is a hard link to the one in the build folder.)
+        left = leftovers(argv[1], [os.path.realpath(d) for d in argv[2:]])
+        old = [p for p in programs if (os.stat(p).st_dev, os.stat(p).st_ino) in left]
+        for p in linked_outside(old, argv[2:])[0]:
+            print(f"left by an earlier build, not judged: {p}")
+        violations, linked = linked_outside([p for p in programs if p not in old], argv[2:])
         for v in violations:
             print(f"VIOLATION: {v}", file=sys.stderr)
         print(f"{linked} programs link FFmpeg, {len(violations)} libraries from elsewhere")

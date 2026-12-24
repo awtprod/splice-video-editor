@@ -308,6 +308,16 @@ fn small_outputs_never_leave_half_a_file() {
     }
     #[cfg(unix)]
     assert_eq!(mode(Path::new(&movie)), 0o606);
+    // The movie is finished when its report cannot be written, and the message says so.
+    std::fs::remove_file(&movie).unwrap();
+    let report = s(&dir.join("r".repeat(245)));
+    let o = splice(&["export", &p, &movie, "--codec", "prores_proxy", "--report", &report]);
+    let err = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(
+        o.status.code() == Some(2) && err.contains(&format!("The movie is finished: {movie}. Its report")),
+        "{err}"
+    );
+    assert!(err.contains(&report) && Path::new(&movie).metadata().unwrap().len() > 1000, "{err}");
     // A pipe and a device are written directly.
     #[cfg(unix)]
     {

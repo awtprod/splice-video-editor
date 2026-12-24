@@ -587,7 +587,7 @@ impl Partial {
             let nanos =
                 std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
             let temp = dest.with_file_name(format!(".{name}.{}-{n}-{nanos:08x}.splice-partial", std::process::id()));
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
+            match crate::place::create(&temp, dest) {
                 Ok(_) => return Ok(Partial { temp, dest: dest.to_path_buf(), published: false }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(Error::Io(temp, e.kind())),
@@ -601,7 +601,7 @@ impl Partial {
     fn publish(&mut self, replace: Option<&Replace>) -> Result<PathBuf> {
         let placed = match replace {
             None => crate::place::replace(&self.temp, &self.dest).map(|()| self.dest.clone()),
-            Some(r) => crate::place::place_with(&self.temp, &self.dest, r.0().as_ref()),
+            Some(r) => crate::place::place_if(&self.temp, &self.dest, || r.0()),
         };
         let path = placed.map_err(|e| Error::Io(self.dest.clone(), e.kind()))?;
         self.published = true;
