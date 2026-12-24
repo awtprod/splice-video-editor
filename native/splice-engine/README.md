@@ -132,6 +132,15 @@ architecture document's evidence (`docs/native/architecture.md`, "Phase 2").
     reported. No ordinary font comes near (Noto CJK's heaviest character has a thirtieth of its
     share in a title of 500 different ones). Listing reads each table once, at most 64 MiB of a file
     and 4 GiB of all.
+  - *Rolls and crawls* (`roll.rs`): the text goes up, left or right over the clip's length, from off
+    the frame to off it, or starting or ending on it (5 % in, or in the middle when it fits), with a
+    rest at the end and an ease. A clip length within a frame of one that gives whole pixels a
+    frame gives them exactly; otherwise the text is placed between pixels, in the monitor and an
+    export alike. In a roll a tab makes two columns either side of the anchor and `# ` a heading;
+    lines stand on their baselines. At most 64 KiB and 2,000 lines, painted 128 pixels at a time as
+    they come into view: a roll of 1,000 lines at 4K keeps under 200 MB and costs a frame no more
+    than a title that is moved (`cost_of_a_long_roll_at_4k`). It is a picture the size of the
+    frame: cut at the frame's edges when it is scaled or moved.
 - **Generators**: Premiere's black video.
 - **Nested sequences** (`nest.rs`): the reference renders a nest into an intermediate file at
   the nest's own size and rate and cuts that file into the parent. The engine plans the nest's

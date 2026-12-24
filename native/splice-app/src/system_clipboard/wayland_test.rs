@@ -17,7 +17,7 @@ use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_client::{Connection, delegate_noop};
 
 use super::tests::{SOON, read};
-use super::{Contents, FIELD_LIMIT, MOST_BYTES, Threads, wayland};
+use super::{Contents, LONGEST, MOST_BYTES, Threads, wayland};
 
 /// What the desktop knows of the editor.
 #[derive(Default)]
@@ -331,11 +331,11 @@ fn a_long_text_is_let_go_of_while_it_is_read() {
     assert_eq!(super::read_text(&mut endless).unwrap(), Contents::TooLong);
     assert!(endless.0 <= MOST_BYTES + 1, "{} bytes", endless.0);
     for (text, contents) in [
-        ("ž€".repeat(FIELD_LIMIT / 2), Contents::Text("ž€".repeat(FIELD_LIMIT / 2))),
-        ("€".repeat(FIELD_LIMIT), Contents::Text("€".repeat(FIELD_LIMIT))),
-        ("𝄞".repeat(FIELD_LIMIT / 2), Contents::Text("𝄞".repeat(FIELD_LIMIT / 2))),
-        ("𝄞".repeat(FIELD_LIMIT / 2 + 1), Contents::TooLong),
-        ("a".repeat(FIELD_LIMIT + 1), Contents::TooLong),
+        ("ž€".repeat(LONGEST / 2), Contents::Text("ž€".repeat(LONGEST / 2))),
+        ("€".repeat(LONGEST), Contents::Text("€".repeat(LONGEST))),
+        ("𝄞".repeat(LONGEST / 2), Contents::Text("𝄞".repeat(LONGEST / 2))),
+        ("𝄞".repeat(LONGEST / 2 + 1), Contents::TooLong),
+        ("a".repeat(LONGEST + 1), Contents::TooLong),
         (String::new(), Contents::Nothing),
     ] {
         assert_eq!(super::read_text(text.as_bytes()).unwrap(), contents);

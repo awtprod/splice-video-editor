@@ -496,7 +496,8 @@ pub fn build_project(timeline: Timeline, roots: &MediaRoots) -> Result<Value> {
                 data.insert("embeddedAudio".into(), Value::from(py::truthy(get(clip, "embeddedAudio"))));
             }
         } else {
-            let title = py::strip(&text(get(clip, "text"), 2000)).to_string();
+            let most = crate::cut::title_text_limit(get(clip, "titleStyle"));
+            let title = py::strip(&text(get(clip, "text"), most)).to_string();
             data.insert("title".into(), Value::from(if title.is_empty() { "Title".to_string() } else { title }));
         }
         for (k, v) in clean_effects(clip, &mut warnings) {

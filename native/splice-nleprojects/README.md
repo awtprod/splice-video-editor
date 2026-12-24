@@ -61,7 +61,7 @@ Malformed input is an error, never an empty timeline (`clips` must be a list of 
 list is a real empty timeline). Text XML 1.0 cannot carry (control characters) is refused, and every
 saved project is parsed again before it is handed out. Every field the writer does not write must
 still read as the original does; otherwise the save is refused naming it (a clip's new media, an
-unknown clip setting, a colour, transform, title (a weight, spacing, shadow or box) or keyframe setting Premiere is not given, media
+unknown clip setting, a colour, transform, title (a weight, spacing, shadow, box, roll or crawl) or keyframe setting Premiere is not given, media
 renames, bin moves, track counts, mixer and caption settings Premiere does not store, volume on
 a picture clip, a caption moved to another track, and any change to a transition the writer does
 not author: Premiere's own, read as `native`, or a style it does not know; a clip's own name; a

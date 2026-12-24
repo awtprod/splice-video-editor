@@ -234,3 +234,29 @@ fn animated_movement_that_is_not_carried_is_said() {
     let (_, report, _) = through(&project(plain(), json!({"keyframes": {"opacity": keys}})), "fcpxml");
     assert!(!report.contains("animated position"), "{report}");
 }
+
+#[test]
+fn a_credit_roll_is_carried_by_otio_and_named_elsewhere() {
+    let lines: Vec<String> = (0..700).map(|i| format!("Role {i}\tSomebody {i}")).collect();
+    let mut style = plain();
+    for (k, v) in [("motion", json!("roll")), ("motionEnd", json!(true)), ("motionHold", json!(2)), ("motionGap", json!(6))] {
+        style[k] = v;
+    }
+    let text = lines.join("\n");
+    let p = project(style.clone(), json!({"title": text}));
+    let (_, _, back) = through(&p, "otio");
+    let back = back.unwrap();
+    assert!(back["title"] == json!(text), "all of the text");
+    for (k, v) in style.as_object().unwrap() {
+        let got = &back["titleStyle"][k];
+        assert!(got == v || got.as_f64().is_some_and(|g| Some(g) == v.as_f64()), "{k}: {got} for {v}");
+    }
+    for format in ["fcpxml", "xmeml"] {
+        let (file, report, _) = through(&p, format);
+        assert!(file.contains("Somebody 699"), "{format}: all of the text");
+        assert!(report.contains("not all carried: a roll or crawl left out"), "{format}: {report}");
+    }
+    // A title that stands still is cut where the reference cuts it.
+    let (_, _, still) = through(&project(plain(), json!({"title": text})), "otio");
+    assert_eq!(still.unwrap()["title"].as_str().unwrap().chars().count(), 2000);
+}

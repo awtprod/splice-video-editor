@@ -839,6 +839,17 @@ mod tests {
     }
 
     #[test]
+    fn what_could_not_be_drawn_as_asked_is_said() {
+        let said = |f: Faults| f.notes("Some Sans", FaceStyle::REGULAR).join("; ");
+        assert_eq!(said(Faults::default()), "");
+        assert!(said(Faults { heavy: true, ..Default::default() }).contains("too much work"));
+        assert!(said(Faults { characters: true, ..Default::default() }).contains("boxes are drawn"));
+        let bold = FaceStyle { weight: 700, italic: false };
+        let line = said(Faults { line_style: Some((bold, FaceStyle::REGULAR)), ..Default::default() });
+        assert!(line.contains("no Bold") && line.contains("Regular is used"), "{line}");
+    }
+
+    #[test]
     fn a_soft_shadow_is_whole() {
         let shadow = Shadow { x: Some(0.0), y: Some(0.0), blur: 6.0, color: [0; 3], opacity: 1.0 };
         let look = TitleLook { shadow: Some(shadow), ..Default::default() };

@@ -1120,7 +1120,8 @@ fn event_of(
     };
     event.opacity = limited(&mut event.int_valued, "opacity", get(clip, "opacity"), 100.0, 0.0, 100.0);
     if kind == "title" {
-        event.text = py::clean(get(clip, "title"), 2000);
+        let most = title_text_limit(get(clip, "titleStyle"));
+        event.text = py::clean(get(clip, "title"), most);
         event.title_style = if get(clip, "titleStyle").is_object() {
             get(clip, "titleStyle").clone()
         } else {
@@ -1654,6 +1655,14 @@ fn separate_overlaps(cut: &mut Cut) {
             None => busy.push(((side, track), vec![(start, end)])),
         }
     }
+}
+
+/// The most characters of a title with this style that are read: the reference's, or a credit
+/// roll's.
+pub(crate) fn title_text_limit(style: &Value) -> usize {
+    use splice_model::edit::titles::{MOTIONS, ROLL_TEXT_LIMIT, StyleOf};
+    let moves = style.as_object().is_some_and(|s| StyleOf::map(s).choice("motion") != MOTIONS[0]);
+    if moves { ROLL_TEXT_LIMIT } else { 2000 }
 }
 
 #[cfg(test)]

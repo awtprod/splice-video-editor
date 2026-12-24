@@ -39,8 +39,10 @@ const MOST_STUCK: usize = 8;
 /// a field's text, so a long one slows the whole interface, and one of some millions is more
 /// than the graphics card takes.
 pub const FIELD_LIMIT: usize = 10_000;
+/// The most any field takes: a credit roll's text, of which only the part in view is drawn.
+pub const LONGEST: usize = splice_model::edit::titles::ROLL_TEXT_LIMIT;
 /// The same in bytes, at the most.
-const MOST_BYTES: usize = FIELD_LIMIT * 3;
+const MOST_BYTES: usize = LONGEST * 3;
 
 /// Gives text field `id` a limit of its own for pastes.
 pub(crate) fn field_limit(ctx: &egui::Context, id: Id, limit: usize) {
@@ -92,7 +94,7 @@ impl From<String> for Contents {
     fn from(text: String) -> Contents {
         if text.is_empty() {
             Contents::Nothing
-        } else if text.len() > MOST_BYTES || text_length(&text) > FIELD_LIMIT {
+        } else if text.len() > MOST_BYTES || text_length(&text) > LONGEST {
             Contents::TooLong
         } else {
             Contents::Text(text)
