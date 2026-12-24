@@ -360,6 +360,8 @@ fn mix(h: &mut Harness<'_, SpliceApp>, dir: &std::path::Path, name: &str) -> Vec
     let mut s = ExportSettings::new(name, dir);
     s.preset = "prores_proxy".into();
     s.mixdown = Mixdown::Stereo;
+    // The picture is not looked at.
+    s.size = Some((160, 90));
     let (film, sound) = (s.path.clone(), dir.join(format!("{name}.pcm")));
     h.state_mut().run(Command::Export(Box::new(s))).unwrap();
     step_until(h, "the export", |a| a.export.is_none());
