@@ -458,3 +458,48 @@ fn clip_markers_of_another_application_are_found_or_named() {
     let (off, got, warnings) = misplaced(&document(&late, "").replace("<uuid>u</uuid>", ""));
     assert_eq!((off, got.len()), (Vec::new(), 1), "{warnings}");
 }
+
+/// No speed in a file or a project is a reason to end: next to nothing, enormous or negative, with
+/// markers in and out of the clip. An import's speed that rounds to nothing is 100 %, as 0 is.
+#[test]
+fn clip_markers_at_absurd_speeds_do_not_end_the_work() {
+    let speeds = [0.0f64, 5e-324, 1e-310, 1e-30, 1e-7, 4e-6, 6e-6, 1e-3, 1e5, 1e30, 1e300];
+    let old = include_str!("older_xmeml/reference-25.xml");
+    assert!(old.contains("<value>150</value>"));
+    // As the reference and as another application write it.
+    let other = old.replace("<sequence id=\"sequence-1\">", "<sequence id=\"sequence-1\"><uuid>u</uuid>");
+    let roots = MediaRoots::default();
+    for text in [old, &other] {
+        for percent in speeds.iter().flat_map(|s| [s * 100.0, -s * 100.0]) {
+            let text = ["150", "40", "137", "50"].iter().fold(text.to_string(), |t, was| {
+                t.replace(&format!("<value>{was}</value>"), &format!("<value>{percent:e}</value>"))
+            });
+            let back = api::import_timeline("old.xml", &text, &json!({}), &common::env(&roots))
+                .unwrap_or_else(|e| panic!("{percent}: {}", e.message));
+            // (Its markers are then days into the source, which no project takes.)
+            if percent.abs() > 1e5 {
+                continue;
+            }
+            let p = import_reference(&back, ImportOptions::default()).unwrap().project;
+            assert_eq!(p.clips.len(), 6, "{percent}");
+            listed(&p);
+            if percent.abs() <= 4e-4 {
+                assert!(p.clips.iter().all(|c| c.speed() == 1.0), "{percent}");
+            }
+        }
+    }
+    let rate = FrameRate::from_fps(25.0).unwrap();
+    for speed in speeds {
+        let mut project = timeline(rate, rate, 1.0, true);
+        project["clips"].as_array_mut().unwrap().truncate(5);
+        for c in project["clips"].as_array_mut().unwrap() {
+            c["speed"] = json!(speed);
+            let marker = |(i, t): (usize, f64)| json!({"id": i.to_string(), "name": i.to_string(), "time": t});
+            c["markers"] = [0.0, 0.9999995, 1.0, 1.0000005, 1.5, 7000.0].into_iter().enumerate().map(marker).collect();
+        }
+        listed(&import_reference(&project, ImportOptions::default()).unwrap().project);
+        for format in FORMATS {
+            read_back(&project, format, Value::Null);
+        }
+    }
+}

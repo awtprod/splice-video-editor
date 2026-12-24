@@ -2299,11 +2299,12 @@ pub fn local_for(clip: &Clip, rate: FrameRate, source: Time) -> Option<Time> {
     }
     if clip.is_reverse() {
         // From its end back; a time on a frame's edge belongs to the frame that ends its play there.
-        let back = clip.duration - scale(offset + E6, 1.0 / clip.speed());
+        let back = clip.duration - unscale(offset + E6, clip.speed());
         return Some(rate.frames((rate.frame_ceil(back) - 1).max(0)));
     }
     if curves::ramp_points(clip).is_none() {
-        return Some(scale(offset, 1.0 / clip.speed()).max(Time::ZERO));
+        // (Within the clip also at a speed next to nothing, which a damaged project may have.)
+        return Some(unscale(offset, clip.speed()).max(Time::ZERO).min(clip.duration));
     }
     // A ramp's source position only grows with time: bisect it.
     let (mut low, mut high) = (Time::ZERO, clip.duration);

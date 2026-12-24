@@ -1997,7 +1997,8 @@ impl<'a, 'b> Reader<'a, 'b> {
                 self.warnings.push(format!("{name} has a variable speed ramp; Splice imported its constant speed."));
             }
         }
-        let speed = ratio::limit_denominator(&speed, 100_000);
+        // (One that rounds to nothing is taken for 100 %, as 0 is.)
+        let speed = Some(ratio::limit_denominator(&speed, 100_000)).filter(|s| !s.is_zero()).unwrap_or_else(|| q(1));
         let clip_in = int_or(item, "in", 0)?;
         let clip_out = int_or(item, "out", 0)?;
         let ticks_in = int_in(item, "pproTicksIn")?;

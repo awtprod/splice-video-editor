@@ -32,6 +32,10 @@ answers on stdout: the surface the reference tests run against (see Conformance)
 | Markers | through each format above | through each format above | see each row: name and position everywhere, a clip's on the frame the editor lists it at; note and duration in FCPXML, xmeml and OTIO; colour in OTIO and EDL locators | colour in FCPXML and xmeml |
 | AAF | refused here | | | `splice-aaf` |
 
+An FCP 7 XML file of Splice's that another program saved again without its comment (`<!-- Splice: clip
+markers count … -->`) and otherwise as it was is taken for an older one: its clip markers can come out a
+frame or two off, and those on reversed clips off the clip, which the import's warnings then name.
+
 A sound that follows its linked picture's transition is written with that crossfade as its own, in
 every format and the sound EDL (`splice_audio::follow`, the mix's rule). A sound that dips out and in
 again, by its own transition, its picture's or its override, has no equivalent: it is written as a cut

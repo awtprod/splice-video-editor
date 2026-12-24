@@ -15,7 +15,7 @@ rate and speed, or the clip starts between two frames. An export that differs is
 both without the markers of such clips, those of the others staying; only when those files and
 reports are equal is it counted as recorded, not as a difference. Where the native markers belong is
 tested in native/splice-interchange/tests/clip_markers.rs. The comment by which the native FCP 7 XML
-says how it counts them is left out of every comparison.
+says how it counts them is expected at its place in files with clip markers, and nowhere else.
 """
 import json
 import math
@@ -28,6 +28,7 @@ import tempfile
 import warnings
 from fractions import Fraction
 from pathlib import Path
+from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -292,6 +293,16 @@ def with_plain_clip_markers(project):
     return dict(project, clips=[kept(clip) for clip in project['clips']])
 
 
+def with_comment(text):
+    """The reference's FCP 7 XML ``text`` with the comment the native one has: once, right after the
+    head, in a file with clip markers. A comment missing there, or anywhere else, is a difference."""
+    head = '<!DOCTYPE xmeml>\n'
+    before, found, after = text.partition(head)
+    if not found or not any(item.find('marker') is not None for item in ElementTree.fromstring(text).iter('clipitem')):
+        return text
+    return before + head + COUNTED + after
+
+
 def export_differences(exe, cases, formats, modules):
     """(name, first difference) of each export the two write differently."""
     from interchange.cut import build_cut
@@ -316,7 +327,7 @@ def export_differences(exe, cases, formats, modules):
         refs.append(reference(whole))
         requests.append({'op': 'export', 'project': project, 'options': dict(options, formats=formats)})
         names.append(f'export {name} all')
-    results = json.loads(json.dumps(native_batch(exe, requests)).replace(json.dumps(COUNTED)[1:-1], ''))
+    results = native_batch(exe, requests)
     for name, ref, nat, request in zip(names, refs, results, requests):
         if 'ok' in nat and request['op'] == 'write':
             nat = {'ok': {'text': nat['ok']['text'], 'report': {'general': nat['ok']['cut']['report']['general'],
@@ -326,6 +337,11 @@ def export_differences(exe, cases, formats, modules):
             nat['ok']['report'] = '\n'.join(l for l in nat['ok']['report'].splitlines() if not l.startswith('Written '))
             nat['ok'].pop('package', None)
             ref.get('ok', {}).pop('package', None)
+        if 'ok' in ref and request.get('format') == 'xmeml':
+            ref['ok']['text'] = with_comment(ref['ok']['text'])
+        for file in ref.get('ok', {}).get('files', []):
+            if file['name'].endswith('.xml'):
+                file['content'] = with_comment(file['content'])
         if not same(ref, nat):
             differences.append((name, first_difference(ref, nat) or f'{ref.get("error")} != {nat.get("error")}'))
     return differences

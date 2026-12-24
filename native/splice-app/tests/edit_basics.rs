@@ -1134,17 +1134,29 @@ fn a_marker_in_the_last_half_frame_is_on_the_clips_last_frame_everywhere() {
     }
 }
 
-/// A project whose names are far longer than any window opens, and draws the start of each: all
-/// their letters at once are more than the graphics card's buffer holds. The names stay whole.
-#[test]
-fn the_lines_of_huge_names_are_cut_where_they_are_drawn_and_kept_whole() {
-    fn longest(s: &egui::Shape) -> usize {
+/// The letters each line of text in the picture has.
+fn letters(h: &Harness<'_, SpliceApp>) -> Vec<String> {
+    fn lines(s: &egui::Shape, clip: egui::Rect, out: &mut Vec<String>) {
         match s {
-            egui::Shape::Vec(v) => v.iter().map(longest).max().unwrap_or(0),
-            egui::Shape::Text(t) => t.galley.rows.iter().map(|r| r.glyphs.len()).max().unwrap_or(0),
-            _ => 0,
+            egui::Shape::Vec(v) => v.iter().for_each(|s| lines(s, clip, out)),
+            egui::Shape::Text(t) => {
+                // (egui leaves out the lines that are not in view.)
+                let place = |r: &egui::epaint::text::PlacedRow| r.rect().translate(t.pos.to_vec2());
+                let rows = t.galley.rows.iter().filter(|r| place(r).y_range().intersects(clip.y_range()));
+                out.extend(rows.map(|r| r.glyphs.iter().map(|g| g.chr).collect::<String>()));
+            }
+            _ => {}
         }
     }
+    let mut out = Vec::new();
+    h.output().shapes.iter().for_each(|s| lines(&s.shape, s.clip_rect, &mut out));
+    out
+}
+
+/// A project whose names are far longer than any window opens, and draws what of each is in view:
+/// all their letters at once are more than the graphics card's buffer holds. The names stay whole.
+#[test]
+fn of_huge_names_what_is_in_view_is_drawn_and_they_are_kept_whole() {
     let dir = common::scratch("basics-huge-names");
     let mut app = common::app(&dir);
     let huge = "Name ".repeat(20_000);
@@ -1160,19 +1172,47 @@ fn the_lines_of_huge_names_are_cut_where_they_are_drawn_and_kept_whole() {
                     "title": lines}]}),
     );
     let mut h = harness(app, None, [1600.0, 960.0]);
-    let mut seen = 0;
     for (tab, clip) in [(Tab::Inspector, "v"), (Tab::Inspector, "t"), (Tab::Effects, "v"), (Tab::Markers, "v")] {
         h.state_mut().show_tab(tab);
         h.state_mut().select(vec![clip.into()], SelectMode::Replace);
         h.step();
         h.step();
-        let drawn = h.output().shapes.iter().map(|s| longest(&s.shape)).max().unwrap();
-        assert!(drawn <= 12_000, "a line of {drawn} letters in {tab:?}");
-        seen = seen.max(drawn);
+        let drawn = letters(&h);
+        let longest = drawn.iter().map(|l| l.chars().count()).max().unwrap();
+        assert!(longest <= 1_000, "a line of {longest} letters in {tab:?}");
+        assert!(drawn.iter().any(|l| l.starts_with("Name Name ")), "{tab:?}: the start of one is there");
     }
-    assert_eq!(seen, 12_000, "the start of one is there");
     let p = h.state().doc.project();
     assert_eq!((&p.name, &p.media[0].name), (&huge, &huge));
     let title = |id: &str| p.clip(id).unwrap().title.clone().unwrap();
     assert_eq!((title("v"), title("t")), (huge.clone(), lines));
+}
+
+/// Three hundred clips in view, each with a name of 5 MB: the picture has far fewer letters than the
+/// graphics card's buffer holds, and each clip shows the start of its name.
+#[test]
+fn three_hundred_clips_with_huge_names_are_one_small_picture() {
+    let dir = common::scratch("basics-many-huge-names");
+    let mut app = common::app(&dir);
+    let huge = "W".repeat(5_000_000);
+    let clip = |i: usize| {
+        serde_json::json!({"id": format!("c{i}"), "mediaId": "m", "type": "video", "track": i % 10 + 1, "start": i / 10 * 2,
+            "duration": 2, "in": 1, "embeddedAudio": false})
+    };
+    show(
+        &mut app,
+        &serde_json::json!({"name": "P", "width": 640, "height": 360, "fps": 24,
+            "media": [{"id": "m", "name": huge, "src": "/c/i.mov", "type": "video", "duration": 600, "fps": 24}],
+            "clips": (0..300).map(clip).collect::<Vec<_>>()}),
+    );
+    let mut h = harness(app, None, [1900.0, 1400.0]);
+    let started = std::time::Instant::now();
+    h.step();
+    h.step();
+    let drawn = letters(&h);
+    let names = drawn.iter().filter(|l| l.contains("WWW")).count();
+    let all: usize = drawn.iter().map(|l| l.chars().count()).sum();
+    println!("{names} names, {all} letters, two pictures in {:?}", started.elapsed());
+    assert!(names >= 100, "{names} names in view");
+    assert!(all < 50_000, "{all} letters");
 }
