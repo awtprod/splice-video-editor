@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use egui::{RichText, Ui};
 use splice_engine::plan::{RollPlan, Toward, title_roll};
-use splice_engine::roll::Extent;
+use splice_engine::roll::{Extent, FontsWaiting};
 use splice_model::ClipId;
 use splice_model::edit::Edge;
 use splice_model::edit::titles::{MOTIONS, ROLL_TEXT_LIMIT, StyleOf, TITLE_TEXT_LIMIT, TitlePatch};
@@ -37,8 +37,7 @@ const ROLL: [Field; 3] = [
 pub struct Measured(Option<(RollPlan, (u32, u32), Option<Extent>)>);
 
 impl Measured {
-    /// `Err`: the computer's fonts are still being read.
-    fn of(&mut self, plan: &RollPlan, size: (u32, u32)) -> Result<Option<Extent>, ()> {
+    fn of(&mut self, plan: &RollPlan, size: (u32, u32)) -> Result<Option<Extent>, FontsWaiting> {
         // (The clip's length and what goes with it do not make the text longer.)
         let text =
             |p: &RollPlan| RollPlan { frames: 0, hold: 0, ease: 0, starts_on: false, ends_on: false, ..p.clone() };
@@ -172,7 +171,7 @@ impl SpliceApp {
                 ui.end_row();
                 return;
             }
-            Err(()) => {
+            Err(FontsWaiting) => {
                 ui.label("This computer's fonts are still being read.");
                 ui.ctx().request_repaint_after(Duration::from_millis(100));
                 ui.end_row();

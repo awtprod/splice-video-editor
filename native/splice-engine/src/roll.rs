@@ -160,16 +160,23 @@ impl RollPlan {
         out
     }
 
-    /// How large the text is along its movement (`None`: there is nothing to see; an error: the
-    /// computer's fonts are still being read).
-    pub fn extent(&self, w: u32, h: u32) -> Result<Option<Extent>, ()> {
+    /// How large the text is along its movement (`None`: there is nothing to see).
+    pub fn extent(&self, w: u32, h: u32) -> Result<Option<Extent>, FontsWaiting> {
         let roll = Roll::new(self, w, h, Duration::ZERO);
         if roll.as_ref().is_some_and(|r| r.faults.waiting) {
-            return Err(());
+            return Err(FontsWaiting);
         }
         Ok(roll.map(|r| r.extent))
     }
 }
+
+/// The computer's fonts are still being read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FontsWaiting;
+
+/// A cell of a row: its pieces, each with where it begins in ems, how it stands, and how far
+/// from the text's anchor (% of the frame's width).
+type Cell = (Vec<(f64, Shapes)>, Align, f64);
 
 /// Some glyphs of a line, and where they are in the text at its scale.
 struct Piece {
@@ -304,8 +311,8 @@ impl Roll {
         let color = style.color.map(|c| f32::from(c) / 255.0);
         let lines = rows.iter().flat_map(|r| r.cells.iter().map(|c| &c.0));
         let glyphs = title::shapes_of(lines, &mut shaper, (px * detail * largest) as f32, color)?;
-        // Every line's glyphs in pieces, each with where it begins in ems.
-        let mut shaped: Vec<(f64, Vec<(Vec<(f64, Shapes)>, Align, f64)>)> = Vec::new();
+        // Every line's size, and its glyphs in pieces.
+        let mut shaped: Vec<(f64, Vec<Cell>)> = Vec::new();
         for r in rows {
             let pieces = |l: Line| {
                 let of = |g: &[crate::text::Glyph]| {
@@ -366,15 +373,7 @@ impl Roll {
 
     /// Puts every piece where it goes at `scale`; how much smaller it has to be for a window of
     /// it to fit (1: it does).
-    #[allow(clippy::type_complexity)]
-    fn place(
-        &mut self,
-        rows: &[(f64, Vec<(Vec<(f64, Shapes)>, Align, f64)>)],
-        px: f64,
-        capitals: f64,
-        w: u32,
-        h: u32,
-    ) -> f64 {
+    fn place(&mut self, rows: &[(f64, Vec<Cell>)], px: f64, capitals: f64, w: u32, h: u32) -> f64 {
         let (style, look) = (&self.plan.title.style, &self.plan.title.look);
         let up = self.plan.toward == Toward::Up;
         let (scale, px) = (self.scale, px * self.scale);

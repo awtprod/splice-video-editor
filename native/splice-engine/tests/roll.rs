@@ -84,7 +84,7 @@ impl Stage {
             self.engine.render_frame(&self.gpu, p, frame, p.width, p.height, Strictness::Export).expect("renders");
         assert!(report.notices.is_empty(), "{:?}", report.notices);
         let (w, _, px) = splice_render::read_texture(&self.gpu, &tex).expect("read back");
-        Shot { px: px.chunks_exact(4).map(|p| p[0]).collect(), w: w as usize }
+        Shot { px: px.as_chunks::<4>().0.iter().map(|p| p[0]).collect(), w: w as usize }
     }
 }
 
@@ -437,7 +437,7 @@ fn cost_of_a_long_roll_at_4k() {
     let mut timed = |f: i64| {
         let t = std::time::Instant::now();
         let r = s.engine.render_frame(&s.gpu, &p, f, 3840, 2160, Strictness::Monitor).unwrap().2;
-        let _ = s.gpu.wait();
+        s.gpu.wait();
         (t.elapsed().as_secs_f64() * 1e3, r.timings.decode_ms, r.timings.upload_ms)
     };
     let memory = || {
