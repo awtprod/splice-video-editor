@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use super::commit;
 use super::curves::{Point, ramp_source, source_delta};
-use super::ops::{Ctx, Outcome, ensure_unblocked};
+use super::ops::{Ctx, Outcome, ensure_unblocked, source_limit};
 use crate::error::{Code, Result, fail};
 use crate::ids::ClipId;
 use crate::schema::{Clip, ClipKind, Effects};
@@ -142,7 +142,13 @@ pub fn set_speed_ramp(p: &ValidProject, id: &str, keys: Option<Vec<Point>>, ripp
         match &keys {
             None => {
                 let d = c.duration.as_secs_f64();
-                let average = if d > 0.0 { source_delta(&c, Time::ZERO, c.duration).as_secs_f64() / d } else { 1.0 };
+                let mut average =
+                    if d > 0.0 { source_delta(&c, Time::ZERO, c.duration).as_secs_f64() / d } else { 1.0 };
+                if average == 0.0 {
+                    // A freeze frame plays again, at normal speed or what its source has left for it.
+                    let left = source_limit(p, m).map_or(d, |l| (l - m.source_in).as_secs_f64());
+                    average = (left / d).min(1.0);
+                }
                 if let Some(k) = c.keyframes.as_mut() {
                     k.shift_remove("speed");
                     if k.is_empty() {

@@ -263,6 +263,8 @@ pub enum Command {
     TrimBy(i64),
     /// Trim mode to the next (`true`) or previous cut on its track.
     TrimNext(bool),
+    /// Cut, copy, paste and the other everyday clip edits, and the sequence's settings.
+    Clip(crate::clipboard::ClipEdit),
 }
 
 /// Notes the files and folders a command names ([`splice_media::redact::remember`]).
@@ -323,6 +325,7 @@ impl SpliceApp {
     pub fn run_pending(&mut self) {
         let pending = std::mem::take(&mut self.pending);
         for c in pending {
+            let Some(c) = self.offer_match(c) else { continue };
             // Its arguments as file names only (folders and a user's text not at all); its error
             // is scrubbed of the paths Splice knows when it is logged.
             let shown = splice_media::redact::redacted_debug(&format!("{c:?}"));
@@ -386,6 +389,8 @@ impl SpliceApp {
         self.status = self.status.take().filter(|s| !s.refusal);
         let p = self.doc.project().clone();
         self.selection.retain(|id| p.clip(id).is_some());
+        // (An edit, or its undo, may have changed the frame rate.)
+        self.doc.editor.time = p.frame_rate.snap(self.doc.editor.time);
         if self.doc.editor.selected.as_deref().is_some_and(|id| !self.selection.contains(id)) {
             self.doc.editor.selected = self.selection.iter().next().cloned();
         }
@@ -751,6 +756,7 @@ impl SpliceApp {
             }
             Command::TrimBy(n) => self.trim_by(n)?,
             Command::TrimNext(forward) => self.trim_move(forward),
+            Command::Clip(e) => self.clip_edit(e)?,
         }
         let _ = frame;
         Ok(())
@@ -1109,6 +1115,16 @@ impl SpliceApp {
             Action::Import => self.open_import_dialog(),
             Action::FocusSource => self.focus = Focus::Source,
             Action::FocusProgram => self.focus = Focus::Program,
+            Action::Cut
+            | Action::Copy
+            | Action::Paste
+            | Action::PasteInsert
+            | Action::PasteAttributes
+            | Action::Duplicate
+            | Action::FreezeFrame
+            | Action::InsertFreezeFrame
+            | Action::ReplaceClip
+            | Action::SequenceSettings => self.clip_action(a)?,
         }
         Ok(())
     }
@@ -1179,7 +1195,7 @@ impl SpliceApp {
         .ok_or("Select a clip or park the playhead on one.")?;
         let media = clip.media_id.clone().ok_or("Titles have no source.")?;
         let local = (t - clip.start).clamp_to(Time::ZERO, clip.duration);
-        let at = ops::source_at(&p, &clip, local);
+        let at = ops::source_at(&clip, local);
         self.open_source_from(&media, Some(at), Some(&clip))?;
         let marks = SourceMarks {
             mark_in: Some(clip.source_in),

@@ -1413,7 +1413,7 @@ fn marker_time_at(r: &Record, id: &str) -> Option<Time> {
     let rate = r.before.frame_rate;
     let at = rate.snap(r.time);
     let local = (at - clip.start).max(Time::ZERO).min(clip.duration - rate.frame());
-    let source = ops::source_at(r.before, clip, local);
+    let source = ops::marker_at(r.before, clip, local);
     let seconds = (source.as_secs_f64() * 1e6).round() / 1e6;
     Some(splice_model::edit::curves::float_time(seconds, rate))
 }

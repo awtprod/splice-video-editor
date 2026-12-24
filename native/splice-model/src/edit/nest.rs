@@ -30,7 +30,7 @@ pub fn subtree_depth(p: &Project) -> usize {
     p.media.iter().map(|m| media_depth(m)).max().unwrap_or(0)
 }
 
-fn media_depth(m: &Media) -> usize {
+pub(super) fn media_depth(m: &Media) -> usize {
     m.nested_project.as_deref().map_or(0, |n| 1 + subtree_depth(n))
 }
 
@@ -47,7 +47,7 @@ pub fn next_nest_name(p: &Project) -> String {
 
 /// The media `clips` use, following subclip parents and multicam angles
 /// (`collectReferencedMedia`), in pool order.
-fn referenced_media(p: &Project, clips: &[Arc<Clip>]) -> Vec<Arc<Media>> {
+pub(super) fn referenced_media(p: &Project, clips: &[Arc<Clip>]) -> Vec<Arc<Media>> {
     let mut needed: HashSet<MediaId> = HashSet::new();
     let mut stack: Vec<MediaId> = clips.iter().filter_map(|c| c.media_id.clone()).collect();
     while let Some(id) = stack.pop() {
@@ -424,6 +424,16 @@ pub fn with_nest(parent: &Project, media: &MediaId, child: &Project) -> Project 
     let has_audio = sequence_has_audio(&child);
     let item = Arc::make_mut(&mut next.media[i]);
     item.duration = length.max(used);
+    // New sequence settings inside the nest are its item's too.
+    if let Some(old) = &item.nested_project {
+        if old.frame_rate != child.frame_rate {
+            item.fps = Some(child.frame_rate.as_f64());
+        }
+        if (old.width, old.height) != (child.width, child.height) {
+            item.extra.insert("width".into(), child.width.into());
+            item.extra.insert("height".into(), child.height.into());
+        }
+    }
     item.audio_channels = Some(if has_audio { item.audio_channels.unwrap_or(0).max(2) } else { 0 });
     item.src = String::new();
     item.nested_project = Some(Box::new(child));

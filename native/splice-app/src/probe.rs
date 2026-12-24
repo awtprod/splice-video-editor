@@ -38,6 +38,8 @@ pub struct ProbeInfo {
     pub frame_rate: Option<(i64, i64)>,
     pub width: u32,
     pub height: u32,
+    /// The picture's size as it is shown: turned upright, with square pixels.
+    pub display: (u32, u32),
     pub codec: String,
     pub audio_channels: u32,
     pub audio_rate: u32,
@@ -233,6 +235,7 @@ fn probe_raw(path: &Path, name: String) -> Result<ProbeInfo, String> {
         frame_rate,
         width: p.width.unwrap_or(0),
         height: p.height.unwrap_or(0),
+        display: (p.width.unwrap_or(0), p.height.unwrap_or(0)),
         codec: p.raw_format_label.clone(),
         audio_channels: 0,
         audio_rate: 0,
@@ -268,6 +271,11 @@ pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
             let frame = dec.seek_frame(pick).or_else(|_| dec.seek_frame(0)).ok();
             let colour = frame.as_ref().map(probed_colour);
             let thumb = frame.as_ref().and_then(|f| thumbnail(f, 160));
+            let square = frame.as_ref().and_then(|f| f.sample_aspect_ratio).map(|r| r.to_f64());
+            let square = square.filter(|r| r.is_finite() && *r > 0.0).unwrap_or(1.0);
+            let wide = (f64::from(info.width) * square).round() as u32;
+            let on_its_side = (info.orientation.rotation_ccw / 90.0).round().rem_euclid(2.0) == 1.0;
+            let display = if on_its_side { (info.height, wide) } else { (wide, info.height) };
             drop(dec);
             let (audio_channels, audio_rate) = if still {
                 (0, 0)
@@ -285,6 +293,7 @@ pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
                 frame_rate,
                 width: info.width,
                 height: info.height,
+                display,
                 codec: info.codec.clone(),
                 audio_channels,
                 audio_rate,
@@ -339,6 +348,7 @@ pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
                 frame_rate: None,
                 width: 0,
                 height: 0,
+                display: (0, 0),
                 codec: a.info().codec.clone(),
                 audio_channels: u32::from(channels),
                 audio_rate: rate,

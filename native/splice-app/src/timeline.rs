@@ -441,6 +441,18 @@ impl SpliceApp {
                 ui.ctx().set_cursor_icon(icon);
             }
         }
+        if resp.secondary_clicked()
+            && let Some(l) = local
+        {
+            self.open_clip_menu(crate::clip_menu::target_at(
+                &self.timeline,
+                l.x,
+                hit(&self.timeline, l),
+                &rows,
+                &project,
+            ));
+        }
+        resp.context_menu(|ui| self.clip_menu_ui(ui));
         // Repaint continuously only while dragging (egui repaints on input anyway).
         if self.timeline.drag.is_some() {
             ui.ctx().request_repaint();
@@ -567,14 +579,14 @@ impl SpliceApp {
                         && body.height() >= 24.0
                         && let Some((path, shift)) = &source
                     {
-                        draw_filmstrip(&lp, body, c, &project, path, *shift, &self.timeline, &mut self.strips, o.x);
+                        draw_filmstrip(&lp, body, c, path, *shift, &self.timeline, &mut self.strips, o.x);
                     }
                     if c.kind == ClipKind::Audio {
                         let probed = c.media_id.as_ref().and_then(|m| self.probed.get(m)).and_then(|i| i.peaks.clone());
                         let peaks = probed.or_else(|| source.as_ref().and_then(|(path, _)| self.strips.wave(path)));
                         if let Some(peaks) = peaks {
                             let shift = source.as_ref().map_or(Time::ZERO, |s| s.1);
-                            draw_waveform(&lp, body, c, &project, shift, &peaks, &self.timeline, o.x);
+                            draw_waveform(&lp, body, c, shift, &peaks, &self.timeline, o.x);
                         }
                     }
                     if let Some(notes) = self.timeline.notices.get(&c.id) {
@@ -665,7 +677,9 @@ impl SpliceApp {
                         crate::icons::paint(&lp, ir, crate::icons::Icon::Link, theme::TEXT);
                         text_x = 18.0;
                     }
-                    if c.speed() != 1.0 {
+                    if splice_model::edit::curves::is_frozen(c) {
+                        text.push_str("Freeze ");
+                    } else if c.speed() != 1.0 {
                         text.push_str(&format!("{:.0}% ", c.speed() * 100.0));
                     }
                     text.push_str(name);
@@ -1359,7 +1373,6 @@ fn draw_waveform(
     p: &egui::Painter,
     body: Rect,
     c: &splice_model::schema::Clip,
-    project: &splice_model::ValidProject,
     shift: Time,
     peaks: &[f32],
     view: &TimelineView,
@@ -1379,7 +1392,7 @@ fn draw_waveform(
         let at = |x: f32| {
             let t_seq = view.left + (x - ox - HEADER_W) as f64 / view.pps;
             let local = Time::from_secs_f64((t_seq - c.start.as_secs_f64()).max(0.0)).unwrap_or(Time::ZERO);
-            (splice_model::edit::ops::source_at(project, c, local) + shift).as_secs_f64()
+            (splice_model::edit::ops::source_at(c, local) + shift).as_secs_f64()
         };
         let (sa, sb) = (at(x), at(x + px));
         let a = (sa.min(sb) * per).max(0.0) as usize;
@@ -1416,7 +1429,6 @@ fn draw_filmstrip(
     p: &egui::Painter,
     body: Rect,
     c: &splice_model::schema::Clip,
-    project: &splice_model::ValidProject,
     path: &std::path::Path,
     shift: Time,
     view: &TimelineView,
@@ -1445,7 +1457,7 @@ fn draw_filmstrip(
         } else {
             Time::from_secs_f64((t_seq - c.start.as_secs_f64()).max(0.0)).unwrap_or(Time::ZERO)
         };
-        let src = splice_model::edit::ops::source_at(project, c, local) + shift;
+        let src = splice_model::edit::ops::source_at(c, local) + shift;
         let r = Rect::from_min_size(pos2(x, inner.min.y + 14.0), vec2(slot - 1.0, h));
         // The clip's first tile is its In point exactly; the rest sit on a grid that scrolling
         // and zooming reuse.

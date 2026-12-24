@@ -10,8 +10,10 @@
 //! `validateProject`, the lock check, the link check, the overlap check and the transition
 //! handle check, in that order. [`session::Editor`] keeps the history for undo and redo.
 
+pub mod attributes;
 pub mod captions;
 pub mod checks;
+pub mod clipboard;
 pub mod curves;
 mod fades;
 pub mod multicam;
@@ -19,6 +21,8 @@ pub mod nest;
 pub mod ops;
 pub mod project_ops;
 pub mod ramp;
+pub mod replace;
+pub mod sequence;
 pub mod session;
 pub mod titles;
 
@@ -28,6 +32,7 @@ use crate::schema::{Clip, ClipKind, Lane, Media, Project, TrackRef, Transition};
 use crate::time::Time;
 
 pub use checks::commit;
+use curves::PRIMARY_COLOR_KEYS;
 
 /// `t × factor` for the edit code. Factors here are clip speeds and ramp rates, finite and
 /// non-zero by construction ([`Clip::speed`] filters anything else), so the only failure is an
