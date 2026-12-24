@@ -112,23 +112,16 @@ impl SpliceApp {
         items
     }
 
-    /// Makes textures for probed thumbnails that have none yet, or whose item is read
-    /// differently now (its input colour).
-    pub fn load_thumbnails(&mut self, ctx: &egui::Context) {
-        let p = self.doc.project();
-        for (m, info) in p.media.iter().filter_map(|m| Some((m, self.probed.get(&m.id)?))) {
-            let (id, reading) = (&m.id, Reading::of(p, m));
-            if self.thumbs.get(id).is_some_and(|(made, _)| *made == reading) {
-                continue;
-            }
-            if let Some(t) = info.thumb.as_ref().map(|t| t.show(&reading)) {
-                let img = egui::ColorImage::from_rgba_unmultiplied([t.width as usize, t.height as usize], &t.rgba);
-                self.thumbs.insert(
-                    id.clone(),
-                    (reading, ctx.load_texture(format!("thumb-{}", id.as_str()), img, egui::TextureOptions::LINEAR)),
-                );
-            }
+    /// The thumbnail of an item in view: the one it had until one that reads it as it is read
+    /// now has been made.
+    fn thumbnail(&mut self, m: &Media) -> Option<egui::TextureHandle> {
+        if let Some(info) = self.probed.get(&m.id)
+            && let Some(picture) = &info.thumb
+            && let Some(made) = self.strips.probed(&info.path, &Reading::of(self.doc.project(), m), picture)
+        {
+            self.thumbs.insert(m.id.clone(), made);
         }
+        self.thumbs.get(&m.id).cloned()
     }
 
     /// The bins panel.
@@ -231,7 +224,6 @@ impl SpliceApp {
             }
         });
         ui.separator();
-        self.load_thumbnails(ui.ctx());
         let items = self.visible_media();
         if items.is_empty() {
             ui.add_space(20.0);
@@ -418,17 +410,21 @@ impl SpliceApp {
                 } else {
                     m.name.clone()
                 };
-                // Its input colour, at the end of the name's column.
+                // Its input colour, at the end of the name's column, in what room the name leaves.
                 let (input, tag) = self.input_text(&m);
-                let mut room = name_w - 24.0;
+                let room = name_w - 24.0;
                 if let Some(tag) = tag {
-                    let font = egui::FontId::proportional(11.0);
-                    let g = ui.painter().layout_no_wrap(tag, font, theme::MUTED);
-                    let w = g.size().x.min(room / 2.0);
-                    room -= w + 8.0;
-                    let at = egui::pos2(x + 20.0 + room, rect.center().y - g.size().y / 2.0);
-                    let cell = egui::Rect::from_min_size(at, vec2(w, g.size().y));
-                    ui.painter().with_clip_rect(cell).galley(at, g, theme::MUTED);
+                    let color = if offline || proxy { theme::WARN } else { theme::TEXT };
+                    let named =
+                        ui.painter().layout_no_wrap(name.clone(), egui::FontId::proportional(12.0), color).size().x;
+                    crate::input_colour::paint_tag(
+                        ui,
+                        tag,
+                        egui::Rect::from_min_max(
+                            egui::pos2(x + 20.0 + named + 10.0, rect.min.y),
+                            egui::pos2(x + 20.0 + room - 8.0, rect.max.y),
+                        ),
+                    );
                 }
                 text(ui, x + 20.0, room, name, if offline || proxy { theme::WARN } else { theme::TEXT });
                 x += name_w;
@@ -454,7 +450,7 @@ impl SpliceApp {
                 let label = format!("{} {}", m.kind.as_str(), m.name);
                 r.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, &label));
                 self.click_media(ui, &m, &r);
-                let r = if takes_input(&m) { r.on_hover_text(format!("Input colour: {input}")) } else { r };
+                let r = if takes_input(&m) { r.on_hover_text(format!("{}\nInput colour: {input}", m.name)) } else { r };
                 r.context_menu(|ui| self.media_menu(ui, &m));
             }
         });
@@ -476,7 +472,7 @@ impl SpliceApp {
                         let pic =
                             egui::Rect::from_min_size(rect.min + vec2(5.0, 5.0), vec2(cell.x - 10.0, cell.y - 30.0));
                         ui.painter().rect_filled(pic, 2.0, theme::BG);
-                        if let Some((_, t)) = self.thumbs.get(&m.id) {
+                        if let Some(t) = self.thumbnail(m) {
                             let s = fit(pic.size(), t.aspect_ratio());
                             let r2 = egui::Rect::from_center_size(pic.center(), s);
                             ui.painter().image(
@@ -528,7 +524,11 @@ impl SpliceApp {
                         let label = m.name.clone();
                         r.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, selected, &label));
                         self.click_media(ui, m, &r);
-                        let r = if takes_input(m) { r.on_hover_text(format!("Input colour: {input}")) } else { r };
+                        let r = if takes_input(m) {
+                            r.on_hover_text(format!("{}\nInput colour: {input}", m.name))
+                        } else {
+                            r
+                        };
                         r.context_menu(|ui| self.media_menu(ui, m));
                     }
                 });

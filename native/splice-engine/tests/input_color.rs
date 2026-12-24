@@ -427,3 +427,144 @@ fn changing_an_input_colour_inside_a_nest_redraws_it() {
     let b = patches(&mut e, &gpu, &nested("sony-slog3-cine"), 0);
     assert!((a[6][0] - b[6][0]).abs() > 5.0 * CODE, "{:?} {:?}", a[6], b[6]);
 }
+
+/// A file that does not tag its matrix is read with the chosen input colour's, not with a guess,
+/// also in a project whose rule wrote the guess down (`colorMatrix`, as the reference
+/// application does on every untagged file).
+#[test]
+fn a_chosen_input_colour_states_the_matrix_of_an_untagged_file() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("input-matrix");
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    let values = LIGHT.map(|p| p.map(|v| 0.1 + v.min(1.0) * 0.6));
+    let file = |name: &str, tags: &str| {
+        let path = dir.join(name);
+        tm::chart(&path, &values, false, 24, tags);
+        path
+    };
+    let untagged = file("untagged.mkv", "colorspace=unknown");
+    let hdr = |trc: &str| format!("colorspace=bt2020nc:color_primaries=bt2020:color_trc={trc}");
+    let hlg = (file("hlg.mkv", &hdr("arib-std-b67")), json!({}));
+    let pq = (file("pq.mkv", &hdr("smpte2084")), json!({}));
+    let bt709 = file("bt709.mkv", "");
+    let log = json!({"inputColor": {"space": "sony-slog3"}});
+    for (space, (tagged, input)) in [("hlg", hlg), ("pq", pq), ("sony-slog3", (bt709, log))] {
+        let want = patches(&mut e, &gpu, &chart_project(&tagged, input, json!({})), 0);
+        for rule in [json!({}), json!({"colorMatrix": "bt601"})] {
+            let mut item = rule.clone();
+            item["inputColor"] = json!({"space": space});
+            let got = patches(&mut e, &gpu, &chart_project(&untagged, item, json!({})), 0);
+            close(&format!("{space}, {rule}"), &got, &want, 0.1);
+        }
+    }
+    // Nothing chosen: the project's word still counts.
+    let plain = |e: &mut Engine, item: Value| patches(e, &gpu, &chart_project(&untagged, item, json!({})), 0);
+    let (a, b) = (plain(&mut e, json!({"colorMatrix": "bt601"})), plain(&mut e, json!({"colorMatrix": "bt709"})));
+    assert!((a[7][1] - b[7][1]).abs() > 5.0 * CODE, "{a:?} {b:?}");
+}
+
+/// The roll-off's top follows the exposure: no camera's log passes 1,000 cd/m² in an HDR master
+/// however far it is turned up, and the highlights are still apart.
+#[test]
+fn a_log_source_turned_up_stays_under_the_top_of_an_hdr_master() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("input-log-top");
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    e.set_program(Some(splice_engine::colour::Program { signal: SignalCurve::Pq })).unwrap();
+    for space in ["fujifilm-flog", "sony-slog3-cine", "arri-logc4"] {
+        // The curve's whole range: up to the highest code a file can hold.
+        let path = dir.join(format!("{space}.mkv"));
+        let values: Vec<[f64; 3]> = (0..10).map(|i| [0.4 + i as f64 * (1.09 - 0.4) / 9.0; 3]).collect();
+        tm::chart(&path, &values, false, 24, "");
+        for color in
+            [json!({}), json!({"exposure": 1}), json!({"exposure": 3}), json!({"exposure": 1, "temperature": 60})]
+        {
+            let p = chart_project(&path, json!({"inputColor": {"space": space}}), json!({"color": color}));
+            let light: Vec<[f64; 3]> = patches(&mut e, &gpu, &p, 0).iter().map(|p| p.map(pq_nits)).collect();
+            let top = light.iter().flatten().fold(0.0f64, |a, b| a.max(*b));
+            assert!(top <= 1005.0, "{space} with {color}: {top:.0} cd/m²");
+            assert!(light.windows(2).all(|w| w[1][1] >= w[0][1] - 0.5), "{space} with {color}: {light:?}");
+            assert!(light[6][1] > light[4][1] + 1.0, "{space} with {color}: {light:?}");
+        }
+    }
+}
+
+/// In an HDR master a log or HDR item with an input LUT is refused, a bypassed grade does
+/// nothing at all, and the offset wheel works.
+#[test]
+fn hdr_masters_refuse_input_luts_and_honour_bypass_and_offset() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("input-hdr-rest");
+    let grey: Vec<[f64; 3]> = (0..10).map(|i| [0.2 + i as f64 * 0.05; 3]).collect();
+    let pq = dir.join("pq.mkv");
+    tm::chart(&pq, &grey, false, 24, "color_primaries=bt2020:color_trc=smpte2084");
+    let (log, _) = log_chart(&dir, "sony-slog3", false);
+    let slog = json!({"inputColor": {"space": "sony-slog3"}});
+    let hdr = || {
+        let mut e = Engine::new(&gpu, EngineOptions::default());
+        e.set_program(Some(splice_engine::colour::Program { signal: SignalCurve::Pq })).unwrap();
+        e
+    };
+    let identity: Vec<f64> = (0..8).flat_map(|i| [i & 1, (i >> 1) & 1, i >> 2]).map(f64::from).collect();
+    let lut = json!({"inputLut": {"size": 2, "data": identity}});
+    for clip in [json!({}), json!({"color": {"grade": {"bypass": true}}})] {
+        let p = chart_project(&pq, lut.clone(), clip.clone());
+        let got = hdr().render_frame(&gpu, &p, 0, p.width, p.height, Strictness::Export).err().map(|e| e.to_string());
+        assert!(got.as_deref().unwrap_or("drawn").contains("input LUTs are graded in Rec. 709 SDR"), "{clip}: {got:?}");
+    }
+    let grade = json!({"exposure": 1.5, "temperature": 40, "saturation": 50, "contrast": 130,
+                       "grade": {"offset": [0, 0, 0, 0.1]}});
+    let mut off = grade.clone();
+    off["grade"]["bypass"] = json!(true);
+    for (name, path, input) in [("PQ", &pq, json!({})), ("log", &log, slog.clone())] {
+        for (master, mut e) in [("HDR", hdr()), ("SDR", Engine::new(&gpu, EngineOptions::default()))] {
+            let mut of = |clip: Value| patches(&mut e, &gpu, &chart_project(path, input.clone(), clip), 0);
+            let plain = of(json!({}));
+            close(&format!("{name}, bypassed, {master}"), &of(json!({"color": off})), &plain, 0.0);
+            let on = of(json!({"color": grade}));
+            assert!((on[2][1] - plain[2][1]).abs() > 5.0 * CODE, "{name}, {master}: the grade does something");
+        }
+    }
+    // The offset is added to the light as a 2.4 display's signal.
+    let mut e = hdr();
+    let mut light = |clip: Value| -> Vec<f64> {
+        patches(&mut e, &gpu, &chart_project(&pq, json!({}), clip), 0).iter().map(|p| pq_nits(p[1])).collect()
+    };
+    let (plain, up) = (light(json!({})), light(json!({"color": {"grade": {"offset": [0, 0, 0, 0.05]}}})));
+    for (a, b) in plain.iter().zip(&up) {
+        let want = 203.0 * ((a / 203.0).powf(1.0 / 2.4) + 0.05).powf(2.4);
+        assert!((b / want - 1.0).abs() < 0.015, "offset: {b:.2} cd/m² for {want:.2}");
+    }
+}
+
+/// One grade on a log item and on an ordinary one is two chains, whichever is drawn first; and
+/// "Source" looks at a file once for each way it is read.
+#[test]
+fn a_file_read_two_ways_is_graded_and_exported_as_both() {
+    let Some(gpu) = common::gpu() else { return };
+    let dir = tm::scratch("input-two-ways");
+    let (path, _) = log_chart(&dir, "sony-slog3", false);
+    let grade = json!({"color": {"exposure": -1, "grade": {"gain": [1.1, 1, 1, 1]}}});
+    let ways = [json!({"inputColor": {"space": "sony-slog3"}}), json!({}), json!({"inputColor": {"space": "hlg"}})]
+        .map(|input| chart_project(&path, input, grade.clone()));
+    let alone: Vec<_> =
+        ways.iter().map(|p| patches(&mut Engine::new(&gpu, EngineOptions::default()), &gpu, p, 0)).collect();
+    let mut e = Engine::new(&gpu, EngineOptions::default());
+    for i in [0, 1, 2, 1, 0] {
+        close(&format!("way {i} beside the others"), &patches(&mut e, &gpu, &ways[i], 0), &alone[i], 0.0);
+    }
+    let item = |id: &str, more: Value| {
+        let mut m = json!({"id": id, "name": id, "src": s(&path), "type": "video", "duration": 1});
+        m.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        m
+    };
+    let at = |id: &str, start: i64| json!({"id": format!("c{id}"), "mediaId": id, "type": "video", "track": 1, "start": start, "duration": 1, "in": 0});
+    let p = project(json!({"name": "two", "width": 320, "height": 32, "fps": 24,
+        "media": [item("a", json!({})), item("b", json!({"inputColor": {"space": "hlg"}}))],
+        "clips": [at("a", 0), at("b", 1)]}));
+    let codec = splice_media::encode::VideoCodec::parse("prores_hq").unwrap();
+    let source = splice_engine::ColorSpace::Source;
+    let seen: Vec<_> = splice_engine::export::range_profiles(&mut e, &p, 0, 48, source, codec).unwrap();
+    let hlg: Vec<bool> = seen.iter().map(|c| c.0 == splice_media::Transfer::Hlg).collect();
+    assert_eq!(hlg, [false, true], "{seen:?}");
+}

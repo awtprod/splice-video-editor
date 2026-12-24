@@ -1198,7 +1198,9 @@ fn working_body(s: &mut String, key: &ShaderKey) {
             s.push_str("    lin = hdr_primaries(lin, l.tm.w);\n");
         }
         if key.camera {
-            s.push_str("    lin = camera_display(lin);\n");
+            let top = "vec3<f32>(CAMERA_PEAK)";
+            let top = if key.colour { format!("hdr_primaries({top}, l.tm.w)") } else { top.into() };
+            s.push_str(&format!("    lin = camera_display(lin, {top});\n"));
         }
         if key.colour {
             s.push_str(

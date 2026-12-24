@@ -397,3 +397,341 @@ fn what_a_file_says_is_used_at_import_and_never_changes_a_project() {
     h.step();
     h.get_by_label("The file says ARRI LogC3 (EI 800): choose Automatic to use it.");
 }
+
+/// A flat H.264 clip; with `recorded` (gamma, gamut), Sony's clip metadata says what it is.
+fn camera_file(path: &Path, recorded: Option<(&str, &str)>) -> PathBuf {
+    let name = path.to_string_lossy().into_owned();
+    let picture = "color=c=0x666666:s=320x180:r=24:d=1";
+    tm::ffmpeg(&["-f", "lavfi", "-i", picture, "-c:v", "libx264", "-pix_fmt", "yuv420p", &name]);
+    if let Some((gamma, gamut)) = recorded {
+        let boxed = |kind: &[u8], body: &[u8]| [&(body.len() as u32 + 8).to_be_bytes()[..], kind, body].concat();
+        let xml = format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><NonRealTimeMeta><AcquisitionRecord>\
+             <Group name=\"CameraUnitMetadataSet\"><Item name=\"CaptureGammaEquation\" value=\"{gamma}\"/>\
+             <Item name=\"CaptureColorPrimaries\" value=\"{gamut}\"/></Group></AcquisitionRecord></NonRealTimeMeta>"
+        );
+        let handler = boxed(b"hdlr", &[&[0; 8][..], b"nrtm", &[0; 13]].concat());
+        let xml = boxed(b"xml ", &[&[0; 4][..], xml.as_bytes()].concat());
+        let mut file = std::fs::read(path).unwrap();
+        file.extend(boxed(b"meta", &[&[0; 4][..], &handler, &xml].concat()));
+        std::fs::write(path, file).unwrap();
+    }
+    path.to_path_buf()
+}
+
+fn undo(app: &mut SpliceApp) {
+    app.run(Command::Action(Action::Undo)).unwrap();
+    common::wait_probes(app);
+}
+
+/// An item relinked to another file is read as that file says, in the relink's own undo step; a
+/// colour somebody chose stays; an offline file keeps what it said.
+#[test]
+fn a_relinked_item_is_read_as_its_new_file_says() {
+    let dir = common::scratch("input-relink");
+    let cine = camera_file(&dir.join("cine.mp4"), Some(("s-log3-cine", "s-gamut3-cine")));
+    let wide = camera_file(&dir.join("wide.mp4"), Some(("s-log3", "s-gamut3")));
+    let plain = camera_file(&dir.join("graded.mp4"), None);
+    let mut app = common::app(&dir);
+    let ids = opened(&mut app, &[&cine]);
+    let relink = |app: &mut SpliceApp, to: &PathBuf| {
+        app.run(Command::Relink(ids[0].clone(), to.clone())).unwrap();
+        common::wait_probes(app);
+    };
+    assert_eq!(inputs(&app), ["sony-slog3-cine (file)"]);
+    let before = app.doc.project().clone();
+    relink(&mut app, &plain);
+    assert_eq!(inputs(&app), ["-"], "an ordinary file");
+    relink(&mut app, &wide);
+    assert_eq!(inputs(&app), ["-"], "looked up only where the old file had named one");
+    undo(&mut app);
+    undo(&mut app);
+    assert_eq!(*app.doc.project(), before, "one step each");
+
+    relink(&mut app, &wide);
+    assert_eq!(inputs(&app), ["sony-slog3 (file)"]);
+    undo(&mut app);
+    assert_eq!(*app.doc.project(), before, "the file's word is in the relink's step");
+    app.run(Command::Action(Action::Redo)).unwrap();
+    assert_eq!(inputs(&app), ["sony-slog3 (file)"], "and comes back with it");
+    common::wait_probes(&mut app);
+    // What is known of the item is of the file it plays: Automatic asks the right one.
+    undo(&mut app);
+    app.run(Command::SetInput(ids.clone(), InputChoice::Space("rec709"))).unwrap();
+    app.run(Command::SetInput(ids.clone(), InputChoice::Automatic)).unwrap();
+    assert_eq!(inputs(&app), ["sony-slog3-cine (file)"]);
+
+    // Undone before the new file has been read: the redone state has its word all the same.
+    app.run(Command::Relink(ids[0].clone(), wide.clone())).unwrap();
+    undo(&mut app);
+    assert_eq!(inputs(&app), ["sony-slog3-cine (file)"]);
+    app.run(Command::Action(Action::Redo)).unwrap();
+    common::wait_probes(&mut app);
+    assert_eq!(inputs(&app), ["sony-slog3 (file)"]);
+
+    // A chosen colour is the person's.
+    app.run(Command::SetInput(ids.clone(), InputChoice::Space("sony-slog3"))).unwrap();
+    relink(&mut app, &plain);
+    assert_eq!(inputs(&app), ["sony-slog3"]);
+
+    // Automatic on a file that is not there keeps what it said when it was.
+    relink(&mut app, &cine);
+    app.run(Command::SetInput(ids.clone(), InputChoice::Automatic)).unwrap();
+    let saved = dir.join("saved.splice");
+    app.run(Command::SaveAs(saved.clone())).unwrap();
+    common::settle(&mut app);
+    std::fs::rename(&cine, dir.join("away.bin")).unwrap();
+    app.run(Command::Open(saved)).unwrap();
+    common::settle(&mut app);
+    assert!(app.probed.is_empty(), "offline");
+    app.run(Command::SetInput(ids, InputChoice::Automatic)).unwrap();
+    assert_eq!(inputs(&app), ["sony-slog3-cine (file)"]);
+}
+
+/// A colour chosen for a full-range original remembers that it is one (its proxy may not be).
+#[test]
+fn a_chosen_colour_keeps_the_originals_range() {
+    let dir = common::scratch("input-range");
+    let signal = CODES.map(|p| p.map(|c| f64::from(c) / 1023.0));
+    let (full, video) = (dir.join("full.mkv"), chart(&dir.join("video.mkv")));
+    tm::chart(&full, &signal, true, 48, "");
+    let mut app = common::app(&dir);
+    let ids = opened(&mut app, &[&full, &video]);
+    app.run(Command::SetInput(ids.clone(), InputChoice::Space("panasonic-vlog"))).unwrap();
+    let range = |id| app.doc.project().media_by_id(id).unwrap().input_color.as_ref().unwrap().full_range;
+    assert_eq!((range(&ids[0]), range(&ids[1])), (true, false));
+}
+
+/// The matrix a project gives a file (`colorMatrix`) is the same in the bins, the source monitor
+/// and the program.
+#[test]
+fn the_projects_matrix_is_used_everywhere() {
+    let dir = common::scratch("input-matrix");
+    let file = dir.join("log.mkv");
+    let signal = CODES.map(|p| p.map(|c| (f64::from(c) - 64.0) / 876.0));
+    // (A tag of the file itself would win.)
+    tm::chart(&file, &signal, false, 48, "colorspace=unknown");
+    let Some((app, rs)) = gpu_app(&dir) else { return };
+    let mut h = harness(app, Some(rs), [1600.0, 1000.0]);
+    let mut shown = Vec::new();
+    for matrix in ["bt709", "bt601"] {
+        let project = dir.join(format!("{matrix}.json"));
+        let v = serde_json::json!({"name": "M", "width": 576, "height": 96, "fps": 24,
+            "media": [{"id": "m", "name": "log.mkv", "src": file.to_str().unwrap(), "type": "video", "duration": 2,
+                       "colorMatrix": matrix}],
+            "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0}]});
+        std::fs::write(&project, v.to_string()).unwrap();
+        let app = h.state_mut();
+        app.run(Command::Open(project)).unwrap();
+        common::settle(app);
+        common::wait_probes(app);
+        app.prefs.bin_thumbnails = true;
+        app.run(Command::OpenSource("m".into())).unwrap();
+        app.show_tab(Tab::Source);
+        settle(&mut h);
+        let program = view(&h, &h.state().program.view);
+        let want: [[u8; 3]; 6] = program.clone().try_into().unwrap();
+        same(&format!("{matrix}: source"), &view(&h, &h.state().source.view), &want, 1);
+        same(&format!("{matrix}: bin"), &on_screen(&mut h, "log.mkv").0, &want, 1);
+        shown.push(program);
+    }
+    same("bt709", &shown[0], &RAW, 1);
+    assert!(i32::from(shown[0][5][1]).abs_diff(i32::from(shown[1][5][1])) > 3, "{shown:?}");
+}
+
+/// The bins make the thumbnails in view, away from the interface, and the name of a file has the
+/// room of its row before the tag of its colour; the tooltip has both.
+#[test]
+fn the_bins_make_what_is_in_view_and_put_the_name_first() {
+    let dir = common::scratch("input-bins");
+    let first = chart(&dir.join("A001_C001_SLog3.mov.mkv"));
+    // (A short name, whose row has room for the tag.)
+    let mut files = vec![first.clone(), chart(&dir.join("0.mkv"))];
+    for i in 2..=60 {
+        let path = dir.join(format!("A001_C{i:03}_SLog3.mov.mkv"));
+        std::fs::hard_link(&first, &path).or_else(|_| std::fs::copy(&first, &path).map(drop)).unwrap();
+        files.push(path);
+    }
+    let long = dir.join("A001_C061_a name so long that nothing else fits beside it in the whole of the row.mkv");
+    std::fs::copy(&first, &long).unwrap();
+    files.push(long);
+    let Some((mut app, rs)) = gpu_app(&dir) else { return };
+    let ids = opened(&mut app, &files.iter().collect::<Vec<_>>());
+    app.run(Command::SetInput(ids.clone(), InputChoice::Space("sony-slog3-cine"))).unwrap();
+    app.prefs.bin_thumbnails = true;
+    let mut h = harness(app, Some(rs), [1600.0, 900.0]);
+    h.step();
+    let asked = |h: &Harness<'_, SpliceApp>| {
+        h.state().strips.keys().iter().filter(|k| k.ms == splice_app::strips::PROBED).count()
+    };
+    // Asked for on the first frames, not made by them.
+    let rows = |h: &Harness<'_, SpliceApp>| {
+        h.query_all(egui_kittest::kittest::By::new().predicate(|n| {
+            n.role() == egui::accesskit::Role::ListItem && n.label().is_some_and(|l| l.ends_with(".mkv"))
+        }))
+        .count()
+    };
+    let seen = rows(&h);
+    assert!((1..ids.len()).contains(&seen), "{seen} cells in view");
+    assert!((1..=seen).contains(&asked(&h)), "{} asked for, {seen} in view", asked(&h));
+    settle(&mut h);
+    assert!((1..=rows(&h)).contains(&h.state().thumbs.len()), "{} made", h.state().thumbs.len());
+
+    h.state_mut().prefs.bin_thumbnails = false;
+    for _ in 0..4 {
+        h.step();
+    }
+    shoot(&mut h, "input-bin-names");
+    // What a row's name column paints: its text and where, from the frame's shapes.
+    let texts = |h: &Harness<'_, SpliceApp>| -> Vec<(String, Rect, Rect)> {
+        fn walk(s: &egui::Shape, clip: Rect, out: &mut Vec<(String, Rect, Rect)>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, clip, out)),
+                egui::Shape::Text(t) => {
+                    let words: String = t.galley.rows.iter().map(|r| r.text()).collect();
+                    out.push((words, t.visual_bounding_rect(), clip));
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for s in &h.output().shapes {
+            walk(&s.shape, s.clip_rect, &mut out);
+        }
+        out
+    };
+    let all = texts(&h);
+    let (_, name, clip) = all.iter().find(|t| t.0 == "A001_C001_SLog3.mov.mkv").expect("the first row");
+    assert!(name.max.x <= clip.max.x + 0.5, "the whole name shows: {name:?} in {clip:?}");
+    let tags = all.iter().filter(|t| t.0.starts_with("Sony S-Log3")).count();
+    assert!(tags >= 1, "the tag where there is room: {all:?}");
+    for (words, tag, _) in all.iter().filter(|t| t.0.starts_with("Son")) {
+        let over = all.iter().find(|(n, r, _)| n.starts_with("A001_C") && r.intersects(tag.shrink(1.0)));
+        assert!(over.is_none(), "{words} over {over:?}");
+    }
+    // Both in the tooltip.
+    let row = h.get_by_label("video A001_C001_SLog3.mov.mkv").rect().center();
+    h.event(Event::PointerMoved(row));
+    for _ in 0..60 {
+        h.step();
+        if texts(&h).iter().any(|t| t.0.contains("Input colour: ")) {
+            break;
+        }
+    }
+    let tip = texts(&h).into_iter().find(|t| t.0.contains("Input colour: ")).expect("a tooltip").0;
+    assert!(tip.contains("A001_C001_SLog3.mov.mkv") && tip.contains("Sony S-Log3 / S-Gamut3.Cine"), "{tip}");
+}
+
+/// Clips pasted into a project that has their file already are read as that project reads it,
+/// and it says so; what Premiere is not given names the sources inside nests and multicam clips.
+#[test]
+fn what_is_not_carried_is_said() {
+    let dir = common::scratch("input-said");
+    let [a, b, c, d] = ["a.mkv", "b.mkv", "c.mkv", "d.mkv"].map(|n| chart(&dir.join(n)));
+    let mut app = common::app(&dir);
+    let ids = opened(&mut app, &[&a]);
+    app.run(Command::SetInput(ids, InputChoice::Space("sony-slog3"))).unwrap();
+    let clip = app.doc.project().clips.iter().next().unwrap().id.clone();
+    app.run(Command::Select(vec![clip], SelectMode::Replace)).unwrap();
+    app.run(Command::Action(Action::Copy)).unwrap();
+    app.run(Command::SaveAs(dir.join("one.splice"))).unwrap();
+    common::settle(&mut app);
+    let paste = |app: &mut SpliceApp| {
+        app.run(Command::Action(Action::Paste)).unwrap();
+        app.status.as_ref().map(|s| s.text.clone()).unwrap_or_default()
+    };
+    // A project without the file gets the item as it was.
+    let rate = FrameRate::whole(24).unwrap();
+    let new = |app: &mut SpliceApp| {
+        app.run(Command::NewProject { name: "Two".into(), width: 576, height: 96, rate }).unwrap();
+    };
+    new(&mut app);
+    let said = paste(&mut app);
+    assert_eq!(inputs(&app), ["sony-slog3"]);
+    assert!(!said.contains("input colour"), "{said}");
+    app.run(Command::SaveAs(dir.join("two.splice"))).unwrap();
+    common::settle(&mut app);
+    // One that has it, read otherwise, keeps its own.
+    let ids = opened(&mut app, &[&a]);
+    let said = paste(&mut app);
+    assert_eq!(inputs(&app), ["-"]);
+    assert!(
+        said.contains("a.mkv keeps the input colour it has in this project (Automatic), not Sony S-Log3 / S-Gamut3."),
+        "{said}"
+    );
+    // One that reads it the same has nothing to say.
+    app.run(Command::SetInput(ids, InputChoice::Space("sony-slog3"))).unwrap();
+    let said = paste(&mut app);
+    assert!(said.starts_with("Pasted") && !said.contains("input colour"), "{said}");
+    app.run(Command::SaveAs(dir.join("three.splice"))).unwrap();
+    common::settle(&mut app);
+
+    // Premiere: a file on the timeline, and in a nest beside it the angles of a multicam clip.
+    let ids = opened(&mut app, &[&a, &b, &c, &d]);
+    app.run(Command::SetInput(ids.clone(), InputChoice::Space("sony-slog3"))).unwrap();
+    assert_eq!(app.inputs_not_carried(), ["a.mkv: its input colour (Sony S-Log3 / S-Gamut3); set it there."]);
+    let mut v = splice_model::migrate::export_reference(app.doc.project());
+    let item = |id: &str| serde_json::json!({"id": id, "name": id, "src": "", "type": "video", "duration": 1});
+    let clip = |media: &str, start: i64| {
+        serde_json::json!({"id": format!("on-{media}"), "mediaId": media, "type": "video", "track": 1,
+                           "start": start, "duration": 1, "in": 0})
+    };
+    let mut angles = item("mc");
+    angles["multicam"] =
+        serde_json::json!({"angles": [{"mediaId": ids[0]}, {"mediaId": ids[1]}], "audioMode": "camera1"});
+    let mut inner = v.clone();
+    inner["media"].as_array_mut().unwrap().push(angles);
+    inner["clips"] = serde_json::json!([clip("mc", 0)]);
+    let mut nest = item("n");
+    nest["nestedSequence"] = "s2".into();
+    nest["nestedProject"] = inner;
+    v["media"].as_array_mut().unwrap().push(nest);
+    v["clips"] = serde_json::json!([clip("n", 0), clip(&ids[2], 1)]);
+    let nested = dir.join("nested.json");
+    std::fs::write(&nested, v.to_string()).unwrap();
+    app.run(Command::Open(nested)).unwrap();
+    common::settle(&mut app);
+    let lines = |app: &SpliceApp| {
+        let mut l = app.inputs_not_carried();
+        l.sort();
+        l.iter().map(|l| l.split(':').next().unwrap().to_string()).collect::<Vec<_>>()
+    };
+    assert_eq!(lines(&app), ["a.mkv", "b.mkv", "c.mkv"], "not d.mkv, which nothing plays");
+    // Also with the nest open: the whole project is what is saved.
+    app.run(Command::EnterNest("n".into())).unwrap();
+    assert_eq!(lines(&app), ["a.mkv", "b.mkv", "c.mkv"]);
+}
+
+/// A LUT on many items says what it makes of the project file.
+#[test]
+fn a_large_lut_on_many_items_says_its_size() {
+    let dir = common::scratch("input-lut-size");
+    let mut files = vec![chart(&dir.join("c0.mkv"))];
+    for i in 1..12 {
+        let path = dir.join(format!("c{i}.mkv"));
+        std::fs::copy(&files[0], &path).unwrap();
+        files.push(path);
+    }
+    let cube = dir.join("big.cube");
+    let mut text = String::from("LUT_3D_SIZE 33\n");
+    for i in 0..33 * 33 * 33 {
+        text += &[i % 33, i / 33 % 33, i / 1089].map(|v| format!("{:.6}", f64::from(v) / 32.0)).join(" ");
+        text.push('\n');
+    }
+    std::fs::write(&cube, text).unwrap();
+    let mut app = common::app(&dir);
+    let ids = opened(&mut app, &files.iter().collect::<Vec<_>>());
+    let mut set = |ids: &[MediaId]| {
+        app.run(Command::SetInput(ids.to_vec(), InputChoice::Lut(cube.clone()))).unwrap();
+        app.status.as_ref().map(|s| s.text.clone()).unwrap_or_default()
+    };
+    let one = set(&ids[..1]);
+    assert!(!one.contains("MB"), "{one}");
+    let all = set(&ids);
+    let saved = dir.join("saved.splice");
+    app.run(Command::SaveAs(saved.clone())).unwrap();
+    common::settle(&mut app);
+    let mb = std::fs::metadata(&saved).unwrap().len() as f64 / 1e6;
+    let said: f64 = all.split("about ").nth(1).and_then(|t| t.split(' ').next()).expect(&all).parse().unwrap();
+    assert!((said / mb - 1.0).abs() < 0.1, "{all}: the file has {mb:.1} MB");
+}

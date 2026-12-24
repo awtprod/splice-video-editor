@@ -67,7 +67,7 @@ impl Reading {
     pub fn color(&self, tagged: ColorInfo) -> ColorInfo {
         let c = tagged.with_override(&self.matrix);
         match &self.color {
-            Some(i) => c.with_override(&splice_engine::input_reading(i, &c)),
+            Some(i) => c.with_override(&splice_engine::input_reading(i, &tagged, &c)),
             None => c,
         }
     }
@@ -106,10 +106,34 @@ pub fn raw_signal(color: ColorInfo) -> ColorInfo {
     })
 }
 
+/// What `n` copies of a LUT take in a project file, in megabytes: about, and worked out only
+/// where it is much.
+fn lut_megabytes(l: &Lut, n: usize) -> usize {
+    if l.data.len() * n < 500_000 {
+        return 0;
+    }
+    // (A sample is a line of its own, set in six spaces further than here.)
+    let one = serde_json::to_vec_pretty(l).map_or(0, |v| v.len() + 6 * l.data.len());
+    one * n / 1_000_000
+}
+
 /// The input colour the file itself names, for a new media item.
 pub fn detected(info: &ProbeInfo) -> Option<InputColor> {
     let space = info.recorded_as?;
     Some(InputColor { detected: true, full_range: info.full_range, ..InputColor::new(space) })
+}
+
+/// The tag at the right end of `room` (what a name leaves of its column): shortened to fit, and
+/// left out where not even its start would.
+pub(crate) fn paint_tag(ui: &Ui, tag: String, room: egui::Rect) {
+    if room.width() < 24.0 {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(tag, egui::FontId::proportional(11.0), theme::MUTED);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(room.width());
+    let g = ui.painter().layout_job(job);
+    let at = egui::pos2(room.max.x - g.size().x, room.center().y - g.size().y / 2.0);
+    ui.painter().galley(at, g, theme::MUTED);
 }
 
 impl SpliceApp {
@@ -154,7 +178,10 @@ impl SpliceApp {
         let n = inputs.len();
         let left = ids.len().saturating_sub(n);
         let left = if left > 0 { format!("; {left} without a colour of their own left alone") } else { String::new() };
-        self.notify(format!("Input colour of {n} item{}: {what}{left}.", if n == 1 { "" } else { "s" }));
+        let size = lut.as_ref().map(|l| lut_megabytes(l, n)).filter(|mb| *mb >= 20);
+        let size = size
+            .map_or(String::new(), |mb| format!(" Each item holds a copy in the project file: about {mb} MB of it."));
+        self.notify(format!("Input colour of {n} item{}: {what}{left}.{size}", if n == 1 { "" } else { "s" }));
         Ok(())
     }
 
@@ -177,28 +204,78 @@ impl SpliceApp {
     }
 
     /// What the file says although the item is not read so (a project from before input
-    /// colours, or a file relinked since).
+    /// colours, or a file replaced by another since).
     pub(crate) fn input_hint(&self, m: &Media) -> Option<String> {
-        let recorded = self.probed.get(&m.id)?.recorded_as?;
-        let unset = input_of(splice_engine::plan::media_chain(self.doc.project(), m)).is_none();
-        unset
-            .then(|| format!("The file says {}: choose Automatic to use it.", space_name(recorded).unwrap_or(recorded)))
+        let recorded = self.probed.get(&m.id)?.recorded_as;
+        match (input_of(splice_engine::plan::media_chain(self.doc.project(), m)), recorded) {
+            (None, Some(r)) => {
+                Some(format!("The file says {}: choose Automatic to use it.", space_name(r).unwrap_or(r)))
+            }
+            (Some(Input::Color(c)), r) if c.detected && r != Some(&*c.space) => {
+                let says =
+                    r.map_or("no longer names a colour".into(), |r| format!("says {} now", space_name(r).unwrap_or(r)));
+                Some(format!("The file {says}: choose Automatic to follow it."))
+            }
+            _ => None,
+        }
+    }
+
+    /// Looks up what the files that `ids` were just relinked to say of themselves, for items
+    /// whose colour the old file named: it joins the relink's undo step when the file is read.
+    pub(crate) fn relinked(&mut self, id: &MediaId, path: &std::path::Path, info: Option<&ProbeInfo>) {
+        let asked = self.relinks.remove(&(id.clone(), path.to_path_buf()));
+        let Some(color) = info.and_then(detected).filter(|_| asked) else { return };
+        let src = path.to_string_lossy();
+        let mut changed = self.doc.editor.file_colour(id, &src, &color);
+        for nest in &mut self.doc.nests {
+            changed |= nest.parent.file_colour(id, &src, &color);
+        }
+        if changed {
+            self.program_rerender();
+        }
+    }
+
+    /// Reads the files again of items that play another one than in `before` (a relink undone
+    /// or redone): what is known of an item is of the file it plays.
+    pub(crate) fn probe_moved(&mut self, before: &Project) {
+        let p = self.doc.project().clone();
+        for m in p.media.iter().filter(|m| before.media_by_id(&m.id).is_some_and(|b| b.src != m.src)) {
+            if let Some(f) = self.resolve_media(m) {
+                self.prober.probe(f.path, Some(m.id.clone()));
+            }
+        }
     }
 
     /// The inputs a project of another application does not get, a line per media item used.
-    pub(crate) fn inputs_not_carried(&self) -> Vec<String> {
-        let p = self.doc.project();
-        let used = |m: &Media| p.clips.iter().any(|c| c.media_id.as_ref() == Some(&m.id));
-        p.media
-            .iter()
-            .filter(|m| used(m))
-            .filter_map(|m| match input_of(splice_engine::plan::media_chain(p, m))? {
-                Input::Color(c) => Some(format!("{}: its input colour ({}); set it there.", m.name, c.name())),
-                Input::Lut(l) => {
-                    Some(format!("{}: its input LUT ({}); set it there.", m.name, crate::grade::lut_title(l)))
+    pub fn inputs_not_carried(&self) -> Vec<String> {
+        /// Of the items the clips of `p` play, and of those inside its multicam clips and nests.
+        fn add(p: &Project, out: &mut Vec<String>) {
+            let used: std::collections::HashSet<&MediaId> =
+                p.clips.iter().filter_map(|c| c.media_id.as_ref()).collect();
+            let angles: Vec<&MediaId> = (p.media.iter().filter(|m| used.contains(&m.id)))
+                .flat_map(|m| m.multicam.iter().flat_map(|mc| mc.angles.iter().map(|a| &a.media_id)))
+                .collect();
+            for m in p.media.iter().filter(|m| used.contains(&m.id) || angles.contains(&&m.id)) {
+                if let Some(n) = m.nested_project.as_deref() {
+                    add(n, out);
                 }
-            })
-            .collect()
+                let line = match input_of(splice_engine::plan::media_chain(p, m)) {
+                    Some(Input::Color(c)) => format!("{}: its input colour ({}); set it there.", m.name, c.name()),
+                    Some(Input::Lut(l)) => {
+                        format!("{}: its input LUT ({}); set it there.", m.name, crate::grade::lut_title(l))
+                    }
+                    None => continue,
+                };
+                if !out.contains(&line) {
+                    out.push(line);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        // A project is saved whole, whatever nest is open.
+        let whole = self.doc.root_project().unwrap_or_else(|_| self.doc.project().clone());
+        add(&whole, &mut out);
+        out
     }
 
     /// The menu of input colours for media items (nothing when none of them has one).
@@ -271,7 +348,9 @@ impl SpliceApp {
         let (text, _) = self.input_text(m);
         ui.menu_button(text, |ui| self.input_menu(ui, std::slice::from_ref(&m.id)))
             .response
-            .on_hover_text("Of the media file: every clip of it changes. It comes before the grade.");
+            .on_hover_text(
+                "Of the media file: every clip of it changes, here and in the sequences nested in this one. It comes before the grade.",
+            );
         if let Some(hint) = self.input_hint(m) {
             ui.add(egui::Label::new(RichText::new(hint).small().color(theme::WARN)).wrap());
         }

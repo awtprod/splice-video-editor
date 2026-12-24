@@ -447,26 +447,34 @@ pub fn camera(space: &str) -> Option<(CameraCurve, Primaries)> {
 
 /// A frame's colour read as an input colour: what it replaces of `color` (`None`: an id this
 /// version does not know). `full_range`: the original is full range though this file may not be.
+///
+/// Where the file does not tag its matrix (`color.guessed.matrix`), the input colour states it
+/// too: Rec. 2100's for HLG and PQ, BT.709's for the others (what cameras write in Y'CbCr
+/// unless they tag another).
 pub fn input_override(space: &str, full_range: bool, color: &ColorInfo) -> Option<ColorOverride> {
+    let matrix = |m| (color.guessed.matrix && color.matrix != Matrix::Rgb).then_some(m);
     if let Some((curve, gamut)) = camera(space) {
         let levels = curve.levels(full_range || color.range == Range::Full);
         return Some(ColorOverride {
+            matrix: matrix(Matrix::Bt709),
             primaries: Some(gamut),
             transfer: Some(Transfer::Camera(curve, levels)),
             ..Default::default()
         });
     }
-    // Rec. 2100 has one matrix; a file that tags another keeps it.
     let hdr = |t| ColorOverride {
-        matrix: (color.guessed.matrix && color.matrix != Matrix::Rgb).then_some(Matrix::Bt2020Ncl),
+        matrix: matrix(Matrix::Bt2020Ncl),
         primaries: Some(Primaries::Bt2020),
         transfer: Some(t),
         ..Default::default()
     };
     Some(match space {
-        "rec709" => {
-            ColorOverride { primaries: Some(Primaries::Bt709), transfer: Some(Transfer::Bt709), ..Default::default() }
-        }
+        "rec709" => ColorOverride {
+            matrix: matrix(Matrix::Bt709),
+            primaries: Some(Primaries::Bt709),
+            transfer: Some(Transfer::Bt709),
+            ..Default::default()
+        },
         "hlg" => hdr(Transfer::Hlg),
         "pq" => hdr(Transfer::Pq),
         _ => return None,
@@ -730,9 +738,13 @@ mod tests {
             }
         }
         assert!(input_override("dji-dlogm", false, &info).is_none());
-        // HLG on an untagged file brings Rec. 2100's matrix; a camera colour leaves the matrix.
-        assert_eq!(input_override("hlg", false, &info).unwrap().matrix, Some(Matrix::Bt2020Ncl));
-        assert_eq!(input_override("sony-slog3", false, &info).unwrap().matrix, None);
+        // An untagged file gets the matrix that goes with the input colour (Rec. 2100's, or
+        // BT.709's for a camera's); a file that tags its own keeps it.
+        let tagged = ColorInfo { guessed: Default::default(), ..info };
+        for (id, matrix) in [("hlg", Matrix::Bt2020Ncl), ("sony-slog3", Matrix::Bt709), ("rec709", Matrix::Bt709)] {
+            assert_eq!(input_override(id, false, &info).unwrap().matrix, Some(matrix), "{id}");
+            assert_eq!(input_override(id, false, &tagged).unwrap().matrix, None, "{id}");
+        }
     }
 
     /// Code values are read the same from a video-range and a full-range file, and from a

@@ -5,10 +5,14 @@
 //! clips and media are shared with its neighbours, so fifty steps of a large timeline hold one
 //! copy of each clip. Undo then redo returns the identical state (the same `Arc`).
 
+use std::sync::Arc;
+
 use super::Ids;
 use super::ops::{Ctx, Outcome};
+use super::project_ops::takes_input;
 use crate::error::Result;
-use crate::ids::ClipId;
+use crate::ids::{ClipId, MediaId};
+use crate::input_color::{InputColor, space_name};
 use crate::time::Time;
 use crate::valid::ValidProject;
 
@@ -102,6 +106,28 @@ impl Editor {
         self.ids.reserve_project(&project);
         self.project = project;
         self.clamp_time();
+    }
+    /// Puts the input colour the file `src` names into every state (undone and redone ones too)
+    /// in which the picture item `id` plays it with no input of its own: a relink clears what
+    /// the old file said, and what the new one says is known only when it has been read, so it
+    /// joins the relink's step. False when no state changed.
+    pub fn file_colour(&mut self, id: &MediaId, src: &str, color: &InputColor) -> bool {
+        if space_name(&color.space).is_none() {
+            return false;
+        }
+        let mut any = false;
+        for state in std::iter::once(&mut self.project).chain(&mut self.history).chain(&mut self.future) {
+            let at = state.media.iter().position(|m| {
+                m.id == *id && m.src == src && takes_input(m) && m.input_color.is_none() && m.input_lut.is_none()
+            });
+            let Some(at) = at else { continue };
+            let mut next = state.to_project();
+            // A colour this version knows on a picture file: all that the checks ask of one.
+            Arc::make_mut(&mut next.media[at]).input_color = Some(color.clone());
+            *state = ValidProject::checked_edit(next);
+            any = true;
+        }
+        any
     }
     fn unblocked(&self) -> Result<()> {
         match &self.edit_block {

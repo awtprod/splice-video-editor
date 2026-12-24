@@ -19,8 +19,12 @@ fn base() -> Value {
     ]})
 }
 
+fn read(v: &Value) -> splice_model::Result<ValidProject> {
+    import_reference(v, ImportOptions::default()).and_then(|i| i.valid())
+}
+
 fn open(v: &Value) -> ValidProject {
-    import_reference(v, ImportOptions::default()).and_then(|i| i.valid()).expect("valid")
+    read(v).expect("valid")
 }
 
 fn secs(s: i64) -> Time {
@@ -533,4 +537,141 @@ fn an_input_that_is_not_carried_is_named() {
     assert_eq!(of(own), Some("input LUT (Show)".into()));
     assert_eq!(of(json!({"id": "s", "parentMediaId": "gone"})), None);
     assert_eq!(of(json!({"id": "s", "parentMediaId": "s"})), None);
+}
+
+/// A file's input is the file's in every sequence that cuts it: the copies nested sequences
+/// hold, at any depth, change in the same step; other files there do not.
+#[test]
+fn an_items_input_reaches_its_copies_in_nests() {
+    use splice_model::edit::project_ops::{MediaInput, set_media_inputs};
+    use splice_model::input_color::InputColor;
+    let nest = |id: &str, p: Value| json!({"id": id, "name": id, "src": "", "type": "video", "duration": 2, "nestedProject": p});
+    let sub = json!({"id": "sub", "name": "Sub", "src": "m.mov", "type": "video", "duration": 5, "parentMediaId": "m",
+                     "subclipIn": 1});
+    let other = json!({"id": "o", "name": "O", "src": "o.mov", "type": "video", "duration": 9});
+    let mut deep = base();
+    deep["media"][0]["id"] = json!("other-id");
+    deep["clips"] =
+        json!([{"id": "v", "mediaId": "other-id", "type": "video", "track": 1, "start": 0, "duration": 2, "in": 0}]);
+    let mut inner = base();
+    inner["media"].as_array_mut().unwrap().extend([sub.clone(), other.clone(), nest("n2", deep)]);
+    let mut v = base();
+    v["media"].as_array_mut().unwrap().extend([sub, other, nest("n", inner)]);
+    let mut ed = Editor::new(open(&v));
+    let before = ed.project().clone();
+    let inputs = |p: &ValidProject| -> Vec<(String, Option<String>)> {
+        fn walk(p: &splice_model::Project, at: &str, out: &mut Vec<(String, Option<String>)>) {
+            for m in &p.media {
+                match m.nested_project.as_deref() {
+                    Some(n) => walk(n, &format!("{at}{}/", m.name), out),
+                    None => out.push((format!("{at}{}", m.name), m.input_color.as_ref().map(|c| c.space.clone()))),
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(p, "", &mut out);
+        out
+    };
+    let set = [(MediaId::from("m"), MediaInput::Color(InputColor::new("sony-slog3")))];
+    assert!(ed.apply(|p, c, _| set_media_inputs(p, &set, c)).unwrap());
+    reopens(ed.project());
+    let slog = Some("sony-slog3".to_string());
+    let want = |name: &str| if name.ends_with('M') { slog.clone() } else { None };
+    let now = inputs(ed.project());
+    assert_eq!(now.len(), 7, "{now:?}");
+    assert!(now.iter().all(|(name, input)| *input == want(name)), "{now:?}");
+    assert!(ed.undo());
+    assert_eq!(*ed.project(), before, "one step");
+}
+
+const ITEMS: usize = 10;
+
+fn lut(size: usize) -> splice_model::schema::Lut {
+    let n = size * size * size * 3;
+    let data: Vec<f64> = (0..n).map(|i| i as f64 / n as f64).collect();
+    serde_json::from_value(json!({"size": size, "data": data})).unwrap()
+}
+
+/// `ITEMS` picture files with a clip of each; `item` and `clip` are added to every one.
+fn many(item: &Value, clip: &Value) -> Value {
+    let merged = |mut v: Value, more: &Value| {
+        v.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        v
+    };
+    let media: Vec<Value> = (0..ITEMS)
+        .map(|i| {
+            let m = json!({"id": format!("m{i}"), "name": format!("M{i}"), "src": format!("m{i}.mov"),
+                           "type": "video", "duration": 60});
+            merged(m, item)
+        })
+        .collect();
+    let clips: Vec<Value> = (0..ITEMS)
+        .map(|i| {
+            let c = json!({"id": format!("c{i}"), "mediaId": format!("m{i}"), "type": "video", "track": 1,
+                           "start": i * 2, "duration": 2, "in": 0});
+            merged(c, clip)
+        })
+        .collect();
+    json!({"name": "P", "width": 1920, "height": 1080, "fps": 25, "media": media, "clips": clips})
+}
+
+/// Every LUT of the project, those of its nests too.
+fn held(p: &splice_model::Project) -> Vec<std::sync::Arc<splice_model::schema::Lut>> {
+    let mut out: Vec<std::sync::Arc<splice_model::schema::Lut>> =
+        p.media.iter().filter_map(|m| m.input_lut.clone()).collect();
+    out.extend(p.clips.iter().filter_map(|c| c.color.as_ref()?.lut.clone()));
+    out.extend(p.media.iter().filter_map(|m| m.nested_project.as_deref()).flat_map(held));
+    out
+}
+
+/// Opening a project makes equal LUTs one, wherever they are, and says no to a bad one.
+#[test]
+fn a_projects_equal_luts_are_one_after_opening() {
+    use std::sync::Arc;
+    let (a, b) = (json!(lut(3)), json!(lut(2)));
+    let mut v = many(&json!({"inputLut": a}), &json!({"color": {"lut": a}}));
+    v["media"][1]["inputLut"] = b.clone();
+    let inner = many(&json!({"inputLut": a}), &json!({}));
+    v["media"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "n", "name": "N", "src": "", "type": "video", "duration": 10, "nestedProject": inner}));
+    let opened = open(&v);
+    let again = open_native(&save_native(&opened)).unwrap();
+    assert_eq!(&again, opened.project());
+    for p in [opened.project(), &again] {
+        let luts = held(p);
+        assert_eq!(luts.len(), 3 * ITEMS);
+        let mut kinds: Vec<_> = luts.iter().map(Arc::as_ptr).collect();
+        kinds.sort();
+        kinds.dedup();
+        assert_eq!(kinds.len(), 2, "one of each");
+        assert_eq!((p.media[1].input_lut.as_ref().unwrap().size, luts[0].size), (2, 3));
+    }
+    // One bad copy among good ones is refused, in an item, a clip and a nest.
+    let mut bad = a.clone();
+    bad["data"][5] = json!(9.0);
+    let places: [&dyn Fn(&mut Value) -> &mut Value; 3] =
+        [&|v| &mut v["media"][7]["inputLut"], &|v| &mut v["clips"][7]["color"]["lut"], &|v| {
+            &mut v["media"][ITEMS]["nestedProject"]["media"][7]["inputLut"]
+        }];
+    for place in places {
+        let mut v = v.clone();
+        *place(&mut v) = bad.clone();
+        assert!(read(&v).is_err(), "refused");
+    }
+    // And by an edit.
+    let bad: Arc<splice_model::schema::Lut> = Arc::new(serde_json::from_value(bad).unwrap());
+    let e = po::set_media_inputs(&opened, &[("m4".into(), po::MediaInput::Lut(bad))], ctx()).unwrap_err();
+    assert_eq!(
+        e.code,
+        read(&{
+            let mut v = v.clone();
+            v["media"][4]["inputLut"]["data"][5] = json!(9.0);
+            v
+        })
+        .unwrap_err()
+        .code
+    );
+    assert_ne!(e.code, Code::Refused);
 }

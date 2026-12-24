@@ -82,6 +82,19 @@ pub fn input_of<'a>(chain: impl IntoIterator<Item = &'a Media>) -> Option<Input<
         .find_map(|m| m.input_lut.as_ref().map(Input::Lut).or_else(|| m.input_color.as_ref().map(Input::Color)))
 }
 
+impl Input<'_> {
+    /// The name shown for it.
+    pub fn name(&self) -> String {
+        match self {
+            Input::Color(c) => c.name().to_string(),
+            Input::Lut(l) => {
+                let title = l.extra.get("title").and_then(Value::as_str).filter(|t| !t.is_empty());
+                title.map_or("LUT".into(), |t| format!("LUT {t}"))
+            }
+        }
+    }
+}
+
 /// What of a project-file media item's input a timeline or project of another application does
 /// not get, in words (`None`: nothing): its input colour, or the LUT of a subclip of its own
 /// (that of a whole source is reported with the source). `item_of` finds an item by id.

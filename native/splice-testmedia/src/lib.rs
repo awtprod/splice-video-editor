@@ -297,7 +297,8 @@ pub const PATCH: u32 = 32;
 /// A chart of flat patches side by side holding the given R'G'B' signal values (0 black, 1
 /// white; the head and foot room of video range too), as `frames` identical pictures at 24 fps:
 /// lossless 10-bit 4:4:4 with a BT.709 matrix, in video or full range, no transfer tagged unless
-/// `tags` (`setparams` options such as `color_trc=arib-std-b67`) say so. Returns the values as they were stored, in whole codes.
+/// `tags` (`setparams` options such as `color_trc=arib-std-b67`; they also overrule the matrix's
+/// tag, `colorspace=unknown`) say so. Returns the values as they were stored, in whole codes.
 pub fn chart(path: &Path, patches: &[[f64; 3]], full: bool, frames: usize, tags: &str) -> Vec<[f32; 3]> {
     let (kr, kb) = (0.2126, 0.0722);
     let kg = 1.0 - kr - kb;

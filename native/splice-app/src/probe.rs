@@ -62,7 +62,7 @@ pub struct ProbeInfo {
     pub timecode: Option<String>,
     /// The first picture's colour reading (for the reference colour rule); `None` for sound.
     pub colour: Option<ProbedColour>,
-    pub thumb: Option<Sampled>,
+    pub thumb: Option<Arc<Sampled>>,
     /// The input colour the file's own metadata names for certain (an id of
     /// `splice_model::input_color::SPACES`).
     pub recorded_as: Option<&'static str>,
@@ -337,7 +337,7 @@ pub fn probe(path: &Path) -> Result<ProbeInfo, String> {
                 audio_rate,
                 timecode: info.timecode.as_ref().map(|t| t.text.clone()),
                 colour,
-                thumb,
+                thumb: thumb.map(Arc::new),
                 recorded_as: splice_media::camera::recorded_as(path, &info),
                 full_range,
                 peaks: None,

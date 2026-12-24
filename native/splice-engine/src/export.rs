@@ -290,7 +290,7 @@ pub fn range_profiles(
         }
         let mut c = engine.source_colour(&path)?;
         if let Some(i) = &input {
-            c = c.with_override(&crate::render::input_reading(i, &c));
+            c = c.with_override(&crate::render::input_reading(i, &c, &c));
         }
         let tagged = !(c.guessed.matrix || c.guessed.primaries || c.guessed.transfer);
         out.push((c.transfer, c.primaries, c.matrix, tagged));

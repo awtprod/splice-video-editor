@@ -533,7 +533,12 @@ impl SpliceApp {
                 }
                 let src = path.to_string_lossy().into_owned();
                 let patch = MediaPatch { src: Some(src), ..Default::default() };
+                let named = self.doc.project().media_by_id(&id).and_then(|m| m.input_color.as_ref());
+                let named = named.is_some_and(|c| c.detected);
                 self.edit(|p, c, _| po::update_media(p, std::slice::from_ref(&id), &patch, c))?;
+                if named {
+                    self.relinks.insert((id.clone(), path.clone()));
+                }
                 self.forget_media(&path);
                 self.prober.probe(path, Some(id));
             }
@@ -1119,15 +1124,19 @@ impl SpliceApp {
             Action::ToolRazor => self.tool = Tool::Razor,
             Action::MatchFrame => self.match_frame(None)?,
             Action::Undo => {
+                let before = self.doc.project().clone();
                 if self.doc.editor.try_undo().map_err(|e| e.message)? {
                     self.after_change();
+                    self.probe_moved(&before);
                 } else {
                     return Err("Nothing to undo.".into());
                 }
             }
             Action::Redo => {
+                let before = self.doc.project().clone();
                 if self.doc.editor.try_redo().map_err(|e| e.message)? {
                     self.after_change();
+                    self.probe_moved(&before);
                 } else {
                     return Err("Nothing to redo.".into());
                 }

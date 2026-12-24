@@ -1335,7 +1335,7 @@ impl Engine {
                 color = color.with_override(&forced);
             }
             let color = apply_interpretation(color, &interpretation);
-            let input = layer.input.as_ref().map(|i| input_reading(i, &color)).unwrap_or_default();
+            let input = layer.input.as_ref().map(|i| input_reading(i, &frame.color, &color)).unwrap_or_default();
             let id =
                 SourceId::with_color(SourceId::with_color(SourceId::with_color(id, &interpretation), &forced), &input);
             if let Some(g) = self.gpu_frames.get((id, n)) {
@@ -1877,10 +1877,18 @@ pub fn apply_interpretation(color: ColorInfo, o: &ColorOverride) -> ColorInfo {
     if only_guessed.is_empty() { color } else { color.with_override(&only_guessed) }
 }
 
-/// What a media item's input colour replaces of a frame's colour (`splice_media::camera`). A
-/// valid project names only input colours this version knows.
-pub fn input_reading(input: &splice_model::input_color::InputColor, color: &ColorInfo) -> ColorOverride {
-    splice_media::camera::input_override(&input.space, input.full_range, color).unwrap_or_default()
+/// What a media item's input colour replaces of a frame's `color` (`splice_media::camera`), which
+/// the stream gave as `tagged`: a matrix only the project supplies (`colorMatrix`, which the
+/// reference's rule writes on every untagged source) is still a guess, and gives way. A valid
+/// project names only input colours this version knows.
+pub fn input_reading(
+    input: &splice_model::input_color::InputColor,
+    tagged: &ColorInfo,
+    color: &ColorInfo,
+) -> ColorOverride {
+    let mut color = *color;
+    color.guessed.matrix = tagged.guessed.matrix;
+    splice_media::camera::input_override(&input.space, input.full_range, &color).unwrap_or_default()
 }
 
 /// A picture of one colour.

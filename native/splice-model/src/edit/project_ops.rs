@@ -140,7 +140,11 @@ pub fn update_media(p: &ValidProject, ids: &[MediaId], patch: &MediaPatch, ctx: 
     for item in next.media.iter_mut().filter(|m| ids.contains(&m.id)) {
         let mut m = (**item).clone();
         if let Some(src) = &patch.src {
-            // The new file's own range counts from here.
+            // What the old file said of itself goes; a chosen colour stays, with the new file's
+            // own range. (The new file's word comes with [`Editor::file_colour`].)
+            //
+            // [`Editor::file_colour`]: crate::edit::session::Editor::file_colour
+            m.input_color = m.input_color.take().filter(|c| !c.detected);
             if let Some(c) = &mut m.input_color {
                 c.full_range = false;
             }
@@ -176,33 +180,69 @@ pub fn update_media(p: &ValidProject, ids: &[MediaId], patch: &MediaPatch, ctx: 
 }
 
 /// Sets what sits in the input slot of media items, all in one step. An item holds an input
-/// colour or a LUT, never both: setting one takes the other's place.
+/// colour or a LUT, never both: setting one takes the other's place. The copies of an item that
+/// nested sequences hold are set with it: a file's colour is the file's, wherever it is cut.
 pub fn set_media_inputs(p: &ValidProject, inputs: &[(MediaId, MediaInput)], ctx: Ctx) -> Outcome {
     ensure_unblocked(&ctx)?;
     let mut next = p.to_project();
     let mut changed = false;
     for item in next.media.iter_mut() {
         let Some((_, input)) = inputs.iter().find(|(id, _)| *id == item.id) else { continue };
-        let set = match input {
-            MediaInput::Clear => (None, None),
-            _ if !takes_input(item) => {
-                let why = format!("{} is not a picture file with a colour of its own.", item.name);
-                return fail(Code::InvalidMedia, why);
-            }
-            MediaInput::Lut(l) => (Some(l.clone()), None),
-            MediaInput::Color(c) => (None, Some(c.clone())),
-        };
-        if (&item.input_lut, &item.input_color) != (&set.0, &set.1) {
-            let mut m = (**item).clone();
-            (m.input_lut, m.input_color) = set;
-            *item = Arc::new(m);
-            changed = true;
+        if *input != MediaInput::Clear && !takes_input(item) {
+            let why = format!("{} is not a picture file with a colour of its own.", item.name);
+            return fail(Code::InvalidMedia, why);
         }
+        changed |= put_input(item, input);
+    }
+    let chosen: Vec<(&Media, &MediaInput)> =
+        p.media.iter().filter_map(|m| Some((&**m, &inputs.iter().find(|(id, _)| *id == m.id)?.1))).collect();
+    for item in next.media.iter_mut() {
+        changed |= put_nested_inputs(item, &chosen);
     }
     if !changed {
         return Ok(None);
     }
     commit(p, next, ctx)
+}
+
+/// Puts `input` in the item's slot; whether that changed it.
+fn put_input(item: &mut Arc<Media>, input: &MediaInput) -> bool {
+    let (lut, color) = match input {
+        MediaInput::Clear => (None, None),
+        MediaInput::Lut(l) => (Some(l.clone()), None),
+        MediaInput::Color(c) => (None, Some(c.clone())),
+    };
+    let changes = (&item.input_lut, &item.input_color) != (&lut, &color);
+    if changes {
+        let m = Arc::make_mut(item);
+        (m.input_lut, m.input_color) = (lut, color);
+    }
+    changes
+}
+
+/// [`put_input`] on the copies of the `chosen` items in the sequence nested in `item`, and in
+/// those inside it: what plays the same file (and the same part of it, for a subclip).
+fn put_nested_inputs(item: &mut Arc<Media>, chosen: &[(&Media, &MediaInput)]) -> bool {
+    fn plays(m: &Media) -> impl PartialEq + '_ {
+        (&m.src, &m.original_src, m.parent_media_id.is_some(), m.subclip_in, m.subclip_out)
+    }
+    if item.nested_project.is_none() {
+        return false;
+    }
+    let mut copy = item.clone();
+    let mut changed = false;
+    for m in Arc::make_mut(&mut copy).nested_project.iter_mut().flat_map(|n| &mut n.media) {
+        if takes_input(m)
+            && let Some((_, input)) = chosen.iter().find(|(c, _)| plays(c) == plays(m))
+        {
+            changed |= put_input(m, input);
+        }
+        changed |= put_nested_inputs(m, chosen);
+    }
+    if changed {
+        *item = copy;
+    }
+    changed
 }
 
 /// Add a bin (a folder in the media pool). Names are unique; a nested bin is written

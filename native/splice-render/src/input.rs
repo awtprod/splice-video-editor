@@ -12,7 +12,9 @@
 //!
 //! In an HDR master the same light goes through the Rec. 709 curve and a 2.4 display instead of
 //! into the working signal (so mid grey sits where an SDR clip beside it does), on the brightest
-//! component so hues hold, and rolls off to 1,000 cd/m².
+//! component so hues hold, and rolls off to 1,000 cd/m². The roll-off's top is the brightest the
+//! curve holds as the exposure, white balance, contrast and saturation leave it, so a log source
+//! turned up still ends there; the wheels and what follows can take it higher.
 //!
 //! [`to_signal`] is the whole of it on the CPU, for thumbnails and as the tests' reference.
 
@@ -51,17 +53,19 @@ pub(crate) fn wgsl(t: Transfer, hdr_program: bool) -> String {
         "fn oetf709(l: f32) -> f32 { let a = abs(l); if (a < 0.018) { return l * 4.5; } return sign(l) * (1.099 * pow(a, 0.45) - 0.099); }\n",
     );
     if hdr_program {
-        let peak = oetf(curve.peak() as f32).powf(2.4) / HDR_TOP;
+        let light = curve.peak() as f32;
+        let peak = oetf(light).powf(2.4) / HDR_TOP;
         s.push_str(&format!(
-            r#"fn camera_display(lin: vec3<f32>) -> vec3<f32> {{
+            r#"const CAMERA_PEAK: f32 = {light:.8e};
+fn camera_display(lin: vec3<f32>, top: vec3<f32>) -> vec3<f32> {{
     let sig = max(max(max(lin.r, lin.g), lin.b), 1e-6);
     let v = pow(oetf709(sig), 2.4) / f32({HDR_TOP:.8});
     let j = f32({HDR_KNEE:.8});
-    let peak = f32({peak:.8e});
+    let peak = max(f32({peak:.8e}), pow(oetf709(max(max(max(top.r, top.g), top.b), 1e-6)), 2.4) / f32({HDR_TOP:.8}));
     let a = -j * j * (peak - 1.0) / (j * j - 2.0 * j + peak);
     let b = (j * j - 2.0 * j * peak + peak) / (peak - 1.0);
     let rolled = (b * b + 2.0 * b * j + j * j) / (b - a) * (v + a) / (v + b);
-    return lin * (select(rolled, v, v <= j) * f32({HDR_TOP:.8}) / sig);
+    return lin * (min(select(rolled, v, v <= j), 1.0) * f32({HDR_TOP:.8}) / sig);
 }}
 "#
         ));
