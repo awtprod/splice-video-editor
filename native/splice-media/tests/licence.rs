@@ -36,11 +36,12 @@ fn every_program_links_the_ffmpeg_it_was_given() {
         .arg(target.join(profile))
         .arg(std::path::Path::new(&ffmpeg).join("lib"))
         .output()
-        .unwrap();
+        .unwrap_or_else(|e| panic!("this test runs ci/check_ffmpeg_licence.py with python3, which did not start: {e}"));
     let said = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
     eprintln!("{said}");
     assert!(
         out.status.success(),
-        "a program links another FFmpeg (if an earlier build left it there, delete it): {said}"
+        "a program links another FFmpeg than FFMPEG_DIR's. If an earlier build left it there, delete the files named \
+         (or run `cargo clean`): {said}"
     );
 }

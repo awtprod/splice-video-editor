@@ -200,12 +200,19 @@ fn premiere_save_back_needs_a_verified_backup_first() {
     assert_eq!(std::fs::read(&prproj).unwrap(), original, "the original changed with only a partial backup");
     // With no backup in the way, one is written and checked, then the project saved.
     std::fs::remove_file(&backup).unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&prproj, std::os::unix::fs::PermissionsExt::from_mode(0o604)).unwrap();
     app.status = None;
     app.run(Command::SavePremiereNow).unwrap();
     app.wait_background(Duration::from_secs(60));
     assert!(app.status.as_ref().is_some_and(|s| !s.error), "{:?}", app.status.as_ref().map(|s| s.text.clone()));
     assert_eq!(std::fs::read(&backup).unwrap(), original, "the backup holds the original");
     assert_ne!(std::fs::read(&prproj).unwrap(), original);
+    #[cfg(unix)]
+    for file in [&backup, &prproj] {
+        let mode = std::os::unix::fs::PermissionsExt::mode(&file.metadata().unwrap().permissions()) & 0o777;
+        assert_eq!(mode, 0o604, "{}: for the same users as before", file.display());
+    }
 }
 
 #[test]

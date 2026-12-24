@@ -574,7 +574,10 @@ fn export(args: &Args) -> Result<ExitCode, Fail> {
     let mut full = serde_json::to_value(&report).unwrap_or_default();
     full["warnings"] = warnings.into();
     if let Some(file) = report_to {
-        file.write(serde_json::to_string_pretty(&full).unwrap_or_default().as_bytes())?;
+        let movie = report.encode.path.display();
+        file.write(serde_json::to_string_pretty(&full).unwrap_or_default().as_bytes()).map_err(|Fail(code, e)| {
+            Fail(code, format!("The movie is finished: {movie}. Its report could not be written: {e}"))
+        })?;
     }
     if args.flag("json") {
         print_json(&full);

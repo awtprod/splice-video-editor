@@ -292,7 +292,8 @@ pub fn reference_json(project: &ValidProject, base: Option<&Path>) -> Json {
 
 /// Makes sure a usable copy of `dest` as it was is kept before it is replaced: an existing
 /// backup must be a file that reads as a Premiere project; otherwise one is written beside it
-/// (synced, renamed into place) and read back equal to `dest`. Any doubt refuses the save.
+/// (synced, renamed into place, for the same users as `dest`) and read back equal to `dest`. Any
+/// doubt refuses the save.
 fn ensure_backup(dest: &Path) -> Result<(), String> {
     let backup = premiere_backup(dest);
     let shown = backup.display();
@@ -315,10 +316,11 @@ fn ensure_backup(dest: &Path) -> Result<(), String> {
     let temp = backup.with_file_name(format!(".{name}.{}.partial", std::process::id()));
     let written = (|| -> std::io::Result<()> {
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp)?;
+        let mut f = splice_media::place::create(&temp, dest)?;
         f.write_all(&original)?;
         f.sync_all()?;
         drop(f);
+        splice_media::place::like(&temp, dest);
         std::fs::rename(&temp, &backup)
     })();
     if let Err(e) = written {

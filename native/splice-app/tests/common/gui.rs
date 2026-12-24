@@ -78,11 +78,18 @@ pub fn harness(app: SpliceApp, rs: Option<egui_wgpu::RenderState>, size: [f32; 2
     h
 }
 
-/// Steps frames until `done` holds (the application works in the background between frames).
+/// Steps frames until `done` holds (the application works in the background between frames): for a
+/// minute, or while an export goes on (Windows' software GPU renders two or three frames a second,
+/// fewer beside other tests) for a minute without a new frame.
 pub fn step_until(h: &mut Harness<'_, SpliceApp>, what: &str, mut done: impl FnMut(&SpliceApp) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let export = |a: &SpliceApp| a.export.as_ref().map(|j| (j.progress(), j.stage()));
+    let (mut at, mut moved) = (export(h.state()), Instant::now());
     while !done(h.state()) {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        let now = export(h.state());
+        if now != at {
+            (at, moved) = (now, Instant::now());
+        }
+        assert!(moved.elapsed() < Duration::from_secs(60), "timed out waiting for {what} (export: {at:?})");
         h.step();
         std::thread::sleep(Duration::from_millis(5));
     }
