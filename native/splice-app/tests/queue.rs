@@ -18,6 +18,7 @@ use splice_app::commands::Command;
 use splice_app::dialogs::Dialog;
 use splice_app::export::{Colour, ExportSettings, Mixdown};
 use splice_app::guard::Leave;
+use splice_app::keymap::Action;
 use splice_app::queue::State;
 use splice_app::recipe::VideoRate;
 use splice_model::FrameRate;
@@ -36,13 +37,57 @@ fn users_ffmpeg() -> Option<PathBuf> {
     std::env::var_os("SPLICE_TEST_FFMPEG").map(PathBuf::from)
 }
 
-/// `repeats` two-second clips in a small sequence.
-fn cut(app: &mut SpliceApp, m: &common::Media, repeats: usize) {
+/// A ProRes clip with sound (`frames` at 23.976), made once for all tests: making media and
+/// rendering large pictures on a software GPU is what these tests would spend their time on.
+fn source(width: u32, height: u32, frames: u32) -> PathBuf {
+    static MADE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+    let mut dir = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = dir.get_or_insert_with(|| common::scratch("queue-media"));
+    let path = dir.join(format!("{width}x{height}-{frames}.mov"));
+    if !path.exists() {
+        let picture = format!("testsrc2=s={width}x{height}:r=24000/1001");
+        let (count, to) = (frames.to_string(), path.to_str().unwrap());
+        let mut args = vec!["-f", "lavfi", "-i", &picture, "-f", "lavfi", "-i", "sine=r=48000:f=440"];
+        args.extend([
+            "-frames:v",
+            &count,
+            "-shortest",
+            "-c:v",
+            "prores_ks",
+            "-profile:v",
+            "1",
+            "-c:a",
+            "pcm_s16le",
+            to,
+        ]);
+        splice_testmedia::ffmpeg(&args);
+    }
+    path
+}
+
+/// The clip most sequences here are made of: 12 frames.
+fn clip() -> PathBuf {
+    source(160, 90, 12)
+}
+
+/// A clip of a minute, for exports that are cancelled or dropped before their end.
+fn long() -> PathBuf {
+    let clip = clip();
+    let path = clip.with_file_name("long.mov");
+    if !path.exists() {
+        let (from, to) = (clip.to_str().unwrap(), path.to_str().unwrap());
+        splice_testmedia::ffmpeg(&["-stream_loop", "119", "-i", from, "-c", "copy", to]);
+    }
+    path
+}
+
+/// `repeats` of `clip` in a small sequence.
+fn cut(app: &mut SpliceApp, clip: &Path, repeats: usize) {
     let rate = FrameRate::new(24000, 1001).unwrap();
-    app.run(Command::NewProject { name: "Delivery".into(), width: 640, height: 360, rate }).unwrap();
-    app.run(Command::Import(vec![m.prores.clone()])).unwrap();
+    app.run(Command::NewProject { name: "Delivery".into(), width: 160, height: 90, rate }).unwrap();
+    app.run(Command::Import(vec![clip.to_path_buf()])).unwrap();
     common::wait_probes(app);
-    app.run(Command::OpenSource(common::media_id(app, &m.prores))).unwrap();
+    app.run(Command::OpenSource(common::media_id(app, clip))).unwrap();
     for _ in 0..repeats {
         app.run(Command::Place(PlaceMode::Append)).unwrap();
     }
@@ -163,10 +208,9 @@ fn exported(h: &mut Harness<'_, SpliceApp>, what: &str, mut seen: impl FnMut(&Sp
 fn queued_exports_run_in_turn_and_keep_the_project_as_it_was() {
     let _serial = serial();
     let dir = common::scratch("queue-snapshot");
-    let m = common::media(&dir);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
     app.record_opens = Some(Vec::new());
-    cut(&mut app, &m, 1);
+    cut(&mut app, &clip(), 4);
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
     // From the dialog: the first job starts, the second waits behind it.
     open_export(&mut h);
@@ -196,7 +240,7 @@ fn queued_exports_run_in_turn_and_keep_the_project_as_it_was() {
     assert!(h.state().dialog.is_none(), "a finished job covers nothing");
     assert_eq!(frames(&dir.join("one.mov")), "48", "the sequence as it was when queued");
     assert_eq!(frames(&dir.join("one-again.mov")), "48");
-    assert_eq!(frames(&dir.join("two.mov")), "96");
+    assert_eq!(frames(&dir.join("two.mov")), "60");
     steps(&mut h, 2);
     shoot(&mut h, "queue-02-done");
     // Reveal opens the folder; Clear finished empties the list.
@@ -213,9 +257,8 @@ fn queued_exports_run_in_turn_and_keep_the_project_as_it_was() {
 fn a_waiting_job_never_writes_over_what_appeared_or_is_read_since() {
     let _serial = serial();
     let dir = common::scratch("queue-guard");
-    let m = common::media(&dir);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
-    cut(&mut app, &m, 1);
+    cut(&mut app, &clip(), 1);
     app.queue_export(settings(&dir, "first")).unwrap();
     app.queue_export(settings(&dir, "second")).unwrap();
     // Two jobs never write one file, however it is named, nor one caption file.
@@ -223,8 +266,8 @@ fn a_waiting_job_never_writes_over_what_appeared_or_is_read_since() {
     assert!(e.contains("already writes"), "{e}");
     // The project's own media is refused when it is added.
     let mut own = settings(&dir, "x");
-    own.path = m.prores.clone();
-    own.replace = Some(Leave::of(&m.prores));
+    own.path = clip();
+    own.replace = Some(Leave::of(&clip()));
     assert!(app.queue_export(own).unwrap_err().contains("media file"));
     assert_eq!(app.queue.jobs.len(), 2);
     let out = dir.join("second.mov");
@@ -245,7 +288,7 @@ fn a_waiting_job_never_writes_over_what_appeared_or_is_read_since() {
     click(&mut h, "Replace and retry");
     exported(&mut h, "the retry", |_| ());
     assert!(matches!(states(h.state())[1], State::Done(..)));
-    assert_eq!(frames(&out), "48");
+    assert_eq!(frames(&out), "12");
 }
 
 /// Whatever is read since a job was added: the open project's media, a waiting job's. Neither
@@ -254,11 +297,10 @@ fn a_waiting_job_never_writes_over_what_appeared_or_is_read_since() {
 fn a_file_that_came_to_be_read_since_a_job_was_added_is_refused_when_it_starts() {
     let _serial = serial();
     let dir = common::scratch("queue-read-since");
-    let m = common::media(&dir);
     let Some((mut app, _rs)) = gpu_app(&dir) else { return };
-    let footage = std::fs::read(&m.prores).unwrap();
+    let footage = std::fs::read(clip()).unwrap();
     for by_the_open_project in [true, false] {
-        cut(&mut app, &m, 1);
+        cut(&mut app, &clip(), 1);
         let name = if by_the_open_project { "wanted" } else { "wanted-too" };
         let out = dir.join(name).with_extension("mov");
         app.queue_export(settings(&dir, name)).unwrap();
@@ -290,14 +332,13 @@ fn a_file_that_came_to_be_read_since_a_job_was_added_is_refused_when_it_starts()
 fn a_job_keeps_the_folder_its_project_was_in() {
     let _serial = serial();
     let dir = common::scratch("queue-folder");
-    let m = common::media(&dir);
     let Some((mut app, _rs)) = gpu_app(&dir) else { return };
     let folder = dir.join("show");
     std::fs::create_dir_all(folder.join("media")).unwrap();
-    std::fs::copy(&m.prores, folder.join("media/shot.mov")).unwrap();
+    std::fs::copy(clip(), folder.join("media/shot.mov")).unwrap();
     let project = serde_json::json!({"name": "R", "width": 640, "height": 360, "fps": 25,
         "media": [{"id": "m", "name": "shot", "src": "media/shot.mov", "type": "video", "duration": 2}],
-        "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 1, "in": 0}]});
+        "clips": [{"id": "c", "mediaId": "m", "type": "video", "track": 1, "start": 0, "duration": 0.4, "in": 0}]});
     let file = folder.join("r.splice.json");
     std::fs::write(&file, project.to_string()).unwrap();
     app.run(Command::Open(file)).unwrap();
@@ -305,7 +346,7 @@ fn a_job_keeps_the_folder_its_project_was_in() {
     s.mixdown = Mixdown::None;
     app.queue_export(s).unwrap();
     // Another project, in another folder, is open when it starts.
-    cut(&mut app, &m, 1);
+    cut(&mut app, &clip(), 1);
     app.run(Command::SaveAs(dir.join("other.splice"))).unwrap();
     common::settle(&mut app);
     while !all_done(&app) {
@@ -313,7 +354,7 @@ fn a_job_keeps_the_folder_its_project_was_in() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(matches!(states(&app)[0], State::Done(..)), "{:?}", states(&app));
-    assert_eq!(frames(&dir.join("relative.mov")), "25");
+    assert_eq!(frames(&dir.join("relative.mov")), "10");
 }
 
 /// A file that appears at a new name while the job runs stays: the finished export and its
@@ -322,16 +363,17 @@ fn a_job_keeps_the_folder_its_project_was_in() {
 fn a_file_that_appears_while_a_job_runs_is_not_replaced() {
     let _serial = serial();
     let dir = common::scratch("queue-appears");
-    let m = common::media(&dir);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
-    cut(&mut app, &m, 2);
+    cut(&mut app, &clip(), 8);
     app.run(Command::AddCaption).unwrap();
+    // The window first: building it is slow on a busy computer, and the jobs are short.
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    steps(&mut h, 2);
     let mut s = settings(&dir, "cut");
     s.caption_files = vec![CaptionFile::Srt];
-    app.queue_export(s.clone()).unwrap();
+    h.state_mut().queue_export(s.clone()).unwrap();
     s.path = dir.join("later.mov");
-    app.queue_export(s).unwrap();
-    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    h.state_mut().queue_export(s).unwrap();
     let others: &[u8] = b"someone else's file";
     // First the movie's name is taken, then only the captions'.
     rendering(&mut h);
@@ -362,17 +404,18 @@ fn a_file_that_appears_while_a_job_runs_is_not_replaced() {
 fn a_file_to_be_replaced_stays_once_the_open_project_reads_it() {
     let _serial = serial();
     let dir = common::scratch("queue-replace-read");
-    let m = common::media(&dir);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
-    cut(&mut app, &m, 2);
-    let footage = std::fs::read(&m.prores).unwrap();
+    cut(&mut app, &clip(), 8);
+    // The window first: building it is slow on a busy computer, and the jobs are short.
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    steps(&mut h, 2);
+    let footage = std::fs::read(clip()).unwrap();
     for name in ["old", "read"] {
         let mut s = settings(&dir, name);
         std::fs::write(&s.path, &footage).unwrap();
         s.replace = Some(Leave::of(&s.path));
-        app.queue_export(s).unwrap();
+        h.state_mut().queue_export(s).unwrap();
     }
-    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
     step_until(&mut h, "the first export", |a| a.queue.unfinished() == 1);
     rendering(&mut h);
     h.state_mut().run(Command::Import(vec![dir.join("read.mov")])).unwrap();
@@ -389,10 +432,12 @@ fn a_file_to_be_replaced_stays_once_the_open_project_reads_it() {
 fn leave_to_replace_a_file_is_not_leave_for_the_next_one_there() {
     let _serial = serial();
     let dir = common::scratch("queue-leave");
-    let m = common::media(&dir);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
-    cut(&mut app, &m, 2);
+    cut(&mut app, &clip(), 8);
     app.run(Command::AddCaption).unwrap();
+    // The window first: building it is slow on a busy computer, and the jobs are short.
+    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    steps(&mut h, 2);
     let write = |name: &str, text: &str| std::fs::write(dir.join(name), text).unwrap();
     let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
     // Another file, moved to the name.
@@ -407,11 +452,10 @@ fn leave_to_replace_a_file_is_not_leave_for_the_next_one_there() {
         s.caption_files = vec![CaptionFile::Srt];
         s.replace = Some(Leave::of(&s.path));
         s.caption_replace = vec![Leave::of(&dir.join(name).with_extension("srt"))];
-        app.queue_export(s).unwrap();
+        h.state_mut().queue_export(s).unwrap();
     }
     swap("waiting.mov");
     swap("subtitles.srt");
-    let mut h = harness(app, Some(rs), [1600.0, 960.0]);
     let job = |a: &SpliceApp, i: usize| a.queue.jobs[i].state.clone();
     rendering(&mut h);
     h.state().export.as_ref().unwrap().cancel();
@@ -460,12 +504,13 @@ fn leave_to_replace_a_file_is_not_leave_for_the_next_one_there() {
 fn a_job_is_cancelled_retried_and_removed_from_the_panel() {
     let _serial = serial();
     let dir = common::scratch("queue-cancel");
-    let m = common::media(&dir);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
-    cut(&mut app, &m, 2);
-    app.queue_export(settings(&dir, "a")).unwrap();
-    app.queue_export(settings(&dir, "b")).unwrap();
+    cut(&mut app, &clip(), 8);
+    // The window first: building it is slow on a busy computer, and the jobs are short.
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
+    steps(&mut h, 2);
+    h.state_mut().queue_export(settings(&dir, "a")).unwrap();
+    h.state_mut().queue_export(settings(&dir, "b")).unwrap();
     steps(&mut h, 2);
     // The waiting one goes; the running one stops and leaves nothing.
     click(&mut h, "Remove");
@@ -490,9 +535,8 @@ fn a_job_is_cancelled_retried_and_removed_from_the_panel() {
 fn quitting_says_which_exports_it_drops() {
     let _serial = serial();
     let dir = common::scratch("queue-quit");
-    let m = common::media(&dir);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
-    cut(&mut app, &m, 6);
+    cut(&mut app, &long(), 1);
     app.doc.save(Some(&dir.join("p.splice"))).unwrap();
     app.queue_export(settings(&dir, "a")).unwrap();
     app.queue_export(settings(&dir, "b")).unwrap();
@@ -526,9 +570,8 @@ fn quitting_says_which_exports_it_drops() {
 fn a_double_click_on_dont_save_does_not_drop_the_exports() {
     let _serial = serial();
     let dir = common::scratch("queue-double-click");
-    let m = common::media(&dir);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
-    cut(&mut app, &m, 6);
+    cut(&mut app, &long(), 1);
     app.queue_export(settings(&dir, "a")).unwrap();
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
     steps(&mut h, 2);
@@ -555,10 +598,16 @@ fn a_double_click_on_dont_save_does_not_drop_the_exports() {
 fn the_dialog_offers_presets_quality_and_a_size_and_remembers_them() {
     let _serial = serial();
     let dir = common::scratch("queue-dialog");
-    let m = common::media(&dir);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
     app.prefs.ffmpeg = users_ffmpeg();
-    cut(&mut app, &m, 2);
+    cut(&mut app, &clip(), 8);
+    // Six frames of it are exported.
+    app.focus = splice_app::app::Focus::Program;
+    let rate = FrameRate::new(24000, 1001).unwrap();
+    for (frame, mark) in [(24, Action::MarkIn), (29, Action::MarkOut)] {
+        app.run(Command::Seek(rate.frames(frame))).unwrap();
+        app.run(Command::Action(mark)).unwrap();
+    }
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
     open_export(&mut h);
     let preset = |h: &Harness<'_, SpliceApp>| h.get_by_role_and_label(Role::ComboBox, "Preset").value();
@@ -634,6 +683,8 @@ fn the_dialog_offers_presets_quality_and_a_size_and_remembers_them() {
     if found.is_err() {
         return;
     }
+    h.get_by_role_and_label(Role::RadioButton, "In to Out").click();
+    steps(&mut h, 2);
     click(&mut h, "Export");
     assert!(matches!(h.state().dialog, Some(Dialog::ExportRunning)));
     // Its progress need not cover the work.
@@ -643,7 +694,7 @@ fn the_dialog_offers_presets_quality_and_a_size_and_remembers_them() {
     let now = states(h.state());
     assert!(matches!(&now[0], State::Done(text, _) if text.contains("1920×1080")), "{now:?}");
     assert!(h.state().dialog.is_none(), "nothing pops up over the work");
-    assert_eq!(frames(&folder.join("review v1.2.mp4")), "96");
+    assert_eq!(frames(&folder.join("review v1.2.mp4")), "6", "from In to Out");
     // Next time, and after a restart, the folder and the format are the last ones used.
     open_export(&mut h);
     let s = dialog(&h);
@@ -665,10 +716,9 @@ fn export_lists(h: &Harness<'_, SpliceApp>, count: usize) -> Vec<Pos2> {
 fn the_export_dialogs_lists_are_on_top_of_it_every_time() {
     let _serial = serial();
     let dir = common::scratch("queue-lists");
-    let m = common::media(&dir);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
     app.prefs.ffmpeg = users_ffmpeg();
-    cut(&mut app, &m, 1);
+    cut(&mut app, &clip(), 1);
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
     let ctx = h.ctx.clone();
     // Its line in the dialog, once known, moves what is under it.
@@ -710,8 +760,8 @@ fn the_export_dialogs_lists_are_on_top_of_it_every_time() {
             let at = export_lists(&h, of)[list];
             tap(&mut h, at, within_a_frame);
             let entry_at = h.get_all_by_label(entry).last().unwrap().rect().center();
-            if list == 0 || list == 4 {
-                shoot(&mut h, &format!("queue-11-list-{list}-opened-{opened}"));
+            if opened == 4 && (list == 0 || list == 4) {
+                shoot(&mut h, &format!("queue-11-list-{list}"));
             }
             tap(&mut h, entry_at, within_a_frame);
             assert!(!egui::Popup::is_any_open(&h.ctx), "time {opened}: the click on {entry} closed its list");
@@ -737,9 +787,8 @@ fn the_export_dialogs_lists_are_on_top_of_it_every_time() {
 fn an_export_with_no_encoder_is_refused_in_the_dialog() {
     let _serial = serial();
     let dir = common::scratch("queue-no-encoder");
-    let m = common::media(&dir);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
-    cut(&mut app, &m, 1);
+    cut(&mut app, &clip(), 1);
     // Named, and not there: the one on PATH is not used instead.
     app.prefs.ffmpeg = Some(dir.join("no-such-ffmpeg"));
     if splice_app::encoders::find("h264", app.prefs.ffmpeg.as_deref()).is_ok() {
@@ -773,7 +822,6 @@ fn an_ffmpeg_that_went_or_changed_is_noticed() {
     use splice_app::encoders::{find, known_missing, state};
     let _serial = serial();
     let dir = common::scratch("queue-ffmpeg-gone");
-    let m = common::media(&dir);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
     let real = splice_testmedia::ffmpeg_program();
     let program = dir.join("ffmpeg");
@@ -784,7 +832,7 @@ fn an_ffmpeg_that_went_or_changed_is_noticed() {
         println!("skipped: this computer has its own H.264 encoder, or its FFmpeg has none");
         return;
     }
-    cut(&mut app, &m, 1);
+    cut(&mut app, &clip(), 1);
     let mut s = settings(&dir, "a");
     s.preset = "h264".into();
     s.with_extension();
@@ -819,7 +867,6 @@ fn an_ffmpeg_that_went_or_changed_is_noticed() {
 fn a_job_whose_encoder_stops_answering_says_so() {
     let _serial = serial();
     let dir = common::scratch("queue-stall");
-    let m = common::media(&dir);
     let Some((mut app, rs)) = gpu_app(&dir) else { return };
     let real = splice_testmedia::ffmpeg_program();
     let program = dir.join("ffmpeg");
@@ -830,19 +877,21 @@ fn a_job_whose_encoder_stops_answering_says_so() {
         println!("skipped: this computer has its own H.264 encoder, or its FFmpeg has none");
         return;
     }
-    cut(&mut app, &m, 2);
+    cut(&mut app, &clip(), 1);
     let mut s = settings(&dir, "a");
     s.preset = "h264".into();
+    // A picture larger than the pipe to it holds.
+    s.size = Some((640, 360));
     s.with_extension();
     app.queue_export(s).unwrap();
-    app.queue.stall = Duration::from_secs(3);
     let mut h = harness(app, Some(rs), [1600.0, 960.0]);
     h.state_mut().show_tab(Tab::Queue);
-    step_until(&mut h, "the export's start", |a| a.export.is_some());
-    assert!(h.query_by_label_contains("No new frame for").is_none(), "it has only started");
-    step_until(&mut h, "the queue to say so", |a| {
-        a.export.as_ref().is_some_and(|j| j.stalled(Duration::from_secs(3)).is_some())
+    step_until(&mut h, "a second without a frame", |a| {
+        a.export.as_ref().is_some_and(|j| j.stalled(Duration::from_secs(1)).is_some())
     });
+    steps(&mut h, 2);
+    assert!(h.query_by_label_contains("No new frame for").is_none(), "not so long yet");
+    h.state_mut().queue.stall = Duration::from_secs(1);
     steps(&mut h, 2);
     h.get_by_label_contains("No new frame for");
     shoot(&mut h, "queue-10-stalled");
@@ -856,9 +905,8 @@ fn a_job_whose_encoder_stops_answering_says_so() {
 fn a_job_that_moves_is_not_called_stalled() {
     let _serial = serial();
     let dir = common::scratch("queue-healthy");
-    let m = common::media(&dir);
     let Some((mut app, _rs)) = gpu_app(&dir) else { return };
-    cut(&mut app, &m, 6);
+    cut(&mut app, &clip(), 16);
     app.queue_export(settings(&dir, "a")).unwrap();
     app.take_export();
     let (mut first, mut last, mut looked) = (None, 0, 0);
@@ -886,19 +934,18 @@ fn a_job_that_moves_is_not_called_stalled() {
 fn the_rates_chosen_reach_the_file() {
     let _serial = serial();
     let dir = common::scratch("queue-rates");
-    let m = common::media(&dir);
     let Some((mut app, _rs)) = gpu_app(&dir) else { return };
     app.prefs.ffmpeg = users_ffmpeg();
     if let Err(why) = splice_app::encoders::find("h264", app.prefs.ffmpeg.as_deref()) {
         println!("skipped: {why}");
         return;
     }
-    cut(&mut app, &m, 1);
+    cut(&mut app, &source(640, 360, 24), 1);
     let mut export = |name: &str, quality: VideoRate, mixdown: Mixdown, sound_rate: u32| -> PathBuf {
         let mut s = ExportSettings::new(name, &dir);
         s.preset = "h264".into();
         s.with_extension();
-        s.size = Some((1280, 720));
+        s.size = Some((640, 360));
         (s.quality, s.mixdown, s.sound_rate) = (quality, mixdown, sound_rate);
         let out = s.path.clone();
         app.queue_export(s).unwrap();
