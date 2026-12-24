@@ -247,6 +247,9 @@ fn a_dip_typed_longer_than_its_clip_is_stored_as_long_as_it_is_shown() {
         // So its alignment asks for footage for 24 frames, not for 500.
         edit(&mut h, TransitionEdit::Align("center"));
         assert_eq!((span(&h, kind.clone()), stored(&h)), (Some((24, 12)), [24, 12]));
+        // Centred, half of it lies before the cut: twice the clip's length plays.
+        edit(&mut h, TransitionEdit::Length(500));
+        assert_eq!((span(&h, kind.clone()), stored(&h)), (Some((48, 24)), [48, 24]));
         edit(&mut h, TransitionEdit::Span(6, 400));
         assert_eq!((span(&h, kind.clone()), stored(&h)), (Some((30, 6)), [30, 6]));
     }

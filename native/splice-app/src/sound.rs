@@ -249,9 +249,11 @@ impl MixAudio {
     fn take_played(&mut self) {
         let Some(e) = &self.engine else { return };
         let mut samples = Vec::new();
-        let missed = e.take_played(&mut samples);
+        let (missed, starts) = e.take_heard(&mut samples);
         if self.playing == Some(1.0) && !(samples.is_empty() && missed == 0) {
-            self.loudness.played(e.rate(), e.layout().channels(), samples, missed);
+            self.loudness.played(e.rate(), e.layout().channels(), samples, missed, starts);
+        } else if !samples.is_empty() {
+            self.loudness.passed_over();
         }
     }
 

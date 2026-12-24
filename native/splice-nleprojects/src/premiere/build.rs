@@ -934,10 +934,7 @@ fn timecode_format(frame_rate: i64, drop: bool) -> Option<i64> {
 pub fn probe_movie(path: &Path) -> Result<Movie> {
     let suffix = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     if suffix != "mp4" && suffix != "mov" {
-        return Err(Error::invalid(format!(
-            "Importing .{suffix} media into a Premiere project {}.",
-            super::save_not_ported()
-        )));
+        return Err(super::not_saved(&format!("New .{suffix} media")));
     }
     let meta = std::fs::metadata(path).map_err(|e| Error::invalid(format!("Media file is unavailable ({e})")))?;
     if meta.len() > 64 << 30 {

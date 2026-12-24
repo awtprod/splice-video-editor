@@ -11,6 +11,8 @@ publish.workspace = true
 
 [dependencies]
 splice-model = { path = "../splice-model" }
+# Which transition a sound comes in with (its own, or its linked picture's), as the mix has it.
+splice-audio = { path = "../splice-audio", default-features = false }
 serde_json = { workspace = true, features = ["preserve_order", "float_roundtrip"] }
 # A pull parser that expands only the five predefined entities and character references and
 # never reads a DTD (MIT).

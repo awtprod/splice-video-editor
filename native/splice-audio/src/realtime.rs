@@ -480,6 +480,11 @@ pub struct Callback {
     /// The program as it is played (interleaved, before the device's channel mapping), for the
     /// loudness meter; what does not fit is dropped and counted.
     tap: rtrb::Producer<f32>,
+    /// Where in the tap's samples a stretch starts that does not follow the one before.
+    tap_starts: rtrb::Producer<(u64, f64)>,
+    /// Frames put in the tap, and the timeline sample after the last of them (NaN: none yet).
+    tap_frames: u64,
+    tap_to: f64,
     shared: Arc<Shared>,
     map: DeviceMap,
     program_channels: usize,
@@ -737,11 +742,19 @@ impl Callback {
             // At normal speed only: a shuttle's sound is not the program's.
             if b.step == 1.0 {
                 let src = &b.data[self.used * pc..(self.used + take) * pc];
+                let at = b.position + self.used as f64;
                 if let Ok(mut chunk) = self.tap.write_chunk(src.len()) {
                     let (head, tail) = chunk.as_mut_slices();
                     let (h, t) = src.split_at(head.len());
                     head.copy_from_slice(h);
                     tail.copy_from_slice(t);
+                    // Told first, so a reader that has the samples has it too. (With no room left
+                    // it is not told: more jumps than a listener makes between two frames.)
+                    if self.tap_to.is_nan() || (at - self.tap_to).abs() > 0.5 {
+                        let _ = self.tap_starts.push((self.tap_frames, at));
+                    }
+                    self.tap_frames += take as u64;
+                    self.tap_to = at + take as f64;
                     chunk.commit_all();
                 } else {
                     shared.tap_dropped.fetch_add(take as u64, Ordering::Relaxed);
@@ -1025,7 +1038,7 @@ pub struct Engine {
     device_channels: usize,
     /// The reading end of the callback's tap ([`Engine::take_played`]); the callback never
     /// touches this lock.
-    tap: Mutex<rtrb::Consumer<f32>>,
+    tap: Mutex<Tap>,
     /// The tracks [`Engine::track_meters`] reports, in the order the feeder sends them.
     track_order: Mutex<Vec<TrackKey>>,
     /// The ring asked for (blocks, grown to the period) and allocated.
@@ -1052,6 +1065,27 @@ impl Default for EngineOptions {
     fn default() -> EngineOptions {
         EngineOptions { layout: Layout::Stereo, ring_blocks: MIN_RING_BLOCKS, fit_period: true }
     }
+}
+
+/// The reading end of what was played.
+struct Tap {
+    samples: rtrb::Consumer<f32>,
+    /// (Frames into all the samples, timeline sample) where each stretch starts.
+    starts: rtrb::Consumer<(u64, f64)>,
+    /// Frames taken so far.
+    taken: u64,
+}
+
+/// Jumps kept for [`Engine::take_heard`].
+const TAP_STARTS: usize = 1024;
+
+/// Where a stretch of played sound starts ([`Engine::take_heard`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Start {
+    /// The frame it starts at, in the samples handed over.
+    pub frame: usize,
+    /// It is the sequence's own start: silence, not unheard sound, lies before it.
+    pub sequence_start: bool,
 }
 
 /// How long the played program is kept for [`Engine::take_played`].
@@ -1104,11 +1138,16 @@ impl Engine {
             if options.fit_period { MAX_RING_BLOCKS.max(options.ring_blocks) } else { options.ring_blocks.max(2) };
         let (prod, cons) = rtrb::RingBuffer::<Block>::new(ring);
         let tap = (TAP_SECONDS * rate as f64) as usize * layout.channels();
-        let (tap_in, tap_out) = rtrb::RingBuffer::<f32>::new(tap);
+        let (tap_in, samples) = rtrb::RingBuffer::<f32>::new(tap);
+        let (tap_starts, starts) = rtrb::RingBuffer::new(TAP_STARTS);
+        let tap_out = Tap { samples, starts, taken: 0 };
         let device_channels = device.channels();
         let callback = Callback {
             rx: cons,
             tap: tap_in,
+            tap_starts,
+            tap_frames: 0,
+            tap_to: f64::NAN,
             shared: shared.clone(),
             map: DeviceMap { program: layout, device_channels },
             program_channels: layout.channels(),
@@ -1368,16 +1407,32 @@ impl Engine {
     /// engine's layout), appended to `out`; returns the frames lost because nobody read for
     /// longer than [`TAP_SECONDS`]. What a loudness meter measures.
     pub fn take_played(&self, out: &mut Vec<f32>) -> u64 {
+        self.take_heard(out).0
+    }
+
+    /// [`Engine::take_played`], with where in what it appended the playback did not follow on
+    /// from what was played before (it started, it was moved, or sound was lost there).
+    pub fn take_heard(&self, out: &mut Vec<f32>) -> (u64, Vec<Start>) {
+        let mut starts = Vec::new();
         if let Ok(mut tap) = self.tap.lock() {
-            let n = tap.slots();
-            if let Ok(chunk) = tap.read_chunk(n) {
+            let Tap { samples, starts: jumps, taken } = &mut *tap;
+            let n = samples.slots();
+            if let Ok(chunk) = samples.read_chunk(n) {
                 let (a, b) = chunk.as_slices();
                 out.extend_from_slice(a);
                 out.extend_from_slice(b);
                 chunk.commit_all();
             }
+            let frames = (n / self.layout.channels()) as u64;
+            while let Ok(&(at, position)) = jumps.peek()
+                && at < *taken + frames
+            {
+                starts.push(Start { frame: at.saturating_sub(*taken) as usize, sequence_start: position < 0.5 });
+                let _ = jumps.pop();
+            }
+            *taken += frames;
         }
-        self.shared.tap_dropped.swap(0, Ordering::Relaxed)
+        (self.shared.tap_dropped.swap(0, Ordering::Relaxed), starts)
     }
 
     /// Peak (since the last call) and RMS (300 ms) per device channel, linear.
@@ -2409,6 +2464,9 @@ mod tests {
         let cb = Callback {
             rx: cons,
             tap: rtrb::RingBuffer::new(1024).0,
+            tap_starts: rtrb::RingBuffer::new(8).0,
+            tap_frames: 0,
+            tap_to: f64::NAN,
             shared: shared.clone(),
             map: DeviceMap { program: Layout::Stereo, device_channels },
             program_channels: 2,

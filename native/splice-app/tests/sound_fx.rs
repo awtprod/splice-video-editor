@@ -484,6 +484,26 @@ fn an_export_says_what_the_limiter_did_and_that_a_file_clips() {
 }
 
 #[test]
+fn a_file_that_clips_on_one_side_only_says_so() {
+    let _serial = serial();
+    const LOUD: &str = "1.6*sin(2*PI*1000*t)";
+    const QUIET: &str = "0.1*sin(2*PI*1000*t)";
+    for (name, left, right) in [("fx-clip-left", LOUD, QUIET), ("fx-clip-right", QUIET, LOUD)] {
+        let Some((mut h, dir)) = sounding(name, left, right, 1) else { return };
+        let mut s = ExportSettings::new(name, &dir);
+        s.preset = "prores_proxy".into();
+        s.mixdown = Mixdown::Stereo;
+        s.ceiling = None;
+        h.state_mut().run(Command::Export(Box::new(s))).unwrap();
+        step_until(&mut h, "the export", |a| a.export.is_none());
+        let Some(splice_app::dialogs::Dialog::ExportDone(_, warnings, true)) = h.state_mut().dialog.take() else {
+            panic!("no report")
+        };
+        assert!(warnings.iter().any(|w| w.contains("4.1 dB over full scale")), "{name}: {warnings:?}");
+    }
+}
+
+#[test]
 fn volume_automation_drawn_on_the_lane_is_what_is_exported() {
     let _serial = serial();
     let Some((mut h, dir)) = sounding("fx-automation", SINE, SINE, 4) else { return };

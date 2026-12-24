@@ -32,6 +32,18 @@ fn save(p: &Value) -> Result<Value, String> {
 fn refused(p: &Value, needle: &str) {
     let e = save(p).expect_err(&format!("must be refused: {needle}"));
     assert!(e.contains(needle), "{e}");
+    in_words(&e, "");
+}
+
+/// A refusal speaks of what is on screen: no field names (`setting` is the one under test), and
+/// nothing the user does not have.
+fn in_words(e: &str, setting: &str) {
+    let field = setting.rsplit('.').next().unwrap().chars().any(char::is_uppercase).then_some(setting);
+    for word in
+        ["`", "not ported", "reference application", "audioFx", "channelMap", "audioTransition"].iter().chain(&field)
+    {
+        assert!(!e.contains(word), "{word}: {e}");
+    }
 }
 
 fn model(p: &Value) -> ValidProject {
@@ -317,7 +329,10 @@ fn every_clip_setting_reaches_premiere_or_the_save_is_refused_by_name() {
             let start = clip["start"].as_f64().unwrap();
             match save(&p) {
                 Err(e) => assert!(
-                    e.contains("not ported")
+                    {
+                        in_words(&e, &setting);
+                        e.contains("cannot be saved to Premiere yet")
+                    } || e.contains("which Premiere has no transition for")
                         || e.contains("Premiere cannot")
                         || e.contains("Premiere export cannot")
                         || e.contains("Premiere title's")
@@ -398,19 +413,18 @@ fn sound_settings_on_a_clip_premiere_does_not_have_are_refused() {
                 c.insert(key.into(), value.clone());
             })
         };
-        refused(&set("audioFx", json!({"boost": 6})), "`audioFx`");
-        refused(&set("audioFx", json!({"comp": {"threshold": -20}})), "`audioFx`");
+        refused(&set("audioFx", json!({"boost": 6})), ": Boost cannot be saved to Premiere yet");
+        refused(&set("audioFx", json!({"boost": 6, "comp": {"threshold": -20}})), ": Boost with other Sound effects");
+        refused(&set("audioFx", json!({"comp": {"threshold": -20}})), ": Sound effects cannot");
         for map in ["left", "right", "mono", "swap"] {
-            refused(&set("channelMap", json!(map)), "`channelMap`");
+            refused(&set("channelMap", json!(map)), ": Channels cannot");
         }
-        for own in ["cut", "crossfade", "dip"] {
-            refused(&set("audioTransition", json!(own)), "`audioTransition`");
-        }
+        refused(&set("audioTransition", json!("dip")), "Set its Sound transition");
+        refused(&set("audioTransition", json!("later")), ": Sound transition cannot");
         // The transition itself as a dip, and a dissolve overridden to one: neither may come
         // back as a cut or a dissolve unsaid.
-        for style in ["fade", "wipe", "native"] {
-            refused(&set("transition", json!(style)), "transition");
-        }
+        refused(&set("transition", json!("fade")), "Set its Sound transition");
+        refused(&set("transition", json!("native")), "transition of Premiere's own");
         let dissolve = |c: &mut Map<String, Value>| {
             c.insert("transition".into(), json!("dissolve"));
             c.insert("transitionDuration".into(), json!(0.2002));
@@ -421,7 +435,7 @@ fn sound_settings_on_a_clip_premiere_does_not_have_are_refused() {
                 dissolve(c);
                 c.insert("audioTransition".into(), json!("dip"));
             }),
-            "`audioTransition`",
+            "Set its Sound transition",
         );
         // Settings put back to their defaults are no settings.
         save(&set("channelMap", json!("stereo"))).unwrap();
@@ -460,7 +474,12 @@ fn held_and_eased_keys_and_clip_names_are_refused() {
             let mut first = json!({"time": 0, "value": 20});
             first.as_object_mut().unwrap().extend(curve.as_object().unwrap().clone());
             keyed["clips"][at]["keyframes"] = json!({"opacity": [first.clone(), {"time": 1, "value": 80}]});
-            refused(&keyed, "`opacity` with a held or eased key");
+            refused(&keyed, "Opacity with a held or eased keyframe");
+            // Not only on the first key.
+            first["time"] = json!(1);
+            keyed["clips"][at]["keyframes"] =
+                json!({"opacity": [{"time": 0, "value": 80}, first.clone(), {"time": 1.5, "value": 60}]});
+            refused(&keyed, "Opacity with a held or eased keyframe");
             // On the last key it leads nowhere.
             first["time"] = json!(1.5);
             keyed["clips"][at]["keyframes"] = json!({"opacity": [{"time": 0, "value": 80}, first]});
@@ -468,6 +487,19 @@ fn held_and_eased_keys_and_clip_names_are_refused() {
         }
         let mut named = p.clone();
         named["clips"][at]["title"] = json!("Interview");
-        refused(&named, "name");
+        refused(&named, ": a changed Name cannot");
     }
+}
+
+#[test]
+fn a_new_premiere_project_refuses_what_it_would_drop_too() {
+    // (No project of Premiere's to save back to: the command line's `premiere-save`.)
+    let new = |extra: Value| {
+        let mut clip = json!({"id": "t", "type": "title", "title": "Hello", "start": 0.5, "duration": 1, "track": 2});
+        clip.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        json!({"name": "New", "fps": 25, "media": [], "clips": [clip]})
+    };
+    save(&new(json!({}))).expect("a plain title is written");
+    refused(&new(json!({"effects": {"blend": "multiply"}})), "“Hello” (V2 at 00:00:00:13): Its picture effects cannot");
+    refused(&new(json!({"colorLabel": "blue"})), ": Its colour label cannot");
 }

@@ -32,6 +32,10 @@ answers on stdout: the surface the reference tests run against (see Conformance)
 | Markers | through each format above | through each format above | see each row: name and position everywhere; note and duration in FCPXML, xmeml and OTIO; colour in OTIO and EDL locators | colour in FCPXML and xmeml |
 | AAF | refused here | | | `splice-aaf` |
 
+A sound that follows its linked picture's transition is written with that crossfade as its own, in
+every format and the sound EDL (`splice_audio::follow`, the mix's rule); a dip has no equivalent and is
+written as a cut and listed in the report.
+
 Untrusted input: the XML parser (`quick-xml`) never reads a DTD and expands only the five
 predefined entities and character references; a document with a DTD subset, an external
 identifier or an entity declaration is refused, as are documents over 20 MB, 200,000 elements or

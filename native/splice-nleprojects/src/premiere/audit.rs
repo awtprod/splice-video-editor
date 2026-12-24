@@ -172,17 +172,88 @@ const CAPTION_WRITTEN: [&str; 9] = [
     "premiereCaptionIndex",
 ];
 
-fn unwritten(what: &str) -> Error {
-    Error::invalid(format!("{what} {}.", super::save_not_ported()))
+/// A setting's name on screen, for the ones a refusal can meet.
+fn on_screen(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "audioTransition" => "Sound transition",
+        "channelMap" => "Channels",
+        "audioStream" => "The sound stream it plays",
+        "markers" => "Its markers",
+        "effects" => "Its picture effects",
+        "rawSettings" => "Its Camera RAW settings",
+        "colorLabel" => "Its colour label",
+        "multicamAngle" | "multicamAudioAngle" => "Its multicam angle",
+        "pictureDip" | "fadeClock" | "transitionClock" => "A fade or dip that runs across a cut",
+        "nativeVolumeOutsideTrim" => "Volume keyframes outside the part of the clip in use",
+        "nativeTimeRemap" => "Its time remapping",
+        "embeddedAudio" => "Its own sound",
+        "nestedSequence" => "The nested sequence it shows",
+        "grade" => "Wheels and Curves",
+        "lutIntensity" | "lutName" | "lut" => "LUT",
+        "exposure" => "Exposure",
+        "temperature" => "Temperature",
+        "tint" => "Tint",
+        "brightness" => "Brightness",
+        "contrast" => "Contrast",
+        "saturation" => "Saturation",
+        "x" => "Horizontal",
+        "y" => "Vertical",
+        "scale" => "Scale",
+        "rotation" => "Rotation",
+        "opacity" => "Opacity",
+        "volume" => "Volume",
+        "speed" => "Speed",
+        "pan" => "Pan",
+        "masterFx" => "Sound effects of the master",
+        "trackCounts" => "The number of tracks",
+        "marks" => "In and Out marks",
+        "bins" => "Changed bins",
+        "fx" => "Sound effects",
+        "keyframes" => "Automation",
+        "route" => "5.1 placement",
+        "channels" => "A mono track",
+        "stem" => "The stem name",
+        "track" => "Another caption track",
+        _ => return None,
+    })
 }
 
-fn check_map(what: &str, incoming: Option<&Json>, original: Option<&Json>, written: &[&str]) -> Result<()> {
+/// Boost apart from the other sound effects, as the panel shows them.
+fn effects_named(now: Option<&Json>, was: Option<&Json>) -> &'static str {
+    let (now, was) = (now.unwrap_or(&Json::Null), was.unwrap_or(&Json::Null));
+    let boost = !same(now.get("boost"), was.get("boost"));
+    let rest = |v: &Json| v.as_object().map(|o| o.iter().filter(|(k, _)| *k != "boost").count() > 0) == Some(true);
+    match (boost, rest(now) || rest(was)) {
+        (true, false) => "Boost",
+        (true, true) => "Boost with other Sound effects",
+        _ => "Sound effects",
+    }
+}
+
+fn unwritten(what: &str) -> Error {
+    super::not_saved(what)
+}
+
+/// The refusal of setting `key` of `whose` (a clip, a track): by its name on screen, else as one
+/// of the `kind` it belongs to.
+fn setting(whose: &str, key: &str, kind: &str, now: Option<&Json>, was: Option<&Json>) -> Error {
+    let name = if key == "audioFx" { effects_named(now, was) } else { on_screen(key).unwrap_or(kind) };
+    unwritten(&if whose.is_empty() { name.to_owned() } else { format!("{whose}: {name}") })
+}
+
+fn check_map(
+    whose: &str,
+    kind: &str,
+    incoming: Option<&Json>,
+    original: Option<&Json>,
+    written: &[&str],
+) -> Result<()> {
     let empty = Map::new();
     let a = incoming.and_then(Json::as_object).unwrap_or(&empty);
     let b = original.and_then(Json::as_object).unwrap_or(&empty);
     for key in a.keys().chain(b.keys()) {
         if !written.contains(&key.as_str()) && !same(set(key, a.get(key)), set(key, b.get(key))) {
-            return Err(unwritten(&format!("{what} `{key}`")));
+            return Err(setting(whose, key, kind, a.get(key), b.get(key)));
         }
     }
     Ok(())
@@ -202,7 +273,7 @@ fn set<'a>(key: &str, v: Option<&'a Json>) -> Option<&'a Json> {
 
 /// Every keyframe is written as a linear one: refuse a held, eased or curved segment, which
 /// would come back as a straight line.
-fn check_keyframes(what: &str, keyframes: Option<&Json>) -> Result<()> {
+fn check_keyframes(clip: &str, keyframes: Option<&Json>) -> Result<()> {
     for (key, points) in keyframes.and_then(Json::as_object).into_iter().flatten() {
         let points = points.as_array().map(Vec::as_slice).unwrap_or_default();
         for (i, point) in points.iter().enumerate() {
@@ -212,7 +283,8 @@ fn check_keyframes(what: &str, keyframes: Option<&Json>) -> Result<()> {
             };
             // The last key's own curve leads nowhere.
             if !linear && i + 1 < points.len() {
-                return Err(unwritten(&format!("{what} `{key}` with a held or eased key")));
+                let name = on_screen(key).unwrap_or("Keyframes");
+                return Err(unwritten(&format!("{clip}: {name} with a held or eased keyframe")));
             }
         }
     }
@@ -229,13 +301,14 @@ fn media_identity(media: &[Json], id: Option<&Json>) -> Option<(Option<String>, 
     ))
 }
 
-/// Refuse any edit the writer would drop: `original` is the project as opening the original
+/// Refuse any edit the writer would drop: `clips` are the project's as they will be written
+/// ([`super::sounds::settle`]), `original` is the project as opening the original
 /// `.prproj` gives it.
-pub fn check_unwritten(p: &Map<String, Json>, original: &Json) -> Result<()> {
+pub fn check_unwritten(p: &Map<String, Json>, clips: &[Map<String, Json>], original: &Json) -> Result<()> {
     let o = original.as_object().ok_or_else(|| Error::invalid("the original project could not be read"))?;
     for key in p.keys().chain(o.keys()) {
         if !PROJECT_WRITTEN.contains(&key.as_str()) && !same(p.get(key), o.get(key)) {
-            return Err(unwritten(&format!("Changing the project's `{key}`")));
+            return Err(setting("", key, "A project setting this version does not know", p.get(key), o.get(key)));
         }
     }
     let empty = vec![];
@@ -252,10 +325,10 @@ pub fn check_unwritten(p: &Map<String, Json>, original: &Json) -> Result<()> {
         if let Some(x) = found
             && !same(m.get("name"), x.get("name"))
         {
-            return Err(unwritten("Renaming Premiere media"));
+            return Err(unwritten("Renamed media"));
         }
     }
-    check_clips(p, Some(o))?;
+    check_clips(p, clips, Some(o))?;
     // Captions kept from the original: their unwritten settings too.
     let cap_key = |c: &Json| Some((c.get("premiereCaptionTrack")?.as_i64()?, c.get("premiereCaptionIndex")?.as_i64()?));
     let caps: HashMap<(i64, i64), &Json> = o
@@ -267,49 +340,57 @@ pub fn check_unwritten(p: &Map<String, Json>, original: &Json) -> Result<()> {
         .collect();
     for c in p.get("captions").and_then(Json::as_array).unwrap_or(&empty) {
         if let Some(orig) = cap_key(c).and_then(|k| caps.get(&k)) {
-            check_map("A Premiere caption's", Some(c), Some(orig), &CAPTION_WRITTEN)?;
+            check_map("", "A changed caption style", Some(c), Some(orig), &CAPTION_WRITTEN)?;
         }
     }
-    // Track states and mixer settings beyond what Premiere stores.
+    // Track states and mixer settings beyond what Premiere stores (`video:1`, `-1`).
+    let track = |key: &str| {
+        let number = key.rsplit([':', '-']).next().unwrap_or(key);
+        format!("{}{number}", if key.starts_with('-') || key.starts_with("audio") { 'A' } else { 'V' })
+    };
     for (key, state) in p.get("trackState").and_then(Json::as_object).into_iter().flatten() {
         let orig = o.get("trackState").and_then(|t| t.get(key));
-        check_map(&format!("Track state {key}"), Some(state), orig, &["locked", "syncLocked", "hidden"])?;
+        check_map(&track(key), "A track setting", Some(state), orig, &["locked", "syncLocked", "hidden"])?;
     }
     for (key, mix) in p.get("trackMix").and_then(Json::as_object).into_iter().flatten() {
         let orig = o.get("trackMix").and_then(|t| t.get(key));
-        check_map(&format!("Track {key}'s mixer"), Some(mix), orig, &["gain", "pan", "mute", "solo", "outputStages"])?;
+        let written = ["gain", "pan", "mute", "solo", "outputStages"];
+        check_map(&track(key), "A mixer setting", Some(mix), orig, &written)?;
     }
     Ok(())
 }
 
 /// Refuse any clip setting the writer would drop: on a clip of the `original` project, one that
 /// no longer reads as it did; on any other clip, one that is not at its default.
-pub fn check_clips(p: &Map<String, Json>, original: Option<&Map<String, Json>>) -> Result<()> {
+pub fn check_clips(
+    p: &Map<String, Json>,
+    clips: &[Map<String, Json>],
+    original: Option<&Map<String, Json>>,
+) -> Result<()> {
     let empty = vec![];
     let list = |p: Option<&Map<String, Json>>, key: &str| -> Vec<Json> {
         p.and_then(|p| p.get(key)).and_then(Json::as_array).cloned().unwrap_or_default()
     };
     let in_media = p.get("media").and_then(Json::as_array).unwrap_or(&empty);
     let (orig_media, orig_clips) = (list(original, "media"), list(original, "clips"));
-    let key_of = |c: &Json| -> Option<(bool, i64, i64)> {
+    let key_of = |c: &Map<String, Json>| -> Option<(bool, i64, i64)> {
         Some((
             c.get("type").and_then(Json::as_str) == Some("audio"),
             c.get("premiereTrack")?.as_i64()?,
             c.get("premiereIndex").filter(|v| !v.is_null())?.as_i64()?,
         ))
     };
-    let originals: HashMap<(bool, i64, i64), &Json> =
-        orig_clips.iter().filter_map(|c| key_of(c).map(|k| (k, c))).collect();
+    let originals: HashMap<(bool, i64, i64), &Map<String, Json>> =
+        orig_clips.iter().filter_map(Json::as_object).filter_map(|c| key_of(c).map(|k| (k, c))).collect();
     let nothing = Map::new();
-    for c in p.get("clips").and_then(Json::as_array).unwrap_or(&empty) {
-        let orig = key_of(c).and_then(|k| originals.get(&k)).and_then(|c| c.as_object());
-        let a = c.as_object().expect("checked shape");
+    for a in clips {
+        let orig = key_of(a).and_then(|k| originals.get(&k)).copied();
         let b = orig.unwrap_or(&nothing);
-        let which = if orig.is_some() { "A Premiere clip's" } else { "A new or cut clip's" };
+        let clip = &super::sounds::label(p, a);
         let kind = a.get("type").and_then(Json::as_str).unwrap_or("");
         if orig.is_some() && media_identity(in_media, a.get("mediaId")) != media_identity(&orig_media, b.get("mediaId"))
         {
-            return Err(unwritten("Replacing a Premiere clip's media"));
+            return Err(unwritten(&format!("{clip}: another source for a clip")));
         }
         for k in a.keys().chain(b.keys()) {
             // A new clip is placed with or without its camera sound, and a nested sequence is
@@ -320,17 +401,17 @@ pub fn check_clips(p: &Map<String, Json>, original: Option<&Map<String, Json>>) 
                 && !CLIP_WRITTEN.contains(&k.as_str())
                 && !same(set(k, a.get(k)), set(k, b.get(k)))
             {
-                return Err(unwritten(&format!("{which} `{k}`")));
+                return Err(setting(clip, k, "A setting this version does not know", a.get(k), b.get(k)));
             }
         }
         // A title's `title` is its text; any other clip's is a name Premiere would not get.
         if kind != "title" && !same(a.get("title"), b.get("title")) {
-            return Err(unwritten(&format!("{which} name")));
+            return Err(unwritten(&format!("{clip}: a changed Name")));
         }
         // Volume is written to sound clips only (a picture clip's embedded sound has no volume
         // component the writer sets); a new picture's goes to the camera sound placed with it.
         if orig.is_some() && kind != "audio" && !same(a.get("volume"), b.get("volume")) {
-            return Err(unwritten("The volume of a Premiere picture clip"));
+            return Err(unwritten(&format!("{clip}: Volume of a picture clip")));
         }
         // Transitions the writer does not author (Premiere's own, kept as `native`, or a style it
         // does not know) must stay exactly as they are.
@@ -343,19 +424,15 @@ pub fn check_clips(p: &Map<String, Json>, original: Option<&Map<String, Json>>) 
         if !authored {
             for k in ["transition", "transitionDuration", "transitionBefore", "transitionMatchName"] {
                 if !same(a.get(k), b.get(k)) {
-                    return Err(unwritten(&if orig.is_some() {
-                        format!("Changing a Premiere transition the writer does not author (`{k}`)")
-                    } else {
-                        format!("{which} `{style}` transition")
-                    }));
+                    return Err(unwritten(&format!("{clip}: a changed or copied transition of Premiere's own")));
                 }
             }
         }
-        check_map(&format!("{which} colour setting"), a.get("color"), b.get("color"), &COLOR_WRITTEN)?;
-        check_map(&format!("{which} transform setting"), a.get("transform"), b.get("transform"), &TRANSFORM_WRITTEN)?;
-        check_map("A Premiere title's style setting", a.get("titleStyle"), b.get("titleStyle"), &TITLE_WRITTEN)?;
-        check_map(&format!("{which} keyframed"), a.get("keyframes"), b.get("keyframes"), &KEYFRAMES_WRITTEN)?;
-        check_keyframes(&format!("{which} keyframed"), a.get("keyframes"))?;
+        check_map(clip, "A colour setting", a.get("color"), b.get("color"), &COLOR_WRITTEN)?;
+        check_map(clip, "A position setting", a.get("transform"), b.get("transform"), &TRANSFORM_WRITTEN)?;
+        check_map(clip, "A title style setting", a.get("titleStyle"), b.get("titleStyle"), &TITLE_WRITTEN)?;
+        check_map(clip, "Keyframes", a.get("keyframes"), b.get("keyframes"), &KEYFRAMES_WRITTEN)?;
+        check_keyframes(clip, a.get("keyframes"))?;
     }
     Ok(())
 }

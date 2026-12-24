@@ -221,6 +221,47 @@ fn what_was_played_is_handed_out_once_for_the_loudness_meter() {
 }
 
 #[test]
+fn what_was_played_says_where_it_does_not_follow_on() {
+    use splice_audio::realtime::Start;
+    let (engine, _) = start(Layout::Stereo, 2, 256);
+    let mut heard = Vec::new();
+    engine.play();
+    wait(200);
+    // From the sequence's start, and then on without a jump.
+    assert_eq!(engine.take_heard(&mut heard), (0, vec![Start { frame: 0, sequence_start: true }]));
+    wait(200);
+    assert_eq!(engine.take_heard(&mut heard), (0, vec![]));
+    // Moved while it plays: the jump is where the samples say it is.
+    let mut around = Vec::new();
+    wait(100);
+    engine.seek(RATE as i64 * 10 + 12);
+    wait(300);
+    let (_, starts) = engine.take_heard(&mut around);
+    let [Start { frame, sequence_start: false }] = starts[..] else { panic!("one jump: {starts:?}") };
+    // (12 samples of a 1 kHz tone at 48 kHz: a quarter of a wave, so it starts at the crest.)
+    let crest = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+    assert!(frame > 0 && (around[frame * 2] - crest).abs() < 1e-2, "{} at frame {frame}", around[frame * 2]);
+    // Stopped and started in the same place it follows on; from elsewhere it does not.
+    engine.pause();
+    wait(100);
+    engine.take_heard(&mut heard);
+    engine.seek(RATE as i64 * 5);
+    engine.play();
+    wait(200);
+    heard.clear();
+    assert_eq!(engine.take_heard(&mut heard), (0, vec![Start { frame: 0, sequence_start: false }]));
+    // Unread for longer than the ring holds: what is lost is a jump too.
+    wait(5600);
+    heard.clear();
+    let (lost, starts) = engine.take_heard(&mut heard);
+    assert!(lost > 0 && starts.is_empty(), "{lost} {starts:?}");
+    wait(100);
+    let (_, starts) = engine.take_heard(&mut heard);
+    assert_eq!(starts, [Start { frame: 0, sequence_start: false }]);
+    assert_eq!(DEVICE_ALLOCS.load(Ordering::Relaxed), 0, "the device callback allocated");
+}
+
+#[test]
 fn what_was_played_is_whole_across_the_end_of_the_taps_ring() {
     let (engine, _) = start(Layout::Stereo, 2, 256);
     let mut heard = Vec::new();

@@ -11,11 +11,12 @@ pub mod params;
 pub mod params_write;
 pub mod read;
 pub mod save;
+pub mod sounds;
 
 pub use read::{OpenOptions, open_project};
 pub use save::save_project;
 
-/// The refusal tail for edits the native writer does not make yet.
-pub fn save_not_ported() -> &'static str {
-    "is not ported to the native Premiere writer yet; save from the reference application"
+/// The refusal of something this writer does not write, named as the application shows it.
+pub fn not_saved(what: &str) -> crate::Error {
+    crate::Error::unwritten(format!("{what} cannot be saved to Premiere yet. Save a Splice project instead."))
 }

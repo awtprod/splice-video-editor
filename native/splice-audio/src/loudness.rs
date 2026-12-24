@@ -263,24 +263,41 @@ impl Meter {
         (after(0.4, self.m.loudness_momentary()), after(3.0, self.m.loudness_shortterm()))
     }
 
+    /// What is added next does not follow what was added last: `silence` lies before it (a
+    /// programme's start), or sound that was not heard ([`crate::dsp::truepeak::TruePeak::resume`]).
+    pub fn resume(&mut self, silence: bool) {
+        self.tp.resume(silence);
+    }
+
     /// Seconds measured.
     pub fn seconds(&self) -> f64 {
         self.elapsed as f64 / self.rate as f64
     }
 
-    /// The measurements so far. The true peak includes the oversampled points after the last
-    /// sample (as if silence followed): a peak on the final sample counts.
+    /// The measurements of a whole programme. The true peak includes the oversampled points after
+    /// the last sample (as if silence followed): a peak on the final sample counts.
     pub fn measurement(&self) -> Measurement {
         let mut tp = self.tp.clone();
         tp.flush(|_, _| {});
+        self.measured(&tp)
+    }
+
+    /// The measurements of a programme that goes on past what was added (it is playing, or was
+    /// stopped): the oversampled points beside its last samples are not known yet and wait.
+    pub fn so_far(&self) -> Measurement {
+        self.measured(&self.tp)
+    }
+
+    fn measured(&self, tp: &crate::dsp::truepeak::TruePeak) -> Measurement {
         let channels = self.m.channels();
         let peak = |f: &dyn Fn(u32) -> f64| (0..channels).map(f).fold(0.0f64, f64::max);
+        let sample_peak = peak(&|c| self.m.sample_peak(c).unwrap_or(0.0));
         let integrated = self.m.loudness_global().map(finite_or_ninf).unwrap_or(f64::NEG_INFINITY);
         Measurement {
             integrated: if integrated > -70.0 { integrated } else { f64::NEG_INFINITY },
             range: self.m.loudness_range().ok().filter(|v| v.is_finite()).unwrap_or(0.0).max(0.0),
-            true_peak: db(tp.max_peak() as f64),
-            sample_peak: db(peak(&|c| self.m.sample_peak(c).unwrap_or(0.0))),
+            true_peak: db((tp.max_peak() as f64).max(sample_peak)),
+            sample_peak: db(sample_peak),
             max_momentary: self.max_momentary,
             max_short_term: self.max_short,
         }

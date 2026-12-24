@@ -102,7 +102,10 @@ fn premiere_writes_what_it_cannot_carry_as_a_refusal() {
     assert!(e.message.contains("Premiere export supports"), "{e}");
     let mut p = open(&fixture("07_transitions.prproj"), 0);
     p["captions"] = json!([{"start": 0, "duration": 1, "text": "New caption"}]);
-    assert!(save_project(&p, &Roots::default()).unwrap_err().message.contains("not ported"));
+    assert_eq!(
+        save_project(&p, &Roots::default()).unwrap_err().message,
+        "New captions cannot be saved to Premiere yet. Save a Splice project instead."
+    );
 }
 
 #[test]
@@ -315,20 +318,20 @@ fn every_edit_is_written_or_refused_never_dropped() {
         .find(|m| m.get("premiereItemUID").is_some_and(|u| !u.is_null()) && m.get("bin").is_some())
         .unwrap();
     m["bin"] = json!("ReviewBin");
-    refused(&by_uid, "Moving Premiere media to another bin");
+    refused(&by_uid, "Media moved to another bin cannot");
     let base = open(&fixture("10_audio_volume.prproj"), 0);
     let mut by_path = base.clone();
     by_path["media"][0]["bin"] = json!("ReviewBin");
-    refused(&by_path, "Moving Premiere media to another bin");
+    refused(&by_path, "Media moved to another bin cannot");
     // A clip's new media, an unknown clip setting, a colour setting Premiere does not get, a
     // renamed media item, more tracks, a caption setting and a mixer setting Premiere lacks.
     let mut swap = open(&fixture("07_transitions.prproj"), 0);
     let other = swap["clips"][1]["mediaId"].clone();
     swap["clips"][0]["mediaId"] = other;
-    refused(&swap, "Replacing a Premiere clip's media");
+    refused(&swap, ": another source for a clip");
     let mut label = base.clone();
     label["clips"][0]["colorLabel"] = json!("red");
-    refused(&label, "`colorLabel`");
+    refused(&label, ": Its colour label");
     let mut wheels = base.clone();
     for c in wheels["clips"].as_array_mut().unwrap() {
         if c["type"] == "video" {
@@ -337,21 +340,21 @@ fn every_edit_is_written_or_refused_never_dropped() {
     }
     let audio_only = wheels["clips"].as_array().unwrap().iter().all(|c| c["type"] != "video");
     if !audio_only {
-        refused(&wheels, "`highlights`");
+        refused(&wheels, ": A colour setting");
     }
     let mut rename = base.clone();
     rename["media"][0]["name"] = json!("Renamed.wav");
-    refused(&rename, "Renaming Premiere media");
+    refused(&rename, "Renamed media");
     let mut tracks = base.clone();
     tracks["trackCounts"]["video"] = json!(9);
-    refused(&tracks, "`trackCounts`");
+    refused(&tracks, "The number of tracks");
     let mut eq = base.clone();
     eq["trackMix"] = json!({"-1": {"gain": 100, "pan": 0, "mute": false, "solo": false, "eq": [1]}});
-    refused(&eq, "`eq`");
+    refused(&eq, "A1: A mixer setting");
     let captions = open(&fixture("29_captions.prproj"), 0);
     let mut cap = captions.clone();
     cap["captions"][0]["position"] = json!("top");
-    refused(&cap, "`position`");
+    refused(&cap, "A changed caption style");
     // The untouched project still saves.
     for p in [&generators, &base, &captions] {
         save_project(p, &Roots::default()).unwrap();
@@ -379,20 +382,20 @@ fn edits_premiere_does_not_get_are_refused_not_saved_unapplied() {
     let at = t["clips"].as_array().unwrap().iter().position(|c| c["transition"] == "native").unwrap();
     let mut longer = t.clone();
     longer["clips"][at]["transitionDuration"] = json!(t["clips"][at]["transitionDuration"].as_f64().unwrap() * 1.5);
-    refused(&longer, "transition the writer does not author");
+    refused(&longer, "changed or copied transition of Premiere's own");
     let mut style = t.clone();
     style["clips"][at]["transition"] = json!("iris");
-    refused(&style, "transition the writer does not author");
+    refused(&style, "changed or copied transition of Premiere's own");
     // Volume on a picture clip.
     let mut loud = t.clone();
     let pic = loud["clips"].as_array().unwrap().iter().position(|c| c["type"] == "video").unwrap();
     loud["clips"][pic]["volume"] = json!(50);
-    refused(&loud, "volume of a Premiere picture clip");
+    refused(&loud, ": Volume of a picture clip");
     // A caption moved to another track.
     let c = open(&fixture("29_captions.prproj"), 0);
     let mut moved = c.clone();
     moved["captions"][0]["track"] = json!(1);
-    refused(&moved, "`track`");
+    refused(&moved, "Another caption track");
     // Unchanged, all three still save; removing the native transition is written.
     for p in [&t, &c] {
         save_project(p, &Roots::default()).unwrap();

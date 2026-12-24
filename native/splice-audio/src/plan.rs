@@ -596,6 +596,8 @@ pub struct SoundIn {
     /// Length and the part of it before the clip's start.
     pub duration: Time,
     pub before: Time,
+    /// A constant-power crossfade.
+    pub power: bool,
     /// The linked picture clip it follows, when the clip has no sound transition of its own.
     pub follows: Option<ClipId>,
 }
@@ -625,6 +627,7 @@ pub fn sound_in(project: &Project, clip: &Clip) -> Result<Option<SoundIn>, Error
         crossfade: s.kind == Kind::Crossfade,
         duration: time(s.duration),
         before: time(s.before),
+        power: s.power,
         follows,
     }))
 }

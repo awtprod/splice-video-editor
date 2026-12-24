@@ -400,3 +400,37 @@ fn a_cuts_unused_footage_is_counted_in_whole_frames() {
     assert_eq!(ops::transition_room(&p, y, Some(before), 4), (4, 4), "never more than asked for");
     assert!(ops::clip_before(&p, x).is_none());
 }
+
+#[test]
+fn a_kept_fade_never_replaces_volume_keys() {
+    use splice_model::edit::Ids;
+    use splice_model::edit::multicam::switch_angle;
+    use splice_model::schema::ClipKind;
+    // A sound that fades in over 0.8 s, cut by a camera switch at 0.2 s: the first piece lies inside the fade.
+    let whole = open(&json!({"name": "P", "width": 1920, "height": 1080, "fps": 25, "media": [
+        {"id": "dc", "name": "dc", "type": "video", "duration": 3, "src": "", "audioChannels": 2},
+        {"id": "mc", "name": "mc", "type": "video", "duration": 3, "src": "",
+         "multicam": {"angles": [{"mediaId": "dc"}, {"mediaId": "dc"}], "audioMode": "follow"}}],
+        "clips": [
+        {"id": "v", "type": "video", "mediaId": "mc", "track": 1, "start": 0, "duration": 2, "in": 0,
+         "embeddedAudio": false, "linkGroup": "g"},
+        {"id": "a", "type": "audio", "mediaId": "mc", "track": -1, "start": 0, "duration": 2, "in": 0, "linkGroup": "g",
+         "fadeIn": 0.8}]}));
+    let at = Ctx { time: Time::from_secs_f64(0.2).unwrap(), ..ctx() };
+    let cut = switch_angle(&whole, 1, true, at, &mut Ids::counter("n")).unwrap().unwrap().project;
+    let id = cut.clips.iter().find(|c| c.kind == ClipKind::Audio && c.start == Time::ZERO).unwrap().id.clone();
+    let out = ClipSound { fade_out: Some(Time::from_ratio(3, 25).unwrap()), ..Default::default() };
+    // Without keys the kept fade becomes keys.
+    let kept = po::set_clip_sound(&cut, id.as_str(), &out, ctx()).unwrap().unwrap();
+    let keys = kept.clip(id.as_str()).unwrap().keyframes.as_ref().unwrap()["volume"].len();
+    assert!(keys >= 2, "{keys}");
+    // With keys of the user's own it is refused, in words.
+    let mut keyed = cut.to_project();
+    let place = keyed.clips.position(id.as_str()).unwrap();
+    keyed.clips.make_mut(place).keyframes = Some(
+        serde_json::from_value(json!({"volume": [{"time": "0", "value": 30}, {"time": "1/10", "value": 70}]})).unwrap(),
+    );
+    let keyed = ValidProject::check(keyed).unwrap();
+    let e = po::set_clip_sound(&keyed, id.as_str(), &out, ctx()).unwrap_err();
+    assert!(e.code == Code::Refused && e.message.contains("remove the volume keys first"), "{}", e.message);
+}
