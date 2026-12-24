@@ -229,6 +229,8 @@ mod tests {
                     assert!(n == 1 || whole == part, "{what}");
                     assert!(n != 1 || c.glyphs.len() < 400, "{what}: {}", c.glyphs.len());
                     // Each letter still knows its picture.
+                    let first = c.glyphs[0].first_vertex as usize;
+                    assert_eq!(first, c.visuals.glyph_vertex_range.start, "{what}");
                     for (g, next) in c.glyphs.iter().zip(c.glyphs.iter().skip(1)) {
                         let own = next.first_vertex - g.first_vertex;
                         assert_eq!(own, if g.uv_rect.is_nothing() { 0 } else { 4 }, "{what}");
