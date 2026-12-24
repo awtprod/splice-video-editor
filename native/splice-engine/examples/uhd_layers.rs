@@ -1,7 +1,7 @@
 //! Times a UHD sequence of three UHD layers with transforms (scaled, moved, turned):
 //!
 //!     cargo run --release -p splice-engine --example uhd_layers -- a.mov b.mov c.mov \
-//!         [--frames 60] [--input-color sony-slog3-sgamut3cine]
+//!         [--frames 60] [--input-color sony-slog3-cine]
 //!
 //! Two figures, each waiting for the GPU: `compose` draws one timeline frame again and again
 //! (its pictures are already on the GPU), `play` draws frames in order (decoding included).

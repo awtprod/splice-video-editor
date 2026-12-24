@@ -695,8 +695,9 @@ mod tests {
                 }
             }
         }
-        // ARRI's LogC4 specification prints ARRI Wide Gamut 4 to XYZ.
+        // ARRI's LogC4 specification prints ARRI Wide Gamut 4 to XYZ (as it prints it).
         let m = Primaries::ArriWideGamut4.to_xyz().unwrap();
+        #[allow(clippy::excessive_precision)]
         let want = [
             [0.704858320407232064, 0.129760295170463003, 0.115837311473976537],
             [0.254524176404027025, 0.781477732712002049, -0.036001909116029039],

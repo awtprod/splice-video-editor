@@ -248,13 +248,13 @@ fn every_place_draws_the_same_picture() {
         let (gw, _, px) = splice_render::read_texture(&gpu, &target).unwrap();
         // The tile's picture: the chart fitted inside its border.
         let wide = tw - 4.0;
-        for i in 2..6usize {
+        for (i, want) in want.iter().enumerate().take(6).skip(2) {
             let cx = (x + 2.0 + wide * (i as f64 + 0.5) / LIGHT.len() as f64) as u32;
             let at = (((y + th / 2.0) as u32 * gw + cx) * 4 + 1) as usize;
             // The viewer's light is the signal through Rec. 709's curve.
             let v = px[at];
             let signal = if v < 0.018 { 4.5 * v } else { 1.099 * v.powf(0.45) - 0.099 };
-            assert!((signal - want[i][1]).abs() < 2.0 * CODE, "{name}: viewer patch {i}: {signal}");
+            assert!((signal - want[1]).abs() < 2.0 * CODE, "{name}: viewer patch {i}: {signal}");
         }
         // An adjustment layer that does nothing but be there grades the finished picture.
         let adj = json!({"id": "adj", "name": "adj", "src": "", "type": "video", "duration": 10, "adjustment": true,

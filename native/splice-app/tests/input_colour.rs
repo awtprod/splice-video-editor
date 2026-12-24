@@ -256,7 +256,7 @@ fn click(h: &mut Harness<'_, SpliceApp>, label: &str) {
     }
 }
 
-/// Each item's input, in the pool's order.
+/// Each item's input, by the items' names (imports end in any order).
 fn inputs(app: &SpliceApp) -> Vec<String> {
     let name = |m: &splice_model::schema::Media| match (&m.input_lut, &m.input_color) {
         (None, None) => "-".to_string(),
@@ -264,7 +264,9 @@ fn inputs(app: &SpliceApp) -> Vec<String> {
         (None, Some(c)) => format!("{}{}", c.space, if c.detected { " (file)" } else { "" }),
         _ => "both".to_string(),
     };
-    app.doc.project().media.iter().map(|m| name(m)).collect()
+    let mut items: Vec<_> = app.doc.project().media.iter().map(|m| (m.name.clone(), name(m))).collect();
+    items.sort();
+    items.into_iter().map(|(_, input)| input).collect()
 }
 
 /// The menus of a bin's selection, of a bin and of a clip; the file dialog; one undo step for
@@ -334,7 +336,7 @@ fn the_menus_set_many_items_in_one_step() {
     h.state_mut().run(Command::Open(saved)).unwrap();
     common::settle(h.state_mut());
     assert_eq!(inputs(h.state()), ["hlg", "LUT", "-"]);
-    let lut = h.state().doc.project().media[1].input_lut.clone().unwrap();
+    let lut = h.state().doc.project().media.iter().find_map(|m| m.input_lut.clone()).unwrap();
     assert_eq!((lut.size, splice_app::grade::lut_title(&lut)), (2, "invert".to_string()));
 
     // Sound alone is refused, and changes nothing.

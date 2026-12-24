@@ -161,7 +161,7 @@ impl SpliceApp {
     /// An item's input colour in words, and in one or two for a tag (`None`: nothing to say).
     pub(crate) fn input_text(&self, m: &Media) -> (String, Option<String>) {
         let p = self.doc.project();
-        let short = |name: &str| name.split(" / ").next().unwrap_or(name).to_string();
+        let short = |name: &str| name.split(['/', '(']).next().map(str::trim_end).unwrap_or(name).to_string();
         let tagged = self.probed.get(&m.id).and_then(|i| i.tagged_hdr());
         match input_of(splice_engine::plan::media_chain(p, m)) {
             Some(Input::Lut(l)) => (format!("LUT {}", crate::grade::lut_title(l)), Some("LUT".into())),
