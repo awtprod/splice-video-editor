@@ -465,13 +465,17 @@ impl SpliceApp {
             let r = tops.iter().zip(&rows).position(|(top, lane)| l.y >= *top && l.y < top + view.height(*lane))?;
             Some((rows[r], view.time_at(l.x)))
         };
-        if (resp.dnd_hover_payload::<SourceDrag>().is_some() || resp.dnd_hover_payload::<AdjustmentDrag>().is_some())
+        let files = self.files_over(ui.ctx(), rect);
+        let mut drop_row = None;
+        if (files
+            || resp.dnd_hover_payload::<SourceDrag>().is_some()
+            || resp.dnd_hover_payload::<AdjustmentDrag>().is_some())
             && let Some((lane, _)) = local.and_then(|l| drop_at(&self.timeline, l))
             && let Some(r) = rows.iter().position(|x| *x == lane)
         {
             let row =
                 Rect::from_min_size(pos2(HEADER_W, tops[r]), vec2(rect.width() - HEADER_W, self.timeline.height(lane)));
-            ui.painter().rect_stroke(row.translate(o), 0.0, Stroke::new(2.0, theme::ACCENT), StrokeKind::Inside);
+            drop_row = Some(row.translate(o));
         }
         // (A release takes egui's payload whatever its type: each is asked for by its own type.)
         let source_drag = egui::DragAndDrop::has_payload_of_type::<SourceDrag>(ui.ctx());
@@ -483,6 +487,12 @@ impl SpliceApp {
             let at = self.snap_time(t, &project, &[]);
             self.timeline.snap_x = None;
             self.pending.push(Command::PlaceAt { lane, at, insert: mods.command || mods.ctrl });
+        }
+        // Files from the system's file manager: imported, and placed the same way.
+        if files && let Some((lane, t)) = local.and_then(|l| drop_at(&self.timeline, l)) {
+            let at = self.snap_time(t, &project, &[]);
+            self.timeline.snap_x = None;
+            self.drop_on_track(ui.ctx(), (lane, at), mods.command || mods.ctrl);
         }
         // A new adjustment clip dropped on a video track: there, at that time.
         if adjustment_drag
@@ -518,6 +528,9 @@ impl SpliceApp {
             }
             lp.rect_filled(row, 0.0, if lane.is_audio() { theme::PANEL } else { theme::PANEL2 });
             lp.line_segment([row.left_bottom(), row.right_bottom()], Stroke::new(1.0, theme::BG));
+        }
+        if let Some(row) = drop_row {
+            lp.rect_stroke(row, 0.0, Stroke::new(2.0, theme::ACCENT), StrokeKind::Inside);
         }
         if let Some(m) = &project.marks {
             let a = m.mark_in.map_or(HEADER_W, |t| self.timeline.x_of(t));

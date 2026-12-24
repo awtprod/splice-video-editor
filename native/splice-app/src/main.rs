@@ -165,6 +165,8 @@ struct App {
     /// `--resize-stress`: resizes the window while the program monitor plays.
     stress: Option<Stress>,
     bench: Option<bench::Driver>,
+    /// Where the pointer is while files are dragged over the window.
+    pointer: Option<splice_app::drops::Pointer>,
     frames: u32,
     screenshot: Option<(PathBuf, u32)>,
     shot: Arc<std::sync::Mutex<Option<Arc<egui::ColorImage>>>>,
@@ -175,6 +177,7 @@ impl eframe::App for App {
         if let Some(b) = self.bench.as_mut() {
             b.inject(&mut self.app, ctx, raw);
         }
+        splice_app::drops::aim(&mut self.app.drops, self.pointer.as_ref(), ctx, raw);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -324,10 +327,11 @@ fn run(args: Args, log_dir: PathBuf) {
         options,
         Box::new(move |cc| {
             splice_app::theme::apply(&cc.egui_ctx);
+            use raw_window_handle::HasWindowHandle as _;
+            let pointer = cc.window_handle().ok().and_then(|h| splice_app::drops::pointer(h.as_raw()));
             // The session ending, or an installer closing the editor, quits as the editor does.
             #[cfg(windows)]
             {
-                use raw_window_handle::HasWindowHandle as _;
                 if let Ok(h) = cc.window_handle()
                     && let raw_window_handle::RawWindowHandle::Win32(w) = h.as_raw()
                 {
@@ -345,6 +349,7 @@ fn run(args: Args, log_dir: PathBuf) {
             };
             let mut app = SpliceApp::new(startup, Some(ctx));
             app.full_screen.screens = app_screens;
+            app.drops.blind = pointer.is_none();
             let surfaces = frame_guard.clone();
             app.full_screen.surface_changes = Some(Arc::new(move || surfaces.changed()));
             use raw_window_handle::HasDisplayHandle as _;
@@ -378,6 +383,7 @@ fn run(args: Args, log_dir: PathBuf) {
                 guard: frame_guard,
                 stress,
                 bench,
+                pointer,
                 frames: 0,
                 screenshot,
                 shot: Default::default(),

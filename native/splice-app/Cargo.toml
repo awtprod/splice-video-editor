@@ -63,11 +63,16 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_System_Registry",
     "Win32_Storage_FileSystem",
+    # Where files are dropped (src/drops.rs).
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Input_KeyboardAndMouse",
 ] }
 
 # The clipboard on Wayland, on the connection of the editor's own window (winit's crate for it).
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = { version = "0.31", features = ["system"] }
+# Where files are dropped on X11 (src/drops.rs): the crate winit and arboard use (MIT OR Apache-2.0).
+x11rb = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 # (examples/clipboard_peer.rs copies a picture.)

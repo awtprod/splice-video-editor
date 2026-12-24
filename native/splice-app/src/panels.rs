@@ -194,6 +194,7 @@ impl SpliceApp {
             for b in &children {
                 let short = b.rsplit('/').next().unwrap_or(b);
                 let r = ui.button(format!("[{short}]")).on_hover_text("Open this bin");
+                self.drop_bin(ui, r.rect, b);
                 if r.clicked() {
                     self.bins.current = Some(b.clone());
                 }
@@ -231,7 +232,8 @@ impl SpliceApp {
         if items.is_empty() {
             ui.add_space(20.0);
             ui.vertical_centered(|ui| {
-                ui.label(RichText::new("No media here. Import files or a folder.").color(theme::MUTED));
+                let drop = if self.drops.blind { "" } else { ", or drop them here" };
+                ui.label(RichText::new(format!("No media here. Import files or a folder{drop}.")).color(theme::MUTED));
             });
             return;
         }

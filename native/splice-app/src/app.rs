@@ -373,6 +373,7 @@ pub struct SpliceApp {
     /// The sound effects panel and the loudness meter.
     pub sound_fx: crate::sound_fx::State,
     pub proxies: crate::proxies::Queue,
+    pub drops: crate::drops::Drops,
     /// Where each media item's file is, found off the interface thread (the bins read it).
     pub media_files: crate::media_files::MediaFiles,
     pub scopes: crate::scopes::ScopesView,
@@ -540,6 +541,7 @@ impl SpliceApp {
             automation: Default::default(),
             sound_fx: Default::default(),
             proxies,
+            drops: Default::default(),
             media_files: crate::media_files::MediaFiles::with(view),
             scopes: Default::default(),
             trim: None,
@@ -1024,6 +1026,11 @@ impl SpliceApp {
         use crate::background::{Done, Listing};
         for done in self.background.drain() {
             match done {
+                Done::Dropped { generation, files, others, target } => {
+                    if generation == self.generation {
+                        self.dropped_listed(files, others, target);
+                    }
+                }
                 Done::Listed { generation, purpose, dir, files } => {
                     if generation != self.generation {
                         continue;
@@ -1275,6 +1282,7 @@ impl SpliceApp {
         if results.is_empty() {
             return;
         }
+        let results = self.take_dropped(results);
         let mut new_items: Vec<Media> = Vec::new();
         let mut failures = Vec::new();
         for r in results {
@@ -1366,6 +1374,7 @@ impl SpliceApp {
             self.dock = dock;
         });
         self.proxies_frame(&ctx);
+        self.drops_frame(&ctx);
         phases.mark("panels");
         self.show_dialog(&ctx);
         self.run_pending();

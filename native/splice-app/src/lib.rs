@@ -20,6 +20,7 @@ pub mod commands;
 pub mod crashlog;
 pub mod dialogs;
 pub mod document;
+pub mod drops;
 pub mod easing_ui;
 pub mod effects;
 pub mod encoders;

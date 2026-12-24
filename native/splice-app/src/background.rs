@@ -19,6 +19,8 @@ pub enum Listing {
 pub enum Done {
     /// The media files found in a folder (and its subfolders).
     Listed { generation: u64, purpose: Listing, dir: PathBuf, files: Vec<PathBuf> },
+    /// The media files in what was dropped on the window, and how many files are something else.
+    Dropped { generation: u64, files: Vec<PathBuf>, others: usize, target: crate::drops::Target },
 }
 
 /// The job runner.
