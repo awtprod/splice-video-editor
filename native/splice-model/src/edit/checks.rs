@@ -559,6 +559,32 @@ fn shortages(p: &Project, lanes: &HashSet<Lane, Fast>) -> HashMap<ClipId, Shorta
     out
 }
 
+/// Shortens the transitions that need more unused source in `after` than they did in `before`
+/// by the frames they lack (moving a cut by part of a frame can take that much off a handle).
+pub(super) fn shorten_transitions(before: &Project, after: &mut Project) {
+    let lanes: HashSet<Lane, Fast> = after.clips.iter().map(|c| c.lane()).collect();
+    let original = shortages(before, &lanes);
+    let rate = after.frame_rate;
+    for (id, now) in shortages(after, &lanes) {
+        let had = original.get(&id);
+        let lack = |now: f64, had: f64| {
+            let more = Time::from_secs_f64(now - had).unwrap_or(Time::ZERO).max(Time::ZERO);
+            rate.frames(rate.frame_ceil(more))
+        };
+        let incoming = lack(now.incoming, had.map_or(0.0, |s| s.incoming));
+        let outgoing = lack(now.outgoing, had.map_or(0.0, |s| s.outgoing));
+        let Some(i) = after.clips.position(&id) else { continue };
+        let clip = &after.clips[i];
+        let lead = transition_before(after, clip);
+        let trail = requested_transition_length(after, clip) - lead;
+        let lead = (lead - incoming).max(Time::ZERO);
+        let length = lead + (trail - outgoing).max(Time::ZERO);
+        let mut clip = after.clips.make_mut(i);
+        clip.transition_before = Some(lead);
+        clip.transition_duration = Some(length.max(rate.frame()));
+    }
+}
+
 /// `assertTransitionHandles`: no transition may come to need more unused source than it had.
 fn transition_handles(before: &Project, after: &Project, delta: &Delta) -> Result<()> {
     let lanes = delta.lanes();

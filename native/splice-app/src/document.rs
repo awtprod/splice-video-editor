@@ -636,15 +636,7 @@ impl Document {
             return None;
         }
         let rebase = |v: &str| -> Option<String> {
-            let plain = v.strip_prefix("file://").unwrap_or(v);
-            if plain.is_empty()
-                || plain.starts_with("/media/")
-                || Path::new(plain).is_absolute()
-                || plain.contains("://")
-            {
-                return None;
-            }
-            let abs = lexical(&old_c.join(plain));
+            let abs = relative_file(v, &old_c)?;
             let out = relative_to(&new_c, &abs).unwrap_or(abs);
             Some(out.to_string_lossy().into_owned())
         };
@@ -746,6 +738,15 @@ fn lexical(p: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// The file a media path stored relative to the project's folder `base` names (`None`: the path
+/// is not relative to it).
+pub(crate) fn relative_file(v: &str, base: &Path) -> Option<PathBuf> {
+    let plain = v.strip_prefix("file://").unwrap_or(v);
+    let elsewhere =
+        plain.is_empty() || plain.starts_with("/media/") || Path::new(plain).is_absolute() || plain.contains("://");
+    (!elsewhere).then(|| lexical(&base.join(plain)))
 }
 
 /// `target` relative to the folder `from`, when both are absolute and share more than their
