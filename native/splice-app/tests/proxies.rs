@@ -208,6 +208,7 @@ fn monitors_show_proxies_and_nothing_else_reads_them() {
     };
     let started = std::time::Instant::now();
     while !matches!(state(h.state_mut()), StabiliseState::Done(_)) {
+        assert!(!matches!(state(h.state_mut()), StabiliseState::Stale(_)), "the analysis is of another file");
         assert!(started.elapsed() < Duration::from_secs(300), "the analysis: {:?}", state(h.state_mut()));
         h.step();
         std::thread::sleep(Duration::from_millis(20));
@@ -268,7 +269,7 @@ fn a_missing_original_plays_from_its_proxy_and_stops_an_export() {
     step_until(&mut h, "the clip's label", |a| a.plays_proxy(&m, true, &mut Default::default()));
     shoot(&mut h, "proxies-original-missing");
 
-    let why = exported(&mut h, "refused.mov").unwrap_err();
+    let why = exported(&mut h, "refused.mov").err().expect("refused: its original is missing");
     assert!(why.contains("holiday.mp4") && why.contains("Relink"), "{why}");
     let json = splice_app::interchange::reference_json(h.state().doc.project(), None);
     assert_eq!(json["media"][0]["path"].as_str(), original.to_str(), "the original's own place");
