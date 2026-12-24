@@ -520,8 +520,8 @@ fn an_items_input_is_a_colour_or_a_lut() {
     assert!(!relinked.media[0].input_color.as_ref().unwrap().full_range);
 }
 
-/// What other applications' files do not carry is named: an input colour through its subclips,
-/// a subclip's own LUT (a whole source's LUT is reported with the source).
+/// What other applications' files do not carry is named: an input colour through its subclips.
+/// A LUT in its place is the reference's to report, which says nothing of a subclip's own.
 #[test]
 fn an_input_that_is_not_carried_is_named() {
     use splice_model::input_color::not_carried;
@@ -534,7 +534,7 @@ fn an_input_that_is_not_carried_is_named() {
     assert_eq!(of(json!({"id": "s", "parentMediaId": "m"})), slog);
     assert_eq!(not_carried(&lut, find), None);
     let own = json!({"id": "s", "parentMediaId": "m", "inputLut": {"title": "Show"}});
-    assert_eq!(of(own), Some("input LUT (Show)".into()));
+    assert_eq!(of(own), None);
     assert_eq!(of(json!({"id": "s", "parentMediaId": "gone"})), None);
     assert_eq!(of(json!({"id": "s", "parentMediaId": "s"})), None);
 }

@@ -95,21 +95,21 @@ impl Input<'_> {
     }
 }
 
-/// What of a project-file media item's input a timeline or project of another application does
-/// not get, in words (`None`: nothing): its input colour, or the LUT of a subclip of its own
-/// (that of a whole source is reported with the source). `item_of` finds an item by id.
+/// The input colour of a project-file media item, in words, for the report of a timeline or
+/// project of another application, which does not get it (`None`: it has none in use). Input
+/// LUTs are the reference's, and reported in its words or, on a subclip, not at all. `item_of`
+/// finds an item by id.
 pub fn not_carried<'a>(item: &'a Value, item_of: impl Fn(&str) -> Option<&'a Value>) -> Option<String> {
-    let (mut item, mut own) = (item, item.get("parentMediaId").is_some_and(|v| !v.is_null()));
+    let mut item = item;
     for _ in 0..64 {
-        if let Some(lut) = item.get("inputLut").filter(|v| v.is_object()) {
-            let title = lut.get("title").and_then(Value::as_str).filter(|t| !t.is_empty()).unwrap_or("LUT");
-            return own.then(|| format!("input LUT ({title})"));
+        // (A LUT has the input colour's place.)
+        if item.get("inputLut").is_some_and(Value::is_object) {
+            return None;
         }
         if let Some(space) = item.get("inputColor").and_then(|c| c.get("space")).and_then(Value::as_str) {
             return Some(format!("input colour ({})", space_name(space).unwrap_or(space)));
         }
         item = item_of(item.get("parentMediaId").and_then(Value::as_str)?)?;
-        own = false;
     }
     None
 }

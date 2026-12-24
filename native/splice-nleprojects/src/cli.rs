@@ -360,7 +360,7 @@ pub fn premiere_save(json: &[u8], o: &Options) -> Result<Vec<u8>> {
 }
 
 /// What a project saved by [`premiere_save`] leaves behind, a line for each media item with an
-/// input colour or LUT.
+/// input colour.
 pub fn premiere_not_carried(json: &[u8]) -> Vec<String> {
     let value: Json = serde_json::from_slice(json).unwrap_or_default();
     let media = value.get("media").and_then(Json::as_array).map(Vec::as_slice).unwrap_or_default();
