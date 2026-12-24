@@ -304,9 +304,9 @@ fn c_in(c: &Map<String, Value>) -> f64 {
     c["in"].as_f64().unwrap()
 }
 
-#[test]
-fn a_placed_camera_clip_writes_the_transition_of_its_own_sound() {
-    let dir = splice_testmedia::scratch("premiere-camera-sound");
+/// A folder with 8 s of picture and sound, `camera.mov`.
+fn camera_file(name: &str) -> std::path::PathBuf {
+    let dir = splice_testmedia::scratch(name);
     let file = dir.join("camera.mov");
     splice_testmedia::ffmpeg(&[
         "-f",
@@ -325,6 +325,12 @@ fn a_placed_camera_clip_writes_the_transition_of_its_own_sound() {
         "pcm_s16le",
         file.to_str().unwrap(),
     ]);
+    dir
+}
+
+#[test]
+fn a_placed_camera_clip_writes_the_transition_of_its_own_sound() {
+    let dir = camera_file("premiere-camera-sound");
     let roots = Roots { media: Some(dir.clone()), assets: None };
     let camera = |id: &str, start: i64, length: i64, extra: Value| {
         let mut c = json!({"id": id, "type": "video", "mediaId": "camera", "track": 1, "start": seconds(start),
@@ -412,4 +418,65 @@ fn a_followed_crossfade_keeps_its_curve() {
         let want = Written { name: given.into(), ..crossfade(90, 30, 15) };
         assert_eq!(transitions(&save(&cut_with(picture)), "Audio"), [want], "{name}");
     }
+}
+
+#[test]
+fn a_camera_sound_before_a_dip_is_never_crossfaded_with_what_dips() {
+    // A camera clip put before Premiere's own linked pair, whose sound dips in at the cut.
+    let dir = camera_file("premiere-camera-before-dip");
+    let roots = Roots { media: Some(dir.clone()), assets: None };
+    let film = |picture: Value, sound: Value| {
+        let mut p = linked();
+        for c in p["clips"].as_array_mut().unwrap() {
+            let extra = if c["type"] == "video" { &picture } else { &sound };
+            c.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            c["start"] = json!(seconds(60));
+            c["duration"] = json!(seconds(60));
+            c["in"] = json!(seconds(40));
+        }
+        p["media"].as_array_mut().unwrap().push(json!({"id": "camera", "name": "camera.mov", "type": "video",
+            "src": "/media/camera.mov", "duration": 8, "audioChannels": 1}));
+        p["clips"].as_array_mut().unwrap().push(json!({"id": "a", "type": "video", "mediaId": "camera", "track": 1,
+            "start": 0, "duration": seconds(60), "in": seconds(40), "transition": "none"}));
+        p
+    };
+    let dip = with("fade", 24, 12);
+    let told = |to: &str| json!({"audioTransition": to});
+    for p in [film(dip.clone(), json!({})), film(json!({}), dip.clone()), film(with("dissolve", 24, 12), told("dip"))] {
+        let e = refusal(&p, &roots);
+        assert!(e.contains("(A1 at 00:00:02;00)") && e.contains("to Cut or Crossfade"), "{e}");
+    }
+    // The way out it names. The camera sound still goes out with the dip of the picture: it fades
+    // over the 12 frames before the cut.
+    let saved = save_project(&film(dip, told("cut")), &roots).unwrap_or_else(|e| panic!("refused: {e}"));
+    assert_eq!(transitions(&saved, "Audio"), []);
+    let opened = open(&saved, 1);
+    let mut sounds = opened["clips"].as_array().unwrap().iter().filter(|c| c["type"] == "audio");
+    let first = sounds.find(|c| c["start"] == json!(0.0) || c["start"] == json!(0)).expect("the camera sound");
+    assert!((first["fadeOut"].as_f64().unwrap() - seconds(12)).abs() < 1e-3, "{first}");
+    assert!((first["duration"].as_f64().unwrap() - seconds(60)).abs() < 1e-3, "{first}");
+    // It cannot run on past the end of its file.
+    let mut short = film(with("dissolve", 24, 12), told("cut"));
+    let at = |p: &Value, frames: i64| {
+        let mut p = p.clone();
+        p["clips"].as_array_mut().unwrap().last_mut().unwrap()["in"] = json!(8.0 - seconds(60 + frames));
+        p
+    };
+    save_project(&at(&short, 13), &roots).unwrap_or_else(|e| panic!("refused: {e}"));
+    short = at(&short, 6);
+    assert!(refusal(&short, &roots).contains("more source footage"));
+    // Sounds that fade in there on every track leave none for it.
+    let mut full = film(json!({}), with("dissolve", 24, 0));
+    let clips = full["clips"].as_array_mut().unwrap();
+    let sound = clips.iter().find(|c| c["type"] == "audio").unwrap().clone();
+    for track in 2..=3 {
+        let mut c = sound.clone();
+        c.as_object_mut().unwrap().retain(|k, _| !k.starts_with("premiere") && k != "linkGroup");
+        c["id"] = json!(format!("on {track}"));
+        c["track"] = json!(-track);
+        clips.push(c);
+    }
+    let e = refusal(&full, &roots);
+    assert!(e.contains("no other audio track is free") && e.contains("(V1 at 00:00:00;00)"), "{e}");
+    let _ = std::fs::remove_dir_all(dir);
 }

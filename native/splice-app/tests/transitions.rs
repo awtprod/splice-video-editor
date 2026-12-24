@@ -326,6 +326,40 @@ fn removing_a_pictures_transition_takes_the_sounds_with_it() {
 }
 
 #[test]
+fn removing_a_pictures_transition_takes_that_of_its_own_sound_too() {
+    let _serial = serial();
+    let Some(mut h) = cut("tr-camera-sound", true) else { return };
+    // The same shot twice, placed with the sound left in the picture.
+    h.state_mut().run(Command::SetTargets { picture: Some(1), sound: SoundTarget::None }).unwrap();
+    for _ in 0..2 {
+        h.state_mut().run(Command::Place(PlaceMode::Append)).unwrap();
+    }
+    h.step();
+    let clip = second(&h, ClipKind::Video);
+    assert!(clip.embedded_audio.is_none() && clip.link_group.is_none(), "it has its own sound");
+    let v = clip.id;
+    let sound = |h: &Harness<'_, SpliceApp>| {
+        let p = h.state().doc.project();
+        splice_audio::plan::sound_in(p, p.clip(&v).unwrap()).unwrap()
+    };
+    for (style, to) in [(Transition::Fade, AudioTransition::Crossfade), (Transition::Dissolve, AudioTransition::Dip)] {
+        h.state_mut().run(Command::AddTransition(v.clone(), style)).unwrap();
+        h.state_mut().run(Command::EditTransition(v.clone(), TransitionEdit::Sound(to.clone()))).unwrap();
+        assert!(sound(&h).is_some_and(|s| s.crossfade == (to == AudioTransition::Crossfade)), "{to:?}");
+        let (depth, before) = (undo_depth(&h), h.state().doc.project().clone());
+        h.state_mut().run(Command::EditTransition(v.clone(), TransitionEdit::Remove)).unwrap();
+        h.step();
+        let left = second(&h, ClipKind::Video);
+        assert_eq!((span(&h, ClipKind::Video), sound(&h)), (None, None), "{to:?}");
+        assert!(matches!(left.audio_transition, None | Some(AudioTransition::Auto)), "{:?}", left.audio_transition);
+        assert_eq!(undo_depth(&h), depth + 1);
+        press(&mut h, Modifiers::COMMAND, Key::Z);
+        assert_eq!(*h.state().doc.project(), before, "one undo brings both back");
+        h.state_mut().run(Command::EditTransition(v.clone(), TransitionEdit::Remove)).unwrap();
+    }
+}
+
+#[test]
 fn ctrl_shift_d_crossfades_the_sound_alone() {
     let _serial = serial();
     let Some(mut h) = cut("tr-sound", true) else { return };

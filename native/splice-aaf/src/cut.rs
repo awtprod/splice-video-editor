@@ -132,6 +132,9 @@ pub struct Event {
     pub pan: f64,
     /// The exact source In point (seconds), not snapped to frames, for sound.
     pub sound_in: Option<Q>,
+    /// See [`crate::flatten::GOES_OUT`] and [`crate::flatten::NESTED_IN`].
+    pub goes_out: bool,
+    pub nested_in: Option<String>,
 }
 
 impl Event {
@@ -648,6 +651,8 @@ fn make_event(
         },
         pan: number(clip.get("pan"), 0.0, -100.0, 100.0),
         sound_in: None,
+        goes_out: clip.contains_key(crate::flatten::GOES_OUT),
+        nested_in: clip.get(crate::flatten::NESTED_IN).and_then(Json::as_str).map(str::to_string),
     };
     let asked = any(clip.get("speed").or(Some(&Json::from(1))), 1.0);
     if (asked - event.speed.to_f64()).abs() > 1e-6 {

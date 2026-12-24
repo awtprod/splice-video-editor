@@ -78,6 +78,13 @@ crossfade (its picture's dissolve or wipe, or its override) is written on the so
 leaves none there, and a dip, which Premiere has no sound transition for, is refused with the way
 out. A dip with no sound before it (a film that comes up from black) only fades in, and is saved as the
 one-sided crossfade it sounds like. A clip that comes in as it did when the project was opened keeps what Premiere has.
+A new camera clip's own sound is put on a free audio track, where Premiere crossfades it with whatever
+comes in with a transition at its end. So its track is chosen by what follows there: beside the sound it
+crosses with in the mix, or else apart from others and, when the next picture's transition takes it out,
+running on to the end of that transition with a fade out. A dip is a dip where such a sound ends, and is
+refused as above; so is a camera sound for which no track is left, or whose own fades are in the way.
+`tests/premiere_layouts.rs` saves every way two sounds can meet at a cut (`splice-audio/tests/layouts`,
+1,173 cases), opens it again and compares it with the mix: the same, or refused.
 `tests/premiere_sounds.rs` reads the saved file's `AudioTransitionTrackItem`s. `tests/premiere_unwritten.rs` sets every field of
 the schema's clip, one at a time, on both kinds of clip: it reads back or the save is refused.
 
