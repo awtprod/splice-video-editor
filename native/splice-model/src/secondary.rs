@@ -34,6 +34,7 @@ pub const REFERENCE_KEYS: &str = "secondaryKeyframes";
 #[serde(rename_all = "camelCase")]
 pub struct Secondary {
     /// 1 to [`MAX`], its own in the clip: what its keyframes are named by.
+    #[serde(deserialize_with = "whole")]
     pub id: u8,
     /// What the editor calls it.
     pub name: Option<String>,
@@ -50,6 +51,12 @@ pub struct Secondary {
     /// Unknown fields.
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+/// An id, `3.0` too: to the reference, and to [`validate`], that is 3.
+fn whole<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
+    let n = f64::deserialize(d)?;
+    (0..=u8::MAX).find(|i| f64::from(*i) == n).ok_or_else(|| serde::de::Error::custom("an id is a small whole number"))
 }
 
 /// A colour range: a pixel is selected by every range that is there.

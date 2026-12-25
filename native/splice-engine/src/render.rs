@@ -1368,7 +1368,7 @@ impl Engine {
         let hdr = self.program.is_some();
         let secondaries = crate::secondary::drawn(&l.secondaries, self.selection_shown(&l.clip), hdr);
         let alone = |secondaries: Option<_>| {
-            let chain = crate::secondary::no_chain(hdr);
+            let chain = crate::secondary::no_chain();
             secondaries.map(|s| splice_render::LayerColour { chain, mix: 0.0, secondaries: Some(s) })
         };
         let Some(p) = &l.colour else { return Ok(alone(secondaries)) };

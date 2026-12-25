@@ -146,6 +146,11 @@ fn damaged_and_unknown_values_are_refused_with_the_reason() {
         let said = with(&*change);
         assert!(said.contains(says), "wanted {says:?}, got {said:?}");
     }
+    // A keyframe list has at most 100 keys.
+    let keys = |n: usize| json!((0..n).map(|i| json!({"time": i as f64 / 25.0, "value": 0})).collect::<Vec<_>>());
+    assert_eq!(with(&*set("/secondaryKeyframes/secondary.3.exposure", keys(100))), "");
+    let many = with(&*set("/secondaryKeyframes/secondary.3.exposure", keys(101)));
+    assert!(many.contains("secondary.3.exposure"), "{many:?}");
     // Two of one id, and one too many.
     let two = open(json!({"secondaries": [skin(), skin()]})).unwrap_err();
     assert!(two.contains("two have the id 3"), "{two}");
@@ -156,6 +161,20 @@ fn damaged_and_unknown_values_are_refused_with_the_reason() {
     assert!(good.contains("\"secondary.3.exposure\""));
     let bad = good.replace("secondary.3.exposure", "secondary.3.sparkle");
     assert!(open_native(&bad).and_then(ValidProject::check).is_err(), "an unknown value's keyframes");
+}
+
+/// A program that writes every number with a point: `3.0` is the id 3, in both forms.
+#[test]
+fn an_id_may_be_written_with_a_point() {
+    let mut c = keyed();
+    c["secondaries"][0]["id"] = json!(3.0);
+    let p = open(c).unwrap();
+    assert_eq!(*p, *open(keyed()).unwrap());
+    assert_eq!(secondary::list(&clip(&p))[0].id, 3);
+    let native = save_native(&p);
+    assert_eq!(native.matches("\"id\": 3,").count(), 1, "{native}");
+    let again = open_native(&native.replace("\"id\": 3,", "\"id\": 3.0,")).unwrap();
+    assert_eq!(again, *p);
 }
 
 #[test]

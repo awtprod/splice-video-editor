@@ -282,7 +282,8 @@ impl Params {
 }
 
 /// The WGSL: `secondaries(v)` on the signal at the picture position in `sec_uv` (set it first),
-/// and `sec_show(v)`, the view of a selection over the finished colour. `shapes`: the shader has
+/// and `sec_show(v)`, the view of a selection over the finished colour. `sec_left` is then how much
+/// of the pixel no correction selects: 1 where it is as it was. `shapes`: the shader has
 /// the mask functions of [`crate::fx`] already.
 pub(crate) fn wgsl(shapes: bool) -> String {
     let mut s = String::new();
@@ -297,6 +298,7 @@ struct S {{
 @group(2) @binding(3) var<uniform> sec: S;
 var<private> sec_uv: vec2<f32>;
 var<private> sec_shown: f32 = 1.0;
+var<private> sec_left: f32 = 1.0;
 "#,
         ITEM * MAX_SECONDARIES,
         3 * MAX_MASKS,
@@ -378,12 +380,16 @@ fn secondaries(rgb: vec3<f32>) -> vec3<f32> {
     var v = rgb;
     let n = i32(sec.head.y);
     let shown = i32(sec.head.w);
+    if (shown >= 0) { sec_left = 0.0; }
     for (var i = 0; i < n; i = i + 1) {
         let o = 13 * i;
         let m = sec_matte(o, v);
         if (i == shown) { sec_shown = m; }
         let stages = u32(sec.items[o + 4].w);
-        if (m > 0.0 && stages != 0u) { v = v + (sec_correct(o, stages, v) - v) * m; }
+        if (m > 0.0 && stages != 0u) {
+            v = v + (sec_correct(o, stages, v) - v) * m;
+            sec_left = sec_left * (1.0 - m);
+        }
     }
     return v;
 }

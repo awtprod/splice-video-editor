@@ -167,12 +167,11 @@ pub(crate) fn drawn(list: &[SecondaryPlan], shown: Option<u8>, open: bool) -> Op
     (!out.list.is_empty()).then(|| Arc::new(out))
 }
 
-/// The chain of a layer with secondaries and no other colour work: nothing, cut to 0..1 as every
-/// graded picture is but in an HDR program (`open`).
-pub(crate) fn no_chain(open: bool) -> Arc<ColourChain> {
-    static CHAINS: LazyLock<[Arc<ColourChain>; 2]> =
-        LazyLock::new(|| [true, false].map(|clamp| Arc::new(ColourChain { clamp, ..Default::default() })));
-    CHAINS[usize::from(open)].clone()
+/// The chain of a layer with secondaries and no other colour work: nothing, not even the cut to
+/// 0..1 of a graded picture (what they do not select stays as it was).
+pub(crate) fn no_chain() -> Arc<ColourChain> {
+    static CHAIN: LazyLock<Arc<ColourChain>> = LazyLock::new(Default::default);
+    CHAIN.clone()
 }
 
 /// Whether a keyframe list is a secondary's.

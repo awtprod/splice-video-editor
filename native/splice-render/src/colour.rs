@@ -1062,6 +1062,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_caches_keep_only_so_many() {
+        let Ok(gpu) = Gpu::new(&crate::GpuOptions { software: true, ..Default::default() }) else { return };
+        let mut cache = ColourCache::new(&gpu);
+        // As a drag of a correction's slider with a gain on the clip does: every picture another.
+        let look = Arc::new(Lut {
+            kind: LutKind::Curve,
+            size: 2,
+            data: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            domain_min: [0.0; 3],
+            domain_max: [1.0; 3],
+        });
+        for i in 0..CACHE_TABLES + 40 {
+            let v = 0.5 + i as f32 / 1000.0;
+            let chain = Arc::new(ColourChain { look: Some((look.clone(), v)), ..Default::default() });
+            let one = crate::secondary::Secondary {
+                qualifier: None,
+                window: None,
+                invert: false,
+                correction: crate::secondary::Correction { gains: [v; 3], ..crate::secondary::Correction::NEUTRAL },
+            };
+            let secondaries = Some(Arc::new(Secondaries { list: vec![one], ..Default::default() }));
+            cache.bind(&gpu, &LayerColour { chain, mix: 0.0, secondaries }, 1.0).unwrap();
+        }
+        let kept = [cache.secondaries.len(), cache.binds.len(), cache.tables.len()];
+        assert_eq!(kept, [CACHE_TABLES; 3]);
+    }
+
+    #[test]
     fn mobius_matches_ffmpeg_shape() {
         // Below the knee: untouched. At the peak: 1.
         assert_eq!(mobius([0.5, 0.2, 0.1], 0.78, 4.926108), [0.5, 0.2, 0.1]);
