@@ -459,7 +459,7 @@ mod tests {
     fn a_covered_thumbnail_has_no_detail_and_keeps_its_light() {
         // Upright lines, black at the top half's right.
         let (width, height) = (96u32, 54u32);
-        let code = |x: u32, y: u32| if y < 27 && x >= 48 || x % 2 == 0 { 0 } else { 200 };
+        let code = |x: u32, y: u32| if y < 27 && x >= 48 || x.is_multiple_of(2) { 0 } else { 200 };
         let rgba = (0..height).flat_map(|y| (0..width).flat_map(move |x| [code(x, y), 10, 20, 255])).collect();
         let mut t = crate::probe::Thumb { width, height, rgba };
         cover(&mut t);
