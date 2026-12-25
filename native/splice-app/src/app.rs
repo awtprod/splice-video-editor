@@ -745,7 +745,7 @@ impl SpliceApp {
         for (id, f) in media {
             self.prober.probe(f, Some(id));
         }
-        self.ask_in_nests();
+        self.ask_in_nests(&|_| true);
         self.timeline.zoom_to_fit(self.doc.project().timeline_end());
     }
 

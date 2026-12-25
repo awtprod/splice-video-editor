@@ -723,7 +723,7 @@ pub fn write_project(path: &Path, project: &ValidProject) -> Result<(), String> 
 }
 
 /// `p` with `.` and `..` folded away (without touching the filesystem).
-fn lexical(p: &Path) -> PathBuf {
+pub(crate) fn lexical(p: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();
     for c in p.components() {

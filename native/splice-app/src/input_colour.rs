@@ -17,6 +17,7 @@ use splice_render::colour::ColourChain;
 use crate::app::SpliceApp;
 use crate::clip_menu::MenuTarget;
 use crate::commands::Command;
+use crate::document::lexical;
 use crate::probe::ProbeInfo;
 use crate::theme;
 
@@ -123,10 +124,11 @@ pub fn detected(info: &ProbeInfo) -> Option<InputColor> {
     Some(InputColor { detected: true, full_range: info.full_range, ..InputColor::new(space) })
 }
 
-/// Whether a name in a project is the file `path` (relative ones are under `base`).
+/// Whether a name in a project is the file `path` (relative ones are under `base`), however the
+/// two are written: a project saved into another folder names the same file through `..`.
 fn is_file(name: &str, path: &Path, base: Option<&Path>) -> bool {
     let name = Path::new(name.strip_prefix("file://").unwrap_or(name));
-    path == base.map_or(name.to_path_buf(), |b| b.join(name))
+    lexical(path) == lexical(&base.map_or(name.to_path_buf(), |b| b.join(name)))
 }
 
 /// Whether `path` is one of the files `m` names (its original, or what stands in for it).
@@ -263,15 +265,16 @@ impl SpliceApp {
     }
 
     /// Whether the item's chosen input colour reads a file that names no matrix with another one than
-    /// Rec. 601, which it is read with otherwise (standard definition, mostly).
+    /// Rec. 601, which Automatic reads it with (standard definition, mostly).
     fn shifts(&self, m: &Media) -> bool {
         let Some(tagged) = self.known(m).and_then(|i| i.thumb.as_ref()).map(|t| t.color) else { return false };
         let reading = Reading::of(self.doc.project(), m);
         if reading.color.as_ref().is_none_or(|c| c.detected) {
             return false;
         }
-        let plain = Reading { color: None, lut: None, ..reading.clone() }.color(tagged).matrix;
-        plain == Matrix::Bt601 && reading.color(tagged).matrix != plain
+        let named = self.original(m).and_then(detected);
+        let automatic = Reading { color: named, lut: None, ..reading.clone() }.color(tagged).matrix;
+        automatic == Matrix::Bt601 && reading.color(tagged).matrix != automatic
     }
 
     /// What to know of an item's input colour: what the file says although the item is not read
@@ -317,17 +320,19 @@ impl SpliceApp {
         }
     }
 
-    /// Reads the files of the nested items that had asked when the project was saved (those of
-    /// the project itself are read anyway).
-    pub(crate) fn ask_in_nests(&mut self) {
+    /// Reads the files that items inside the nests `new` picks out are still to ask: of a project
+    /// just opened, of a paste (the files of the project's own items are read anyway).
+    pub(crate) fn ask_in_nests(&mut self, new: &dyn Fn(&Media) -> bool) {
         fn add(p: &Project, out: &mut Vec<Arc<Media>>) {
+            out.extend(p.media.iter().filter(|m| asks(m)).cloned());
             for n in p.media.iter().filter_map(|m| m.nested_project.as_deref()) {
-                out.extend(n.media.iter().filter(|m| asks(m)).cloned());
                 add(n, out);
             }
         }
         let mut items = Vec::new();
-        add(self.doc.project(), &mut items);
+        for n in self.doc.project().media.iter().filter(|m| new(m)).filter_map(|m| m.nested_project.as_deref()) {
+            add(n, &mut items);
+        }
         for m in items {
             if let Some(f) = self.resolve_media(&m) {
                 self.prober.probe(f.path, Some(m.id.clone()));

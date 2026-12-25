@@ -77,8 +77,20 @@ fn media_is_added_relinked_filed_and_removed() {
     .unwrap()
     .unwrap();
     assert_eq!(relinked.media[1].src, "moved/N.wav");
-    assert_eq!(relinked.media[1].offline, None);
+    assert_eq!((relinked.media[1].offline, &relinked.media[1].original_src), (None, &None));
     reopens(&relinked);
+    // Where the item named an original beside its proxy, the chosen file is that now.
+    let mut proxied = base();
+    proxied["media"][0]["originalSrc"] = json!("gone.mov");
+    proxied["media"][0]["path"] = json!("card/gone.mov");
+    let mut ed = Editor::new(open(&proxied));
+    let patch = MediaPatch { src: Some("found.mov".into()), ..Default::default() };
+    assert!(ed.apply(|p, c, _| po::update_media(p, &[MediaId::from("m")], &patch, c)).unwrap());
+    let m = &ed.project().media[0];
+    assert_eq!((&*m.src, m.original_src.as_deref(), &m.path), ("found.mov", Some("found.mov"), &None));
+    reopens(ed.project());
+    assert!(ed.undo());
+    assert_eq!(*ed.project(), open(&proxied));
     // Bins: filing into a missing bin is refused; add it and file.
     let patch = MediaPatch { bin: Some(Some("Sound".into())), ..Default::default() };
     assert_eq!(po::update_media(&relinked, &[MediaId::from("n")], &patch, ctx()).unwrap_err().code, Code::InvalidBins);
@@ -648,6 +660,20 @@ fn only_the_states_that_asked_get_the_new_files_colour() {
         assert!(answer(&mut ed, "c.mov", nothing) && now(&ed) == "-");
         ed.undo();
     }
+    // Edits since the relink, one of them undone: every one of those states gets the word.
+    relink(&mut ed, "r.mov");
+    for name in ["x", "y", "z"] {
+        let patch = MediaPatch { name: Some(name.into()), ..Default::default() };
+        assert!(ed.apply(|p, c, _| po::update_media(p, &[id()], &patch, c)).unwrap());
+    }
+    ed.undo();
+    assert!(answer(&mut ed, "r.mov", Some("hlg")));
+    ed.redo();
+    for _ in 0..4 {
+        assert_eq!(now(&ed), "hlg", "{}", ed.project().media[0].name);
+        ed.undo();
+    }
+    assert_eq!(now(&ed), "panasonic-vlog", "before the relink");
     // A choice ends the question; asking again is no edit.
     relink(&mut ed, "d.mov");
     assert!(!set(&mut ed, MediaInput::Ask));

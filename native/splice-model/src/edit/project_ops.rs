@@ -153,6 +153,11 @@ pub fn update_media(p: &ValidProject, ids: &[MediaId], patch: &MediaPatch, ctx: 
                 c.full_range = false;
             }
             m.src = src.clone();
+            // The chosen file is the original now: a lost one still named would make it that
+            // one's proxy, and be played instead of it once found again.
+            if let Some(original) = &mut m.original_src {
+                original.clone_from(src);
+            }
             m.path = None;
             m.offline = None;
         }
