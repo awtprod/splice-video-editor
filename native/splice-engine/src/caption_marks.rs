@@ -1,6 +1,7 @@
 //! What SubRip and WebVTT files write into a caption's text besides words: `<i>` and `<b>` are
 //! drawn so, `{\an8}` puts the caption at the top, and what has no meaning here (`<u>`,
-//! `<font …>`, a voice's or a class's tag, other `{\…}` codes) is left out of the picture. The
+//! `<font …>`, a voice's or a class's tag, other `{\…}` codes) is left out of the picture.
+//! `&amp;` and its like are the characters they stand for. The
 //! caption keeps its text as it came in, in the project and in a file of captions.
 
 /// How a part of a caption is drawn, besides the captions' look.
@@ -23,13 +24,33 @@ pub(crate) struct Marked {
 /// The longest tag or code (a voice has a name, a font a typeface): what is longer is text.
 const TAG: usize = 200;
 
+/// The characters WebVTT has names for, which some SubRip files use too.
+const ENTITIES: [(&str, &str); 9] = [
+    ("&amp;", "&"),
+    ("&lt;", "<"),
+    ("&gt;", ">"),
+    ("&nbsp;", "\u{a0}"),
+    ("&lrm;", "\u{200e}"),
+    ("&rlm;", "\u{200f}"),
+    ("&quot;", "\""),
+    ("&apos;", "'"),
+    ("&#39;", "'"),
+];
+
 pub(crate) fn read(text: &str) -> Marked {
     let mut out = Marked::default();
     let mut now = Marks::default();
     let mut rest = text;
-    while let Some(at) = rest.find(['<', '{']) {
+    while let Some(at) = rest.find(['<', '{', '&']) {
         out.text.push_str(&rest[..at]);
         rest = &rest[at..];
+        if rest.starts_with('&') {
+            // (An ordinary `&` is a character as any other.)
+            let (written, is) = ENTITIES.into_iter().find(|(e, _)| rest.starts_with(e)).unwrap_or(("&", "&"));
+            out.text.push_str(is);
+            rest = &rest[written.len()..];
+            continue;
+        }
         let was = now;
         let close = if rest.starts_with('<') { '>' } else { '}' };
         let end = rest.char_indices().skip(1).take(TAG).find(|(_, c)| matches!(c, '<' | '{' | '\n') || *c == close);
@@ -55,8 +76,8 @@ fn tag(inside: &str, now: &mut Marks) -> bool {
     let on = !inside.starts_with('/');
     let whole = inside.strip_prefix('/').unwrap_or(inside);
     let name = whole.split(|c: char| c == '.' || c.is_whitespace()).next().unwrap_or("").to_ascii_lowercase();
-    // (`a <b and c> d` is text.)
-    let bare = !whole.trim_end().contains(char::is_whitespace);
+    // (`a <b and c> d` is text, `<i class="x">` a tag.)
+    let bare = !whole.trim_end().contains(char::is_whitespace) || whole.contains('=');
     match name.as_str() {
         "b" if bare => now.bold = on,
         "i" if bare => now.italic = on,
@@ -122,6 +143,7 @@ mod tests {
             ("<c.yellow.bg_blue>class</c> <i.loud>loud</i>", "class [loud]"),
             ("<lang en-GB>colour</lang> <00:00:01.500>later", "colour later"),
             ("{\\an8}At the top", "At the top"),
+            ("<i class=\"x\">Tom &amp; Jerry</i> &lt;b&gt; &#39;60s", "[Tom & Jerry] <b> '60s"),
             ("{\\an8\\fs20\\i1}both{\\i0} {\\b1}heavy{\\b0}", "[both] (heavy)"),
         ] {
             assert_eq!(seen(text), as_seen, "{text}");
@@ -142,6 +164,7 @@ mod tests {
             "<12>",
             "x <\ni>",
             "日本<",
+            "R&D & more &c. &amp",
         ] {
             assert_eq!((seen(text), read(text).top), (text.to_string(), None), "{text}");
         }

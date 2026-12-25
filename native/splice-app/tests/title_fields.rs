@@ -169,6 +169,14 @@ fn lines_with_names_are_added_and_removed() {
     click(&mut h, "Remove line 2");
     assert_eq!((lines(&h), text(&h, &id).as_str()), (json!([name]), "Ada Lovelace"));
     assert!(!is_there(&h, "Remove line 1"), "one stays");
+    // What is still being typed in the line that goes, goes with it.
+    click(&mut h, "Add line");
+    fill(&mut h, "Name of line 2", "Town");
+    leave(&mut h);
+    fill(&mut h, "Town", "Paris");
+    assert_eq!(text(&h, &id), "Ada Lovelace", "not taken yet");
+    click(&mut h, "Remove line 2");
+    assert_eq!((lines(&h), text(&h, &id).as_str()), (json!([name]), "Ada Lovelace"));
 }
 
 #[test]

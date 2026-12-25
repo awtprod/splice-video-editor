@@ -288,8 +288,12 @@ fn a_speed_asked_for_sets_the_length_and_moves_no_other_clip() {
             h.step();
         }
         h.step();
-        press(h, Modifiers::COMMAND, Key::A);
-        type_text(h, v);
+        if v == "up, up" {
+            (0..2).for_each(|_| press(h, Modifiers::NONE, Key::ArrowUp));
+        } else {
+            press(h, Modifiers::COMMAND, Key::A);
+            type_text(h, v);
+        }
         press(h, Modifiers::NONE, Key::Enter);
         h.step();
         h.step();
@@ -317,6 +321,8 @@ fn a_speed_asked_for_sets_the_length_and_moves_no_other_clip() {
     assert_eq!(speed(&h), 6.0, "the field says what is so");
     ask(&mut h, "9");
     assert_eq!((speed(&h), clip(&h, &ClipId::from("next")).start), (9.0, start), "shorter, and the next one stays");
+    ask(&mut h, "up, up");
+    assert_eq!(speed(&h), 11.0, "the arrow keys go by whole numbers");
 }
 
 #[test]

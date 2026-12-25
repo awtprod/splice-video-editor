@@ -213,6 +213,15 @@ fn tags_are_drawn_or_left_out_and_not_counted() {
     let alone =
         s.shot(&project(json!([{"id": "a", "text": "<i>HHH</i>\nHHH", "start": 0, "duration": 1}]), Some(bare())), 0);
     assert!(next.px == alone.px);
+    // In the second caption of a block they are where they were written.
+    let next = json!([{"id": "a", "text": "HHH", "start": 0, "duration": 1}, {"id": "b", "text": "H<i>HH</i>", "start": 0, "duration": 1}]);
+    let next = s.shot(&project(next, Some(bare())), 0);
+    assert!(next.px == s.shot(&project(said("HHH\nH<i>HH</i>"), Some(bare())), 0).px);
+    // What is heavier than bold already does not get lighter.
+    let mut heavy = bare();
+    heavy["fontWeight"] = 900.into();
+    let mut heavy = |text: &str| s.shot(&project(said(text), Some(heavy.clone())), 0).px;
+    assert!(heavy("<b>HHH</b>") == heavy("HHH") && heavy("HHH") != next.px);
     // Nothing to see is no caption.
     assert!(s.shot(&project(said("<i> </i>"), boxed(json!({}))), 0).over(0.1).is_none());
 }

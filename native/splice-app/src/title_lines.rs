@@ -162,10 +162,11 @@ impl SpliceApp {
         if let Some(i) = gone {
             // (What was being typed in a field was put in a change of its own above.)
             let typed = patches.iter().rev().find_map(|p| p.text.clone());
-            let mut parts = fields(typed.as_deref().unwrap_or(text), count);
+            let now = typed.as_deref().unwrap_or(text);
+            let mut parts = fields(now, count);
             parts.remove(i);
             lines.remove(i);
-            left = Some(joined(parts)).filter(|t| t != text);
+            left = Some(joined(parts)).filter(|t| t != now);
             (changed, done) = (true, true);
         }
         if changed {
