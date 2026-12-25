@@ -15,7 +15,7 @@ use splice_model::edit::Ids;
 use splice_model::edit::curves::{Point, curve_value};
 use splice_model::edit::ops::{Ctx, Outcome};
 use splice_model::schema::{Clip, ClipColor, Keyframe, Lut, LutCurve, Transform};
-use splice_model::{Time, ValidProject};
+use splice_model::{Time, ValidProject, secondary};
 
 /// Largest 3D LUT, points per axis.
 pub const MAX_SIZE: usize = 65;
@@ -261,6 +261,8 @@ pub enum Group {
     Grade,
     /// A clip effect's value (`crop.*`, `mask.N.*`; see [`effect_props`]).
     Effect,
+    /// A secondary correction's value (`secondary.N.*`; see [`secondary_props`]).
+    Secondary,
 }
 
 const fn prop(
@@ -292,9 +294,43 @@ pub const PROPS: [Prop; 12] = [
     prop("saturation", "Saturation", 0.0, 200.0, 100.0, " %", Group::Grade),
 ];
 
-/// The property called `name` (the inspector's, the grade's or an effect's).
+/// The property called `name` (the inspector's, the grade's, an effect's or a secondary
+/// correction's).
 pub fn prop_named(name: &str) -> Option<&'static Prop> {
-    PROPS.iter().find(|p| p.name == name).or_else(|| effect_props().iter().find(|p| p.name == name))
+    PROPS
+        .iter()
+        .find(|p| p.name == name)
+        .or_else(|| effect_props().iter().find(|p| p.name == name))
+        .or_else(|| secondary_props().iter().find(|p| p.name == name))
+}
+
+/// The keyframeable values of a clip's secondary corrections, in the model's order
+/// ([`secondary::FIELDS`]) for each correction a clip can have.
+pub fn secondary_props() -> &'static [Prop] {
+    static TABLE: std::sync::OnceLock<Vec<Prop>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let ids = 1..=secondary::MAX as u8;
+        ids.flat_map(|id| secondary::FIELDS.iter().map(move |f| (id, *f)))
+            .map(|(id, (field, min, max, neutral))| {
+                let (label, suffix) = match field.strip_prefix("window.") {
+                    Some(w) => MASK_FIELDS.iter().find(|m| m.0 == w).map_or((field, ""), |m| (m.1, m.5)),
+                    None => match field {
+                        "pivot" => ("Contrast pivot", ""),
+                        "hue" => ("Hue shift", "°"),
+                        _ => PROPS.iter().find(|p| p.name == field).map_or((field, ""), |p| (p.label, p.suffix)),
+                    },
+                };
+                // A fixed table, made once: the names live as long as the program.
+                let name: &'static str = Box::leak(secondary::key(id, field).into_boxed_str());
+                prop(name, label, min, max, neutral, suffix, Group::Secondary)
+            })
+            .collect()
+    })
+}
+
+/// Correction `id`'s property for `field`.
+pub fn secondary_prop(id: u8, field: &str) -> Option<&'static Prop> {
+    prop_named(&secondary::key(id, field))
 }
 
 /// Masks a clip may have (`effects.js` `MAX_MASKS`).
@@ -438,6 +474,9 @@ pub fn static_value(c: &Clip, p: &Prop) -> f64 {
         "contrast" => g.and_then(|g| g.contrast),
         "saturation" => g.and_then(|g| g.saturation),
         name if p.group == Group::Effect => effect_value(c, name),
+        name if p.group == Group::Secondary => {
+            secondary::parse_key(name).and_then(|(id, field)| secondary::find(c, id)?.value(field))
+        }
         _ => None,
     };
     v.unwrap_or(p.neutral)
@@ -469,6 +508,13 @@ pub fn set_static(c: &mut Clip, p: &Prop, v: f64) {
         }
         Group::Sound => c.volume = stored,
         Group::Effect => set_effect_value(c, p.name, stored),
+        Group::Secondary => {
+            if let Some((id, field)) = secondary::parse_key(p.name)
+                && let Some(s) = secondary::find_mut(c, id)
+            {
+                s.set(field, stored);
+            }
+        }
         Group::Grade => {
             let mut g = c.color.clone().unwrap_or_default();
             match p.name {
@@ -638,13 +684,15 @@ pub struct GradeCopy {
     pub keys: Vec<(String, Vec<Keyframe>)>,
 }
 
+/// Whether a keyframe list is the grade's: a primary control's or a secondary correction's.
+fn is_grade_key(name: &str) -> bool {
+    name.starts_with(secondary::PREFIX) || PROPS.iter().any(|p| p.group == Group::Grade && p.name == name)
+}
+
 /// Copies a clip's grade.
 pub fn copy_grade(c: &Clip) -> GradeCopy {
-    let keys = PROPS
-        .iter()
-        .filter(|p| p.group == Group::Grade)
-        .filter_map(|p| c.keyframes.as_ref()?.get(p.name).map(|k| (p.name.to_string(), k.clone())))
-        .collect();
+    let all = c.keyframes.iter().flatten();
+    let keys = all.filter(|(n, _)| is_grade_key(n)).map(|(n, k)| (n.clone(), k.clone())).collect();
     GradeCopy { color: c.color.clone(), keys }
 }
 
@@ -652,9 +700,7 @@ pub fn copy_grade(c: &Clip) -> GradeCopy {
 pub fn paste_grade(c: &mut Clip, g: &GradeCopy) {
     c.color = g.color.clone();
     if let Some(k) = c.keyframes.as_mut() {
-        for p in PROPS.iter().filter(|p| p.group == Group::Grade) {
-            k.shift_remove(p.name);
-        }
+        k.retain(|name, _| !is_grade_key(name));
     }
     for (name, list) in &g.keys {
         c.keyframes.get_or_insert_with(Default::default).insert(name.clone(), list.clone());

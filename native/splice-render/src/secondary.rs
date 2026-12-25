@@ -119,27 +119,49 @@ fn hue(p: [f32; 3], high: f32, d: f32) -> f32 {
     if h < 0.0 { h + 1.0 } else { h }
 }
 
-impl Qualifier {
-    /// How much of a pixel is selected, 0..1.
-    pub fn matte(&self, rgb: [f32; 3]) -> f32 {
+/// What a qualifier's ranges are compared with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Reading {
+    /// Turns from red (`None`: no colour at all).
+    pub hue: Option<f32>,
+    /// How far a hue counts, 0..1: less than all of it next to grey.
+    pub colour: f32,
+    /// 0..1.
+    pub saturation: f32,
+    /// 0..1.
+    pub luma: f32,
+}
+
+impl Reading {
+    pub fn of(rgb: [f32; 3]) -> Reading {
         let p = rgb.map(|v| v.max(0.0));
         let high = p[0].max(p[1]).max(p[2]);
         let d = high - p[0].min(p[1]).min(p[2]);
+        Reading {
+            hue: (d > 0.0).then(|| hue(p, high, d)),
+            colour: (d / CHROMA).min(1.0),
+            saturation: if high > 0.0 { d / high } else { 0.0 },
+            luma: (LUMA[0] * p[0] + LUMA[1] * p[1] + LUMA[2] * p[2]).min(1.0),
+        }
+    }
+}
+
+impl Qualifier {
+    /// How much of a pixel is selected, 0..1.
+    pub fn matte(&self, rgb: [f32; 3]) -> f32 {
+        let c = Reading::of(rgb);
         let mut m = 1.0;
         if let Some((middle, half)) = self.hue.as_ref().and_then(arc) {
-            m = 0.0;
-            if d > 0.0 {
-                let away = (hue(p, high, d) - middle).abs();
-                m = within(away.min(1.0 - away) - half, self.hue.map_or(0.0, |r| r.soft)) * (d / CHROMA).min(1.0);
-            }
+            m = c.hue.map_or(0.0, |h| {
+                let away = (h - middle).abs();
+                within(away.min(1.0 - away) - half, self.hue.map_or(0.0, |r| r.soft)) * c.colour
+            });
         }
         if let Some(r) = &self.saturation {
-            let s = if high > 0.0 { d / high } else { 0.0 };
-            m *= within((r.low - s).max(s - r.high), r.soft);
+            m *= within((r.low - c.saturation).max(c.saturation - r.high), r.soft);
         }
         if let Some(r) = &self.luma {
-            let y = (LUMA[0] * p[0] + LUMA[1] * p[1] + LUMA[2] * p[2]).min(1.0);
-            m *= within((r.low - y).max(y - r.high), r.soft);
+            m *= within((r.low - c.luma).max(c.luma - r.high), r.soft);
         }
         ((m - self.black) / (self.white - self.black).max(1e-6)).clamp(0.0, 1.0)
     }

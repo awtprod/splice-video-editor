@@ -82,8 +82,8 @@ fn evaluate(clip: &Clip, s: &model::Secondary, local: f64) -> SecondaryPlan {
     SecondaryPlan { id: s.id, on: s.is_on(), drawn }
 }
 
-/// (`None`: it selects everything.)
-fn qualifier(q: &model::Qualifier) -> Option<Qualifier> {
+/// A colour range as it is drawn (`None`: it selects everything).
+pub fn qualifier(q: &model::Qualifier) -> Option<Qualifier> {
     let range = |r: &Option<model::Range>, full: f64| {
         let part = |v: f64| (v / full) as f32;
         r.as_ref().map(|r| Range { low: part(r.low), high: part(r.high), soft: part(r.soft.unwrap_or(0.0)) })

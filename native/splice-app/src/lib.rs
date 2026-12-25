@@ -51,6 +51,8 @@ pub mod queue;
 pub mod ramp_ui;
 pub mod recipe;
 pub mod scopes;
+pub mod secondaries;
+pub mod secondary_monitor;
 pub mod sequence_ui;
 pub mod session_end;
 pub mod sound;

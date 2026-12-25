@@ -173,6 +173,7 @@ impl SpliceApp {
     /// dragged effect or title applied.
     pub fn shown_project(&mut self) -> ValidProject {
         let graded = self.graded_project();
+        let graded = self.secondaries_shown(graded);
         let shown = self.effects_shown(graded);
         self.title_shown(shown)
     }
@@ -213,19 +214,10 @@ impl SpliceApp {
         }
         let ctx =
             splice_model::edit::ops::Ctx { time: self.doc.editor.time, selected: None, linking: false, block: None };
-        let made = grade::edit_clip(shown, &id, ctx, |c| {
-            c.color = None;
-            if let Some(k) = c.keyframes.as_mut() {
-                for p in PROPS.iter().filter(|p| p.group == Group::Grade) {
-                    k.shift_remove(p.name);
-                }
-                if k.is_empty() {
-                    c.keyframes = None;
-                }
-            }
-        })
-        .ok()
-        .flatten()?;
+        let made =
+            grade::edit_clip(shown, &id, ctx, |c| grade::paste_grade(c, &GradeCopy { color: None, keys: Vec::new() }))
+                .ok()
+                .flatten()?;
         self.colour.before_cache = Some((shown.clone(), id, made.clone()));
         Some(made)
     }
@@ -354,43 +346,12 @@ impl SpliceApp {
             });
             egui::CollapsingHeader::new("Wheels").default_open(true).show(ui, |ui| {
                 let g = grade_of(shown.as_ref());
-                let per_row = ((ui.available_width() / 120.0).floor() as usize).clamp(1, 4);
-                let size = ((ui.available_width() - 16.0 * per_row as f32) / per_row as f32).clamp(64.0, 120.0);
-                egui::Grid::new("colour-wheels").num_columns(per_row).spacing([16.0, 8.0]).show(ui, |ui| {
-                    for (w, wdef) in WHEELS.iter().enumerate() {
-                        if w > 0 && w % per_row == 0 {
-                            ui.end_row();
-                        }
-                        ui.vertical(|ui| {
-                            ui.label(wdef.0);
-                            let v = wheel(Some(&g), w);
-                            if let Some(nv) = wheel_ui(ui, w, v, size) {
-                                let mut g2 = g.clone();
-                                set_wheel(&mut g2, w, nv.0);
-                                let mut c = shown.clone().unwrap_or_default();
-                                c.grade = tidy_grade(g2);
-                                let c = grade::tidy(Some(c));
-                                if nv.1 { commit = Some(c) } else { drag = Some(c) }
-                            }
-                            let mut m = v[3];
-                            let r = ui.add(
-                                egui::DragValue::new(&mut m)
-                                    .range(wdef.3.0..=wdef.3.1)
-                                    .speed(0.005)
-                                    .max_decimals(3)
-                                    .prefix("Y "),
-                            );
-                            if r.changed() || r.drag_stopped() {
-                                let mut g2 = g.clone();
-                                set_wheel(&mut g2, w, [v[0], v[1], v[2], m]);
-                                let mut c = shown.clone().unwrap_or_default();
-                                c.grade = tidy_grade(g2);
-                                let c = grade::tidy(Some(c));
-                                if r.dragged() && !r.drag_stopped() { drag = Some(c) } else { commit = Some(c) }
-                            }
-                        });
-                    }
-                });
+                if let Some((g2, done)) = wheels_ui(ui, "colour-wheels", &g, None) {
+                    let mut c = shown.clone().unwrap_or_default();
+                    c.grade = tidy_grade(g2);
+                    let c = grade::tidy(Some(c));
+                    if done { commit = Some(c) } else { drag = Some(c) }
+                }
                 let mut pivot = g.pivot.unwrap_or(0.5);
                 let r = ui.add(egui::Slider::new(&mut pivot, 0.05..=0.95).text("Contrast pivot"));
                 if r.drag_stopped() || (r.changed() && !r.dragged()) {
@@ -433,6 +394,7 @@ impl SpliceApp {
                         .color(theme::MUTED),
                 );
             });
+            self.secondaries_ui(ui, &clip);
             egui::CollapsingHeader::new("Look LUT").default_open(true).show(ui, |ui| {
                 let lut = shown.as_ref().and_then(|c| c.lut.clone());
                 ui.horizontal(|ui| {
@@ -709,6 +671,59 @@ impl SpliceApp {
             self.colour.split = Some(((p.x - rect.min.x) / rect.width()).clamp(0.0, 1.0));
         }
     }
+}
+
+/// The four wheels with their masters. Returns the changed grade and whether the change is
+/// finished. With `name` each channel has a number of its own too, called after it for screen
+/// readers (`name` "Skin": "Skin lift red"): the wheels are for a pointer.
+pub(crate) fn wheels_ui(ui: &mut Ui, salt: &str, g: &Grade, name: Option<&str>) -> Option<(Grade, bool)> {
+    let mut out = None;
+    let per_row = ((ui.available_width() / 120.0).floor() as usize).clamp(1, 4);
+    let size = ((ui.available_width() - 16.0 * per_row as f32) / per_row as f32).clamp(64.0, 120.0);
+    egui::Grid::new(salt).num_columns(per_row).spacing([16.0, 8.0]).show(ui, |ui| {
+        for (w, wdef) in WHEELS.iter().enumerate() {
+            if w > 0 && w % per_row == 0 {
+                ui.end_row();
+            }
+            ui.vertical(|ui| {
+                ui.label(wdef.0);
+                let v = wheel(Some(g), w);
+                let mut set = |v: [f64; 4], done: bool| {
+                    let mut g2 = g.clone();
+                    set_wheel(&mut g2, w, v);
+                    out = Some((g2, done));
+                };
+                if let Some((v, done)) = wheel_ui(ui, w, v, size) {
+                    set(v, done);
+                }
+                let mut number = |ui: &mut Ui, i: usize| {
+                    let (letter, channel) = [("R ", "red"), ("G ", "green"), ("B ", "blue"), ("Y ", "master")][i];
+                    let mut m = v[i];
+                    let r = ui.add(
+                        egui::DragValue::new(&mut m)
+                            .range(wdef.3.0..=wdef.3.1)
+                            .speed(0.005)
+                            .max_decimals(3)
+                            .prefix(letter),
+                    );
+                    if let Some(name) = name {
+                        let text = format!("{name} {} {channel}", wdef.0.to_lowercase());
+                        r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, true, &text));
+                    }
+                    if r.changed() || r.drag_stopped() {
+                        let mut v = v;
+                        v[i] = m;
+                        set(v, !r.dragged() || r.drag_stopped());
+                    }
+                };
+                number(ui, 3);
+                if name.is_some() {
+                    (0..3).for_each(|i| number(ui, i));
+                }
+            });
+        }
+    });
+    out
 }
 
 /// One wheel: drag inside to move its colour (Shift: finer), double-click to reset. Returns

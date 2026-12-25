@@ -60,7 +60,7 @@ type StabiliseField = fn(&mut Stabilize) -> &mut Option<f64>;
 
 /// A value row's label width, and the stopwatch's.
 const LABEL_W: f32 = 104.0;
-const KEYS_W: f32 = 34.0;
+pub(crate) const KEYS_W: f32 = 34.0;
 /// The engine's notice for a clip whose stabilisation is still being analysed.
 const BEING_ANALYSED: &str = "stabilization is being analyzed";
 /// A slider's value beside it.
@@ -83,7 +83,7 @@ fn fixed_label(ui: &mut Ui, width: f32, text: &str) {
 
 /// What [`labelled`] asks its row to add.
 #[derive(Clone, Copy, PartialEq)]
-enum Part {
+pub(crate) enum Part {
     /// The slider (its width set) and its value.
     Slider,
     /// What goes beside it (`keys` points wide: the keyframe buttons).
@@ -93,7 +93,7 @@ enum Part {
 /// A labelled row laid out from the panel's usable width (`right`: its right edge), no wider
 /// than the panel: label, slider and its `keys` on one line, or (narrow) the label and the keys
 /// on one line and the slider, indented, under them. `add` adds each part.
-fn labelled(ui: &mut Ui, right: f32, label: &str, keys: f32, mut add: impl FnMut(&mut Ui, Part)) {
+pub(crate) fn labelled(ui: &mut Ui, right: f32, label: &str, keys: f32, mut add: impl FnMut(&mut Ui, Part)) {
     let avail = (right - ui.cursor().min.x - 4.0).max(0.0);
     let gaps = 3.0 * ui.spacing().item_spacing.x;
     if avail >= LABEL_W + SLIDER_MIN + VALUE_W + keys + gaps {
@@ -115,6 +115,18 @@ fn labelled(ui: &mut Ui, right: f32, label: &str, keys: f32, mut add: impl FnMut
         });
     }
 }
+
+/// The sliders' ranges for [`grade::MASK_FIELDS`], in its order.
+pub(crate) const MASK_SLIDERS: [(f64, f64); 8] = [
+    (-20.0, 120.0),
+    (-20.0, 120.0),
+    (0.0, 200.0),
+    (0.0, 200.0),
+    (-360.0, 360.0),
+    (0.0, 50.0),
+    (-50.0, 50.0),
+    (0.0, 100.0),
+];
 
 /// The most corners a polygon mask has (`effects.js` `MAX_POLYGON_POINTS`).
 pub const MAX_POLYGON_POINTS: usize = 16;
@@ -148,7 +160,7 @@ impl ClipFx {
     }
 
     /// A copy of `c` with these effects and keyframes.
-    fn on(&self, c: &Clip) -> Clip {
+    pub(crate) fn on(&self, c: &Clip) -> Clip {
         let mut c = c.clone();
         self.apply(&mut c);
         c
@@ -168,8 +180,19 @@ pub enum Handle {
     Expansion,
 }
 
+/// A clip's mask on the program monitor: its picture's place there, the clip as the project has
+/// it and as it is shown (a drag applied), which mask, and the playhead in the clip.
+pub(crate) struct MaskView<'a> {
+    pub(crate) rect: Rect,
+    pub(crate) map: PictureMap,
+    pub(crate) clip0: &'a Clip,
+    pub(crate) clip: &'a Clip,
+    pub(crate) mask: usize,
+    pub(crate) local: Time,
+}
+
 /// A handle being dragged: the clip as it was when the drag started.
-struct Drag {
+pub(crate) struct Drag {
     clip: ClipId,
     mask: usize,
     handle: Handle,
@@ -998,17 +1021,7 @@ impl SpliceApp {
                     }
                 });
                 if self.effects.mask == Some(n) {
-                    let ranges = [
-                        (-20.0, 120.0),
-                        (-20.0, 120.0),
-                        (0.0, 200.0),
-                        (0.0, 200.0),
-                        (-360.0, 360.0),
-                        (0.0, 50.0),
-                        (-50.0, 50.0),
-                        (0.0, 100.0),
-                    ];
-                    for ((field, ..), range) in grade::MASK_FIELDS.iter().zip(ranges) {
+                    for ((field, ..), range) in grade::MASK_FIELDS.iter().zip(MASK_SLIDERS) {
                         if let Some(p) = grade::mask_prop(n, field) {
                             let step = if *field == "rotation" { 1.0 } else { 0.5 };
                             self.fx_value_row(ui, clip, fx, p, range, step);
@@ -1416,10 +1429,30 @@ impl SpliceApp {
         let clip = self.fx_clip(&clip0);
         let Some(map) = self.picture_map(&clip.id, rect) else { return };
         let local = self.clip_local(&clip);
-        let Some(m) = MaskAt::of(&clip, n, local) else {
+        if MaskAt::of(&clip, n, local).is_none() {
             self.effects.mask = None;
             return;
-        };
+        }
+        let view = MaskView { rect, map, clip0: &clip0, clip: &clip, mask: n, local };
+        let mut drag = self.effects.drag.take();
+        let change = self.mask_on_monitor(ui, &resp, &view, &mut drag);
+        self.effects.drag = drag;
+        if let Some((fx, done)) = change {
+            self.fx_change(&clip0.id, fx, done);
+        }
+    }
+
+    /// Draws a mask's outline and handles over the picture and lets `resp` (the picture's
+    /// interaction) drag them: the clip's effects with the drag so far, and whether it is over.
+    pub(crate) fn mask_on_monitor(
+        &self,
+        ui: &mut Ui,
+        resp: &egui::Response,
+        view: &MaskView,
+        drag: &mut Option<Drag>,
+    ) -> Option<(ClipFx, bool)> {
+        let MaskView { rect, map, clip0, clip, mask: n, local } = *view;
+        let m = MaskAt::of(clip, n, local)?;
         let aspect = map.aspect;
         let to_screen = |q: (f64, f64)| {
             let (u, v) = m.to_uv(aspect, q.0, q.1);
@@ -1469,24 +1502,23 @@ impl SpliceApp {
                 .filter(|(_, d)| *d <= GRAB)
                 .min_by(|a, b| a.1.total_cmp(&b.1));
             if let Some((h, _)) = best {
-                self.effects.drag =
-                    Some(Drag { clip: clip0.id.clone(), mask: n, handle: h, start: ClipFx::of(&clip0) });
+                *drag = Some(Drag { clip: clip0.id.clone(), mask: n, handle: h, start: ClipFx::of(clip0) });
             }
         }
         let hover = resp
             .hover_pos()
             .and_then(|p| handles.iter().find(|(_, q)| to_screen(*q).distance(p) <= GRAB).map(|(h, _)| *h));
-        if hover.is_some() || self.effects.drag.is_some() {
+        if hover.is_some() || drag.is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
-        if let Some(d) = &self.effects.drag
+        if let Some(d) = &*drag
             && d.clip == clip0.id
             && d.mask == n
             && let Some(p) = resp.interact_pointer_pos().or_else(|| ui.ctx().pointer_latest_pos())
         {
             let (u, v) = map.picture(p);
             let fx = drag_mask(
-                &d.start.on(&clip0),
+                &d.start.on(clip0),
                 n,
                 d.handle,
                 &m,
@@ -1497,27 +1529,31 @@ impl SpliceApp {
             );
             let done = resp.drag_stopped();
             if done {
-                self.effects.drag = None;
+                *drag = None;
             }
-            self.fx_change(&clip0.id, fx, done);
+            return Some((fx, done));
         } else if resp.drag_stopped() {
-            self.effects.drag = None;
+            *drag = None;
         }
+        None
     }
 
     /// Where the edited mask's handles are on the program monitor (`None`: no mask is edited, or
     /// the clip is not under the playhead).
     pub fn mask_handles(&mut self) -> Option<Vec<(Handle, Pos2)>> {
-        let rect = self.program_rect?;
         let n = self.effects.mask?;
         // Only while the Masks group is open (the overlay draws them only then).
         if !self.effects.masks_open {
             return None;
         }
         let clip0 = self.effects_clip()?;
-        let clip = self.fx_clip(&clip0);
-        let map = self.picture_map(&clip.id, rect)?;
-        let m = MaskAt::of(&clip, n, self.clip_local(&clip))?;
+        self.handles_of(&self.fx_clip(&clip0), n)
+    }
+
+    /// Where mask `n` of `clip` has its handles on the program monitor.
+    pub(crate) fn handles_of(&self, clip: &Clip, n: usize) -> Option<Vec<(Handle, Pos2)>> {
+        let map = self.picture_map(&clip.id, self.program_rect?)?;
+        let m = MaskAt::of(clip, n, self.clip_local(clip))?;
         Some(
             m.handles(map.aspect)
                 .into_iter()
@@ -1584,6 +1620,22 @@ impl SpliceApp {
     /// its key colour: a 3 × 3 average, one edit.
     pub fn pick_key(&mut self, id: &ClipId, at: [f32; 2]) -> Result<(), String> {
         let c = self.doc.project().clip(id).cloned().ok_or("That clip is gone.")?;
+        let rgb = self.read_sample(&c, at)?.map(|s| s.round().clamp(0.0, 255.0) as u8);
+        let colour = hex(rgb);
+        let mut fx = ClipFx::of(&c);
+        let k = fx.effects.get_or_insert_with(Default::default).key.get_or_insert_with(Default::default);
+        k.color = Some(colour.clone());
+        k.enabled = None;
+        self.edit(|p, ctx, _| grade::edit_clip(p, id, ctx, |clip| fx.apply(clip)))?;
+        self.effects.picking = false;
+        self.effects.picked = Some(colour);
+        Ok(())
+    }
+
+    /// What an eyedropper's picture of clip `c` (the second picture) has at `at` (fractions of the
+    /// frame): the signal's R'G'B' codes, a 3 × 3 average.
+    pub(crate) fn read_sample(&mut self, c: &Clip, at: [f32; 2]) -> Result<[f64; 3], String> {
+        let id = &c.id;
         if self.doc.editor.time < c.start || self.doc.editor.time >= c.start + c.duration {
             return Err("Move the playhead over the selected clip to sample its colour.".into());
         }
@@ -1618,16 +1670,7 @@ impl SpliceApp {
         if alpha < 9.0 * 128.0 {
             return Err("Click inside the selected clip to sample its colour.".into());
         }
-        let rgb = sum.map(|s| (s / 9.0).round().clamp(0.0, 255.0) as u8);
-        let colour = hex(rgb);
-        let mut fx = ClipFx::of(&c);
-        let k = fx.effects.get_or_insert_with(Default::default).key.get_or_insert_with(Default::default);
-        k.color = Some(colour.clone());
-        k.enabled = None;
-        self.edit(|p, ctx, _| grade::edit_clip(p, id, ctx, |clip| fx.apply(clip)))?;
-        self.effects.picking = false;
-        self.effects.picked = Some(colour);
-        Ok(())
+        Ok(sum.map(|s| s / 9.0))
     }
 
     /// The project the eyedropper samples: only clip `id` drawn, without its grade, opacity and
@@ -1671,7 +1714,7 @@ impl SpliceApp {
 }
 
 /// A corner halfway along the polygon's longest side.
-fn add_corner(pts: &mut Vec<[f64; 2]>) {
+pub(crate) fn add_corner(pts: &mut Vec<[f64; 2]>) {
     if pts.len() < 2 || pts.len() >= MAX_POLYGON_POINTS {
         return;
     }
