@@ -50,7 +50,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use splice_media::{Decoded, Direction, FrameIndex, PooledDecoder, ReadAhead, Time, VideoFrame};
+use splice_media::{Decoded, Direction, FrameIndex, PooledDecoder, ReadAhead, Time, VideoFrame, readahead};
 use splice_model::{FrameRate, Project};
 use splice_render::Gpu;
 
@@ -808,9 +808,14 @@ impl PlaybackSession {
                     Some(id) if self.hold_late && !exact => engine.cache.get(id, w.n).map(Decoded::Picture).or(got),
                     _ => got,
                 };
-                // Late: what is up stays, but that a picture is lost is said of that one only.
+                // Late: what is up stays, but that a picture is lost is said of that one only (and of
+                // those left out after it at 2× speed and up).
                 let late = got.is_none();
-                let picture = || worker.picture.clone().map(Decoded::Picture);
+                let (direction, step) = (worker.direction, worker.step);
+                let told =
+                    |f: &Decoded| matches!(f, Decoded::Lost(n, _) if readahead::stands_for(*n, w.n, direction, step));
+                let still = worker.shown.as_ref().is_some_and(told);
+                let picture = || worker.picture.clone().filter(|_| !still).map(Decoded::Picture);
                 worker.shown = got.or_else(picture).or(worker.shown.take());
                 if let Some(Decoded::Picture(f)) = &worker.shown {
                     worker.picture = Some(f.clone());
@@ -823,7 +828,7 @@ impl PlaybackSession {
                     }
                 }
                 match &worker.shown {
-                    Some(Decoded::Lost(n, _)) if *n == w.n => self.stats.lost += 1,
+                    Some(f) if told(f) => self.stats.lost += 1,
                     Some(Decoded::Picture(f)) if f.frame_number == w.n => self.stats.ready += 1,
                     Some(_) if self.hold_late => {
                         self.stats.held += 1;
@@ -1215,6 +1220,50 @@ mod tests {
                 }
                 assert!(shown.contains(&None), "{name} at {rate}: the damage is told");
             }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// At 2x and 4x the decoder leaves pictures out, and the monitor draws those between too, or only
+    /// those (after a jump): over damage the message comes once and stays until there is a picture.
+    #[test]
+    fn a_message_stays_up_over_damage_at_any_speed() {
+        let Some((_serial, gpu, target)) = monitor() else { return };
+        if !tm::has_encoder("libx264") {
+            return;
+        }
+        let dir = tm::scratch("fast-damage");
+        let codec = ["-c:v", "libx264", "-g", "24", "-bf", "2", "-movflags", "+faststart"];
+        let extra = ["-x264-params", "log-level=error:scenecut=0"];
+        let file = tm::numbered(
+            &dir.join("g.mp4"),
+            &tm::Numbered { rate: "24", seconds: 10.0, codec: &codec, extra: &extra, ..Default::default() },
+        );
+        tm::zero_packets(&file, &file, 96..144);
+        let p = one_clip(&file, 10);
+        for (rate, every, off) in
+            [(1.0, 1, 0), (2.0, 1, 0), (2.0, 2, 1), (4.0, 1, 0), (4.0, 4, 3), (-2.0, 1, 0), (-2.0, 2, 1), (-4.0, 4, 1)]
+        {
+            let mut e = Engine::new(&gpu, crate::EngineOptions::default());
+            let mut session = PlaybackSession::new(SequenceId::Main, rate);
+            session.hold_late = true;
+            let mut frames: Vec<i64> = [60].into_iter().chain((60 + off..180).step_by(every)).collect();
+            if rate < 0.0 {
+                frames.iter_mut().for_each(|f| *f = 240 - *f);
+            }
+            let (mut shown, mut turns): (Vec<(i64, bool)>, usize) = (Vec::new(), 0);
+            for &f in &frames {
+                let there = session.render(&mut e, &gpu, &p, p.frame_rate.frames(f), &target).is_ok();
+                turns += usize::from(shown.last().is_some_and(|s| s.1 != there));
+                shown.push((f, there));
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !session.workers.iter().all(|w| w.ahead.is_ahead()) {
+                    assert!(Instant::now() < deadline, "{rate}: the decoder is at {f}");
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+            }
+            // (Its one start is counted.)
+            assert_eq!((turns, session.stats().restarts), (2, 1), "{rate}, every {every}: {shown:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

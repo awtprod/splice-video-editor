@@ -853,8 +853,9 @@ fn a_damaged_group_is_decoded_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// That a picture is lost is said of that one only: who comes later gets the last picture there was
-/// before it, if any, and can see how far the decoder is.
+/// That a picture is lost is said of that one only, and of those left out after it when only every
+/// fourth is played: who comes later gets the last picture there was before it, if any, and can see
+/// how far the decoder is.
 #[test]
 fn who_comes_after_a_lost_picture_is_not_told_of_it() {
     let dir = tm::scratch("ra-after");
@@ -863,15 +864,15 @@ fn who_comes_after_a_lost_picture_is_not_told_of_it() {
     let g = ra.play(50, Direction::Forward, 1);
     let is_lost = |n: &u64| ra.wait_due(g, *n, Direction::Forward, WAIT).unwrap().picture().is_none();
     let lost = (50..75).find(is_lost).unwrap();
-    // (Every fourth picture: the one after the lost one is due, and the decoder is past it.)
-    for (from, shown, reached) in [(lost - 4, Some(lost - 4), lost), (lost, None, lost)] {
-        let g = ra.play(from, Direction::Forward, 4);
-        while ra.is_coming(g, lost + 1) {
+    // (From where the lost one is the last of the four queued: the decoder rests there.)
+    for (due, shown) in [(0, None), (1, None), (3, None), (4, Some(lost - 4))] {
+        let g = ra.play(lost - 12, Direction::Forward, 4);
+        while ra.is_coming(g, lost) {
             std::thread::sleep(Duration::from_millis(1));
         }
-        let got = ra.wait_due(g, lost + 1, Direction::Forward, WAIT);
-        assert_eq!(got.map(|f| (f.number(), f.picture().is_some())), shown.map(|n| (n, true)));
-        assert_eq!(ra.reached(), Some(reached));
+        let got = ra.wait_due(g, lost + due, Direction::Forward, Duration::ZERO).unwrap();
+        assert_eq!((got.number(), got.picture().is_some()), (shown.unwrap_or(lost), shown.is_some()), "{due} after it");
+        assert_eq!(ra.reached(), Some(lost));
     }
     drop(ra);
     let _ = std::fs::remove_dir_all(&dir);
