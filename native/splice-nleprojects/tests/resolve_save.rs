@@ -760,7 +760,10 @@ fn a_hidden_part_that_resolve_shows_is_a_warning() {
     let face = json!([{"id": 1, "name": "Face", "correction": {"mosaic": 8}}]);
     let hidden = save("Hidden", json!({"color": {"secondaries": face}}));
     let warning = hidden["warning"].as_str().unwrap_or_else(|| panic!("{hidden}"));
-    assert!(warning.starts_with("WARNING: hidden parts of the picture will be visible"), "{warning}");
+    assert!(
+        warning.starts_with("WARNING: hidden parts of the picture (a face, a number plate) will be visible"),
+        "{warning}"
+    );
     assert!(line(&hidden, start).is_none());
     let off = save("Off", json!({"color": {"secondaries": face}, "enabled": false}));
     assert!(off.get("warning").is_none(), "{off}");

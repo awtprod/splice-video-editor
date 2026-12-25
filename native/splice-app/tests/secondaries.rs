@@ -426,7 +426,6 @@ fn the_eyedropper_sees_through_a_blur_and_a_mosaic() {
     };
     h.state_mut().run(Command::SetFx(clip.clone(), Box::new(fx))).unwrap();
     settle(&mut h);
-    click(&mut h, "First");
     click(&mut h, "Pick colour");
     pick(&mut h, RED);
     assert_eq!(list(&h, &clip)[0].qualifier.clone(), Some(plain));

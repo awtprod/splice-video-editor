@@ -290,9 +290,9 @@ pub fn uncovered(clips: &[String]) -> Option<String> {
         named += &format!(" and {} more", clips.len() - NAMED);
     }
     Some(format!(
-        "WARNING: hidden parts of the picture will be visible in this file. Splice blurs or covers part of {named} \
-         (a face, a number plate); this format cannot hold that, so the other program shows what is under it. Cover it \
-         again there, or hand over a rendered movie."
+        "WARNING: hidden parts of the picture (a face, a number plate) will be visible in this file. Splice hides part \
+         of {named}. This format cannot hold that, so the other program shows what is under it. Hide it again there, or \
+         hand over a rendered movie."
     ))
 }
 

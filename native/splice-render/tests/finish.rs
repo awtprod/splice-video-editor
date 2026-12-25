@@ -319,8 +319,25 @@ fn what_is_hidden_is_hidden_and_the_rest_is_as_it_was_to_the_bit() {
 #[test]
 fn a_smaller_a_turned_and_a_cropped_picture_hide_as_much() {
     let Some(mut c) = ctx() else { return };
-    let f = c.up(&plate(W * 4, H * 4));
-    let hide = |mosaic, blur| Some(colour(vec![hiding(Some(window(0.5, 0.5, 0.5, 0.5, 0.05)), mosaic, blur)]));
+    // Writing that is there at a quarter of the size, and one too fine for it, which makes coarse
+    // patterns of its own there.
+    let fine = Pic::new(W * 4, H * 4, |x, _| {
+        let v = f64::from((x * 10 / 23) % 2);
+        [v, v, v, 1.0]
+    });
+    for f in [plate(W * 4, H * 4), fine] {
+        hidden_as_much(&mut c, &f, |mosaic, blur| vec![hiding(Some(window(0.5, 0.5, 0.5, 0.5, 0.05)), mosaic, blur)]);
+        // As the second of two that hide.
+        hidden_as_much(&mut c, &f, |mosaic, blur| {
+            let first = hiding(Some(window(0.1, 0.1, 0.1, 0.1, 0.0)), 0.1, 0.05);
+            vec![first, hiding(Some(window(0.5, 0.5, 0.5, 0.5, 0.05)), mosaic, blur)]
+        });
+    }
+}
+
+fn hidden_as_much(c: &mut Ctx, picture: &Pic, list: impl Fn(f64, f64) -> Vec<Secondary>) {
+    let f = c.up(picture);
+    let hide = |mosaic, blur| Some(colour(list(mosaic, blur)));
     // The writing's own spread, light and dark: what a blur leaves of it.
     let spread = |p: &Pic| {
         let inside: Vec<f64> = (0..p.px.len())
@@ -411,9 +428,15 @@ fn sharpening_does_not_bring_back_what_is_hidden() {
     let strong = Finish { sharpen: Some(Sharpen { amount: 5.0, radius: 0.03, threshold: 0.0 }), ..Default::default() };
     let soft = c.draw(W, H, Layer { colour: hide(), ..Layer::new(&f, Affine::IDENTITY) });
     let sharp = c.draw(W, H, Layer { colour: hide(), ..finish(Layer::new(&f, Affine::IDENTITY), strong) });
-    let (a, b) = (detail(&soft, 70..120, 40..68), detail(&sharp, 70..120, 40..68));
-    // (The writing it blurs is stronger; if it came after, five times the rest would be back.)
-    assert!(a < 0.05 && b < 0.2, "{a} {b}");
+    assert!(detail(&soft, 70..120, 40..68) < 0.05);
+    // What is hidden is made from the picture before it: the same, to the bit.
+    for y in 34..73 {
+        for x in 60..130 {
+            assert_eq!(sharp.at(x, y), soft.at(x, y), "{x} {y}");
+        }
+    }
+    // (Beside it, it is sharpened.)
+    assert_ne!(sharp.at(40, 54), soft.at(40, 54));
 }
 
 #[test]
@@ -737,4 +760,18 @@ fn every_correction_hides_its_own_selection() {
     );
     assert!(detail(&made, 20..60, 30..80) < 0.05, "{}", detail(&made, 20..60, 30..80));
     assert!(detail(&made, 130..170, 30..80) > 0.2);
+}
+
+/// A correction that only hides leaves the light it mixes as it is: over white too.
+#[test]
+fn hiding_cuts_no_light() {
+    let Some(mut c) = ctx() else { return };
+    let f = c.up(&Pic::new(W, H, |x, _| {
+        let v = 0.9 + f64::from((x / 3) % 2) * 0.6;
+        [v, v * 0.5, 0.1, 1.0]
+    }));
+    let hidden = Layer { colour: Some(colour(vec![hiding(None, 0.0, 0.05)])), ..Layer::new(&f, Affine::IDENTITY) };
+    let hidden = c.draw(W, H, hidden);
+    let blurred = c.draw(W, H, finish(Layer::new(&f, Affine::IDENTITY), blur(0.05, 0.05)));
+    assert!(worst(&hidden, &blurred) < 1e-4 && blurred.at(96, 54)[0] > 1.05, "{:?}", blurred.at(96, 54));
 }

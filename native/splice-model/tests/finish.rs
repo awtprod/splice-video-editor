@@ -187,7 +187,7 @@ fn a_report_warns_of_what_will_be_uncovered_and_names_what_is_lost() {
     assert_eq!(secondary::hiding(&color), ["Face", "Correction 2", "Keyed"]);
     assert_eq!(secondary::uncovered(&[]), None);
     let some = secondary::uncovered(&["\"a\"".into(), "\"b\"".into()]).unwrap();
-    assert!(some.starts_with("WARNING: hidden parts") && some.contains("part of \"a\", \"b\" (a face"), "{some}");
+    assert!(some.starts_with("WARNING: hidden parts") && some.contains("part of \"a\", \"b\". This"), "{some}");
     let many: Vec<String> = (0..9).map(|i| i.to_string()).collect();
     assert!(secondary::uncovered(&many).unwrap().contains("0, 1, 2, 3, 4 and 4 more"));
 }

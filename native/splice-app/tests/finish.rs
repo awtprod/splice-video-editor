@@ -361,8 +361,11 @@ fn what_is_hidden_stays_hidden_everywhere_it_is_shown() {
     h.state_mut().run(Command::ExportTimeline(Box::new(out))).unwrap();
     step_until(&mut h, "the timeline's export", |a| a.dialog.is_some());
     let Some(Dialog::Notes(_, lines)) = &h.state().dialog else { panic!("no report") };
-    assert!(lines[0].starts_with("WARNING: hidden parts of the picture will be visible"), "{lines:#?}");
-    assert!(lines[1].starts_with("Wrote 1 file"), "{lines:#?}");
+    assert!(
+        lines[0].starts_with("WARNING: hidden parts of the picture (a face, a number plate) will be visible"),
+        "{lines:#?}"
+    );
+    assert!(lines[1].starts_with("Wrote 2 files"), "{lines:#?}");
     (0..3).for_each(|_| h.step());
     shoot(&mut h, "finish-06-report");
     h.state_mut().dialog = None;

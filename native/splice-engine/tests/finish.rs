@@ -379,6 +379,10 @@ fn a_titles_blur_is_soft_all_round() {
         let cut = monitor(&mut e, &gpu, &title("HHH", style, crop), frame);
         let left = cut.px.iter().enumerate().filter(|(i, v)| *i as u32 % W < W / 2 && v[1] > 0.0).count();
         assert_eq!(left, 0, "{what}");
+        // (After the blur: what is left is as it is without the crop.)
+        for (i, (a, b)) in cut.px.iter().zip(&soft.px).enumerate().filter(|(i, _)| *i as u32 % W > W / 2) {
+            assert!((a[1] - b[1]).abs() < 1e-3, "{what}: at {i}: {a:?} {b:?}");
+        }
     }
     // A name hidden in a title.
     let hide = json!({"color": {"secondaries": [{"id": 1, "correction": {"mosaic": 25}}]}});
@@ -402,7 +406,14 @@ fn an_hdr_master_hides_on_every_clip_and_says_where_it_does_not() {
         ("a mosaic", hiding(json!({"mosaic": 20}))),
         ("a bypassed grade", {
             let mut c = hiding(json!({"blur": 8}));
-            c["color"]["grade"] = json!({"bypass": true});
+            c["color"]["grade"] = json!({"bypass": true, "lift": [0.1, 0, 0, 0]});
+            c["color"]["exposure"] = json!(1);
+            c
+        }),
+        ("keyframes", {
+            let mut c = hiding(json!({}));
+            let keys = json!([{"time": 0, "value": 20}, {"time": 1, "value": 25}]);
+            c["color"]["secondaryKeyframes"] = json!({"secondary.1.mosaic": keys});
             c
         }),
     ] {
