@@ -228,7 +228,7 @@ impl Measure {
         };
         let (luma, sure) = of(0)?;
         let (colour, colour_sure) = of(1).unwrap_or((Noise::default(), true));
-        Some(Measured { noise: Denoise { luma, colour, levels }, sure: sure && colour_sure })
+        Some(Measured { noise: Denoise { luma, colour, levels, amounts: [1.0; 2] }, sure: sure && colour_sure })
     }
 }
 

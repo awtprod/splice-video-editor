@@ -93,6 +93,9 @@ pub struct Denoise {
     pub colour: Noise,
     /// How much stronger (1: as said) at each of [`LEVELS`].
     pub levels: [f64; 5],
+    /// How much of it is taken out, of the brightness and of the colours: 1 is what it is said to be
+    /// (more: as if there were more of it), 0 leaves the plane alone.
+    pub amounts: [f64; 2],
 }
 
 /// What is made.
@@ -206,7 +209,10 @@ const LUMA: F = F::R32Float;
 const CHROMA: F = F::Rg32Float;
 const SHARE: F = F::R16Float;
 const FIELD: F = F::Rg32Float;
-const NEAR: F = F::Rgba16Float;
+/// A number for each of so many neighbours.
+fn near_format(near: usize) -> F {
+    if near > 2 { F::Rgba16Float } else { F::Rg16Float }
+}
 
 struct Kept {
     texture: wgpu::Texture,
@@ -379,6 +385,14 @@ impl Denoiser {
         self.free.len()
     }
 
+    /// Their memory.
+    pub fn bytes(&self) -> u64 {
+        let of = |t: &wgpu::Texture| {
+            u64::from(t.width()) * u64::from(t.height()) * u64::from(t.format().block_copy_size(None).unwrap_or(0))
+        };
+        self.free.iter().map(|k| of(&k.texture)).sum()
+    }
+
     /// `frame` with less noise. `near`: frames of the same kind before and after it, at most
     /// [`MAX_NEAR`] (others are left out).
     pub fn run(
@@ -506,7 +520,7 @@ fn target(pass: Pass) -> F {
             }
         }
         Pass::Half | Pass::Down => SHARE,
-        Pass::Slope | Pass::Energy | Pass::Lay { .. } | Pass::Explain { .. } => NEAR,
+        Pass::Slope | Pass::Energy | Pass::Lay { .. } | Pass::Explain { .. } => F::Rgba16Float,
         Pass::Write(_, Plane::Rgb, _) => F::Rgba16Uint,
         Pass::Write(_, Plane::Chroma, _) => F::Rg16Uint,
         Pass::Write(..) => F::R16Uint,
@@ -670,11 +684,11 @@ impl Job<'_> {
         d: &Denoise,
         show: Show,
     ) -> Result<GpuFrame> {
-        let of = |n: &Noise| Noise {
-            level: if n.level.is_finite() { n.level.clamp(0.0, 0.5) } else { 0.0 },
+        let of = |n: &Noise, amount: f64| Noise {
+            level: if (n.level * amount).is_finite() { (n.level * amount).clamp(0.0, 0.5) } else { 0.0 },
             grain: if n.grain.is_finite() { n.grain.clamp(0.1, 2.0) } else { 0.45 },
         };
-        let (luma, colour) = (of(&d.luma), of(&d.colour));
+        let (luma, colour) = (of(&d.luma, d.amounts[0]), of(&d.colour, d.amounts[1]));
         let (on_luma, on_colour) = (luma.level > 0.0, colour.level > 0.0 && !read.gray());
         let was = self.load(frame, read, on_colour);
         let (mut y, mut c) = (None, None);
@@ -704,29 +718,34 @@ impl Job<'_> {
                 (f.width, f.height) == (frame.width, frame.height) && Read::of(f).is_ok_and(|r| r == *read)
             };
             let near: Vec<&GpuFrame> = near.iter().filter(same).take(MAX_NEAR).copied().collect();
+            let format = near_format(near.len());
             let (mut ny, mut nc) = (None, None);
             if !near.is_empty() {
-                // (Motion is found on the brightness, whatever is asked for it.)
-                let seen = if on_luma { luma.whole() } else { colour.whole() };
-                let laid = self.laid(&was, read, &near, seen);
+                // (Motion is found on the brightness, and the colours are judged with it, whatever is
+                // asked for it.)
+                let known = if d.luma.level > 0.0 { d.luma.level } else { colour.level };
+                let seen = if on_luma { luma } else { of(&Noise { level: known, ..d.luma }, 1.0) };
+                let mut laid = self.laid(&was, read, &near, seen.whole()).into_iter();
+                let first = laid.next().expect("brightness is always laid");
+                let under = small.as_ref().map(|s| self.pass(Pass::Down, format, size(s), &[&first], down));
                 if on_luma {
-                    let (e, left) = self.explained(&[(&laid[0], luma)], 1, &strength, near.len());
+                    let (e, left) = self.explained(vec![(first, luma)], 1, &strength, near.len());
                     let p = used(near.len());
                     y = Some(self.pass(Pass::Merge { colour: false }, LUMA, size(&was.luma), &[&was.luma, &e[0]], p));
                     self.give(e);
                     ny = Some(left);
+                } else {
+                    self.give([first]);
                 }
-                if let (Some(was), Some(small)) = (&was.chroma, &small) {
-                    let under = self.pass(Pass::Down, NEAR, size(was), &[&laid[0]], down);
-                    let all = [(&laid[1], colour), (&laid[2], colour), (&under, luma.halved(sub))];
-                    let judged = if on_luma { 3 } else { 2 };
-                    let (e, left) = self.explained(&all[..judged], 2, small, near.len());
+                if let (Some(was), Some(small), Some(under)) = (&was.chroma, &small, under) {
+                    let mut all: Vec<_> = laid.map(|l| (l, colour)).collect();
+                    all.push((under, seen.halved(sub)));
+                    let (e, left) = self.explained(all, 2, small, near.len());
                     let p = used(near.len());
                     c = Some(self.pass(Pass::Merge { colour: true }, CHROMA, size(was), &[was, &e[0], &e[1]], p));
-                    self.give(e.into_iter().chain([under]));
+                    self.give(e);
                     nc = Some(left);
                 }
-                self.give(laid);
             }
             self.submit();
             if on_luma {
@@ -867,9 +886,10 @@ impl Job<'_> {
     /// neighbour to a channel.
     fn laid(&mut self, was: &Loaded, read: &Read, near: &[&GpuFrame], noise: f32) -> Vec<wgpu::Texture> {
         let whole = size(&was.luma);
-        let mut out = vec![self.take(NEAR, whole)];
+        let format = near_format(near.len());
+        let mut out = vec![self.take(format, whole)];
         if let Some(c) = &was.chroma {
-            out.extend([self.take(NEAR, size(c)), self.take(NEAR, size(c))]);
+            out.extend([self.take(format, size(c)), self.take(format, size(c))]);
         }
         let mine = self.pyramid(&was.luma);
         let mut slopes = Vec::new();
@@ -948,14 +968,15 @@ impl Job<'_> {
     /// brightness has moved in the colours.
     fn explained(
         &mut self,
-        laid: &[(&wgpu::Texture, Noise)],
+        laid: Vec<(wgpu::Texture, Noise)>,
         out: usize,
         strength: &wgpu::Texture,
         near: usize,
     ) -> (Vec<wgpu::Texture>, wgpu::Texture) {
         let at = size(strength);
         let share = self.take(SHARE, at);
-        let mut now: Vec<wgpu::Texture> = laid.iter().map(|l| l.0.clone()).collect();
+        let format = near_format(near);
+        let (mut now, noises): (Vec<wgpu::Texture>, Vec<Noise>) = laid.into_iter().unzip();
         let mut sums: Vec<wgpu::Texture> = Vec::new();
         for j in 0..=TIME_OCTAVES {
             // (What is under the octaves is tested as well.)
@@ -963,21 +984,21 @@ impl Job<'_> {
             let apart = 1 << j.min(TIME_OCTAVES - 1);
             let next: Vec<_> = if rest { Vec::new() } else { now.iter().map(|t| self.blurred(t, apart)).collect() };
             let mut energy: Option<wgpu::Texture> = None;
-            for (i, (_, noise)) in laid.iter().enumerate() {
+            for (i, noise) in noises.iter().enumerate() {
                 let octaves = noise.octaves();
                 let sd = if rest { octaves[TIME_OCTAVES - 1] * 0.6 } else { octaves[j] };
                 // (Two frames' noise is in a difference.)
-                let of_all = 0.5 / ((sd * sd).max(1e-12) * laid.len() as f32);
+                let of_all = 0.5 / ((sd * sd).max(1e-12) * noises.len() as f32);
                 let p = Params { a: [of_all, 0.0, 0.0, 0.0], i: [apart, i32::from(rest), i32::from(i > 0), 0], ..NONE };
                 let from = [&now[i], next.get(i).unwrap_or(&now[i]), energy.as_ref().unwrap_or(&now[i])];
-                let e = self.pass(Pass::Energy, NEAR, at, &from, p);
+                let e = self.pass(Pass::Energy, format, at, &from, p);
                 self.give(energy.replace(e));
             }
             let e = energy.expect("something is judged");
             let (lo, hi) = if rest { (EXPLAINED.0 * 1.3, EXPLAINED.1 * 1.5) } else { EXPLAINED };
             let p = Params { b: [lo, hi, 0.0, 0.0], i: [apart, i32::from(rest), i32::from(j > 0), 0], ..used(near) };
             for i in 0..out {
-                let more = self.take(NEAR, at);
+                let more = self.take(format, at);
                 let t = [&now[i], next.get(i).unwrap_or(&now[i]), &e, strength, sums.get(i).unwrap_or(&now[i])];
                 if (i, j) == (0, 0) {
                     self.draw(Pass::Explain { first: true }, &[&more, &share], &t, None, p, true);
@@ -992,10 +1013,7 @@ impl Job<'_> {
                 }
             }
             let old = std::mem::replace(&mut now, next);
-            if j > 0 {
-                self.give(old);
-            }
-            self.give([e]);
+            self.give(old.into_iter().chain([e]));
             self.submit();
         }
         (sums, share)

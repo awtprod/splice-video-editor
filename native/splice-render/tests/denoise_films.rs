@@ -50,7 +50,7 @@ pub fn truth(clean: &Frame, noisy: &Frame) -> Denoise {
         let (a, b) = (sd(&e, &one), sd(&one, &two));
         Noise { level: a, grain: b / a }
     };
-    Denoise { luma: bands(0), colour: bands(1), levels: usual_levels() }
+    Denoise { luma: bands(0), colour: bands(1), levels: usual_levels(), amounts: [1.0; 2] }
 }
 
 /// What the clip itself says (as a user has it).
@@ -329,4 +329,41 @@ fn ghosts_detail_and_flicker() {
         }
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// What a frame costs: how long this GPU takes (`SPLICE_TEST_GPU=hardware` for a real one).
+#[test]
+#[ignore = "a measurement: run with --ignored"]
+fn cost() {
+    let Some(gpu) = common::gpu() else { return };
+    let with = Denoise {
+        luma: Noise { level: 0.015, grain: 0.45 },
+        colour: Noise { level: 0.011, grain: 0.4 },
+        levels: usual_levels(),
+        amounts: [1.0; 2],
+    };
+    for (w, h) in [(1920, 1080), (3840, 2160)] {
+        let grey = |k: usize| Plane::new(w >> k, h >> k, |x, y| ((x * 7 + y * 13) % 17) as f32 / 200.0);
+        let f = [grey(0).map(|v| v + 0.3), grey(1), grey(1)];
+        let mut up = Uploader::new();
+        let frames: Vec<GpuFrame> = (0..5).map(|_| up.upload(&gpu, &decoded(&f, 10)).unwrap()).collect();
+        for near in [0, 2, 4] {
+            let mut d = Denoiser::new(&gpu);
+            let others: Vec<&GpuFrame> = frames[1..=near].iter().collect();
+            let mut took = Vec::new();
+            for _ in 0..3 {
+                let t = std::time::Instant::now();
+                let _made = d.run(&gpu, &frames[0], &others, &with, Show::Picture).unwrap();
+                gpu.wait();
+                took.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            took.sort_by(f64::total_cmp);
+            println!(
+                "{w} x {h}, {near} neighbours: {:.0} ms, {} working textures, {:.0} MB",
+                took[0],
+                d.held(),
+                d.bytes() as f64 / 1e6
+            );
+        }
+    }
 }

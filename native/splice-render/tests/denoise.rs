@@ -30,10 +30,8 @@ fn ctx() -> Option<Ctx> {
 /// What a camera like `MID` makes, as `measure` finds it.
 fn usual() -> Denoise {
     let luma = Noise { level: 0.015, grain: 0.45 };
-    Denoise { luma, colour: Noise { level: 0.011, grain: 0.4 }, levels: usual_levels() }
+    Denoise { luma, colour: Noise { level: 0.011, grain: 0.4 }, levels: usual_levels(), amounts: [1.0; 2] }
 }
-
-const NOTHING: Noise = Noise { level: 0.0, grain: 0.45 };
 
 impl Ctx {
     fn frames(&mut self, f: &[Frame]) -> Vec<GpuFrame> {
@@ -93,7 +91,7 @@ fn any(format: Pixel, w: u32, h: u32, full: bool) -> VideoFrame {
 #[test]
 fn a_strength_of_nothing_changes_no_sample() {
     let Some(mut c) = ctx() else { return };
-    let none = Denoise { luma: NOTHING, colour: NOTHING, levels: usual_levels() };
+    let none = Denoise { amounts: [0.0; 2], ..usual() };
     let mut seen = 0;
     for format in direct_formats() {
         for full in [false, true] {
@@ -165,11 +163,11 @@ fn each_plane_has_its_own_strength() {
     let Some(mut c) = ctx() else { return };
     let (_, noisy) = film(Scene::Still, &MID, W, H, 2, 4);
     let f = c.frames(&noisy);
-    let none = Denoise { luma: NOTHING, colour: NOTHING, levels: usual_levels() };
+    let none = Denoise { amounts: [0.0; 2], ..usual() };
     let was = c.codes(&f[0], &[], &none, Show::Picture);
     for near in [&[][..], &[&f[1]]] {
-        let luma = c.codes(&f[0], near, &Denoise { colour: NOTHING, ..usual() }, Show::Picture);
-        let colour = c.codes(&f[0], near, &Denoise { luma: NOTHING, ..usual() }, Show::Picture);
+        let luma = c.codes(&f[0], near, &Denoise { amounts: [1.0, 0.0], ..usual() }, Show::Picture);
+        let colour = c.codes(&f[0], near, &Denoise { amounts: [0.0, 1.0], ..usual() }, Show::Picture);
         assert!(luma[0] != was[0] && luma[1] == was[1], "only the brightness was asked for");
         assert!(colour[0] == was[0] && colour[1] != was[1], "only the colour was asked for");
     }
@@ -269,7 +267,7 @@ fn what_is_taken_out_can_be_seen() {
     let Some(mut c) = ctx() else { return };
     let (_, noisy) = film(Scene::Still, &MID, W, H, 2, 10);
     let f = c.frames(&noisy);
-    let none = Denoise { luma: NOTHING, colour: NOTHING, levels: usual_levels() };
+    let none = Denoise { amounts: [0.0; 2], ..usual() };
     let was = c.codes(&f[0], &[&f[1]], &none, Show::Picture);
     let now = c.codes(&f[0], &[&f[1]], &usual(), Show::Picture);
     let seen = c.codes(&f[0], &[&f[1]], &usual(), Show::Removed);
